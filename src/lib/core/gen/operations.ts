@@ -4,7 +4,7 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "a0f0143a992d3a55f4de0eb3bc0edae2882489efb65acb5b4a495f60ce4f3f74";
+export const CATALOGUE_DIGEST = "a4553f34685f1b29136db659f049b8cda175f344df702d2ab4eaa8289c3afb21";
 
 export type { A2uiBatchVm };
 
@@ -198,6 +198,11 @@ export type AppCapabilitiesVm = {
 };
 
 /**
+ * Every `app` operation takes no argument.
+ */
+export type AppNoInput = Record<string, never>;
+
+/**
  * One approval an agent waits for. Deciding it stays in keeper's window.
  */
 export type ApprovalAnswer = {
@@ -332,6 +337,12 @@ export type CreateInput = {
   title?: string | null;
   vault: string;
 };
+
+/**
+ * Which process hosts keeper's core on this device (`daemon.mode`,
+ * KD/AD-1): the app itself, or keeper's background service.
+ */
+export type DaemonMode = "embedded" | "daemon";
 
 /**
  * One database's state on this device.
@@ -1792,6 +1803,45 @@ export type JobsLsInput = {
 };
 
 /**
+ * `wire.proposals`' answer: the ledger, oldest first.
+ */
+export type LedgerAnswer = {
+  entries: Array<LedgerEntry>;
+};
+
+/**
+ * One proposal the wire made, as the ledger records it.
+ */
+export type LedgerEntry = {
+  /**
+   * The size of the change, in bytes of its JSON.
+   */
+  bytes: number;
+  digest: string;
+  domain: string;
+  /**
+   * The door the caller declared (`cli` or `mcp`); verified by nothing.
+   */
+  door: string;
+  expires_at_ms?: number | null;
+  /**
+   * A gate made it a proposal under `apply`.
+   */
+  gated: boolean;
+  /**
+   * When the wire made it, in ms since the epoch.
+   */
+  made_at_ms: number;
+  /**
+   * The module whose proposal it is (`graph`, `files`).
+   */
+  module: string;
+  proposal_id: string;
+  revision: string;
+  server: string;
+};
+
+/**
  * A domain the person left.
  */
 export type LeftDomainAnswer = {
@@ -2090,11 +2140,6 @@ export type NewInput = {
 };
 
 /**
- * Every `app` operation takes no argument.
- */
-export type NoInput = Record<string, never>;
-
-/**
  * One place a note holds the text.
  */
 export type NoteHit = {
@@ -2368,6 +2413,26 @@ export type ProposalAnswer = {
   revisions: Array<unknown>;
   round?: unknown;
   round_error?: unknown;
+};
+
+/**
+ * `wire.proposal_decide`'s input: a proposal the ledger holds, the digest
+ * of the change as the person saw it rendered (DR-12), and the decision.
+ */
+export type ProposalDecideInput = {
+  approve: boolean;
+  digest: string;
+  proposal_id: string;
+  revision: string;
+};
+
+/**
+ * `wire.proposal_decide`'s answer: the module's `decide` that ran and its
+ * answer, as that module gave it.
+ */
+export type ProposalDecided = {
+  answer: unknown;
+  operation: string;
 };
 
 /**
@@ -2911,7 +2976,7 @@ export type SessionsRenameInput = {
 /**
  * `sessions.settings`' answer.
  */
-export type SettingsAnswer = {
+export type SessionsSettingsAnswer = {
   /**
    * … and its effort.
    */
@@ -2931,7 +2996,7 @@ export type SettingsAnswer = {
 /**
  * One change of a session's settings.
  */
-export type SettingsChange = {
+export type SessionsSettingsChange = {
   kind: "model";
   model: string;
 } | {
@@ -2949,7 +3014,7 @@ export type SettingsChange = {
  * `sessions.settings`' input.
  */
 export type SettingsInput = {
-  change: SettingsChange;
+  change: SessionsSettingsChange;
   session: string;
   target: AgentsDomainTarget;
 };
@@ -3326,6 +3391,72 @@ export type Watch = {
   target: GraphAcknowledgeTarget;
 };
 
+/**
+ * An input that names nothing.
+ */
+export type WireNoInput = Record<string, never>;
+
+/**
+ * A `(server, domain)` pair (SR-7): never a bare domain name.
+ */
+export type WirePair = {
+  domain: string;
+  server: string;
+};
+
+/**
+ * `wire.settings`' answer: the switches as `wire/state.db` holds them. A
+ * value that does not parse reads as its closed default.
+ */
+export type WireSettingsAnswer = {
+  /**
+   * Which process hosts keeper's core on this device.
+   */
+  daemon_mode: DaemonMode;
+  /**
+   * The reach list: the domains the socket reaches.
+   */
+  domains: Array<WirePair>;
+  /**
+   * The local socket serves the catalogue.
+   */
+  enabled: boolean;
+  /**
+   * Agents on this computer may draw their own panels in keeper.
+   */
+  surfaces: boolean;
+  /**
+   * The notes vaults the socket reads, by id.
+   */
+  vaults: Array<string>;
+  /**
+   * The browser extension's door (KD/AD-6), on top of `enabled`.
+   */
+  web: boolean;
+  /**
+   * How a change through the socket lands.
+   */
+  writes: WriteModeName;
+};
+
+/**
+ * `wire.settings_set`'s input: a field left out stays as it is.
+ */
+export type WireSettingsChange = {
+  daemon_mode?: DaemonMode | null;
+  domains?: Array<WirePair> | null;
+  enabled?: boolean | null;
+  surfaces?: boolean | null;
+  vaults?: Array<string> | null;
+  web?: boolean | null;
+  writes?: WriteModeName | null;
+};
+
+/**
+ * How a write through the wire is treated (`wire.writes`).
+ */
+export type WriteModeName = "refuse" | "propose" | "apply";
+
 /** Every operation of the catalogue, by id: its kind, effect, input and output. */
 export interface CoreOperations {
   "a2ui.action_emit": {
@@ -3403,31 +3534,31 @@ export interface CoreOperations {
   "app.capabilities": {
     kind: "query";
     effect: "read";
-    input: NoInput;
+    input: AppNoInput;
     output: AppCapabilitiesVm;
   };
   "app.domains": {
     kind: "query";
     effect: "read";
-    input: NoInput;
+    input: AppNoInput;
     output: DomainsVm;
   };
   "app.health": {
     kind: "query";
     effect: "read";
-    input: NoInput;
+    input: AppNoInput;
     output: HealthVm;
   };
   "app.modules": {
     kind: "query";
     effect: "read";
-    input: NoInput;
+    input: AppNoInput;
     output: ModulesVm;
   };
   "app.version": {
     kind: "query";
     effect: "read";
-    input: NoInput;
+    input: AppNoInput;
     output: VersionVm;
   };
   "files.acknowledge": {
@@ -3842,6 +3973,30 @@ export interface CoreOperations {
     kind: "command";
     effect: "write";
     input: SettingsInput;
-    output: SettingsAnswer;
+    output: SessionsSettingsAnswer;
+  };
+  "wire.proposal_decide": {
+    kind: "command";
+    effect: "decide";
+    input: ProposalDecideInput;
+    output: ProposalDecided;
+  };
+  "wire.proposals": {
+    kind: "query";
+    effect: "secret";
+    input: WireNoInput;
+    output: LedgerAnswer;
+  };
+  "wire.settings": {
+    kind: "query";
+    effect: "secret";
+    input: WireNoInput;
+    output: WireSettingsAnswer;
+  };
+  "wire.settings_set": {
+    kind: "command";
+    effect: "decide";
+    input: WireSettingsChange;
+    output: WireSettingsAnswer;
   };
 }
