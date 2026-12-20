@@ -3,7 +3,7 @@
  * bridge and the falls — river (on each cut-out it may take), parent, right bank and sources — and
  * every cell of Chart's two grids, under Soft shade, Original and Dusk, with the scrim the slot
  * names: the label's cream ink is 4.5:1 or more over the brightest composited pixel under the
- * label's largest box. A slot that fails takes `scrim-strong` in `slots.json`.
+ * label's largest box, every lantern lit. A slot that fails takes `scrim-strong` in `slots.json`.
  *
  * Measured on the COMMITTED derived art (`src/assets/graph-journey/<name>.<w>.png`), the frame the
  * map draws with both panels folded (the stones' plane covers the art one to one).
@@ -25,6 +25,7 @@ import { ASSET_DIR } from "./lib/journey-art";
 import {
   type Box,
   contrast,
+  type Glow,
   insidePolygon,
   type LightLayer,
   over,
@@ -79,6 +80,19 @@ function lights(scene: Scene): [string, LightLayer | null][] {
     ["dusk", { colour: readToken(CSS, "river-dusk") }],
   ];
 }
+
+/** The lit scale of a lantern's glow (river.css `.journey-lantern[data-lit]`). */
+const LIT_SCALE = 1.45;
+const LANTERN = readToken(CSS, "river-lantern").rgb;
+
+/** Every lantern of `scene` lit: its glow's radius is `r` (half its width) at the lit scale. */
+const glowsOf = (scene: Scene): Glow[] =>
+  scene.lanterns.map((l) => ({
+    x: px(l.x),
+    y: py(l.y),
+    radius: px(l.r) * LIT_SCALE,
+    colour: LANTERN,
+  }));
 
 /** A box `width`×`height` art pixels centred on stage-percent (x, y). */
 const centred = (x: number, y: number, width: number, height: number): Box => ({
@@ -139,6 +153,22 @@ describe("the sampler's arithmetic", () => {
   });
 });
 
+describe("the lanterns' glow", () => {
+  it("lights the labels it reaches: bend source 0 is brighter under its lit lanterns", () => {
+    const slot = LANDSCAPES.bend.sources[0];
+    const width = px(slot.scale);
+    const label = centred(slot.x, slot.y, width * LABEL_MAX_WIDTH, px(LABEL_MAX_HEIGHT.source));
+    const measure = (glows: Glow[]) =>
+      sampleLabel(
+        { landscape: art("bend"), light: null, glows, scrim: SCRIMS[slot.scrim], label },
+        INK,
+      ).ratio;
+    const dark = measure([]);
+    const lit = measure(glowsOf(SCENES.bend));
+    expect(lit).toBeLessThan(dark);
+  });
+});
+
 describe("label contrast over the art (E02-REQ-45)", () => {
   for (const id of Object.keys(LANDSCAPES) as LandscapeId[]) {
     it(`keeps every label of the ${id} at ${FLOOR}:1 in every light`, () => {
@@ -160,6 +190,7 @@ describe("label contrast over the art (E02-REQ-45)", () => {
               {
                 landscape,
                 light: layer,
+                glows: glowsOf(SCENES[id]),
                 cutout: { png, box: centred(slot.x, slot.y, stoneWidth, height) },
                 scrim: SCRIMS[slot.scrim],
                 label,

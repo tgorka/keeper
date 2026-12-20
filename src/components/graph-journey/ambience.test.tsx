@@ -60,6 +60,13 @@ async function travel(id: string) {
   await waitFor(() => expect(stoneOf(id)?.dataset.place).toBe("river"));
 }
 
+/** One animation frame, inside `act`: a pointer move is read on the next frame. */
+async function nextFrame() {
+  await act(async () => {
+    await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
+  });
+}
+
 function key(target: HTMLElement, k: string) {
   fireEvent.keyDown(target, { key: k });
 }
@@ -167,6 +174,29 @@ describe("tap ripple (E02-REQ-37)", () => {
     expect(all(".journey-tap-ripple")[0].style.left).toBe(`${WATER_2.x}%`);
     endAnimation(all(".journey-tap-ripple")[0]);
     expect(all(".journey-tap-ripple")).toHaveLength(0);
+  });
+
+  it("forgets a ripple when Motion goes off, so none replays when it comes back", async () => {
+    await opened();
+    fireEvent.click(plane(), at(WATER.x, WATER.y));
+    expect(all(".journey-tap-ripple")).toHaveLength(1);
+    fireEvent.click(motionButton());
+    expect(all(".journey-tap-ripple")).toHaveLength(0);
+    fireEvent.click(motionButton());
+    expect(all(".journey-water")).toHaveLength(1);
+    expect(all(".journey-tap-ripple")).toHaveLength(0);
+  });
+
+  it("hit-tests against where the backdrop is at the click, not where it was measured", async () => {
+    await opened();
+    // A panel opened in a height-bound map: the backdrop moved 300 px without resizing, which no
+    // ResizeObserver reports (and jsdom's observes nothing): the click itself measures again.
+    const backdrop = document.querySelector<HTMLElement>(".journey-backdrop") as HTMLElement;
+    vi.spyOn(backdrop, "getBoundingClientRect").mockReturnValue(new DOMRect(300, 0, 1024, 768));
+    const { clientX, clientY } = at(WATER.x, WATER.y);
+    fireEvent.click(plane(), { clientX: clientX + 300, clientY });
+    expect(all(".journey-tap-ripple")).toHaveLength(1);
+    expect(Number.parseFloat(all(".journey-tap-ripple")[0].style.left)).toBeCloseTo(WATER.x, 6);
   });
 
   it("starts none on land, on a stone, or with Motion off", async () => {
@@ -282,12 +312,38 @@ describe("the calico (E02-REQ-40)", () => {
     expect(all(".journey-tap-ripple")).toHaveLength(0);
   });
 
+  it("shows every pose under a mouse resting on it: look, loaf, back, look", async () => {
+    await opened();
+    fireEvent.pointerMove(calico(), { pointerType: "mouse" });
+    await waitFor(() => expect(calico()).toHaveAttribute("data-pose", "2"));
+    const poses: (string | null)[] = [calico().getAttribute("data-pose")];
+    for (let i = 0; i < 3; i += 1) {
+      fireEvent.click(calico());
+      // The mouse stays on the cat: a move that is no fresh enter turns no head.
+      fireEvent.pointerMove(calico(), { pointerType: "mouse" });
+      await nextFrame();
+      poses.push(calico().getAttribute("data-pose"));
+    }
+    expect(poses).toEqual(["2", "3", "1", "2"]);
+  });
+
+  it("stands beside the parent only while the stones cover the art, never with a panel open", async () => {
+    await opened();
+    expect(all(".journey-calico")).toHaveLength(1);
+    key(button(RIVER_IDS.root), "i");
+    await waitFor(() =>
+      expect(screen.getByRole("complementary", { name: "Inspector" })).toBeInTheDocument(),
+    );
+    expect(document.querySelector('.journey-stage[data-fit="contain"]')).not.toBeNull();
+    expect(all(".journey-calico")).toHaveLength(0);
+    key(button(RIVER_IDS.root), "i");
+    await waitFor(() => expect(all(".journey-calico")).toHaveLength(1));
+  });
+
   it("turns its head under a mouse, not under a touch", async () => {
     await opened();
     fireEvent.pointerMove(calico(), { pointerType: "touch" });
-    await act(async () => {
-      await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
-    });
+    await nextFrame();
     expect(calico()).toHaveAttribute("data-pose", "1");
     fireEvent.pointerMove(calico(), { pointerType: "mouse" });
     await waitFor(() => expect(calico()).toHaveAttribute("data-pose", "2"));
@@ -307,6 +363,8 @@ describe("reduced motion (E02-REQ-41)", () => {
       expect(all(".journey-river-ripples")).toHaveLength(0);
       expect(motionButton()).toHaveTextContent("Motion off");
       expect(motionButton()).toHaveAttribute("aria-pressed", "false");
+      // One name, "Motion"; the state is aria-pressed's alone.
+      expect(screen.getByRole("button", { name: "Motion" })).toBe(motionButton());
       // The lanterns are drawn still.
       expect(all(".journey-lantern").length).toBeGreaterThan(0);
       fireEvent.click(motionButton());
@@ -395,13 +453,14 @@ describe("the Motion toggle (E02-REQ-43)", () => {
 describe("layering (INV-5)", () => {
   it("keeps every ambient element and the calico inside the map, none in a panel", async () => {
     await opened();
+    expect(calico().closest(".journey-map")).not.toBeNull();
     key(button(RIVER_IDS.root), "i");
     await waitFor(() =>
       expect(screen.getByRole("complementary", { name: "Inspector" })).toBeInTheDocument(),
     );
     fireEvent.click(plane(), at(WATER.x, WATER.y));
     const ambient = all(
-      ".journey-light, .journey-lanterns, .journey-water, .journey-leaf, .journey-tap-ripple, .journey-river-ripples, .journey-calico",
+      ".journey-light, .journey-lanterns, .journey-water, .journey-leaf, .journey-tap-ripple, .journey-river-ripples",
     );
     expect(ambient.length).toBeGreaterThan(6);
     for (const el of ambient) {

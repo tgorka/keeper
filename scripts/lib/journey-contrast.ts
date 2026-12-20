@@ -6,9 +6,14 @@
  * A pixel is composited as the view stacks it (river.css; EXPERIENCE.md › Art and layering):
  *
  *   landscape (the 1672 px PNG) · Chart's shade (`--river-scrim-strong`, normal) · the light
- *   (multiplied; Soft shade spares the open water and the lit windows, as its mask does — taken
- *   hard-edged, so the feather can only darken what is measured) · the slot's cut-out (its alpha,
- *   at the slot's box) · the label's scrim (normal)
+ *   (multiplied; Soft shade spares the open water and the lit windows, as its mask does, taken
+ *   hard-edged) · every lantern's glow at its lit worst case (screen-blended, river.css
+ *   `.journey-lantern[data-lit]`) · the slot's cut-out (its alpha, at the slot's box) · the
+ *   label's scrim (normal)
+ *
+ * The mask's feather leaves pixels just outside the polygon partly unshaded, which the hard edge
+ * does not model; Original, with no overlay at all, bounds both shaded lights from above, and is
+ * measured too.
  *
  * and the label's box is the most it may be (`LABEL_MAX_WIDTH` of its stone wide,
  * `LABEL_MAX_HEIGHT` of the stage tall), so a shorter label only sits over fewer of the pixels
@@ -95,12 +100,43 @@ export interface LightLayer {
   spares?(x: number, y: number): boolean;
 }
 
+/**
+ * A lantern's glow at its lit worst case, in art pixels: river.css draws it `r` × 2 wide, scaled
+ * 1.45 when lit, at opacity 1, `radial-gradient(closest-side, lantern, lantern 35 % at 40 %,
+ * transparent)`, screen-blended over what is under it.
+ */
+export interface Glow {
+  x: number;
+  y: number;
+  /** The lit radius: the gradient's closest side. */
+  radius: number;
+  colour: Rgb;
+}
+
+/** The glow gradient's alpha at `t` of its radius: 1 at the centre, 0.35 at 40 %, 0 at the edge. */
+export function glowAlpha(t: number): number {
+  if (t <= 0.4) return 1 - 0.65 * (t / 0.4);
+  if (t < 1) return 0.35 * (1 - (t - 0.4) / 0.6);
+  return 0;
+}
+
+/** `top` at alpha `a` screen-blended over `under`. */
+export function screen(under: Rgb, top: Rgb, a: number): Rgb {
+  return [
+    under[0] + (a * top[0] * (255 - under[0])) / 255,
+    under[1] + (a * top[1] * (255 - under[1])) / 255,
+    under[2] + (a * top[2] * (255 - under[2])) / 255,
+  ];
+}
+
 /** One label to measure. */
 export interface LabelSample {
   landscape: Png;
   /** Chart's darkened bend: a colour laid over the landscape before the light. */
   shade?: Rgba;
   light: LightLayer | null;
+  /** The lanterns' glows, over the light and under the stones. */
+  glows?: readonly Glow[];
   cutout?: { png: Png; box: Box };
   scrim: Rgba;
   label: Box;
@@ -108,7 +144,7 @@ export interface LabelSample {
 
 /** The brightest composited pixel under the label, and the ink's contrast over it. */
 export function sampleLabel(sample: LabelSample, ink: Rgb): { brightest: Rgb; ratio: number } {
-  const { landscape, shade, light, cutout, scrim, label } = sample;
+  const { landscape, shade, light, glows = [], cutout, scrim, label } = sample;
   const x0 = Math.max(0, Math.floor(label.left));
   const y0 = Math.max(0, Math.floor(label.top));
   const x1 = Math.min(landscape.width, Math.ceil(label.left + label.width));
@@ -122,6 +158,10 @@ export function sampleLabel(sample: LabelSample, ink: Rgb): { brightest: Rgb; ra
       if (shade !== undefined) c = over(c, shade);
       if (light !== null && light.spares?.(x + 0.5, y + 0.5) !== true) {
         c = multiply(c, light.colour);
+      }
+      for (const glow of glows) {
+        const a = glowAlpha(Math.hypot(x + 0.5 - glow.x, y + 0.5 - glow.y) / glow.radius);
+        if (a > 0) c = screen(c, glow.colour, a);
       }
       if (cutout !== undefined) {
         const { png, box } = cutout;

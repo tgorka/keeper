@@ -305,7 +305,8 @@ export function AmbienceControls(props: {
         ) : (
           <Pause className="size-3.5" aria-hidden />
         )}
-        Motion {motion ? "on" : "off"}
+        {/* The name stays "Motion"; `aria-pressed` carries the state, the word is for the eye. */}
+        Motion<span aria-hidden="true">{motion ? " on" : " off"}</span>
       </button>
     </div>
   );

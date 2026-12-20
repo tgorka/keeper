@@ -264,7 +264,9 @@ function JourneyMap(props: MapProps & { fit: PlaneFit; ambience: Ambience }) {
             />
           ))}
         </ul>
-        <Calico at={SCENES[id].calico} pose={ambience.pose} />
+        {/* Beside the parent on the art: while the plane is `contain` (a panel open) the stones
+            leave the art's places, and the cat would stand on water. */}
+        {fit === "cover" && <Calico at={SCENES[id].calico} pose={ambience.pose} />}
       </div>
     </>
   );

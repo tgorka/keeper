@@ -5,8 +5,9 @@
  * this view, the one tap ripple on open water, and the calico's pose.
  *
  * Pointer handlers sit on the map. They hit-test against the backdrop's rect, cached when it is
- * attached, resized (ResizeObserver) or the pointer enters the map, and never read layout per
- * frame: `pointermove` is folded into one animation frame. An event whose target is a stone, a
+ * attached, when it or the map resizes (ResizeObserver) or the pointer enters the map, and read
+ * again on every click; they never read layout per frame: `pointermove` is folded into one
+ * animation frame. An event whose target is a stone, a
  * label, an edge pill or any control is the map's own, never the art's.
  */
 import {
@@ -139,6 +140,8 @@ export function useAmbience(scene: SceneId | null, focus: string | null): Ambien
   const toggleMotion = () => {
     const next = !motion;
     setSession(next);
+    // A tap ripple belongs to the motion it started in: it never replays when Motion comes back.
+    setRipple(null);
     write({ light: kept.current?.light ?? null, motion: next });
   };
 
@@ -160,6 +163,9 @@ export function useAmbience(scene: SceneId | null, focus: string | null): Ambien
   const [base, setBase] = useState<Pose>(1);
   const [hover, setHover] = useState(false);
   const pose: Pose = hover && base === 1 ? 2 : base;
+  // Whether the last pointer move was over the cat: only a fresh enter turns its head, so a click
+  // (which ends the hover) lets the back pose show under a mouse still resting there.
+  const overCalico = useRef(false);
 
   // ── Hit-tests ──
   const rect = useRef<DOMRect | null>(null);
@@ -178,6 +184,9 @@ export function useAmbience(scene: SceneId | null, focus: string | null): Ambien
       if (typeof ResizeObserver === "undefined") return;
       const observer = new ResizeObserver(measure);
       observer.observe(element);
+      // A height-bound map moves the backdrop sideways without resizing it when a panel opens or
+      // folds: the map's own resize is the signal.
+      if (element.parentElement !== null) observer.observe(element.parentElement);
       return () => {
         observer.disconnect();
         if (backdrop.current === element) backdrop.current = null;
@@ -216,7 +225,9 @@ export function useAmbience(scene: SceneId | null, focus: string | null): Ambien
         : lanternAt(point, lanterns);
     setHot((previous) => (previous === next ? previous : next));
     const over = move.mouse && owns(move.target, CALICO);
-    setHover((previous) => (previous === over ? previous : over));
+    if (!over) setHover(false);
+    else if (!overCalico.current) setHover(true);
+    overCalico.current = over;
   }, []);
   useEffect(() => () => cancelAnimationFrame(frame.current), []);
 
@@ -233,16 +244,19 @@ export function useAmbience(scene: SceneId | null, focus: string | null): Ambien
     },
     onPointerLeave: () => {
       pending.current = null;
+      overCalico.current = false;
       setHot(-1);
       setHover(false);
     },
     onClick: (event) => {
       if (owns(event.target, CALICO)) {
         setBase(nextPose(pose));
+        setHover(false);
         return;
       }
       if (sceneData === null || owns(event.target, MAP_OWN)) return;
-      if (rect.current === null) measure();
+      // Measured on every click: a click is rare, and the backdrop may have moved since.
+      measure();
       const point = toScene(rect.current, event.clientX, event.clientY);
       if (point === null) return;
       const lamp = lanternAt(point, sceneData.lanterns);
