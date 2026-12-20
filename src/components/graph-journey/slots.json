@@ -12,7 +12,7 @@
         "scale": 23,
         "cutout": "rock-water",
         "floor": null,
-        "scrim": "scrim"
+        "scrim": "scrim-strong"
       },
       "parent": {
         "x": 16.4,
@@ -94,7 +94,7 @@
         "scale": 22,
         "cutout": "rock-water",
         "floor": null,
-        "scrim": "scrim"
+        "scrim": "scrim-strong"
       },
       "parent": {
         "x": 16.4,
@@ -153,7 +153,7 @@
           "scale": 14,
           "cutout": "rock-fern",
           "floor": "floor-leaves",
-          "scrim": "scrim"
+          "scrim": "scrim-strong"
         },
         {
           "x": 25,
@@ -161,7 +161,7 @@
           "scale": 14,
           "cutout": "rock-grass",
           "floor": "floor-pine",
-          "scrim": "scrim"
+          "scrim": "scrim-strong"
         },
         {
           "x": 64,
@@ -192,7 +192,7 @@
         "scale": 17,
         "cutout": "outcrop-rust",
         "floor": "floor-pine",
-        "scrim": "scrim"
+        "scrim": "scrim-strong"
       },
       "right": [
         {

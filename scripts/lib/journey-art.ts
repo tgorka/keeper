@@ -544,13 +544,16 @@ export const assetFile = (name: string, width: number, format: AssetFormat) =>
 
 /**
  * The first scene, an upper bound until S2's `slots.json` names the slots: the bend at 1672, all
- * eight boulders, the four floor strips and the back-turned calico at natural size.
+ * eight boulders, the four floor strips and the three calico poses at natural size.
  */
 export const FIRST_SCENE = {
   landscape: { name: "bend", variant: "1672" },
   cutouts: [
     ...SHEETS.filter((sheet) => sheet.kind !== "calico").flatMap((sheet) => sheet.names),
+    // The view mounts all three poses at once (one shown by opacity), so all three load.
     "calico-back",
+    "calico-look",
+    "calico-loaf",
   ],
 } as const;
 

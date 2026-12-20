@@ -1,8 +1,11 @@
 /*
  * The river map's layers (RJ/AD-10; EXPERIENCE.md › Art and layering), back to front: landscape ·
- * shade · stone cut-outs · floor strips · SVG edges and pills · DOM labels on scrims · bars.
+ * shade (Chart) · light overlay · lanterns and water effects · river-stone ripples · SVG edges and
+ * pills · stone cut-outs · floor strips · DOM labels on scrims · calico · panels and bars.
  * Colours are the journey's tokens (`--river-*` in src/index.css). Only `transform` and
- * `opacity` animate, and nothing does under `prefers-reduced-motion` (DESIGN.md › Motion).
+ * `opacity` animate; nothing does while Motion is off — reduced motion at start, or the person's
+ * toggle — and ambient motion pauses while the window is hidden or unfocused (DESIGN.md › Motion,
+ * INV-16).
  */
 
 .journey-view {
@@ -728,6 +731,13 @@
  * open the plane is `contain` (every stone inside the narrower map, `journeyPlane` in layout.ts)
  * while the art still fills the map.
  */
+/* The light's multiply and the lanterns' screen blend only with the art inside these layers, never
+   with what lies behind the map. */
+.journey-backdrop,
+.journey-stage[data-layout="chart"] {
+  isolation: isolate;
+}
+
 .journey-backdrop {
   pointer-events: none;
 }
@@ -1165,6 +1175,358 @@
   stroke-dasharray: 4 3;
 }
 
+/* ── Light, water, lanterns and the calico (journey E02 S5) ─────────────────────────────────── */
+
+/*
+ * The light overlay: multiplied over the landscape, never an edit of the art (RJ/AD-9). Soft shade
+ * and Dusk are both drawn and cross-faded by opacity on the view's `data-light`; Original shows
+ * neither.
+ */
+.journey-light,
+.journey-lanterns,
+.journey-water {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.journey-light {
+  mix-blend-mode: multiply;
+}
+
+.journey-light-soft,
+.journey-light-dusk {
+  animation: journey-arrive 600ms ease-in-out;
+}
+
+.journey-light-soft {
+  fill: var(--river-shade);
+}
+
+.journey-light-dusk {
+  fill: var(--river-dusk);
+}
+
+.journey-water {
+  overflow: hidden;
+}
+
+/* A lantern's glow: brighter when hot, brighter still when lit; Dusk raises it by 30 %. */
+.journey-lantern {
+  --glow: 0.4;
+  position: absolute;
+  width: calc(var(--r) * 2cqw);
+  aspect-ratio: 1;
+  opacity: var(--glow);
+  transform: translate(-50%, -50%);
+  mix-blend-mode: screen;
+  transition:
+    opacity 200ms ease-out,
+    transform 200ms ease-out;
+}
+
+.journey-view[data-light="dusk"] .journey-lantern {
+  --glow: 0.52;
+}
+
+.journey-lantern[data-hot] {
+  opacity: calc(var(--glow) + 0.3);
+  transform: translate(-50%, -50%) scale(1.25);
+}
+
+.journey-lantern[data-lit] {
+  opacity: 1;
+  transform: translate(-50%, -50%) scale(1.45);
+}
+
+.journey-lantern-glow {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: radial-gradient(
+    closest-side,
+    var(--river-lantern),
+    color-mix(in srgb, var(--river-lantern) 35%, transparent) 40%,
+    transparent
+  );
+  animation: journey-flicker 3.1s ease-in-out infinite alternate;
+  animation-delay: inherit;
+}
+
+/* Rings on the art's pools, wide flat ellipses that grow and fade. */
+.journey-pool-ring,
+.journey-river-ring,
+.journey-tap-ripple {
+  position: absolute;
+  aspect-ratio: 5;
+  border: 1.5px solid var(--river-ripple);
+  border-radius: 50%;
+  opacity: 0;
+}
+
+.journey-pool-ring {
+  animation: journey-ripple 3.8s ease-out infinite;
+}
+
+.journey-tap-ripple {
+  width: 13cqw;
+  border-width: 2px;
+  animation: journey-tap 1600ms ease-out forwards;
+}
+
+/*
+ * A leaf drifts through five waypoints (`--x0…4`, `--y0…4` in cqw of the stage, `--r0…4` its turn
+ * in degrees, `ambience.ts` › leavesFor), growing as it comes downstream.
+ */
+.journey-leaf {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1.1cqw;
+  margin: -0.55cqw;
+  opacity: 0;
+  animation: journey-leaf 30s linear infinite;
+}
+
+.journey-leaf svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  fill: var(--river-leaf);
+}
+
+.journey-leaf[data-tone="gold"] svg {
+  fill: var(--river-lantern);
+}
+
+/* Pale streaks falling with the waterfall. */
+.journey-streaks {
+  position: absolute;
+  overflow: hidden;
+}
+
+.journey-streak {
+  position: absolute;
+  top: 0;
+  width: 1.5px;
+  height: 18%;
+  border-radius: 1px;
+  background: var(--river-ripple);
+  opacity: 0;
+  animation: journey-streak 2s linear infinite;
+}
+
+/* Lantern reflections shimmering under the bridge. */
+.journey-glint {
+  position: absolute;
+  width: 2.4cqw;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--river-lantern);
+  opacity: 0;
+  animation: journey-glint 3.2s ease-out infinite;
+}
+
+/* Rings at the river stone's waterline, in the stones' plane, behind the stone. */
+.journey-river-ripples {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: calc(var(--w) * 1.25cqw);
+  aspect-ratio: 5;
+  pointer-events: none;
+  transform: translate(calc(var(--x) * 1cqw), calc(var(--y) * 1cqw * 941 / 1672))
+    translate(-50%, calc(var(--w) * 0.12cqw));
+}
+
+.journey-river-ring {
+  inset: 0;
+  animation: journey-ring 5.2s ease-out infinite;
+}
+
+/*
+ * The calico: its feet at (--x, --y) of the stage, as tall as its tallest pose and as wide as its
+ * widest (`CALICO` in ambience.ts); the three poses stacked at one scale, the shown one opaque.
+ * Never focusable, never over a stone or a label (ambience.test.ts proves the place).
+ */
+.journey-calico {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 2.7cqw;
+  height: 3.4cqw;
+  cursor: pointer;
+  transform: translate(calc(var(--x) * 1cqw), calc(var(--y) * 1cqw * 941 / 1672))
+    translate(-50%, -100%);
+}
+
+.journey-calico-pose {
+  position: absolute;
+  bottom: 0;
+  left: 50%;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(-50%);
+  transition: opacity 160ms ease-out;
+}
+
+.journey-calico-pose img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+/* The poses' widths, as shares of the widest (the loaf, 491 px; back 418, look 467). */
+.journey-calico-pose[data-of="1"] {
+  width: 85.1%;
+}
+
+.journey-calico-pose[data-of="2"] {
+  width: 95.1%;
+}
+
+.journey-calico-pose[data-of="3"] {
+  width: 100%;
+}
+
+.journey-calico[data-pose="1"] .journey-calico-pose[data-of="1"],
+.journey-calico[data-pose="2"] .journey-calico-pose[data-of="2"],
+.journey-calico[data-pose="3"] .journey-calico-pose[data-of="3"] {
+  opacity: 1;
+}
+
+.journey-view[data-light="dusk"] .journey-calico {
+  filter: brightness(0.86);
+}
+
+.journey-map[data-lantern] {
+  cursor: pointer;
+}
+
+/* Hidden or unfocused: every ambient animation holds where it is (E02-REQ-42, INV-16). */
+.journey-view:not([data-ambient="running"])
+:is(
+  .journey-lantern-glow,
+  .journey-pool-ring,
+  .journey-leaf,
+  .journey-streak,
+  .journey-glint,
+  .journey-river-ring,
+  .journey-tap-ripple
+) {
+  animation-play-state: paused;
+}
+
+@keyframes journey-flicker {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0.78;
+  }
+}
+
+@keyframes journey-ripple {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.45);
+  }
+  30% {
+    opacity: 0.7;
+  }
+  to {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(1.33);
+  }
+}
+
+@keyframes journey-ring {
+  from {
+    opacity: 0;
+    transform: scale(0.8);
+  }
+  25% {
+    opacity: 0.55;
+  }
+  to {
+    opacity: 0;
+    transform: scale(1.3);
+  }
+}
+
+@keyframes journey-tap {
+  from {
+    opacity: 0.85;
+    transform: translate(-50%, -50%) scale(0.08);
+  }
+  to {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
+@keyframes journey-leaf {
+  0% {
+    opacity: 0;
+    transform: translate(calc(var(--x0) * 1cqw), calc(var(--y0) * 1cqw))
+      rotate(calc(var(--r0) * 1deg)) scale(0.55);
+  }
+  6% {
+    opacity: 0.95;
+  }
+  25% {
+    transform: translate(calc(var(--x1) * 1cqw), calc(var(--y1) * 1cqw))
+      rotate(calc(var(--r1) * 1deg)) scale(0.7);
+  }
+  50% {
+    transform: translate(calc(var(--x2) * 1cqw), calc(var(--y2) * 1cqw))
+      rotate(calc(var(--r2) * 1deg)) scale(0.85);
+  }
+  75% {
+    transform: translate(calc(var(--x3) * 1cqw), calc(var(--y3) * 1cqw))
+      rotate(calc(var(--r3) * 1deg)) scale(1);
+  }
+  92% {
+    opacity: 0.95;
+  }
+  100% {
+    opacity: 0;
+    transform: translate(calc(var(--x4) * 1cqw), calc(var(--y4) * 1cqw))
+      rotate(calc(var(--r4) * 1deg)) scale(1.15);
+  }
+}
+
+@keyframes journey-streak {
+  from {
+    opacity: 0;
+    transform: translateY(-100%);
+  }
+  25% {
+    opacity: 0.6;
+  }
+  to {
+    opacity: 0;
+    transform: translateY(560%);
+  }
+}
+
+@keyframes journey-glint {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 0) scaleX(0.4);
+  }
+  35% {
+    opacity: 0.7;
+    transform: translate(-50%, calc(var(--drop) * 0.35cqw)) scaleX(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate(-50%, calc(var(--drop) * 1cqw)) scaleX(0.6);
+  }
+}
+
 @keyframes journey-arrive {
   from {
     opacity: 0;
@@ -1187,23 +1549,41 @@
   --journey-panel-from: 12px;
 }
 
-/* K0 → K2 at once under reduced motion: no travel, no fade, no edge draw. `data-motion` is the
-   view's own reading of the preference (`useReducedMotion`); the media query covers the first paint. */
-.journey-view[data-motion="reduce"] .journey-stone,
-.journey-view[data-motion="reduce"] .journey-landscape img,
-.journey-view[data-motion="reduce"] .journey-edge-layer,
-.journey-view[data-motion="reduce"] .journey-panel,
-.journey-view[data-motion="reduce"] .journey-lock-reason {
+/* K0 → K2 at once while Motion is off: no travel, no fade, no edge draw, no ambience.
+   `data-motion` is the view's own reading (`useAmbience`: reduced motion at start, then the
+   person's Motion toggle); the media query covers a view that has not said "full" — a person who
+   turned Motion on under reduced motion gets their transitions. */
+.journey-view[data-motion="reduce"]
+:is(
+  .journey-stone,
+  .journey-landscape img,
+  .journey-edge-layer,
+  .journey-panel,
+  .journey-lock-reason,
+  .journey-light-soft,
+  .journey-light-dusk,
+  .journey-lantern,
+  .journey-lantern-glow,
+  .journey-calico-pose
+) {
   transition: none;
   animation: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .journey-view .journey-stone,
-  .journey-view .journey-landscape img,
-  .journey-view .journey-edge-layer,
-  .journey-view .journey-panel,
-  .journey-view .journey-lock-reason {
+  .journey-view:not([data-motion="full"])
+    :is(
+      .journey-stone,
+      .journey-landscape img,
+      .journey-edge-layer,
+      .journey-panel,
+      .journey-lock-reason,
+      .journey-light-soft,
+      .journey-light-dusk,
+      .journey-lantern,
+      .journey-lantern-glow,
+      .journey-calico-pose
+    ) {
     transition: none;
     animation: none;
   }
