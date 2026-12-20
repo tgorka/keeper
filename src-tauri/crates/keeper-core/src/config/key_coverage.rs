@@ -78,6 +78,7 @@ mod coverage {
         ("wire.writes", STATE_DB),
         ("wire.vaults", STATE_DB),
         ("wire.surfaces", STATE_DB),
+        ("wire.web", STATE_DB),
         ("a2ui.sync_target", STATE_DB),
         ("a2ui.sync_actions", STATE_DB),
     ];
