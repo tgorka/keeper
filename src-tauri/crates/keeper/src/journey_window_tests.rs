@@ -217,7 +217,13 @@ fn the_capability_glob_matches_journey_labels() {
     assert!(label.starts_with(glob.trim_end_matches('*')));
     assert_eq!(
         capability["permissions"],
-        serde_json::json!(["core:default", "opener:default"])
+        serde_json::json!([
+            "core:default",
+            {
+                "identifier": "opener:allow-open-url",
+                "allow": [{"url": "http://*"}, {"url": "https://*"}, {"url": "mailto:*"}]
+            }
+        ])
     );
     assert_eq!(
         capability["platforms"],
@@ -225,23 +231,20 @@ fn the_capability_glob_matches_journey_labels() {
     );
 }
 
-/// Security review H1: a journey window navigates only to its own
-/// document at the app's own origin.
+/// Security review H1, re-check M1: a journey window navigates only to its
+/// own document at this platform's app origin — no port, no credentials —
+/// and to the dev server only when a dev build passes it.
 #[test]
 fn a_journey_window_navigates_only_to_its_document() {
     let parse = |s: &str| url::Url::parse(s).expect(s);
     let dev = parse("http://localhost:1420/");
-    for allowed in [
-        "tauri://localhost/journey.html?link=keeper%3A%2F%2Fview%2Fjourney",
-        "http://tauri.localhost/journey.html",
-        "https://tauri.localhost/journey.html?link=x",
-        "http://localhost:1420/journey.html?link=x",
-    ] {
-        assert!(navigation_allowed(&parse(allowed), Some(&dev)), "{allowed}");
-    }
-    for refused in [
+    let refused_everywhere = [
         "tauri://localhost/index.html",
         "tauri://evil/journey.html",
+        "tauri://localhost:8080/journey.html",
+        "tauri://user:pw@localhost/journey.html",
+        "http://user@tauri.localhost/journey.html",
+        "http://tauri.localhost:8080/journey.html",
         "https://example.com/journey.html",
         "http://localhost:1421/journey.html",
         "javascript:alert(1)",
@@ -250,14 +253,40 @@ fn a_journey_window_navigates_only_to_its_document() {
         "file:///etc/passwd",
         "about:blank",
         "http://tauri.localhost/journey.html/../index.html",
-    ] {
+    ];
+    for origin in [AppOrigin::TauriScheme, AppOrigin::HttpLocalhost] {
+        for refused in refused_everywhere {
+            assert!(
+                !navigation_allowed(&parse(refused), origin, Some(&dev)),
+                "{origin:?} {refused}"
+            );
+        }
+        // The dev server only when passed (a dev build), never by default.
+        let at_dev = parse("http://localhost:1420/journey.html?link=x");
         assert!(
-            !navigation_allowed(&parse(refused), Some(&dev)),
-            "{refused}"
+            navigation_allowed(&at_dev, origin, Some(&dev)),
+            "{origin:?}"
         );
+        assert!(!navigation_allowed(&at_dev, origin, None), "{origin:?}");
     }
-    assert!(!navigation_allowed(
-        &parse("http://localhost:1420/journey.html"),
-        None
-    ));
+    let tauri = parse("tauri://localhost/journey.html?link=keeper%3A%2F%2Fview%2Fjourney");
+    let http = parse("http://tauri.localhost/journey.html?link=x");
+    let https = parse("https://tauri.localhost/journey.html?link=x");
+    // macOS and Linux: the tauri scheme only.
+    assert!(navigation_allowed(&tauri, AppOrigin::TauriScheme, None));
+    assert!(!navigation_allowed(&http, AppOrigin::TauriScheme, None));
+    assert!(!navigation_allowed(&https, AppOrigin::TauriScheme, None));
+    // Windows and Android: plain http on tauri.localhost only (no `use_https_scheme`).
+    assert!(navigation_allowed(&http, AppOrigin::HttpLocalhost, None));
+    assert!(!navigation_allowed(&https, AppOrigin::HttpLocalhost, None));
+    assert!(!navigation_allowed(&tauri, AppOrigin::HttpLocalhost, None));
+}
+
+/// This platform's origin is the one its build serves pages from.
+#[test]
+fn the_app_origin_is_this_platforms() {
+    #[cfg(any(windows, target_os = "android"))]
+    assert_eq!(APP_ORIGIN, AppOrigin::HttpLocalhost);
+    #[cfg(not(any(windows, target_os = "android")))]
+    assert_eq!(APP_ORIGIN, AppOrigin::TauriScheme);
 }

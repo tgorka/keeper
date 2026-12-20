@@ -6,7 +6,7 @@
  *
  * - the **label prefix**, which `capabilities/journey.json` scopes its plugin grants to (a window
  *   whose label matches no capability renders and can invoke nothing): `core:default` and
- *   `opener:default`. That file does not scope keeper's own commands (there is no app manifest):
+ *   `opener:allow-open-url` scoped to http, https and mailto URLs. That file does not scope keeper's own commands (there is no app manifest):
  *   `window_gate.rs` does, by label, and its Rust tests enumerate them;
  * - the **document**, which Vite must build as an entry and Rust must load;
  * - the **commands**, registered in `lib.rs` and invoked by `client.ts`.
@@ -35,7 +35,7 @@ const JOURNEY_HTML = file("journey.html");
 const capability = JSON.parse(file("src-tauri/crates/keeper/capabilities/journey.json")) as {
   windows: string[];
   platforms: string[];
-  permissions: string[];
+  permissions: unknown[];
 };
 const conf = JSON.parse(file("src-tauri/crates/keeper/tauri.conf.json")) as {
   app: { windows: { label: string }[] };
@@ -52,7 +52,13 @@ describe("the detached journey window", () => {
   it("is scoped by its label prefix to the invoke path and the opener, no other plugin", () => {
     expect(prefix).toBe("journey-");
     expect(capability.windows).toEqual([`${prefix}*`]);
-    expect(capability.permissions).toEqual(["core:default", "opener:default"]);
+    expect(capability.permissions).toEqual([
+      "core:default",
+      {
+        identifier: "opener:allow-open-url",
+        allow: [{ url: "http://*" }, { url: "https://*" }, { url: "mailto:*" }],
+      },
+    ]);
     expect(capability.platforms).toEqual(["macOS", "windows", "linux"]);
   });
 

@@ -92,9 +92,35 @@ fn the_capture_window_keeps_its_own_commands() {
         "notes_capture_set_always_on_top",
         "notes_capture_close",
         "notes_save",
+        "notes_open",
+        "notes_close",
+        "notes_capture_draft",
     ] {
         assert!(!main_only(name), "{name}");
         assert!(admits("quick-capture", name), "{name}");
+        assert!(admits("quick-capture-2", name), "{name}");
+    }
+    // What the note editor reaches beyond the capture flow fails closed there.
+    for name in [
+        "reveal_path",
+        "notes_export",
+        "sync_export_entry",
+        "sync_open_entry",
+        "recording_open_path",
+        "recording_start",
+        "recording_stop",
+        "recording_remove",
+        "transcription_models_fetch",
+        "voices_person_delete",
+        "voices_person_set_self",
+        "sessions_file_rename",
+        "notes_delete",
+        "notes_vault_set_active",
+        "notes_set_flag",
+        "notes_reveal",
+        "notes_rename",
+    ] {
+        assert!(!admits("quick-capture", name), "{name}");
     }
 }
 
@@ -185,4 +211,56 @@ fn a_journey_window_dispatches_only_reads_and_the_graph_edit() {
 fn an_unlisted_operation_is_left_to_the_dispatch() {
     assert!(admit_spec("journey-0123456789abcdef", None).is_ok());
     assert!(admit_spec("main", None).is_ok());
+}
+
+/// Security re-check M2: every window but `main` invokes its own allowlist
+/// only — each listed command registered, none of a main-only family, the
+/// lists sorted and without repeats — and a label keeper does not build
+/// invokes nothing.
+#[test]
+fn every_window_but_main_invokes_only_its_allowlist() {
+    let all = registered();
+    let lists: [(&str, &[&str]); 4] = [
+        ("journey-0123456789abcdef", JOURNEY_COMMANDS),
+        ("print-a1b2", PRINT_COMMANDS),
+        ("voice", VOICE_COMMANDS),
+        ("quick-capture", CAPTURE_COMMANDS),
+    ];
+    for (label, list) in lists {
+        assert_eq!(allowlist(label), list, "{label}");
+        let mut sorted = list.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if label != "journey-0123456789abcdef" {
+            assert_eq!(sorted, list, "{label} is sorted and unique");
+        }
+        for name in list {
+            assert!(
+                all.iter().any(|n| n == name),
+                "{label}: {name} is registered"
+            );
+            assert!(!main_only(name), "{label}: {name}");
+            assert!(admits(label, name), "{label}: {name}");
+        }
+        for name in all.iter().filter(|n| !list.contains(&n.as_str())) {
+            assert!(!admits(label, name), "{label}: {name}");
+        }
+    }
+    assert!(VOICE_COMMANDS.is_empty());
+    assert_eq!(PRINT_COMMANDS, ["frontend_error_report", "sync_read_text"]);
+    assert_eq!(allowlist("quick-capture-3"), CAPTURE_COMMANDS);
+    for label in [
+        "",
+        "mainx",
+        "Main",
+        "settings",
+        "journey-xyz",
+        "voice-2",
+        "printer",
+    ] {
+        assert!(allowlist(label).is_empty(), "{label}");
+        for name in &all {
+            assert!(!admits(label, name), "{label}: {name}");
+        }
+    }
 }

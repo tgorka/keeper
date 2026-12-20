@@ -20,6 +20,7 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ArrowLeft, FileText, X } from "lucide-react";
 import { type KeyboardEvent, type MouseEvent, useEffect, useMemo, useRef, useState } from "react";
+import { safeHref } from "@/components/viewers/html-view";
 import { RawRenderedView } from "@/components/viewers/raw-rendered-view";
 import { TextEditorSurface } from "@/components/viewers/text-viewer";
 import { type CoreClient, coreClient, isCoreError } from "@/lib/core";
@@ -61,15 +62,22 @@ export function leafFileName(title: string, format: string | null | undefined): 
   return own !== null ? title : `${title}.txt`;
 }
 
+/** The viewers that draw a read-only root's file from the cache: text, media, and a PDF. */
+const FROM_CACHE: ReadonlySet<string> = new Set(["text", "image", "video", "audio"]);
+
 /**
- * Whether the viewer for `entry` reads the body at all: an unknown format, or a document keeper
- * draws only as a PDF, shows the unknown viewer's sentence from the name alone, so nothing is
- * brought to this device for it.
+ * Whether the viewer for `entry` can draw a file of a read-only root at all: text (read whole),
+ * an image, a video or a sound, or a PDF (over `keeper-hq-file://`). Any other — an unknown format,
+ * a document keeper draws only from a synced folder, a transcript — shows a sentence from the name
+ * alone, so nothing is brought to this device for it.
  */
 export function readsBody(entry: ViewerEntry): boolean {
-  if (entry.viewer === "unknown") return false;
-  return entry.viewer !== "document" || entry.format === "pdf";
+  if (entry.viewer === "document") return entry.format === "pdf";
+  return FROM_CACHE.has(entry.viewer);
 }
+
+/** What the viewer says of a format it cannot draw here. */
+export const NOT_HERE_SENTENCE = "keeper cannot show this kind of file here.";
 
 /** The viewer's file: a read-only root's entry, served from the cache by its domain and id. */
 export function leafViewerFile(domain: string, entryId: string, name: string): ViewerFile {
@@ -94,10 +102,22 @@ const NOT_SHOWN = new Set(["too_large", "not_text"]);
 type Shown =
   | { kind: "loading" }
   | { kind: "no-file" }
-  | { kind: "failed"; sentence: string }
+  | { kind: "failed"; sentence: string; retryable: boolean }
   | { kind: "text"; file: ViewerFile; entry: ViewerEntry; text: string }
   | { kind: "refused"; file: ViewerFile; entry: ViewerEntry; sentence: string }
   | { kind: "asset"; file: ViewerFile; entry: ViewerEntry; Component: ViewerComponent };
+
+/**
+ * Whether asking again may succeed: the Core API's `retryable`, the shell's `retriable`; a failure
+ * that says neither (a dropped connection, a thrown error) is worth a Retry.
+ */
+function retryableOf(error: unknown): boolean {
+  if (isCoreError(error)) return error.retryable;
+  if (typeof error === "object" && error !== null && "retriable" in error) {
+    return error.retriable === true;
+  }
+  return true;
+}
 
 function sentenceOf(error: unknown): string {
   if (isCoreError(error) && error.message.trim() !== "") return error.message;
@@ -127,7 +147,18 @@ async function read(client: CoreClient, domain: DomainVm, node: GraphRiverNodeVm
   const name = leafFileName(node.title, answer.locator?.format);
   const file = leafViewerFile(domain.domain, entryId, name);
   const entry = resolveViewer(file);
-  if (readsBody(entry)) await filesReadonlyGet(domain.domain, entryId);
+  if (!readsBody(entry)) {
+    // The registry's word for the format, from its name: nothing is brought to this device.
+    return entry.viewer === "unknown"
+      ? {
+          kind: "asset",
+          file,
+          entry,
+          Component: (await import("@/lib/viewers")).viewerComponentFor(file).Component,
+        }
+      : { kind: "refused", file, entry, sentence: NOT_HERE_SENTENCE };
+  }
+  await filesReadonlyGet(domain.domain, entryId);
   if (entry.viewer !== "text") {
     // The registry's own component for the format (a PDF: the document viewer over the URL).
     const { viewerComponentFor } = await import("@/lib/viewers");
@@ -176,7 +207,9 @@ export type LinkAction =
  * anything else does nothing. The sanitizer already dropped every other scheme — this is the
  * second layer, read from the attribute as it is.
  */
-export function linkAction(href: string | null): LinkAction {
+export function linkAction(raw: string | null): LinkAction {
+  // Read again as the sanitizer reads it: the address shown and opened is the parsed one.
+  const href = raw === null ? null : safeHref(raw);
   if (href === null) return { kind: "none" };
   const scheme = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(href)?.[1]?.toLowerCase();
   if (scheme === "http" || scheme === "https" || scheme === "mailto") {
@@ -234,9 +267,11 @@ function Body({ shown, onRetry }: { shown: Shown; onRetry(): void }) {
       return (
         <div className="journey-viewer-note" role="alert">
           <p>{shown.sentence}</p>
-          <button type="button" className="journey-viewer-button" onClick={onRetry}>
-            Retry
-          </button>
+          {shown.retryable && (
+            <button type="button" className="journey-viewer-button" onClick={onRetry}>
+              Retry
+            </button>
+          )}
         </div>
       );
     case "refused":
@@ -288,7 +323,7 @@ export function LeafViewer({
       (error: unknown) => {
         if (!live) return;
         logFailure("journey.viewer")(error);
-        setShown({ kind: "failed", sentence: sentenceOf(error) });
+        setShown({ kind: "failed", sentence: sentenceOf(error), retryable: retryableOf(error) });
       },
     );
     return () => {

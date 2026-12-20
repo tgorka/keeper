@@ -17,6 +17,7 @@
  * Navigation away from the document is Rust's to refuse (`journey_window::navigation_allowed`).
  */
 import { createHash } from "node:crypto";
+import { basename } from "node:path";
 
 /** The built document this applies to. */
 export const JOURNEY_HTML = "journey.html";
@@ -81,7 +82,7 @@ export function journeyCspPlugin() {
     transformIndexHtml: {
       order: "post" as const,
       handler: (html: string, context: { filename: string }) =>
-        context.filename.endsWith(`/${JOURNEY_HTML}`) ? withJourneyCsp(html) : html,
+        basename(context.filename) === JOURNEY_HTML ? withJourneyCsp(html) : html,
     },
   };
 }

@@ -8,15 +8,25 @@
 //! in one place:
 //!
 //! - `main`, keeper's app window, invokes every command;
-//! - a journey window (`journey_window::is_journey_label`) invokes exactly
-//!   [`JOURNEY_COMMANDS`]: the Core API, its own window opener and the leaf
-//!   viewer's two reads of the files cache — an allowlist, so a command added
-//!   later is refused there until it is listed;
-//! - every other window (print, voice, quick capture) invokes anything but
-//!   the families [`main_only`] names: the local socket, approvals and
-//!   decisions, backups and recovery keys, accounts and sign-out, providers,
-//!   deletion, writes into a synced folder, sending text, and settings writes
-//!   (the capture window's own `notes_capture_set_*` excepted).
+//! - every other window invokes only its own explicit allowlist — a command
+//!   added later is refused there until it is listed:
+//!   - a journey window (`journey_window::is_journey_label`):
+//!     [`JOURNEY_COMMANDS`], the Core API, its own window opener, the leaf
+//!     viewer's two reads of the files cache and the error report;
+//!   - the print window (`print-*`): [`PRINT_COMMANDS`];
+//!   - the voice pill (`voice`): [`VOICE_COMMANDS`], none;
+//!   - a quick-capture window (`keeper_core::capture::is_capture_label`):
+//!     [`CAPTURE_COMMANDS`], the capture flow only;
+//!   - any other label: nothing.
+//!
+//! Each list must be a subset of what that window's page can invoke —
+//! `scripts/window-commands.ts` walks its entry's imports with the TypeScript
+//! compiler API — and holds nothing of the families [`main_only`] names (the
+//! local socket, approvals and decisions, backups and recovery keys, accounts
+//! and sign-out, providers, deletion, writes into a synced folder, sending
+//! text, settings writes). What a page can reach beyond its list (the shared
+//! note editor and viewers) is refused in that window by design.
+//! `src/test/window-commands.test.ts` holds each list to its page.
 //!
 //! A refused invoke is rejected before the command runs with
 //! `{code: "REFUSED", reason: "window_refused"}`; the log line names the
@@ -39,7 +49,48 @@ pub(crate) const JOURNEY_COMMANDS: &[&str] = &[
     "journey_open_window",
     "files_readonly_get",
     "files_readonly_text",
-    "app_ping",
+    "frontend_error_report",
+];
+
+/// The commands the print window (`print.html`) invokes.
+pub(crate) const PRINT_COMMANDS: &[&str] = &["frontend_error_report", "sync_read_text"];
+
+/// The commands the voice pill (`voice.html`) invokes: none, it only listens.
+pub(crate) const VOICE_COMMANDS: &[&str] = &[];
+
+/// The commands a quick-capture window (`capture.html`) invokes for the
+/// capture flow: its draft and its window (open, close, hide, lock, keep on
+/// top, list), the note it writes (open, read, save, close, report its
+/// buffer), attaching a file to it, the vaults and spaces it shows, and the
+/// note editor's own reads (marks, tags, field names, link targets and
+/// links, embeds). Everything else the note editor can reach — reveal,
+/// export, open with, recordings, voices, renames, deletes, flags, a vault
+/// switch — is refused there: those features fail closed in a capture window.
+pub(crate) const CAPTURE_COMMANDS: &[&str] = &[
+    "frontend_error_report",
+    "notes_attach_sources",
+    "notes_body_read",
+    "notes_buffer_report",
+    "notes_capture_close",
+    "notes_capture_draft",
+    "notes_capture_hide",
+    "notes_capture_open",
+    "notes_capture_set_always_on_top",
+    "notes_capture_set_locked",
+    "notes_capture_windows",
+    "notes_close",
+    "notes_embed_paths",
+    "notes_embed_read",
+    "notes_field_vocabulary",
+    "notes_link_targets",
+    "notes_note_marks",
+    "notes_open",
+    "notes_resolve_link",
+    "notes_save",
+    "notes_spaces",
+    "notes_tag_tree",
+    "notes_vault_active",
+    "notes_vaults",
 ];
 
 /// Whether `command` is one only keeper's app window may invoke.
@@ -64,16 +115,31 @@ pub(crate) fn main_only(command: &str) -> bool {
     command.ends_with("_set") && !command.starts_with("notes_capture_")
 }
 
-/// Whether webview `label` may invoke `command`.
+/// The allowlist of webview `label`, a window other than `main`: empty for a
+/// label keeper does not build.
+#[must_use]
+pub(crate) fn allowlist(label: &str) -> &'static [&'static str] {
+    if crate::journey_window::is_journey_label(label) {
+        JOURNEY_COMMANDS
+    } else if label.starts_with("print-") {
+        PRINT_COMMANDS
+    } else if label == "voice" {
+        VOICE_COMMANDS
+    } else if keeper_core::capture::is_capture_label(label) {
+        CAPTURE_COMMANDS
+    } else {
+        &[]
+    }
+}
+
+/// Whether webview `label` may invoke `command`: `main` everything, any other
+/// window its [`allowlist`], never a [`main_only`] family.
 #[must_use]
 pub(crate) fn admits(label: &str, command: &str) -> bool {
     if crate::core_ipc::is_main_window(label) {
         return true;
     }
-    if crate::journey_window::is_journey_label(label) {
-        return JOURNEY_COMMANDS.contains(&command);
-    }
-    !main_only(command)
+    !main_only(command) && allowlist(label).contains(&command)
 }
 
 /// The rejection a refused invoke answers.

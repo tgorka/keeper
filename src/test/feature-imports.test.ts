@@ -64,6 +64,8 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
   "slash-menu/slash-menu": "the slash menu the composer and the editor share",
   "slash-menu/slash-menu-list": "the slash menu's list, shared with its inline form",
   "slash-menu/inline-slash-list": "the inline slash list the composer uses",
+  "viewers/html-view":
+    "the one HTML allowlist and link rule: the river's leaf viewer reads a clicked link through it again before it acts",
   "viewers/markdown-preview": "the one Markdown renderer",
   "viewers/raw-rendered-view":
     "a file's raw and rendered views over bytes its host read: the river's leaf viewer shows a read-only root's text in it, read-only",
@@ -228,7 +230,7 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
         !existsSync(join(COMPONENTS, `${module}.tsx`)),
     );
     expect(missing).toEqual([]);
-    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(28);
+    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(29);
   });
 
   it("keeps the allow-list sorted, unique, and free of the edges 124.3 removed", () => {

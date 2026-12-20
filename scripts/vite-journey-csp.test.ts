@@ -66,6 +66,13 @@ describe("the journey window's policy", () => {
     const plugin = journeyCspPlugin();
     expect(plugin.apply).toBe("build");
     expect(plugin.transformIndexHtml.handler(SOURCE, { filename: "/x/index.html" })).toBe(SOURCE);
+    // A Windows path names the same document (security re-check L5); a look-alike does not.
+    expect(
+      plugin.transformIndexHtml.handler(SOURCE, { filename: "C:\\keeper\\journey.html" }),
+    ).toBe(process.platform === "win32" ? built : SOURCE);
+    expect(plugin.transformIndexHtml.handler(SOURCE, { filename: "/x/not-journey.html" })).toBe(
+      SOURCE,
+    );
     expect(plugin.transformIndexHtml.handler(SOURCE, { filename: `/x/${JOURNEY_HTML}` })).toBe(
       built,
     );
