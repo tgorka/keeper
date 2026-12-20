@@ -1,7 +1,9 @@
 # NixOS module: `programs.keeper.enable = true;` installs keeper, registers its
 # `keeper://` link handler through the package's desktop entry, (by default)
-# runs a Secret Service so a sign-in survives a reboot, and with
-# `programs.keeper.autostart = true;` starts keeper at login.
+# runs a Secret Service so a sign-in survives a reboot, with
+# `programs.keeper.autostart = true;` starts keeper's window at login, and with
+# `programs.keeper.daemon.enable = true;` starts keeper's background service,
+# `keeperd`, with every graphical session (a systemd user unit).
 self:
 {
   config,
@@ -49,10 +51,38 @@ in
         Hyprland config instead.
       '';
     };
+
+    daemon.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Start keeper's background service, `keeperd`, with every graphical
+        session: the package's systemd user unit `keeperd.service`, wanted by
+        `graphical-session.target`, which runs this package's `keeperd
+        --service`. It holds keeper's data and answers `keeper-cli` and MCP
+        clients while keeper's window is closed, under the same switches in
+        keeper's Settings (the local socket stays off until you turn it on).
+        This is daemon mode's switch on NixOS; keeper's Settings shows it and
+        says it is set by your system configuration. Independent of
+        `autostart`, which starts the window.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = !cfg.daemon.enable || (cfg.package.passthru.keeperdUnit or null) != null;
+        message = "programs.keeper.daemon.enable needs a keeper package that ships keeperd and its systemd user unit (passthru.keeperdUnit); this one does not.";
+      }
+    ];
     environment.systemPackages = [ cfg.package ];
+    # The unit comes from the package (it names the package's own keeperd),
+    # and the session target wants it: no unit file of ours to drift.
+    systemd.packages = lib.mkIf cfg.daemon.enable [ cfg.package ];
+    systemd.user.services.keeperd = lib.mkIf cfg.daemon.enable {
+      wantedBy = [ "graphical-session.target" ];
+    };
     services.gnome.gnome-keyring.enable = lib.mkIf cfg.secretService (lib.mkDefault true);
     environment.etc."xdg/autostart/dev.tgorka.keeper.desktop" = lib.mkIf cfg.autostart {
       text = ''

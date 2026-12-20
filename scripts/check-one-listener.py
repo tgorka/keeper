@@ -8,7 +8,10 @@ In non-test Rust code under `src-tauri/crates/*/src/**/*.rs` (skipping
 - `TcpListener::bind` is allowed only in `src-tauri/crates/keeper-core/src/org_account/loopback.rs`
   (plus named legacy/testkit exceptions below).
 - `UdpSocket::bind` and abstract-namespace socket helpers
-  (`from_abstract_name`, `SocketAddr::from_abstract`) are forbidden everywhere.
+  (`from_abstract_name`, `SocketAddr::from_abstract`) are forbidden everywhere
+  but `src-tauri/crates/keeperd/src/notify.rs`, which names systemd's
+  `$NOTIFY_SOCKET` (`@name`) as the destination of one datagram sent from an
+  unbound socket: a client address, never a bind (story E03 S1).
 
 Set `KEEPER_LISTENER_ROOT` to override the repository root for self-tests.
 """
@@ -28,6 +31,12 @@ ALLOWED_TCP_FILES = {
     # linked into shipped binaries): binds ephemeral 127.0.0.1:0 fake servers.
     "src-tauri/crates/keeper-testkit/src/lib.rs",
     "src-tauri/crates/keeper-testkit/src/store.rs",
+}
+
+# The one abstract-namespace address: the service manager's notify socket,
+# sent to from `UnixDatagram::unbound()` (KD/AD-12). Nothing there binds.
+ALLOWED_ABSTRACT_FILES = {
+    "src-tauri/crates/keeperd/src/notify.rs",
 }
 
 CHECKS = (
@@ -288,6 +297,8 @@ def main() -> int:
                 if kind == "UnixListener::bind" and rel.startswith(ALLOWED_UNIX_PREFIX):
                     continue
                 if kind == "TcpListener::bind" and rel in ALLOWED_TCP_FILES:
+                    continue
+                if kind == "abstract-namespace" and rel in ALLOWED_ABSTRACT_FILES:
                     continue
                 offenses.append(f"{rel}:{lineno}: forbidden {kind}")
 

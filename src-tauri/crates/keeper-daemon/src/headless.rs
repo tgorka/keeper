@@ -1,7 +1,8 @@
 //! `keeperd`'s composition (KD/AD-1, KD/AD-5, KD/AD-17, KD/AD-18; story E02
 //! S2): keeper's core with no window. Holding the data directory's lock it
 //! opens `wire/state.db` (migrated once from `keeper.db`), refuses to run
-//! while `daemon.mode` is `embedded`, and serves `wire.sock` under
+//! while `daemon.mode` is `embedded` — unless the person's service manager
+//! started it ([`Headless::start_service`], story E03 S1) — and serves `wire.sock` under
 //! [`Listener::Daemon`] — the launcher alone while the wire is off, the
 //! catalogue while it is on. It hosts `app` and the Local-only `wire`
 //! module, and proxies every other module to an attached shell
@@ -296,15 +297,37 @@ impl Headless {
         build: String,
         limits: Limits,
     ) -> Result<Self, HeadlessError> {
+        Self::start_inner(lock, build, limits, true)
+    }
+
+    /// Started by the person's service manager (`keeperd --service`, story
+    /// E03 S1, KD/AD-12): the enabled unit *is* daemon mode, so both
+    /// `daemon.mode` refusals are skipped and `daemon.mode` is not written —
+    /// a removed Nix option leaves no stale value behind. Everything else is
+    /// [`Self::start`]'s: the lock is the caller's, held before this runs.
+    pub fn start_service(lock: Arc<DataLock>, build: String) -> Result<Self, HeadlessError> {
+        Self::start_inner(lock, build, Limits::default(), false)
+    }
+
+    fn start_inner(
+        lock: Arc<DataLock>,
+        build: String,
+        limits: Limits,
+        require_mode: bool,
+    ) -> Result<Self, HeadlessError> {
         let data_dir = lock.data_dir().to_path_buf();
         // A refused start creates nothing and leaves the one-time migration
-        // to the first start in daemon mode.
-        let before = crate::state::mode_before_state(&lock).map_err(HeadlessError::State)?;
-        if before.is_some_and(|mode| mode != DaemonMode::Daemon) {
-            return Err(HeadlessError::Embedded);
+        // to the first start in daemon mode or the first `--service` start
+        // (which skips the refusal and runs the migration as it opens the
+        // store).
+        if require_mode {
+            let before = crate::state::mode_before_state(&lock).map_err(HeadlessError::State)?;
+            if before.is_some_and(|mode| mode != DaemonMode::Daemon) {
+                return Err(HeadlessError::Embedded);
+            }
         }
         let store = Arc::new(StateStore::open(&lock).map_err(HeadlessError::State)?);
-        if store.daemon_mode() != DaemonMode::Daemon {
+        if require_mode && store.daemon_mode() != DaemonMode::Daemon {
             return Err(HeadlessError::Embedded);
         }
         let link = ShellLink::new();

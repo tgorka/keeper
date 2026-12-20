@@ -7,6 +7,8 @@
 #   keeper-<version>-x86_64-linux.tar.gz
 #     keeper-<version>/bin/keeper          the app (Tauri, WebKitGTK)
 #     keeper-<version>/bin/keeper-cli      the headless command line
+#     keeper-<version>/bin/keeperd         keeper's background service (no window)
+#     keeper-<version>/lib/systemd/user/keeperd.service   its systemd user unit
 #     keeper-<version>/share/applications/dev.tgorka.keeper.desktop
 #     keeper-<version>/share/icons/hicolor/{32x32,128x128,256x256}/apps/dev.tgorka.keeper.png
 #     keeper-<version>/share/doc/keeper/{NOTICE,LICENSE,build-sha.txt}
@@ -51,6 +53,14 @@ echo "==> keeper $VERSION for x86_64 Linux, build ${BUILD_SHA:-unknown}"
 # keeper-cli, packed beside the app (not a Tauri sidecar on Linux).
 bash scripts/build-keeper-cli.sh
 
+# keeperd, keeper's background service: no GTK, no webview (KD/AD-13).
+# keeperd reads its build id at compile time (`option_env!`, no build.rs).
+if [ -n "${BUILD_SHA:-}" ]; then
+  KEEPER_BUILD_SHA="$BUILD_SHA" cargo build --release --manifest-path src-tauri/Cargo.toml -p keeperd
+else
+  cargo build --release --manifest-path src-tauri/Cargo.toml -p keeperd
+fi
+
 # The frontend and the app, without a bundle: the tarball is the package.
 # --ignore-scripts: the only lifecycle script is `prepare` (lefthook), which a
 # build has no use for and which refuses where core.hooksPath is set.
@@ -64,8 +74,9 @@ bun run tauri build --no-bundle --config "$CONF" --config "$LINUX_CONF"
 TARGET_DIR="$(cargo metadata --manifest-path src-tauri/Cargo.toml --format-version 1 --no-deps \
   | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
 APP="$TARGET_DIR/release/keeper"
+DAEMON="$TARGET_DIR/release/keeperd"
 CLI="src-tauri/crates/keeper/binaries/keeper-cli-x86_64-unknown-linux-gnu"
-for product in "$APP" "$CLI"; do
+for product in "$APP" "$DAEMON" "$CLI"; do
   [ -x "$product" ] || { echo "error: expected product not found at $product" >&2; exit 1; }
 done
 
@@ -74,6 +85,10 @@ trap 'rm -rf "$STAGE"' EXIT
 ROOT="$STAGE/$NAME"
 install -Dm755 "$APP" "$ROOT/bin/keeper"
 install -Dm755 "$CLI" "$ROOT/bin/keeper-cli"
+install -Dm755 "$DAEMON" "$ROOT/bin/keeperd"
+# The unit names /usr/bin/keeperd; the Nix package and keeper's Settings switch
+# point it at their own keeperd (docs/linux.md § keeper's background service).
+install -Dm644 deploy/linux/keeperd.service "$ROOT/lib/systemd/user/keeperd.service"
 install -Dm644 deploy/linux/dev.tgorka.keeper.desktop "$ROOT/share/applications/dev.tgorka.keeper.desktop"
 ICONS="src-tauri/crates/keeper/icons"
 install -Dm644 "$ICONS/32x32.png" "$ROOT/share/icons/hicolor/32x32/apps/dev.tgorka.keeper.png"

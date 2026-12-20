@@ -183,6 +183,35 @@ CI. Until the owner confirms these budgets against measured reference-hardware
 numbers, treat them as targets to record against, not thresholds that fail a
 release.
 
+## keeperd at idle (story E03 S1, E03-REQ-14)
+
+keeper's background service measured under its own systemd user unit, idle for 10 minutes with the wire
+on (`wire.enabled=1`, `state=catalogue`), no client connected and no window. The spine's target (KD/AD-12
+operational envelope) is ≤ 60 MB RSS and no wakeups beyond replica sync timers.
+
+- **Where:** nixarchy-vm `hyprland` template (1 vCPU, 3.9 GiB, NixOS, software-rendered Hyprland as a
+  user service with a uwsm-like session target), 2026-12-20 03:43–03:53 UTC. The host (asteria) carried a
+  load average of 15–27 from other builds during the run.
+- **Binary:** the release `keeperd` of keeper `daemon/d3-1-linux-login` (base `c054f31d`, uncommitted
+  changes), started by `keeperd.service` as `keeperd --service`.
+- **Method:** `/proc/<pid>/status` `VmRSS`/`VmHWM`, and voluntary plus non-voluntary context switches summed
+  over `/proc/<pid>/task/*/status`, five seconds after the start and 600 seconds later
+  (`keeper-cli app health` answered `serving` before and after).
+
+| Figure | At start | After 10 min idle |
+| --- | --- | --- |
+| RSS | 12 332 kB | 12 332 kB (peak 12 352 kB) |
+| Threads | 2 | 2 |
+| Context switches (all threads) | 1 325 | 7 319 |
+
+RSS stays flat at about 12 MiB, well inside 60 MB. Wakeups are **about 10 per second** (5 994 switches in
+600 s). keeperd holds no replica yet (E05), so they are not sync timers. They come from the wire's switch
+poll, which reads `wire/state.db` every `SWITCH_POLL` (200 ms, `keeper-wire/src/switch.rs`, story E02 S2)
+so that a switch in Settings takes effect within one poll. That is over the spine's "no wakeups beyond
+replica sync timers": flagged, not a gate. The fix belongs to the switch, not the unit: a notification
+from the settings operation that writes it instead of a poll. The 1 vCPU guest gives one tokio worker; a
+host with more cores runs more idle workers but polls no more often.
+
 ## What CI does NOT measure
 
 CI never measures the **full** cold-start-to-interactive figure or idle memory —

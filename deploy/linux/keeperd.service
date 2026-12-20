@@ -1,0 +1,24 @@
+# keeper's background service as a systemd user unit (KD/AD-12, story E03 S1).
+# One source: the Linux tarball ships it as lib/systemd/user/keeperd.service,
+# the Nix package points its start line at the store's keeperd, and keeper's
+# Settings switch writes it under ~/.config/systemd/user with the keeperd
+# beside the running keeper. keeperd tells systemd it is ready (READY=1) once
+# it holds the data directory's lock and wire.sock is bound.
+[Unit]
+Description=keeper's background service
+PartOf=graphical-session.target
+After=graphical-session.target dbus.socket
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/keeperd --service
+Restart=on-failure
+RestartSec=2
+RestartPreventExitStatus=2 3
+KillMode=mixed
+TimeoutStopSec=45
+SyslogIdentifier=keeperd
+
+[Install]
+WantedBy=graphical-session.target

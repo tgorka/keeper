@@ -78,13 +78,16 @@ On Linux a second launch normally never gets that far: keeper is one per session
 
 ## keeper's background service, `keeperd`
 
-`keeperd [--data-dir <dir>]` (story E02 S2) is keeper's core with no window, on macOS and Linux. Its data directory
+`keeperd [--data-dir <dir>] [--service]` (story E02 S2) is keeper's core with no window, on macOS and Linux. Its data directory
 is the app's unless `--data-dir` names another. It takes `<data dir>/keeper.lock` before it opens any store; held by
 another process (the app, say), it exits `3` naming the holder and opens nothing. It runs only while the device's
 `daemon.mode` is `daemon` (default `embedded`: it exits `3`, "daemon mode is off for this data directory"). Until D2.3
 nothing in keeper sets `daemon.mode`: `keeperd` reads it from `wire/state.db`, or, before that store exists, from
 `keeper.db` read-only, and exits `3` while it is `embedded`, creating nothing: no `wire/` and no `state.db`, so the
-one-time copy waits for the first start in daemon mode. In this build it becomes `daemon` only where `keeper.db` or
+one-time copy waits for the first start in daemon mode or the first `keeperd --service` start, whichever comes first
+(`--service` skips the refusal, so the copy runs then). Until D2.3's embedded host reads `wire/state.db`, a switch
+changed in the embedded app after that copy does not reach `keeperd`, which reads only `wire/state.db` from then on;
+this is why this rung lands after D2.3. In this build it becomes `daemon` only where `keeper.db` or
 `wire/state.db` already says so.
 
 - **Its own state**: `<data dir>/wire/state.db` (mode `0600`) holds the socket's switches, `daemon.mode` and the A2UI
@@ -110,6 +113,13 @@ one-time copy waits for the first start in daemon mode. In this build it becomes
   this build does not start one.
 - **Ready and stores**: `RUST_LOG=info keeperd` logs `daemon.ready` (`listener`, `state`, `doors`, `socket`) and
   `daemon.stores` (the stores it owns: `wire/state.db`, `wire/proposals.jsonl`) on stderr.
+- **As a service** (story E03 S1, `docs/linux.md` § keeper's background service): `--service` is how the person's
+  service manager starts it. The enabled unit is daemon mode, so `daemon.mode` is neither read nor written: it serves
+  whatever `daemon.mode` says. The lock still comes first, so a running embedded keeper makes it exit `3`.
+- **Readiness**: under systemd (`$NOTIFY_SOCKET` set, a path or an `@abstract` name; Linux only) `keeperd` sends one
+  datagram `READY=1` with `STATUS=launcher` or `STATUS=catalogue` once it holds the lock and `wire.sock` is bound, and
+  `STOPPING=1` when a signal stops it. A held lock exits `3` before any `READY=1`. A send that fails is logged and
+  `keeperd` keeps serving. It only sends to that socket from an unbound one; it listens on nothing new.
 - **Stop**: on SIGTERM or SIGINT it stops accepting, ends every open stream with `end` (`UNAVAILABLE`, `stopping`),
   refuses every new frame `stopping`, lets each call in flight finish within its deadline (a command past it is
   answered `DEADLINE_EXCEEDED` and runs on), then closes each connection, unlinks the socket, releases the lock and
@@ -380,6 +390,12 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   `keeper` does anyway. It reaches no operation, and the launcher's `hello` names no catalogue digest and no module.
 - **Settings and decisions.** The `wire.*` settings and proposal operations are `secret` and `decide`: no door reaches
   them, and a socket caller is never `Caller::Local`.
+- **Service manager** (story E03 S1). Started by the user's systemd at login, `keeperd` runs with the session's
+  environment; it reads no secret from it, and neither the unit nor the Nix modules write any `wire.*` switch: the
+  socket's catalogue stays off until the person turns it on. `READY=1` and `STOPPING=1` go to the address
+  `$NOTIFY_SOCKET` names, from an unbound datagram socket; nothing new listens. A unit written by keeper's Settings
+  names the `keeperd` beside the running `keeper` by absolute path; a same-uid program can rewrite that file as it can
+  rewrite any of the person's files.
 
 ### Not defended
 

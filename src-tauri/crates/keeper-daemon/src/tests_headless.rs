@@ -387,6 +387,36 @@ async fn embedded_mode_refuses_to_start_and_creates_nothing() {
     drop(headless.stop().await);
 }
 
+/// E03-REQ-02 (story E03 S1): started by the service manager, `embedded`
+/// (the default, and an explicit value) is no refusal: `keeperd` serves,
+/// migrates once as any first start does, and writes no `daemon.mode`.
+#[tokio::test]
+async fn the_service_start_serves_in_embedded_mode_and_writes_no_mode() {
+    let dir = private_dir();
+    keeper_db(dir.path(), &[("wire.enabled", "1")]);
+    let headless = Headless::start_service(lock(dir.path()), "test".into())
+        .expect("the service starts in embedded mode");
+    assert!(headless.socket().exists(), "wire.sock is bound");
+    assert!(headless.store().switched_on());
+    let (settings, meta) = state_rows(dir.path());
+    assert_eq!(meta, vec![MIGRATED.to_owned()]);
+    assert!(
+        !settings.iter().any(|(key, _)| key == "daemon.mode"),
+        "{settings:?}"
+    );
+    drop(headless.stop().await);
+
+    let lock = lock(dir.path());
+    seed(&lock, &[("daemon.mode", "embedded")]);
+    let headless =
+        Headless::start_service(lock, "test".into()).expect("an explicit embedded is no refusal");
+    assert_eq!(
+        headless.store().get("daemon.mode").unwrap().as_deref(),
+        Some("embedded")
+    );
+    drop(headless.stop().await);
+}
+
 /// Review LOW 4: an existing `wire/state.db` is narrowed to 0600; a
 /// symbolic link in its place is refused, and its target is untouched.
 #[test]

@@ -108,6 +108,25 @@ def main() -> None:
         other_src.unlink()
         run_check(tree, False, "abstract-namespace", "from_abstract_name RED")
 
+        # 7. keeperd's notify address (sent to, never bound) -> GREEN there only;
+        #    a bind beside it is still RED.
+        write_file(
+            wire_lib,
+            "pub fn serve(p: &str) { let _ = tokio::net::UnixListener::bind(p); }\n",
+        )
+        notify = tree / "src-tauri/crates/keeperd/src/notify.rs"
+        write_file(
+            notify,
+            "pub fn to() { let _ = SocketAddr::from_abstract_name(b\"notify\"); }\n",
+        )
+        run_check(tree, True, "one listener: passed", "keeperd notify from_abstract_name GREEN")
+        write_file(
+            notify,
+            "pub fn to() { let _ = SocketAddr::from_abstract_name(b\"notify\"); }\n"
+            "pub fn rogue(p: &str) { let _ = std::os::unix::net::UnixListener::bind(p); }\n",
+        )
+        run_check(tree, False, "keeperd/src/notify.rs:2", "keeperd notify bind RED")
+
     print("one-listener self-tests passed")
 
 

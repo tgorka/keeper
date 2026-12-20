@@ -3,7 +3,11 @@
 //! `keeper-cli mcp`): the lock taken first, `embedded` refused, the launcher
 //! while the wire is off, the catalogue with no window while it is on, the
 //! ready and stores lines, the stop on SIGTERM, and a second start that
-//! reads no `keeper.db`.
+//! reads no `keeper.db`. Story E03 S1 adds the service manager's side on
+//! Linux: `--service` serves in embedded mode, `READY=1` reaches a
+//! `$NOTIFY_SOCKET` (a path or an `@abstract` name) only once `wire.sock`
+//! exists, a held lock exits 3 with nothing sent, and SIGTERM sends
+//! `STOPPING=1`.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -128,12 +132,25 @@ struct Keeperd {
 
 impl Keeperd {
     fn spawn(home: &Home) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_keeperd"))
+        Self::spawn_with(home, &[], None)
+    }
+
+    /// Spawned with `args` after `--data-dir`, and `notify` as its
+    /// `$NOTIFY_SOCKET` (none otherwise, whatever the test runner has).
+    fn spawn_with(home: &Home, args: &[&str], notify: Option<&str>) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_keeperd"));
+        command
             .arg("--data-dir")
             .arg(home.data())
+            .args(args)
             .env("RUST_LOG", "info")
             .env("KEEPER_DAEMON_STORE_LOG", home.store_log())
             .env_remove("KEEPER_WIRE_DEBUG_ON")
+            .env_remove("NOTIFY_SOCKET");
+        if let Some(notify) = notify {
+            command.env("NOTIFY_SOCKET", notify);
+        }
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -469,4 +486,166 @@ fn a_second_start_reads_no_keeper_db() {
     assert!(!opened.contains(&"keeper.db".to_owned()), "{opened:?}");
     assert!(second.line("daemon.ready").contains("catalogue"));
     assert_eq!(second.terminate().code(), Some(0));
+}
+
+/// The service manager's end of `$NOTIFY_SOCKET` (Linux): a datagram
+/// socket at a path under the home, or at an abstract name.
+#[cfg(target_os = "linux")]
+struct Notify {
+    socket: std::os::unix::net::UnixDatagram,
+    /// What `$NOTIFY_SOCKET` says.
+    address: String,
+}
+
+#[cfg(target_os = "linux")]
+impl Notify {
+    fn at_path(home: &Home) -> Self {
+        let path = home.home.path().join("notify.sock");
+        let socket = std::os::unix::net::UnixDatagram::bind(&path).expect("notify socket");
+        Self {
+            socket,
+            address: path.to_string_lossy().into_owned(),
+        }
+    }
+
+    fn abstract_name() -> Self {
+        use std::os::linux::net::SocketAddrExt as _;
+        let name = format!(
+            "keeperd-test-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos() ^ u128::from(rand_bits())
+        );
+        let address = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+        let socket = std::os::unix::net::UnixDatagram::bind_addr(&address).expect("abstract");
+        Self {
+            socket,
+            address: format!("@{name}"),
+        }
+    }
+
+    /// The next datagram within `within`, or `None`.
+    fn next(&self, within: Duration) -> Option<String> {
+        self.socket.set_read_timeout(Some(within)).unwrap();
+        let mut buffer = [0_u8; 4096];
+        match self.socket.recv(&mut buffer) {
+            Ok(read) => Some(String::from_utf8_lossy(&buffer[..read]).into_owned()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                None
+            }
+            Err(error) => panic!("notify socket: {error}"),
+        }
+    }
+}
+
+/// A few bits that differ between runs of one test binary, for a name no
+/// other run holds.
+#[cfg(target_os = "linux")]
+fn rand_bits() -> u64 {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(u64::from(std::process::id()));
+    hasher.finish()
+}
+
+/// E03-REQ-03, E03-REQ-02: `--service` on a fresh data directory (no
+/// `daemon.mode`, so `embedded`) serves the launcher; `READY=1` reaches a
+/// notify socket at a path only once `wire.sock` exists; SIGTERM sends
+/// `STOPPING=1` and exits 0. `daemon.mode` is not written.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_service_says_ready_at_a_path_after_the_socket_and_stopping_on_sigterm() {
+    let home = Home::new();
+    let notify = Notify::at_path(&home);
+    let mut keeperd = Keeperd::spawn_with(&home, &["--service"], Some(&notify.address));
+    let ready = notify
+        .next(Duration::from_secs(20))
+        .unwrap_or_else(|| panic!("no READY=1: {:?}", keeperd.lines()));
+    assert!(home.socket().exists(), "READY=1 came before wire.sock");
+    assert_eq!(ready, "READY=1\nSTATUS=launcher");
+    // The datagram can arrive before the stderr reader has stored the line.
+    assert!(
+        until(Duration::from_secs(10), || keeperd.said("daemon.ready")),
+        "{:?}",
+        keeperd.lines()
+    );
+    let state = rusqlite::Connection::open(home.data().join("wire").join("state.db")).unwrap();
+    let mode: Option<String> = state
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'daemon.mode'",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
+    assert_eq!(mode, None, "daemon.mode is not written");
+    drop(state);
+
+    assert_eq!(keeperd.terminate().code(), Some(0), "{:?}", keeperd.lines());
+    assert_eq!(
+        notify.next(Duration::from_secs(5)).as_deref(),
+        Some("STOPPING=1")
+    );
+}
+
+/// E03-REQ-03, E03-REQ-02: systemd's own form, an `@abstract` name; with
+/// the wire on, the status says `catalogue` and `keeper-cli app health`
+/// answers with no window.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_service_says_ready_at_an_abstract_name() {
+    let home = Home::new();
+    home.keeper_db(&[("wire.enabled", "1")]);
+    let notify = Notify::abstract_name();
+    let mut keeperd = Keeperd::spawn_with(&home, &["--service"], Some(&notify.address));
+    let ready = notify
+        .next(Duration::from_secs(20))
+        .unwrap_or_else(|| panic!("no READY=1: {:?}", keeperd.lines()));
+    assert!(home.socket().exists(), "READY=1 came before wire.sock");
+    assert_eq!(ready, "READY=1\nSTATUS=catalogue");
+    let (code, health, raw) = home.cli(&["app", "health"]);
+    assert_eq!(code, Some(0), "{raw}");
+    assert_eq!(health["state"], "serving", "{raw}");
+    assert_eq!(keeperd.terminate().code(), Some(0), "{:?}", keeperd.lines());
+}
+
+/// E03-REQ-03: the lock comes first: held elsewhere, `keeperd --service`
+/// exits 3 and the service manager hears nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_held_lock_exits_3_before_any_ready() {
+    let home = Home::new();
+    let notify = Notify::at_path(&home);
+    let held = DataLock::acquire(&home.data(), "keeper, pid 4242").expect("the test holds it");
+    let mut keeperd = Keeperd::spawn_with(&home, &["--service"], Some(&notify.address));
+    let status = keeperd.exit(Duration::from_secs(20));
+    assert_eq!(status.code(), Some(3), "{:?}", keeperd.lines());
+    assert!(
+        until(Duration::from_secs(10), || keeperd.said("data_dir_locked")),
+        "{:?}",
+        keeperd.lines()
+    );
+    assert_eq!(notify.next(Duration::from_millis(300)), None);
+    drop(held);
+}
+
+/// E03-REQ-03: a notify socket nobody listens on is logged and keeperd
+/// keeps serving.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_notify_is_logged_and_keeperd_serves() {
+    let home = Home::new();
+    let gone = home.home.path().join("nobody.sock");
+    let mut keeperd = Keeperd::spawn_with(&home, &["--service"], Some(&gone.to_string_lossy()));
+    assert!(
+        until(Duration::from_secs(20), || keeperd
+            .said("could not tell the service manager")),
+        "{:?}",
+        keeperd.lines()
+    );
+    assert!(home.socket().exists());
+    assert_eq!(keeperd.terminate().code(), Some(0), "{:?}", keeperd.lines());
 }
