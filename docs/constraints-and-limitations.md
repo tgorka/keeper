@@ -559,23 +559,50 @@ graph domain.
 
 **`command-fds` 0.3.4** (Apache-2.0, crate SHA-256
 `7f7cac61f94c3dde1a995a8819fa609572d309118648f02d166c21ed1bdfd977`, with its `nix` 0.32.0) is an
-audited dependency row of `keeper-daemon`, Linux only. Its `preserved_fds` wraps `pre_exec`: after
-the `fork` of the multi-threaded `keeperd`, the child runs one closure that calls only `fcntl`
-(`F_SETFD` clearing close-on-exec on the shell's end at its own number) — async-signal-safe, no
-allocation, no lock — and std then `exec`s the shell or reports the failed `exec` as the spawn's
-`Err`. That is the soundness boundary keeper relies on; a lint-clean wrapper is not the argument.
+audited dependency row of `keeper-daemon`, on Linux and macOS (owner decision 2026-12-19, answer
+"b": `preserved_fds` on macOS as on Linux, not `posix_spawn` with `addinherit_np`). Its
+`preserved_fds` wraps `pre_exec`: after the `fork` of the multi-threaded `keeperd`, the child runs
+one closure that calls only `fcntl` (`F_SETFD` clearing close-on-exec on the shell's end at its own
+number) — async-signal-safe, no allocation, no lock — before `exec`, and std then `exec`s the shell
+or reports the failed `exec` as the spawn's `Err`. That is the soundness boundary keeper relies on;
+a lint-clean wrapper is not the argument.
 
-Fork-safety invariant: `ShellStarter::start` (`crates/keeper-daemon/src/start.rs`) is the one
-spawn path that hands a child the person's authority. `keeperd` never clears `FD_CLOEXEC` in its
-own process (a concurrent spawn on another runtime thread would inherit the end) and never `dup2`s
-onto a fixed number (it can overwrite std's exec-error channel, so a failed `exec` would answer
-`Ok`); after the spawn it reads the parent's copy back close-on-exec (`/proc/self/fdinfo`) and
-logs it. It starts only the `keeper` beside its own executable (a debug build may name another in
-`KEEPER_SHELL_BIN`, for tests). macOS is not built: there `keeperd` has no starter, because a
-`fork` of a process that may have touched CoreFoundation or Security is not fork-safe; the
-`posix_spawn` + `POSIX_SPAWN_CLOEXEC_DEFAULT` + `posix_spawn_file_actions_addinherit_np` function
-that would replace it is `unsafe` outside the shell crate's allowance and waits on an owner
-decision.
+Fork-safety invariant (the owner's words):
+
+- `keeperd` has exactly one spawn path, `ShellStarter::start`
+  (`crates/keeper-daemon/src/start.rs`), and never initialises non-fork-safe Apple frameworks
+  (Security/keychain, CoreFoundation run loops, AppKit/ObjC) before spawning the shell.
+- If `keeperd` ever needs the keychain, it switches to `posix_spawn`.
+- The `pre_exec` closure calls only `fcntl` (async-signal-safe) before `exec`.
+
+`keeperd` never clears `FD_CLOEXEC` in its own process (a concurrent spawn on another runtime thread
+would inherit the end) and never `dup2`s onto a fixed number (it can overwrite std's exec-error
+channel, so a failed `exec` would answer `Ok`); after the spawn it reads the parent's copy back
+close-on-exec on Linux (`/proc/self/fdinfo`; macOS logs none rather than add `unsafe`). It starts
+only the `keeper` beside its own executable — on macOS the bundle's `Contents/MacOS/keeper`,
+exec'd directly, never through LaunchServices, `open` or NSWorkspace (a debug build may name another
+in `KEEPER_SHELL_BIN`, for tests).
+
+What `keeperd` links on macOS, guarded by `scripts/check-keeperd-frameworks.sh` (`--tree` on any
+host in `bun run check`: no `objc2-app-kit`, `cocoa`, `tauri*`, `tao` or `wry` in its macOS tree;
+`otool -L` on the built binary in `scripts/check-macos.sh` and CI's macOS job: no AppKit or Cocoa,
+no framework outside its pinned allowlist, each entry naming its crate):
+
+- Security, through `security-framework-sys` ← `rustls-platform-verifier` ← `reqwest` ← frozen
+  `keeper-core`, and CoreFoundation, through `core-foundation-sys` on the same path and
+  `objc2-core-foundation` ← `objc2-foundation` ← `keeper-folder`; Foundation through
+  `objc2-foundation` and CoreServices through `fsevent-sys` ← `notify`, both ← `keeper-folder`.
+  Refusing them would need a `keeper-core` change (`check:core-frozen`).
+- They are linked but never initialised before the spawn: dyld loads them at launch (their
+  load-time initialisers run), and no API of theirs is called. No TLS client is built before the
+  spawn. Checked by reading `keeperd`'s start path: `main` → `tracing_subscriber` → `--data-dir` /
+  `dirs::data_dir` (the home directory, no framework) → `DataLock::acquire` → the tokio runtime and
+  signal handlers → `Headless::start_installed`: `StateStore::open` (SQLite),
+  `keeper_a2ui::compose` (SQLite, no sync link), `Runtime::build` over `app`, `wire`, `a2ui` and
+  the proxies (`FilesModule::new(vec![])` and `A2uiModule::opening` only read their manifests; no
+  `keeper-core`, `reqwest` or `keeper-folder` call), `Server::start_daemon` (a Unix socket). The
+  first spawn comes later, from a launcher's `open_window`, and nothing between serves a TLS call:
+  every module that could is proxied to the window.
 
 ### Existing platform exceptions
 
@@ -592,7 +619,7 @@ decision.
   process. A debug build's seam, `KEEPER_TEST_DUMPABLE=1` (`#[cfg(debug_assertions)]`, as
   `KEEPER_TEST_LOCK_UNSUPPORTED`), skips `PR_SET_DUMPABLE 0` so the end-to-end test can read the
   window's descriptor table; a release build has no such seam. Linux and macOS compile and test
-  it; only Linux has a `keeperd` that starts a window with one.
+  it; `keeperd` starts a window with one on both.
 - iOS backup exclusion (`NSURL.setResourceValue(NSURLIsExcludedFromBackupKey)`) via
   objc2-foundation, behind `Platform::exclude_from_backup` — the single function-level
   `#[allow(unsafe_code)]` in `IosPlatform::exclude_from_backup`,

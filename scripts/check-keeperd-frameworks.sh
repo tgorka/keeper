@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+#
+# keeperd's frameworks on macOS (story E02 S3; owner decision 2026-12-19,
+# answer "b"): keeperd `fork`s to start keeper's window (command-fds
+# `preserved_fds`), so it must never link AppKit/Cocoa, and links no
+# framework this list does not name with the crate that pulls it in.
+# `docs/constraints-and-limitations.md` (the command-fds row) holds the
+# fork-safety invariant this guards.
+#
+# Two checks:
+#   --tree    (any host): keeperd's macOS dependency tree has no
+#             objc2-app-kit, cocoa, tauri*, tao or wry.
+#   <binary>  (macOS): `otool -L` on the built keeperd; fails on AppKit, Cocoa
+#             or any framework outside the allowlist below.
+#
+# Usage:
+#   scripts/check-keeperd-frameworks.sh --tree
+#   scripts/check-keeperd-frameworks.sh src-tauri/target/debug/keeperd
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# Each framework keeperd may link, and the crate that pulls it in. None is
+# called before keeperd starts the shell (the command-fds row says how that
+# was checked); a new one needs a reason here and in that row.
+ALLOWED=(
+  "CoreFoundation:core-foundation-sys (rustls-platform-verifier <- reqwest <- keeper-core) and objc2-core-foundation (objc2-foundation <- keeper-folder)"
+  "Security:security-framework-sys (rustls-platform-verifier <- reqwest <- keeper-core)"
+  "Foundation:objc2-foundation (keeper-folder <- keeper-files <- keeper-core)"
+  "CoreServices:fsevent-sys (notify <- keeper-folder)"
+)
+
+fail() { printf 'check-keeperd-frameworks: %s\n' "$*" >&2; exit 1; }
+
+if [ "${1:-}" = "--tree" ]; then
+  tree="$(cargo tree --manifest-path "$REPO_ROOT/src-tauri/Cargo.toml" -p keeperd \
+    --target aarch64-apple-darwin -e normal --prefix none)"
+  printf '%s' "$tree" | grep -qE '^keeperd v' || fail "no keeperd in the macOS tree"
+  if printf '%s' "$tree" | grep -qE '^(objc2-app-kit|cocoa(-[a-z]+)?|tauri(-[a-z]+)*|tao|wry) v'; then
+    printf '%s' "$tree" | grep -E '^(objc2-app-kit|cocoa(-[a-z]+)?|tauri(-[a-z]+)*|tao|wry) v' | sort -u >&2
+    fail "keeperd's macOS tree holds an AppKit, Cocoa or window crate"
+  fi
+  echo "check-keeperd-frameworks: keeperd's macOS tree holds no AppKit, Cocoa, tauri, tao or wry"
+  exit 0
+fi
+
+BINARY="${1:?usage: $0 --tree | <path to keeperd>}"
+[ -f "$BINARY" ] || fail "$BINARY does not exist; build keeperd first"
+command -v otool >/dev/null || fail "otool is macOS's; run --tree elsewhere"
+
+status=0
+while read -r path; do
+  case "$path" in
+    */System/Library/Frameworks/*.framework/*) ;;
+    *) continue ;;
+  esac
+  name="${path#*/Frameworks/}"
+  name="${name%%.framework/*}"
+  case "$name" in
+    AppKit | Cocoa)
+      echo "check-keeperd-frameworks: keeperd links $name: $path" >&2
+      status=1
+      continue
+      ;;
+  esac
+  allowed=""
+  for entry in "${ALLOWED[@]}"; do
+    [ "${entry%%:*}" = "$name" ] && allowed="${entry#*:}"
+  done
+  if [ -z "$allowed" ]; then
+    echo "check-keeperd-frameworks: keeperd links $name, which the allowlist does not name" >&2
+    status=1
+  else
+    echo "  $name — $allowed"
+  fi
+done < <(otool -L "$BINARY" | tail -n +2 | awk '{print $1}')
+
+[ "$status" -eq 0 ] || fail "keeperd links a framework it must not"
+echo "check-keeperd-frameworks: keeperd links no AppKit, Cocoa or unlisted framework"

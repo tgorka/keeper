@@ -6,9 +6,10 @@
 //! opens any store, opens `wire/state.db`, and — while `daemon.mode` is
 //! `daemon` — serves `<data dir>/wire/wire.sock` under `Listener::Daemon`:
 //! the launcher alone while the wire is off, the catalogue while it is on.
-//! It owns `a2ui/a2ui.db` too, and on Linux starts keeper's window — the
-//! `keeper` beside this executable, with one end of a socket pair — when a
-//! launcher's `open_window` finds none attached (story E02 S3).
+//! It owns `a2ui/a2ui.db` too, and starts keeper's window — the `keeper`
+//! beside this executable (on macOS the bundle's `Contents/MacOS/keeper`),
+//! with one end of a socket pair — when a launcher's `open_window` finds none
+//! attached (story E02 S3).
 //! It stops on SIGINT or SIGTERM: streams end, calls in flight finish within
 //! their deadline, the shell's pair ends, the socket is unlinked and the lock
 //! released.
@@ -183,7 +184,7 @@ mod desktop {
         };
         let build = option_env!("KEEPER_BUILD_SHA").unwrap_or("dev").to_owned();
         // Story E02 S3: `open_window` with no window starts the installed
-        // `keeper` beside this executable (Linux).
+        // `keeper` beside this executable (Linux and macOS).
         let headless = match Headless::start_installed(lock, build) {
             Ok(headless) => headless,
             Err(error @ HeadlessError::Embedded) => {

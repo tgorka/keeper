@@ -89,6 +89,9 @@ jobs:
         working-directory: src-tauri
       - run: cargo nextest run --no-tests=pass
         working-directory: src-tauri
+      # keeperd forks to start keeper's window (command-fds, owner decision
+      # 2026-12-19): no AppKit/Cocoa, no framework the allowlist does not name.
+      - run: cargo build --manifest-path src-tauri/Cargo.toml -p keeperd && bash scripts/check-keeperd-frameworks.sh src-tauri/target/debug/keeperd
       # The workspace test run is the ts-rs export (`TS_RS_EXPORT_DIR`,
       # `.cargo/config.toml`): a committed binding that differs from what the
       # Rust says — a hand edit, or a Rust change committed without its

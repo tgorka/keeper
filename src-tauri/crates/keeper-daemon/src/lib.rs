@@ -55,7 +55,7 @@ pub mod proxy;
 pub mod settings;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod shell;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod start;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod state;

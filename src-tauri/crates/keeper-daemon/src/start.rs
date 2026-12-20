@@ -1,5 +1,8 @@
 //! `keeperd` starts keeper's window (KD/AD-7 as amended by the E02 S1
-//! spike, story E02 S3; E02-REQ-14), on Linux.
+//! spike, story E02 S3; E02-REQ-14), on Linux and macOS (owner decision
+//! 2026-12-19, answer "b": `command-fds` `preserved_fds` on both). On macOS
+//! the executable is the bundle's own `Contents/MacOS/keeper`, beside
+//! `keeperd`, exec'd directly: no LaunchServices, `open` or NSWorkspace.
 //!
 //! [`ShellStarter::start`] is the one spawn path that hands a child the
 //! person's authority:
@@ -15,7 +18,8 @@
 //!    overwrite std's exec-error channel and turn a failed `exec` into `Ok`.
 //! 3. A failed `exec` is the spawn's `Err`, and nothing is written on the
 //!    pair. After the spawn, the parent's copy of the shell's end is read
-//!    back close-on-exec (`/proc/self/fdinfo`) and logged, then closed.
+//!    back close-on-exec (`/proc/self/fdinfo` on Linux; macOS has no such
+//!    read without `unsafe`, so it logs none) and logged, then closed.
 //!
 //! The soundness boundary and the fork-safety invariant are recorded in
 //! `docs/constraints-and-limitations.md` (`command-fds` 0.3.4): this is the
@@ -137,6 +141,7 @@ impl ShellStarter {
 /// Whether this process's descriptor `fd` is close-on-exec, read from
 /// `/proc/self/fdinfo/<fd>`'s `flags` (octal; `O_CLOEXEC` is `02000000`)
 /// with no borrow of a descriptor this code does not own.
+#[cfg(target_os = "linux")]
 fn cloexec_of(fd: i32) -> Option<bool> {
     const O_CLOEXEC: u32 = 0o2_000_000;
     let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok()?;
@@ -145,6 +150,13 @@ fn cloexec_of(fd: i32) -> Option<bool> {
         .find_map(|line| line.strip_prefix("flags:"))
         .and_then(|value| u32::from_str_radix(value.trim(), 8).ok())?;
     Some(flags & O_CLOEXEC != 0)
+}
+
+/// macOS has no `/proc`, and reading another owner's descriptor flags would
+/// need `unsafe`: not read.
+#[cfg(not(target_os = "linux"))]
+fn cloexec_of(_fd: i32) -> Option<bool> {
+    None
 }
 
 /// Reap `child` in a task, logging how it ended.
@@ -200,6 +212,7 @@ mod tests {
         let script = r#"test -S "/dev/fd/$KEEPER_SHELL_FD" || exit 9; echo "ok $KEEPER_SHELL_FD" >&"$KEEPER_SHELL_FD"; exec sleep 5"#;
         let starter = ShellStarter::command("/bin/sh", &["-c", script]);
         let started = starter.start().expect("the shell starts");
+        #[cfg(target_os = "linux")]
         assert_eq!(started.parent_cloexec, Some(true));
         let ours_inode = rustix::fs::fstat(&started.stream).unwrap().st_ino;
         let mut lines = BufReader::new(started.stream).lines();
@@ -211,18 +224,24 @@ mod tests {
         let number: i32 = line.strip_prefix("ok ").unwrap().parse().unwrap();
         assert!(number > 2, "{line}");
 
-        // A sibling spawned now inherits neither end of the pair.
-        let sibling = tokio::process::Command::new("/bin/sh")
-            .args(["-c", "ls -l /proc/self/fd/ 2>/dev/null; env"])
-            .output()
-            .await
-            .unwrap();
-        let seen = String::from_utf8_lossy(&sibling.stdout);
-        assert!(
-            !seen.contains(&format!("socket:[{ours_inode}]")),
-            "the sibling holds keeperd's end: {seen}"
-        );
-        assert!(!seen.contains(SHELL_FD_VAR), "{seen}");
+        // A sibling spawned now inherits neither end of the pair (Linux:
+        // `/proc` names a socket's inode).
+        #[cfg(target_os = "linux")]
+        {
+            let sibling = tokio::process::Command::new("/bin/sh")
+                .args(["-c", "ls -l /proc/self/fd/ 2>/dev/null; env"])
+                .output()
+                .await
+                .unwrap();
+            let seen = String::from_utf8_lossy(&sibling.stdout);
+            assert!(
+                !seen.contains(&format!("socket:[{ours_inode}]")),
+                "the sibling holds keeperd's end: {seen}"
+            );
+            assert!(!seen.contains(SHELL_FD_VAR), "{seen}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = ours_inode;
 
         let mut child = started.child;
         let _ = child.kill().await;

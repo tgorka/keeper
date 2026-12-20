@@ -48,14 +48,7 @@ pub const A2UI_DB: &str = "a2ui/a2ui.db";
 /// then exits).
 pub const START_WITHIN: Duration = Duration::from_secs(30);
 
-#[cfg(target_os = "linux")]
 pub use crate::start::ShellStarter;
-
-/// No starter outside Linux (macOS's spawn path is owed to an owner
-/// decision): `open_window` with no shell answers `window_unstarted`.
-#[cfg(not(target_os = "linux"))]
-#[derive(Clone, Debug)]
-pub enum ShellStarter {}
 
 /// A shell-hosted module's catalogue, from its `-api` crate: what its proxy
 /// binds and what the shell registers. `None` for a module this build does
@@ -342,8 +335,8 @@ fn start_window(
     Ok(())
 }
 
-/// The installed `keeper` beside `keeperd` (Linux), or none.
-#[cfg(target_os = "linux")]
+/// The installed `keeper` beside `keeperd` (Linux; on macOS the bundle's
+/// `Contents/MacOS/keeper`), or none.
 fn installed_starter() -> Option<ShellStarter> {
     match ShellStarter::installed() {
         Ok(starter) => Some(starter),
@@ -354,23 +347,12 @@ fn installed_starter() -> Option<ShellStarter> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn installed_starter() -> Option<ShellStarter> {
-    None
-}
-
 /// Start the shell and hand back `keeperd`'s end of its pair; its process is
 /// reaped in a task.
-#[cfg(target_os = "linux")]
 fn spawn(starter: &ShellStarter) -> std::io::Result<UnixStream> {
     let started = starter.start()?;
     crate::start::reap(started.child);
     Ok(started.stream)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn spawn(starter: &ShellStarter) -> std::io::Result<UnixStream> {
-    match *starter {}
 }
 
 /// The modules `keeperd` composes, in order: `app`, `wire`, `a2ui` over
@@ -435,7 +417,7 @@ impl Headless {
     }
 
     /// [`Self::start`] with the installed `keeper` as the starter of
-    /// keeper's window (`keeperd`'s own start; Linux only, none elsewhere).
+    /// keeper's window (`keeperd`'s own start, on Linux and macOS).
     pub fn start_installed(lock: Arc<DataLock>, build: String) -> Result<Self, HeadlessError> {
         Self::start_with(lock, build, Limits::default(), installed_starter())
     }

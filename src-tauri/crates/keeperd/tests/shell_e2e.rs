@@ -6,7 +6,8 @@
 //! Runs only with `KEEPER_SHELL_E2E=1` and a `keeper` built beside
 //! `keeperd` (`cargo build -p keeper -p keeperd`), because it maps a window
 //! on the host; otherwise each test prints `skipped: …` and passes. Linux
-//! only: macOS has no starter until the owner rules on its spawn path.
+//! only: it reads `/proc` and `systemctl`; macOS's leg (a `keeper.app`
+//! bundle, a LaunchAgent) is `scripts/check-macos.sh`'s and the HITL run's.
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

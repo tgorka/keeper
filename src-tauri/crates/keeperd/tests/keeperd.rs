@@ -571,16 +571,12 @@ async fn open_window_with_no_keeper_to_start_is_unstarted() {
         .unwrap_err();
     assert_eq!(refused.code, Code::Unavailable);
     assert_eq!(refused.reason.as_deref(), Some("window_unstarted"));
-    // Linux has a starter, whose spawn failed; macOS has none (owed).
+    // The starter's spawn failed (Linux and macOS).
+    assert!(
+        keeperd.said("keeper's window could not be started"),
+        "{:?}",
+        keeperd.lines()
+    );
     #[cfg(target_os = "linux")]
-    {
-        assert!(
-            keeperd.said("keeper's window could not be started"),
-            "{:?}",
-            keeperd.lines()
-        );
-        assert!(children(keeperd.child.id()).is_empty());
-    }
-    #[cfg(not(target_os = "linux"))]
-    drop(keeperd);
+    assert!(children(keeperd.child.id()).is_empty());
 }

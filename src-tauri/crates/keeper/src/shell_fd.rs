@@ -19,8 +19,8 @@
 //! 7. Linux: `PR_SET_DUMPABLE 0`, so a same-uid process cannot `ptrace` the
 //!    shell or `pidfd_getfd` the pair even where Yama's `ptrace_scope` is 0.
 //!
-//! Compiled and tested on Linux and macOS; only Linux has a `keeperd` that
-//! starts a shell with one until the owner rules on macOS's spawn path.
+//! Compiled and tested on Linux and macOS, where `keeperd` starts the shell
+//! with one alike (owner decision 2026-12-19, answer "b").
 
 use std::os::fd::{BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 

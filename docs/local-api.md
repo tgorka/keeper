@@ -138,10 +138,10 @@ adds the switch, with the service manager's unit).
   window is not open" (`window_closed`; `keeper-cli` exits `1`) after every rule of the dispatcher and before the
   domain is looked up. With a window attached, `keeperd` runs every rule first and the window only executes, as the
   caller (`cli` or `mcp`) the call came with. `open_window` answers only `{"window":"focused"}` or
-  `{"window":"started"}`, never what the window said. With no window, keeperd on Linux starts one: the `keeper`
-  beside its own executable (never a path a caller names), with one end of a socket pair (below); a second
-  `open_window` while it starts starts nothing. Where it cannot (no `keeper` there, or macOS, whose spawn path waits
-  on an owner decision) it answers `UNAVAILABLE` (`window_unstarted`).
+  `{"window":"started"}`, never what the window said. With no window, keeperd starts one: the `keeper` beside its
+  own executable (on macOS the bundle's `Contents/MacOS/keeper`, exec'd directly, never through LaunchServices;
+  never a path a caller names), with one end of a socket pair (below); a second `open_window` while it starts starts
+  nothing. Where it cannot (no `keeper` there) it answers `UNAVAILABLE` (`window_unstarted`).
 - **keeper's window**: the window keeperd started is keeperd's client. It holds `<data dir>/shell.lock`, never
   `keeper.lock`, and opens only the stores that are the window's (`keeper.db`, `archive.db`, the agents server's
   replicas). Its own requests — the webview's `core_*` commands and Settings › Agents › Local socket — travel over
