@@ -567,13 +567,25 @@ number) — async-signal-safe, no allocation, no lock — before `exec`, and std
 or reports the failed `exec` as the spawn's `Err`. That is the soundness boundary keeper relies on;
 a lint-clean wrapper is not the argument.
 
-Fork-safety invariant (the owner's words):
+Fork-safety invariant (within the owner's decision "b", as the coordinator worded it on
+2026-12-19):
 
-- `keeperd` has exactly one spawn path, `ShellStarter::start`
-  (`crates/keeper-daemon/src/start.rs`), and never initialises non-fork-safe Apple frameworks
-  (Security/keychain, CoreFoundation run loops, AppKit/ObjC) before spawning the shell.
-- If `keeperd` ever needs the keychain, it switches to `posix_spawn`.
-- The `pre_exec` closure calls only `fcntl` (async-signal-safe) before `exec`.
+1. `keeperd` has exactly one spawn path for the shell, `ShellStarter::start`
+   (`crates/keeper-daemon/src/start.rs`); it is the only `Command` in `keeperd` and `keeper-daemon`
+   carrying `pre_exec`, `fd_mappings` or `preserved_fds`.
+2. Between `fork` and `exec` the child runs only async-signal-safe system calls — `command-fds`'
+   `pre_exec` (`fcntl`, and for mappings `dup2`/`close`) and nothing else: no allocation, no
+   logging, no Objective-C or CoreFoundation call, no other `pre_exec` closure — then `exec`s at
+   once.
+3. `keeperd` never links AppKit or UIKit (no GUI framework in the daemon).
+
+If a future change needs any work between `fork` and `exec`, `keeperd` switches to `posix_spawn`.
+Guarded by `scripts/check-keeperd-frameworks.sh`: `--spawn` (any host, in `bun run check`) fails
+when any source of `keeperd` or `keeper-daemon` other than `start.rs` names `pre_exec`,
+`fd_mappings`, `preserved_fds`, `CommandFdExt` or `posix_spawn`, or when `start.rs` holds anything
+but its one `preserved_fds` call; `--tree` and the macOS `otool -L` check refuse AppKit (below).
+Linking Security and Foundation is accepted (below): they are frameworks the parent loads, never
+called in the child.
 
 `keeperd` never clears `FD_CLOEXEC` in its own process (a concurrent spawn on another runtime thread
 would inherit the end) and never `dup2`s onto a fixed number (it can overwrite std's exec-error

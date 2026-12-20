@@ -7,13 +7,18 @@
 # `docs/constraints-and-limitations.md` (the command-fds row) holds the
 # fork-safety invariant this guards.
 #
-# Two checks:
+# Three checks:
+#   --spawn   (any host): the shell's one spawn path (`start.rs`, one
+#             `preserved_fds` call) is the only fork-to-exec work in keeperd
+#             and keeper-daemon (no other pre_exec, fd_mappings,
+#             preserved_fds, CommandFdExt or posix_spawn).
 #   --tree    (any host): keeperd's macOS dependency tree has no
 #             objc2-app-kit, cocoa, tauri*, tao or wry.
-#   <binary>  (macOS): `otool -L` on the built keeperd; fails on AppKit, Cocoa
+#   <binary>  (macOS): `otool -L` on the built keeperd; fails on AppKit, UIKit, Cocoa
 #             or any framework outside the allowlist below.
 #
 # Usage:
+#   scripts/check-keeperd-frameworks.sh --spawn
 #   scripts/check-keeperd-frameworks.sh --tree
 #   scripts/check-keeperd-frameworks.sh src-tauri/target/debug/keeperd
 
@@ -33,19 +38,42 @@ ALLOWED=(
 
 fail() { printf 'check-keeperd-frameworks: %s\n' "$*" >&2; exit 1; }
 
+if [ "${1:-}" = "--spawn" ]; then
+  # Invariant 1 and 2 of the command-fds row: one spawn path for the shell,
+  # and no other fork-to-exec work in keeperd's own crates.
+  crates="$REPO_ROOT/src-tauri/crates"
+  starter="$crates/keeper-daemon/src/start.rs"
+  [ -f "$starter" ] || fail "no $starter"
+  pattern='pre_exec|fd_mappings|preserved_fds|CommandFdExt|posix_spawn'
+  others="$(grep -rnE "$pattern" --include='*.rs' "$crates/keeperd" "$crates/keeper-daemon" |
+    grep -v "^$starter:" || true)"
+  if [ -n "$others" ]; then
+    printf '%s\n' "$others" >&2
+    fail "only keeper-daemon/src/start.rs may fork with work before exec"
+  fi
+  # Code lines only (comments mention the API by name); every call counted.
+  code="$(grep -vE '^[[:space:]]*//' "$starter")"
+  calls="$(printf '%s\n' "$code" | grep -oE '\.(preserved_fds|fd_mappings|pre_exec)\(' || true)"
+  count="$(printf '%s' "$calls" | grep -c . || true)"
+  [ "$count" = "1" ] || fail "start.rs holds $count fork-to-exec calls; exactly one preserved_fds call is allowed"
+  [ "$calls" = ".preserved_fds(" ] || fail "start.rs's one fork-to-exec call is not preserved_fds"
+  echo "check-keeperd-frameworks: one spawn path (start.rs, preserved_fds) and no other pre_exec in keeperd"
+  exit 0
+fi
+
 if [ "${1:-}" = "--tree" ]; then
   tree="$(cargo tree --manifest-path "$REPO_ROOT/src-tauri/Cargo.toml" -p keeperd \
     --target aarch64-apple-darwin -e normal --prefix none)"
   printf '%s' "$tree" | grep -qE '^keeperd v' || fail "no keeperd in the macOS tree"
-  if printf '%s' "$tree" | grep -qE '^(objc2-app-kit|cocoa(-[a-z]+)?|tauri(-[a-z]+)*|tao|wry) v'; then
-    printf '%s' "$tree" | grep -E '^(objc2-app-kit|cocoa(-[a-z]+)?|tauri(-[a-z]+)*|tao|wry) v' | sort -u >&2
+  if printf '%s' "$tree" | grep -qE '^(objc2-app-kit|objc2-ui-kit|cocoa(-[a-z]+)?|tauri(-[a-z]+)*|tao|wry) v'; then
+    printf '%s' "$tree" | grep -E '^(objc2-app-kit|objc2-ui-kit|cocoa(-[a-z]+)?|tauri(-[a-z]+)*|tao|wry) v' | sort -u >&2
     fail "keeperd's macOS tree holds an AppKit, Cocoa or window crate"
   fi
-  echo "check-keeperd-frameworks: keeperd's macOS tree holds no AppKit, Cocoa, tauri, tao or wry"
+  echo "check-keeperd-frameworks: keeperd's macOS tree holds no AppKit, UIKit, Cocoa, tauri, tao or wry"
   exit 0
 fi
 
-BINARY="${1:?usage: $0 --tree | <path to keeperd>}"
+BINARY="${1:?usage: $0 --spawn | --tree | <path to keeperd>}"
 [ -f "$BINARY" ] || fail "$BINARY does not exist; build keeperd first"
 command -v otool >/dev/null || fail "otool is macOS's; run --tree elsewhere"
 
@@ -58,7 +86,7 @@ while read -r path; do
   name="${path#*/Frameworks/}"
   name="${name%%.framework/*}"
   case "$name" in
-    AppKit | Cocoa)
+    AppKit | Cocoa | UIKit)
       echo "check-keeperd-frameworks: keeperd links $name: $path" >&2
       status=1
       continue
