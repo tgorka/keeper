@@ -6,13 +6,20 @@
  * word on the map is DOM over a scrim (RJ/AD-10), and everything shown comes from `graph.river`
  * frames read through `CoreClient` (INV-12, INV-18).
  *
+ * Beside the map fold two panels (journey E02 S3): the Inspector on the left (`I`, a row, the
+ * current stone) and Search & filters on the right (the header field, `Ctrl K`, "All N entries",
+ * Entries). Folded, each is a 40 px rail; with either open Chart asks 9 stones, else 16. `Esc`
+ * closes an open panel first, then deselects.
+ *
  * The default export of the lazy `graph-journey` chunk: only `src/lib/contributions/journey-view.tsx`
  * imports it, through `React.lazy` (INV-15).
  */
 import "./river.css";
+import { Info, Search } from "lucide-react";
 import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   DomainVm,
+  GraphRiverLinkVm,
   GraphRiverNodeVm,
   GraphRiverOutput,
   GraphRiverStoneVm,
@@ -21,8 +28,10 @@ import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { cn } from "@/lib/utils";
 import { artSources, preloadArt } from "./art";
-import { ChartControls, Legend, LevelInset, Pager } from "./bottom-bar";
+import { ChartControls, Legend, LevelInset, Pager, PanelToggles } from "./bottom-bar";
 import { Breadcrumb, pathLabel } from "./breadcrumb";
+import { FinderPanel, SearchField } from "./finder";
+import { Inspector } from "./inspector";
 import {
   bankOf,
   CENTRE,
@@ -30,6 +39,7 @@ import {
   type ChartSlots,
   chartPlacement,
   gridFor,
+  isSearchChord,
   isTyping,
   journeyPlacement,
   keyAction,
@@ -39,8 +49,10 @@ import {
   rowOf,
   stoneDepth,
 } from "./layout";
-import { drawnEdges, RiverEdges, type StoneBox } from "./river-edges";
+import { drawnEdges, RiverEdges, type StoneBox, useRowBoxes } from "./river-edges";
 import { Stone, type StonePlace } from "./stone";
+import { type FinderHit, useFinder } from "./use-finder";
+import { useInspector } from "./use-inspector";
 import { type RiverLayout, sameDomain, useRiver } from "./use-river";
 
 /** A label is narrower than its boulder: the edges end on the label's near side. */
@@ -128,13 +140,16 @@ interface MapProps {
   selectedRow: string | null;
   onActivate(id: string, place: StonePlace): void;
   onSelectRow(id: string, stone: string): void;
+  onAllEntries(stone: GraphRiverStoneVm): void;
 }
 
 /** Journey (E02-REQ-09, E02-REQ-16): one landscape per depth, stones in its slots. */
-function JourneyMap({ frame, selectedRow, onActivate, onSelectRow }: MapProps) {
+function JourneyMap({ frame, selectedRow, onActivate, onSelectRow, onAllEntries }: MapProps) {
   const depth = Math.max(frame.path.length, 1);
   const id = landscapeFor(depth);
   const landscape = LANDSCAPES[id];
+  const stage = useRef<HTMLDivElement>(null);
+  const [rows, measure] = useRowBoxes(stage, frame);
   const placed = useMemo(() => journeyPlacement(frame, landscape), [frame, landscape]);
   const edges = useMemo(() => {
     const boxes = new Map<string, StoneBox>(
@@ -143,11 +158,11 @@ function JourneyMap({ frame, selectedRow, onActivate, onSelectRow }: MapProps) {
         { x: slot.x, y: slot.y, width: slot.scale * LABEL_SHARE },
       ]),
     );
-    return drawnEdges(frame.edges, boxes);
-  }, [frame.edges, placed]);
+    return drawnEdges(frame.edges, boxes, rows);
+  }, [frame.edges, placed, rows]);
   const next = landscapeFor(depth + 1);
   return (
-    <div className="journey-stage" data-landscape={id}>
+    <div ref={stage} className="journey-stage" data-landscape={id} onTransitionEnd={measure}>
       <Landscape id={id} />
       <RiverEdges key={frame.focus} edges={edges} />
       <ul className="journey-stones" aria-label="Stones">
@@ -166,6 +181,7 @@ function JourneyMap({ frame, selectedRow, onActivate, onSelectRow }: MapProps) {
             selectedRow={selectedRow}
             onActivate={(s, p) => onActivate(s.node.id, p)}
             onSelectRow={onSelectRow}
+            onAllEntries={onAllEntries}
             onPreview={place === "right" ? () => preloadArt(LANDSCAPES[next].art) : undefined}
           />
         ))}
@@ -182,7 +198,9 @@ interface ChartMapProps extends MapProps {
 
 /** Chart (E02-REQ-17 … 19): stones on grid slots over a darkened bend, unfolded in place. */
 function ChartMap(props: ChartMapProps) {
-  const { frame, slots, unfold, selectedRow, onActivate, onSelectRow } = props;
+  const { frame, slots, unfold, selectedRow, onActivate, onSelectRow, onAllEntries } = props;
+  const stage = useRef<HTMLDivElement>(null);
+  const [rows, measure] = useRowBoxes(stage, frame);
   const grid = CHART.grids[gridFor(frame.budget)];
   const scale = CHART.scale[gridFor(frame.budget)];
   const placed = frame.stones.flatMap((stone) => {
@@ -199,9 +217,16 @@ function ChartMap(props: ChartMapProps) {
         { x, y, width: (stone.role === "current" ? scale * 0.7 : scale) * LABEL_SHARE },
       ]),
     ),
+    rows,
   );
   return (
-    <div className="journey-stage" data-fit="contain" data-layout="chart">
+    <div
+      ref={stage}
+      className="journey-stage"
+      data-fit="contain"
+      data-layout="chart"
+      onTransitionEnd={measure}
+    >
       <Landscape id="bend" shaded />
       <RiverEdges edges={edges} />
       <ul className="journey-stones" aria-label="Stones">
@@ -222,6 +247,7 @@ function ChartMap(props: ChartMapProps) {
               selectedRow={selectedRow}
               onActivate={(s, p) => onActivate(s.node.id, p)}
               onSelectRow={onSelectRow}
+              onAllEntries={onAllEntries}
               unfold={
                 !unfoldable(frame, stone)
                   ? undefined
@@ -262,12 +288,39 @@ function siblings(map: HTMLElement, target: HTMLElement, frame: GraphRiverOutput
   });
 }
 
+/** The row the person selected: its node when known, and the stone (collection) it was picked in. */
+interface Selection {
+  id: string;
+  holder: string | null;
+  node: GraphRiverNodeVm | null;
+}
+
+/** A folded panel: a 40 px rail with its icon and a vertical label (E02-REQ-30). */
+function Rail({ side, label, onOpen }: { side: "left" | "right"; label: string; onOpen(): void }) {
+  const Icon = side === "left" ? Info : Search;
+  return (
+    <button
+      type="button"
+      className="journey-rail"
+      data-side={side}
+      aria-label={`Unfold ${label.toLowerCase()}`}
+      onClick={onOpen}
+    >
+      <Icon className="size-4" aria-hidden />
+      <span className="journey-rail-label">{label}</span>
+    </button>
+  );
+}
+
 export default function RiverView() {
   const river = useRiver();
-  const { frame, shown, status, domain, error } = river;
-  const [selectedRow, setSelectedRow] = useState<string | null>(null);
+  const { frame, shown, status, domain, error, setPanelsOpen } = river;
+  const [selection, setSelection] = useState<Selection | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   const mapRef = useRef<HTMLElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
   const keyboard = useRef(false);
+  const selectedRow = selection?.id ?? null;
 
   // Chart: a stone keeps its slot between frames of one focus (E02-REQ-18).
   const chartSlots = useRef<{ focus: string; slots: ChartSlots } | null>(null);
@@ -282,11 +335,41 @@ export default function RiverView() {
 
   const path = frame?.path ?? [];
   const depth = Math.max(path.length, 1);
+  const focusNode = path[path.length - 1] ?? null;
+
+  const finder = useFinder(domain, focusNode, path.length <= 1, river.tick);
+  const panelsOpen = inspectorOpen || finder.open;
+  useEffect(() => setPanelsOpen(panelsOpen), [panelsOpen, setPanelsOpen]);
+
+  // The inspected node: the selected row, else (inspector open) the focus collection.
+  const inspected = inspectorOpen ? (selectedRow ?? frame?.focus ?? null) : null;
+  const inspector = useInspector(domain, inspected, river.tick);
+  const incomingShown = river.asked.selected !== null && river.asked.selected === inspected;
+
+  // Entries follows the map: a travel lists the new focus's entries.
+  const followed = useRef<string | null>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only a new focus follows.
+  useEffect(() => {
+    if (focusNode === null || followed.current === focusNode.id) return;
+    followed.current = focusNode.id;
+    if (finder.mode === "entries") finder.follow(focusNode);
+  }, [focusNode?.id]);
+
+  const focusStone = useCallback((id: string | undefined) => {
+    if (id === undefined) return;
+    mapRef.current?.querySelector<HTMLElement>(`[data-stone-button="${CSS.escape(id)}"]`)?.focus();
+  }, []);
 
   const activate = useCallback(
     (id: string, place: StonePlace) => {
-      if (frame === null || id === frame.focus) return;
-      setSelectedRow(null);
+      if (frame === null) return;
+      if (id === frame.focus) {
+        // The current stone: inspect the collection itself (Flow E).
+        setSelection(null);
+        setInspectorOpen(true);
+        return;
+      }
+      setSelection(null);
       river.travel(id, stoneDepth(frame, id, place === "source"));
     },
     [frame, river],
@@ -294,7 +377,7 @@ export default function RiverView() {
 
   const jump = useCallback(
     (node: GraphRiverNodeVm, at: number) => {
-      setSelectedRow(null);
+      setSelection(null);
       // The focus's own crumb, after a selected row: deselect, no travel.
       if (frame !== null && node.id === frame.focus) return;
       river.travel(node.id, at);
@@ -302,13 +385,61 @@ export default function RiverView() {
     [frame, river],
   );
 
+  /** A row of a stone: select it and inspect it; the current stone's hidden entries list too. */
+  const selectRow = (id: string, stoneId: string) => {
+    if (frame === null) return;
+    setSelection({ id, holder: stoneId, node: rowOf(frame, id) ?? null });
+    setInspectorOpen(true);
+    const stone = frame.stones.find((s) => s.node.id === stoneId);
+    if (
+      stoneId === frame.focus &&
+      stone !== undefined &&
+      stone.view.mode === "records" &&
+      stone.entries > stone.rows.length
+    ) {
+      finder.openEntries(stone.node);
+    }
+  };
+
+  /** A search result or an entry: travel to its collection and select it (E02-REQ-28). */
+  const pick = (hit: FinderHit) => {
+    if (frame === null) return;
+    if (hit.node.kind === "Collection") {
+      setSelection(null);
+      if (hit.node.id !== frame.focus) river.travel(hit.node.id, hit.path.length + 1);
+      return;
+    }
+    const holder = hit.collection?.id ?? null;
+    setSelection({ id: hit.node.id, holder, node: hit.node });
+    setInspectorOpen(true);
+    if (holder !== null && holder !== frame.focus) {
+      river.travel(holder, Math.max(hit.path.length, 1));
+    }
+  };
+
+  /** An incoming link's source: travel to its collection and select it (Flow B step 3). */
+  const openLink = (link: GraphRiverLinkVm) => {
+    const collection = link.collection;
+    if (frame === null || collection == null) return;
+    setSelection({ id: link.source.id, holder: collection.id, node: link.source });
+    if (collection.id !== frame.focus) {
+      river.travel(collection.id, stoneDepth(frame, collection.id, true));
+    }
+  };
+
+  const closePanels = () => {
+    setInspectorOpen(false);
+    finder.setOpen(false);
+  };
+
   // A travel by key unmounts the focused stone: give focus back to the current stone.
   useEffect(() => {
     if (frame === null || !keyboard.current) return;
     const map = mapRef.current;
     if (map === null || map.contains(document.activeElement)) return;
-    map.querySelector<HTMLElement>(`[data-stone-button="${CSS.escape(frame.focus)}"]`)?.focus();
-  }, [frame]);
+    if (document.activeElement !== null && document.activeElement !== document.body) return;
+    focusStone(frame.focus);
+  }, [frame, focusStone]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (frame === null || isTyping(event.target)) return;
@@ -324,10 +455,6 @@ export default function RiverView() {
     keyboard.current = true;
     event.preventDefault();
     const target = event.target instanceof HTMLElement ? event.target : null;
-    const focusStone = (id: string | undefined) => {
-      if (id === undefined) return;
-      map.querySelector<HTMLElement>(`[data-stone-button="${CSS.escape(id)}"]`)?.focus();
-    };
     switch (action.type) {
       case "parent":
         if (frame.parent != null) activate(frame.parent, "parent");
@@ -356,7 +483,12 @@ export default function RiverView() {
         return;
       }
       case "deselect":
-        setSelectedRow(null);
+        // An open panel closes first; the next Escape deselects.
+        if (panelsOpen) {
+          closePanels();
+          return;
+        }
+        setSelection(null);
         focusStone(frame.focus);
         return;
       case "unfold": {
@@ -365,6 +497,38 @@ export default function RiverView() {
         if (stone !== undefined && unfoldable(frame, stone)) river.toggleUnfold(stone.node.id);
         return;
       }
+      case "inspector":
+        setInspectorOpen((open) => !open);
+        return;
+    }
+  };
+
+  /** The view's own keys outside the map: Ctrl K anywhere, and I / Esc from a panel. */
+  const onViewKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    const modifiers = {
+      ctrl: event.ctrlKey,
+      meta: event.metaKey,
+      alt: event.altKey,
+      shift: event.shiftKey,
+    };
+    if (isSearchChord(event.key, modifiers)) {
+      // The River view's own search, not the shell's palette (Flow C step 1).
+      event.preventDefault();
+      event.stopPropagation();
+      searchRef.current?.focus();
+      searchRef.current?.select();
+      return;
+    }
+    if (event.isDefaultPrevented() || isTyping(event.target)) return;
+    if (event.target instanceof Node && mapRef.current?.contains(event.target)) return;
+    if (frame === null || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key === "Escape" && panelsOpen) {
+      event.preventDefault();
+      closePanels();
+      focusStone(frame.focus);
+    } else if (event.key === "i" || event.key === "I") {
+      event.preventDefault();
+      setInspectorOpen((open) => !open);
     }
   };
 
@@ -372,10 +536,18 @@ export default function RiverView() {
   const focusTitle = path[path.length - 1]?.title ?? domain?.domain ?? "";
   const ownBank = frame === null ? undefined : bankOf(frame, frame.focus);
   const crumbs = pathLabel(path, domain?.domain ?? null);
-  const row = frame === null || selectedRow === null ? null : (rowOf(frame, selectedRow) ?? null);
+  // The breadcrumb ends with the selected row when it is one of the focus's own (Flow A step 6).
+  const row =
+    frame === null || selection === null || selection.holder !== frame.focus
+      ? null
+      : (rowOf(frame, selection.id) ?? selection.node);
+  const selectedIncoming =
+    frame === null || selectedRow === null
+      ? 0
+      : (frame.stones.flatMap((s) => s.rows).find((r) => r.node.id === selectedRow)?.incoming ?? 0);
 
   return (
-    <section className="journey-view" aria-label="River">
+    <section className="journey-view" aria-label="River" onKeyDown={onViewKeyDown}>
       <header className="journey-header">
         <Breadcrumb
           path={path}
@@ -384,38 +556,46 @@ export default function RiverView() {
           noDrive={status === "no-domain"}
           onJump={jump}
         />
-        {river.domains.length > 1 && domain !== null && (
-          <DrivePicker
-            domains={river.domains}
-            domain={domain}
-            onChoose={(next) => {
-              setSelectedRow(null);
-              chartSlots.current = null;
-              river.chooseDomain(next);
-            }}
-          />
-        )}
-        {/* biome-ignore lint/a11y/useSemanticElements: a toolbar's group of toggle buttons, not a
-          form's fieldset. */}
-        <div role="group" aria-label="Layout" className="flex items-center gap-1">
-          {LAYOUTS.map((option) => (
-            <button
-              key={option.id}
-              type="button"
-              aria-pressed={layout === option.id}
-              disabled={frame === null}
-              className={cn(
-                "rounded-md border border-border px-2 py-1 text-xs hover:bg-secondary focus-visible:outline-2 focus-visible:outline-ring disabled:text-muted-foreground",
-                layout === option.id && "border-ring font-semibold",
-              )}
-              onClick={() => {
-                setSelectedRow(null);
-                river.setLayout(option.id);
+        <div className="journey-header-tools">
+          {river.domains.length > 1 && domain !== null && (
+            <DrivePicker
+              domains={river.domains}
+              domain={domain}
+              onChoose={(next) => {
+                setSelection(null);
+                chartSlots.current = null;
+                river.chooseDomain(next);
               }}
-            >
-              {option.label}
-            </button>
-          ))}
+            />
+          )}
+          {/* biome-ignore lint/a11y/useSemanticElements: a toolbar's group of toggle buttons, not a
+            form's fieldset. */}
+          <div role="group" aria-label="Layout" className="flex items-center gap-1">
+            {LAYOUTS.map((option) => (
+              <button
+                key={option.id}
+                type="button"
+                aria-pressed={layout === option.id}
+                disabled={frame === null}
+                className={cn(
+                  "rounded-md border border-border px-2 py-1 text-xs hover:bg-secondary focus-visible:outline-2 focus-visible:outline-ring disabled:text-muted-foreground",
+                  layout === option.id && "border-ring font-semibold",
+                )}
+                onClick={() => {
+                  setSelection(null);
+                  river.setLayout(option.id);
+                }}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+          <SearchField
+            ref={searchRef}
+            finder={finder}
+            domain={domain?.domain ?? null}
+            onLeave={() => focusStone(frame?.focus)}
+          />
         </div>
       </header>
       {error !== null && (
@@ -426,55 +606,96 @@ export default function RiverView() {
           </button>
         </div>
       )}
-      <nav
-        ref={mapRef}
-        className="journey-map"
-        aria-label={`River map, ${crumbs}`}
-        aria-busy={status === "loading"}
-        onKeyDown={onKeyDown}
-        onPointerDown={() => {
-          keyboard.current = false;
-        }}
+      <div
+        className="journey-body"
+        data-left={inspectorOpen ? "open" : "folded"}
+        data-right={finder.open ? "open" : "folded"}
       >
-        {status === "no-domain" && <Absent sentence="No drive is on this device." />}
-        {status === "unavailable" && (
-          <Absent
-            sentence={`${domain?.domain ?? "This drive"} is not on this device.`}
-            onRetry={domain === null ? undefined : river.retry}
+        {inspectorOpen ? (
+          <Inspector
+            inspector={inspector}
+            incomingShown={incomingShown}
+            onToggleIncoming={() => river.showIncoming(incomingShown ? null : inspected)}
+            onOpenLink={openLink}
+            onFold={() => setInspectorOpen(false)}
+          />
+        ) : (
+          <Rail side="left" label="Inspector" onOpen={() => setInspectorOpen(true)} />
+        )}
+        <nav
+          ref={mapRef}
+          className="journey-map"
+          aria-label={`River map, ${crumbs}`}
+          aria-busy={status === "loading"}
+          onKeyDown={onKeyDown}
+          onPointerDown={() => {
+            keyboard.current = false;
+          }}
+        >
+          {status === "no-domain" && <Absent sentence="No drive is on this device." />}
+          {status === "unavailable" && (
+            <Absent
+              sentence={`${domain?.domain ?? "This drive"} is not on this device.`}
+              onRetry={domain === null ? undefined : river.retry}
+            />
+          )}
+          {frame === null && (status === "loading" || status === "failed") && (
+            <div className="journey-stage" data-landscape="bend">
+              <Landscape id="bend" />
+              {status === "loading" && (
+                <div className="journey-skeleton">
+                  <span className="sr-only">Reading the river map…</span>
+                  <span className="journey-skeleton-line" aria-hidden />
+                  <span className="journey-skeleton-line journey-skeleton-short" aria-hidden />
+                </div>
+              )}
+            </div>
+          )}
+          {frame !== null && frame.layout === "journey" && (
+            <JourneyMap
+              frame={frame}
+              selectedRow={selectedRow}
+              onActivate={activate}
+              onSelectRow={selectRow}
+              onAllEntries={(stone) => finder.openEntries(stone.node)}
+            />
+          )}
+          {frame !== null && frame.layout === "chart" && (
+            <ChartMap
+              frame={frame}
+              slots={slots}
+              unfold={shown.unfold}
+              selectedRow={selectedRow}
+              onActivate={activate}
+              onSelectRow={selectRow}
+              onAllEntries={(stone) => finder.openEntries(stone.node)}
+              onToggleUnfold={river.toggleUnfold}
+            />
+          )}
+        </nav>
+        {finder.open ? (
+          <FinderPanel
+            finder={finder}
+            domain={domain?.domain ?? null}
+            focusTitle={path.length > 1 ? (focusNode?.title ?? null) : null}
+            selected={selectedRow}
+            onPick={pick}
+            onFold={() => finder.setOpen(false)}
+          />
+        ) : (
+          <Rail
+            side="right"
+            label="Search & filters"
+            onOpen={() => {
+              if (finder.mode === "entries" && finder.entriesOf === null && focusNode !== null) {
+                finder.openEntries(focusNode);
+              } else {
+                finder.setOpen(true);
+              }
+            }}
           />
         )}
-        {frame === null && (status === "loading" || status === "failed") && (
-          <div className="journey-stage" data-landscape="bend">
-            <Landscape id="bend" />
-            {status === "loading" && (
-              <div className="journey-skeleton">
-                <span className="sr-only">Reading the river map…</span>
-                <span className="journey-skeleton-line" aria-hidden />
-                <span className="journey-skeleton-line journey-skeleton-short" aria-hidden />
-              </div>
-            )}
-          </div>
-        )}
-        {frame !== null && frame.layout === "journey" && (
-          <JourneyMap
-            frame={frame}
-            selectedRow={selectedRow}
-            onActivate={activate}
-            onSelectRow={(id) => setSelectedRow(id)}
-          />
-        )}
-        {frame !== null && frame.layout === "chart" && (
-          <ChartMap
-            frame={frame}
-            slots={slots}
-            unfold={shown.unfold}
-            selectedRow={selectedRow}
-            onActivate={activate}
-            onSelectRow={(id) => setSelectedRow(id)}
-            onToggleUnfold={river.toggleUnfold}
-          />
-        )}
-      </nav>
+      </div>
       <footer className="journey-bottom">
         <LevelInset depth={depth} focus={focusTitle} />
         {/* No pager on a focus without child collections (2026 at the falls). */}
@@ -498,6 +719,18 @@ export default function RiverView() {
             onReveal={river.reveal}
           />
         )}
+        <PanelToggles
+          incoming={selectedIncoming}
+          incomingShown={river.asked.selected !== null}
+          onIncoming={() => river.showIncoming(river.asked.selected !== null ? null : selectedRow)}
+          inspectorOpen={inspectorOpen}
+          onInspector={() => setInspectorOpen((open) => !open)}
+          resultsOpen={finder.open}
+          onResults={() => {
+            if (finder.open) finder.setOpen(false);
+            else if (focusNode !== null) finder.openEntries(focusNode);
+          }}
+        />
         <Legend layout={layout} />
       </footer>
     </section>

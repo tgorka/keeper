@@ -590,7 +590,7 @@ describe("the keyboard (E02-REQ-20)", () => {
     await waitFor(() => expect(stoneOf(RIVER_IDS.journal)).not.toBeNull());
   });
 
-  it("moves through a stone's rows and Esc deselects", async () => {
+  it("moves through a stone's rows; Esc closes the open panels, then deselects", async () => {
     await opened(fakeClient());
     await travel(RIVER_IDS.notes);
     await travel(RIVER_IDS.journal);
@@ -602,6 +602,11 @@ describe("the keyboard (E02-REQ-20)", () => {
     fireEvent.keyDown(document.activeElement as Element, { key: "ArrowDown" });
     expect(document.activeElement).toBe(rows[1]);
     fireEvent.click(rows[1]);
+    expect(rows[1]).toHaveAttribute("aria-current", "true");
+    // Selecting a row opens the inspector (E02-REQ-23): the first Escape folds it, the row stays.
+    expect(screen.getByRole("complementary", { name: "Inspector" })).toBeInTheDocument();
+    fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
     expect(rows[1]).toHaveAttribute("aria-current", "true");
     fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
     expect(rows[1]).not.toHaveAttribute("aria-current");

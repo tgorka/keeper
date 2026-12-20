@@ -1,0 +1,144 @@
+/**
+ * A `CoreTransport` over the river fixture (journey E02 S3): the operations the River view calls —
+ * `app.domains`, `graph.river`, `graph.view_node`, `graph.find`, `graph.edit` and the `graph.watch`
+ * stream — answered from `dev/river-fixture.ts`, so the journey's tests run the real
+ * `createCoreClient` over it and the browser rig (`dev/mock-shell.ts`) serves the same drive.
+ *
+ * `door` is the door `graph.edit` arrives through: `local` keeps an edit in this device's queue,
+ * `web` answers it as a proposal (KD/AD-10, E02-REQ-31). {@link RiverTransport.accept} has the
+ * server accept every queued edit and ticks every watch, as a replica commit would;
+ * `acceptAfterMs` does that on its own after each kept edit (the rig). `answer` lets a test stand in
+ * for one operation's answer (a refusal, a failure, markup in a title) and `calls` records what was
+ * asked, in order.
+ */
+import type { CoreFrame, CoreTransport } from "@/lib/core";
+import {
+  CATALOGUE_DIGEST,
+  type GraphEditInput,
+  type GraphFindInput,
+  type GraphRiverInput,
+  type ViewNode,
+} from "@/lib/core/gen/operations";
+import {
+  acceptRiverEdits,
+  editNode,
+  findNodes,
+  RIVER_DOMAIN,
+  type RiverDoor,
+  resetRiverFixture,
+  riverEditsWaiting,
+  riverFrame,
+  riverRevision,
+  viewNode,
+} from "./river-fixture";
+
+export interface RiverTransportOptions {
+  door?: RiverDoor;
+  /** Accept every queued edit this long after a kept one, then tick (the browser rig). */
+  acceptAfterMs?: number;
+  /** The domains `app.domains` answers; the fixture's drive by default. */
+  domains?: { domain: string; server: string }[];
+  /**
+   * A test's answer for `operation`: a value answers it, a thrown value rejects it, `undefined`
+   * leaves it to the fixture.
+   */
+  answer?(operation: string, input: unknown): unknown;
+  /** Keep the fixture as it is instead of starting from scratch. */
+  keep?: boolean;
+}
+
+export interface RiverTransport extends CoreTransport {
+  /** Every call, in order. */
+  calls: { operation: string; input: unknown }[];
+  /** The server accepts every queued edit; every watch ticks with the nodes changed. */
+  accept(): string[];
+  /** Tick every watch with `changed` (the next answers read the moved revision). */
+  emit(changed?: string[]): void;
+  /** How many watches are open. */
+  watching(): number;
+}
+
+const UNKNOWN = {
+  code: "NOT_FOUND",
+  reason: "unknown_operation",
+  message: "no such operation, domain or entity",
+  retryable: false,
+};
+
+/** A transport over a fresh fixture drive (or the current one, with `keep`). */
+export function riverTransport(options: RiverTransportOptions = {}): RiverTransport {
+  if (options.keep !== true) resetRiverFixture();
+  const door = options.door ?? "local";
+  const watches = new Map<number, { onFrame(frame: CoreFrame): void; seq: number }>();
+  let watchIds = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const calls: RiverTransport["calls"] = [];
+
+  const emit = (changed: string[] = []) => {
+    for (const watch of watches.values()) {
+      watch.seq += 1;
+      watch.onFrame({
+        type: "event",
+        seq: watch.seq,
+        output: { domain: RIVER_DOMAIN.domain, revision: riverRevision(), changed, more: false },
+      });
+    }
+  };
+  const accept = () => {
+    const changed = acceptRiverEdits();
+    emit(changed);
+    return changed;
+  };
+
+  const answer = (operation: string, input: unknown): unknown => {
+    switch (operation) {
+      case "app.domains":
+        return { domains: options.domains ?? [RIVER_DOMAIN] };
+      case "graph.river":
+        return riverFrame(input as GraphRiverInput);
+      case "graph.view_node":
+        return viewNode(input as ViewNode);
+      case "graph.find":
+        return findNodes(input as GraphFindInput);
+      case "graph.edit": {
+        const out = editNode(input as GraphEditInput, door);
+        if (options.acceptAfterMs !== undefined && riverEditsWaiting()) {
+          if (timer !== null) clearTimeout(timer);
+          timer = setTimeout(() => {
+            timer = null;
+            accept();
+          }, options.acceptAfterMs);
+        }
+        return out;
+      }
+      default:
+        throw UNKNOWN;
+    }
+  };
+
+  return {
+    calls,
+    accept,
+    emit,
+    watching: () => watches.size,
+    async call(operation, input) {
+      calls.push({ operation, input });
+      const override = options.answer?.(operation, input);
+      if (override !== undefined) return override;
+      return answer(operation, input);
+    },
+    async watch(operation, input, onFrame) {
+      calls.push({ operation, input });
+      if (operation !== "graph.watch") throw UNKNOWN;
+      watchIds += 1;
+      watches.set(watchIds, { onFrame, seq: 0 });
+      return watchIds;
+    },
+    async cancel(watch) {
+      watches.delete(watch);
+    },
+    async describe() {
+      return { appVersion: "dev", catalogueDigest: CATALOGUE_DIGEST, operations: [] };
+    },
+  };
+}

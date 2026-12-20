@@ -1,0 +1,524 @@
+/**
+ * The Inspector beside the river (journey E02 S3) through the real `createCoreClient` over the
+ * fixture transport (`dev/river-transport.ts`): inspect a row and a collection, locks and their
+ * reasons, Edit / Save / Cancel through `graph.edit` (kept, refused, rejected, proposed), Changed
+ * elsewhere, a stone's View, Show incoming on the map, markup as text (INV-12), the breadcrumb in
+ * every state (INV-14) and axe with both panels open (E02-REQ-44).
+ */
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import axe from "axe-core";
+import { afterEach, describe, expect, it } from "vitest";
+import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
+import type {
+  GraphEditInput,
+  GraphRiverInput,
+  GraphViewNodeOutput,
+  ViewNode,
+} from "@/lib/core/gen/operations";
+import { editNode, RIVER_DOMAIN, RIVER_IDS, viewNode } from "../../../dev/river-fixture";
+import {
+  type RiverTransport,
+  type RiverTransportOptions,
+  riverTransport,
+} from "../../../dev/river-transport";
+import RiverView from "./river-view";
+
+const TARGET = { server: RIVER_DOMAIN.server, domain: RIVER_DOMAIN.domain };
+
+function rig(options: RiverTransportOptions = {}): RiverTransport {
+  const transport = riverTransport(options);
+  resetCoreClientForTest(createCoreClient(transport));
+  return transport;
+}
+
+const stoneOf = (id: string) => document.querySelector<HTMLElement>(`[data-stone="${id}"]`);
+const button = (id: string) => {
+  const el = document.querySelector<HTMLElement>(`[data-stone-button="${id}"]`);
+  if (el === null) throw new Error(`no stone button ${id}`);
+  return el;
+};
+const rowOf = (id: string) => {
+  const el = document.querySelector<HTMLElement>(`[data-row="${id}"]`);
+  if (el === null) throw new Error(`no row ${id}`);
+  return el;
+};
+const panel = () => screen.getByRole("complementary", { name: "Inspector" });
+const field = (name: string) => {
+  const el = panel().querySelector<HTMLElement>(`[data-field="${name}"]`);
+  if (el === null) throw new Error(`no field ${name}`);
+  return el;
+};
+const crumbs = () =>
+  within(screen.getByRole("navigation", { name: "Breadcrumb" }))
+    .getAllByRole("listitem")
+    .map((li) => li.textContent);
+const called = (t: RiverTransport, operation: string) =>
+  t.calls.filter((c) => c.operation === operation).map((c) => c.input);
+
+async function travel(id: string) {
+  fireEvent.click(button(id));
+  await waitFor(() => expect(stoneOf(id)?.dataset.place).toBe("river"));
+}
+
+/** Open the view and walk Flow A to 2026 at the falls. */
+async function at2026() {
+  render(<RiverView />);
+  await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
+  await travel(RIVER_IDS.notes);
+  await travel(RIVER_IDS.journal);
+  await travel(RIVER_IDS.y2026);
+}
+
+/** Flow A step 5: Harbor walk selected, the inspector read. */
+async function inspectHarborWalk() {
+  await at2026();
+  fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+  await waitFor(() => expect(within(panel()).getByText("Harbor walk")).toBeInTheDocument());
+}
+
+async function axeSerious(root: Element) {
+  const result = await axe.run(root, { resultTypes: ["violations"] });
+  return result.violations
+    .filter((v) => v.impact === "serious" || v.impact === "critical")
+    .map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`);
+}
+
+afterEach(() => {
+  resetCoreClientForTest();
+});
+
+describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
+  it("reads Harbor walk once and shows its properties, locks, source and incoming links", async () => {
+    const t = rig();
+    await inspectHarborWalk();
+    const asked = called(t, "graph.view_node") as ViewNode[];
+    expect(asked).toEqual([{ node: RIVER_IDS.harborWalk, target: TARGET }]);
+    expect(within(panel()).getByText("Resource · Markdown")).toBeInTheDocument();
+
+    // Parent 2026, locked by the drive's path; Type and Date locked by the server.
+    expect(within(field("parent")).getByText("2026")).toBeInTheDocument();
+    const parentLock = within(field("parent")).getByRole("img", { name: "Locked" });
+    expect(parentLock).toHaveAttribute("tabindex", "0");
+    expect(parentLock).toHaveAttribute("title", "Set by the drive's path.");
+    expect(parentLock).toHaveAccessibleDescription("Set by the drive's path.");
+    expect(within(field("type")).getByText("Resource")).toBeInTheDocument();
+    expect(within(field("type")).getByRole("img", { name: "Locked" })).toHaveAccessibleDescription(
+      "Set by the server.",
+    );
+    expect(within(field("date")).getByText("18 Dec 2026")).toBeInTheDocument();
+    expect(within(field("date")).getByRole("img", { name: "Locked" })).toBeInTheDocument();
+    expect(within(field("priority")).getByText("High")).toBeInTheDocument();
+    expect(within(field("priority")).queryByRole("img", { name: "Locked" })).toBeNull();
+    expect(within(field("status")).getByText("Draft")).toBeInTheDocument();
+    expect(within(field("tags")).getByText("#harbor")).toBeInTheDocument();
+    expect(within(field("property:okf:weather")).getByText("Fog")).toBeInTheDocument();
+
+    const source = within(panel()).getByRole("region", { name: "Source" });
+    expect(within(source).getByText("10-notes/journal/2026/harbor-walk.md")).toBeInTheDocument();
+    expect(within(source).getByRole("img", { name: "Locked" })).toHaveAccessibleDescription(
+      "Names the file this node stands for.",
+    );
+
+    const links = within(panel()).getByRole("list", { name: "Incoming links" });
+    expect(
+      within(links)
+        .getAllByRole("button")
+        .map((b) => b.textContent),
+    ).toEqual(["Pier scheduleWork", "Dawn surveySession records", "Harbor dayEvents"]);
+    expect(within(panel()).getByText("Incoming links").textContent).toContain("3");
+
+    // The row stays a row (INV-13), the breadcrumb ends with it, and 2026's 32 entries list.
+    expect(stoneOf(RIVER_IDS.harborWalk)).toBeNull();
+    expect(rowOf(RIVER_IDS.harborWalk)).toHaveAttribute("aria-current", "true");
+    expect(crumbs()).toEqual(["tgdrive", "Notes", "Journal", "2026", "Harbor walk"]);
+    await waitFor(() =>
+      expect(called(t, "graph.find")).toContainEqual(
+        expect.objectContaining({ collection: RIVER_IDS.y2026, limit: 100 }),
+      ),
+    );
+  });
+
+  it("inspects the focus collection from the current stone, or I with no row, with its View", async () => {
+    const t = rig();
+    await at2026();
+    fireEvent.click(button(RIVER_IDS.y2026));
+    await waitFor(() => expect(within(field("type")).getByText("Collection")).toBeInTheDocument());
+    expect(called(t, "graph.view_node")).toEqual([{ node: RIVER_IDS.y2026, target: TARGET }]);
+    const view = within(panel()).getByRole("region", { name: "View" });
+    expect(within(view).getByText("Ordered records")).toBeInTheDocument();
+    expect(within(view).getByText("4")).toBeInTheDocument();
+    expect(within(field("parent")).getByText("Journal")).toBeInTheDocument();
+
+    // I folds it, and I again opens it on the focus.
+    fireEvent.keyDown(button(RIVER_IDS.y2026), { key: "i" });
+    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
+    fireEvent.keyDown(button(RIVER_IDS.y2026), { key: "I" });
+    await waitFor(() => expect(within(panel()).getByText("2026")).toBeInTheDocument());
+  });
+
+  it("says why a read failed with Retry, and that a node is gone, keeping the breadcrumb (INV-14)", async () => {
+    let failing = true;
+    let gone = false;
+    const t = rig({
+      answer: (operation) => {
+        if (operation !== "graph.view_node") return undefined;
+        if (gone)
+          throw {
+            code: "NOT_FOUND",
+            reason: "unknown_domain",
+            message: "unknown_domain",
+            retryable: false,
+          };
+        if (failing) {
+          throw {
+            code: "UNAVAILABLE",
+            reason: "storage_unavailable",
+            message: "The drive's replica could not be read.",
+            retryable: true,
+          };
+        }
+        return undefined;
+      },
+    });
+    await at2026();
+    fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    const alert = await within(panel()).findByRole("alert");
+    expect(alert).toHaveTextContent("The drive's replica could not be read.");
+    expect(crumbs()).toEqual(["tgdrive", "Notes", "Journal", "2026", "Harbor walk"]);
+    failing = false;
+    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(within(panel()).getByText("Draft")).toBeInTheDocument());
+    expect(called(t, "graph.view_node")).toHaveLength(2);
+
+    gone = true;
+    act(() => t.emit([RIVER_IDS.harborWalk]));
+    await waitFor(() =>
+      expect(
+        within(panel()).getByText("This node is no longer in this drive."),
+      ).toBeInTheDocument(),
+    );
+    expect(within(panel()).queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(crumbs()).toEqual(["tgdrive", "Notes", "Journal", "2026", "Harbor walk"]);
+  });
+
+  it("shows markup in a title and a property as literal text, never as elements (INV-12)", async () => {
+    const markup = '<img src=x onerror="alert(1)">';
+    const link = '<a href="javascript:alert(1)">open</a>';
+    rig({
+      answer: (operation, input) => {
+        if (operation !== "graph.view_node") return undefined;
+        const model = viewNode(input as ViewNode);
+        return {
+          ...model,
+          node: { ...model.node, title: markup },
+          properties: model.properties.map((p) =>
+            p.key === "okf:weather" ? { ...p, value: link, display: link } : p,
+          ),
+          incoming: model.incoming.map((l) => ({ ...l, source: { ...l.source, title: link } })),
+        } satisfies GraphViewNodeOutput;
+      },
+    });
+    await at2026();
+    fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    await waitFor(() => expect(within(panel()).getByText(markup)).toBeInTheDocument());
+    expect(within(panel()).getAllByText(link).length).toBeGreaterThanOrEqual(2);
+    expect(panel().querySelector("img")).toBeNull();
+    expect(panel().querySelector("a")).toBeNull();
+  });
+});
+
+describe("edit (E02-REQ-25, E02-REQ-31)", () => {
+  /** Edit, Status "Reviewed", add `field`. */
+  async function editStatusAndTag() {
+    fireEvent.click(within(panel()).getByRole("button", { name: "Edit" }));
+    fireEvent.change(within(panel()).getByRole("textbox", { name: "Status" }), {
+      target: { value: "Reviewed" },
+    });
+    const tag = within(panel()).getByRole("textbox", { name: "Add tag" });
+    fireEvent.change(tag, { target: { value: "#field" } });
+    fireEvent.keyDown(tag, { key: "Enter" });
+  }
+
+  it("saves one graph.edit per field, shows the values at once and syncing until accepted", async () => {
+    const t = rig();
+    await inspectHarborWalk();
+    await editStatusAndTag();
+    // Parent, Type, Date and Source stay locked while editing.
+    expect(within(field("parent")).getByRole("img", { name: "Locked" })).toBeInTheDocument();
+    expect(within(field("date")).queryByRole("textbox")).toBeNull();
+    fireEvent.click(within(panel()).getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(within(panel()).getByText("Saved on this device · syncing")).toBeInTheDocument(),
+    );
+    expect((called(t, "graph.edit") as GraphEditInput[]).map((c) => c.edit)).toEqual([
+      {
+        kind: "set_property",
+        node_id: RIVER_IDS.harborWalk,
+        key: "okf:status",
+        value: { kind: "text", value: "Reviewed" },
+      },
+      { kind: "add_tag", node_id: RIVER_IDS.harborWalk, tag: "field" },
+    ]);
+    expect(within(field("status")).getByText("Reviewed")).toBeInTheDocument();
+    expect(within(field("tags")).getByText("#field")).toBeInTheDocument();
+    expect(within(panel()).queryByRole("button", { name: "Save" })).toBeNull();
+    // The map keeps its selection.
+    expect(rowOf(RIVER_IDS.harborWalk)).toHaveAttribute("aria-current", "true");
+    // Read back after the save: still pending, still syncing.
+    await waitFor(() => expect(called(t, "graph.view_node")).toHaveLength(2));
+    expect(within(panel()).getByText("Saved on this device · syncing")).toBeInTheDocument();
+
+    act(() => {
+      t.accept();
+    });
+    await waitFor(() =>
+      expect(within(panel()).queryByText("Saved on this device · syncing")).toBeNull(),
+    );
+    expect(within(field("status")).getByText("Reviewed")).toBeInTheDocument();
+    expect(within(field("tags")).getByText("#field")).toBeInTheDocument();
+    expect(rowOf(RIVER_IDS.harborWalk)).toHaveAttribute("aria-current", "true");
+  });
+
+  it("keeps edit mode with the refusal's sentence under its field", async () => {
+    const t = rig({
+      answer: (operation, input) => {
+        const edit = (input as GraphEditInput | undefined)?.edit;
+        if (operation === "graph.edit" && edit?.kind === "set_property") {
+          return { ok: false, kept: false, sentence: "A status is at most 64 characters." };
+        }
+        return undefined;
+      },
+    });
+    await inspectHarborWalk();
+    await editStatusAndTag();
+    fireEvent.click(within(panel()).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(within(field("status")).getByRole("alert")).toHaveTextContent(
+        "A status is at most 64 characters.",
+      ),
+    );
+    expect(within(panel()).getByRole("button", { name: "Save" })).toBeInTheDocument();
+    expect(within(panel()).getByRole("textbox", { name: "Status" })).toHaveValue("Reviewed");
+    // The tag was kept: a second Save sends only the status again.
+    fireEvent.click(within(panel()).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(called(t, "graph.edit")).toHaveLength(3));
+    expect((called(t, "graph.edit")[2] as GraphEditInput).edit.kind).toBe("set_property");
+  });
+
+  it("says why a save was rejected and stays in edit mode", async () => {
+    rig({
+      answer: (operation) => {
+        if (operation !== "graph.edit") return undefined;
+        throw {
+          code: "UNAVAILABLE",
+          reason: "storage_unavailable",
+          message: "keeper could not keep this edit on this device.",
+          retryable: true,
+        };
+      },
+    });
+    await inspectHarborWalk();
+    await editStatusAndTag();
+    fireEvent.click(within(panel()).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(
+        within(panel()).getByText("keeper could not keep this edit on this device."),
+      ).toBeInTheDocument(),
+    );
+    expect(within(panel()).getByRole("textbox", { name: "Status" })).toHaveValue("Reviewed");
+  });
+
+  it("Cancel restores the values with no call, keeping the selection", async () => {
+    const t = rig();
+    await inspectHarborWalk();
+    await editStatusAndTag();
+    fireEvent.click(within(panel()).getByRole("button", { name: "Cancel" }));
+    expect(within(field("status")).getByText("Draft")).toBeInTheDocument();
+    expect(within(field("tags")).queryByText("#field")).toBeNull();
+    expect(called(t, "graph.edit")).toHaveLength(0);
+    expect(rowOf(RIVER_IDS.harborWalk)).toHaveAttribute("aria-current", "true");
+  });
+
+  it("keeps a draft a watch tick changed elsewhere, and says what it reads now", async () => {
+    const t = rig();
+    await inspectHarborWalk();
+    await editStatusAndTag();
+    // Another device's edit lands while this one is editing.
+    editNode({
+      target: TARGET,
+      edit: {
+        kind: "set_property",
+        node_id: RIVER_IDS.harborWalk,
+        key: "okf:status",
+        value: { kind: "text", value: "Published" },
+      },
+    });
+    act(() => {
+      t.accept();
+    });
+    await waitFor(() =>
+      expect(
+        within(field("status")).getByText("Changed elsewhere · now “Published”"),
+      ).toBeInTheDocument(),
+    );
+    expect(within(panel()).getByRole("textbox", { name: "Status" })).toHaveValue("Reviewed");
+  });
+
+  it("sets a stone's view with one set_view, and the stone redraws after the tick (Flow E)", async () => {
+    const t = rig();
+    await at2026();
+    fireEvent.click(button(RIVER_IDS.y2026));
+    await waitFor(() =>
+      expect(within(panel()).getByRole("region", { name: "View" })).toBeInTheDocument(),
+    );
+    fireEvent.click(within(panel()).getByRole("button", { name: "Edit" }));
+    const view = within(panel()).getByRole("region", { name: "View" });
+    fireEvent.click(within(view).getByRole("radio", { name: "Ordered records" }));
+    fireEvent.change(within(view).getByRole("combobox", { name: "Rows" }), {
+      target: { value: "2" },
+    });
+    fireEvent.change(within(view).getByRole("combobox", { name: "Sort" }), {
+      target: { value: "date" },
+    });
+    fireEvent.click(within(panel()).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(called(t, "graph.edit")).toHaveLength(1));
+    expect((called(t, "graph.edit")[0] as GraphEditInput).edit).toEqual({
+      kind: "set_view",
+      node_id: RIVER_IDS.y2026,
+      mode: "records",
+      rows: 2,
+      sort: "date",
+    });
+    expect(within(stoneOf(RIVER_IDS.y2026) as HTMLElement).getAllByRole("link")).toHaveLength(4);
+    act(() => {
+      t.accept();
+    });
+    await waitFor(() =>
+      expect(within(stoneOf(RIVER_IDS.y2026) as HTMLElement).getAllByRole("link")).toHaveLength(2),
+    );
+  });
+
+  it("on a proposing door says Proposed, keeps the accepted values and marks the fields", async () => {
+    const t = rig({ door: "web" });
+    await inspectHarborWalk();
+    await editStatusAndTag();
+    fireEvent.click(within(panel()).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(within(panel()).getByText("Proposed — decide it in keeper")).toBeInTheDocument(),
+    );
+    expect(called(t, "graph.edit")).toHaveLength(2);
+    expect(within(panel()).queryByText("Saved on this device · syncing")).toBeNull();
+    expect(within(field("status")).getByText("Draft")).toBeInTheDocument();
+    expect(within(field("status")).getByText("Proposed")).toBeInTheDocument();
+    expect(within(field("tags")).queryByText("#field")).toBeNull();
+    expect(within(field("tags")).getByText("Proposed")).toBeInTheDocument();
+  });
+});
+
+describe("incoming links on the map (E02-REQ-26)", () => {
+  it("draws the three sources with dashed paths ending on the row's near edges, and hides them", async () => {
+    const t = rig();
+    await inspectHarborWalk();
+    expect(screen.getByRole("button", { name: "3 incoming" })).toBeInTheDocument();
+    fireEvent.click(within(panel()).getByRole("button", { name: "Show" }));
+    await waitFor(() => expect(document.querySelectorAll('[data-place="source"]')).toHaveLength(3));
+    const rivers = called(t, "graph.river") as GraphRiverInput[];
+    expect(rivers[rivers.length - 1]).toMatchObject({
+      focus: RIVER_IDS.y2026,
+      selected: RIVER_IDS.harborWalk,
+    });
+    const sources = [...document.querySelectorAll<HTMLElement>('[data-place="source"]')].map(
+      (el) => [el.dataset.stone, Number(el.style.getPropertyValue("--x"))],
+    );
+    expect(sources.map(([id]) => id)).toEqual([
+      RIVER_IDS.work,
+      RIVER_IDS.sessions,
+      RIVER_IDS.events,
+    ]);
+    // Each source stone shows only its source row.
+    expect(
+      within(stoneOf(RIVER_IDS.sessions) as HTMLElement)
+        .getAllByRole("link")
+        .map((r) => r.dataset.row),
+    ).toEqual([RIVER_IDS.dawnSurvey]);
+    const links = [...document.querySelectorAll<SVGPathElement>("path.journey-edge-links")];
+    // Left-bank sources end on the row's left edge, the right-bank one on its right (riverlight 05).
+    expect(Object.fromEntries(links.map((p) => [p.dataset.edge, p.dataset.end]))).toEqual({
+      "l-pier": "left",
+      "l-dawn": "left",
+      "l-harbor-day": "right",
+    });
+    expect(document.querySelectorAll("path.journey-edge-contains")).toHaveLength(1);
+    // The selection is unchanged, and the bottom bar says how to undo.
+    expect(rowOf(RIVER_IDS.harborWalk)).toHaveAttribute("aria-current", "true");
+    expect(within(panel()).getByRole("button", { name: "Hide incoming" })).toBeInTheDocument();
+    const bar = document.querySelector<HTMLElement>(".journey-bottom") as HTMLElement;
+    fireEvent.click(within(bar).getByRole("button", { name: "Hide incoming" }));
+    await waitFor(() => expect(document.querySelectorAll('[data-place="source"]')).toHaveLength(0));
+    expect(document.querySelectorAll("path.journey-edge-links")).toHaveLength(0);
+    const after = called(t, "graph.river") as GraphRiverInput[];
+    expect(after[after.length - 1].selected).toBeUndefined();
+  });
+
+  it("counts a source no collection here holds and draws none for it", async () => {
+    rig({
+      answer: (operation, input) => {
+        if (operation !== "graph.view_node") return undefined;
+        const model = viewNode(input as ViewNode);
+        const far = model.incoming[0];
+        return {
+          ...model,
+          incoming: [
+            ...model.incoming,
+            {
+              ...far,
+              edge_id: "l-far",
+              collection: null,
+              source: { ...far.source, id: "far", title: "Far note" },
+            },
+          ],
+          incoming_total: 4,
+        };
+      },
+    });
+    await inspectHarborWalk();
+    expect(
+      within(panel()).getByText("1 more from a domain not on this device"),
+    ).toBeInTheDocument();
+    expect(within(panel()).queryByText("Far note")).toBeNull();
+  });
+
+  it("travels to a source's collection and inspects the source from the incoming list", async () => {
+    const t = rig();
+    await inspectHarborWalk();
+    fireEvent.click(within(panel()).getByRole("button", { name: /Dawn survey/ }));
+    await waitFor(() => expect(stoneOf(RIVER_IDS.sessions)?.dataset.place).toBe("river"));
+    await waitFor(() =>
+      expect(called(t, "graph.view_node")).toContainEqual({
+        node: RIVER_IDS.dawnSurvey,
+        target: TARGET,
+      }),
+    );
+    await waitFor(() => expect(within(panel()).getByText("Dawn survey")).toBeInTheDocument());
+  });
+});
+
+describe("axe (E02-REQ-44)", () => {
+  it("finds no serious or critical violation with both panels open, editing and results shown", async () => {
+    rig();
+    await inspectHarborWalk();
+    await waitFor(() =>
+      expect(screen.getByRole("complementary", { name: "Search & filters" })).toBeInTheDocument(),
+    );
+    const search = screen.getByRole("searchbox", { name: "Search tgdrive" });
+    fireEvent.change(search, { target: { value: "harbor" } });
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("list", { name: "Results" })).getAllByRole("listitem"),
+      ).toHaveLength(8),
+    );
+    fireEvent.click(within(panel()).getByRole("button", { name: "Edit" }));
+    expect(await axeSerious(document.body)).toEqual([]);
+  });
+});

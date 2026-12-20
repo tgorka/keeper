@@ -8,6 +8,7 @@ import type {
   GraphRiverBankVm,
   GraphRiverNodeVm,
   GraphRiverOutput,
+  GraphRiverPriority,
   GraphRiverStoneVm,
   GraphStoneMode,
 } from "@/lib/core/gen/operations";
@@ -324,28 +325,30 @@ export function pagerCopy(bank: GraphRiverBankVm): PagerCopy {
   };
 }
 
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
 /** "18 Dec" from an ISO date, as the rows show it; anything else as it is. */
 export function shortDate(date: string | null | undefined): string | null {
   if (date == null) return null;
   const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(date);
   if (match === null) return date;
-  const months = [
-    "Jan",
-    "Feb",
-    "Mar",
-    "Apr",
-    "May",
-    "Jun",
-    "Jul",
-    "Aug",
-    "Sep",
-    "Oct",
-    "Nov",
-    "Dec",
-  ];
-  const month = months[Number(match[2]) - 1];
+  const month = MONTHS[Number(match[2]) - 1];
   return month === undefined ? date : `${Number(match[3])} ${month}`;
 }
+
+/** "18 Dec 2026" from an ISO date, as the inspector shows it; anything else as it is. */
+export function longDate(date: string | null | undefined): string | null {
+  const short = shortDate(date);
+  if (short === null || date == null || short === date) return short;
+  return `${short} ${date.slice(0, 4)}`;
+}
+
+/** A priority band as words (RJ/AD-4). */
+export const PRIORITY_LABEL: Record<GraphRiverPriority, string> = {
+  high: "High",
+  normal: "Normal",
+  low: "Low",
+};
 
 // ── Edges ─────────────────────────────────────────────────────────────────────────────────────
 
@@ -391,7 +394,8 @@ export type KeyAction =
   | { type: "move"; delta: 1 | -1 }
   | { type: "open" }
   | { type: "deselect" }
-  | { type: "unfold" };
+  | { type: "unfold" }
+  | { type: "inspector" };
 
 /** Whether a key event's target is a field the person types in: the map ignores it there. */
 export function isTyping(target: EventTarget | null): boolean {
@@ -403,7 +407,8 @@ export function isTyping(target: EventTarget | null): boolean {
 
 /**
  * E02-REQ-20: ← parent, → first child, ↑/↓ within a bank or a stone's rows, Enter open, Esc
- * deselect, U unfold (Chart only). Modified keys are the shell's, never the map's.
+ * deselect (the view closes an open panel first), U unfold (Chart only), I the inspector. Modified
+ * keys are the shell's, never the map's — except {@link isSearchChord}.
  */
 export function keyAction(
   key: string,
@@ -427,7 +432,26 @@ export function keyAction(
     case "u":
     case "U":
       return layout === "chart" ? { type: "unfold" } : null;
+    case "i":
+    case "I":
+      return { type: "inspector" };
     default:
       return null;
   }
+}
+
+/**
+ * `Ctrl K` (⌘K on a Mac) while the River view holds focus: its own search field (Flow C), not the
+ * shell's palette. Alt and Shift chords are never it.
+ */
+export function isSearchChord(
+  key: string,
+  modifiers: { ctrl: boolean; meta: boolean; alt: boolean; shift?: boolean },
+): boolean {
+  return (
+    (modifiers.ctrl || modifiers.meta) &&
+    !modifiers.alt &&
+    modifiers.shift !== true &&
+    key.toLowerCase() === "k"
+  );
 }
