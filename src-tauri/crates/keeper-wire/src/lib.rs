@@ -96,6 +96,11 @@ pub struct Hooks {
     /// The uid the peer check expects instead of the effective uid.
     #[cfg(feature = "test-gate")]
     pub expect_uid: Option<u32>,
+    /// Called, on the reader, after a stream entered the in-flight map and
+    /// its task was spawned, before the task is attached to its entry: a
+    /// test holds it there to let a drain decide the entry first.
+    #[cfg(feature = "test-gate")]
+    pub before_attach: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Hooks {
@@ -105,6 +110,13 @@ impl Hooks {
             return uid;
         }
         effective_uid()
+    }
+
+    fn before_attach(&self) {
+        #[cfg(feature = "test-gate")]
+        if let Some(hook) = &self.before_attach {
+            hook();
+        }
     }
 
     async fn before_start(&self) {
@@ -265,15 +277,19 @@ impl Server {
     }
 
     /// `keeperd`'s listener (KD/AD-17): bound whatever the switch says,
-    /// serving the launcher alone until [`Self::serve_catalogue`];
-    /// `open_window` goes to `launcher` in either mode.
+    /// serving the catalogue through `initial` from its first connection
+    /// when one is given (the wire is on at the start), else the launcher
+    /// alone until [`Self::serve_catalogue`]; `open_window` goes to
+    /// `launcher` in either mode.
     pub fn start_daemon(
         lock: Arc<DataLock>,
         launcher: Arc<dyn Launcher>,
+        initial: Option<Arc<dyn Dispatch>>,
         limits: Limits,
         hooks: Hooks,
     ) -> Result<Self, ServeError> {
-        Self::bind(lock, Mode::Launcher, Some(launcher), limits, hooks)
+        let mode = initial.map_or(Mode::Launcher, Mode::Catalogue);
+        Self::bind(lock, mode, Some(launcher), limits, hooks)
     }
 
     fn bind(

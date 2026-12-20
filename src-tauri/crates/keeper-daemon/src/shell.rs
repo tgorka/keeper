@@ -255,9 +255,10 @@ impl ShellLink {
             }
             state.attaching = true;
         }
-        let attached = self.handshake(stream).await;
-        self.lock().attaching = false;
-        attached
+        // Cleared however the handshake ends, its future dropped included:
+        // a cancelled attach never wedges the next one.
+        let _attaching = Attaching(self);
+        self.handshake(stream).await
     }
 
     async fn handshake(&self, stream: UnixStream) -> Result<(), AttachError> {
@@ -470,8 +471,10 @@ impl ShellLink {
     }
 
     /// The launcher frame, for the attached shell to focus its window and
-    /// open `link`; `window_unstarted` while none is attached.
-    pub async fn open_window(&self, link: Option<String>) -> Reply {
+    /// open `link`: `Ok` once it did. Only keeper's fixed errors come back,
+    /// never what the shell said: `window_unstarted` while none is attached,
+    /// `window_closed` when it refused or hung up.
+    pub async fn open_window(&self, link: Option<String>) -> Result<(), OpError> {
         let call_id = ulid::Ulid::new().to_string();
         let (tx, rx) = oneshot::channel();
         let frame = json!({"type": "open_window", "call_id": call_id, "link": link});
@@ -480,7 +483,16 @@ impl ShellLink {
             .map_err(|_| window_unstarted())?;
         let answer = rx.await.unwrap_or_else(|_| Err(window_closed()));
         sent.armed = false;
-        answer
+        answer.map(|_| ()).map_err(|_| window_closed())
+    }
+}
+
+/// An attach in progress: its drop lets the next one try.
+struct Attaching<'a>(&'a ShellLink);
+
+impl Drop for Attaching<'_> {
+    fn drop(&mut self) {
+        self.0.lock().attaching = false;
     }
 }
 

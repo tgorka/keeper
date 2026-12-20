@@ -82,13 +82,14 @@ On Linux a second launch normally never gets that far: keeper is one per session
 is the app's unless `--data-dir` names another. It takes `<data dir>/keeper.lock` before it opens any store; held by
 another process (the app, say), it exits `3` naming the holder and opens nothing. It runs only while the device's
 `daemon.mode` is `daemon` (default `embedded`: it exits `3`, "daemon mode is off for this data directory"). Until D2.3
-nothing in keeper sets `daemon.mode`: `keeperd` reads it from `wire/state.db` (copied once from `keeper.db` on its
-first start, whatever the mode) and exits `3` while it is `embedded`, so in this build it becomes `daemon` only where
-`keeper.db` or `wire/state.db` already says so.
+nothing in keeper sets `daemon.mode`: `keeperd` reads it from `wire/state.db`, or, before that store exists, from
+`keeper.db` read-only, and exits `3` while it is `embedded`, creating nothing: no `wire/` and no `state.db`, so the
+one-time copy waits for the first start in daemon mode. In this build it becomes `daemon` only where `keeper.db` or
+`wire/state.db` already says so.
 
 - **Its own state**: `<data dir>/wire/state.db` (mode `0600`) holds the socket's switches, `daemon.mode` and the A2UI
-  sync keys (`docs/settings-keys.md`). Its first start copies them once from `keeper.db`, read-only, and never reads
-  `keeper.db` again. The proposal record stays `<data dir>/wire/proposals.jsonl`, beside it. The settings and the
+  sync keys (`docs/settings-keys.md`). Its first start in daemon mode copies them once from `keeper.db`, read-only,
+  and never reads `keeper.db` for them again. The proposal record stays `<data dir>/wire/proposals.jsonl`, beside it. The settings and the
   proposal list are operations of module `wire` (`wire.settings`, `wire.settings_set`, `wire.proposals`,
   `wire.proposal_decide`) that only keeper's own window may call: every door answers `NOT_FOUND`, the bytes of an
   unknown operation, and `describe` lists none of them.
@@ -104,7 +105,8 @@ first start, whatever the mode) and exits `3` while it is `embedded`, so in this
   `describe` with `"hosted": "shell"`. With no window attached, such an operation answers `UNAVAILABLE` "keeper's
   window is not open" (`window_closed`; `keeper-cli` exits `1`) after every rule of the dispatcher and before the
   domain is looked up. With a window attached, `keeperd` runs every rule first and the window only executes, as the
-  caller (`cli` or `mcp`) the call came with. `open_window` with no window answers `UNAVAILABLE` (`window_unstarted`):
+  caller (`cli` or `mcp`) the call came with. `open_window` answers only `{"window":"focused"}`, never what the window said, and with no window
+  `UNAVAILABLE` (`window_unstarted`):
   this build does not start one.
 - **Ready and stores**: `RUST_LOG=info keeperd` logs `daemon.ready` (`listener`, `state`, `doors`, `socket`) and
   `daemon.stores` (the stores it owns: `wire/state.db`, `wire/proposals.jsonl`) on stderr.

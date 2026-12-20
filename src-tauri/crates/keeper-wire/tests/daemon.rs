@@ -49,14 +49,19 @@ struct Daemon {
 
 impl Daemon {
     fn start(limits: keeper_wire::Limits) -> Self {
+        Self::start_with(limits, Hooks::default())
+    }
+
+    fn start_with(limits: keeper_wire::Limits, hooks: Hooks) -> Self {
         let dir = data_dir();
         let lock = Arc::new(DataLock::acquire(dir.path(), "keeperd test").unwrap());
         let launcher = Arc::new(TestLauncher::default());
         let server = Server::start_daemon(
             Arc::clone(&lock),
             Arc::clone(&launcher) as Arc<dyn Launcher>,
+            None,
             limits,
-            Hooks::default(),
+            hooks,
         )
         .unwrap();
         Self {
@@ -330,4 +335,242 @@ async fn the_drain_bounds_a_command_by_its_deadline() {
         .unwrap();
     assert!(!daemon.socket().exists());
     daemon.fixture.gate.open();
+}
+
+/// A fixture dispatcher whose `watch` of an input `{"gated": true}` stops
+/// on the reader, after the drain check and before the stream is entered,
+/// until the test lets it go, and then answers a stream that never yields
+/// and counts its drop.
+struct Gated {
+    inner: FixtureDispatch,
+    reached: std::sync::mpsc::Sender<()>,
+    go: Mutex<std::sync::mpsc::Receiver<()>>,
+    dropped: Arc<AtomicUsize>,
+}
+
+/// A stream that never yields; its drop is counted.
+struct Pending(Arc<AtomicUsize>);
+
+impl futures_core::Stream for Pending {
+    type Item = Reply;
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Reply>> {
+        std::task::Poll::Pending
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Dispatch for Gated {
+    fn app_version(&self) -> String {
+        self.inner.app_version()
+    }
+    fn catalogue_digest(&self) -> String {
+        self.inner.catalogue_digest()
+    }
+    fn kind(
+        &self,
+        door: keeper_runtime_api::Door,
+        operation: &str,
+    ) -> Option<keeper_runtime_api::Kind> {
+        self.inner.kind(door, operation)
+    }
+    fn call(
+        &self,
+        door: keeper_runtime_api::Door,
+        call_id: &str,
+        operation: &str,
+        input: Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Reply> + Send>> {
+        self.inner.call(door, call_id, operation, input)
+    }
+    fn watch(
+        &self,
+        door: keeper_runtime_api::Door,
+        operation: &str,
+        input: Value,
+    ) -> keeper_wire::Stream {
+        if input["gated"] == true {
+            self.reached.send(()).unwrap();
+            self.go.lock().unwrap().recv().unwrap();
+            return Box::pin(Pending(Arc::clone(&self.dropped)));
+        }
+        self.inner.watch(door, operation, input)
+    }
+    fn describe(
+        &self,
+        door: keeper_runtime_api::Door,
+        detail: keeper_wire_api::Detail,
+    ) -> Vec<keeper_wire_api::OperationEntry> {
+        self.inner.describe(door, detail)
+    }
+}
+
+struct GatedDaemon {
+    daemon: Daemon,
+    at_gate: Option<std::sync::mpsc::Receiver<()>>,
+    go: std::sync::mpsc::Sender<()>,
+    dropped: Arc<AtomicUsize>,
+}
+
+fn gated_daemon() -> GatedDaemon {
+    let daemon = Daemon::start(limits());
+    let (reached, at_gate) = std::sync::mpsc::channel();
+    let (go, gone) = std::sync::mpsc::channel();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    daemon.server().serve_catalogue(Arc::new(Gated {
+        inner: FixtureDispatch(Arc::clone(&daemon.fixture)),
+        reached,
+        go: Mutex::new(gone),
+        dropped: Arc::clone(&dropped),
+    }));
+    GatedDaemon {
+        daemon,
+        at_gate: Some(at_gate),
+        go,
+        dropped,
+    }
+}
+
+impl GatedDaemon {
+    /// Send a gated `watch` and wait until the reader stopped in it.
+    async fn gated_watch(&mut self, raw: &mut Raw) -> String {
+        let late = id();
+        raw.watch(&late, "fx.stream_held", json!({"gated": true}))
+            .await;
+        let at_gate = self.at_gate.take().unwrap();
+        let at_gate = tokio::task::spawn_blocking(move || {
+            at_gate.recv().unwrap();
+            at_gate
+        })
+        .await
+        .unwrap();
+        self.at_gate = Some(at_gate);
+        late
+    }
+}
+
+/// Review MED 1 (a): a stream whose frame passed the drain check before
+/// the drain began, and is entered once the drain closed the connection, is
+/// never spawned there: its handler is dropped unpolled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_entered_after_the_connection_ended_is_dropped() {
+    let mut gated = gated_daemon();
+    let (mut raw, _) = gated.daemon.connect().await;
+    let first = id();
+    raw.watch(&first, "fx.stream_held", json!({})).await;
+    assert_eq!(raw.frame().await.unwrap()["type"], "event");
+    let _late = gated.gated_watch(&mut raw).await;
+    let drain = tokio::spawn(gated.daemon.server.take().unwrap().drain());
+    // The drain ended the first stream; nothing else was in flight, so the
+    // connection closed.
+    let frames = raw.until_closed().await;
+    assert_eq!(frames[0]["error"]["reason"], "stopping", "{frames:?}");
+    assert_eq!(frames.last().unwrap()["type"], "close", "{frames:?}");
+    gated.go.send(()).unwrap();
+    let dropped = Arc::clone(&gated.dropped);
+    assert!(
+        eventually(Duration::from_secs(5), || dropped.load(Ordering::SeqCst)
+            == 1)
+        .await,
+        "the late stream's handler is dropped"
+    );
+    tokio::time::timeout(Duration::from_secs(5), drain)
+        .await
+        .expect("the drain ends")
+        .unwrap();
+}
+
+/// Review MED 1 (a): entered while the connection drains (a command still
+/// in flight), the late stream is answered `stopping` and dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_entered_while_draining_is_refused_stopping() {
+    let mut gated = gated_daemon();
+    let (mut raw, _) = gated.daemon.connect().await;
+    let first = id();
+    raw.watch(&first, "fx.stream_held", json!({})).await;
+    assert_eq!(raw.frame().await.unwrap()["type"], "event");
+    let command = id();
+    raw.call(&command, "fx.cmd", json!({})).await;
+    let fixture = Arc::clone(&gated.daemon.fixture);
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            fixture.counts.commands_started.load(Ordering::SeqCst) == 1
+        })
+        .await
+    );
+    let late = gated.gated_watch(&mut raw).await;
+    let drain = tokio::spawn(gated.daemon.server.take().unwrap().drain());
+    let end = raw.terminal(&first, &mut Vec::new()).await;
+    assert_eq!(end["error"]["reason"], "stopping", "{end}");
+    gated.go.send(()).unwrap();
+    let refused = raw.terminal(&late, &mut Vec::new()).await;
+    assert_eq!(refused["type"], "end", "{refused}");
+    assert_eq!(refused["error"]["reason"], "stopping", "{refused}");
+    let dropped = Arc::clone(&gated.dropped);
+    assert!(
+        eventually(Duration::from_secs(5), || dropped.load(Ordering::SeqCst)
+            == 1)
+        .await,
+        "the late stream's handler is dropped"
+    );
+    fixture.gate.open();
+    let answered = raw.terminal(&command, &mut Vec::new()).await;
+    assert!(answered.get("output").is_some(), "{answered}");
+    tokio::time::timeout(Duration::from_secs(5), drain)
+        .await
+        .expect("the drain ends")
+        .unwrap();
+}
+
+/// Review MED 1 (b): a drain that decides a stream between its entry and
+/// the attachment of its task aborts that task: the handler is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_decided_before_its_task_is_attached_is_aborted() {
+    let (reached, at_hook) = std::sync::mpsc::channel::<()>();
+    let (go, gone) = std::sync::mpsc::channel::<()>();
+    let reached = Mutex::new(reached);
+    let gone = Mutex::new(gone);
+    let hooks = Hooks {
+        // Off the worker, so the stream's task (spawned on it) still runs.
+        before_attach: Some(Arc::new(move || {
+            tokio::task::block_in_place(|| {
+                reached.lock().unwrap().send(()).unwrap();
+                gone.lock().unwrap().recv().unwrap();
+            });
+        })),
+        ..Hooks::default()
+    };
+    let mut daemon = Daemon::start_with(limits(), hooks);
+    daemon.server().serve_catalogue(daemon.catalogue());
+    let (mut raw, _) = daemon.connect().await;
+    let stream = id();
+    raw.watch(&stream, "fx.stream_held", json!({})).await;
+    tokio::task::spawn_blocking(move || at_hook.recv().unwrap())
+        .await
+        .unwrap();
+    // The task runs before it is attached: its first event, then it waits.
+    assert_eq!(raw.frame().await.unwrap()["type"], "event");
+    let drain = tokio::spawn(daemon.server.take().unwrap().drain());
+    let end = raw.terminal(&stream, &mut Vec::new()).await;
+    assert_eq!(end["error"]["reason"], "stopping", "{end}");
+    go.send(()).unwrap();
+    let fixture = Arc::clone(&daemon.fixture);
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            fixture.counts.drops.load(Ordering::SeqCst) == 1
+        })
+        .await,
+        "the unattached task is aborted"
+    );
+    tokio::time::timeout(Duration::from_secs(5), drain)
+        .await
+        .expect("the drain ends")
+        .unwrap();
 }

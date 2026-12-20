@@ -41,6 +41,9 @@ pub const KEYS: [&str; 9] = [
 pub const MIGRATED: &str = "migrated";
 /// The app's settings store, read once by the migration.
 const KEEPER_DB: &str = "keeper.db";
+/// How long a read of `keeper.db` waits on the app's write lock
+/// (keeper-core's `registry::BUSY_TIMEOUT`).
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Why the store did not open, or a read or write failed.
 #[derive(Debug)]
@@ -76,32 +79,41 @@ pub struct StateStore {
 
 impl StateStore {
     /// Holding `lock`: make `wire/` (0700), create `wire/state.db` (0600)
-    /// when absent, bring its tables up, and run the one-time migration from
-    /// `keeper.db` when its marker is absent.
+    /// when absent and narrow an existing one to 0600 — never through a
+    /// symbolic link — bring its tables up, and run the one-time migration
+    /// from `keeper.db` when its marker is absent.
     pub fn open(lock: &DataLock) -> Result<Self, StateError> {
         let data_dir = lock.data_dir();
         keeper_wire_api::place::prepare_wire_dir(data_dir).map_err(StateError::Place)?;
         let path = data_dir.join(STATE_DB);
         {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            std::fs::OpenOptions::new()
+            use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+            let io = |error| StateError::Io {
+                path: path.clone(),
+                error,
+            };
+            let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
                 .truncate(false)
                 .mode(0o600)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
                 .open(&path)
-                .map_err(|error| StateError::Io {
-                    path: path.clone(),
-                    error,
-                })?;
+                .map_err(io)?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(io)?;
         }
         store::opened(STATE_DB);
         let sqlite = |error| StateError::Sqlite {
             path: path.clone(),
             error,
         };
-        let conn = Connection::open(&path).map_err(sqlite)?;
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(sqlite)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);",
@@ -142,7 +154,7 @@ impl StateStore {
         if self.migrated()? {
             return Ok(());
         }
-        let copied = read_keeper_db(data_dir)?;
+        let copied = read_keeper_db(data_dir, &KEYS)?;
         let mut conn = self.lock();
         let tx = conn.transaction().map_err(|error| self.sqlite(error))?;
         for (key, value) in &copied {
@@ -250,9 +262,29 @@ impl StateStore {
     }
 }
 
-/// [`KEYS`]' values in `<data_dir>/keeper.db`'s `settings` table, opened
+/// `daemon.mode` before anything is created (KD/AD-1): `None` when
+/// `wire/state.db` exists (the store holds it; open it to read it), else
+/// what `keeper.db` says, read-only, `embedded` when it says nothing. A
+/// refused `embedded` start so creates nothing and leaves the one-time
+/// migration for the first start in daemon mode.
+pub fn mode_before_state(lock: &DataLock) -> Result<Option<DaemonMode>, StateError> {
+    let data_dir = lock.data_dir();
+    if std::fs::symlink_metadata(data_dir.join(STATE_DB)).is_ok() {
+        return Ok(None);
+    }
+    let mode = read_keeper_db(data_dir, &["daemon.mode"])?
+        .into_iter()
+        .find_map(|(_, value)| DaemonMode::parse(value.trim()))
+        .unwrap_or(DaemonMode::Embedded);
+    Ok(Some(mode))
+}
+
+/// `keys`' values in `<data_dir>/keeper.db`'s `settings` table, opened
 /// read-only; nothing when the file does not exist or holds no such table.
-fn read_keeper_db(data_dir: &Path) -> Result<Vec<(&'static str, String)>, StateError> {
+fn read_keeper_db(
+    data_dir: &Path,
+    keys: &[&'static str],
+) -> Result<Vec<(&'static str, String)>, StateError> {
     let path = data_dir.join(KEEPER_DB);
     if !path.is_file() {
         return Ok(Vec::new());
@@ -267,6 +299,9 @@ fn read_keeper_db(data_dir: &Path) -> Result<Vec<(&'static str, String)>, StateE
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(sqlite)?;
+    // Wait on the app's briefly-held write lock, as keeper-core's own
+    // read-only reader does.
+    conn.busy_timeout(BUSY_TIMEOUT).map_err(sqlite)?;
     let table: Option<String> = conn
         .query_row(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'settings'",
@@ -279,7 +314,7 @@ fn read_keeper_db(data_dir: &Path) -> Result<Vec<(&'static str, String)>, StateE
         return Ok(Vec::new());
     }
     let mut copied = Vec::new();
-    for key in KEYS {
+    for &key in keys {
         let value: Option<String> = conn
             .query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
                 row.get(0)

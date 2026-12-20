@@ -208,7 +208,10 @@ impl WireHost for DaemonHost {
 }
 
 /// `open_window` on `keeperd`'s listener: the attached shell focuses its
-/// window; with none, `window_unstarted` (D2.3 starts one).
+/// window; with none, `window_unstarted` (D2.3 starts one). Any process
+/// running as the person may send it while the wire is off, so it answers
+/// one fixed acknowledgement and never what the shell said (KD/AD-17: the
+/// launcher frame carries no data).
 struct DaemonLauncher {
     link: ShellLink,
     version: String,
@@ -225,7 +228,8 @@ impl Launcher for DaemonLauncher {
             if !shell.attached() {
                 return Err(window_unstarted());
             }
-            shell.open_window(link).await
+            shell.open_window(link).await?;
+            Ok(serde_json::json!({"window": "focused"}))
         })
     }
 }
@@ -275,8 +279,10 @@ pub struct Headless {
 }
 
 impl Headless {
-    /// Holding `lock`: open `wire/state.db` (the one-time migration first),
-    /// refuse `embedded`, compose, bind `wire.sock` under
+    /// Holding `lock`: refuse `embedded` before anything is created (with
+    /// no `wire/state.db`, `daemon.mode` is read from `keeper.db`
+    /// read-only), open `wire/state.db` (the one-time migration first),
+    /// refuse `embedded` again as it says, compose, bind `wire.sock` under
     /// [`keeper_runtime_api::Listener::Daemon`], follow the switch, and log
     /// `daemon.ready` and `daemon.stores`. Must run inside a tokio runtime.
     pub fn start(lock: Arc<DataLock>, build: String) -> Result<Self, HeadlessError> {
@@ -291,6 +297,12 @@ impl Headless {
         limits: Limits,
     ) -> Result<Self, HeadlessError> {
         let data_dir = lock.data_dir().to_path_buf();
+        // A refused start creates nothing and leaves the one-time migration
+        // to the first start in daemon mode.
+        let before = crate::state::mode_before_state(&lock).map_err(HeadlessError::State)?;
+        if before.is_some_and(|mode| mode != DaemonMode::Daemon) {
+            return Err(HeadlessError::Embedded);
+        }
         let store = Arc::new(StateStore::open(&lock).map_err(HeadlessError::State)?);
         if store.daemon_mode() != DaemonMode::Daemon {
             return Err(HeadlessError::Embedded);
@@ -313,14 +325,19 @@ impl Headless {
             link: link.clone(),
             version,
         });
-        let server = Server::start_daemon(Arc::clone(&lock), launcher, limits, Hooks::default())
-            .map_err(HeadlessError::Serve)?;
-        // The first read of the switch before the ready line, so it says the
-        // state the socket is in.
+        // The first read of the switch before the socket is bound: its first
+        // connection meets the state the setting says, and so does the
+        // ready line.
         let catalogue = Arc::new(wire.clone()) as Arc<dyn Dispatch>;
-        if store.switched_on() {
-            server.serve_catalogue(Arc::clone(&catalogue));
-        }
+        let initial = store.switched_on().then(|| Arc::clone(&catalogue));
+        let server = Server::start_daemon(
+            Arc::clone(&lock),
+            launcher,
+            initial,
+            limits,
+            Hooks::default(),
+        )
+        .map_err(HeadlessError::Serve)?;
         let (quit, watching) = watch::channel(false);
         let on_store = Arc::clone(&store);
         let follow = tokio::spawn(keeper_wire::follow_switch_daemon(

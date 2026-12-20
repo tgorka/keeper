@@ -53,6 +53,8 @@ keeper-sessions-api = { path = "../keeper-sessions-api", features = ["catalogue"
 keeper-a2ui-api = { path = "../keeper-a2ui-api", features = ["catalogue"] }
 futures-core = { workspace = true }
 rusqlite = { workspace = true }
+# `wire/state.db` is opened `O_NOFOLLOW`, as the data directory's lock is.
+rustix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 ulid = { workspace = true }

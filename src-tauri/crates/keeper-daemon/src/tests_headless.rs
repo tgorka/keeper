@@ -91,23 +91,29 @@ fn target() -> Value {
     json!({"target": {"server": SERVER, "domain": DOMAIN}})
 }
 
-/// What the double does with a call.
-#[derive(Clone, Copy)]
+/// What the double does with a frame.
+#[derive(Clone)]
 enum Answer {
-    /// At once.
+    /// At once: a call's `reply` (or a stream's one event) echoing what it
+    /// saw.
     Now,
-    /// After this long.
+    /// The same, after this long.
     After(Duration),
     /// Never.
     Hold,
+    /// This `output` (a call's reply, or a stream's one event).
+    Output(Value),
+    /// This wire error: a call's `reply`, or a stream's `end`.
+    Error(Value),
 }
 
 /// A test double of keeper's window on the shell channel: it answers
-/// `hello` with its report, records every frame it is sent, answers each
-/// call with what it saw, follows a stream with one event, and hangs up on
-/// demand.
+/// `hello` with its report, records every frame it is sent (`cancel`
+/// included), answers each frame as `answer` says, sends what a test pushes
+/// (a `domains` update), and hangs up on demand.
 struct Double {
     seen: Arc<Mutex<Vec<Value>>>,
+    out: mpsc::UnboundedSender<Value>,
     hang_up: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -115,6 +121,28 @@ struct Double {
 impl Double {
     fn seen(&self) -> Vec<Value> {
         self.seen.lock().unwrap().clone()
+    }
+
+    /// The `call_id` keeperd gave the first frame for `operation`.
+    fn call_id_of(&self, operation: &str) -> String {
+        self.seen()
+            .iter()
+            .find(|f| f["operation"] == operation)
+            .and_then(|f| f["call_id"].as_str())
+            .unwrap_or_else(|| panic!("no frame for {operation}"))
+            .to_owned()
+    }
+
+    /// Whether keeperd sent `cancel` for `call_id`.
+    fn cancelled(&self, call_id: &str) -> bool {
+        self.seen()
+            .iter()
+            .any(|f| f["type"] == "cancel" && f["call_id"] == call_id)
+    }
+
+    /// Send `frame` to keeperd, as the shell.
+    fn push(&self, frame: Value) {
+        self.out.send(frame).unwrap();
     }
 
     async fn hang_up(mut self) {
@@ -132,16 +160,17 @@ fn report(modules: &[&str]) -> Value {
 }
 
 /// Attach a double hosting `modules` to `headless`; `answer` decides how it
-/// answers a call by its operation.
-async fn attach(headless: &Headless, modules: &[&str], answer: fn(&str) -> Answer) -> Double {
+/// answers each `call`, `watch` and `open_window` frame.
+async fn attach(headless: &Headless, modules: &[&str], answer: fn(&Value) -> Answer) -> Double {
     let (ours, theirs) = UnixStream::pair().expect("a socket pair");
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (hang_up, hung) = oneshot::channel::<()>();
     let attach_report = report(modules);
     let recorded = Arc::clone(&seen);
+    let (out, mut queue) = mpsc::unbounded_channel::<Value>();
+    let pushed = out.clone();
     let task = tokio::spawn(async move {
         let (read, mut write) = ours.into_split();
-        let (out, mut queue) = mpsc::unbounded_channel::<Value>();
         let writer = tokio::spawn(async move {
             while let Some(frame) = queue.recv().await {
                 let mut bytes = serde_json::to_vec(&frame).unwrap();
@@ -167,34 +196,39 @@ async fn attach(headless: &Headless, modules: &[&str], answer: fn(&str) -> Answe
             let frame: Value = serde_json::from_str(&line).unwrap();
             recorded.lock().unwrap().push(frame.clone());
             let call_id = frame["call_id"].clone();
-            let output = json!({"ran": frame["operation"], "caller": frame["caller"],
-                                "door": frame["door"], "input": frame["input"]});
-            match frame["type"].as_str() {
-                Some("call") => {
-                    let reply = json!({"type": "reply", "call_id": call_id, "output": output});
-                    match answer(frame["operation"].as_str().unwrap_or_default()) {
-                        Answer::Now => out.send(reply).unwrap(),
-                        Answer::After(wait) => {
-                            let out = out.clone();
-                            tokio::spawn(async move {
-                                tokio::time::sleep(wait).await;
-                                let _ = out.send(reply);
-                            });
-                        }
-                        Answer::Hold => {}
-                    }
+            let echo = json!({"ran": frame["operation"], "caller": frame["caller"],
+                              "door": frame["door"], "input": frame["input"]});
+            let kind = frame["type"].as_str().unwrap_or_default().to_owned();
+            if !matches!(kind.as_str(), "call" | "watch" | "open_window") {
+                continue;
+            }
+            let ok = |output: Value| match kind.as_str() {
+                "watch" => json!({"type": "event", "call_id": call_id, "seq": 1,
+                                  "output": output}),
+                _ => json!({"type": "reply", "call_id": call_id, "output": output}),
+            };
+            let failed = |error: Value| match kind.as_str() {
+                "watch" => json!({"type": "end", "call_id": call_id, "error": error}),
+                _ => json!({"type": "reply", "call_id": call_id, "error": error}),
+            };
+            let echo = if kind == "open_window" {
+                json!({"window": "focused", "link": frame["link"], "shell": "said more"})
+            } else {
+                echo
+            };
+            match answer(&frame) {
+                Answer::Now => out.send(ok(echo)).unwrap(),
+                Answer::Output(output) => out.send(ok(output)).unwrap(),
+                Answer::Error(error) => out.send(failed(error)).unwrap(),
+                Answer::After(wait) => {
+                    let out = out.clone();
+                    let reply = ok(echo);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(wait).await;
+                        let _ = out.send(reply);
+                    });
                 }
-                Some("watch") => {
-                    out.send(json!({"type": "event", "call_id": call_id, "seq": 1,
-                                    "output": output}))
-                        .unwrap();
-                }
-                Some("open_window") => {
-                    out.send(json!({"type": "reply", "call_id": call_id,
-                                    "output": {"window": "focused", "link": frame["link"]}}))
-                        .unwrap();
-                }
-                _ => {}
+                Answer::Hold => {}
             }
         }
         drop(out);
@@ -206,12 +240,13 @@ async fn attach(headless: &Headless, modules: &[&str], answer: fn(&str) -> Answe
         .expect("the double attaches");
     Double {
         seen,
+        out: pushed,
         hang_up: Some(hang_up),
         task,
     }
 }
 
-fn now(_: &str) -> Answer {
+fn now(_: &Value) -> Answer {
     Answer::Now
 }
 
@@ -325,14 +360,56 @@ fn no_keeper_db_leaves_an_empty_store_and_creates_none() {
     assert!(!store.switched_on() || keeper_wire::debug_override());
 }
 
-/// E02-REQ-05: `embedded` (the default) refuses to start.
+/// E02-REQ-05: `embedded` (the default) refuses to start, and creates
+/// nothing: no `wire/`, no `state.db`, no migration marker. A later start
+/// with `daemon.mode=daemon` in `keeper.db` migrates then.
 #[tokio::test]
-async fn embedded_mode_refuses_to_start() {
+async fn embedded_mode_refuses_to_start_and_creates_nothing() {
     let dir = private_dir();
+    keeper_db(dir.path(), &[("wire.enabled", "1")]);
     let refused = Headless::start(lock(dir.path()), "test".into()).err();
     assert!(matches!(refused, Some(crate::HeadlessError::Embedded)));
-    assert!(!dir.path().join("wire").join("wire.sock").exists());
+    assert!(!dir.path().join("wire").exists(), "no wire/ is created");
     DataLock::acquire(dir.path(), "after").expect("the lock is free again");
+
+    let conn = rusqlite::Connection::open(dir.path().join("keeper.db")).unwrap();
+    conn.execute(
+        "INSERT INTO settings(key, value) VALUES ('daemon.mode', 'daemon')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let headless = Headless::start(lock(dir.path()), "test".into()).expect("daemon mode starts");
+    let (settings, meta) = state_rows(dir.path());
+    assert_eq!(meta, vec![MIGRATED.to_owned()]);
+    assert!(settings.contains(&("wire.enabled".to_owned(), "1".to_owned())));
+    assert!(settings.contains(&("daemon.mode".to_owned(), "daemon".to_owned())));
+    drop(headless.stop().await);
+}
+
+/// Review LOW 4: an existing `wire/state.db` is narrowed to 0600; a
+/// symbolic link in its place is refused, and its target is untouched.
+#[test]
+fn the_state_store_is_narrowed_and_never_followed() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = private_dir();
+    let lock = lock(dir.path());
+    drop(StateStore::open(&lock).unwrap());
+    let path = dir.path().join(STATE_DB);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    drop(StateStore::open(&lock).unwrap());
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    let elsewhere = dir.path().join("elsewhere.db");
+    std::fs::write(&elsewhere, b"").unwrap();
+    std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+    assert!(StateStore::open(&lock).is_err(), "a symlink is refused");
+    let mode = std::fs::metadata(&elsewhere).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o644, "its target is untouched");
+    assert_eq!(std::fs::read(&elsewhere).unwrap(), b"");
 }
 
 /// E02-REQ-30: the settings operations round-trip through `state.db` for
@@ -425,6 +502,9 @@ async fn the_settings_operations_are_local_only() {
 async fn a_shell_hosted_operation_answers_window_closed_with_no_shell() {
     let (dir, headless) = start(&[("wire.enabled", "1"), ("wire.domains", &listed())]);
     let wire = client(dir.path()).await;
+    // Review LOW 5: switched on at the start, the first connection already
+    // meets the catalogue.
+    assert!(wire.server_hello().state.is_none());
     for d in [Door::Cli, Door::Mcp] {
         let closed = wire
             .call("sessions.list", target(), door(d))
@@ -539,7 +619,8 @@ async fn an_attached_shell_runs_what_the_steps_let_through() {
         .open_window(Some("keeper://view/journey".into()))
         .await
         .unwrap();
-    assert_eq!(opened["window"], "focused");
+    // A fixed acknowledgement, never what the shell said (KD/AD-17).
+    assert_eq!(opened, json!({"window": "focused"}));
     double.hang_up().await;
     drop(headless.stop().await);
 }
@@ -550,7 +631,14 @@ async fn an_attached_shell_runs_what_the_steps_let_through() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hang_up_ends_what_was_in_flight_window_closed() {
     let (dir, headless) = start(&[("wire.enabled", "1"), ("wire.domains", &listed())]);
-    let double = attach(&headless, &shell_modules(), |_| Answer::Hold).await;
+    let double = attach(&headless, &shell_modules(), |frame| {
+        if frame["type"] == "watch" {
+            Answer::Now
+        } else {
+            Answer::Hold
+        }
+    })
+    .await;
     let wire = Arc::new(client(dir.path()).await);
     let mut follow = wire
         .watch("sessions.follow", target(), door(Door::Cli))
@@ -607,8 +695,8 @@ async fn the_stop_ends_streams_and_finishes_a_slow_command() {
         ("wire.domains", &listed()),
         ("wire.writes", "apply"),
     ]);
-    let double = attach(&headless, &shell_modules(), |op| {
-        if op == "sessions.send" {
+    let double = attach(&headless, &shell_modules(), |frame| {
+        if frame["operation"] == "sessions.send" {
             Answer::After(Duration::from_millis(500))
         } else {
             Answer::Now
@@ -903,4 +991,265 @@ fn every_daemon_store_belongs_to_a_daemon_hosted_module() {
             .any(|s| s.path == allowance.store && s.owner == Owner::Daemon));
         assert!(allowance.why.contains("D2.3"));
     }
+}
+
+/// Review MED 2: an attach whose shell never answers, cancelled, leaves the
+/// link free for the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_attach_does_not_wedge_the_next() {
+    let (_dir, headless) = start(&[]);
+    let (_silent, theirs) = UnixStream::pair().unwrap();
+    let cancelled =
+        tokio::time::timeout(Duration::from_millis(100), headless.attach_shell(theirs)).await;
+    assert!(
+        cancelled.is_err(),
+        "the silent shell's attach was still waiting"
+    );
+    let double = attach(&headless, &["sessions"], now).await;
+    assert!(headless.link().attached());
+    double.hang_up().await;
+    drop(headless.stop().await);
+}
+
+/// The graph's answer to a proposal, as `record_proposal` reads it.
+fn proposed(frame: &Value) -> Answer {
+    if frame["operation"] == "graph.propose" {
+        return Answer::Output(json!({"ok": true, "outcome": {"outcome": "proposed",
+            "detail": {"proposal_id": "p1", "proposal_revision": "r1",
+                       "proposal_digest": "d1"}}}));
+    }
+    Answer::Now
+}
+
+/// Review MED 3 (1): under `propose`, a write through the MCP door becomes
+/// its proposal form in keeperd (`to_proposal`, then `wire_fix` with the
+/// person from the shell's report); the shell runs the proposal operation;
+/// keeperd records it in the ledger and counts it open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_proxied_write_becomes_a_recorded_proposal() {
+    let (dir, headless) = start(&[
+        ("wire.enabled", "1"),
+        ("wire.domains", &listed()),
+        ("wire.writes", "propose"),
+    ]);
+    let double = attach(&headless, &shell_modules(), proposed).await;
+    let wire = client(dir.path()).await;
+    let mut input = target();
+    input["ops"] = json!([{"op": "create_node", "id": "01JF0000000000000000000005",
+                           "kind": "Concept", "title": "T", "description": null,
+                           "properties": {}}]);
+    let answer = wire
+        .call("graph.apply", input, door(Door::Mcp))
+        .await
+        .expect("a proposal");
+    assert_eq!(answer["outcome"]["outcome"], "proposed", "{answer}");
+    let frames = double.seen();
+    assert!(
+        frames.iter().all(|f| f["operation"] != "graph.apply"),
+        "{frames:?}"
+    );
+    let sent = frames
+        .iter()
+        .find(|f| f["operation"] == "graph.propose")
+        .expect("the proposal operation reached the shell");
+    assert_eq!(sent["caller"], "wire");
+    assert_eq!(sent["door"], "mcp");
+    let fixed = &sent["input"];
+    assert_eq!(fixed["reviewers"], json!(["ana"]), "{fixed}");
+    assert!(fixed["base_revision"].is_null(), "{fixed}");
+    assert!(fixed["expires_at_ms"].as_u64().is_some(), "{fixed}");
+    assert_eq!(
+        fixed["proposal_id"].as_str().map(str::len),
+        Some(26),
+        "{fixed}"
+    );
+    assert_eq!(fixed["change"]["ops"][0]["op"], "create_node", "{fixed}");
+
+    let ledger = keeper_graph::wire_host::read_record(dir.path());
+    assert_eq!(ledger.len(), 1, "{ledger:?}");
+    assert_eq!(ledger[0].proposal_id, "p1");
+    assert_eq!(ledger[0].revision, "r1");
+    assert_eq!(ledger[0].door, "mcp");
+    assert_eq!(ledger[0].domain, DOMAIN);
+    let host = crate::headless::DaemonHost::new(
+        Arc::clone(headless.store()),
+        headless.link().clone(),
+        dir.path().to_path_buf(),
+    );
+    use keeper_runtime_api::WireHost as _;
+    let open = host.open_proposals(host.now_ms());
+    assert_eq!(open.count, 1);
+    assert!(open.bytes > 0);
+    double.hang_up().await;
+    drop(headless.stop().await);
+}
+
+/// The double's errors, by what the frame asks.
+fn failing(frame: &Value) -> Answer {
+    match frame["input"]["case"].as_str() {
+        Some("refused") => Answer::Error(json!({"code": "REFUSED",
+            "message": "the shell's own words", "retryable": false,
+            "reason": "writes_refused"})),
+        Some("invalid") => Answer::Error(json!({"code": "INVALID_ARGUMENT",
+            "message": "the shell's own words", "retryable": false, "field": "/limit"})),
+        Some("projection") => Answer::Error(json!({"code": "UNAVAILABLE",
+            "message": "the shell's own words", "retryable": true,
+            "reason": "projection_unavailable"})),
+        _ if frame["type"] == "open_window" => Answer::Error(json!({"code": "INTERNAL",
+            "message": "the shell's own words", "retryable": false})),
+        _ => Answer::Now,
+    }
+}
+
+/// Review MED 3 (2): the shell's errors reach a wire caller as keeperd's
+/// own wire answers them: the code, the fixed sentence, the reason and the
+/// field; never the shell's words. A refused `open_window` is
+/// `window_closed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_shells_errors_come_back_as_keepers_own() {
+    let (dir, headless) = start(&[("wire.enabled", "1"), ("wire.domains", &listed())]);
+    let double = attach(&headless, &shell_modules(), failing).await;
+    let wire = client(dir.path()).await;
+    let with = |case: &str| {
+        let mut input = target();
+        input["case"] = json!(case);
+        input
+    };
+    let refused = wire
+        .call("sessions.list", with("refused"), door(Door::Cli))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, Code::Refused);
+    assert_eq!(refused.reason.as_deref(), Some("writes_refused"));
+    assert_eq!(
+        refused.message,
+        "this device's wire does not accept changes"
+    );
+    let invalid = wire
+        .call("sessions.list", with("invalid"), door(Door::Mcp))
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.code, Code::InvalidArgument);
+    assert_eq!(invalid.field.as_deref(), Some("/limit"));
+    assert_eq!(invalid.message, "the input or the frame is not valid");
+    let mut follow = wire
+        .watch("sessions.follow", with("projection"), door(Door::Cli))
+        .await;
+    let ended = follow.next().await.expect("an end").unwrap_err();
+    assert_eq!(ended.code, Code::Unavailable);
+    assert_eq!(ended.reason.as_deref(), Some("projection_unavailable"));
+    assert_eq!(
+        ended.message,
+        "the graph's projection is not available here"
+    );
+    let closed = wire.open_window(None).await.unwrap_err();
+    assert_eq!(closed.reason.as_deref(), Some("window_closed"));
+    double.hang_up().await;
+    drop(headless.stop().await);
+}
+
+/// Review MED 3 (3): a wire query or stream dropped by its caller, and a
+/// stream ended by keeperd's stop, each tell the shell `cancel` for the
+/// `call_id` it was given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_call_or_stream_cancels_in_the_shell() {
+    let (dir, headless) = start(&[("wire.enabled", "1"), ("wire.domains", &listed())]);
+    let double = attach(&headless, &shell_modules(), |frame| {
+        if frame["type"] == "watch" {
+            Answer::Now
+        } else {
+            Answer::Hold
+        }
+    })
+    .await;
+    let wire = client(dir.path()).await;
+    let gave_up = tokio::time::timeout(
+        Duration::from_millis(200),
+        wire.call("sessions.list", target(), door(Door::Cli)),
+    )
+    .await;
+    assert!(gave_up.is_err(), "the shell held the call");
+    let list = double.call_id_of("sessions.list");
+    assert!(
+        eventually(Duration::from_secs(5), || double.cancelled(&list)).await,
+        "the shell is told cancel for {list}"
+    );
+
+    let mut follow = wire
+        .watch("sessions.follow", target(), door(Door::Cli))
+        .await;
+    follow.next().await.expect("an event").expect("ok");
+    drop(follow);
+    let followed = double.call_id_of("sessions.follow");
+    assert!(
+        eventually(Duration::from_secs(5), || double.cancelled(&followed)).await,
+        "the shell is told cancel for {followed}"
+    );
+
+    let mut stream = wire
+        .watch(
+            "sessions.follow",
+            json!({"target": {"server": SERVER, "domain": DOMAIN},
+                                          "again": true}),
+            door(Door::Mcp),
+        )
+        .await;
+    stream.next().await.expect("an event").expect("ok");
+    let second = double
+        .seen()
+        .iter()
+        .filter(|f| f["operation"] == "sessions.follow")
+        .nth(1)
+        .and_then(|f| f["call_id"].as_str())
+        .unwrap()
+        .to_owned();
+    let lock = headless.stop().await;
+    let end = stream.next().await.expect("an end").unwrap_err();
+    assert_eq!(end.reason.as_deref(), Some("stopping"));
+    assert!(
+        eventually(Duration::from_secs(5), || double.cancelled(&second)).await,
+        "the drain tells the shell cancel for {second}"
+    );
+    drop(lock);
+    double.hang_up().await;
+}
+
+/// Review MED 3 (4): a `domains` report that drops a stream's domain ends
+/// it with reach's `NOT_FOUND`; a `present` operation is refused while
+/// `wire.surfaces` is off, and relayed to the shell once it is on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_and_the_surfaces_switch_are_read_at_every_call() {
+    let (dir, headless) = start(&[("wire.enabled", "1"), ("wire.domains", &listed())]);
+    let double = attach(&headless, &shell_modules(), now).await;
+    let wire = client(dir.path()).await;
+    let mut follow = wire
+        .watch("sessions.follow", target(), door(Door::Cli))
+        .await;
+    follow.next().await.expect("an event").expect("ok");
+    double.push(json!({"type": "domains", "domains": []}));
+    let left = follow.next().await.expect("an end").unwrap_err();
+    assert_eq!(left.code, Code::NotFound);
+
+    let surface = json!({"surface_id": "s1_surface"});
+    let refused = wire
+        .call("a2ui.surface_upsert", surface.clone(), door(Door::Mcp))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, Code::Refused);
+    assert_eq!(refused.reason.as_deref(), Some("surfaces_refused"));
+    assert!(double
+        .seen()
+        .iter()
+        .all(|f| f["operation"] != "a2ui.surface_upsert"));
+    headless.store().set("wire.surfaces", "on").unwrap();
+    let drawn = wire
+        .call("a2ui.surface_upsert", surface.clone(), door(Door::Mcp))
+        .await
+        .expect("relayed");
+    assert_eq!(drawn["ran"], "a2ui.surface_upsert");
+    assert_eq!(drawn["caller"], "wire");
+    assert_eq!(drawn["door"], "mcp");
+    assert_eq!(drawn["input"], surface);
+    double.hang_up().await;
+    drop(headless.stop().await);
 }

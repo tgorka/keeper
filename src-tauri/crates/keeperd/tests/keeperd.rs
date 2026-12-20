@@ -319,8 +319,9 @@ fn a_held_lock_exits_3_naming_the_holder_and_opens_nothing() {
     drop(held);
 }
 
-/// E02-REQ-05: `daemon.mode` left `embedded`: exit 3 with the sentence, no
-/// socket, the lock free again.
+/// E02-REQ-05: `daemon.mode` left `embedded`: exit 3 with the sentence,
+/// and nothing created — no `wire/`, no `state.db`, no `keeper.db` — the
+/// lock free again.
 #[test]
 fn embedded_mode_exits_3() {
     let home = Home::new();
@@ -332,7 +333,7 @@ fn embedded_mode_exits_3() {
         "{:?}",
         keeperd.lines()
     );
-    assert!(!home.socket().exists());
+    assert!(!home.data().join("wire").exists(), "no wire/ is created");
     assert!(
         !home.data().join("keeper.db").exists(),
         "no keeper.db is created"
@@ -448,14 +449,18 @@ async fn sigterm_stops_cleanly_with_a_client_connected() {
     );
 }
 
-/// E02-REQ-29: the first start reads `keeper.db` once; a second start
-/// opens `wire/state.db` and never `keeper.db`.
+/// E02-REQ-29: the first start reads `keeper.db` for `daemon.mode`, then
+/// once more for the copy; a second start opens `wire/state.db` and never
+/// `keeper.db`.
 #[test]
 fn a_second_start_reads_no_keeper_db() {
     let home = Home::new();
     home.keeper_db(&[("daemon.mode", "daemon"), ("wire.enabled", "1")]);
     let mut first = Keeperd::start(&home);
-    assert_eq!(home.stores_opened(), ["wire/state.db", "keeper.db"]);
+    assert_eq!(
+        home.stores_opened(),
+        ["keeper.db", "wire/state.db", "keeper.db"]
+    );
     assert_eq!(first.terminate().code(), Some(0));
     std::fs::remove_file(home.store_log()).unwrap();
     let mut second = Keeperd::start(&home);

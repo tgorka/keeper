@@ -963,10 +963,23 @@ impl Reader {
         Next::Read
     }
 
-    /// Enter a call in flight; its task is attached by the caller.
-    fn enter(&self, call_id: &str, kind: Kind, place: Place) -> (u64, Arc<Place>) {
-        let place = Arc::new(place);
+    /// Enter a call in flight; its task is attached by the caller. `None`
+    /// when the connection drains or has ended: checked under the lock that
+    /// would insert the entry, so nothing is admitted after a drain began
+    /// (`begin_drain`) or the connection ended (`end`). A draining
+    /// connection answers the call `stopping`; an ended one says nothing.
+    fn enter(&self, call_id: &str, kind: Kind, place: Place) -> Option<(u64, Arc<Place>)> {
         let mut state = self.conn.lock();
+        if state.closed {
+            return None;
+        }
+        if state.draining {
+            drop(state);
+            let stopping = WireError::fixed(Code::Unavailable, "stopping");
+            self.conn.refuse(&terminal(kind, call_id, stopping));
+            return None;
+        }
+        let place = Arc::new(place);
         state.generation += 1;
         let generation = state.generation;
         state.in_flight.insert(
@@ -984,22 +997,27 @@ impl Reader {
         drop(state);
         // A drain waiting for the connection to be idle looks again.
         self.conn.idle_wake.notify_waiters();
-        (generation, place)
+        Some((generation, place))
     }
 
-    fn attach(&self, call_id: &str, generation: u64, task: AbortHandle) {
+    fn attach(&self, call_id: &str, generation: u64, kind: Kind, task: AbortHandle) {
         let mut state = self.conn.lock();
         match state.in_flight.get_mut(call_id) {
             Some(entry) if entry.generation == generation => entry.task = Some(task),
-            // Already decided (or the connection ended) before the task was
-            // attached: a query or a stream has nothing left to do.
+            // Already decided (cancelled, drained, or the connection ended)
+            // before the task was attached: a query or a stream has nothing
+            // left to do, so its task ends here. A command decides at its
+            // start gate itself, and one that started runs to its end.
+            _ if kind != Kind::Command => task.abort(),
             _ => {}
         }
     }
 
     /// A call answered at once, holding its place until the answer is written.
     fn answer_now(&self, kind: Kind, call_id: &str, place: Place, error: WireError) {
-        let (generation, _) = self.enter(call_id, kind, place);
+        let Some((generation, _)) = self.enter(call_id, kind, place) else {
+            return;
+        };
         self.conn
             .decide(call_id, generation, &terminal(kind, call_id, error));
     }
@@ -1025,7 +1043,10 @@ impl Reader {
         work: crate::dispatch::BoxFuture<'static, RtReply>,
     ) {
         let deadline = self.deadline(Kind::Query, deadline_ms);
-        let (generation, place) = self.enter(&call_id, Kind::Query, place);
+        // Not admitted: the work is dropped unpolled.
+        let Some((generation, place)) = self.enter(&call_id, Kind::Query, place) else {
+            return;
+        };
         drop(place);
         let conn = Arc::clone(&self.conn);
         let id = call_id.clone();
@@ -1037,7 +1058,7 @@ impl Reader {
             };
             conn.decide(&id, generation, &reply_frame(&id, answer));
         });
-        self.attach(&call_id, generation, task.abort_handle());
+        self.attach(&call_id, generation, Kind::Query, task.abort_handle());
     }
 
     fn spawn_command(
@@ -1050,7 +1071,9 @@ impl Reader {
         input: Value,
     ) {
         let deadline = self.deadline(Kind::Command, deadline_ms);
-        let (generation, place) = self.enter(&call_id, Kind::Command, place);
+        let Some((generation, place)) = self.enter(&call_id, Kind::Command, place) else {
+            return;
+        };
         // The deadline, decided by whoever comes first.
         let conn = Arc::clone(&self.conn);
         let id = call_id.clone();
@@ -1082,7 +1105,7 @@ impl Reader {
             let answer = answer.map_err(|error| wire_error(&operation, &error));
             conn.decide(&id, generation, &reply_frame(&id, answer));
         });
-        self.attach(&call_id, generation, task.abort_handle());
+        self.attach(&call_id, generation, Kind::Command, task.abort_handle());
     }
 
     fn spawn_stream(
@@ -1092,7 +1115,11 @@ impl Reader {
         operation: String,
         mut stream: crate::dispatch::Stream,
     ) {
-        let (generation, place) = self.enter(&call_id, Kind::Stream, place);
+        // Not admitted: the stream is dropped unpolled (a proxied one tells
+        // its shell `cancel`).
+        let Some((generation, place)) = self.enter(&call_id, Kind::Stream, place) else {
+            return;
+        };
         drop(place);
         let conn = Arc::clone(&self.conn);
         let id = call_id.clone();
@@ -1131,7 +1158,8 @@ impl Reader {
                 tokio::task::yield_now().await;
             }
         });
-        self.attach(&call_id, generation, task.abort_handle());
+        self.conn.shared.hooks.before_attach();
+        self.attach(&call_id, generation, Kind::Stream, task.abort_handle());
     }
 
     /// `cancel`: a query or a stream is dropped; a started command runs on
