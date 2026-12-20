@@ -6,8 +6,8 @@
  * - Scenes 01–10 of the riverlight study (`riverlight-0N.webp`), walked as a person would, are
  *   screenshot at 1920×1080 and at 1280×800 with one docked panel, as `cdp-NN-<width>.webp` in
  *   `OUT`, so the owner can lay each beside its still and record acceptance per scene. Scene 06
- *   (the floating reading window) needs the detached viewers of journey E02 S4; without them it
- *   is listed as not drawn.
+ *   (the floating reading window) is the shell's leaf viewer (journey E02 S4); where Open is not
+ *   offered it is listed as not drawn.
  * - Motion: after 10 s idle with Motion on, every running animation in the view animates only
  *   `transform` and `opacity` and at most 12 leaves are mounted; a blurred window and a hidden
  *   document leave none running; with reduced motion emulated, none runs at all.
@@ -256,8 +256,23 @@ async function scenes(session: Session, width: number, height: number): Promise<
   await clickButton(session, "3 incoming");
   await waitFor(session, "the sources", q('[data-place="source"]'));
   shots.push(await shoot(session, name("05")));
-  const viewer = await session.evaluate<boolean>(`Boolean(${q(".journey-leaf-viewer")})`);
-  if (!viewer) console.log(`scene 06 at ${width}: not drawn (the reading window is E02 S4's)`);
+  // Scene 06: Harbor walk read in the trusted viewer over the map (journey E02 S4), then Back to
+  // river, which changes nothing on the map.
+  const canOpen = await session.evaluate<boolean>(`(() => {
+    const open = [...document.querySelectorAll('[role="group"][aria-label="Open"] button')]
+      .find((b) => (b.textContent ?? '').trim() === 'Open');
+    if (!open || open.disabled) return false;
+    open.click();
+    return true;
+  })()`);
+  if (canOpen) {
+    await waitFor(session, "the reading window", q('.journey-viewer-backdrop [role="dialog"]'));
+    shots.push(await shoot(session, name("06")));
+    await clickButton(session, "Back to river");
+    await sleep(SETTLE_MS);
+  } else {
+    console.log(`scene 06 at ${width}: not drawn (no Open: the shell's leaf viewer is not here)`);
+  }
   // Typed as React hears it: the native setter, then an input event.
   await session.evaluate(`(() => {
     const field = ${q('input[type="search"]')};
