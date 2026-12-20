@@ -33,7 +33,7 @@ const TAURI_CONF = resolve(import.meta.dirname, "../../src-tauri/crates/keeper/t
 const capability = JSON.parse(readFileSync(CAPABILITY, "utf8")) as {
   description: string;
   windows: string[];
-  permissions: string[];
+  permissions: (string | { identifier: string; allow?: unknown[] })[];
 };
 
 const conf = JSON.parse(readFileSync(TAURI_CONF, "utf8")) as {
@@ -246,7 +246,13 @@ describe("the quick-capture capability", () => {
     // that works in the main window and silently rejects in this one — the same
     // affordance with a different outcome, which is worse than not having it.
     expect(capability.permissions).toContain("dialog:allow-open");
-    expect(capability.permissions).toContain("opener:default");
+    // The opener only for web and mail links: no `tel:`, no path, no reveal (journey E02 S4
+    // security review).
+    expect(capability.permissions).toContainEqual({
+      identifier: "opener:allow-open-url",
+      allow: [{ url: "http://*" }, { url: "https://*" }, { url: "mailto:*" }],
+    });
+    expect(capability.permissions).not.toContain("opener:default");
   });
 
   it("still refuses everything a capture window has no business doing", () => {
@@ -278,12 +284,15 @@ describe("the quick-capture capability", () => {
     // it is the shape that has already cost this epic an afternoon: a contract
     // stated in a comment and enforced nowhere.
     for (const [permission, word] of [
-      ["opener:default", "opener"],
+      ["opener:allow-open-url", "opener"],
       ["dialog:allow-open", "dialog"],
       ["core:window:allow-close", "close"],
       ["core:window:allow-start-dragging", "drag"],
     ] as const) {
-      if (capability.permissions.includes(permission)) {
+      const granted = capability.permissions.some((p) =>
+        typeof p === "string" ? p === permission : p.identifier === permission,
+      );
+      if (granted) {
         expect(capability.description.toLowerCase()).toContain(word);
         expect(capability.description).not.toMatch(new RegExp(`no ${word}`, "i"));
       }

@@ -1,40 +1,59 @@
 /**
- * Which of keeper's own commands a window's page can invoke (journey E02 S4 security re-check M2):
- * every module its entry reaches — static and dynamic imports, `@/` and relative — read for the
- * `@/lib/ipc/client` functions it imports (each mapped to the command it invokes) and for any
- * direct `invoke("…")`. `window_gate.rs` allows each non-main window exactly what this finds for
- * its entry; `src/test/window-commands.test.ts` holds the two lists equal.
+ * Which of keeper's own commands a window's page can invoke (journey E02 S4 security re-check M2,
+ * round 3): every module its entry reaches — real `import`/`export … from` declarations (type-only
+ * ones left out) and dynamic `import("…")`, resolved for `@/` and relative paths, read with the
+ * TypeScript compiler API so nothing in a comment or a string counts.
  *
- * Plugin commands (`plugin:…`) are not app commands and are not counted. Type-only imports are
- * skipped. A module outside `src/` (a package) is not followed: no package invokes an app command.
+ * A command is the string-literal first argument of a call to a *dispatcher*: Tauri's `invoke`
+ * (however it is imported or aliased) and every function that passes its own first parameter on to
+ * a dispatcher as the first argument — found by a fixpoint, so `client.ts`' `invoke`, `subscribe`
+ * and `subscribeWithStringId` are found as what they are, not listed by hand. A module that calls
+ * a function `client.ts` exports gets that function's commands, transitively. A dispatcher call
+ * whose command is not a string literal (or a conditional of two) is UNRESOLVED and reported, and
+ * the test fails on it: a command this walk cannot name is a command no allowlist can be checked
+ * against.
+ *
+ * `window_gate.rs` grants each non-main window an explicit list that must be a subset of what this
+ * finds for its entry; `src/test/window-commands.test.ts` holds them.
  */
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
+import ts from "typescript";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const SRC = join(ROOT, "src");
+const TAURI_CORE = "@tauri-apps/api/core";
 const CLIENT = join(SRC, "lib/ipc/client.ts");
 
-/** `export async function name(…)` in client.ts → the commands its body invokes. */
-function clientCommands(): Map<string, string[]> {
-  const text = readFileSync(CLIENT, "utf8");
-  const out = new Map<string, string[]>();
-  const starts = [...text.matchAll(/^export (?:async )?function ([A-Za-z0-9_]+)/gm)];
-  starts.forEach((match, index) => {
-    const from = match.index ?? 0;
-    const to = starts[index + 1]?.index ?? text.length;
-    const body = text.slice(from, to);
-    const commands = [...body.matchAll(/invoke(?:<[^>]*>)?\(\s*"([a-z0-9_]+)"/g)].map((m) => m[1]);
-    out.set(match[1], commands);
-  });
-  return out;
+export interface WindowCommands {
+  /** The app commands the page can invoke. */
+  commands: Set<string>;
+  /** Dispatcher calls whose command could not be named: `file:line`. */
+  unresolved: string[];
 }
 
-function resolveImport(from: string, spec: string): string | null {
+interface Module {
+  file: string;
+  source: ts.SourceFile;
+  /** Local name → (resolved module or package, exported name). */
+  imports: Map<string, { from: string; name: string }>;
+  /** Local names bound to a whole module (`import * as ns`). */
+  namespaces: Map<string, string>;
+  /** Modules this one loads, statically or dynamically. */
+  edges: string[];
+  /** Top-level functions by name. */
+  functions: Map<string, ts.FunctionLikeDeclaration>;
+  /** Exported name → local name. */
+  exports: Map<string, string>;
+}
+
+const cache = new Map<string, Module>();
+
+function resolveSpecifier(from: string, spec: string): string {
   let base: string;
   if (spec.startsWith("@/")) base = join(SRC, spec.slice(2));
   else if (spec.startsWith(".")) base = resolve(dirname(from), spec);
-  else return null;
+  else return spec;
   for (const candidate of [
     base,
     `${base}.ts`,
@@ -44,67 +63,395 @@ function resolveImport(from: string, spec: string): string | null {
   ]) {
     if (existsSync(candidate) && /\.(ts|tsx)$/.test(candidate)) return candidate;
   }
+  return spec;
+}
+
+const isLocal = (spec: string) => spec.startsWith("/") && /\.(ts|tsx)$/.test(spec);
+
+function load(file: string): Module {
+  const cached = cache.get(file);
+  if (cached !== undefined) return cached;
+  const text = readFileSync(file, "utf8");
+  const source = ts.createSourceFile(
+    file,
+    text,
+    ts.ScriptTarget.Latest,
+    true,
+    file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+  );
+  const module: Module = {
+    file,
+    source,
+    imports: new Map(),
+    namespaces: new Map(),
+    edges: [],
+    functions: new Map(),
+    exports: new Map(),
+  };
+  for (const statement of source.statements) {
+    if (ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier)) {
+      const clause = statement.importClause;
+      const from = resolveSpecifier(file, statement.moduleSpecifier.text);
+      if (clause?.isTypeOnly) continue;
+      let value = clause === undefined; // a side-effect import loads the module
+      if (clause?.name !== undefined) {
+        value = true;
+        module.imports.set(clause.name.text, { from, name: "default" });
+      }
+      const bindings = clause?.namedBindings;
+      if (bindings !== undefined && ts.isNamespaceImport(bindings)) {
+        value = true;
+        module.namespaces.set(bindings.name.text, from);
+      } else if (bindings !== undefined) {
+        for (const element of bindings.elements) {
+          if (element.isTypeOnly) continue;
+          value = true;
+          module.imports.set(element.name.text, {
+            from,
+            name: (element.propertyName ?? element.name).text,
+          });
+        }
+      }
+      if (value && isLocal(from)) module.edges.push(from);
+    } else if (ts.isExportDeclaration(statement)) {
+      if (statement.isTypeOnly) continue;
+      const spec = statement.moduleSpecifier;
+      if (spec !== undefined && ts.isStringLiteral(spec)) {
+        const from = resolveSpecifier(file, spec.text);
+        if (isLocal(from)) module.edges.push(from);
+        const clause = statement.exportClause;
+        if (clause !== undefined && ts.isNamedExports(clause)) {
+          for (const element of clause.elements) {
+            if (element.isTypeOnly) continue;
+            const local = `__reexport_${element.name.text}`;
+            module.imports.set(local, { from, name: (element.propertyName ?? element.name).text });
+            module.exports.set(element.name.text, local);
+          }
+        }
+      } else if (
+        statement.exportClause !== undefined &&
+        ts.isNamedExports(statement.exportClause)
+      ) {
+        for (const element of statement.exportClause.elements) {
+          module.exports.set(element.name.text, (element.propertyName ?? element.name).text);
+        }
+      }
+    } else if (ts.isFunctionDeclaration(statement) && statement.name !== undefined) {
+      module.functions.set(statement.name.text, statement);
+      if (statement.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
+        module.exports.set(statement.name.text, statement.name.text);
+      }
+    } else if (ts.isVariableStatement(statement)) {
+      const exported = statement.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+      for (const declaration of statement.declarationList.declarations) {
+        const init = declaration.initializer;
+        if (!ts.isIdentifier(declaration.name) || init === undefined) continue;
+        if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+          module.functions.set(declaration.name.text, init);
+        }
+        if (exported) module.exports.set(declaration.name.text, declaration.name.text);
+      }
+    }
+  }
+  const dynamic = (node: ts.Node): void => {
+    if (
+      ts.isCallExpression(node) &&
+      node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+      node.arguments.length > 0 &&
+      ts.isStringLiteralLike(node.arguments[0])
+    ) {
+      const from = resolveSpecifier(file, node.arguments[0].text);
+      if (isLocal(from)) module.edges.push(from);
+    }
+    ts.forEachChild(node, dynamic);
+  };
+  dynamic(source);
+  cache.set(file, module);
+  return module;
+}
+
+/** A function, named by its module and local name. */
+type FnKey = string;
+const key = (file: string, name: string): FnKey => `${file}#${name}`;
+
+/** What a callee identifier in `module` names: a function of some module, or Tauri's `invoke`. */
+function calleeOf(
+  module: Module,
+  expression: ts.Expression,
+): { kind: "tauri" } | { kind: "fn"; key: FnKey } | null {
+  if (ts.isIdentifier(expression)) {
+    const name = expression.text;
+    if (module.functions.has(name)) return { kind: "fn", key: key(module.file, name) };
+    const imported = module.imports.get(name);
+    if (imported === undefined) return null;
+    if (imported.from === TAURI_CORE) return imported.name === "invoke" ? { kind: "tauri" } : null;
+    if (!isLocal(imported.from)) return null;
+    return exportedFn(imported.from, imported.name);
+  }
+  if (ts.isPropertyAccessExpression(expression) && ts.isIdentifier(expression.expression)) {
+    const ns = module.namespaces.get(expression.expression.text);
+    if (ns === undefined) return null;
+    if (ns === TAURI_CORE) return expression.name.text === "invoke" ? { kind: "tauri" } : null;
+    if (!isLocal(ns)) return null;
+    return exportedFn(ns, expression.name.text);
+  }
   return null;
 }
 
-/** The value names a module imports from `@/lib/ipc/client` (type-only imports left out). */
-function clientImports(text: string): string[] {
-  const names: string[] = [];
-  for (const match of text.matchAll(
-    /import\s+(type\s+)?\{([^}]*)\}\s+from\s+["']@\/lib\/ipc\/client["']/g,
-  )) {
-    if (match[1] !== undefined) continue;
-    for (const part of match[2].split(",")) {
-      const item = part.trim();
-      if (item === "" || item.startsWith("type ")) continue;
-      names.push(item.split(/\s+as\s+/)[0].trim());
-    }
-  }
-  return names;
+/** The function module `file` exports as `name`, through re-exports. */
+function exportedFn(
+  file: string,
+  name: string,
+  seen = new Set<string>(),
+): { kind: "tauri" } | { kind: "fn"; key: FnKey } | null {
+  const id = `${file}#${name}`;
+  if (seen.has(id)) return null;
+  seen.add(id);
+  const module = load(file);
+  const local = module.exports.get(name) ?? (module.functions.has(name) ? name : undefined);
+  if (local === undefined) return null;
+  if (module.functions.has(local)) return { kind: "fn", key: key(file, local) };
+  const imported = module.imports.get(local);
+  if (imported === undefined) return null;
+  if (imported.from === TAURI_CORE) return imported.name === "invoke" ? { kind: "tauri" } : null;
+  if (!isLocal(imported.from)) return null;
+  return exportedFn(imported.from, imported.name, seen);
 }
 
-/** Every module specifier `text` imports or re-exports, statically or dynamically (not types). */
-function specifiers(text: string): string[] {
-  const out: string[] = [];
-  for (const m of text.matchAll(/^\s*import\s+(?!type\s)[^;]*?from\s+["']([^"']+)["']/gm)) {
-    out.push(m[1]);
+/** The string literals an expression names: a literal, or a conditional of two. */
+function literals(expression: ts.Expression): string[] | null {
+  let node = expression;
+  while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node)) node = node.expression;
+  if (ts.isStringLiteralLike(node)) return [node.text];
+  if (ts.isConditionalExpression(node)) {
+    const a = literals(node.whenTrue);
+    const b = literals(node.whenFalse);
+    return a === null || b === null ? null : [...a, ...b];
   }
-  for (const m of text.matchAll(/^\s*import\s+["']([^"']+)["']/gm)) out.push(m[1]);
-  for (const m of text.matchAll(/^\s*export\s+(?!type\s)[^;]*?from\s+["']([^"']+)["']/gm)) {
-    out.push(m[1]);
-  }
-  for (const m of text.matchAll(/import\(\s*["']([^"']+)["']\s*\)/g)) out.push(m[1]);
+  return null;
+}
+
+interface FnFacts {
+  /** Commands its body dispatches by literal, and through the functions it calls. */
+  commands: Set<string>;
+  /** Functions it calls. */
+  calls: Set<FnKey>;
+  /** Calls whose command it cannot name: `file:line`. */
+  unresolved: string[];
+  /** Whether it passes its own first parameter on as a command: a dispatcher. */
+  forwards: boolean;
+}
+
+const dispatchers = new Set<string>(); // FnKeys
+const facts = new Map<FnKey, FnFacts>();
+
+function fnNode(fn: FnKey): { module: Module; node: ts.FunctionLikeDeclaration } {
+  const [file, name] = fn.split("#");
+  const module = load(file);
+  const node = module.functions.get(name);
+  if (node === undefined) throw new Error(`no function ${fn}`);
+  return { module, node };
+}
+
+/** Read `scope` (a function body, or a module's top level) of `module`. */
+function scan(module: Module, scope: ts.Node, firstParam: string | null): FnFacts {
+  const out: FnFacts = { commands: new Set(), calls: new Set(), unresolved: [], forwards: false };
+  const visit = (node: ts.Node): void => {
+    // A nested function is its own scope only when it is a top-level one; inner closures count.
+    if (ts.isCallExpression(node)) {
+      const callee = calleeOf(module, node.expression);
+      if (callee !== null) {
+        const isDispatcher = callee.kind === "tauri" || dispatchers.has(callee.key);
+        if (callee.kind === "fn") out.calls.add(callee.key);
+        if (isDispatcher) {
+          const first = node.arguments[0];
+          const named = first === undefined ? null : literals(first);
+          if (named !== null) for (const command of named) out.commands.add(command);
+          else if (first !== undefined && ts.isIdentifier(first) && first.text === firstParam) {
+            out.forwards = true;
+          } else {
+            const line = module.source.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+            out.unresolved.push(`${relative(ROOT, module.file)}:${line}`);
+          }
+        }
+      }
+    } else if (
+      ts.isPropertyAccessExpression(node) &&
+      !(ts.isCallExpression(node.parent) && node.parent.expression === node) &&
+      ts.isIdentifier(node.expression) &&
+      module.namespaces.has(node.expression.text)
+    ) {
+      const callee = calleeOf(module, node);
+      if (callee?.kind === "fn" && !dispatchers.has(callee.key)) out.calls.add(callee.key);
+      else if (callee !== null) {
+        const line = module.source.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+        out.unresolved.push(`${relative(ROOT, module.file)}:${line}`);
+      }
+    } else if (ts.isIdentifier(node) && isValueReference(node)) {
+      // A function passed on as a value (`openWindow: journeyOpenWindow`) may be called by whoever
+      // holds it: it counts as called here. A dispatcher passed on as a value cannot be followed to
+      // a command, and is unresolved; a namespace used whole counts as every function it exports.
+      const callee = calleeOf(module, node);
+      if (callee !== null) {
+        if (callee.kind === "fn" && !dispatchers.has(callee.key)) out.calls.add(callee.key);
+        else {
+          const line = module.source.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+          out.unresolved.push(`${relative(ROOT, module.file)}:${line}`);
+        }
+      } else {
+        const ns = module.namespaces.get(node.text);
+        if (ns !== undefined && isLocal(ns)) {
+          for (const name of load(ns).exports.keys()) {
+            const fn = exportedFn(ns, name);
+            if (fn?.kind === "fn") out.calls.add(fn.key);
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(scope);
   return out;
 }
 
-/** The app commands the page whose entry is `entry` (relative to the repository) can invoke. */
-export function windowCommands(entry: string): Set<string> {
-  const commands = clientCommands();
+/** Whether `node` is an identifier read as a value: not a name being declared, imported, a
+ *  property's key, a member after a dot, or a direct callee (calls are handled as calls). */
+function isValueReference(node: ts.Identifier): boolean {
+  const parent = node.parent;
+  if (parent === undefined) return false;
+  if (ts.isCallExpression(parent) && parent.expression === node) return false;
+  if (ts.isPropertyAccessExpression(parent)) {
+    if (parent.name === node) return false;
+    // `ns.fn` is resolved through the member when it is called or passed; the bare namespace is not.
+    if (parent.expression === node) return false;
+  }
+  if (
+    ts.isImportSpecifier(parent) ||
+    ts.isImportClause(parent) ||
+    ts.isNamespaceImport(parent) ||
+    ts.isExportSpecifier(parent) ||
+    ts.isImportEqualsDeclaration(parent)
+  ) {
+    return false;
+  }
+  if (
+    (ts.isPropertyAssignment(parent) ||
+      ts.isPropertyDeclaration(parent) ||
+      ts.isPropertySignature(parent) ||
+      ts.isMethodDeclaration(parent) ||
+      ts.isMethodSignature(parent) ||
+      ts.isEnumMember(parent) ||
+      ts.isJsxAttribute(parent)) &&
+    parent.name === node
+  ) {
+    return false;
+  }
+  if (
+    (ts.isVariableDeclaration(parent) ||
+      ts.isFunctionDeclaration(parent) ||
+      ts.isFunctionExpression(parent) ||
+      ts.isClassDeclaration(parent) ||
+      ts.isParameter(parent) ||
+      ts.isBindingElement(parent) ||
+      ts.isTypeAliasDeclaration(parent) ||
+      ts.isInterfaceDeclaration(parent)) &&
+    parent.name === node
+  ) {
+    return false;
+  }
+  if (ts.isTypeReferenceNode(parent) || ts.isQualifiedName(parent) || ts.isTypeQueryNode(parent)) {
+    return false;
+  }
+  if (ts.isLabeledStatement(parent) || ts.isBreakOrContinueStatement(parent)) return false;
+  return true;
+}
+
+function firstParamOf(node: ts.FunctionLikeDeclaration): string | null {
+  const param = node.parameters[0];
+  return param !== undefined && ts.isIdentifier(param.name) ? param.name.text : null;
+}
+
+/** Every module the entry reaches. */
+function closure(entry: string): Module[] {
   const seen = new Set<string>();
-  const found = new Set<string>();
+  const out: Module[] = [];
   const queue = [resolve(ROOT, entry)];
   while (queue.length > 0) {
     const file = queue.pop() as string;
-    if (seen.has(file)) continue;
+    if (seen.has(file) || file.includes(".test.")) continue;
     seen.add(file);
-    if (file === CLIENT) continue;
-    const text = readFileSync(file, "utf8");
-    for (const name of clientImports(text)) {
-      for (const command of commands.get(name) ?? []) found.add(command);
-    }
-    for (const m of text.matchAll(/\binvoke(?:<[^>]*>)?\(\s*"([a-z0-9_]+)"/g)) found.add(m[1]);
-    for (const spec of specifiers(text)) {
-      const next = resolveImport(file, spec);
-      if (next !== null && !next.includes(".test.")) queue.push(next);
+    const module = load(file);
+    out.push(module);
+    queue.push(...module.edges);
+  }
+  return out;
+}
+
+/** Find the dispatchers among `modules`' functions: a fixpoint over "forwards its first param". */
+function findDispatchers(modules: Module[]): void {
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const module of modules) {
+      for (const [name, node] of module.functions) {
+        const fn = key(module.file, name);
+        if (dispatchers.has(fn) || node.body === undefined) continue;
+        if (scan(module, node.body, firstParamOf(node)).forwards) {
+          dispatchers.add(fn);
+          changed = true;
+        }
+      }
     }
   }
-  return found;
+}
+
+function factsOf(fn: FnKey): FnFacts {
+  const known = facts.get(fn);
+  if (known !== undefined) return known;
+  const { module, node } = fnNode(fn);
+  const scanned =
+    node.body === undefined
+      ? { commands: new Set<string>(), calls: new Set<FnKey>(), unresolved: [], forwards: false }
+      : scan(module, node.body, dispatchers.has(fn) ? firstParamOf(node) : null);
+  facts.set(fn, scanned);
+  return scanned;
+}
+
+/** The app commands the page whose entry is `entry` (relative to the repository) can invoke. */
+export function windowCommands(entry: string): WindowCommands {
+  const modules = closure(entry);
+  // Every module a function can come from: the closure plus what its imports name.
+  findDispatchers(modules);
+  const commands = new Set<string>();
+  const unresolved = new Set<string>();
+  const done = new Set<FnKey>();
+  const queue: FnKey[] = [];
+  for (const module of modules) {
+    // The IPC client is a library of one wrapper per command: only the wrappers a module calls
+    // count, never the whole file.
+    if (module.file === CLIENT) continue;
+    const top = scan(module, module.source, null);
+    for (const command of top.commands) commands.add(command);
+    for (const where of top.unresolved) unresolved.add(where);
+    queue.push(...top.calls);
+  }
+  while (queue.length > 0) {
+    const fn = queue.pop() as FnKey;
+    if (done.has(fn)) continue;
+    done.add(fn);
+    const f = factsOf(fn);
+    for (const command of f.commands) commands.add(command);
+    for (const where of f.unresolved) unresolved.add(where);
+    queue.push(...f.calls);
+  }
+  return { commands, unresolved: [...unresolved].sort() };
 }
 
 if (import.meta.main) {
   for (const entry of process.argv.slice(2)) {
-    const found = [...windowCommands(entry)].sort();
-    console.log(`${entry}: ${found.length}`);
-    console.log(found.join(" "));
+    const found = windowCommands(entry);
+    console.log(`${entry}: ${found.commands.size} commands, ${found.unresolved.length} unresolved`);
+    console.log([...found.commands].sort().join(" "));
+    if (found.unresolved.length > 0) console.log(`unresolved: ${found.unresolved.join(" ")}`);
   }
 }

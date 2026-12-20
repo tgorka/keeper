@@ -92,9 +92,35 @@ fn the_capture_window_keeps_its_own_commands() {
         "notes_capture_set_always_on_top",
         "notes_capture_close",
         "notes_save",
+        "notes_open",
+        "notes_close",
+        "notes_capture_draft",
     ] {
         assert!(!main_only(name), "{name}");
         assert!(admits("quick-capture", name), "{name}");
+        assert!(admits("quick-capture-2", name), "{name}");
+    }
+    // What the note editor reaches beyond the capture flow fails closed there.
+    for name in [
+        "reveal_path",
+        "notes_export",
+        "sync_export_entry",
+        "sync_open_entry",
+        "recording_open_path",
+        "recording_start",
+        "recording_stop",
+        "recording_remove",
+        "transcription_models_fetch",
+        "voices_person_delete",
+        "voices_person_set_self",
+        "sessions_file_rename",
+        "notes_delete",
+        "notes_vault_set_active",
+        "notes_set_flag",
+        "notes_reveal",
+        "notes_rename",
+    ] {
+        assert!(!admits("quick-capture", name), "{name}");
     }
 }
 
