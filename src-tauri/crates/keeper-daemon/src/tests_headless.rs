@@ -1336,6 +1336,77 @@ async fn the_web_door_answers_only_while_wire_web_is_on() {
     drop(headless.stop().await);
 }
 
+/// Security review (E04 S1, LOW 3 and LOW 5): over the real socket with a
+/// shell attached and both `wire.web` and `wire.surfaces` on, the Web door
+/// reaches no `a2ui.*` operation whatever frame asks: a `present` call, a
+/// stream, and a mismatched frame (a `call` for the stream, a `watch` for a
+/// query) are all `REFUSED surfaces_refused`, and the shell sees none of
+/// them; through the Mcp door the same `present` call is relayed and the
+/// mismatched frame stays the envelope's `INVALID_ARGUMENT` on `/type`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_web_door_reaches_no_agent_surface_whatever_the_frame() {
+    let (dir, headless) = start(&[
+        ("wire.enabled", "1"),
+        ("wire.web", "on"),
+        ("wire.surfaces", "on"),
+        ("wire.domains", &listed()),
+    ]);
+    let double = attach(&headless, &shell_modules(), now).await;
+    let wire = client(dir.path()).await;
+    let refused = |error: &keeper_wire_api::WireError, what: &str| {
+        assert_eq!(error.code, Code::Refused, "{what}: {error:?}");
+        assert_eq!(
+            error.reason.as_deref(),
+            Some("surfaces_refused"),
+            "{what}: {error:?}"
+        );
+    };
+
+    let surface = json!({"surface_id": "s1_surface"});
+    let upsert = wire
+        .call("a2ui.surface_upsert", surface.clone(), door(Door::Web))
+        .await
+        .unwrap_err();
+    refused(&upsert, "present through Web");
+    let mut stream = wire
+        .watch("a2ui.state_watch", json!({}), door(Door::Web))
+        .await;
+    let ended = stream.next().await.expect("an end").unwrap_err();
+    refused(&ended, "the stream through Web");
+    let called_stream = wire
+        .call("a2ui.state_watch", json!({}), door(Door::Web))
+        .await
+        .unwrap_err();
+    refused(&called_stream, "a call frame for the stream through Web");
+    let mut watched_query = wire
+        .watch("a2ui.state_get", json!({}), door(Door::Web))
+        .await;
+    let ended = watched_query.next().await.expect("an end").unwrap_err();
+    refused(&ended, "a watch frame for the query through Web");
+    assert!(
+        double
+            .seen()
+            .iter()
+            .all(|f| !f["operation"].as_str().unwrap_or("").starts_with("a2ui.")),
+        "the shell saw no a2ui frame: {:?}",
+        double.seen()
+    );
+
+    let drawn = wire
+        .call("a2ui.surface_upsert", surface, door(Door::Mcp))
+        .await
+        .expect("relayed through Mcp");
+    assert_eq!(drawn["door"], "mcp");
+    let mismatched = wire
+        .call("a2ui.state_watch", json!({}), door(Door::Mcp))
+        .await
+        .unwrap_err();
+    assert_eq!(mismatched.code, Code::InvalidArgument);
+    assert_eq!(mismatched.field.as_deref(), Some("/type"));
+    double.hang_up().await;
+    drop(headless.stop().await);
+}
+
 /// E04-REQ-16: switching `wire.web` writes the browser host manifests
 /// beside the install and removes them when it goes off; a Nix install
 /// writes none; a missing host fails nothing but the manifests.

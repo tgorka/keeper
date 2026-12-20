@@ -594,6 +594,20 @@ impl WireDispatcher {
         !(door == Door::Web && module == crate::PRESENT_MODULE)
     }
 
+    /// [`Self::door_reaches`] as the answer a transport gives: `REFUSED`
+    /// (`surfaces_refused`) for an operation `door` does not reach, the same
+    /// refusal [`Self::call`] and [`Self::watch`] give it. A transport asks
+    /// it after the id is known to exist and before it checks the frame's
+    /// kind against the operation's, so a mismatched frame for a hidden
+    /// operation says no more than a matching one.
+    pub fn door_reach(door: Door, id: &str) -> Result<(), OpError> {
+        if Self::door_reaches(door, id) {
+            Ok(())
+        } else {
+            Err(refused(reason::SURFACES_REFUSED))
+        }
+    }
+
     /// Whether `door` answers now (step 1, KD/AD-6): `Ok` for the Cli and
     /// Mcp doors, and for the browser door while `wire.web` is on and keeper
     /// itself listens; otherwise `REFUSED` (`web_off`). A transport asks it

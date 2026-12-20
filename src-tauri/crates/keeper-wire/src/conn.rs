@@ -865,6 +865,22 @@ impl Reader {
             self.answer_now(frame_kind, &call_id, place, error);
             return Next::Read;
         };
+        // The door's reach, before the frame's kind is checked: a browser
+        // asking for an `a2ui.*` operation with either frame gets the same
+        // refusal, logged as step 11 logs it (KD/AD-6).
+        if let Err(error) = dispatch.door_reach(rt_door, &operation) {
+            tracing::info!(
+                target: "keeper::wire",
+                operation = operation.as_str(),
+                door = ?rt_door,
+                outcome = "REFUSED",
+                reason = %error.reason,
+                "wire call"
+            );
+            let error = wire_error(&operation, &error);
+            self.answer_now(frame_kind, &call_id, place, error);
+            return Next::Read;
+        }
         if (frame_kind == Kind::Stream) != (op_kind == Kind::Stream) {
             let error = WireError::fixed(Code::InvalidArgument, "framing").with_field("/type");
             self.answer_now(frame_kind, &call_id, place, error);

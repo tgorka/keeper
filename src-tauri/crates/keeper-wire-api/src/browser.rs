@@ -138,14 +138,16 @@ fn sync_user_manifests_for(
     if nix {
         return Ok(Vec::new());
     }
+    let all = user_manifest_paths_for(os, config_dir);
+    // A directory between `config_dir` and a manifest that is a symbolic
+    // link would carry the write or the removal somewhere else: refused,
+    // before anything is touched.
+    for path in &all {
+        refuse_linked_dirs(config_dir, path)?;
+    }
     // A manifest that is a symbolic link is managed elsewhere (home-manager
     // links its own into the Nix store): it is left as it is, either way.
-    let paths: Vec<PathBuf> = user_manifest_paths_for(os, config_dir)
-        .into_iter()
-        .filter(|path| {
-            !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
-        })
-        .collect();
+    let paths: Vec<PathBuf> = all.into_iter().filter(|path| !is_link(path)).collect();
     if !on {
         let mut removed = Vec::new();
         for path in paths {
@@ -176,30 +178,97 @@ fn sync_user_manifests_for(
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        write_0644(&path, &text)?;
-        written.push(path);
+        if replace_0644(&path, &text)? {
+            written.push(path);
+        }
     }
     Ok(written)
 }
 
+/// Whether `path` itself is a symbolic link (not followed).
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// Refuse when a directory from `base` (excluded) down to `path`'s parent
+/// exists as a symbolic link: a write or removal there would land outside
+/// the browser's own directory. Directories not there yet are made as
+/// directories later.
+fn refuse_linked_dirs(base: &Path, path: &Path) -> io::Result<()> {
+    let Some(dir) = path.parent() else {
+        return Ok(());
+    };
+    let Ok(below) = dir.strip_prefix(base) else {
+        return Ok(());
+    };
+    let mut at = base.to_path_buf();
+    for part in below.components() {
+        at.push(part);
+        if is_link(&at) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} is a symbolic link; keeper writes no browser manifest through it",
+                    at.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Write `text` to `path` whole or not at all: a 0644 file made beside it
+/// (created exclusively, never through a link), synced, then renamed over
+/// `path` — a browser reading the manifest sees the old file or the new one,
+/// never an empty or partial one. A symbolic link at `path` is managed
+/// elsewhere and left as it is (`Ok(false)`).
 #[cfg(unix)]
-fn write_0644(path: &Path, text: &[u8]) -> io::Result<()> {
+fn replace_0644(path: &Path, text: &[u8]) -> io::Result<bool> {
+    use rustix::fs::{Mode, OFlags};
     use std::io::Write as _;
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o644)
-        .open(path)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
-    file.write_all(text)?;
-    file.sync_all()
+    let Some(dir) = path.parent() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a manifest path names no directory",
+        ));
+    };
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.subsec_nanos());
+    let temp = dir.join(format!(".{name}.{}.{nanos}.tmp", std::process::id()));
+    let mode = Mode::from_raw_mode(0o644);
+    let fd = rustix::fs::open(
+        &temp,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        mode,
+    )
+    .map_err(io::Error::from)?;
+    let written = (|| {
+        // The umask may have narrowed it: the manifest is world-readable,
+        // as the browser's own directory expects.
+        rustix::fs::fchmod(&fd, mode).map_err(io::Error::from)?;
+        let mut file = std::fs::File::from(fd);
+        file.write_all(text)?;
+        file.sync_all()?;
+        if is_link(path) {
+            return Ok(false);
+        }
+        std::fs::rename(&temp, path)?;
+        Ok(true)
+    })();
+    if !matches!(written, Ok(true)) {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
 }
 
 #[cfg(not(unix))]
-fn write_0644(path: &Path, text: &[u8]) -> io::Result<()> {
-    std::fs::write(path, text)
+fn replace_0644(path: &Path, text: &[u8]) -> io::Result<bool> {
+    std::fs::write(path, text).map(|()| true)
 }
 
 #[cfg(test)]
@@ -347,6 +416,67 @@ mod tests {
             .file_type()
             .is_symlink());
         assert_eq!(std::fs::read(&managed).unwrap(), b"managed");
+    }
+
+    #[test]
+    fn a_linked_directory_on_the_way_is_refused_and_nothing_is_touched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config");
+        let host = host_in(tmp.path());
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, config.join("chromium")).unwrap();
+        let planted = elsewhere.join("NativeMessagingHosts");
+        std::fs::create_dir_all(&planted).unwrap();
+        std::fs::write(planted.join(manifest_file_name()), b"theirs").unwrap();
+        for on in [true, false] {
+            let error = sync_user_manifests_for(Some(Os::Linux), on, &host, &config, false)
+                .expect_err("a linked directory is refused");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains("symbolic link"), "{error}");
+        }
+        assert_eq!(
+            std::fs::read(planted.join(manifest_file_name())).unwrap(),
+            b"theirs"
+        );
+        let [_, chrome] = user_manifest_paths_for(Os::Linux, &config);
+        assert!(!chrome.exists(), "nothing written when one path is refused");
+    }
+
+    #[test]
+    fn a_manifest_is_replaced_whole_never_truncated_in_place() {
+        use std::io::Read as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config");
+        let host = host_in(tmp.path());
+        let [chromium, _] = user_manifest_paths_for(Os::Linux, &config);
+        std::fs::create_dir_all(chromium.parent().unwrap()).unwrap();
+        std::fs::write(&chromium, b"the old manifest").unwrap();
+        let before = std::fs::metadata(&chromium).unwrap().ino();
+        // A reader that opened the old manifest before the write.
+        let mut reader = std::fs::File::open(&chromium).unwrap();
+
+        sync_user_manifests_for(Some(Os::Linux), true, &host, &config, false).unwrap();
+
+        let mut old = Vec::new();
+        reader.read_to_end(&mut old).unwrap();
+        assert_eq!(
+            old, b"the old manifest",
+            "the reader's file was not truncated"
+        );
+        let after = std::fs::metadata(&chromium).unwrap();
+        assert_ne!(after.ino(), before, "renamed over, not rewritten in place");
+        assert_eq!(after.permissions().mode() & 0o777, 0o644);
+        let new: Value = serde_json::from_slice(&std::fs::read(&chromium).unwrap()).unwrap();
+        assert_eq!(new, manifest(&host));
+        let leftovers: Vec<_> = std::fs::read_dir(chromium.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[test]
