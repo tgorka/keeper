@@ -26,6 +26,7 @@ import {
   findNodes,
   RIVER_DOMAIN,
   type RiverDoor,
+  type RiverProposal,
   resetRiverFixture,
   riverEditsWaiting,
   riverFrame,
@@ -35,6 +36,8 @@ import {
 
 export interface RiverTransportOptions {
   door?: RiverDoor;
+  /** What the server makes of a proposing door's edits (`proposed` by default). */
+  proposal?: RiverProposal;
   /** Accept every queued edit this long after a kept one, then tick (the browser rig). */
   acceptAfterMs?: number;
   /** The domains `app.domains` answers; the fixture's drive by default. */
@@ -109,7 +112,7 @@ export function riverTransport(options: RiverTransportOptions = {}): RiverTransp
       case "graph.find":
         return findNodes(input as GraphFindInput);
       case "graph.edit": {
-        const out = editNode(input as GraphEditInput, door);
+        const out = editNode(input as GraphEditInput, door, options.proposal);
         if (options.acceptAfterMs !== undefined && riverEditsWaiting()) {
           if (timer !== null) clearTimeout(timer);
           timer = setTimeout(() => {

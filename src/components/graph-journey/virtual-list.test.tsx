@@ -78,4 +78,16 @@ describe("VirtualList", () => {
     fireEvent.keyDown(document.activeElement as Element, { key: "ArrowUp" });
     await waitFor(() => expect(document.activeElement).toBe(first));
   });
+
+  it("shows the rows of a shorter list after a longer one was scrolled (review finding 7)", async () => {
+    const { rerender } = render(<List items={ROWS.slice(0, 80)} />);
+    const list = screen.getByRole("list", { name: "Rows" });
+    const scroller = list.parentElement as HTMLElement;
+    scroller.scrollTop = 40 * 70;
+    fireEvent.scroll(scroller);
+    await waitFor(() => expect(within(list).getByText("Row 80")).toBeInTheDocument());
+    rerender(<List items={ROWS.slice(0, 8)} />);
+    expect(within(list).getAllByRole("listitem")).toHaveLength(8);
+    expect(within(list).getByText("Row 1")).toBeInTheDocument();
+  });
 });

@@ -18,7 +18,7 @@ import {
   Pencil,
   X,
 } from "lucide-react";
-import { type ReactNode, useId, useState } from "react";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import type { NodeRefResolver } from "@/components/a2ui/node-ref-context";
 import type {
   GraphInspectorPropertyVm,
@@ -43,6 +43,7 @@ import {
   pendingMark,
   propertyOf,
   SAVED_SENTENCE,
+  statusLock,
 } from "./use-inspector";
 
 /** The lock reason Type and Date show: the server writes both (E02-REQ-24). */
@@ -156,9 +157,11 @@ function written(value: unknown, field?: FieldId): string {
 
 function TagsEditor({
   tags,
+  disabled,
   onChange,
 }: {
   tags: readonly string[];
+  disabled: boolean;
   onChange(tags: string[]): void;
 }) {
   const [text, setText] = useState("");
@@ -176,6 +179,7 @@ function TagsEditor({
             type="button"
             className="journey-tag-remove"
             aria-label={`Remove tag ${tag}`}
+            disabled={disabled}
             onClick={() => onChange(tags.filter((t) => t !== tag))}
           >
             <X className="size-3" aria-hidden />
@@ -186,6 +190,7 @@ function TagsEditor({
         className="journey-input journey-tag-input"
         aria-label="Add tag"
         placeholder="Add tag"
+        disabled={disabled}
         value={text}
         onChange={(event) => setText(event.target.value)}
         onKeyDown={(event) => {
@@ -223,7 +228,7 @@ function OtherProperty({
   shown: Draft;
 }) {
   const field: FieldId = `property:${property.key}`;
-  const value = shown.properties[property.key];
+  const value = shown.properties.get(property.key);
   const editing = inspector.editing && property.editable;
   const lock = property.editable ? null : (property.reason ?? "Not editable here.");
   return (
@@ -232,6 +237,7 @@ function OtherProperty({
         <input
           type="checkbox"
           aria-label={property.key}
+          disabled={inspector.saving}
           checked={value}
           onChange={(event) => inspector.change(field, event.target.checked)}
         />
@@ -240,6 +246,7 @@ function OtherProperty({
           className="journey-input"
           aria-label={property.key}
           inputMode={property.kind === "number" ? "decimal" : undefined}
+          disabled={inspector.saving}
           value={typeof value === "string" ? value : ""}
           onChange={(event) => inspector.change(field, event.target.value)}
         />
@@ -278,6 +285,7 @@ function ViewSection({ inspector, shown }: { inspector: InspectorModel; shown: D
                   type="radio"
                   name={`${legend}-mode`}
                   checked={view.mode === mode.id}
+                  disabled={inspector.saving}
                   onChange={() => set({ mode: mode.id })}
                 />
                 {mode.label}
@@ -289,6 +297,7 @@ function ViewSection({ inspector, shown }: { inspector: InspectorModel; shown: D
             <select
               className="journey-input"
               value={view.rows}
+              disabled={inspector.saving}
               onChange={(event) => set({ rows: Number(event.target.value) })}
             >
               {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
@@ -303,6 +312,7 @@ function ViewSection({ inspector, shown }: { inspector: InspectorModel; shown: D
             <select
               className="journey-input"
               value={view.sort}
+              disabled={inspector.saving}
               onChange={(event) => set({ sort: event.target.value })}
             >
               {SORTS.map((sort) => (
@@ -406,6 +416,9 @@ function IncomingSection({
   );
 }
 
+/** Which control takes focus once the one pressed is gone. */
+type FocusWanted = "save" | "edit" | "after-save" | "saving" | null;
+
 export interface InspectorProps {
   inspector: InspectorModel;
   /** Whether the inspected node's incoming links are drawn on the map. */
@@ -425,6 +438,43 @@ export function Inspector(props: InspectorProps) {
   const { inspector, incomingShown } = props;
   const { model, shown } = inspector;
   const heading = useId();
+  const panel = useRef<HTMLElement>(null);
+  // Edit, Save and Cancel unmount the button pressed: focus moves to the one that takes its place
+  // — Save once editing, Edit once not, and after a save the one its outcome leaves — whatever
+  // other renders land in between.
+  const restoreFocus = useRef<FocusWanted>(null);
+  // Another node: what was pressed for the old one never moves focus later.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only a new node clears it.
+  useEffect(() => {
+    restoreFocus.current = null;
+  }, [inspector.node]);
+  useEffect(() => {
+    const wanted = restoreFocus.current;
+    if (wanted === null) return;
+    let target: string;
+    if (wanted === "after-save") {
+      if (inspector.saving) {
+        restoreFocus.current = "saving";
+        return;
+      }
+      // A save with nothing to send starts and ends in one render: it is over already.
+      if (inspector.editing) return;
+      target = "[data-edit]";
+    } else if (wanted === "saving") {
+      if (inspector.saving) return;
+      target = inspector.editing ? "[data-save]" : "[data-edit]";
+    } else if (wanted === "save") {
+      if (!inspector.editing) return;
+      target = "[data-save]";
+    } else {
+      if (inspector.editing) return;
+      target = "[data-edit]";
+    }
+    const element = panel.current?.querySelector<HTMLElement>(target);
+    if (element == null) return;
+    restoreFocus.current = null;
+    element.focus();
+  });
   const locator = model === null ? undefined : propertyOf(model, LOCATOR_KEY);
   // Syncing while this panel shows a saved value, or the model marks any edit still queued.
   const syncing = Object.keys(inspector.saved).length > 0 || anyPending(model);
@@ -435,7 +485,7 @@ export function Inspector(props: InspectorProps) {
           .filter((part) => part !== null)
           .join(" · ");
   return (
-    <aside className="journey-panel journey-panel-left" aria-labelledby={heading}>
+    <aside ref={panel} className="journey-panel journey-panel-left" aria-labelledby={heading}>
       <header className="journey-panel-header">
         <h2 id={heading} className="journey-panel-title">
           <Info className="size-4" aria-hidden /> Inspector
@@ -444,6 +494,7 @@ export function Inspector(props: InspectorProps) {
           type="button"
           className="journey-icon-button"
           aria-label="Fold inspector"
+          data-fold
           onClick={props.onFold}
         >
           <PanelLeftClose className="size-4" aria-hidden />
@@ -486,7 +537,15 @@ export function Inspector(props: InspectorProps) {
               <div className="journey-panel-row">
                 <h4 className="journey-panel-heading">Properties</h4>
                 {!inspector.editing && model.editable && (
-                  <button type="button" className="journey-text-button" onClick={inspector.edit}>
+                  <button
+                    type="button"
+                    className="journey-text-button"
+                    data-edit
+                    onClick={() => {
+                      restoreFocus.current = "save";
+                      inspector.edit();
+                    }}
+                  >
                     <Pencil className="size-3.5" aria-hidden /> Edit
                   </button>
                 )}
@@ -510,6 +569,7 @@ export function Inspector(props: InspectorProps) {
                     <select
                       className="journey-input"
                       aria-label="Priority"
+                      disabled={inspector.saving}
                       value={shown.priority}
                       onChange={(event) =>
                         inspector.change("priority", event.target.value as GraphRiverPriority)
@@ -528,11 +588,12 @@ export function Inspector(props: InspectorProps) {
                     </span>
                   )}
                 </Field>
-                <Field label="Status" field="status" inspector={inspector}>
-                  {inspector.editing ? (
+                <Field label="Status" field="status" inspector={inspector} lock={statusLock(model)}>
+                  {inspector.editing && statusLock(model) === null ? (
                     <input
                       className="journey-input"
                       aria-label="Status"
+                      disabled={inspector.saving}
                       value={shown.status}
                       onChange={(event) => inspector.change("status", event.target.value)}
                     />
@@ -546,6 +607,7 @@ export function Inspector(props: InspectorProps) {
                   {inspector.editing ? (
                     <TagsEditor
                       tags={shown.tags}
+                      disabled={inspector.saving}
                       onChange={(tags) => inspector.change("tags", tags)}
                     />
                   ) : (
@@ -612,7 +674,11 @@ export function Inspector(props: InspectorProps) {
                 type="button"
                 className={cn("journey-button", "journey-button-primary")}
                 disabled={inspector.saving}
-                onClick={() => void inspector.save()}
+                data-save
+                onClick={() => {
+                  restoreFocus.current = "after-save";
+                  void inspector.save();
+                }}
               >
                 Save
               </button>
@@ -620,7 +686,10 @@ export function Inspector(props: InspectorProps) {
                 type="button"
                 className="journey-button"
                 disabled={inspector.saving}
-                onClick={inspector.cancel}
+                onClick={() => {
+                  restoreFocus.current = "edit";
+                  inspector.cancel();
+                }}
               >
                 Cancel
               </button>

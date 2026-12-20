@@ -14563,6 +14563,15 @@
             ],
             "type": "string"
           },
+          "HostState": {
+            "description": "Which process hosts keeper's core now (KD/AD-1): keeper's background\nservice, the app itself, or the app because the background service did\nnot answer and nothing held the data directory (E02-REQ-19).",
+            "enum": [
+              "daemon",
+              "embedded",
+              "embedded_fallback"
+            ],
+            "type": "string"
+          },
           "WirePair": {
             "additionalProperties": false,
             "description": "A `(server, domain)` pair (SR-7): never a bare domain name.",
@@ -14609,6 +14618,14 @@
             "description": "The local socket serves the catalogue.",
             "type": "boolean"
           },
+          "host": {
+            "$ref": "#/$defs/HostState",
+            "description": "Which process hosts it now."
+          },
+          "panels_local": {
+            "description": "Agent panels stay on this device for now: daemon mode with a sync\ntarget set, until keeper's background service opens the domains\n(KD/AD-11, E02-REQ-32).",
+            "type": "boolean"
+          },
           "surfaces": {
             "description": "Agents on this computer may draw their own panels in keeper.",
             "type": "boolean"
@@ -14636,7 +14653,9 @@
           "vaults",
           "surfaces",
           "web",
-          "daemon_mode"
+          "daemon_mode",
+          "host",
+          "panels_local"
         ],
         "title": "SettingsAnswer",
         "type": "object"
@@ -14786,6 +14805,15 @@
             ],
             "type": "string"
           },
+          "HostState": {
+            "description": "Which process hosts keeper's core now (KD/AD-1): keeper's background\nservice, the app itself, or the app because the background service did\nnot answer and nothing held the data directory (E02-REQ-19).",
+            "enum": [
+              "daemon",
+              "embedded",
+              "embedded_fallback"
+            ],
+            "type": "string"
+          },
           "WirePair": {
             "additionalProperties": false,
             "description": "A `(server, domain)` pair (SR-7): never a bare domain name.",
@@ -14832,6 +14860,14 @@
             "description": "The local socket serves the catalogue.",
             "type": "boolean"
           },
+          "host": {
+            "$ref": "#/$defs/HostState",
+            "description": "Which process hosts it now."
+          },
+          "panels_local": {
+            "description": "Agent panels stay on this device for now: daemon mode with a sync\ntarget set, until keeper's background service opens the domains\n(KD/AD-11, E02-REQ-32).",
+            "type": "boolean"
+          },
           "surfaces": {
             "description": "Agents on this computer may draw their own panels in keeper.",
             "type": "boolean"
@@ -14859,7 +14895,9 @@
           "vaults",
           "surfaces",
           "web",
-          "daemon_mode"
+          "daemon_mode",
+          "host",
+          "panels_local"
         ],
         "title": "SettingsAnswer",
         "type": "object"

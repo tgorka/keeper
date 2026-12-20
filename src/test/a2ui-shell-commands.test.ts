@@ -94,9 +94,11 @@ describe("the shell's commands for agent surfaces", () => {
       .filter((line) => /\b(if|match)\b/.test(line) && /\boperation\b/.test(line))
       .map((line) => line.trim());
     // Whether the live catalogue lists the id is the only test of it; whether to wait for the
-    // first binding is the one other (`binding_free`).
+    // first binding is the one other (`binding_free`); the transport the operation travels (in
+    // process or over keeper's window's pair) is chosen by the process, never by its name.
     expect(branches).toEqual([
       "if !binding_free(operation) {",
+      "match ready(operation).await? {",
       "let answer = match spec(local, operation) {",
       "let opened = match spec(local, operation) {",
     ]);

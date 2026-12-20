@@ -1,16 +1,21 @@
-//! The `wire` module (KD/AD-18, story E02 S2; E02-REQ-30): the local
-//! socket's switches over `wire/state.db`, and the wire's proposal ledger
-//! (`wire/proposals.jsonl`). Its operations are `secret` and `decide`, so
-//! only `Caller::Local` reaches them: every wire door answers `NOT_FOUND`,
-//! byte-identical to an unknown id.
+//! The `wire` module (KD/AD-18, stories E02 S2, S3; E02-REQ-30,
+//! E02-REQ-16, E02-REQ-32): the local socket's switches over
+//! `wire/state.db`, and the wire's proposal ledger (`wire/proposals.jsonl`).
+//! Its operations are `secret` and `decide`, so only `Caller::Local` reaches
+//! them: every wire door answers `NOT_FOUND`, byte-identical to an unknown
+//! id. Both hosts of the core list it: `keeperd` over its open store, the
+//! embedded app over the slot it fills once it holds `keeper.lock` (until
+//! then every operation answers `UNAVAILABLE`). Settings reaches it as the
+//! person: in process when embedded, over the shell's socket pair when
+//! attached.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use keeper_daemon_api::catalogue::OPERATIONS;
 use keeper_daemon_api::{
-    LedgerAnswer, LedgerEntry, NoInput, ProposalDecideInput, ProposalDecided, SettingsAnswer,
-    SettingsChange, WirePair, WriteModeName, MODULE,
+    HostState, LedgerAnswer, LedgerEntry, NoInput, ProposalDecideInput, ProposalDecided,
+    SettingsAnswer, SettingsChange, WirePair, WriteModeName, MODULE,
 };
 use keeper_graph::wire_host::{read_record, GRAPH};
 use keeper_graph::wire_list::{decide_input, decide_operation};
@@ -25,6 +30,30 @@ use crate::store;
 
 /// The ledger's path under the data directory.
 pub const LEDGER: &str = "wire/proposals.jsonl";
+
+/// Where the `wire` module finds `wire/state.db`.
+#[derive(Clone)]
+pub enum StateSource {
+    /// Open: `keeperd`'s.
+    Open(Arc<StateStore>),
+    /// The slot the embedded app fills once it holds `keeper.lock`.
+    Later(&'static OnceLock<Arc<StateStore>>),
+}
+
+impl StateSource {
+    fn get(&self) -> Result<Arc<StateStore>, OpError> {
+        match self {
+            Self::Open(store) => Ok(Arc::clone(store)),
+            Self::Later(slot) => slot.get().cloned().ok_or_else(|| {
+                OpError::new(
+                    ErrorCode::Unavailable,
+                    "state_unavailable",
+                    "keeper does not hold this data directory yet",
+                )
+            }),
+        }
+    }
+}
 
 /// Where the browser door's user-level host manifests go when `wire.web`
 /// changes (KD/AD-6, E04-REQ-16): the host beside this executable, the
@@ -97,8 +126,8 @@ impl Manifests {
 
 /// The `wire` module.
 pub struct WireModule {
-    store: Arc<StateStore>,
-    data_dir: PathBuf,
+    state: StateSource,
+    host: HostState,
     /// The composition's local dispatcher, set once it is built: a decision
     /// runs the proposal's module's own `decide`.
     local: Arc<OnceLock<LocalDispatcher>>,
@@ -108,16 +137,18 @@ pub struct WireModule {
 }
 
 impl WireModule {
+    /// The module over `state`, answering `host` as the process hosting the
+    /// core.
     #[must_use]
     pub fn new(
-        store: Arc<StateStore>,
-        data_dir: PathBuf,
+        state: StateSource,
+        host: HostState,
         local: Arc<OnceLock<LocalDispatcher>>,
         manifests: Option<Manifests>,
     ) -> Self {
         Self {
-            store,
-            data_dir,
+            state,
+            host,
             local,
             manifests,
         }
@@ -128,9 +159,20 @@ fn internal(error: &StateError) -> OpError {
     OpError::new(ErrorCode::Internal, "state_store", error.to_string())
 }
 
+/// Whether agent panels stay on this device for now (KD/AD-11): daemon
+/// mode, with a sync target set that `keeperd`, holding no replica, does not
+/// link (E02-REQ-32).
+fn panels_local(store: &StateStore, host: HostState) -> bool {
+    host == HostState::Daemon
+        && store
+            .a2ui_sync()
+            .0
+            .is_some_and(|target| !target.trim().is_empty())
+}
+
 /// The switches as `wire/state.db` holds them; a value that does not parse
 /// is its closed default.
-fn settings(store: &StateStore) -> Result<SettingsAnswer, OpError> {
+fn settings(store: &StateStore, host: HostState) -> Result<SettingsAnswer, OpError> {
     let policy = store.policy();
     let enabled = store
         .get("wire.enabled")
@@ -155,6 +197,8 @@ fn settings(store: &StateStore) -> Result<SettingsAnswer, OpError> {
         surfaces: policy.surfaces,
         web: store.web(),
         daemon_mode: store.daemon_mode(),
+        host,
+        panels_local: panels_local(store, host),
     })
 }
 
@@ -171,6 +215,7 @@ fn word(field: String, value: &str) -> Result<(), OpError> {
 /// (E04-REQ-16), whose failure is logged and fails nothing.
 fn set(
     store: &StateStore,
+    host: HostState,
     manifests: Option<&Manifests>,
     change: SettingsChange,
 ) -> Result<SettingsAnswer, OpError> {
@@ -213,10 +258,10 @@ fn set(
     if let (Some(on), Some(manifests)) = (web, manifests) {
         manifests.sync_logged(on);
     }
-    settings(store)
+    settings(store, host)
 }
 
-fn ledger(data_dir: &std::path::Path) -> LedgerAnswer {
+fn ledger(data_dir: &Path) -> LedgerAnswer {
     store::opened(LEDGER);
     LedgerAnswer {
         entries: read_record(data_dir)
@@ -298,28 +343,32 @@ impl Module for WireModule {
     }
 
     fn bind(&self, bindings: &mut Bindings) {
-        let store = Arc::clone(&self.store);
+        let (state, host) = (self.state.clone(), self.host);
         bindings.secret("wire.settings", move |_, _: NoInput| {
-            let answer = settings(&store);
+            let answer = state.get().and_then(|store| settings(&store, host));
             async move { answer }
         });
-        let store = Arc::clone(&self.store);
+        let (state, host) = (self.state.clone(), self.host);
         let manifests = self.manifests.clone();
         bindings.decide("wire.settings_set", move |_, change: SettingsChange| {
-            let answer = set(&store, manifests.as_ref(), change);
+            let answer = state
+                .get()
+                .and_then(|store| set(&store, host, manifests.as_ref(), change));
             async move { answer }
         });
-        let data_dir = self.data_dir.clone();
+        let state = self.state.clone();
         bindings.secret("wire.proposals", move |_, _: NoInput| {
-            let answer = ledger(&data_dir);
-            async move { Ok::<_, OpError>(answer) }
+            let answer = state.get().map(|store| ledger(store.data_dir()));
+            async move { answer }
         });
-        let data_dir = self.data_dir.clone();
+        let state = self.state.clone();
         let local = Arc::clone(&self.local);
         bindings.decide(
             "wire.proposal_decide",
             move |_, input: ProposalDecideInput| {
-                decide(data_dir.clone(), Arc::clone(&local), input)
+                let data_dir = state.get().map(|store| store.data_dir().to_path_buf());
+                let local = Arc::clone(&local);
+                async move { decide(data_dir?, local, input).await }
             },
         );
     }

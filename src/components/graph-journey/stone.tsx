@@ -34,10 +34,13 @@ interface StoneBodyProps {
 /** The body by display mode (E02-REQ-13). Rows only from `stone.rows` (E02-REQ-12). */
 function StoneBody({ stone, mode, selectedRow, onSelectRow, onAllEntries }: StoneBodyProps) {
   if (mode === "records" && stone.rows.length > 0) {
+    // A source stone's label holds one row (its height is bounded, river.css): the rows past it
+    // would be clipped out of view yet still take focus, so only the first is drawn.
+    const rows = stone.role === "source" ? stone.rows.slice(0, 1) : stone.rows;
     return (
       <>
         <ul className="journey-rows" aria-label={`${stone.node.title} entries`}>
-          {stone.rows.map((row) => {
+          {rows.map((row) => {
             const selected = row.node.id === selectedRow;
             const date = shortDate(row.node.date);
             return (
@@ -184,7 +187,13 @@ export function Stone(props: StoneProps) {
             onMouseEnter={() => props.onPreview?.(stone)}
           >
             <KindIcon root={current && root} />
-            <span className="journey-title-text">{stone.node.title}</span>
+            <span
+              className="journey-title-text"
+              // A bank or source title is one line, ellipsed when long: the whole name on hover.
+              title={place === "right" || place === "source" ? stone.node.title : undefined}
+            >
+              {stone.node.title}
+            </span>
             {!current && !parent && count > 0 && (
               <span className="journey-chip">
                 <span aria-hidden>{count}</span>

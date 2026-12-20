@@ -16,6 +16,6 @@ pub mod catalogue;
 pub const MODULE: &str = "wire";
 
 pub use catalogue::{
-    DaemonMode, LedgerAnswer, LedgerEntry, NoInput, ProposalDecideInput, ProposalDecided,
-    SettingsAnswer, SettingsChange, WirePair, WriteModeName,
+    DaemonMode, HostState, LedgerAnswer, LedgerEntry, NoInput, ProposalDecideInput,
+    ProposalDecided, SettingsAnswer, SettingsChange, WirePair, WriteModeName,
 };

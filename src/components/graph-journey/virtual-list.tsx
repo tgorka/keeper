@@ -54,15 +54,20 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
   }, []);
 
   const viewport = height > 0 ? height : FALLBACK_HEIGHT;
-  const first = Math.max(0, Math.floor(scrollTop / rowHeight) - OVERSCAN);
   const span = Math.min(Math.ceil(viewport / rowHeight) + OVERSCAN * 2, MAX_MOUNTED);
+  // A scroll left over from a longer list never leaves a shorter one blank.
+  const first = Math.min(
+    Math.max(0, Math.floor(scrollTop / rowHeight) - OVERSCAN),
+    Math.max(0, items.length - span),
+  );
   const last = Math.min(items.length, first + span);
 
+  // Asked again for new rows too (a first page read afresh while the list sits at its end).
   useEffect(() => {
     if (onNearEnd !== undefined && items.length < total && last >= items.length - OVERSCAN) {
       onNearEnd();
     }
-  }, [last, items.length, total, onNearEnd]);
+  }, [last, items, total, onNearEnd]);
 
   // A row moved to by key is focused once it is mounted.
   useEffect(() => {

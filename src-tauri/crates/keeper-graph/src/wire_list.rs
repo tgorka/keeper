@@ -167,7 +167,19 @@ pub fn render(
 /// `kg_proposals`, a file proposal (story 123.7) from `files_proposals`.
 #[must_use]
 pub fn wire_proposals(host: &GraphWireHost, now_ms: u64) -> WireProposalsVm {
-    let mut records = read_record(host.data_dir());
+    wire_proposals_from(host, read_record(host.data_dir()), now_ms)
+}
+
+/// [`wire_proposals`] over `records` another process's ledger answered
+/// (`keeperd`'s `wire.proposals`, story E02 S3): each is read from `host`'s
+/// replicas, newest first, and one whose domain `host` does not hold is
+/// left out.
+#[must_use]
+pub fn wire_proposals_from(
+    host: &GraphWireHost,
+    mut records: Vec<WireProposalRecord>,
+    now_ms: u64,
+) -> WireProposalsVm {
     records.reverse();
     records.sort_by_key(|a| std::cmp::Reverse(a.at_ms));
 

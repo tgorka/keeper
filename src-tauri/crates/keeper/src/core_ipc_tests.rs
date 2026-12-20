@@ -345,6 +345,7 @@ async fn an_operation_reading_a_binding_waits_for_the_first_one() {
             build: "test".to_owned(),
             reserved_actions: Vec::new(),
             a2ui: None,
+            state: None,
         })
         .expect("the start's list"),
     );
@@ -796,11 +797,15 @@ mod a2ui {
         );
         let dir = tempfile::tempdir().expect("dir");
         crate::a2ui_store::open(dir.path().to_path_buf()).await;
-        let local = tokio::time::timeout(Duration::from_secs(5), waiting)
-            .await
-            .expect("the opening ends the wait")
-            .expect("no panic")
-            .expect("the live runtime");
+        let super::super::Transport::Embedded(local) =
+            tokio::time::timeout(Duration::from_secs(5), waiting)
+                .await
+                .expect("the opening ends the wait")
+                .expect("no panic")
+                .expect("the live runtime")
+        else {
+            panic!("the embedded runtime");
+        };
         call(&local, "a2ui.surface_upsert", upsert("s1_surface"))
             .await
             .expect("drawn through the live runtime");

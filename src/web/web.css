@@ -1,0 +1,4 @@
+/* keeper web's stylesheet: keeper's own theme and fonts (`src/index.css`), with Tailwind told to
+   read the app's sources too, since the extension's Vite root is `web-extension/`. */
+@import "../index.css";
+@source "../";
