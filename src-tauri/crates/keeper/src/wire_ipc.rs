@@ -486,10 +486,20 @@ pub(crate) mod linked {
     }
 }
 
+/// Whether webview `label` may reach these commands: only keeper's app
+/// window, the one the person's authority reaches the Core API from
+/// (`core_ipc::admit`, D1.2's rule; security review MED 4). A print, voice
+/// or quick-capture window changes no switch and decides no proposal.
+fn admitted(label: &str) -> Result<(), IpcError> {
+    crate::core_ipc::admit(label)
+        .map_err(|refused| failure(IpcErrorCode::Internal, refused.message))
+}
+
 /// The section's settings: the switch, every held domain with whether it is
 /// listed and why it may not be, the write mode, and the lock's holder.
 #[tauri::command]
-pub async fn wire_settings_get() -> Result<WireSettingsVm, IpcError> {
+pub async fn wire_settings_get(webview: tauri::Webview) -> Result<WireSettingsVm, IpcError> {
+    admitted(webview.label())?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     return linked::settings().await;
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -498,7 +508,11 @@ pub async fn wire_settings_get() -> Result<WireSettingsVm, IpcError> {
 
 /// Change the switch, the write mode or the reach list on this device.
 #[tauri::command]
-pub async fn wire_settings_set(change: WireSettingsChange) -> Result<WireSettingsVm, IpcError> {
+pub async fn wire_settings_set(
+    webview: tauri::Webview,
+    change: WireSettingsChange,
+) -> Result<WireSettingsVm, IpcError> {
+    admitted(webview.label())?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     return linked::set(change).await;
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -510,7 +524,11 @@ pub async fn wire_settings_set(change: WireSettingsChange) -> Result<WireSetting
 
 /// Stream the proposals this device's wire made, at once and at every change.
 #[tauri::command]
-pub fn wire_proposals_subscribe(channel: Channel<WireProposalsVm>) -> Result<String, IpcError> {
+pub fn wire_proposals_subscribe(
+    webview: tauri::Webview,
+    channel: Channel<WireProposalsVm>,
+) -> Result<String, IpcError> {
+    admitted(webview.label())?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     return linked::subscribe(channel);
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -533,15 +551,35 @@ pub fn wire_proposals_unsubscribe(subscription_id: String) {
 /// change as the list rendered it (DR-12).
 #[tauri::command]
 pub async fn wire_proposal_decide(
+    webview: tauri::Webview,
     proposal_id: String,
     revision: String,
     decision: String,
 ) -> Result<WireDecisionVm, IpcError> {
+    admitted(webview.label())?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     return linked::decide(proposal_id, revision, decision).await;
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (proposal_id, revision, decision);
         unsupported()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Security review MED 4: only keeper's app window reaches Settings ›
+    /// Local socket; a print, voice or quick-capture window is refused with
+    /// the Core API's own sentence.
+    #[test]
+    fn only_the_app_window_reaches_the_socket_settings() {
+        assert!(super::admitted("main").is_ok());
+        for label in ["print", "voice", "capture", "notes-capture", "anything"] {
+            let refused = super::admitted(label).expect_err(label);
+            assert_eq!(
+                refused.message, "this window does not reach keeper's Core API",
+                "{label}"
+            );
+        }
     }
 }
