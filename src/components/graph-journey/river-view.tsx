@@ -35,6 +35,7 @@ import { FinderPanel, SearchField } from "./finder";
 import { Inspector } from "./inspector";
 import {
   bankOf,
+  bothPanelsFit,
   CENTRE,
   CHART,
   type ChartSlots,
@@ -386,6 +387,36 @@ export default function RiverView() {
 
   const finder = useFinder(domain, focusNode, path.length <= 1, river.tick);
   const panelsOpen = inspectorOpen || finder.open;
+
+  // Both panels need a map at least MIN_MAP_WIDTH wide between them (1280 px windows do not
+  // have one): below it, the panel opened last stays and the other folds to its rail.
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const [bodyWidth, setBodyWidth] = useState(0);
+  useEffect(() => {
+    const el = bodyRef.current;
+    if (el === null) return;
+    const measure = () => setBodyWidth(el.clientWidth);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  const openedLast = useRef<"inspector" | "results">("inspector");
+  // Declared in this order: a row that opens both (Flow A step 5) leaves the inspector last.
+  useEffect(() => {
+    if (finder.open) openedLast.current = "results";
+  }, [finder.open]);
+  useEffect(() => {
+    if (inspectorOpen) openedLast.current = "inspector";
+  }, [inspectorOpen]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `finder` is rebuilt every render; its `open` is what counts.
+  useEffect(() => {
+    if (!inspectorOpen || !finder.open) return;
+    if (bothPanelsFit(bodyWidth, window.innerWidth)) return;
+    if (openedLast.current === "inspector") finder.setOpen(false);
+    else setInspectorOpen(false);
+  }, [inspectorOpen, finder.open, bodyWidth]);
   useEffect(() => setPanelsOpen(panelsOpen), [panelsOpen, setPanelsOpen]);
 
   // The inspected node: the selected row, else (inspector open) the focus collection.
@@ -411,8 +442,9 @@ export default function RiverView() {
     (id: string, place: StonePlace) => {
       if (frame === null) return;
       if (id === frame.focus) {
-        // The current stone: inspect the collection itself (Flow E).
+        // The current stone: inspect the collection itself (Flow E); no row's links stay drawn.
         setSelection(null);
+        river.showIncoming(null);
         setInspectorOpen(true);
         return;
       }
@@ -440,9 +472,15 @@ export default function RiverView() {
     [frame, river],
   );
 
+  /** Draw no incoming links but `id`'s: another selection hides those shown. */
+  const keepIncomingOf = (id: string | null) => {
+    if (river.asked.selected !== null && river.asked.selected !== id) river.showIncoming(null);
+  };
+
   /** A row of a stone: select it and inspect it; the current stone's hidden entries list too. */
   const selectRow = (id: string, stoneId: string) => {
     if (frame === null) return;
+    keepIncomingOf(id);
     setSelection({ id, holder: stoneId, node: rowOf(frame, id) ?? null });
     setInspectorOpen(true);
     const stone = frame.stones.find((s) => s.node.id === stoneId);
@@ -461,10 +499,13 @@ export default function RiverView() {
     if (frame === null) return;
     if (hit.node.kind === "Collection") {
       setSelection(null);
+      // A travel draws no incoming links; staying here, the ones shown go with the selection.
       if (hit.node.id !== frame.focus) river.travel(hit.node.id, hit.path.length + 1);
+      else keepIncomingOf(null);
       return;
     }
     const holder = hit.collection?.id ?? null;
+    if (holder === null || holder === frame.focus) keepIncomingOf(hit.node.id);
     setSelection({ id: hit.node.id, holder, node: hit.node });
     setInspectorOpen(true);
     if (holder !== null && holder !== frame.focus) {
@@ -712,6 +753,7 @@ export default function RiverView() {
         </div>
       )}
       <div
+        ref={bodyRef}
         className="journey-body"
         data-left={inspectorOpen ? "open" : "folded"}
         data-right={finder.open ? "open" : "folded"}

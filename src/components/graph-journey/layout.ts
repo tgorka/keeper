@@ -78,6 +78,38 @@ export interface Rect {
   height: number;
 }
 
+/** The panels beside the map, as `river.css` sizes them, in CSS pixels. */
+export const PANELS = { left: 330, right: 400, rail: 40 } as const;
+/** The narrowest map both panels may leave: below it, only the panel opened last stays open. */
+export const MIN_MAP_WIDTH = 640;
+
+/** Each panel's width in a `viewport` this wide: `min(330px, 34vw)` and `min(400px, 38vw)`. */
+export function panelWidths(viewport: number): { left: number; right: number } {
+  return {
+    left: Math.min(PANELS.left, viewport * 0.34),
+    right: Math.min(PANELS.right, viewport * 0.38),
+  };
+}
+
+/**
+ * Whether both panels may stay open in a view body `body` pixels wide (in a `viewport` this wide):
+ * the map between them keeps {@link MIN_MAP_WIDTH}. An unmeasured body (0) folds nothing.
+ */
+export function bothPanelsFit(body: number, viewport: number): boolean {
+  if (body <= 0) return true;
+  const { left, right } = panelWidths(viewport);
+  return body - left - right >= MIN_MAP_WIDTH;
+}
+
+/**
+ * The most a Journey label may be tall, in percent of the stage's width (`cqw`, `river.css`), by
+ * where its stone sits: what keeps every label inside the map and clear of every other label in
+ * each landscape's slots (proven in `layout.test.ts`). Taller content is clipped, never spilled.
+ */
+export const LABEL_MAX_HEIGHT = { river: 40, parent: 16, right: 7.5, source: 10 } as const;
+/** A label is at most this share of its stone's width (`.journey-label { max-width: 88% }`). */
+export const LABEL_MAX_WIDTH = 0.88;
+
 /**
  * The stage (the stones' and edges' plane, the art's 1672:941) in a `width`×`height` map, as
  * `river.css` places `.journey-stage`: `cover` is at least the map's width and height, centred

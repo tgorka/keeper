@@ -27,7 +27,7 @@ describe("verdictOf", () => {
   });
 
   it("reads a proposal the server holds as proposed", () => {
-    for (const outcome of ["proposed", "accepted", "pending", "pending_visibility"]) {
+    for (const outcome of ["proposed", "accepted", "pending_visibility"]) {
       expect(verdictOf(proposal({ outcome, code: null }))).toEqual({ kind: "proposed" });
     }
   });
@@ -52,5 +52,37 @@ describe("verdictOf", () => {
     });
     expect(verdictOf(proposal({ outcome: "something_new" })).kind).toBe("refused");
     expect(verdictOf(null).kind).toBe("refused");
+  });
+
+  it("never reads a pending outcome as proposed: a failed send, a terminal refusal, a fence", () => {
+    // `Pending { cause }`: the send failed.
+    expect(
+      verdictOf(proposal({ outcome: "pending", cause: "graph_unavailable", code: null })),
+    ).toEqual({
+      kind: "refused",
+      sentence: "keeper could not send this proposal: graph_unavailable.",
+    });
+    // `TechnicalRefusal`, `IdempotencyMismatch`, `Unsupported`: a `state` with its `code`.
+    expect(
+      verdictOf(
+        proposal({
+          outcome: "pending",
+          state: "IdempotencyMismatch",
+          code: "idempotency_mismatch",
+        }),
+      ),
+    ).toEqual({
+      kind: "refused",
+      sentence: "keeper could not send this proposal: idempotency_mismatch.",
+    });
+    expect(verdictOf(proposal({ outcome: "pending", state: "Unsupported" }))).toEqual({
+      kind: "refused",
+      sentence: "keeper could not send this proposal: Unsupported.",
+    });
+    // A fenced domain: nothing the answer says stands.
+    expect(verdictOf({ ...proposal({ outcome: "proposed", code: null }), fenced: true })).toEqual({
+      kind: "refused",
+      sentence: "keeper could not send this proposal: this drive is fenced on this device.",
+    });
   });
 });

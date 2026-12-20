@@ -435,15 +435,24 @@ export function Inspector(props: InspectorProps) {
   // — Save once editing, Edit once not, and after a save the one its outcome leaves — whatever
   // other renders land in between.
   const restoreFocus = useRef<FocusWanted>(null);
+  // Another node: what was pressed for the old one never moves focus later.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only a new node clears it.
+  useEffect(() => {
+    restoreFocus.current = null;
+  }, [inspector.node]);
   useEffect(() => {
     const wanted = restoreFocus.current;
     if (wanted === null) return;
     let target: string;
     if (wanted === "after-save") {
-      if (inspector.saving) restoreFocus.current = "saving";
-      return;
-    }
-    if (wanted === "saving") {
+      if (inspector.saving) {
+        restoreFocus.current = "saving";
+        return;
+      }
+      // A save with nothing to send starts and ends in one render: it is over already.
+      if (inspector.editing) return;
+      target = "[data-edit]";
+    } else if (wanted === "saving") {
       if (inspector.saving) return;
       target = inspector.editing ? "[data-save]" : "[data-edit]";
     } else if (wanted === "save") {

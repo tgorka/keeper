@@ -113,6 +113,9 @@ describe("a proposing door's answers (finding 1)", () => {
     ["rejected", "keeper rejected this proposal: invalid_change."],
     ["conflict", "This proposal conflicts with a newer change to this node."],
     ["unread", "keeper could not read the server's answer."],
+    ["unsent", "keeper could not send this proposal: graph_unavailable."],
+    ["refused", "keeper could not send this proposal: change_limit."],
+    ["fenced", "keeper could not send this proposal: this drive is fenced on this device."],
   ] as const) {
     it(`keeps the draft and says why when the proposal is ${proposal}`, async () => {
       const t = rig({ door: "web", proposal });
@@ -740,5 +743,190 @@ describe("deselect hides incoming links (finding 13)", () => {
     fireEvent.click(screen.getByRole("button", { name: "River chart" }));
     await waitFor(() => expect(last(rivers(t))).toMatchObject({ layout: "chart" }));
     expect(last(rivers(t))?.selected).toBeUndefined();
+  });
+});
+
+describe("the re-check (one high, two mediums, four lows)", () => {
+  it("moves focus to Edit after a Save with nothing to send", async () => {
+    const t = rig();
+    await inspectHarborWalk();
+    const edit = within(panel()).getByRole("button", { name: "Edit" });
+    edit.focus();
+    fireEvent.click(edit);
+    await waitFor(() =>
+      expect(document.activeElement).toBe(within(panel()).getByRole("button", { name: "Save" })),
+    );
+    save();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(within(panel()).getByRole("button", { name: "Edit" })),
+    );
+    expect(edits(t)).toEqual([]);
+  });
+
+  it("never moves focus later for a save whose node was left mid-save", async () => {
+    const held = gate();
+    rig({
+      answer: (operation, input) =>
+        operation === "graph.edit"
+          ? held.promise.then(() => editNode(input as GraphEditInput))
+          : undefined,
+    });
+    await inspectHarborWalk();
+    fireEvent.click(within(panel()).getByRole("button", { name: "Edit" }));
+    editStatus("Reviewed");
+    save();
+    fireEvent.click(rowOf(RIVER_IDS.winterLight));
+    searchField().focus();
+    await waitFor(() =>
+      expect(within(panel()).getByRole("button", { name: "Edit" })).toBeInTheDocument(),
+    );
+    await act(async () => held.open());
+    await act(async () => {});
+    expect(document.activeElement).toBe(searchField());
+  });
+
+  describe("panels at 1280 and 1920 wide", () => {
+    function viewport(width: number) {
+      vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (
+        this: HTMLElement,
+      ) {
+        return this.classList.contains("journey-body") ? width - 156 : 0;
+      });
+      vi.spyOn(window, "innerWidth", "get").mockReturnValue(width);
+    }
+
+    it("keeps only the panel opened last at 1280, and Chart's budget is 9 with it", async () => {
+      viewport(1280);
+      const t = rig();
+      await at2026();
+      // A row opens the inspector and Entries: the inspector, opened last, stays.
+      fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+      await waitFor(() => expect(panel()).toBeInTheDocument());
+      expect(screen.queryByRole("complementary", { name: "Search & filters" })).toBeNull();
+      expect(screen.getByRole("button", { name: "Unfold search & filters" })).toBeInTheDocument();
+      // Search & filters opened now: the inspector folds.
+      fireEvent.click(screen.getByRole("button", { name: "Unfold search & filters" }));
+      await waitFor(() => expect(searchPanel()).toBeInTheDocument());
+      expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "River chart" }));
+      await waitFor(() => expect(last(rivers(t))).toMatchObject({ layout: "chart", budget: 9 }));
+      fireEvent.click(
+        within(searchPanel()).getByRole("button", { name: "Fold search and filters" }),
+      );
+      await waitFor(() => expect(last(rivers(t))).toMatchObject({ budget: 16 }));
+    });
+
+    it("keeps both at 1920", async () => {
+      viewport(1920);
+      rig();
+      await at2026();
+      fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+      await waitFor(() => expect(panel()).toBeInTheDocument());
+      expect(searchPanel()).toBeInTheDocument();
+    });
+  });
+
+  describe("Show incoming follows the selection", () => {
+    async function shown(t: RiverTransport) {
+      await inspectHarborWalk();
+      fireEvent.click(within(panel()).getByRole("button", { name: "Show" }));
+      await waitFor(() => expect(last(rivers(t))?.selected).toBe(RIVER_IDS.harborWalk));
+    }
+
+    it("hides it when the current stone is clicked", async () => {
+      const t = rig();
+      await shown(t);
+      fireEvent.click(button(RIVER_IDS.y2026));
+      await waitFor(() => expect(last(rivers(t))?.selected).toBeUndefined());
+    });
+
+    it("hides it when another row is selected", async () => {
+      const t = rig();
+      await shown(t);
+      fireEvent.click(rowOf(RIVER_IDS.winterLight));
+      await waitFor(() => expect(last(rivers(t))?.selected).toBeUndefined());
+    });
+
+    it("hides it when Search picks another node here", async () => {
+      const t = rig();
+      await shown(t);
+      fireEvent.change(searchField(), { target: { value: "winter light" } });
+      fireEvent.click(await within(searchPanel()).findByRole("button", { name: /Winter light/ }));
+      await waitFor(() => expect(last(rivers(t))?.selected).toBeUndefined());
+    });
+  });
+
+  it("sends nothing for tags only reordered", async () => {
+    const t = rig({
+      answer: (operation, input) => {
+        if (operation !== "graph.view_node") return undefined;
+        return { ...viewNode(input as ViewNode), tags: ["a", "b"] };
+      },
+    });
+    await inspectHarborWalk();
+    fireEvent.click(within(panel()).getByRole("button", { name: "Edit" }));
+    fireEvent.click(within(panel()).getByRole("button", { name: "Remove tag a" }));
+    const tag = within(panel()).getByRole("textbox", { name: "Add tag" });
+    fireEvent.change(tag, { target: { value: "a" } });
+    fireEvent.keyDown(tag, { key: "Enter" });
+    save();
+    await waitFor(() => expect(within(panel()).queryByRole("button", { name: "Save" })).toBeNull());
+    expect(edits(t)).toEqual([]);
+  });
+
+  it("never proposes a tag again on retry over a proposing door", async () => {
+    const t = rig({
+      door: "web",
+      answer: (operation, input) => {
+        const edit = (input as GraphEditInput | undefined)?.edit;
+        return operation === "graph.edit" && edit?.kind === "set_property"
+          ? { ok: false, error: "invalid_change", detail: "Not that status." }
+          : undefined;
+      },
+    });
+    await inspectHarborWalk();
+    fireEvent.click(within(panel()).getByRole("button", { name: "Edit" }));
+    editStatus("Reviewed");
+    const tag = within(panel()).getByRole("textbox", { name: "Add tag" });
+    fireEvent.change(tag, { target: { value: "x" } });
+    fireEvent.keyDown(tag, { key: "Enter" });
+    save();
+    await waitFor(() =>
+      expect(within(field("status")).getByRole("alert")).toHaveTextContent("Not that status."),
+    );
+    save();
+    await waitFor(() => expect(edits(t)).toHaveLength(3));
+    expect(edits(t).map((e) => e.kind)).toEqual(["set_property", "add_tag", "set_property"]);
+  });
+
+  it("shows a status saved as whitespace as None", async () => {
+    const t = rig();
+    await inspectHarborWalk();
+    fireEvent.click(within(panel()).getByRole("button", { name: "Edit" }));
+    editStatus("   ");
+    save();
+    await waitFor(() => expect(within(field("status")).getByText("None")).toBeInTheDocument());
+    expect(edits(t)).toEqual([
+      { kind: "remove_property", node_id: RIVER_IDS.harborWalk, key: "okf:status" },
+    ]);
+  });
+
+  it("drops a saved tag on a tick that says more changed, whatever it names", async () => {
+    const t = rig({
+      answer: (operation, input) => {
+        if (operation !== "graph.view_node") return undefined;
+        const model = viewNode(input as ViewNode);
+        return { ...model, tags: model.tags.filter((tag) => tag !== "field") };
+      },
+    });
+    await inspectHarborWalk();
+    fireEvent.click(within(panel()).getByRole("button", { name: "Edit" }));
+    const tag = within(panel()).getByRole("textbox", { name: "Add tag" });
+    fireEvent.change(tag, { target: { value: "field" } });
+    fireEvent.keyDown(tag, { key: "Enter" });
+    save();
+    await waitFor(() => expect(within(field("tags")).getByText("#field")).toBeInTheDocument());
+    act(() => t.emit(["n-elsewhere"], true));
+    await waitFor(() => expect(within(field("tags")).queryByText("#field")).toBeNull());
   });
 });

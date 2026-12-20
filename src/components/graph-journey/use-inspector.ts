@@ -7,7 +7,7 @@
  * values with a `pending` mark beside a property an edit waits on; the inspector never merges the
  * two. A saved edit is shown over the accepted value ("Saved on this device · syncing") until a
  * re-read reports its property no longer pending — tags carry no such mark, so theirs lasts until
- * a watch tick names this node. The model's own `pending` mark is shown on its field too, so a
+ * a watch tick names this node (or says more changed than it names). The model's own `pending` mark is shown on its field too, so a
  * queued edit stays visible after the panel forgets what it saved.
  *
  * **Two doors** (KD/AD-10). The person's door answers `{ok, kept, sentence}`: only `kept: true` is
@@ -161,13 +161,19 @@ function withField(draft: Draft, field: FieldId, value: FieldValue): Draft {
   return { ...draft, [field]: value };
 }
 
-/** A value as it would be written: text trimmed, so whitespace alone is no change and no value. */
+/** A value as it would be written: text trimmed, so whitespace alone is no value. */
 function trimmed(value: FieldValue): FieldValue {
   return typeof value === "string" ? value.trim() : value;
 }
 
+/** A value as two drafts compare it: as written, and tags as a set (their order is no change). */
+function comparable(value: FieldValue): FieldValue {
+  const written = trimmed(value);
+  return Array.isArray(written) ? [...written].sort() : written;
+}
+
 const same = (a: FieldValue, b: FieldValue) =>
-  JSON.stringify(trimmed(a)) === JSON.stringify(trimmed(b));
+  JSON.stringify(comparable(a)) === JSON.stringify(comparable(b));
 
 function fieldsOf(draft: Draft): FieldId[] {
   return [
@@ -289,8 +295,12 @@ function words(...values: unknown[]): string | null {
   return null;
 }
 
-/** The outcomes of a proposal the server holds: the person decides it in keeper. */
-const HELD = new Set(["proposed", "accepted", "pending", "pending_visibility"]);
+/**
+ * The outcomes of a proposal the server holds: the person decides it in keeper. Never `pending`:
+ * keeper-graph words a send that failed or was refused for good that way too (`module.rs`
+ * `outcome()`: a `cause`, or a terminal `state` and `code`).
+ */
+const HELD = new Set(["proposed", "accepted", "pending_visibility"]);
 
 /**
  * A `graph.edit` answer read by door: `{ok, kept, sentence}` from the person's door (only
@@ -306,12 +316,25 @@ export function verdictOf(answer: unknown): Verdict {
     return a.ok === true && a.kept ? { kind: "kept" } : refused(a.sentence, a.detail);
   }
   if (a.ok !== true) return refused(a.detail, a.sentence, a.error);
+  // The domain was fenced on this device as the answer came: nothing it says stands.
+  if (a.fenced === true) {
+    return refused("keeper could not send this proposal: this drive is fenced on this device.");
+  }
   const outcome = isRecord(a.outcome) ? a.outcome : null;
   if (outcome === null) return refused("keeper could not read what became of this proposal.");
   // keeper could not read the outcome: `{ok: false, error: "pending", detail}`.
   if (outcome.ok === false) return refused(outcome.detail, outcome.error);
   const name = outcome.outcome;
   if (typeof name === "string" && HELD.has(name)) return { kind: "proposed" };
+  if (name === "pending") {
+    // A failed send (`cause`) or a terminal refusal (`state` with its `code`): never proposed.
+    const why = words(outcome.cause, outcome.code, outcome.state);
+    return refused(
+      why === null
+        ? "keeper could not send this proposal."
+        : `keeper could not send this proposal: ${why}.`,
+    );
+  }
   if (name === "conflict") {
     return refused(outcome.detail, "This proposal conflicts with a newer change to this node.");
   }
@@ -456,7 +479,7 @@ export function useInspector(
   }, [node, read]);
 
   // Every watch tick re-reads in place; an edit in progress keeps its draft. A tick touches this
-  // node when it names it, or names nothing with `more` (everything is to be re-read).
+  // node when it names it, or says `more` changed than it names.
   const lastTick = useRef(tick.seq);
   useEffect(() => {
     if (tick.seq === lastTick.current) return;
@@ -467,10 +490,7 @@ export function useInspector(
     const events = missed > tick.recent.length ? null : tick.recent.slice(-missed);
     const touched =
       node !== null &&
-      (events === null ||
-        events.some(
-          (event) => event.changed.includes(node) || (event.more && event.changed.length === 0),
-        ));
+      (events === null || events.some((event) => event.changed.includes(node) || event.more));
     void read(touched, generation.current);
   }, [tick.seq, tick.recent, node, read]);
 
@@ -521,6 +541,8 @@ export function useInspector(
         }
         if (verdict.kind === "proposed") {
           outcome = "proposed";
+          // A tag proposed moves the base too: a retry never proposes it again.
+          if (field === "tags") base = withField(base, "tags", afterTagEdit(base.tags, edit));
         } else if (field === "tags") {
           // Each tag kept moves the base, so a retry never sends it again.
           base = withField(base, "tags", afterTagEdit(base.tags, edit));
@@ -529,8 +551,9 @@ export function useInspector(
       }
       if (saveError !== null) break;
       if (outcome === "kept") {
-        saved[field] = { value: fieldValue(draft, field) };
-        base = withField(base, field, fieldValue(draft, field));
+        // As written: a status saved as "  " is no status ("None"), never blanks.
+        saved[field] = { value: trimmed(fieldValue(draft, field)) };
+        base = withField(base, field, trimmed(fieldValue(draft, field)));
       } else if (outcome === "proposed") {
         proposed.push(field);
       }

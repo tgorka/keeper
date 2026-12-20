@@ -972,6 +972,55 @@
   white-space: nowrap;
 }
 
+/*
+ * A Journey label never grows past what keeps it inside the map and clear of every other label in
+ * its landscape's slots (`LABEL_MAX_HEIGHT` in layout.ts, proven by layout.test.ts): longer content
+ * is clipped. Bank and source titles stay on one line.
+ */
+.journey-stone:is(
+  [data-place="river"],
+  [data-place="parent"],
+  [data-place="right"],
+  [data-place="source"]
+)
+.journey-label {
+  overflow: hidden;
+}
+
+.journey-stone[data-place="river"] .journey-label {
+  max-height: 40cqw;
+}
+
+.journey-stone[data-place="parent"] .journey-label {
+  max-height: 16cqw;
+}
+
+.journey-stone[data-place="right"] .journey-label {
+  max-height: 7.5cqw;
+}
+
+.journey-stone[data-place="source"] .journey-label {
+  max-height: 10cqw;
+}
+
+.journey-stone:is([data-place="right"], [data-place="source"]) .journey-stone-button {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.journey-stone:is([data-place="right"], [data-place="source"]) .journey-title-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.journey-names,
+.journey-counts {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* ── Edges ───────────────────────────────────────────────────────────────────────────────── */
 
 .journey-edge-layer {

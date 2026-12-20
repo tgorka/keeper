@@ -870,7 +870,19 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
 export type RiverDoor = "local" | "web";
 
 /** What the server makes of a proposal from a proposing door (`module.rs` `outcome()`). */
-export type RiverProposal = "proposed" | "accepted" | "rejected" | "conflict" | "unread";
+export type RiverProposal =
+  | "proposed"
+  | "accepted"
+  | "pending_visibility"
+  | "rejected"
+  | "conflict"
+  | "unread"
+  /** A send that failed (`Pending { cause }`). */
+  | "unsent"
+  /** A terminal refusal worded `pending` (`TechnicalRefusal`: its `state` and `code`). */
+  | "refused"
+  /** The domain fenced as the answer came. */
+  | "fenced";
 
 function pendingOf(id: string): Pending {
   let waiting = PENDING.get(id);
@@ -970,15 +982,28 @@ export function editNode(
   const request = `req-${requests}`;
   if (door === "web") {
     // `graph.propose`'s document (`module.rs` `applied()`), with the outcome the server gave.
-    const outcome =
-      proposal === "rejected"
-        ? { outcome: "rejected", reason: "invalid_change", detail: {}, code: "rejected" }
-        : proposal === "conflict"
-          ? { outcome: "conflict", detail: {}, code: "conflict" }
-          : proposal === "unread"
-            ? { ok: false, error: "pending", detail: "keeper could not read the server's answer." }
-            : { outcome: proposal, detail: {}, code: null };
-    return { ok: true, request_id: request, descriptor: "graph.change", outcome, fenced: null };
+    const outcomes: Record<RiverProposal, Record<string, unknown>> = {
+      proposed: { outcome: "proposed", detail: {}, code: null },
+      accepted: { outcome: "accepted", detail: {}, code: null },
+      pending_visibility: { outcome: "pending_visibility", commit_seq: 7, code: null },
+      rejected: { outcome: "rejected", reason: "invalid_change", detail: {}, code: "rejected" },
+      conflict: { outcome: "conflict", detail: {}, code: "revision_conflict" },
+      unread: { ok: false, error: "pending", detail: "keeper could not read the server's answer." },
+      unsent: { outcome: "pending", cause: "graph_unavailable", code: null },
+      refused: {
+        outcome: "pending",
+        state: 'TechnicalRefusal { code: "change_limit" }',
+        code: "change_limit",
+      },
+      fenced: { outcome: "pending", cause: "refused", code: null },
+    };
+    return {
+      ok: true,
+      request_id: request,
+      descriptor: "graph.change",
+      outcome: outcomes[proposal],
+      fenced: proposal === "fenced" ? true : null,
+    };
   }
   change(pendingOf(node.id));
   return {
