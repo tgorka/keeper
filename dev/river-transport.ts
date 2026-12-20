@@ -21,6 +21,7 @@ import {
 } from "@/lib/core/gen/operations";
 import {
   acceptRiverEdits,
+  bumpRiverRevision,
   editNode,
   findNodes,
   RIVER_DOMAIN,
@@ -74,7 +75,8 @@ export function riverTransport(options: RiverTransportOptions = {}): RiverTransp
   let timer: ReturnType<typeof setTimeout> | null = null;
   const calls: RiverTransport["calls"] = [];
 
-  const emit = (changed: string[] = [], more = false) => {
+  /** One tick to every open watch, at the replica's revision now. */
+  const send = (changed: string[], more: boolean) => {
     for (const watch of watches.values()) {
       watch.seq += 1;
       watch.onFrame({
@@ -84,9 +86,15 @@ export function riverTransport(options: RiverTransportOptions = {}): RiverTransp
       });
     }
   };
+  // A tick follows a replica commit (`graph.watch`): the revision moves first, as a commit's does.
+  const emit = (changed: string[] = [], more = false) => {
+    bumpRiverRevision();
+    send(changed, more);
+  };
   const accept = () => {
+    // Accepting moves the revision itself when anything changed.
     const changed = acceptRiverEdits();
-    emit(changed);
+    send(changed, false);
     return changed;
   };
 
