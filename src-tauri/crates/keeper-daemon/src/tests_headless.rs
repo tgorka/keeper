@@ -491,7 +491,8 @@ async fn the_settings_operations_are_local_only() {
         .await
         .unwrap_err();
     assert_eq!(unknown.code, Code::NotFound);
-    for d in [Door::Cli, Door::Mcp] {
+    // `wire.web` is on (set above): the Web door answers as the others.
+    for d in [Door::Cli, Door::Mcp, Door::Web] {
         for id in [
             "wire.settings",
             "wire.settings_set",
@@ -826,6 +827,7 @@ async fn the_wall_holds_and_no_wire_frame_reaches_the_shell_as_local() {
         ("wire.domains", &listed()),
         ("wire.writes", "apply"),
         ("wire.vaults", "[\"main\"]"),
+        ("wire.web", "on"),
     ]);
     let wire = client(dir.path()).await;
     let unknown = wire
@@ -847,7 +849,7 @@ async fn the_wall_holds_and_no_wire_frame_reaches_the_shell_as_local() {
         }
     };
     let mut answers = Vec::new();
-    for d in [Door::Cli, Door::Mcp] {
+    for d in [Door::Cli, Door::Mcp, Door::Web] {
         for id in &walled {
             let error = wire.call(id, target(), door(d)).await.unwrap_err();
             answers.push(((*id).to_owned(), error));
@@ -857,7 +859,7 @@ async fn the_wall_holds_and_no_wire_frame_reaches_the_shell_as_local() {
 
     let double = attach(&headless, &shell_modules(), now).await;
     let mut answers = Vec::new();
-    for d in [Door::Cli, Door::Mcp] {
+    for d in [Door::Cli, Door::Mcp, Door::Web] {
         for id in &walled {
             let error = wire.call(id, target(), door(d)).await.unwrap_err();
             answers.push(((*id).to_owned(), error));
@@ -878,7 +880,7 @@ async fn the_wall_holds_and_no_wire_frame_reaches_the_shell_as_local() {
     for frame in &frames {
         assert_eq!(frame["caller"], "wire", "{frame}");
         assert!(
-            matches!(frame["door"].as_str(), Some("cli" | "mcp")),
+            matches!(frame["door"].as_str(), Some("cli" | "mcp" | "web")),
             "{frame}"
         );
         let walled_op = frame["operation"]
@@ -887,6 +889,7 @@ async fn the_wall_holds_and_no_wire_frame_reaches_the_shell_as_local() {
         assert!(!walled_op, "a walled operation reached the shell: {frame}");
     }
     assert!(frames.iter().any(|f| f["door"] == "mcp"));
+    assert!(frames.iter().any(|f| f["door"] == "web"));
     double.hang_up().await;
     drop(headless.stop().await);
 }
@@ -1281,5 +1284,275 @@ async fn a_report_and_the_surfaces_switch_are_read_at_every_call() {
     assert_eq!(drawn["door"], "mcp");
     assert_eq!(drawn["input"], surface);
     double.hang_up().await;
+    drop(headless.stop().await);
+}
+
+const WEB_OFF: &str = "keeper's browser door is off: switch it on in keeper's Settings";
+
+/// E04-REQ-02, E04-REQ-06 (story E04 S1): with the wire on and `wire.web`
+/// absent, every Web call — a read, a walled id, an unknown one — and its
+/// `describe` are `REFUSED` `web_off` while the Cli door answers; once the
+/// person switches it on through the Local-only settings, the Web door
+/// answers, and off again it refuses again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_web_door_answers_only_while_wire_web_is_on() {
+    let (dir, headless) = start(&[("wire.enabled", "1")]);
+    let wire = client(dir.path()).await;
+    let mut refusals = Vec::new();
+    for id in ["app.health", "wire.settings_set", "app.nope"] {
+        let refused = wire.call(id, json!({}), door(Door::Web)).await.unwrap_err();
+        assert_eq!(refused.code, Code::Refused, "{id}");
+        assert_eq!(refused.reason.as_deref(), Some("web_off"), "{id}");
+        assert_eq!(refused.message, WEB_OFF, "{id}");
+        refusals.push(refused);
+    }
+    assert!(refusals.windows(2).all(|pair| pair[0] == pair[1]));
+    let described = wire
+        .describe(Describe {
+            door: Some(Door::Web),
+            ..Describe::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(described.reason.as_deref(), Some("web_off"));
+    wire.call("app.health", json!({}), door(Door::Cli))
+        .await
+        .expect("the Cli door answers");
+
+    let local = headless.local();
+    local
+        .call("wire.settings_set", json!({"web": true}))
+        .await
+        .expect("set");
+    let health = wire
+        .call("app.health", json!({}), door(Door::Web))
+        .await
+        .expect("the Web door answers once on");
+    assert_eq!(health["state"], "serving");
+    // KD/AD-6: the browser door's catalogue holds no agent surface.
+    let listed = |d: Door| {
+        let wire = &wire;
+        async move {
+            wire.describe(Describe {
+                door: Some(d),
+                detail: Some(Detail::Concise),
+                ..Describe::default()
+            })
+            .await
+            .expect("describe")
+            .operations
+            .into_iter()
+            .filter(|e| e.id.starts_with("a2ui."))
+            .count()
+        }
+    };
+    assert!(listed(Door::Cli).await > 0);
+    assert_eq!(listed(Door::Web).await, 0);
+    let walled = wire
+        .call("a2ui.state_get", json!({}), door(Door::Web))
+        .await
+        .unwrap_err();
+    assert_eq!(walled.reason.as_deref(), Some("surfaces_refused"));
+
+    local
+        .call("wire.settings_set", json!({"web": false}))
+        .await
+        .expect("set");
+    let refused = wire
+        .call("app.health", json!({}), door(Door::Web))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.reason.as_deref(), Some("web_off"));
+    drop(headless.stop().await);
+}
+
+/// Security review (E04 S1, LOW 3 and LOW 5): over the real socket with a
+/// shell attached and both `wire.web` and `wire.surfaces` on, the Web door
+/// reaches no `a2ui.*` operation whatever frame asks: a `present` call, a
+/// stream, and a mismatched frame (a `call` for the stream, a `watch` for a
+/// query) are all `REFUSED surfaces_refused`, and the shell sees none of
+/// them; through the Mcp door the same `present` call is relayed and the
+/// mismatched frame stays the envelope's `INVALID_ARGUMENT` on `/type`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_web_door_reaches_no_agent_surface_whatever_the_frame() {
+    let (dir, headless) = start(&[
+        ("wire.enabled", "1"),
+        ("wire.web", "on"),
+        ("wire.surfaces", "on"),
+        ("wire.domains", &listed()),
+    ]);
+    let double = attach(&headless, &shell_modules(), now).await;
+    let wire = client(dir.path()).await;
+    let refused = |error: &keeper_wire_api::WireError, what: &str| {
+        assert_eq!(error.code, Code::Refused, "{what}: {error:?}");
+        assert_eq!(
+            error.reason.as_deref(),
+            Some("surfaces_refused"),
+            "{what}: {error:?}"
+        );
+    };
+
+    let surface = json!({"surface_id": "s1_surface"});
+    let upsert = wire
+        .call("a2ui.surface_upsert", surface.clone(), door(Door::Web))
+        .await
+        .unwrap_err();
+    refused(&upsert, "present through Web");
+    let mut stream = wire
+        .watch("a2ui.state_watch", json!({}), door(Door::Web))
+        .await;
+    let ended = stream.next().await.expect("an end").unwrap_err();
+    refused(&ended, "the stream through Web");
+    let called_stream = wire
+        .call("a2ui.state_watch", json!({}), door(Door::Web))
+        .await
+        .unwrap_err();
+    refused(&called_stream, "a call frame for the stream through Web");
+    let mut watched_query = wire
+        .watch("a2ui.state_get", json!({}), door(Door::Web))
+        .await;
+    let ended = watched_query.next().await.expect("an end").unwrap_err();
+    refused(&ended, "a watch frame for the query through Web");
+    assert!(
+        double
+            .seen()
+            .iter()
+            .all(|f| !f["operation"].as_str().unwrap_or("").starts_with("a2ui.")),
+        "the shell saw no a2ui frame: {:?}",
+        double.seen()
+    );
+
+    let drawn = wire
+        .call("a2ui.surface_upsert", surface, door(Door::Mcp))
+        .await
+        .expect("relayed through Mcp");
+    assert_eq!(drawn["door"], "mcp");
+    let mismatched = wire
+        .call("a2ui.state_watch", json!({}), door(Door::Mcp))
+        .await
+        .unwrap_err();
+    assert_eq!(mismatched.code, Code::InvalidArgument);
+    assert_eq!(mismatched.field.as_deref(), Some("/type"));
+
+    // `a2ui.action_emit` is `decide` (a person's click): through Web, with a
+    // call frame and a watch frame alike, it does not exist — the bytes of
+    // an unknown id, so the door's reach never names a walled operation.
+    let unknown = wire
+        .call("a2ui.nope", json!({}), door(Door::Web))
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.code, Code::NotFound);
+    let emitted = wire
+        .call("a2ui.action_emit", json!({}), door(Door::Web))
+        .await
+        .unwrap_err();
+    let mut watched = wire
+        .watch("a2ui.action_emit", json!({}), door(Door::Web))
+        .await;
+    let watched = watched.next().await.expect("an end").unwrap_err();
+    let mut watched_unknown = wire.watch("a2ui.nope", json!({}), door(Door::Web)).await;
+    let watched_unknown = watched_unknown.next().await.expect("an end").unwrap_err();
+    let bytes = |error: &keeper_wire_api::WireError| serde_json::to_string(error).unwrap();
+    assert_eq!(bytes(&emitted), bytes(&unknown), "a call frame");
+    assert_eq!(bytes(&watched), bytes(&watched_unknown), "a watch frame");
+    assert_eq!(bytes(&watched), bytes(&unknown));
+    double.hang_up().await;
+    drop(headless.stop().await);
+}
+
+/// E04-REQ-16: switching `wire.web` writes the browser host manifests
+/// beside the install and removes them when it goes off; a Nix install
+/// writes none; a missing host fails nothing but the manifests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switching_wire_web_writes_and_removes_the_manifests() {
+    use crate::settings::Manifests;
+    for nix in [false, true] {
+        let dir = private_dir();
+        let lock = lock(dir.path());
+        seed(&lock, &[("daemon.mode", "daemon")]);
+        let place = tempfile::tempdir().unwrap();
+        let host_exe = place.path().join("bin").join("keeper-web-host");
+        std::fs::create_dir_all(host_exe.parent().unwrap()).unwrap();
+        std::fs::write(&host_exe, b"").unwrap();
+        let config_dir = place.path().join("config");
+        let manifests = Manifests {
+            host_exe: host_exe.clone(),
+            config_dir: config_dir.clone(),
+            nix,
+        };
+        let headless = Headless::start_with_manifests(
+            lock,
+            "test-build".into(),
+            keeper_wire::Limits::default(),
+            Some(manifests),
+        )
+        .expect("keeperd starts");
+        let local = headless.local();
+        let paths = keeper_wire_api::browser::user_manifest_paths(&config_dir);
+        assert_eq!(paths.len(), 2);
+        local
+            .call("wire.settings_set", json!({"web": true}))
+            .await
+            .expect("set");
+        for path in &paths {
+            assert_eq!(path.exists(), !nix, "{}", path.display());
+        }
+        if !nix {
+            let written: Value =
+                serde_json::from_slice(&std::fs::read(&paths[0]).unwrap()).unwrap();
+            assert_eq!(written["path"], host_exe.to_string_lossy().as_ref());
+            assert_eq!(
+                written["allowed_origins"],
+                json!([keeper_wire_api::browser::origin()])
+            );
+        }
+        local
+            .call("wire.settings_set", json!({"web": false}))
+            .await
+            .expect("set");
+        assert!(paths.iter().all(|path| !path.exists()));
+
+        // The host gone: the setting is still set, nothing is written.
+        std::fs::remove_file(&host_exe).unwrap();
+        let set = local
+            .call("wire.settings_set", json!({"web": true}))
+            .await
+            .expect("the setting is set whatever the manifests");
+        assert_eq!(set["web"], true);
+        assert!(paths.iter().all(|path| !path.exists()));
+        drop(headless.stop().await);
+    }
+}
+
+/// E04-REQ-16: a start with `wire.web` on writes the manifests again for
+/// this install's host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_with_wire_web_on_writes_the_manifests() {
+    use crate::settings::Manifests;
+    let dir = private_dir();
+    let lock = lock(dir.path());
+    seed(&lock, &[("daemon.mode", "daemon"), ("wire.web", "on")]);
+    let place = tempfile::tempdir().unwrap();
+    let host_exe = place.path().join("bin").join("keeper-web-host");
+    std::fs::create_dir_all(host_exe.parent().unwrap()).unwrap();
+    std::fs::write(&host_exe, b"").unwrap();
+    let config_dir = place.path().join("config");
+    let headless = Headless::start_with_manifests(
+        lock,
+        "test-build".into(),
+        keeper_wire::Limits::default(),
+        Some(Manifests {
+            host_exe: host_exe.clone(),
+            config_dir: config_dir.clone(),
+            nix: false,
+        }),
+    )
+    .expect("keeperd starts");
+    let paths = keeper_wire_api::browser::user_manifest_paths(&config_dir);
+    assert_eq!(paths.len(), 2);
+    for path in &paths {
+        let written: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(written["path"], host_exe.to_string_lossy().as_ref());
+    }
     drop(headless.stop().await);
 }

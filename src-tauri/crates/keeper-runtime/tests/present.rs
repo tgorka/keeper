@@ -81,12 +81,13 @@ fn the_switch_reads_on_only_from_exactly_on_on_the_app() {
             (Some(""), false),
             (Some("on"), true),
         ] {
-            let policy = parse_policy(listener, None, None, raw);
+            let policy = parse_policy(listener, None, None, raw, None);
             assert_eq!(
                 policy.surfaces,
                 on && listener == Listener::App,
                 "{listener:?} {raw:?}"
             );
+            assert!(!policy.web);
             assert_eq!(policy.writes, WriteMode::Refuse);
         }
     }
@@ -288,6 +289,29 @@ async fn a_create_is_idempotent_by_call_id() {
         .expect("runs again");
     assert_ne!(later["owner_token"], first["owner_token"]);
     assert_eq!(fixture.counters.present.load(Ordering::SeqCst), 2);
+}
+
+/// Review (Neon, 5b0a91cc) MED 3: a dispatcher made over another runtime
+/// (`with_runtime`, a composition root's rebinding) keeps the idempotency
+/// table: a create replayed after it answers the first token and runs
+/// nothing again.
+#[tokio::test]
+async fn a_replay_after_the_runtime_changes_answers_from_the_table() {
+    let fixture = fixture();
+    let host = Host::new(Listener::App, WriteMode::Refuse, true);
+    let wire = wire(&fixture, &host);
+    let first = wire
+        .call(Door::Mcp, "kept", "a2ui.surface_upsert", surface("orders"))
+        .await
+        .expect("created");
+    let rebound = wire.with_runtime(fixture.runtime.clone());
+    assert_eq!(rebound.remembered_commands(), wire.remembered_commands());
+    let again = rebound
+        .call(Door::Mcp, "kept", "a2ui.surface_upsert", surface("orders"))
+        .await
+        .expect("replayed");
+    assert_eq!(again["owner_token"], first["owner_token"]);
+    assert_eq!(fixture.counters.present.load(Ordering::SeqCst), 1);
 }
 
 /// Review 2, minor 4: the table forgets a command [`IDEMPOTENCY_MS`] after

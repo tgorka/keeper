@@ -74,6 +74,7 @@
       # The same options under home-manager, for a host that is not NixOS (or a
       # NixOS that configures keeper per user):
       # `imports = [ keeper.homeManagerModules.default ]; programs.keeper.enable = true;`
+      # (`web.enable` and `daemon.enable` as in the NixOS module, at the user's level).
       homeManagerModules.default = import ./nix/home-manager.nix self;
 
       # The journey art's encoders (RJ/AD-9): `scripts/journey-art.sh` runs in

@@ -1,11 +1,12 @@
 /**
- * The shell's A2UI commands are exactly two, and they decide nothing (E03-REQ-01, A2UI/AD-12).
+ * The shell has no A2UI command of its own any more (E01-REQ-08, KD/AD-2): agent surfaces reach
+ * the store through the Core API's four generic commands, `core_call`, `core_watch`, `core_cancel`
+ * and `core_describe`, registered on every target, and those decide nothing.
  *
  * The shell crate builds only where WebKitGTK or Xcode is installed, so this half reads the source:
- * the desktop handler list in `lib.rs` registers `a2ui_call` and `a2ui_subscribe` and no other
- * `a2ui_*` command, `client.ts` invokes exactly those two, and `a2ui_ipc.rs` holds no branch on an
- * operation name beyond its one `a2ui.` prefix test (`command-registration.test.ts` proves every
- * invoked command is registered).
+ * `lib.rs` registers no `a2ui_*` command anywhere and the four `core_*` in the shared list,
+ * `client.ts` invokes no `a2ui_*` command, and `core_ipc.rs` holds no branch on an operation's name
+ * (`command-registration.test.ts` proves every invoked command is registered).
  */
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -13,70 +14,93 @@ import { describe, expect, it } from "vitest";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const SHELL_LIB = readFileSync(resolve(ROOT, "src-tauri/crates/keeper/src/lib.rs"), "utf8");
-const A2UI_IPC = readFileSync(resolve(ROOT, "src-tauri/crates/keeper/src/a2ui_ipc.rs"), "utf8");
+const CORE_IPC = readFileSync(resolve(ROOT, "src-tauri/crates/keeper/src/core_ipc.rs"), "utf8");
 const CLIENT = readFileSync(resolve(ROOT, "src/lib/ipc/client.ts"), "utf8");
 
-/** The desktop splice of `keeper_with_commands!`, as `command-registration.test.ts` reads it. */
-function desktopSplice(): string {
-  const at = SHELL_LIB.indexOf("#[cfg(desktop)]\n    let builder = keeper_with_commands!(");
+/** The four generic commands, in the order `lib.rs` lists them. */
+const CORE_COMMANDS = ["core_call", "core_watch", "core_cancel", "core_describe"];
+
+/** A `keeper_with_commands!` call site's splice, as `command-registration.test.ts` reads it. */
+function splice(cfg: "#[cfg(desktop)]" | "#[cfg(not(desktop))]"): string {
+  const at = SHELL_LIB.indexOf(`${cfg}\n    let builder = keeper_with_commands!(`);
   if (at < 0) {
-    throw new Error(
-      "no #[cfg(desktop)] keeper_with_commands! call site — the shell's shape changed",
-    );
+    throw new Error(`no ${cfg} keeper_with_commands! call site — the shell's shape changed`);
   }
   const open = SHELL_LIB.indexOf("(", SHELL_LIB.indexOf("keeper_with_commands!", at));
   return SHELL_LIB.slice(open, SHELL_LIB.indexOf("\n    );", open));
 }
 
-/** Every `<path>::a2ui_<name>` registered anywhere in `lib.rs`, and in the desktop splice. */
-function registered(text: string): string[] {
+/** The macro body's shared list: what every target registers. */
+function shared(): string {
+  const body = SHELL_LIB.indexOf("tauri::generate_handler![");
+  return SHELL_LIB.slice(body, SHELL_LIB.indexOf("\n            ]", body));
+}
+
+/** Every `<path>::<prefix><name>` registered in `text`. */
+function registered(text: string, prefix: string): string[] {
   // A list's last entry has no comma: end at a comma or a line end, as `command-registration.test.ts`.
-  return [...text.matchAll(/[a-z0-9_]+::(a2ui_[a-z0-9_]+)\s*(?:,|\n)/g)]
-    .map(([, name]) => name)
-    .sort();
+  return [...text.matchAll(new RegExp(`[a-z0-9_]+::(${prefix}[a-z0-9_]+)\\s*(?:,|\\n)`, "g"))].map(
+    ([, name]) => name ?? "",
+  );
 }
 
-/** `a2ui_ipc.rs` without its `#[cfg(test)]` module: the code the shell runs. */
+/** `core_ipc.rs` without its tests: the code the shell runs. */
 function production(): string {
-  const tests = A2UI_IPC.indexOf("#[cfg(all(test,");
-  return tests < 0 ? A2UI_IPC : A2UI_IPC.slice(0, tests);
+  const tests = CORE_IPC.indexOf("#[cfg(test)]");
+  return tests < 0 ? CORE_IPC : CORE_IPC.slice(0, tests);
 }
 
-describe("the shell's A2UI commands", () => {
-  it("are a2ui_call and a2ui_subscribe, registered on the desktop and nowhere else", () => {
-    expect(registered(desktopSplice())).toEqual(["a2ui_call", "a2ui_subscribe"]);
-    expect(registered(SHELL_LIB)).toEqual(["a2ui_call", "a2ui_subscribe"]);
+describe("the shell's commands for agent surfaces", () => {
+  it("register no a2ui_* command on any target", () => {
+    expect(registered(SHELL_LIB, "a2ui_")).toEqual([]);
+    expect(SHELL_LIB).not.toContain("mod a2ui_ipc");
   });
 
   it("counts a registration that ends a list with no comma (review (Neon) minor 6)", () => {
-    expect(registered("        a2ui_ipc::a2ui_call,\n        a2ui_ipc::a2ui_extra\n    ]")).toEqual(
-      ["a2ui_call", "a2ui_extra"],
-    );
+    expect(
+      registered("        core_ipc::core_call,\n        core_ipc::core_extra\n    ]", "core_"),
+    ).toEqual(["core_call", "core_extra"]);
   });
 
-  it("are the only a2ui_* commands client.ts invokes", () => {
-    const invoked = [...CLIENT.matchAll(/invoke(?:<[^>]*>)?\(\s*"(a2ui_[a-z0-9_]+)"/g)]
-      .map(([, name]) => name)
-      .sort();
-    expect(invoked).toEqual(["a2ui_call", "a2ui_subscribe"]);
+  it("are the core_* commands client.ts invokes, and no a2ui_* one", () => {
+    const invoked = (prefix: string) =>
+      [...CLIENT.matchAll(new RegExp(`invoke(?:<[^>]*>)?\\(\\s*"(${prefix}[a-z0-9_]+)"`, "g"))]
+        .map(([, name]) => name)
+        .sort();
+    expect(invoked("a2ui_")).toEqual([]);
+    expect(invoked("core_")).toEqual([...CORE_COMMANDS].sort());
   });
 
-  it("decide nothing: no branch on an operation but the a2ui. prefix test", () => {
+  it("register the four core_* commands on every target, in the shared list only", () => {
+    expect(registered(shared(), "core_")).toEqual(CORE_COMMANDS);
+    expect(registered(splice("#[cfg(desktop)]"), "core_")).toEqual([]);
+    expect(registered(splice("#[cfg(not(desktop))]"), "core_")).toEqual([]);
+  });
+
+  it("decide nothing: no authority by an operation's name; names only the binding-free app reads", () => {
     const code = production();
-    // The one test of an operation's name; the stream followed is `keeper_a2ui::person_watch`.
-    const literals = [...code.matchAll(/"(a2ui\.[a-z_]*)"/g)].map(([, literal]) => literal).sort();
-    expect(literals).toEqual(["a2ui."]);
-    expect(code).toContain("keeper_a2ui::person_watch");
+    // A guard on the guard: a vacuous read would pass everything below.
+    expect(code.length).toBeGreaterThan(4000);
+    expect(code).toContain("#[tauri::command]");
+    // `core_describe` reads the version through `app.version`; the two `app` reads no binding
+    // changes skip the first binding's wait (`binding_free`: readiness, never authority); nothing
+    // else names an operation (`core.call` and `core.watch` name the span and the log records).
+    const literals = [
+      ...new Set([...code.matchAll(/"([a-z0-9]+\.[a-z0-9_]+)"/g)].map(([, id]) => id)),
+    ].sort();
+    expect(literals).toEqual(["app.health", "app.version", "core.call", "core.watch"]);
     const branches = code
       .split("\n")
-      .filter((line) => /\b(if|match)\b/.test(line) && /\boperation\b/.test(line));
-    expect(branches.map((line) => line.trim())).toEqual(["if !operation.starts_with(PREFIX) {"]);
+      .filter((line) => /\b(if|match)\b/.test(line) && /\boperation\b/.test(line))
+      .map((line) => line.trim());
+    // Whether the live catalogue lists the id is the only test of it; whether to wait for the
+    // first binding is the one other (`binding_free`).
+    expect(branches).toEqual([
+      "if !binding_free(operation) {",
+      "let answer = match spec(local, operation) {",
+      "let opened = match spec(local, operation) {",
+    ]);
     expect(code).not.toMatch(/match\s+operation\b/);
     expect(code).not.toMatch(/operation\s*==/);
-  });
-
-  it("refuses a vacuous read (a guard on the guard)", () => {
-    expect(production().length).toBeGreaterThan(1000);
-    expect(A2UI_IPC).toContain("#[tauri::command]");
   });
 });

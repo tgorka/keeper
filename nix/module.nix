@@ -1,7 +1,9 @@
 # NixOS module: `programs.keeper.enable = true;` installs keeper, registers its
 # `keeper://` link handler through the package's desktop entry, (by default)
 # runs a Secret Service so a sign-in survives a reboot, with
-# `programs.keeper.autostart = true;` starts keeper's window at login, and with
+# `programs.keeper.autostart = true;` starts keeper's window at login, with
+# `programs.keeper.web.enable = true;` Chromium and Google Chrome may start
+# keeper's browser host for keeper's extension (KD/AD-6), and with
 # `programs.keeper.daemon.enable = true;` starts keeper's background service,
 # `keeperd`, with every graphical session (a systemd user unit).
 self:
@@ -13,6 +15,10 @@ self:
 }:
 let
   cfg = config.programs.keeper;
+  webManifest = import ./web-manifest.nix {
+    inherit self lib;
+    host = "${cfg.package}/bin/keeper-web-host";
+  };
 in
 {
   options.programs.keeper = {
@@ -52,6 +58,21 @@ in
       '';
     };
 
+    web.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Let Chromium and Google Chrome start keeper's browser host
+        (`keeper-web-host`) for keeper's extension: writes the native-messaging
+        host manifests `/etc/chromium/native-messaging-hosts/dev.tgorka.keeper.json`
+        and `/etc/opt/chrome/native-messaging-hosts/dev.tgorka.keeper.json`,
+        pointing at the package's `bin/keeper-web-host` and admitting only the
+        pinned extension. keeper answers the extension only while Settings ›
+        Agents › Local socket has both the socket and "Let keeper's browser
+        extension use keeper" on; a Nix install writes no manifest of its own.
+      '';
+    };
+
     daemon.enable = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -72,6 +93,10 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
+        assertion = !cfg.daemon.enable || pkgs.stdenv.hostPlatform.isLinux;
+        message = "programs.keeper.daemon.enable is a systemd user unit and needs Linux.";
+      }
+      {
         assertion = !cfg.daemon.enable || (cfg.package.passthru.keeperdUnit or null) != null;
         message = "programs.keeper.daemon.enable needs a keeper package that ships keeperd and its systemd user unit (passthru.keeperdUnit); this one does not.";
       }
@@ -84,6 +109,10 @@ in
       wantedBy = [ "graphical-session.target" ];
     };
     services.gnome.gnome-keyring.enable = lib.mkIf cfg.secretService (lib.mkDefault true);
+    environment.etc."chromium/native-messaging-hosts/${webManifest.fileName}" =
+      lib.mkIf cfg.web.enable webManifest.etc;
+    environment.etc."opt/chrome/native-messaging-hosts/${webManifest.fileName}" =
+      lib.mkIf cfg.web.enable webManifest.etc;
     environment.etc."xdg/autostart/dev.tgorka.keeper.desktop" = lib.mkIf cfg.autostart {
       text = ''
         [Desktop Entry]

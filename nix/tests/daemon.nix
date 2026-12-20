@@ -38,8 +38,10 @@ let
       name = "keeper-local.tar.gz";
     };
   };
-  # What the modules read from keeper's flake: the package.
+  # What the modules read from keeper's flake: the package, and the source
+  # tree (`web-manifest.nix` reads the extension id from it).
   self = {
+    outPath = ../..;
     packages.x86_64-linux.keeper = keeper;
   };
 

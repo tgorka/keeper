@@ -56,6 +56,7 @@ impl WireHost for Host {
             domains: Vec::new(),
             writes: WriteMode::Refuse,
             surfaces: self.surfaces.load(Ordering::SeqCst),
+            web: false,
         }
     }
     fn held(&self) -> Vec<DomainRef> {
@@ -321,7 +322,8 @@ async fn a_store_refused_present_call_spends_a_slot() {
     assert_eq!(past.reason, keeper_runtime::reason::PRESENT_RATE);
 }
 
-/// `state_watch` as the person: the whole surface first, then each change.
+/// `state_watch` as the person: the whole surface first, then the opening
+/// boundary (KD/AD-9), then each change.
 #[tokio::test]
 async fn state_watch_streams_the_full_batch_then_deltas() {
     let dir = tempfile::tempdir().expect("dir");
@@ -337,6 +339,8 @@ async fn state_watch_streams_the_full_batch_then_deltas() {
     assert!(full["messages"]
         .as_array()
         .is_some_and(|m| m.iter().any(|m| m.get("createSurface").is_some())));
+    let boundary = next(&mut watch).await.expect("the boundary").expect("ok");
+    assert_eq!(keeper_runtime_api::opening_count(&boundary), Some(1));
     local
         .call(
             "a2ui.state_patch",
@@ -373,9 +377,17 @@ async fn a_lagging_watch_ends_fell_behind() {
             .expect("patched");
     }
     let mut last = None;
+    let mut boundaries = 0;
     while let Some(item) = next(&mut watch).await {
+        if item
+            .as_ref()
+            .is_ok_and(|output| keeper_runtime_api::opening_count(output).is_some())
+        {
+            boundaries += 1;
+        }
         last = Some(item);
     }
+    assert_eq!(boundaries, 1, "one boundary, after the opening");
     let ended = last.expect("an item").expect_err("ends with an error");
     assert_eq!(ended.code, ErrorCode::ResourceExhausted);
     assert_eq!(ended.reason, "fell_behind");
@@ -465,6 +477,12 @@ async fn a_module_composed_before_its_store_opens_serves_it_once_open() {
         .call("a2ui.surface_upsert", upsert("orders"))
         .await
         .expect("drawn once open");
+    let boundary = next(&mut watch).await.expect("the boundary").expect("ok");
+    assert_eq!(
+        keeper_runtime_api::opening_count(&boundary),
+        Some(0),
+        "no surface: the boundary first"
+    );
     let batch = next(&mut watch).await.expect("a batch").expect("ok");
     assert_eq!(batch["surfaceId"], "orders");
     assert!(shared
@@ -475,32 +493,35 @@ async fn a_module_composed_before_its_store_opens_serves_it_once_open() {
         .is_ok());
 }
 
-/// E03.1b review (Neon) 1: `person_watch` answers how many of its first
-/// batches are the opening, as the store counted them while it registered
-/// the watch: a surface drawn after it is a live change behind them.
+/// E01-REQ-18 (on E03.1b review (Neon) 1): `state_watch` marks the end of
+/// its opening with one boundary event carrying how many full batches came
+/// before it, as the store counted them while it registered the watch: a
+/// surface drawn after it is a live change behind the boundary.
 #[tokio::test]
-async fn person_watch_counts_the_surfaces_live_as_it_opened() {
+async fn state_watch_marks_its_opening_with_the_boundary() {
     let dir = tempfile::tempdir().expect("dir");
     let shared = store(dir.path());
     let (_, local, _) = compose(&shared, false);
-    for id in ["orders", "triage"] {
+    for id in ["orders", "triage", "billing"] {
         local
             .call("a2ui.surface_upsert", upsert(id))
             .await
             .expect("drawn");
     }
-    let (opening, mut stream) = crate::person_watch(&shared).expect("the watch opens");
-    assert_eq!(opening, 2);
+    let mut stream = local.watch("a2ui.state_watch", json!({}));
     local
         .call("a2ui.surface_upsert", upsert("late"))
         .await
         .expect("drawn after");
-    let mut ids = Vec::new();
-    for _ in 0..3 {
-        let batch = next(&mut stream).await.expect("a batch").expect("ok");
-        ids.push(batch["surfaceId"].as_str().unwrap_or_default().to_owned());
+    let mut items = Vec::new();
+    for _ in 0..5 {
+        items.push(next(&mut stream).await.expect("an item").expect("ok"));
     }
-    assert_eq!(ids[2], "late", "the late surface follows the opening");
+    for full in &items[..3] {
+        assert_eq!(keeper_runtime_api::opening_count(full), None, "{full}");
+    }
+    assert_eq!(keeper_runtime_api::opening_count(&items[3]), Some(3));
+    assert_eq!(items[4]["surfaceId"], "late", "the late surface follows it");
 }
 
 /// E03.1b review (Neon) 2: an agent's delete leaves a revision floor, so the
@@ -512,7 +533,10 @@ async fn an_agents_recreated_surface_continues_above_its_deleted_revision() {
     let dir = tempfile::tempdir().expect("dir");
     let shared = store(dir.path());
     let (_, _, wire) = compose(&shared, true);
-    let (_, mut stream) = crate::person_watch(&shared).expect("the watch opens");
+    let (_, local, _) = compose(&shared, false);
+    let mut stream = local.watch("a2ui.state_watch", json!({}));
+    let boundary = next(&mut stream).await.expect("the boundary").expect("ok");
+    assert_eq!(keeper_runtime_api::opening_count(&boundary), Some(0));
     let created = wire
         .call(Door::Mcp, "c1", "a2ui.surface_upsert", upsert("orders"))
         .await

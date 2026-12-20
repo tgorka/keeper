@@ -9,11 +9,15 @@
 //!   directory checks; [`lock`]: the data directory's lock.
 //! - [`client`]: a client that refuses a listener that is not its user's,
 //!   says `hello`, carries many calls on one connection and sends `cancel`
-//!   when its caller drops a call.
+//!   when its caller drops a call; [`client::RawLink`] carries lines as they
+//!   are, for the native-messaging host.
+//! - [`browser`]: the browser door's host name, pinned extension id, message
+//!   limit and host manifests (KD/AD-6).
 //!
 //! Role `transport` (MA-G3): no first-party edge, and none of `tonic`,
 //! `prost`, `hyper` or `tower`.
 
+pub mod browser;
 pub mod client;
 pub mod error;
 pub mod frame;

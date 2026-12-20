@@ -30,6 +30,9 @@ export const WIRE_SWITCH = "Let programs on this computer use keeper";
 export const WIRE_SURFACES_SWITCH = "Let agents on this computer draw panels in keeper";
 export const WIRE_SURFACES_SENTENCE =
   "While the socket is on, an agent may show, change and remove its own panels here at once, with no proposal. It changes nothing else, and what you do on a panel reaches it as data, never as an approval. Switching this off refuses its next change; panels already drawn stay until you dismiss them. This device only.";
+export const WIRE_WEB_SWITCH = "Let keeper's browser extension use keeper";
+export const WIRE_WEB_SENTENCE =
+  "keeper's browser extension reads what keeper's window shows and can only propose changes; decisions stay in keeper's window.";
 export const WIRE_REACH_TITLE = "Domains it reaches";
 export const WIRE_REACH_EMPTY = "No domain of yours alone is held on this device yet.";
 export const WIRE_VAULTS_TITLE = "Notes it reads";
@@ -332,6 +335,7 @@ export function LocalApiSection({ open }: { open: boolean }) {
   const headingId = useId();
   const writesHeadingId = useId();
   const surfacesSentenceId = useId();
+  const webSentenceId = useId();
   const [settings, setSettings] = useState<WireSettingsVm | null>(null);
   const [unsupported, setUnsupported] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -419,6 +423,7 @@ export function LocalApiSection({ open }: { open: boolean }) {
     domains?: Array<{ server: string; domain: string }>;
     vaults?: string[];
     surfaces?: boolean;
+    web?: boolean;
   }) {
     setSaving(true);
     setError(null);
@@ -430,6 +435,11 @@ export function LocalApiSection({ open }: { open: boolean }) {
         setUnsupported(true);
       } else {
         setError(errorMessage(err));
+        // The browser switch is written before its host manifests: show where
+        // it now stands beside why the manifests failed.
+        if (change.web !== undefined) {
+          await wireSettingsGet().then(setSettings, logFailure("wire_settings_get"));
+        }
       }
     } finally {
       setSaving(false);
@@ -508,6 +518,26 @@ export function LocalApiSection({ open }: { open: boolean }) {
             </label>
             <p id={surfacesSentenceId} className="pl-6 text-xs text-muted-foreground">
               {WIRE_SURFACES_SENTENCE}
+            </p>
+          </div>
+
+          <div className="space-y-1">
+            <label className="flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                role="switch"
+                checked={settings.web}
+                aria-checked={settings.web}
+                aria-describedby={webSentenceId}
+                disabled={saving || locked}
+                onChange={(event) => {
+                  void applySettings({ web: event.target.checked });
+                }}
+              />
+              <span>{WIRE_WEB_SWITCH}</span>
+            </label>
+            <p id={webSentenceId} className="pl-6 text-xs text-muted-foreground">
+              {WIRE_WEB_SENTENCE}
             </p>
           </div>
 

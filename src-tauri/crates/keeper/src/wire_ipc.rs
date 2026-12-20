@@ -27,6 +27,9 @@ pub struct WireSettingsChange {
     /// Whether agents may draw surfaces in keeper (`wire.surfaces`,
     /// A2UI/AD-8): written `on` or `off`.
     pub surfaces: Option<bool>,
+    /// Whether keeper's browser extension may use keeper (`wire.web`,
+    /// KD/AD-6): written `on` or `off`.
+    pub web: Option<bool>,
 }
 
 /// A `(server, domain)` pair as the section sends it.
@@ -72,6 +75,8 @@ pub(crate) mod linked {
     use keeper_runtime_api::{WireHost as _, WriteMode};
     use tauri::async_runtime::JoinHandle;
     use tauri::ipc::Channel;
+
+    use keeper_daemon::settings::Manifests;
 
     use super::{failure, WireSettingsChange};
 
@@ -129,6 +134,7 @@ pub(crate) mod linked {
             lock_holder: crate::wire::lock_holder(),
             vaults: vaults(data_dir),
             surfaces: policy.surfaces,
+            web: policy.web,
         })
     }
 
@@ -155,10 +161,24 @@ pub(crate) mod linked {
     }
 
     /// Change `data_dir`'s switches: the one writer of `wire.*` (the
-    /// Settings path), then the section's settings as they now stand.
+    /// Settings path), then the section's settings as they now stand. A
+    /// change of `wire.web` writes or removes this install's browser host
+    /// manifests (none on a Nix install, whose module writes them).
     pub(crate) fn set_in(
         data_dir: &Path,
         change: WireSettingsChange,
+    ) -> Result<WireSettingsVm, IpcError> {
+        set_in_with(data_dir, change, Manifests::this_install().as_ref())
+    }
+
+    /// [`set_in`], with `wire.web`'s manifests written to `manifests`
+    /// (`None` writes none). The setting is written first: a manifest that
+    /// cannot be written is the set's error, naming why, with the switch
+    /// already where the person put it.
+    pub(crate) fn set_in_with(
+        data_dir: &Path,
+        change: WireSettingsChange,
+        manifests: Option<&Manifests>,
     ) -> Result<WireSettingsVm, IpcError> {
         // A keeper refused the lock (Linux) changes nothing here: the
         // switches are the holder's, read by its live socket.
@@ -222,6 +242,19 @@ pub(crate) mod linked {
             let value = if enabled { "1" } else { "0" };
             keeper_core::registry::set_setting(data_dir, "wire.enabled", value)
                 .map_err(|e| internal(e.to_string()))?;
+        }
+        if let Some(web) = change.web {
+            let value = if web { "on" } else { "off" };
+            keeper_core::registry::set_setting(data_dir, "wire.web", value)
+                .map_err(|e| internal(e.to_string()))?;
+            if let Some(manifests) = manifests {
+                manifests.sync(web).map_err(|error| {
+                    internal(format!(
+                        "the browser extension's switch is {value}, but its host manifests could not be {}: {error}",
+                        if web { "written" } else { "removed" }
+                    ))
+                })?;
+            }
         }
         settings_in(data_dir)
     }

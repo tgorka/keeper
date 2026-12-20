@@ -159,7 +159,7 @@ fn policy_inputs(data_dir: &Path) -> keeper_a2ui::PolicyInputs {
     let domains = keeper_core::registry::get_setting(data_dir, "wire.domains")
         .ok()
         .flatten();
-    let reach = keeper_runtime::parse_policy(Listener::App, domains.as_deref(), None, None)
+    let reach = keeper_runtime::parse_policy(Listener::App, domains.as_deref(), None, None, None)
         .domains
         .into_iter()
         .map(|reach| (reach.server, reach.domain))
