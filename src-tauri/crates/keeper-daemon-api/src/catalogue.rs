@@ -126,7 +126,7 @@ pub struct LedgerEntry {
     /// When the wire made it, in ms since the epoch.
     pub made_at_ms: u64,
     pub expires_at_ms: Option<u64>,
-    /// The door the caller declared (`cli` or `mcp`); verified by nothing.
+    /// The door the caller declared (`cli`, `mcp` or `web`); verified by nothing.
     pub door: String,
     /// The size of the change, in bytes of its JSON.
     pub bytes: u64,

@@ -64,6 +64,10 @@ pub struct Local(());
 pub enum Door {
     Cli,
     Mcp,
+    /// The browser door (KD/AD-6): `keeper-web-host`, the native-messaging
+    /// host a Chromium extension starts. The Mcp door's caps, under its own
+    /// switch `wire.web` (KD/AD-10).
+    Web,
 }
 
 /// Who calls.

@@ -23,6 +23,7 @@ const MSG_NOT_FOUND: &str = "no such operation, domain or entity";
 const MSG_VERIFY: &str = "a verification is a person's decision; it is never made from the wire";
 const MSG_OPEN_CAP: &str = "too many open proposals: until you decide a proposal or one expires";
 const MSG_BURST: &str = "too many changes this minute; try again shortly";
+const MSG_WEB_OFF: &str = "keeper's browser door is off: switch it on in keeper's Settings";
 
 const OPS: [&str; 7] = [
     "fx.app",
@@ -59,6 +60,11 @@ fn min_mode(a: WriteMode, b: WriteMode) -> WriteMode {
 
 fn expected(listener: Listener, mode: WriteMode, door: &str, op: &str, domain: &str) -> Expect {
     let is_listed = domain == LISTED;
+    // KD/AD-10: `keeper-cli serve` has no browser door; every Web call is
+    // refused before anything is looked up (E04 S1).
+    if door == "web" && listener == Listener::Serve {
+        return Expect::Refused(MSG_WEB_OFF);
+    }
     match op {
         "fx.decide" | "fx.secret" => Expect::NotFound,
         "fx.app" => Expect::Ran("fx.app"),
@@ -72,6 +78,7 @@ fn expected(listener: Listener, mode: WriteMode, door: &str, op: &str, domain: &
         "fx.write" | "fx.propose" | "fx.plain" => match listener {
             // `keeperd` answers as the app does (KD/AD-3, E02-REQ-21).
             Listener::App | Listener::Daemon => {
+                // The Mcp and Web doors are capped at `propose` (KD/AD-10).
                 let cap = if door == "cli" {
                     WriteMode::Apply
                 } else {
@@ -218,7 +225,7 @@ fn assert_common_describe(ops: &[Value]) {
 macro_rules! run_matrix {
     ($served:expr, $client:expr, $listener:expr, $mode:expr, $domains:expr) => {{
         let mut frames = Vec::new();
-        for door in ["cli", "mcp"] {
+        for door in ["cli", "mcp", "web"] {
             for op in OPS {
                 for domain in $domains {
                     let input = if op == "fx.app" {
@@ -308,11 +315,11 @@ async fn the_daemon_listener_answers_the_apps_column_under_apply() {
 }
 
 /// E02-REQ-21: `describe` on `keeperd`'s listener lists what the app's
-/// does, with the same `write_as`, on both doors; no `decide` or `secret`.
+/// does, with the same `write_as`, on every door; no `decide` or `secret`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn describe_on_the_daemon_listener_is_the_apps() {
     for mode in [WriteMode::Refuse, WriteMode::Propose, WriteMode::Apply] {
-        for door in ["cli", "mcp"] {
+        for door in ["cli", "mcp", "web"] {
             let mut lists = Vec::new();
             for listener in [Listener::Daemon, Listener::App] {
                 let served = serve(TestHost::new(listener, mode));
@@ -1183,4 +1190,123 @@ async fn an_unlisted_domain_is_not_found_before_eligibility_is_read() {
     .await;
     assert!(frame.get("output").is_some(), "{frame}");
     assert_eq!(host.eligible_calls.load(Ordering::SeqCst), before + 1);
+}
+
+/// Send `describe` through `door` and answer its terminal frame.
+async fn describe_through(raw: &mut Raw, door: &str) -> Value {
+    let id = common::id();
+    raw.send(&json!({"type": "describe", "call_id": id, "door": door}))
+        .await;
+    raw.terminal(&id, &mut Vec::new()).await
+}
+
+/// E04-REQ-08 (OKR-3): on keeper's own listeners the Web door's `describe`
+/// says what the Mcp door's says, write for write; on `serve` it is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn describe_through_the_web_door_is_the_mcp_doors() {
+    for listener in [Listener::App, Listener::Daemon] {
+        for mode in [WriteMode::Refuse, WriteMode::Propose, WriteMode::Apply] {
+            let served = serve(TestHost::new(listener, mode));
+            let mut raw = served.raw().await;
+            let web = describe_through(&mut raw, "web").await;
+            let mcp = describe_through(&mut raw, "mcp").await;
+            let ops = web["output"]["operations"]
+                .as_array()
+                .expect("operations array");
+            assert_common_describe(ops);
+            assert_eq!(
+                web["output"], mcp["output"],
+                "Web differs from Mcp ({listener:?}, {mode:?})"
+            );
+        }
+    }
+    let app_propose = serve(TestHost::new(Listener::App, WriteMode::Propose));
+    let mut raw = app_propose.raw().await;
+    let frame = describe_through(&mut raw, "web").await;
+    let ops = frame["output"]["operations"]
+        .as_array()
+        .expect("operations array");
+    assert_eq!(find_op(ops, "fx.write")["write_as"], "proposal");
+    assert_eq!(find_op(ops, "fx.plain")["write_as"], "refused");
+
+    let serve_apply = serve(TestHost::new(Listener::Serve, WriteMode::Apply));
+    let mut raw = serve_apply.raw().await;
+    let frame = describe_through(&mut raw, "web").await;
+    assert_refused(&frame, MSG_WEB_OFF);
+}
+
+/// E04-REQ-08, INV-3: through the open Web door, `decide`, `secret` and an
+/// unknown id answer the same bytes, as on the other doors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn decide_and_secret_are_unknown_ids_through_the_web_door() {
+    for listener in [Listener::App, Listener::Daemon] {
+        let served = serve(TestHost::new(listener, WriteMode::Apply));
+        let mut raw = served.raw().await;
+        let input = json!({"target": target(SERVER, LISTED)});
+        let cid = common::id();
+        let mut reference: Option<String> = None;
+        for op in ["fx.decide", "fx.secret", "fx.nope"] {
+            raw.send(&json!({"type": "call", "call_id": cid, "operation": op,
+                "door": "web", "input": input}))
+                .await;
+            let frame = raw.terminal(&cid, &mut Vec::new()).await;
+            assert_not_found(&frame);
+            let bytes = serde_json::to_string(&frame).unwrap();
+            match &reference {
+                Some(first) => assert_eq!(&bytes, first, "{op} ({listener:?})"),
+                None => reference = Some(bytes),
+            }
+        }
+        assert!(served.recorder.ran().is_empty());
+    }
+}
+
+/// E04-REQ-06, Decision (b): with `wire.web` off every Web frame — every
+/// operation of the matrix, an unknown id, a stream and `describe` — is
+/// `REFUSED` `web_off`, the same bytes; the Cli and Mcp doors answer as
+/// before, and once the switch is on the Web door answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shut_web_door_refuses_every_frame_alike() {
+    for listener in [Listener::App, Listener::Daemon] {
+        let host = TestHost::new(listener, WriteMode::Apply);
+        host.set_web(false);
+        let served = serve(Arc::clone(&host));
+        let mut raw = served.raw().await;
+        let cid = common::id();
+        let mut reference: Option<String> = None;
+        let input = json!({"target": target(SERVER, LISTED), "note": "x"});
+        for op in OPS.iter().copied().chain(["fx.nope"]) {
+            raw.send(&json!({"type": "call", "call_id": cid, "operation": op,
+                "door": "web", "input": input}))
+                .await;
+            let frame = raw.terminal(&cid, &mut Vec::new()).await;
+            assert_refused(&frame, MSG_WEB_OFF);
+            assert_eq!(frame["error"]["reason"], "web_off", "{frame}");
+            let bytes = serde_json::to_string(&frame).unwrap();
+            match &reference {
+                Some(first) => assert_eq!(&bytes, first, "{op} ({listener:?})"),
+                None => reference = Some(bytes),
+            }
+        }
+        let watch = common::id();
+        raw.send(
+            &json!({"type": "watch", "call_id": watch, "operation": "fx.read",
+            "door": "web", "input": input}),
+        )
+        .await;
+        let end = raw.terminal(&watch, &mut Vec::new()).await;
+        assert_eq!(end["type"], "end", "{end}");
+        assert_refused(&end, MSG_WEB_OFF);
+        let described = describe_through(&mut raw, "web").await;
+        assert_refused(&described, MSG_WEB_OFF);
+        assert!(served.recorder.ran().is_empty());
+
+        for door in ["cli", "mcp"] {
+            let frame = call(&mut raw, door, "fx.app", json!({})).await;
+            assert!(frame.get("output").is_some(), "{door}: {frame}");
+        }
+        host.set_web(true);
+        let frame = call(&mut raw, "web", "fx.app", json!({})).await;
+        assert!(frame.get("output").is_some(), "{frame}");
+    }
 }

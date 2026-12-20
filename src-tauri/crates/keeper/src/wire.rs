@@ -285,6 +285,17 @@ pub(crate) fn lock_holder() -> Option<String> {
 /// neither swaps what the shell reaches. Every composition reaches the
 /// store through its slot.
 async fn serve(data_dir: PathBuf, lock: Arc<DataLock>) {
+    // `wire.web` on: the browser host manifests point at this install's host
+    // again (a moved bundle, an updated tarball); a failure never fails the
+    // start.
+    let web = keeper_core::registry::get_setting(&data_dir, "wire.web")
+        .ok()
+        .flatten();
+    if web.as_deref() == Some("on") {
+        if let Some(manifests) = keeper_daemon::settings::Manifests::this_install() {
+            manifests.refresh();
+        }
+    }
     // The app never quits the switch: the process's end stops it, and the
     // kernel releases the lock with it.
     let (quit, watching) = tokio::sync::watch::channel(false);
@@ -441,7 +452,10 @@ mod tests {
         use serde_json::{json, Value};
 
         use super::super::{hold_then_serve, lock_holder, start};
-        use crate::wire_ipc::{linked::set_in, WireSettingsChange};
+        use crate::wire_ipc::{
+            linked::{set_in, set_in_with, settings_in},
+            WireSettingsChange,
+        };
 
         const SURFACES_REFUSED: &str =
             "REFUSED: this device does not let programs draw surfaces in keeper";
@@ -867,6 +881,42 @@ mod tests {
             let refused = mcp.call("a2ui.state_patch", patch);
             assert!(failed(&refused), "{refused}");
             assert_eq!(text(&refused), SURFACES_REFUSED);
+
+            // E04-REQ-16: the browser extension's switch writes its host
+            // manifests beside the install, removes them when it goes off,
+            // and names a missing host after the switch is written.
+            let place = t.path().join("install");
+            let host_exe = place.join("bin").join("keeper-web-host");
+            std::fs::create_dir_all(place.join("bin")).expect("bin");
+            std::fs::write(&host_exe, b"").expect("the host");
+            let manifests = keeper_daemon::settings::Manifests {
+                host_exe: host_exe.clone(),
+                config_dir: place.join("config"),
+                nix: false,
+            };
+            let paths = keeper_wire_api::browser::user_manifest_paths(&manifests.config_dir);
+            let web = |on: bool| WireSettingsChange {
+                web: Some(on),
+                ..WireSettingsChange::default()
+            };
+            let on = set_in_with(&data, web(true), Some(&manifests)).expect("switched on");
+            assert!(on.web);
+            assert!(paths.iter().all(|path| path.exists()), "{paths:?}");
+            let off = set_in_with(&data, web(false), Some(&manifests)).expect("switched off");
+            assert!(!off.web);
+            assert!(paths.iter().all(|path| !path.exists()), "{paths:?}");
+            std::fs::remove_file(&host_exe).expect("the host gone");
+            let missing =
+                set_in_with(&data, web(true), Some(&manifests)).expect_err("no host to name");
+            assert!(
+                missing.message.contains("keeper-web-host"),
+                "{}",
+                missing.message
+            );
+            assert!(
+                settings_in(&data).expect("the section reads").web,
+                "the switch is where the person put it"
+            );
         }
     }
 }

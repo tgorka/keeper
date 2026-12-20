@@ -330,6 +330,9 @@ impl TestHost {
                 domains: vec![on(LISTED), on(INELIGIBLE), on(UNHELD)],
                 writes,
                 surfaces: false,
+                // The matrix's browser door is open (E04 S1); a test shuts
+                // it with `set_web`.
+                web: true,
             }),
             held: vec![
                 on(LISTED),
@@ -349,6 +352,10 @@ impl TestHost {
 
     pub fn set_writes(&self, writes: WriteMode) {
         self.policy.lock().unwrap().writes = writes;
+    }
+
+    pub fn set_web(&self, on: bool) {
+        self.policy.lock().unwrap().web = on;
     }
 
     pub fn set_listed(&self, domains: Vec<DomainRef>) {

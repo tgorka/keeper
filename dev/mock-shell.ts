@@ -1347,6 +1347,8 @@ const ANSWERS: Record<string, unknown> = {
   app_ping: "ok",
   build_commit: "0000000mock",
   shell_registry: MOCK_SHELL_REGISTRY,
+  // The committed registry never moves here: the follow is registered and never told.
+  shell_registry_follow: null,
   // A few registry actions for the palette and the ⌘? sheet, their chords
   // spelled as Rust spells them for this build (`chord_label`: the Mac's
   // glyphs, or Linux's Alt/Ctrl+Alt). A viewing aid; the Rust tests own it.
@@ -9934,6 +9936,8 @@ const wireSettings: WireSettingsVm = {
   ],
   // E02 (A2UI/AD-8): the surfaces switch, off by default.
   surfaces: false,
+  // E04 (KD/AD-6): the browser extension's switch, off by default.
+  web: false,
 };
 const wireOp = (kind: string, title: string | null, id: string): WireOperationVm => ({
   kind,
@@ -10124,9 +10128,11 @@ const wireHandlers: Record<string, (payload: Record<string, unknown>) => unknown
       domains?: Array<{ server: string; domain: string }>;
       vaults?: string[];
       surfaces?: boolean;
+      web?: boolean;
     };
     if (change.enabled !== undefined) wireSettings.enabled = change.enabled;
     if (change.surfaces !== undefined) wireSettings.surfaces = change.surfaces;
+    if (change.web !== undefined) wireSettings.web = change.web;
     if (change.vaults !== undefined) {
       const ticked = change.vaults;
       wireSettings.vaults = wireSettings.vaults.map((v) => ({

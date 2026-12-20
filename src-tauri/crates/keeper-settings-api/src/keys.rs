@@ -1408,6 +1408,21 @@ pub const KEYS: &[KeySpec] = &[
         summary: "Whether agents on this computer may draw their own panels (A2UI surfaces) in keeper through the local socket: `on` lets them, at once and with no proposal; `off` refuses every such call. Read only from this device's settings; no wire operation reads or changes it.",
         example: "",
     },
+    // KD/AD-6: the person's switch for the browser door; read by
+    // `keeper_runtime::parse_policy` only when it is exactly `on`.
+    KeySpec {
+        key: "wire.web",
+        family: false,
+        scope: Scope::SessionState,
+        travel: TravelClass::Never,
+        settable: Settable::Never(
+            "whether keeper's browser extension reaches keeper is chosen on this device, by you; no file can switch it on",
+        ),
+        shape: Shape::Choice(&["off", "on"]),
+        default: "off",
+        summary: "Whether keeper's browser extension may reach keeper through the local socket, on top of `wire.enabled`: `on` lets it read what keeper's window shows and propose changes (never decide them); `off` refuses every call it makes. Read only from this device's settings; no wire operation reads or changes it. Outside a Nix install, switching it writes or removes the browser's host manifests.",
+        example: "",
+    },
 ];
 
 /// Shared reason for the three OS-global accelerators.
@@ -1692,8 +1707,6 @@ never read for them again. Until keeper's window moves its Settings onto
   `embedded` (the default): keeper's core runs inside keeper's window, and
   `keeperd` refuses to start. `daemon`: `keeperd` hosts the core and serves the
   local socket while the window is closed.
-- `wire.web` — one of `off`, `on`; absent reads as `off`. Whether the browser
-  extension's door may reach the local socket, on top of `wire.enabled`.
 "#;
 
 #[cfg(test)]

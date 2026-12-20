@@ -207,6 +207,7 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         domains: listed,
         writes,
         surfaces: false,
+        web: false,
     };
     // Only listed domains subscribe graph, jobs and files units (F-123-4):
     // an unlisted `--database` subscribes nothing, and a refused `--domain`
@@ -423,6 +424,7 @@ mod tests {
             domains: held.iter().map(|h| h.domain.clone()).collect(),
             writes: WriteMode::Refuse,
             surfaces: false,
+            web: false,
         };
         let host = Arc::new(wire_host(state, policy, held));
         for (name, reason) in [
@@ -549,6 +551,7 @@ mod tests {
                 domains: vec![DomainRef::new(URL, "mine")],
                 writes: *mode.lock().unwrap(),
                 surfaces: false,
+                web: false,
             }
         };
         let kept = state.to_path_buf();
@@ -676,6 +679,7 @@ mod tests {
                 domains: vec![DomainRef::new(URL, "mine")],
                 writes: *mode.lock().unwrap(),
                 surfaces: false,
+                web: false,
             }
         };
         let kept = state.to_path_buf();

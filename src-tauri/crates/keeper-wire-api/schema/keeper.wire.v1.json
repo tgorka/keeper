@@ -165,7 +165,8 @@
         "description": "The door a wire caller comes through. Absent reads as `cli`; a value the\nenvelope does not know is refused, never read as `cli`.",
         "enum": [
           "cli",
-          "mcp"
+          "mcp",
+          "web"
         ],
         "type": "string"
       },

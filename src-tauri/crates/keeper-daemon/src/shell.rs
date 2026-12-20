@@ -8,7 +8,7 @@
 //! "domain","actor","eligible":null|"<reason>"}],"vaults":[…]}` and may later
 //! send `{"type":"domains",…}` to replace that report. `keeperd` sends
 //! `{"type":"call"|"watch","call_id","operation","input","caller":"wire",
-//! "door":"cli"|"mcp"}` or `"caller":"local"` (never an absent door),
+//! "door":"cli"|"mcp"|"web"}` or `"caller":"local"` (never an absent door),
 //! `{"type":"cancel","call_id"}` and `{"type":"open_window","call_id","link"}`;
 //! the shell answers with `reply`, `event` and `end` frames.
 //!
@@ -155,6 +155,7 @@ fn caller_fields(caller: &Caller) -> (&'static str, Option<&'static str>) {
         Caller::Local(_) => ("local", None),
         Caller::Wire { door: Door::Cli } => ("wire", Some("cli")),
         Caller::Wire { door: Door::Mcp } => ("wire", Some("mcp")),
+        Caller::Wire { door: Door::Web } => ("wire", Some("web")),
     }
 }
 

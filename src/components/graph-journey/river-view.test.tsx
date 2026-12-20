@@ -735,12 +735,14 @@ describe("a stale frame (INV-18, KD/AD-9)", () => {
     await travel(RIVER_IDS.notes);
     const count = fake.rivers.length;
     performance.clearMarks();
+    await waitFor(() => expect(fake.watches.length).toBeGreaterThan(0));
     act(() => {
       fake.watches[0].onEvent({ domain: "tgdrive", revision: "2", changed: [], more: true });
     });
     await waitFor(() => expect(fake.rivers).toHaveLength(count + 1));
     expect(last(fake.rivers)).toEqual(fake.rivers[count - 1]);
     expect(performance.getEntriesByName("journey.step.start")).toHaveLength(0);
+    await waitFor(() => expect(fake.watches.length).toBeGreaterThan(0));
     act(() => fake.watches[0].onEnd?.(null));
     expect(fake.watches).toHaveLength(2);
     act(() => fake.watches[1].onEnd?.(null));
@@ -754,6 +756,7 @@ describe("a stale frame (INV-18, KD/AD-9)", () => {
     await screen.findByRole("alert");
     fake.fail = null;
     const count = fake.rivers.length;
+    await waitFor(() => expect(fake.watches.length).toBeGreaterThan(0));
     act(() => {
       fake.watches[0].onEvent({ domain: "tgdrive", revision: "2", changed: [], more: false });
     });
@@ -770,6 +773,7 @@ describe("a stale frame (INV-18, KD/AD-9)", () => {
     fireEvent.click(button(RIVER_IDS.notes));
     await waitFor(() => expect(last(fake.rivers)?.focus).toBe(RIVER_IDS.notes));
     const count = fake.rivers.length;
+    await waitFor(() => expect(fake.watches.length).toBeGreaterThan(0));
     act(() => {
       fake.watches[0].onEvent({ domain: "tgdrive", revision: "2", changed: [], more: false });
     });
@@ -795,6 +799,7 @@ describe("focus (E02-REQ-20)", () => {
     });
     next.focus();
     let count = fake.rivers.length;
+    await waitFor(() => expect(fake.watches.length).toBeGreaterThan(0));
     act(() => {
       fake.watches[0].onEvent({ domain: "tgdrive", revision: "tick-1", changed: [], more: true });
     });
@@ -803,6 +808,7 @@ describe("focus (E02-REQ-20)", () => {
     next.blur();
     expect(document.activeElement).toBe(document.body);
     count = fake.rivers.length;
+    await waitFor(() => expect(fake.watches.length).toBeGreaterThan(0));
     act(() => {
       fake.watches[0].onEvent({ domain: "tgdrive", revision: "tick-2", changed: [], more: true });
     });
@@ -864,6 +870,7 @@ describe("watch ticks are coalesced (INV-18, RJ/AD-11)", () => {
     const fake = await opened(fakeClient());
     const onScreen = riverFrame(last(fake.rivers) as GraphRiverInput).revision;
     let count = fake.rivers.length;
+    await waitFor(() => expect(fake.watches.length).toBeGreaterThan(0));
     act(() => {
       fake.watches[0].onEvent({ domain: "tgdrive", revision: onScreen, changed: [], more: false });
     });
@@ -871,6 +878,7 @@ describe("watch ticks are coalesced (INV-18, RJ/AD-11)", () => {
     expect(fake.rivers).toHaveLength(count);
     const held = gate();
     fake.riverGate = held.promise;
+    await waitFor(() => expect(fake.watches.length).toBeGreaterThan(0));
     act(() => {
       for (let tick = 1; tick <= 20; tick += 1) {
         fake.watches[0].onEvent({

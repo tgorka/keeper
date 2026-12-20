@@ -1067,6 +1067,19 @@ export async function shellRegistry(): Promise<ShellRegistryVm> {
 }
 
 /**
+ * Be told each time the live registry may have changed (E02-REQ-48): a binding of keeper's modules
+ * to this device's domains made live — the first, or a rebind when a domain is paired — adds what
+ * the bound modules contribute (the graph module's River view). The shell sends on a channel only
+ * it holds, to the `main` window alone, once at registration and then once per burst of rebinds;
+ * `onChange` gets the registry's generation.
+ */
+export async function shellRegistryFollow(onChange: (generation: number) => void): Promise<void> {
+  const channel = new Channel<number>();
+  channel.onmessage = onChange;
+  await invoke<void>("shell_registry_follow", { onChange: channel });
+}
+
+/**
  * Call one operation of the Core API as the person (KD/AD-2): the shell dispatches it to the live
  * runtime and decides nothing. Rejects with a `CoreError` (`{code, reason, message, retryable}`,
  * `code` one of the runtime's: `NOT_FOUND` `unknown_operation` for an id the catalogue does not list).
@@ -4509,8 +4522,10 @@ export async function wireSettingsGet(): Promise<WireSettingsVm> {
 
 /**
  * Change the wire's settings on this device: `wire.enabled`, `wire.writes`, the reach list as
- * `(server, domain)` pairs, the ticked vaults and `wire.surfaces`. Rust refuses a domain that may
- * not be listed; resolves with the settings after.
+ * `(server, domain)` pairs, the ticked vaults, `wire.surfaces` and `wire.web`. Rust refuses a
+ * domain that may not be listed; resolves with the settings after. A change of `wire.web` also
+ * writes or removes the browser's host manifests outside a Nix install: when they cannot be
+ * written the switch is set all the same and the promise rejects with why.
  */
 export async function wireSettingsSet(change: {
   enabled?: boolean;
@@ -4520,6 +4535,8 @@ export async function wireSettingsSet(change: {
   vaults?: string[];
   /** Whether agents may draw panels in keeper (`wire.surfaces`, A2UI/AD-8). */
   surfaces?: boolean;
+  /** Whether keeper's browser extension may use keeper (`wire.web`, KD/AD-6). */
+  web?: boolean;
 }): Promise<WireSettingsVm> {
   return await invoke<WireSettingsVm>("wire_settings_set", { change });
 }

@@ -101,11 +101,16 @@ pub fn policy(data_dir: &Path) -> WirePolicy {
     let surfaces = keeper_core::registry::get_setting(data_dir, "wire.surfaces")
         .ok()
         .flatten();
+    // KD/AD-6: whether the browser door answers; only exactly `on` is on.
+    let web = keeper_core::registry::get_setting(data_dir, "wire.web")
+        .ok()
+        .flatten();
     parse_policy(
         Listener::App,
         domains.as_deref(),
         writes.as_deref(),
         surfaces.as_deref(),
+        web.as_deref(),
     )
 }
 
@@ -576,7 +581,21 @@ impl Core {
     }
 
     fn settle(&self) {
-        self.settled.send_replace(true);
+        if !self.settled.send_replace(true) {
+            // The first settle: the registry a page read before it may lack
+            // what the binding added.
+            self.registry.send_modify(|generation| *generation += 1);
+        }
+    }
+
+    /// The live registry's generation, from now on: it moves each time a
+    /// binding makes a runtime live (the first, and every rebind when the
+    /// device's domains change) and when the first binding settles, so a
+    /// page that read `shell_registry` before can read it again. A burst of
+    /// moves is seen as its last value.
+    #[must_use]
+    pub fn registry_changes(&self) -> watch::Receiver<u64> {
+        self.registry.subscribe()
     }
 
     /// Wait, up to `wait`, for the first binding (or for [`Core::no_binding`]);
