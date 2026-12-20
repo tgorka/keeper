@@ -1,28 +1,68 @@
 /**
- * A drive for the river map without Rust (journey E02 S2): `tgdrive › Notes › Journal › 2026`, the
- * shape of Flow A in EXPERIENCE.md, and a `graph.river` that frames it as the graph module does —
- * the path from the root, the parent, one page of child collections by priority band (Journey) or
- * the children and unfolded banks within the budget (Chart), each stone's rows by its display mode,
- * the hidden counts and the `contains` edges between drawn stones.
+ * A drive for the river map without Rust (journey E02 S2, S3): `tgdrive › Notes › Journal › 2026`,
+ * the shape of Flows A–E in EXPERIENCE.md, and the five journey operations the graph module serves
+ * over it, answered as `keeper-graph` answers them:
  *
- * The browser rig answers `graph.river` with it (`dev/mock-shell.ts`), and the journey's tests read
- * it through a fake `CoreClient`. It is a fixture: the contract is `keeper-graph`'s `river.rs`.
+ * - `graph.river` ({@link riverFrame}): the path from the root, the parent, one page of child
+ *   collections by priority band (Journey) or the children and unfolded banks within the budget
+ *   (Chart), each stone's rows by its display mode, the hidden counts, the `contains` edges between
+ *   drawn stones, and — with `selected` — the selected row kept in the current stone, up to three
+ *   source stones for its incoming `okf:links_to` links and those links between drawn rows
+ *   (`river.rs` `sources()`);
+ * - `graph.view_node` ({@link viewNode}): the inspector's model — properties with their lock and
+ *   reason, the source `$locator`, incoming links with their collections, a collection's view;
+ * - `graph.find` ({@link findNodes}): a search over titles, descriptions and text properties with
+ *   filters, or a collection's members in order, one page grouped by collection (`find.rs`);
+ * - `graph.edit` ({@link editNode}): a person's edit kept in this device's queue — shown beside the
+ *   accepted value as `pending`, never merged — until {@link acceptRiverEdits}; or, from a door
+ *   that writes only proposals, `graph.propose`'s answer (`{ok, …}` without `kept`).
+ *
+ * The browser rig (`dev/mock-shell.ts`) and the journey's tests reach it through
+ * `dev/river-transport.ts`; the J2.2 tests read {@link riverFrame} directly. It is a fixture: the
+ * contract is `keeper-graph`'s `river.rs`, `find.rs` and `module.rs`.
  */
+
+import {
+  characters,
+  MAX_FILTERS,
+  MAX_TEXT,
+  normaliseTag,
+  parsePropertyFilter,
+} from "@/components/graph-journey/find-rules";
 import type {
+  GraphEditInput,
+  GraphEditVm,
+  GraphFindGroupVm,
+  GraphFindInput,
+  GraphFindOutput,
+  GraphInspectorPropertyVm,
   GraphLocatorVm,
+  GraphLock,
   GraphRiverBankVm,
   GraphRiverEdgeVm,
   GraphRiverInput,
+  GraphRiverLinkVm,
   GraphRiverNodeVm,
   GraphRiverOutput,
   GraphRiverPriority,
   GraphRiverStoneVm,
   GraphStoneMode,
+  GraphStoneViewVm,
+  GraphValueKind,
   GraphViewNodeOutput,
   ViewNode,
 } from "@/lib/core/gen/operations";
 
 export const RIVER_DOMAIN = { domain: "tgdrive", server: "https://hq.example" };
+
+/** The relation a document's link is (`okf-profile.json`). */
+export const LINKS_TO = "okf:links_to";
+
+interface FixtureView {
+  mode?: GraphStoneMode;
+  rows?: number;
+  sort?: string;
+}
 
 interface FixtureNode {
   id: string;
@@ -30,12 +70,34 @@ interface FixtureNode {
   collection: boolean;
   importance?: number;
   date?: string;
-  view?: { mode: GraphStoneMode; rows: number };
+  view?: FixtureView;
   members: string[];
+  tags: string[];
+  description?: string;
+  /** Every other property, as the node's `properties` hold it. */
+  properties: Record<string, unknown>;
 }
 
-const NODES = new Map<string, FixtureNode>();
-const PARENT = new Map<string, string>();
+interface FixtureLink {
+  id: string;
+  from: string;
+  to: string;
+}
+
+/** One node's edits waiting in this device's queue. */
+interface Pending {
+  set: Map<string, unknown>;
+  remove: Set<string>;
+  tagsAdd: Set<string>;
+  tagsRemove: Set<string>;
+}
+
+let NODES = new Map<string, FixtureNode>();
+let PARENT = new Map<string, string>();
+let LINKS: FixtureLink[] = [];
+let PENDING = new Map<string, Pending>();
+let revision = 0;
+let requests = 0;
 
 function add(
   id: string,
@@ -43,7 +105,7 @@ function add(
   parent: string | null,
   extra: Partial<Omit<FixtureNode, "id" | "title" | "members">> = {},
 ): string {
-  NODES.set(id, { id, title, collection: true, members: [], ...extra });
+  NODES.set(id, { id, title, collection: true, members: [], tags: [], properties: {}, ...extra });
   if (parent !== null) {
     PARENT.set(id, parent);
     NODES.get(parent)?.members.push(id);
@@ -51,84 +113,159 @@ function add(
   return id;
 }
 
-function file(parent: string, id: string, title: string, date?: string): string {
-  return add(id, title, parent, { collection: false, date });
+function file(
+  parent: string,
+  id: string,
+  title: string,
+  date?: string,
+  extra: Partial<Omit<FixtureNode, "id" | "title" | "members" | "collection" | "date">> = {},
+): string {
+  return add(id, title, parent, { collection: false, date, ...extra });
 }
 
 const HIGH = 80;
 const LOW = 20;
 
 export const RIVER_IDS = {
-  root: add("n-root", "tgdrive", null),
+  root: "n-root",
   notes: "n-notes",
   agents: "n-agents",
+  sessions: "n-sessions",
   journal: "n-journal",
   y2026: "n-2026",
+  y2023: "n-2023",
   work: "n-work",
+  events: "n-events",
+  harborWalk: "f-2026-0",
+  winterLight: "f-2026-1",
+  dawnSurvey: "f-dawn",
+  pierSchedule: "f-pier",
+  harborDay: "f-harbor-day",
 } as const;
 
-// The root: twelve collections, four of them low; three root files.
-add(RIVER_IDS.notes, "Notes", RIVER_IDS.root, { importance: 90 });
-add("n-sessions", "Session records", RIVER_IDS.root, { importance: HIGH });
-add("n-inbox", "Inbox", RIVER_IDS.root, { importance: HIGH });
-add(RIVER_IDS.agents, "Agents", RIVER_IDS.root, { importance: 70 });
-add("n-own-media", "Own media", RIVER_IDS.root);
-add("n-tasks", "Tasks", RIVER_IDS.root);
-add("n-consumed", "Consumed media", RIVER_IDS.root);
-add("n-output", "Professional output", RIVER_IDS.root);
-for (let i = 0; i < 4; i += 1)
-  add(`n-root-old-${i}`, `Archive ${i}`, RIVER_IDS.root, { importance: LOW });
-file(RIVER_IDS.root, "f-readme", "README", "2026-12-01");
-file(RIVER_IDS.root, "f-todo", "Todo", "2026-12-10");
-file(RIVER_IDS.root, "f-keys", "Keys", "2026-11-02");
+/** The Flow A–E drive, from scratch: every edit and acceptance forgotten. */
+export function resetRiverFixture(): void {
+  NODES = new Map();
+  PARENT = new Map();
+  LINKS = [];
+  PENDING = new Map();
+  revision = 0;
+  requests = 0;
 
-// Notes: eleven collections, four low.
-add(RIVER_IDS.journal, "Journal", RIVER_IDS.notes, { importance: HIGH });
-add(RIVER_IDS.work, "Work", RIVER_IDS.notes, { importance: 90 });
-add("n-study", "Study", RIVER_IDS.notes);
-add("n-events", "Events", RIVER_IDS.notes);
-add("n-recipes", "Recipes", RIVER_IDS.notes);
-add("n-travel", "Travel", RIVER_IDS.notes);
-add("n-notes-inbox", "Inbox", RIVER_IDS.notes);
-for (let i = 0; i < 4; i += 1)
-  add(`n-notes-old-${i}`, `Old ${i}`, RIVER_IDS.notes, { importance: LOW });
-file(RIVER_IDS.work, "f-pier", "Pier schedule", "2026-12-04");
-file(RIVER_IDS.work, "f-survey", "Survey brief", "2026-11-28");
-file("n-study", "f-tidal", "Tidal cycles", "2026-10-02");
-file("n-study", "f-plan", "Survey plan", "2026-09-12");
-file("n-events", "f-harbor-day", "Harbor day", "2026-08-01");
-file("n-events", "f-winter-talks", "Winter talks", "2026-12-02");
-
-// Journal: five years.
-for (const year of ["2026", "2025", "2024", "2023", "2022"]) {
-  add(`n-${year}`, year, RIVER_IDS.journal, {
-    importance: year === "2026" ? HIGH : undefined,
-    view: year === "2026" ? { mode: "records", rows: 4 } : undefined,
+  add(RIVER_IDS.root, "tgdrive", null);
+  // The root: twelve collections, four of them low; three root files.
+  add(RIVER_IDS.notes, "Notes", RIVER_IDS.root, {
+    importance: 90,
+    properties: { "okf:directory": "10-notes" },
   });
-}
-file("n-2025", "f-walking", "Walking notes", "2025-12-20");
-file("n-2025", "f-west", "West shore", "2025-11-03");
+  add(RIVER_IDS.sessions, "Session records", RIVER_IDS.root, { importance: HIGH });
+  add("n-inbox", "Inbox", RIVER_IDS.root, { importance: HIGH });
+  add(RIVER_IDS.agents, "Agents", RIVER_IDS.root, { importance: 70 });
+  add("n-own-media", "Own media", RIVER_IDS.root);
+  add("n-tasks", "Tasks", RIVER_IDS.root);
+  add("n-consumed", "Consumed media", RIVER_IDS.root);
+  add("n-output", "Professional output", RIVER_IDS.root);
+  for (let i = 0; i < 4; i += 1)
+    add(`n-root-old-${i}`, `Archive ${i}`, RIVER_IDS.root, { importance: LOW });
+  file(RIVER_IDS.root, "f-readme", "README", "2026-12-01");
+  file(RIVER_IDS.root, "f-todo", "Todo", "2026-12-10");
+  file(RIVER_IDS.root, "f-keys", "Keys", "2026-11-02");
+  file(RIVER_IDS.sessions, RIVER_IDS.dawnSurvey, "Dawn survey", "2026-12-17");
+  file(RIVER_IDS.sessions, "f-harbor-review", "Harbor review");
+  file("n-own-media", "f-harbor-photos", "Harbor photos");
 
-// 2026: thirty-two entries, newest first.
-const ENTRIES: [string, string][] = [
-  ["Harbor walk", "2026-12-18"],
-  ["Winter light", "2026-12-16"],
-  ["Pilot station", "2026-12-13"],
-  ["Jetty repairs", "2026-12-11"],
-];
-ENTRIES.forEach(([title, date], i) => {
-  file(RIVER_IDS.y2026, `f-2026-${i}`, title, date);
-});
-for (let i = ENTRIES.length; i < 32; i += 1) {
-  const day = String(Math.max(1, 10 - Math.floor(i / 4))).padStart(2, "0");
-  const month = String(12 - Math.floor(i / 8)).padStart(2, "0");
-  file(RIVER_IDS.y2026, `f-2026-${i}`, `Entry ${i + 1}`, `2026-${month}-${day}`);
+  // Notes: eleven collections, four low.
+  add(RIVER_IDS.journal, "Journal", RIVER_IDS.notes, {
+    importance: HIGH,
+    properties: { "okf:directory": "10-notes/journal" },
+  });
+  add(RIVER_IDS.work, "Work", RIVER_IDS.notes, { importance: 90 });
+  add("n-study", "Study", RIVER_IDS.notes);
+  add(RIVER_IDS.events, "Events", RIVER_IDS.notes);
+  add("n-recipes", "Recipes", RIVER_IDS.notes);
+  add("n-travel", "Travel", RIVER_IDS.notes);
+  add("n-notes-inbox", "Inbox", RIVER_IDS.notes);
+  for (let i = 0; i < 4; i += 1)
+    add(`n-notes-old-${i}`, `Old ${i}`, RIVER_IDS.notes, { importance: LOW });
+  file(RIVER_IDS.work, RIVER_IDS.pierSchedule, "Pier schedule", "2026-12-04", {
+    importance: HIGH,
+  });
+  file(RIVER_IDS.work, "f-survey", "Survey brief", "2026-11-28");
+  file("n-travel", "f-harbor-repairs", "Harbor repairs");
+  file("n-travel", "f-harbor-meeting", "Harbor meeting");
+  file("n-study", "f-tidal", "Tidal cycles", "2026-10-02");
+  file("n-study", "f-plan", "Survey plan", "2026-09-12");
+  file(RIVER_IDS.events, RIVER_IDS.harborDay, "Harbor day", "2026-08-01");
+  file(RIVER_IDS.events, "f-winter-talks", "Winter talks", "2026-12-02");
+
+  // Journal: five years.
+  for (const year of ["2026", "2025", "2024", "2023", "2022"]) {
+    add(`n-${year}`, year, RIVER_IDS.journal, {
+      importance: year === "2026" ? HIGH : undefined,
+      view: year === "2026" ? { mode: "records", rows: 4 } : undefined,
+      properties: { "okf:directory": `10-notes/journal/${year}` },
+    });
+  }
+  file("n-2025", "f-walking", "Walking notes", "2025-12-20");
+  file("n-2025", "f-west", "West shore", "2025-11-03");
+  file("n-2022", "f-harbor-log", "Harbor log", "2022-05-14");
+
+  // 2026: thirty-two entries, newest first; Harbor walk is the one Flows A–D inspect.
+  const ENTRIES: [string, string][] = [
+    ["Harbor walk", "2026-12-18"],
+    ["Winter light", "2026-12-16"],
+    ["Pilot station", "2026-12-13"],
+    ["Jetty repairs", "2026-12-11"],
+  ];
+  ENTRIES.forEach(([title, date], i) => {
+    file(RIVER_IDS.y2026, `f-2026-${i}`, title, date);
+  });
+  for (let i = ENTRIES.length; i < 31; i += 1) {
+    const day = String(Math.max(1, 10 - Math.floor(i / 4))).padStart(2, "0");
+    const month = String(12 - Math.floor(i / 8)).padStart(2, "0");
+    file(RIVER_IDS.y2026, `f-2026-${i}`, `Entry ${i + 1}`, `2026-${month}-${day}`);
+  }
+  file(RIVER_IDS.y2026, "f-2026-31", "Harbor lights", "2026-09-09");
+  const walk = NODES.get(RIVER_IDS.harborWalk);
+  if (walk !== undefined) {
+    walk.importance = HIGH;
+    walk.tags = ["harbor"];
+    walk.description = "Fog over the pier; the pilot boat out at dawn.";
+    walk.properties = {
+      "okf:status": "Draft",
+      "okf:weather": "Fog",
+      $locator: {
+        kind: "internal",
+        locator: "10-notes/journal/2026/harbor-walk.md",
+        format: "markdown",
+        management: "drive",
+      },
+    };
+  }
+
+  // 2023: ninety-seven entries, for the virtualised Entries list.
+  file(RIVER_IDS.y2023, "f-2023-0", "Night crossing", "2023-12-28");
+  file(RIVER_IDS.y2023, "f-2023-1", "Low water", "2023-12-20");
+  for (let i = 2; i < 97; i += 1) {
+    const month = String(12 - Math.floor(i / 9)).padStart(2, "0");
+    const day = String(28 - (i % 9) * 3).padStart(2, "0");
+    file(RIVER_IDS.y2023, `f-2023-${i}`, `Entry ${i + 1}`, `2023-${month}-${day}`);
+  }
+
+  // Agents: children for Chart's unfold.
+  add("n-workflows", "Workflows", RIVER_IDS.agents);
+  add("n-nixi", "Nixi", RIVER_IDS.agents);
+  add("n-templates", "Templates", RIVER_IDS.agents);
+
+  // Three documents link to Harbor walk (Flow B).
+  LINKS = [
+    { id: "l-dawn", from: RIVER_IDS.dawnSurvey, to: RIVER_IDS.harborWalk },
+    { id: "l-pier", from: RIVER_IDS.pierSchedule, to: RIVER_IDS.harborWalk },
+    { id: "l-harbor-day", from: RIVER_IDS.harborDay, to: RIVER_IDS.harborWalk },
+  ];
 }
 
-// Agents: children for Chart's unfold.
-add("n-workflows", "Workflows", RIVER_IDS.agents);
-add("n-nixi", "Nixi", RIVER_IDS.agents);
-add("n-templates", "Templates", RIVER_IDS.agents);
+resetRiverFixture();
 
 /** `okf:importance` read in bands (RJ/AD-4): high ≥ 67, low ≤ 33, absent normal. */
 function band(node: FixtureNode): GraphRiverPriority {
@@ -140,6 +277,9 @@ function band(node: FixtureNode): GraphRiverPriority {
 }
 
 const RANK: Record<GraphRiverPriority, number> = { high: 2, normal: 1, low: 0 };
+
+/** The `okf:importance` setting a priority writes (RJ/AD-4). */
+const WRITES: Record<GraphRiverPriority, number> = { high: 80, normal: 50, low: 20 };
 
 function nodeVm(node: FixtureNode): GraphRiverNodeVm {
   return {
@@ -166,7 +306,35 @@ function get(id: string): FixtureNode {
   return node;
 }
 
-/** A collection's member collections by band (stable within one), then its entries. */
+/** `graph.view_node`'s and `graph.find`'s unknown node: worded as a domain out of reach. */
+function unknownDomain(): never {
+  throw {
+    code: "NOT_FOUND",
+    reason: "unknown_domain",
+    message: "unknown_domain",
+    retryable: false,
+  };
+}
+
+function invalid(member: string, message: string): never {
+  throw { code: "INVALID_ARGUMENT", reason: member, message, retryable: false };
+}
+
+/** Band (high first), then `compare`, then title, then id: `river.rs`' order. */
+function ordered(nodes: FixtureNode[], compare: (a: FixtureNode, b: FixtureNode) => number) {
+  return [...nodes].sort(
+    (a, b) =>
+      RANK[band(b)] - RANK[band(a)] ||
+      compare(a, b) ||
+      a.title.localeCompare(b.title) ||
+      a.id.localeCompare(b.id),
+  );
+}
+
+/** Newest first, undated last. */
+const byDate = (a: FixtureNode, b: FixtureNode) => (b.date ?? "").localeCompare(a.date ?? "");
+
+/** A collection's member collections by band (stable within one). */
 function memberCollections(node: FixtureNode): FixtureNode[] {
   return node.members
     .map(get)
@@ -174,18 +342,54 @@ function memberCollections(node: FixtureNode): FixtureNode[] {
     .sort((a, b) => RANK[band(b)] - RANK[band(a)]);
 }
 
+/** A collection's entries by band, then its sort (`title`, else newest first). */
 function entries(node: FixtureNode): FixtureNode[] {
-  return node.members
-    .map(get)
-    .filter((member) => !member.collection)
-    .sort((a, b) => (b.date ?? "").localeCompare(a.date ?? ""));
+  const files = node.members.map(get).filter((member) => !member.collection);
+  return ordered(files, node.view?.sort === "title" ? () => 0 : byDate);
 }
 
-let revision = 0;
+/** The links of `relation` ending on `id`, sources ordered as `river.rs` reads them. */
+function linksTo(id: string): FixtureLink[] {
+  const sources = new Map(LINKS.map((link) => [link.id, get(link.from)]));
+  return LINKS.filter((link) => link.to === id).sort((a, b) => {
+    const [x, y] = [sources.get(a.id), sources.get(b.id)];
+    if (x === undefined || y === undefined) return 0;
+    return RANK[band(y)] - RANK[band(x)] || x.title.localeCompare(y.title);
+  });
+}
+
+/** The collection holding `id`, if any. */
+function holder(id: string): FixtureNode | undefined {
+  const parent = PARENT.get(id);
+  return parent === undefined ? undefined : NODES.get(parent);
+}
+
+function pathTo(node: FixtureNode): FixtureNode[] {
+  const path: FixtureNode[] = [];
+  for (let at: string | undefined = node.id; at !== undefined; at = PARENT.get(at)) {
+    path.unshift(get(at));
+  }
+  return path;
+}
 
 /** Count a change, as a replica commit would: the next frame reads a new revision. */
 export function bumpRiverRevision(): void {
   revision += 1;
+}
+
+/** The replica's revision, as every answer reads it. */
+export function riverRevision(): string {
+  return String(revision);
+}
+
+/** A stone's view as `river.rs`' `view_of` reads it: stored, else the layout's default. */
+function viewOf(node: FixtureNode, layout: "journey" | "chart" = "journey"): GraphStoneViewVm {
+  return {
+    mode: node.view?.mode ?? (layout === "chart" ? "title" : "names"),
+    rows: node.view?.rows ?? 2,
+    sort: node.view?.sort ?? "order",
+    stored: node.view !== undefined,
+  };
 }
 
 /** One frame of the fixture drive, as `graph.river` answers it. */
@@ -195,28 +399,50 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
   const threshold = RANK[minPriority];
   const budget = input.budget ?? 9;
   const page = input.page ?? 0;
+  let selected = input.selected == null ? null : get(input.selected);
   let focus = get(input.focus ?? RIVER_IDS.root);
-  if (!focus.collection) focus = get(PARENT.get(focus.id) ?? RIVER_IDS.root);
-  const path: FixtureNode[] = [];
-  for (let at: string | undefined = focus.id; at !== undefined; at = PARENT.get(at)) {
-    path.unshift(get(at));
+  if (!focus.collection) {
+    // A leaf is framed in its collection, selected (INV-13).
+    selected ??= focus;
+    focus = get(PARENT.get(focus.id) ?? RIVER_IDS.root);
   }
+  const path = pathTo(focus);
   const parentId = PARENT.get(focus.id);
   const parent = parentId === undefined || budget < 2 ? undefined : get(parentId);
-  let room = budget - 1 - (parent === undefined ? 0 : 1);
+
+  // The selected node's link sources by collection (`river.rs` `sources()`): only for a selected
+  // node the frame draws — the current stone or one of its members.
+  const sourceCollections: [FixtureNode, FixtureNode[]][] = [];
+  if (selected !== null && (selected.id === focus.id || PARENT.get(selected.id) === focus.id)) {
+    for (const link of linksTo(selected.id)) {
+      const source = get(link.from);
+      const at = holder(source.id);
+      if (at === undefined) continue;
+      const known = sourceCollections.find(([collection]) => collection.id === at.id);
+      if (known === undefined) sourceCollections.push([at, [source]]);
+      else if (!known[1].includes(source)) known[1].push(source);
+    }
+  }
+  const parentSlot = parent === undefined ? 0 : 1;
+  const reserved = Math.min(
+    sourceCollections.filter(([c]) => c.id !== focus.id && c.id !== parent?.id).length,
+    3,
+    Math.max(budget - 1 - parentSlot, 0),
+  );
+  let room = budget - 1 - parentSlot - reserved;
 
   const shown = (node: FixtureNode) => RANK[band(node)] >= threshold;
   const stones: GraphRiverStoneVm[] = [];
   const banks: GraphRiverBankVm[] = [];
   const edges: GraphRiverEdgeVm[] = [];
   const unfold = new Set(layout === "chart" ? (input.unfold ?? []) : []);
+  const rowNodes = new Map<string, FixtureNode[]>();
 
   const stoneOf = (node: FixtureNode, role: GraphRiverStoneVm["role"], bank: string | null) => {
-    const stored = node.view !== undefined;
     // As `river.rs`' `view_of`: the layout's default, the stored view, then the frame's override.
-    const mode: GraphStoneMode =
-      input.mode ?? node.view?.mode ?? (layout === "chart" ? "title" : "names");
-    const rows = input.rows_per_stone ?? node.view?.rows ?? 2;
+    const stored = viewOf(node, layout);
+    const mode: GraphStoneMode = input.mode ?? stored.mode;
+    const rows = input.rows_per_stone ?? stored.rows;
     const collections = memberCollections(node);
     const files = entries(node);
     const listed =
@@ -225,17 +451,17 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
         : mode === "names"
           ? [...collections, ...files]
           : ([] as FixtureNode[]);
-    const rowNodes = listed.slice(0, rows);
+    rowNodes.set(node.id, listed.slice(0, rows));
     const below = [...collections, ...files].filter((member) => !shown(member)).length;
     const stone: GraphRiverStoneVm = {
       node: nodeVm(node),
       role,
       bank,
-      view: { mode, rows, sort: "order", stored },
+      view: { ...stored, mode, rows },
       collections: collections.length,
       entries: files.length,
-      rows: rowNodes.map((row) => ({ node: nodeVm(row), incoming: 0, selected: false })),
-      hidden_nodes: listed.length - rowNodes.length,
+      rows: [],
+      hidden_nodes: listed.length - Math.min(listed.length, rows),
       below_priority: below,
       hidden_edges: 0,
       unfolded: unfold.has(node.id),
@@ -311,6 +537,70 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
     });
   }
 
+  // The selected leaf stays a row of the current stone (INV-13).
+  const current = stones[0];
+  const currentRows = rowNodes.get(focus.id) ?? [];
+  if (
+    selected !== null &&
+    !selected.collection &&
+    PARENT.get(selected.id) === focus.id &&
+    !currentRows.includes(selected)
+  ) {
+    currentRows.splice(Math.max(current.view.rows - 1, 0));
+    currentRows.push(selected);
+    rowNodes.set(focus.id, currentRows);
+  }
+
+  // Source stones: a source in a drawn stone is a row of it; else its collection takes a source
+  // stone while `reserved` lasts; else it is counted hidden.
+  const maxRows = Math.min(input.rows_per_stone ?? 8, 8);
+  let hiddenSources = 0;
+  let drawnSources = 0;
+  for (const [collection, sources] of sourceCollections) {
+    const drawnStone = rowNodes.get(collection.id);
+    if (drawnStone !== undefined) {
+      for (const source of sources) {
+        if (drawnStone.length >= maxRows) break;
+        if (!drawnStone.includes(source)) drawnStone.push(source);
+      }
+    } else if (drawnSources < reserved) {
+      drawnSources += 1;
+      stoneOf(collection, "source", null);
+      rowNodes.set(collection.id, sources.slice(0, maxRows));
+    } else {
+      hiddenSources += 1;
+    }
+  }
+
+  // Which stone each drawn node is, or is a row of.
+  const ownerOf = new Map<string, string>();
+  for (const stone of stones) {
+    for (const row of rowNodes.get(stone.node.id) ?? []) {
+      if (!ownerOf.has(row.id)) ownerOf.set(row.id, stone.node.id);
+    }
+  }
+  for (const stone of stones) ownerOf.set(stone.node.id, stone.node.id);
+  for (const link of LINKS) {
+    const [from, to] = [ownerOf.get(link.from), ownerOf.get(link.to)];
+    if (from === undefined || to === undefined) continue;
+    edges.push({
+      id: link.id,
+      relation: LINKS_TO,
+      from: link.from,
+      to: link.to,
+      from_stone: from,
+      to_stone: to,
+    });
+  }
+  for (const stone of stones) {
+    const rows = rowNodes.get(stone.node.id) ?? [];
+    stone.rows = rows.map((row) => ({
+      node: nodeVm(row),
+      incoming: linksTo(row.id).length,
+      selected: row.id === selected?.id,
+    }));
+  }
+
   return {
     ok: true,
     domain: RIVER_DOMAIN.domain,
@@ -322,11 +612,11 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
     path: path.map(nodeVm),
     focus: focus.id,
     parent: parent?.id ?? null,
-    selected: null,
+    selected: selected === null ? null : nodeVm(selected),
     stones,
     banks,
     edges,
-    hidden_nodes: banks.reduce((sum, bank) => sum + bank.hidden_nodes, 0),
+    hidden_nodes: banks.reduce((sum, bank) => sum + bank.hidden_nodes, 0) + hiddenSources,
     hidden_edges: 0,
     below_priority: banks.reduce((sum, bank) => sum + bank.below_priority, 0),
   };
@@ -353,38 +643,447 @@ const LEAF_FORMATS: Record<string, { format: string; text: string | null }> = {
 /** The drive entry id of leaf `id`: the fixture's locator. */
 export const leafEntryId = (id: string) => `e-${id}`;
 
-/** A leaf's locator, or `null` for a collection. */
-function locatorOf(node: FixtureNode): GraphLocatorVm | null {
-  if (node.collection) return null;
-  const format = LEAF_FORMATS[node.id]?.format ?? "markdown";
+/**
+ * A leaf's locator as `graph.view_node` answers it (journey E02 S4): its drive entry and its format
+ * (`LEAF_FORMATS`, else its `$locator`'s, else Markdown); `null` for a collection with no `$locator`.
+ */
+function locatorOf(
+  node: FixtureNode,
+  stored: Record<string, string> | undefined,
+): GraphLocatorVm | null {
+  if (node.collection) {
+    return stored === undefined
+      ? null
+      : {
+          kind: stored.kind ?? null,
+          locator: stored.locator ?? null,
+          format: stored.format ?? null,
+          management: stored.management ?? null,
+          entry_id: null,
+        };
+  }
   const entry = leafEntryId(node.id);
   return {
-    kind: "file",
-    management: "drive",
-    locator: `files:${RIVER_DOMAIN.domain}/${entry}`,
+    kind: stored?.kind ?? "internal",
+    management: stored?.management ?? "drive",
+    locator: stored?.locator ?? `files:${RIVER_DOMAIN.domain}/${entry}`,
     entry_id: entry,
-    format,
+    format: LEAF_FORMATS[node.id]?.format ?? stored?.format ?? "markdown",
   };
 }
 
-/** `graph.view_node` over the fixture drive: the inspector's model, enough for the viewer. */
-export function riverViewNode(input: ViewNode): GraphViewNodeOutput {
-  const node = get(input.node);
-  const parentId = PARENT.get(node.id);
+// ── graph.view_node ──────────────────────────────────────────────────────────────────────────
+
+/** A node's properties as its row holds them: importance and `okf:extra` folded back in. */
+function propertiesOf(node: FixtureNode): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (node.importance !== undefined) out["okf:importance"] = node.importance;
+  const extra: Record<string, unknown> = {};
+  if (node.date !== undefined) extra.date = node.date;
+  if (node.view !== undefined) extra.keeper = { view: { ...node.view } };
+  if (Object.keys(extra).length > 0) out["okf:extra"] = extra;
+  return { ...out, ...node.properties };
+}
+
+/** The other way: a property map written back onto `node`. */
+function writeProperties(node: FixtureNode, properties: Record<string, unknown>): void {
+  const { "okf:importance": importance, "okf:extra": extra, ...rest } = properties;
+  node.importance = typeof importance === "number" ? importance : undefined;
+  const object =
+    typeof extra === "object" && extra !== null ? (extra as Record<string, unknown>) : {};
+  node.date = typeof object.date === "string" ? object.date : undefined;
+  const keeper = object.keeper as { view?: FixtureView } | undefined;
+  node.view = keeper?.view === undefined ? undefined : { ...keeper.view };
+  node.properties = rest;
+}
+
+function kindOf(value: unknown): GraphValueKind {
+  if (typeof value === "string") return "text";
+  if (typeof value === "number") return "number";
+  if (typeof value === "boolean") return "boolean";
+  return "structured";
+}
+
+/** `river.rs`' `lock` and `ui.rs`' `kept_key` / `property_vm`, for the keys this drive holds. */
+function inspectorProperty(
+  key: string,
+  value: unknown,
+  pending: string | null,
+): GraphInspectorPropertyVm {
+  const kind = kindOf(value);
+  const lock: GraphLock =
+    key === "$locator" || key === "okf:directory"
+      ? "source"
+      : key.startsWith("$")
+        ? "server"
+        : "none";
+  const kept =
+    key === "$locator"
+      ? "Names the file this node stands for."
+      : key === "okf:directory"
+        ? "Names the folder this collection stands for."
+        : key.startsWith("$")
+          ? "Kept by keeper."
+          : null;
+  const structured = kind === "structured";
+  return {
+    key,
+    value,
+    display: kind === "text" ? String(value) : JSON.stringify(value),
+    kind,
+    lock,
+    reason: kept ?? (structured ? "A structured value: it can be removed here, not edited." : null),
+    editable: kept === null && !structured,
+    pending,
+  };
+}
+
+/** The inspector's model of `input.node`, as `graph.view_node` answers it. */
+export function viewNode(input: ViewNode): GraphViewNodeOutput {
+  const node = NODES.get(input.node);
+  if (node === undefined) unknownDomain();
+  const accepted = propertiesOf(node);
+  const waiting = PENDING.get(node.id);
+  const properties = Object.entries(accepted).map(([key, value]) =>
+    inspectorProperty(
+      key,
+      value,
+      waiting?.remove.has(key) ? "removing" : waiting?.set.has(key) ? "setting" : null,
+    ),
+  );
+  // A property the queue sets that the row does not hold yet: shown with its pending value.
+  for (const [key, value] of waiting?.set ?? []) {
+    if (!(key in accepted)) properties.push(inspectorProperty(key, value, "setting"));
+  }
+  const tags = [...node.tags];
+  for (const tag of waiting?.tagsAdd ?? []) if (!tags.includes(tag)) tags.push(tag);
+  const locator = accepted.$locator as Record<string, string> | undefined;
+  const incoming: GraphRiverLinkVm[] = linksTo(node.id).map((link) => {
+    const source = get(link.from);
+    const at = holder(source.id);
+    return {
+      edge_id: link.id,
+      relation: LINKS_TO,
+      source: nodeVm(source),
+      collection: at === undefined ? null : nodeVm(at),
+    };
+  });
+  const parent = holder(node.id);
   return {
     ok: true,
     domain: RIVER_DOMAIN.domain,
     revision: String(revision),
     node: nodeVm(node),
-    parent: parentId === undefined ? null : nodeVm(get(parentId)),
+    description: node.description ?? null,
     lifecycle: "active",
-    editable: false,
-    properties: [],
-    tags: [],
-    incoming: [],
-    incoming_total: 0,
-    locator: locatorOf(node),
+    node_revision: `r${revision}`,
+    parent: parent === undefined ? null : nodeVm(parent),
+    parent_lock:
+      "$locator" in accepted || "okf:directory" in accepted ? "Set by the drive's path." : null,
+    tags,
+    properties,
+    locator: locatorOf(node, locator),
+    incoming,
+    incoming_total: incoming.length,
+    view: node.collection ? viewOf(node) : null,
+    editable: true,
+    read_only_reason: null,
+    queue_sentence: null,
   };
+}
+
+// ── graph.find ───────────────────────────────────────────────────────────────────────────────
+
+/** Every node under `node`, depth first. */
+function descendants(node: FixtureNode): FixtureNode[] {
+  return node.members.flatMap((id) => {
+    const member = get(id);
+    return [member, ...(member.collection ? descendants(member) : [])];
+  });
+}
+
+/** Whether `node` holds `text` in its title, description or a text property (ASCII folded). */
+function matches(node: FixtureNode, text: string): boolean {
+  const needle = text.toLowerCase();
+  const haystack = [
+    node.title,
+    node.description ?? "",
+    ...Object.values(node.properties).filter((v): v is string => typeof v === "string"),
+  ];
+  return haystack.some((value) => value.toLowerCase().includes(needle));
+}
+
+/** One page of `graph.find` over the fixture drive. */
+export function findNodes(input: GraphFindInput): GraphFindOutput {
+  // `find.rs` `parse`, through the rules the search panel checks too (`find-rules.ts`).
+  const text = input.text == null ? null : input.text.trim();
+  if (text !== null && (text.length < 1 || characters(text) > MAX_TEXT)) {
+    invalid("/text", `1 to ${MAX_TEXT} characters`);
+  }
+  for (const [pointer, list] of [
+    ["/tags", input.tags],
+    ["/priorities", input.priorities],
+    ["/incoming", input.incoming],
+    ["/outgoing", input.outgoing],
+    ["/properties", input.properties],
+  ] as const) {
+    if ((list?.length ?? 0) > MAX_FILTERS) invalid(pointer, `at most ${MAX_FILTERS}`);
+  }
+  const tags = (input.tags ?? []).map((tag) => normaliseTag(tag) ?? invalid("/tags", "not a tag"));
+  const properties = (input.properties ?? []).map((pair) => {
+    const parsed = parsePropertyFilter(pair);
+    return parsed.ok ? parsed : invalid("/properties", "key=value");
+  });
+  let scope: FixtureNode | null = null;
+  if (input.collection != null) {
+    const node = NODES.get(input.collection);
+    if (node === undefined || !node.collection) unknownDomain();
+    scope = node;
+  }
+  if (text === null && scope === null) invalid("/text", "Search for words, or list a collection.");
+  const listing = scope !== null && text === null;
+  const limit = Math.min(Math.max(input.limit ?? 100, 1), 100);
+  const offset = input.after == null ? 0 : Number(input.after);
+  if (!Number.isInteger(offset) || offset < 0) invalid("/after", "Not a page of this search.");
+
+  const pool = listing
+    ? (scope?.members ?? []).map(get)
+    : scope !== null
+      ? descendants(scope)
+      : [...NODES.values()].filter((node) => node.id !== RIVER_IDS.root);
+  const order = new Map(pool.map((node, index) => [node.id, index]));
+  const hits = pool.filter((node) => {
+    if (text !== null && !matches(node, text)) return false;
+    if (input.kind != null && nodeVm(node).kind !== input.kind) return false;
+    if (tags.some((tag) => !node.tags.includes(tag))) return false;
+    if ((input.priorities ?? []).length > 0 && !input.priorities?.includes(band(node))) {
+      return false;
+    }
+    for (const relation of input.incoming ?? []) {
+      if (relation !== LINKS_TO || linksTo(node.id).length === 0) return false;
+    }
+    for (const relation of input.outgoing ?? []) {
+      if (relation !== LINKS_TO || !LINKS.some((link) => link.from === node.id)) return false;
+    }
+    for (const { key, value } of properties) {
+      const held = new Map(Object.entries(propertiesOf(node))).get(key);
+      if (held === undefined || String(held) !== value) return false;
+    }
+    return true;
+  });
+  const sort = input.sort ?? (listing ? "order" : "title");
+  const compare = (a: FixtureNode, b: FixtureNode): number => {
+    if (sort === "order") return (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0);
+    if (sort === "title") return 0;
+    if (sort === "date") return byDate(a, b);
+    const [x, y] = [propertiesOf(a)[sort], propertiesOf(b)[sort]];
+    if (x === undefined || y === undefined) return x === y ? 0 : x === undefined ? 1 : -1;
+    return String(x).localeCompare(String(y));
+  };
+  const sorted = ordered(hits, compare);
+  const page = sorted.slice(offset, offset + limit);
+  const groups: GraphFindGroupVm[] = [];
+  for (const hit of page) {
+    const at = listing ? (scope ?? undefined) : holder(hit.id);
+    let group = groups.find((g) => (g.collection?.id ?? null) === (at?.id ?? null));
+    if (group === undefined) {
+      group = {
+        collection: at === undefined ? null : nodeVm(at),
+        path: at === undefined ? [] : pathTo(at).map(nodeVm),
+        hits: [],
+      };
+      groups.push(group);
+    }
+    group.hits.push({ node: nodeVm(hit), incoming: linksTo(hit.id).length });
+  }
+  return {
+    ok: true,
+    domain: RIVER_DOMAIN.domain,
+    revision: String(revision),
+    groups,
+    count: sorted.length,
+    next: offset + limit < sorted.length ? String(offset + limit) : null,
+  };
+}
+
+// ── graph.edit ───────────────────────────────────────────────────────────────────────────────
+
+/** Which door a `graph.edit` came through: the person's own, or one that only proposes. */
+export type RiverDoor = "local" | "web";
+
+/** What the server makes of a proposal from a proposing door (`module.rs` `outcome()`). */
+export type RiverProposal =
+  | "proposed"
+  | "accepted"
+  | "pending_visibility"
+  | "rejected"
+  | "conflict"
+  | "unread"
+  /** A send that failed (`Pending { cause }`). */
+  | "unsent"
+  /** A terminal refusal worded `pending` (`TechnicalRefusal`: its `state` and `code`). */
+  | "refused"
+  /** The domain fenced as the answer came. */
+  | "fenced";
+
+function pendingOf(id: string): Pending {
+  let waiting = PENDING.get(id);
+  if (waiting === undefined) {
+    waiting = { set: new Map(), remove: new Set(), tagsAdd: new Set(), tagsRemove: new Set() };
+    PENDING.set(id, waiting);
+  }
+  return waiting;
+}
+
+/** The node `edit` names, if it names one. */
+function editedNode(edit: GraphEditVm): string | null {
+  return "node_id" in edit ? edit.node_id : null;
+}
+
+/**
+ * `graph.edit`: from the person's door, kept in this device's queue (`{ok, kept, sentence}`) and
+ * shown as pending until {@link acceptRiverEdits}; from a proposing door, `graph.propose`'s answer
+ * (`{ok, request_id, outcome}`, no `kept`) and nothing queued. A refused edit is `ok: false` with
+ * the sentence the graph module words.
+ */
+export function editNode(
+  input: GraphEditInput,
+  door: RiverDoor = "local",
+  proposal: RiverProposal = "proposed",
+): unknown {
+  const { edit } = input;
+  const refused = (sentence: string) => ({ ok: false, kept: false, sentence, request_id: null });
+  const id = editedNode(edit);
+  const node = id === null ? undefined : NODES.get(id);
+  if (node === undefined) return refused("This node is not in this drive.");
+  const accepted = propertiesOf(node);
+  let change: (waiting: Pending) => void;
+  switch (edit.kind) {
+    case "set_priority":
+      change = (w) => {
+        w.remove.delete("okf:importance");
+        w.set.set("okf:importance", WRITES[edit.priority]);
+      };
+      break;
+    case "set_property": {
+      if (edit.key.startsWith("$") || edit.key === "okf:directory") {
+        return refused("Names the file this node stands for.");
+      }
+      const value =
+        edit.value.kind === "number"
+          ? Number(edit.value.value)
+          : edit.value.kind === "boolean"
+            ? edit.value.value
+            : edit.value.value;
+      if (typeof value === "number" && Number.isNaN(value)) return refused("Not a number.");
+      change = (w) => {
+        w.remove.delete(edit.key);
+        w.set.set(edit.key, value);
+      };
+      break;
+    }
+    case "remove_property":
+      if (!(edit.key in accepted)) return refused("This node has no such property.");
+      change = (w) => {
+        w.set.delete(edit.key);
+        w.remove.add(edit.key);
+      };
+      break;
+    case "add_tag":
+      change = (w) => {
+        w.tagsRemove.delete(edit.tag);
+        w.tagsAdd.add(edit.tag);
+      };
+      break;
+    case "remove_tag":
+      change = (w) => {
+        w.tagsAdd.delete(edit.tag);
+        w.tagsRemove.add(edit.tag);
+      };
+      break;
+    case "set_view": {
+      if (!node.collection) return refused("Only a collection has a view.");
+      if (edit.rows != null && (edit.rows < 1 || edit.rows > 8)) {
+        return refused("A stone shows 1 to 8 rows.");
+      }
+      const extra = { ...((accepted["okf:extra"] as Record<string, unknown> | undefined) ?? {}) };
+      const keeper = { ...((extra.keeper as Record<string, unknown> | undefined) ?? {}) };
+      const view = { ...((keeper.view as FixtureView | undefined) ?? {}) };
+      if (edit.mode != null) view.mode = edit.mode;
+      if (edit.rows != null) view.rows = edit.rows;
+      if (edit.sort != null) view.sort = edit.sort;
+      change = (w) => {
+        w.set.set("okf:extra", { ...extra, keeper: { ...keeper, view } });
+      };
+      break;
+    }
+    default:
+      return refused("This fixture does not plan that edit.");
+  }
+  requests += 1;
+  const request = `req-${requests}`;
+  if (door === "web") {
+    // `graph.propose`'s document (`module.rs` `applied()`), with the outcome the server gave.
+    const outcomes: Record<RiverProposal, Record<string, unknown>> = {
+      proposed: { outcome: "proposed", detail: {}, code: null },
+      accepted: { outcome: "accepted", detail: {}, code: null },
+      pending_visibility: { outcome: "pending_visibility", commit_seq: 7, code: null },
+      rejected: { outcome: "rejected", reason: "invalid_change", detail: {}, code: "rejected" },
+      conflict: { outcome: "conflict", detail: {}, code: "revision_conflict" },
+      unread: { ok: false, error: "pending", detail: "keeper could not read the server's answer." },
+      unsent: { outcome: "pending", cause: "graph_unavailable", code: null },
+      refused: {
+        outcome: "pending",
+        state: 'TechnicalRefusal { code: "change_limit" }',
+        code: "change_limit",
+      },
+      fenced: { outcome: "pending", cause: "refused", code: null },
+    };
+    return {
+      ok: true,
+      request_id: request,
+      descriptor: "graph.change",
+      outcome: outcomes[proposal],
+      fenced: proposal === "fenced" ? true : null,
+    };
+  }
+  change(pendingOf(node.id));
+  return {
+    ok: true,
+    kept: true,
+    request_id: request,
+    sentence: "Saved on this device.",
+    created_node: null,
+  };
+}
+
+/**
+ * The server accepts every edit waiting in the queue: each is written onto its node's row and the
+ * revision moves, as a replica commit would. Answers the nodes it changed.
+ */
+export function acceptRiverEdits(): string[] {
+  const changed: string[] = [];
+  for (const [id, waiting] of PENDING) {
+    const node = NODES.get(id);
+    if (node === undefined) continue;
+    const properties = propertiesOf(node);
+    for (const key of waiting.remove) delete properties[key];
+    for (const [key, value] of waiting.set) properties[key] = value;
+    writeProperties(node, properties);
+    node.tags = [
+      ...node.tags.filter((tag) => !waiting.tagsRemove.has(tag)),
+      ...[...waiting.tagsAdd].filter((tag) => !node.tags.includes(tag)),
+    ];
+    changed.push(id);
+  }
+  PENDING = new Map();
+  if (changed.length > 0) bumpRiverRevision();
+  return changed;
+}
+
+/** Whether any edit waits in the queue. */
+export function riverEditsWaiting(): boolean {
+  return PENDING.size > 0;
 }
 
 /** The text of the fixture file with entry id `entryId`, as `files_readonly_text` answers it. */
@@ -396,3 +1095,6 @@ export function riverLeafText(entryId: string): string | null {
   if (leaf !== undefined) return leaf.text;
   return `# ${node.title}\n\nA note of ${node.date ?? "this year"}.\n`;
 }
+
+/** `graph.view_node` over the fixture drive, under the name the leaf viewer's tests use. */
+export const riverViewNode = viewNode;

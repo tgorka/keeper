@@ -3,10 +3,14 @@
  * (E02-REQ-47), the pager's copy (E02-REQ-14), Chart's slot keeping (E02-REQ-18) and zoom stops
  * (E02-REQ-19), and the keyboard map (E02-REQ-20).
  */
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import ASSETS from "@/assets/graph-journey/assets.json";
 import type { GraphRiverBankVm } from "@/lib/core/gen/operations";
 import { RIVER_DOMAIN, RIVER_IDS, riverFrame } from "../../../dev/river-fixture";
 import {
+  bothPanelsFit,
   CENTRE,
   CHART,
   chartBudget,
@@ -15,17 +19,26 @@ import {
   edgeAnchors,
   isTyping,
   journeyPlacement,
+  journeyPlane,
   keyAction,
+  LABEL_MAX_HEIGHT,
+  LABEL_MAX_WIDTH,
   LANDSCAPES,
   landscapeFor,
   levelTitle,
+  MIN_MAP_WIDTH,
+  PANELS,
   pagerCopy,
   pageSizeFor,
+  panelWidths,
   pathTo,
+  type Rect,
   rowOf,
+  type Slot,
   shortDate,
   stoneDepth,
   stoneOfRow,
+  stoneRect,
   ZOOM_STOPS,
 } from "./layout";
 
@@ -266,5 +279,170 @@ describe("a row's stone and path (journey E02 S4)", () => {
     ]);
     // A crumb jump to the stone is at its own depth.
     expect(pathTo(chart, RIVER_IDS.journal)).toHaveLength(stoneDepth(chart, RIVER_IDS.journal));
+  });
+});
+
+describe("every stone and label inside the map, none overlapping (review)", () => {
+  /** A cut-out's or floor strip's height over its width, from the derived art's manifest. */
+  const aspects = new Map<string, number>();
+  for (const file of ASSETS.files) {
+    const name = file.file.split(".")[0];
+    if (!aspects.has(name)) aspects.set(name, file.height / file.width);
+  }
+  const aspect = (name: string) => {
+    const value = aspects.get(name);
+    if (value === undefined) throw new Error(`no art ${name}`);
+    return value;
+  };
+
+  /** The app's sidebar, the view's header (search field wrapped) and bottom bar, as styled. */
+  const SIDEBAR = 156;
+  const HEADER = 81;
+  const BOTTOM = 74;
+
+  /**
+   * The map at `viewport` with the panels `open` asks for, under the view's rule: both stay only
+   * while `bothPanelsFit`; else the one opened last (here the inspector) does, the other a rail.
+   */
+  function mapAt(viewport: { width: number; height: number }, open: "both" | "left" | "right") {
+    const body = viewport.width - SIDEBAR;
+    const { left, right } = panelWidths(viewport.width);
+    const both = open === "both" && bothPanelsFit(body, viewport.width);
+    const shown = open === "both" ? (both ? "both" : "left") : open;
+    const width =
+      body -
+      (shown === "both" || shown === "left" ? left : PANELS.rail) -
+      (shown === "both" || shown === "right" ? right : PANELS.rail);
+    return { width, height: viewport.height - HEADER - BOTTOM, shown };
+  }
+
+  type Place = keyof typeof LABEL_MAX_HEIGHT;
+  interface Box {
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+  }
+  const box = (r: Rect): Box => ({
+    left: r.left,
+    top: r.top,
+    right: r.left + r.width,
+    bottom: r.top + r.height,
+  });
+  const inside = (b: Box, map: { width: number; height: number }) =>
+    b.left >= 0 && b.top >= 0 && b.right <= map.width && b.bottom <= map.height;
+  const overlap = (a: Box, b: Box) =>
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+
+  /**
+   * Every drawn part of a stone in `slot`: its cut-out, its label at the most it may be (centred on
+   * the slot, `LABEL_MAX_WIDTH` of the stone wide, `LABEL_MAX_HEIGHT` of the stage tall), and its
+   * floor strip (115 % of the stone, its foot 35 % of its height below the stone's box).
+   */
+  function parts(plane: Rect, place: Place, slot: Slot, cutout: string) {
+    const stone = stoneRect(plane, slot, aspect(cutout));
+    const cx = stone.left + stone.width / 2;
+    const cy = stone.top + stone.height / 2;
+    const labelWidth = stone.width * LABEL_MAX_WIDTH;
+    const labelHeight = (plane.width * LABEL_MAX_HEIGHT[place]) / 100;
+    const label: Box = {
+      left: cx - labelWidth / 2,
+      right: cx + labelWidth / 2,
+      top: cy - labelHeight / 2,
+      bottom: cy + labelHeight / 2,
+    };
+    const boxBottom = cy + Math.max(stone.height, labelHeight) / 2;
+    let floor: Box | null = null;
+    if (slot.floor !== null) {
+      const width = stone.width * 1.15;
+      const height = width * aspect(slot.floor);
+      floor = {
+        left: cx - width / 2,
+        right: cx + width / 2,
+        top: boxBottom - height + 0.35 * height,
+        bottom: boxBottom + 0.35 * height,
+      };
+    }
+    return { stone: box(stone), label, floor };
+  }
+
+  const cases = [
+    { viewport: { width: 1280, height: 800 }, open: "both" as const, shown: "left" },
+    { viewport: { width: 1280, height: 800 }, open: "right" as const, shown: "right" },
+    { viewport: { width: 1920, height: 1080 }, open: "both" as const, shown: "both" },
+  ];
+  for (const { viewport, open, shown } of cases) {
+    it(`holds at ${viewport.width}×${viewport.height} with ${open} asked (${shown} shown)`, () => {
+      const map = mapAt(viewport, open);
+      expect(map.shown).toBe(shown);
+      expect(map.width).toBeGreaterThanOrEqual(MIN_MAP_WIDTH);
+      const plane = journeyPlane(map, "contain");
+      for (const [id, landscape] of Object.entries(LANDSCAPES)) {
+        const drawn: { name: string; label: Box }[] = [];
+        const add = (name: string, place: Place, slot: Slot, cutouts: string[]) => {
+          cutouts.forEach((cutout, index) => {
+            const { stone, label, floor } = parts(plane, place, slot, cutout);
+            const where = `${id} ${name} ${cutout}`;
+            expect(inside(stone, map), `${where} stone`).toBe(true);
+            expect(inside(label, map), `${where} label`).toBe(true);
+            if (floor !== null) expect(inside(floor, map), `${where} floor`).toBe(true);
+            if (index === 0) drawn.push({ name, label });
+          });
+        };
+        add("river", "river", landscape.river, [
+          landscape.river.cutout,
+          landscape.rootCutout,
+          landscape.recordsCutout,
+        ]);
+        add("parent", "parent", landscape.parent, [landscape.parent.cutout]);
+        landscape.right.forEach((slot, i) => {
+          add(`right ${i}`, "right", slot, [slot.cutout]);
+        });
+        landscape.sources.forEach((slot, i) => {
+          add(`source ${i}`, "source", slot, [slot.cutout]);
+        });
+        // Every slot may be drawn at once (a page of children and three sources): no two meet.
+        for (let a = 0; a < drawn.length; a += 1) {
+          for (let b = a + 1; b < drawn.length; b += 1) {
+            expect(
+              overlap(drawn[a].label, drawn[b].label),
+              `${id}: ${drawn[a].name} and ${drawn[b].name}`,
+            ).toBe(false);
+          }
+        }
+      }
+    });
+  }
+
+  it("folds the older panel only below a usable map width", () => {
+    expect(bothPanelsFit(1280 - SIDEBAR, 1280)).toBe(false);
+    expect(bothPanelsFit(1920 - SIDEBAR, 1920)).toBe(true);
+    // No layout yet (jsdom, a first render): nothing folds.
+    expect(bothPanelsFit(0, 1280)).toBe(true);
+  });
+
+  it("crops with the cover plane the folded map keeps, which is why a panel switches it", () => {
+    const map = mapAt({ width: 1920, height: 1080 }, "both");
+    const cover = journeyPlane(map, "cover");
+    const parent = stoneRect(
+      cover,
+      LANDSCAPES.falls.parent,
+      aspect(LANDSCAPES.falls.parent.cutout),
+    );
+    expect(parent.left).toBeLessThan(0);
+  });
+});
+
+describe("the label bounds river.css sets", () => {
+  it("are the ones the geometry above proves", () => {
+    const css = readFileSync(resolve(__dirname, "river.css"), "utf8");
+    for (const [place, height] of Object.entries(LABEL_MAX_HEIGHT)) {
+      const rule = new RegExp(
+        `\\.journey-stone\\[data-place="${place}"\\] \\.journey-label \\{\\s*max-height: ${height}cqw;`,
+      );
+      expect(css, place).toMatch(rule);
+    }
+    expect(css).toMatch(/\.journey-label \{[^}]*max-width: 88%;/);
+    expect(LABEL_MAX_WIDTH).toBe(0.88);
   });
 });

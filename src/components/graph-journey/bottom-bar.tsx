@@ -1,12 +1,13 @@
 /**
  * The map's bottom bar (EXPERIENCE.md › Component patterns): the level inset, the Journey pager
  * with Reveal (E02-REQ-14) or the Chart's zoom stops and hidden-by-priority Reveal (E02-REQ-19),
- * and the legend with the keys the map answers (E02-REQ-20).
+ * the panel toggles — "N incoming" / "Hide incoming", the inspector and the results (E02-REQ-26,
+ * E02-REQ-30; riverlight 04/05) — and the legend with the keys the map answers (E02-REQ-20).
  */
-import { ChevronLeft, ChevronRight } from "lucide-react";
+import { ChevronLeft, ChevronRight, Info, Link2, List } from "lucide-react";
 import type { GraphRiverBankVm } from "@/lib/core/gen/operations";
 import { cn } from "@/lib/utils";
-import { levelTitle, pagerCopy, ZOOM_STOPS, type ZoomId } from "./layout";
+import { levelTitle, pagerCopy, useSearchChordLabel, ZOOM_STOPS, type ZoomId } from "./layout";
 import type { RiverLayout } from "./use-river";
 
 const BAR_BUTTON =
@@ -126,14 +127,51 @@ export function ChartControls(props: ChartControlsProps) {
   );
 }
 
+export interface PanelTogglesProps {
+  /** The selected row's incoming links, when it has any. */
+  incoming: number;
+  /** Whether the map draws incoming links now. */
+  incomingShown: boolean;
+  onIncoming(): void;
+  inspectorOpen: boolean;
+  onInspector(): void;
+  resultsOpen: boolean;
+  onResults(): void;
+}
+
+/** "3 incoming" / "Hide incoming", "Close inspector" / "Inspector", "Close results" / "Entries". */
+export function PanelToggles(props: PanelTogglesProps) {
+  return (
+    <div className="flex items-center gap-2">
+      {(props.incomingShown || props.incoming > 0) && (
+        <button type="button" className={BAR_BUTTON} onClick={props.onIncoming}>
+          <Link2 className="size-3.5" aria-hidden />
+          {props.incomingShown ? "Hide incoming" : `${props.incoming} incoming`}
+        </button>
+      )}
+      <button type="button" className={BAR_BUTTON} onClick={props.onInspector}>
+        <Info className="size-3.5" aria-hidden />
+        {props.inspectorOpen ? "Close inspector" : "Inspector"}
+      </button>
+      <button type="button" className={BAR_BUTTON} onClick={props.onResults}>
+        <List className="size-3.5" aria-hidden />
+        {props.resultsOpen ? "Close results" : "Entries"}
+      </button>
+    </div>
+  );
+}
+
 /** The legend and the keys (E02-REQ-20). */
 export function Legend({ layout }: { layout: RiverLayout }) {
+  const chord = useSearchChordLabel();
   const keys: [string, string][] = [
     ["←", "Parent"],
     ["→", "First child"],
     ["↑ ↓", "Move"],
     ["Enter", "Open"],
-    ["Esc", "Deselect"],
+    ["I", "Inspector"],
+    [chord, "Search"],
+    ["Esc", "Close · deselect"],
     ["Ctrl Enter", "New window"],
   ];
   if (layout === "chart") keys.push(["U", "Unfold"]);

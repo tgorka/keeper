@@ -58,28 +58,28 @@
       ],
       "sources": [
         {
-          "x": 26,
-          "y": 80,
+          "x": 28,
+          "y": 22,
           "scale": 15,
           "cutout": "rock-grass",
           "floor": "floor-leaves",
           "scrim": "scrim"
         },
         {
-          "x": 62,
-          "y": 88,
-          "scale": 15,
-          "cutout": "rock-water",
-          "floor": null,
-          "scrim": "scrim-strong"
-        },
-        {
-          "x": 12,
-          "y": 76,
+          "x": 25,
+          "y": 84,
           "scale": 15,
           "cutout": "rock-fern",
           "floor": "floor-pine",
           "scrim": "scrim"
+        },
+        {
+          "x": 64,
+          "y": 16,
+          "scale": 14,
+          "cutout": "rock-lichen",
+          "floor": null,
+          "scrim": "scrim-strong"
         }
       ]
     },
@@ -148,28 +148,28 @@
       ],
       "sources": [
         {
-          "x": 24,
-          "y": 82,
+          "x": 28,
+          "y": 22,
           "scale": 14,
           "cutout": "rock-fern",
           "floor": "floor-leaves",
           "scrim": "scrim"
         },
         {
-          "x": 60,
-          "y": 88,
-          "scale": 14,
-          "cutout": "rock-water",
-          "floor": null,
-          "scrim": "scrim-strong"
-        },
-        {
-          "x": 10,
-          "y": 74,
+          "x": 25,
+          "y": 84,
           "scale": 14,
           "cutout": "rock-grass",
           "floor": "floor-pine",
           "scrim": "scrim"
+        },
+        {
+          "x": 64,
+          "y": 16,
+          "scale": 14,
+          "cutout": "rock-lichen",
+          "floor": null,
+          "scrim": "scrim-strong"
         }
       ]
     },
@@ -230,28 +230,28 @@
       ],
       "sources": [
         {
-          "x": 26,
-          "y": 82,
+          "x": 30,
+          "y": 24,
           "scale": 15,
           "cutout": "rock-grass",
           "floor": "floor-leaves",
           "scrim": "scrim"
         },
         {
-          "x": 64,
-          "y": 88,
-          "scale": 15,
-          "cutout": "rock-water",
-          "floor": null,
-          "scrim": "scrim-strong"
-        },
-        {
-          "x": 10,
-          "y": 74,
+          "x": 27,
+          "y": 84,
           "scale": 15,
           "cutout": "rock-fern",
           "floor": "floor-pine",
           "scrim": "scrim"
+        },
+        {
+          "x": 68,
+          "y": 18,
+          "scale": 14,
+          "cutout": "rock-lichen",
+          "floor": null,
+          "scrim": "scrim-strong"
         }
       ]
     }

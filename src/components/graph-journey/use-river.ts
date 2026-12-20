@@ -41,6 +41,10 @@ export interface RiverRequest {
   unfold: string[];
   /** Chart: the semantic zoom stop. */
   zoom: ZoomId;
+  /** The row whose incoming links are drawn (Show incoming, E02-REQ-26), or `null`. */
+  selected: string | null;
+  /** Whether a panel is open beside the map: Chart's budget is 9 then, else 16 (E02-REQ-30). */
+  panelsOpen: boolean;
 }
 
 export const FIRST_REQUEST: RiverRequest = {
@@ -51,6 +55,8 @@ export const FIRST_REQUEST: RiverRequest = {
   minPriority: "normal",
   unfold: [],
   zoom: "groups",
+  selected: null,
+  panelsOpen: false,
 };
 
 /**
@@ -67,6 +73,8 @@ export function riverInput(domain: DomainVm, request: RiverRequest): GraphRiverI
     focus: request.focus,
     layout: request.layout,
     min_priority: request.minPriority,
+    // Only while Show incoming is on: Rust then draws the sources and shrinks the child page.
+    ...(request.selected === null ? {} : { selected: request.selected }),
   };
   if (request.layout === "journey") {
     return {
@@ -78,8 +86,7 @@ export function riverInput(domain: DomainVm, request: RiverRequest): GraphRiverI
   }
   return {
     ...base,
-    // The panels are folded until the inspector and the search panel arrive (journey E02 S3).
-    budget: chartBudget(false),
+    budget: chartBudget(request.panelsOpen),
     unfold: request.unfold,
     // The zoom stop sets every stone's mode and rows in Rust, so the frame reads the rows that
     // stop shows (E02-REQ-19); the view draws `stone.view.mode` as answered.
@@ -165,7 +172,23 @@ export interface RiverState {
   asked: RiverRequest;
   /** The error bar's sentence, or `null`. */
   error: string | null;
+  /** The last `graph.watch` event and how many have arrived: the panels re-read on it. */
+  tick: RiverTick;
 }
+
+/** The watch's last event, numbered: `seq` 0 before any. */
+export interface RiverTick {
+  seq: number;
+  event: GraphWatchOutput | null;
+  /**
+   * The last {@link TICKS_KEPT} events, oldest first: ticks that land in one render are all here,
+   * so a panel that sees only the last still knows what the others named.
+   */
+  recent: GraphWatchOutput[];
+}
+
+/** How many recent watch events a tick keeps. */
+export const TICKS_KEPT = 32;
 
 export interface River extends RiverState {
   /** Walk another domain from its root. */
@@ -178,6 +201,10 @@ export interface River extends RiverState {
   setLayout(layout: RiverLayout): void;
   toggleUnfold(id: string): void;
   setZoom(zoom: ZoomId): void;
+  /** Draw `id`'s incoming links on the map, or none (`null`). */
+  showIncoming(id: string | null): void;
+  /** Tell the map whether a panel is open beside it (Chart's budget). */
+  setPanelsOpen(open: boolean): void;
   retry(): void;
 }
 
@@ -190,6 +217,7 @@ const INITIAL: RiverState = {
   shown: FIRST_REQUEST,
   asked: FIRST_REQUEST,
   error: null,
+  tick: { seq: 0, event: null, recent: [] },
 };
 
 /** The map's data; with `start`, its first frame is that node's on that domain, not the root. */
@@ -208,6 +236,8 @@ export function useRiver(start?: RiverFocus): River {
   const seq = useRef(0);
   /** The step in flight: what a watch event re-reads until it settles. */
   const pending = useRef<{ request: RiverRequest; step: number } | null>(null);
+  /** Whether a panel is open: every step asks with it (Chart's budget). */
+  const panels = useRef(false);
 
   const load = useCallback(
     async (domain: DomainVm, request: RiverRequest, step: boolean) => {
@@ -289,7 +319,11 @@ export function useRiver(start?: RiverFocus): River {
           }
           wanted.current = null;
           setState((s) => ({ ...s, domains: answer.domains, domain, absent: null }));
-          void load(domain, { ...FIRST_REQUEST, focus: focus.node }, false);
+          void load(
+            domain,
+            { ...FIRST_REQUEST, focus: focus.node, panelsOpen: panels.current },
+            false,
+          );
           return;
         }
         const domain = answer.domains[0] ?? null;
@@ -298,7 +332,7 @@ export function useRiver(start?: RiverFocus): River {
           return;
         }
         setState((s) => ({ ...s, domains: answer.domains, domain, absent: null }));
-        void load(domain, FIRST_REQUEST, false);
+        void load(domain, { ...FIRST_REQUEST, panelsOpen: panels.current }, false);
       },
       (error: unknown) => {
         if (!live.current) return;
@@ -343,8 +377,18 @@ export function useRiver(start?: RiverFocus): River {
       reading = false;
     };
     const onEvent = (event: GraphWatchOutput) => {
+      if (stopped) return;
+      // The panels re-read on every tick, whatever the map does with it (journey E02 S3).
+      setState((s) => ({
+        ...s,
+        tick: {
+          seq: s.tick.seq + 1,
+          event,
+          recent: [...s.tick.recent, event].slice(-TICKS_KEPT),
+        },
+      }));
       const now = latest.current;
-      if (stopped || now.status !== "ready") return;
+      if (now.status !== "ready") return;
       // The frame on screen was read at this revision already, unless the tick says more changed
       // than it names, or a step is in flight.
       if (
@@ -414,7 +458,7 @@ export function useRiver(start?: RiverFocus): River {
     (next: (shown: RiverRequest) => RiverRequest) => {
       const now = latest.current;
       if (now.domain === null) return;
-      void load(now.domain, next(now.shown), true);
+      void load(now.domain, { ...next(now.shown), panelsOpen: panels.current }, true);
     },
     [load],
   );
@@ -437,7 +481,7 @@ export function useRiver(start?: RiverFocus): River {
           asked: FIRST_REQUEST,
           error: null,
         }));
-        void load(domain, FIRST_REQUEST, false);
+        void load(domain, { ...FIRST_REQUEST, panelsOpen: panels.current }, false);
       },
       [load],
     ),
@@ -490,7 +534,11 @@ export function useRiver(start?: RiverFocus): River {
           asked: FIRST_REQUEST,
           error: null,
         }));
-        void load(domain, { ...FIRST_REQUEST, focus: focus.node }, false);
+        void load(
+          domain,
+          { ...FIRST_REQUEST, focus: focus.node, panelsOpen: panels.current },
+          false,
+        );
       },
       [load, loadDomains],
     ),
@@ -503,6 +551,7 @@ export function useRiver(start?: RiverFocus): River {
           page: 0,
           minPriority: "normal",
           unfold: [],
+          selected: null,
         })),
       [step],
     ),
@@ -512,7 +561,8 @@ export function useRiver(start?: RiverFocus): River {
     ),
     reveal: useCallback(() => step((shown) => ({ ...shown, minPriority: "low" })), [step]),
     setLayout: useCallback(
-      (layout) => step((shown) => ({ ...shown, layout, page: 0, unfold: [] })),
+      // A layout switch deselects: no incoming links drawn for a row no longer selected.
+      (layout) => step((shown) => ({ ...shown, layout, page: 0, unfold: [], selected: null })),
       [step],
     ),
     toggleUnfold: useCallback(
@@ -526,6 +576,39 @@ export function useRiver(start?: RiverFocus): River {
       [step],
     ),
     setZoom: useCallback((zoom) => step((shown) => ({ ...shown, zoom })), [step]),
+    showIncoming: useCallback(
+      (selected) => {
+        // Against what was last asked: Hide while Show's frame loads is not a no-op.
+        if (latest.current.asked.selected === selected) return;
+        step((shown) => ({ ...shown, selected }));
+      },
+      [step],
+    ),
+    setPanelsOpen: useCallback(
+      (open) => {
+        if (panels.current === open) return;
+        panels.current = open;
+        const now = latest.current;
+        // A step in flight is asked again with the new budget, never dropped for the frame on
+        // screen, and keeps its own step mark (this is no step of its own).
+        const flight = pending.current;
+        const base = flight?.request ?? now.shown;
+        if (flight !== null) {
+          pending.current = { ...flight, request: { ...flight.request, panelsOpen: open } };
+        }
+        // Only Chart's budget reads it: Journey's frame is the same either way.
+        if (now.domain !== null && now.frame !== null && base.layout === "chart") {
+          void load(now.domain, { ...base, panelsOpen: open }, false);
+          return;
+        }
+        setState((s) => ({
+          ...s,
+          shown: { ...s.shown, panelsOpen: open },
+          asked: { ...s.asked, panelsOpen: open },
+        }));
+      },
+      [load],
+    ),
     retry: useCallback(() => {
       const now = latest.current;
       if (now.domain === null || now.absent !== null) {

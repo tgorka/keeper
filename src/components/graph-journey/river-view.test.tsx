@@ -651,7 +651,7 @@ describe("the keyboard (E02-REQ-20)", () => {
     await waitFor(() => expect(stoneOf(RIVER_IDS.journal)).not.toBeNull());
   });
 
-  it("moves through a stone's rows and Esc deselects", async () => {
+  it("moves through a stone's rows; Esc closes the open panels, then deselects", async () => {
     await opened(fakeClient());
     await travel(RIVER_IDS.notes);
     await travel(RIVER_IDS.journal);
@@ -663,6 +663,11 @@ describe("the keyboard (E02-REQ-20)", () => {
     fireEvent.keyDown(document.activeElement as Element, { key: "ArrowDown" });
     expect(document.activeElement).toBe(rows[1]);
     fireEvent.keyDown(document.activeElement as Element, { key: "Enter" });
+    expect(rows[1]).toHaveAttribute("aria-current", "true");
+    // Selecting a row opens the inspector (E02-REQ-23): the first Escape folds it, the row stays.
+    expect(screen.getByRole("complementary", { name: "Inspector" })).toBeInTheDocument();
+    fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
     expect(rows[1]).toHaveAttribute("aria-current", "true");
     fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
     expect(rows[1]).not.toHaveAttribute("aria-current");
@@ -1220,5 +1225,52 @@ describe("a journey link opened in keeper's window (D1.3 hand-off)", () => {
     act(() => openedLinkStore.getState().keep({ kind: "view", view: "graph" }));
     await act(async () => {});
     expect(fake.rivers).toHaveLength(asked);
+  });
+});
+
+describe("panels and incoming during a step in flight (journey E02 S3)", () => {
+  it("re-asks a Chart travel in flight with the new budget when a panel opens, minting no step", async () => {
+    const fake = await opened(fakeClient());
+    fireEvent.click(screen.getByRole("button", { name: "River chart" }));
+    await waitFor(() => expect(places("chart").length).toBeGreaterThan(5));
+    const starts = performance.getEntriesByName("journey.step.start").length;
+    const held = gate();
+    fake.riverGate = held.promise;
+    fireEvent.click(button(RIVER_IDS.notes));
+    await waitFor(() => expect(last(fake.rivers)?.focus).toBe(RIVER_IDS.notes));
+    fireEvent.click(screen.getByRole("button", { name: "Unfold inspector" }));
+    await waitFor(() =>
+      expect(last(fake.rivers)).toMatchObject({ focus: RIVER_IDS.notes, budget: 9 }),
+    );
+    fake.riverGate = null;
+    await act(async () => held.open());
+    await waitFor(() =>
+      expect(
+        screen.getByRole("navigation", { name: "River map, tgdrive › Notes" }),
+      ).toBeInTheDocument(),
+    );
+    expect(places("chart").length).toBeLessThanOrEqual(9);
+    expect(performance.getEntriesByName("journey.step.start")).toHaveLength(starts + 1);
+  });
+
+  it("hides incoming links asked while Show's frame is still loading", async () => {
+    const fake = await opened(fakeClient());
+    await travel(RIVER_IDS.notes);
+    await travel(RIVER_IDS.journal);
+    await travel(RIVER_IDS.y2026);
+    fireEvent.click(document.querySelector(`[data-row="f-2026-0"]`) as HTMLElement);
+    const bar = document.querySelector<HTMLElement>(".journey-bottom") as HTMLElement;
+    const held = gate();
+    fake.riverGate = held.promise;
+    fireEvent.click(within(bar).getByRole("button", { name: "3 incoming" }));
+    await waitFor(() => expect(last(fake.rivers)?.selected).toBe("f-2026-0"));
+    fireEvent.click(within(bar).getByRole("button", { name: "Hide incoming" }));
+    await waitFor(() => expect(last(fake.rivers)?.selected).toBeUndefined());
+    fake.riverGate = null;
+    await act(async () => held.open());
+    await waitFor(() =>
+      expect(within(bar).getByRole("button", { name: "3 incoming" })).toBeInTheDocument(),
+    );
+    expect(places("source")).toHaveLength(0);
   });
 });
