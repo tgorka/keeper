@@ -6,7 +6,10 @@
   and keeper's Settings switch renders it for the keeperd beside the running keeper and writes it
   to ~/Library/LaunchAgents/dev.tgorka.keeperd.plist (keeper-daemon's launchd.rs). The render
   replaces four strings and nothing else: the Label, the keeperd path, the log path (both
-  StandardOutPath and StandardErrorPath) and the AssociatedBundleIdentifiers bundle id.
+  StandardOutPath and StandardErrorPath) and the AssociatedBundleIdentifiers bundle id. The log path
+  here is a placeholder (launchd expands no ~); the render writes the person's absolute
+  ~/Library/Logs/keeper/keeperd.log. The render also refuses a keeperd that another user could change:
+  a world-writable file, or a world-writable folder on the way to it, sticky or not.
   KeepAlive restarts keeperd only after a crash: exit 1, 2 or 3 (a held lock while keeper's own
   window embeds the core) stays down, as RestartPreventExitStatus=2 3 does under systemd.
   ExitTimeOut mirrors the unit's TimeoutStopSec. No wire.* switch is set here (INV-6).
@@ -34,8 +37,8 @@
 	<key>AssociatedBundleIdentifiers</key>
 	<string>dev.tgorka.keeper</string>
 	<key>StandardOutPath</key>
-	<string>/tmp/keeperd.log</string>
+	<string>~/Library/Logs/keeper/keeperd.log</string>
 	<key>StandardErrorPath</key>
-	<string>/tmp/keeperd.log</string>
+	<string>~/Library/Logs/keeper/keeperd.log</string>
 </dict>
 </plist>

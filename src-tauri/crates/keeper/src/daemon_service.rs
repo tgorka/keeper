@@ -225,12 +225,13 @@ mod macos {
         failure(IpcErrorCode::Internal, error.to_string())
     }
 
-    /// What Settings shows for `state`: on while the agent is in place and
-    /// launchd holds it, or the person has it switched off under Login Items
-    /// (E03-REQ-12: the switch reads on, and the note says where to allow
-    /// it).
+    /// What Settings shows for `state`: on while the agent is in place,
+    /// because launchd loads it at the next login whether or not it holds it
+    /// now (Neon review: an agent re-allowed under Login Items, or booted out
+    /// by hand, is still on). When the person has it switched off under Login
+    /// Items, the note says where to allow it (E03-REQ-12).
     pub(super) fn view(state: &AgentState) -> DaemonServiceVm {
-        let on = state.installed && (state.loaded || state.disabled);
+        let on = state.installed;
         let note = if state.installed && state.disabled {
             Some(ALLOW_IN_LOGIN_ITEMS)
         } else if state.running {
@@ -395,6 +396,7 @@ mod tests {
     #[test]
     fn daemon_service_on_writes_the_unit_beside_keeper() {
         let root = tempfile::tempdir().unwrap();
+        keeper_daemon::user_file::vouch_above_for_tests(root.path());
         let exe = keeper_beside_keeperd(root.path());
         let base = root.path().join("config");
         let manager = Recording::new(ENABLED);
@@ -424,6 +426,7 @@ mod tests {
     #[test]
     fn daemon_service_on_without_keeperd_is_refused() {
         let root = tempfile::tempdir().unwrap();
+        keeper_daemon::user_file::vouch_above_for_tests(root.path());
         let manager = Recording::new(ENABLED);
         let error = set_with(
             &manager,
@@ -446,6 +449,7 @@ mod tests {
     #[test]
     fn daemon_service_off_disables_now_and_surfaces_failure() {
         let root = tempfile::tempdir().unwrap();
+        keeper_daemon::user_file::vouch_above_for_tests(root.path());
         let manager =
             Recording::new("LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\n");
         let vm = set_with(
@@ -484,6 +488,7 @@ mod tests {
     #[test]
     fn daemon_service_nix_reads_and_refuses_set() {
         let root = tempfile::tempdir().unwrap();
+        keeper_daemon::user_file::vouch_above_for_tests(root.path());
         let manager = Recording::new(ENABLED);
         let error = set_with(
             &manager,
@@ -645,6 +650,7 @@ mod tests_macos {
 
     fn mac() -> Mac {
         let root = tempfile::tempdir().unwrap();
+        keeper_daemon::user_file::vouch_above_for_tests(root.path());
         let bin = root
             .path()
             .join("A b & c")
@@ -820,5 +826,14 @@ mod tests_macos {
             ..AgentState::default()
         });
         assert!(!stray.on);
+        // In place, not held now and not refused (re-allowed under Login
+        // Items, or booted out by hand): on, and it starts at the next login,
+        // so the person can switch it off from here.
+        let unloaded = view(&AgentState {
+            installed: true,
+            ..AgentState::default()
+        });
+        assert!(unloaded.on);
+        assert_eq!(unloaded.note.as_deref(), Some(STARTS_AT_LOGIN));
     }
 }

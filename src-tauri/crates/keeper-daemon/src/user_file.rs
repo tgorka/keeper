@@ -125,6 +125,112 @@ pub fn ulid_name() -> String {
     ulid::Ulid::new().to_string()
 }
 
+/// Why `keeperd` is not a program the person's service manager may start at
+/// every login.
+#[derive(Debug)]
+pub enum UntrustedError {
+    /// It is missing, or its path cannot be resolved.
+    Missing(PathBuf),
+    /// It, or a folder on the way to it, lets another user change it.
+    Untrusted { path: PathBuf, why: &'static str },
+}
+
+/// `keeperd` as the service manager will start it at every login, refused
+/// unless only the person or the system can change it (Neon review of E03
+/// S2). It is resolved first (symbolic links followed), so the plist or unit
+/// names the real file. The file must be a regular file nobody else can
+/// write, owned by the person or root. Every folder from it to `/` must also
+/// be owned by the person or root and not writable by others. A
+/// world-writable folder is refused even with its sticky bit (`/tmp`,
+/// `/Users/Shared`), because another user could put a program at that path
+/// once keeper is moved or deleted. A group-writable folder is allowed (macOS
+/// `/Applications` is `root:admin` 0775).
+pub fn trusted_executable(path: &Path) -> Result<PathBuf, UntrustedError> {
+    trusted_executable_as(path, rustix::process::geteuid().as_raw())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static VOUCHED: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Tests only (the `test-support` feature, which only keeper's
+/// dev-dependency turns on): on this thread, [`trusted_executable`] checks the
+/// folders down to `root` and stops there, leaving the folders above `root`
+/// unchecked. A test's scratch folder lives under `/tmp` (1777), or under a
+/// container's `/home` owned by an unmapped user. A release build has no such
+/// switch.
+#[cfg(any(test, feature = "test-support"))]
+pub fn vouch_above_for_tests(root: &Path) {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    VOUCHED.with(|vouched| *vouched.borrow_mut() = Some(root));
+}
+
+/// The folder whose ancestors a test vouched for.
+fn vouched() -> Option<PathBuf> {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        VOUCHED.with(|vouched| vouched.borrow().clone())
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        None
+    }
+}
+
+fn trusted_executable_as(path: &Path, uid: u32) -> Result<PathBuf, UntrustedError> {
+    let stop = vouched();
+    use std::os::unix::fs::MetadataExt as _;
+    let real =
+        std::fs::canonicalize(path).map_err(|_| UntrustedError::Missing(path.to_path_buf()))?;
+    let untrusted = |at: &Path, why| UntrustedError::Untrusted {
+        path: at.to_path_buf(),
+        why,
+    };
+    let meta = std::fs::metadata(&real).map_err(|_| UntrustedError::Missing(real.clone()))?;
+    if !meta.is_file() {
+        return Err(UntrustedError::Missing(real));
+    }
+    if meta.mode() & 0o002 != 0 {
+        return Err(untrusted(&real, "any user can write it"));
+    }
+    if meta.uid() != uid && meta.uid() != 0 {
+        return Err(untrusted(&real, "another user owns it"));
+    }
+    for folder in real.ancestors().skip(1) {
+        let meta = std::fs::metadata(folder).map_err(|error| UntrustedError::Untrusted {
+            path: folder.to_path_buf(),
+            why: if error.kind() == io::ErrorKind::PermissionDenied {
+                "it cannot be read"
+            } else {
+                "it cannot be checked"
+            },
+        })?;
+        if meta.mode() & 0o002 != 0 {
+            return Err(untrusted(folder, "any user can write in it"));
+        }
+        if meta.uid() != uid && meta.uid() != 0 {
+            return Err(untrusted(folder, "another user owns it"));
+        }
+        if stop.as_deref() == Some(folder) {
+            break;
+        }
+    }
+    Ok(real)
+}
+
+/// A scratch folder beside the test binary, whose ancestors this thread
+/// vouches for ([`vouch_above_for_tests`]); the folders inside it are
+/// checked as in a release build.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+pub(crate) fn scratch() -> tempfile::TempDir {
+    let base = std::env::current_exe().unwrap();
+    let root = tempfile::tempdir_in(base.parent().unwrap()).unwrap();
+    vouch_above_for_tests(root.path());
+    root
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -152,5 +258,103 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello");
         assert_eq!(seen, ["n"]);
         assert!(!root.path().join("d").join(".x.plist.n.tmp").exists());
+    }
+
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn chmod(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A `keeperd` (0755) in `<root>/<sub>/keeperd`.
+    fn keeperd_in(root: &Path, sub: &str) -> PathBuf {
+        let dir = root.join(sub);
+        std::fs::create_dir_all(&dir).unwrap();
+        let keeperd = dir.join(KEEPERD);
+        std::fs::write(&keeperd, "#!/bin/sh\n").unwrap();
+        chmod(&keeperd, 0o755);
+        keeperd
+    }
+
+    fn uid() -> u32 {
+        rustix::process::geteuid().as_raw()
+    }
+
+    #[test]
+    fn a_keeperd_only_the_person_can_change_is_trusted_and_resolved() {
+        let root = scratch();
+        let keeperd = keeperd_in(root.path(), "app");
+        let real = trusted_executable(&keeperd).unwrap();
+        assert_eq!(real, std::fs::canonicalize(&keeperd).unwrap());
+        // A group-writable folder (macOS /Applications is root:admin 0775).
+        chmod(&root.path().join("app"), 0o775);
+        assert!(trusted_executable(&keeperd).is_ok());
+    }
+
+    #[test]
+    fn a_world_writable_keeperd_is_refused() {
+        let root = scratch();
+        let keeperd = keeperd_in(root.path(), "app");
+        chmod(&keeperd, 0o757);
+        let refused = trusted_executable(&keeperd).unwrap_err();
+        assert!(
+            matches!(&refused, UntrustedError::Untrusted { path, .. } if *path == std::fs::canonicalize(&keeperd).unwrap()),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_world_writable_folder_on_the_way_is_refused() {
+        let root = scratch();
+        let keeperd = keeperd_in(root.path(), "open/app");
+        chmod(&root.path().join("open"), 0o777);
+        let refused = trusted_executable(&keeperd).unwrap_err();
+        assert!(
+            matches!(&refused, UntrustedError::Untrusted { path, .. } if path.ends_with("open")),
+            "{refused:?}"
+        );
+    }
+
+    /// `/tmp`, `/private/tmp`, `/var/tmp`, `/Users/Shared`: 01777.
+    #[test]
+    fn a_sticky_world_writable_folder_is_refused_too() {
+        let root = scratch();
+        let keeperd = keeperd_in(root.path(), "tmp/keeper.app/Contents/MacOS");
+        chmod(&root.path().join("tmp"), 0o1777);
+        let refused = trusted_executable(&keeperd).unwrap_err();
+        assert!(
+            matches!(&refused, UntrustedError::Untrusted { path, .. } if path.ends_with("tmp")),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_linked_keeperd_is_judged_where_it_leads() {
+        let root = scratch();
+        let target = keeperd_in(root.path(), "shared");
+        chmod(&root.path().join("shared"), 0o1777);
+        let good = root.path().join("app");
+        std::fs::create_dir_all(&good).unwrap();
+        let link = good.join(KEEPERD);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(matches!(
+            trusted_executable(&link),
+            Err(UntrustedError::Untrusted { .. })
+        ));
+    }
+
+    #[test]
+    fn another_owner_is_refused_and_a_missing_keeperd_is_missing() {
+        let root = scratch();
+        let keeperd = keeperd_in(root.path(), "app");
+        let other = uid().wrapping_add(1).max(1);
+        assert!(matches!(
+            trusted_executable_as(&keeperd, other),
+            Err(UntrustedError::Untrusted { .. })
+        ));
+        assert!(matches!(
+            trusted_executable(&root.path().join("nowhere").join(KEEPERD)),
+            Err(UntrustedError::Missing(_))
+        ));
     }
 }

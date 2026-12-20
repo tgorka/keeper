@@ -616,7 +616,11 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   `~/Library/LaunchAgents/dev.tgorka.keeperd.plist`; neither the agent nor the switch writes any `wire.*` switch. The
   plist names the `keeperd` beside the running `keeper` by absolute path, and like the unit it is the person's file: a
   same-uid program can rewrite it, or put another program at that path, as it can change any of the person's files
-  and login items. keeper's builds are signed ad-hoc (no Developer ID, no notarisation): nothing ties the `keeperd`
+  and login items. Another user cannot: the switch (and Linux's unit writer the same way) resolves `keeperd`
+  and refuses it unless the file is owned by the person or root and nobody else can write it, and no folder from it up
+  to `/` is owned by another user or writable by everyone, sticky or not. A keeper under `/tmp`, `/private/tmp`,
+  `/var/tmp` or `/Users/Shared` is therefore refused: once that keeper moved or was deleted, another user could put a
+  program at the path the plist names. A group-writable folder passes (`/Applications` is `root:admin` 0775). keeper's builds are signed ad-hoc (no Developer ID, no notarisation): nothing ties the `keeperd`
   launchd starts to keeper's signer, and a downloaded (quarantined) build meets Gatekeeper until it is built locally
   or its quarantine attribute is removed (`xattr -d com.apple.quarantine`). The shell channel's authority is the
   inherited descriptor (above), never a signature, so the pair stays only as private as the shell process. What

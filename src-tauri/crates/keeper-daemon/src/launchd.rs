@@ -56,7 +56,7 @@ pub const BUNDLE_ID: &str = "dev.tgorka.keeper";
 /// The template's strings the render replaces, each a whole `<string>`.
 const TEMPLATE_LABEL: &str = "<string>dev.tgorka.keeperd</string>";
 const TEMPLATE_KEEPERD: &str = "<string>/Applications/keeper.app/Contents/MacOS/keeperd</string>";
-const TEMPLATE_LOG: &str = "<string>/tmp/keeperd.log</string>";
+const TEMPLATE_LOG: &str = "<string>~/Library/Logs/keeper/keeperd.log</string>";
 const TEMPLATE_BUNDLE: &str = "<string>dev.tgorka.keeper</string>";
 
 /// The agent to render: its label, the `keeperd` it starts, the file its
@@ -82,6 +82,9 @@ pub enum LaunchdError {
     /// `keeperd` lies in a copy macOS made to run a downloaded app from where
     /// it was opened (App Translocation): the path is gone at the next login.
     Translocated(PathBuf),
+    /// `keeperd`, or a folder on the way to it, lets another user change it
+    /// ([`user_file::trusted_executable`]).
+    Untrusted { path: PathBuf, why: &'static str },
     /// No `keeperd` beside the running `keeper`.
     Missing(PathBuf),
     /// The template does not hold each string the render replaces.
@@ -108,6 +111,13 @@ impl std::fmt::Display for LaunchdError {
                 path.display()
             ),
             Self::Label(label) => write!(f, "{label:?} is not a launchd label keeper writes"),
+            Self::Untrusted { path, why } => write!(
+                f,
+                "keeper's background service will not start from {}: {why}, so another user could put \
+                 a program there that would run as you at every login. Move keeper to a folder only you \
+                 or the system can change, such as /Applications",
+                path.display()
+            ),
             Self::Translocated(path) => write!(
                 f,
                 "keeper's background service cannot be started from {}: macOS runs this keeper \
@@ -145,6 +155,15 @@ impl std::fmt::Display for LaunchdError {
 }
 
 impl std::error::Error for LaunchdError {}
+
+impl From<user_file::UntrustedError> for LaunchdError {
+    fn from(error: user_file::UntrustedError) -> Self {
+        match error {
+            user_file::UntrustedError::Missing(path) => Self::Missing(path),
+            user_file::UntrustedError::Untrusted { path, why } => Self::Untrusted { path, why },
+        }
+    }
+}
 
 impl From<UserFileError> for LaunchdError {
     fn from(error: UserFileError) -> Self {
@@ -407,9 +426,12 @@ fn switch_on_named(
     agent: &Agent<'_>,
     unique: &mut dyn FnMut() -> String,
 ) -> Result<(), LaunchdError> {
-    if !agent.keeperd.is_file() {
-        return Err(LaunchdError::Missing(agent.keeperd.to_path_buf()));
-    }
+    // The plist names the resolved file, and only one nobody else can change.
+    let keeperd = user_file::trusted_executable(agent.keeperd)?;
+    let agent = &Agent {
+        keeperd: &keeperd,
+        ..*agent
+    };
     let rendered = render(PLIST, agent)?;
     let plist = plist_path(agents_dir, agent.label);
     refuse_links(agents_dir, &plist)?;
@@ -619,7 +641,7 @@ mod tests {
 
     impl Scratch {
         fn new() -> Self {
-            let root = tempfile::tempdir().unwrap();
+            let root = crate::user_file::scratch();
             let bin = root.path().join("A").join("keeper.app/Contents/MacOS");
             std::fs::create_dir_all(&bin).unwrap();
             let keeperd = bin.join(KEEPERD);
@@ -681,8 +703,8 @@ mod tests {
             "<key>LimitLoadToSessionType</key>\n\t<string>Aqua</string>",
             "<key>ExitTimeOut</key>\n\t<integer>45</integer>",
             "<key>AssociatedBundleIdentifiers</key>\n\t<string>dev.tgorka.keeper</string>",
-            "<key>StandardOutPath</key>\n\t<string>/tmp/keeperd.log</string>",
-            "<key>StandardErrorPath</key>\n\t<string>/tmp/keeperd.log</string>",
+            "<key>StandardOutPath</key>\n\t<string>~/Library/Logs/keeper/keeperd.log</string>",
+            "<key>StandardErrorPath</key>\n\t<string>~/Library/Logs/keeper/keeperd.log</string>",
         ] {
             assert!(plist.contains(wanted), "{wanted}");
         }
@@ -902,6 +924,88 @@ mod tests {
         assert!(matches!(error, LaunchdError::Translocated(_)), "{error}");
         assert!(launchd.calls().is_empty());
         assert!(!scratch.plist().exists());
+    }
+
+    /// Neon review of E03 S2: a keeperd another user could change (or put
+    /// in place once keeper moves) is refused before anything is written
+    /// or asked: world-writable itself, under a world-writable folder, under
+    /// a sticky one (`/tmp`, `/Users/Shared`), or linked from a good folder
+    /// to such a place. The plist names the resolved file.
+    #[test]
+    fn switch_on_refuses_a_keeperd_another_user_could_change() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let chmod = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let refused = |scratch: &Scratch, keeperd: &Path| {
+            let launchd = Recording::answering(Vec::new());
+            let error = switch_on(
+                &launchd,
+                UID,
+                &scratch.agents,
+                &Agent {
+                    keeperd,
+                    ..scratch.agent()
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(error, LaunchdError::Untrusted { .. }), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("only you or the system can change"),
+                "{error}"
+            );
+            assert!(launchd.calls().is_empty());
+            assert!(!scratch.plist().exists());
+        };
+
+        let scratch = Scratch::new();
+        chmod(&scratch.keeperd, 0o757);
+        refused(&scratch, &scratch.keeperd);
+
+        let scratch = Scratch::new();
+        chmod(&scratch._root.path().join("A"), 0o777);
+        refused(&scratch, &scratch.keeperd);
+
+        let scratch = Scratch::new();
+        chmod(&scratch._root.path().join("A"), 0o1777);
+        refused(&scratch, &scratch.keeperd);
+
+        let scratch = Scratch::new();
+        let shared = scratch._root.path().join("Shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        chmod(&shared, 0o1777);
+        let elsewhere = shared.join(KEEPERD);
+        std::fs::write(&elsewhere, b"").unwrap();
+        std::fs::remove_file(&scratch.keeperd).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &scratch.keeperd).unwrap();
+        refused(&scratch, &scratch.keeperd);
+
+        // A good keeperd reached through a link: the plist names the file.
+        let scratch = Scratch::new();
+        let link_dir = scratch._root.path().join("link");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        let link = link_dir.join(KEEPERD);
+        std::os::unix::fs::symlink(&scratch.keeperd, &link).unwrap();
+        let launchd = Recording::answering(Vec::new());
+        switch_on(
+            &launchd,
+            UID,
+            &scratch.agents,
+            &Agent {
+                keeperd: &link,
+                ..scratch.agent()
+            },
+        )
+        .unwrap();
+        let written = std::fs::read_to_string(scratch.plist()).unwrap();
+        let real = std::fs::canonicalize(&scratch.keeperd).unwrap();
+        assert!(
+            written.contains(&format!("<string>{}</string>", real.display())),
+            "{written}"
+        );
+        assert!(!written.contains(&link.display().to_string()), "{written}");
     }
 
     #[test]
