@@ -4545,7 +4545,11 @@ export async function jobsUnsubscribe(subscriptionId: string): Promise<void> {
  * Settings › Local socket (123.4, UX-DR-E123-1): the switch, every domain this device holds with
  * whether it is listed and why it may not be, the write mode, and the process holding the data
  * directory's lock when it is not this one. Rejects `unsupported` where the wire is not linked
- * (a Linux build of the shell); the section is then absent (AD-179).
+ * (a Linux build of the shell); the section is then absent (AD-179). Since E02 S3 the switches are
+ * the core host's (`wire/state.db`, reached as the person in process or over keeper's window's
+ * socket pair): `host` names that host (`daemon`, `embedded`, `embedded_fallback`), and
+ * `panelsLocal` says agent panels stay on this device until the background service opens the
+ * domains.
  */
 export async function wireSettingsGet(): Promise<WireSettingsVm> {
   return await invoke<WireSettingsVm>("wire_settings_get");

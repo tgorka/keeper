@@ -109,12 +109,34 @@ pub async fn follow_switch_daemon<On, Compose>(
     switch: crate::Switch,
     on: On,
     compose: Compose,
+    quit: watch::Receiver<bool>,
+) where
+    On: Fn() -> bool,
+    Compose: Fn() -> Result<Arc<dyn Dispatch>, String>,
+{
+    // No change signal: a sender kept alive here never sends, so only the
+    // poll wakes the loop.
+    let (_never, changed) = watch::channel(0_u64);
+    follow_switch_daemon_on(switch, on, compose, quit, changed, SWITCH_POLL).await;
+}
+
+/// [`follow_switch_daemon`] woken by `changed` (the settings store's own
+/// writes, story E02 S3) and otherwise only every `fallback`, so an idle
+/// `keeperd` does not wake five times a second to read a switch nothing
+/// moved. A closed `changed` leaves the fallback alone.
+pub async fn follow_switch_daemon_on<On, Compose>(
+    switch: crate::Switch,
+    on: On,
+    compose: Compose,
     mut quit: watch::Receiver<bool>,
+    mut changed: watch::Receiver<u64>,
+    fallback: Duration,
 ) where
     On: Fn() -> bool,
     Compose: Fn() -> Result<Arc<dyn Dispatch>, String>,
 {
     let mut warned = false;
+    let mut signalled = true;
     loop {
         if *quit.borrow() {
             break;
@@ -142,10 +164,15 @@ pub async fn follow_switch_daemon<On, Compose>(
             }
         }
         tokio::select! {
-            () = tokio::time::sleep(SWITCH_POLL) => {}
-            changed = quit.changed() => {
-                if changed.is_err() {
+            () = tokio::time::sleep(fallback) => {}
+            stopped = quit.changed() => {
+                if stopped.is_err() {
                     break;
+                }
+            }
+            moved = changed.changed(), if signalled => {
+                if moved.is_err() {
+                    signalled = false;
                 }
             }
         }

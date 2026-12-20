@@ -327,7 +327,7 @@ describe("the lock is off at every open and the pin is not", () => {
   it("routes every path that shows a capture window through opened()", () => {
     // Three call sites, one rule (AD-258). `Placement::opened` clearing the
     // lock is tested in `keeper-core`; that it is CALLED is only true here.
-    expect(rustBody(LIB_RS, "pub fn run() {")).toContain(".opened();");
+    expect(rustBody(LIB_RS, "pub fn run_with(mode: Mode) {")).toContain(".opened();");
     expect(rustBody(NOTES_WINDOW_RS, "pub fn open(app: &AppHandle")).toContain(
       "placement.opened()",
     );
@@ -355,7 +355,7 @@ describe("the lock is off at every open and the pin is not", () => {
     // the tray read no settings by design, so without this line a pin the
     // owner set is lost at every relaunch — the only case a persisted flag
     // exists for.
-    const boot = rustBody(LIB_RS, "pub fn run() {");
+    const boot = rustBody(LIB_RS, "pub fn run_with(mode: Mode) {");
     expect(boot).toContain("notes_window::set_always_on_top(");
     expect(boot).toContain("placement.always_on_top,");
   });

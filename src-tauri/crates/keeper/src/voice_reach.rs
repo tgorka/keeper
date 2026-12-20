@@ -94,6 +94,33 @@ pub fn open_voice_link<'a>(urls: impl IntoIterator<Item = &'a str>) -> bool {
     true
 }
 
+/// The sign-in resolver the deep-link handler was installed with, for a
+/// link that reaches keeper some other way than the deep-link plugin.
+type OauthResolver = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
+static RESOLVER: std::sync::OnceLock<OauthResolver> = std::sync::OnceLock::new();
+
+/// Hand `link` to the deep-link handler, as if the OS had opened it: the
+/// launcher frame's link, which keeper's background service passes to the
+/// window it focuses (KD/AD-17, story E02 S3). A link only navigates
+/// (INV-10). Before the handler is installed, or for a link that does not
+/// parse, nothing happens.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux")),
+    allow(
+        dead_code,
+        reason = "only keeper's window attached to keeperd takes one"
+    )
+)]
+pub(crate) fn deliver_link(app: &AppHandle, link: &str) {
+    let Ok(url) = url::Url::parse(link) else {
+        tracing::debug!("deep-link: the launcher's link does not parse");
+        return;
+    };
+    if let Some(resolver) = RESOLVER.get() {
+        route_links(app, &[url], resolver.as_ref());
+    }
+}
+
 /// Install the deep-link handler: voice links are performed here, a
 /// `keeper://setup` link goes to the account's confirmation sheet (Epic 82),
 /// a new-form link (`keeper://d/…`, `keeper://view/…`) to `link.resolve`
@@ -107,6 +134,7 @@ pub fn open_voice_link<'a>(urls: impl IntoIterator<Item = &'a str>) -> bool {
 /// never as an event; on Apple platforms it arrives as the event, after this.
 pub fn install_deep_link(app: &AppHandle, oauth: impl Fn(&str) -> bool + Send + Sync + 'static) {
     let oauth = std::sync::Arc::new(oauth);
+    let _ = RESOLVER.set(oauth.clone() as OauthResolver);
     let handle = app.clone();
     let on_event = std::sync::Arc::clone(&oauth);
     app.deep_link().on_open_url(move |event| {

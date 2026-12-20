@@ -58,7 +58,7 @@ fn committed_for(modules: &[&str]) -> ShellRegistryVm {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-mod desktop_tests {
+pub(crate) mod desktop_tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
@@ -76,13 +76,39 @@ mod desktop_tests {
     use serde_json::{json, Value};
 
     use super::{committed, committed_for, ids, module_ids};
-    use crate::{policy, A2uiSlot, Core, Shell, Start};
+    use crate::state::StateStore;
+    use crate::{A2uiSlot, Core, HostState, Shell, Start, StateSlot};
 
-    /// The list a switch-on composes with an `Hq`, as `app.modules` sorts it.
-    const BOUND: [&str; 11] = [
+    /// The list a switch-on composes with an `Hq`, as `app.modules` sorts it:
+    /// one list, the `wire` module included (story E02 S3).
+    pub(crate) const BOUND: [&str; 12] = [
         "a2ui", "accounts", "agents", "app", "files", "graph", "hq", "jobs", "link", "notes",
-        "sessions",
+        "sessions", "wire",
     ];
+
+    /// A `wire/state.db` slot of its own, empty.
+    fn state_slot() -> StateSlot {
+        StateSlot {
+            store: Box::leak(Box::new(OnceLock::new())),
+            host: HostState::Embedded,
+        }
+    }
+
+    /// Fill `slot` with `dir`'s `wire/state.db`, under `dir`'s lock (kept
+    /// for the test), as the app does once it holds it.
+    fn fill(slot: StateSlot, dir: &Path) -> Arc<StateStore> {
+        let lock = match keeper_wire_api::DataLock::acquire(dir, "keeper-daemon test") {
+            Ok(lock) => Box::leak(Box::new(lock)),
+            Err(error) => panic!("the lock: {error}"),
+        };
+        fill_under(slot, lock)
+    }
+
+    fn fill_under(slot: StateSlot, lock: &keeper_wire_api::DataLock) -> Arc<StateStore> {
+        let store = Arc::new(StateStore::open(lock).expect("wire/state.db opens"));
+        assert!(slot.store.set(Arc::clone(&store)).is_ok());
+        store
+    }
 
     /// A device with no keychain item and no sidecar.
     struct Device(PathBuf);
@@ -208,10 +234,15 @@ mod desktop_tests {
     }
 
     fn start(slot: A2uiSlot) -> Core {
+        start_with(slot, state_slot())
+    }
+
+    fn start_with(slot: A2uiSlot, state: StateSlot) -> Core {
         Core::start(Start {
             build: "test-build".to_owned(),
             reserved_actions: vec!["fixture-reserved".to_owned()],
             a2ui: Some(slot),
+            state: Some(state),
         })
         .expect("the list starts")
     }
@@ -231,7 +262,7 @@ mod desktop_tests {
         );
         assert_eq!(
             module_ids(&core.local()).await,
-            ["a2ui", "app", "files", "link"]
+            ["a2ui", "app", "files", "link", "wire"]
         );
     }
 
@@ -361,8 +392,8 @@ mod desktop_tests {
     }
 
     /// The bound list without an `Hq`, as `app.modules` sorts it.
-    const BOUND_NO_HQ: [&str; 8] = [
-        "a2ui", "accounts", "app", "files", "graph", "jobs", "link", "notes",
+    const BOUND_NO_HQ: [&str; 9] = [
+        "a2ui", "accounts", "app", "files", "graph", "jobs", "link", "notes", "wire",
     ];
 
     /// Poll `done` every 50 ms for up to `within`.
@@ -396,8 +427,11 @@ mod desktop_tests {
     async fn a2ui_answers_not_retryable_once_the_store_failed_to_open() {
         let slot = slot!();
         let dir = tempfile::tempdir().expect("dir");
-        keeper_core::registry::set_setting(dir.path(), "wire.surfaces", "on").expect("surfaces on");
-        let core = start(slot);
+        let state = state_slot();
+        fill(state, dir.path())
+            .set("wire.surfaces", "on")
+            .expect("surfaces on");
+        let core = start_with(slot, state);
         let shell: Arc<dyn Shell> = Arc::new(Ports(None));
         core.bind_if_changed(dir.path(), &shell).expect("binds");
         let wire = core.wire();
@@ -445,11 +479,14 @@ mod desktop_tests {
     async fn one_store_serves_the_shell_and_the_socket() {
         let slot = slot!();
         let dir = tempfile::tempdir().expect("dir");
-        keeper_core::registry::set_setting(dir.path(), "wire.surfaces", "on").expect("surfaces on");
+        let state = state_slot();
+        fill(state, dir.path())
+            .set("wire.surfaces", "on")
+            .expect("surfaces on");
         let store = keeper_a2ui::Store::open_local(dir.path(), Arc::new(keeper_a2ui::SystemClock))
             .expect("the store opens");
         assert!(slot.store.set(Arc::new(store)).is_ok());
-        let core = start(slot);
+        let core = start_with(slot, state);
         let shell: Arc<dyn Shell> = Arc::new(Ports(None));
         core.bind_if_changed(dir.path(), &shell).expect("binds");
         let wire = core.wire();
@@ -561,7 +598,9 @@ mod desktop_tests {
         else {
             panic!("the test takes the lock");
         };
-        let core = Arc::new(start(slot));
+        let state = state_slot();
+        let switches = fill_under(state, &lock);
+        let core = Arc::new(start_with(slot, state));
         // One shell for the binding and the switch, as the app has; its `Hq`
         // arrives later.
         let later = Arc::new(Later(Mutex::new(None)));
@@ -581,7 +620,7 @@ mod desktop_tests {
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(!socket.exists(), "off until switched on");
 
-        keeper_core::registry::set_setting(&data, "wire.enabled", "1").expect("switch on");
+        switches.set("wire.enabled", "1").expect("switch on");
         assert!(
             serving(&data, Duration::from_secs(15)).await,
             "the switch-on serves"
@@ -598,7 +637,7 @@ mod desktop_tests {
         assert_eq!(module_ids(&core.local()).await, BOUND);
         assert_eq!(modules_over_the_socket(&data).await, BOUND);
 
-        keeper_core::registry::set_setting(&data, "wire.enabled", "0").expect("switch off");
+        switches.set("wire.enabled", "0").expect("switch off");
         let mut stopped = false;
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
@@ -616,7 +655,7 @@ mod desktop_tests {
             "the shell keeps its list"
         );
 
-        keeper_core::registry::set_setting(&data, "wire.enabled", "1").expect("switch on");
+        switches.set("wire.enabled", "1").expect("switch on");
         assert!(
             serving(&data, Duration::from_secs(15)).await,
             "the next switch-on serves"
@@ -651,8 +690,11 @@ mod desktop_tests {
         else {
             panic!("the test takes the lock");
         };
-        keeper_core::registry::set_setting(&data, "wire.enabled", "1").expect("switch on");
-        let core = Arc::new(start(slot));
+        let state = state_slot();
+        fill_under(state, &lock)
+            .set("wire.enabled", "1")
+            .expect("switch on");
+        let core = Arc::new(start_with(slot, state));
         let (quit, watching) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(Arc::clone(&core).follow_switch(
             data.clone(),
@@ -679,8 +721,13 @@ mod desktop_tests {
     async fn with_the_switch_off_a_binding_reaches_the_domains_operations() {
         let slot = slot!();
         let dir = tempfile::tempdir().expect("dir");
-        assert!(!crate::switched_on(dir.path()), "off by default");
-        let core = start(slot);
+        let state = state_slot();
+        fill(state, dir.path());
+        assert!(
+            !crate::desktop::switched_on(Some(state)) || keeper_wire::debug_override(),
+            "off by default"
+        );
+        let core = start_with(slot, state);
         let unknown = core
             .local()
             .call("graph.river", json!({}))
@@ -808,8 +855,13 @@ mod desktop_tests {
         let slot = slot!();
         let dir = tempfile::tempdir().expect("dir");
         let hq = holding_tgdrive(dir.path()).await;
-        assert!(!crate::switched_on(dir.path()), "off by default");
-        let core = start(slot);
+        let state = state_slot();
+        fill(state, dir.path());
+        assert!(
+            !crate::desktop::switched_on(Some(state)) || keeper_wire::debug_override(),
+            "off by default"
+        );
+        let core = start_with(slot, state);
         let link = json!({"link": "keeper://d/tgdrive/node/01JF0000000000000000000001"});
         let before = core
             .local()
@@ -1064,11 +1116,14 @@ mod desktop_tests {
     async fn a_binding_keeps_the_sockets_tables_streams_and_host() {
         let slot = slot!();
         let dir = tempfile::tempdir().expect("dir");
-        keeper_core::registry::set_setting(dir.path(), "wire.surfaces", "on").expect("surfaces on");
+        let state = state_slot();
+        fill(state, dir.path())
+            .set("wire.surfaces", "on")
+            .expect("surfaces on");
         let store = keeper_a2ui::Store::open_local(dir.path(), Arc::new(keeper_a2ui::SystemClock))
             .expect("the store opens");
         assert!(slot.store.set(Arc::new(store)).is_ok());
-        let core = start(slot);
+        let core = start_with(slot, state);
         let later = Arc::new(Later(Mutex::new(None)));
         let shell: Arc<dyn Shell> = Arc::clone(&later) as Arc<dyn Shell>;
         assert!(core.bind_if_changed(dir.path(), &shell).expect("binds"));
@@ -1147,8 +1202,11 @@ mod desktop_tests {
     async fn a_ticked_vault_is_reached_over_the_socket_after_a_binding() {
         let slot = slot!();
         let dir = tempfile::tempdir().expect("dir");
-        keeper_core::registry::set_setting(dir.path(), "wire.vaults", r#"["v1"]"#).expect("tick");
-        let core = start(slot);
+        let state = state_slot();
+        fill(state, dir.path())
+            .set("wire.vaults", r#"["v1"]"#)
+            .expect("tick");
+        let core = start_with(slot, state);
         let shell: Arc<dyn Shell> = Arc::new(Holding(
             Mutex::new(None),
             vec!["v1".to_owned(), "v2".to_owned()],
@@ -1199,8 +1257,11 @@ mod desktop_tests {
     async fn a_call_runs_on_one_binding() {
         let slot = slot!();
         let dir = tempfile::tempdir().expect("dir");
-        keeper_core::registry::set_setting(dir.path(), "wire.vaults", r#"["v1"]"#).expect("tick");
-        let core = start(slot);
+        let state = state_slot();
+        fill(state, dir.path())
+            .set("wire.vaults", r#"["v1"]"#)
+            .expect("tick");
+        let core = start_with(slot, state);
         let none: Arc<dyn Shell> = Arc::new(Holding(Mutex::new(None), Vec::new()));
         assert!(core.bind_if_changed(dir.path(), &none).expect("binds"));
         let before = core.call_dispatcher();
@@ -1235,31 +1296,69 @@ mod desktop_tests {
 
     /// DR-13 (story 123.8): a wire caller reaches the ticked vaults this
     /// device holds, in the tick's order; a ticked vault no longer held, and
-    /// a held one not ticked, are out of reach.
+    /// a held one not ticked, are out of reach. Read from `wire/state.db`
+    /// (story E02 S3), and nothing while the slot is empty.
     #[test]
     fn reached_vaults_are_the_ticked_ones_held_in_tick_order() {
         let dir = tempfile::tempdir().expect("dir");
         let held = HeldVaults(vec!["a".to_owned(), "c".to_owned()]);
-        assert!(
-            crate::reached_vaults(dir.path(), &held).is_empty(),
-            "none ticked"
-        );
-        keeper_core::registry::set_setting(dir.path(), "wire.vaults", r#"["c","b","a"]"#)
-            .expect("tick");
-        assert_eq!(crate::reached_vaults(dir.path(), &held), ["c", "a"]);
+        let slot = state_slot();
+        let relayed = std::sync::RwLock::new(vec!["a".to_owned()]);
+        let reached = |slot| crate::desktop::reached_vaults(slot, &relayed, &held);
+        assert!(reached(Some(slot)).is_empty(), "an empty slot ticks none");
+        let store = fill(slot, dir.path());
+        assert!(reached(Some(slot)).is_empty(), "none ticked");
+        store.set("wire.vaults", r#"["c","b","a"]"#).expect("tick");
+        assert_eq!(reached(Some(slot)), ["c", "a"]);
+    }
+
+    /// Story E02 S3: keeper's window attached to keeperd holds no state
+    /// slot; the notes it relays reach keeperd's ticked vaults (read over its
+    /// pair) that this window holds, in the tick's order, through the live
+    /// binding's host and the notes module alike.
+    #[tokio::test]
+    async fn a_window_reaches_keeperds_ticked_vaults_it_holds() {
+        let slot = slot!();
+        let dir = tempfile::tempdir().expect("dir");
+        let core = Core::start(Start {
+            build: "test-build".to_owned(),
+            reserved_actions: Vec::new(),
+            a2ui: Some(slot),
+            state: None,
+        })
+        .expect("the window's list starts");
+        let shell: Arc<dyn Shell> = Arc::new(Holding(
+            Mutex::new(None),
+            vec!["v1".to_owned(), "v2".to_owned()],
+        ));
+        assert!(core.bind_if_changed(dir.path(), &shell).expect("binds"));
+        assert!(core.live_host().vaults().is_empty(), "nothing ticked yet");
+        core.set_ticked_vaults(vec!["v3".to_owned(), "v2".to_owned()]);
+        assert_eq!(core.live_host().vaults(), ["v2"]);
+        assert_eq!(core.wire().host().vaults(), ["v2"]);
+        core.set_ticked_vaults(Vec::new());
+        assert!(core.live_host().vaults().is_empty());
     }
 
     /// E02-REQ-03, E02-REQ-13: the policy reads `wire.surfaces` as the
     /// Settings switch writes it (`on` / `off`); absent, `off` and any other
-    /// spelling are off.
+    /// spelling are off. Story E02 S3: from `wire/state.db`, never
+    /// `keeper.db`, and closed while the slot is empty.
     #[test]
     fn the_policy_reads_surfaces_as_the_switch_writes_it() {
+        use crate::desktop::{policy, switched_on};
         let dir = tempfile::tempdir().expect("dir");
-        assert!(!policy(dir.path()).surfaces, "absent");
+        let slot = state_slot();
+        assert!(!policy(Some(slot)).surfaces, "empty slot");
+        let store = fill(slot, dir.path());
+        // keeper.db is read once, by the migration, never after.
+        keeper_core::registry::set_setting(dir.path(), "wire.surfaces", "on").expect("keeper.db");
+        keeper_core::registry::set_setting(dir.path(), "wire.enabled", "1").expect("keeper.db");
+        assert!(!policy(Some(slot)).surfaces, "absent from state.db");
+        assert!(!switched_on(Some(slot)) || keeper_wire::debug_override());
         for (value, on) in [("on", true), ("off", false), ("ON", false), (" on", false)] {
-            keeper_core::registry::set_setting(dir.path(), "wire.surfaces", value)
-                .expect("set the setting");
-            assert_eq!(policy(dir.path()).surfaces, on, "{value:?}");
+            store.set("wire.surfaces", value).expect("set the setting");
+            assert_eq!(policy(Some(slot)).surfaces, on, "{value:?}");
         }
     }
 }

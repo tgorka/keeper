@@ -59,6 +59,13 @@ fn start_with() -> Start {
             .collect(),
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         a2ui: crate::a2ui_store::will_open().then(crate::a2ui_store::slot),
+        // The embedded core's session state (KD/AD-18); keeper's window
+        // attached to `keeperd` reaches `keeperd`'s instead (story E02 S3).
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        state: match crate::shell_mode::hosting() {
+            crate::shell_mode::Hosting::Embedded(host) => Some(crate::wire::state_slot(host)),
+            crate::shell_mode::Hosting::Shell => None,
+        },
     }
 }
 
@@ -272,6 +279,8 @@ mod tests {
             reserved_actions: start_with().reserved_actions,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             a2ui: Some(crate::a2ui_store::slot()),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            state: None,
         })
         .expect("the app's own list starts");
         let committed: ShellRegistryVm =

@@ -35,7 +35,7 @@
 //! The complete scoping — a generated app manifest with one allow-list per
 //! window class — is owed (the story plan's residual list).
 
-use keeper_runtime_api::{Effect, OperationSpec};
+use keeper_runtime_api::Effect;
 use serde::Serialize;
 
 use crate::core_ipc::CoreError;
@@ -182,26 +182,28 @@ pub(crate) const DETACHED_READ_MODULES: &[&str] = &["app", "link", "graph"];
 /// The writes a journey window dispatches: the inspector's edit of a node.
 pub(crate) const DETACHED_WRITES: &[&str] = &["graph.edit"];
 
-/// Whether webview `label` may dispatch `spec` (journey E02 S4 security
-/// review, H2): keeper's app window dispatches every operation as the
-/// person; a journey window only the `read` operations of
-/// [`DETACHED_READ_MODULES`] and the writes [`DETACHED_WRITES`] lists —
-/// never a `decide`, `secret` or `present`; any other window nothing.
-pub(crate) fn admit_operation(label: &str, spec: &OperationSpec) -> Result<(), CoreError> {
+/// Whether webview `label` may dispatch operation `id`, whose effect the
+/// transport's catalogue lists as `effect` (journey E02 S4 security review,
+/// H2; daemon mode, D2.3): keeper's app window dispatches every operation as
+/// the person; a journey window only the `read` operations of
+/// [`DETACHED_READ_MODULES`] and the writes [`DETACHED_WRITES`] lists — never
+/// a `decide`, `secret` or `present`; any other window nothing. An operation
+/// the catalogue does not list, or lists with an effect this build does not
+/// know (`None`), is refused to every window but `main`: fail closed. The
+/// same rule holds in process and over `keeperd`'s pair — the effect is read
+/// from whichever catalogue the call travels to.
+pub(crate) fn admit_effect(label: &str, id: &str, effect: Option<Effect>) -> Result<(), CoreError> {
     if crate::core_ipc::is_main_window(label) {
         return Ok(());
     }
     if !crate::core_ipc::is_core_window(label) {
         return Err(crate::core_ipc::window_refused());
     }
-    let module = spec
-        .id
-        .split_once('.')
-        .map_or(spec.id, |(module, _)| module);
-    let admitted = match spec.effect {
-        Effect::Read => DETACHED_READ_MODULES.contains(&module),
-        Effect::Write => DETACHED_WRITES.contains(&spec.id),
-        Effect::Present | Effect::Decide | Effect::Secret => false,
+    let module = id.split_once('.').map_or(id, |(module, _)| module);
+    let admitted = match effect {
+        Some(Effect::Read) => DETACHED_READ_MODULES.contains(&module),
+        Some(Effect::Write) => DETACHED_WRITES.contains(&id),
+        Some(Effect::Present | Effect::Decide | Effect::Secret) | None => false,
     };
     if admitted {
         Ok(())
@@ -210,10 +212,19 @@ pub(crate) fn admit_operation(label: &str, spec: &OperationSpec) -> Result<(), C
     }
 }
 
-/// [`admit_operation`] for the operation the live catalogue listed; an id it
-/// does not list is left to `core_ipc`'s dispatch to answer.
-pub(crate) fn admit_spec(label: &str, listed: Option<&OperationSpec>) -> Result<(), CoreError> {
-    listed.map_or(Ok(()), |spec| admit_operation(label, spec))
+/// The [`Effect`] a catalogue entry names (`keeperd`'s, over the pair), or
+/// `None` for a name this build does not know.
+#[must_use]
+pub(crate) fn effect_named(name: &str) -> Option<Effect> {
+    [
+        Effect::Read,
+        Effect::Present,
+        Effect::Write,
+        Effect::Decide,
+        Effect::Secret,
+    ]
+    .into_iter()
+    .find(|effect| effect.as_str() == name)
 }
 
 /// `handler` behind [`gate`]: what `lib.rs` registers.

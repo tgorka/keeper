@@ -348,6 +348,7 @@ async fn an_operation_reading_a_binding_waits_for_the_first_one() {
             build: "test".to_owned(),
             reserved_actions: Vec::new(),
             a2ui: None,
+            state: None,
         })
         .expect("the start's list"),
     );
@@ -831,11 +832,15 @@ mod a2ui {
         );
         let dir = tempfile::tempdir().expect("dir");
         crate::a2ui_store::open(dir.path().to_path_buf()).await;
-        let local = tokio::time::timeout(Duration::from_secs(5), waiting)
-            .await
-            .expect("the opening ends the wait")
-            .expect("no panic")
-            .expect("the live runtime");
+        let super::super::Transport::Embedded(local) =
+            tokio::time::timeout(Duration::from_secs(5), waiting)
+                .await
+                .expect("the opening ends the wait")
+                .expect("no panic")
+                .expect("the live runtime")
+        else {
+            panic!("the embedded runtime");
+        };
         call(&local, "a2ui.surface_upsert", upsert("s1_surface"))
             .await
             .expect("drawn through the live runtime");
@@ -847,5 +852,123 @@ mod a2ui {
             .expect("the one store holds it");
         assert_eq!(read.surface_id, "s1_surface");
         assert!(dir.path().join("a2ui").join("a2ui.db").exists());
+    }
+}
+
+/// D2.3 merge (journey E02 S4 security gate): in daemon mode the call
+/// travels over `keeperd`'s pair, and the per-window rule reads the effect
+/// from `keeperd`'s catalogue there — a real `Headless`, a real socket
+/// pair, the shell's `ShellChannel`. A journey window reads the river and
+/// edits a node; it is refused every `decide`, `secret` and `present`, every
+/// other write, and an operation `keeperd` does not list (fail closed).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod daemon_mode {
+    #![allow(clippy::unwrap_used)]
+
+    use std::sync::Arc;
+
+    use keeper_daemon::attach::{AttachReport, RelayHost, ShellChannel};
+    use keeper_daemon::manifest::{Hosting, MODULES};
+    use keeper_daemon::state::StateStore;
+    use keeper_daemon::Headless;
+    use keeper_runtime::Relayed;
+    use keeper_runtime_api::{BoxFuture, BoxStream, Effect, ErrorCode, OpError, Reply};
+    use keeper_wire_api::DataLock;
+    use serde_json::Value;
+
+    use super::super::{listed_effect, Transport};
+    use crate::window_gate::admit_effect;
+
+    /// keeper's window, for `keeperd`'s relays: nothing runs here.
+    struct NoWindow;
+
+    impl RelayHost for NoWindow {
+        fn relayed_call(&self, _: Relayed, _: String, _: Value) -> BoxFuture<'static, Reply> {
+            Box::pin(async { Err(OpError::new(ErrorCode::Unavailable, "no_window", "none")) })
+        }
+        fn relayed_watch(&self, _: Relayed, _: String, _: Value) -> BoxStream<'static, Reply> {
+            keeper_runtime_api::stream_error(OpError::new(ErrorCode::Unavailable, "no", "none"))
+        }
+        fn open_window(&self, _: Option<String>) -> BoxFuture<'static, Result<(), ()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_journey_window_in_daemon_mode_reads_and_edits_and_decides_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let lock = Arc::new(DataLock::acquire(dir.path(), "core_ipc test").expect("the lock"));
+        StateStore::open(&lock)
+            .expect("the store")
+            .set_many(&[("daemon.mode", "daemon".to_owned())])
+            .expect("daemon mode");
+        let headless =
+            Headless::start_with(lock, "test-build".into(), Default::default(), None).unwrap();
+        let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+        let report = AttachReport {
+            modules: MODULES
+                .iter()
+                .filter(|(_, hosting)| *hosting == Hosting::Shell)
+                .map(|(id, _)| (*id).to_owned())
+                .collect(),
+            domains: Vec::new(),
+            vaults: Vec::new(),
+            server_url: None,
+        };
+        let digest = keeper_daemon::info(String::new(), Vec::new(), Vec::new()).snapshot_digest;
+        let window: Arc<dyn RelayHost> = Arc::new(NoWindow);
+        let (attached, channel) = tokio::join!(
+            headless.attach_shell(theirs),
+            ShellChannel::connect(ours, &digest, report, window)
+        );
+        attached.expect("keeperd attached the shell");
+        let transport = Transport::Pair(Arc::new(channel.expect("the shell attached")));
+
+        let journey =
+            crate::journey_window::journey_label(&keeper_link_api::node_link("work", "n"));
+        let gate = |id: &'static str, effect: Option<Effect>| admit_effect(&journey, id, effect);
+        let mut seen = Vec::new();
+        for (id, admitted) in [
+            ("graph.river", true),
+            ("graph.view_node", true),
+            ("app.domains", true),
+            ("link.resolve", true),
+            ("graph.edit", true),
+            ("graph.decide", false),
+            ("graph.acknowledge", false),
+            ("files.decide", false),
+            ("wire.settings", false),
+            ("wire.proposals", false),
+            ("a2ui.action_emit", false),
+            ("graph.annotate", false),
+            ("files.ls", false),
+            ("graph.no_such_operation", false),
+        ] {
+            let effect = listed_effect(&transport, id)
+                .await
+                .expect("keeperd's catalogue");
+            seen.push((id, effect));
+            match gate(id, effect) {
+                Ok(()) => assert!(admitted, "{id} admitted"),
+                Err(refused) => {
+                    assert!(!admitted, "{id} refused");
+                    assert_eq!(refused.code, "REFUSED", "{id}");
+                    assert_eq!(refused.reason, "core_window_refused", "{id}");
+                }
+            }
+            // keeper's own window dispatches all of them, as the person.
+            assert!(admit_effect("main", id, effect).is_ok(), "{id}");
+        }
+        // The effects were keeperd's: the catalogue over the pair named them.
+        let effect_of = |id: &str| seen.iter().find(|(i, _)| *i == id).and_then(|(_, e)| *e);
+        assert_eq!(effect_of("graph.river"), Some(Effect::Read));
+        assert_eq!(effect_of("graph.decide"), Some(Effect::Decide));
+        assert_eq!(effect_of("wire.settings"), Some(Effect::Secret));
+        assert_eq!(effect_of("graph.edit"), Some(Effect::Write));
+        assert_eq!(effect_of("graph.no_such_operation"), None);
+        drop(transport);
+        drop(headless.stop().await);
     }
 }

@@ -7,7 +7,7 @@
 
 use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{self, Read as _, Seek as _, Write as _};
+use std::io;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
@@ -15,6 +15,10 @@ use crate::place::{check_data_dir, PlaceError};
 
 /// The lock file's name in the data directory.
 pub const LOCK_FILE: &str = "keeper.lock";
+/// The shell's lock file in daemon mode (KD/AD-4, story E02 S3): keeper's
+/// window takes it before it opens the stores it still owns, while
+/// `keeperd` holds [`LOCK_FILE`].
+pub const SHELL_LOCK_FILE: &str = "shell.lock";
 
 /// Why the lock was not taken.
 #[derive(Debug)]
@@ -91,14 +95,63 @@ fn ask(file: &File) -> Result<(), TryLockError> {
     file.try_lock()
 }
 
+/// Write `holder`'s line over `file` from offset 0, then cut the file to
+/// it: the file is never empty while it is rewritten (a launcher reading an
+/// empty holder could take it for nobody's; security re-check of HIGH 2).
+/// A reader may meet the old line's tail after the new line, or the new
+/// line cut at the old length, for a moment: readers take the first
+/// complete line ([`read_holder`]).
+fn write_holder(file: &File, holder: &str) -> io::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+    let line = format!("{holder}\n");
+    file.write_all_at(line.as_bytes(), 0)?;
+    file.set_len(line.len() as u64)
+}
+
+/// The holder line of a lock someone else holds: its first complete line
+/// (ended by `\n`). A holder may be writing it at that moment
+/// ([`write_holder`]), and a read racing a write can see the line cut short
+/// at the old length, so an incomplete line is read again, a few times,
+/// before what is there is taken as it is. Read only to choose a sentence;
+/// a read failure leaves it empty.
+fn read_holder(file: &File) -> String {
+    use std::os::unix::fs::FileExt as _;
+    const TRIES: usize = 64;
+    let mut buffer = [0_u8; 512];
+    let mut last = String::new();
+    for _ in 0..TRIES {
+        let Ok(read) = file.read_at(&mut buffer, 0) else {
+            return String::new();
+        };
+        let text = String::from_utf8_lossy(&buffer[..read]);
+        if let Some((line, _)) = text.split_once('\n') {
+            return line.trim().to_owned();
+        }
+        last = text.trim().to_owned();
+        std::thread::yield_now();
+    }
+    last
+}
+
 impl DataLock {
     /// Check the data directory, then take its lock without waiting. `holder`
     /// names this process for a person who finds the directory busy
     /// (e.g. `keeper-cli serve, pid 4242`).
     pub fn acquire(data_dir: &Path, holder: &str) -> Result<Self, LockError> {
+        Self::acquire_file(data_dir, LOCK_FILE, holder)
+    }
+
+    /// [`DataLock::acquire`] of `<data dir>/shell.lock` ([`SHELL_LOCK_FILE`]):
+    /// keeper's window in daemon mode, attached to `keeperd`, which holds
+    /// `keeper.lock`. The same checks and the same answers.
+    pub fn acquire_shell(data_dir: &Path, holder: &str) -> Result<Self, LockError> {
+        Self::acquire_file(data_dir, SHELL_LOCK_FILE, holder)
+    }
+
+    fn acquire_file(data_dir: &Path, name: &str, holder: &str) -> Result<Self, LockError> {
         check_data_dir(data_dir).map_err(LockError::Unsafe)?;
-        let path = data_dir.join(LOCK_FILE);
-        let mut file = OpenOptions::new()
+        let path = data_dir.join(name);
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
@@ -113,25 +166,29 @@ impl DataLock {
         match ask(&file) {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
-                let mut holder = String::new();
-                // What the holder wrote is for a person; a read failure leaves it empty.
-                let _ = file.read_to_string(&mut holder);
                 return Err(LockError::Held {
+                    holder: read_holder(&file),
                     path,
-                    holder: holder.trim().to_owned(),
                 });
             }
             Err(TryLockError::Error(error)) => return Err(LockError::Unsupported { path, error }),
         }
-        // For a person to read; nothing relies on it.
-        let _ = file
-            .set_len(0)
-            .and_then(|()| file.rewind())
-            .and_then(|()| writeln!(file, "{holder}"));
+        // For a person to read, and for keeper's launcher to choose which
+        // sentence it shows (`keeperd, pid N` or the app); it never grants
+        // anything.
+        let _ = write_holder(&file, holder);
         Ok(Self {
             file,
             data_dir: data_dir.to_path_buf(),
         })
+    }
+
+    /// Write `holder` as this lock's holder line, keeping the lock: a
+    /// launcher that hands the lock it decided under to the app it becomes
+    /// names the app from then on (the line is read only to choose a
+    /// sentence).
+    pub fn set_holder(&self, holder: &str) -> io::Result<()> {
+        write_holder(&self.file, holder)
     }
 
     /// The directory this lock is for.
