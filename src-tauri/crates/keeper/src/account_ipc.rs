@@ -2271,10 +2271,10 @@ pub async fn device_name_reset(state: State<'_, AppState>) -> Result<DeviceNameV
 
 /// A rename in keeper's window attached to `keeperd` (story E05 S2): the
 /// agents server's directory as keeperd's replicas hold it plans the name
-/// (Rust's sentence refuses it, nothing changed), the account's record and
-/// the window's own `keeper.db` follow as embedded, then keeperd keeps the
-/// stored name in `wire/state.db` and tells its agents server
-/// (`device_renamed`).
+/// (Rust's sentence refuses it, nothing changed); the account's record
+/// follows as embedded; then keeperd keeps the name in `wire/state.db` and
+/// tells its agents server (`device_renamed`), and a relay that fails fails
+/// the rename; only then is the window's own `keeper.db` written.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn rename_in_daemon_mode(
     state: State<'_, AppState>,

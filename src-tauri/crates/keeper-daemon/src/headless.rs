@@ -609,6 +609,39 @@ struct A2uiOwned {
 /// S1), with room to exit: a stage cut short only keeps the lock.
 pub const STOP_WITHIN: Duration = Duration::from_secs(40);
 
+/// The socket's drain's share of [`STOP_WITHIN`] (Neon round 3): what a
+/// stalled wire command may hold the stop for, leaving the rest to the
+/// stages that close the stores.
+const DRAIN_WITHIN: Duration = Duration::from_secs(15);
+
+/// How the stop's A2UI flush ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Flushed {
+    Written,
+    /// It ended without writing every row (or never started: no time was
+    /// left); the next start sends them.
+    NotWritten,
+    /// It was still running on its blocking thread at its bound.
+    StillRunning,
+}
+
+/// Run the stop's A2UI flush on a blocking thread until `until`; not at all
+/// once `deadline` (the whole stop's) has passed.
+async fn flush_a2ui<T: Send + 'static, E: Send + 'static>(
+    deadline: tokio::time::Instant,
+    until: tokio::time::Instant,
+    flush: impl FnOnce() -> Result<T, E> + Send + 'static,
+) -> Flushed {
+    if tokio::time::Instant::now() >= deadline {
+        return Flushed::NotWritten;
+    }
+    match tokio::time::timeout_at(until, tokio::task::spawn_blocking(flush)).await {
+        Ok(Ok(Ok(_))) => Flushed::Written,
+        Ok(_) => Flushed::NotWritten,
+        Err(_) => Flushed::StillRunning,
+    }
+}
+
 /// How long the stop waits, in all, for the inner core's tasks and the A2UI
 /// opening to see the stop (a compose already under way finishes inside
 /// it), within [`STOP_WITHIN`].
@@ -1292,7 +1325,9 @@ impl Headless {
         } = self;
         quit.send_replace(true);
         let _ = tokio::time::timeout_at(deadline, follow).await;
-        if tokio::time::timeout_at(deadline, server.drain())
+        // The drain has its own share of the deadline (Neon round 3): a
+        // stalled wire command never eats the stages that close the stores.
+        if tokio::time::timeout_at(within(DRAIN_WITHIN), server.drain())
             .await
             .is_ok()
         {
@@ -1355,14 +1390,20 @@ impl Headless {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
+        // Something cut short past here may still run over a store on a
+        // thread the runtime cannot stop: the lock is then kept until keeperd
+        // exits (INV-1), and keeperd lets its runtime go at once.
+        let mut keep_lock = false;
         if let Some(backend) = backend {
-            let flushed = tokio::time::timeout_at(
-                within(A2UI_FLUSH),
-                tokio::task::spawn_blocking(move || backend.flush_all()),
-            )
-            .await;
-            if !matches!(flushed, Ok(Ok(Ok(_)))) {
-                tracing::warn!(target: "keeper::daemon", "a2ui: rows were not all written at the stop; the next start sends them");
+            match flush_a2ui(deadline, within(A2UI_FLUSH), move || backend.flush_all()).await {
+                Flushed::Written => {}
+                Flushed::NotWritten => {
+                    tracing::warn!(target: "keeper::daemon", "a2ui: rows were not all written at the stop; the next start sends them");
+                }
+                Flushed::StillRunning => {
+                    keep_lock = true;
+                    tracing::warn!(target: "keeper::daemon", "a2ui: the flush was still running at the stop's bound; keeperd keeps the data directory's lock until it exits");
+                }
             }
         }
         // Story E05 S2 (the security review): the window's subscriptions end,
@@ -1372,7 +1413,6 @@ impl Headless {
         // The drives' drivers end alongside, within the same bound.
         subscriptions.end_all();
         window_host.uploads().cancel_all();
-        let mut keep_lock = false;
         let (uploads_stopped, drives_stopped) =
             tokio::time::timeout_at(within(UPLOAD_STOP_WAIT), async {
                 tokio::join!(window_host.uploads().wait(UPLOAD_STOP_WAIT), drives.stop())
@@ -1692,6 +1732,61 @@ mod stop_tests {
             started.elapsed() >= Duration::from_millis(800),
             "stop returned before the window exited: {:?}",
             started.elapsed()
+        );
+    }
+}
+
+#[cfg(test)]
+mod flush_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::{flush_a2ui, Flushed, DRAIN_WITHIN, HQ_STOP_WITHIN, STOP_WITHIN, UPLOAD_STOP_WAIT};
+
+    /// Neon round 3: a drain that uses all of its share still leaves the
+    /// stop the time to wait for the uploads and to close the replicas.
+    #[test]
+    fn a_stalled_drain_leaves_the_stores_their_stages() {
+        assert!(STOP_WITHIN - DRAIN_WITHIN >= UPLOAD_STOP_WAIT + HQ_STOP_WITHIN);
+    }
+
+    /// Neon round 3: the stop's A2UI flush. Written; ended without writing;
+    /// still running at its bound (the lock is then kept); and, with the
+    /// whole stop's deadline gone, never started.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_stops_a2ui_flush_says_how_it_ended() {
+        let soon = || tokio::time::Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            flush_a2ui(soon(), soon(), || Ok::<usize, ()>(3)).await,
+            Flushed::Written
+        );
+        assert_eq!(
+            flush_a2ui(soon(), soon(), || Err::<usize, ()>(())).await,
+            Flushed::NotWritten
+        );
+        let bound = tokio::time::Instant::now() + Duration::from_millis(100);
+        let stuck = flush_a2ui(soon(), bound, || {
+            std::thread::sleep(Duration::from_secs(2));
+            Ok::<usize, ()>(0)
+        })
+        .await;
+        assert_eq!(stuck, Flushed::StillRunning);
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        let past = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let skipped = flush_a2ui(past, soon(), move || {
+            flag.store(true, Ordering::SeqCst);
+            Ok::<usize, ()>(0)
+        })
+        .await;
+        assert_eq!(skipped, Flushed::NotWritten);
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "no flush once the deadline passed"
         );
     }
 }
