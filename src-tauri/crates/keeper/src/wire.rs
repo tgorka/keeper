@@ -164,6 +164,17 @@ pub(crate) fn agent_setting_changed(key: &str) {
     mirror_agent_settings(store, lock.data_dir());
 }
 
+/// Settings were written with the settings observer silenced (an account
+/// move's synced records, story 121.2): the embedded app's `wire/state.db`
+/// follows whatever of the agents server's keys they moved
+/// ([`mirror_agent_settings`] writes only what differs).
+pub(crate) fn agent_settings_maybe_changed() {
+    let (Some(store), Some(lock)) = (STATE.get(), LOCK.get()) else {
+        return;
+    };
+    mirror_agent_settings(store, lock.data_dir());
+}
+
 /// Why the lock could not be asked for, logged once logging is up.
 static UNSUPPORTED: OnceLock<String> = OnceLock::new();
 

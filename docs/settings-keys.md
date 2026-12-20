@@ -277,9 +277,12 @@ read-only and under a marker of their own (none when `keeper.db` does not
 exist). In daemon mode `keeperd` reads them in `state.db` alone, and a
 settings file that sets one keeps deciding it. Changed in keeper's window in daemon
 mode, each is stored in `state.db` by `keeperd` and in the window's own
-`keeper.db` by the window, so embedded mode agrees; the window sends its five
-values when it attaches, and `keeperd` adopts any that differ (a change made
-while daemon mode was off). In embedded mode they stay in `keeper.db` as above.
+`keeper.db` by the window, so embedded mode agrees. Nothing the window reports
+when it attaches changes them: in daemon mode `state.db` is the copy that
+counts (the window's `keeper.db` may be absent, empty or behind). A change made
+while daemon mode was off reached `state.db` through the mirror above, including
+a synced record an account move applied. In embedded mode they stay in
+`keeper.db` as above.
 
 - `daemon.mode` — one of `embedded`, `daemon`; absent reads as `embedded`.
   `embedded` (the default): keeper's core runs inside keeper's window, and

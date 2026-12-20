@@ -46,10 +46,6 @@ pub const ATTACH_WITHIN: Duration = Duration::from_secs(5);
 /// writes its mirror; `None` clears it.
 pub type ServerUrlSink = Arc<dyn Fn(Option<String>) + Send + Sync>;
 
-/// What receives the agents server's settings the shell reports at its
-/// attach (story E05 S2, D-3): each key, its value (`None` unset).
-pub type AgentsSink = Arc<dyn Fn(Vec<(String, Option<String>)>) + Send + Sync>;
-
 /// What runs when the attached shell detaches (its subscriptions end).
 pub type DetachSink = Arc<dyn Fn() + Send + Sync>;
 
@@ -87,10 +83,6 @@ struct AttachFrame {
     vaults: Vec<String>,
     #[serde(default)]
     server_url: Option<String>,
-    /// The agents server's settings (story E05 S2); absent from a shell of
-    /// before it, which reports `server_url` alone.
-    #[serde(default)]
-    agents: Option<std::collections::BTreeMap<String, Option<String>>>,
 }
 
 /// Why a shell did not attach.
@@ -177,7 +169,6 @@ pub fn window_cooling_down() -> OpError {
 pub struct ShellLink {
     state: Arc<Mutex<State>>,
     server_url: Arc<OnceLock<ServerUrlSink>>,
-    agents: Arc<OnceLock<AgentsSink>>,
     detached: Arc<OnceLock<DetachSink>>,
 }
 
@@ -308,12 +299,6 @@ impl ShellLink {
         }
     }
 
-    /// Where the attach report's agents settings go (set once; `keeperd`
-    /// adopts the ones that differ).
-    pub fn on_agents(&self, sink: AgentsSink) {
-        let _ = self.agents.set(sink);
-    }
-
     /// What runs at each detach (set once; `keeperd` ends the window's
     /// subscriptions).
     pub fn on_detach(&self, sink: DetachSink) {
@@ -370,15 +355,9 @@ impl ShellLink {
             generation
         };
         drop(reservation);
-        // Story E05 S2 (D-3): the agents server's settings as the window
-        // holds them, adopted where they differ. A report naming none (no
-        // `agents`) changes nothing: `server_url` alone is kept for a shell
-        // of before it, which the catalogue digest refuses anyway.
-        match (frame.agents, self.agents.get()) {
-            (Some(agents), Some(sink)) => sink(agents.into_iter().collect()),
-            (_, Some(_)) => {}
-            (_, None) => self.mirror(frame.server_url),
-        }
+        // A sink is set only by a host that mirrors the window's address;
+        // keeperd sets none since story E05 S2 (D-3): `wire/state.db` holds it.
+        self.mirror(frame.server_url);
         tracing::info!(target: "keeper::daemon", generation, "a shell attached");
         let link = self.clone();
         tokio::spawn(async move {

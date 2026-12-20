@@ -279,11 +279,19 @@ impl Subscriptions {
         });
         self.map().insert(id.clone(), Arc::clone(&sub));
         let task = start(Sink(Arc::clone(&sub)));
-        let ended = sub.lock().end.is_some();
-        if ended {
-            task.abort();
-        } else {
-            *sub.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
+        // The task is stored first, then the end looked at (the security
+        // review): an end that ran before the store finds no task, and is
+        // seen here; one that runs after it takes the task and aborts it.
+        *sub.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
+        if sub.lock().end.is_some() {
+            if let Some(task) = sub
+                .task
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            {
+                task.abort();
+            }
         }
         Ok(id)
     }
@@ -557,8 +565,14 @@ pub fn subscribe(
         "files_upload" => {
             let upload: UploadArgs = read_args(args)?;
             let host = Arc::clone(host);
+            // The security review: the subscription's end (unsubscribed, the
+            // window detached, keeperd stopping) stops the run before its
+            // next file; the blocking job is not aborted by its task's.
+            let (stopper, run_id) = (Arc::clone(&host), upload.run_id.clone());
+            let on_end: Box<dyn FnOnce() + Send> =
+                Box::new(move || stopper.uploads.cancel(&run_id));
             hq.and_then(|hq| {
-                subscriptions.start(Mode::Queue, None, move |sink| {
+                subscriptions.start(Mode::Queue, Some(on_end), move |sink| {
                     tokio::spawn(files_upload(host, hq, upload, sink))
                 })
             })
@@ -903,7 +917,18 @@ async fn files_upload(host: Arc<WindowHost>, hq: Arc<Hq>, upload: UploadArgs, si
         run_id,
     } = upload;
     let (progress, cancel, id) = (sink.clone(), Arc::clone(&host), run_id.clone());
+    // Marked running in the same poll that spawns the job, so an end of the
+    // subscription from here on asks it to stop; the job forgets it at its
+    // end, whichever way it returns.
+    host.uploads.started(&run_id);
     let ran = tokio::task::spawn_blocking(move || {
+        let _running = super::UploadGuard {
+            uploads: &cancel.uploads,
+            id: &id,
+        };
+        if cancel.uploads.cancelled(&id) {
+            return Err("the upload was stopped".to_owned());
+        }
         let writes = writes(&hq, &domain);
         let files = crate::ports::open_files(&hq, &domain)?;
         let plan = files
@@ -918,12 +943,11 @@ async fn files_upload(host: Arc<WindowHost>, hq: Arc<Hq>, upload: UploadArgs, si
                         progress.send(&UploadItem::Progress { step });
                     }
                 },
-                &|| cancel.cancelled().contains(&id),
+                &|| cancel.uploads.cancelled(&id),
             )
             .map_err(|error| error.to_string())
     })
     .await;
-    host.cancelled().remove(&run_id);
     match ran {
         Ok(Ok(run)) => match serde_json::to_value(run) {
             Ok(run) => {
@@ -947,6 +971,98 @@ mod tests {
     use serde_json::json;
 
     use super::{Bounds, Mode, Subscriptions, OVERRUN};
+    use crate::window::{UploadGuard, Uploads};
+
+    fn bounds() -> Bounds {
+        Bounds {
+            wait: Duration::from_millis(50),
+            idle: Duration::from_secs(60),
+            queue: 16,
+        }
+    }
+
+    /// The security review: an end that runs between a subscription's
+    /// insert and the store of its task (here, from inside the start) still
+    /// stops the task: it never runs on, unseen.
+    #[tokio::test]
+    async fn an_end_before_the_task_is_stored_still_stops_it() {
+        let subscriptions = std::sync::Arc::new(Subscriptions::new(bounds()));
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (inner, flag) = (
+            std::sync::Arc::clone(&subscriptions),
+            std::sync::Arc::clone(&ran),
+        );
+        subscriptions
+            .start(Mode::Latest, None, move |_sink| {
+                inner.end_all();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                })
+            })
+            .unwrap();
+        assert_eq!(subscriptions.live(), 0);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !ran.load(std::sync::atomic::Ordering::SeqCst),
+            "the task was aborted"
+        );
+    }
+
+    /// The security review: an upload's blocking job, which its task's
+    /// abort does not stop, is asked to stop by its subscription's end (the
+    /// window detached) before its next file, and is waited for; a cancel of
+    /// a run that is not running is remembered nowhere.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_detach_stops_an_upload_before_its_next_file_and_it_is_waited_for() {
+        let uploads = std::sync::Arc::new(Uploads::default());
+        uploads.cancel("never-ran");
+        assert!(!uploads.cancelled("never-ran"));
+
+        let subscriptions = Subscriptions::new(bounds());
+        let files = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stopper = std::sync::Arc::clone(&uploads);
+        let on_end: Box<dyn FnOnce() + Send> = Box::new(move || stopper.cancel("run-1"));
+        let (job_uploads, job_files) = (
+            std::sync::Arc::clone(&uploads),
+            std::sync::Arc::clone(&files),
+        );
+        subscriptions
+            .start(Mode::Queue, Some(on_end), move |_sink| {
+                job_uploads.started("run-1");
+                tokio::spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _running = UploadGuard {
+                            uploads: &job_uploads,
+                            id: "run-1",
+                        };
+                        // One "file" every 20 ms, the cancel checked before each.
+                        for _ in 0..500 {
+                            if job_uploads.cancelled("run-1") {
+                                return;
+                            }
+                            job_files.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    })
+                    .await;
+                })
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(uploads.running(), 1);
+        subscriptions.end_all();
+        assert!(uploads.wait(Duration::from_secs(5)).await, "the job ended");
+        let after = files.load(std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            files.load(std::sync::atomic::Ordering::SeqCst),
+            after,
+            "no file after the detach"
+        );
+        assert!(after < 500, "stopped early");
+        assert!(!uploads.cancelled("run-1"), "forgotten at its end");
+    }
 
     /// A queue stream holding more unread items than its bound ends
     /// `UNAVAILABLE` `overrun` (retryable), its items let go; a latest

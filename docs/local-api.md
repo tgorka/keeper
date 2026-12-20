@@ -561,8 +561,9 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   `NOT_FOUND`, the bytes of an unknown operation, and `describe` through a door lists none. A subscription has a
   random 128-bit id, ends when unpolled for a minute, and every one ends when the window's pair detaches. A setting
   the window changes this way is stored in `wire/state.db` and followed by keeperd's agents server at once; the
-  window keeps its own `keeper.db` copy the same, and keeperd adopts the window's copy when it attaches with values
-  that differ (a change made in embedded mode). A pasted attachment reaches keeperd as a file the window writes
+  window keeps its own `keeper.db` copy the same. Nothing the window reports when it attaches changes keeperd's copy:
+  `wire/state.db` is the one that counts in daemon mode, and the embedded app mirrors its `keeper.db` into it while it
+  holds the lock. A pasted attachment reaches keeperd as a file the window writes
   (`0600`) under `<data dir>/shell/attach/` (`0700`), which keeperd refuses anywhere else and removes once staged.
   Pairing a code is refused in daemon mode (pair while keeper's background service is off). The forged-parent
   residual below is unchanged: `window.*` is keeperd's, never the window's to answer, so it is still `notes` alone.

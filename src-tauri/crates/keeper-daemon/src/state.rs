@@ -38,9 +38,10 @@ pub const KEYS: [&str; 9] = [
     "a2ui.sync_actions",
 ];
 /// The agents server's address (KD/AD-18): since story E05 S2 (D-3) one of
-/// [`AGENT_KEYS`], which `keeperd` keeps here and feeds to keeper-core; the
-/// window still sends its own on attach and on change, and `keeperd` adopts
-/// it when it differs.
+/// [`AGENT_KEYS`], which `keeperd` keeps here and feeds to keeper-core.
+/// The window still reports its own `keeper.db` copy on attach and on
+/// change; `keeperd` changes nothing for it (the security review: this
+/// store is the one that counts in daemon mode).
 pub const SERVER_URL: &str = "agents.server_url";
 /// The keys keeper-core's agents server reads that `keeperd` keeps here
 /// (story E05 S2, D-3): copied once, read-only, from `keeper.db` under their

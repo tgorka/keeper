@@ -244,6 +244,8 @@ pub(crate) fn records(
     let synced = registry::with_observer_suppressed(|| {
         moved::sync(&linked.settings, &table, &tr, account_id, now)
     });
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    crate::wire::agent_settings_maybe_changed();
     if let Err(error) = synced {
         tracing::warn!(%error, "move: this device's records were not synced");
     }
@@ -536,6 +538,8 @@ pub(crate) fn step(
         let restored = registry::with_observer_suppressed(|| {
             crate::account_restore::restore_records(settings, data_dir, &catalog, account_id)
         });
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        crate::wire::agent_settings_maybe_changed();
         if let Err(error) = restored {
             tracing::warn!(%error, "move: the records could not be restored first");
             return None;
@@ -580,6 +584,8 @@ pub(crate) fn step(
         if let Err(error) = registry::with_observer_suppressed(|| settings.apply(&table, &tr)) {
             tracing::warn!(%error, "move: the records were not applied");
         }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        crate::wire::agent_settings_maybe_changed();
     }
 
     // A device with a `settings_devices` record moved: never older, for

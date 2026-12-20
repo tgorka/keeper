@@ -73,7 +73,9 @@ pub(crate) fn pair_refusal() -> IpcError {
 /// In daemon mode, after keeperd stored a setting the agents server reads
 /// (D-3), the window keeps its own `keeper.db` copy the same, so embedded
 /// mode agrees: `write` over the window's data directory. A failure is a
-/// WARN line; keeperd's value stands.
+/// WARN line; keeperd's value stands (no attach changes keeperd's
+/// `wire/state.db`), and embedded mode reads the older copy until the
+/// setting is changed again.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn keep_here(what: &str, write: impl FnOnce(&std::path::Path) -> Result<(), String>) {
     let written = keeper_core::platform::Platform::data_dir(&crate::ipc::DesktopPlatform)
@@ -1058,11 +1060,11 @@ pub async fn agent_attach_bytes(
     // stages and removes; no bytes cross the pair.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if in_daemon_mode() {
-        let path = attach_file(&bytes)?;
+        let (path, file) = attach_file(&bytes)?;
         let staged = crate::relay::call(
             "attach_bytes_file",
             serde_json::json!({"database": database, "session_id": session_id,
-                               "name": name, "mime": mime, "path": path}),
+                               "name": name, "mime": mime, "file": file}),
         )
         .await;
         if staged.is_err() {
@@ -1076,9 +1078,10 @@ pub async fn agent_attach_bytes(
 }
 
 /// A pasted attachment written for keeperd to stage (daemon mode):
-/// `<data dir>/shell/attach/<random>` (`0600`, its folder `0700`); its path.
+/// `<data dir>/shell/attach/<ULID>` (`0600`, its folder `0700`); its path,
+/// and its name, which alone keeperd is told.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn attach_file(bytes: &[u8]) -> Result<String, IpcError> {
+fn attach_file(bytes: &[u8]) -> Result<(std::path::PathBuf, String), IpcError> {
     use std::io::Write as _;
     use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
     let failed = |error: std::io::Error| IpcError {
@@ -1098,7 +1101,8 @@ fn attach_file(bytes: &[u8]) -> Result<String, IpcError> {
         .create(&dir)
         .map_err(failed)?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(failed)?;
-    let path = dir.join(ulid::Ulid::new().to_string());
+    let name = ulid::Ulid::new().to_string();
+    let path = dir.join(&name);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1106,7 +1110,7 @@ fn attach_file(bytes: &[u8]) -> Result<String, IpcError> {
         .open(&path)
         .map_err(failed)?;
     file.write_all(bytes).map_err(failed)?;
-    Ok(path.display().to_string())
+    Ok((path, name))
 }
 
 /// The composer's one Send: every staged file `handles` name, `caption` its

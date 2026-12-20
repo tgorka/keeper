@@ -46,17 +46,10 @@ pub struct AttachReport {
     pub domains: Vec<ReportedDomain>,
     /// The notes vaults it holds, by id.
     pub vaults: Vec<String>,
-    /// `agents.server_url`, for `keeperd`'s mirror (kept for a `keeperd`
-    /// of before story E05 S2, which reads this alone).
+    /// `agents.server_url` as the window's `keeper.db` holds it: since story
+    /// E05 S2 (D-3) a `keeperd` keeps its own in `wire/state.db` and changes
+    /// nothing for it; a `keeperd` of before it mirrors this.
     pub server_url: Option<String>,
-    /// The agents server's settings as the window's `keeper.db` holds them
-    /// (story E05 S2, D-3: `agents.server_url`, `agents.default`,
-    /// `agents.view_mode`, `device.name`,
-    /// `ui.default_agent_chooser_dismissed`; `None` unset): `keeperd` adopts
-    /// each that differs from `wire/state.db`, a change made in embedded mode
-    /// being the newer.
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub agents: std::collections::BTreeMap<String, Option<String>>,
 }
 
 /// Why the shell did not attach.

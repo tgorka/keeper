@@ -48,7 +48,7 @@ use crate::ports::DaemonPorts;
 use crate::proxy::ShellHosted;
 use crate::settings::{HostView, Manifests, StateSource, WireModule};
 use crate::shell::{window_cooling_down, window_unstarted, AttachError, ShellLink};
-use crate::state::{StateError, StateStore, AGENT_KEYS};
+use crate::state::{StateError, StateStore};
 use crate::window::{Subscriptions, WindowHost, WindowModule};
 use crate::{store, A2uiSlot, Core, Start, StateSlot};
 
@@ -603,8 +603,10 @@ struct A2uiOwned {
 /// How long the stop waits, in all, for the inner core's tasks and the A2UI
 /// opening to see the stop (a compose already under way finishes inside
 /// it). With the window's wait ([`WINDOW_EXIT_WITHIN`]), [`A2UI_FLUSH`] and
-/// [`HQ_STOP_WITHIN`], the stop's part after the socket's drain stays under
-/// 35 s, inside the unit's `TimeoutStopSec=45` (story E03 S1).
+/// [`HQ_STOP_WITHIN`], and the window's uploads and the drives' drivers
+/// waited for together ([`UPLOAD_STOP_WAIT`], story E05 S2), the stop's part
+/// after the socket's drain stays within 42 s (10 + 10 + 2 + 10 + 10), inside
+/// the unit's `TimeoutStopSec=45` (story E03 S1).
 const A2UI_STOP_WAIT: Duration = Duration::from_secs(10);
 
 /// How long the stop waits for the agents server to close its replicas
@@ -612,6 +614,10 @@ const A2UI_STOP_WAIT: Duration = Duration::from_secs(10);
 /// kept until the process exits (a replica's own thread may still hold its
 /// file; INV-1).
 const HQ_STOP_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long keeperd's stop waits for the window's uploads to stop before
+/// their next file (story E05 S2, the security review).
+const UPLOAD_STOP_WAIT: Duration = Duration::from_secs(10);
 
 /// How long the stop waits for the rows still in the coalescing window to
 /// reach the replica's outbox (the app's `QUIT_FLUSH`); what does not is
@@ -771,6 +777,8 @@ pub struct Headless {
     drives: Arc<Drives>,
     /// The window's subscriptions (story E05 S2).
     subscriptions: Arc<Subscriptions>,
+    /// What the window's commands run over (its uploads among them).
+    window_host: Arc<WindowHost>,
     /// Ends the inner core's binding and the stores' log.
     inner_quit: watch::Sender<bool>,
     /// The inner core's binding, the listed domains' follower and the
@@ -998,35 +1006,26 @@ impl Headless {
             stopping: watch::channel(false).0,
         });
         open_a2ui(&data_dir, &store, hq.as_ref(), &a2ui)?;
-        // Story E05 S2 (D-3): the window's own copy of the agents server's
-        // settings, at its attach and when its address changes: keeperd
-        // adopts what differs and its `Hq` follows.
-        let adopter = Adopter {
-            store: Arc::clone(&store),
-            hq: hq.as_ref().map(DaemonHq::hq),
-            file_set: file_set.clone(),
-        };
-        let on_url = adopter.clone();
-        link.on_server_url(Arc::new(move |value: Option<String>| {
-            on_url.adopt(vec![(crate::state::SERVER_URL.to_owned(), value)]);
-        }));
-        link.on_agents(Arc::new(move |values| adopter.adopt(values)));
+        // Story E05 S2 (D-3, the security review): in daemon mode keeperd's
+        // `wire/state.db` holds the agents server's settings and nothing the
+        // window reports at its attach changes them (its `keeper.db` may be
+        // absent, empty or behind). They change only through the person's
+        // own `window.call`s, and the embedded app mirrors its `keeper.db`
+        // into the store while it holds the lock (`keeper::wire`).
         let drives = Arc::new(Drives::default());
         let subscriptions = Arc::new(Subscriptions::default());
         {
             let subscriptions = Arc::clone(&subscriptions);
             link.on_detach(Arc::new(move || subscriptions.end_all()));
         }
-        let window = WindowModule::new(
-            Arc::new(WindowHost::new(
-                hq.as_ref().map(DaemonHq::hq),
-                Arc::clone(&store),
-                Arc::clone(&inner),
-                Arc::clone(&drives),
-                file_set,
-            )),
-            Arc::clone(&subscriptions),
-        );
+        let window_host = Arc::new(WindowHost::new(
+            hq.as_ref().map(DaemonHq::hq),
+            Arc::clone(&store),
+            Arc::clone(&inner),
+            Arc::clone(&drives),
+            file_set,
+        ));
+        let window = WindowModule::new(Arc::clone(&window_host), Arc::clone(&subscriptions));
         let local_slot = Arc::new(OnceLock::new());
         let info = crate::info(build, Vec::new(), Vec::new());
         let version = info.version.clone();
@@ -1145,6 +1144,7 @@ impl Headless {
             hq,
             drives,
             subscriptions,
+            window_host,
             inner_quit,
             inner_tasks,
             channel,
@@ -1225,6 +1225,13 @@ impl Headless {
         &self.subscriptions
     }
 
+    /// What the window's commands run over (its uploads among them).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn window_host(&self) -> &Arc<WindowHost> {
+        &self.window_host
+    }
+
     /// Serve the shell at the other end of `stream` ([`crate::pair`]): its
     /// requests as the person, its attach and its relays; answers once it
     /// attached (within [`crate::shell::ATTACH_WITHIN`]), or why not. The
@@ -1262,6 +1269,8 @@ impl Headless {
             a2ui,
             link,
             windows,
+            subscriptions,
+            window_host,
             ..
         } = self;
         quit.send_replace(true);
@@ -1333,8 +1342,23 @@ impl Headless {
                 tracing::warn!(target: "keeper::daemon", "a2ui: rows were not all written at the stop; the next start sends them");
             }
         }
-        // Story E05 S2: the drives' drivers end before the replicas close.
-        drives.stop().await;
+        // Story E05 S2 (the security review): the window's subscriptions end,
+        // every upload is asked to stop before its next file, and keeperd
+        // waits for them before the replicas close. One still running past
+        // the bound keeps the data directory's lock until keeperd exits.
+        // The drives' drivers end alongside, within the same bound.
+        subscriptions.end_all();
+        window_host.uploads().cancel_all();
+        let mut keep_lock = false;
+        let (uploads_stopped, drives_stopped) =
+            tokio::join!(window_host.uploads().wait(UPLOAD_STOP_WAIT), drives.stop());
+        if !uploads_stopped {
+            tracing::warn!(target: "keeper::daemon", within_s = UPLOAD_STOP_WAIT.as_secs(), running = window_host.uploads().running(), "an upload did not stop within the stop's bound; keeperd keeps the data directory's lock until it exits");
+        }
+        if !drives_stopped {
+            tracing::warn!(target: "keeper::daemon", "a drives pass was still running at the stop; keeperd keeps the data directory's lock until it exits");
+        }
+        keep_lock |= !uploads_stopped || !drives_stopped;
         if let Some(hq) = hq {
             if tokio::time::timeout(HQ_STOP_WITHIN, hq.shutdown())
                 .await
@@ -1347,9 +1371,12 @@ impl Headless {
                 // for: the lock is kept until this process exits (the
                 // kernel lets go of it with the descriptor), never handed
                 // back while a replica may be open (INV-1).
-                std::mem::forget(Arc::clone(&lock));
+                keep_lock = true;
                 tracing::warn!(target: "keeper::daemon", within_s = HQ_STOP_WITHIN.as_secs(), "keeper's agents server did not close its replicas within the stop's bound; keeperd keeps the data directory's lock until it exits");
             }
+        }
+        if keep_lock {
+            std::mem::forget(Arc::clone(&lock));
         }
         lock
     }
@@ -1462,82 +1489,6 @@ fn follow_listed(
             }
         }
     })
-}
-
-/// keeperd's adoption of the window's copy of the agents server's settings
-/// (story E05 S2, D-3).
-#[derive(Clone)]
-struct Adopter {
-    store: Arc<StateStore>,
-    hq: Option<Arc<keeper_core::hq::Hq>>,
-    file_set: Vec<&'static str>,
-}
-
-/// A stored value as compared: blank reads as unset.
-fn blank_as_none(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|value| !value.is_empty())
-}
-
-impl Adopter {
-    /// Adopt each of `values` (keys of [`AGENT_KEYS`]; any other is ignored)
-    /// that differs from `wire/state.db`, in one write; then feed keeper-core
-    /// again and let the `Hq` follow: a new server or view mode is
-    /// reconciled, a new name told.
-    fn adopt(&self, values: Vec<(String, Option<String>)>) {
-        let held = self.store.agent_settings();
-        let changed: Vec<(&'static str, Option<String>)> = values
-            .into_iter()
-            .filter_map(|(key, value)| {
-                let key = AGENT_KEYS.iter().copied().find(|k| *k == key)?;
-                let stored = held
-                    .iter()
-                    .find(|(k, _)| *k == key)
-                    .and_then(|(_, v)| v.clone());
-                (blank_as_none(stored.as_deref()) != blank_as_none(value.as_deref()))
-                    .then_some((key, value))
-            })
-            .collect();
-        if changed.is_empty() {
-            return;
-        }
-        let keys: Vec<&str> = changed.iter().map(|(key, _)| *key).collect();
-        if let Err(error) = self.store.set_agent_settings(
-            &changed
-                .iter()
-                .map(|(key, value)| (*key, value.clone()))
-                .collect::<Vec<_>>(),
-        ) {
-            tracing::warn!(target: "keeper::daemon", %error, "the window's agents settings were not adopted");
-            return;
-        }
-        crate::daemon_hq::apply_agent_layers(&self.store, &self.file_set);
-        tracing::info!(target: "keeper::daemon", keys = %keys.join(","), "keeper's background service adopted the window's agents settings");
-        let Some(hq) = self.hq.clone() else {
-            return;
-        };
-        let reconcile = keys
-            .iter()
-            .any(|key| *key == crate::state::SERVER_URL || *key == "agents.view_mode");
-        let renamed = keys.contains(&"device.name");
-        if !reconcile && !renamed {
-            return;
-        }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        runtime.spawn(async move {
-            if reconcile {
-                if let Err(error) = hq.reconcile().await {
-                    tracing::warn!(target: "keeper::daemon", %error, "the agents server did not follow its setting");
-                }
-            }
-            if renamed {
-                if let Err(error) = hq.device_renamed().await {
-                    tracing::warn!(target: "keeper::daemon", %error, "the agents server could not be told this device's new name");
-                }
-            }
-        });
-    }
 }
 
 /// `UNAVAILABLE` (`stopping`): keeperd is stopping.

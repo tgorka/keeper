@@ -123,7 +123,6 @@ fn report(server_url: Option<&str>) -> AttachReport {
         }],
         vaults: vec!["main".to_owned()],
         server_url: server_url.map(str::to_owned),
-        agents: std::collections::BTreeMap::new(),
     }
 }
 
@@ -360,36 +359,36 @@ async fn a_surface_drawn_with_no_window_is_read_once_one_attaches() {
     drop(headless.stop().await);
 }
 
-/// E02-REQ-31: the shell's `agents.server_url` reaches keeperd's mirror on
-/// attach and on change; cleared, the row is removed.
+/// Story E05 S2 (D-3, the security review): keeperd's `wire/state.db` holds
+/// the agents server's address in daemon mode. A window reporting none at its
+/// attach (its `keeper.db` absent or empty), another one, or sending a change
+/// of its own copy later (a `keep_here` that failed) never changes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_server_url_is_mirrored() {
+async fn the_windows_copy_of_the_address_never_changes_keeperds() {
     let (_dir, headless) = start(&[]);
-    // Story E05 S2 (D-3): the window reports the agents server's settings
-    // as its `keeper.db` holds them; keeperd adopts what differs.
-    let mut reported = report(Some("https://x.example"));
-    reported.agents.insert(
-        "agents.server_url".to_owned(),
-        Some("https://x.example".to_owned()),
-    );
-    let (attached, channel) =
-        attach_with(&headless, &digest(), reported, Arc::new(Window::default())).await;
-    attached.unwrap();
-    let channel = channel.unwrap();
-    assert_eq!(
-        headless.store().server_url().as_deref(),
-        Some("https://x.example")
-    );
-    channel.server_url(Some("https://y.example".to_owned()));
     let store = Arc::clone(headless.store());
-    assert!(
-        eventually(Duration::from_secs(5), || store.server_url().as_deref()
-            == Some("https://y.example"))
-        .await
-    );
-    channel.server_url(None);
-    assert!(eventually(Duration::from_secs(5), || store.server_url().is_none()).await);
-    drop(channel);
+    store
+        .set_agent_setting("agents.server_url", Some("https://kept.example"))
+        .unwrap();
+    for reported in [None, Some("https://behind.example")] {
+        let (attached, channel) = attach_with(
+            &headless,
+            &digest(),
+            report(reported),
+            Arc::new(Window::default()),
+        )
+        .await;
+        attached.unwrap();
+        let channel = channel.unwrap();
+        channel.server_url(Some("https://y.example".to_owned()));
+        channel.server_url(None);
+        // A frame the pair carried after the ones above: they were read.
+        channel.call("wire.settings", json!({})).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(store.server_url().as_deref(), Some("https://kept.example"));
+        drop(channel);
+        assert!(eventually(Duration::from_secs(5), || !headless.link().attached()).await);
+    }
     drop(headless.stop().await);
 }
 

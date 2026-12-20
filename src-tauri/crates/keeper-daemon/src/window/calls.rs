@@ -247,7 +247,7 @@ args!(BytesFile {
     session_id: String,
     name: String,
     mime: String,
-    path: String,
+    file: String,
 });
 args!(Commit {
     database: String,
@@ -1054,7 +1054,7 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
         }
         "files_upload_cancel" => {
             let RunId { run_id } = read_args(args)?;
-            host.cancelled().insert(run_id);
+            host.uploads.cancel(&run_id);
             Ok(Value::Null)
         }
         "files_write_back_card" => {
@@ -1340,50 +1340,81 @@ async fn device_renamed(host: &WindowHost, name: Option<&str>) -> Answer {
         .and_then(output)
 }
 
-/// `attach_bytes_file`: a pasted attachment the window wrote under
-/// `<data dir>/shell/attach/`, staged for a message of a session, then
-/// removed. A path anywhere else is refused, read nothing.
+/// `attach_bytes_file`: a pasted attachment the window wrote as `file` (a
+/// ULID, no separator) in `<data dir>/shell/attach/`, staged for a message
+/// of a session, then removed (the security review). The folder and then
+/// the file are opened `O_NOFOLLOW`, the file from the folder's descriptor,
+/// and read and measured through its own: a name that is no ULID, a link,
+/// or anything but a regular file is refused, read nothing and removed
+/// nothing.
 async fn attach_bytes_file(host: &WindowHost, file: BytesFile) -> Answer {
-    let dir = host.data_dir.join(ATTACH_DIR);
-    let path = PathBuf::from(&file.path);
-    let inside = match (
-        std::fs::canonicalize(&dir),
-        path.parent().map(std::fs::canonicalize),
-    ) {
-        (Ok(dir), Some(Ok(parent))) => parent == dir,
-        _ => false,
-    };
-    let regular = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file());
-    if !inside || !regular {
-        return Err(refusal(
-            "attachment",
-            "the pasted attachment is not where keeper's window writes one",
-            false,
-        ));
-    }
     let BytesFile {
         database,
         session_id,
         name,
         mime,
-        ..
+        file,
     } = file;
+    let not_ours = || {
+        refusal(
+            "attachment",
+            "the pasted attachment is not one keeper's window wrote",
+            false,
+        )
+    };
+    if ulid::Ulid::from_string(&file).is_err() || file.len() != 26 {
+        return Err(not_ours());
+    }
+    let dir = host.data_dir.join(ATTACH_DIR);
     blocking_with(host, move |hq| {
-        let read = std::fs::metadata(&path)
-            .map_err(|error| refusal("attachment", error.to_string(), false))
-            .and_then(|meta| {
-                keeper_core::hq::attachments::within_bound(&name, meta.len())
-                    .map_err(|refused| refusal("attachment", refused.to_string(), false))?;
-                std::fs::read(&path).map_err(|error| refusal("attachment", error.to_string(), false))
-            });
-        if let Err(error) = std::fs::remove_file(&path) {
+        let (bytes, folder) = read_staged(&dir, &file).map_err(|error| {
+            tracing::debug!(target: "keeper::daemon", %error, "a pasted attachment was refused");
+            not_ours()
+        })?;
+        if let Err(error) = rustix::fs::unlinkat(&folder, file.as_str(), rustix::fs::AtFlags::empty()) {
             tracing::debug!(target: "keeper::daemon", %error, "a pasted attachment's file was not removed");
         }
-        let bytes = read?;
+        let bytes = bytes.map_err(|refused| refusal("attachment", refused, false))?;
         hq.stage_bytes(&key(database, session_id), &name, &mime, bytes)
             .map_err(|error| hq_refusal(&error))
     })
     .await
+}
+
+/// The staged file `name` in folder `dir`, both opened `O_NOFOLLOW` (the
+/// file from the folder's descriptor), measured and read through its own
+/// descriptor: its bytes (or why they are over the bound), and the folder
+/// it is removed from. `Err` (nothing to remove) for a link, a missing file
+/// or anything but a regular file.
+fn read_staged(
+    dir: &Path,
+    name: &str,
+) -> std::io::Result<(Result<Vec<u8>, String>, rustix::fd::OwnedFd)> {
+    use std::io::Read as _;
+
+    use rustix::fs::{Mode, OFlags};
+    let folder = rustix::fs::open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let opened = rustix::fs::openat(
+        &folder,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?;
+    let mut opened = std::fs::File::from(opened);
+    let meta = opened.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    if let Err(refused) = keeper_core::hq::attachments::within_bound(name, meta.len()) {
+        return Ok((Err(refused.to_string()), folder));
+    }
+    let mut bytes = Vec::new();
+    opened.read_to_end(&mut bytes)?;
+    Ok((Ok(bytes), folder))
 }
 
 #[cfg(test)]

@@ -303,35 +303,7 @@ fn report(data_dir: &Path, runtime: &keeper_runtime::Runtime) -> AttachReport {
             .map(|vault| vault.id)
             .collect(),
         server_url: server_url(data_dir),
-        agents: agents(data_dir),
     }
-}
-
-/// The agents server's settings as this window's `keeper.db` holds them
-/// (story E05 S2, D-3), read-only: keeperd adopts each that differs from its
-/// `wire/state.db` (a change made in embedded mode is the newer). Every key
-/// is named, `None` when unset; nothing when `keeper.db` does not read.
-fn agents(data_dir: &Path) -> std::collections::BTreeMap<String, Option<String>> {
-    let read = match keeper_daemon::state::read_keeper_db(
-        data_dir,
-        &keeper_daemon::state::AGENT_KEYS,
-    ) {
-        Ok(read) => read,
-        Err(error) => {
-            tracing::warn!(target: "keeper::shell", %error, "keeper.db did not read; keeper's background service keeps its own agents settings");
-            return std::collections::BTreeMap::new();
-        }
-    };
-    keeper_daemon::state::AGENT_KEYS
-        .iter()
-        .map(|key| {
-            let value = read
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, value)| value.clone());
-            ((*key).to_owned(), value)
-        })
-        .collect()
 }
 
 fn server_url(data_dir: &Path) -> Option<String> {

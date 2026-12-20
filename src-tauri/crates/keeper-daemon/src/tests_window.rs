@@ -443,28 +443,51 @@ async fn the_settings_live_in_state_db_and_the_hq_follows() {
     drop(headless.stop().await);
 }
 
-/// D-3: a window attaching with values that differ from `wire/state.db`
-/// (changed in embedded mode) has them adopted, and keeper-core reads them.
+/// The security review (D-3): keeperd's `wire/state.db` holds the agents
+/// server's settings in daemon mode. A window attaching with no `keeper.db`
+/// (it reports nothing) to a configured keeperd changes nothing; and after a
+/// change the window made through keeperd whose own `keeper.db` copy failed,
+/// a later attach reporting the old address, and its address frame, leave
+/// keeperd's value standing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_windows_values_are_adopted_at_attach() {
-    let mut agents = std::collections::BTreeMap::new();
-    agents.insert("agents.view_mode".to_owned(), Some("verbose".to_owned()));
-    agents.insert("device.name".to_owned(), Some("laptop".to_owned()));
-    agents.insert("agents.default".to_owned(), None);
-    let (dir, headless, _server, channel) = attached(AttachReport { agents, ..report() }).await;
-    assert!(
-        eventually(Duration::from_secs(5), || stored(&headless, "device.name")
-            .as_deref()
-            == Some("laptop"))
+async fn an_attach_never_changes_keeperds_agents_settings() {
+    let (dir, headless, server, channel) = attached(report()).await;
+    let configured = headless.store().agent_settings();
+    assert_eq!(
+        stored(&headless, "agents.server_url").as_deref(),
+        Some(server.as_str())
+    );
+    // The window's report named no address and no agents settings.
+    channel.call("wire.settings", json!({})).await.unwrap();
+    assert_eq!(headless.store().agent_settings(), configured);
+
+    let moved = "https://moved.example";
+    call(&channel, "hq_server_set", json!({"url": moved}))
         .await
+        .expect("the address set");
+    let after_set = headless.store().agent_settings();
+    drop(channel);
+    assert!(eventually(Duration::from_secs(5), || !headless.link().attached()).await);
+
+    let behind = AttachReport {
+        server_url: Some(server.clone()),
+        ..report()
+    };
+    let channel = attach(&headless, behind).await;
+    channel.server_url(Some(server.clone()));
+    channel.call("wire.settings", json!({})).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(headless.store().agent_settings(), after_set);
+    assert_eq!(
+        stored(&headless, "agents.server_url").as_deref(),
+        Some(moved)
     );
     assert_eq!(
-        stored(&headless, "agents.view_mode").as_deref(),
-        Some("verbose")
-    );
-    assert_eq!(
-        keeper_core::registry::get_agents_view_mode(dir.path()).unwrap(),
-        keeper_core::hq::live::AgentViewModeVm::Verbose
+        keeper_core::registry::get_agents_server_url(dir.path())
+            .unwrap()
+            .as_deref(),
+        Some(moved),
+        "keeper-core reads keeperd's value"
     );
     drop(channel);
     drop(headless.stop().await);
@@ -570,6 +593,111 @@ async fn describe_marks_the_moved_modules_here_and_notes_shell() {
             "notes is the window's over {how}: {notes:?}"
         );
     }
+    drop(channel);
+    drop(headless.stop().await);
+}
+
+/// The security review: keeperd's stop asks a running upload to stop before
+/// its next file and waits for it before the agents server closes its
+/// replicas and the lock is handed back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_stop_waits_for_an_upload_to_stop() {
+    let (_dir, headless, _server) = keeperd_holding_seeded(&[], with_an_agent).await;
+    let host = Arc::clone(headless.window_host());
+    let files = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ended = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+    host.uploads().started("run-stop");
+    let (job_host, job_files, job_ended) =
+        (Arc::clone(&host), Arc::clone(&files), Arc::clone(&ended));
+    let job = std::thread::spawn(move || {
+        let _running = crate::window::UploadGuard {
+            uploads: job_host.uploads(),
+            id: "run-stop",
+        };
+        for _ in 0..1000 {
+            if job_host.uploads().cancelled("run-stop") {
+                break;
+            }
+            job_files.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        *job_ended.lock().unwrap() = Some(std::time::Instant::now());
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(headless.stop().await);
+    let returned = std::time::Instant::now();
+    let after = files.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        host.uploads().running(),
+        0,
+        "the run ended before the stop returned"
+    );
+    let ended_at = ended.lock().unwrap().expect("the job saw the stop");
+    assert!(ended_at <= returned);
+    job.join().unwrap();
+    assert_eq!(files.load(std::sync::atomic::Ordering::SeqCst), after);
+    assert!(after < 1000, "stopped early");
+}
+
+/// The security review: a pasted attachment is staged only from the file
+/// the window wrote in `<data dir>/shell/attach/`, named by its ULID alone,
+/// and removed once staged. A name with a separator or a parent, or a link
+/// in the folder (even to a regular file), is refused: nothing is read and
+/// nothing removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pasted_attachment_is_staged_only_from_the_windows_folder() {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    let (dir, headless, _server, channel) = attached(report()).await;
+    let made = call(
+        &channel,
+        "agent_session_new",
+        json!({"database": "tgdrive", "agent_actor": "nixie", "body": "hello", "pick": null}),
+    )
+    .await
+    .expect("a session");
+    let session_id = made["sessionId"].as_str().expect("its id").to_owned();
+    let folder = dir.path().join(crate::window::calls::ATTACH_DIR);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&folder)
+        .unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let stage = |file: String| {
+        json!({"database": "tgdrive", "session_id": session_id, "name": "prices.csv",
+               "mime": "text/csv", "file": file})
+    };
+
+    let staged = ulid::Ulid::new().to_string();
+    std::fs::write(folder.join(&staged), b"tea,3\n").unwrap();
+    let handle = call(&channel, "attach_bytes_file", stage(staged.clone()))
+        .await
+        .expect("staged");
+    assert!(handle.as_str().is_some_and(|h| !h.is_empty()), "{handle}");
+    assert!(!folder.join(&staged).exists(), "removed once staged");
+
+    let outside = dir.path().join("outside.txt");
+    std::fs::write(&outside, b"not the window's").unwrap();
+    for file in [
+        "../../outside.txt".to_owned(),
+        outside.display().to_string(),
+        format!("{}/x", ulid::Ulid::new()),
+        "..".to_owned(),
+    ] {
+        call(&channel, "attach_bytes_file", stage(file.clone()))
+            .await
+            .expect_err(&file);
+    }
+    let linked = ulid::Ulid::new().to_string();
+    std::os::unix::fs::symlink(&outside, folder.join(&linked)).unwrap();
+    call(&channel, "attach_bytes_file", stage(linked.clone()))
+        .await
+        .expect_err("a link");
+    assert!(
+        std::fs::symlink_metadata(folder.join(&linked)).is_ok(),
+        "the link is not removed"
+    );
+    assert_eq!(std::fs::read(&outside).unwrap(), b"not the window's");
     drop(channel);
     drop(headless.stop().await);
 }

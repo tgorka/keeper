@@ -221,21 +221,25 @@ impl Drives {
 
     /// Stop both drivers, each after its pass under way (the round's
     /// `on_round` runs off the async workers, and the round task awaits it),
-    /// each waited for up to [`STOP_WAIT`]; a bound that expires is one
-    /// warning, so nothing runs over the replicas unseen once the `Hq` is
-    /// shut down and the lock handed back (INV-1).
-    pub async fn stop(&self) {
+    /// both waited for within one [`STOP_WAIT`]; a bound that expires is one
+    /// warning. `false` when a pass may still be running: the caller keeps
+    /// the data directory's lock until it exits, so nothing runs over the
+    /// replicas unseen once it is handed back (INV-1).
+    pub async fn stop(&self) -> bool {
         self.stopping.store(true, Ordering::Release);
         self.stop_round.send_replace(true);
+        let until = tokio::time::Instant::now() + STOP_WAIT;
+        let mut stopped = true;
         let round = self
             .round
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(mut round) = round {
-            if tokio::time::timeout(STOP_WAIT, &mut round).await.is_err() {
+            if tokio::time::timeout_at(until, &mut round).await.is_err() {
                 tracing::warn!(target: "keeper::daemon", "files: a round's pins and release were still running at the stop");
                 round.abort();
+                stopped = false;
             }
         }
         let thread = self
@@ -244,15 +248,15 @@ impl Drives {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(thread) = thread {
-            let joined = tokio::time::timeout(
-                STOP_WAIT,
-                tokio::task::spawn_blocking(move || thread.join()),
-            )
-            .await;
+            let joined =
+                tokio::time::timeout_at(until, tokio::task::spawn_blocking(move || thread.join()))
+                    .await;
             if joined.is_err() {
                 tracing::warn!(target: "keeper::daemon", "files: a write-back pass was still running at the stop");
+                stopped = false;
             }
         }
+        stopped
     }
 }
 

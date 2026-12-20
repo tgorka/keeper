@@ -55,8 +55,94 @@ pub struct WindowHost {
     /// The agents server's keys a settings file sets: the file keeps
     /// deciding them ([`crate::daemon_hq::apply_agent_layers`]).
     pub file_set: Vec<&'static str>,
-    /// The uploads asked to stop, by the run id the window gave them.
-    pub(crate) cancelled: Mutex<HashSet<String>>,
+    /// The uploads running, and those asked to stop, by the run id the
+    /// window gave them.
+    pub(crate) uploads: Uploads,
+}
+
+/// The window's uploads in keeperd (the security review): each runs on a
+/// blocking thread that checks, before its next file, whether it was asked
+/// to stop. A run is asked to stop by `files_upload_cancel`, by the end of
+/// its subscription (unsubscribed, the window detached, keeperd stopping),
+/// and by keeperd's stop, which then waits for it ([`Uploads::wait`]).
+#[derive(Default)]
+pub struct Uploads(Mutex<UploadSets>);
+
+#[derive(Default)]
+struct UploadSets {
+    running: HashSet<String>,
+    cancelled: HashSet<String>,
+}
+
+impl Uploads {
+    fn lock(&self) -> std::sync::MutexGuard<'_, UploadSets> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Run `id` started.
+    pub fn started(&self, id: &str) {
+        self.lock().running.insert(id.to_owned());
+    }
+
+    /// Ask run `id` to stop before its next file: a run not running is
+    /// remembered nowhere.
+    pub fn cancel(&self, id: &str) {
+        let mut sets = self.lock();
+        if sets.running.contains(id) {
+            sets.cancelled.insert(id.to_owned());
+        }
+    }
+
+    /// Ask every running run to stop.
+    pub fn cancel_all(&self) {
+        let mut sets = self.lock();
+        let running: Vec<String> = sets.running.iter().cloned().collect();
+        sets.cancelled.extend(running);
+    }
+
+    /// Whether run `id` was asked to stop.
+    #[must_use]
+    pub fn cancelled(&self, id: &str) -> bool {
+        self.lock().cancelled.contains(id)
+    }
+
+    /// Run `id` ended, however: it is forgotten.
+    pub fn finished(&self, id: &str) {
+        let mut sets = self.lock();
+        sets.running.remove(id);
+        sets.cancelled.remove(id);
+    }
+
+    /// How many runs are running.
+    #[must_use]
+    pub fn running(&self) -> usize {
+        self.lock().running.len()
+    }
+
+    /// Wait up to `within` for every run to end: `false` when one still runs.
+    pub async fn wait(&self, within: std::time::Duration) -> bool {
+        let until = tokio::time::Instant::now() + within;
+        while self.running() > 0 {
+            if tokio::time::Instant::now() >= until {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        true
+    }
+}
+
+/// Forgets its run when dropped: the blocking job's end, whichever way it
+/// returns.
+pub(crate) struct UploadGuard<'a> {
+    pub(crate) uploads: &'a Uploads,
+    pub(crate) id: &'a str,
+}
+
+impl Drop for UploadGuard<'_> {
+    fn drop(&mut self) {
+        self.uploads.finished(self.id);
+    }
 }
 
 impl WindowHost {
@@ -76,7 +162,7 @@ impl WindowHost {
             data_dir,
             drives,
             file_set,
-            cancelled: Mutex::new(HashSet::new()),
+            uploads: Uploads::default(),
         }
     }
 
@@ -90,10 +176,10 @@ impl WindowHost {
         crate::daemon_hq::apply_agent_layers(&self.store, &self.file_set);
     }
 
-    pub(crate) fn cancelled(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
-        self.cancelled
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    /// The window's uploads.
+    #[must_use]
+    pub fn uploads(&self) -> &Uploads {
+        &self.uploads
     }
 }
 
