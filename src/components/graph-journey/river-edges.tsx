@@ -4,7 +4,13 @@
  * stage, with its name on a pill at the middle — solid cream "Contains", dashed amber "Links to" —
  * and an arrowhead at the target only. An edge to a node with no drawn stone is skipped. The layer
  * is decorative for assistive technology: the stones and rows carry the structure.
+ *
+ * A "Links to" edge ends on its target row's near edge (E02-REQ-26, riverlight 05): the left edge
+ * for a source left of the row's centre, the right edge otherwise (`data-end`), and leaves its
+ * source row's edge facing it. Rows are measured from the DOM; without a measure (no layout yet,
+ * or jsdom) an end falls back to its stone's box.
  */
+import { type RefObject, useCallback, useEffect, useLayoutEffect, useState } from "react";
 import type { GraphRiverEdgeVm } from "@/lib/core/gen/operations";
 import { edgeAnchors, edgeMiddle, edgePath, type Point, STAGE } from "./layout";
 
@@ -17,17 +23,27 @@ export interface StoneBox {
   width: number;
 }
 
+/** A row as measured on the stage, in stage units: its left and right edges and its middle. */
+export interface RowBox {
+  left: number;
+  right: number;
+  y: number;
+}
+
 export interface DrawnEdge {
   id: string;
   links: boolean;
   path: string;
   middle: Point;
+  /** A "Links to" edge: which edge of its target it ends on. */
+  end?: "left" | "right";
 }
 
-/** The edges `boxes` can draw, in stage units. */
+/** The edges `boxes` can draw, in stage units; `rows` are the rows measured on the stage. */
 export function drawnEdges(
   edges: readonly GraphRiverEdgeVm[],
   boxes: ReadonlyMap<string, StoneBox>,
+  rows: ReadonlyMap<string, RowBox> = new Map(),
 ): DrawnEdge[] {
   const toStage = (box: StoneBox): Point => ({
     x: (box.x / 100) * STAGE.width,
@@ -40,15 +56,92 @@ export function drawnEdges(
     const to = boxes.get(edge.to_stone);
     if (from === undefined || to === undefined || edge.from_stone === edge.to_stone) continue;
     const width = (box: StoneBox) => (box.width / 100) * STAGE.width;
-    const [start, end] = edgeAnchors(toStage(from), width(from), toStage(to), width(to));
+    let [start, end] = edgeAnchors(toStage(from), width(from), toStage(to), width(to));
+    const links = edge.relation === LINKS_TO;
+    let side: DrawnEdge["end"];
+    if (links) {
+      const target = rows.get(edge.to);
+      const source = rows.get(edge.from);
+      const fromX = source === undefined ? toStage(from).x : (source.left + source.right) / 2;
+      const centre = target === undefined ? toStage(to).x : (target.left + target.right) / 2;
+      side = fromX < centre ? "left" : "right";
+      if (target !== undefined) {
+        end = { x: side === "left" ? target.left : target.right, y: target.y };
+      }
+      if (source !== undefined) {
+        start = { x: side === "left" ? source.right : source.left, y: source.y };
+      }
+    }
     out.push({
       id: edge.id,
-      links: edge.relation === LINKS_TO,
+      links,
       path: edgePath(start, end),
       middle: edgeMiddle(start, end),
+      end: side,
     });
   }
   return out;
+}
+
+const NO_ROWS: ReadonlyMap<string, RowBox> = new Map();
+
+function sameRows(a: ReadonlyMap<string, RowBox>, b: ReadonlyMap<string, RowBox>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [id, box] of a) {
+    const other = b.get(id);
+    if (
+      other === undefined ||
+      Math.abs(other.left - box.left) > 0.5 ||
+      Math.abs(other.right - box.right) > 0.5 ||
+      Math.abs(other.y - box.y) > 0.5
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Every `[data-row]` under `stage`, measured in stage units after each `frame` commits, when the
+ * stage resizes, and when `measure` is called (a stone's travel ends). Empty without a layout.
+ */
+export function useRowBoxes(
+  stage: RefObject<HTMLElement | null>,
+  frame: unknown,
+): [ReadonlyMap<string, RowBox>, () => void] {
+  const [rows, setRows] = useState<ReadonlyMap<string, RowBox>>(NO_ROWS);
+  const measure = useCallback(() => {
+    const el = stage.current;
+    if (el === null) return;
+    const box = el.getBoundingClientRect();
+    const next = new Map<string, RowBox>();
+    if (box.width > 0 && box.height > 0) {
+      const sx = STAGE.width / box.width;
+      const sy = STAGE.height / box.height;
+      for (const row of el.querySelectorAll<HTMLElement>("[data-row]")) {
+        const id = row.dataset.row;
+        const r = row.getBoundingClientRect();
+        // A row is never as wide as the stage: a box that is has no layout behind it.
+        if (id === undefined || r.width === 0 || r.width >= box.width) continue;
+        next.set(id, {
+          left: (r.left - box.left) * sx,
+          right: (r.right - box.left) * sx,
+          y: (r.top + r.height / 2 - box.top) * sy,
+        });
+      }
+    }
+    setRows((previous) => (sameRows(previous, next) ? previous : next));
+  }, [stage]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new frame is new rows to measure.
+  useLayoutEffect(() => measure(), [measure, frame]);
+  useEffect(() => {
+    const el = stage.current;
+    if (el === null || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => measure());
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [measure, stage]);
+  return [rows, measure];
 }
 
 export function RiverEdges({ edges }: { edges: readonly DrawnEdge[] }) {
@@ -89,6 +182,7 @@ export function RiverEdges({ edges }: { edges: readonly DrawnEdge[] }) {
             key={edge.id}
             d={edge.path}
             data-edge={edge.id}
+            data-end={edge.end}
             className={edge.links ? "journey-edge-links" : "journey-edge-contains"}
             markerEnd={`url(#${edge.links ? "journey-arrow-links" : "journey-arrow-contains"})`}
           />

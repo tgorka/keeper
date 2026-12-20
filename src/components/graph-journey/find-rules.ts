@@ -1,0 +1,106 @@
+/**
+ * `graph.find`'s input rules, as keeper-graph's `find.rs` `parse` checks them, so the search panel
+ * refuses what the graph module would refuse — and says why — before asking: at most
+ * {@link MAX_FILTERS} entries per list filter, words of 1 to {@link MAX_TEXT} characters once
+ * trimmed, tags in their canonical form (`keeper-graph-protocol` `tag::normalise`), property keys
+ * a node's properties admit (`value::property_key`) with no `"` or `\`. The fixture drive
+ * (`dev/river-fixture.ts`) checks its `graph.find` with the same rules.
+ */
+
+/** The longest text searched for, in characters, once trimmed (`find.rs` `MAX_TEXT`). */
+export const MAX_TEXT = 200;
+/** The most entries each list filter takes (`find.rs` `MAX_FILTERS`). */
+export const MAX_FILTERS = 16;
+/** The most UTF-8 bytes a property key holds (`vocabulary.rs` `MAX_NAME_BYTES`). */
+const MAX_NAME_BYTES = 256;
+
+/** A text's length in characters (Unicode scalar values), as Rust's `chars().count()`. */
+export function characters(text: string): number {
+  return [...text].length;
+}
+
+/**
+ * A tag's canonical text, or `null` when it is not a tag (`tag::normalise`): trimmed, leading `#`s
+ * dropped, lowercased, interior whitespace folded to `-` (to nothing beside a `/`), empty `/`
+ * segments collapsed; one with no letter or digit is not a tag.
+ */
+export function normaliseTag(tag: string): string | null {
+  const trimmed = tag.trim().replace(/^#+/, "");
+  let out = "";
+  let pendingSpace = false;
+  let afterSlash = false;
+  for (const c of trimmed) {
+    if (/\s/u.test(c)) {
+      pendingSpace = true;
+      continue;
+    }
+    if (c === "/") {
+      if (out !== "" && !afterSlash) {
+        out += "/";
+        afterSlash = true;
+      }
+      pendingSpace = false;
+      continue;
+    }
+    if (pendingSpace && out !== "" && !afterSlash) out += "-";
+    pendingSpace = false;
+    afterSlash = false;
+    out += c.toLowerCase();
+  }
+  while (out.endsWith("/")) out = out.slice(0, -1);
+  if (out === "" || !/[\p{Alphabetic}\p{N}]/u.test(out)) return null;
+  return out;
+}
+
+/** A node's and an edge's structural fields and assertion metadata: never a property key. */
+const STRUCTURAL = new Set([
+  "id",
+  "kind",
+  "title",
+  "description",
+  "description_source_id",
+  "lifecycle",
+  "lifecycle_revision",
+  "revision",
+  "merged_into_id",
+  "from_id",
+  "to_id",
+  "type",
+  "text",
+  "generated_at",
+  "observed_at",
+  "verified_at",
+  "verified_by",
+  "stale_after",
+  "status",
+]);
+
+/**
+ * Whether `key` is a property key a filter may name: `value::property_key` (not empty, at most
+ * 256 bytes, no `$` first, no control character, not a structural field) with no `"` or `\`.
+ */
+export function filterKey(key: string): boolean {
+  return (
+    key !== "" &&
+    new TextEncoder().encode(key).length <= MAX_NAME_BYTES &&
+    !key.startsWith("$") &&
+    !/\p{Cc}/u.test(key) &&
+    !STRUCTURAL.has(key) &&
+    !key.includes('"') &&
+    !key.includes("\\")
+  );
+}
+
+/** A `key=value` filter split at its first `=`, or why it is not one. */
+export function parsePropertyFilter(
+  pair: string,
+): { ok: true; key: string; value: string } | { ok: false; sentence: string } {
+  const at = pair.indexOf("=");
+  if (at < 0) return { ok: false, sentence: "Write a property filter as key=value." };
+  const key = pair.slice(0, at);
+  if (key.trim() === "") {
+    return { ok: false, sentence: "A property filter needs a key before “=”." };
+  }
+  if (!filterKey(key)) return { ok: false, sentence: `“${key}” is not a property key.` };
+  return { ok: true, key, value: pair.slice(at + 1) };
+}
