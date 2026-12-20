@@ -10,7 +10,7 @@ import { cn } from "@/lib/utils";
 import { levelTitle, pagerCopy, useSearchChordLabel, ZOOM_STOPS, type ZoomId } from "./layout";
 import type { RiverLayout } from "./use-river";
 
-const BAR_BUTTON =
+export const BAR_BUTTON =
   "inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-1 text-xs text-foreground hover:bg-secondary focus-visible:outline-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:text-muted-foreground";
 
 /** "River bend · Level 2 · Notes", with a river thumbnail whose dot marks the depth. */
@@ -161,7 +161,7 @@ export function PanelToggles(props: PanelTogglesProps) {
   );
 }
 
-/** The legend and the keys (E02-REQ-20). */
+/** The legend and the keys (E02-REQ-20; `L` light and `M` motion, E02-REQ-36, E02-REQ-43). */
 export function Legend({ layout }: { layout: RiverLayout }) {
   const chord = useSearchChordLabel();
   const keys: [string, string][] = [
@@ -172,6 +172,8 @@ export function Legend({ layout }: { layout: RiverLayout }) {
     ["I", "Inspector"],
     [chord, "Search"],
     ["Esc", "Close · deselect"],
+    ["L", "Light"],
+    ["M", "Motion"],
   ];
   if (layout === "chart") keys.push(["U", "Unfold"]);
   return (
