@@ -1702,9 +1702,27 @@ daemon mode, and keeper's window itself otherwise, so both modes read the same
 switches. The first time a host holds the data directory's lock and finds no
 `state.db`, it copies those keys once from `keeper.db`, read-only and only when
 `keeper.db` exists; a key `keeper.db` lacks stays absent, and `keeper.db` is
-never read for them again. In daemon mode `state.db` also holds a mirror of
-keeper's window's `agents.server_url`, which the window sends when it attaches
-and whenever it changes; `agents.server_url` itself stays in `keeper.db`.
+never read for them again.
+
+The agents server's own settings — `agents.server_url`, `agents.default`,
+`agents.view_mode`, `device.name` and `ui.default_agent_chooser_dismissed` —
+live in `state.db` too (since E05 S2). While keeper's window hosts the core
+(daemon mode off) it mirrors them there as its `keeper.db` stores them — the
+rows, never a settings file's value — when the store opens (only the keys it
+holds a row for: a key `keeper.db` lacks, as after a `keeperd` that ran on
+`state.db` alone, is never cleared) and, for that key alone, whenever one
+changes (a row removed is a clear), so a pairing or any other change made then
+is what `keeperd` reads next. The first host to open `state.db` copies them
+once from `keeper.db`, read-only and under a marker of their own (none when
+`keeper.db` does not exist). In daemon mode `keeperd` reads them in `state.db`
+alone, and a settings file that sets one keeps deciding it. Changed in keeper's
+window in daemon mode, each is stored in `state.db` by `keeperd` and in the
+window's own `keeper.db` by the window, so embedded mode agrees. Nothing the
+window reports when it attaches changes them: in daemon mode `state.db` is the
+copy that counts (the window's `keeper.db` may be absent, empty or behind). A
+change made while daemon mode was off reached `state.db` through the mirror
+above, including a synced record an account move applied. In embedded mode
+they stay in `keeper.db` as above.
 
 - `daemon.mode` — one of `embedded`, `daemon`; absent reads as `embedded`.
   `embedded` (the default): keeper's core runs inside keeper's window, and
