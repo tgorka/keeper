@@ -14,6 +14,7 @@ import { coreClient, installCoreClient } from "@/lib/core/index";
 import { chromeConnect, createNativePortTransport } from "@/lib/core/native-transport";
 import type { ShellRegistryVm } from "@/lib/ipc/gen/ShellRegistryVm";
 import SHELL_REGISTRY from "../../catalogue/shell-registry.json";
+import { version } from "../../package.json";
 import { WebApp } from "./app";
 import { createConnection } from "./connection";
 import { WEB_VIEWS } from "./views";
@@ -49,6 +50,7 @@ ReactDOM.createRoot(root).render(
       registry={SHELL_REGISTRY as ShellRegistryVm}
       views={WEB_VIEWS}
       digest={CATALOGUE_DIGEST}
+      version={version}
     />
   </React.StrictMode>,
 );

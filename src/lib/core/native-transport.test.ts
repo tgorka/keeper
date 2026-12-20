@@ -8,9 +8,11 @@ import {
   chromeConnect,
   createNativePortTransport,
   HOST_NAME,
+  MAX_WATCHES,
   type NativePort,
   type NativeState,
   type NativeTimers,
+  STABLE_MS,
 } from "./native-transport";
 import { isCallId } from "./ulid";
 
@@ -217,6 +219,20 @@ describe("the native-port transport: calls", () => {
     expect(port(0).disconnected).toBe(true);
     expect(transport.state().status).toBe("reconnecting");
     expect(timers.pending()).toBe(1);
+
+    // The next port reads parts afresh: a whole line in two parts arrives.
+    timers.fire();
+    port(1).send(HELLO);
+    const next = transport.call("app.version", {});
+    const line = JSON.stringify({
+      type: "reply",
+      call_id: port(1).last().call_id,
+      output: { version: "0.13.1" },
+    });
+    port(1).send({ type: "part", id: 2, index: 0, count: 2, data: line.slice(0, 10) });
+    port(1).send({ type: "part", id: 2, index: 1, count: 2, data: line.slice(10) });
+    await expect(next).resolves.toEqual({ version: "0.13.1" });
+    expect(port(1).disconnected).toBe(false);
   });
 
   it("asks describe with full detail and reads its snake_case answer", async () => {
@@ -386,7 +402,7 @@ describe("the native-port transport: reconnect", () => {
     ]);
   });
 
-  it("waits 250 ms, then twice as long each time, up to 10 s, and resets on hello", () => {
+  it("waits 250 ms, then twice as long each time, up to 10 s", () => {
     const { transport, port, timers } = setup();
     void transport.call("app.version", {}).catch(() => {});
     const delays: number[] = [];
@@ -395,9 +411,81 @@ describe("the native-port transport: reconnect", () => {
       delays.push(timers.fire());
     }
     expect(delays).toEqual([250, 500, 1000, 2000, 4000, 8000, 10_000, 10_000]);
-    port(8).send(HELLO);
-    port(8).drop();
+  });
+
+  it("keeps climbing to 10 s for a host that says hello, then closes", () => {
+    const { transport, port, timers } = setup();
+    void transport.call("app.version", {}).catch(() => {});
+    const delays: number[] = [];
+    for (let i = 0; i < 8; i += 1) {
+      port(i).send(HELLO);
+      port(i).send({
+        type: "close",
+        error: { code: "UNAVAILABLE", message: "gone", retryable: true, reason: "not_running" },
+        wire: ["keeper.wire.v1"],
+      });
+      delays.push(timers.fire());
+    }
+    expect(delays).toEqual([250, 500, 1000, 2000, 4000, 8000, 10_000, 10_000]);
+  });
+
+  it("resets the backoff on a port's first successful reply", async () => {
+    const { transport, port, timers } = setup();
+    void transport.call("app.version", {}).catch(() => {});
+    for (let i = 0; i < 4; i += 1) {
+      port(i).drop();
+      timers.fire();
+    }
+    port(4).send(HELLO);
+    const answer = transport.call("app.version", {});
+    port(4).send({ type: "reply", call_id: port(4).last().call_id, output: { version: "1" } });
+    await expect(answer).resolves.toEqual({ version: "1" });
+    // The stability window is no longer waiting either.
+    expect(timers.pending()).toBe(0);
+    port(4).drop();
     expect(timers.fire()).toBe(250);
+  });
+
+  it("resets the backoff once a port has stayed up for the stability window", () => {
+    const { transport, port, timers } = setup();
+    void transport.call("app.version", {}).catch(() => {});
+    for (let i = 0; i < 4; i += 1) {
+      port(i).drop();
+      timers.fire();
+    }
+    port(4).send(HELLO);
+    expect(timers.fire()).toBe(STABLE_MS);
+    port(4).drop();
+    expect(timers.fire()).toBe(250);
+  });
+
+  it("reconnects on a second hello on the same port", async () => {
+    const { transport, ports, port, timers } = setup();
+    const pending = transport.call("app.version", {});
+    port(0).send(HELLO);
+    port(0).send(HELLO);
+    await expect(pending).rejects.toMatchObject({ reason: "disconnected" });
+    expect(port(0).disconnected).toBe(true);
+    expect(transport.state().status).toBe("reconnecting");
+    expect(timers.fire()).toBe(250);
+    expect(ports).toHaveLength(2);
+    port(1).send(HELLO);
+    expect(transport.state().status).toBe("connected");
+  });
+
+  it("follows at most 64 streams at once", async () => {
+    const { transport } = setup();
+    for (let i = 0; i < MAX_WATCHES; i += 1) {
+      await transport.watch("sessions.follow", { i }, () => {});
+    }
+    await expect(transport.watch("sessions.follow", {}, () => {})).rejects.toEqual({
+      code: "RESOURCE_EXHAUSTED",
+      reason: "too_many_watches",
+      message: "keeper web follows at most 64 streams at once: stop one first",
+      retryable: false,
+    });
+    await transport.cancel(1);
+    await expect(transport.watch("sessions.follow", {}, () => {})).resolves.toBe(MAX_WATCHES + 1);
   });
 
   it("shows a close's sentence, then reconnects as for a disconnect", async () => {

@@ -6,6 +6,7 @@ import {
   createNativePortTransport,
   type NativePort,
   type NativeTimers,
+  STABLE_MS,
 } from "@/lib/core/native-transport";
 import type { RegistryViewVm } from "@/lib/ipc/gen/RegistryViewVm";
 import type { ShellRegistryVm } from "@/lib/ipc/gen/ShellRegistryVm";
@@ -13,6 +14,7 @@ import { NO_WEB_VIEW_SENTENCE, OTHER_VERSION_SENTENCE, WebApp } from "./app";
 import { createConnection } from "./connection";
 
 const DIGEST = "built-digest";
+const OWN_VERSION = "0.13.1";
 
 function view(id: string, module: string, web: boolean, icon = "graph") {
   return {
@@ -59,8 +61,13 @@ class Host implements NativePort {
     private readonly keeper: {
       version: string;
       digest: string;
-      modules: ModulesVm;
+      /** What `app.modules` answers; `modules` unless set. */
+      modules: unknown;
       refuse?: { code: string; message: string; retryable: boolean; reason: string };
+      /** Answer `app.version` after `app.modules`. */
+      versionLast?: boolean;
+      /** Refuse `app.modules` only. */
+      refuseModules?: { code: string; message: string; retryable: boolean; reason: string };
     },
   ) {
     queueMicrotask(() =>
@@ -85,11 +92,18 @@ class Host implements NativePort {
       frame.operation === "app.version"
         ? { version: this.keeper.version, build: "b", snapshot_digest: this.keeper.digest }
         : this.keeper.modules;
-    queueMicrotask(() =>
+    const refuse =
+      this.keeper.refuse ??
+      (frame.operation === "app.modules" ? this.keeper.refuseModules : undefined);
+    const later =
+      this.keeper.versionLast === true && frame.operation === "app.version"
+        ? (reply: () => void) => setTimeout(reply, 10)
+        : queueMicrotask;
+    later(() =>
       this.send(
-        this.keeper.refuse === undefined
+        refuse === undefined
           ? { type: "reply", call_id: frame.call_id, output }
-          : { type: "reply", call_id: frame.call_id, error: this.keeper.refuse },
+          : { type: "reply", call_id: frame.call_id, error: refuse },
       ),
     );
   }
@@ -110,12 +124,24 @@ class Host implements NativePort {
 }
 
 class Timers implements NativeTimers {
-  waits: (() => void)[] = [];
-  setTimeout(callback: () => void) {
-    this.waits.push(callback);
-    return callback;
+  waits: { callback: () => void; ms: number; live: boolean }[] = [];
+  setTimeout(callback: () => void, ms: number) {
+    const wait = { callback, ms, live: true };
+    this.waits.push(wait);
+    return wait;
   }
-  clearTimeout() {}
+  clearTimeout(handle: unknown) {
+    (handle as { live: boolean }).live = false;
+  }
+  /** Runs the waiting reconnect (not the stability window). */
+  reconnect() {
+    const wait = this.waits.find((w) => w.live && w.ms !== STABLE_MS);
+    if (wait === undefined) {
+      throw new Error("no reconnect is waiting");
+    }
+    wait.live = false;
+    wait.callback();
+  }
 }
 
 const READY: ModulesVm = {
@@ -162,6 +188,7 @@ function mount(keepers: ConstructorParameters<typeof Host>[0][]) {
       registry={REGISTRY}
       views={VIEWS}
       digest={DIGEST}
+      version={OWN_VERSION}
     />,
   );
   return { hosts, timers, operations };
@@ -229,7 +256,7 @@ describe("WebApp", () => {
     act(() => hosts[0]?.drop());
     expect(screen.getByTestId("web-state")).toHaveTextContent("Reconnecting…");
 
-    act(() => timers.waits.shift()?.());
+    act(() => timers.reconnect());
     expect(await screen.findByText("keeper 0.13.2")).toBeInTheDocument();
     expect(operations).toEqual(["app.version", "app.modules", "app.version", "app.modules"]);
     expect(operations.some((op) => op.startsWith("a2ui."))).toBe(false);
@@ -252,12 +279,50 @@ describe("WebApp", () => {
     ]);
     expect(await screen.findByText("keeper 0.13.1")).toBeInTheDocument();
     act(() => hosts[0]?.drop());
-    act(() => timers.waits.shift()?.());
+    act(() => timers.reconnect());
     expect(
       await screen.findByText("keeper's browser door is off: switch it on in keeper's Settings"),
     ).toBeInTheDocument();
     expect(screen.queryByText("keeper 0.13.1")).toBeNull();
     expect(screen.queryByText(OTHER_VERSION_SENTENCE)).toBeNull();
+  });
+
+  it("says keeper is another version when its version differs, the catalogue alike", async () => {
+    mount([{ version: "0.13.9", digest: DIGEST, modules: READY }]);
+    expect(await screen.findByText("keeper 0.13.9")).toBeInTheDocument();
+    expect(screen.getByText(OTHER_VERSION_SENTENCE)).toBeInTheDocument();
+  });
+
+  it("shows an app.modules answer it cannot read as a refusal, and lists nothing", async () => {
+    mount([
+      { version: "0.13.1", digest: DIGEST, modules: { modules: [{ id: "graph", state: 3 }] } },
+    ]);
+    expect(
+      await screen.findByText("keeper's answer to app.modules could not be read"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("keeper 0.13.1")).toBeInTheDocument();
+    expect(screen.getByText(NO_WEB_VIEW_SENTENCE)).toBeInTheDocument();
+  });
+
+  it("keeps app.modules' refusal when app.version answers", async () => {
+    mount([
+      {
+        version: "0.13.1",
+        digest: DIGEST,
+        modules: READY,
+        versionLast: true,
+        refuseModules: {
+          code: "UNAVAILABLE",
+          message: "keeper's window is not open",
+          retryable: true,
+          reason: "window_closed",
+        },
+      },
+    ]);
+    expect(await screen.findByText("keeper's window is not open")).toBeInTheDocument();
+    // app.version answers after app.modules was refused: the refusal stays.
+    expect(await screen.findByText("keeper 0.13.1")).toBeInTheDocument();
+    expect(screen.getByText("keeper's window is not open")).toBeInTheDocument();
   });
 
   it("shows the host's close sentence while it reconnects", async () => {

@@ -11,12 +11,13 @@
  *   whole; a bad sequence of parts closes the port and counts as a disconnect.
  * - **States.** `idle → connecting → connected → reconnecting → connecting …`. Nothing connects
  *   until the first call or watch; frames are posted at once (the host passes keeper's `hello` on
- *   before it reads the page). `connected` is keeper's `hello` having arrived; the backoff resets
- *   there.
+ *   before it reads the page). `connected` is keeper's `hello` having arrived.
  * - **Disconnects.** A call in flight rejects `UNAVAILABLE` (`disconnected`, retryable). A `close`
  *   from the host (`not_running`, …) is remembered for the state line, then treated as a
  *   disconnect. The port is opened again after 250 ms, doubling to at most 10 s, without limit: the
- *   page waits for keeper. A call made while no port is open rejects the same way.
+ *   page waits for keeper. The backoff resets on a port's first successful reply, or once it has
+ *   stayed up {@link STABLE_MS}; a second `hello` on one port is a broken host, treated as a
+ *   disconnect. A call made while no port is open rejects the same way.
  * - **Watches across a disconnect** (KD/AD-9: resume by re-subscribing). An open watch keeps its
  *   local id and its handler; after the next `hello` it is sent again under a new `call_id`, and
  *   its events count `seq` from 1 again (a view invalidates, then reads). A watch stopped during an
@@ -42,6 +43,14 @@ export const HOST_NAME = "dev.tgorka.keeper";
 export const FIRST_DELAY_MS = 250;
 /** The longest wait between two reconnects. */
 export const MAX_DELAY_MS = 10_000;
+/**
+ * A port that stays up this long has proved itself: the backoff resets, as it does on the port's
+ * first successful reply. A `hello` alone does not reset it, so a host that greets and dies is
+ * retried ever more slowly, not every 250 ms.
+ */
+export const STABLE_MS = 30_000;
+/** The most streams the page follows at once: the wire's in-flight limit. */
+export const MAX_WATCHES = 64;
 
 /** What agent panels say wherever the page would have drawn one. */
 export const AGENT_PANELS_SENTENCE = "Agent panels open in keeper's window.";
@@ -223,6 +232,10 @@ export function createNativePortTransport(
   let reassemble: Reassembler = createReassembler();
   let retry: unknown = null;
   let attempt = 0;
+  /** The stability window's timer on the current port, once its `hello` came. */
+  let stable: unknown = null;
+  /** Whether the current port said `hello`; a second one is a broken host. */
+  let greeted = false;
   let nextWatch = 0;
   const pending = new Map<string, Pending>();
   const watches = new Map<number, OpenWatch>();
@@ -258,6 +271,15 @@ export function createNativePortTransport(
     }
   };
 
+  /** The port proved itself: the next reconnect waits the shortest time again. */
+  const settled = () => {
+    attempt = 0;
+    if (stable !== null) {
+      timers.clearTimeout(stable);
+      stable = null;
+    }
+  };
+
   const schedule = () => {
     const delay = Math.min(FIRST_DELAY_MS * 2 ** attempt, MAX_DELAY_MS);
     attempt += 1;
@@ -274,6 +296,11 @@ export function createNativePortTransport(
     }
     port = null;
     reassemble = createReassembler();
+    greeted = false;
+    if (stable !== null) {
+      timers.clearTimeout(stable);
+      stable = null;
+    }
     try {
       from.disconnect();
     } catch {
@@ -316,7 +343,16 @@ export function createNativePortTransport(
     }
     switch (frame.type) {
       case "hello": {
-        attempt = 0;
+        if (greeted) {
+          // One `hello` per connection: a second is a broken host, so start over.
+          lost(from, null);
+          return;
+        }
+        greeted = true;
+        stable = timers.setTimeout(() => {
+          stable = null;
+          attempt = 0;
+        }, STABLE_MS);
         setState({
           status: "connected",
           hello: {
@@ -343,6 +379,7 @@ export function createNativePortTransport(
         if (frame.error !== undefined && frame.error !== null) {
           call.reject(coreError(frame.error));
         } else {
+          settled();
           call.resolve(call.map(frame.output ?? null));
         }
         return;
@@ -452,6 +489,14 @@ export function createNativePortTransport(
     async watch(operation, input, onFrame) {
       if (isAgentSurface(operation)) {
         throw surfacesRefused();
+      }
+      if (watches.size >= MAX_WATCHES) {
+        throw {
+          code: "RESOURCE_EXHAUSTED",
+          reason: "too_many_watches",
+          message: `keeper web follows at most ${MAX_WATCHES} streams at once: stop one first`,
+          retryable: false,
+        } satisfies CoreError;
       }
       nextWatch += 1;
       const id = nextWatch;

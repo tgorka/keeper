@@ -17,7 +17,7 @@ import path from "node:path";
 import { inflateRawSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { crxId, extensionId } from "./lib/extension-id";
-import { crc32, KEY_VARIABLE, PackError, pack } from "./pack-web-extension";
+import { crc32, failure, KEY_VARIABLE, PackError, pack } from "./pack-web-extension";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -37,17 +37,25 @@ function rsaPem(): { pem: string; id: string; spki: Buffer } {
   };
 }
 
-const FILES: Record<string, string> = {
-  "manifest.json": JSON.stringify({ manifest_version: 3, name: "keeper web", version: "1.2.3" }),
-  "index.html": "<!doctype html><div id=root></div>",
-  "assets/index-abc.js": `console.log(${JSON.stringify("é".repeat(500))});`,
-  "background.js": "",
-};
+/** A built extension's files, its manifest carrying `spki` as its `key`. */
+function filesFor(spki: Buffer | null): Record<string, string> {
+  return {
+    "manifest.json": JSON.stringify({
+      manifest_version: 3,
+      name: "keeper web",
+      version: "1.2.3",
+      ...(spki === null ? {} : { key: spki.toString("base64") }),
+    }),
+    "index.html": "<!doctype html><div id=root></div>",
+    "assets/index-abc.js": `console.log(${JSON.stringify("é".repeat(500))});`,
+    "background.js": "",
+  };
+}
 
-function extension(): string {
+function extension(spki: Buffer | null = null): string {
   const dir = mkdtempSync(path.join(tmpdir(), "keeper-web-pack-"));
   dirs.push(dir);
-  for (const [name, text] of Object.entries(FILES)) {
+  for (const [name, text] of Object.entries(filesFor(spki))) {
     mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
     writeFileSync(path.join(dir, name), text);
   }
@@ -121,7 +129,7 @@ function unzip(bytes: Buffer): Record<string, string> {
 describe("pack:web-extension", () => {
   it("packs a CRX3 whose signature verifies, whose crx_id is the id, and whose zip round-trips", () => {
     const key = rsaPem();
-    const dir = extension();
+    const dir = extension(key.spki);
     const { file, id, version } = pack({ dir, pem: key.pem, expectedId: key.id });
     expect(file).toBe(path.join(dir, "keeper-web-1.2.3.crx"));
     expect(id).toBe(key.id);
@@ -156,22 +164,22 @@ describe("pack:web-extension", () => {
       false,
     );
 
-    expect(unzip(archive)).toEqual(FILES);
+    expect(unzip(archive)).toEqual(filesFor(key.spki));
   });
 
   it("leaves an earlier .crx out of the next pack", () => {
     const key = rsaPem();
-    const dir = extension();
+    const dir = extension(key.spki);
     pack({ dir, pem: key.pem, expectedId: key.id });
     const { file } = pack({ dir, pem: key.pem, expectedId: key.id });
     const bytes = readFileSync(file);
     const archive = bytes.subarray(12 + bytes.readUInt32LE(8));
-    expect(Object.keys(unzip(archive)).sort()).toEqual(Object.keys(FILES).sort());
+    expect(Object.keys(unzip(archive)).sort()).toEqual(Object.keys(filesFor(null)).sort());
   });
 
   it("refuses a key for another id, naming both ids, and writes nothing", () => {
     const key = rsaPem();
-    const dir = extension();
+    const dir = extension(key.spki);
     const before = readdirSync(dir).sort();
     expect(() =>
       pack({ dir, pem: key.pem, expectedId: "jdemncdipgfaehipjieehipahajnjeio" }),
@@ -181,6 +189,45 @@ describe("pack:web-extension", () => {
       ),
     );
     expect(readdirSync(dir).sort()).toEqual(before);
+  });
+
+  it("packs the same directory with the same key into the same bytes", () => {
+    const key = rsaPem();
+    const dir = extension(key.spki);
+    const first = readFileSync(pack({ dir, pem: key.pem, expectedId: key.id }).file);
+    const second = readFileSync(pack({ dir, pem: key.pem, expectedId: key.id }).file);
+    expect(second.equals(first)).toBe(true);
+  });
+
+  it("refuses a manifest whose key is not the signing key's, and writes nothing", () => {
+    const key = rsaPem();
+    for (const dir of [extension(rsaPem().spki), extension(null)]) {
+      const before = readdirSync(dir).sort();
+      expect(() => pack({ dir, pem: key.pem, expectedId: key.id })).toThrow(
+        /key is not the signing key's public half/,
+      );
+      expect(readdirSync(dir).sort()).toEqual(before);
+    }
+  });
+
+  it("prints a refusal, a file error's code and path, and nothing of any other error", () => {
+    expect(failure(new PackError("the sentence"))).toBe("the sentence");
+    expect(
+      failure(
+        Object.assign(new Error("ENOENT: no such file"), { code: "ENOENT", path: "/x/m.json" }),
+      ),
+    ).toBe("ENOENT /x/m.json");
+    expect(
+      failure(
+        Object.assign(new Error("error:1E08010C:DECODER routines::unsupported"), {
+          code: "ERR_OSSL_UNSUPPORTED",
+        }),
+      ),
+    ).toBe("packing failed");
+    expect(failure(Object.assign(new Error("EPERM: x"), { code: "EPERM", path: "/x" }))).toBe(
+      "packing failed",
+    );
+    expect(failure("text")).toBe("packing failed");
   });
 
   it("refuses an unset or empty variable and a key that is not RSA, and writes nothing", () => {

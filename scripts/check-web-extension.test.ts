@@ -41,6 +41,10 @@ function built(
   return dir;
 }
 
+/** The narrowest policy that passes. */
+const BASE = "default-src 'self'; script-src 'self'; object-src 'none'; connect-src 'none'";
+const SCRIPT_SELF = " script-src 'self';";
+
 const withCsp = (policy: string) => (manifest: Record<string, unknown>) => ({
   ...manifest,
   content_security_policy: { extension_pages: policy },
@@ -60,52 +64,107 @@ describe("check:web-extension", () => {
 
   it("fails on an https: script source", () => {
     const problems = checkWebExtension(
-      built(withCsp("script-src 'self' https://cdn.example.com; object-src 'none'")),
+      built(withCsp(`${BASE}; script-src 'self' https://cdn.example.com`.replace(SCRIPT_SELF, ""))),
       ROOT,
     );
     expect(problems).toEqual(["the CSP's script-src allows https://cdn.example.com"]);
   });
 
-  it("fails on a CSP with no script-src 'self', unsafe sources, or any http source", () => {
-    expect(cspProblems("default-src 'self'; object-src 'none'")).toEqual([
-      "the CSP has no script-src 'self'",
-    ]);
-    expect(cspProblems("script-src 'self' 'unsafe-eval'; object-src 'none'")).toEqual([
-      "the CSP's script-src allows 'unsafe-eval'",
-    ]);
-    expect(cspProblems("script-src 'self' 'unsafe-inline'; object-src 'none'")).toEqual([
-      "the CSP's script-src allows 'unsafe-inline'",
-    ]);
-    expect(cspProblems("script-src 'self'; object-src 'none'; img-src http:")).toEqual([
-      "the CSP's img-src allows http:",
-    ]);
-    expect(cspProblems("script-src 'self'")).toEqual(["the CSP's object-src is not 'none'"]);
-    expect(cspProblems(undefined)).toEqual([
-      "the manifest sets no content_security_policy.extension_pages",
-    ]);
-    // The template's policy passes: inline styles are allowed (sonner inserts a <style>), scripts
-    // stay 'self'.
+  it("passes the template's policy", () => {
     const policy = (extensionManifest(ROOT).content_security_policy as Record<string, string>)
       .extension_pages;
     expect(cspProblems(policy)).toEqual([]);
+    expect(cspProblems(BASE)).toEqual([]);
+    expect(cspProblems(undefined)).toEqual([
+      "the manifest sets no content_security_policy.extension_pages",
+    ]);
   });
 
-  it("lets script directives name only 'self', 'none' and 'wasm-unsafe-eval'", () => {
+  it("requires script-src 'self', default-src 'self' and connect-src and object-src 'none'", () => {
+    expect(cspProblems("default-src 'self'; object-src 'none'; connect-src 'none'")).toEqual([
+      "the CSP has no script-src 'self'",
+    ]);
+    expect(cspProblems("script-src 'self'; object-src 'none'; connect-src 'none'")).toEqual([
+      "the CSP's default-src is not 'self'",
+    ]);
     expect(
       cspProblems(
-        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' cdn.example.com blob: wss://x.example; worker-src 'none'; object-src 'none'",
+        "default-src 'self' 'none'; script-src 'self'; object-src 'none'; connect-src 'none'",
       ),
+    ).toEqual(["the CSP's default-src is not 'self'"]);
+    expect(cspProblems("default-src 'self'; script-src 'self'; object-src 'none'")).toEqual([
+      "the CSP's connect-src is not 'none'",
+    ]);
+    expect(
+      cspProblems("default-src 'self'; script-src 'self'; object-src 'none'; connect-src 'self'"),
+    ).toEqual(["the CSP's connect-src is not 'none'"]);
+    expect(cspProblems("default-src 'self'; script-src 'self'; connect-src 'none'")).toEqual([
+      "the CSP's object-src is not 'none'",
+    ]);
+  });
+
+  it("lets script directives name only 'self' and 'none'", () => {
+    const scripts = (sources: string) =>
+      cspProblems(`${BASE.replace(SCRIPT_SELF, "")}; ${sources}`);
+    expect(scripts("script-src 'self' 'unsafe-eval'")).toEqual([
+      "the CSP's script-src allows 'unsafe-eval'",
+    ]);
+    expect(scripts("script-src 'self' 'unsafe-inline'")).toEqual([
+      "the CSP's script-src allows 'unsafe-inline'",
+    ]);
+    expect(scripts("script-src 'self' 'wasm-unsafe-eval'")).toEqual([
+      "the CSP's script-src allows 'wasm-unsafe-eval'",
+    ]);
+    expect(
+      scripts("script-src 'self' cdn.example.com blob: wss://x.example; worker-src 'none'"),
     ).toEqual([
       "the CSP's script-src allows cdn.example.com",
       "the CSP's script-src allows blob:",
       "the CSP's script-src allows wss://x.example",
     ]);
-    expect(cspProblems("default-src blob:; script-src 'self'; object-src 'none'")).toEqual([
-      "the CSP's default-src allows blob:",
-    ]);
     expect(
-      cspProblems("script-src 'self'; object-src 'none'; connect-src wss://x.example"),
-    ).toEqual(["the CSP's connect-src allows wss://x.example"]);
+      cspProblems(
+        "default-src 'self' blob:; script-src 'self'; object-src 'none'; connect-src 'none'",
+      ),
+    ).toContain("the CSP's default-src allows blob:");
+  });
+
+  it("lets other directives name no host or scheme, scheme-less ones included", () => {
+    expect(cspProblems(`${BASE}; img-src evil.example`)).toEqual([
+      "the CSP's img-src allows evil.example",
+    ]);
+    expect(cspProblems(`${BASE}; font-src http:`)).toEqual(["the CSP's font-src allows http:"]);
+    expect(cspProblems(`${BASE}; frame-src *`)).toEqual(["the CSP's frame-src allows *"]);
+    expect(cspProblems(`${BASE}; img-src 'unsafe-inline'`)).toEqual([
+      "the CSP's img-src allows 'unsafe-inline'",
+    ]);
+    expect(cspProblems(`${BASE}; style-src data:`)).toEqual(["the CSP's style-src allows data:"]);
+    expect(cspProblems(`${BASE}; style-src 'self' 'unsafe-inline'; img-src 'self' data:`)).toEqual(
+      [],
+    );
+  });
+
+  it("fails on manifest keys that open the extension, and a sandbox policy", () => {
+    expect(
+      checkWebExtension(
+        built((m) => ({
+          ...m,
+          externally_connectable: { matches: ["https://evil.example/*"] },
+          web_accessible_resources: [{ resources: ["*"], matches: ["<all_urls>"] }],
+          sandbox: { pages: ["index.html"] },
+          content_security_policy: {
+            ...(m.content_security_policy as Record<string, unknown>),
+            sandbox: "sandbox allow-scripts",
+          },
+        })),
+        ROOT,
+      ),
+    ).toEqual([
+      "the manifest has externally_connectable",
+      "the manifest has web_accessible_resources",
+      "the manifest has sandbox",
+      "the manifest has content_security_policy.sandbox",
+    ]);
   });
 
   it("fails on optional permissions", () => {
@@ -196,6 +255,31 @@ describe("check:web-extension", () => {
     expect(problems).toEqual([
       "assets/chunk.js names __TAURI_INTERNALS__: the page reaches keeper only through its Core API client",
       "assets/chunk.js names frontend_error_report: the page reaches keeper only through its Core API client",
+    ]);
+  });
+
+  it("trims src and href, refuses an empty src, and requires every link to be relative", () => {
+    expect(
+      htmlProblems("index.html", '<script type="module" src=" https://x.example/a.js "></script>'),
+    ).toEqual(["index.html loads a script that is not relative: https://x.example/a.js"]);
+    expect(htmlProblems("index.html", '<script type="module" src="  "></script>')).toEqual([
+      "index.html has a script with an empty src",
+    ]);
+    expect(htmlProblems("index.html", '<script src=""></script>')).toEqual([
+      "index.html has a script with an empty src",
+    ]);
+    expect(
+      htmlProblems(
+        "index.html",
+        '<link rel="stylesheet" href=" https://evil.example/a.css"><link rel="icon" href="//evil.example/i.png"><link rel="modulepreload" href="/assets/a.js"><link rel="stylesheet" crossorigin href="./assets/a.css">',
+      ),
+    ).toEqual([
+      "index.html links something that is not relative: https://evil.example/a.css",
+      "index.html links something that is not relative: //evil.example/i.png",
+      "index.html links something that is not relative: /assets/a.js",
+    ]);
+    expect(htmlProblems("index.html", '<link rel="icon" href="">')).toEqual([
+      "index.html links something that is not relative: ",
     ]);
   });
 

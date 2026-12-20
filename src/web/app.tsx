@@ -34,7 +34,7 @@ import { logFailure } from "@/lib/failure";
 import type { ShellRegistryVm } from "@/lib/ipc/gen/ShellRegistryVm";
 import { cn } from "@/lib/utils";
 import type { Connection } from "./connection";
-import { showsAgentPanels, webViews } from "./registry";
+import { parseModules, parseVersion, showsAgentPanels, webViews } from "./registry";
 
 export const NO_WEB_VIEW_SENTENCE = "No view runs in the browser in this keeper yet.";
 export const OTHER_VERSION_SENTENCE =
@@ -50,17 +50,36 @@ export interface WebAppProps {
   views: Readonly<Record<string, ComponentType>>;
   /** The catalogue digest this page was built with (`CATALOGUE_DIGEST`). */
   digest: string;
+  /** The keeper version this page was built from (`package.json`'s). */
+  version: string;
 }
 
 /** What keeper answered last, on the current connection. */
 interface Facts {
   version: VersionVm | null;
   modules: ModulesVm;
-  /** A refusal of the reads (`web_off`, …), shown in keeper's words. */
-  refusal: CoreError | null;
+  /** `app.version`'s refusal (`web_off`, …), shown in keeper's words. */
+  versionRefusal: CoreError | null;
+  /** `app.modules`' refusal, or the page's word for an answer it could not read. */
+  modulesRefusal: CoreError | null;
 }
 
-const NO_FACTS: Facts = { version: null, modules: { modules: [] }, refusal: null };
+const NO_FACTS: Facts = {
+  version: null,
+  modules: { modules: [] },
+  versionRefusal: null,
+  modulesRefusal: null,
+};
+
+/** An answer of keeper's the page could not read: shown, never thrown. */
+function unreadable(operation: string): CoreError {
+  return {
+    code: "INTERNAL",
+    reason: "unreadable_answer",
+    message: `keeper's answer to ${operation} could not be read`,
+    retryable: false,
+  };
+}
 
 /** A disconnect is the state line's to say, not a refusal. */
 function refusalOf(error: unknown): CoreError | null {
@@ -99,7 +118,7 @@ class ViewBoundary extends Component<{ view: string; children: ReactNode }, { fa
   }
 }
 
-export function WebApp({ client, connection, registry, views, digest }: WebAppProps) {
+export function WebApp({ client, connection, registry, views, digest, version }: WebAppProps) {
   const state = useSyncExternalStore(connection.subscribe, connection.state);
   const [facts, setFacts] = useState<Facts>(NO_FACTS);
   const [selected, setSelected] = useState<string | null>(null);
@@ -115,21 +134,35 @@ export function WebApp({ client, connection, registry, views, digest }: WebAppPr
         setFacts(next);
       }
     };
-    const version = client.call("app.version", {}).then(
-      (answer) => settle((facts) => ({ ...facts, version: answer, refusal: null })),
+    const versionRead = client.call("app.version", {}).then(
+      (answer) => {
+        const parsed = parseVersion(answer);
+        settle((facts) => ({
+          ...facts,
+          version: parsed,
+          versionRefusal: parsed === null ? unreadable("app.version") : null,
+        }));
+      },
       (error: unknown) =>
-        settle((facts) => ({ ...facts, version: null, refusal: refusalOf(error) })),
+        settle((facts) => ({ ...facts, version: null, versionRefusal: refusalOf(error) })),
     );
-    const modules = client.call("app.modules", {}).then(
-      (answer) => settle((facts) => ({ ...facts, modules: answer })),
+    const modulesRead = client.call("app.modules", {}).then(
+      (answer) => {
+        const parsed = parseModules(answer);
+        settle((facts) => ({
+          ...facts,
+          modules: parsed ?? NO_FACTS.modules,
+          modulesRefusal: parsed === null ? unreadable("app.modules") : null,
+        }));
+      },
       (error: unknown) =>
         settle((facts) => ({
           ...facts,
           modules: NO_FACTS.modules,
-          refusal: refusalOf(error) ?? facts.refusal,
+          modulesRefusal: refusalOf(error),
         })),
     );
-    void Promise.all([version, modules]).then(() => {
+    void Promise.all([versionRead, modulesRead]).then(() => {
       if (generation.current === mine) {
         reading.current = false;
       }
@@ -152,7 +185,11 @@ export function WebApp({ client, connection, registry, views, digest }: WebAppPr
   const current = listed.find((view) => view.id === selected) ?? listed[0] ?? null;
   const CurrentView = current?.component == null ? null : views[current.component];
   const connected = state.status === "connected";
-  const sentence = state.error?.message ?? (connected ? facts.refusal?.message : undefined);
+  const refusal = facts.versionRefusal ?? facts.modulesRefusal;
+  const sentence = state.error?.message ?? (connected ? refusal?.message : undefined);
+  const otherVersion =
+    facts.version !== null &&
+    (facts.version.version !== version || facts.version.snapshot_digest !== digest);
 
   return (
     <div className="flex h-screen min-h-0 flex-col bg-background text-foreground">
@@ -173,7 +210,7 @@ export function WebApp({ client, connection, registry, views, digest }: WebAppPr
           </span>
         )}
       </header>
-      {connected && facts.version !== null && facts.version.snapshot_digest !== digest ? (
+      {connected && otherVersion ? (
         <p className="border-border border-b px-4 py-1 text-muted-foreground text-xs">
           {OTHER_VERSION_SENTENCE}
         </p>

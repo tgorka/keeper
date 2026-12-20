@@ -6,15 +6,20 @@
  *
  * It fails when:
  * - the manifest is not `manifest_version: 3`;
- * - the extension pages' CSP lacks `script-src 'self'` or `object-src 'none'`, has any `http:`,
- *   `https:`, `ws:`/`wss:` or `*` source, or lets scripts (`default-src`, `script-src*`,
- *   `worker-src`) come from anything but `'self'`, `'none'` or `'wasm-unsafe-eval'`;
+ * - the extension pages' CSP lacks `script-src 'self'`, or its `default-src` is not exactly
+ *   `'self'`, its `connect-src` and `object-src` not exactly `'none'`; a script directive
+ *   (`default-src`, `script-src*`, `worker-src`) names anything but `'self'` or `'none'`; any other
+ *   directive names a host or scheme (only `'self'`, `'none'`, `style-src 'unsafe-inline'` and
+ *   `img-src data:`);
+ * - the manifest has `externally_connectable`, `web_accessible_resources`, `sandbox` or
+ *   `content_security_policy.sandbox`;
  * - `key` is not `web-extension/extension-key.txt`, or the id it derives is not
  *   `web-extension/extension-id`;
  * - `permissions` is not exactly `["nativeMessaging"]`, or `host_permissions`,
  *   `optional_permissions`, `optional_host_permissions` or `content_scripts` are present;
  * - the service worker is not the module `background.js`, or is missing;
- * - an HTML `<script>` has inline code or a `src` that is not relative;
+ * - an HTML `<script>` has inline code, or an empty or non-relative `src`, or a `<link>` an `href`
+ *   that is not relative;
  * - a stylesheet inlines a font as `data:` (refused by `font-src 'self'`);
  * - any built script names an agent-surface operation (every `a2ui.*` id of
  *   `catalogue/snapshot.json`, and `surface_upsert`): the a2ui renderer is not part of the extension;
@@ -45,8 +50,35 @@ export function agentSurfaceMarkers(root: string): string[] {
 /** The shell's command path, which the page must not carry. */
 export const SHELL_MARKERS = ["__TAURI_INTERNALS__", "frontend_error_report"];
 
-/** The only sources a script directive may name. */
-const SCRIPT_SOURCES = new Set(["'self'", "'none'", "'wasm-unsafe-eval'"]);
+/**
+ * The only sources a script directive may name. No `'wasm-unsafe-eval'`: nothing in the bundle uses
+ * WebAssembly.
+ */
+const SCRIPT_SOURCES = new Set(["'self'", "'none'"]);
+
+/** The sources any other directive may name: no host, scheme-less or not. */
+const OTHER_SOURCES = new Set(["'self'", "'none'"]);
+
+/**
+ * The one more source a directive may name besides {@link OTHER_SOURCES}:
+ * - `style-src 'unsafe-inline'`, because `sonner` inserts a `<style>` element at import;
+ * - `img-src data:`, because a `data:` image is inert — it runs no script and reaches no network — so
+ *   allowing it widens nothing an attacker could use.
+ */
+const EXTRA_SOURCES: Readonly<Record<string, string>> = {
+  "style-src": "'unsafe-inline'",
+  "img-src": "data:",
+};
+
+/** Directives whose sources must be exactly these. */
+const EXACT: Readonly<Record<string, string>> = {
+  "default-src": "'self'",
+  "connect-src": "'none'",
+  "object-src": "'none'",
+};
+
+/** Manifest keys that open the extension to pages, other extensions or a looser policy. */
+const OPENINGS = ["externally_connectable", "web_accessible_resources", "sandbox"];
 
 /** The directives that govern scripts, `default-src` among them when no other is given. */
 const SCRIPT_DIRECTIVES = new Set([
@@ -86,17 +118,19 @@ export function cspProblems(policy: unknown): string[] {
   if (!(directives.get("script-src") ?? []).includes("'self'")) {
     problems.push("the CSP has no script-src 'self'");
   }
-  const objects = directives.get("object-src") ?? [];
-  if (objects.length !== 1 || objects[0] !== "'none'") {
-    problems.push("the CSP's object-src is not 'none'");
+  for (const [name, only] of Object.entries(EXACT)) {
+    const sources = directives.get(name) ?? [];
+    if (sources.length !== 1 || sources[0]?.toLowerCase() !== only) {
+      problems.push(`the CSP's ${name} is not ${only}`);
+    }
   }
   for (const [name, sources] of directives) {
     for (const source of sources) {
       const lower = source.toLowerCase();
-      const refused = SCRIPT_DIRECTIVES.has(name)
-        ? !SCRIPT_SOURCES.has(lower)
-        : /^(https?|wss?):/.test(lower) || lower.includes("*");
-      if (refused) {
+      const allowed = SCRIPT_DIRECTIVES.has(name)
+        ? SCRIPT_SOURCES.has(lower)
+        : OTHER_SOURCES.has(lower) || EXTRA_SOURCES[name] === lower;
+      if (!allowed) {
         problems.push(`the CSP's ${name} allows ${source}`);
       }
     }
@@ -104,20 +138,37 @@ export function cspProblems(policy: unknown): string[] {
   return problems;
 }
 
-/** What is wrong with the `<script>` elements of one HTML file. */
+/** The value of `attribute` in an element's attribute text, trimmed; `null` when absent. */
+function attributeOf(attributes: string, attribute: string): string | null {
+  const found = new RegExp(`\\b${attribute}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i").exec(
+    attributes,
+  );
+  return found === null ? null : (found[1] ?? found[2] ?? found[3] ?? "").trim();
+}
+
+/** Whether `url` is relative to the page: no scheme, not rooted, not protocol-relative. */
+function relative(url: string): boolean {
+  return !/^[a-z][a-z0-9+.-]*:/i.test(url) && !url.startsWith("/") && !url.startsWith("\\");
+}
+
+/** What is wrong with the `<script>` and `<link>` elements of one HTML file. */
 export function htmlProblems(name: string, html: string): string[] {
   const problems: string[] = [];
   for (const match of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) {
-    const attributes = match[1] ?? "";
     const body = match[2] ?? "";
-    const src = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attributes);
-    const value = src === null ? null : (src[1] ?? src[2] ?? src[3] ?? "");
-    if (body.trim() !== "" || value === null) {
+    const src = attributeOf(match[1] ?? "", "src");
+    if (body.trim() !== "" || src === null) {
       problems.push(`${name} has an inline script`);
-      continue;
+    } else if (src === "") {
+      problems.push(`${name} has a script with an empty src`);
+    } else if (!relative(src)) {
+      problems.push(`${name} loads a script that is not relative: ${src}`);
     }
-    if (/^[a-z][a-z0-9+.-]*:/i.test(value) || value.startsWith("/") || value.startsWith("\\")) {
-      problems.push(`${name} loads a script that is not relative: ${value}`);
+  }
+  for (const match of html.matchAll(/<link\b([^>]*)>/gi)) {
+    const href = attributeOf(match[1] ?? "", "href");
+    if (href !== null && (href === "" || !relative(href))) {
+      problems.push(`${name} links something that is not relative: ${href}`);
     }
   }
   return problems;
@@ -136,6 +187,14 @@ export function checkWebExtension(dir: string, root: string): string[] {
   }
   const csp = manifest.content_security_policy as Record<string, unknown> | undefined;
   problems.push(...cspProblems(csp?.extension_pages));
+  for (const field of OPENINGS) {
+    if (field in manifest) {
+      problems.push(`the manifest has ${field}`);
+    }
+  }
+  if (csp !== undefined && "sandbox" in csp) {
+    problems.push("the manifest has content_security_policy.sandbox");
+  }
 
   const key = readFileSync(path.join(root, "web-extension/extension-key.txt"), "utf8").trim();
   const id = readFileSync(path.join(root, "web-extension/extension-id"), "utf8").trim();

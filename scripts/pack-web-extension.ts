@@ -232,11 +232,42 @@ export function pack({ dir, pem, expectedId }: PackOptions): {
   if (!existsSync(manifestPath)) {
     throw new PackError(`no manifest.json in ${dir}: run bun run build:web-extension`);
   }
-  const { version } = JSON.parse(readFileSync(manifestPath, "utf8")) as { version: string };
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+    version: string;
+    key?: unknown;
+  };
+  // The manifest's `key` decides the id of an unpacked copy: it must be this key, or the packed
+  // and the unpacked extension are two extensions.
+  if (manifest.key !== key.spki.toString("base64")) {
+    throw new PackError(
+      `${path.join(dir, "manifest.json")}'s key is not the signing key's public half: build with the matching web-extension/extension-key.txt`,
+    );
+  }
+  const { version } = manifest;
   const { crx } = crx3(zip(entriesOf(dir)), key);
   const file = path.join(dir, `keeper-web-${version}.crx`);
   writeFileSync(file, crx);
   return { file, id, version };
+}
+
+/** File-system errors whose code and path may be printed. */
+const FILE_ERRORS = new Set(["ENOENT", "EACCES", "EISDIR", "ENOTDIR", "EROFS", "ENOSPC", "EEXIST"]);
+
+/**
+ * What a failure prints: a refusal's sentence; a known file-system error's code and path only; for
+ * anything else (a crypto error's text may describe the key) "packing failed".
+ */
+export function failure(error: unknown): string {
+  if (error instanceof PackError) {
+    return error.message;
+  }
+  if (typeof error === "object" && error !== null) {
+    const { code, path: at } = error as { code?: unknown; path?: unknown };
+    if (typeof code === "string" && FILE_ERRORS.has(code)) {
+      return typeof at === "string" ? `${code} ${at}` : code;
+    }
+  }
+  return "packing failed";
 }
 
 if (import.meta.main) {
@@ -251,12 +282,7 @@ if (import.meta.main) {
     console.log(`  id      ${id}`);
     console.log(`  version ${version}`);
   } catch (error) {
-    // A refusal's sentence, or a file system error's (a path); never anything of the key.
-    const io =
-      error instanceof Error && "code" in error && String(error.code).startsWith("E")
-        ? error.message
-        : "packing failed";
-    console.error(`pack:web-extension: ${error instanceof PackError ? error.message : io}`);
+    console.error(`pack:web-extension: ${failure(error)}`);
     process.exit(1);
   }
 }

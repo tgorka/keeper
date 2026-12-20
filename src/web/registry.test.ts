@@ -3,7 +3,7 @@ import type { ModulesVm } from "@/lib/core/gen/operations";
 import type { RegistryViewVm } from "@/lib/ipc/gen/RegistryViewVm";
 import type { ShellRegistryVm } from "@/lib/ipc/gen/ShellRegistryVm";
 import SHELL_REGISTRY_SNAPSHOT from "../../catalogue/shell-registry.json";
-import { showsAgentPanels, webViews } from "./registry";
+import { parseModules, parseVersion, showsAgentPanels, webViews } from "./registry";
 
 function view(id: string, module: string, web: boolean, component: string | null = id) {
   return {
@@ -75,5 +75,28 @@ describe("showsAgentPanels", () => {
     expect(showsAgentPanels(registry([], ["note", "a2ui"]))).toBe(true);
     expect(showsAgentPanels(registry([], ["note"]))).toBe(false);
     expect(showsAgentPanels(SHELL_REGISTRY_SNAPSHOT as ShellRegistryVm)).toBe(true);
+  });
+});
+
+describe("parseModules and parseVersion", () => {
+  it("read the answers' shapes and refuse any other", () => {
+    expect(parseModules(MODULES)).toEqual(MODULES);
+    expect(parseModules({ modules: [] })).toEqual({ modules: [] });
+    for (const bad of [
+      null,
+      [],
+      { modules: null },
+      { modules: {} },
+      { modules: [null] },
+      { modules: [{ id: 1, state: "ready" }] },
+      { modules: [{ id: "graph" }] },
+    ]) {
+      expect(parseModules(bad), JSON.stringify(bad)).toBeNull();
+    }
+    const version = { version: "0.13.1", build: "b", snapshot_digest: "d" };
+    expect(parseVersion(version)).toEqual(version);
+    expect(parseVersion({ ...version, version: { text: "x" } })).toBeNull();
+    expect(parseVersion({ version: "0.13.1" })).toBeNull();
+    expect(parseVersion("0.13.1")).toBeNull();
   });
 });
