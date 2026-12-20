@@ -701,6 +701,31 @@ fn open_a2ui(
     Ok(())
 }
 
+/// How keeperd was started, and what it owns: whether `daemon.mode` must say
+/// `daemon` (a start by hand; the service manager's unit *is* daemon mode,
+/// story E03 S1), and its own `Hq` (story E05 S1; a test's keeperd may have
+/// none).
+struct Owned {
+    require_mode: bool,
+    hq: Option<DaemonHq>,
+}
+
+impl Owned {
+    fn daemon_mode(hq: Option<DaemonHq>) -> Self {
+        Self {
+            require_mode: true,
+            hq,
+        }
+    }
+
+    fn service(hq: Option<DaemonHq>) -> Self {
+        Self {
+            require_mode: false,
+            hq,
+        }
+    }
+}
+
 /// `keeperd`, running.
 pub struct Headless {
     server: Server,
@@ -758,8 +783,7 @@ impl Headless {
             installed_starter(),
             START_WITHIN,
             Manifests::this_install(),
-            true,
-            hq,
+            Owned::daemon_mode(hq),
         )
     }
 
@@ -772,7 +796,15 @@ impl Headless {
         limits: Limits,
         starter: Option<ShellStarter>,
     ) -> Result<Self, HeadlessError> {
-        Self::start_inner(lock, build, limits, starter, START_WITHIN, None, true, None)
+        Self::start_inner(
+            lock,
+            build,
+            limits,
+            starter,
+            START_WITHIN,
+            None,
+            Owned::daemon_mode(None),
+        )
     }
 
     /// [`Self::start_with`] over `hq` (a test's `Hq`), with no starter.
@@ -788,8 +820,7 @@ impl Headless {
             None,
             START_WITHIN,
             None,
-            true,
-            Some(hq),
+            Owned::daemon_mode(Some(hq)),
         )
     }
 
@@ -809,8 +840,7 @@ impl Headless {
             starter,
             within,
             None,
-            true,
-            None,
+            Owned::daemon_mode(None),
         )
     }
 
@@ -830,8 +860,7 @@ impl Headless {
             None,
             START_WITHIN,
             manifests,
-            true,
-            None,
+            Owned::daemon_mode(None),
         )
     }
 
@@ -866,8 +895,7 @@ impl Headless {
             starter,
             START_WITHIN,
             Manifests::this_install(),
-            false,
-            hq,
+            Owned::service(hq),
         )
     }
 
@@ -878,9 +906,9 @@ impl Headless {
         starter: Option<ShellStarter>,
         start_within: Duration,
         manifests: Option<Manifests>,
-        require_mode: bool,
-        hq: Option<DaemonHq>,
+        owned: Owned,
     ) -> Result<Self, HeadlessError> {
+        let Owned { require_mode, hq } = owned;
         let data_dir = lock.data_dir().to_path_buf();
         // A refused start creates nothing and leaves the one-time migration
         // to the first start in daemon mode or the first `--service` start

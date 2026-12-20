@@ -743,6 +743,30 @@ fn the_layers_read_a_wal_keeper_db_the_window_holds_open() {
     drop(app);
 }
 
+/// The security review: `keeper.db` opened `NOFOLLOW` — a symbolic link in
+/// its place (a same-user process pointing keeperd at another database) is
+/// refused, never read.
+#[test]
+fn a_symlinked_keeper_db_is_refused() {
+    let elsewhere = private_dir();
+    keeper_db(
+        elsewhere.path(),
+        &[("agents.server_url", "https://elsewhere.example")],
+    );
+    let dir = private_dir();
+    std::os::unix::fs::symlink(
+        elsewhere.path().join("keeper.db"),
+        dir.path().join("keeper.db"),
+    )
+    .unwrap();
+    let read = layers(dir.path(), None, "test-host");
+    assert!(
+        read.is_err(),
+        "a linked keeper.db is not read: {:?}",
+        read.map(|l| l.overrides.len())
+    );
+}
+
 /// Exactly the keys the `Hq` reads, by their registry names.
 #[test]
 fn the_overridden_keys_are_the_ones_the_hq_reads() {

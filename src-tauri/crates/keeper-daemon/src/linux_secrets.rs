@@ -67,6 +67,44 @@ trait Store {
     }
     fn set(&self, key: &str, value: &str) -> Result<(), String>;
     fn delete(&self, key: &str) -> Result<(), String>;
+    /// The generation `key`'s copy here was written at ([`next_generation`]),
+    /// read with no prompt; `None` for a copy an older keeper wrote, none
+    /// at all, or one that cannot be read.
+    fn generation(&self, _key: &str) -> Option<u64> {
+        None
+    }
+    /// Stamp `key`'s copy here with `generation`.
+    fn set_generation(&self, _key: &str, _generation: u64) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// The item attribute (Secret Service) and the key suffix (keyutils) a
+/// copy's generation is kept under. Neither changes what an older keeper
+/// reads: it searches by the other attributes, and reads the key itself.
+const GENERATION: &str = "keeper_generation";
+
+/// A new write's generation: the wall clock in milliseconds, and always past
+/// the last one this process gave. Two processes on one device share the
+/// clock, so the later write of keeperd or the window has the higher one
+/// (security review of E05 S1: a stale copy in a session keyring another
+/// process cannot see never wins over a newer one).
+fn next_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        });
+    let mut last = LAST.load(Ordering::Relaxed);
+    loop {
+        let next = now.max(last.saturating_add(1));
+        match LAST.compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(seen) => last = seen,
+        }
+    }
 }
 
 /// How long keeper waits on the desktop's unlock prompt (a locked login
@@ -166,6 +204,30 @@ impl Store for SecretServiceStore {
             .map_err(worded)
     }
 
+    fn generation(&self, key: &str) -> Option<u64> {
+        let ss = self.connect().ok()?;
+        let found = ss.search_items(self.attributes(key)).ok()?;
+        let item = found.unlocked.first().or_else(|| found.locked.first())?;
+        // An item's attributes read with no unlock.
+        item.get_attributes()
+            .ok()?
+            .get(GENERATION)
+            .and_then(|stamp| stamp.parse().ok())
+    }
+
+    fn set_generation(&self, key: &str, generation: u64) -> Result<(), String> {
+        let worded = |error: dbus_secret_service::Error| format!("could not stamp secret: {error}");
+        let ss = self.connect().map_err(worded)?;
+        let found = ss.search_items(self.attributes(key)).map_err(worded)?;
+        let stamp = generation.to_string();
+        let mut attributes = self.attributes(key);
+        attributes.insert(GENERATION, &stamp);
+        for item in found.unlocked.iter().chain(found.locked.iter()) {
+            item.set_attributes(attributes.clone()).map_err(worded)?;
+        }
+        Ok(())
+    }
+
     fn delete(&self, key: &str) -> Result<(), String> {
         let worded =
             |error: dbus_secret_service::Error| format!("could not delete secret: {error}");
@@ -217,7 +279,27 @@ impl KeyutilsStore {
     }
 }
 
+/// The keyutils key a copy's generation is kept under.
+fn generation_key(key: &str) -> String {
+    format!("{key}#{GENERATION}")
+}
+
 impl Store for KeyutilsStore {
+    fn generation(&self, key: &str) -> Option<u64> {
+        self.entry(&generation_key(key))
+            .ok()?
+            .get_password()
+            .ok()?
+            .parse()
+            .ok()
+    }
+
+    fn set_generation(&self, key: &str, generation: u64) -> Result<(), String> {
+        self.entry(&generation_key(key))?
+            .set_password(&generation.to_string())
+            .map_err(|error| format!("could not stamp secret: {error}"))
+    }
+
     fn get(&self, key: &str) -> Result<Option<String>, String> {
         match self.entry(key)?.get_password() {
             Ok(secret) => Ok(Some(secret)),
@@ -234,9 +316,14 @@ impl Store for KeyutilsStore {
 
     fn delete(&self, key: &str) -> Result<(), String> {
         match self.entry(key)?.delete_credential() {
-            Ok(()) | Err(Error::NoEntry) => Ok(()),
-            Err(error) => Err(format!("could not delete secret: {error}")),
+            Ok(()) | Err(Error::NoEntry) => {}
+            Err(error) => return Err(format!("could not delete secret: {error}")),
         }
+        // The copy is gone; a stamp left behind would only mislead a read.
+        if let Ok(stamp) = self.entry(&generation_key(key)) {
+            let _ = stamp.delete_credential();
+        }
+        Ok(())
     }
 }
 
@@ -396,6 +483,12 @@ pub fn delete(key: &str) -> Result<(), String> {
 ///
 /// `quiet` ([`get_quiet`]): the primary is read without a prompt, and a
 /// keyutils copy is answered as it is, not moved.
+///
+/// Generations (E05 S1 security review): a keyutils copy wins only when it
+/// is [`newer`] than the Secret Service's. A Secret Service copy stamped at
+/// a later generation, or stamped while the keyutils copy is not, answers,
+/// and the keyutils copy is cleared; two unstamped copies keep the rule
+/// above (an older keeper wrote both).
 fn read(
     primary: &dyn Store,
     legacy: Option<&dyn Store>,
@@ -420,10 +513,28 @@ fn read(
             return primary_get(key);
         }
     };
+    let stamped = legacy.generation(key);
+    if !newer(stamped, primary.generation(key)) {
+        // The Secret Service holds a newer copy, stamped by keeperd or the
+        // window: the keyutils copy is stale (another session's keyring kept
+        // it) and never answers, nor overwrites it. Cleared, except quietly.
+        let answer = primary_get(key)?;
+        if answer.is_some() && !quiet {
+            if let Err(error) = legacy.delete(key) {
+                tracing::warn!(%error, "secrets: a stale copy stays in the session keyring");
+            }
+        }
+        if answer.is_some() {
+            return Ok(answer);
+        }
+    }
     if quiet {
         return Ok(Some(secret));
     }
-    match primary.set(key, &secret) {
+    match primary
+        .set(key, &secret)
+        .and_then(|()| primary.set_generation(key, stamped.unwrap_or_else(next_generation)))
+    {
         Ok(()) => {
             if let Err(error) = legacy.delete(key) {
                 tracing::warn!(%error, "secrets: moved a secret to the Secret Service; the same copy stays in the session keyring");
@@ -438,6 +549,20 @@ fn read(
         }
     }
     Ok(Some(secret))
+}
+
+/// Whether a keyutils copy stamped `legacy` is newer than a Secret Service
+/// copy stamped `primary`: when the Secret Service's is unstamped (an older
+/// keeper's, or written before stamps), or both are stamped and the keyutils
+/// one is later. An unstamped keyutils copy beside a stamped Secret Service
+/// copy is older: every stamped write cleared the keyutils copy it could
+/// see, so one that survives sat in a keyring that write could not see.
+fn newer(legacy: Option<u64>, primary: Option<u64>) -> bool {
+    match (legacy, primary) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(legacy), Some(primary)) => legacy > primary,
+    }
 }
 
 /// The write rule. The primary, then no older keyutils copy left to win over
@@ -461,15 +586,22 @@ fn write(
         }
         return primary.set(key, value);
     };
+    let generation = next_generation();
     if let Err(error) = primary.set(key, value) {
         if lasting.is_some() {
             return Err(error);
         }
         legacy.set(key, value).map_err(|_| error.clone())?;
+        if let Err(stamp) = legacy.set_generation(key, generation) {
+            tracing::warn!(error = %stamp, "secrets: a secret kept in the session keyring carries no generation");
+        }
         tracing::warn!(%error, "secrets: the Secret Service did not take a secret; kept in the session keyring until it does");
         return Ok(());
     }
-    clear_older_copy(legacy, key, Some(value))
+    if let Err(error) = primary.set_generation(key, generation) {
+        tracing::warn!(%error, "secrets: a secret in the Secret Service carries no generation");
+    }
+    clear_older_copy(legacy, key, Some((value, generation)))
 }
 
 /// After the Secret Service took a write (`value`) or a delete (`None`):
@@ -481,7 +613,11 @@ fn write(
 /// blocked, as Docker's default seccomp profile does) holds nothing that
 /// could win a read — [`read`] falls through to the primary when keyutils
 /// errs — so its outage is not this write's failure.
-fn clear_older_copy(legacy: &dyn Store, key: &str, value: Option<&str>) -> Result<(), String> {
+fn clear_older_copy(
+    legacy: &dyn Store,
+    key: &str,
+    value: Option<(&str, u64)>,
+) -> Result<(), String> {
     let Err(error) = legacy.delete(key) else {
         return Ok(());
     };
@@ -493,13 +629,16 @@ fn clear_older_copy(legacy: &dyn Store, key: &str, value: Option<&str>) -> Resul
             return Ok(());
         }
     }
-    let Some(value) = value else {
+    let Some((value, generation)) = value else {
         return Err(error);
     };
     tracing::warn!(%error, "secrets: an older copy could not be cleared from the session keyring; overwriting it");
-    legacy.set(key, value).map_err(|_| {
-        format!("could not store secret: an older copy stays in the session keyring ({error})")
-    })
+    legacy
+        .set(key, value)
+        .and_then(|()| legacy.set_generation(key, generation))
+        .map_err(|_| {
+            format!("could not store secret: an older copy stays in the session keyring ({error})")
+        })
 }
 
 /// The delete rule: both stores, or an error — a legacy copy that survives a
@@ -521,6 +660,7 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         held: Mutex<HashMap<String, String>>,
+        gens: Mutex<HashMap<String, u64>>,
         refuse_reads: bool,
         refuse_writes: bool,
         refuse_deletes: bool,
@@ -534,6 +674,17 @@ mod tests {
                 .expect("lock")
                 .insert(key.to_owned(), value.to_owned());
             fake
+        }
+        fn stamped(key: &str, value: &str, generation: u64) -> Self {
+            let fake = Self::holding(key, value);
+            fake.gens
+                .lock()
+                .expect("lock")
+                .insert(key.to_owned(), generation);
+            fake
+        }
+        fn gen(&self, key: &str) -> Option<u64> {
+            self.gens.lock().expect("lock").get(key).copied()
         }
         fn has(&self, key: &str) -> bool {
             self.held.lock().expect("lock").contains_key(key)
@@ -565,6 +716,23 @@ mod tests {
                 return Err("refused".to_owned());
             }
             self.held.lock().expect("lock").remove(key);
+            self.gens.lock().expect("lock").remove(key);
+            Ok(())
+        }
+        fn generation(&self, key: &str) -> Option<u64> {
+            if self.refuse_reads {
+                return None;
+            }
+            self.gen(key)
+        }
+        fn set_generation(&self, key: &str, generation: u64) -> Result<(), String> {
+            if self.refuse_writes {
+                return Err("refused".to_owned());
+            }
+            self.gens
+                .lock()
+                .expect("lock")
+                .insert(key.to_owned(), generation);
             Ok(())
         }
     }
@@ -995,5 +1163,82 @@ mod tests {
             read(&ss, Some(&keyutils), "token", false),
             Ok(Some("fresh".to_owned()))
         );
+    }
+
+    /// E05 S1 security re-check (keeperd under systemd, whose session
+    /// keyring is not the login session's): the window in the login session
+    /// kept T1 in its keyutils; keeperd then rotated to T2 into the Secret
+    /// Service. Back in embedded mode the window's read answers T2, clears
+    /// its stale T1, and never writes T1 over T2.
+    #[test]
+    fn a_stale_keyutils_copy_never_overrides_a_newer_rotation() {
+        let login_keyring = Fake::stamped("token", "T1", next_generation());
+        let ss = Fake::default();
+        let keeperds_keyring = Fake::default();
+        write(&ss, Some(&keeperds_keyring), "token", "T2").expect("keeperd rotates");
+        assert_eq!(
+            read(&ss, Some(&login_keyring), "token", true),
+            Ok(Some("T2".to_owned())),
+            "quietly too"
+        );
+        assert!(login_keyring.has("token"), "a quiet read clears nothing");
+        assert_eq!(
+            read(&ss, Some(&login_keyring), "token", false),
+            Ok(Some("T2".to_owned()))
+        );
+        assert_eq!(
+            ss.value("token").as_deref(),
+            Some("T2"),
+            "never overwritten"
+        );
+        assert!(!login_keyring.has("token"), "the stale copy is cleared");
+        assert_eq!(login_keyring.gen("token"), None);
+    }
+
+    /// An older keeper's keyutils copy (no stamp) beside a stamped Secret
+    /// Service copy is the stale one.
+    #[test]
+    fn an_unstamped_keyutils_copy_beside_a_stamped_one_is_stale() {
+        let ss = Fake::stamped("token", "T2", 200);
+        let keyutils = Fake::holding("token", "T1");
+        assert_eq!(
+            read(&ss, Some(&keyutils), "token", false),
+            Ok(Some("T2".to_owned()))
+        );
+        assert_eq!(ss.value("token").as_deref(), Some("T2"));
+    }
+
+    /// A keyutils copy stamped later than the Secret Service's (written while
+    /// the Secret Service would not take it) still wins, and moves over with
+    /// its own generation.
+    #[test]
+    fn a_newer_keyutils_copy_wins_and_moves_with_its_generation() {
+        let ss = Fake::stamped("token", "T1", 100);
+        let keyutils = Fake::stamped("token", "T2", 300);
+        assert_eq!(
+            read(&ss, Some(&keyutils), "token", false),
+            Ok(Some("T2".to_owned()))
+        );
+        assert_eq!(ss.value("token").as_deref(), Some("T2"));
+        assert_eq!(ss.gen("token"), Some(300));
+        assert!(!keyutils.has("token"));
+    }
+
+    /// Every write is stamped where it lands, later than the one before: a
+    /// write the Secret Service refused is stamped in keyutils, and the next
+    /// one the Secret Service takes is stamped past it.
+    #[test]
+    fn writes_are_stamped_where_they_land() {
+        let refusing = Fake {
+            refuse_writes: true,
+            ..Fake::default()
+        };
+        let keyutils = Fake::default();
+        write(&refusing, Some(&keyutils), "token", "T1").expect("kept in keyutils");
+        let first = keyutils.gen("token").expect("stamped");
+        let ss = Fake::default();
+        let later = Fake::default();
+        write(&ss, Some(&later), "token", "T2").expect("written");
+        assert!(ss.gen("token").expect("stamped") > first);
     }
 }

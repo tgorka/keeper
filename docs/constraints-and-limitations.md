@@ -638,6 +638,15 @@ no framework outside its pinned allowlist, each entry naming its crate):
   asked again quietly, from 5 s doubling to 60 s. The check runs on a thread of its own, so a stop
   returns at once and the runtime never waits on a prompt; the start and the stop are serialised,
   and no start runs after the stop.
+- Each write is stamped with a generation (the wall clock in milliseconds, past the process's last):
+  an item attribute `keeper_generation` in the Secret Service, a `<key>#keeper_generation` key in
+  keyutils. A keyutils copy wins a read only when it is newer than the Secret Service's; an older or
+  unstamped one beside a stamped Secret Service copy is stale (it sat in a session keyring the later
+  write could not see, such as the login session's while keeperd ran under systemd) and is cleared,
+  never moved over the newer copy. Two unstamped copies keep the old rule. An older keeper reads the
+  items as before: the stamp is an extra attribute and an extra key. `deploy/linux/keeperd.service`
+  sets `KeyringMode=inherit`, so keeperd and the window it starts share the service manager's
+  session keyring.
 - A debug build alone takes `KEEPER_TEST_SECRETS=<file>` (`#[cfg(debug_assertions)]`, as
   `KEEPER_TEST_DUMPABLE` and `KEEPER_SHELL_BIN`): a JSON object of keys to values read as the
   whole store, so `keeperd`'s process tests hold a paired credential with no desktop keyring; a
