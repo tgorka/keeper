@@ -39,7 +39,10 @@ use tokio::task::JoinSet;
 
 pub use dispatch::{Dispatch, Launcher, Stream};
 pub use keeper_runtime::WireDispatcher;
-pub use switch::{debug_override, follow_switch, follow_switch_daemon, DEBUG_ON_VAR, SWITCH_POLL};
+pub use switch::{
+    debug_override, follow_switch, follow_switch_daemon, follow_switch_daemon_on, DEBUG_ON_VAR,
+    SWITCH_POLL,
+};
 
 /// Every number of the envelope (MA/AD-3 *Limits*, *Streamed answers*,
 /// *Deadlines*). The composition root passes [`Limits::default`].

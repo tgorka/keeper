@@ -1290,3 +1290,34 @@ pub(crate) fn upsert(surface_id: &str) -> Value {
     input["surface_id"] = Value::from(surface_id);
     input
 }
+
+/// E03 S1's idle-wake budget (coordinator, 2026-12-19): keeperd does not
+/// poll `wire/state.db`. A write through its own store (Settings over the
+/// pair) flips the socket within a fraction of the slow fallback, both ways.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settings_write_flips_the_switch_without_polling() {
+    if keeper_wire::debug_override() {
+        return;
+    }
+    let (_dir, headless) = start(&[]);
+    let switch_on = Duration::from_secs(1);
+    assert!(switch_on < crate::headless::SWITCH_FALLBACK);
+    assert!(!headless.serves_catalogue());
+    headless
+        .store()
+        .set("wire.enabled", "1")
+        .expect("switch on");
+    assert!(
+        eventually(switch_on, || headless.serves_catalogue()).await,
+        "the write woke the switch"
+    );
+    headless
+        .store()
+        .set("wire.enabled", "0")
+        .expect("switch off");
+    assert!(
+        eventually(switch_on, || !headless.serves_catalogue()).await,
+        "the write woke the switch"
+    );
+    let _ = headless.stop().await;
+}

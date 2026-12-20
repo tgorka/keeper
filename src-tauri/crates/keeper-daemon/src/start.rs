@@ -108,6 +108,9 @@ impl ShellStarter {
         command
             .args(&self.args)
             .env(SHELL_FD_VAR, fd.to_string())
+            // keeperd's own readiness channel when a systemd unit runs it
+            // (`Type=notify`, E03 S1): the window never speaks for keeperd.
+            .env_remove("NOTIFY_SOCKET")
             .kill_on_drop(false);
         command.preserved_fds(vec![theirs]);
         let child = command.spawn()?;

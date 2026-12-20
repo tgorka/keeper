@@ -48,6 +48,9 @@ pub const A2UI_DB: &str = "a2ui/a2ui.db";
 /// then exits).
 pub const START_WITHIN: Duration = Duration::from_secs(30);
 
+/// How often `keeperd` reads its switch when nothing signalled a change.
+pub const SWITCH_FALLBACK: Duration = Duration::from_secs(5);
+
 pub use crate::start::ShellStarter;
 
 /// A shell-hosted module's catalogue, from its `-api` crate: what its proxy
@@ -527,11 +530,16 @@ impl Headless {
         )
         .map_err(HeadlessError::Serve)?;
         let on_store = Arc::clone(&store);
-        let follow = tokio::spawn(keeper_wire::follow_switch_daemon(
+        // Woken by the store's own writes (Settings over the pair, the
+        // window's mirror), with a slow fallback: an idle keeperd does not
+        // poll `wire/state.db` (E03 S1's idle-wake budget).
+        let follow = tokio::spawn(keeper_wire::follow_switch_daemon_on(
             server.switch(),
             move || on_store.switched_on(),
             move || Ok(Arc::clone(&catalogue)),
             watching,
+            store.changes(),
+            SWITCH_FALLBACK,
         ));
         let on = server.switch().serves_catalogue();
         tracing::info!(
@@ -588,6 +596,13 @@ impl Headless {
     #[must_use]
     pub fn store(&self) -> &Arc<StateStore> {
         &self.store
+    }
+
+    /// Whether the socket serves the catalogue now (the wire is on), else
+    /// the launcher alone.
+    #[must_use]
+    pub fn serves_catalogue(&self) -> bool {
+        self.server.switch().serves_catalogue()
     }
 
     /// The socket's path.

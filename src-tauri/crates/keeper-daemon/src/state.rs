@@ -78,6 +78,9 @@ impl std::error::Error for StateError {}
 pub struct StateStore {
     path: PathBuf,
     conn: Mutex<Connection>,
+    /// Bumped after every write this store makes: what `keeperd`'s switch
+    /// follower wakes on instead of polling the file.
+    changes: tokio::sync::watch::Sender<u64>,
 }
 
 impl StateStore {
@@ -141,9 +144,20 @@ impl StateStore {
         let this = Self {
             conn: Mutex::new(conn),
             path,
+            changes: tokio::sync::watch::Sender::new(0),
         };
         this.migrate(data_dir)?;
         Ok(this)
+    }
+
+    /// A receiver that sees a change after each write of this store.
+    #[must_use]
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    fn changed(&self) {
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
@@ -220,10 +234,13 @@ impl StateStore {
 
     /// Remove `key`.
     pub fn remove(&self, key: &str) -> Result<(), StateError> {
-        self.lock()
+        let removed = self
+            .lock()
             .execute("DELETE FROM settings WHERE key = ?1", [key])
             .map(|_| ())
-            .map_err(|error| self.sqlite(error))
+            .map_err(|error| self.sqlite(error));
+        self.changed();
+        removed
     }
 
     /// The A2UI sync settings (`a2ui.sync_target`, `a2ui.sync_actions`), as
@@ -267,7 +284,10 @@ impl StateStore {
             )
             .map_err(|error| self.sqlite(error))?;
         }
-        tx.commit().map_err(|error| self.sqlite(error))
+        tx.commit().map_err(|error| self.sqlite(error))?;
+        drop(conn);
+        self.changed();
+        Ok(())
     }
 
     /// `key`'s value, a failed read logged and read as absent (the closed
