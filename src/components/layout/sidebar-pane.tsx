@@ -161,8 +161,10 @@ function viewsOf(registry: ShellRegistryVm | null, capabilities: CapabilitiesSta
   return presentViews(registry, capabilities).map((view) => ({
     label: view.title,
     icon: iconFor(view.icon),
-    // The registry's view ids are the `app` module's `PrimaryView` enum, from
-    // which the frontend's union is generated (124.1).
+    // The registry's view ids are mostly the `app` module's `PrimaryView` enum,
+    // from which the frontend's union is generated (124.1); another module may
+    // contribute a view of its own (the graph module's `journey`, E02-REQ-48),
+    // whose id the shell routes the same way through `VIEWS`.
     view: view.id as PrimaryView,
   }));
 }

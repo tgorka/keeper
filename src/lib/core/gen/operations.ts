@@ -4,7 +4,7 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "a0f0143a992d3a55f4de0eb3bc0edae2882489efb65acb5b4a495f60ce4f3f74";
+export const CATALOGUE_DIGEST = "ddeaf9698974699b4b38a778ccbc7ed5a426c1a6f9de29a50d8bea356498f801";
 
 export type { A2uiBatchVm };
 
@@ -1466,9 +1466,19 @@ export type GraphRiverInput = {
    */
   min_priority?: GraphRiverPriority;
   /**
+   * A display mode for every stone, over its stored view (Chart's zoom
+   * stops, E02-REQ-19).
+   */
+  mode?: GraphStoneMode | null;
+  /**
    * Journey's page, from 0.
    */
   page?: number;
+  /**
+   * Journey's child stones per page: 1 to 5, the landscape's right-bank
+   * slots (E02-REQ-47); 4 when absent.
+   */
+  page_size?: number | null;
   /**
    * Rows per stone: 1 to `graphRiverMaxRows`.
    */

@@ -22,9 +22,11 @@
 //! the person (`crate::core_ipc`, KD/AD-2). At each switch-on the socket's task
 //! recomposes the same list with the domains' modules (`graph` among them)
 //! and that runtime becomes the live one for the shell and the socket alike;
-//! those modules add nothing to the interface (F15). So the registry is the
-//! desktop's on macOS and Linux — `catalogue/shell-registry.json` — and a
-//! phone's lacks the `a2ui` kind
+//! of those, only `graph` adds to the interface: its River view (`journey`,
+//! E02-REQ-48). So the registry is the desktop's on macOS and Linux —
+//! `catalogue/shell-registry.json`, keeper-cli's list with `a2ui` — without
+//! the views of modules the start list lacks (`graph`'s River view until a
+//! switch-on), and a phone's lacks the `a2ui` kind too
 //! (iOS and Android link no A2UI crate). The start check refuses a
 //! contributed action that takes one of `palette_actions()`' ids; a refusal
 //! stops keeper.
@@ -176,18 +178,38 @@ mod tests {
             a2ui: Some(crate::a2ui_store::slot()),
         })
         .expect("the app's own list starts");
-        #[cfg_attr(
-            any(target_os = "macos", target_os = "linux"),
-            allow(unused_mut, reason = "only a phone drops the a2ui kind")
-        )]
-        let mut committed: ShellRegistryVm =
+        let committed: ShellRegistryVm =
             serde_json::from_str(include_str!("../../../../catalogue/shell-registry.json"))
                 .expect("catalogue/shell-registry.json");
-        // A phone links no A2UI crate: its registry is the desktop's without
-        // the a2ui module's kind (review (Neon) minor 5).
+        // The start list: `app` and `files`, and on macOS and Linux `a2ui`. A
+        // phone links no A2UI crate (review (Neon) minor 5); no start list
+        // holds `graph`, whose River view joins at a switch-on (E02-REQ-48).
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let listed: &[&str] = &["a2ui", "app", "files"];
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        committed.panel_kinds.retain(|kind| kind.module != "a2ui");
-        assert_eq!(core.runtime().shell_registry(), committed);
+        let listed: &[&str] = &["app", "files"];
+        assert_eq!(
+            core.runtime().shell_registry(),
+            restricted(committed, listed)
+        );
+    }
+
+    /// The committed snapshot as a composition of only `modules` answers it.
+    fn restricted(mut registry: ShellRegistryVm, modules: &[&str]) -> ShellRegistryVm {
+        let listed = |module: &String| modules.contains(&module.as_str());
+        registry.views.retain(|view| listed(&view.module));
+        registry.panel_kinds.retain(|kind| listed(&kind.module));
+        registry.slots.retain(|slot| listed(&slot.module));
+        for slot in &mut registry.slots {
+            slot.fills.retain(|fill| listed(&fill.module));
+        }
+        for category in &mut registry.categories {
+            category.sections.retain(|section| listed(&section.module));
+        }
+        registry
+            .categories
+            .retain(|category| listed(&category.module));
+        registry
     }
 
     /// E01-REQ-02: `app.version` answers the build id the shell's `build.rs`

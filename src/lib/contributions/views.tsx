@@ -9,6 +9,9 @@
  *
  * Explicit tables, not `React.lazy`: a lazy view suspends on its first render,
  * which would put a fallback frame where today's first frame is (NFR-E124-1).
+ * The one exception is the graph module's River view (`journey`): its code and
+ * art must stay out of every initial chunk (INV-15), so `journey-view.tsx`
+ * binds it through `React.lazy` with a one-sentence fallback.
  *
  * `src/test/contribution-bindings.test.ts` fails on a view the registry names
  * that this table does not bind, and on a binding no view names.
@@ -25,6 +28,7 @@ import { NotesPane } from "@/components/notes/notes-pane";
 import { RecordingsPane } from "@/components/recordings/recordings-pane";
 import { SessionsPane } from "@/components/sessions/sessions-pane";
 import { DrivesSyncPane } from "@/components/sync/drives-sync-panel";
+import { JourneyView } from "@/lib/contributions/journey-view";
 import { logFailure } from "@/lib/failure";
 
 /** View component id → its pane. */
@@ -38,6 +42,7 @@ export const VIEWS: Readonly<Record<string, ComponentType>> = {
   files: FilesPane,
   notes: NotesPane,
   graph: GraphPane,
+  journey: JourneyView,
   sessions: SessionsPane,
   settings: SettingsPane,
 };

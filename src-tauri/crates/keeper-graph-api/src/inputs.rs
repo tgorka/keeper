@@ -6,7 +6,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use crate::{GraphEditVm, GraphRiverLayout, GraphRiverPriority, RIVER_LIMITS};
+use crate::{GraphEditVm, GraphRiverLayout, GraphRiverPriority, GraphStoneMode, RIVER_LIMITS};
 
 /// The domain an operation addresses: the agents server's address and the
 /// database.
@@ -235,6 +235,10 @@ pub struct River {
     /// Journey's page, from 0.
     #[serde(default)]
     pub page: u32,
+    /// Journey's child stones per page: 1 to 5, the landscape's right-bank
+    /// slots (E02-REQ-47); 4 when absent.
+    #[serde(default)]
+    pub page_size: Option<u32>,
     /// Chart: collections drawn unfolded.
     #[serde(default)]
     #[schemars(extend("x-cli-flag" = "unfold"))]
@@ -248,6 +252,10 @@ pub struct River {
     /// A sort for every stone: `order`, `title`, `date` or a property key.
     #[serde(default)]
     pub sort: Option<String>,
+    /// A display mode for every stone, over its stored view (Chart's zoom
+    /// stops, E02-REQ-19).
+    #[serde(default)]
+    pub mode: Option<GraphStoneMode>,
 }
 
 /// `graph.view_node` (RJ/AD-3): the inspector's model of one node, from

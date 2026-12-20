@@ -636,6 +636,81 @@ async fn a_records_stone_lists_its_newest_rows() {
     assert_eq!(refused.code, ErrorCode::InvalidArgument);
 }
 
+// ── E02-REQ-47 ─────────────────────────────────────────────────────────
+
+/// E02-REQ-47: a Journey page holds the landscape's right-bank slots: five
+/// at the bridge (Journal's five years), four without a `page_size`, and a
+/// size past `JOURNEY_MAX_PAGE` (or zero) is refused.
+#[tokio::test(flavor = "current_thread")]
+async fn a_journey_page_holds_the_page_size_it_asks_for() {
+    let w = world();
+    let bridge = w.frame(json!({"focus": id(JOURNAL), "page_size": 5})).await;
+    let bank = &bridge.banks[0];
+    assert_eq!(bank.owner, id(JOURNAL));
+    assert_eq!((bank.total, bank.stones.len()), (5, 5));
+    assert_eq!(bank.hidden_nodes, 0);
+    let default = w.frame(json!({"focus": id(JOURNAL)})).await;
+    assert_eq!(default.banks[0].stones.len(), 4);
+    assert_eq!(default.banks[0].hidden_nodes, 1);
+    // The budget still bounds the page.
+    let tight = w
+        .frame(json!({"focus": id(JOURNAL), "page_size": 5, "budget": 4}))
+        .await;
+    assert_eq!(tight.banks[0].stones.len(), 2);
+    for size in [0, 6] {
+        let refused = w
+            .river(json!({"focus": id(JOURNAL), "page_size": size}))
+            .await
+            .expect_err("outside 1 to 5");
+        assert_eq!(refused.code, ErrorCode::InvalidArgument, "{size}");
+        assert_eq!(refused.reason, "/page_size", "{refused:?}");
+    }
+}
+
+/// E02-REQ-19: Chart's zoom stops set every stone's mode through the
+/// frame's `mode`: at the root, `names` reads rows on stones whose default
+/// is `title`, and `records` reads entry rows only.
+#[tokio::test(flavor = "current_thread")]
+async fn a_frame_mode_overrides_every_stones_view() {
+    let w = world();
+    let drive = w.frame(json!({"layout": "chart", "budget": 16})).await;
+    assert!(drive
+        .stones
+        .iter()
+        .all(|s| s.view.mode == GraphStoneMode::Title && s.rows.is_empty()));
+    let names = w
+        .frame(json!({"layout": "chart", "budget": 16, "mode": "names", "rows_per_stone": 2}))
+        .await;
+    assert!(names
+        .stones
+        .iter()
+        .all(|s| s.view.mode == GraphStoneMode::Names));
+    assert_eq!(row_titles(&names, NOTES), ["Work", "Journal"]);
+    assert!(!stone(&names, ROOT).rows.is_empty());
+    let records = w
+        .frame(json!({"layout": "chart", "budget": 16, "mode": "records", "rows_per_stone": 4}))
+        .await;
+    assert!(records
+        .stones
+        .iter()
+        .all(|s| s.view.mode == GraphStoneMode::Records));
+    let notes = row_titles(&records, NOTES);
+    assert_eq!(notes.len(), 4, "{notes:?}");
+    assert!(records
+        .stones
+        .iter()
+        .flat_map(|s| &s.rows)
+        .all(|r| r.node.kind != "Collection"));
+    // The root holds collections only: no entry rows.
+    assert!(stone(&records, ROOT).rows.is_empty());
+    // A Journey frame takes the override too.
+    let journey = w.frame(json!({"focus": id(NOTES), "mode": "title"})).await;
+    assert!(journey
+        .stones
+        .iter()
+        .all(|s| s.view.mode == GraphStoneMode::Title));
+}
+
 // ── E01-REQ-05 ─────────────────────────────────────────────────────────
 
 /// E01-REQ-05: Chart at 16 from the root, Notes and Agents unfolded: their

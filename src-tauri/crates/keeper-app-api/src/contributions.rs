@@ -330,6 +330,9 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
         PrimaryView::Files.id(),
         PrimaryView::Notes.id(),
         PrimaryView::Graph.id(),
+        // The graph module's River view (E02-REQ-48): not one of the app's
+        // `PrimaryView`s, placed after Graph when the graph module is present.
+        "journey",
         PrimaryView::Sessions.id(),
         PrimaryView::Settings.id(),
     ],
@@ -813,7 +816,8 @@ mod tests {
     #[test]
     fn contribution_counts_match_expected_totals() {
         assert_eq!(PrimaryView::ALL.len(), 13);
-        assert_eq!(CONTRIBUTIONS.view_order.len(), 13);
+        // The app's thirteen and the graph module's River view.
+        assert_eq!(CONTRIBUTIONS.view_order.len(), 14);
         assert_eq!(CONTRIBUTIONS.views.len(), 13);
         assert_eq!(SettingsCategoryId::ALL.len(), 10);
         assert_eq!(CONTRIBUTIONS.category_order.len(), 10);

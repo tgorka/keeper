@@ -22,6 +22,7 @@ import {
   Settings,
   Square,
   Stamp,
+  WavesHorizontal,
   Waypoints,
 } from "lucide-react";
 import { logFailure } from "@/lib/failure";
@@ -56,6 +57,9 @@ export const ICONS: Readonly<Record<string, LucideIcon>> = {
   "folder-tree": FolderTree,
   "notebook-pen": NotebookPen,
   waypoints: Waypoints,
+  // The graph module's River view (journey E02): the drive walked as a river.
+  // lucide's `waves` is an alias of this one; the map holds icons by their own name.
+  "waves-horizontal": WavesHorizontal,
   "flask-conical": FlaskConical,
   settings: Settings,
 };
