@@ -232,6 +232,7 @@ impl Host {
                 domains: Vec::new(),
                 writes,
                 surfaces,
+                web: false,
             }),
             clock: AtomicU64::new(1_000_000),
             open: Mutex::new(OpenProposals::default()),
@@ -241,6 +242,10 @@ impl Host {
 
     pub fn set_surfaces(&self, on: bool) {
         self.policy.lock().expect("policy").surfaces = on;
+    }
+
+    pub fn set_web(&self, on: bool) {
+        self.policy.lock().expect("policy").web = on;
     }
 
     pub fn advance(&self, ms: u64) {

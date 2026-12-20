@@ -27,7 +27,7 @@ use tokio::sync::watch;
 
 use crate::manifest::{Hosting, Owner, MODULES, STORES};
 use crate::proxy::ShellHosted;
-use crate::settings::{WireModule, LEDGER};
+use crate::settings::{Manifests, WireModule, LEDGER};
 use crate::shell::{window_unstarted, AttachError, ShellLink};
 use crate::state::{StateError, StateStore};
 use crate::store;
@@ -242,6 +242,7 @@ fn modules(
     data_dir: &Path,
     link: &ShellLink,
     local: &Arc<OnceLock<LocalDispatcher>>,
+    manifests: Option<Manifests>,
 ) -> Result<Vec<Arc<dyn Module>>, HeadlessError> {
     let mut modules: Vec<Arc<dyn Module>> = vec![
         keeper_runtime::app_module(),
@@ -249,6 +250,7 @@ fn modules(
             Arc::clone(store),
             data_dir.to_path_buf(),
             Arc::clone(local),
+            manifests,
         )),
     ];
     for (module, hosting) in MODULES {
@@ -286,16 +288,29 @@ impl Headless {
     /// refuse `embedded` again as it says, compose, bind `wire.sock` under
     /// [`keeper_runtime_api::Listener::Daemon`], follow the switch, and log
     /// `daemon.ready` and `daemon.stores`. Must run inside a tokio runtime.
+    /// A change of `wire.web` writes or removes this install's browser
+    /// host manifests ([`Manifests::this_install`]).
     pub fn start(lock: Arc<DataLock>, build: String) -> Result<Self, HeadlessError> {
-        Self::start_with(lock, build, Limits::default())
+        Self::start_with_manifests(lock, build, Limits::default(), Manifests::this_install())
     }
 
     /// [`Self::start`] with the envelope's `limits` (a test sets short
-    /// deadlines).
+    /// deadlines), touching no browser manifest.
     pub fn start_with(
         lock: Arc<DataLock>,
         build: String,
         limits: Limits,
+    ) -> Result<Self, HeadlessError> {
+        Self::start_with_manifests(lock, build, limits, None)
+    }
+
+    /// [`Self::start_with`], with `wire.web`'s manifests written to
+    /// `manifests` (`None` writes none).
+    pub fn start_with_manifests(
+        lock: Arc<DataLock>,
+        build: String,
+        limits: Limits,
+        manifests: Option<Manifests>,
     ) -> Result<Self, HeadlessError> {
         let data_dir = lock.data_dir().to_path_buf();
         // A refused start creates nothing and leaves the one-time migration
@@ -308,13 +323,21 @@ impl Headless {
         if store.daemon_mode() != DaemonMode::Daemon {
             return Err(HeadlessError::Embedded);
         }
+        // `wire.web` on: the manifests point at this install's host again
+        // (a moved bundle, an updated tarball); a failure never fails the
+        // start.
+        if let Some(manifests) = manifests.as_ref().filter(|_| store.web()) {
+            manifests.refresh();
+        }
         let link = ShellLink::new();
         let local_slot = Arc::new(OnceLock::new());
         let info = crate::info(build, Vec::new(), Vec::new());
         let version = info.version.clone();
-        let (runtime, local) =
-            Runtime::build(info, modules(&store, &data_dir, &link, &local_slot)?)
-                .map_err(HeadlessError::Start)?;
+        let (runtime, local) = Runtime::build(
+            info,
+            modules(&store, &data_dir, &link, &local_slot, manifests)?,
+        )
+        .map_err(HeadlessError::Start)?;
         let _ = local_slot.set(local.clone());
         let host: Arc<dyn WireHost> = Arc::new(DaemonHost::new(
             Arc::clone(&store),

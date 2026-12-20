@@ -583,6 +583,7 @@ impl WireHost for TestHost {
                 .collect(),
             writes: *self.writes.lock().expect("writes"),
             surfaces: false,
+            web: false,
         }
     }
     fn held(&self) -> Vec<DomainRef> {

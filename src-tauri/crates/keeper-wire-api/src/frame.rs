@@ -58,6 +58,10 @@ pub enum Door {
     #[default]
     Cli,
     Mcp,
+    // The browser door (KD/AD-6): what `keeper-web-host` sets on every
+    // frame it forwards. A plain comment, so the schema keeps one string
+    // enum.
+    Web,
 }
 
 impl Door {
@@ -66,6 +70,7 @@ impl Door {
         match value {
             "cli" => Some(Self::Cli),
             "mcp" => Some(Self::Mcp),
+            "web" => Some(Self::Web),
             _ => None,
         }
     }
