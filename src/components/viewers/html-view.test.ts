@@ -311,3 +311,44 @@ describe("hostile documents, as the built DOM holds them", () => {
     expect(values.some((v) => v.includes("url(data:image/png;base64,AAAA)"))).toBe(true);
   });
 });
+
+/** Security re-check L4, L6: what a kept link and an SVG value are, exactly. */
+describe("links and SVG values, read as the engine reads them", () => {
+  const href = (source: string) => built(source).querySelector("a")?.getAttribute("href") ?? null;
+
+  it.each([
+    ["user info before the host", '<a href="https://bank.example@evil.example/">x</a>'],
+    ["a password", '<a href="https://user:pw@example.org/">x</a>'],
+    ["https without slashes", '<a href="https:example.org/x">x</a>'],
+    ["an unparseable host", '<a href="https://exa mple.org/">x</a>'],
+  ])("drops a web link with %s", (_name, source) => {
+    expect(href(source)).toBeNull();
+  });
+
+  it("shows a web link as the URL parser makes it: punycode and encoded marks", () => {
+    expect(href('<a href="https://bücher.example/a b">x</a>')).toBe(
+      "https://xn--bcher-kva.example/a%20b",
+    );
+    // A right-to-left override in the path is percent-encoded, never shown as an override.
+    expect(href('<a href="https://example.org/&#x202E;fdp.exe">x</a>')).toBe(
+      "https://example.org/%E2%80%AEfdp.exe",
+    );
+  });
+
+  it("strips controls and bidirectional marks from mail and keeper links", () => {
+    expect(href('<a href="mailto:a&#x202E;moc.elpmaxe@b">x</a>')).toBe("mailto:amoc.elpmaxe@b");
+    // An interior C0 control and a right-to-left mark (`&#x85;` is not one: HTML reads it as "…").
+    expect(href('<a href="keeper://d/tgdrive/node/n&#x200F;1&#x07;x">x</a>')).toBe(
+      "keeper://d/tgdrive/node/n1x",
+    );
+  });
+
+  it("drops an SVG value that an escape or a comment would change", () => {
+    const svg = (attr: string) =>
+      built(`<svg><rect ${attr}/></svg>`).querySelector("rect")?.getAttribute("fill") ?? null;
+    expect(svg('fill="re\\64"')).toBeNull();
+    expect(svg('fill="red/**/"')).toBeNull();
+    expect(svg('fill="url(#a)/**/"')).toBeNull();
+    expect(svg('fill="red"')).toBe("red");
+  });
+});

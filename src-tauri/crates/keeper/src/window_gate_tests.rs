@@ -186,3 +186,55 @@ fn an_unlisted_operation_is_left_to_the_dispatch() {
     assert!(admit_spec("journey-0123456789abcdef", None).is_ok());
     assert!(admit_spec("main", None).is_ok());
 }
+
+/// Security re-check M2: every window but `main` invokes its own allowlist
+/// only — each listed command registered, none of a main-only family, the
+/// lists sorted and without repeats — and a label keeper does not build
+/// invokes nothing.
+#[test]
+fn every_window_but_main_invokes_only_its_allowlist() {
+    let all = registered();
+    let lists: [(&str, &[&str]); 4] = [
+        ("journey-0123456789abcdef", JOURNEY_COMMANDS),
+        ("print-a1b2", PRINT_COMMANDS),
+        ("voice", VOICE_COMMANDS),
+        ("quick-capture", CAPTURE_COMMANDS),
+    ];
+    for (label, list) in lists {
+        assert_eq!(allowlist(label), list, "{label}");
+        let mut sorted = list.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if label != "journey-0123456789abcdef" {
+            assert_eq!(sorted, list, "{label} is sorted and unique");
+        }
+        for name in list {
+            assert!(
+                all.iter().any(|n| n == name),
+                "{label}: {name} is registered"
+            );
+            assert!(!main_only(name), "{label}: {name}");
+            assert!(admits(label, name), "{label}: {name}");
+        }
+        for name in all.iter().filter(|n| !list.contains(&n.as_str())) {
+            assert!(!admits(label, name), "{label}: {name}");
+        }
+    }
+    assert!(VOICE_COMMANDS.is_empty());
+    assert_eq!(PRINT_COMMANDS, ["frontend_error_report", "sync_read_text"]);
+    assert_eq!(allowlist("quick-capture-3"), CAPTURE_COMMANDS);
+    for label in [
+        "",
+        "mainx",
+        "Main",
+        "settings",
+        "journey-xyz",
+        "voice-2",
+        "printer",
+    ] {
+        assert!(allowlist(label).is_empty(), "{label}");
+        for name in &all {
+            assert!(!admits(label, name), "{label}: {name}");
+        }
+    }
+}

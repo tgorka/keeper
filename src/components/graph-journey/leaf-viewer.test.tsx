@@ -21,7 +21,14 @@ import {
   riverLeafText,
   riverViewNode,
 } from "../../../dev/river-fixture";
-import { LeafViewer, leafFileName, NO_FILE_SENTENCE, UNREADABLE_SENTENCE } from "./leaf-viewer";
+import {
+  LeafViewer,
+  leafFileName,
+  linkAction,
+  NO_FILE_SENTENCE,
+  NOT_HERE_SENTENCE,
+  UNREADABLE_SENTENCE,
+} from "./leaf-viewer";
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
@@ -367,5 +374,70 @@ describe("links in a file", () => {
     expect(onKeeperLink).not.toHaveBeenCalled();
     expect(openExternal).not.toHaveBeenCalled();
     expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+});
+
+/** Security re-check: Retry only where asking again can succeed; nothing fetched for a format the
+ *  viewer cannot draw from the cache. */
+describe("what the viewer offers when it cannot show a file", () => {
+  it("offers no Retry for a refusal that is final", async () => {
+    vi.mocked(filesReadonlyText).mockRejectedValue({
+      code: "NOT_FOUND",
+      reason: "not_found",
+      message: "This file is no longer in the drive.",
+      retryable: false,
+    });
+    open("f-2026-0");
+    expect(await screen.findByText("This file is no longer in the drive.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  it("offers Retry for one that may pass", async () => {
+    vi.mocked(filesReadonlyGet).mockRejectedValue({
+      code: "Internal",
+      message: "The server did not answer.",
+      retriable: true,
+    });
+    open("f-2026-0");
+    expect(await screen.findByText("The server did not answer.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+  });
+
+  it("brings nothing to the device for a transcript, and says why", async () => {
+    const client = {
+      async call(operation: string, input: unknown) {
+        if (operation !== "graph.view_node") throw new Error(operation);
+        const answer = riverViewNode({ ...(input as ViewNode), node: "f-2026-0" });
+        return { ...answer, locator: { ...answer.locator, entry_id: "e-tr", format: null } };
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(client as unknown as CoreClient);
+    render(
+      <LeafViewer
+        domain={RIVER_DOMAIN}
+        node={{ ...rowNode("f-2026-0"), title: "standup.transcript.json" }}
+        path={year().path}
+        onClose={() => {}}
+        onJump={() => {}}
+      />,
+    );
+    expect(await screen.findByText(NOT_HERE_SENTENCE)).toBeInTheDocument();
+    expect(filesReadonlyGet).not.toHaveBeenCalled();
+    expect(filesReadonlyText).not.toHaveBeenCalled();
+  });
+
+  it("acts on a link's parsed address, never on credentials", () => {
+    expect(linkAction("https://bücher.example/a")).toEqual({
+      kind: "external",
+      url: "https://xn--bcher-kva.example/a",
+    });
+    expect(linkAction("https://bank.example@evil.example/")).toEqual({ kind: "none" });
+    expect(linkAction("javascript:alert(1)")).toEqual({ kind: "none" });
+    expect(linkAction("keeper://d/tgdrive/node/n1")).toEqual({
+      kind: "keeper",
+      link: "keeper://d/tgdrive/node/n1",
+    });
   });
 });

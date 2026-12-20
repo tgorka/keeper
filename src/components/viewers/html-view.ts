@@ -333,12 +333,14 @@ function plainCss(text: string): string {
 /**
  * An SVG presentation attribute's value, or `null` when it would fetch: a
  * `url(...)` is kept only as a reference into this document (`url(#grad)`,
- * which is how a gradient fills a shape); any other `url(`, `image-set(` or
- * escape is dropped with the attribute.
+ * which is how a gradient fills a shape); any other `url(`, `image-set(`,
+ * escape or comment is dropped with the attribute.
  */
 function safeSvgValue(value: string): string | null {
   const plain = plainCss(value);
-  if (plain !== value && /[\\]/.test(value)) {
+  // A value the CSS tokenizer would read differently (an escape, a comment) is dropped whole: what
+  // is checked below is then exactly what the engine reads.
+  if (plain !== value) {
     return null;
   }
   const calls = plain.match(/[\w-]+\s*\(/g) ?? [];
@@ -360,21 +362,55 @@ function safeSvgValue(value: string): string | null {
   return value;
 }
 
-/** A URL this app is willing to put in front of a reader as a link. Never a
- *  request: an anchor is not followed until somebody clicks it, and the app's
- *  own link handling decides what happens then. */
-function safeHref(value: string): string | null {
+/** A URL this app is willing to put in front of a reader as a link, or `null`.
+ *  Never a request: an anchor is not followed until somebody clicks it, and the
+ *  app's own link handling decides what happens then (the journey's leaf viewer
+ *  reads it again through this before it acts). */
+// The schemes a link keeps: the web, mail and keeper's own links. Anything else — `javascript:`,
+// `data:`, `vbscript:`, `file:`, a relative path that would navigate keeper's own window — loses
+// its `href` and keeps its text.
+export function safeHref(value: string): string | null {
   const href = urlParserForm(value);
   const scheme = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(href)?.[1]?.toLowerCase();
-  return scheme !== undefined && LINK_SCHEMES.has(scheme) ? href : null;
+  if (scheme === "http" || scheme === "https") {
+    // A web address is what the URL parser makes of it: an absolute `http(s)://` URL, no user name
+    // or password (`https://bank.example@evil.example/`), its host in punycode and every control
+    // or bidirectional mark percent-encoded — what a reader is shown is where it goes.
+    if (!/^https?:\/\//i.test(href)) return null;
+    let parsed: URL;
+    try {
+      parsed = new URL(href);
+    } catch {
+      return null;
+    }
+    if (parsed.username !== "" || parsed.password !== "") return null;
+    return parsed.href;
+  }
+  if (scheme === "mailto" || scheme === "keeper") return withoutHiddenMarks(href);
+  return null;
 }
 
-/**
- * The schemes a link keeps: the web, mail and keeper's own links. Anything
- * else — `javascript:`, `data:`, `vbscript:`, `file:`, a relative path that
- * would navigate keeper's own window — loses its `href` and keeps its text.
- */
-const LINK_SCHEMES: ReadonlySet<string> = new Set(["http", "https", "mailto", "keeper"]);
+/** Whether `point` is a C0 or C1 control, DEL, or a bidirectional mark or override. */
+function isHiddenMark(point: number): boolean {
+  return (
+    point <= 0x1f ||
+    (point >= 0x7f && point <= 0x9f) ||
+    point === 0x061c ||
+    point === 0x200e ||
+    point === 0x200f ||
+    (point >= 0x202a && point <= 0x202e) ||
+    (point >= 0x2066 && point <= 0x2069)
+  );
+}
+
+/** `text` without hidden marks ({@link isHiddenMark}): a `mailto:` or `keeper:` link shown as it acts. */
+function withoutHiddenMarks(text: string): string {
+  let out = "";
+  for (const char of text) {
+    if (!isHiddenMark(char.codePointAt(0) ?? 0)) out += char;
+  }
+  return out;
+}
 
 /**
  * `value` as the URL parser reads it: every ASCII tab and newline removed

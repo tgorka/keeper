@@ -161,23 +161,53 @@ pub(crate) fn placement(domain: &str, node: &str) -> (String, String) {
     (journey_label(&node_link), url)
 }
 
-/// Whether a journey window may navigate to `url` (security review H1): only
-/// to its own document, `journey.html`, at the app's own origin —
-/// `tauri://localhost` (macOS, Linux), `http(s)://tauri.localhost` (Windows,
-/// Android) or the dev server's origin (`dev`). A link a page holds, a PDF's
-/// link annotation or a refresh can never take the window anywhere else.
+/// Where keeper serves its own pages to a window it builds: `tauri://localhost`
+/// on macOS and Linux, `http://tauri.localhost` on Windows and Android (a
+/// journey window is built without `use_https_scheme`, so never `https`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AppOrigin {
+    /// `tauri://localhost`.
+    TauriScheme,
+    /// `http://tauri.localhost`.
+    HttpLocalhost,
+}
+
+/// This platform's [`AppOrigin`].
+pub(crate) const APP_ORIGIN: AppOrigin = if cfg!(any(windows, target_os = "android")) {
+    AppOrigin::HttpLocalhost
+} else {
+    AppOrigin::TauriScheme
+};
+
+/// Whether a journey window may navigate to `url` (security review H1, re-check
+/// M1): only to its own document, `journey.html`, at this platform's app
+/// origin ([`AppOrigin`]: no port, no user name or password), or at the dev
+/// server's origin when `dev` names one — which a release build never passes
+/// (`cfg!(dev)`). A link a page holds, a PDF's link annotation or a refresh
+/// can never take the window anywhere else.
 #[must_use]
-pub(crate) fn navigation_allowed(url: &url::Url, dev: Option<&url::Url>) -> bool {
-    if url.path() != format!("/{JOURNEY_DOCUMENT}") {
+pub(crate) fn navigation_allowed(
+    url: &url::Url,
+    origin: AppOrigin,
+    dev: Option<&url::Url>,
+) -> bool {
+    if url.path() != format!("/{JOURNEY_DOCUMENT}")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
         return false;
     }
-    match url.scheme() {
-        "tauri" => url.host_str() == Some("localhost"),
-        "http" | "https" => {
-            url.host_str() == Some("tauri.localhost")
-                || dev.is_some_and(|dev| dev.origin() == url.origin())
+    if dev.is_some_and(|dev| dev.origin() == url.origin()) {
+        return true;
+    }
+    if url.port().is_some() {
+        return false;
+    }
+    match origin {
+        AppOrigin::TauriScheme => url.scheme() == "tauri" && url.host_str() == Some("localhost"),
+        AppOrigin::HttpLocalhost => {
+            url.scheme() == "http" && url.host_str() == Some("tauri.localhost")
         }
-        _ => false,
     }
 }
 
@@ -255,16 +285,25 @@ impl Windows for AppWindows<'_> {
     }
 
     fn build(&self, label: &str, url: &str, title: &str) -> Result<Self::Window, String> {
-        let dev = self.0.config().build.dev_url.clone();
+        // The dev server is a navigation target in a dev build only: a release
+        // build carries its URL in its config but never honours it here.
+        let dev = if cfg!(dev) {
+            self.0.config().build.dev_url.clone()
+        } else {
+            None
+        };
         tauri::WebviewWindowBuilder::new(self.0, label, tauri::WebviewUrl::App(url.into()))
             .on_navigation(move |to| {
-                let allowed = navigation_allowed(to, dev.as_ref());
+                let allowed = navigation_allowed(to, APP_ORIGIN, dev.as_ref());
                 if !allowed {
                     tracing::warn!("journey: a navigation away from the window's document refused");
                 }
                 allowed
             })
             .title(title)
+            // `http://tauri.localhost` on Windows and Android, as `APP_ORIGIN` and
+            // the navigation guard expect.
+            .use_https_scheme(false)
             .inner_size(WINDOW_SIZE.0, WINDOW_SIZE.1)
             .min_inner_size(WINDOW_MIN_SIZE.0, WINDOW_MIN_SIZE.1)
             .build()
