@@ -54,7 +54,6 @@ import {
 } from "@/components/a2ui/fixtures";
 import { IDLE_RECORDING_STATUS } from "@/hooks/use-recording-session";
 import { CATALOGUE_DIGEST, type CoreFrame } from "@/lib/core";
-import type { GraphRiverInput } from "@/lib/core/gen/operations";
 import type {
   AccountDeviceVm,
   AccountOffersVm,
@@ -204,7 +203,8 @@ import {
   MOCK_NIX,
 } from "./mock-desktop";
 import { graphMockHandlers } from "./mock-graph";
-import { RIVER_DOMAIN, riverFrame } from "./river-fixture";
+import { RIVER_DOMAIN } from "./river-fixture";
+import { riverTransport } from "./river-transport";
 import { transcriptionMockHandlers } from "./transcription-fixture";
 import UNIFIEDPUSH_FIXTURE from "./unifiedpush-fixture.json";
 
@@ -10203,16 +10203,29 @@ let mockGitRetirementNotice: GitRetirementNoticeVm | null = {
 const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
 
 /**
- * The River view's reads (journey E02 S2) over the fixture drive `tgdrive › Notes › Journal › 2026`
- * (`dev/river-fixture.ts`), so the Vite dev server renders Flow A with no Rust. `?river=none` holds
- * no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on this device does.
+ * The River view's operations (journey E02 S2, S3) over the fixture drive
+ * `tgdrive › Notes › Journal › 2026` (`dev/river-fixture.ts`) through `dev/river-transport.ts`, so
+ * the Vite dev server walks Flows A–E with no Rust: `app.domains`, `graph.river`,
+ * `graph.view_node`, `graph.find`, `graph.edit` and the `graph.watch` stream. An edit kept in the
+ * queue is accepted 1.5 s later with a watch tick, as the server's answer would land.
+ * `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
+ * this device does; `?door=web` answers every edit as a proposal (E02-REQ-31).
  */
 const riverParam = new URLSearchParams(window.location.search).get("river");
+const RIVER_OPERATIONS = [
+  "app.domains",
+  "graph.river",
+  "graph.view_node",
+  "graph.find",
+  "graph.edit",
+];
+const riverFake = riverTransport({
+  door: new URLSearchParams(window.location.search).get("door") === "web" ? "web" : "local",
+  acceptAfterMs: 1500,
+  domains: riverParam === "none" ? [] : [RIVER_DOMAIN],
+});
 function riverCall(operation: string, input: unknown): Promise<unknown> {
-  if (operation === "app.domains") {
-    return Promise.resolve({ domains: riverParam === "none" ? [] : [RIVER_DOMAIN] });
-  }
-  if (riverParam === "unavailable") {
+  if (riverParam === "unavailable" && operation !== "app.domains") {
     return Promise.reject({
       code: "UNAVAILABLE",
       reason: "graph_unavailable",
@@ -10220,11 +10233,7 @@ function riverCall(operation: string, input: unknown): Promise<unknown> {
       retryable: true,
     });
   }
-  try {
-    return Promise.resolve(riverFrame(input as GraphRiverInput));
-  } catch (error) {
-    return Promise.reject(error);
-  }
+  return riverFake.call(operation, input);
 }
 const a2uiFake = createMemoryA2uiTransport();
 const coreWatches = new Map<number, () => void>();
@@ -10238,7 +10247,7 @@ const unknownOperation = () => ({
 const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown> = {
   core_call: (payload) => {
     const operation = String(payload.operation);
-    if (operation === "app.domains" || operation === "graph.river") {
+    if (RIVER_OPERATIONS.includes(operation)) {
       return riverCall(operation, payload.input);
     }
     if (!["a2ui.action_emit", "a2ui.state_get", "a2ui.surface_delete"].includes(operation)) {
@@ -10252,10 +10261,15 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
   core_watch: (payload) => {
     const operation = String(payload.operation);
     if (operation === "graph.watch") {
-      // The fixture drive never changes on its own: a watch that stays open and quiet.
-      coreWatchSeq += 1;
-      coreWatches.set(coreWatchSeq, () => {});
-      return coreWatchSeq;
+      // Quiet until an accepted edit moves the fixture's revision.
+      const channel = payload.channel as MockChannel<CoreFrame>;
+      return riverFake
+        .watch(operation, payload.input, (frame) => channel.onmessage?.(frame))
+        .then((riverId) => {
+          coreWatchSeq += 1;
+          coreWatches.set(coreWatchSeq, () => void riverFake.cancel(riverId));
+          return coreWatchSeq;
+        });
     }
     if (operation !== "a2ui.state_watch") {
       return Promise.reject(unknownOperation());

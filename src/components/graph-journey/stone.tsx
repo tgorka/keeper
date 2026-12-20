@@ -27,15 +27,20 @@ interface StoneBodyProps {
   mode: GraphStoneMode;
   selectedRow: string | null;
   onSelectRow(id: string, stone: string): void;
+  /** "All N entries →": the collection's full list in the search panel (E02-REQ-29). */
+  onAllEntries?(stone: GraphRiverStoneVm): void;
 }
 
 /** The body by display mode (E02-REQ-13). Rows only from `stone.rows` (E02-REQ-12). */
-function StoneBody({ stone, mode, selectedRow, onSelectRow }: StoneBodyProps) {
+function StoneBody({ stone, mode, selectedRow, onSelectRow, onAllEntries }: StoneBodyProps) {
   if (mode === "records" && stone.rows.length > 0) {
+    // A source stone's label holds one row (its height is bounded, river.css): the rows past it
+    // would be clipped out of view yet still take focus, so only the first is drawn.
+    const rows = stone.role === "source" ? stone.rows.slice(0, 1) : stone.rows;
     return (
       <>
         <ul className="journey-rows" aria-label={`${stone.node.title} entries`}>
-          {stone.rows.map((row) => {
+          {rows.map((row) => {
             const selected = row.node.id === selectedRow;
             const date = shortDate(row.node.date);
             return (
@@ -66,9 +71,19 @@ function StoneBody({ stone, mode, selectedRow, onSelectRow }: StoneBodyProps) {
             );
           })}
         </ul>
-        {stone.entries > stone.rows.length && (
-          <p className="journey-all">All {stone.entries} entries →</p>
-        )}
+        {stone.role !== "source" &&
+          stone.entries > stone.rows.length &&
+          (onAllEntries === undefined ? (
+            <p className="journey-all">All {stone.entries} entries →</p>
+          ) : (
+            <button
+              type="button"
+              className="journey-all journey-all-button"
+              onClick={() => onAllEntries(stone)}
+            >
+              All {stone.entries} entries →
+            </button>
+          ))}
       </>
     );
   }
@@ -101,6 +116,7 @@ export interface StoneProps {
   onActivate(stone: GraphRiverStoneVm, place: StonePlace): void;
   onSelectRow(id: string, stone: string): void;
   onPreview?(stone: GraphRiverStoneVm): void;
+  onAllEntries?(stone: GraphRiverStoneVm): void;
   /** Chart: whether its children are drawn as a bank, and how to change that. */
   unfold?: { unfolded: boolean; onToggle(): void };
 }
@@ -171,7 +187,13 @@ export function Stone(props: StoneProps) {
             onMouseEnter={() => props.onPreview?.(stone)}
           >
             <KindIcon root={current && root} />
-            <span className="journey-title-text">{stone.node.title}</span>
+            <span
+              className="journey-title-text"
+              // A bank or source title is one line, ellipsed when long: the whole name on hover.
+              title={place === "right" || place === "source" ? stone.node.title : undefined}
+            >
+              {stone.node.title}
+            </span>
             {!current && !parent && count > 0 && (
               <span className="journey-chip">
                 <span aria-hidden>{count}</span>
@@ -201,10 +223,18 @@ export function Stone(props: StoneProps) {
           <StoneBody
             stone={stone}
             // Journey's current stone says what it holds unless it lists records (riverlight 01,
-            // 03); Chart's centre draws its mode as answered, like every Chart stone.
-            mode={current && place !== "chart" && mode !== "records" ? "title" : mode}
+            // 03); Chart's centre draws its mode as answered, like every Chart stone. A source
+            // stone shows only its source rows, each a row an incoming link leaves (riverlight 05).
+            mode={
+              stone.role === "source"
+                ? "records"
+                : current && place !== "chart" && mode !== "records"
+                  ? "title"
+                  : mode
+            }
             selectedRow={props.selectedRow}
             onSelectRow={props.onSelectRow}
+            onAllEntries={stone.role === "source" ? undefined : props.onAllEntries}
           />
         )}
       </div>
