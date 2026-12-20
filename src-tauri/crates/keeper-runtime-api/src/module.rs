@@ -98,18 +98,42 @@ pub struct Manifest {
 #[derive(Clone, Debug, Default)]
 pub struct StartContext {
     present: Vec<&'static str>,
+    /// The slot ids the present modules' contributions declare for agent
+    /// surfaces (`SlotDecl::agents`), in module order.
+    slots: Vec<&'static str>,
 }
 
 impl StartContext {
+    /// A context whose modules declare no slot.
     #[must_use]
     pub fn new(present: Vec<&'static str>) -> Self {
-        Self { present }
+        Self::with_slots(present, Vec::new())
+    }
+
+    /// A context whose present modules declare `slots` (RJ/AD-7): what a
+    /// module that places content by slot id, such as the a2ui store, may
+    /// accept.
+    #[must_use]
+    pub fn with_slots(present: Vec<&'static str>, slots: Vec<&'static str>) -> Self {
+        Self { present, slots }
     }
 
     /// Whether `module` is in this build.
     #[must_use]
     pub fn has(&self, module: &str) -> bool {
         self.present.contains(&module)
+    }
+
+    /// The slot ids the present modules declare.
+    #[must_use]
+    pub fn slots(&self) -> &[&'static str] {
+        &self.slots
+    }
+
+    /// Whether a present module declares the slot `id`.
+    #[must_use]
+    pub fn declares_slot(&self, id: &str) -> bool {
+        self.slots.contains(&id)
     }
 }
 
@@ -389,5 +413,25 @@ mod tests {
                 error.detail
             );
         }
+    }
+
+    /// RJ/AD-7: a start context lists the slots its present modules
+    /// declare; the old constructor declares none.
+    #[test]
+    fn a_start_context_carries_the_declared_slots() {
+        let bare = super::StartContext::new(vec!["app", "a2ui"]);
+        assert!(bare.has("a2ui"));
+        assert!(bare.slots().is_empty());
+        assert!(!bare.declares_slot("graph/journey-finder-agent/v1"));
+        let slotted = super::StartContext::with_slots(
+            vec!["app", "a2ui", "graph"],
+            vec![
+                "graph/journey-finder-agent/v1",
+                "graph/journey-inspector-agent/v1",
+            ],
+        );
+        assert!(slotted.declares_slot("graph/journey-finder-agent/v1"));
+        assert!(!slotted.declares_slot("graph/nope/v1"));
+        assert_eq!(slotted.slots().len(), 2);
     }
 }

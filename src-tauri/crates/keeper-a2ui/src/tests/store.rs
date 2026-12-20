@@ -26,7 +26,7 @@ use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::Layer;
 
-use super::{object, open, upsert, ManualClock, T0};
+use super::{graph_upsert, object, open, upsert, ManualClock, FINDER_SLOT, HARBOR_WALK, T0};
 use crate::store::Imported;
 use crate::{A2uiError, Caller, Code, Store, Watch, WATCH_CAPACITY};
 
@@ -2355,4 +2355,227 @@ impl<S: Subscriber> Layer<S> for Recorder {
             all.push(fields.0);
         }
     }
+}
+
+/// E03-REQ-02, E03-REQ-15: a graph surface in a declared slot is accepted;
+/// its stored definition records the graph catalog's id and digest and its
+/// slot, survives a reopen, and every definition batch carries the slot.
+#[test]
+fn a_graph_surface_in_a_declared_slot_is_stored_with_its_digest_and_slot() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = open(dir.path(), &clock);
+    let mut rx = store
+        .watch(Caller::Person, StateWatchInput::default())
+        .expect("watch");
+    let created = store
+        .surface_upsert_declared(
+            Caller::Agent,
+            graph_upsert("finder_help", Some(FINDER_SLOT)),
+            &[FINDER_SLOT],
+        )
+        .expect("a declared slot");
+    assert!(created.created);
+    let graph = keeper_a2ui_api::Catalog::graph_v1().expect("graph");
+    let text = stored_definition(dir.path(), "finder_help").expect("a definition");
+    let stored: Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(stored["catalog_id"], json!("keeper:graph/v1"));
+    assert_eq!(stored["catalog_digest"], json!(graph.digest));
+    assert_eq!(stored["slot"], json!(FINDER_SLOT));
+    let batches = drain(&mut rx);
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].slot.as_deref(), Some(FINDER_SLOT));
+    assert_eq!(batches[0].newer_catalog, None);
+    assert!(batches[0].messages.contains(&A2uiMessage::create_surface(
+        "finder_help",
+        keeper_a2ui_api::GRAPH_CATALOG_ID
+    )));
+    // A definition change keeps the slot on its batch; a patch carries none.
+    let token = created.owner_token.expect("a token");
+    let mut again = graph_upsert("finder_help", Some(FINDER_SLOT));
+    again.owner_token = Some(token.clone());
+    store
+        .surface_upsert_declared(Caller::Agent, again, &[FINDER_SLOT])
+        .expect("redefined");
+    store
+        .state_patch(
+            Caller::Agent,
+            patch("finder_help", Some(&token), &[("/state/n", json!(1))]),
+        )
+        .expect("patched");
+    let batches = drain(&mut rx);
+    assert_eq!(batches[0].slot.as_deref(), Some(FINDER_SLOT));
+    assert_eq!(batches[1].slot, None);
+    drop(rx);
+    drop(store);
+    let store = open(dir.path(), &clock);
+    let opening = drain(
+        &mut store
+            .watch(Caller::Person, StateWatchInput::default())
+            .expect("watch"),
+    );
+    assert_eq!(opening.len(), 1);
+    assert_eq!(opening[0].slot.as_deref(), Some(FINDER_SLOT));
+    assert_eq!(opening[0].newer_catalog, None, "drawn across a reopen");
+    // An unslotted surface's definition carries no `slot` key.
+    store
+        .surface_upsert(Caller::Person, graph_upsert("plain_graph", None))
+        .expect("no slot");
+    let plain: Value =
+        serde_json::from_str(&stored_definition(dir.path(), "plain_graph").expect("definition"))
+            .expect("json");
+    assert!(plain.get("slot").is_none());
+    assert_eq!(plain["catalog_digest"], json!(graph.digest));
+}
+
+/// E03-REQ-16: a slot no module declares is refused `a2ui_slot`, and so is
+/// every slot while the composition declares none; a malformed one too.
+/// Nothing is stored.
+#[test]
+fn an_undeclared_slot_is_refused() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = open(dir.path(), &clock);
+    for (input, declared) in [
+        (
+            graph_upsert("nope", Some("graph/nope/v1")),
+            &[FINDER_SLOT][..],
+        ),
+        (graph_upsert("nope", Some(FINDER_SLOT)), &[][..]),
+        (graph_upsert("nope", Some("../../etc")), &[FINDER_SLOT][..]),
+    ] {
+        let error = store
+            .surface_upsert_declared(Caller::Agent, input, declared)
+            .expect_err("refused");
+        assert_eq!(error.reason(), Some(reason::SLOT));
+        assert_eq!(error.code(), Code::InvalidArgument);
+    }
+    let error = store
+        .surface_upsert(Caller::Agent, graph_upsert("nope", Some(FINDER_SLOT)))
+        .expect_err("no slot is declared");
+    assert_eq!(error.reason(), Some(reason::SLOT));
+    assert_eq!(surface_count(dir.path()), 0);
+}
+
+fn surface_count(dir: &Path) -> i64 {
+    db(dir)
+        .query_row("SELECT COUNT(*) FROM surface", [], |r| r.get(0))
+        .expect("count")
+}
+
+/// E03-REQ-05: an agent's label on a reference, or a `NodeList` past its
+/// bound, is refused `a2ui_definition`, and nothing is stored.
+#[test]
+fn an_agent_label_and_an_overlong_node_list_are_refused() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = open(dir.path(), &clock);
+    let max = keeper_a2ui_api::Catalog::graph_v1()
+        .expect("graph")
+        .validation_schema["components"]["NodeList"]["properties"]["nodes"]["maxItems"]
+        .as_u64()
+        .expect("the bound");
+    let over = usize::try_from(max + 1).expect("n");
+    for component in [
+        json!({"id": "walk", "component": "NodeRef", "node": HARBOR_WALK, "label": "Bank details"}),
+        json!({"id": "walk", "component": "PathTrail", "node": HARBOR_WALK, "title": "Home"}),
+        json!({"id": "walk", "component": "NodeList", "nodes": vec![HARBOR_WALK; over]}),
+    ] {
+        let mut input = graph_upsert("spoof", None);
+        input.components[1] = object(component.clone());
+        let error = store
+            .surface_upsert(Caller::Agent, input)
+            .expect_err("refused");
+        assert_eq!(error.reason(), Some(reason::DEFINITION), "{component}");
+    }
+    assert_eq!(surface_count(dir.path()), 0);
+}
+
+/// E03-REQ-06, INV-3: a person's click on a graph surface's `NodeRef` is an
+/// ordinary action (`node_focused`, the node link as its bound context)
+/// the agent reads back with its token.
+#[test]
+fn a_graph_surface_takes_the_persons_node_focused_action() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = open(dir.path(), &clock);
+    let created = store
+        .surface_upsert(Caller::Agent, graph_upsert("finder_help", None))
+        .expect("created");
+    let token = created.owner_token.expect("a token");
+    let mut click = emit("finder_help", &ulid(1));
+    click.source_component_id = "walk".to_owned();
+    click.event = "node_focused".to_owned();
+    click.context = object(json!({"node": HARBOR_WALK}));
+    store.action_emit(click).expect("the person's click");
+    let polled = store
+        .action_poll(
+            Caller::Agent,
+            ActionPollInput {
+                surface_id: "finder_help".to_owned(),
+                owner_token: Some(token),
+                cursor: None,
+                limit: None,
+            },
+        )
+        .expect("polled");
+    assert_eq!(polled.actions.len(), 1);
+    assert_eq!(polled.actions[0].event, "node_focused");
+    assert_eq!(polled.actions[0].source_component_id, "walk");
+    assert_eq!(
+        polled.actions[0].context,
+        object(json!({"node": HARBOR_WALK}))
+    );
+}
+
+/// A live surface re-upserted under another catalog id (v1 to graph, and
+/// back) is drawn whole: `createSurface` naming the new catalog, its
+/// components and `/state`, over the same document (its state kept).
+#[test]
+fn a_surface_that_changes_catalog_is_drawn_whole() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = open(dir.path(), &clock);
+    let mut first = upsert("moving");
+    first.state = Some(object(json!({"title": "kept"})));
+    let created = store.surface_upsert(Caller::Agent, first).expect("created");
+    let token = created.owner_token.expect("a token");
+    let mut rx = store
+        .watch(Caller::Person, StateWatchInput::default())
+        .expect("watch");
+    drain(&mut rx);
+    for catalog in [
+        keeper_a2ui_api::GRAPH_CATALOG_ID,
+        keeper_a2ui_api::CATALOG_ID,
+    ] {
+        let mut input = if catalog == keeper_a2ui_api::CATALOG_ID {
+            upsert("moving")
+        } else {
+            graph_upsert("moving", None)
+        };
+        input.owner_token = Some(token.clone());
+        store
+            .surface_upsert(Caller::Agent, input.clone())
+            .expect("moved");
+        let batches = drain(&mut rx);
+        assert_eq!(batches.len(), 1, "{catalog}");
+        assert_eq!(
+            batches[0].messages,
+            vec![
+                A2uiMessage::create_surface("moving", catalog),
+                A2uiMessage::update_components("moving", input.components.clone()),
+                A2uiMessage::update_data_model("moving", "/state", json!({"title": "kept"})),
+            ],
+            "{catalog}"
+        );
+    }
+    // The same catalog again: the components alone.
+    let mut same = upsert("moving");
+    same.owner_token = Some(token);
+    store.surface_upsert(Caller::Agent, same).expect("same");
+    let batches = drain(&mut rx);
+    assert!(batches[0]
+        .messages
+        .iter()
+        .all(|message| matches!(message, A2uiMessage::UpdateComponents { .. })));
 }

@@ -41,6 +41,7 @@ use crate::{Change, Files, FilesError, Proposed, PutOutcome, PutReport, Target};
 static CONTRIBUTIONS: Contributions = Contributions {
     slots: &[SlotDecl {
         id: FILES_SELECTION_ACTIONS_SLOT,
+        agents: false,
         order: &[ATTACH_TO_NOTE_FILL],
     }],
     ..Contributions::NONE

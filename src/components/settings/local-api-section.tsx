@@ -24,6 +24,7 @@ import {
   wireSettingsSet,
 } from "@/lib/ipc/client";
 import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
+import { wireReachChanged } from "@/lib/stores/wire-reach";
 
 export const WIRE_TITLE = "Local socket";
 export const WIRE_SWITCH = "Let programs on this computer use keeper";
@@ -451,6 +452,9 @@ export function LocalApiSection({ open }: { open: boolean }) {
       }
     } finally {
       setSaving(false);
+      // A write may have changed the reach (even one that failed after the switch was written):
+      // agent surfaces drop every node they resolved under the old one.
+      wireReachChanged();
     }
   }
 

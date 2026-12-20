@@ -63,6 +63,30 @@ pub const MODULE: &str = "graph";
 /// own beside the app's Graph view, contributed by this module, `web: true`.
 pub const JOURNEY_VIEW: &str = "journey";
 
+/// The journey's agent slot below the search results (RJ/AD-7): an
+/// agent's `keeper:graph/v1` surface that asks for it is drawn there, in
+/// the native window only, at most one at a time.
+pub const JOURNEY_FINDER_AGENT_SLOT: &str = "graph/journey-finder-agent/v1";
+
+/// The journey's agent slot at the foot of the inspector (RJ/AD-7).
+pub const JOURNEY_INSPECTOR_AGENT_SLOT: &str = "graph/journey-inspector-agent/v1";
+
+/// The slots the graph module hosts for agent surfaces (RJ/AD-7): its own
+/// contributions declare them, and so does `keeperd`'s proxy of the module,
+/// so the a2ui store takes them wherever graph is composed.
+pub const AGENT_SLOTS: &[keeper_runtime_api::SlotDecl] = &[
+    keeper_runtime_api::SlotDecl {
+        id: JOURNEY_FINDER_AGENT_SLOT,
+        agents: true,
+        order: &[],
+    },
+    keeper_runtime_api::SlotDecl {
+        id: JOURNEY_INSPECTOR_AGENT_SLOT,
+        agents: true,
+        order: &[],
+    },
+];
+
 /// Seven days, the proposal expiry the dispatcher sets for a wire caller.
 pub const WIRE_PROPOSAL_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 

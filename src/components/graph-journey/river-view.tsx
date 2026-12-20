@@ -35,6 +35,8 @@ import {
   useRef,
   useState,
 } from "react";
+import { useStore } from "zustand";
+import { nodeRefResolver, type ResolvedNode } from "@/components/a2ui/node-ref-resolver";
 import { coreClient } from "@/lib/core";
 import type {
   DomainVm,
@@ -48,6 +50,7 @@ import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 import { openedLinkStore } from "@/lib/links/open-link";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
+import { readWireReach, wireReachStore } from "@/lib/stores/wire-reach";
 import { cn } from "@/lib/utils";
 import { type Light, SCENES } from "./ambience.ts";
 import {
@@ -736,6 +739,31 @@ export default function RiverView({
     }
   };
 
+  // An agent surface's NodeRef focuses the journey as a pick does (E03-REQ-06): read through a
+  // ref, so the resolver (and what it has read) lives as long as the drive and the frame's revision.
+  const pickRef = useRef(pick);
+  pickRef.current = pick;
+  const server = domain?.server ?? null;
+  const drive = domain?.domain ?? null;
+  const revision = frame?.revision ?? null;
+  // A new frame revision reads the titles again; a step within one revision does not. A change of the
+  // wire's settings drops every node read under the old reach.
+  const reachGeneration = useStore(wireReachStore, (state) => state.generation);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the revision and the reach key the reads
+  const agentResolver = useMemo(
+    () =>
+      nodeRefResolver({
+        client: coreClient(),
+        domain: server === null || drive === null ? null : { server, domain: drive },
+        reach: readWireReach,
+        focus: ({ node, path }: ResolvedNode) => {
+          const collection = node.kind === "Collection" ? null : (path[path.length - 1] ?? null);
+          pickRef.current({ node, incoming: 0, collection, path });
+        },
+      }),
+    [server, drive, revision, reachGeneration],
+  );
+
   /** An incoming link's source: travel to its collection and select it (Flow B step 3). */
   const openLink = (link: GraphRiverLinkVm) => {
     const collection = link.collection;
@@ -1049,6 +1077,7 @@ export default function RiverView({
             onToggleIncoming={() => river.showIncoming(incomingShown ? null : inspected)}
             onOpenLink={openLink}
             onFold={() => setInspector(false)}
+            agentResolver={agentResolver}
           />
         ) : (
           <Rail side="left" label="Inspector" onOpen={() => setInspector(true)} />
@@ -1119,6 +1148,7 @@ export default function RiverView({
             selected={selectedRow}
             onPick={pick}
             onFold={() => setResults(false)}
+            agentResolver={agentResolver}
           />
         ) : (
           <Rail

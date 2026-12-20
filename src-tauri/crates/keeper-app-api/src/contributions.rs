@@ -734,6 +734,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
         // The file panel's controls, before fold and close; given `{ profileId, relativePath }`.
         SlotDecl {
             id: PANEL_FILE_ACTIONS_SLOT,
+            agents: false,
             order: &[EXPORT_FILE_FILL],
         },
     ],

@@ -49,6 +49,13 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
     "the one fold for a list that can outgrow its card, under the global folded/unfolded sizes",
   "layout/sync-status-mark": "the one mark for a file's sync state, wherever a file is listed",
   "sync/conflict-copies": "the sync feature's published wording and constants for conflict copies",
+  "a2ui/lazy-surface":
+    "the A2UI renderer's one lazy door: a host draws an agent surface through it, never the renderer",
+  "a2ui/node-ref-context":
+    "the resolver a host of keeper:graph/v1 surfaces provides: keeper's facts for a node link",
+  "a2ui/node-ref-resolver":
+    "keeper's resolver of node links under the wire's reach, which every host of graph surfaces builds",
+  "a2ui/a2ui-panel": "an agent surface's chrome words (badge, Dismiss), shared by every host",
   "agents/agent-answer":
     "the one renderer for agent-authored Markdown: no HTML, no image, no clickable link",
   "chat/composer": "the one composer: agents reuse the whole of it on purpose",
@@ -230,7 +237,7 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
         !existsSync(join(COMPONENTS, `${module}.tsx`)),
     );
     expect(missing).toEqual([]);
-    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(29);
+    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(33);
   });
 
   it("keeps the allow-list sorted, unique, and free of the edges 124.3 removed", () => {

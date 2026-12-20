@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use keeper_a2ui::{A2uiModule, Store, SystemClock};
-use keeper_runtime::{app_module, AppInfo, Runtime};
+use keeper_runtime::{app_module, AppInfo, LocalDispatcher, Runtime};
 use keeper_runtime_api::{
     DomainRef, EdgeFacts, Facts, Listener, Module, OpError, OpenProposals, ProposalMade, WireHost,
     WirePolicy, WriteMode,
@@ -94,10 +94,25 @@ pub struct Listening {
     server: Option<Server>,
     host: Arc<SwitchHost>,
     pub store: Arc<Store>,
+    /// The person's dispatcher of the same runtime: what keeper's own
+    /// window calls, `a2ui.action_emit` included.
+    pub local: LocalDispatcher,
 }
 
 impl Listening {
     pub fn start(dir: &Path, store: &Arc<Store>, surfaces: bool) -> Self {
+        Self::start_with(dir, store, surfaces, Vec::new())
+    }
+
+    /// [`Listening::start`] with `extra` modules composed beside `app` and
+    /// `a2ui` (the graph module, whose contributions declare the journey's
+    /// agent slots).
+    pub fn start_with(
+        dir: &Path,
+        store: &Arc<Store>,
+        surfaces: bool,
+        extra: Vec<Arc<dyn Module>>,
+    ) -> Self {
         let info = AppInfo {
             version: "0.0.0-a2ui".into(),
             build: "test".into(),
@@ -106,8 +121,9 @@ impl Listening {
             reserved_actions: Vec::new(),
         };
         let module: Arc<dyn Module> = Arc::new(A2uiModule::new(Arc::clone(store)));
-        let (runtime, _) =
-            Runtime::build(info, vec![app_module(), module]).expect("the composition starts");
+        let mut modules = vec![app_module(), module];
+        modules.extend(extra);
+        let (runtime, local) = Runtime::build(info, modules).expect("the composition starts");
         let host = Arc::new(SwitchHost::default());
         host.surfaces.store(surfaces, Ordering::SeqCst);
         let host_dyn: Arc<dyn WireHost> = host.clone();
@@ -119,6 +135,7 @@ impl Listening {
             server: Some(server),
             host,
             store: Arc::clone(store),
+            local,
         }
     }
 
