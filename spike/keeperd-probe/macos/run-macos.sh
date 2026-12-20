@@ -165,7 +165,7 @@ W0=$(ms)
 WINDOW_MS='' DOCK_MS=''
 DEADLINE=$((SECONDS + 20))
 while ((SECONDS < DEADLINE)); do
-  if [[ -z "$WINDOW_MS" ]] && "$APP/Contents/MacOS/KeeperSpike" --windows "$SHELL_PID" | grep -q 'layer=0 onscreen=true'; then
+  if [[ -z "$WINDOW_MS" ]] && "$APP/Contents/MacOS/KeeperSpike" --windows "$SHELL_PID" | grep -q 'name=keeper-spike-d21 layer=0 onscreen=true'; then
     WINDOW_MS=$(($(ms) - W0))
   fi
   if [[ -z "$DOCK_MS" ]] && [[ -n "$(dock_items)" ]]; then DOCK_MS=$(($(ms) - W0)); fi

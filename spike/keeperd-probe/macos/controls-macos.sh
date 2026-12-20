@@ -91,7 +91,7 @@ observe() { # observe <variant>
   fi
   windows=$("$BIN" --windows "$pid")
   note "windows: $(tr '\n' ' ' <<<"$windows")"
-  grep -q 'layer=0 onscreen=true' <<<"$windows" || fail "$1: no layer-0 window on screen"
+  grep -q 'name=keeper-spike-d21 layer=0 onscreen=true' <<<"$windows" || fail "$1: no titled layer-0 window on screen"
   dock=$(dock_items | wc -l | tr -d ' ')
   note "dock: $dock item(s) naming the shell"
   ((dock == 1)) || fail "$1: $dock Dock items naming the shell, expected 1"
