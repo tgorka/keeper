@@ -50,6 +50,7 @@ pub fn catalogue(module: &str) -> Option<&'static [OperationSpec]> {
         "agents" => keeper_sessions_api::catalogue::AGENTS_OPERATIONS,
         "hq" => keeper_sessions_api::catalogue::HQ_OPERATIONS,
         "a2ui" => keeper_a2ui_api::catalogue::OPERATIONS,
+        keeper_link_api::MODULE => keeper_link_api::OPERATIONS,
         _ => return None,
     })
 }
