@@ -361,6 +361,17 @@ async fn an_operation_reading_a_binding_waits_for_the_first_one() {
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!waiting.is_finished(), "app.domains waits for the binding");
+    // Review (Neon, d7028d4b) MED: the capabilities list names the bound
+    // modules' operations, so it waits too.
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            super::wait_for_binding(&core, "app.capabilities", Duration::from_secs(10)),
+        )
+        .await
+        .is_err(),
+        "app.capabilities waits for the binding"
+    );
     for free in ["a2ui.state_get", "a2ui.state_watch", "app.version"] {
         tokio::time::timeout(
             Duration::from_millis(100),

@@ -82,19 +82,13 @@ describe("the shell's commands for agent surfaces", () => {
     // A guard on the guard: a vacuous read would pass everything below.
     expect(code.length).toBeGreaterThan(4000);
     expect(code).toContain("#[tauri::command]");
-    // `core_describe` reads the version through `app.version`; the three `app` reads no binding
+    // `core_describe` reads the version through `app.version`; the two `app` reads no binding
     // changes skip the first binding's wait (`binding_free`: readiness, never authority); nothing
     // else names an operation (`core.call` and `core.watch` name the span and the log records).
     const literals = [
       ...new Set([...code.matchAll(/"([a-z0-9]+\.[a-z0-9_]+)"/g)].map(([, id]) => id)),
     ].sort();
-    expect(literals).toEqual([
-      "app.capabilities",
-      "app.health",
-      "app.version",
-      "core.call",
-      "core.watch",
-    ]);
+    expect(literals).toEqual(["app.health", "app.version", "core.call", "core.watch"]);
     const branches = code
       .split("\n")
       .filter((line) => /\b(if|match)\b/.test(line) && /\boperation\b/.test(line))
