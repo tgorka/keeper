@@ -152,6 +152,21 @@ describe("light (E02-REQ-36)", () => {
     expect(view()).toHaveAttribute("data-light", "soft-shade");
   });
 
+  it("mounts only the light shown: the feathered mask under Soft shade, no overlay in Original", async () => {
+    await opened();
+    const backdrop = () => document.querySelector(".journey-backdrop") as HTMLElement;
+    expect(backdrop().querySelector(".journey-light-soft")).not.toBeNull();
+    expect(backdrop().querySelector("mask")).not.toBeNull();
+    expect(backdrop().querySelector(".journey-light-dusk")).toBeNull();
+    key(view(), "l");
+    expect(view()).toHaveAttribute("data-light", "original");
+    expect(backdrop().querySelector(".journey-light")).toBeNull();
+    key(view(), "l");
+    expect(view()).toHaveAttribute("data-light", "dusk");
+    expect(backdrop().querySelector(".journey-light-dusk")).not.toBeNull();
+    expect(backdrop().querySelector("mask, filter")).toBeNull();
+  });
+
   it("lays the light over the landscape in Journey and over Chart's shaded bend", async () => {
     await opened();
     expect(document.querySelector(".journey-backdrop .journey-light")).not.toBeNull();
@@ -226,6 +241,51 @@ describe("lanterns (E02-REQ-38)", () => {
       pointerType: "mouse",
     });
     await waitFor(() => expect(lanterns()[0]).not.toHaveAttribute("data-hot"));
+  });
+
+  it("re-measures for hover when the map resizes (a panel toggled), not only on a click", async () => {
+    // A recording ResizeObserver: what each observer watches and its callback, to fire by hand.
+    const observers: { callback: () => void; targets: Element[] }[] = [];
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        private entry: { callback: () => void; targets: Element[] };
+        constructor(callback: () => void) {
+          this.entry = { callback, targets: [] };
+          observers.push(this.entry);
+        }
+        observe(target: Element) {
+          this.entry.targets.push(target);
+        }
+        unobserve() {}
+        disconnect() {
+          this.entry.targets = [];
+        }
+      },
+    );
+    try {
+      await opened();
+      const backdrop = document.querySelector<HTMLElement>(".journey-backdrop") as HTMLElement;
+      const map = document.querySelector<HTMLElement>(".journey-map") as HTMLElement;
+      const watcher = observers.find(
+        (o) => o.targets.includes(backdrop) && o.targets.includes(map),
+      );
+      expect(watcher).toBeDefined();
+      // A panel opened in a height-bound map: the backdrop moved 300 px without resizing.
+      vi.spyOn(backdrop, "getBoundingClientRect").mockReturnValue(new DOMRect(300, 0, 1024, 768));
+      const { clientX, clientY } = at(lantern.x, lantern.y);
+      const shifted = { clientX: clientX + 300, clientY, pointerType: "mouse" };
+      // Before the map's resize is reported the cached rect is the old one: no lantern there.
+      fireEvent.pointerMove(plane(), shifted);
+      await nextFrame();
+      expect(lanterns()[0]).not.toHaveAttribute("data-hot");
+      // The map's resize re-measures; the same pointer now finds the lantern where it moved.
+      act(() => watcher?.callback());
+      fireEvent.pointerMove(plane(), shifted);
+      await waitFor(() => expect(lanterns()[0]).toHaveAttribute("data-hot"));
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("stays lit once clicked through a watch tick, unlights on a second click, clears on travel", async () => {

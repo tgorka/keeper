@@ -189,7 +189,10 @@ export function useAmbience(scene: SceneId | null, focus: string | null): Ambien
       if (element.parentElement !== null) observer.observe(element.parentElement);
       return () => {
         observer.disconnect();
-        if (backdrop.current === element) backdrop.current = null;
+        if (backdrop.current === element) {
+          backdrop.current = null;
+          rect.current = null;
+        }
       };
     },
     [measure],

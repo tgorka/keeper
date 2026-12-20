@@ -49,7 +49,7 @@ import { openedLinkStore } from "@/lib/links/open-link";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { cn } from "@/lib/utils";
-import { SCENES } from "./ambience.ts";
+import { type Light, SCENES } from "./ambience.ts";
 import {
   AmbienceControls,
   Calico,
@@ -228,7 +228,7 @@ function JourneyMap(props: MapProps & { fit: PlaneFit; ambience: Ambience }) {
         aria-hidden
       >
         <Landscape id={id} />
-        <LightOverlay scene={id} />
+        <LightOverlay scene={id} light={ambience.light} />
         <Lanterns scene={id} hot={ambience.hot} lit={ambience.lit} />
         {ambience.motion && (
           <WaterLayer scene={id} ripple={ambience.ripple} onRippleEnd={ambience.clearRipple} />
@@ -276,11 +276,12 @@ interface ChartMapProps extends MapProps {
   slots: ChartSlots;
   unfold: readonly string[];
   onToggleUnfold(id: string): void;
+  light: Light;
 }
 
 /** Chart (E02-REQ-17 … 19): stones on grid slots over a darkened bend, unfolded in place. */
 function ChartMap(props: ChartMapProps) {
-  const { frame, slots, unfold, selectedRow, onActivate, onSelectRow, onAllEntries } = props;
+  const { frame, slots, unfold, selectedRow, onActivate, onSelectRow, onAllEntries, light } = props;
   const stage = useRef<HTMLDivElement>(null);
   const [rows, measure] = useRowBoxes(stage, frame);
   const grid = CHART.grids[gridFor(frame.budget)];
@@ -310,7 +311,7 @@ function ChartMap(props: ChartMapProps) {
       onTransitionEnd={measure}
     >
       <Landscape id="bend" shaded />
-      <LightOverlay scene="bend" />
+      <LightOverlay scene="bend" light={light} />
       <RiverEdges edges={edges} />
       <ul className="journey-stones" aria-label="Stones">
         {placed.map(({ stone, x, y }) => {
@@ -509,7 +510,7 @@ export default function RiverView({
   // or the person's toggle — is K0 → K2 at once too (EXPERIENCE.md › Keyframes): the CSS reads
   // `data-motion`.
   const ambience = useAmbience(
-    frame === null || frame.layout === "journey" ? landscapeFor(depth) : null,
+    frame !== null && frame.layout === "journey" ? landscapeFor(depth) : null,
     frame?.focus ?? null,
   );
 
@@ -900,6 +901,9 @@ export default function RiverView({
       return;
     }
     if (event.isDefaultPrevented() || isTyping(event.target)) return;
+    // While a leaf is open the viewer has the keys: nothing behind it (the light, Motion, the
+    // inspector) answers them.
+    if (viewing !== null) return;
     if (event.target instanceof Node && mapRef.current?.contains(event.target)) return;
     if (frame === null || event.ctrlKey || event.metaKey || event.altKey) return;
     if (event.key === "Escape" && panelsOpen) {
@@ -1103,6 +1107,7 @@ export default function RiverView({
               onSelectRow={selectRow}
               onAllEntries={(stone) => askEntries(stone.node)}
               onToggleUnfold={river.toggleUnfold}
+              light={ambience.light}
             />
           )}
         </nav>

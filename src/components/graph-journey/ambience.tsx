@@ -34,10 +34,13 @@ const yToCqw = (y: number) => Math.round(((y * H) / W) * 100) / 100;
 /**
  * The light (E02-REQ-36; DESIGN.md › Light): Soft shade is a green shadow over the forest with the
  * open water and the lit windows masked out (feathered), Dusk a cooler, darker veil over all,
- * Original nothing. Both are drawn always and cross-faded by `opacity` on the view's `data-light`.
+ * Original nothing. Only the light shown is mounted, so the feathered mask (a blur over the whole
+ * stage) is painted under Soft shade alone and Original paints no overlay at all; a light fades in
+ * by `opacity` when it is chosen.
  */
-export function LightOverlay({ scene }: { scene: SceneId }) {
+export function LightOverlay({ scene, light }: { scene: SceneId; light: Light }) {
   const id = `journey-light-${useId().replace(/[^\w-]/g, "")}`;
+  if (light === "original") return null;
   const data = SCENES[scene];
   const water = data.water.map(([x, y]) => `${(x * W) / 100},${(y * H) / 100}`).join(" ");
   return (
@@ -48,27 +51,32 @@ export function LightOverlay({ scene }: { scene: SceneId }) {
       aria-hidden="true"
       focusable="false"
     >
-      <defs>
-        <filter id={`${id}-feather`} x="-5%" y="-5%" width="110%" height="110%">
-          <feGaussianBlur stdDeviation="14" />
-        </filter>
-        <mask id={`${id}-open`} maskUnits="userSpaceOnUse" x="0" y="0" width={W} height={H}>
-          <rect width={W} height={H} fill="white" />
-          <g filter={`url(#${id}-feather)`} fill="black">
-            <polygon points={water} />
-            {data.lanterns.map((lantern) => (
-              <circle
-                key={`${lantern.x} ${lantern.y}`}
-                cx={(lantern.x * W) / 100}
-                cy={(lantern.y * H) / 100}
-                r={(lantern.r * W) / 100}
-              />
-            ))}
-          </g>
-        </mask>
-      </defs>
-      <rect className="journey-light-soft" width={W} height={H} mask={`url(#${id}-open)`} />
-      <rect className="journey-light-dusk" width={W} height={H} />
+      {light === "soft-shade" && (
+        <defs>
+          <filter id={`${id}-feather`} x="-5%" y="-5%" width="110%" height="110%">
+            <feGaussianBlur stdDeviation="14" />
+          </filter>
+          <mask id={`${id}-open`} maskUnits="userSpaceOnUse" x="0" y="0" width={W} height={H}>
+            <rect width={W} height={H} fill="white" />
+            <g filter={`url(#${id}-feather)`} fill="black">
+              <polygon points={water} />
+              {data.lanterns.map((lantern) => (
+                <circle
+                  key={`${lantern.x} ${lantern.y}`}
+                  cx={(lantern.x * W) / 100}
+                  cy={(lantern.y * H) / 100}
+                  r={(lantern.r * W) / 100}
+                />
+              ))}
+            </g>
+          </mask>
+        </defs>
+      )}
+      {light === "soft-shade" ? (
+        <rect className="journey-light-soft" width={W} height={H} mask={`url(#${id}-open)`} />
+      ) : (
+        <rect className="journey-light-dusk" width={W} height={H} />
+      )}
     </svg>
   );
 }
