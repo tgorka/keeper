@@ -60,12 +60,13 @@ if [ "${1:-}" = "--spawn" ]; then
   # comment naming the API fails closed) read as one text, so a call split
   # over lines (`.pre_exec` then `(` below), a path call
   # (`CommandExt::pre_exec(&mut c, …)`) or a renamed import is still seen.
-  # Exactly one `preserved_fds` call, and no other mention of the API.
+  # Exactly one `preserved_fds` call, and no other mention of the API
+  # (`posix_spawn` and `posix_spawnp` included).
   # shellcheck disable=SC2016
   calls="$(perl -0777 -ne '
     s{^[ \t]*//[^\n]*\n}{}mg;
-    my @calls = m{(?:::|\.)\s*(preserved_fds|fd_mappings|pre_exec|before_exec)\s*\(}g;
-    my @named = m{\b(preserved_fds|fd_mappings|pre_exec|before_exec)\b}g;
+    my @calls = m{(?:::|\.)\s*(preserved_fds|fd_mappings|pre_exec|before_exec|posix_spawnp?)\s*\(}g;
+    my @named = m{\b(preserved_fds|fd_mappings|pre_exec|before_exec|posix_spawnp?)\b}g;
     print join(" ", scalar(@named), @calls), "\n";
   ' "$starter")"
   read -r named first rest <<<"$calls"

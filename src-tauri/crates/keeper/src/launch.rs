@@ -12,11 +12,14 @@
 //!     without its background service). The lock now held: as below.
 //! - `keeper.lock` held by `keeperd` (its holder line, read only to choose
 //!   the sentence, never to grant anything): `open_window` within two
-//!   seconds. Answered: exit 0. `UNAVAILABLE`: its sentence, exit 1. No
+//!   seconds. Answered: exit 0. `UNAVAILABLE`: its sentence in a dialog
+//!   (OK only), exit 1. No
 //!   answer: "keeper's background service is not answering", with Restart
 //!   (the service manager's restart, never a kill) or Quit. Never an embed
 //!   while `keeperd` holds the lock (INV-1).
-//! - Held by the app, or anything else: the app's own path, as before.
+//! - Held by the app, or anything else: the app's own path, as before,
+//!   taking no `shell.lock` (single-instance hands the launch to the app
+//!   holding the lock).
 //!
 //! Its lines go to stderr: the app's log is not installed yet, and a
 //! launcher that exits leaves nothing else.
@@ -47,14 +50,42 @@ pub(crate) const WITHOUT_SERVICE: &str = "keeper is running without its backgrou
 /// What the launcher decided.
 #[derive(Debug)]
 pub(crate) enum Launch {
-    /// The app hosts keeper's core, holding the data directory's lock the
-    /// launcher decided under when it held one (handed on, never dropped
-    /// and asked for again: keeperd cannot take it in between).
-    Embed(HostState, Option<DataLock>),
+    /// The app hosts keeper's core, with what the launcher learned of the
+    /// data directory's lock ([`LaunchLock`]).
+    Embed(HostState, LaunchLock),
     /// `keeperd` took the frame, or refused it: exit with this code.
     Exit(i32),
+    /// `keeperd` refused the frame with `UNAVAILABLE` (its window failed
+    /// to start recently, or cannot start in this build): show this fixed
+    /// sentence in a dialog (OK only), then exit 1.
+    Unavailable(&'static str),
     /// `keeperd` holds the lock and does not answer: offer to restart it.
     NotAnswering,
+}
+
+/// The data directory's lock as the launcher left it for the app.
+#[derive(Debug)]
+pub(crate) enum LaunchLock {
+    /// The lock the launcher decided under, handed on to the app (never
+    /// dropped and asked for again: keeperd cannot take it in between).
+    Held(DataLock),
+    /// The lock cannot be asked for here (`lock_unsupported`): the app
+    /// takes `shell.lock` all the same.
+    Unsupported,
+    /// Another process holds it (another app, which single-instance hands
+    /// this launch to; a launcher past [`LAUNCHER_WAIT`]), or the directory
+    /// is unsafe: this process takes no `shell.lock` (security re-check of
+    /// HIGH 2) and the app's own path answers.
+    NotHeld,
+}
+
+impl From<LockError> for LaunchLock {
+    fn from(error: LockError) -> Self {
+        match error {
+            LockError::Unsupported { .. } => Self::Unsupported,
+            _ => Self::NotHeld,
+        }
+    }
 }
 
 /// How long a launcher waits while another launcher holds the lock (it is
@@ -82,7 +113,7 @@ pub(crate) fn decide(data_dir: &Path) -> Launch {
             Ok(runtime) => runtime,
             Err(error) => {
                 tracing::warn!(%error, "the launcher's runtime did not start; keeper embeds");
-                return Launch::Embed(HostState::Embedded, None);
+                return Launch::Embed(HostState::Embedded, LaunchLock::NotHeld);
             }
         };
         runtime.block_on(decide_in(data_dir))
@@ -95,10 +126,10 @@ async fn decide_in(data_dir: &Path) -> Launch {
         Err(LockError::Held { holder, .. }) if held_by_daemon(&holder) => {
             return held_by_keeperd(data_dir).await;
         }
-        Err(_) => return Launch::Embed(HostState::Embedded, None),
+        Err(error) => return Launch::Embed(HostState::Embedded, error.into()),
     };
     if mode_under(&lock) == DaemonMode::Embedded {
-        return Launch::Embed(HostState::Embedded, Some(lock));
+        return Launch::Embed(HostState::Embedded, LaunchLock::Held(lock));
     }
     // Daemon mode: keeperd takes this lock itself; the launcher waits for it
     // without holding it.
@@ -112,14 +143,15 @@ fn launcher_holder() -> String {
 }
 
 /// Ask for the data directory's lock as the launcher; while another
-/// launcher holds it (it is deciding), ask again for up to
-/// [`LAUNCHER_WAIT`] before answering who holds it.
+/// launcher holds it (it is deciding), or its holder line is still empty
+/// (a holder that has the lock and has not written its line yet), ask again
+/// for up to [`LAUNCHER_WAIT`] before answering who holds it.
 async fn acquire_past_launchers(data_dir: &Path) -> Result<DataLock, LockError> {
     let until = Instant::now() + LAUNCHER_WAIT;
     loop {
         match DataLock::acquire(data_dir, &launcher_holder()) {
             Err(LockError::Held { holder, .. })
-                if held_by_launcher(&holder) && Instant::now() < until =>
+                if (held_by_launcher(&holder) || holder.is_empty()) && Instant::now() < until =>
             {
                 tokio::time::sleep(RETRY).await;
             }
@@ -153,7 +185,7 @@ fn mode_under(lock: &DataLock) -> DaemonMode {
 
 /// One `open_window` on `wire.sock`, within `within`: `Some(answer)` when
 /// `keeperd` answered, `None` when nothing did.
-async fn open_window(data_dir: &Path, within: Duration) -> Option<Result<(), (Code, String)>> {
+async fn open_window(data_dir: &Path, within: Duration) -> Option<Result<(), Refusal>> {
     let answer = tokio::time::timeout(within, async {
         let client = Client::connect(data_dir, "keeper-launcher").await.ok()?;
         let answer = client.open_window(launch_link()).await;
@@ -162,11 +194,18 @@ async fn open_window(data_dir: &Path, within: Duration) -> Option<Result<(), (Co
     })
     .await
     .ok()??;
-    Some(
-        answer
-            .map(|_| ())
-            .map_err(|error| (error.code, error.message)),
-    )
+    Some(answer.map(|_| ()).map_err(|error| Refusal {
+        code: error.code,
+        reason: error.reason,
+        message: error.message,
+    }))
+}
+
+/// What `keeperd` refused `open_window` with.
+struct Refusal {
+    code: Code,
+    reason: Option<String>,
+    message: String,
 }
 
 /// The `keeper://` link this launch was started with, if any.
@@ -176,14 +215,26 @@ fn launch_link() -> Option<String> {
         .find(|arg| arg.starts_with("keeper://") || arg.starts_with("dev.tgorka.keeper:"))
 }
 
-fn answered(answer: Result<(), (Code, String)>) -> Launch {
+/// `keeperd`'s answer: exit 0; an `UNAVAILABLE` refusal is shown in a
+/// dialog with keeper's own fixed sentence for its reason (never the text
+/// that came over the socket); any other refusal says its sentence on
+/// stderr and exits 1.
+fn answered(answer: Result<(), Refusal>) -> Launch {
     match answer {
         Ok(()) => {
             tracing::info!("keeper's background service opens keeper's window");
             Launch::Exit(0)
         }
-        Err((code, message)) => {
-            tracing::error!(code = code.as_str(), "{message}");
+        Err(refusal) if refusal.code == Code::Unavailable => {
+            let sentence = keeper_wire_api::error::sentence(
+                Code::Unavailable,
+                refusal.reason.as_deref().unwrap_or(""),
+            );
+            tracing::error!(code = refusal.code.as_str(), reason = ?refusal.reason, "{sentence}");
+            Launch::Unavailable(sentence)
+        }
+        Err(refusal) => {
+            tracing::error!(code = refusal.code.as_str(), "{}", refusal.message);
             Launch::Exit(1)
         }
     }
@@ -207,12 +258,12 @@ async fn start_service(data_dir: &Path) -> Launch {
                 "{WITHOUT_SERVICE}: it did not answer within {} s",
                 START_WAIT.as_secs()
             );
-            Launch::Embed(HostState::EmbeddedFallback, Some(lock))
+            Launch::Embed(HostState::EmbeddedFallback, LaunchLock::Held(lock))
         }
         Err(LockError::Held { holder, .. }) if held_by_daemon(&holder) => {
             held_by_keeperd(data_dir).await
         }
-        Err(_) => Launch::Embed(HostState::Embedded, None),
+        Err(error) => Launch::Embed(HostState::Embedded, error.into()),
     }
 }
 
@@ -238,6 +289,34 @@ pub(crate) fn run_dialog(mut context: tauri::Context<tauri::Wry>, message: &'sta
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             offer_restart(app.handle(), message);
+            Ok(())
+        })
+        .build(context);
+    match app {
+        Ok(app) => app.run(|_, _| {}),
+        Err(error) => tracing::error!(%error, "keeper could not say why it did not open"),
+    }
+}
+
+/// A keeper with no window, no webview and no app state that says
+/// `message` (a refusal of `keeperd`'s, e.g. `window_cooling_down`) with
+/// OK only, then exits 1.
+#[cfg(desktop)]
+pub(crate) fn run_notice(mut context: tauri::Context<tauri::Wry>, message: &'static str) {
+    context.config_mut().app.windows.clear();
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                handle
+                    .dialog()
+                    .message(message)
+                    .title("keeper")
+                    .buttons(MessageDialogButtons::Ok)
+                    .blocking_show();
+                handle.exit(1);
+            });
             Ok(())
         })
         .build(context);
@@ -273,6 +352,8 @@ pub(crate) fn offer_restart(app: &tauri::AppHandle, message: &'static str) {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
 
     #[test]
@@ -290,7 +371,9 @@ mod tests {
     #[tokio::test]
     async fn embedded_mode_embeds_holding_the_lock() {
         let dir = tempfile::tempdir().unwrap();
-        let Launch::Embed(HostState::Embedded, Some(lock)) = decide_in(dir.path()).await else {
+        let Launch::Embed(HostState::Embedded, LaunchLock::Held(lock)) =
+            decide_in(dir.path()).await
+        else {
             panic!("an embed holding the lock");
         };
         let refused = DataLock::acquire(dir.path(), "keeperd, pid 9").unwrap_err();
@@ -316,9 +399,84 @@ mod tests {
         let asked = Instant::now();
         assert!(matches!(
             decide_in(dir.path()).await,
-            Launch::Embed(HostState::Embedded, None)
+            Launch::Embed(HostState::Embedded, LaunchLock::NotHeld)
         ));
         assert!(asked.elapsed() < Duration::from_secs(2));
+    }
+
+    /// Security re-check of HIGH 2: a second app's launch, meeting the
+    /// first app's `keeper.lock`, never takes `shell.lock`: the first app
+    /// (which holds `keeper.lock`) is the one that holds it, whatever order
+    /// they ran in.
+    #[tokio::test]
+    async fn a_second_app_never_takes_shell_lock_beside_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _first = DataLock::acquire(dir.path(), "keeper (the app), pid 7").unwrap();
+        let Launch::Embed(host, lock) = decide_in(dir.path()).await else {
+            panic!("the app's own path");
+        };
+        assert!(matches!(lock, LaunchLock::NotHeld), "{lock:?}");
+        crate::embed_launch(dir.path(), host, lock).expect("handed to the first app");
+        let shell = DataLock::acquire_shell(dir.path(), "keeper (the app), pid 7");
+        assert!(shell.is_ok(), "the second app took shell.lock: {shell:?}");
+    }
+
+    /// Security re-check of HIGH 2: a lock whose holder line is still empty
+    /// (taken, its line not written yet) is waited for like a deciding
+    /// launcher, never taken for nobody's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_empty_holder_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join(keeper_wire_api::lock::LOCK_FILE);
+        let file = std::fs::File::create(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        file.try_lock().unwrap();
+        let released = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(800));
+            drop(file);
+        });
+        let asked = Instant::now();
+        let decided = decide_in(dir.path()).await;
+        released.join().unwrap();
+        assert!(asked.elapsed() >= Duration::from_millis(700));
+        assert!(
+            matches!(decided, Launch::Embed(_, LaunchLock::Held(_))),
+            "{decided:?}"
+        );
+    }
+
+    /// Security re-check (LOW): keeperd's `UNAVAILABLE` refusal is shown
+    /// with keeper's own fixed sentence for its reason, never the text that
+    /// came over the socket; another refusal exits 1.
+    #[test]
+    fn an_unavailable_refusal_is_shown_with_keepers_sentence() {
+        let cooling = answered(Err(Refusal {
+            code: Code::Unavailable,
+            reason: Some("window_cooling_down".into()),
+            message: "anything a socket said".into(),
+        }));
+        let Launch::Unavailable(sentence) = cooling else {
+            panic!("a dialog: {cooling:?}");
+        };
+        assert_eq!(
+            sentence,
+            "keeper's window failed to start recently; keeper tries again within a minute"
+        );
+        let unknown = answered(Err(Refusal {
+            code: Code::Unavailable,
+            reason: Some("made_up".into()),
+            message: "anything".into(),
+        }));
+        assert!(matches!(unknown, Launch::Unavailable("not available now")));
+        let other = answered(Err(Refusal {
+            code: Code::Internal,
+            reason: None,
+            message: "keeper failed".into(),
+        }));
+        assert!(matches!(other, Launch::Exit(1)));
+        assert!(matches!(answered(Ok(())), Launch::Exit(0)));
     }
 
     /// Security review HIGH 2, the double launch: a second launcher meeting
@@ -337,7 +495,10 @@ mod tests {
         released.join().unwrap();
         assert!(asked.elapsed() >= Duration::from_millis(700));
         assert!(
-            matches!(decided, Launch::Embed(HostState::Embedded, Some(_))),
+            matches!(
+                decided,
+                Launch::Embed(HostState::Embedded, LaunchLock::Held(_))
+            ),
             "{decided:?}"
         );
     }

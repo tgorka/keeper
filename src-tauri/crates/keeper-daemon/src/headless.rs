@@ -33,7 +33,7 @@ use crate::manifest::{Hosting, Owner, MODULES, STORES};
 use crate::pair::{attach_pair, LocalChannel};
 use crate::proxy::ShellHosted;
 use crate::settings::{Manifests, StateSource, WireModule, LEDGER};
-use crate::shell::{window_unstarted, AttachError, ShellLink};
+use crate::shell::{window_cooling_down, window_unstarted, AttachError, ShellLink};
 use crate::state::{StateError, StateStore};
 use crate::store;
 
@@ -243,9 +243,17 @@ const COOLDOWN_FIRST: Duration = Duration::from_secs(1);
 const COOLDOWN_MAX: Duration = Duration::from_secs(60);
 
 impl Starting {
-    /// Whether a start may run at `now`.
+    /// Whether a start may not run at `now`.
+    #[cfg(test)]
     fn cooling(&self, now: Instant) -> bool {
-        self.cooling_until.is_some_and(|until| now < until)
+        self.cooling_left(now).is_some()
+    }
+
+    /// How long the cooldown still runs at `now`, if it does.
+    fn cooling_left(&self, now: Instant) -> Option<Duration> {
+        self.cooling_until
+            .and_then(|until| until.checked_duration_since(now))
+            .filter(|left| !left.is_zero())
     }
 
     /// A start failed at `now`: cool down, twice as long as last time.
@@ -265,6 +273,44 @@ impl Starting {
     }
 }
 
+/// A start in progress (`Starting::active`): finished once with whether it
+/// attached, or, dropped unfinished (a panic or a cancelled task inside the
+/// spawn or `attach_pair`), cleared as a failed start, so `active` never
+/// sticks and `open_window` never answers `started` for a start that is
+/// gone (security re-check, LOW).
+struct StartGuard {
+    starting: Arc<Mutex<Starting>>,
+    finished: bool,
+}
+
+impl StartGuard {
+    /// Clear the start, cooling the next one down unless it `attached`; the
+    /// newest link the launchers sent while it ran.
+    fn finish(mut self, attached: bool) -> Option<String> {
+        self.finished = true;
+        clear_start(&self.starting, attached)
+    }
+}
+
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            clear_start(&self.starting, false);
+        }
+    }
+}
+
+fn clear_start(starting: &Mutex<Starting>, attached: bool) -> Option<String> {
+    let mut starting = starting.lock().unwrap_or_else(PoisonError::into_inner);
+    starting.active = false;
+    if attached {
+        starting.attached();
+    } else {
+        starting.failed(Instant::now());
+    }
+    starting.link.take()
+}
+
 /// What `open_window` needs to start keeper's window and serve its pair.
 struct Starts {
     starter: Option<ShellStarter>,
@@ -273,16 +319,16 @@ struct Starts {
     local: Arc<dyn Dispatch>,
     limits: Limits,
     shutdown: watch::Receiver<bool>,
-    starting: Mutex<Starting>,
+    starting: Arc<Mutex<Starting>>,
 }
 
 /// `open_window` on `keeperd`'s listener (KD/AD-17): the attached shell
 /// focuses its window (`{"window":"focused"}`); with none, the starter
 /// starts one (`{"window":"started"}`; a second frame while it starts starts
 /// nothing, and the newest link waits for the attach); with no starter, or
-/// a start that failed, `window_unstarted`, and so does every frame until the
-/// failure's cooldown has passed (1 s, doubling to 60 s while starts keep
-/// failing, reset by an attach). Any process running as the
+/// a start that failed, `window_unstarted`; every frame until the failure's
+/// cooldown has passed (1 s, doubling to 60 s while starts keep failing,
+/// reset by an attach) answers `window_cooling_down`. Any process running as the
 /// person may send it while the wire is off, so it answers one fixed
 /// acknowledgement and never what the shell said (the launcher frame carries
 /// no data).
@@ -333,37 +379,28 @@ fn start_window(
             }
             return Ok(());
         }
-        if starting.cooling(Instant::now()) {
-            return Err(window_unstarted());
+        if let Some(left) = starting.cooling_left(Instant::now()) {
+            tracing::info!(target: "keeper::daemon", retry_in_s = left.as_secs_f32().ceil(), "keeper's window failed to start recently; open_window waits out the cooldown");
+            return Err(window_cooling_down());
         }
         starting.active = true;
         starting.link = link;
     }
-    // Clear the start; `attached` says whether it attached, or failed and
-    // cools the next one down.
-    let clear = |starts: &Starts, attached: bool| {
-        let mut starting = starts
-            .starting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        starting.active = false;
-        if attached {
-            starting.attached();
-        } else {
-            starting.failed(Instant::now());
-        }
-        starting.link.take()
+    let guard = StartGuard {
+        starting: Arc::clone(&starts.starting),
+        finished: false,
     };
     let started = match spawn(&starter) {
         Ok(started) => started,
         Err(error) => {
-            clear(starts, false);
+            guard.finish(false);
             tracing::warn!(target: "keeper::daemon", %error, "keeper's window could not be started");
             return Err(window_unstarted());
         }
     };
     let (starts, shell) = (Arc::clone(starts), shell.clone());
     tokio::spawn(async move {
+        let guard = guard;
         let attached = attach_pair(
             started,
             Arc::clone(&starts.local),
@@ -373,7 +410,7 @@ fn start_window(
             starts.shutdown.clone(),
         )
         .await;
-        let link = clear(&starts, attached.is_ok());
+        let link = guard.finish(attached.is_ok());
         match attached {
             Ok(()) => {
                 if let Err(error) = shell.open_window(link).await {
@@ -594,7 +631,7 @@ impl Headless {
                 local: Arc::clone(&channel),
                 limits: limits.clone(),
                 shutdown: pair_quit.subscribe(),
-                starting: Mutex::new(Starting::default()),
+                starting: Arc::new(Mutex::new(Starting::default())),
             }),
         });
         // The first read of the switch before the socket is bound: its first
@@ -759,9 +796,12 @@ pub fn owned_stores() -> Vec<&'static str> {
 
 #[cfg(test)]
 mod cooldown_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::sync::{Arc, Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
-    use super::{Starting, COOLDOWN_FIRST, COOLDOWN_MAX};
+    use super::{StartGuard, Starting, COOLDOWN_FIRST, COOLDOWN_MAX};
 
     /// Security review MED 5: a failed start cools the next one down for
     /// 1 s, doubling while starts keep failing, never past 60 s; an attach
@@ -789,5 +829,67 @@ mod cooldown_tests {
         assert!(!starting.cooling(now));
         starting.failed(now);
         assert_eq!(starting.backoff, COOLDOWN_FIRST, "an attach starts over");
+    }
+
+    /// Security re-check (LOW): a start whose task panics or is cancelled
+    /// (its guard dropped unfinished) is cleared as a failed start, so
+    /// `active` never sticks; a finished one clears once, as it ended.
+    #[test]
+    fn a_start_dropped_unfinished_is_cleared_as_failed() {
+        let starting = Arc::new(Mutex::new(Starting {
+            active: true,
+            link: Some("keeper://view/journey".into()),
+            ..Starting::default()
+        }));
+        let guard = StartGuard {
+            starting: Arc::clone(&starting),
+            finished: false,
+        };
+        let panicked = std::thread::spawn(move || {
+            let _guard = guard;
+            panic!("attach_pair panicked");
+        })
+        .join();
+        assert!(panicked.is_err());
+        let after = starting.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(!after.active, "a panicked start does not stick");
+        assert!(after.cooling(Instant::now()), "and cools the next one down");
+        assert_eq!(after.link, None);
+        drop(after);
+
+        starting.lock().unwrap().active = true;
+        let guard = StartGuard {
+            starting: Arc::clone(&starting),
+            finished: false,
+        };
+        let task = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        task.block_on(async move {
+            let pending = tokio::spawn(async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+            });
+            tokio::task::yield_now().await;
+            pending.abort();
+            assert!(pending.await.unwrap_err().is_cancelled());
+        });
+        assert!(
+            !starting.lock().unwrap().active,
+            "a cancelled start does not stick"
+        );
+
+        starting.lock().unwrap().active = true;
+        let guard = StartGuard {
+            starting: Arc::clone(&starting),
+            finished: false,
+        };
+        assert_eq!(guard.finish(true), None);
+        let after = starting.lock().unwrap();
+        assert!(
+            !after.active && !after.cooling(Instant::now()),
+            "an attach clears the cooldown"
+        );
     }
 }
