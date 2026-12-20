@@ -592,7 +592,14 @@ mod tests_macos {
                     "",
                 )
             } else if joined.starts_with("print ") {
-                match self.printed {
+                // launchd lets a booted-out job go.
+                let booted = self
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|call| call.starts_with("bootout"));
+                match self.printed.filter(|_| !booted) {
                     Some(printed) => answer(true, printed, ""),
                     None => answer(false, "", "Could not find service"),
                 }

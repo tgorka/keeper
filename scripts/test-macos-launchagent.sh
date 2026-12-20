@@ -69,6 +69,12 @@ cleanup() (
   set +e
   pkill -f "$APP/Contents/MacOS/keeper$" 2>/dev/null
   launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null
+  # bootout answers once keeperd has its SIGTERM; launchd keeps the job until
+  # it exits (ExitTimeOut 45 s).
+  for _ in $(seq 1 200); do
+    launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 || break
+    sleep 0.25
+  done
   pkill -f "$APP/Contents/MacOS/keeperd" 2>/dev/null
   rm -f "$AGENT"
   [ -d "$APP" ] && "$LSREGISTER" -u "$APP" 2>/dev/null
@@ -148,7 +154,7 @@ PID="$(keeperd_pid)"
 say "keeperd pid $PID"
 
 if pgrep -f "$APP/Contents/MacOS/keeper$" >/dev/null; then fail "a keeper process of the scratch bundle runs"; fi
-HOME="$SCRATCH_HOME" "$APP/Contents/MacOS/keeper-cli" --data-dir "$DATA" app health \
+HOME="$SCRATCH_HOME" "$APP/Contents/MacOS/keeper-cli" app health \
   || fail "keeper-cli app health"
 if pgrep -f "$APP/Contents/MacOS/keeper$" >/dev/null; then fail "keeper-cli started a keeper process"; fi
 echo "PASS E03-REQ-13: keeper-cli app health answered with no keeper process"

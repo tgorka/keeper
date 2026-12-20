@@ -410,8 +410,33 @@ fn load(
     Ok(())
 }
 
+/// How long [`switch_off`] waits for launchd to let the job go: the agent's
+/// `ExitTimeOut` (45 s, keeperd draining, then waiting for its window) and a
+/// little more.
+const BOOTOUT_WAIT: std::time::Duration = std::time::Duration::from_secs(50);
+
+/// Wait until launchd no longer holds `job`: `bootout` answers once keeperd
+/// has its SIGTERM, and launchd keeps the job until it exits. A switch-on
+/// meanwhile would find it still loaded and bootstrap nothing. Past
+/// [`BOOTOUT_WAIT`] it is logged and left to launchd (`SIGKILL` at
+/// `ExitTimeOut`).
+fn gone(launchctl: &dyn Launchctl, job: &str) {
+    let start = std::time::Instant::now();
+    while launchctl
+        .run(&["print", job])
+        .is_ok_and(|printed| printed.success)
+    {
+        if start.elapsed() > BOOTOUT_WAIT {
+            tracing::warn!(target: "keeper::daemon", job, "daemon.agent still held after bootout");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
 /// Switch the service off (E03-REQ-11): `bootout gui/<uid>/<label>` while
-/// launchd holds the job (keeperd gets SIGTERM), then the plist removed. A
+/// launchd holds the job (keeperd gets SIGTERM), a wait until launchd lets
+/// it go, then the plist removed. A
 /// linked folder or plist is refused before anything is booted out.
 pub fn switch_off(
     launchctl: &dyn Launchctl,
@@ -427,6 +452,7 @@ pub fn switch_off(
     let job = target(uid, label);
     if launchctl.run(&["print", &job])?.success {
         checked(launchctl, &["bootout", &job])?;
+        gone(launchctl, &job);
     }
     match std::fs::remove_file(&plist) {
         Ok(()) => {}
@@ -497,7 +523,15 @@ mod tests {
     impl Launchctl for Recording {
         fn run(&self, args: &[&str]) -> Result<Output, LaunchdError> {
             let joined = args.join(" ");
-            self.calls.lock().unwrap().push(joined.clone());
+            let mut calls = self.calls.lock().unwrap();
+            // launchd lets a booted-out job go.
+            if joined.starts_with("print ") && calls.iter().any(|call| call.starts_with("bootout"))
+            {
+                calls.push(joined);
+                return Ok(failed("Bad request.\nCould not find service"));
+            }
+            calls.push(joined.clone());
+            drop(calls);
             Ok(self
                 .answers
                 .iter()
@@ -910,7 +944,7 @@ mod tests {
         switch_off(&launchd, UID, &scratch.agents, LABEL).unwrap();
         assert_eq!(
             launchd.calls(),
-            [PRINT, "bootout gui/501/dev.tgorka.keeperd"]
+            [PRINT, "bootout gui/501/dev.tgorka.keeperd", PRINT]
         );
         assert!(!scratch.plist().exists());
 
@@ -1045,13 +1079,29 @@ mod tests {
             std::thread::sleep(Duration::from_millis(250));
         }
 
-        // A crash: launchd starts it again (after its throttle).
+        // A crash: launchd starts it again (after its throttle). Rust's
+        // runtime may catch a SIGSEGV (its stack-overflow handler puts the
+        // default action back and returns, and one sent by `kill` faults
+        // nowhere): seen on hesperia, keeperd survived one. So it is sent
+        // until the process is gone.
         let crashed = running.pid.unwrap();
-        let killed = std::process::Command::new("/bin/kill")
-            .args(["-SEGV", &crashed.to_string()])
-            .status()
-            .unwrap();
-        assert!(killed.success());
+        let alive = || {
+            std::process::Command::new("/bin/kill")
+                .args(["-0", &crashed.to_string()])
+                .status()
+                .unwrap()
+                .success()
+        };
+        for _ in 0..5 {
+            if !alive() {
+                break;
+            }
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-SEGV", &crashed.to_string()])
+                .status();
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        assert!(!alive(), "keeperd {crashed} survived SIGSEGV");
         until("restarted", Duration::from_secs(40), &|s| {
             s.running && s.pid.is_some_and(|pid| pid != crashed)
         });
