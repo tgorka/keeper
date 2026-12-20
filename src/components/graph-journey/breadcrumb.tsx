@@ -47,6 +47,12 @@ export function Breadcrumb({ path, row = null, domain, noDrive = false, onJump }
                   type="button"
                   className={SEGMENT_BUTTON}
                   onClick={() => onJump(node, index + 1)}
+                  onKeyDown={(event) => {
+                    // Enter jumps here (and not again as the button's own click).
+                    if (event.key !== "Enter" || event.repeat) return;
+                    event.preventDefault();
+                    onJump(node, index + 1);
+                  }}
                 >
                   {node.title}
                 </button>

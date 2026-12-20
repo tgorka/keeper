@@ -296,15 +296,12 @@ export default function RiverView() {
   // from the previous frame's slots (React's "state from the previous render"), never a ref
   // written while rendering.
   const [chart, setChart] = useState<ChartMemo>(NO_CHART);
+  // Only a new Chart frame touches this state: a Journey step costs no extra render.
   let slots = chart.slots;
-  if (frame !== chart.frame) {
-    if (frame !== null && frame.layout === "chart") {
-      const previous = chart.focus === frame.focus ? chart.slots : new Map<string, number>();
-      slots = chartPlacement(frame, CHART.grids[gridFor(frame.budget)], previous);
-      setChart({ frame, focus: frame.focus, slots });
-    } else {
-      setChart({ ...chart, frame });
-    }
+  if (frame !== null && frame.layout === "chart" && frame !== chart.frame) {
+    const previous = chart.focus === frame.focus ? chart.slots : new Map<string, number>();
+    slots = chartPlacement(frame, CHART.grids[gridFor(frame.budget)], previous);
+    setChart({ frame, focus: frame.focus, slots });
   }
 
   const path = frame?.path ?? [];
@@ -320,19 +317,23 @@ export default function RiverView() {
     [frame, river],
   );
 
+  // A crumb is the map's own travel too: the crumb activated becomes the current crumb (a span,
+  // not focusable), so focus lands on the new focus stone, as after a travel from the map.
   const jump = useCallback(
     (node: GraphRiverNodeVm, at: number) => {
       setSelectedRow(null);
+      travelFocus.current = node.id;
       // The focus's own crumb, after a selected row: deselect, no travel.
       if (frame !== null && node.id === frame.focus) return;
-      travelFocus.current = null;
       river.travel(node.id, at);
     },
     [frame, river],
   );
 
-  // The map's own travel landed: if the focused stone went with the old frame, the current stone
-  // takes focus. Focus anywhere else (the pager, the zoom, the sidebar) is the person's: kept.
+  // The map's own travel landed (or its crumb deselected the row): if the focused stone, row or
+  // crumb went with the old frame, the current stone takes focus. Focus anywhere else (the pager,
+  // the zoom, the sidebar) is the person's: kept.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a deselect by crumb lands here too.
   useEffect(() => {
     if (frame === null || travelFocus.current === null || travelFocus.current !== frame.focus) {
       return;
@@ -343,7 +344,7 @@ export default function RiverView() {
     mapRef.current
       ?.querySelector<HTMLElement>(`[data-stone-button="${CSS.escape(frame.focus)}"]`)
       ?.focus();
-  }, [frame]);
+  }, [frame, selectedRow]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (frame === null || isTyping(event.target)) return;

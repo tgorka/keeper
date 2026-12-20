@@ -20,23 +20,27 @@ import {
 } from "react";
 import { logFailure } from "@/lib/failure";
 
-const loadRiver = (): Promise<{ default: ComponentType }> =>
-  import("@/components/graph-journey/river-view");
-
 /**
  * The lazy view of this generation, at module scope so every mount of the view shares one load.
- * A `lazy` whose import rejected keeps its rejection for good, so a failure starts the next
- * generation: Retry, and leaving the view and coming back, load the chunk again.
+ * A `lazy` whose import rejected keeps its rejection for good, so a rejection starts the next
+ * generation — in the loader itself, so it holds even when no boundary is mounted to catch it (the
+ * view left while the chunk was loading). Retry, and coming back, load the chunk again.
  */
-let riverView: LazyExoticComponent<ComponentType> = lazy(loadRiver);
-let failedView: LazyExoticComponent<ComponentType> | null = null;
+function generation(): LazyExoticComponent<ComponentType> {
+  const view: LazyExoticComponent<ComponentType> = lazy(() =>
+    import("@/components/graph-journey/river-view").catch((error: unknown) => {
+      nextGeneration(view);
+      throw error;
+    }),
+  );
+  return view;
+}
 
-/** After a failure of `view`, the next mount (or Retry) loads a fresh one. */
+let riverView = generation();
+
+/** After a failure of `view` (its import, or its render), the next mount loads a fresh one. */
 function nextGeneration(view: LazyExoticComponent<ComponentType>): void {
-  if (view === riverView && failedView !== view) {
-    failedView = view;
-    riverView = lazy(loadRiver);
-  }
+  if (view === riverView) riverView = generation();
 }
 
 /** What shows while the journey's chunk loads. */

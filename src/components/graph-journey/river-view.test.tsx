@@ -820,6 +820,40 @@ describe("focus (E02-REQ-20)", () => {
   });
 });
 
+describe("the breadcrumb by keyboard (E02-REQ-10, E02-REQ-20)", () => {
+  it("lands focus on the new focus stone after Enter on a crumb", async () => {
+    await opened(fakeClient());
+    await travel(RIVER_IDS.notes);
+    await travel(RIVER_IDS.journal);
+    await travel(RIVER_IDS.y2026);
+    const notes = within(breadcrumb()).getByRole("button", { name: "Notes" });
+    notes.focus();
+    fireEvent.keyDown(notes, { key: "Enter" });
+    await waitFor(() => expect(stoneOf(RIVER_IDS.notes)?.dataset.place).toBe("river"));
+    // The crumb is the current crumb now, not a button: the river holds focus, never the page.
+    await waitFor(() => expect(document.activeElement).toBe(button(RIVER_IDS.notes)));
+  });
+
+  it("deselects the row on Enter on the focus's own crumb, and gives the river focus", async () => {
+    const fake = await opened(fakeClient());
+    await travel(RIVER_IDS.notes);
+    await travel(RIVER_IDS.journal);
+    await travel(RIVER_IDS.y2026);
+    const rows = within(stoneOf(RIVER_IDS.y2026) as HTMLElement).getAllByRole("link");
+    rows[0].focus();
+    fireEvent.keyDown(rows[0], { key: "Enter" });
+    expect(rows[0]).toHaveAttribute("aria-current", "true");
+    const reads = fake.rivers.length;
+    const own = within(breadcrumb()).getByRole("button", { name: "2026" });
+    own.focus();
+    fireEvent.keyDown(own, { key: "Enter" });
+    await waitFor(() => expect(rows[0]).not.toHaveAttribute("aria-current"));
+    expect(within(breadcrumb()).queryByRole("button", { name: "2026" })).toBeNull();
+    await waitFor(() => expect(document.activeElement).toBe(button(RIVER_IDS.y2026)));
+    expect(fake.rivers).toHaveLength(reads);
+  });
+});
+
 describe("watch ticks are coalesced (INV-18, RJ/AD-11)", () => {
   it("reads at most twice for a burst of twenty ticks, and not at all for the revision on screen", async () => {
     const fake = await opened(fakeClient());
