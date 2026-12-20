@@ -1,9 +1,11 @@
 # NixOS module: `programs.keeper.enable = true;` installs keeper, registers its
 # `keeper://` link handler through the package's desktop entry, (by default)
-# runs a Secret Service so a sign-in survives a reboot, and with
-# `programs.keeper.autostart = true;` starts keeper at login, and with
+# runs a Secret Service so a sign-in survives a reboot, with
+# `programs.keeper.autostart = true;` starts keeper's window at login, with
 # `programs.keeper.web.enable = true;` Chromium and Google Chrome may start
-# keeper's browser host for keeper's extension (KD/AD-6).
+# keeper's browser host for keeper's extension (KD/AD-6), and with
+# `programs.keeper.daemon.enable = true;` starts keeper's background service,
+# `keeperd`, with every graphical session (a systemd user unit).
 self:
 {
   config,
@@ -70,10 +72,42 @@ in
         extension use keeper" on; a Nix install writes no manifest of its own.
       '';
     };
+
+    daemon.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Start keeper's background service, `keeperd`, with every graphical
+        session: the package's systemd user unit `keeperd.service`, wanted by
+        `graphical-session.target`, which runs this package's `keeperd
+        --service`. It holds keeper's data and answers `keeper-cli` and MCP
+        clients while keeper's window is closed, under the same switches in
+        keeper's Settings (the local socket stays off until you turn it on).
+        This is daemon mode's switch on NixOS; keeper's Settings shows it and
+        says it is set by your system configuration. Independent of
+        `autostart`, which starts the window.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = !cfg.daemon.enable || pkgs.stdenv.hostPlatform.isLinux;
+        message = "programs.keeper.daemon.enable is a systemd user unit and needs Linux.";
+      }
+      {
+        assertion = !cfg.daemon.enable || (cfg.package.passthru.keeperdUnit or null) != null;
+        message = "programs.keeper.daemon.enable needs a keeper package that ships keeperd and its systemd user unit (passthru.keeperdUnit); this one does not.";
+      }
+    ];
     environment.systemPackages = [ cfg.package ];
+    # The unit comes from the package (it names the package's own keeperd),
+    # and the session target wants it: no unit file of ours to drift.
+    systemd.packages = lib.mkIf cfg.daemon.enable [ cfg.package ];
+    systemd.user.services.keeperd = lib.mkIf cfg.daemon.enable {
+      wantedBy = [ "graphical-session.target" ];
+    };
     services.gnome.gnome-keyring.enable = lib.mkIf cfg.secretService (lib.mkDefault true);
     environment.etc."chromium/native-messaging-hosts/${webManifest.fileName}" =
       lib.mkIf cfg.web.enable webManifest.etc;

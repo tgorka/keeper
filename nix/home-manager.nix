@@ -1,10 +1,15 @@
 # Home Manager module: `programs.keeper.enable = true;` installs keeper for
-# one user, and `programs.keeper.web.enable = true;` writes the user-level
+# one user; `programs.keeper.web.enable = true;` writes the user-level
 # native-messaging host manifests through which Chromium and Google Chrome
 # start keeper's browser host for keeper's extension (KD/AD-6, KD/AD-13):
 # `~/.config/{chromium,google-chrome}/NativeMessagingHosts/` on Linux,
 # `~/Library/Application Support/{Chromium,Google/Chrome}/NativeMessagingHosts/`
-# on macOS.
+# on macOS; and on Linux `programs.keeper.daemon.enable = true;` starts keeper's
+# background service, `keeperd`, with every graphical session: the package's
+# systemd user unit, linked under ~/.config/systemd/user and wanted by
+# `graphical-session.target` (KD/AD-12, KD/AD-13). For a host that is not
+# NixOS, or a NixOS that configures keeper per user; on NixOS the system module
+# (`nixosModules.default`) offers the same options.
 self:
 {
   config,
@@ -22,6 +27,8 @@ let
   manifestFile = dir: {
     "${dir}/NativeMessagingHosts/${webManifest.fileName}".text = webManifest.text;
   };
+  shipsUnit = cfg.package != null && (cfg.package.passthru.keeperdUnit or null) != null;
+  unit = "${cfg.package}/${cfg.package.passthru.keeperdUnit}";
 in
 {
   options.programs.keeper = {
@@ -59,6 +66,21 @@ in
       defaultText = lib.literalExpression ''"''${cfg.package}/bin/keeper-web-host"'';
       description = "The absolute path of `keeper-web-host` the manifests name.";
     };
+
+    daemon.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Linux: start keeper's background service, `keeperd`, with every
+        graphical session: the package's systemd user unit `keeperd.service`
+        (it runs this package's `keeperd --service`), linked from the package
+        so it survives garbage collection with it. It holds keeper's data and
+        answers `keeper-cli` and MCP clients while keeper's window is closed,
+        under the same switches in keeper's Settings (the local socket stays
+        off until you turn it on). On macOS the LaunchAgent is keeper's own
+        (Settings), not this option's.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable (
@@ -71,6 +93,32 @@ in
         home.file =
           manifestFile "Library/Application Support/Chromium"
           // manifestFile "Library/Application Support/Google/Chrome";
+      })
+      (lib.mkIf cfg.daemon.enable {
+        assertions = [
+          {
+            assertion = isLinux;
+            message = "programs.keeper.daemon.enable is a systemd user unit and needs Linux; on macOS keeper's Settings registers its LaunchAgent.";
+          }
+          {
+            assertion = shipsUnit;
+            message = "programs.keeper.daemon.enable needs a keeper package that ships keeperd and its systemd user unit (passthru.keeperdUnit); programs.keeper.package is null or does not.";
+          }
+        ];
+      })
+      (lib.mkIf (cfg.daemon.enable && isLinux && shipsUnit) {
+        xdg.configFile."systemd/user/keeperd.service" = {
+          source = unit;
+          # home-manager's own unit switch reloads the user manager too; this
+          # covers a switch run with `systemd.user.startServices` off. Only
+          # where the user's bus is reachable (not in a build or a chroot).
+          onChange = ''
+            if [ -S "''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ]; then
+              run ${pkgs.systemd}/bin/systemctl --user daemon-reload || true
+            fi
+          '';
+        };
+        xdg.configFile."systemd/user/graphical-session.target.wants/keeperd.service".source = unit;
       })
     ]
   );

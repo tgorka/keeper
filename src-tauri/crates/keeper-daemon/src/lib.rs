@@ -51,6 +51,8 @@ pub mod manifest;
 pub mod pair;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod proxy;
+#[cfg(target_os = "linux")]
+pub mod service;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod settings;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

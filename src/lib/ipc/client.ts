@@ -21,6 +21,7 @@ import type { Collide } from "./gen/Collide";
 import type { CoreDescriptionVm } from "./gen/CoreDescriptionVm";
 import type { CoreFrame } from "./gen/CoreFrame";
 import type { CorrectionResultVm } from "./gen/CorrectionResultVm";
+import type { DaemonServiceVm } from "./gen/DaemonServiceVm";
 import type { DefaultAgentVm } from "./gen/DefaultAgentVm";
 import type { DeletePlanVm } from "./gen/DeletePlanVm";
 import type { DictionaryTermVm } from "./gen/DictionaryTermVm";
@@ -516,6 +517,7 @@ export type { ConnectionStatusBatch } from "./gen/ConnectionStatusBatch";
 export type { ConsoleFolderVm } from "./gen/ConsoleFolderVm";
 export type { ConsoleModeVm } from "./gen/ConsoleModeVm";
 export type { CouplingCaveatVm } from "./gen/CouplingCaveatVm";
+export type { DaemonServiceVm } from "./gen/DaemonServiceVm";
 export type { DefaultAgentChoiceVm } from "./gen/DefaultAgentChoiceVm";
 export type { DefaultAgentVm } from "./gen/DefaultAgentVm";
 export type { DemoBatch } from "./gen/DemoBatch";
@@ -3529,6 +3531,24 @@ export async function launchAtLoginGet(): Promise<boolean> {
  */
 export async function launchAtLoginSet(enabled: boolean): Promise<void> {
   await invoke<void>("launch_at_login_set", { enabled });
+}
+
+/**
+ * Read keeper's background service (story E03 S1, KD/AD-12): whether `keeperd`'s systemd user
+ * unit starts with the session, who sets it on a Nix install (`setBy`), and a sentence to show.
+ * Linux only: rejects `unsupported` elsewhere, and the row is then absent.
+ */
+export async function daemonServiceGet(): Promise<DaemonServiceVm> {
+  return await invoke<DaemonServiceVm>("daemon_service_get");
+}
+
+/**
+ * Switch keeper's background service on (write and enable the unit for the `keeperd` beside this
+ * keeper; it starts at the next login) or off (`disable --now`). Refused on a Nix install, where
+ * `programs.keeper.daemon.enable` is the switch. Resolves with the state after.
+ */
+export async function daemonServiceSet(on: boolean): Promise<DaemonServiceVm> {
+  return await invoke<DaemonServiceVm>("daemon_service_set", { on });
 }
 
 /**

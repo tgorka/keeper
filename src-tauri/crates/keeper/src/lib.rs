@@ -226,6 +226,10 @@ mod module_ports;
 // socket its switch-on composition serves.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod daemon_shell;
+// Settings › Background service (story E03 S1): keeperd's systemd user
+// unit, on every desktop, `unsupported` off Linux.
+#[cfg(desktop)]
+mod daemon_service;
 // keeper's window adopts the pair end keeperd hands it (story E02 S3): the
 // one audited `unsafe` function of that concern, first in `main`.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1780,6 +1784,10 @@ pub fn run_with(mode: Mode) {
         wire_ipc::wire_proposals_subscribe,
         wire_ipc::wire_proposals_unsubscribe,
         wire_ipc::wire_proposal_decide,
+        // Settings › Background service (E03 S1): desktop only, so there
+        // is no twin; `unsupported` off Linux.
+        daemon_service::daemon_service_get,
+        daemon_service::daemon_service_set,
         // The Graph view and node panels: desktop only, absent on a phone.
         graph_ipc::graph_domains,
         graph_ipc::graph_node,
