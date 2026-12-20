@@ -141,6 +141,7 @@ impl Keeperd {
 
     /// Spawned with `args` after `--data-dir`, and `notify` as its
     /// `$NOTIFY_SOCKET` (none otherwise, whatever the test runner has).
+    #[cfg(target_os = "linux")]
     fn spawn_with(home: &Home, args: &[&str], notify: Option<&str>) -> Self {
         Self::spawn_full(home, args, notify, &[])
     }
@@ -897,6 +898,9 @@ fn holds_open(pid: u32, path: &Path) -> bool {
 fn keeperd_holds_the_replicas_and_answers_with_no_window() {
     let home = Home::new();
     let (replica, secrets) = paired(&home, &[]);
+    // Read only by the Linux descriptor checks below.
+    #[cfg(not(target_os = "linux"))]
+    let _ = &replica;
     let keeper_db = home.data().join("keeper.db");
     let before = (
         std::fs::read(&keeper_db).unwrap(),
@@ -961,6 +965,9 @@ fn keeperd_holds_the_replicas_and_answers_with_no_window() {
 fn a_silent_secret_store_leaves_the_domains_closed_and_keeperd_serving() {
     let home = Home::new();
     let (replica, _) = paired(&home, &[]);
+    // Read only by the Linux descriptor checks below.
+    #[cfg(not(target_os = "linux"))]
+    let _ = &replica;
     let missing = home.home.path().join("no-secrets.json");
     let keeperd = Keeperd::ready(Keeperd::spawn_vars(
         &home,
