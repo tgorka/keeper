@@ -20,10 +20,24 @@ import {
 } from "react";
 import { logFailure } from "@/lib/failure";
 
-type RiverModule = { default: ComponentType };
+const loadRiver = (): Promise<{ default: ComponentType }> =>
+  import("@/components/graph-journey/river-view");
 
-const loadRiver = (): Promise<RiverModule> => import("@/components/graph-journey/river-view");
-const RiverView = lazy(loadRiver);
+/**
+ * The lazy view of this generation, at module scope so every mount of the view shares one load.
+ * A `lazy` whose import rejected keeps its rejection for good, so a failure starts the next
+ * generation: Retry, and leaving the view and coming back, load the chunk again.
+ */
+let riverView: LazyExoticComponent<ComponentType> = lazy(loadRiver);
+let failedView: LazyExoticComponent<ComponentType> | null = null;
+
+/** After a failure of `view`, the next mount (or Retry) loads a fresh one. */
+function nextGeneration(view: LazyExoticComponent<ComponentType>): void {
+  if (view === riverView && failedView !== view) {
+    failedView = view;
+    riverView = lazy(loadRiver);
+  }
+}
 
 /** What shows while the journey's chunk loads. */
 export const JOURNEY_LOADING_SENTENCE = "Opening the river map…";
@@ -31,6 +45,7 @@ export const JOURNEY_LOADING_SENTENCE = "Opening the river map…";
 export const JOURNEY_FAILED_SENTENCE = "The river map could not open.";
 
 interface BoundaryProps {
+  view: LazyExoticComponent<ComponentType>;
   onRetry(): void;
   children: ReactNode;
 }
@@ -43,6 +58,7 @@ class JourneyErrorBoundary extends Component<BoundaryProps, { failed: boolean }>
   }
 
   override componentDidCatch(error: Error, _info: ErrorInfo): void {
+    nextGeneration(this.props.view);
     logFailure("journey.view")(error);
   }
 
@@ -66,18 +82,12 @@ class JourneyErrorBoundary extends Component<BoundaryProps, { failed: boolean }>
   }
 }
 
-export function JourneyView({ load }: { load?: () => Promise<RiverModule> }) {
+export function JourneyView() {
+  // Retry remounts the boundary, whose render then reads the generation a failure started.
   const [attempt, setAttempt] = useState(0);
-  // A fresh `lazy` per Retry: a rejected one keeps its rejection.
-  const [View, setView] = useState<LazyExoticComponent<ComponentType>>(() =>
-    load === undefined ? RiverView : lazy(load),
-  );
-  const retry = () => {
-    setView(() => lazy(load ?? loadRiver));
-    setAttempt((n) => n + 1);
-  };
+  const View = riverView;
   return (
-    <JourneyErrorBoundary key={attempt} onRetry={retry}>
+    <JourneyErrorBoundary key={attempt} view={View} onRetry={() => setAttempt((n) => n + 1)}>
       <Suspense
         fallback={
           <section

@@ -111,6 +111,7 @@ export function ChartControls(props: ChartControlsProps) {
       {belowPriority > 0 && (
         <p className="text-xs leading-tight" data-testid="journey-hidden">
           <span className="block text-muted-foreground">Hidden by priority</span>
+          <span className="sr-only">: </span>
           <span className="block text-foreground">
             {belowPriority} {belowPriority === 1 ? "collection" : "collections"}
           </span>

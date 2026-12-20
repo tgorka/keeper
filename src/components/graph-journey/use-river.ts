@@ -14,6 +14,7 @@ import type {
   GraphRiverInput,
   GraphRiverOutput,
   GraphRiverPriority,
+  GraphWatchOutput,
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { chartBudget, pageSizeFor, type ZoomId, zoomStop } from "./layout";
@@ -193,7 +194,8 @@ export function useRiver(): River {
       }
       // A watch re-read that overtakes a step reads the step's input and paints for it.
       const stepId = pending.current?.step ?? null;
-      setState((s) => ({ ...s, asked: request }));
+      // A re-read of what is asked already changes nothing: no render for it.
+      setState((s) => (s.asked === request ? s : { ...s, asked: request }));
       try {
         let settled = request;
         let frame = await client.call("graph.river", riverInput(domain, settled));
@@ -268,25 +270,57 @@ export function useRiver(): River {
     };
   }, [loadDomains]);
 
-  // One watch per domain: any event re-reads the current frame in place; an end reopens it once.
+  // One watch per domain (and per Retry, which reopens it: a watch refused while the graph was not
+  // here stays closed otherwise): an event re-reads the current frame in place; an end reopens it
+  // once.
   const domain = state.domain;
+  const [watchEpoch, setWatchEpoch] = useState(0);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `watchEpoch` reopens the watch.
   useEffect(() => {
     if (domain === null) return;
     let stopped = false;
     let reopened = false;
     let watch: ReturnType<CoreClient["watch"]> | null = null;
+    // Single flight: one re-read at a time, and at most one more after it for every event that
+    // arrived meanwhile (a burst of ticks is two reads, never one per tick).
+    let reading = false;
+    let trailing = false;
     // The frame on screen, or the step in flight — never a failed step's input.
-    const reread = () => {
+    const reread = async () => {
+      reading = true;
+      do {
+        trailing = false;
+        const now = latest.current;
+        if (stopped || now.status !== "ready") break;
+        await load(domain, pending.current?.request ?? now.shown, false);
+      } while (trailing && !stopped);
+      reading = false;
+    };
+    const onEvent = (event: GraphWatchOutput) => {
       const now = latest.current;
       if (stopped || now.status !== "ready") return;
-      void load(domain, pending.current?.request ?? now.shown, false);
+      // The frame on screen was read at this revision already, unless the tick says more changed
+      // than it names, or a step is in flight.
+      if (
+        !event.more &&
+        pending.current === null &&
+        now.frame !== null &&
+        event.revision === now.frame.revision
+      ) {
+        return;
+      }
+      if (reading) {
+        trailing = true;
+        return;
+      }
+      void reread();
     };
     const open = () => {
       watch = client.watch(
         "graph.watch",
         { target: { server: domain.server, domain: domain.domain } },
         {
-          onEvent: reread,
+          onEvent,
           onEnd: (error) => {
             if (error !== null) logFailure("journey.watch")(error);
             if (stopped || reopened) return;
@@ -304,7 +338,7 @@ export function useRiver(): River {
       stopped = true;
       watch?.stop();
     };
-  }, [client, domain, load]);
+  }, [client, domain, load, watchEpoch]);
 
   // The paint mark of each settled step, once its frame is in the DOM and the browser has had a
   // frame to draw it. A later step never cancels an earlier one's pending mark; unmount does.
@@ -398,6 +432,8 @@ export function useRiver(): River {
         loadDomains();
         return;
       }
+      // A watch that failed or was refused (the graph not here yet) is open again after Retry.
+      setWatchEpoch((n) => n + 1);
       void load(now.domain, now.asked, true);
     }, [load, loadDomains]),
   };

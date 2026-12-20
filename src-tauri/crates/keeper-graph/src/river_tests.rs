@@ -667,6 +667,26 @@ async fn a_journey_page_holds_the_page_size_it_asks_for() {
     }
 }
 
+/// LOW 8 (review): `compute` clamps `page_size` like the budget, so a frame
+/// computed without the module's refusal (any other caller of
+/// `river::frame`) never pages past the bridge's five slots.
+#[tokio::test(flavor = "current_thread")]
+async fn a_frame_clamps_a_page_size_past_five() {
+    let w = world();
+    let source = Source {
+        database: DB.to_owned(),
+        replica: Arc::clone(&w._replica) as Arc<dyn Replica>,
+        actor: "ana".to_owned(),
+        client: "dev1".to_owned(),
+    };
+    let input: keeper_graph_api::River =
+        serde_json::from_value(json!({"target": target(), "focus": id(NOTES), "page_size": 9}))
+            .expect("an input");
+    let frame = crate::river::frame(&source, &input).expect("a frame");
+    // Notes has eleven child collections and room for seven: five, never nine or seven.
+    assert_eq!(frame.banks[0].stones.len(), 5);
+}
+
 /// E02-REQ-19: Chart's zoom stops set every stone's mode through the
 /// frame's `mode`: at the root, `names` reads rows on stones whose default
 /// is `title`, and `records` reads entry rows only.

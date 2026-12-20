@@ -54,7 +54,12 @@ function StoneBody({ stone, mode, selectedRow, onSelectRow }: StoneBodyProps) {
                 >
                   <FileText className="journey-row-icon" aria-hidden />
                   <span className="journey-row-title">{row.node.title}</span>
-                  {date !== null && <time dateTime={row.node.date ?? undefined}>{date}</time>}
+                  {date !== null && (
+                    <>
+                      <span className="sr-only">, </span>
+                      <time dateTime={row.node.date ?? undefined}>{date}</time>
+                    </>
+                  )}
                   <ArrowUpRight className="journey-row-icon" aria-hidden />
                 </button>
               </li>
