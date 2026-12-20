@@ -446,7 +446,7 @@ async fn the_service_start_serves_in_embedded_mode_and_writes_no_mode() {
     assert!(headless.socket().exists(), "wire.sock is bound");
     assert!(headless.store().switched_on());
     let (settings, meta) = state_rows(dir.path());
-    assert_eq!(meta, vec![MIGRATED.to_owned()]);
+    assert_eq!(meta, vec![MIGRATED.to_owned(), MIGRATED_AGENTS.to_owned()]);
     assert!(
         !settings.iter().any(|(key, _)| key == "daemon.mode"),
         "{settings:?}"
