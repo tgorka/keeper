@@ -97,6 +97,16 @@ stdenv.mkDerivation {
     runHook preInstall
     mkdir -p $out
     cp -r bin share $out/
+    # keeperd's systemd user unit (KD/AD-13): the tarball's names
+    # /usr/bin/keeperd; here it starts this package's keeperd, so a unit
+    # linked from the package survives garbage collection with it.
+    if [ ! -f lib/systemd/user/keeperd.service ] || [ ! -x bin/keeperd ]; then
+      echo "keeper: this tarball has no keeperd or no lib/systemd/user/keeperd.service; build one with scripts/build-linux.sh from a newer keeper" >&2
+      exit 1
+    fi
+    cp -r lib $out/
+    substituteInPlace $out/lib/systemd/user/keeperd.service \
+      --replace-fail "ExecStart=/usr/bin/keeperd" "ExecStart=$out/bin/keeperd"
     runHook postInstall
   '';
 
@@ -108,11 +118,15 @@ stdenv.mkDerivation {
   # Only the app is wrapped: keeper-cli is no GTK program, and `keeper-cli
   # mcp` keeps only the environment it reads (HOME, XDG_DATA_HOME, PATH, the
   # locale), so a wrapper's GIO/GStreamer variables would only make it run
-  # itself again to drop them.
+  # itself again to drop them. keeperd links no GTK either.
   dontWrapGApps = true;
   postFixup = ''
     wrapGApp "$out/bin/keeper"
   '';
+
+  # Where the package keeps keeperd's user unit, for the NixOS and
+  # home-manager modules' `programs.keeper.daemon.enable`.
+  passthru.keeperdUnit = "lib/systemd/user/keeperd.service";
 
   meta = {
     description = "keeper: Matrix messenger, notes and drives in one window";

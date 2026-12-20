@@ -162,8 +162,9 @@ fn cloexec_of(_fd: i32) -> Option<bool> {
     None
 }
 
-/// Reap `child` in a task, logging how it ended.
-pub fn reap(mut child: tokio::process::Child) {
+/// Reap `child` in a task, logging how it ended; the task ends when the
+/// window has exited (`Headless::stop` waits for it, story E03 S1).
+pub fn reap(mut child: tokio::process::Child) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         match child.wait().await {
             Ok(status) => {
@@ -173,7 +174,7 @@ pub fn reap(mut child: tokio::process::Child) {
                 tracing::warn!(target: "keeper::daemon", %error, "keeper's window could not be reaped");
             }
         }
-    });
+    })
 }
 
 #[cfg(test)]
