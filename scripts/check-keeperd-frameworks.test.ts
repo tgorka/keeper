@@ -81,6 +81,7 @@ describe("check-keeperd-frameworks --spawn", () => {
     ["before_exec", "fn f(c: &mut Command) {\n    c.before_exec\n    (|| Ok(()));\n}"],
     ["a path call", "fn f(c: &mut Command) { CommandExt::pre_exec(&mut c, || Ok(())); }"],
     ["posix_spawn", "// posix_spawn would do"],
+    ["posix_spawnp", "fn f() { unsafe { libc::posix_spawnp(p, f, a, b, c, d); } }"],
   ])("refuses %s anywhere else", (_, code) => {
     const { dir, other } = crates();
     writeFileSync(other, `${code}\n`);
