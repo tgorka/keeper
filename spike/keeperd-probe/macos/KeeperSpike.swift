@@ -279,7 +279,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_: Notification) {
-        guard let pair else {
+        if pair == nil, !showMode {
             log("launcher: no KEEPER_SHELL_FD; waiting for the link that launched this instance")
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
                 log("launcher: no link arrived; exiting")
@@ -298,8 +298,22 @@ final class Delegate: NSObject, NSApplicationDelegate {
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         self.window = window
-        pair.follow()
+        pair?.follow()
         log("shell.ready: window shown, waiting for links (Apple events) and pair events")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.selfReport() }
+    }
+
+    /// What this process sees of its own window, two seconds in.
+    func selfReport() {
+        guard let window else { return }
+        let mine = (CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? [])
+            .filter { ($0[kCGWindowOwnerPID as String] as? Int).map(pid_t.init) == getpid() }
+        let onscreen = mine.contains { $0[kCGWindowIsOnscreen as String] as? Bool ?? false }
+        let env = ProcessInfo.processInfo.environment
+        log("shell.window active=\(NSApp.isActive) visible=\(window.isVisible) "
+            + "occluded_visible=\(window.occlusionState.contains(.visible)) number=\(window.windowNumber) "
+            + "cg_onscreen=\(onscreen) policy=\(NSApp.activationPolicy().rawValue) "
+            + "XPC_SERVICE_NAME=\(env["XPC_SERVICE_NAME"] ?? "unset") ppid=\(getppid())")
     }
 
     @objc func handleURL(_ event: NSAppleEventDescriptor, reply _: NSAppleEventDescriptor) {
@@ -375,6 +389,9 @@ if let pid = pidArgument("--impostor") {
     impostor(pid)
 }
 
+/// `--show`: the shell's window with no pair, for the launch-path controls.
+let showMode = arguments.contains("--show")
+
 var pair: Pair?
 switch adoptShellFd() {
 case let .success(fd):
@@ -407,7 +424,7 @@ case let .failure(error):
 }
 
 let app = NSApplication.shared
-app.setActivationPolicy(pair == nil ? .prohibited : .regular)
+app.setActivationPolicy(pair == nil && !showMode ? .prohibited : .regular)
 let delegate = Delegate(pair: pair)
 app.delegate = delegate
 app.run()
