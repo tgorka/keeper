@@ -200,6 +200,9 @@ dbus-secret-service = { workspace = true }
 # check in front of it (`lib.rs`).
 tauri-plugin-single-instance = { workspace = true }
 zbus = { workspace = true }
+# The raw `fcntl(F_GETFD)` that proves `KEEPER_SHELL_FD` open before any
+# borrow of it (story E02 S3, `src/shell_fd.rs`'s audited function).
+libc = "0.2"
 
 # Agent surfaces (A2UI/AD-1, AD-12; E02, E03): the store and its module,
 # opened once per process by the holder of the data directory's lock and
@@ -215,6 +218,12 @@ zbus = { workspace = true }
 # through it). The runtime crates themselves are on every target (story
 # 124.1); a phone links neither of these two.
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+# keeper's window adopts the pair end keeperd hands it (story E02 S3,
+# `src/shell_fd.rs`): `fstat`, `getsockname`, `SO_TYPE`, close-on-exec and
+# (Linux) `PR_SET_DUMPABLE`. Already in the tree; only `net` is new here.
+rustix = { workspace = true, features = ["net"] }
+# Settings' answers over the shell's pair (`wire.settings`, story E02 S3).
+keeper-daemon-api = { path = "../keeper-daemon-api" }
 keeper-a2ui = { path = "../keeper-a2ui", features = ["module"] }
 keeper-a2ui-api = { path = "../keeper-a2ui-api" }
 keeper-wire-api = { path = "../keeper-wire-api" }

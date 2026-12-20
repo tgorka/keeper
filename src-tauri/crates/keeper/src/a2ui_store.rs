@@ -177,9 +177,11 @@ pub(crate) async fn open(data_dir: PathBuf) {
 /// or `None` when the settings could not be read (nothing opens).
 async fn sync_link(data_dir: &Path) -> Option<(Option<SyncLink>, bool)> {
     let read_dir = data_dir.to_path_buf();
+    let state = crate::wire::state();
+    let read_state = state.clone();
     let Ok((settings, stored_server)) = tauri::async_runtime::spawn_blocking(move || {
         (
-            crate::a2ui_sync::settings(&read_dir),
+            crate::a2ui_sync::settings(read_state.as_ref()),
             crate::a2ui_sync::stored_server(&read_dir),
         )
     })
@@ -189,7 +191,7 @@ async fn sync_link(data_dir: &Path) -> Option<(Option<SyncLink>, bool)> {
         return None;
     };
     let link = crate::a2ui_sync::sync_link(
-        data_dir,
+        state,
         &settings,
         stored_server.as_deref(),
         crate::hq_ipc::service(),
@@ -352,36 +354,51 @@ mod tests {
         assert_eq!(quit(&slot, &quitting), Some(2));
     }
 
+    /// `wire/state.db` in `dir`, opened under its lock (kept for the
+    /// test), as the embedded app's holder task opens it.
+    fn state_in(dir: &Path) -> crate::a2ui_sync::State {
+        let lock = keeper_wire_api::DataLock::acquire(dir, "a2ui test").expect("the lock");
+        let lock: &'static keeper_wire_api::DataLock = Box::leak(Box::new(lock));
+        Arc::new(keeper_daemon::state::StateStore::open(lock).expect("the session state"))
+    }
+
     /// E04-REQ-04, E02-REQ-34: the settings read: with no target stored
-    /// they name none; with one stored they name it (macOS and Linux).
+    /// they name none; with one stored they name it (macOS and Linux). Since
+    /// E02 S3 from `wire/state.db`, migrated once from `keeper.db`.
     #[test]
     fn no_target_stored_means_local_only() {
         let dir = tempfile::tempdir().expect("dir");
-        assert!(crate::a2ui_sync::settings(dir.path()).target.is_none());
+        assert!(crate::a2ui_sync::settings(None).target.is_none());
         keeper_core::registry::set_setting(
             dir.path(),
             "a2ui.sync_target",
             r#"{"server": "https://hq.example", "domain": "tgdrive"}"#,
         )
         .expect("set the setting");
-        let target = crate::a2ui_sync::settings(dir.path())
+        let state = state_in(dir.path());
+        let target = crate::a2ui_sync::settings(Some(&state))
             .target
-            .expect("a target");
+            .expect("a target, migrated");
         assert_eq!(target.domain, "tgdrive");
+        state.remove("a2ui.sync_target").expect("cleared");
+        assert!(crate::a2ui_sync::settings(Some(&state)).target.is_none());
     }
 
     /// E02-REQ-34: the store reads its sync target through [`sync_link`] on
-    /// Linux too: a stored target with no agents server started links
-    /// nothing, and is reported as set.
+    /// Linux too, from the process's `wire/state.db`: a stored target with
+    /// no agents server started links nothing, and is reported as set.
+    /// (The process's slot: nextest runs each test in its own process.)
     #[tokio::test]
     async fn a_stored_target_is_read_through_the_sync_link() {
         let dir = tempfile::tempdir().expect("dir");
-        keeper_core::registry::set_setting(
-            dir.path(),
-            "a2ui.sync_target",
-            r#"{"server": "https://hq.example", "domain": "tgdrive"}"#,
-        )
-        .expect("set the setting");
+        let state = state_in(dir.path());
+        state
+            .set(
+                "a2ui.sync_target",
+                r#"{"server": "https://hq.example", "domain": "tgdrive"}"#,
+            )
+            .expect("set the setting");
+        assert!(crate::wire::STATE.set(state).is_ok(), "the process's slot");
         let Some((link, target_set)) = sync_link(dir.path()).await else {
             panic!("the settings were read");
         };

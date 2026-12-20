@@ -114,6 +114,14 @@ ssh -o BatchMode=yes "$HOST" \
   "cd $REMOTE_DIR/src-tauri && $CARGO_ENV && { ulimit -n 65536 2>/dev/null || true; } && if cargo nextest --version >/dev/null 2>&1; then cargo nextest run --workspace --no-fail-fast; else cargo test --workspace -- --test-threads=1; fi" \
   || fail "tests"
 
+# keeperd forks to start keeper's window (command-fds, owner decision
+# 2026-12-19): it must link no AppKit/Cocoa and no framework the gate's
+# allowlist does not name with its crate.
+say "keeperd's frameworks (otool -L)"
+ssh -o BatchMode=yes "$HOST" \
+  "cd $REMOTE_DIR && $CARGO_ENV && cargo build --manifest-path src-tauri/Cargo.toml -p keeperd && bash scripts/check-keeperd-frameworks.sh src-tauri/target/debug/keeperd" \
+  || fail "keeperd links a framework it must not"
+
 # ts-rs writes its bindings during the test run. Drift here means a view model
 # changed without its generated TypeScript being committed, which CI's
 # `bindings:check` would reject.

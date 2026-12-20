@@ -1,6 +1,7 @@
 //! The A2UI store's sync target on this device (E04 story 1, A2UI/AD-3,
 //! AD-14): the two device-local settings, `a2ui.sync_target` and
-//! `a2ui.sync_actions`, read here and nowhere else, turned into the
+//! `a2ui.sync_actions`, read here and nowhere else — from `wire/state.db`,
+//! the embedded core's session state (KD/AD-18, story E02 S3) — turned into the
 //! `keeper_a2ui::SyncLink` [`crate::a2ui_store`] hands `keeper_a2ui::compose`.
 //! A target is reached only through a domain this device holds a link to
 //! on that very server (`keeper_a2ui::SyncSettings::link` decides); what may
@@ -13,7 +14,7 @@
 //! opens). macOS and Linux, beside the store: only the process holding the
 //! data directory's lock opens `a2ui.db` (story 123.3, E02.2).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,12 +31,14 @@ const LINK_WAIT: Duration = Duration::from_secs(10);
 /// How often the wait asks the agents server again.
 const LINK_POLL: Duration = Duration::from_millis(250);
 
-/// The device's A2UI sync settings as stored now (`a2ui.sync_actions` is
-/// read again at every decision through the link's policy, not here).
-pub(crate) fn settings(data_dir: &Path) -> keeper_a2ui::SyncSettings {
-    let target = keeper_core::registry::get_setting(data_dir, "a2ui.sync_target")
-        .ok()
-        .flatten();
+/// The session state the settings are read from (`wire/state.db`).
+pub(crate) type State = Arc<keeper_daemon::state::StateStore>;
+
+/// The device's A2UI sync settings as stored now in `state` (none while it
+/// is not open; `a2ui.sync_actions` is read again at every decision
+/// through the link's policy, not here).
+pub(crate) fn settings(state: Option<&State>) -> keeper_a2ui::SyncSettings {
+    let target = state.and_then(|state| state.a2ui_sync().0);
     keeper_a2ui::SyncSettings::parse(target.as_deref(), None)
 }
 
@@ -93,7 +96,7 @@ fn reachable(
 /// linked within [`LINK_WAIT`]. Each `None` with a target set is logged
 /// with what to do about it.
 pub(crate) async fn sync_link(
-    data_dir: &Path,
+    state: Option<State>,
     settings: &keeper_a2ui::SyncSettings,
     stored: Option<&str>,
     hq: Option<Arc<Hq>>,
@@ -140,8 +143,8 @@ pub(crate) async fn sync_link(
             return None;
         }
     };
-    let dir: PathBuf = data_dir.to_path_buf();
-    let sync = settings.link(&link.server, link.source, move || policy_inputs(&dir));
+    let state = state?;
+    let sync = settings.link(&link.server, link.source, move || policy_inputs(&state));
     if sync.is_none() {
         tracing::warn!(
             domain = %target.domain,
@@ -152,14 +155,10 @@ pub(crate) async fn sync_link(
 }
 
 /// The settings a link's policy reads, as they stand now.
-fn policy_inputs(data_dir: &Path) -> keeper_a2ui::PolicyInputs {
-    let sync_actions = keeper_core::registry::get_setting(data_dir, "a2ui.sync_actions")
-        .ok()
-        .flatten();
-    let domains = keeper_core::registry::get_setting(data_dir, "wire.domains")
-        .ok()
-        .flatten();
-    let reach = keeper_runtime::parse_policy(Listener::App, domains.as_deref(), None, None, None)
+fn policy_inputs(state: &State) -> keeper_a2ui::PolicyInputs {
+    let sync_actions = state.a2ui_sync().1;
+    let reach = state
+        .policy_for(Listener::App)
         .domains
         .into_iter()
         .map(|reach| (reach.server, reach.domain))
@@ -212,7 +211,6 @@ mod tests {
     /// at once, so the store opens on this device alone (macOS and Linux).
     #[tokio::test]
     async fn a_target_without_an_agents_server_stays_local() {
-        let dir = tempfile::tempdir().expect("dir");
         let settings = keeper_a2ui::SyncSettings::parse(
             Some(r#"{"server": "https://hq.example", "domain": "tgdrive"}"#),
             None,
@@ -220,7 +218,7 @@ mod tests {
         assert!(settings.target.is_some(), "a target is set");
         let linked = tokio::time::timeout(
             Duration::from_secs(1),
-            sync_link(dir.path(), &settings, Some(TARGET), None),
+            sync_link(None, &settings, Some(TARGET), None),
         )
         .await
         .expect("answered without waiting for a link");
