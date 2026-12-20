@@ -246,6 +246,7 @@ impl StateStore {
             self.read("wire.domains").as_deref(),
             self.read("wire.writes").as_deref(),
             self.read("wire.surfaces").as_deref(),
+            self.read("wire.web").as_deref(),
         )
     }
 

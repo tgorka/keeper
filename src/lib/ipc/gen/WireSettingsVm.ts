@@ -31,4 +31,9 @@ vaults: Array<WireVaultVm>,
  * `wire.surfaces`: agents may draw surfaces in keeper on this device
  * (A2UI/AD-8).
  */
-surfaces: boolean, };
+surfaces: boolean, 
+/**
+ * `wire.web`: keeper's browser extension may use keeper on this device
+ * (KD/AD-6).
+ */
+web: boolean, };

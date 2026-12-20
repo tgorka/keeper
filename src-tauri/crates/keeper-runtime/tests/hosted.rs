@@ -256,13 +256,21 @@ async fn a_detached_stream_ends_window_closed() {
 #[tokio::test]
 async fn the_daemon_listener_takes_the_apps_policy() {
     for listener in [Listener::App, Listener::Daemon] {
-        let policy = parse_policy(listener, None, Some("propose"), Some("on"));
+        let policy = parse_policy(listener, None, Some("propose"), Some("on"), Some("on"));
         assert_eq!(policy.writes, WriteMode::Propose);
         assert!(policy.surfaces);
+        assert!(policy.web);
     }
-    let serve = parse_policy(Listener::Serve, None, Some("propose"), Some("on"));
+    let serve = parse_policy(
+        Listener::Serve,
+        None,
+        Some("propose"),
+        Some("on"),
+        Some("on"),
+    );
     assert_eq!(serve.writes, WriteMode::Refuse);
     assert!(!serve.surfaces);
+    assert!(!serve.web);
 
     let (wire, _) = composed(Arc::new(Daemon(WriteMode::Apply)));
     let spec = wire.reachable("shell.change").expect("reachable");

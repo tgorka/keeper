@@ -4294,6 +4294,7 @@ dependencies = [
 name = "keeper-daemon"
 version = "0.13.1"
 dependencies = [
+ "dirs 6.0.0",
  "futures-core",
  "keeper-a2ui",
  "keeper-a2ui-api",
@@ -4724,6 +4725,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-web-host"
+version = "0.13.1"
+dependencies = [
+ "dirs 6.0.0",
+ "keeper-wire-api",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "keeper-wire"
 version = "0.13.1"
 dependencies = [
@@ -4745,10 +4760,12 @@ dependencies = [
 name = "keeper-wire-api"
 version = "0.13.1"
 dependencies = [
+ "base64 0.22.1",
  "rustix",
  "schemars 1.2.1",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",

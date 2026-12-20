@@ -198,7 +198,7 @@ pub struct WireProposalRecord {
     pub at_ms: u64,
     /// Optional expiration timestamp in milliseconds since Unix epoch.
     pub expires_at_ms: Option<u64>,
-    /// Wire door that submitted the proposal (`"cli"` or `"mcp"`).
+    /// Wire door that submitted the proposal (`"cli"`, `"mcp"` or `"web"`).
     pub door: String,
     /// Size of the proposed change in bytes.
     pub bytes: u64,
@@ -287,6 +287,7 @@ fn door_name(door: Door) -> &'static str {
     match door {
         Door::Cli => "cli",
         Door::Mcp => "mcp",
+        Door::Web => "web",
     }
 }
 

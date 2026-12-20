@@ -56,6 +56,7 @@ impl WireHost for Host {
             domains: Vec::new(),
             writes: WriteMode::Refuse,
             surfaces: self.surfaces.load(Ordering::SeqCst),
+            web: false,
         }
     }
     fn held(&self) -> Vec<DomainRef> {

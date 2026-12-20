@@ -14448,7 +14448,7 @@
                 "type": "string"
               },
               "door": {
-                "description": "The door the caller declared (`cli` or `mcp`); verified by nothing.",
+                "description": "The door the caller declared (`cli`, `mcp` or `web`); verified by nothing.",
                 "type": "string"
               },
               "expires_at_ms": {

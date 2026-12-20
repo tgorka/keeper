@@ -63,7 +63,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "externalBin": ["binaries/keeper-rec", "binaries/keeper-cli"],
+    "externalBin": ["binaries/keeper-rec", "binaries/keeper-cli", "binaries/keeper-web-host"],
     "createUpdaterArtifacts": true,
     "icon": [
       "icons/32x32.png",

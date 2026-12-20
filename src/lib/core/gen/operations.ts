@@ -6,7 +6,7 @@ import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "36069ec9740cec17d176e0507a2981efbe85c6bbd8973acb4be66aa9c9c7ece1";
+export const CATALOGUE_DIGEST = "f13d2722f323bad6c2b93a3a7315182a86426d11b4033f2a07c7617587819ef4";
 
 export type { A2uiBatchVm };
 export type { LinkResolveInput };
@@ -1834,7 +1834,7 @@ export type LedgerEntry = {
   digest: string;
   domain: string;
   /**
-   * The door the caller declared (`cli` or `mcp`); verified by nothing.
+   * The door the caller declared (`cli`, `mcp` or `web`); verified by nothing.
    */
   door: string;
   expires_at_ms?: number | null;

@@ -42,6 +42,9 @@ keeper-wire = { path = "../keeper-wire" }
 keeper-wire-api = { path = "../keeper-wire-api" }
 tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "rt"] }
 tracing = { workspace = true }
+# Where `wire.web`'s browser host manifests go (`settings::Manifests`,
+# story E04 S1).
+dirs = { workspace = true }
 # `keeperd`'s half (story E02 S2): the `wire` module's contract, its
 # session-state store (`wire/state.db`, KD/AD-18), and the catalogues of the
 # modules it proxies to keeper's window (KD/AD-5), so the proxies and the
