@@ -538,9 +538,11 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   "keeper's window is not open".
 - **Device credential and replicas (E05 S1).** In daemon mode keeperd holds this device's agents-server credential and
   every replica, and keeps them in sync with no window open; keeper's window builds no agents server and opens nothing
-  under `hq/`. keeperd reads the credential from the Secret Service (Linux) or the login keychain (macOS) under
-  keeper's own item, never from the session's keyutils keyring: a credential kept only there leaves the domains
-  closed, with one warning. It reads the agents server's address, the default agent, the view mode and this device's
+  under `hq/`. keeperd reads the credential by the window's own rule (Linux: the Secret Service, with a keyutils
+  copy beside it winning a read; macOS: the login keychain) under keeper's own item, so a token either of them
+  rotated is the one the other reads. Only its start check may raise the desktop's unlock prompt, once; every
+  retry and every later read is quiet. A store that does not answer leaves the domains closed, with one warning,
+  and is asked again in the background; a stop during the check ends it at once and nothing opens after. It reads the agents server's address, the default agent, the view mode and this device's
   name from the app's `keeper.db` once at its start, read-only, and never writes that file. A debug build alone takes
   a test store of secrets from a file (`KEEPER_TEST_SECRETS`); a release build has no such seam.
 - **Launcher frame.** With daemon mode on, `wire.sock` exists while the wire is off. Any process running as you can

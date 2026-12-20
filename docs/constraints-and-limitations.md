@@ -622,15 +622,22 @@ no framework outside its pinned allowlist, each entry naming its crate):
   `Server::start_daemon` (a Unix socket), then the `Hq`'s start in the background (replicas,
   discovery over TLS). Owed: this path run on a Mac (`scripts/check-macos.sh hesperia`).
 
-### keeperd's keychain port (story E05 S1, D-2)
+### keeperd's keychain port (story E05 S1, D-2 as its security review amended it)
 
 - `crates/keeper-daemon/src/secrets.rs` reads, stores and deletes the device credential
-  (`agents-server/<server>`) under keeper's own service, `dev.tgorka.keeper`: on Linux through the
-  Secret Service only (`dbus-secret-service`, the window's item attributes and its 60-second bound
-  on an unlock prompt), on macOS through `keyring`'s apple-native backend (owed: run on a Mac). It
-  never reads the window's second store, the session's keyutils keyring: a credential kept only
-  there reads as the secret store not answering, the domains stay closed, and `keeperd` logs one
-  warning naming the server and the domains. The window's keychain code is unchanged.
+  (`agents-server/<server>`) under keeper's own service, `dev.tgorka.keeper`. On Linux it goes
+  through the window's own rule, `crates/keeper-daemon/src/linux_secrets.rs` (moved there from the
+  shell crate so keeperd and the window share one implementation): the Secret Service, with the
+  session's keyutils copy beside it winning a read and cleared by a write, so a token one process
+  rotated is the one the other reads across a switch of `daemon.mode`. On macOS it goes through
+  `keyring`'s apple-native backend (owed: run on a Mac). Under a user service manager keeperd's
+  session keyring may not be the login session's; a credential only there reads as none.
+- keeperd reads quietly (`linux_secrets::get_quiet`: a locked item is an error, never an unlock
+  prompt, and a keyutils copy is not moved) everywhere but its one start check, which may prompt
+  once. A store that does not answer gives one warning naming the server and the domains, and is
+  asked again quietly, from 5 s doubling to 60 s. The check runs on a thread of its own, so a stop
+  returns at once and the runtime never waits on a prompt; the start and the stop are serialised,
+  and no start runs after the stop.
 - A debug build alone takes `KEEPER_TEST_SECRETS=<file>` (`#[cfg(debug_assertions)]`, as
   `KEEPER_TEST_DUMPABLE` and `KEEPER_SHELL_BIN`): a JSON object of keys to values read as the
   whole store, so `keeperd`'s process tests hold a paired credential with no desktop keyring; a

@@ -1,4 +1,7 @@
-//! The Linux half of `DesktopPlatform`'s keychain port (Lane L).
+//! The Linux keychain rule of keeper's window (`DesktopPlatform`'s port,
+//! Lane L) and of `keeperd` (`crate::secrets`, story E05 S1): one rule, so a
+//! secret one of them rotates is the one the other reads, whichever process
+//! hosts keeper's core (the security review of E05 S1, finding 3).
 //!
 //! Two stores, one decision: the freedesktop **Secret Service** (gnome-keyring,
 //! KWallet — what Omarchy and most desktops run) whenever one answers on the
@@ -38,6 +41,12 @@
 //! own.
 //!
 //! The memo in front of this (`ipc::KEYCHAIN_CACHE`) stays the caller's.
+//!
+//! `keeperd` reads quietly ([`get_quiet`]) everywhere but its one start
+//! check: a locked Secret Service item is an error there, never an unlock
+//! prompt, so a background service that asks again never raises a dialog
+//! (finding 2), and a keyutils copy is returned without being moved (the
+//! move writes the Secret Service, which may prompt).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
@@ -51,6 +60,11 @@ use keyring::{Entry, Error};
 /// bytes).
 trait Store {
     fn get(&self, key: &str) -> Result<Option<String>, String>;
+    /// [`Store::get`] that never asks the desktop to unlock anything: a
+    /// locked item is an error. A store with no prompt reads as `get` does.
+    fn get_quiet(&self, key: &str) -> Result<Option<String>, String> {
+        self.get(key)
+    }
     fn set(&self, key: &str, value: &str) -> Result<(), String>;
     fn delete(&self, key: &str) -> Result<(), String>;
 }
@@ -84,6 +98,23 @@ impl SecretServiceStore {
 }
 
 impl Store for SecretServiceStore {
+    fn get_quiet(&self, key: &str) -> Result<Option<String>, String> {
+        let worded = |error: dbus_secret_service::Error| format!("could not read secret: {error}");
+        let ss = self.connect().map_err(worded)?;
+        let found = ss.search_items(self.attributes(key)).map_err(worded)?;
+        let Some(item) = found.unlocked.first() else {
+            return if found.locked.is_empty() {
+                Ok(None)
+            } else {
+                Err(LOCKED.to_owned())
+            };
+        };
+        let bytes = item.get_secret().map_err(worded)?;
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| "could not read secret: it is not text".to_owned())
+    }
+
     fn get(&self, key: &str) -> Result<Option<String>, String> {
         let worded = |error: dbus_secret_service::Error| format!("could not read secret: {error}");
         let ss = self.connect().map_err(worded)?;
@@ -146,6 +177,9 @@ impl Store for SecretServiceStore {
         Ok(())
     }
 }
+
+/// A quiet read's answer for an item the Secret Service keeps locked.
+pub const LOCKED: &str = "could not read secret: the keyring is locked";
 
 /// The label a login keyring keeper creates carries, as gnome-keyring's own.
 const LOGIN_COLLECTION_LABEL: &str = "Login";
@@ -236,7 +270,7 @@ struct Stores {
 }
 
 static STORES: LazyLock<Stores> = LazyLock::new(|| {
-    let service = crate::ipc::KEYCHAIN_SERVICE;
+    let service = crate::secrets::SERVICE;
     let secret_service = SecretServiceStore { service };
     if secret_service_answers(&secret_service) {
         tracing::info!("secrets: stored in the Secret Service (kept across reboots)");
@@ -330,7 +364,15 @@ pub fn persistent() -> bool {
 /// Read a secret, moving one keyutils holds into the Secret Service.
 pub fn get(key: &str) -> Result<Option<String>, String> {
     let _key = KEY_LOCKS.hold(key);
-    read(STORES.primary.as_ref(), legacy(), key)
+    read(STORES.primary.as_ref(), legacy(), key, false)
+}
+
+/// Read a secret as [`get`] does, but never prompt: a locked Secret Service
+/// item is an error ([`LOCKED`]), and a keyutils copy is returned where it
+/// is, not moved (`keeperd`'s reads, story E05 S1).
+pub fn get_quiet(key: &str) -> Result<Option<String>, String> {
+    let _key = KEY_LOCKS.hold(key);
+    read(STORES.primary.as_ref(), legacy(), key, true)
 }
 
 /// Store a secret.
@@ -351,22 +393,36 @@ pub fn delete(key: &str) -> Result<(), String> {
 /// cleared keyutils). It is moved over the Secret Service's and cleared once
 /// the Secret Service holds it, so a failed move loses nothing. A Secret
 /// Service that cannot be read is an error only when keyutils has no copy.
+///
+/// `quiet` ([`get_quiet`]): the primary is read without a prompt, and a
+/// keyutils copy is answered as it is, not moved.
 fn read(
     primary: &dyn Store,
     legacy: Option<&dyn Store>,
     key: &str,
+    quiet: bool,
 ) -> Result<Option<String>, String> {
+    let primary_get = |key: &str| {
+        if quiet {
+            primary.get_quiet(key)
+        } else {
+            primary.get(key)
+        }
+    };
     let Some(legacy) = legacy else {
-        return primary.get(key);
+        return primary_get(key);
     };
     let secret = match legacy.get(key) {
         Ok(Some(secret)) => secret,
-        Ok(None) => return primary.get(key),
+        Ok(None) => return primary_get(key),
         Err(error) => {
             tracing::debug!(%error, "secrets: the session keyring could not be read");
-            return primary.get(key);
+            return primary_get(key);
         }
     };
+    if quiet {
+        return Ok(Some(secret));
+    }
     match primary.set(key, &secret) {
         Ok(()) => {
             if let Err(error) = legacy.delete(key) {
@@ -518,7 +574,7 @@ mod tests {
         let ss = Fake::default();
         let keyutils = Fake::holding("token", "s3cret");
         assert_eq!(
-            read(&ss, Some(&keyutils), "token"),
+            read(&ss, Some(&keyutils), "token", false),
             Ok(Some("s3cret".to_owned()))
         );
         assert!(ss.has("token"), "now in the Secret Service");
@@ -533,7 +589,7 @@ mod tests {
         };
         let keyutils = Fake::holding("token", "s3cret");
         assert_eq!(
-            read(&ss, Some(&keyutils), "token"),
+            read(&ss, Some(&keyutils), "token", false),
             Ok(Some("s3cret".to_owned()))
         );
         assert!(keyutils.has("token"), "nothing lost");
@@ -546,7 +602,7 @@ mod tests {
         let ss = Fake::holding("token", "old");
         let keyutils = Fake::holding("token", "new");
         assert_eq!(
-            read(&ss, Some(&keyutils), "token"),
+            read(&ss, Some(&keyutils), "token", false),
             Ok(Some("new".to_owned()))
         );
         assert_eq!(ss.value("token").as_deref(), Some("new"), "moved over");
@@ -562,7 +618,7 @@ mod tests {
         let keyutils = Fake::default();
         write(&ss, Some(&keyutils), "token", "s3cret").expect("kept in keyutils");
         assert_eq!(
-            read(&ss, Some(&keyutils), "token"),
+            read(&ss, Some(&keyutils), "token", false),
             Ok(Some("s3cret".to_owned()))
         );
     }
@@ -576,7 +632,7 @@ mod tests {
         let keyutils = Fake::default();
         write(&ss, Some(&keyutils), "token", "new").expect("kept in keyutils");
         assert_eq!(
-            read(&ss, Some(&keyutils), "token"),
+            read(&ss, Some(&keyutils), "token", false),
             Ok(Some("new".to_owned()))
         );
     }
@@ -590,12 +646,12 @@ mod tests {
         };
         let keyutils = Fake::holding("token", "s3cret");
         assert_eq!(
-            read(&ss, Some(&keyutils), "token"),
+            read(&ss, Some(&keyutils), "token", false),
             Ok(Some("s3cret".to_owned()))
         );
         let empty = Fake::default();
         assert!(
-            read(&ss, Some(&empty), "token").is_err(),
+            read(&ss, Some(&empty), "token", false).is_err(),
             "a locked secret is not a missing one"
         );
     }
@@ -623,7 +679,7 @@ mod tests {
         write(&ss, Some(&keyutils), "token", "new").expect("write");
         assert_eq!(keyutils.value("token").as_deref(), Some("new"));
         assert_eq!(
-            read(&ss, Some(&keyutils), "token"),
+            read(&ss, Some(&keyutils), "token", false),
             Ok(Some("new".to_owned()))
         );
     }
@@ -635,7 +691,7 @@ mod tests {
         write(&ss, Some(&keyutils), "token", "new").expect("write");
         assert!(!keyutils.has("token"));
         assert_eq!(
-            read(&ss, Some(&keyutils), "token"),
+            read(&ss, Some(&keyutils), "token", false),
             Ok(Some("new".to_owned()))
         );
     }
@@ -654,9 +710,12 @@ mod tests {
     fn keyutils_alone_reads_and_writes_without_a_legacy_store() {
         let keyutils = Fake::default();
         write(&keyutils, None, "token", "v").expect("write");
-        assert_eq!(read(&keyutils, None, "token"), Ok(Some("v".to_owned())));
+        assert_eq!(
+            read(&keyutils, None, "token", false),
+            Ok(Some("v".to_owned()))
+        );
         remove(&keyutils, None, "token").expect("delete");
-        assert_eq!(read(&keyutils, None, "token"), Ok(None));
+        assert_eq!(read(&keyutils, None, "token", false), Ok(None));
     }
 
     /// Both families `LastingSecret` names, as keeper-core spells the keys.
@@ -724,11 +783,11 @@ mod tests {
         let ss = Fake::default();
         write(&ss, Some(&keyutils), "token", "v").expect("the Secret Service has it");
         assert_eq!(
-            read(&ss, Some(&keyutils), "token"),
+            read(&ss, Some(&keyutils), "token", false),
             Ok(Some("v".to_owned()))
         );
         remove(&ss, Some(&keyutils), "token").expect("deleted");
-        assert_eq!(read(&ss, Some(&keyutils), "token"), Ok(None));
+        assert_eq!(read(&ss, Some(&keyutils), "token", false), Ok(None));
     }
 
     #[test]
@@ -818,7 +877,7 @@ mod tests {
             let (same_tx, same_rx) = mpsc::channel();
             scope.spawn(move || {
                 let _key = locks.hold(PROMPTED);
-                let _ = same_tx.send(read(ss, Some(keyutils), PROMPTED));
+                let _ = same_tx.send(read(ss, Some(keyutils), PROMPTED, false));
             });
             let same_before = same_rx.recv_timeout(HELD).ok();
             // The person answers the prompt; the write finishes, then the read.
@@ -852,6 +911,89 @@ mod tests {
         assert!(
             locks.held.lock().expect("lock").is_empty(),
             "the key was released"
+        );
+    }
+
+    /// A Secret Service whose item is locked: `get` prompts (counted),
+    /// `get_quiet` answers [`LOCKED`].
+    struct LockedService {
+        prompts: std::sync::atomic::AtomicUsize,
+        value: String,
+    }
+
+    impl Store for LockedService {
+        fn get(&self, _: &str) -> Result<Option<String>, String> {
+            self.prompts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Some(self.value.clone()))
+        }
+        fn get_quiet(&self, _: &str) -> Result<Option<String>, String> {
+            Err(LOCKED.to_owned())
+        }
+        fn set(&self, _: &str, _: &str) -> Result<(), String> {
+            self.prompts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        fn delete(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// E05 S1 review, finding 2: keeperd's quiet read of a locked item is an
+    /// error and never prompts; with a keyutils copy it answers that copy and
+    /// moves nothing (the move would write the Secret Service, and prompt).
+    #[test]
+    fn a_quiet_read_never_prompts() {
+        let ss = LockedService {
+            prompts: std::sync::atomic::AtomicUsize::new(0),
+            value: "stale".to_owned(),
+        };
+        let empty = Fake::default();
+        assert_eq!(
+            read(&ss, Some(&empty), "token", true),
+            Err(LOCKED.to_owned())
+        );
+        let keyutils = Fake::holding("token", "rotated");
+        assert_eq!(
+            read(&ss, Some(&keyutils), "token", true),
+            Ok(Some("rotated".to_owned()))
+        );
+        assert_eq!(ss.prompts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(keyutils.has("token"), "nothing moved");
+    }
+
+    /// E05 S1 review, finding 3, embedded → daemon: the app rotated a token
+    /// into keyutils while the Secret Service would not take it; keeperd's
+    /// read (quiet or not) answers the rotated token, never the Secret
+    /// Service's stale one.
+    #[test]
+    fn keeperd_reads_the_token_the_app_rotated_into_keyutils() {
+        let ss = Fake::holding("token", "stale");
+        let keyutils = Fake::holding("token", "rotated");
+        assert_eq!(
+            read(&ss, Some(&keyutils), "token", true),
+            Ok(Some("rotated".to_owned()))
+        );
+        assert_eq!(
+            read(&ss, Some(&keyutils), "token", false),
+            Ok(Some("rotated".to_owned()))
+        );
+        assert_eq!(ss.value("token").as_deref(), Some("rotated"), "moved");
+    }
+
+    /// E05 S1 review, finding 3, daemon → embedded: keeperd's rotation
+    /// reaches the Secret Service and clears an older keyutils copy, so the
+    /// app's next read answers keeperd's token, not the stale copy.
+    #[test]
+    fn the_app_reads_the_token_keeperd_rotated() {
+        let ss = Fake::holding("token", "old");
+        let keyutils = Fake::holding("token", "stale");
+        write(&ss, Some(&keyutils), "token", "fresh").expect("written");
+        assert!(!keyutils.has("token"), "the older copy is cleared");
+        assert_eq!(
+            read(&ss, Some(&keyutils), "token", false),
+            Ok(Some("fresh".to_owned()))
         );
     }
 }

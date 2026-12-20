@@ -64,9 +64,6 @@ mod hq_ipc;
 mod ipc;
 mod jobs_ipc;
 mod lifecycle;
-// The Linux credential store: Secret Service with a keyutils fallback.
-#[cfg(target_os = "linux")]
-mod linux_secrets;
 #[cfg(target_os = "macos")]
 mod macos_open_probe;
 mod macos_version;
