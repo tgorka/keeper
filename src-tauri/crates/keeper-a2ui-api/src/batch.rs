@@ -8,8 +8,9 @@
 //! action sends only its bound context (A2UI/AD-5, I4).
 //!
 //! What is keeper's own rides on the batch, never inside a message
-//! (E03-REQ-40): the panel's `title`, and `newerCatalog` on a surface drawn
-//! from a catalog this keeper does not know.
+//! (E03-REQ-40): the panel's `title`, `newerCatalog` on a surface drawn
+//! from a catalog this keeper does not know, and the `slot` a surface asks
+//! for (RJ/AD-7).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -46,6 +47,15 @@ pub struct A2uiBatchVm {
     #[cfg_attr(feature = "catalogue", schemars(skip))]
     #[ts(optional)]
     pub newer_catalog: Option<bool>,
+    /// The declared slot the surface asks for (RJ/AD-7), on a batch that
+    /// carries its definition: the full batch and a definition change. Absent
+    /// on such a batch, the surface has no slot and opens in the Panel
+    /// Strip; on a `/state`-only batch a renderer keeps the slot it last
+    /// saw. Left out of the operation's schema, as `newer_catalog` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "catalogue", schemars(skip))]
+    #[ts(optional)]
+    pub slot: Option<String>,
 }
 
 /// The A2UI protocol version every message names.
@@ -217,6 +227,7 @@ mod tests {
                 A2uiMessage::delete_surface("orders"),
             ],
             newer_catalog: None,
+            slot: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(
@@ -257,6 +268,7 @@ mod tests {
                 json!(2),
             )],
             newer_catalog: None,
+            slot: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert!(wire.get("title").is_none());
@@ -284,6 +296,7 @@ mod tests {
                 A2uiMessage::update_data_model("orders", "/state", json!({})),
             ],
             newer_catalog: Some(true),
+            slot: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(
@@ -318,5 +331,37 @@ mod tests {
         assert!(wire.get("newerCatalog").is_none());
         let back: A2uiBatchVm = serde_json::from_value(wire).expect("round trip");
         assert_eq!(back.newer_catalog, None);
+    }
+
+    /// RJ/AD-7: a slotted definition batch carries `slot` on the batch, and
+    /// a batch without one serializes no key for it.
+    #[test]
+    fn a_slot_rides_on_the_batch_only() {
+        let batch = A2uiBatchVm {
+            surface_id: "finder".to_owned(),
+            title: Some("Finder help".to_owned()),
+            revision: 1,
+            messages: vec![A2uiMessage::create_surface(
+                "finder",
+                crate::GRAPH_CATALOG_ID,
+            )],
+            newer_catalog: None,
+            slot: Some("graph/journey-finder-agent/v1".to_owned()),
+        };
+        let wire = serde_json::to_value(&batch).expect("json");
+        assert_eq!(wire["slot"], json!("graph/journey-finder-agent/v1"));
+        assert!(!wire["messages"].to_string().contains("slot"));
+        assert_eq!(
+            serde_json::from_value::<A2uiBatchVm>(wire).expect("round trip"),
+            batch
+        );
+        let unslotted = A2uiBatchVm {
+            slot: None,
+            ..batch
+        };
+        assert!(serde_json::to_value(&unslotted)
+            .expect("json")
+            .get("slot")
+            .is_none());
     }
 }

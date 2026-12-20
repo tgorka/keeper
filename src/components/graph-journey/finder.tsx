@@ -8,8 +8,11 @@
  */
 import { Database, FileText, FolderOpen, PanelRightClose, Search, X } from "lucide-react";
 import { forwardRef, type ReactNode, useId, useState } from "react";
+import type { NodeRefResolver } from "@/components/a2ui/node-ref-context";
 import type { GraphRiverPriority } from "@/lib/core/gen/operations";
+import { JOURNEY_FINDER_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
 import { cn } from "@/lib/utils";
+import { AgentSlot } from "./agent-slot";
 import { PRIORITY_LABEL, searchChordLabel, shortDate } from "./layout";
 import { type Finder, type FinderHit, filtered, type SearchScope } from "./use-finder";
 import { VirtualList } from "./virtual-list";
@@ -283,6 +286,11 @@ export interface FinderPanelProps {
   selected: string | null;
   onPick(hit: FinderHit): void;
   onFold(): void;
+  /**
+   * keeper's resolver of the node links an agent surface in the finder's slot names (RJ/AD-7); the
+   * slot stays empty without one.
+   */
+  agentResolver?: NodeRefResolver;
 }
 
 export function FinderPanel(props: FinderPanelProps) {
@@ -403,7 +411,11 @@ export function FinderPanel(props: FinderPanelProps) {
             />
           )}
         </section>
-        <div className="journey-agent-slot" data-slot="graph/journey-finder-agent/v1" aria-hidden />
+        <div className="journey-agent-slot" data-slot={JOURNEY_FINDER_AGENT_SLOT}>
+          {props.agentResolver !== undefined && (
+            <AgentSlot slot={JOURNEY_FINDER_AGENT_SLOT} resolver={props.agentResolver} />
+          )}
+        </div>
       </div>
     </aside>
   );

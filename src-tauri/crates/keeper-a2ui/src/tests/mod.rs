@@ -71,5 +71,31 @@ pub(crate) fn upsert(surface_id: &str) -> SurfaceUpsertInput {
         ],
         state: None,
         send_data_model: None,
+        slot: None,
+    }
+}
+
+/// The journey's finder slot (RJ/AD-7), as the graph module declares it.
+pub(crate) const FINDER_SLOT: &str = "graph/journey-finder-agent/v1";
+
+/// A node link to Harbor walk.
+pub(crate) const HARBOR_WALK: &str = "keeper://d/tgdrive/node/harbor_walk";
+
+/// A `keeper:graph/v1` definition pointing at Harbor walk with a `NodeRef`,
+/// asking for `slot`.
+pub(crate) fn graph_upsert(surface_id: &str, slot: Option<&str>) -> SurfaceUpsertInput {
+    SurfaceUpsertInput {
+        surface_id: surface_id.to_owned(),
+        owner_token: None,
+        title: Some("Look here".to_owned()),
+        catalog_id: keeper_a2ui_api::GRAPH_CATALOG_ID.to_owned(),
+        components: vec![
+            object(json!({"id": "root", "component": "Column", "children": ["walk", "trail"]})),
+            object(json!({"id": "walk", "component": "NodeRef", "node": HARBOR_WALK})),
+            object(json!({"id": "trail", "component": "PathTrail", "node": HARBOR_WALK})),
+        ],
+        state: None,
+        send_data_model: None,
+        slot: slot.map(str::to_owned),
     }
 }

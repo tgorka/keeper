@@ -86,7 +86,14 @@ impl Runtime {
         modules: Vec<Arc<dyn Module>>,
     ) -> Result<(Self, LocalDispatcher), StartError> {
         let checked = check::validate(modules, &info.reserved_actions)?;
-        let start_context = StartContext::new(checked.present.clone());
+        // The slots the present modules declare: a module that places
+        // content by slot id (the a2ui store, RJ/AD-7) accepts only these.
+        let slots = checked
+            .manifests
+            .values()
+            .flat_map(|manifest| manifest.contributions.slots.iter().map(|decl| decl.id))
+            .collect();
+        let start_context = StartContext::with_slots(checked.present.clone(), slots);
 
         for (id, module) in &checked.start_order {
             if let Err(error) = module.start(&start_context) {

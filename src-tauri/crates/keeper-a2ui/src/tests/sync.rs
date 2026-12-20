@@ -31,7 +31,7 @@ use tracing::{Event, Subscriber};
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::Layer;
 
-use super::{object, upsert, ManualClock, T0};
+use super::{graph_upsert, object, upsert, ManualClock, FINDER_SLOT, T0};
 use crate::store::REMOTE_MAX;
 use crate::{
     compose, Caller, Clock, Code, Composed, PolicyFn, Store, SyncLink, SyncPolicy, SyncularBackend,
@@ -406,6 +406,9 @@ fn a_window_coalesces_a_surface_into_one_write() {
 /// releases it; otherwise the hub's.
 struct Flaky {
     inner: Arc<HubReplica>,
+    /// Refusals it adds to the hub's outcome journal, as a server that
+    /// refuses a commit would record them.
+    refused: Mutex<Vec<RefusedCommit>>,
     fail: AtomicBool,
     closed: AtomicBool,
     hold: AtomicBool,
@@ -419,6 +422,7 @@ impl Flaky {
     fn over(inner: Arc<HubReplica>) -> Self {
         Self {
             inner,
+            refused: Mutex::new(Vec::new()),
             fail: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             hold: AtomicBool::new(false),
@@ -498,7 +502,16 @@ impl Replica for Flaky {
         self.inner.row_writes(table, row_id, field)
     }
     fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
-        self.inner.refused_commits(table)
+        let mut refused: Vec<RefusedCommit> = self
+            .refused
+            .lock()
+            .map_err(|_| ReplicaError::Closed)?
+            .iter()
+            .filter(|commit| commit.rows.iter().any(|(t, _)| t == table))
+            .cloned()
+            .collect();
+        refused.extend(self.inner.refused_commits(table)?);
+        Ok(refused)
     }
     fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
         self.inner.granted(table, variable)
@@ -3268,4 +3281,211 @@ fn an_adopted_definition_is_never_uploaded_as_its_own() {
         .expect("create");
     settle(&clock, &[&a, &b]);
     assert_eq!(by_client(&hub, "a2ui_surfaces", "dev-b"), 1);
+}
+
+/// The definition a replica row carries, as JSON.
+fn row_definition(row: &Map<String, Value>) -> Value {
+    match &row["definition"] {
+        Value::String(text) => serde_json::from_str(text).expect("definition JSON"),
+        other => other.clone(),
+    }
+}
+
+/// E03-REQ-17: a slotted graph definition travels with its `slot` in the
+/// synced envelope, and arrives on the peer with its slot and its digest,
+/// drawn.
+#[test]
+fn a_slotted_definition_travels_with_its_slot() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    let b = device(&hub, "dev-b", &clock, false, false);
+    a.store
+        .surface_upsert_declared(
+            Caller::Person,
+            graph_upsert("finder_help", Some(FINDER_SLOT)),
+            &[FINDER_SLOT],
+        )
+        .expect("create");
+    let mut rx = b.watch();
+    drain(&mut rx);
+    settle(&clock, &[&a, &b]);
+    let envelope = row_definition(&definition_row(&hub, "finder_help"));
+    assert_eq!(envelope["slot"], json!(FINDER_SLOT));
+    assert_eq!(envelope["catalog_id"], json!("keeper:graph/v1"));
+    let graph = keeper_a2ui_api::Catalog::graph_v1().expect("graph");
+    assert_eq!(envelope["catalog_digest"], json!(graph.digest));
+    assert_eq!(
+        b.stored_definition("finder_help"),
+        a.stored_definition("finder_help")
+    );
+    let batch = only_batch(&mut rx, "finder_help");
+    assert_eq!(batch.slot.as_deref(), Some(FINDER_SLOT));
+    assert_eq!(batch.newer_catalog, None);
+    assert!(updates_components(&batch));
+    // An unslotted definition's envelope carries no `slot` key.
+    a.store
+        .surface_upsert(Caller::Person, upsert("orders"))
+        .expect("create");
+    settle(&clock, &[&a, &b]);
+    assert!(row_definition(&definition_row(&hub, "orders"))
+        .get("slot")
+        .is_none());
+}
+
+/// E03-REQ-17: a remote slot is checked for its grammar only (which slots
+/// this composition declares is no peer's question): a malformed one is
+/// refused, a well-formed one this device does not host is held. A later
+/// `keeper:graph/vN` is held undrawn.
+#[test]
+fn a_remote_slot_is_checked_for_its_grammar() {
+    let clock = ManualClock::at(T0);
+    let dir = tempfile::tempdir().expect("dir");
+    let store = super::open(dir.path(), &clock);
+    let mut rx = person_watch(&store);
+    let graph = keeper_a2ui_api::Catalog::graph_v1().expect("graph");
+    let components = graph_upsert("x", None).components;
+    let slotted = |slot: &str| {
+        let mut definition: Value = serde_json::from_str(&catalog_definition(
+            keeper_a2ui_api::GRAPH_CATALOG_ID,
+            Some(&graph.digest),
+            &components,
+        ))
+        .expect("json");
+        definition["slot"] = json!(slot);
+        definition.to_string()
+    };
+    for bad in ["../x/v1", "graph/x", "Graph/x/v1", ""] {
+        assert_eq!(
+            arrive_definition(&store, "bad_slot", 1 << 20, 1, slotted(bad)),
+            Receipt::Refused,
+            "{bad}"
+        );
+    }
+    assert!(drain(&mut rx).is_empty());
+    assert_eq!(
+        arrive_definition(&store, "elsewhere", 1 << 20, 1, slotted("notes/side/v1")),
+        Receipt::Applied
+    );
+    let batch = only_batch(&mut rx, "elsewhere");
+    assert_eq!(batch.slot.as_deref(), Some("notes/side/v1"));
+    assert_eq!(batch.newer_catalog, None);
+    let text = catalog_definition("keeper:graph/v2", Some(&graph.digest), &future_components());
+    assert_eq!(
+        arrive_definition(&store, "graph_next", 1 << 20, 1, text),
+        Receipt::Applied
+    );
+    let batch = only_batch(&mut rx, "graph_next");
+    assert_eq!(batch.newer_catalog, Some(true));
+    assert!(!updates_components(&batch));
+}
+
+/// E03-REQ-11: an older keeper-hq refuses a graph definition's commit
+/// (`hq.a2ui.definition`): the surface stays in the local store, and the
+/// refusal is logged once, with its surface id and code and no payload,
+/// however many sync rounds follow.
+#[test]
+fn an_upstream_refusal_keeps_the_surface_and_logs_once() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let inner = hub.replica("dev-a");
+    let flaky = Arc::new(Flaky::over(inner));
+    let dir = tempfile::tempdir().expect("dir");
+    let (store, sync) = composed(
+        dir.path(),
+        &clock,
+        SyncLink {
+            source: source("dev-a", flaky.clone()),
+            policy: fixed(false, false),
+        },
+    );
+    store
+        .surface_upsert_declared(
+            Caller::Person,
+            graph_upsert("finder_help", Some(FINDER_SLOT)),
+            &[FINDER_SLOT],
+        )
+        .expect("create");
+    clock.advance(LIMITS.coalesce_window_ms);
+    sync.flush(clock.now_ms()).expect("flush");
+    let row = hub_row_values("finder_help");
+    flaky.refused.lock().expect("refused").push(RefusedCommit {
+        commit_id: "commit-1".to_owned(),
+        rejection: keeper_ports::Rejection::new(
+            "hq.a2ui.definition",
+            "SECRET a definition outside the pinned catalog",
+        ),
+        rows: vec![("a2ui_surfaces".to_owned(), row)],
+    });
+    let warnings = Warnings::default();
+    let subscriber = tracing_subscriber::registry().with(warnings.clone());
+    tracing::subscriber::with_default(subscriber, || {
+        for _ in 0..3 {
+            sync.pull().expect("pull");
+            clock.advance(LIMITS.coalesce_window_ms);
+            sync.flush(clock.now_ms()).expect("flush");
+        }
+    });
+    let logged: Vec<String> = warnings
+        .take()
+        .into_iter()
+        .filter(|line| line.contains("hq.a2ui.definition"))
+        .collect();
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(logged[0].contains("finder_help"), "{logged:?}");
+    for payload in ["SECRET", "NodeRef", "harbor_walk"] {
+        assert!(
+            !logged[0].contains(payload),
+            "a payload in the log: {payload}"
+        );
+    }
+    let snapshot = store
+        .state_snapshot(Caller::Person, input("finder_help", None))
+        .expect("the surface stays on this device");
+    assert_eq!(snapshot.catalog_id, "keeper:graph/v1");
+}
+
+/// The values a device wrote to `a2ui_surfaces` for `id`, as a refused
+/// commit's journal row carries them.
+fn hub_row_values(id: &str) -> Map<String, Value> {
+    object(json!({
+        "id": format!("{OWNER}:{id}"),
+        "owner_actor": OWNER,
+        "surface_id": id,
+        "definition": {"catalog_id": "keeper:graph/v1", "components": [
+            {"id": "walk", "component": "NodeRef", "node": "keeper://d/tgdrive/node/harbor_walk"}
+        ]},
+    }))
+}
+
+/// A remote definition that moves a drawn surface to another catalog, over
+/// the same document, is a full batch naming the new catalog.
+#[test]
+fn a_remote_catalog_change_redraws_the_surface_whole() {
+    let clock = ManualClock::at(T0);
+    let dir = tempfile::tempdir().expect("dir");
+    let store = super::open(dir.path(), &clock);
+    let mut rx = person_watch(&store);
+    let v1 = catalog_definition(keeper_a2ui_api::CATALOG_ID, None, &upsert("x").components);
+    assert_eq!(
+        arrive_definition(&store, "moving", 1 << 20, 1, v1),
+        Receipt::Applied
+    );
+    drain(&mut rx);
+    let graph = keeper_a2ui_api::Catalog::graph_v1().expect("graph");
+    let text = catalog_definition(
+        keeper_a2ui_api::GRAPH_CATALOG_ID,
+        Some(&graph.digest),
+        &graph_upsert("x", None).components,
+    );
+    assert_eq!(
+        arrive_definition(&store, "moving", 1 << 20, 2, text),
+        Receipt::Applied
+    );
+    let batch = only_batch(&mut rx, "moving");
+    assert_eq!(
+        batch.messages[0],
+        A2uiMessage::create_surface("moving", keeper_a2ui_api::GRAPH_CATALOG_ID)
+    );
+    assert!(updates_components(&batch));
 }

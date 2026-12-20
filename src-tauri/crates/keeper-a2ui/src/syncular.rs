@@ -17,6 +17,13 @@
 //! tombstone over its definition row and the deletion of this device's
 //! state and action rows.
 //! A draft is never a row (INV-5): only definitions and state blobs travel.
+//!
+//! A commit the server refuses (an older keeper-hq refusing a
+//! `keeper:graph/v1` definition with `hq.a2ui.definition`, RJ/AD-6) leaves
+//! the surface on this device: after each sync round the backend reads the
+//! replica's standing refusals of `a2ui_surfaces` commits and logs each
+//! once, its surface id when well formed and its rejection code, never a
+//! payload (E03-REQ-11). The local store is never touched by it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -199,6 +206,23 @@ struct State {
     /// device's own, an undrawn one of a newer catalog, which this device
     /// never validated, above all (review of E03.2, important 2).
     adopted: BTreeSet<String>,
+    /// The refused `a2ui_surfaces` commits already logged: each refusal is
+    /// logged once while it stands (E03-REQ-11).
+    refusals_logged: BTreeSet<String>,
+}
+
+/// A rejection code fit to log: the server's text only when it is a short
+/// dotted or underscored identifier, never a sentence or a payload.
+fn shown_code(code: &str) -> &str {
+    let well_formed = (1..=64).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if well_formed {
+        code
+    } else {
+        "<invalid>"
+    }
 }
 
 struct Inner {
@@ -1412,6 +1436,7 @@ impl SyncularBackend {
     /// # Errors
     /// [`PortError::Storage`]: the replica could not be read.
     pub fn pull(&self) -> Result<(), PortError> {
+        self.log_refusals();
         let callback = match self.inner.callback.lock() {
             Ok(callback) => callback.clone(),
             Err(_) => {
@@ -1540,6 +1565,55 @@ impl SyncularBackend {
         self.state()?.settled.extend(settle);
         self.inner.wake.notify_one();
         Ok(())
+    }
+
+    /// Log, once each, the standing refusals of commits this device wrote to
+    /// `a2ui_surfaces` (E03-REQ-11): an older keeper-hq refuses a graph
+    /// definition, and the surface stays here. Only the surface id (when
+    /// well formed) and the rejection code are logged; a refusal no longer
+    /// standing is forgotten, so the set stays as small as the journal.
+    /// Nothing of the store changes.
+    fn log_refusals(&self) {
+        let table = Table::Surfaces.name();
+        let refused = match self.inner.source.replica.refused_commits(table) {
+            Ok(refused) => refused,
+            Err(error) => {
+                tracing::debug!(%error, "a2ui: the replica's refusals were not read");
+                return;
+            }
+        };
+        let Ok(mut state) = self.state() else {
+            return;
+        };
+        let standing: BTreeSet<&str> = refused.iter().map(|c| c.commit_id.as_str()).collect();
+        state
+            .refusals_logged
+            .retain(|id| standing.contains(id.as_str()));
+        for commit in &refused {
+            if !state.refusals_logged.insert(commit.commit_id.clone()) {
+                continue;
+            }
+            let surfaces = commit
+                .rows
+                .iter()
+                .filter(|(row_table, _)| row_table == table)
+                .filter_map(|(_, values)| values.get("surface_id").and_then(Value::as_str));
+            let mut logged = false;
+            for surface_id in surfaces {
+                logged = true;
+                tracing::warn!(
+                    surface = %shown(surface_id),
+                    code = shown_code(&commit.rejection.code),
+                    "a2ui: the server refused a surface; it stays on this device"
+                );
+            }
+            if !logged {
+                tracing::warn!(
+                    code = shown_code(&commit.rejection.code),
+                    "a2ui: the server refused a surface; it stays on this device"
+                );
+            }
+        }
     }
 
     /// Follow the replica until its state stream ends or it is closed: pull

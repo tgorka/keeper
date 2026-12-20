@@ -19,6 +19,7 @@ import {
   X,
 } from "lucide-react";
 import { type ReactNode, useId, useState } from "react";
+import type { NodeRefResolver } from "@/components/a2ui/node-ref-context";
 import type {
   GraphInspectorPropertyVm,
   GraphRiverLinkVm,
@@ -26,7 +27,9 @@ import type {
   GraphStoneMode,
   GraphViewNodeOutput,
 } from "@/lib/core/gen/operations";
+import { JOURNEY_INSPECTOR_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
 import { cn } from "@/lib/utils";
+import { AgentSlot } from "./agent-slot";
 import { longDate, PRIORITY_LABEL } from "./layout";
 import { LINKS_TO } from "./river-edges";
 import {
@@ -411,6 +414,11 @@ export interface InspectorProps {
   /** Travel to a link's source, in its collection. */
   onOpenLink(link: GraphRiverLinkVm): void;
   onFold(): void;
+  /**
+   * keeper's resolver of the node links an agent surface in the inspector's slot names (RJ/AD-7);
+   * the slot stays empty without one.
+   */
+  agentResolver?: NodeRefResolver;
 }
 
 export function Inspector(props: InspectorProps) {
@@ -572,11 +580,11 @@ export function Inspector(props: InspectorProps) {
             />
           </>
         )}
-        <div
-          className="journey-agent-slot"
-          data-slot="graph/journey-inspector-agent/v1"
-          aria-hidden
-        />
+        <div className="journey-agent-slot" data-slot={JOURNEY_INSPECTOR_AGENT_SLOT}>
+          {props.agentResolver !== undefined && (
+            <AgentSlot slot={JOURNEY_INSPECTOR_AGENT_SLOT} resolver={props.agentResolver} />
+          )}
+        </div>
       </div>
       {(inspector.editing ||
         inspector.saveError !== null ||

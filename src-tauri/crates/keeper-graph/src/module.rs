@@ -218,7 +218,9 @@ impl GraphModule {
 /// What the graph adds to the interface: the River view (E02-REQ-48,
 /// RJ/AD-2, RJ/AD-14), its own view beside the app's Graph view, which runs
 /// in the Web UI too and reads only through the Core API. The app module
-/// places it in its `view_order`.
+/// places it in its `view_order`. It hosts the journey's two agent slots
+/// (RJ/AD-7, E03-REQ-07): an a2ui surface may ask for one of them, and the
+/// journey draws at most one surface in each, in the native window only.
 static CONTRIBUTIONS: keeper_runtime_api::Contributions = keeper_runtime_api::Contributions {
     views: &[keeper_runtime_api::ViewContribution {
         id: api::JOURNEY_VIEW,
@@ -229,6 +231,16 @@ static CONTRIBUTIONS: keeper_runtime_api::Contributions = keeper_runtime_api::Co
         condition: keeper_runtime_api::Condition::ALWAYS,
         web: true,
     }],
+    slots: &[
+        keeper_runtime_api::SlotDecl {
+            id: api::JOURNEY_FINDER_AGENT_SLOT,
+            order: &[],
+        },
+        keeper_runtime_api::SlotDecl {
+            id: api::JOURNEY_INSPECTOR_AGENT_SLOT,
+            order: &[],
+        },
+    ],
     ..keeper_runtime_api::Contributions::NONE
 };
 

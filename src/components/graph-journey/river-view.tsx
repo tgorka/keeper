@@ -17,7 +17,9 @@
 import "./river.css";
 import { Info, Search } from "lucide-react";
 import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { nodeRefResolver, type ResolvedNode, reachOnce } from "@/components/a2ui/node-ref-resolver";
 import { useReducedMotion } from "@/hooks/use-reduced-motion";
+import { coreClient } from "@/lib/core";
 import type {
   DomainVm,
   GraphRiverLinkVm,
@@ -25,6 +27,7 @@ import type {
   GraphRiverOutput,
   GraphRiverStoneVm,
 } from "@/lib/core/gen/operations";
+import { wireSettingsGet } from "@/lib/ipc/client";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { cn } from "@/lib/utils";
@@ -445,6 +448,29 @@ export default function RiverView() {
     }
   };
 
+  // An agent surface's NodeRef focuses the journey as a pick does (E03-REQ-06): read through a
+  // ref, so the resolver (and what it has read) lives as long as the drive and the frame's revision.
+  const pickRef = useRef(pick);
+  pickRef.current = pick;
+  const server = domain?.server ?? null;
+  const drive = domain?.domain ?? null;
+  const revision = frame?.revision ?? null;
+  // A new frame revision reads the titles again; a step within one revision does not.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the revision keys the resolver's reads
+  const agentResolver = useMemo(
+    () =>
+      nodeRefResolver({
+        client: coreClient(),
+        domain: server === null || drive === null ? null : { server, domain: drive },
+        reach: reachOnce(wireSettingsGet),
+        focus: ({ node, path }: ResolvedNode) => {
+          const collection = node.kind === "Collection" ? null : (path[path.length - 1] ?? null);
+          pickRef.current({ node, incoming: 0, collection, path });
+        },
+      }),
+    [server, drive, revision],
+  );
+
   /** An incoming link's source: travel to its collection and select it (Flow B step 3). */
   const openLink = (link: GraphRiverLinkVm) => {
     const collection = link.collection;
@@ -664,6 +690,7 @@ export default function RiverView() {
             onToggleIncoming={() => river.showIncoming(incomingShown ? null : inspected)}
             onOpenLink={openLink}
             onFold={() => setInspectorOpen(false)}
+            agentResolver={agentResolver}
           />
         ) : (
           <Rail side="left" label="Inspector" onOpen={() => setInspectorOpen(true)} />
@@ -726,6 +753,7 @@ export default function RiverView() {
             selected={selectedRow}
             onPick={pick}
             onFold={() => finder.setOpen(false)}
+            agentResolver={agentResolver}
           />
         ) : (
           <Rail

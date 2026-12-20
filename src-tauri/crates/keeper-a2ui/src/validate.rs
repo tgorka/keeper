@@ -1,14 +1,20 @@
 //! The one enforcement point for A2UI payloads (A2UI/AD-6): pure checks of
-//! ids, pointers, strings, the `keeper:a2ui/v1` catalog and the `a2ui*`
-//! bounds, each refusing with a `keeper_a2ui_api::reason` constant.
+//! ids, pointers, strings, slots, the `keeper:a2ui/v1` and `keeper:graph/v1`
+//! catalogs and the `a2ui*` bounds, each refusing with a
+//! `keeper_a2ui_api::reason` constant.
 //!
 //! Component names, properties, functions and input bindings are read only
-//! from the compiled catalog file (INV-1); numbers only from [`LIMITS`].
+//! from the compiled catalog files (INV-1); numbers only from [`LIMITS`] and
+//! the catalogs' schemas. One [`Validator`] per catalog, chosen by the
+//! definition's catalog id. A graph catalog's *reference* components, the
+//! ones v1 lacks, show only what keeper resolves (INV-12): one carrying its
+//! own `label` or `title`, or an array past its schema's `maxItems`, is
+//! refused `a2ui_definition` before the schema runs.
 
 use std::collections::BTreeSet;
 use std::sync::{LazyLock, OnceLock};
 
-use keeper_a2ui_api::{reason, Catalog, CATALOG_ID, LIMITS};
+use keeper_a2ui_api::{reason, Catalog, CATALOG_ID, GRAPH_CATALOG_ID, LIMITS};
 use serde_json::{Map, Value};
 
 use crate::codec::{lookup, segments, PointerError, STATE_ROOT};
@@ -26,46 +32,140 @@ const CROCKFORD: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// A compiled schema, or why it did not compile.
 type Compiled = Result<jsonschema::Validator, String>;
 
-/// The catalog and its closed component schema, compiled once per process
+/// One catalog and its closed component schema, compiled once per process
 /// on first use (a compile is slow).
 pub(crate) struct Validator {
     catalog: Catalog,
+    /// The catalog's components `keeper:a2ui/v1` lacks: the reference
+    /// components of `keeper:graph/v1`, none for v1 itself.
+    references: BTreeSet<String>,
     /// `#/$defs/anyComponent` of the catalog's schema: every component of
-    /// `keeper:a2ui/v1`, each composing `ComponentCommon` under
+    /// the catalog, each composing `ComponentCommon` under
     /// `unevaluatedProperties: false`, so an unknown property, `@metadata`, a
     /// `@catalogId` naming another catalog or a legacy bare mixin is refused.
     any_component: OnceLock<Compiled>,
 }
 
-static VALIDATOR: LazyLock<Result<Validator, String>> = LazyLock::new(Validator::load);
-
-/// The process's validator.
-pub(crate) fn validator() -> Result<&'static Validator, A2uiError> {
-    VALIDATOR
-        .as_ref()
-        .map_err(|e| A2uiError::internal(format!("the a2ui catalog does not load: {e}")))
+/// Every catalog this build draws, each with its validator.
+pub(crate) struct Validators {
+    v1: Validator,
+    graph: Validator,
 }
 
-/// The catalog this build was compiled with: its digest and history.
+impl Validators {
+    fn load() -> Result<Self, String> {
+        let v1 = Catalog::v1().map_err(|e| e.to_string())?;
+        let graph = Catalog::graph_v1().map_err(|e| e.to_string())?;
+        if v1.catalog_id != CATALOG_ID || graph.catalog_id != GRAPH_CATALOG_ID {
+            return Err("a catalog file names another catalog id".to_owned());
+        }
+        let references = graph
+            .components
+            .iter()
+            .filter(|name| !v1.has_component(name))
+            .cloned()
+            .collect();
+        Ok(Self {
+            v1: Validator::new(v1, BTreeSet::new()),
+            graph: Validator::new(graph, references),
+        })
+    }
+
+    /// The validator of the catalog `catalog_id` names, when this build
+    /// draws it.
+    pub(crate) fn by_id(&self, catalog_id: &str) -> Option<&Validator> {
+        if catalog_id == CATALOG_ID {
+            Some(&self.v1)
+        } else if catalog_id == GRAPH_CATALOG_ID {
+            Some(&self.graph)
+        } else {
+            None
+        }
+    }
+
+    /// The catalog `catalog_id` names, when this build draws it.
+    pub(crate) fn catalog(&self, catalog_id: &str) -> Option<&Catalog> {
+        self.by_id(catalog_id).map(Validator::catalog)
+    }
+}
+
+static VALIDATORS: LazyLock<Result<Validators, String>> = LazyLock::new(Validators::load);
+
+/// The process's validators, one per catalog.
+pub(crate) fn validators() -> Result<&'static Validators, A2uiError> {
+    VALIDATORS
+        .as_ref()
+        .map_err(|e| A2uiError::internal(format!("the a2ui catalogs do not load: {e}")))
+}
+
+/// The `keeper:a2ui/v1` validator.
+#[cfg(test)]
+pub(crate) fn validator() -> Result<&'static Validator, A2uiError> {
+    Ok(&validators()?.v1)
+}
+
+/// The `keeper:a2ui/v1` catalog this build was compiled with: its digest
+/// and history.
+#[cfg(test)]
 pub(crate) fn catalog() -> Result<&'static Catalog, A2uiError> {
     Ok(&validator()?.catalog)
 }
 
-/// The prefix of every `keeper:a2ui/vN` catalog id.
-const CATALOG_ID_PREFIX: &str = "keeper:a2ui/v";
+/// The prefixes of keeper's own catalog ids, each followed by `v<N>`.
+const CATALOG_ID_PREFIXES: [&str; 2] = ["keeper:a2ui/v", "keeper:graph/v"];
 
-/// `^keeper:a2ui/v[1-9][0-9]{0,5}$` with N above 1: a later catalog of
-/// keeper's own, which a newer keeper may draw from (E03-REQ-33). Any other
-/// id is no catalog of keeper's and stays refused (`a2ui_not_in_catalog`).
+/// `^keeper:(a2ui|graph)/v[1-9][0-9]{0,5}$` with N above 1: a later
+/// catalog of keeper's own, which a newer keeper may draw from (E03-REQ-33).
+/// Any other id is no catalog of keeper's and stays refused
+/// (`a2ui_not_in_catalog`).
 pub(crate) fn newer_catalog_id(id: &str) -> bool {
-    let Some(version) = id.strip_prefix(CATALOG_ID_PREFIX) else {
-        return false;
+    CATALOG_ID_PREFIXES.iter().any(|prefix| {
+        let Some(version) = id.strip_prefix(prefix) else {
+            return false;
+        };
+        let bytes = version.as_bytes();
+        (1..=6).contains(&bytes.len())
+            && bytes[0] != b'0'
+            && bytes.iter().all(u8::is_ascii_digit)
+            && version != "1"
+    })
+}
+
+/// A slot id's grammar, as `keeper-runtime`'s contributions check
+/// (`valid_slot_id`) reads one a module declares (RJ/AD-7):
+/// `<host module>/<place>/v<n>`, the host `^[a-z][a-z0-9]*$`, the place
+/// any non-empty text without `/`, the version `v` and one or more ASCII
+/// digits, at most `a2uiStringMaxBytes` in all (`a2ui_slot` otherwise). Whether a module declares it is the upsert's
+/// question.
+pub(crate) fn slot_id(id: &str) -> Result<(), A2uiError> {
+    let refused = || {
+        refuse(
+            reason::SLOT,
+            "a slot is <host module>/<place>/v<n>, declared by a module",
+        )
     };
-    let bytes = version.as_bytes();
-    (1..=6).contains(&bytes.len())
-        && bytes[0] != b'0'
-        && bytes.iter().all(u8::is_ascii_digit)
-        && version != "1"
+    if u64::try_from(id.len()).unwrap_or(u64::MAX) > LIMITS.string_max_bytes {
+        return Err(refused());
+    }
+    let mut parts = id.split('/');
+    let (Some(host), Some(place), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(refused());
+    };
+    let host_ok = host.starts_with(|c: char| c.is_ascii_lowercase())
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let place_ok = !place.is_empty();
+    let version_ok = version
+        .strip_prefix('v')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+    if host_ok && place_ok && version_ok {
+        Ok(())
+    } else {
+        Err(refused())
+    }
 }
 
 /// A definition's recorded catalog digest: SHA-256, 64 lowercase hex
@@ -334,7 +434,7 @@ fn longest_array(value: &Value) -> u64 {
 
 /// Every `@call` under `value` names a catalog function, and a call that
 /// names its catalog (`catalogId`, which the catalog's `FunctionCommon`
-/// admits as any string, or `@catalogId`) names `keeper:a2ui/v1`.
+/// admits as any string, or `@catalogId`) names `catalog`'s own id.
 fn calls_in_catalog(catalog: &Catalog, value: &Value) -> Result<(), A2uiError> {
     match value {
         Value::Array(items) => items.iter().try_for_each(|v| calls_in_catalog(catalog, v)),
@@ -344,11 +444,11 @@ fn calls_in_catalog(catalog: &Catalog, value: &Value) -> Result<(), A2uiError> {
                 let elsewhere = ["catalogId", "@catalogId"]
                     .iter()
                     .filter_map(|key| map.get(*key))
-                    .any(|id| id.as_str() != Some(CATALOG_ID));
+                    .any(|id| id.as_str() != Some(catalog.catalog_id.as_str()));
                 if !known || elsewhere {
                     return Err(refuse(
                         reason::NOT_IN_CATALOG,
-                        "a function outside keeper:a2ui/v1",
+                        "a function outside the definition's catalog",
                     ));
                 }
             }
@@ -381,12 +481,54 @@ fn draft_binding(name: &str, property: &str, path: &Value) -> Result<(), A2uiErr
 }
 
 impl Validator {
-    fn load() -> Result<Self, String> {
-        let catalog = Catalog::v1().map_err(|e| e.to_string())?;
-        Ok(Self {
+    fn new(catalog: Catalog, references: BTreeSet<String>) -> Self {
+        Self {
             catalog,
+            references,
             any_component: OnceLock::new(),
-        })
+        }
+    }
+
+    /// The catalog it validates against.
+    pub(crate) fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    /// A reference component shows only what keeper resolves (INV-12,
+    /// E03-REQ-05): its own `label` or `title`, or an array longer than its
+    /// property's schema `maxItems` (a `NodeList` past its bound), is
+    /// refused `a2ui_definition`. The bound is read from the catalog's
+    /// schema, never written here.
+    fn reference(&self, name: &str, component: &Map<String, Value>) -> Result<(), A2uiError> {
+        if !self.references.contains(name) {
+            return Ok(());
+        }
+        if ["label", "title"]
+            .iter()
+            .any(|key| component.contains_key(*key))
+        {
+            return Err(refuse(
+                reason::DEFINITION,
+                "a reference component carries no label or title of its own",
+            ));
+        }
+        let properties = &self.catalog.validation_schema["components"][name]["properties"];
+        for (key, value) in component {
+            let Value::Array(items) = value else {
+                continue;
+            };
+            let bound = properties
+                .get(key)
+                .and_then(|property| property.get("maxItems"))
+                .and_then(Value::as_u64);
+            if bound.is_some_and(|max| u64::try_from(items.len()).unwrap_or(u64::MAX) > max) {
+                return Err(refuse(
+                    reason::DEFINITION,
+                    "a reference component names more nodes than its catalog allows",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The catalog's schema with `pointer` as its root.
@@ -427,7 +569,8 @@ impl Validator {
             Some(error) => Err(refuse(
                 reason::NOT_IN_CATALOG,
                 format!(
-                    "a component outside keeper:a2ui/v1 at {}",
+                    "a component outside {} at {}",
+                    self.catalog.catalog_id,
                     instance_pointer(&error.instance_path.to_string())
                 ),
             )),
@@ -444,9 +587,10 @@ impl Validator {
         if !self.catalog.has_component(name) {
             return Err(refuse(
                 reason::NOT_IN_CATALOG,
-                "a component name outside keeper:a2ui/v1",
+                "a component name outside the definition's catalog",
             ));
         }
+        self.reference(name, component)?;
         // The label ban runs before the schema, which refuses both forms too,
         // so the refusal names the override (C2): `@accessibility.label`, or a
         // legacy bare `accessibility.label` @a2ui/web_core would promote.
@@ -480,10 +624,10 @@ impl Validator {
         catalog_id: &str,
         components: &[Map<String, Value>],
     ) -> Result<(), A2uiError> {
-        if catalog_id != CATALOG_ID {
+        if catalog_id != self.catalog.catalog_id {
             return Err(refuse(
                 reason::NOT_IN_CATALOG,
-                "a definition draws from keeper:a2ui/v1",
+                "a definition draws from its validator's catalog",
             ));
         }
         component_count(components)?;
@@ -898,5 +1042,197 @@ mod tests {
             Some(reason::FORBIDDEN_SEGMENT)
         );
         assert_eq!(scan(&json!({"path": "/state/__proto__"}), false), Ok(()));
+    }
+
+    const NODE: &str = "keeper://d/tgdrive/node/harbor_walk";
+
+    fn graph(value: Value) -> Result<(), A2uiError> {
+        let components = components(value);
+        for component in &components {
+            scan_map(component, true)?;
+        }
+        validators()
+            .expect("validators")
+            .by_id(GRAPH_CATALOG_ID)
+            .expect("the graph validator")
+            .definition(GRAPH_CATALOG_ID, &components)
+    }
+
+    /// RJ/AD-6: a graph definition draws v1's primitives and the three
+    /// references, and its validator is chosen by id.
+    #[test]
+    fn a_graph_definition_draws_references_and_primitives() {
+        let ok = json!([
+            {"id": "root", "component": "Column", "children": ["one", "many", "trail", "go"]},
+            {"id": "one", "component": "NodeRef", "node": NODE},
+            {"id": "many", "component": "NodeList", "nodes": [NODE, "keeper://d/tgdrive/node/x%20y"]},
+            {"id": "trail", "component": "PathTrail", "node": NODE, "@catalogId": GRAPH_CATALOG_ID},
+            {"id": "go", "component": "Button", "label": "Go", "action": {"event": {"name": "go"}}},
+        ]);
+        assert_eq!(graph(ok), Ok(()));
+        let validators = validators().expect("validators");
+        assert!(validators.by_id(CATALOG_ID).is_some());
+        assert!(validators.by_id("keeper:graph/v2").is_none());
+        assert_eq!(
+            validators
+                .catalog(GRAPH_CATALOG_ID)
+                .map(|c| c.components.len()),
+            Some(15)
+        );
+        // A reference is no v1 component, and a v1 envelope is no graph one.
+        assert_eq!(
+            reason_of(definition(
+                json!([{"id": "root", "component": "NodeRef", "node": NODE}])
+            )),
+            Some(reason::NOT_IN_CATALOG)
+        );
+        assert_eq!(
+            reason_of(graph(
+                json!([{"id": "root", "component": "Text", "text": "x", "@catalogId": CATALOG_ID}])
+            )),
+            Some(reason::NOT_IN_CATALOG)
+        );
+        assert_eq!(
+            reason_of(
+                validators
+                    .by_id(GRAPH_CATALOG_ID)
+                    .expect("graph")
+                    .definition(CATALOG_ID, &[])
+            ),
+            Some(reason::NOT_IN_CATALOG)
+        );
+    }
+
+    /// E03-REQ-05: an agent never labels a reference, and a `NodeList`
+    /// names at most its schema's `maxItems` nodes; both are refused
+    /// `a2ui_definition` before the schema runs. Anything else off the
+    /// schema stays `a2ui_not_in_catalog`.
+    #[test]
+    fn a_reference_takes_no_agent_label_and_a_bounded_list() {
+        let max = validators()
+            .expect("validators")
+            .catalog(GRAPH_CATALOG_ID)
+            .expect("graph")
+            .validation_schema["components"]["NodeList"]["properties"]["nodes"]["maxItems"]
+            .as_u64()
+            .expect("NodeList's maxItems");
+        let nodes = |n: u64| vec![json!(NODE); usize::try_from(n).expect("n")];
+        assert_eq!(
+            graph(json!([{"id": "root", "component": "NodeList", "nodes": nodes(max)}])),
+            Ok(())
+        );
+        for (value, expected) in [
+            (
+                json!([{"id": "root", "component": "NodeRef", "node": NODE, "label": "Bank details"}]),
+                reason::DEFINITION,
+            ),
+            (
+                json!([{"id": "root", "component": "NodeRef", "node": NODE, "title": "Bank details"}]),
+                reason::DEFINITION,
+            ),
+            (
+                json!([{"id": "root", "component": "PathTrail", "node": NODE, "label": {"@path": "/state/l"}}]),
+                reason::DEFINITION,
+            ),
+            (
+                json!([{"id": "root", "component": "NodeList", "nodes": [NODE], "title": "x"}]),
+                reason::DEFINITION,
+            ),
+            (
+                json!([{"id": "root", "component": "NodeList", "nodes": nodes(max + 1)}]),
+                reason::DEFINITION,
+            ),
+            (
+                json!([{"id": "root", "component": "NodeRef", "node": NODE, "action": {"event": {"name": "x"}}}]),
+                reason::NOT_IN_CATALOG,
+            ),
+            (
+                json!([{"id": "root", "component": "NodeRef", "node": "https://evil.example/"}]),
+                reason::NOT_IN_CATALOG,
+            ),
+            (
+                json!([{"id": "root", "component": "NodeRef", "node": "keeper://d/tgdrive/path/a"}]),
+                reason::NOT_IN_CATALOG,
+            ),
+            (
+                json!([{"id": "root", "component": "NodeRef", "node": {"@path": "/state/n"}}]),
+                reason::NOT_IN_CATALOG,
+            ),
+            (
+                json!([{"id": "root", "component": "NodeList", "nodes": []}]),
+                reason::NOT_IN_CATALOG,
+            ),
+            (
+                json!([{"id": "root", "component": "NodeRef", "node": NODE, "@accessibility": {"label": "x"}}]),
+                reason::ACCESSIBILITY_LABEL,
+            ),
+        ] {
+            assert_eq!(reason_of(graph(value.clone())), Some(expected), "{value}");
+        }
+    }
+
+    /// A graph definition's function calls name the graph catalog, never
+    /// v1's.
+    #[test]
+    fn a_graph_function_call_names_the_graph_catalog() {
+        let call = |catalog: &str| {
+            json!([{"id": "root", "component": "Text", "text":
+                {"@call": "formatString", "args": {"value": "x"}, "catalogId": catalog}}])
+        };
+        assert_eq!(graph(call(GRAPH_CATALOG_ID)), Ok(()));
+        assert_eq!(
+            reason_of(graph(call(CATALOG_ID))),
+            Some(reason::NOT_IN_CATALOG)
+        );
+    }
+
+    /// E03-REQ-33: a later graph catalog is a newer catalog too.
+    #[test]
+    fn newer_graph_catalog_ids() {
+        for newer in ["keeper:graph/v2", "keeper:graph/v10"] {
+            assert!(newer_catalog_id(newer), "{newer}");
+        }
+        for other in [
+            GRAPH_CATALOG_ID,
+            "keeper:graph/v0",
+            "keeper:graph/v02",
+            "keeper:grap/v2",
+        ] {
+            assert!(!newer_catalog_id(other), "{other}");
+        }
+    }
+
+    /// RJ/AD-7, E03-REQ-15: a slot id is `<host>/<place>/v<n>`.
+    #[test]
+    fn slot_ids_follow_the_grammar() {
+        for good in [
+            "graph/journey-finder-agent/v1",
+            "graph/journey-inspector-agent/v1",
+            "graph/nope/v1",
+            "app2/x/v10",
+            "graph/Journey_Finder/v1",
+            "graph/a b/v1",
+            "graph/x/v1234567",
+        ] {
+            assert_eq!(slot_id(good), Ok(()), "{good}");
+        }
+        let long = format!("graph/{}/v1", "a".repeat(9000));
+        for bad in [
+            "",
+            "graph",
+            "graph/x",
+            "graph/x/1",
+            "graph/x/v",
+            "graph/x/v1/y",
+            "Graph/x/v1",
+            "1graph/x/v1",
+            "graph//v1",
+            "graph/x/v1a",
+            "graph/x/V1",
+            "../x/v1",
+            long.as_str(),
+        ] {
+            assert_eq!(reason_of(slot_id(bad)), Some(reason::SLOT), "{bad}");
+        }
     }
 }

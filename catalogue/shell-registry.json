@@ -541,6 +541,16 @@
       ]
     },
     {
+      "id": "graph/journey-finder-agent/v1",
+      "module": "graph",
+      "fills": []
+    },
+    {
+      "id": "graph/journey-inspector-agent/v1",
+      "module": "graph",
+      "fills": []
+    },
+    {
       "id": "panels/file-actions/v1",
       "module": "app",
       "fills": [

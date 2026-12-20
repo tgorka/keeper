@@ -38,7 +38,7 @@ use crate::clock::Clock;
 use crate::codec::{lookup, LoroCodec, STATE_ROOT};
 use crate::error::{A2uiError, Code};
 use crate::sqlite::LocalSqliteBackend;
-use crate::validate::{self, validator};
+use crate::validate::{self, Validators};
 
 /// Who calls: the person, through keeper's shell, or an agent, through
 /// keeper's socket (`Caller::Local` and `Caller::Wire` of the runtime).
@@ -50,14 +50,19 @@ pub enum Caller {
     Agent,
 }
 
-/// A surface's definition, as its row keeps it (JSON text). A remote
-/// definition with any other field is refused.
+/// A surface's definition, as its row keeps it (JSON text) and the synced
+/// envelope carries it (E03-REQ-17). A remote definition with any other
+/// field is refused.
 ///
 /// `catalog_digest` is the digest of the catalog that validated it
-/// (E03-REQ-30). At the catalog's baseline, its history's first digest, the
-/// key is left out and a missing one reads as the baseline (E03-REQ-31), so
-/// such a row stays the `{"catalog_id", "components"}` that earlier keepers
-/// and keeper-hq's server at its pin take.
+/// (E03-REQ-30). At `keeper:a2ui/v1`'s baseline, its history's first
+/// digest, the key is left out and a missing one reads as the baseline
+/// (E03-REQ-31), so such a row stays the `{"catalog_id", "components"}`
+/// that earlier keepers and keeper-hq's server at its pin take. A
+/// `keeper:graph/v1` definition always records its digest.
+///
+/// `slot` is the declared slot the surface asks for (RJ/AD-7), left out
+/// when it has none, so an unslotted row stays readable by earlier keepers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Definition {
@@ -65,12 +70,16 @@ struct Definition {
     components: Vec<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     catalog_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slot: Option<String>,
 }
 
 /// The digest a definition validated under `catalog` records: the
-/// catalog's, or none at its baseline (E03-REQ-30, E03-REQ-31).
+/// catalog's always for a catalog other than `keeper:a2ui/v1`, and for v1
+/// none at its baseline (E03-REQ-30, E03-REQ-31).
 fn recorded_digest(catalog: &Catalog) -> Option<String> {
-    (catalog.digest != catalog.baseline()).then(|| catalog.digest.clone())
+    (catalog.catalog_id != CATALOG_ID || catalog.digest != catalog.baseline())
+        .then(|| catalog.digest.clone())
 }
 
 impl Definition {
@@ -82,12 +91,19 @@ impl Definition {
             .unwrap_or_else(|| catalog.baseline())
     }
 
-    /// Whether this keeper draws it: its catalog id is this keeper's and
-    /// its digest one of the catalog's history (E03-REQ-32). Anything else a
-    /// store holds was drawn from a newer catalog and stays undrawn
-    /// (E03-REQ-33).
-    fn drawn(&self, catalog: &Catalog) -> bool {
-        self.catalog_id == CATALOG_ID && catalog.knows_digest(self.digest(catalog))
+    /// Whether this keeper draws it: its catalog id names one of this
+    /// keeper's catalogs and its digest is one of that catalog's history
+    /// (E03-REQ-32). Anything else a store holds was drawn from a newer
+    /// catalog and stays undrawn (E03-REQ-33).
+    fn drawn(&self, catalogs: &Validators) -> bool {
+        catalogs
+            .catalog(&self.catalog_id)
+            .is_some_and(|catalog| self.drawn_by(catalog))
+    }
+
+    /// Whether `catalog` draws it: its id and a digest of its history.
+    fn drawn_by(&self, catalog: &Catalog) -> bool {
+        self.catalog_id == catalog.catalog_id && catalog.knows_digest(self.digest(catalog))
     }
 }
 
@@ -110,10 +126,17 @@ impl Live {
     }
 
     /// Live and drawn from a catalog this keeper knows.
-    fn drawn(&self, catalog: &Catalog) -> bool {
+    fn drawn(&self, catalogs: &Validators) -> bool {
         self.definition
             .as_ref()
-            .is_some_and(|definition| definition.drawn(catalog))
+            .is_some_and(|definition| definition.drawn(catalogs))
+    }
+
+    /// The slot its live definition asks for.
+    fn slot(&self) -> Option<String> {
+        self.definition
+            .as_ref()
+            .and_then(|definition| definition.slot.clone())
     }
 }
 
@@ -359,8 +382,8 @@ pub(crate) struct StateExport {
 pub struct Store {
     backend: Box<dyn StateBackend>,
     codec: LoroCodec,
-    /// The catalog this build draws: its digest and history.
-    catalog: &'static Catalog,
+    /// The catalogs this build draws, each with its digest and history.
+    catalogs: &'static Validators,
     clock: Arc<dyn Clock>,
     peer: PeerId,
     inner: RwLock<Inner>,
@@ -499,21 +522,30 @@ fn remote_definition(text: &str, title: Option<&str>) -> Result<Definition, A2ui
 }
 
 /// A definition and its title, as a store holds them. One this keeper draws
-/// (its catalog id, a digest of its history) is validated exactly as an
-/// upsert's (E03-REQ-32). One drawn from a newer catalog, a later
-/// `keeper:a2ui/vN` id or a digest outside the history, is held undrawn and
-/// checked for its bounds only: strings, forbidden keys and pointers, depth,
-/// component count, title (E03-REQ-33). Any other catalog id is refused, so
-/// a peer cannot fill a store with arbitrary catalogs.
+/// (one of its catalog ids, a digest of that catalog's history) is validated
+/// exactly as an upsert's (E03-REQ-32). One drawn from a newer catalog, a
+/// later `keeper:a2ui/vN` or `keeper:graph/vN` id or a digest outside the
+/// history, is held undrawn and checked for its bounds only: strings,
+/// forbidden keys and pointers, depth, component count, title (E03-REQ-33).
+/// Any other catalog id is refused, so a peer cannot fill a store with
+/// arbitrary catalogs. A slot is checked for its grammar only: which slots a
+/// composition declares is the upsert's question, never a peer's
+/// (E03-REQ-17).
 fn check_definition(definition: &Definition, title: Option<&str>) -> Result<(), A2uiError> {
     if let Some(digest) = &definition.catalog_digest {
         validate::catalog_digest(digest)?;
     }
-    if definition.catalog_id != CATALOG_ID && !validate::newer_catalog_id(&definition.catalog_id) {
+    let catalogs = validate::validators()?;
+    if catalogs.by_id(&definition.catalog_id).is_none()
+        && !validate::newer_catalog_id(&definition.catalog_id)
+    {
         return Err(A2uiError::refuse(
             reason::NOT_IN_CATALOG,
-            "a definition draws from keeper:a2ui/v1",
+            "a definition draws from one of keeper's catalogs",
         ));
+    }
+    if let Some(slot) = &definition.slot {
+        validate::slot_id(slot)?;
     }
     for component in &definition.components {
         validate::scan_map(component, true)?;
@@ -522,10 +554,13 @@ fn check_definition(definition: &Definition, title: Option<&str>) -> Result<(), 
     if let Some(title) = title {
         validate::scan(&Value::String(title.to_owned()), false)?;
     }
-    if definition.drawn(validate::catalog()?) {
-        validator()?.definition(&definition.catalog_id, &definition.components)?;
-    } else {
-        validate::component_count(&definition.components)?;
+    match catalogs.by_id(&definition.catalog_id) {
+        Some(validator) if definition.drawn(catalogs) => {
+            validator.definition(&definition.catalog_id, &definition.components)?;
+        }
+        _ => {
+            validate::component_count(&definition.components)?;
+        }
     }
     Ok(())
 }
@@ -571,10 +606,10 @@ fn components_of(live: &Live) -> &[Map<String, Value>] {
 /// A surface drawn from a catalog this keeper does not know gets
 /// `createSurface` and its `/state` but no `updateComponents`, and the batch
 /// carries `newerCatalog` (E03-REQ-34).
-fn full_batch(live: &Live, state: Map<String, Value>, catalog: &Catalog) -> A2uiBatchVm {
+fn full_batch(live: &Live, state: Map<String, Value>, catalogs: &Validators) -> A2uiBatchVm {
     let id = live.row.surface_id.as_str();
     let mut messages = Vec::with_capacity(3);
-    let newer = live.is_live() && !live.drawn(catalog);
+    let newer = live.is_live() && !live.drawn(catalogs);
     if let Some(definition) = &live.definition {
         messages.push(A2uiMessage::create_surface(id, &definition.catalog_id));
         if !newer {
@@ -595,6 +630,7 @@ fn full_batch(live: &Live, state: Map<String, Value>, catalog: &Catalog) -> A2ui
         title: live.row.title.clone(),
         messages,
         newer_catalog: newer.then_some(true),
+        slot: live.slot(),
     }
 }
 
@@ -605,6 +641,7 @@ fn delete_batch(surface_id: &str, revision: u64) -> A2uiBatchVm {
         title: None,
         messages: vec![A2uiMessage::delete_surface(surface_id)],
         newer_catalog: None,
+        slot: None,
     }
 }
 
@@ -699,7 +736,7 @@ impl Store {
     /// `INTERNAL`: the backend or the codec failed.
     pub fn open(backend: Box<dyn StateBackend>, clock: Arc<dyn Clock>) -> Result<Self, A2uiError> {
         let codec = LoroCodec;
-        let catalog = validate::catalog()?;
+        let catalogs = validate::validators()?;
         let peer = backend.peer_id()?;
         let mut floors = backend.floors()?;
         let mut surfaces = BTreeMap::new();
@@ -743,7 +780,7 @@ impl Store {
         Ok(Self {
             backend,
             codec,
-            catalog,
+            catalogs,
             clock,
             peer,
             inner: RwLock::new(Inner { surfaces, floors }),
@@ -1012,19 +1049,39 @@ impl Store {
 
     /// `a2ui.surface_upsert`: create a surface (answering its owner token
     /// once) or replace its definition, and its whole `/state` when
-    /// `state` is given. A dismissed surface is drawn again.
+    /// `state` is given. A dismissed surface is drawn again. No slot is
+    /// declared: a slotted upsert is refused `a2ui_slot` (E03-REQ-16).
     #[cfg_attr(
-        not(any(test, feature = "module")),
-        allow(dead_code, reason = "bound by module.rs under the `module` feature")
+        not(test),
+        allow(
+            dead_code,
+            reason = "the module binds the declared-slots variant; this one declares none"
+        )
     )]
     pub(crate) fn surface_upsert(
         &self,
         caller: Caller,
         input: SurfaceUpsertInput,
     ) -> Result<SurfaceUpsertOutput, A2uiError> {
+        self.surface_upsert_declared(caller, input, &[])
+    }
+
+    /// [`Store::surface_upsert`] in a composition whose modules declare the
+    /// slots `declared` (RJ/AD-7): a surface may ask for one of them, and
+    /// for no other (`a2ui_slot`, E03-REQ-16).
+    #[cfg_attr(
+        not(any(test, feature = "module")),
+        allow(dead_code, reason = "bound by module.rs under the `module` feature")
+    )]
+    pub(crate) fn surface_upsert_declared(
+        &self,
+        caller: Caller,
+        input: SurfaceUpsertInput,
+        declared: &[&str],
+    ) -> Result<SurfaceUpsertOutput, A2uiError> {
         let bytes = input_bytes(&input)?;
         traced(&input.surface_id, bytes, || {
-            self.upsert(caller, &input, bytes).map(|out| {
+            self.upsert(caller, &input, bytes, declared).map(|out| {
                 let revision = out.revision;
                 (out, revision)
             })
@@ -1036,6 +1093,7 @@ impl Store {
         caller: Caller,
         input: &SurfaceUpsertInput,
         bytes: usize,
+        declared: &[&str],
     ) -> Result<SurfaceUpsertOutput, A2uiError> {
         let id = input.surface_id.as_str();
         validate::surface_id(id)?;
@@ -1046,11 +1104,20 @@ impl Store {
         // refused with its reason whether or not the id is held and
         // whatever token comes with it: that answer depends on the input
         // alone and reveals nothing about the surface (Review 2).
-        if input.catalog_id != keeper_a2ui_api::CATALOG_ID {
+        let Some(validator) = self.catalogs.by_id(&input.catalog_id) else {
             return Err(A2uiError::refuse(
                 reason::NOT_IN_CATALOG,
-                "a definition draws from keeper:a2ui/v1",
+                "a definition draws from keeper:a2ui/v1 or keeper:graph/v1",
             ));
+        };
+        if let Some(slot) = &input.slot {
+            validate::slot_id(slot)?;
+            if !declared.contains(&slot.as_str()) {
+                return Err(A2uiError::refuse(
+                    reason::SLOT,
+                    "a slot no module of this composition declares",
+                ));
+            }
         }
         if input.send_data_model == Some(true) {
             return Err(A2uiError::refuse(
@@ -1068,7 +1135,7 @@ impl Store {
         if let Some(title) = &input.title {
             validate::scan(&Value::String(title.clone()), false)?;
         }
-        validator()?.definition(&input.catalog_id, &input.components)?;
+        validator.definition(&input.catalog_id, &input.components)?;
 
         let key = Key::of(caller, input.owner_token.as_deref());
         let mut inner = self.write()?;
@@ -1117,12 +1184,13 @@ impl Store {
             None => Some(new_token()?),
             Some(_) => None,
         };
-        // The digest of the catalog that validated it; none at the
-        // baseline (E03-REQ-30, E03-REQ-31).
+        // The digest of the catalog that validated it; none at v1's
+        // baseline (E03-REQ-30, E03-REQ-31), always for a graph one.
         let definition = Definition {
             catalog_id: input.catalog_id.clone(),
             components: input.components.clone(),
-            catalog_digest: recorded_digest(self.catalog),
+            catalog_digest: recorded_digest(validator.catalog()),
+            slot: input.slot.clone(),
         };
         let definition_text =
             serde_json::to_string(&definition).map_err(|e| A2uiError::internal(e.to_string()))?;
@@ -1165,8 +1233,17 @@ impl Store {
         }
         let created = previous.is_none();
         // A surface held undrawn (a newer catalog's) is drawn anew: its
-        // renderer holds no components to update.
-        let was_undrawn = previous.is_some_and(|live| live.is_live() && !live.drawn(self.catalog));
+        // renderer holds no components to update. One that moves to another
+        // catalog (v1 to graph, or back) is drawn whole too, so the renderer
+        // learns its new catalog; its document and epoch stay.
+        let was_undrawn = previous.is_some_and(|live| {
+            live.is_live()
+                && (!live.drawn(self.catalogs)
+                    || live
+                        .definition
+                        .as_ref()
+                        .is_some_and(|held| held.catalog_id != input.catalog_id))
+        });
         let actions = previous
             .map(|live| live.actions.clone())
             .unwrap_or_default();
@@ -1184,7 +1261,7 @@ impl Store {
             actions,
         };
         let batch = if redraw || was_undrawn {
-            full_batch(&live, state, self.catalog)
+            full_batch(&live, state, self.catalogs)
         } else {
             let mut messages = vec![A2uiMessage::update_components(id, input.components.clone())];
             if input.state.is_some() {
@@ -1200,6 +1277,7 @@ impl Store {
                 title: live.row.title.clone(),
                 messages,
                 newer_catalog: None,
+                slot: live.slot(),
             }
         };
         let output = SurfaceUpsertOutput {
@@ -1319,6 +1397,7 @@ impl Store {
             title: None,
             messages,
             newer_catalog: None,
+            slot: None,
         };
         let revision = row.revision;
         if let Some(live) = inner.surfaces.get_mut(id) {
@@ -1500,7 +1579,7 @@ impl Store {
                 live.row.revision,
             ));
         }
-        if !live.drawn(self.catalog) {
+        if !live.drawn(self.catalogs) {
             // Nothing of it is drawn, so no component of it was used
             // (E03-REQ-36); an action recorded before answers its receipt.
             return Err(A2uiError::refuse(
@@ -1710,7 +1789,7 @@ impl Store {
         for live in visible {
             // The queue holds at least `a2uiMaxSurfaces` batches and the
             // receiver is held here: the opening always fits.
-            tx.try_send(full_batch(live, LoroCodec::state(&live.doc), self.catalog))
+            tx.try_send(full_batch(live, LoroCodec::state(&live.doc), self.catalogs))
                 .map_err(|_| A2uiError::internal("a state_watch opening did not fit its queue"))?;
         }
         let lagged = Arc::new(AtomicBool::new(false));
@@ -1851,6 +1930,7 @@ impl Store {
                     Value::Object(state),
                 )],
                 newer_catalog: None,
+                slot: None,
             },
             false,
         );
@@ -1995,12 +2075,17 @@ impl Store {
             wire_authored: local.is_some_and(|live| live.row.wire_authored),
         };
         let was_live = local.is_some_and(Live::is_live);
-        // Only a definition change between two drawn ones updates the
-        // components alone; a change into, out of or within a newer catalog
-        // redraws the surface whole, so the renderer learns whether it can
-        // draw it (E03-REQ-34).
-        let drawn_both =
-            local.is_some_and(|live| live.drawn(self.catalog)) && parsed.drawn(self.catalog);
+        // Only a definition change between two drawn ones of one catalog
+        // updates the components alone; a change into, out of or within a
+        // newer catalog, or to another catalog, redraws the surface whole, so
+        // the renderer learns what it draws (E03-REQ-34).
+        let drawn_both = local.is_some_and(|live| {
+            live.drawn(self.catalogs)
+                && live
+                    .definition
+                    .as_ref()
+                    .is_some_and(|held| held.catalog_id == parsed.catalog_id)
+        }) && parsed.drawn(self.catalogs);
         let mut changes: Vec<Change> = evict
             .iter()
             .map(|victim| Change::EvictSurface {
@@ -2051,9 +2136,10 @@ impl Store {
                     components_of(&live).to_vec(),
                 )],
                 newer_catalog: None,
+                slot: live.slot(),
             }
         } else {
-            full_batch(&live, state, self.catalog)
+            full_batch(&live, state, self.catalogs)
         };
         inner.surfaces.insert(id.to_owned(), live);
         self.emit(&batch, false);
@@ -2253,14 +2339,15 @@ mod tests {
             catalog_id: id.to_owned(),
             components: Vec::new(),
             catalog_digest: digest,
+            slot: None,
         };
         let bare = definition(CATALOG_ID, None);
         assert_eq!(bare.digest(catalog), catalog.baseline());
-        assert!(bare.drawn(catalog));
-        assert!(definition(CATALOG_ID, Some(catalog.baseline().to_owned())).drawn(catalog));
-        assert!(definition(CATALOG_ID, Some(catalog.digest.clone())).drawn(catalog));
-        assert!(!definition(CATALOG_ID, Some("f".repeat(64))).drawn(catalog));
-        assert!(!definition("keeper:a2ui/v2", None).drawn(catalog));
+        assert!(bare.drawn_by(catalog));
+        assert!(definition(CATALOG_ID, Some(catalog.baseline().to_owned())).drawn_by(catalog));
+        assert!(definition(CATALOG_ID, Some(catalog.digest.clone())).drawn_by(catalog));
+        assert!(!definition(CATALOG_ID, Some("f".repeat(64))).drawn_by(catalog));
+        assert!(!definition("keeper:a2ui/v2", None).drawn_by(catalog));
         assert_eq!(
             serde_json::to_value(&bare).expect("json"),
             serde_json::json!({"catalog_id": CATALOG_ID, "components": []})
@@ -2283,12 +2370,13 @@ mod tests {
             catalog_id: CATALOG_ID.to_owned(),
             components: Vec::new(),
             catalog_digest: recorded_digest(&two),
+            slot: None,
         };
         let text = serde_json::to_value(&definition).expect("json");
         assert_eq!(text["catalog_digest"], Value::String(next));
-        assert!(definition.drawn(&two));
+        assert!(definition.drawn_by(&two));
         // Under the one-entry catalog that digest is a newer one's.
-        assert!(!definition.drawn(&one));
+        assert!(!definition.drawn_by(&one));
         let bare = Definition {
             catalog_digest: recorded_digest(&one),
             ..definition
@@ -2297,6 +2385,46 @@ mod tests {
             .expect("json")
             .get("catalog_digest")
             .is_none());
+    }
+
+    /// E03-REQ-02: a graph definition always records its catalog's digest,
+    /// even at the first entry of its history; it is drawn under the graph
+    /// catalog only, and a slot rides in the envelope only when it is set.
+    #[test]
+    fn a_graph_definition_always_records_its_digest() {
+        let catalogs = validate::validators().expect("validators");
+        let graph = catalogs
+            .catalog(keeper_a2ui_api::GRAPH_CATALOG_ID)
+            .expect("graph");
+        assert_eq!(graph.digests.len(), 1, "the graph history starts here");
+        assert_eq!(recorded_digest(graph), Some(graph.digest.clone()));
+        let definition = Definition {
+            catalog_id: keeper_a2ui_api::GRAPH_CATALOG_ID.to_owned(),
+            components: Vec::new(),
+            catalog_digest: recorded_digest(graph),
+            slot: Some("graph/journey-finder-agent/v1".to_owned()),
+        };
+        assert!(definition.drawn(catalogs));
+        assert!(!definition.drawn_by(validate::catalog().expect("v1")));
+        assert_eq!(
+            serde_json::to_value(&definition).expect("json"),
+            serde_json::json!({
+                "catalog_id": "keeper:graph/v1",
+                "components": [],
+                "catalog_digest": graph.digest,
+                "slot": "graph/journey-finder-agent/v1",
+            })
+        );
+        let newer = Definition {
+            catalog_id: "keeper:graph/v2".to_owned(),
+            ..definition.clone()
+        };
+        assert!(!newer.drawn(catalogs));
+        let unknown_digest = Definition {
+            catalog_digest: Some("f".repeat(64)),
+            ..definition
+        };
+        assert!(!unknown_digest.drawn(catalogs));
     }
 
     #[test]

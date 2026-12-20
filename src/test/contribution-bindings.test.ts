@@ -21,6 +21,7 @@ import {
 import { SETTINGS_SECTIONS } from "@/lib/contributions/settings";
 import { VIEW_PANEL_EMPTY_SENTENCES, VIEWS } from "@/lib/contributions/views";
 import type { ShellRegistryVm } from "@/lib/ipc/client";
+import { A2UI_HOSTED_SLOTS } from "@/lib/stores/a2ui-slots";
 import SHELL_REGISTRY_SNAPSHOT from "../../catalogue/shell-registry.json";
 
 const SNAPSHOT = SHELL_REGISTRY_SNAPSHOT as ShellRegistryVm;
@@ -77,6 +78,8 @@ describe("the component map binds exactly the registry (124.2-AC8)", () => {
     const hosted: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
       [PANEL_FILE_ACTIONS_SLOT]: PANEL_FILE_ACTIONS,
       [FILES_SELECTION_ACTIONS_SLOT]: FILES_SELECTION_ACTIONS,
+      // The journey's agent slots host a2ui surfaces, never fills (RJ/AD-7).
+      ...Object.fromEntries(A2UI_HOSTED_SLOTS.map((slot) => [slot, {}])),
     };
     expect(
       mismatch(
