@@ -21,18 +21,16 @@ use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::headless::{catalogue, owned_stores, Headless};
-use crate::manifest::{self, Hosting, Owner, Store, MODULES, STORES};
+use crate::manifest::{self, Hosting, Owner, MODULES, STORES};
 use crate::state::{StateStore, KEYS, MIGRATED, STATE_DB};
 
 const SERVER: &str = "https://hq.example";
 const DOMAIN: &str = "work";
 const WINDOW_CLOSED: &str = "keeper's window is not open";
 
-/// The bound list of the embedded core with an `Hq` (`desktop_tests`'
-/// `BOUND`), as `app.modules` sorts it.
-const BOUND: [&str; 10] = [
-    "a2ui", "accounts", "agents", "app", "files", "graph", "hq", "jobs", "notes", "sessions",
-];
+/// The bound list of the embedded core with an `Hq`, `wire` included: one
+/// list for both hosts (story E02 S3).
+use crate::tests::desktop_tests::BOUND;
 
 fn private_dir() -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt as _;
@@ -70,7 +68,8 @@ fn start_with(
     let mut all = vec![("daemon.mode", "daemon")];
     all.extend_from_slice(values);
     seed(&lock, &all);
-    let headless = Headless::start_with(lock, "test-build".into(), limits).expect("keeperd starts");
+    let headless =
+        Headless::start_with(lock, "test-build".into(), limits, None).expect("keeperd starts");
     (dir, headless)
 }
 
@@ -107,8 +106,8 @@ enum Answer {
     Error(Value),
 }
 
-/// A test double of keeper's window on the shell channel: it answers
-/// `hello` with its report, records every frame it is sent (`cancel`
+/// A test double of keeper's window on the shell channel: it says `hello`,
+/// reads keeperd's, sends its report, records every frame it is sent (`cancel`
 /// included), answers each frame as `answer` says, sends what a test pushes
 /// (a `domains` update), and hangs up on demand.
 struct Double {
@@ -181,10 +180,22 @@ async fn attach(headless: &Headless, modules: &[&str], answer: fn(&Value) -> Ans
             }
         });
         let mut lines = BufReader::new(read).lines();
+        // Story E02 S3: the shell speaks first; keeperd's connection answers
+        // with its catalogue, then the shell attaches.
+        out.send(json!({"type": "hello", "wire": ["keeper.wire.v1"],
+                        "client": "keeper-shell-double"}))
+            .unwrap();
         let hello = lines.next_line().await.unwrap().expect("keeperd's hello");
         let hello: Value = serde_json::from_str(&hello).unwrap();
         assert_eq!(hello["type"], "hello");
-        assert_eq!(hello["client"], "keeperd");
+        assert_eq!(hello["wire"], "keeper.wire.v1");
+        assert!(
+            hello["catalogue_digest"]
+                .as_str()
+                .is_some_and(|digest| !digest.is_empty()),
+            "{hello}"
+        );
+        assert!(hello.get("state").is_none(), "{hello}");
         out.send(attach_report).unwrap();
         tokio::pin!(hung);
         loop {
@@ -926,8 +937,11 @@ fn shell_sources() -> Vec<(String, String)> {
     found
 }
 
-/// E02-REQ-09: the real manifest holds against the real shell sources; a
-/// manifest that gives `a2ui/a2ui.db` to the daemon names `a2ui_store.rs`.
+/// E02-REQ-09, E02-REQ-16: the real manifest holds against the real shell
+/// sources with its allowances, each a file that opens a daemon store only
+/// as the embedded core's host; without them, the scan names
+/// `a2ui_store.rs`, which opens `a2ui/a2ui.db` (now keeperd's), and every
+/// allowance names a file the scan would otherwise refuse.
 #[test]
 fn the_shell_opens_no_store_the_daemon_owns() {
     let sources = shell_sources();
@@ -941,22 +955,26 @@ fn the_shell_opens_no_store_the_daemon_owns() {
             .collect::<Vec<_>>()
             .join("\n")
     );
-    let moved: Vec<Store> = STORES
-        .iter()
-        .map(|store| {
-            let mut store = *store;
-            if store.path == "a2ui/a2ui.db" {
-                store.owner = Owner::Daemon;
-            }
-            store
-        })
-        .collect();
-    let found = manifest::violations(&moved, &sources);
+    let found = manifest::violations_with(STORES, &[], &sources);
     assert!(
         found
             .iter()
             .any(|v| v.file == "a2ui_store.rs" && v.store == "a2ui/a2ui.db"),
         "{found:?}"
+    );
+    for allowance in manifest::EMBEDDED_ONLY {
+        assert!(
+            found
+                .iter()
+                .any(|v| v.file == allowance.file && v.store == allowance.store),
+            "{} is allowed {} but names none of it",
+            allowance.file,
+            allowance.store
+        );
+    }
+    assert!(
+        found.iter().all(|v| v.file != "wire_ipc.rs"),
+        "Settings reaches the daemon's stores only through the wire module: {found:?}"
     );
 }
 
@@ -984,13 +1002,24 @@ fn every_daemon_store_belongs_to_a_daemon_hosted_module() {
             );
         }
     }
-    assert_eq!(owned_stores(), ["wire/state.db", "wire/proposals.jsonl"]);
+    assert_eq!(
+        owned_stores(),
+        ["wire/state.db", "wire/proposals.jsonl", "a2ui/a2ui.db"]
+    );
     for allowance in manifest::EMBEDDED_ONLY {
         assert!(STORES
             .iter()
             .any(|s| s.path == allowance.store && s.owner == Owner::Daemon));
-        assert!(allowance.why.contains("D2.3"));
+        assert!(
+            allowance
+                .why
+                .contains("the_shell_attaches_and_opens_no_daemon_store"),
+            "{} names the shell-mode test that proves it: {}",
+            allowance.file,
+            allowance.why
+        );
     }
+    assert!(manifest::SHELL_MODE_PROOF.contains("the_shell_attaches_and_opens_no_daemon_store"));
 }
 
 /// Review MED 2: an attach whose shell never answers, cancelled, leaves the
@@ -1216,7 +1245,7 @@ async fn a_dropped_call_or_stream_cancels_in_the_shell() {
 
 /// Review MED 3 (4): a `domains` report that drops a stream's domain ends
 /// it with reach's `NOT_FOUND`; a `present` operation is refused while
-/// `wire.surfaces` is off, and relayed to the shell once it is on.
+/// `wire.surfaces` is off, and drawn in keeperd's own store once it is on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_report_and_the_surfaces_switch_are_read_at_every_call() {
     let (dir, headless) = start(&[("wire.enabled", "1"), ("wire.domains", &listed())]);
@@ -1230,26 +1259,34 @@ async fn a_report_and_the_surfaces_switch_are_read_at_every_call() {
     let left = follow.next().await.expect("an end").unwrap_err();
     assert_eq!(left.code, Code::NotFound);
 
-    let surface = json!({"surface_id": "s1_surface"});
+    // Story E02 S3: `a2ui` is keeperd's own; the double never sees it.
+    let surface = upsert("s1_surface");
     let refused = wire
         .call("a2ui.surface_upsert", surface.clone(), door(Door::Mcp))
         .await
         .unwrap_err();
     assert_eq!(refused.code, Code::Refused);
     assert_eq!(refused.reason.as_deref(), Some("surfaces_refused"));
-    assert!(double
-        .seen()
-        .iter()
-        .all(|f| f["operation"] != "a2ui.surface_upsert"));
     headless.store().set("wire.surfaces", "on").unwrap();
     let drawn = wire
         .call("a2ui.surface_upsert", surface.clone(), door(Door::Mcp))
         .await
-        .expect("relayed");
-    assert_eq!(drawn["ran"], "a2ui.surface_upsert");
-    assert_eq!(drawn["caller"], "wire");
-    assert_eq!(drawn["door"], "mcp");
-    assert_eq!(drawn["input"], surface);
+        .expect("drawn in keeperd");
+    assert!(drawn["owner_token"].is_string(), "{drawn}");
+    assert!(double
+        .seen()
+        .iter()
+        .all(|f| f["operation"] != "a2ui.surface_upsert"));
     double.hang_up().await;
     drop(headless.stop().await);
+}
+
+/// The first accepted C3 vector's upsert (`syncular/a2ui.vectors.json`),
+/// under `surface_id`.
+pub(crate) fn upsert(surface_id: &str) -> Value {
+    let vectors: Value =
+        serde_json::from_str(include_str!("../../../../syncular/a2ui.vectors.json")).unwrap();
+    let mut input = vectors["groups"]["C3"]["accept"][0]["steps"][0]["input"].clone();
+    input["surface_id"] = Value::from(surface_id);
+    input
 }

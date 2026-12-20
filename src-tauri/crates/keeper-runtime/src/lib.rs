@@ -173,6 +173,21 @@ impl Runtime {
     }
 }
 
+/// The caller another host's dispatcher admitted a call as
+/// ([`LocalDispatcher::relayed`]): the person, or a wire caller through its
+/// door. Only a host executing what that dispatcher let through uses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Relayed {
+    /// The person (`Caller::Local`) on the other host.
+    Local,
+    /// A wire caller through `door`, verbatim.
+    Wire(keeper_runtime_api::Door),
+}
+
+fn unknown(id: &str) -> OpError {
+    OpError::new(ErrorCode::NotFound, "unknown_operation", id)
+}
+
 /// In-process dispatcher minting `Caller::Local` and class witnesses.
 #[derive(Clone)]
 pub struct LocalDispatcher {
@@ -241,6 +256,78 @@ impl LocalDispatcher {
                 "unknown_operation",
                 id,
             )),
+        }
+    }
+
+    /// Run a call another host's dispatcher already admitted, as the caller
+    /// that host names (KD/AD-5, DR-6): only for a host executing what
+    /// another host's `WireDispatcher` let through — keeper's window running
+    /// what `keeperd` relays over the shell channel. It decides nothing: no
+    /// policy, reach, rate or idempotency step runs here, because they ran
+    /// there.
+    ///
+    /// [`Relayed::Local`] is [`Self::call`]. [`Relayed::Wire`] runs the
+    /// handler as `Caller::Wire { door }` with the read, present or write
+    /// witness; a `decide` or `secret` operation answers `NOT_FOUND`
+    /// `unknown_operation`, byte-identical to an unknown id, because a wire
+    /// caller can never hold those witnesses (INV-3).
+    pub async fn relayed(&self, caller: Relayed, id: &str, input: Value) -> Reply {
+        let door = match caller {
+            Relayed::Local => return self.call(id, input).await,
+            Relayed::Wire(door) => door,
+        };
+        self.runtime
+            .inner
+            .dispatches
+            .fetch_add(1, Ordering::Relaxed);
+        let Some(entry) = self.runtime.inner.operations.get(id) else {
+            return Err(unknown(id));
+        };
+        let caller = Caller::Wire { door };
+        match &entry.handler {
+            Handler::Read(handler) => {
+                handler(runtime_only::context(caller, runtime_only::read()), input).await
+            }
+            Handler::Present(handler) => {
+                handler(
+                    runtime_only::context(caller, runtime_only::present()),
+                    input,
+                )
+                .await
+            }
+            Handler::Write(handler) => {
+                handler(runtime_only::context(caller, runtime_only::write()), input).await
+            }
+            Handler::Decide(_) | Handler::Secret(_) => Err(unknown(id)),
+            Handler::Stream(_) => Err(OpError::invalid_argument(
+                "",
+                "this operation is a stream: follow it",
+            )),
+        }
+    }
+
+    /// Follow stream `id` as the caller another host's dispatcher admitted
+    /// ([`Self::relayed`]'s rule).
+    pub fn relayed_watch(
+        &self,
+        caller: Relayed,
+        id: &str,
+        input: Value,
+    ) -> keeper_runtime_api::BoxStream<'static, Reply> {
+        let door = match caller {
+            Relayed::Local => return self.watch(id, input),
+            Relayed::Wire(door) => door,
+        };
+        self.runtime
+            .inner
+            .dispatches
+            .fetch_add(1, Ordering::Relaxed);
+        match self.runtime.inner.operations.get(id).map(|e| &e.handler) {
+            Some(Handler::Stream(handler)) => handler(
+                runtime_only::context(Caller::Wire { door }, runtime_only::read()),
+                input,
+            ),
+            _ => keeper_runtime_api::stream_error(unknown(id)),
         }
     }
 

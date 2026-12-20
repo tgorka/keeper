@@ -83,15 +83,20 @@ describe("the shell's commands for agent surfaces", () => {
     expect(code.length).toBeGreaterThan(4000);
     expect(code).toContain("#[tauri::command]");
     // `core_describe` reads the version through `app.version`; nothing else names an operation
-    // (`core.call` and `core.watch` name the log records).
+    // (`core.call` and `core.watch` name the log records, once per transport: in process, and
+    // keeper's window's socket pair to keeperd, story E02 S3).
     const literals = [...code.matchAll(/"([a-z0-9]+\.[a-z0-9_]+)"/g)].map(([, id]) => id).sort();
-    expect(literals).toEqual(["app.version", "core.call", "core.watch"]);
+    expect(literals).toEqual(["app.version", "core.call", "core.call", "core.watch", "core.watch"]);
     const branches = code
       .split("\n")
       .filter((line) => /\b(if|match)\b/.test(line) && /\boperation\b/.test(line))
       .map((line) => line.trim());
-    // Whether the live catalogue lists the id is the only test of it.
+    // Whether the live catalogue lists the id is the only test of it; the transport the
+    // operation travels (in process or over keeper's window's pair) is chosen by the process,
+    // never by the operation's name.
     expect(branches).toEqual([
+      "match ready(operation).await? {",
+      "let stream = match ready(&operation).await? {",
       "let answer = match spec(local, operation) {",
       "let opened = match spec(local, operation) {",
     ]);

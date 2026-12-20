@@ -46,6 +46,13 @@
 //!    [`crate::wire_ipc`] is the Settings section's. A process that does
 //!    not hold the lock opens no store
 //!    ([`crate::a2ui_store::none_opens`]) and serves nothing.
+//!
+//! Since story E02 S3 (KD/AD-18) the switches live in `wire/state.db`, the
+//! core host's session-state store: the holder's task opens it first (its
+//! one-time migration from `keeper.db` included) and fills the slot the
+//! core's `wire` module, its switch and its policy read ([`STATE`]). keeper's
+//! window attached to `keeperd` runs none of this: it holds `shell.lock`,
+//! and `keeperd` owns these stores (`crate::shell_mode`).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -65,6 +72,41 @@ const LOCK_WAIT: Duration = Duration::from_secs(10);
 
 /// The lock, kept for the whole run.
 static LOCK: OnceLock<Arc<DataLock>> = OnceLock::new();
+
+/// `wire/state.db`, once the holder's task opened it under [`LOCK`]: the
+/// embedded core's slot (`keeper_daemon::StateSlot`).
+pub(crate) static STATE: OnceLock<Arc<keeper_daemon::state::StateStore>> = OnceLock::new();
+
+/// The embedded core's `wire/state.db` slot, answering `host`.
+pub(crate) fn state_slot(host: keeper_daemon::HostState) -> keeper_daemon::StateSlot {
+    keeper_daemon::StateSlot {
+        store: &STATE,
+        host,
+    }
+}
+
+/// `wire/state.db`, once open.
+pub(crate) fn state() -> Option<Arc<keeper_daemon::state::StateStore>> {
+    STATE.get().cloned()
+}
+
+/// Open `wire/state.db` under `lock` (its one-time migration first) into
+/// [`STATE`]. A store that does not open is logged: the switches then read
+/// off and Settings changes nothing.
+async fn open_state(lock: Arc<DataLock>) {
+    let opened =
+        tauri::async_runtime::spawn_blocking(move || keeper_daemon::state::StateStore::open(&lock))
+            .await;
+    match opened {
+        Ok(Ok(store)) => {
+            let _ = STATE.set(Arc::new(store));
+        }
+        Ok(Err(error)) => {
+            tracing::error!(%error, "wire/state.db did not open; the socket stays off");
+        }
+        Err(_) => tracing::error!("wire/state.db's opening did not finish; the socket stays off"),
+    }
+}
 
 /// Why the lock could not be asked for, logged once logging is up.
 static UNSUPPORTED: OnceLock<String> = OnceLock::new();
@@ -259,7 +301,8 @@ pub(crate) fn compose_graph(data_dir: &Path) -> Result<LocalDispatcher, String> 
 /// process's: why it could not be asked for, or (Linux) who holds it, or
 /// [`LOCK_PENDING`] while the start's task is still asking.
 pub(crate) fn lock_holder() -> Option<String> {
-    if LOCK.get().is_some() {
+    // keeper's window attached to `keeperd` changes the switches through it.
+    if LOCK.get().is_some() || crate::shell_mode::is_shell() {
         return None;
     }
     let named = UNSUPPORTED.get().cloned();
@@ -283,6 +326,7 @@ async fn serve(data_dir: PathBuf, lock: Arc<DataLock>) {
     // kernel releases the lock with it.
     let (quit, watching) = tokio::sync::watch::channel(false);
     let _quit = quit;
+    open_state(Arc::clone(&lock)).await;
     crate::a2ui_store::open(data_dir.clone()).await;
     let core = match crate::shell_registry::core() {
         Ok(core) => core,
@@ -305,7 +349,7 @@ async fn serve(data_dir: PathBuf, lock: Arc<DataLock>) {
 /// refused keeper opens nothing.
 pub(crate) fn held_elsewhere() -> Option<String> {
     #[cfg(target_os = "linux")]
-    if LOCK.get().is_none() && UNSUPPORTED.get().is_none() {
+    if LOCK.get().is_none() && UNSUPPORTED.get().is_none() && !crate::shell_mode::is_shell() {
         return Some(
             HELD.get()
                 .cloned()
@@ -453,7 +497,9 @@ mod tests {
             );
             assert!(!data.join("wire").join("wire.sock").exists());
 
-            let settings = crate::wire_ipc::linked::settings_in(&data).expect("the section reads");
+            let settings = crate::wire_ipc::linked::settings_in(&data)
+                .await
+                .expect("the section reads");
             assert_eq!(settings.lock_holder.as_deref(), Some(FIRST));
             for change in [
                 WireSettingsChange {
@@ -465,7 +511,9 @@ mod tests {
                     ..WireSettingsChange::default()
                 },
             ] {
-                let refused = set_in(&data, change).expect_err("the holder's switches");
+                let refused = set_in(&data, change)
+                    .await
+                    .expect_err("the holder's switches");
                 assert!(refused.message.contains(FIRST), "{}", refused.message);
             }
             for key in ["wire.enabled", "wire.surfaces"] {
@@ -509,7 +557,7 @@ mod tests {
                     ..WireSettingsChange::default()
                 },
             ] {
-                let refused = set_in(&data, change).expect_err("not the holder yet");
+                let refused = set_in(&data, change).await.expect_err("not the holder yet");
                 assert!(
                     refused.message.contains(super::super::LOCK_PENDING),
                     "{}",
@@ -736,15 +784,26 @@ mod tests {
             std::thread::sleep(Duration::from_secs(1));
             assert!(!socket.exists(), "the socket is off by default");
 
-            let settings = set_in(
+            let settings = tauri::async_runtime::block_on(set_in(
                 &data,
                 WireSettingsChange {
                     enabled: Some(true),
                     surfaces: Some(true),
                     ..WireSettingsChange::default()
                 },
-            )
+            ))
             .expect("the Settings setter");
+            assert_eq!(settings.host, "embedded");
+            assert!(!settings.panels_local);
+            assert!(
+                data.join("wire").join("state.db").is_file(),
+                "the switches live in wire/state.db"
+            );
+            assert_eq!(
+                keeper_core::registry::get_setting(&data, "wire.enabled").expect("read"),
+                None,
+                "never in keeper.db"
+            );
             assert!(settings.enabled && settings.surfaces);
             assert_eq!(settings.lock_holder, None);
             assert!(
@@ -811,13 +870,13 @@ mod tests {
                 "{read}"
             );
 
-            set_in(
+            tauri::async_runtime::block_on(set_in(
                 &data,
                 WireSettingsChange {
                     surfaces: Some(false),
                     ..WireSettingsChange::default()
                 },
-            )
+            ))
             .expect("the Settings setter");
             let refused = mcp.call("a2ui.state_patch", patch);
             assert!(failed(&refused), "{refused}");

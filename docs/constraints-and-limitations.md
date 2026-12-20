@@ -555,8 +555,42 @@ after reconnecting replaces the kept authority. Agents read nothing offline: an 
 reader refuses whenever its context cannot be refreshed, so offline it is exposed to no
 graph domain.
 
+### `keeperd` starts keeper's window (story E02 S3)
+
+**`command-fds` 0.3.4** (Apache-2.0, crate SHA-256
+`7f7cac61f94c3dde1a995a8819fa609572d309118648f02d166c21ed1bdfd977`, with its `nix` 0.32.0) is an
+audited dependency row of `keeper-daemon`, Linux only. Its `preserved_fds` wraps `pre_exec`: after
+the `fork` of the multi-threaded `keeperd`, the child runs one closure that calls only `fcntl`
+(`F_SETFD` clearing close-on-exec on the shell's end at its own number) — async-signal-safe, no
+allocation, no lock — and std then `exec`s the shell or reports the failed `exec` as the spawn's
+`Err`. That is the soundness boundary keeper relies on; a lint-clean wrapper is not the argument.
+
+Fork-safety invariant: `ShellStarter::start` (`crates/keeper-daemon/src/start.rs`) is the one
+spawn path that hands a child the person's authority. `keeperd` never clears `FD_CLOEXEC` in its
+own process (a concurrent spawn on another runtime thread would inherit the end) and never `dup2`s
+onto a fixed number (it can overwrite std's exec-error channel, so a failed `exec` would answer
+`Ok`); after the spawn it reads the parent's copy back close-on-exec (`/proc/self/fdinfo`) and
+logs it. It starts only the `keeper` beside its own executable (a debug build may name another in
+`KEEPER_SHELL_BIN`, for tests). macOS is not built: there `keeperd` has no starter, because a
+`fork` of a process that may have touched CoreFoundation or Security is not fork-safe; the
+`posix_spawn` + `POSIX_SPAWN_CLOEXEC_DEFAULT` + `posix_spawn_file_actions_addinherit_np` function
+that would replace it is `unsafe` outside the shell crate's allowance and waits on an owner
+decision.
+
 ### Existing platform exceptions
 
+- keeper's window adopts the person's authority (story E02 S3, KD/AD-7 as amended by the E02 S1
+  spike): `KEEPER_SHELL_FD`'s socket-pair end via `libc::fcntl(F_GETFD)`,
+  `BorrowedFd::borrow_raw` and `OwnedFd::from_raw_fd` — the single function-level
+  `#[allow(unsafe_code)]` in `shell_fd::adopt`, `crates/keeper/src/shell_fd.rs`, three
+  `// SAFETY:` comments. A raw `F_GETFD` proves the number open before any borrow; the borrow only
+  reads (`fstat` a socket, `getsockname` `AF_UNIX`, `SO_TYPE` `SOCK_STREAM`) and ends before
+  ownership is taken; then close-on-exec is set again, `std::env::remove_var` forgets the variable,
+  and on Linux `PR_SET_DUMPABLE 0` (rustix). Precondition: it is the first statement of `main`
+  (`crates/keeper/src/main.rs`), before any thread exists — `remove_var` is not thread-safe — and
+  before the process opens a descriptor of its own, so the number names nothing else in the
+  process. Linux and macOS compile and test it; only Linux has a `keeperd` that starts a window
+  with one.
 - iOS backup exclusion (`NSURL.setResourceValue(NSURLIsExcludedFromBackupKey)`) via
   objc2-foundation, behind `Platform::exclude_from_backup` — the single function-level
   `#[allow(unsafe_code)]` in `IosPlatform::exclude_from_backup`,

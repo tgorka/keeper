@@ -661,11 +661,15 @@ mod a2ui {
         );
         let dir = tempfile::tempdir().expect("dir");
         crate::a2ui_store::open(dir.path().to_path_buf()).await;
-        let local = tokio::time::timeout(Duration::from_secs(5), waiting)
-            .await
-            .expect("the opening ends the wait")
-            .expect("no panic")
-            .expect("the live runtime");
+        let super::super::Transport::Embedded(local) =
+            tokio::time::timeout(Duration::from_secs(5), waiting)
+                .await
+                .expect("the opening ends the wait")
+                .expect("no panic")
+                .expect("the live runtime")
+        else {
+            panic!("the embedded runtime");
+        };
         call(&local, "a2ui.surface_upsert", upsert("s1_surface"))
             .await
             .expect("drawn through the live runtime");

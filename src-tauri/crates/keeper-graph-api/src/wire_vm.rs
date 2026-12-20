@@ -163,6 +163,15 @@ pub struct WireSettingsVm {
     /// `wire.surfaces`: agents may draw surfaces in keeper on this device
     /// (A2UI/AD-8).
     pub surfaces: bool,
+    /// Which process hosts keeper's core now (KD/AD-1, story E02 S3):
+    /// `daemon` (keeper's background service), `embedded` (this app), or
+    /// `embedded_fallback` (this app, because the background service did not
+    /// answer).
+    pub host: String,
+    /// Agent panels stay on this device for now: daemon mode with a sync
+    /// target set, until keeper's background service opens the domains
+    /// (KD/AD-11).
+    pub panels_local: bool,
 }
 
 /// What a decision in the list came to.

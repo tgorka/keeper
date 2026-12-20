@@ -12,9 +12,10 @@
 /// Which process owns a store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Owner {
-    /// The core's host: `keeperd` in daemon mode.
+    /// The core's host: `keeperd` in daemon mode, the embedded app under
+    /// `keeper.lock` otherwise.
     Daemon,
-    /// keeper's window (under `shell.lock` from D2.3).
+    /// keeper's window (under `shell.lock` in daemon mode).
     Shell,
 }
 
@@ -53,7 +54,7 @@ pub static STORES: &[Store] = &[
     },
     Store {
         path: "a2ui/a2ui.db",
-        owner: Owner::Shell,
+        owner: Owner::Daemon,
         module: Some("a2ui"),
         openers: &[
             "a2ui_store::open",
@@ -108,11 +109,12 @@ pub static MODULES: &[(&str, Hosting)] = &[
     ("sessions", Hosting::Shell),
     ("agents", Hosting::Shell),
     ("hq", Hosting::Shell),
-    ("a2ui", Hosting::Shell),
+    ("a2ui", Hosting::Daemon),
 ];
 
-/// A shell file allowed a `daemon` store while the embedded core is its
-/// host, and the rung that removes the allowance.
+/// A shell file allowed a `daemon` store because it opens it only as the
+/// embedded core's host (under `keeper.lock`), and the shell-mode test that
+/// proves daemon mode never reaches it.
 #[derive(Clone, Copy, Debug)]
 pub struct Allowance {
     /// The file, relative to the shell crate's `src/`.
@@ -121,13 +123,64 @@ pub struct Allowance {
     pub why: &'static str,
 }
 
-/// The allowances (each one deleted by the rung it names).
-pub static EMBEDDED_ONLY: &[Allowance] = &[Allowance {
-    file: "wire_ipc.rs",
-    store: "wire/proposals.jsonl",
-    why: "Settings reads the ledger as the embedded core's host; D2.3 moves Settings onto \
-          `wire.proposals` and deletes this line",
-}];
+/// The test that proves keeper's window, attached to `keeperd`, opens none
+/// of the daemon's stores: the real `keeperd`, launcher and shell, and the
+/// stores each process holds open (`/proc/<pid>/fd`).
+pub const SHELL_MODE_PROOF: &str = "keeperd/tests/shell_e2e.rs \
+    `the_shell_attaches_and_opens_no_daemon_store`";
+
+/// The allowances.
+pub static EMBEDDED_ONLY: &[Allowance] = &[
+    Allowance {
+        file: "a2ui_store.rs",
+        store: "a2ui/a2ui.db",
+        why: "the embedded app opens the one A2UI store under keeper.lock (`wire::serve`); \
+              in daemon mode the shell never calls it: keeperd/tests/shell_e2e.rs \
+              `the_shell_attaches_and_opens_no_daemon_store`",
+    },
+    Allowance {
+        file: "wire.rs",
+        store: "wire/state.db",
+        why: "the embedded app opens wire/state.db under keeper.lock (`wire::serve`); in daemon \
+              mode the shell takes shell.lock and never runs it: keeperd/tests/shell_e2e.rs \
+              `the_shell_attaches_and_opens_no_daemon_store`",
+    },
+    Allowance {
+        file: "wire.rs",
+        store: "a2ui/a2ui.db",
+        why: "the embedded app's wire tests check the store opens under keeper.lock; in daemon \
+              mode the shell never runs them: keeperd/tests/shell_e2e.rs \
+              `the_shell_attaches_and_opens_no_daemon_store`",
+    },
+    Allowance {
+        file: "a2ui_store.rs",
+        store: "wire/state.db",
+        why: "the embedded A2UI store's tests read its sync target from wire/state.db opened \
+              under keeper.lock, as the embedded app does; daemon mode never runs them: \
+              keeperd/tests/shell_e2e.rs `the_shell_attaches_and_opens_no_daemon_store`",
+    },
+    Allowance {
+        file: "core_ipc_tests.rs",
+        store: "a2ui/a2ui.db",
+        why: "the embedded runtime's test opens the one A2UI store as its holder; in daemon mode \
+              the shell's commands go over the pair: keeperd/tests/shell_e2e.rs \
+              `the_shell_attaches_and_opens_no_daemon_store`",
+    },
+    Allowance {
+        file: "launch.rs",
+        store: "wire/state.db",
+        why: "the launcher reads daemon.mode under keeper.lock and releases it before keeperd \
+              or the app opens anything; keeper's window (started with its pair) never runs it: \
+              keeperd/tests/shell_e2e.rs `the_shell_attaches_and_opens_no_daemon_store`",
+    },
+    Allowance {
+        file: "a2ui_sync.rs",
+        store: "wire/state.db",
+        why: "the embedded A2UI store reads its sync target from wire/state.db, which only the \
+              embedded app opens: keeperd/tests/shell_e2e.rs \
+              `the_shell_attaches_and_opens_no_daemon_store`",
+    },
+];
 
 /// Shell code that reaches a `daemon` store.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,16 +208,26 @@ impl std::fmt::Display for Violation {
 /// that [`EMBEDDED_ONLY`] does not allow.
 #[must_use]
 pub fn violations(stores: &[Store], shell_src: &[(String, String)]) -> Vec<Violation> {
+    violations_with(stores, EMBEDDED_ONLY, shell_src)
+}
+
+/// [`violations`] under `allowed` instead of [`EMBEDDED_ONLY`].
+#[must_use]
+pub fn violations_with(
+    stores: &[Store],
+    allowed: &[Allowance],
+    shell_src: &[(String, String)],
+) -> Vec<Violation> {
     let mut found = Vec::new();
     for store in stores.iter().filter(|store| store.owner == Owner::Daemon) {
         let name = store.path.rsplit('/').next().unwrap_or(store.path);
         let tokens = std::iter::once(name).chain(store.openers.iter().copied());
         let tokens: Vec<&str> = tokens.collect();
         for (file, source) in shell_src {
-            let allowed = EMBEDDED_ONLY
+            let skip = allowed
                 .iter()
                 .any(|allowance| allowance.file == file && allowance.store == store.path);
-            if allowed {
+            if skip {
                 continue;
             }
             let code = without_comments(source);

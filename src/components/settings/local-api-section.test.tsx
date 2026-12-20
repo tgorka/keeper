@@ -3,14 +3,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   LocalApiSection,
   WIRE_CHANGED_SINCE_PROPOSED,
+  WIRE_DAEMON_ANSWERS,
   WIRE_DIR_UNSAFE,
   WIRE_EGRESS,
+  WIRE_EMBEDDED_FALLBACK,
   WIRE_FILE_KIND,
   WIRE_GATED,
   WIRE_LIMITS,
   WIRE_LOCK_HELD,
   WIRE_LOCK_PENDING,
   WIRE_NO_PROPOSED_REVISION,
+  WIRE_PANELS_LOCAL,
   WIRE_PROPOSALS_EMPTY,
   WIRE_PROPOSALS_TITLE,
   WIRE_REACH_EMPTY,
@@ -87,6 +90,8 @@ function makeSettings(overrides: Partial<WireSettingsVm> = {}): WireSettingsVm {
     lockHolder: null,
     vaults: [],
     surfaces: false,
+    host: "embedded",
+    panelsLocal: false,
     ...overrides,
   };
 }
@@ -410,6 +415,38 @@ describe("LocalApiSection", () => {
     }
     expect(screen.queryByText(WIRE_PROPOSALS_TITLE)).toBeNull();
     expect(mockWireProposalsSubscribe).not.toHaveBeenCalled();
+  });
+
+  it("says keeper runs without its background service when it embedded as a fallback", async () => {
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ host: "embedded_fallback" }));
+    render(<LocalApiSection open />);
+    expect(await screen.findByText(WIRE_EMBEDDED_FALLBACK)).toBeTruthy();
+    expect(screen.queryByText(WIRE_DAEMON_ANSWERS)).toBeNull();
+    cleanup();
+
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ host: "embedded" }));
+    render(<LocalApiSection open />);
+    await screen.findByRole("switch", { name: WIRE_SWITCH });
+    expect(screen.queryByText(WIRE_EMBEDDED_FALLBACK)).toBeNull();
+    expect(screen.queryByText(WIRE_DAEMON_ANSWERS)).toBeNull();
+    cleanup();
+
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ host: "daemon" }));
+    render(<LocalApiSection open />);
+    expect(await screen.findByText(WIRE_DAEMON_ANSWERS)).toBeTruthy();
+    expect(screen.queryByText(WIRE_EMBEDDED_FALLBACK)).toBeNull();
+  });
+
+  it("says agent panels sync again later only while they stay local", async () => {
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ host: "daemon", panelsLocal: true }));
+    render(<LocalApiSection open />);
+    expect(await screen.findByText(WIRE_PANELS_LOCAL)).toBeTruthy();
+    cleanup();
+
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ host: "daemon", panelsLocal: false }));
+    render(<LocalApiSection open />);
+    await screen.findByRole("switch", { name: WIRE_SURFACES_SWITCH });
+    expect(screen.queryByText(WIRE_PANELS_LOCAL)).toBeNull();
   });
 
   it("tells an unsafe data directory and a start still asking apart from a held lock", async () => {

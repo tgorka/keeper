@@ -36,28 +36,34 @@ use keeper_runtime_api::Module;
 use sha2::{Digest as _, Sha256};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod attach;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod desktop;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod headless;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod manifest;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod pair;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod proxy;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod settings;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod shell;
+#[cfg(target_os = "linux")]
+pub mod start;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod state;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod store;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use desktop::{
-    graph_parts, policy, reached_vaults, server_and_state, switched_on, A2uiSlot, Composed, Shell,
-};
+pub use desktop::{graph_parts, server_and_state, A2uiSlot, Composed, Shell, StateSlot};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use headless::{Headless, HeadlessError};
+pub use headless::{Headless, HeadlessError, ShellStarter};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use keeper_daemon_api::HostState;
 
 /// The one committed catalogue snapshot (SR-20), as keeper-cli embeds it.
 const SNAPSHOT: &[u8] = include_bytes!("../../../../catalogue/snapshot.json");
@@ -78,6 +84,14 @@ pub struct Start {
     /// a phone links no A2UI crate.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub a2ui: Option<A2uiSlot>,
+    /// The slot of `wire/state.db`, when this process hosts the core
+    /// embedded (KD/AD-18, story E02 S3): the `wire` module is listed over
+    /// it, and the switch, the policy and the vaults are read from it. Filled
+    /// once the app holds `keeper.lock`; until then the module answers
+    /// `UNAVAILABLE` and the switch reads off. `None` in keeper's window
+    /// attached to `keeperd`, which owns the store.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub state: Option<StateSlot>,
 }
 
 /// The binary's information as the runtime answers it (`app.version`,
@@ -106,8 +120,9 @@ type Domains = std::convert::Infallible;
 /// The one module list (KD/AD-1), in order: `app`; with no domain bound
 /// (the start, and every phone) `files` with no binding, else the bound
 /// modules (`graph`, `accounts`, `jobs`, `files`, `notes`, and with an `Hq`
-/// `sessions`, `agents`, `hq`); then `a2ui` when this process lists it.
-fn modules(domains: Option<Domains>, a2ui: Option<Arc<dyn Module>>) -> Vec<Arc<dyn Module>> {
+/// `sessions`, `agents`, `hq`); then `a2ui` and `wire` when this process
+/// lists them (`extra`).
+fn modules(domains: Option<Domains>, extra: Vec<Arc<dyn Module>>) -> Vec<Arc<dyn Module>> {
     let mut modules: Vec<Arc<dyn Module>> = vec![keeper_runtime::app_module()];
     // `map(bound)`, not a call on the bound value: off macOS and Linux
     // `Domains` is uninhabited, and a call on it is unreachable code.
@@ -115,7 +130,7 @@ fn modules(domains: Option<Domains>, a2ui: Option<Arc<dyn Module>>) -> Vec<Arc<d
         None => modules.push(Arc::new(keeper_files::module::FilesModule::new(Vec::new()))),
         Some(bound) => modules.extend(bound),
     }
-    modules.extend(a2ui);
+    modules.extend(extra);
     modules
 }
 
@@ -142,6 +157,8 @@ pub struct Core {
     reserved_actions: Vec<String>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     a2ui: Option<A2uiSlot>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    state: Option<StateSlot>,
     live: RwLock<Live>,
     compositions: AtomicU64,
 }
@@ -152,19 +169,23 @@ impl Core {
     /// reserved. `Err`: a module's declaration is malformed, and keeper must
     /// not open.
     pub fn start(start: Start) -> Result<Self, StartError> {
+        let (extra, wired) = extra_modules(&start);
         let (runtime, local) = Runtime::build(
             info(
                 start.build.clone(),
                 Vec::new(),
                 start.reserved_actions.clone(),
             ),
-            modules(None, a2ui_module(&start)),
+            modules(None, extra),
         )?;
+        wired(&local);
         Ok(Self {
             build: start.build,
             reserved_actions: start.reserved_actions,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             a2ui: start.a2ui,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            state: start.state,
             live: RwLock::new(Live { runtime, local }),
             compositions: AtomicU64::new(1),
         })
@@ -214,18 +235,25 @@ impl Core {
     }
 }
 
-/// The `a2ui` module over the store's slot, when `start` names one.
+/// What a composition's local dispatcher is handed once it is built (the
+/// `wire` module's decisions run through it).
+type Wired = Box<dyn FnOnce(&LocalDispatcher)>;
+
+/// The `a2ui` module over the store's slot and the `wire` module over the
+/// state's, when `start` names them.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn a2ui_module(start: &Start) -> Option<Arc<dyn Module>> {
-    start.a2ui.map(desktop::a2ui_module)
+fn extra_modules(start: &Start) -> (Vec<Arc<dyn Module>>, Wired) {
+    desktop::extra_modules(start.a2ui, start.state)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn a2ui_module(_: &Start) -> Option<Arc<dyn Module>> {
-    None
+fn extra_modules(_: &Start) -> (Vec<Arc<dyn Module>>, Wired) {
+    (Vec::new(), Box::new(|_| {}))
 }
 
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_headless;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests_pair;

@@ -37,7 +37,7 @@ keeper-jobs = { path = "../keeper-jobs", features = ["module"] }
 keeper-ports = { path = "../keeper-ports" }
 keeper-wire = { path = "../keeper-wire" }
 keeper-wire-api = { path = "../keeper-wire-api" }
-tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "rt"] }
+tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "rt", "process"] }
 tracing = { workspace = true }
 # `keeperd`'s half (story E02 S2): the `wire` module's contract, its
 # session-state store (`wire/state.db`, KD/AD-18), and the catalogues of the
@@ -58,6 +58,15 @@ rustix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 ulid = { workspace = true }
+
+# keeperd starts keeper's window with one end of a socket pair (KD/AD-7,
+# story E02 S3): `command-fds` passes the shell's end at its own number,
+# inheritable only in the forked child (`preserved_fds`, an `fcntl` in
+# `pre_exec`). Linux only: macOS's spawn path is owed to an owner decision.
+# Apache-2.0; its boundary and the fork-safety invariant are in
+# `docs/constraints-and-limitations.md`.
+[target.'cfg(target_os = "linux")'.dependencies]
+command-fds = { version = "0.3.4", features = ["tokio"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }

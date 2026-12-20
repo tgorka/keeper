@@ -1,0 +1,422 @@
+//! keeper's window as `keeperd`'s client (KD/AD-1, KD/AD-5, KD/AD-7,
+//! KD/AD-18; story E02 S3), on macOS and Linux.
+//!
+//! A process started with `KEEPER_SHELL_FD` ([`crate::shell_fd::adopt`]) is
+//! the shell: it holds `<data dir>/shell.lock` (never `keeper.lock`), opens
+//! only the stores the ownership manifest names `shell`, composes its core
+//! with no A2UI store and no `wire/state.db`, binds the domains' modules
+//! live once the agents server has started, and attaches over the pair
+//! ([`keeper_daemon::attach::ShellChannel`]): the webview's `core_*`
+//! commands and Settings travel over it as `Caller::Local`, and `keeperd`
+//! relays its hosted modules' calls back here, run with the caller it names
+//! ([`keeper_runtime::LocalDispatcher::relayed`]). A catalogue that differs
+//! from `keeperd`'s refuses the attach and offers to restart keeper's
+//! background service (E02-REQ-18). When the pair closes, the app exits;
+//! `keeperd` starts a fresh window at the next launch (decision (d)).
+//!
+//! Any other process hosts the core itself (embedded), as before this
+//! story, but answers Settings with which process hosts it: `embedded`, or
+//! `embedded_fallback` when the launcher embedded because keeper's
+//! background service did not answer (E02-REQ-19).
+
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
+
+use keeper_daemon::attach::{AttachRefusal, AttachReport, RelayHost, ShellChannel};
+use keeper_daemon::manifest::{Hosting as ModuleHosting, MODULES};
+use keeper_daemon::shell::ReportedDomain;
+use keeper_daemon::HostState;
+use keeper_runtime::Relayed;
+use keeper_runtime_api::{BoxFuture, BoxStream, Reply, WireHost as _};
+use keeper_wire_api::DataLock;
+use tauri::AppHandle;
+
+/// Which process hosts keeper's core, as `run` decided before the app was
+/// built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Hosting {
+    /// This app, under `keeper.lock` (`embedded`, or `embedded_fallback`).
+    Embedded(HostState),
+    /// `keeperd`: this app is its window.
+    Shell,
+}
+
+static HOSTING: OnceLock<Hosting> = OnceLock::new();
+
+/// The shell's lock, held for the whole run (KD/AD-4).
+static SHELL_LOCK: OnceLock<DataLock> = OnceLock::new();
+
+/// The pair end `main` adopted, until the attach takes it.
+static PAIR: Mutex<Option<OwnedFd>> = Mutex::new(None);
+
+/// The channel to `keeperd`, once attached.
+static CHANNEL: OnceLock<Arc<ShellChannel>> = OnceLock::new();
+
+/// Set once the attach has settled (attached or refused).
+static SETTLED: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(false));
+
+/// The last `agents.server_url` sent to `keeperd`.
+static SENT_SERVER: Mutex<Option<Option<String>>> = Mutex::new(None);
+
+/// How often the shell looks whether its domains or vaults changed.
+const REPORT_EVERY: Duration = Duration::from_secs(2);
+
+/// This process's hosting: `Embedded(Embedded)` unless `run` said
+/// otherwise.
+pub(crate) fn hosting() -> Hosting {
+    HOSTING
+        .get()
+        .copied()
+        .unwrap_or(Hosting::Embedded(HostState::Embedded))
+}
+
+/// Whether this process is `keeperd`'s window.
+pub(crate) fn is_shell() -> bool {
+    hosting() == Hosting::Shell
+}
+
+/// The embedded app's hosting (`embedded` or `embedded_fallback`), set once
+/// before the core starts.
+pub(crate) fn embed(host: HostState) {
+    let _ = HOSTING.set(Hosting::Embedded(host));
+}
+
+/// Why the shell did not start.
+#[derive(Debug)]
+pub(crate) enum EnterError {
+    /// `shell.lock` is held: another window is attached (exit 3).
+    Held(String),
+    /// Anything else about the data directory (exit 1).
+    Other(String),
+}
+
+/// Become `keeperd`'s window: take `shell.lock` before anything opens the
+/// data directory, and keep the pair end for the attach.
+pub(crate) fn enter(data_dir: &Path, pair: OwnedFd) -> Result<(), EnterError> {
+    let holder = format!("keeper (the shell), pid {}", std::process::id());
+    let lock = DataLock::acquire_shell(data_dir, &holder).map_err(|error| match error {
+        keeper_wire_api::LockError::Held { .. } => EnterError::Held(error.to_string()),
+        other => EnterError::Other(other.to_string()),
+    })?;
+    let _ = SHELL_LOCK.set(lock);
+    *PAIR.lock().unwrap_or_else(PoisonError::into_inner) = Some(pair);
+    let _ = HOSTING.set(Hosting::Shell);
+    Ok(())
+}
+
+/// The channel to `keeperd`, once attached.
+pub(crate) fn channel() -> Option<Arc<ShellChannel>> {
+    CHANNEL.get().cloned()
+}
+
+/// The channel, waiting up to `wait` for the attach to settle.
+pub(crate) async fn ready(wait: Duration) -> Option<Arc<ShellChannel>> {
+    if let Some(channel) = channel() {
+        return Some(channel);
+    }
+    let mut settled = SETTLED.subscribe();
+    let _ = tokio::time::timeout(wait, settled.wait_for(|done| *done)).await;
+    channel()
+}
+
+/// The service manager's command for keeper's background service
+/// (`start` or `restart`): `systemctl --user` on Linux, `launchctl
+/// kickstart` on macOS. Its failure is logged; the callers handle a
+/// `keeperd` that did not come.
+pub(crate) fn service_manager(restart: bool) {
+    #[cfg(target_os = "linux")]
+    let (program, args): (&str, Vec<String>) = (
+        "systemctl",
+        vec![
+            "--user".to_owned(),
+            if restart { "restart" } else { "start" }.to_owned(),
+            "keeperd.service".to_owned(),
+        ],
+    );
+    #[cfg(target_os = "macos")]
+    let (program, args): (&str, Vec<String>) = {
+        let uid = keeper_wire_api::place::effective_uid();
+        let mut args = vec!["kickstart".to_owned()];
+        if restart {
+            args.push("-k".to_owned());
+        }
+        args.push(format!("gui/{uid}/dev.tgorka.keeperd"));
+        ("launchctl", args)
+    };
+    match std::process::Command::new(program)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => {
+            tracing::info!(
+                program,
+                ?args,
+                "keeper's background service was asked to start"
+            );
+        }
+        Ok(status) => {
+            tracing::warn!(program, ?args, %status, "the service manager did not start keeper's background service");
+        }
+        Err(error) => {
+            tracing::warn!(program, ?args, %error, "the service manager could not be run");
+        }
+    }
+}
+
+/// The shell-hosted modules of the manifest this runtime lists.
+fn hosted_modules(runtime: &keeper_runtime::Runtime) -> Vec<String> {
+    let listed: Vec<String> = runtime.modules().into_iter().map(|(id, _)| id).collect();
+    MODULES
+        .iter()
+        .filter(|(id, hosting)| *hosting == ModuleHosting::Shell && listed.iter().any(|m| m == id))
+        .map(|(id, _)| (*id).to_owned())
+        .collect()
+}
+
+/// What the shell reports: its hosted modules, the domains it holds with
+/// their eligibility as Settings computes it, its vaults, and
+/// `agents.server_url`.
+fn report(
+    data_dir: &Path,
+    runtime: &keeper_runtime::Runtime,
+    host: &keeper_graph::wire_host::GraphWireHost,
+) -> AttachReport {
+    let domains = host
+        .held()
+        .into_iter()
+        .map(|d| ReportedDomain {
+            eligible: host.eligible(&d).err(),
+            actor: host.actor(&d),
+            server: d.server,
+            domain: d.domain,
+        })
+        .collect();
+    AttachReport {
+        modules: hosted_modules(runtime),
+        domains,
+        vaults: crate::notes_vault::vaults()
+            .into_iter()
+            .map(|vault| vault.id)
+            .collect(),
+        server_url: server_url(data_dir),
+    }
+}
+
+fn server_url(data_dir: &Path) -> Option<String> {
+    keeper_core::registry::get_agents_server_url(data_dir)
+        .ok()
+        .flatten()
+        .filter(|url| !url.trim().is_empty())
+}
+
+/// `agents.server_url` changed (Settings set, forgot or paired): `keeperd`'s
+/// mirror follows (E02-REQ-31). Nothing when not attached, or unchanged.
+pub(crate) fn mirror_server_url() {
+    let Some(channel) = channel() else {
+        return;
+    };
+    let Ok(data_dir) = keeper_core::platform::Platform::data_dir(&crate::ipc::DesktopPlatform)
+    else {
+        return;
+    };
+    let value = server_url(&data_dir);
+    let mut sent = SENT_SERVER.lock().unwrap_or_else(PoisonError::into_inner);
+    if sent.as_ref() == Some(&value) {
+        return;
+    }
+    channel.server_url(value.clone());
+    *sent = Some(value);
+}
+
+/// What runs `keeperd`'s relays in this window.
+struct Window {
+    app: AppHandle,
+}
+
+impl RelayHost for Window {
+    fn relayed_call(
+        &self,
+        caller: Relayed,
+        operation: String,
+        input: serde_json::Value,
+    ) -> BoxFuture<'static, Reply> {
+        Box::pin(async move {
+            let Some(local) = crate::shell_registry::local() else {
+                return Err(keeper_daemon::shell::window_closed());
+            };
+            local.relayed(caller, &operation, input).await
+        })
+    }
+
+    fn relayed_watch(
+        &self,
+        caller: Relayed,
+        operation: String,
+        input: serde_json::Value,
+    ) -> BoxStream<'static, Reply> {
+        match crate::shell_registry::local() {
+            Some(local) => local.relayed_watch(caller, &operation, input),
+            None => keeper_runtime_api::stream_error(keeper_daemon::shell::window_closed()),
+        }
+    }
+
+    fn open_window(&self, link: Option<String>) -> BoxFuture<'static, Result<(), ()>> {
+        let app = self.app.clone();
+        Box::pin(async move {
+            crate::tray::show_main_window(&app);
+            if let Some(link) = link {
+                crate::voice_reach::deliver_link(&app, &link);
+            }
+            Ok(())
+        })
+    }
+}
+
+/// The catalogue digest of this build, as `keeperd`'s `hello` names its
+/// own.
+fn own_digest() -> String {
+    keeper_daemon::info(String::new(), Vec::new(), Vec::new()).snapshot_digest
+}
+
+/// Attach to `keeperd` once the agents server has started (`setup`, after
+/// `hq_ipc::init`): bind the domains' modules live, report, attach, and
+/// follow the pair until it closes (then the app exits).
+pub(crate) fn attach(app: AppHandle, data_dir: PathBuf) {
+    tauri::async_runtime::spawn(async move {
+        let attached = attach_now(&app, &data_dir).await;
+        SETTLED.send_replace(true);
+        match attached {
+            Ok(channel) => {
+                channel.closed().await;
+                tracing::info!(target: "keeper::shell", "keeper's background service closed the window's channel; keeper's window exits");
+                app.exit(0);
+            }
+            Err(AttachRefusal::Digest { ours, theirs }) => {
+                tracing::warn!(target: "keeper::shell", %ours, %theirs, "keeper's background service runs a different version of keeper; the window does not attach");
+                crate::launch::offer_restart(
+                    &app,
+                    "keeper's background service runs a different version of keeper.",
+                );
+            }
+            Err(error) => {
+                tracing::error!(target: "keeper::shell", %error, "keeper's window could not attach to keeper's background service");
+                app.exit(1);
+            }
+        }
+    });
+}
+
+async fn attach_now(app: &AppHandle, data_dir: &Path) -> Result<Arc<ShellChannel>, AttachRefusal> {
+    let pair = PAIR
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+        .ok_or_else(|| AttachRefusal::Protocol("no pair end to attach with".into()))?;
+    let stream = std::os::unix::net::UnixStream::from(pair);
+    stream.set_nonblocking(true).map_err(AttachRefusal::Io)?;
+    let stream = tokio::net::UnixStream::from_std(stream).map_err(AttachRefusal::Io)?;
+    let core = crate::shell_registry::core()
+        .map_err(|error| AttachRefusal::Protocol(error.to_string()))?;
+    let ports = crate::daemon_shell::ports();
+    let (runtime, host) = core
+        .bind_live(data_dir, &ports, &[])
+        .map_err(AttachRefusal::Protocol)?;
+    let first = report(data_dir, &runtime, &host);
+    *SENT_SERVER.lock().unwrap_or_else(PoisonError::into_inner) = Some(first.server_url.clone());
+    let window = Arc::new(Window { app: app.clone() });
+    let channel =
+        Arc::new(ShellChannel::connect(stream, &own_digest(), first.clone(), window).await?);
+    let _ = CHANNEL.set(Arc::clone(&channel));
+    tracing::info!(target: "keeper::shell", modules = ?first.modules, "keeper's window attached to keeper's background service");
+    // The reach list is keeperd's: its listed domains are followed here, where
+    // the replicas are.
+    let listed = listed(&channel).await;
+    if !listed.is_empty() {
+        if let Err(error) = core.bind_live(data_dir, &ports, &listed) {
+            tracing::warn!(target: "keeper::shell", %error, "the listed domains were not bound");
+        }
+    }
+    follow_report(
+        Arc::clone(&channel),
+        data_dir.to_path_buf(),
+        first,
+        (runtime, host),
+    );
+    Ok(channel)
+}
+
+/// `keeperd`'s reach list, as `wire.settings` answers it over the pair.
+async fn listed(channel: &ShellChannel) -> Vec<keeper_runtime_api::DomainRef> {
+    match channel
+        .call("wire.settings", serde_json::json!({}))
+        .await
+        .ok()
+        .and_then(|value| serde_json::from_value::<keeper_daemon_api::SettingsAnswer>(value).ok())
+    {
+        Some(answer) => answer
+            .domains
+            .into_iter()
+            .map(|pair| keeper_runtime_api::DomainRef::new(pair.server, pair.domain))
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// While attached: rebind when the agents server's domains change, and send
+/// `keeperd` a new report when the domains, their eligibility or the vaults
+/// do.
+fn follow_report(
+    channel: Arc<ShellChannel>,
+    data_dir: PathBuf,
+    first: AttachReport,
+    bound: (
+        keeper_runtime::Runtime,
+        Arc<keeper_graph::wire_host::GraphWireHost>,
+    ),
+) {
+    tauri::async_runtime::spawn(async move {
+        let mut last = first;
+        let (mut runtime, mut host) = bound;
+        let mut sources = databases();
+        loop {
+            tokio::time::sleep(REPORT_EVERY).await;
+            if channel.is_closed() {
+                return;
+            }
+            let now = databases();
+            if now != sources {
+                sources = now;
+                let listed = listed(&channel).await;
+                let rebound = crate::shell_registry::core()
+                    .map_err(|error| error.to_string())
+                    .and_then(|core| {
+                        core.bind_live(&data_dir, &crate::daemon_shell::ports(), &listed)
+                    });
+                match rebound {
+                    Ok((r, h)) => (runtime, host) = (r, h),
+                    Err(error) => {
+                        tracing::warn!(target: "keeper::shell", %error, "the domains' modules were not bound again");
+                    }
+                }
+            }
+            let current = report(&data_dir, &runtime, &host);
+            if current.domains != last.domains || current.vaults != last.vaults {
+                channel.domains(&current);
+                last = current;
+            }
+        }
+    });
+}
+
+/// The databases the agents server holds now.
+fn databases() -> Vec<String> {
+    crate::hq_ipc::service()
+        .map(|hq| hq.sources().into_iter().map(|s| s.database).collect())
+        .unwrap_or_default()
+}

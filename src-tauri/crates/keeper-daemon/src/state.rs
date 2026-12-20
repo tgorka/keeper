@@ -8,9 +8,9 @@
 //! migration marker, it copies those keys once from `keeper.db`'s
 //! `settings` table — read-only, only when `keeper.db` exists, and never
 //! through `keeper-core`, whose reader creates and migrates `keeper.db`
-//! (Decision (d)) — then never reads `keeper.db` again. Until D2.3 moves
-//! Settings, only `keeperd` reads this store; the embedded app keeps
-//! `keeper.db` (Decision (e)).
+//! (Decision (d)) — then never reads `keeper.db` again. Both hosts of the
+//! core use it (story E02 S3): `keeperd`, and the embedded app once it holds
+//! `keeper.lock`, so both modes read the same switches.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -37,6 +37,9 @@ pub const KEYS: [&str; 9] = [
     "a2ui.sync_target",
     "a2ui.sync_actions",
 ];
+/// `keeperd`'s mirror of the shell's `agents.server_url` (KD/AD-18): the
+/// shell sends it on attach and on change until E05 S2 moves its readers.
+pub const SERVER_URL: &str = "agents.server_url";
 /// `meta`'s key that says the migration ran.
 pub const MIGRATED: &str = "migrated";
 /// The app's settings store, read once by the migration.
@@ -189,6 +192,48 @@ impl StateStore {
             .map_err(|error| self.sqlite(error))
     }
 
+    /// The data directory this store is in.
+    #[must_use]
+    pub fn data_dir(&self) -> &Path {
+        // `<data dir>/wire/state.db`: two levels up.
+        self.path
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new("."))
+    }
+
+    /// Remove `key`.
+    pub fn remove(&self, key: &str) -> Result<(), StateError> {
+        self.lock()
+            .execute("DELETE FROM settings WHERE key = ?1", [key])
+            .map(|_| ())
+            .map_err(|error| self.sqlite(error))
+    }
+
+    /// The A2UI sync settings (`a2ui.sync_target`, `a2ui.sync_actions`), as
+    /// stored.
+    #[must_use]
+    pub fn a2ui_sync(&self) -> (Option<String>, Option<String>) {
+        (
+            self.read("a2ui.sync_target"),
+            self.read("a2ui.sync_actions"),
+        )
+    }
+
+    /// The mirror of the shell's `agents.server_url`.
+    #[must_use]
+    pub fn server_url(&self) -> Option<String> {
+        self.read(SERVER_URL)
+    }
+
+    /// Write the mirror; `None` removes it.
+    pub fn set_server_url(&self, value: Option<&str>) -> Result<(), StateError> {
+        match value {
+            Some(value) => self.set(SERVER_URL, value),
+            None => self.remove(SERVER_URL),
+        }
+    }
+
     /// Set `key` to `value`.
     pub fn set(&self, key: &str, value: &str) -> Result<(), StateError> {
         self.set_many(&[(key, value.to_owned())])
@@ -241,8 +286,15 @@ impl StateStore {
     /// This call's policy under [`Listener::Daemon`] (MA/AD-5 step 1).
     #[must_use]
     pub fn policy(&self) -> WirePolicy {
+        self.policy_for(Listener::Daemon)
+    }
+
+    /// This call's policy under `listener` (the embedded app's is
+    /// [`Listener::App`]).
+    #[must_use]
+    pub fn policy_for(&self, listener: Listener) -> WirePolicy {
         parse_policy(
-            Listener::Daemon,
+            listener,
             self.read("wire.domains").as_deref(),
             self.read("wire.writes").as_deref(),
             self.read("wire.surfaces").as_deref(),

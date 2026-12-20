@@ -68,6 +68,14 @@ export const WIRE_LOCK_UNAVAILABLE = (reason: string): string =>
   `This data directory cannot be locked here (${reason}); the socket stays off.`;
 export const WIRE_LOCK_PENDING =
   "keeper is still asking for this data directory's lock; these settings wait until it has it.";
+/** Daemon mode, but keeper's background service did not answer (E02-REQ-19). */
+export const WIRE_EMBEDDED_FALLBACK = "keeper is running without its background service.";
+/** Daemon mode: the socket answers with keeper's window closed (KD/AD-16). */
+export const WIRE_DAEMON_ANSWERS =
+  "keeper keeps answering on this computer while its window is closed.";
+/** Daemon mode with a sync target set: panels stay here for now (E02-REQ-32). */
+export const WIRE_PANELS_LOCAL =
+  "Agent panels sync again when keeper's background service opens your domains.";
 
 /**
  * The sentence for why the socket cannot be used here, from the lock's
@@ -489,6 +497,12 @@ export function LocalApiSection({ open }: { open: boolean }) {
                 {wireLockSentence(settings.lockHolder)}
               </p>
             ) : null}
+            {settings.host === "embedded_fallback" ? (
+              <p className="text-xs text-muted-foreground">{WIRE_EMBEDDED_FALLBACK}</p>
+            ) : null}
+            {settings.host === "daemon" ? (
+              <p className="text-xs text-muted-foreground">{WIRE_DAEMON_ANSWERS}</p>
+            ) : null}
           </div>
 
           <div className="space-y-1">
@@ -509,6 +523,9 @@ export function LocalApiSection({ open }: { open: boolean }) {
             <p id={surfacesSentenceId} className="pl-6 text-xs text-muted-foreground">
               {WIRE_SURFACES_SENTENCE}
             </p>
+            {settings.panelsLocal ? (
+              <p className="pl-6 text-xs text-muted-foreground">{WIRE_PANELS_LOCAL}</p>
+            ) : null}
           </div>
 
           <div className="space-y-2">

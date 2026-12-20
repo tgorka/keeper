@@ -7,13 +7,17 @@
 //! module, and proxies every other module to an attached shell
 //! ([`crate::proxy::ShellHosted`]) after its own dispatcher's steps.
 //!
-//! In S2 the attached shell is a test double over the same frames: the real
-//! shell's spawn and attach are D2.3's.
+//! It owns `a2ui/a2ui.db` too (KD/AD-11, story E02 S3): agents draw while no
+//! window is open, and keeper's window reads the surfaces when it attaches.
+//! An `open_window` frame with no shell attached starts keeper's window
+//! ([`ShellStarter`]) with one end of a socket pair, the only channel whose
+//! frames are the person's ([`crate::pair`]).
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
-use keeper_daemon_api::DaemonMode;
+use keeper_daemon_api::{DaemonMode, HostState};
 use keeper_graph::wire_host::{read_record, record_proposal};
 use keeper_runtime::{system_now_ms, LocalDispatcher, Runtime, StartError, WireDispatcher};
 use keeper_runtime_api::{
@@ -26,14 +30,32 @@ use tokio::net::UnixStream;
 use tokio::sync::watch;
 
 use crate::manifest::{Hosting, Owner, MODULES, STORES};
+use crate::pair::{attach_pair, LocalChannel};
 use crate::proxy::ShellHosted;
-use crate::settings::{WireModule, LEDGER};
+use crate::settings::{StateSource, WireModule, LEDGER};
 use crate::shell::{window_unstarted, AttachError, ShellLink};
 use crate::state::{StateError, StateStore};
 use crate::store;
 
 /// The doors `keeperd` serves while the wire is on.
 pub const DOORS: &str = "cli,mcp";
+
+/// The A2UI store's path under the data directory.
+pub const A2UI_DB: &str = "a2ui/a2ui.db";
+
+/// How long a shell `keeperd` started has to attach: past it, nothing is
+/// killed, the start is logged and cleared, and the pair closes (the shell
+/// then exits).
+pub const START_WITHIN: Duration = Duration::from_secs(30);
+
+#[cfg(target_os = "linux")]
+pub use crate::start::ShellStarter;
+
+/// No starter outside Linux (macOS's spawn path is owed to an owner
+/// decision): `open_window` with no shell answers `window_unstarted`.
+#[cfg(not(target_os = "linux"))]
+#[derive(Clone, Debug)]
+pub enum ShellStarter {}
 
 /// A shell-hosted module's catalogue, from its `-api` crate: what its proxy
 /// binds and what the shell registers. `None` for a module this build does
@@ -49,25 +71,17 @@ pub fn catalogue(module: &str) -> Option<&'static [OperationSpec]> {
         "sessions" => keeper_sessions_api::catalogue::OPERATIONS,
         "agents" => keeper_sessions_api::catalogue::AGENTS_OPERATIONS,
         "hq" => keeper_sessions_api::catalogue::HQ_OPERATIONS,
-        "a2ui" => keeper_a2ui_api::catalogue::OPERATIONS,
         _ => return None,
     })
 }
 
 /// A shell-hosted module's contributions to the interface, as its own
-/// module declares them: `files` declares the slot `app` fills, and `a2ui`
-/// its panel kind; the other modules add nothing.
+/// module declares them: `files` declares the slot `app` fills; the other
+/// modules add nothing.
 fn contributions(module: &str) -> &'static Contributions {
     match module {
         "files" => {
             keeper_files::module::FilesModule::new(Vec::new())
-                .manifest()
-                .contributions
-        }
-        "a2ui" => {
-            // A slot no store ever fills: only the declaration is read.
-            static NEVER: OnceLock<Arc<keeper_a2ui::Store>> = OnceLock::new();
-            keeper_a2ui::A2uiModule::opening(&NEVER)
                 .manifest()
                 .contributions
         }
@@ -81,6 +95,8 @@ pub enum HeadlessError {
     /// `daemon.mode` is not `daemon` for this data directory (exit 3).
     Embedded,
     State(StateError),
+    /// `a2ui/a2ui.db` did not open.
+    A2ui(String),
     Start(StartError),
     /// A shell-hosted module of the manifest has no catalogue here.
     NoCatalogue(&'static str),
@@ -92,6 +108,7 @@ impl std::fmt::Display for HeadlessError {
         match self {
             Self::Embedded => f.write_str("daemon mode is off for this data directory"),
             Self::State(error) => write!(f, "wire/state.db: {error}"),
+            Self::A2ui(error) => write!(f, "{A2UI_DB}: {error}"),
             Self::Start(error) => write!(f, "keeper's modules did not start: {error}"),
             Self::NoCatalogue(module) => write!(f, "no catalogue for module {module}"),
             Self::Serve(error) => write!(f, "keeper's socket did not start: {error}"),
@@ -207,14 +224,35 @@ impl WireHost for DaemonHost {
     }
 }
 
-/// `open_window` on `keeperd`'s listener: the attached shell focuses its
-/// window; with none, `window_unstarted` (D2.3 starts one). Any process
-/// running as the person may send it while the wire is off, so it answers
-/// one fixed acknowledgement and never what the shell said (KD/AD-17: the
-/// launcher frame carries no data).
+/// A start of keeper's window in progress: the link the launcher frames
+/// asked for while it starts.
+#[derive(Default)]
+struct Starting {
+    active: bool,
+    link: Option<String>,
+}
+
+/// What `open_window` needs to start keeper's window and serve its pair.
+struct Starts {
+    starter: Option<ShellStarter>,
+    local: Arc<dyn Dispatch>,
+    limits: Limits,
+    shutdown: watch::Receiver<bool>,
+    starting: Mutex<Starting>,
+}
+
+/// `open_window` on `keeperd`'s listener (KD/AD-17): the attached shell
+/// focuses its window (`{"window":"focused"}`); with none, the starter
+/// starts one (`{"window":"started"}`; a second frame while it starts starts
+/// nothing, and the newest link waits for the attach); with no starter, or
+/// a start that failed, `window_unstarted`. Any process running as the
+/// person may send it while the wire is off, so it answers one fixed
+/// acknowledgement and never what the shell said (the launcher frame carries
+/// no data).
 struct DaemonLauncher {
     link: ShellLink,
     version: String,
+    starts: Arc<Starts>,
 }
 
 impl Launcher for DaemonLauncher {
@@ -224,31 +262,131 @@ impl Launcher for DaemonLauncher {
 
     fn open_window(&self, link: Option<String>) -> BoxFuture<'static, Reply> {
         let shell = self.link.clone();
+        let starts = Arc::clone(&self.starts);
         Box::pin(async move {
-            if !shell.attached() {
-                return Err(window_unstarted());
+            if shell.attached() {
+                shell.open_window(link).await?;
+                return Ok(serde_json::json!({"window": "focused"}));
             }
-            shell.open_window(link).await?;
-            Ok(serde_json::json!({"window": "focused"}))
+            start_window(&starts, &shell, link)?;
+            Ok(serde_json::json!({"window": "started"}))
         })
     }
 }
 
-/// The modules `keeperd` composes, in order: `app`, `wire`, then one proxy
-/// per shell-hosted module of the manifest.
+/// Start keeper's window once, unless a start is in progress (then keep the
+/// newest link for it). `Err`: no starter, or the start failed.
+fn start_window(
+    starts: &Arc<Starts>,
+    shell: &ShellLink,
+    link: Option<String>,
+) -> Result<(), OpError> {
+    let Some(starter) = starts.starter.clone() else {
+        return Err(window_unstarted());
+    };
+    {
+        let mut starting = starts
+            .starting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if starting.active {
+            if link.is_some() {
+                starting.link = link;
+            }
+            return Ok(());
+        }
+        starting.active = true;
+        starting.link = link;
+    }
+    let clear = |starts: &Starts| {
+        let mut starting = starts
+            .starting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        starting.active = false;
+        starting.link.take()
+    };
+    let started = match spawn(&starter) {
+        Ok(started) => started,
+        Err(error) => {
+            clear(starts);
+            tracing::warn!(target: "keeper::daemon", %error, "keeper's window could not be started");
+            return Err(window_unstarted());
+        }
+    };
+    let (starts, shell) = (Arc::clone(starts), shell.clone());
+    tokio::spawn(async move {
+        let attached = attach_pair(
+            started,
+            Arc::clone(&starts.local),
+            shell.clone(),
+            starts.limits.clone(),
+            START_WITHIN,
+            starts.shutdown.clone(),
+        )
+        .await;
+        let link = clear(&starts);
+        match attached {
+            Ok(()) => {
+                if let Err(error) = shell.open_window(link).await {
+                    tracing::info!(target: "keeper::daemon", reason = %error.reason, "the new window did not take the launcher's frame");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(target: "keeper::daemon", %error, "keeper's window did not attach; nothing was killed and the start is cleared");
+            }
+        }
+    });
+    Ok(())
+}
+
+/// The installed `keeper` beside `keeperd` (Linux), or none.
+#[cfg(target_os = "linux")]
+fn installed_starter() -> Option<ShellStarter> {
+    match ShellStarter::installed() {
+        Ok(starter) => Some(starter),
+        Err(error) => {
+            tracing::warn!(target: "keeper::daemon", %error, "keeperd found no keeper to start; open_window answers window_unstarted");
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn installed_starter() -> Option<ShellStarter> {
+    None
+}
+
+/// Start the shell and hand back `keeperd`'s end of its pair; its process is
+/// reaped in a task.
+#[cfg(target_os = "linux")]
+fn spawn(starter: &ShellStarter) -> std::io::Result<UnixStream> {
+    let started = starter.start()?;
+    crate::start::reap(started.child);
+    Ok(started.stream)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn spawn(starter: &ShellStarter) -> std::io::Result<UnixStream> {
+    match *starter {}
+}
+
+/// The modules `keeperd` composes, in order: `app`, `wire`, `a2ui` over
+/// its own store, then one proxy per shell-hosted module of the manifest.
 fn modules(
     store: &Arc<StateStore>,
-    data_dir: &Path,
+    a2ui: &Arc<keeper_a2ui::Store>,
     link: &ShellLink,
     local: &Arc<OnceLock<LocalDispatcher>>,
 ) -> Result<Vec<Arc<dyn Module>>, HeadlessError> {
     let mut modules: Vec<Arc<dyn Module>> = vec![
         keeper_runtime::app_module(),
         Arc::new(WireModule::new(
-            Arc::clone(store),
-            data_dir.to_path_buf(),
+            StateSource::Open(Arc::clone(store)),
+            HostState::Daemon,
             Arc::clone(local),
         )),
+        Arc::new(keeper_a2ui::A2uiModule::new(Arc::clone(a2ui))),
     ];
     for (module, hosting) in MODULES {
         if *hosting != Hosting::Shell {
@@ -274,7 +412,12 @@ pub struct Headless {
     wire: WireDispatcher,
     link: ShellLink,
     store: Arc<StateStore>,
+    a2ui: Arc<keeper_a2ui::Store>,
+    channel: Arc<dyn Dispatch>,
+    limits: Limits,
     quit: watch::Sender<bool>,
+    /// Ends the shell's pair, after the socket has drained.
+    pair_quit: watch::Sender<bool>,
     follow: tokio::task::JoinHandle<()>,
 }
 
@@ -286,15 +429,24 @@ impl Headless {
     /// [`keeper_runtime_api::Listener::Daemon`], follow the switch, and log
     /// `daemon.ready` and `daemon.stores`. Must run inside a tokio runtime.
     pub fn start(lock: Arc<DataLock>, build: String) -> Result<Self, HeadlessError> {
-        Self::start_with(lock, build, Limits::default())
+        Self::start_with(lock, build, Limits::default(), None)
+    }
+
+    /// [`Self::start`] with the installed `keeper` as the starter of
+    /// keeper's window (`keeperd`'s own start; Linux only, none elsewhere).
+    pub fn start_installed(lock: Arc<DataLock>, build: String) -> Result<Self, HeadlessError> {
+        Self::start_with(lock, build, Limits::default(), installed_starter())
     }
 
     /// [`Self::start`] with the envelope's `limits` (a test sets short
-    /// deadlines).
+    /// deadlines) and the `starter` `open_window` starts keeper's window
+    /// with (`keeperd` passes the installed one on Linux; none answers
+    /// `window_unstarted`).
     pub fn start_with(
         lock: Arc<DataLock>,
         build: String,
         limits: Limits,
+        starter: Option<ShellStarter>,
     ) -> Result<Self, HeadlessError> {
         let data_dir = lock.data_dir().to_path_buf();
         // A refused start creates nothing and leaves the one-time migration
@@ -307,23 +459,46 @@ impl Headless {
         if store.daemon_mode() != DaemonMode::Daemon {
             return Err(HeadlessError::Embedded);
         }
+        // KD/AD-11, E02-REQ-32: the one A2UI store, on this device alone —
+        // `keeperd` holds no replica to sync it through until E05 S1.
+        store::opened(A2UI_DB);
+        let a2ui = keeper_a2ui::compose(&data_dir, Arc::new(keeper_a2ui::SystemClock), None)
+            .map_err(|error| HeadlessError::A2ui(error.to_string()))?
+            .store;
         let link = ShellLink::new();
+        let mirror = Arc::clone(&store);
+        link.on_server_url(Arc::new(move |value: Option<String>| {
+            if let Err(error) = mirror.set_server_url(value.as_deref()) {
+                tracing::warn!(target: "keeper::daemon", %error, "the agents server's address was not mirrored");
+            }
+        }));
         let local_slot = Arc::new(OnceLock::new());
         let info = crate::info(build, Vec::new(), Vec::new());
         let version = info.version.clone();
-        let (runtime, local) =
-            Runtime::build(info, modules(&store, &data_dir, &link, &local_slot)?)
-                .map_err(HeadlessError::Start)?;
+        let digest = info.snapshot_digest.clone();
+        let (runtime, local) = Runtime::build(info, modules(&store, &a2ui, &link, &local_slot)?)
+            .map_err(HeadlessError::Start)?;
         let _ = local_slot.set(local.clone());
+        let channel: Arc<dyn Dispatch> =
+            Arc::new(LocalChannel::new(local.clone(), version.clone(), digest));
         let host: Arc<dyn WireHost> = Arc::new(DaemonHost::new(
             Arc::clone(&store),
             link.clone(),
             data_dir.clone(),
         ));
         let wire = runtime.wire_dispatcher(host);
+        let (quit, watching) = watch::channel(false);
+        let pair_quit = watch::channel(false).0;
         let launcher = Arc::new(DaemonLauncher {
             link: link.clone(),
             version,
+            starts: Arc::new(Starts {
+                starter,
+                local: Arc::clone(&channel),
+                limits: limits.clone(),
+                shutdown: pair_quit.subscribe(),
+                starting: Mutex::new(Starting::default()),
+            }),
         });
         // The first read of the switch before the socket is bound: its first
         // connection meets the state the setting says, and so does the
@@ -334,11 +509,10 @@ impl Headless {
             Arc::clone(&lock),
             launcher,
             initial,
-            limits,
+            limits.clone(),
             Hooks::default(),
         )
         .map_err(HeadlessError::Serve)?;
-        let (quit, watching) = watch::channel(false);
         let on_store = Arc::clone(&store);
         let follow = tokio::spawn(keeper_wire::follow_switch_daemon(
             server.switch(),
@@ -368,14 +542,18 @@ impl Headless {
             wire,
             link,
             store,
+            a2ui,
+            channel,
+            limits,
             quit,
+            pair_quit,
             follow,
         })
     }
 
     /// The person's door to `keeperd`'s modules (`Caller::Local`): the
-    /// `wire` module's settings and decisions. D2.3 hands it to the shell
-    /// over its socket pair.
+    /// `wire` module's settings and decisions, which the shell reaches over
+    /// its socket pair.
     #[must_use]
     pub fn local(&self) -> LocalDispatcher {
         self.local.clone()
@@ -411,15 +589,32 @@ impl Headless {
         &self.link
     }
 
-    /// Attach the shell at the other end of `stream` (KD/AD-5): in S2 a
-    /// test double; D2.3's shell over its inherited socket pair.
-    pub async fn attach_shell(&self, stream: UnixStream) -> Result<(), AttachError> {
-        self.link.attach(stream).await
+    /// The data directory's one A2UI store (KD/AD-11).
+    #[must_use]
+    pub fn a2ui(&self) -> &Arc<keeper_a2ui::Store> {
+        &self.a2ui
     }
 
-    /// Stop (KD/AD-12, E02-REQ-11): stop following the switch and drain the
-    /// socket — streams end, calls in flight finish within their deadline,
-    /// the socket is unlinked — and hand back the lock. A command answered
+    /// Serve the shell at the other end of `stream` ([`crate::pair`]): its
+    /// requests as the person, its attach and its relays; answers once it
+    /// attached (within [`crate::shell::ATTACH_WITHIN`]), or why not. The
+    /// pair ends at [`Self::stop`].
+    pub async fn attach_shell(&self, stream: UnixStream) -> Result<(), AttachError> {
+        attach_pair(
+            stream,
+            Arc::clone(&self.channel),
+            self.link.clone(),
+            self.limits.clone(),
+            crate::shell::ATTACH_WITHIN,
+            self.pair_quit.subscribe(),
+        )
+        .await
+    }
+
+    /// Stop (KD/AD-12, E02-REQ-11): stop following the switch, end the
+    /// shell's pair, and drain the socket — streams end, calls in flight
+    /// finish within their deadline, the socket is unlinked — and hand back
+    /// the lock. A command answered
     /// `DEADLINE_EXCEEDED` runs on in its task and may still write the
     /// ledger, so the caller releases the lock only once its runtime has
     /// shut down (INV-1).
@@ -428,6 +623,7 @@ impl Headless {
             server,
             lock,
             quit,
+            pair_quit,
             follow,
             ..
         } = self;
@@ -435,6 +631,9 @@ impl Headless {
         let _ = follow.await;
         server.drain().await;
         tracing::info!(target: "keeper::daemon", "keeper's socket drained");
+        // Relayed calls have been answered: the shell's pair ends now, and
+        // keeper's window exits with it.
+        pair_quit.send_replace(true);
         lock
     }
 }

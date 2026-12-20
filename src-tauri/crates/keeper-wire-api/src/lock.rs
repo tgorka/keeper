@@ -15,6 +15,10 @@ use crate::place::{check_data_dir, PlaceError};
 
 /// The lock file's name in the data directory.
 pub const LOCK_FILE: &str = "keeper.lock";
+/// The shell's lock file in daemon mode (KD/AD-4, story E02 S3): keeper's
+/// window takes it before it opens the stores it still owns, while
+/// `keeperd` holds [`LOCK_FILE`].
+pub const SHELL_LOCK_FILE: &str = "shell.lock";
 
 /// Why the lock was not taken.
 #[derive(Debug)]
@@ -96,8 +100,19 @@ impl DataLock {
     /// names this process for a person who finds the directory busy
     /// (e.g. `keeper-cli serve, pid 4242`).
     pub fn acquire(data_dir: &Path, holder: &str) -> Result<Self, LockError> {
+        Self::acquire_file(data_dir, LOCK_FILE, holder)
+    }
+
+    /// [`DataLock::acquire`] of `<data dir>/shell.lock` ([`SHELL_LOCK_FILE`]):
+    /// keeper's window in daemon mode, attached to `keeperd`, which holds
+    /// `keeper.lock`. The same checks and the same answers.
+    pub fn acquire_shell(data_dir: &Path, holder: &str) -> Result<Self, LockError> {
+        Self::acquire_file(data_dir, SHELL_LOCK_FILE, holder)
+    }
+
+    fn acquire_file(data_dir: &Path, name: &str, holder: &str) -> Result<Self, LockError> {
         check_data_dir(data_dir).map_err(LockError::Unsafe)?;
-        let path = data_dir.join(LOCK_FILE);
+        let path = data_dir.join(name);
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -123,7 +138,9 @@ impl DataLock {
             }
             Err(TryLockError::Error(error)) => return Err(LockError::Unsupported { path, error }),
         }
-        // For a person to read; nothing relies on it.
+        // For a person to read, and for keeper's launcher to choose which
+        // sentence it shows (`keeperd, pid N` or the app); it never grants
+        // anything.
         let _ = file
             .set_len(0)
             .and_then(|()| file.rewind())

@@ -249,7 +249,7 @@ is worth a sentence back.
 
 ## keeper's background service: `wire/state.db`
 
-`keeperd`, keeper's background service, keeps its own session state in
+keeper's core keeps its session state in
 `<data dir>/wire/state.db` (SQLite, mode 0600), not in the `settings` table
 above: the local socket's switches `wire.enabled`, `wire.domains`,
 `wire.writes`, `wire.vaults`, `wire.surfaces` and `wire.web`, the device's
@@ -258,11 +258,14 @@ shapes as above. No file sets any of them, none travels, and no operation on
 the local socket reads or changes them: Settings reaches them through
 operations only keeper's own window may call.
 
-The first time `keeperd` holds the data directory's lock and finds no
+Whoever hosts the core holds it: `keeperd`, keeper's background service, in
+daemon mode, and keeper's window itself otherwise, so both modes read the same
+switches. The first time a host holds the data directory's lock and finds no
 `state.db`, it copies those keys once from `keeper.db`, read-only and only when
 `keeper.db` exists; a key `keeper.db` lacks stays absent, and `keeper.db` is
-never read for them again. Until keeper's window moves its Settings onto
-`state.db`, the window started without `keeperd` keeps reading `keeper.db`.
+never read for them again. In daemon mode `state.db` also holds a mirror of
+keeper's window's `agents.server_url`, which the window sends when it attaches
+and whenever it changes; `agents.server_url` itself stays in `keeper.db`.
 
 - `daemon.mode` — one of `embedded`, `daemon`; absent reads as `embedded`.
   `embedded` (the default): keeper's core runs inside keeper's window, and

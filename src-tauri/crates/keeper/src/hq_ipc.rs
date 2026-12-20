@@ -320,7 +320,16 @@ pub fn hq_domains_unsubscribe(subscription_id: String) {
 /// as its sentence and nothing is stored.
 #[tauri::command]
 pub async fn hq_server_set(url: String) -> Result<HqStatusVm, IpcError> {
-    hq()?.set_server(&url).await.map_err(error)
+    let status = hq()?.set_server(&url).await.map_err(error)?;
+    mirror_server_url();
+    Ok(status)
+}
+
+/// `agents.server_url` may have changed: `keeperd`'s mirror follows when
+/// this is its window (KD/AD-18, story E02 S3, E02-REQ-31).
+fn mirror_server_url() {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    crate::shell_mode::mirror_server_url();
 }
 
 /// Forget the server: this device's copies of it, then its pairing.
@@ -328,7 +337,9 @@ pub async fn hq_server_set(url: String) -> Result<HqStatusVm, IpcError> {
 pub async fn hq_server_forget() -> Result<HqStatusVm, IpcError> {
     // The models come through this server's general domain (story 121.3).
     crate::org_models::interrupt();
-    hq()?.forget().await.map_err(error)
+    let status = hq()?.forget().await.map_err(error)?;
+    mirror_server_url();
+    Ok(status)
 }
 
 /// A code (and its QR) another device of this person can redeem.
@@ -340,7 +351,9 @@ pub async fn hq_pair_start() -> Result<HqPairCodeVm, IpcError> {
 /// Redeem a code, or a pairing link, typed or pasted on this device.
 #[tauri::command]
 pub async fn hq_pair_redeem(code: String) -> Result<HqStatusVm, IpcError> {
-    hq()?.pair_redeem(&code).await.map_err(error)
+    let status = hq()?.pair_redeem(&code).await.map_err(error)?;
+    mirror_server_url();
+    Ok(status)
 }
 
 /// Pair with the server of the link a scanned QR opened.

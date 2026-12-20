@@ -1,12 +1,17 @@
-//! The shell channel (KD/AD-5, KD/AD-7; story E02 S2): one attached shell
-//! at a time over a `tokio::net::UnixStream`, `keeper.wire.v1`'s JSON lines.
+//! The shell channel (KD/AD-5, KD/AD-7; stories E02 S2, S3): one attached
+//! shell at a time, `keeper.wire.v1`'s JSON lines.
 //!
-//! S2's contract (D2.3 extends it): `keeperd` says
-//! `{"type":"hello","wire":["keeper.wire.v1"],"client":"keeperd"}`; within
-//! [`ATTACH_WITHIN`] the shell answers
+//! The contract (S3: the shell speaks first). The shell's inherited socket
+//! pair carries two conversations, told apart by `type`
+//! ([`crate::pair::attach_pair`]): the shell's own requests, served by
+//! `keeper-wire`'s connection code as `Caller::Local` (the shell's `hello`,
+//! `call`, `watch`, `describe`, `cancel`), and this link's. Once `hello` is
+//! answered, the shell sends, within the attach bound,
 //! `{"type":"attach","wire":"keeper.wire.v1","modules":[…],"domains":[{"server",
-//! "domain","actor","eligible":null|"<reason>"}],"vaults":[…]}` and may later
-//! send `{"type":"domains",…}` to replace that report. `keeperd` sends
+//! "domain","actor","eligible":null|"<reason>"}],"vaults":[…],"server_url":<string|null>}`
+//! and may later send `{"type":"domains",…}` to replace that report and
+//! `{"type":"server_url","value":<string|null>}` when `agents.server_url`
+//! changes (KD/AD-18: `keeperd` keeps a mirror). `keeperd` sends
 //! `{"type":"call"|"watch","call_id","operation","input","caller":"wire",
 //! "door":"cli"|"mcp"}` or `"caller":"local"` (never an absent door),
 //! `{"type":"cancel","call_id"}` and `{"type":"open_window","call_id","link"}`;
@@ -22,24 +27,26 @@
 
 use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use keeper_runtime_api::{stream_error, BoxStream, Caller, Door, ErrorCode, OpError, Reply};
 use keeper_wire_api::{Code, WireError, WIRE_V1};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::unix::OwnedReadHalf;
-use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 
-/// How long a shell has to answer `hello` with its `attach` report.
+/// How long a shell has, once `hello` is answered, to send its `attach`
+/// report when it is already running.
 pub const ATTACH_WITHIN: Duration = Duration::from_secs(5);
 
+/// What receives the shell's `agents.server_url` (KD/AD-18): `keeperd`
+/// writes its mirror; `None` clears it.
+pub type ServerUrlSink = Arc<dyn Fn(Option<String>) + Send + Sync>;
+
 /// One domain the shell holds, as its report says it.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportedDomain {
     pub server: String,
     pub domain: String,
@@ -70,6 +77,8 @@ struct AttachFrame {
     domains: Vec<ReportedDomain>,
     #[serde(default)]
     vaults: Vec<String>,
+    #[serde(default)]
+    server_url: Option<String>,
 }
 
 /// Why a shell did not attach.
@@ -80,7 +89,7 @@ pub enum AttachError {
     Io(std::io::Error),
     /// The shell's first line was not an `attach` of `keeper.wire.v1`.
     Protocol(String),
-    /// No `attach` within [`ATTACH_WITHIN`].
+    /// No `attach` within the bound.
     Timeout,
 }
 
@@ -126,8 +135,9 @@ pub fn window_closed() -> OpError {
     )
 }
 
-/// `UNAVAILABLE` (`window_unstarted`): no shell to focus, and this build
-/// starts none (D2.3 does).
+/// `UNAVAILABLE` (`window_unstarted`): no shell to focus, and none could be
+/// started (no starter in this build, or the installed `keeper` did not
+/// start).
 #[must_use]
 pub fn window_unstarted() -> OpError {
     OpError::new(
@@ -141,9 +151,22 @@ pub fn window_unstarted() -> OpError {
 #[derive(Clone, Default)]
 pub struct ShellLink {
     state: Arc<Mutex<State>>,
+    server_url: Arc<OnceLock<ServerUrlSink>>,
 }
 
-fn line(value: &Value) -> Vec<u8> {
+/// An attach in progress, taken by [`ShellLink::reserve`]: no other shell
+/// attaches while it lives, and its drop lets the next one try.
+pub struct Reservation {
+    link: ShellLink,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.link.lock().attaching = false;
+    }
+}
+
+pub(crate) fn line(value: &Value) -> Vec<u8> {
     let mut bytes = serde_json::to_vec(value).unwrap_or_default();
     bytes.push(b'\n');
     bytes
@@ -245,34 +268,42 @@ impl ShellLink {
             .map(|attached| attached.report.clone())
     }
 
-    /// Attach the shell at the other end of `stream`: say `hello`, read its
-    /// `attach` within [`ATTACH_WITHIN`], then serve it until it hangs up.
-    pub async fn attach(&self, stream: UnixStream) -> Result<(), AttachError> {
-        {
-            let mut state = self.lock();
-            if state.attached.is_some() || state.attaching {
-                return Err(AttachError::Attached);
-            }
-            state.attaching = true;
-        }
-        // Cleared however the handshake ends, its future dropped included:
-        // a cancelled attach never wedges the next one.
-        let _attaching = Attaching(self);
-        self.handshake(stream).await
+    /// Where the shell's `agents.server_url` goes (set once; `keeperd`'s
+    /// mirror in `wire/state.db`).
+    pub fn on_server_url(&self, sink: ServerUrlSink) {
+        let _ = self.server_url.set(sink);
     }
 
-    async fn handshake(&self, stream: UnixStream) -> Result<(), AttachError> {
-        let (read, mut write) = stream.into_split();
-        let hello = json!({"type": "hello", "wire": [WIRE_V1], "client": "keeperd"});
-        write
-            .write_all(&line(&hello))
-            .await
-            .map_err(AttachError::Io)?;
-        let mut read = BufReader::new(read);
-        let first = tokio::time::timeout(ATTACH_WITHIN, read_line(&mut read))
+    fn mirror(&self, value: Option<String>) {
+        if let Some(sink) = self.server_url.get() {
+            sink(value);
+        }
+    }
+
+    /// Take the right to attach: refused while a shell is attached or
+    /// another attach is in progress.
+    pub fn reserve(&self) -> Result<Reservation, AttachError> {
+        let mut state = self.lock();
+        if state.attached.is_some() || state.attaching {
+            return Err(AttachError::Attached);
+        }
+        state.attaching = true;
+        Ok(Reservation { link: self.clone() })
+    }
+
+    /// Attach the shell whose lines for this link arrive on `rx` and whose
+    /// lines from it go to `tx` ([`crate::pair::attach_pair`] routes them):
+    /// read its `attach` within `within`, then serve it until `rx` ends.
+    pub async fn attach_lines(
+        &self,
+        reservation: Reservation,
+        mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+        tx: mpsc::UnboundedSender<Vec<u8>>,
+        within: Duration,
+    ) -> Result<(), AttachError> {
+        let first = tokio::time::timeout(within, rx.recv())
             .await
             .map_err(|_| AttachError::Timeout)?
-            .map_err(AttachError::Io)?
             .ok_or_else(|| AttachError::Protocol("the shell hung up".into()))?;
         let frame: AttachFrame = serde_json::from_slice(&first)
             .map_err(|_| AttachError::Protocol("not an attach frame".into()))?;
@@ -282,7 +313,6 @@ impl ShellLink {
         if frame.wire != WIRE_V1 {
             return Err(AttachError::Protocol(format!("envelope {}", frame.wire)));
         }
-        let (writer, mut queue) = mpsc::unbounded_channel::<Vec<u8>>();
         let generation = {
             let mut state = self.lock();
             state.generation += 1;
@@ -294,25 +324,17 @@ impl ShellLink {
                     domains: frame.domains,
                     vaults: frame.vaults,
                 },
-                writer,
+                writer: tx,
                 waiters: HashMap::new(),
             });
             generation
         };
+        drop(reservation);
+        self.mirror(frame.server_url);
         tracing::info!(target: "keeper::daemon", generation, "a shell attached");
         let link = self.clone();
         tokio::spawn(async move {
-            while let Some(bytes) = queue.recv().await {
-                if write.write_all(&bytes).await.is_err() {
-                    break;
-                }
-            }
-            let _ = write.shutdown().await;
-            link.detach(generation);
-        });
-        let link = self.clone();
-        tokio::spawn(async move {
-            while let Ok(Some(bytes)) = read_line(&mut read).await {
+            while let Some(bytes) = rx.recv().await {
                 link.received(generation, &bytes);
             }
             link.detach(generation);
@@ -326,6 +348,16 @@ impl ShellLink {
             tracing::warn!(target: "keeper::daemon", "the shell sent a line that is not JSON");
             return;
         };
+        if frame.get("type").and_then(Value::as_str) == Some("server_url") {
+            if self.generation_is(generation) {
+                let value = frame
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                self.mirror(value);
+            }
+            return;
+        }
         let mut state = self.lock();
         let Some(attached) = state
             .attached
@@ -376,6 +408,13 @@ impl ShellLink {
                 tracing::warn!(target: "keeper::daemon", kind = ?other, "the shell sent an unknown frame");
             }
         }
+    }
+
+    fn generation_is(&self, generation: u64) -> bool {
+        self.lock()
+            .attached
+            .as_ref()
+            .is_some_and(|attached| attached.generation == generation)
     }
 
     /// The shell hung up: every call and stream in flight is answered
@@ -487,15 +526,6 @@ impl ShellLink {
     }
 }
 
-/// An attach in progress: its drop lets the next one try.
-struct Attaching<'a>(&'a ShellLink);
-
-impl Drop for Attaching<'_> {
-    fn drop(&mut self) {
-        self.0.lock().attaching = false;
-    }
-}
-
 /// A frame sent and not yet answered: dropped before its answer, it tells
 /// the shell `cancel`.
 struct Sent {
@@ -548,15 +578,4 @@ impl futures_core::Stream for Relayed {
         }
         polled
     }
-}
-
-/// One line of at most `keeper.wire.v1`'s bound; `None` at the end.
-async fn read_line(read: &mut BufReader<OwnedReadHalf>) -> std::io::Result<Option<Vec<u8>>> {
-    let mut buf = Vec::new();
-    let limit = keeper_wire_api::MAX_LINE_BYTES as u64;
-    let n = (&mut *read).take(limit).read_until(b'\n', &mut buf).await?;
-    if n == 0 || buf.last() != Some(&b'\n') {
-        return Ok(None);
-    }
-    Ok(Some(buf))
 }

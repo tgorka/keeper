@@ -222,6 +222,16 @@ mod module_ports;
 // socket its switch-on composition serves.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod daemon_shell;
+// keeper's window adopts the pair end keeperd hands it (story E02 S3): the
+// one audited `unsafe` function of that concern, first in `main`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod shell_fd;
+// keeper's window as keeperd's client, and the launcher path before the app
+// is built (story E02 S3).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod launch;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod shell_mode;
 // Settings › Local socket (story 123.4): on every desktop, `unsupported` off
 // macOS and Linux.
 #[cfg(desktop)]
@@ -321,6 +331,66 @@ pub(crate) fn install_settings_layers(platform: &dyn keeper_core::platform::Plat
 /// start this binary as a filter in a former git drive's folder (121.4).
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    run_with(Mode::Launch);
+}
+
+/// How this process was started (story E02 S3, KD/AD-7).
+pub enum Mode {
+    /// From a launcher, the Dock or a link: the launcher path decides
+    /// whether `keeperd` opens keeper's window or this app hosts keeper's
+    /// core.
+    Launch,
+    /// By `keeperd`, with one end of a socket pair (`shell_fd::adopt`):
+    /// keeper's window, `keeperd`'s client.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Shell(std::os::fd::OwnedFd),
+}
+
+/// What [`hosting`] decided before the app is built.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+enum Hosted {
+    /// Build the app: embedded, or `keeperd`'s window.
+    Build,
+    /// Done: exit with this code.
+    Exit(i32),
+    /// `keeperd` holds the data directory and does not answer.
+    NotAnswering,
+}
+
+/// Decide who hosts keeper's core, before anything opens the data
+/// directory: `keeperd`'s window takes `shell.lock`; a launch runs the
+/// launcher path (`launch::decide`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn hosting(mode: Mode) -> Hosted {
+    use keeper_core::platform::Platform as _;
+    let Ok(data_dir) = ipc::DesktopPlatform.data_dir() else {
+        return Hosted::Build;
+    };
+    match mode {
+        Mode::Shell(pair) => match shell_mode::enter(&data_dir, pair) {
+            Ok(()) => Hosted::Build,
+            Err(shell_mode::EnterError::Held(sentence)) => {
+                launch::say(|| tracing::error!("keeper's window is open already: {sentence}"));
+                Hosted::Exit(3)
+            }
+            Err(shell_mode::EnterError::Other(sentence)) => {
+                launch::say(|| tracing::error!("keeper's window cannot open: {sentence}"));
+                Hosted::Exit(1)
+            }
+        },
+        Mode::Launch => match launch::decide(&data_dir) {
+            launch::Launch::Embed(host) => {
+                shell_mode::embed(host);
+                Hosted::Build
+            }
+            launch::Launch::Exit(code) => Hosted::Exit(code),
+            launch::Launch::NotAnswering => Hosted::NotAnswering,
+        },
+    }
+}
+
+/// [`run`], for a process `main` started as `mode`.
+pub fn run_with(mode: Mode) {
     refuse_lfs_filter_invocation();
     let context = tauri::generate_context!();
     // The data directory's lock, before anything opens the data (story 123.3,
@@ -336,10 +406,25 @@ pub fn run() {
     // process's umask: the lock refuses one others may write (E02.2).
     #[cfg(target_os = "linux")]
     wire::prepare_data_dir();
+    // Daemon mode (story E02 S3): keeperd's window, or a launch keeperd
+    // answers, never takes `keeper.lock`.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    match hosting(mode) {
+        Hosted::Build => {}
+        Hosted::Exit(code) => std::process::exit(code),
+        Hosted::NotAnswering => {
+            launch::run_dialog(context, launch::NOT_ANSWERING);
+            return;
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let Mode::Launch = mode;
     #[cfg(target_os = "macos")]
-    if let Some(sentence) = wire::take_lock() {
-        wire::run_refused(context, sentence);
-        return;
+    if !shell_mode::is_shell() {
+        if let Some(sentence) = wire::take_lock() {
+            wire::run_refused(context, sentence);
+            return;
+        }
     }
     // The app's runtime, on every target that has a webview (story 124.1):
     // its start check over what each module adds to the interface
@@ -364,8 +449,11 @@ pub fn run() {
     // (`DBUS_SESSION_BUS_ADDRESS=disabled:` in some containers) would panic
     // keeper's start. An address that parses but has no bus behind it is the
     // plugin's own no-op.
+    // keeperd's window takes none: a second launch reaches keeperd, which
+    // focuses it (story E02 S3).
     #[cfg(target_os = "linux")]
     let builder = match zbus::Address::session() {
+        _ if shell_mode::is_shell() => builder,
         Ok(_) => builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             tray::show_main_window(app);
         })),
@@ -618,10 +706,17 @@ pub fn run() {
             // directory's lock first. macOS took the lock in `run()`; Linux
             // takes it at the head of that task, here, after the
             // single-instance plugin has ended a second launch (E02.2).
+            //
+            // keeperd's window (story E02 S3) serves no socket and opens no
+            // daemon store: it attaches to keeperd over its pair instead.
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             if let Ok(data_dir) = app.state::<ipc::AppState>().platform.data_dir() {
                 module_ports::set_app(app.handle().clone());
-                wire::start(data_dir);
+                if shell_mode::is_shell() {
+                    shell_mode::attach(app.handle().clone(), data_dir);
+                } else {
+                    wire::start(data_dir);
+                }
             }
 
             // Forward every incoming `keeper://` deep link: `keeper://voice/talk`

@@ -91,3 +91,33 @@ fn unopenable_lock_file_opens_the_data_with_the_socket_off() {
         "expected Unsupported, got {answer:?}"
     );
 }
+
+/// KD/AD-4 (story E02 S3): the shell's lock is its own file beside
+/// `keeper.lock`, held apart from it, with the same answers: a second shell
+/// is refused naming the first, and either lock leaves the other free.
+#[test]
+fn the_shell_lock_is_held_apart_from_the_data_lock() {
+    let tmp = tempdir().unwrap();
+    let data = tmp.path();
+    fs::set_permissions(data, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let daemon = DataLock::acquire(data, "keeperd, pid 7").unwrap();
+    let shell = DataLock::acquire_shell(data, "keeper (the shell), pid 8").unwrap();
+    assert_eq!(names(data), vec!["keeper.lock", "shell.lock"]);
+    let second = DataLock::acquire_shell(data, "keeper (the shell), pid 9").unwrap_err();
+    assert_eq!(second.code(), "data_dir_locked");
+    assert!(
+        second.to_string().contains("keeper (the shell), pid 8"),
+        "{second}"
+    );
+    assert_eq!(
+        fs::read_to_string(data.join(keeper_wire_api::lock::SHELL_LOCK_FILE))
+            .unwrap()
+            .trim(),
+        "keeper (the shell), pid 8"
+    );
+    drop(daemon);
+    drop(shell);
+    let again = DataLock::acquire_shell(data, "keeper (the shell), pid 10");
+    assert!(again.is_ok(), "{again:?}");
+}

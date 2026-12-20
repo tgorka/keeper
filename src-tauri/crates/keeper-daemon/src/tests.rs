@@ -34,7 +34,7 @@ fn committed() -> ShellRegistryVm {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-mod desktop_tests {
+pub(crate) mod desktop_tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, OnceLock};
@@ -52,12 +52,39 @@ mod desktop_tests {
     use serde_json::{json, Value};
 
     use super::{committed, ids, module_ids};
-    use crate::{policy, A2uiSlot, Core, Shell, Start};
+    use crate::state::StateStore;
+    use crate::{A2uiSlot, Core, HostState, Shell, Start, StateSlot};
 
-    /// The list a switch-on composes with an `Hq`, as `app.modules` sorts it.
-    const BOUND: [&str; 10] = [
+    /// The list a switch-on composes with an `Hq`, as `app.modules` sorts it:
+    /// one list, the `wire` module included (story E02 S3).
+    pub(crate) const BOUND: [&str; 11] = [
         "a2ui", "accounts", "agents", "app", "files", "graph", "hq", "jobs", "notes", "sessions",
+        "wire",
     ];
+
+    /// A `wire/state.db` slot of its own, empty.
+    fn state_slot() -> StateSlot {
+        StateSlot {
+            store: Box::leak(Box::new(OnceLock::new())),
+            host: HostState::Embedded,
+        }
+    }
+
+    /// Fill `slot` with `dir`'s `wire/state.db`, under `dir`'s lock (kept
+    /// for the test), as the app does once it holds it.
+    fn fill(slot: StateSlot, dir: &Path) -> Arc<StateStore> {
+        let lock = match keeper_wire_api::DataLock::acquire(dir, "keeper-daemon test") {
+            Ok(lock) => Box::leak(Box::new(lock)),
+            Err(error) => panic!("the lock: {error}"),
+        };
+        fill_under(slot, lock)
+    }
+
+    fn fill_under(slot: StateSlot, lock: &keeper_wire_api::DataLock) -> Arc<StateStore> {
+        let store = Arc::new(StateStore::open(lock).expect("wire/state.db opens"));
+        assert!(slot.store.set(Arc::clone(&store)).is_ok());
+        store
+    }
 
     /// A device with no keychain item and no sidecar.
     struct Device(PathBuf);
@@ -183,10 +210,15 @@ mod desktop_tests {
     }
 
     fn start(slot: A2uiSlot) -> Core {
+        start_with(slot, state_slot())
+    }
+
+    fn start_with(slot: A2uiSlot, state: StateSlot) -> Core {
         Core::start(Start {
             build: "test-build".to_owned(),
             reserved_actions: vec!["fixture-reserved".to_owned()],
             a2ui: Some(slot),
+            state: Some(state),
         })
         .expect("the list starts")
     }
@@ -200,7 +232,10 @@ mod desktop_tests {
         let core = start(slot);
         assert_eq!(core.compositions(), 1);
         assert_eq!(core.runtime().shell_registry(), committed());
-        assert_eq!(module_ids(&core.local()).await, ["a2ui", "app", "files"]);
+        assert_eq!(
+            module_ids(&core.local()).await,
+            ["a2ui", "app", "files", "wire"]
+        );
     }
 
     /// E01-REQ-01, E01-REQ-02: a switch-on recomposes the one list with the
@@ -295,7 +330,9 @@ mod desktop_tests {
     }
 
     /// The bound list without an `Hq`, as `app.modules` sorts it.
-    const BOUND_NO_HQ: [&str; 7] = ["a2ui", "accounts", "app", "files", "graph", "jobs", "notes"];
+    const BOUND_NO_HQ: [&str; 8] = [
+        "a2ui", "accounts", "app", "files", "graph", "jobs", "notes", "wire",
+    ];
 
     /// Poll `done` every 50 ms for up to `within`.
     async fn until(within: Duration, mut done: impl FnMut() -> bool) -> bool {
@@ -328,8 +365,11 @@ mod desktop_tests {
     async fn a2ui_answers_not_retryable_once_the_store_failed_to_open() {
         let slot = slot!();
         let dir = tempfile::tempdir().expect("dir");
-        keeper_core::registry::set_setting(dir.path(), "wire.surfaces", "on").expect("surfaces on");
-        let core = start(slot);
+        let state = state_slot();
+        fill(state, dir.path())
+            .set("wire.surfaces", "on")
+            .expect("surfaces on");
+        let core = start_with(slot, state);
         let shell: Arc<dyn Shell> = Arc::new(Ports(None));
         let wire = core.recompose(dir.path(), &shell).expect("recomposes");
         let input = json!({"surface_id": "s1_surface", "owner_token": "0".repeat(64)});
@@ -376,11 +416,14 @@ mod desktop_tests {
     async fn one_store_serves_the_shell_and_the_socket() {
         let slot = slot!();
         let dir = tempfile::tempdir().expect("dir");
-        keeper_core::registry::set_setting(dir.path(), "wire.surfaces", "on").expect("surfaces on");
+        let state = state_slot();
+        fill(state, dir.path())
+            .set("wire.surfaces", "on")
+            .expect("surfaces on");
         let store = keeper_a2ui::Store::open_local(dir.path(), Arc::new(keeper_a2ui::SystemClock))
             .expect("the store opens");
         assert!(slot.store.set(Arc::new(store)).is_ok());
-        let core = start(slot);
+        let core = start_with(slot, state);
         let shell: Arc<dyn Shell> = Arc::new(Ports(None));
         let wire = core.recompose(dir.path(), &shell).expect("recomposes");
         let local = core.local();
@@ -477,7 +520,9 @@ mod desktop_tests {
         else {
             panic!("the test takes the lock");
         };
-        let core = Arc::new(start(slot));
+        let state = state_slot();
+        let switches = fill_under(state, &lock);
+        let core = Arc::new(start_with(slot, state));
         let (quit, watching) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(Arc::clone(&core).follow_switch(
             data.clone(),
@@ -491,7 +536,7 @@ mod desktop_tests {
         assert!(!socket.exists(), "off until switched on");
         assert_eq!(core.compositions(), 1);
 
-        keeper_core::registry::set_setting(&data, "wire.enabled", "1").expect("switch on");
+        switches.set("wire.enabled", "1").expect("switch on");
         assert!(
             until(Duration::from_secs(15), || socket.exists()
                 && core.compositions() == 2)
@@ -501,7 +546,7 @@ mod desktop_tests {
         assert_eq!(module_ids(&core.local()).await, BOUND_NO_HQ);
         assert_eq!(modules_over_the_socket(&data).await, BOUND_NO_HQ);
 
-        keeper_core::registry::set_setting(&data, "wire.enabled", "0").expect("switch off");
+        switches.set("wire.enabled", "0").expect("switch off");
         let mut stopped = false;
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
@@ -515,7 +560,7 @@ mod desktop_tests {
         assert_eq!(core.compositions(), 2, "a switch-off composes nothing");
         assert_eq!(module_ids(&core.local()).await, BOUND_NO_HQ);
 
-        keeper_core::registry::set_setting(&data, "wire.enabled", "1").expect("switch on");
+        switches.set("wire.enabled", "1").expect("switch on");
         assert!(
             until(Duration::from_secs(15), || core.compositions() == 3).await,
             "the next switch-on recomposes"
@@ -542,31 +587,45 @@ mod desktop_tests {
 
     /// DR-13 (story 123.8): a wire caller reaches the ticked vaults this
     /// device holds, in the tick's order; a ticked vault no longer held, and
-    /// a held one not ticked, are out of reach.
+    /// a held one not ticked, are out of reach. Read from `wire/state.db`
+    /// (story E02 S3), and nothing while the slot is empty.
     #[test]
     fn reached_vaults_are_the_ticked_ones_held_in_tick_order() {
         let dir = tempfile::tempdir().expect("dir");
         let held = HeldVaults(vec!["a".to_owned(), "c".to_owned()]);
+        let slot = state_slot();
+        assert!(crate::desktop::reached_vaults(Some(slot), &held).is_empty());
+        let store = fill(slot, dir.path());
         assert!(
-            crate::reached_vaults(dir.path(), &held).is_empty(),
+            crate::desktop::reached_vaults(Some(slot), &held).is_empty(),
             "none ticked"
         );
-        keeper_core::registry::set_setting(dir.path(), "wire.vaults", r#"["c","b","a"]"#)
-            .expect("tick");
-        assert_eq!(crate::reached_vaults(dir.path(), &held), ["c", "a"]);
+        store.set("wire.vaults", r#"["c","b","a"]"#).expect("tick");
+        assert_eq!(
+            crate::desktop::reached_vaults(Some(slot), &held),
+            ["c", "a"]
+        );
     }
 
     /// E02-REQ-03, E02-REQ-13: the policy reads `wire.surfaces` as the
     /// Settings switch writes it (`on` / `off`); absent, `off` and any other
-    /// spelling are off.
+    /// spelling are off. Story E02 S3: from `wire/state.db`, never
+    /// `keeper.db`, and closed while the slot is empty.
     #[test]
     fn the_policy_reads_surfaces_as_the_switch_writes_it() {
+        use crate::desktop::{policy, switched_on};
         let dir = tempfile::tempdir().expect("dir");
-        assert!(!policy(dir.path()).surfaces, "absent");
+        let slot = state_slot();
+        assert!(!policy(Some(slot)).surfaces, "empty slot");
+        let store = fill(slot, dir.path());
+        // keeper.db is read once, by the migration, never after.
+        keeper_core::registry::set_setting(dir.path(), "wire.surfaces", "on").expect("keeper.db");
+        keeper_core::registry::set_setting(dir.path(), "wire.enabled", "1").expect("keeper.db");
+        assert!(!policy(Some(slot)).surfaces, "absent from state.db");
+        assert!(!switched_on(Some(slot)) || keeper_wire::debug_override());
         for (value, on) in [("on", true), ("off", false), ("ON", false), (" on", false)] {
-            keeper_core::registry::set_setting(dir.path(), "wire.surfaces", value)
-                .expect("set the setting");
-            assert_eq!(policy(dir.path()).surfaces, on, "{value:?}");
+            store.set("wire.surfaces", value).expect("set the setting");
+            assert_eq!(policy(Some(slot)).surfaces, on, "{value:?}");
         }
     }
 }

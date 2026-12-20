@@ -9932,6 +9932,10 @@ const wireSettings: WireSettingsVm = {
   ],
   // E02 (A2UI/AD-8): the surfaces switch, off by default.
   surfaces: false,
+  // Daemon E02 S3: which process hosts keeper's core (`&host=daemon` or
+  // `embedded_fallback`), and agent panels kept local (`&panels=local`).
+  host: new URLSearchParams(window.location.search).get("host") ?? "embedded",
+  panelsLocal: new URLSearchParams(window.location.search).get("panels") === "local",
 };
 const wireOp = (kind: string, title: string | null, id: string): WireOperationVm => ({
   kind,
