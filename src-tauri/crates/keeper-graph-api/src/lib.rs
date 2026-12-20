@@ -59,6 +59,10 @@ use keeper_runtime_api::{
 /// The module's id.
 pub const MODULE: &str = "graph";
 
+/// The River view's id (E02-REQ-48, RJ/AD-2): the journey is a view of its
+/// own beside the app's Graph view, contributed by this module, `web: true`.
+pub const JOURNEY_VIEW: &str = "journey";
+
 /// Seven days, the proposal expiry the dispatcher sets for a wire caller.
 pub const WIRE_PROPOSAL_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 

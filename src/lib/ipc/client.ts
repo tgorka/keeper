@@ -48,6 +48,7 @@ import type { IpcError } from "./gen/IpcError";
 import type { JobsVm } from "./gen/JobsVm";
 import type { LifecyclePhase } from "./gen/LifecyclePhase";
 import type { LineEditVm } from "./gen/LineEditVm";
+import type { LinkTargetVm } from "./gen/LinkTargetVm";
 import type { LogUploadVm } from "./gen/LogUploadVm";
 import type { MarkerEditReq } from "./gen/MarkerEditReq";
 import type { MediaAdoptionVm } from "./gen/MediaAdoptionVm";
@@ -1069,6 +1070,19 @@ export async function shellRegistry(): Promise<ShellRegistryVm> {
 }
 
 /**
+ * Be told each time the live registry may have changed (E02-REQ-48): a binding of keeper's modules
+ * to this device's domains made live — the first, or a rebind when a domain is paired — adds what
+ * the bound modules contribute (the graph module's River view). The shell sends on a channel only
+ * it holds, to the `main` window alone, once at registration and then once per burst of rebinds;
+ * `onChange` gets the registry's generation.
+ */
+export async function shellRegistryFollow(onChange: (generation: number) => void): Promise<void> {
+  const channel = new Channel<number>();
+  channel.onmessage = onChange;
+  await invoke<void>("shell_registry_follow", { onChange: channel });
+}
+
+/**
  * Call one operation of the Core API as the person (KD/AD-2): the shell dispatches it to the live
  * runtime and decides nothing. Rejects with a `CoreError` (`{code, reason, message, retryable}`,
  * `code` one of the runtime's: `NOT_FOUND` `unknown_operation` for an id the catalogue does not list).
@@ -1104,6 +1118,21 @@ export async function coreCancel(watch: number): Promise<void> {
 /** The live runtime's version, catalogue digest and operations (KD/AD-2). */
 export async function coreDescribe(): Promise<CoreDescriptionVm> {
   return await invoke<CoreDescriptionVm>("core_describe");
+}
+
+/**
+ * Listen for `keeper://d/…` and `keeper://view/…` links the OS opens (KD/AD-8): the shell resolves
+ * each through `link.resolve` and sends its target on this one channel, which replaces any earlier
+ * one (a reload). Only the main window may listen. Answers the target of a link that opened keeper
+ * before anything listened, once, or `null`.
+ */
+export async function linkListen(
+  onOpened: (target: LinkTargetVm) => void,
+): Promise<LinkTargetVm | null> {
+  const channel = new Channel<LinkTargetVm>();
+  // Armed BEFORE invoking: a link may arrive before the command answers.
+  channel.onmessage = onOpened;
+  return await invoke<LinkTargetVm | null>("link_listen", { channel });
 }
 
 /**
@@ -4521,7 +4550,11 @@ export async function jobsUnsubscribe(subscriptionId: string): Promise<void> {
  * Settings › Local socket (123.4, UX-DR-E123-1): the switch, every domain this device holds with
  * whether it is listed and why it may not be, the write mode, and the process holding the data
  * directory's lock when it is not this one. Rejects `unsupported` where the wire is not linked
- * (a Linux build of the shell); the section is then absent (AD-179).
+ * (a Linux build of the shell); the section is then absent (AD-179). Since E02 S3 the switches are
+ * the core host's (`wire/state.db`, reached as the person in process or over keeper's window's
+ * socket pair): `host` names that host (`daemon`, `embedded`, `embedded_fallback`), and
+ * `panelsLocal` says agent panels stay on this device until the background service opens the
+ * domains.
  */
 export async function wireSettingsGet(): Promise<WireSettingsVm> {
   return await invoke<WireSettingsVm>("wire_settings_get");

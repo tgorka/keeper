@@ -1,7 +1,9 @@
 //! The one runtime (E01-REQ-01, E01-REQ-02): the start list answers the
-//! committed registry; a binding composes the same list with the domains'
-//! modules, switch on or off, and makes it live for the shell and the
-//! socket alike; the switch only starts and stops the socket; the `a2ui`
+//! committed registry restricted to its own modules (no `graph`, so no River
+//! view); a binding composes the same list with the domains' modules, switch
+//! on or off, makes it live for the shell and the socket alike and the
+//! registry the whole committed snapshot (the bound `graph` adds its River
+//! view, E02-REQ-48); the switch only starts and stops the socket; the `a2ui`
 //! module reaches the one store through its slot.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -34,8 +36,29 @@ fn committed() -> ShellRegistryVm {
         .expect("catalogue/shell-registry.json")
 }
 
+/// The committed snapshot as a composition of only `modules` answers it:
+/// the snapshot is keeper-cli's list with `a2ui`, so a list without `graph`
+/// lacks its River view (E02-REQ-48), and one without `a2ui` its kind.
+fn committed_for(modules: &[&str]) -> ShellRegistryVm {
+    let mut registry = committed();
+    let listed = |module: &String| modules.contains(&module.as_str());
+    registry.views.retain(|view| listed(&view.module));
+    registry.panel_kinds.retain(|kind| listed(&kind.module));
+    registry.slots.retain(|slot| listed(&slot.module));
+    for slot in &mut registry.slots {
+        slot.fills.retain(|fill| listed(&fill.module));
+    }
+    for category in &mut registry.categories {
+        category.sections.retain(|section| listed(&section.module));
+    }
+    registry
+        .categories
+        .retain(|category| listed(&category.module));
+    registry
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-mod desktop_tests {
+pub(crate) mod desktop_tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
@@ -52,13 +75,40 @@ mod desktop_tests {
     use keeper_wire_api::client::{CallOptions, Client};
     use serde_json::{json, Value};
 
-    use super::{committed, ids, module_ids};
-    use crate::{policy, A2uiSlot, Core, Shell, Start};
+    use super::{committed, committed_for, ids, module_ids};
+    use crate::state::StateStore;
+    use crate::{A2uiSlot, Core, HostState, Shell, Start, StateSlot};
 
-    /// The list a switch-on composes with an `Hq`, as `app.modules` sorts it.
-    const BOUND: [&str; 10] = [
-        "a2ui", "accounts", "agents", "app", "files", "graph", "hq", "jobs", "notes", "sessions",
+    /// The list a switch-on composes with an `Hq`, as `app.modules` sorts it:
+    /// one list, the `wire` module included (story E02 S3).
+    pub(crate) const BOUND: [&str; 12] = [
+        "a2ui", "accounts", "agents", "app", "files", "graph", "hq", "jobs", "link", "notes",
+        "sessions", "wire",
     ];
+
+    /// A `wire/state.db` slot of its own, empty.
+    fn state_slot() -> StateSlot {
+        StateSlot {
+            store: Box::leak(Box::new(OnceLock::new())),
+            host: HostState::Embedded,
+        }
+    }
+
+    /// Fill `slot` with `dir`'s `wire/state.db`, under `dir`'s lock (kept
+    /// for the test), as the app does once it holds it.
+    fn fill(slot: StateSlot, dir: &Path) -> Arc<StateStore> {
+        let lock = match keeper_wire_api::DataLock::acquire(dir, "keeper-daemon test") {
+            Ok(lock) => Box::leak(Box::new(lock)),
+            Err(error) => panic!("the lock: {error}"),
+        };
+        fill_under(slot, lock)
+    }
+
+    fn fill_under(slot: StateSlot, lock: &keeper_wire_api::DataLock) -> Arc<StateStore> {
+        let store = Arc::new(StateStore::open(lock).expect("wire/state.db opens"));
+        assert!(slot.store.set(Arc::clone(&store)).is_ok());
+        store
+    }
 
     /// A device with no keychain item and no sidecar.
     struct Device(PathBuf);
@@ -184,30 +234,70 @@ mod desktop_tests {
     }
 
     fn start(slot: A2uiSlot) -> Core {
+        start_with(slot, state_slot())
+    }
+
+    fn start_with(slot: A2uiSlot, state: StateSlot) -> Core {
         Core::start(Start {
             build: "test-build".to_owned(),
             reserved_actions: vec!["fixture-reserved".to_owned()],
             a2ui: Some(slot),
+            state: Some(state),
         })
         .expect("the list starts")
     }
 
     /// E01-REQ-01: the start composes one runtime, which answers the
-    /// committed registry snapshot (the desktop's, with the `a2ui` kind) and
-    /// lists `app`, `files` and `a2ui`.
+    /// committed registry snapshot restricted to `app`, `link`, `files` and
+    /// `a2ui` (with the `a2ui` kind; no `graph`, so no River view) and lists
+    /// them.
     #[tokio::test]
     async fn the_start_list_answers_the_committed_registry() {
         let slot = slot!();
         let core = start(slot);
         assert_eq!(core.compositions(), 1);
+        assert_eq!(
+            core.runtime().shell_registry(),
+            committed_for(&["a2ui", "app", "files", "link"])
+        );
+        assert_eq!(
+            module_ids(&core.local()).await,
+            ["a2ui", "app", "files", "link", "wire"]
+        );
+    }
+
+    /// E02-REQ-48: the registry a page read at the start lacks the bound
+    /// `graph`'s River view, so each binding moves the registry's
+    /// generation, and the first settle does too (once); a binding to the
+    /// same domains composes nothing and moves nothing.
+    #[tokio::test]
+    async fn a_binding_and_the_first_settle_move_the_registry_generation() {
+        let slot = slot!();
+        let dir = tempfile::tempdir().expect("dir");
+        let core = start(slot);
+        let mut changes = core.registry_changes();
+        assert!(!changes.has_changed().expect("open"));
+        let shell: Arc<dyn Shell> = Arc::new(Ports(Some(hq(dir.path()))));
+        assert!(core.bind_if_changed(dir.path(), &shell).expect("binds"));
+        assert!(changes.has_changed().expect("open"));
+        let bound = *changes.borrow_and_update();
+        assert!(bound >= 1);
         assert_eq!(core.runtime().shell_registry(), committed());
-        assert_eq!(module_ids(&core.local()).await, ["a2ui", "app", "files"]);
+        assert!(!core.bind_if_changed(dir.path(), &shell).expect("unchanged"));
+        assert!(!changes.has_changed().expect("open"));
+        core.no_binding();
+        let settled = *changes.borrow_and_update();
+        // The binding settled already, or this is the first settle: never two moves.
+        assert!(settled <= bound + 1);
+        core.no_binding();
+        assert!(!changes.has_changed().expect("open"));
     }
 
     /// E01-REQ-01, E01-REQ-02: a binding composes the one list with the
     /// domains' modules (with an `Hq`: sessions, agents and hq join) and
     /// makes it live; the shell's `local()` and the socket's dispatcher
-    /// answer the same list, and the registry is unchanged.
+    /// answer the same list, and the registry becomes the whole committed
+    /// snapshot: the bound `graph` adds its River view (E02-REQ-48).
     #[tokio::test]
     async fn a_binding_makes_the_bound_list_live_for_the_shell_and_the_socket() {
         let slot = slot!();
@@ -302,7 +392,9 @@ mod desktop_tests {
     }
 
     /// The bound list without an `Hq`, as `app.modules` sorts it.
-    const BOUND_NO_HQ: [&str; 7] = ["a2ui", "accounts", "app", "files", "graph", "jobs", "notes"];
+    const BOUND_NO_HQ: [&str; 9] = [
+        "a2ui", "accounts", "app", "files", "graph", "jobs", "link", "notes", "wire",
+    ];
 
     /// Poll `done` every 50 ms for up to `within`.
     async fn until(within: Duration, mut done: impl FnMut() -> bool) -> bool {
@@ -335,8 +427,11 @@ mod desktop_tests {
     async fn a2ui_answers_not_retryable_once_the_store_failed_to_open() {
         let slot = slot!();
         let dir = tempfile::tempdir().expect("dir");
-        keeper_core::registry::set_setting(dir.path(), "wire.surfaces", "on").expect("surfaces on");
-        let core = start(slot);
+        let state = state_slot();
+        fill(state, dir.path())
+            .set("wire.surfaces", "on")
+            .expect("surfaces on");
+        let core = start_with(slot, state);
         let shell: Arc<dyn Shell> = Arc::new(Ports(None));
         core.bind_if_changed(dir.path(), &shell).expect("binds");
         let wire = core.wire();
@@ -384,11 +479,14 @@ mod desktop_tests {
     async fn one_store_serves_the_shell_and_the_socket() {
         let slot = slot!();
         let dir = tempfile::tempdir().expect("dir");
-        keeper_core::registry::set_setting(dir.path(), "wire.surfaces", "on").expect("surfaces on");
+        let state = state_slot();
+        fill(state, dir.path())
+            .set("wire.surfaces", "on")
+            .expect("surfaces on");
         let store = keeper_a2ui::Store::open_local(dir.path(), Arc::new(keeper_a2ui::SystemClock))
             .expect("the store opens");
         assert!(slot.store.set(Arc::new(store)).is_ok());
-        let core = start(slot);
+        let core = start_with(slot, state);
         let shell: Arc<dyn Shell> = Arc::new(Ports(None));
         core.bind_if_changed(dir.path(), &shell).expect("binds");
         let wire = core.wire();
@@ -500,7 +598,9 @@ mod desktop_tests {
         else {
             panic!("the test takes the lock");
         };
-        let core = Arc::new(start(slot));
+        let state = state_slot();
+        let switches = fill_under(state, &lock);
+        let core = Arc::new(start_with(slot, state));
         // One shell for the binding and the switch, as the app has; its `Hq`
         // arrives later.
         let later = Arc::new(Later(Mutex::new(None)));
@@ -520,7 +620,7 @@ mod desktop_tests {
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(!socket.exists(), "off until switched on");
 
-        keeper_core::registry::set_setting(&data, "wire.enabled", "1").expect("switch on");
+        switches.set("wire.enabled", "1").expect("switch on");
         assert!(
             serving(&data, Duration::from_secs(15)).await,
             "the switch-on serves"
@@ -537,7 +637,7 @@ mod desktop_tests {
         assert_eq!(module_ids(&core.local()).await, BOUND);
         assert_eq!(modules_over_the_socket(&data).await, BOUND);
 
-        keeper_core::registry::set_setting(&data, "wire.enabled", "0").expect("switch off");
+        switches.set("wire.enabled", "0").expect("switch off");
         let mut stopped = false;
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
@@ -555,7 +655,7 @@ mod desktop_tests {
             "the shell keeps its list"
         );
 
-        keeper_core::registry::set_setting(&data, "wire.enabled", "1").expect("switch on");
+        switches.set("wire.enabled", "1").expect("switch on");
         assert!(
             serving(&data, Duration::from_secs(15)).await,
             "the next switch-on serves"
@@ -590,8 +690,11 @@ mod desktop_tests {
         else {
             panic!("the test takes the lock");
         };
-        keeper_core::registry::set_setting(&data, "wire.enabled", "1").expect("switch on");
-        let core = Arc::new(start(slot));
+        let state = state_slot();
+        fill_under(state, &lock)
+            .set("wire.enabled", "1")
+            .expect("switch on");
+        let core = Arc::new(start_with(slot, state));
         let (quit, watching) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(Arc::clone(&core).follow_switch(
             data.clone(),
@@ -618,8 +721,13 @@ mod desktop_tests {
     async fn with_the_switch_off_a_binding_reaches_the_domains_operations() {
         let slot = slot!();
         let dir = tempfile::tempdir().expect("dir");
-        assert!(!crate::switched_on(dir.path()), "off by default");
-        let core = start(slot);
+        let state = state_slot();
+        fill(state, dir.path());
+        assert!(
+            !crate::desktop::switched_on(Some(state)) || keeper_wire::debug_override(),
+            "off by default"
+        );
+        let core = start_with(slot, state);
         let unknown = core
             .local()
             .call("graph.river", json!({}))
@@ -648,6 +756,154 @@ mod desktop_tests {
         assert!(
             core.bound(Duration::ZERO).await,
             "the binding settled the wait"
+        );
+    }
+
+    /// A device paired as `ana` on `server`: its one keychain item.
+    struct Paired {
+        dir: PathBuf,
+        key: String,
+        item: String,
+    }
+
+    impl Platform for Paired {
+        fn data_dir(&self) -> Result<PathBuf, CoreError> {
+            Ok(self.dir.clone())
+        }
+        fn keychain_set(&self, _: &str, _: &str) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn keychain_get(&self, key: &str) -> Result<Option<String>, CoreError> {
+            Ok((key == self.key).then(|| self.item.clone()))
+        }
+        fn keychain_delete(&self, _: &str) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn open_url(&self, _: &str) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn notify(
+            &self,
+            _: &str,
+            _: &str,
+            _: &keeper_core::vm::NotifyTarget,
+        ) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn sidecar_path(&self, _: &str) -> Result<PathBuf, CoreError> {
+            Err(CoreError::Unsupported("no sidecars".to_owned()))
+        }
+        fn exclude_from_backup(&self, _: &Path) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn set_badge_count(&self, _: Option<u32>) -> Result<(), CoreError> {
+            Ok(())
+        }
+    }
+
+    /// An `Hq` paired as `ana` on an agents server nothing answers, holding
+    /// `tgdrive` (its replica already on disk), started.
+    async fn holding_tgdrive(data_dir: &Path) -> Arc<Hq> {
+        use keeper_ports::Replica as _;
+        let server = keeper_ports::server::ServerUrl::parse("http://127.0.0.1:9")
+            .expect("url")
+            .expect("an address");
+        keeper_core::registry::set_agents_server_url(data_dir, Some(&server)).expect("server");
+        let path = keeper_core::hq::databases::replica(data_dir, &server, "tgdrive", "ana");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        let replica = keeper_replica::SyncularReplica::open(keeper_ports::ReplicaSpec {
+            database: "tgdrive".to_owned(),
+            path,
+            client_id: Some("dev1".to_owned()),
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        })
+        .expect("opens");
+        replica.close();
+        replica.join();
+        let device = Paired {
+            dir: data_dir.to_path_buf(),
+            key: format!("agents-server/{}", server.as_str()),
+            item:
+                json!({"token": "keeper-test", "actorId": "ana", "clientId": "dev1", "name": "x"})
+                    .to_string(),
+        };
+        let hq = Hq::new(
+            Arc::new(device),
+            Arc::new(keeper_replica::SyncularOpener),
+            Arc::new(keeper_core::hq::routes::HttpRoutes::new()),
+            Arc::new(keeper_core::hq::signin::NoAccount),
+            "keeper on test".to_owned(),
+            || keeper_core::hq::DeviceHosts::same("test"),
+        );
+        hq.start().await.expect("starts");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while hq.sources().is_empty() {
+            assert!(Instant::now() < deadline, "tgdrive's replica did not open");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        hq
+    }
+
+    /// Story D1.3, review item 10 a (KD/AD-8): with the switch off, after
+    /// the first binding, the person's dispatcher resolves a `d/` link and a
+    /// view's focus to the bound pair; before it, the start's list binds no
+    /// domain.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_the_switch_off_a_link_resolves_to_the_bound_pair() {
+        let slot = slot!();
+        let dir = tempfile::tempdir().expect("dir");
+        let hq = holding_tgdrive(dir.path()).await;
+        let state = state_slot();
+        fill(state, dir.path());
+        assert!(
+            !crate::desktop::switched_on(Some(state)) || keeper_wire::debug_override(),
+            "off by default"
+        );
+        let core = start_with(slot, state);
+        let link = json!({"link": "keeper://d/tgdrive/node/01JF0000000000000000000001"});
+        let before = core
+            .local()
+            .call("link.resolve", link.clone())
+            .await
+            .expect_err("nothing bound yet");
+        assert_eq!(before.reason, "unknown_domain");
+
+        let shell: Arc<dyn Shell> = Arc::new(Ports(Some(hq)));
+        assert!(core.bind_if_changed(dir.path(), &shell).expect("binds"));
+        let domains = core
+            .local()
+            .call("app.domains", json!({}))
+            .await
+            .expect("app.domains");
+        let server = domains["domains"][0]["server"].clone();
+        assert_eq!(domains["domains"][0]["domain"], "tgdrive", "{domains}");
+        assert!(server
+            .as_str()
+            .is_some_and(|s| s.starts_with("http://127.0.0.1:9")));
+        let node = core
+            .local()
+            .call("link.resolve", link)
+            .await
+            .expect("resolves");
+        assert_eq!(
+            node,
+            json!({"kind": "node", "server": server, "domain": "tgdrive",
+                   "node": "01JF0000000000000000000001"})
+        );
+        let view = core
+            .local()
+            .call(
+                "link.resolve",
+                json!({"link": "keeper://view/journey?focus=keeper%3A%2F%2Fd%2Ftgdrive%2Fpath%2Fnotes"}),
+            )
+            .await
+            .expect("resolves");
+        assert_eq!(
+            view,
+            json!({"kind": "view", "view": "journey",
+                   "focus": {"kind": "path", "server": server, "domain": "tgdrive", "path": "notes"}})
         );
     }
 
@@ -860,11 +1116,14 @@ mod desktop_tests {
     async fn a_binding_keeps_the_sockets_tables_streams_and_host() {
         let slot = slot!();
         let dir = tempfile::tempdir().expect("dir");
-        keeper_core::registry::set_setting(dir.path(), "wire.surfaces", "on").expect("surfaces on");
+        let state = state_slot();
+        fill(state, dir.path())
+            .set("wire.surfaces", "on")
+            .expect("surfaces on");
         let store = keeper_a2ui::Store::open_local(dir.path(), Arc::new(keeper_a2ui::SystemClock))
             .expect("the store opens");
         assert!(slot.store.set(Arc::new(store)).is_ok());
-        let core = start(slot);
+        let core = start_with(slot, state);
         let later = Arc::new(Later(Mutex::new(None)));
         let shell: Arc<dyn Shell> = Arc::clone(&later) as Arc<dyn Shell>;
         assert!(core.bind_if_changed(dir.path(), &shell).expect("binds"));
@@ -943,8 +1202,11 @@ mod desktop_tests {
     async fn a_ticked_vault_is_reached_over_the_socket_after_a_binding() {
         let slot = slot!();
         let dir = tempfile::tempdir().expect("dir");
-        keeper_core::registry::set_setting(dir.path(), "wire.vaults", r#"["v1"]"#).expect("tick");
-        let core = start(slot);
+        let state = state_slot();
+        fill(state, dir.path())
+            .set("wire.vaults", r#"["v1"]"#)
+            .expect("tick");
+        let core = start_with(slot, state);
         let shell: Arc<dyn Shell> = Arc::new(Holding(
             Mutex::new(None),
             vec!["v1".to_owned(), "v2".to_owned()],
@@ -995,8 +1257,11 @@ mod desktop_tests {
     async fn a_call_runs_on_one_binding() {
         let slot = slot!();
         let dir = tempfile::tempdir().expect("dir");
-        keeper_core::registry::set_setting(dir.path(), "wire.vaults", r#"["v1"]"#).expect("tick");
-        let core = start(slot);
+        let state = state_slot();
+        fill(state, dir.path())
+            .set("wire.vaults", r#"["v1"]"#)
+            .expect("tick");
+        let core = start_with(slot, state);
         let none: Arc<dyn Shell> = Arc::new(Holding(Mutex::new(None), Vec::new()));
         assert!(core.bind_if_changed(dir.path(), &none).expect("binds"));
         let before = core.call_dispatcher();
@@ -1031,31 +1296,69 @@ mod desktop_tests {
 
     /// DR-13 (story 123.8): a wire caller reaches the ticked vaults this
     /// device holds, in the tick's order; a ticked vault no longer held, and
-    /// a held one not ticked, are out of reach.
+    /// a held one not ticked, are out of reach. Read from `wire/state.db`
+    /// (story E02 S3), and nothing while the slot is empty.
     #[test]
     fn reached_vaults_are_the_ticked_ones_held_in_tick_order() {
         let dir = tempfile::tempdir().expect("dir");
         let held = HeldVaults(vec!["a".to_owned(), "c".to_owned()]);
-        assert!(
-            crate::reached_vaults(dir.path(), &held).is_empty(),
-            "none ticked"
-        );
-        keeper_core::registry::set_setting(dir.path(), "wire.vaults", r#"["c","b","a"]"#)
-            .expect("tick");
-        assert_eq!(crate::reached_vaults(dir.path(), &held), ["c", "a"]);
+        let slot = state_slot();
+        let relayed = std::sync::RwLock::new(vec!["a".to_owned()]);
+        let reached = |slot| crate::desktop::reached_vaults(slot, &relayed, &held);
+        assert!(reached(Some(slot)).is_empty(), "an empty slot ticks none");
+        let store = fill(slot, dir.path());
+        assert!(reached(Some(slot)).is_empty(), "none ticked");
+        store.set("wire.vaults", r#"["c","b","a"]"#).expect("tick");
+        assert_eq!(reached(Some(slot)), ["c", "a"]);
+    }
+
+    /// Story E02 S3: keeper's window attached to keeperd holds no state
+    /// slot; the notes it relays reach keeperd's ticked vaults (read over its
+    /// pair) that this window holds, in the tick's order, through the live
+    /// binding's host and the notes module alike.
+    #[tokio::test]
+    async fn a_window_reaches_keeperds_ticked_vaults_it_holds() {
+        let slot = slot!();
+        let dir = tempfile::tempdir().expect("dir");
+        let core = Core::start(Start {
+            build: "test-build".to_owned(),
+            reserved_actions: Vec::new(),
+            a2ui: Some(slot),
+            state: None,
+        })
+        .expect("the window's list starts");
+        let shell: Arc<dyn Shell> = Arc::new(Holding(
+            Mutex::new(None),
+            vec!["v1".to_owned(), "v2".to_owned()],
+        ));
+        assert!(core.bind_if_changed(dir.path(), &shell).expect("binds"));
+        assert!(core.live_host().vaults().is_empty(), "nothing ticked yet");
+        core.set_ticked_vaults(vec!["v3".to_owned(), "v2".to_owned()]);
+        assert_eq!(core.live_host().vaults(), ["v2"]);
+        assert_eq!(core.wire().host().vaults(), ["v2"]);
+        core.set_ticked_vaults(Vec::new());
+        assert!(core.live_host().vaults().is_empty());
     }
 
     /// E02-REQ-03, E02-REQ-13: the policy reads `wire.surfaces` as the
     /// Settings switch writes it (`on` / `off`); absent, `off` and any other
-    /// spelling are off.
+    /// spelling are off. Story E02 S3: from `wire/state.db`, never
+    /// `keeper.db`, and closed while the slot is empty.
     #[test]
     fn the_policy_reads_surfaces_as_the_switch_writes_it() {
+        use crate::desktop::{policy, switched_on};
         let dir = tempfile::tempdir().expect("dir");
-        assert!(!policy(dir.path()).surfaces, "absent");
+        let slot = state_slot();
+        assert!(!policy(Some(slot)).surfaces, "empty slot");
+        let store = fill(slot, dir.path());
+        // keeper.db is read once, by the migration, never after.
+        keeper_core::registry::set_setting(dir.path(), "wire.surfaces", "on").expect("keeper.db");
+        keeper_core::registry::set_setting(dir.path(), "wire.enabled", "1").expect("keeper.db");
+        assert!(!policy(Some(slot)).surfaces, "absent from state.db");
+        assert!(!switched_on(Some(slot)) || keeper_wire::debug_override());
         for (value, on) in [("on", true), ("off", false), ("ON", false), (" on", false)] {
-            keeper_core::registry::set_setting(dir.path(), "wire.surfaces", value)
-                .expect("set the setting");
-            assert_eq!(policy(dir.path()).surfaces, on, "{value:?}");
+            store.set("wire.surfaces", value).expect("set the setting");
+            assert_eq!(policy(Some(slot)).surfaces, on, "{value:?}");
         }
     }
 }
@@ -1071,8 +1374,9 @@ async fn a_phone_lists_app_and_files() {
         reserved_actions: Vec::new(),
     })
     .expect("the list starts");
-    let mut committed = committed();
-    committed.panel_kinds.retain(|kind| kind.module != "a2ui");
-    assert_eq!(core.runtime().shell_registry(), committed);
-    assert_eq!(module_ids(&core.local()).await, ["app", "files"]);
+    assert_eq!(
+        core.runtime().shell_registry(),
+        committed_for(&["app", "files", "link"])
+    );
+    assert_eq!(module_ids(&core.local()).await, ["app", "files", "link"]);
 }

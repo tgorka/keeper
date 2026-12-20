@@ -71,6 +71,17 @@ impl DaemonMode {
     }
 }
 
+/// Which process hosts keeper's core now (KD/AD-1): keeper's background
+/// service, the app itself, or the app because the background service did
+/// not answer and nothing held the data directory (E02-REQ-19).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HostState {
+    Daemon,
+    Embedded,
+    EmbeddedFallback,
+}
+
 /// `wire.settings`' answer: the switches as `wire/state.db` holds them. A
 /// value that does not parse reads as its closed default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -90,6 +101,12 @@ pub struct SettingsAnswer {
     pub web: bool,
     /// Which process hosts keeper's core on this device.
     pub daemon_mode: DaemonMode,
+    /// Which process hosts it now.
+    pub host: HostState,
+    /// Agent panels stay on this device for now: daemon mode with a sync
+    /// target set, until keeper's background service opens the domains
+    /// (KD/AD-11, E02-REQ-32).
+    pub panels_local: bool,
 }
 
 /// `wire.settings_set`'s input: a field left out stays as it is.

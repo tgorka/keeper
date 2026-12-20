@@ -3,11 +3,15 @@
 //! `keeper-cli mcp`): the lock taken first, `embedded` refused, the launcher
 //! while the wire is off, the catalogue with no window while it is on, the
 //! ready and stores lines, the stop on SIGTERM, and a second start that
-//! reads no `keeper.db`. Story E03 S1 adds the service manager's side on
-//! Linux: `--service` serves in embedded mode, `READY=1` reaches a
-//! `$NOTIFY_SOCKET` (a path or an `@abstract` name) only once `wire.sock`
-//! exists, a held lock exits 3 with nothing sent, and SIGTERM sends
-//! `STOPPING=1`.
+//! reads no `keeper.db`. Story E02 S3: `a2ui/a2ui.db` is keeperd's, an
+//! agent draws with no window and starts none, and `open_window` with no
+//! `keeper` to start answers `window_unstarted`. These tests never start a
+//! real window: each `keeperd` is told (a debug build's `KEEPER_SHELL_BIN`)
+//! that its `keeper` is missing; `tests/shell_e2e.rs` starts the real one.
+//! Story E03 S1 adds the service manager's side on Linux: `--service`
+//! serves in embedded mode, `READY=1` reaches a `$NOTIFY_SOCKET` (a path or
+//! an `@abstract` name) only once `wire.sock` exists, a held lock exits 3
+//! with nothing sent, and SIGTERM sends `STOPPING=1`.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -145,6 +149,7 @@ impl Keeperd {
             .args(args)
             .env("RUST_LOG", "info")
             .env("KEEPER_DAEMON_STORE_LOG", home.store_log())
+            .env("KEEPER_SHELL_BIN", home.home.path().join("no-keeper-here"))
             .env_remove("KEEPER_WIRE_DEBUG_ON")
             .env_remove("NOTIFY_SOCKET");
         if let Some(notify) = notify {
@@ -374,9 +379,10 @@ async fn the_wire_off_serves_the_launcher_alone() {
     );
     assert!(ready.contains("launcher"), "{ready}");
     assert!(ready.contains("wire.sock"), "{ready}");
+    // E02-REQ-24 (OKR-4): the A2UI store is keeperd's too.
     let stores = keeperd.line("daemon.stores");
     assert!(
-        stores.contains("wire/state.db,wire/proposals.jsonl"),
+        stores.contains("wire/state.db,wire/proposals.jsonl,a2ui/a2ui.db"),
         "{stores}"
     );
     let mode = std::fs::metadata(home.socket())
@@ -476,7 +482,7 @@ fn a_second_start_reads_no_keeper_db() {
     let mut first = Keeperd::start(&home);
     assert_eq!(
         home.stores_opened(),
-        ["keeper.db", "wire/state.db", "keeper.db"]
+        ["keeper.db", "wire/state.db", "keeper.db", "a2ui/a2ui.db"]
     );
     assert_eq!(first.terminate().code(), Some(0));
     std::fs::remove_file(home.store_log()).unwrap();
@@ -648,4 +654,110 @@ fn a_failed_notify_is_logged_and_keeperd_serves() {
     );
     assert!(home.socket().exists());
     assert_eq!(keeperd.terminate().code(), Some(0), "{:?}", keeperd.lines());
+}
+
+/// The processes whose parent is `pid` (Linux: `/proc/<pid>/task/*/children`).
+#[cfg(target_os = "linux")]
+fn children(pid: u32) -> Vec<u32> {
+    let mut found = Vec::new();
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return found;
+    };
+    for task in tasks.flatten() {
+        let listed = std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
+        found.extend(
+            listed
+                .split_whitespace()
+                .filter_map(|p| p.parse::<u32>().ok()),
+        );
+    }
+    found
+}
+
+/// The first accepted C3 vector's upsert (`syncular/a2ui.vectors.json`),
+/// under `surface_id`.
+fn upsert(surface_id: &str) -> Value {
+    let vectors: Value =
+        serde_json::from_str(include_str!("../../../../syncular/a2ui.vectors.json")).unwrap();
+    let mut input = vectors["groups"]["C3"]["accept"][0]["steps"][0]["input"].clone();
+    input["surface_id"] = Value::from(surface_id);
+    input
+}
+
+/// E02-REQ-17, E02-REQ-24: with the wire and surfaces on and no window, an
+/// MCP `a2ui.surface_upsert` is stored in keeperd's own `a2ui.db` (the
+/// agent reads it back), and no window is started: keeperd has no child.
+#[test]
+fn present_with_no_window_is_stored_and_starts_nothing() {
+    let home = Home::new();
+    home.keeper_db(&[
+        ("daemon.mode", "daemon"),
+        ("wire.enabled", "1"),
+        ("wire.surfaces", "on"),
+    ]);
+    let keeperd = Keeperd::start(&home);
+    let mut mcp = Mcp::spawn(home.home.path());
+    mcp.request(
+        "initialize",
+        json!({"protocolVersion": "2025-11-25", "capabilities": {},
+               "clientInfo": {"name": "keeperd-test", "version": "0"}}),
+    );
+    mcp.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let drawn = mcp.request(
+        "tools/call",
+        json!({"name": "call_operation",
+               "arguments": {"operation": "a2ui.surface_upsert",
+                             "arguments": upsert("no_window_1"), "detail": "full"}}),
+    );
+    assert_ne!(drawn["isError"], json!(true), "{drawn}");
+    let token = drawn["structuredContent"]["result"]["owner_token"]
+        .as_str()
+        .unwrap_or_else(|| panic!("an owner token: {drawn}"))
+        .to_owned();
+    let read = mcp.request(
+        "tools/call",
+        json!({"name": "call_operation",
+               "arguments": {"operation": "a2ui.state_snapshot",
+                             "arguments": {"surface_id": "no_window_1", "owner_token": token},
+                             "detail": "full"}}),
+    );
+    assert_ne!(read["isError"], json!(true), "{read}");
+    assert!(home.data().join("a2ui").join("a2ui.db").is_file());
+    assert!(
+        !keeperd.said("started keeper's window"),
+        "{:?}",
+        keeperd.lines()
+    );
+    #[cfg(target_os = "linux")]
+    assert!(
+        children(keeperd.child.id()).is_empty(),
+        "keeperd started a process: {:?}",
+        children(keeperd.child.id())
+    );
+}
+
+/// E02-REQ-14: `open_window` with no window attached and no `keeper` beside
+/// keeperd to start: `UNAVAILABLE` `window_unstarted`, and nothing runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_window_with_no_keeper_to_start_is_unstarted() {
+    let home = Home::new();
+    home.keeper_db(&[("daemon.mode", "daemon"), ("wire.enabled", "1")]);
+    let keeperd = Keeperd::start(&home);
+    let client = Client::connect(&home.data(), "keeperd-test").await.unwrap();
+    let refused = client
+        .open_window(Some("keeper://view/journey".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, Code::Unavailable);
+    assert_eq!(refused.reason.as_deref(), Some("window_unstarted"));
+    // The starter's spawn failed (Linux and macOS). The reply can reach this
+    // test before keeperd's stderr line reaches its reader thread.
+    assert!(
+        until(Duration::from_secs(5), || keeperd
+            .said("keeper's window could not be started")),
+        "{:?}",
+        keeperd.lines()
+    );
+    #[cfg(target_os = "linux")]
+    assert!(children(keeperd.child.id()).is_empty());
 }

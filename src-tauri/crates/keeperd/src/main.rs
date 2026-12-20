@@ -1,14 +1,18 @@
 //! `keeperd`, keeper's background service (KD/AD-1, story E02 S2): keeper's
 //! core with no window, on macOS and Linux.
 //!
-//! `keeperd [--data-dir <dir>] [--service]` (default: the app's data
-//! directory, `<data dir>/dev.tgorka.keeper`) takes `<data dir>/keeper.lock`
-//! before it opens any store, opens `wire/state.db`, and — while
-//! `daemon.mode` is `daemon` — serves `<data dir>/wire/wire.sock` under
-//! `Listener::Daemon`: the launcher alone while the wire is off, the
-//! catalogue while it is on. It stops on SIGINT or SIGTERM: streams end,
-//! calls in flight finish within their deadline, the socket is unlinked and
-//! the lock released.
+//! `keeperd [--data-dir <dir>] [--service]` (default: the app's data directory,
+//! `<data dir>/dev.tgorka.keeper`) takes `<data dir>/keeper.lock` before it
+//! opens any store, opens `wire/state.db`, and — while `daemon.mode` is
+//! `daemon` — serves `<data dir>/wire/wire.sock` under `Listener::Daemon`:
+//! the launcher alone while the wire is off, the catalogue while it is on.
+//! It owns `a2ui/a2ui.db` too, and starts keeper's window — the `keeper`
+//! beside this executable (on macOS the bundle's `Contents/MacOS/keeper`),
+//! with one end of a socket pair — when a launcher's `open_window` finds none
+//! attached (story E02 S3).
+//! It stops on SIGINT or SIGTERM: streams end, calls in flight finish within
+//! their deadline, the shell's pair ends, the socket is unlinked and the lock
+//! released.
 //!
 //! `--service` (story E03 S1, KD/AD-12) is how the person's service manager
 //! starts it (`deploy/linux/keeperd.service`): the enabled unit is daemon
@@ -207,10 +211,13 @@ mod desktop {
             return (EXIT_FAILURE, None);
         };
         let build = option_env!("KEEPER_BUILD_SHA").unwrap_or("dev").to_owned();
+        // Story E02 S3: `open_window` with no window starts the installed
+        // `keeper` beside this executable (Linux and macOS), under the service
+        // manager too (story E03 S1, E03-REQ-15).
         let started = if service {
             Headless::start_service(lock, build)
         } else {
-            Headless::start(lock, build)
+            Headless::start_installed(lock, build)
         };
         let headless = match started {
             Ok(headless) => headless,

@@ -1,0 +1,292 @@
+{
+  "stage": { "width": 1672, "height": 941 },
+  "landscapes": {
+    "bend": {
+      "art": "bend",
+      "title": "River bend",
+      "rootCutout": "outcrop-pine",
+      "recordsCutout": "outcrop-water",
+      "river": {
+        "x": 47.2,
+        "y": 60.6,
+        "scale": 23,
+        "cutout": "rock-water",
+        "floor": null,
+        "scrim": "scrim"
+      },
+      "parent": {
+        "x": 16.4,
+        "y": 58.5,
+        "scale": 17,
+        "cutout": "outcrop-maple",
+        "floor": "floor-pine",
+        "scrim": "scrim"
+      },
+      "right": [
+        {
+          "x": 81.6,
+          "y": 26.2,
+          "scale": 17,
+          "cutout": "rock-lichen",
+          "floor": "floor-fern",
+          "scrim": "scrim"
+        },
+        {
+          "x": 84.4,
+          "y": 45.1,
+          "scale": 17,
+          "cutout": "rock-fern",
+          "floor": "floor-leaves",
+          "scrim": "scrim"
+        },
+        {
+          "x": 81.2,
+          "y": 62.7,
+          "scale": 17,
+          "cutout": "rock-grass",
+          "floor": "floor-lichen",
+          "scrim": "scrim"
+        },
+        {
+          "x": 85.6,
+          "y": 82.4,
+          "scale": 17,
+          "cutout": "rock-lichen",
+          "floor": "floor-fern",
+          "scrim": "scrim"
+        }
+      ],
+      "sources": [
+        {
+          "x": 28,
+          "y": 22,
+          "scale": 15,
+          "cutout": "rock-grass",
+          "floor": "floor-leaves",
+          "scrim": "scrim"
+        },
+        {
+          "x": 25,
+          "y": 84,
+          "scale": 15,
+          "cutout": "rock-fern",
+          "floor": "floor-pine",
+          "scrim": "scrim"
+        },
+        {
+          "x": 64,
+          "y": 16,
+          "scale": 14,
+          "cutout": "rock-lichen",
+          "floor": null,
+          "scrim": "scrim-strong"
+        }
+      ]
+    },
+    "bridge": {
+      "art": "bridge",
+      "title": "Red bridge",
+      "rootCutout": "outcrop-pine",
+      "recordsCutout": "outcrop-water",
+      "river": {
+        "x": 47.6,
+        "y": 60.6,
+        "scale": 22,
+        "cutout": "rock-water",
+        "floor": null,
+        "scrim": "scrim"
+      },
+      "parent": {
+        "x": 16.4,
+        "y": 59.2,
+        "scale": 16,
+        "cutout": "outcrop-rust",
+        "floor": "floor-fern",
+        "scrim": "scrim"
+      },
+      "right": [
+        {
+          "x": 82,
+          "y": 24,
+          "scale": 15,
+          "cutout": "rock-lichen",
+          "floor": "floor-pine",
+          "scrim": "scrim"
+        },
+        {
+          "x": 86.4,
+          "y": 40.2,
+          "scale": 15,
+          "cutout": "rock-grass",
+          "floor": "floor-leaves",
+          "scrim": "scrim"
+        },
+        {
+          "x": 81.3,
+          "y": 54.3,
+          "scale": 15,
+          "cutout": "rock-fern",
+          "floor": "floor-lichen",
+          "scrim": "scrim-strong"
+        },
+        {
+          "x": 86.4,
+          "y": 70.5,
+          "scale": 15,
+          "cutout": "rock-lichen",
+          "floor": "floor-fern",
+          "scrim": "scrim"
+        },
+        {
+          "x": 82.4,
+          "y": 85.9,
+          "scale": 15,
+          "cutout": "rock-grass",
+          "floor": "floor-pine",
+          "scrim": "scrim"
+        }
+      ],
+      "sources": [
+        {
+          "x": 28,
+          "y": 22,
+          "scale": 14,
+          "cutout": "rock-fern",
+          "floor": "floor-leaves",
+          "scrim": "scrim"
+        },
+        {
+          "x": 25,
+          "y": 84,
+          "scale": 14,
+          "cutout": "rock-grass",
+          "floor": "floor-pine",
+          "scrim": "scrim"
+        },
+        {
+          "x": 64,
+          "y": 16,
+          "scale": 14,
+          "cutout": "rock-lichen",
+          "floor": null,
+          "scrim": "scrim-strong"
+        }
+      ]
+    },
+    "falls": {
+      "art": "falls",
+      "title": "Headwaters",
+      "rootCutout": "outcrop-pine",
+      "recordsCutout": "outcrop-water",
+      "river": {
+        "x": 52,
+        "y": 63.4,
+        "scale": 24,
+        "cutout": "rock-water",
+        "floor": null,
+        "scrim": "scrim-strong"
+      },
+      "parent": {
+        "x": 16.8,
+        "y": 59.2,
+        "scale": 17,
+        "cutout": "outcrop-rust",
+        "floor": "floor-pine",
+        "scrim": "scrim"
+      },
+      "right": [
+        {
+          "x": 84,
+          "y": 30,
+          "scale": 16,
+          "cutout": "rock-lichen",
+          "floor": "floor-fern",
+          "scrim": "scrim"
+        },
+        {
+          "x": 86.4,
+          "y": 47,
+          "scale": 16,
+          "cutout": "rock-fern",
+          "floor": "floor-leaves",
+          "scrim": "scrim"
+        },
+        {
+          "x": 83.2,
+          "y": 64,
+          "scale": 16,
+          "cutout": "rock-grass",
+          "floor": "floor-lichen",
+          "scrim": "scrim"
+        },
+        {
+          "x": 86.4,
+          "y": 81,
+          "scale": 16,
+          "cutout": "rock-lichen",
+          "floor": "floor-pine",
+          "scrim": "scrim"
+        }
+      ],
+      "sources": [
+        {
+          "x": 30,
+          "y": 24,
+          "scale": 15,
+          "cutout": "rock-grass",
+          "floor": "floor-leaves",
+          "scrim": "scrim"
+        },
+        {
+          "x": 27,
+          "y": 84,
+          "scale": 15,
+          "cutout": "rock-fern",
+          "floor": "floor-pine",
+          "scrim": "scrim"
+        },
+        {
+          "x": 68,
+          "y": 18,
+          "scale": 14,
+          "cutout": "rock-lichen",
+          "floor": null,
+          "scrim": "scrim-strong"
+        }
+      ]
+    }
+  },
+  "chart": {
+    "art": "bend",
+    "center": { "x": 50, "y": 50 },
+    "grid9": [
+      { "x": 76, "y": 17, "side": "right", "ring": "inner", "row": 0 },
+      { "x": 24, "y": 17, "side": "left", "ring": "inner", "row": 0 },
+      { "x": 76, "y": 39, "side": "right", "ring": "inner", "row": 1 },
+      { "x": 24, "y": 39, "side": "left", "ring": "inner", "row": 1 },
+      { "x": 76, "y": 61, "side": "right", "ring": "inner", "row": 2 },
+      { "x": 24, "y": 61, "side": "left", "ring": "inner", "row": 2 },
+      { "x": 76, "y": 83, "side": "right", "ring": "inner", "row": 3 },
+      { "x": 24, "y": 83, "side": "left", "ring": "inner", "row": 3 }
+    ],
+    "grid16": [
+      { "x": 69, "y": 17, "side": "right", "ring": "inner", "row": 0 },
+      { "x": 31, "y": 17, "side": "left", "ring": "inner", "row": 0 },
+      { "x": 69, "y": 39, "side": "right", "ring": "inner", "row": 1 },
+      { "x": 31, "y": 39, "side": "left", "ring": "inner", "row": 1 },
+      { "x": 69, "y": 61, "side": "right", "ring": "inner", "row": 2 },
+      { "x": 31, "y": 61, "side": "left", "ring": "inner", "row": 2 },
+      { "x": 69, "y": 83, "side": "right", "ring": "inner", "row": 3 },
+      { "x": 31, "y": 83, "side": "left", "ring": "inner", "row": 3 },
+      { "x": 89, "y": 17, "side": "right", "ring": "outer", "row": 0 },
+      { "x": 11, "y": 17, "side": "left", "ring": "outer", "row": 0 },
+      { "x": 89, "y": 39, "side": "right", "ring": "outer", "row": 1 },
+      { "x": 11, "y": 39, "side": "left", "ring": "outer", "row": 1 },
+      { "x": 89, "y": 61, "side": "right", "ring": "outer", "row": 2 },
+      { "x": 11, "y": 61, "side": "left", "ring": "outer", "row": 2 },
+      { "x": 89, "y": 83, "side": "right", "ring": "outer", "row": 3 },
+      { "x": 11, "y": 83, "side": "left", "ring": "outer", "row": 3 }
+    ],
+    "scale": { "grid9": 22, "grid16": 17 }
+  }
+}

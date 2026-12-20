@@ -1,0 +1,110 @@
+/**
+ * The River view's binding (journey E02 S2; INV-15, RJ/AD-13): a `React.lazy` wrapper outside
+ * `src/components/graph-journey/`, so the journey's code and art stay in their own chunk and no
+ * initial chunk (`main`, `capture`, `voice`) holds a module of it (`bun run check:journey-chunks`).
+ * Unlike the shell's other views it suspends on its first render; the fallback says what is coming.
+ *
+ * The shell's view slot has no boundary of its own, so one sits here (as `a2ui/lazy-surface.tsx`
+ * does for surfaces): a chunk that fails to load, or a map that throws, blanks this view alone with
+ * one sentence and Retry, and is logged.
+ */
+import {
+  Component,
+  type ComponentType,
+  type ErrorInfo,
+  type LazyExoticComponent,
+  lazy,
+  type ReactNode,
+  Suspense,
+  useState,
+} from "react";
+import { logFailure } from "@/lib/failure";
+
+/**
+ * The lazy view of this generation, at module scope so every mount of the view shares one load.
+ * A `lazy` whose import rejected keeps its rejection for good, so a rejection starts the next
+ * generation — in the loader itself, so it holds even when no boundary is mounted to catch it (the
+ * view left while the chunk was loading). Retry, and coming back, load the chunk again.
+ */
+function generation(): LazyExoticComponent<ComponentType> {
+  const view: LazyExoticComponent<ComponentType> = lazy(() =>
+    import("@/components/graph-journey/river-view").catch((error: unknown) => {
+      nextGeneration(view);
+      throw error;
+    }),
+  );
+  return view;
+}
+
+let riverView = generation();
+
+/** After a failure of `view` (its import, or its render), the next mount loads a fresh one. */
+function nextGeneration(view: LazyExoticComponent<ComponentType>): void {
+  if (view === riverView) riverView = generation();
+}
+
+/** What shows while the journey's chunk loads. */
+export const JOURNEY_LOADING_SENTENCE = "Opening the river map…";
+/** What shows when the chunk could not load or the map threw. */
+export const JOURNEY_FAILED_SENTENCE = "The river map could not open.";
+
+interface BoundaryProps {
+  view: LazyExoticComponent<ComponentType>;
+  onRetry(): void;
+  children: ReactNode;
+}
+
+class JourneyErrorBoundary extends Component<BoundaryProps, { failed: boolean }> {
+  override state = { failed: false };
+
+  static getDerivedStateFromError(): { failed: boolean } {
+    return { failed: true };
+  }
+
+  override componentDidCatch(error: Error, _info: ErrorInfo): void {
+    nextGeneration(this.props.view);
+    logFailure("journey.view")(error);
+  }
+
+  override render(): ReactNode {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <section
+        aria-label="River"
+        className="flex min-w-0 flex-1 flex-col items-center justify-center gap-2 p-4 text-sm"
+      >
+        <p role="alert">{JOURNEY_FAILED_SENTENCE}</p>
+        <button
+          type="button"
+          className="rounded-md border border-border px-2 py-1 text-xs hover:bg-secondary focus-visible:outline-2 focus-visible:outline-ring"
+          onClick={this.props.onRetry}
+        >
+          Retry
+        </button>
+      </section>
+    );
+  }
+}
+
+export function JourneyView() {
+  // Retry remounts the boundary, whose render then reads the generation a failure started.
+  const [attempt, setAttempt] = useState(0);
+  const View = riverView;
+  return (
+    <JourneyErrorBoundary key={attempt} view={View} onRetry={() => setAttempt((n) => n + 1)}>
+      <Suspense
+        fallback={
+          <section
+            aria-busy="true"
+            aria-label="River"
+            className="flex min-w-0 flex-1 items-center justify-center p-4 text-muted-foreground text-sm"
+          >
+            {JOURNEY_LOADING_SENTENCE}
+          </section>
+        }
+      >
+        <View />
+      </Suspense>
+    </JourneyErrorBoundary>
+  );
+}

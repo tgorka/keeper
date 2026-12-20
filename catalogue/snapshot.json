@@ -8890,6 +8890,14 @@
             ],
             "type": "string"
           },
+          "GraphStoneMode": {
+            "enum": [
+              "title",
+              "names",
+              "records"
+            ],
+            "type": "string"
+          },
           "Target": {
             "additionalProperties": false,
             "properties": {
@@ -8932,10 +8940,28 @@
             "default": "normal",
             "description": "The lowest priority drawn."
           },
+          "mode": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/GraphStoneMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A display mode for every stone, over its stored view (Chart's zoom\nstops, E02-REQ-19)."
+          },
           "page": {
             "default": 0,
             "description": "Journey's page, from 0.",
             "type": "integer"
+          },
+          "page_size": {
+            "description": "Journey's child stones per page: 1 to 5, the landscape's right-bank\nslots (E02-REQ-47); 4 when absent.",
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "rows_per_stone": {
             "description": "Rows per stone: 1 to `graphRiverMaxRows`.",
@@ -8985,6 +9011,11 @@
           "low",
           "normal",
           "high"
+        ],
+        "/mode": [
+          "title",
+          "names",
+          "records"
         ]
       },
       "kind": "query",
@@ -11452,6 +11483,116 @@
         "domain": "/target"
       },
       "summary": "ask a domain to run a job of a kind; pending until the server's receipt",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/link"
+        ],
+        "words": [
+          "link",
+          "resolve"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "link.resolve",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`link.resolve`'s input.",
+        "properties": {
+          "link": {
+            "description": "A `keeper://` or `dev.tgorka.keeper:` link.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "link"
+        ],
+        "title": "LinkResolveInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "LinkKind": {
+            "description": "What a target is.",
+            "enum": [
+              "path",
+              "node",
+              "view",
+              "app_link"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "What a link addresses, under the caller's reach: a resource of a domain\nwith the `server` of the bound pair (so it feeds a `{server, domain}`\noperation input as it is), a view with its optional focus, or an app link\nkeeper routes by its own parser. Absent fields are left out.",
+        "properties": {
+          "domain": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "focus": {
+            "anyOf": [
+              {
+                "$ref": "#"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A view's focus: a `node` or `path` target."
+          },
+          "kind": {
+            "$ref": "#/$defs/LinkKind"
+          },
+          "node": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "A drive path, its segments joined with `/`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "server": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "view": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "LinkTargetVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "the target a keeper:// link addresses, under the caller's reach",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
@@ -14415,6 +14556,15 @@
             ],
             "type": "string"
           },
+          "HostState": {
+            "description": "Which process hosts keeper's core now (KD/AD-1): keeper's background\nservice, the app itself, or the app because the background service did\nnot answer and nothing held the data directory (E02-REQ-19).",
+            "enum": [
+              "daemon",
+              "embedded",
+              "embedded_fallback"
+            ],
+            "type": "string"
+          },
           "WirePair": {
             "additionalProperties": false,
             "description": "A `(server, domain)` pair (SR-7): never a bare domain name.",
@@ -14461,6 +14611,14 @@
             "description": "The local socket serves the catalogue.",
             "type": "boolean"
           },
+          "host": {
+            "$ref": "#/$defs/HostState",
+            "description": "Which process hosts it now."
+          },
+          "panels_local": {
+            "description": "Agent panels stay on this device for now: daemon mode with a sync\ntarget set, until keeper's background service opens the domains\n(KD/AD-11, E02-REQ-32).",
+            "type": "boolean"
+          },
           "surfaces": {
             "description": "Agents on this computer may draw their own panels in keeper.",
             "type": "boolean"
@@ -14488,7 +14646,9 @@
           "vaults",
           "surfaces",
           "web",
-          "daemon_mode"
+          "daemon_mode",
+          "host",
+          "panels_local"
         ],
         "title": "SettingsAnswer",
         "type": "object"
@@ -14638,6 +14798,15 @@
             ],
             "type": "string"
           },
+          "HostState": {
+            "description": "Which process hosts keeper's core now (KD/AD-1): keeper's background\nservice, the app itself, or the app because the background service did\nnot answer and nothing held the data directory (E02-REQ-19).",
+            "enum": [
+              "daemon",
+              "embedded",
+              "embedded_fallback"
+            ],
+            "type": "string"
+          },
           "WirePair": {
             "additionalProperties": false,
             "description": "A `(server, domain)` pair (SR-7): never a bare domain name.",
@@ -14684,6 +14853,14 @@
             "description": "The local socket serves the catalogue.",
             "type": "boolean"
           },
+          "host": {
+            "$ref": "#/$defs/HostState",
+            "description": "Which process hosts it now."
+          },
+          "panels_local": {
+            "description": "Agent panels stay on this device for now: daemon mode with a sync\ntarget set, until keeper's background service opens the domains\n(KD/AD-11, E02-REQ-32).",
+            "type": "boolean"
+          },
           "surfaces": {
             "description": "Agents on this computer may draw their own panels in keeper.",
             "type": "boolean"
@@ -14711,7 +14888,9 @@
           "vaults",
           "surfaces",
           "web",
-          "daemon_mode"
+          "daemon_mode",
+          "host",
+          "panels_local"
         ],
         "title": "SettingsAnswer",
         "type": "object"

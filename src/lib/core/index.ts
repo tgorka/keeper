@@ -1,6 +1,7 @@
 /**
  * keeper's Core API in the webview (KD/AD-2): {@link coreClient}, the document's one
- * {@link CoreClient} over the shell's commands, and the client's types.
+ * {@link CoreClient} — over the shell's commands, unless a page installed another first
+ * ({@link installCoreClient}) — and the client's types.
  */
 import { type CoreClient, createCoreClient } from "./client";
 import { createTauriCoreTransport } from "./tauri-transport";
@@ -35,7 +36,19 @@ function mintDocumentId(): string {
 
 let client: CoreClient | null = null;
 
-/** The document's one Core API client, over the shell. */
+/**
+ * Make `next` the document's one Core API client, before anything asks for {@link coreClient}: the
+ * keeper web extension's page installs its native-messaging client this way (KD/AD-6, INV-4).
+ * Throws when the document already has a client, so no view can have read through another one.
+ */
+export function installCoreClient(next: CoreClient): void {
+  if (client !== null) {
+    throw new Error("this document's Core API client was already made");
+  }
+  client = next;
+}
+
+/** The document's one Core API client: the installed one, else one over the shell. */
 export function coreClient(): CoreClient {
   client ??= createCoreClient(createTauriCoreTransport(mintDocumentId()));
   return client;

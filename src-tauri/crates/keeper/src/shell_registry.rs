@@ -23,9 +23,12 @@
 //! started, the lock holder's task binds the same list to this device's
 //! domains (`graph` among them), switch on or off, and again whenever they
 //! change; that runtime becomes the live one for the shell and the socket
-//! alike; those modules add nothing to the interface (F15). So the registry is the
-//! desktop's on macOS and Linux — `catalogue/shell-registry.json` — and a
-//! phone's lacks the `a2ui` kind
+//! alike. Of those modules only `graph` adds to the interface: its River view
+//! (`journey`, E02-REQ-48). So the registry is the desktop's on macOS and
+//! Linux — `catalogue/shell-registry.json`, keeper-cli's list with `a2ui` —
+//! once bound, and before the first binding the same without the views of
+//! modules the start list lacks (`graph`'s River view); a phone's lacks the
+//! `a2ui` kind too
 //! (iOS and Android link no A2UI crate). The start check refuses a
 //! contributed action that takes one of `palette_actions()`' ids; a refusal
 //! stops keeper.
@@ -56,6 +59,13 @@ fn start_with() -> Start {
             .collect(),
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         a2ui: crate::a2ui_store::will_open().then(crate::a2ui_store::slot),
+        // The embedded core's session state (KD/AD-18); keeper's window
+        // attached to `keeperd` reaches `keeperd`'s instead (story E02 S3).
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        state: match crate::shell_mode::hosting() {
+            crate::shell_mode::Hosting::Embedded(host) => Some(crate::wire::state_slot(host)),
+            crate::shell_mode::Hosting::Shell => None,
+        },
     }
 }
 
@@ -104,6 +114,94 @@ pub fn shell_registry() -> Result<ShellRegistryVm, IpcError> {
             account_id: None,
             retriable: false,
         })
+}
+
+/// How long a move of the registry's generation waits for the next before the
+/// page is told: a burst of rebinds (domains paired one after another) is one
+/// re-read.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const REGISTRY_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The main page's channel for registry moves; a reload's registration
+/// replaces the old one.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+static REGISTRY_FOLLOWER: std::sync::Mutex<Option<tauri::ipc::Channel<u64>>> =
+    std::sync::Mutex::new(None);
+
+/// Tell the main page, through `on_change`, each time the live registry may
+/// have changed (a binding made live, the first settle; `keeper_daemon::Core::
+/// registry_changes`), so it reads `shell_registry` again without a reload: the
+/// bound `graph`'s River view (E02-REQ-48) joins a registry read before the
+/// first binding. A channel only Rust sends on, held for the `main` webview
+/// alone — no named event another window could emit. On registration it is
+/// told once at once: whatever moved before it was registered is read too.
+#[tauri::command]
+pub fn shell_registry_follow(
+    webview: tauri::Webview,
+    on_change: tauri::ipc::Channel<u64>,
+) -> Result<(), IpcError> {
+    if !crate::core_ipc::is_core_window(webview.label()) {
+        return Err(IpcError {
+            code: IpcErrorCode::Unsupported,
+            message: "this window does not follow keeper's registry".to_owned(),
+            account_id: None,
+            retriable: false,
+        });
+    }
+    follow_registry_into(on_change);
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn follow_registry_into(on_change: tauri::ipc::Channel<u64>) {
+    static FOLLOWING: OnceLock<()> = OnceLock::new();
+    let Some(core) = CORE.get() else {
+        return;
+    };
+    let changes = core.registry_changes();
+    let now = *changes.borrow();
+    if on_change.send(now).is_err() {
+        return;
+    }
+    *REGISTRY_FOLLOWER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(on_change);
+    FOLLOWING.get_or_init(|| {
+        tauri::async_runtime::spawn(follow_registry(changes, REGISTRY_SETTLE, |generation| {
+            let mut follower = REGISTRY_FOLLOWER
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(channel) = follower.as_ref() {
+                if channel.send(generation).is_err() {
+                    // The page went away; a reload registers again.
+                    *follower = None;
+                }
+            }
+        }));
+    });
+}
+
+/// Phones bind no domains: their registry never moves after the start.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn follow_registry_into(_on_change: tauri::ipc::Channel<u64>) {}
+
+/// Hand `deliver` the registry's generation after each move of `changes`,
+/// once `settle` has passed with no further move folded in: a burst is one
+/// delivery of its last value. Ends when the core does.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn follow_registry(
+    mut changes: tokio::sync::watch::Receiver<u64>,
+    settle: std::time::Duration,
+    deliver: impl Fn(u64),
+) {
+    loop {
+        if changes.changed().await.is_err() {
+            return;
+        }
+        tokio::time::sleep(settle).await;
+        let generation = *changes.borrow_and_update();
+        deliver(generation);
+    }
 }
 
 /// The contributed actions whose condition holds against `capabilities`
@@ -181,20 +279,77 @@ mod tests {
             reserved_actions: start_with().reserved_actions,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             a2ui: Some(crate::a2ui_store::slot()),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            state: None,
         })
         .expect("the app's own list starts");
-        #[cfg_attr(
-            any(target_os = "macos", target_os = "linux"),
-            allow(unused_mut, reason = "only a phone drops the a2ui kind")
-        )]
-        let mut committed: ShellRegistryVm =
+        let committed: ShellRegistryVm =
             serde_json::from_str(include_str!("../../../../catalogue/shell-registry.json"))
                 .expect("catalogue/shell-registry.json");
-        // A phone links no A2UI crate: its registry is the desktop's without
-        // the a2ui module's kind (review (Neon) minor 5).
+        // The start list: `app` and `files`, and on macOS and Linux `a2ui`. A
+        // phone links no A2UI crate (review (Neon) minor 5); no start list
+        // holds `graph`, whose River view joins at the first binding, switch on or
+        // off (E02-REQ-48).
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let listed: &[&str] = &["a2ui", "app", "files"];
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        committed.panel_kinds.retain(|kind| kind.module != "a2ui");
-        assert_eq!(core.runtime().shell_registry(), committed);
+        let listed: &[&str] = &["app", "files"];
+        assert_eq!(
+            core.runtime().shell_registry(),
+            restricted(committed, listed)
+        );
+    }
+
+    /// E02-REQ-48: a burst of registry moves (rebinds one after another)
+    /// reaches the page as one delivery of the last generation, after the
+    /// settle; a later move is delivered again.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_burst_of_registry_moves_is_one_delivery() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            let (sender, changes) = tokio::sync::watch::channel(0_u64);
+            let (tx, mut delivered) = tokio::sync::mpsc::unbounded_channel();
+            let follower = tokio::spawn(follow_registry(
+                changes,
+                std::time::Duration::from_millis(50),
+                move |generation| {
+                    let _ = tx.send(generation);
+                },
+            ));
+            for _ in 0..5 {
+                sender.send_modify(|generation| *generation += 1);
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(delivered.recv().await, Some(5));
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            assert!(delivered.try_recv().is_err(), "one delivery for the burst");
+            sender.send_modify(|generation| *generation += 1);
+            assert_eq!(delivered.recv().await, Some(6));
+            drop(sender);
+            follower.await.expect("the follower ends with the core");
+        });
+    }
+
+    /// The committed snapshot as a composition of only `modules` answers it.
+    fn restricted(mut registry: ShellRegistryVm, modules: &[&str]) -> ShellRegistryVm {
+        let listed = |module: &String| modules.contains(&module.as_str());
+        registry.views.retain(|view| listed(&view.module));
+        registry.panel_kinds.retain(|kind| listed(&kind.module));
+        registry.slots.retain(|slot| listed(&slot.module));
+        for slot in &mut registry.slots {
+            slot.fills.retain(|fill| listed(&fill.module));
+        }
+        for category in &mut registry.categories {
+            category.sections.retain(|section| listed(&section.module));
+        }
+        registry
+            .categories
+            .retain(|category| listed(&category.module));
+        registry
     }
 
     /// E01-REQ-02: `app.version` answers the build id the shell's `build.rs`

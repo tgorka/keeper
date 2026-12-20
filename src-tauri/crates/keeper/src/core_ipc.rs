@@ -53,9 +53,17 @@
 //! store that did not open answers the module's own `UNAVAILABLE`. The shell
 //! opens that store until the daemon does (E02 S3).
 //!
+//! In keeper's window attached to `keeperd` (story E02 S3,
+//! `crate::shell_mode`) the same four commands travel over the shell's
+//! socket pair instead ([`Transport::Pair`]): `keeperd` runs them as
+//! `Caller::Local`, the shapes the webview receives are unchanged, and an id
+//! `keeperd`'s catalogue does not list answers as above. The A2UI store's
+//! readiness wait is the embedded runtime's only.
+//!
 //! Each call logs one `core.call` debug line (target `core`) with its
-//! `channel` (`embedded`: the runtime is in this process), `hosted` (where
-//! the operation's module runs, [`hosted`]), `operation`, `elapsed_us` and
+//! `channel` (`embedded`: the runtime is in this process; `shell`: over the
+//! pair), `hosted` (where the operation's module runs, [`hosted`] or, on
+//! the pair, `keeperd`'s `describe`), `operation`, `elapsed_us` and
 //! `outcome`; a watch logs `core.watch` alike when it opens. Never a payload.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -158,6 +166,20 @@ const UNKNOWN_SENTENCE: &str = "no such operation, domain or entity";
 /// Where the webview's runtime runs: in this process.
 const CHANNEL: &str = "embedded";
 
+/// How the webview reaches keeper's core: the live runtime in this process,
+/// or `keeperd` over the shell's socket pair.
+#[derive(Clone)]
+pub(crate) enum Transport {
+    Embedded(LocalDispatcher),
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Pair(std::sync::Arc<keeper_daemon::attach::ShellChannel>),
+}
+
+/// How long a command in keeper's window waits for its attach to
+/// `keeperd` to settle.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const ATTACH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The modules the shell hosts until E02's ownership manifest names them
 /// (KD/AD-5); every other module is the daemon's.
 const SHELL_HOSTED: [&str; 4] = ["sessions", "notes", "agents", "hq"];
@@ -196,7 +218,7 @@ fn not_started() -> CoreError {
 }
 
 /// The live runtime's dispatcher.
-fn live() -> Result<LocalDispatcher, CoreError> {
+pub(crate) fn live() -> Result<LocalDispatcher, CoreError> {
     crate::shell_registry::local().ok_or_else(not_started)
 }
 
@@ -224,11 +246,12 @@ const OPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// holder binds as `setup` ends, so only a binding that never comes runs
 /// into it.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-const BIND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const BIND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Whether `operation` answers the same before and after keeper binds to
 /// this device's domains: the A2UI store's operations (their own wait is
-/// the store's opening) and the binary's own facts. Every other operation
+/// the store's opening), the session state's (`wire.*`, story E02 S3) and
+/// the binary's own facts. Every other operation
 /// reads a binding — a domain's or a vault's (`Scope::Domain`,
 /// `Scope::Vault`), the held domains (`app.domains`, `files.drives`,
 /// `notes.vaults`), or the list itself (`app.modules`, `app.capabilities`,
@@ -237,7 +260,7 @@ pub(crate) fn binding_free(operation: &str) -> bool {
     let module = operation
         .split_once('.')
         .map_or(operation, |(module, _)| module);
-    module == "a2ui" || BINDING_FREE.contains(&operation)
+    module == "a2ui" || module == "wire" || BINDING_FREE.contains(&operation)
 }
 
 /// The `app` operations no binding changes.
@@ -257,14 +280,22 @@ pub(crate) async fn wait_for_binding(
     }
 }
 
-/// The live dispatcher for `operation`, once what it needs is open: an
-/// `a2ui.*` operation in a process that opens the A2UI store waits for the
-/// opening to settle first (the module answers for itself after it), and
-/// any operation that reads a binding waits for the first one
-/// ([`wait_for_binding`]): a present operation dispatched against the
+/// The transport for `operation`, once what it needs is open: keeper's
+/// window waits (bounded) for its attach to `keeperd` (story E02 S3); in
+/// process, an `a2ui.*` operation in a process that opens the A2UI store
+/// waits for the opening to settle first (the module answers for itself
+/// after it), and any operation that reads a binding waits for the first
+/// one ([`wait_for_binding`]): a present operation dispatched against the
 /// start's list, or a binding made before the agents server's start, would
 /// answer an empty domain list.
-async fn ready(operation: &str) -> Result<LocalDispatcher, CoreError> {
+pub(crate) async fn ready(operation: &str) -> Result<Transport, CoreError> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::shell_mode::is_shell() {
+        return crate::shell_mode::ready(ATTACH_WAIT)
+            .await
+            .map(Transport::Pair)
+            .ok_or_else(not_attached);
+    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let module = operation
@@ -279,7 +310,17 @@ async fn ready(operation: &str) -> Result<LocalDispatcher, CoreError> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = operation;
-    live()
+    live().map(Transport::Embedded)
+}
+
+/// keeper's window has no channel to `keeperd`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn not_attached() -> CoreError {
+    CoreError::from(&OpError::new(
+        ErrorCode::Unavailable,
+        "core_not_attached",
+        "keeper's window is not attached to keeper's background service",
+    ))
 }
 
 /// Whether webview `label`'s page is keeper's app, the one `CoreClient`
@@ -313,11 +354,26 @@ pub async fn core_call(
     input: Value,
 ) -> Result<Value, CoreError> {
     if let Err(refused) = admit(webview.label()) {
-        log("core.call", &operation, Instant::now(), Some(&refused));
+        log(
+            "core.call",
+            (CHANNEL, hosted(&operation)),
+            &operation,
+            Instant::now(),
+            Some(&refused),
+        );
         return Err(refused);
     }
-    let local = ready(&operation).await?;
-    call(&local, &operation, input).await
+    person_call(&operation, input).await
+}
+
+/// `operation` once as the person, through this process's transport: what
+/// the webview's `core_call` and Settings' commands do.
+pub(crate) async fn person_call(operation: &str, input: Value) -> Result<Value, CoreError> {
+    match ready(operation).await? {
+        Transport::Embedded(local) => call(&local, operation, input).await,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Transport::Pair(channel) => pair::call(&channel, operation, input).await,
+    }
 }
 
 /// Follow stream `operation` over `channel`, for `document` of `webview`;
@@ -332,22 +388,38 @@ pub async fn core_watch(
 ) -> Result<u64, CoreError> {
     let label = webview.label().to_owned();
     if let Err(refused) = admit(&label) {
-        log("core.watch", &operation, Instant::now(), Some(&refused));
+        log(
+            "core.watch",
+            (CHANNEL, hosted(&operation)),
+            &operation,
+            Instant::now(),
+            Some(&refused),
+        );
         return Err(refused);
     }
     named(&document)?;
     // Before any wait: a reloaded page's watch supersedes the old page's,
     // whichever start reaches the registry first.
     WATCHES.enter(&label, &document);
-    let local = ready(&operation).await?;
+    let transport = ready(&operation).await?;
     // A page replaced (or a window closed) while this call waited opens no
     // stream at all.
     if !WATCHES.is_current(&label, &document) {
         let refused = superseded();
-        log("core.watch", &operation, Instant::now(), Some(&refused));
+        log(
+            "core.watch",
+            (CHANNEL, hosted(&operation)),
+            &operation,
+            Instant::now(),
+            Some(&refused),
+        );
         return Err(refused);
     }
-    let stream = open(&local, &operation, input)?;
+    let stream = match transport {
+        Transport::Embedded(local) => open(&local, &operation, input)?,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Transport::Pair(channel) => pair::open(&channel, &operation, input).await?,
+    };
     WATCHES
         .start(&label, &document, |id| {
             tauri::async_runtime::spawn(async move {
@@ -393,6 +465,13 @@ pub fn core_cancel(webview: tauri::Webview, watch: u64) {
 #[tauri::command]
 pub async fn core_describe(webview: tauri::Webview) -> Result<CoreDescriptionVm, CoreError> {
     admit(webview.label())?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::shell_mode::is_shell() {
+        let channel = crate::shell_mode::ready(ATTACH_WAIT)
+            .await
+            .ok_or_else(not_attached)?;
+        return pair::describe(&channel).await;
+    }
     // The domains' operations join the live list at the first binding: a
     // description asked for at the start waits for it, as a call does.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -432,7 +511,15 @@ pub(crate) async fn call(
             .await
             .map_err(|error| CoreError::from(&error)),
     };
-    span.in_scope(|| log("core.call", operation, started, answer.as_ref().err()));
+    span.in_scope(|| {
+        log(
+            "core.call",
+            (CHANNEL, hosted(operation)),
+            operation,
+            started,
+            answer.as_ref().err(),
+        );
+    });
     answer
 }
 
@@ -452,18 +539,30 @@ pub(crate) fn open(
         )),
         Some(_) => Ok(local.watch(operation, input)),
     };
-    log("core.watch", operation, started, opened.as_ref().err());
+    log(
+        "core.watch",
+        (CHANNEL, hosted(operation)),
+        operation,
+        started,
+        opened.as_ref().err(),
+    );
     opened
 }
 
 /// One debug line per call or watch: ids and timing only, never a payload.
-fn log(what: &'static str, operation: &str, started: Instant, error: Option<&CoreError>) {
+fn log(
+    what: &'static str,
+    (channel, hosted): (&'static str, &'static str),
+    operation: &str,
+    started: Instant,
+    error: Option<&CoreError>,
+) {
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     let outcome = error.map_or("ok", |error| error.code.as_str());
     tracing::debug!(
         target: "core",
-        channel = CHANNEL,
-        hosted = hosted(operation),
+        channel,
+        hosted,
         operation,
         elapsed_us,
         outcome,
@@ -530,6 +629,127 @@ pub(crate) async fn describe(local: &LocalDispatcher) -> Result<CoreDescriptionV
             })
             .collect(),
     })
+}
+
+/// The webview's commands over the shell's socket pair (story E02 S3):
+/// `keeperd`'s catalogue, as its `describe` lists it to the person, decides
+/// what is unknown and what is a stream, exactly as the live runtime's does
+/// when embedded.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod pair {
+    use std::time::Instant;
+
+    use keeper_daemon::attach::ShellChannel;
+    use keeper_runtime_api::{BoxStream, OpError, Reply};
+    use keeper_wire_api::{Detail, OperationEntry};
+    use serde_json::Value;
+    use tokio::sync::OnceCell;
+
+    use super::{log, unknown, CoreDescriptionVm, CoreError, CoreOperationVm};
+
+    /// The channel's name in the `core.call` line.
+    const CHANNEL: &str = "shell";
+
+    /// `keeperd`'s catalogue, read once per run (one release, one
+    /// catalogue: the attach checked the digest).
+    static DESCRIBED: OnceCell<Vec<OperationEntry>> = OnceCell::const_new();
+
+    async fn catalogue(channel: &ShellChannel) -> Result<&'static [OperationEntry], CoreError> {
+        DESCRIBED
+            .get_or_try_init(|| async {
+                channel
+                    .describe(Detail::Full)
+                    .await
+                    .map_err(|error| CoreError::from(&error))
+            })
+            .await
+            .map(Vec::as_slice)
+    }
+
+    async fn entry(
+        channel: &ShellChannel,
+        operation: &str,
+    ) -> Result<Option<&'static OperationEntry>, CoreError> {
+        Ok(catalogue(channel).await?.iter().find(|e| e.id == operation))
+    }
+
+    fn hosted(entry: Option<&OperationEntry>) -> &'static str {
+        match entry.and_then(|e| e.hosted.as_deref()) {
+            Some("shell") => "shell",
+            _ => "daemon",
+        }
+    }
+
+    pub(super) async fn call(
+        channel: &ShellChannel,
+        operation: &str,
+        input: Value,
+    ) -> Result<Value, CoreError> {
+        let started = Instant::now();
+        let found = entry(channel, operation).await?;
+        let answer = match found {
+            None => Err(unknown()),
+            Some(entry) if entry.kind == "stream" => Err(CoreError::from(
+                &OpError::invalid_argument("", "this operation is a stream: follow it"),
+            )),
+            Some(_) => channel
+                .call(operation, input)
+                .await
+                .map_err(|error| CoreError::from(&error)),
+        };
+        log(
+            "core.call",
+            (CHANNEL, hosted(found)),
+            operation,
+            started,
+            answer.as_ref().err(),
+        );
+        answer
+    }
+
+    pub(super) async fn open(
+        channel: &ShellChannel,
+        operation: &str,
+        input: Value,
+    ) -> Result<BoxStream<'static, Reply>, CoreError> {
+        let started = Instant::now();
+        let found = entry(channel, operation).await?;
+        let opened = match found {
+            None => Err(unknown()),
+            Some(entry) if entry.kind != "stream" => Err(CoreError::from(
+                &OpError::invalid_argument("", "this operation is not a stream: call it"),
+            )),
+            Some(_) => Ok(channel.watch(operation, input)),
+        };
+        log(
+            "core.watch",
+            (CHANNEL, hosted(found)),
+            operation,
+            started,
+            opened.as_ref().err(),
+        );
+        opened
+    }
+
+    pub(super) async fn describe(channel: &ShellChannel) -> Result<CoreDescriptionVm, CoreError> {
+        let hello = channel.server_hello();
+        Ok(CoreDescriptionVm {
+            app_version: hello.app_version.clone(),
+            catalogue_digest: hello.catalogue_digest.clone(),
+            operations: catalogue(channel)
+                .await?
+                .iter()
+                .map(|entry| CoreOperationVm {
+                    id: entry.id.clone(),
+                    kind: entry.kind.clone(),
+                    effect: entry.effect.clone(),
+                    summary: entry.summary.clone(),
+                    input_schema: entry.input_schema.clone().unwrap_or(Value::Null),
+                    output_schema: entry.output_schema.clone().unwrap_or(Value::Null),
+                })
+                .collect(),
+        })
+    }
 }
 
 /// One running watch: the webview and document it serves, and its task.

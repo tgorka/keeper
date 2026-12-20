@@ -109,18 +109,20 @@ On Linux a second launch normally never gets that far: keeper is one per session
 `keeperd [--data-dir <dir>] [--service]` (story E02 S2) is keeper's core with no window, on macOS and Linux. Its data directory
 is the app's unless `--data-dir` names another. It takes `<data dir>/keeper.lock` before it opens any store; held by
 another process (the app, say), it exits `3` naming the holder and opens nothing. It runs only while the device's
-`daemon.mode` is `daemon` (default `embedded`: it exits `3`, "daemon mode is off for this data directory"). Until D2.3
-nothing in keeper sets `daemon.mode`: `keeperd` reads it from `wire/state.db`, or, before that store exists, from
-`keeper.db` read-only, and exits `3` while it is `embedded`, creating nothing: no `wire/` and no `state.db`, so the
-one-time copy waits for the first start in daemon mode or the first `keeperd --service` start, whichever comes first
-(`--service` skips the refusal, so the copy runs then). Until D2.3's embedded host reads `wire/state.db`, a switch
-changed in the embedded app after that copy does not reach `keeperd`, which reads only `wire/state.db` from then on;
-this is why this rung lands after D2.3. In this build it becomes `daemon` only where `keeper.db` or
-`wire/state.db` already says so.
+`daemon.mode` is `daemon` (default `embedded`: it exits `3`, "daemon mode is off for this data directory"), unless the
+person's service manager started it (`--service`, below). `keeperd` reads it from `wire/state.db`, or, before that store
+exists, from `keeper.db` read-only, and exits `3` while it is `embedded`, creating nothing: no `wire/` and no
+`state.db`, so the one-time copy waits for the first host of the core to hold the lock in daemon mode, or the first
+`keeperd --service` start. Both hosts read the switches from `wire/state.db` after that copy (story E02 S3), so a
+switch changed in keeper's window reaches a `keeperd --service` started later.
 
 - **Its own state**: `<data dir>/wire/state.db` (mode `0600`) holds the socket's switches, `daemon.mode` and the A2UI
-  sync keys (`docs/settings-keys.md`). Its first start in daemon mode copies them once from `keeper.db`, read-only,
-  and never reads `keeper.db` for them again. The proposal record stays `<data dir>/wire/proposals.jsonl`, beside it. The settings and the
+  sync keys (`docs/settings-keys.md`), and a mirror of keeper's window's `agents.server_url`. The first host of the
+  core to hold `keeper.lock` (keeperd, or the app embedding it) copies them once from `keeper.db`, read-only, and never
+  reads `keeper.db` for them again: both modes read the same switches (story E02 S3). It also owns
+  `<data dir>/a2ui/a2ui.db`, the one store of agent panels: an agent draws with no window open, and the window reads
+  the panels when it attaches. With no replica to sync through, the panels stay on this device in daemon mode, and
+  Settings says they sync again when keeper's background service opens your domains. The proposal record stays `<data dir>/wire/proposals.jsonl`, beside it. The settings and the
   proposal list are operations of module `wire` (`wire.settings`, `wire.settings_set`, `wire.proposals`,
   `wire.proposal_decide`) that only keeper's own window may call: every door answers `NOT_FOUND`, the bytes of an
   unknown operation, and `describe` lists none of them.
@@ -132,28 +134,63 @@ this is why this rung lands after D2.3. In this build it becomes `daemon` only w
   agent panels under `wire.surfaces`) and still accepts `open_window`. A switch either way closes the connections of
   the other mode (`UNAVAILABLE`, `switched_off` / `switched_on`); the next connection meets the new state within one
   poll, and the socket stays bound.
-- **No window**: `keeperd` runs module `app` itself; every other module runs in keeper's window and is listed in
+- **No window**: `keeperd` runs modules `app`, `wire` and `a2ui` itself; every other module runs in keeper's window and is listed in
   `describe` with `"hosted": "shell"`. With no window attached, such an operation answers `UNAVAILABLE` "keeper's
   window is not open" (`window_closed`; `keeper-cli` exits `1`) after every rule of the dispatcher and before the
   domain is looked up. With a window attached, `keeperd` runs every rule first and the window only executes, as the
-  caller (`cli`, `mcp` or `web`) the call came with. `open_window` answers only `{"window":"focused"}`, never what the window said, and with no window
-  `UNAVAILABLE` (`window_unstarted`):
-  this build does not start one.
+  caller (`cli`, `mcp` or `web`) the call came with. `open_window` answers only `{"window":"focused"}` or
+  `{"window":"started"}`, never what the window said. With no window, keeperd starts one: the `keeper` beside its
+  own executable (on macOS the bundle's `Contents/MacOS/keeper`, exec'd directly, never through LaunchServices;
+  never a path a caller names), with one end of a socket pair (below); a second `open_window` while it starts starts
+  nothing. Where it cannot (no `keeper` there) it answers `UNAVAILABLE` (`window_unstarted`). After a start that
+  failed to spawn or attach, starts cool down (1 s, doubling to 60 s, reset by an attach); inside the cooldown it
+  answers `UNAVAILABLE` (`window_cooling_down`, retryable), and the launcher shows that sentence in a dialog.
+- **keeper's window**: the window keeperd started is keeperd's client. It holds `<data dir>/shell.lock`, never
+  `keeper.lock`, and opens only the stores that are the window's (`keeper.db`, `archive.db`, the agents server's
+  replicas). Its own requests — the webview's `core_*` commands and Settings › Agents › Local socket — travel over
+  the pair as the person, and keeperd relays the calls of the modules the window runs back over the same pair. A
+  window whose catalogue differs from keeperd's does not attach and offers to restart keeper's background service; a
+  window whose pair closes exits.
+- **The launcher**: `keeper` started from a launcher, the Dock or a link, in daemon mode, sends `open_window` and
+  exits `0`. Nothing answering and `keeper.lock` free, it asks the service manager to start keeperd
+  (`systemctl --user start keeperd.service`, `launchctl kickstart gui/<uid>/dev.tgorka.keeperd`; a failure is only
+  logged) and waits five seconds; still nothing, it embeds keeper's core itself and Settings says "keeper is running
+  without its background service". `keeper.lock` held by keeperd and nothing answering (stopped, say), it never
+  embeds: it says "keeper's background service is not answering." and offers Restart, the service manager's restart,
+  never a kill.
 - **Ready and stores**: `RUST_LOG=info keeperd` logs `daemon.ready` (`listener`, `state`, `doors`, `socket`) and
-  `daemon.stores` (the stores it owns: `wire/state.db`, `wire/proposals.jsonl`) on stderr.
-- **As a service** (story E03 S1, `docs/linux.md` § keeper's background service): `--service` is how the person's
-  service manager starts it. The enabled unit is daemon mode, so `daemon.mode` is neither read nor written: it serves
-  whatever `daemon.mode` says. The lock still comes first, so a running embedded keeper makes it exit `3`.
-- **Readiness**: under systemd (`$NOTIFY_SOCKET` set, a path or an `@abstract` name; Linux only) `keeperd` sends one
-  datagram `READY=1` with `STATUS=launcher` or `STATUS=catalogue` once it holds the lock and `wire.sock` is bound, and
-  `STOPPING=1` when a signal stops it. A held lock exits `3` before any `READY=1`. A send that fails is logged and
-  `keeperd` keeps serving. It reads `$NOTIFY_SOCKET` once at start, before any thread exists, and removes it from its
-  environment, so nothing it starts inherits it; it sends non-blocking from an unbound socket and listens on nothing
-  new (an empty `@` name is refused).
+`daemon.mode` is `daemon` (default `embedded`: it exits `3`, "daemon mode is off for this data directory"), unless the
+person's service manager started it (`--service`, below). `keeperd` reads it from `wire/state.db`, or, before that store
+exists, from `keeper.db` read-only, and exits `3` while it is `embedded`, creating nothing: no `wire/` and no
+`state.db`, so the one-time copy waits for the first host of the core to hold the lock in daemon mode, or the first
+`keeperd --service` start. Both hosts read the switches from `wire/state.db` after that copy (story E02 S3), so a
+switch changed in keeper's window reaches a `keeperd --service` started later.
 - **Stop**: on SIGTERM or SIGINT it stops accepting, ends every open stream with `end` (`UNAVAILABLE`, `stopping`),
   refuses every new frame `stopping`, lets each call in flight finish within its deadline (a command past it is
-  answered `DEADLINE_EXCEEDED` and runs on), then closes each connection, unlinks the socket, releases the lock and
-  exits `0`.
+  answered `DEADLINE_EXCEEDED` and runs on), then closes each connection and the window's pair, unlinks the socket,
+  releases the lock and exits `0`.
+
+### The shell channel
+
+keeperd starts keeper's window with `KEEPER_SHELL_FD=<n>` naming one end of a `UnixStream::pair()`, passed at its own
+number and inheritable only in the child; keeperd keeps its own end, and every copy in its own process, close-on-exec.
+The window adopts it first thing in `main`: it proves the number open, a Unix stream socket, sets close-on-exec again,
+forgets the variable, and on Linux sets `PR_SET_DUMPABLE 0`; a value that is anything else stops it (exit `2`). The
+pair carries `keeper.wire.v1` both ways, told apart by `type`:
+
+1. The window says `hello`; keeperd answers with its `hello` (its catalogue digest). A different digest: the window
+   says nothing more and closes the pair.
+2. The window sends `{"type":"attach","wire":"keeper.wire.v1","modules":[…],"domains":[{"server","domain","actor",
+   "eligible":null|"<reason>"}],"vaults":[…],"server_url":<string|null>}`: the modules it runs, the domains it holds,
+   its vaults and its `agents.server_url`.
+3. From then on its `call`, `watch`, `describe` and `cancel` are served as the person (`Caller::Local`), with the
+   envelope's limits and order and one audit line each (`channel="shell"`). keeperd's `call`, `watch`, `cancel` and
+   `open_window` relay its hosted modules' calls, each naming its caller (`"caller":"wire","door":"cli"|"mcp"` or
+   `"caller":"local"`); the window runs them as that caller and decides nothing, and answers with `reply`, `event`
+   and `end`. A relay as `local` runs only as the echo of a request the window itself has in flight (Threat model,
+   *Shell channel*); anything else is `NOT_FOUND`.
+4. `{"type":"domains",…}` replaces the report; `{"type":"server_url","value":<string|null>}` updates keeperd's mirror
+   of `agents.server_url` (`null` removes it).
 
 ## The browser door, `keeper-web-host` (story E04 S1)
 
@@ -195,7 +232,7 @@ mcp`: it binds nothing, holds no rule, store or credential, and keeper's dispatc
 - **Manifests.** A host manifest names the host's absolute path and admits only the pinned extension:
 
   ```json
-  {"name":"dev.tgorka.keeper","description":"keeper's browser door","path":"/abs/keeper-web-host","type":"stdio","allowed_origins":["chrome-extension://jdemncdipgfaehipjieehipahajnjeio/"]}
+  {"name":"dev.tgorka.keeper","description":"keeper's browser door","path":"/abs/keeper-web-host","type":"stdio","allowed_origins":["chrome-extension://lebdgneckmnncgjalmcdhkpcncbmjfhh/"]}
   ```
 
   On NixOS `programs.keeper.web.enable = true` writes `/etc/chromium/native-messaging-hosts/dev.tgorka.keeper.json`
@@ -211,6 +248,33 @@ mcp`: it binds nothing, holds no rule, store or credential, and keeper's dispatc
   removed. A manifest is written whole: a new `0644` file beside it, created without following a link, then renamed
   over it, so the browser never reads an empty or partial one. When the host is missing the switch is set all the same
   and Settings says why no manifest was written. Firefox is not served.
+
+### keeper's extension, "keeper web" (story E04 S2)
+
+The page that speaks through the host is keeper's own Manifest V3 extension (`web-extension/`, `src/web/`). Its one
+permission is `nativeMessaging`: no host permission, no content script, no remote code. Every script is bundled and
+served from the extension (`script-src 'self'`, `object-src 'none'`, `connect-src 'none'`; inline styles only, for
+the toast library). Its `CoreClient` runs over the native port (`src/lib/core/native-transport.ts`): call ids are
+ULIDs, a `part`ed line is joined before it is read, and when the port ends (keeper stopped, the host's `close`) every
+call in flight fails `UNAVAILABLE` (`disconnected`) and the page connects again after 250 ms, doubling to at most
+10 s, re-sending each open stream under a new `call_id`. It lists the bundled registry's views that say `web: true`
+and whose module `app.modules` reports `ready`, shows keeper's version, and never calls an `a2ui.*` operation: agent
+panels open in keeper's window (`bun run check:web-extension` fails a build that names one).
+
+- **Build and load.** `bun run build:web-extension` writes `dist-web-extension/`; load it unpacked
+  (`--load-extension=dist-web-extension`). The manifest's `key` is `web-extension/extension-key.txt`, so the unpacked
+  id is the pinned one.
+- **Pack.** `op run --env-file=.env.1p -- bun run pack:web-extension` signs a CRX3,
+  `dist-web-extension/keeper-web-<version>.crx`, with the RSA key `op run` puts in `KEEPER_WEB_EXTENSION_KEY` (from
+  1Password; never on disk, never logged). A key whose public half derives another id than
+  `web-extension/extension-id` is refused and nothing is written. `bun run check:secrets` (and the pre-commit hook)
+  refuses a private key anywhere in the tree.
+- **Install on nixarchy.** home-manager: `programs.keeper.web.enable = true` for the host manifests, and
+  `programs.chromium.extensions = [{ id = "<extension-id>"; crxPath = "<…>/keeper-web-<version>.crx"; version =
+  "<version>"; }]` for the extension.
+- **Owed (owner).** The pinned id is still a development key's whose private half was discarded: until the signing
+  key is created in 1Password and `extension-key.txt` and `extension-id` are swapped for its public half and id in
+  one commit, `pack:web-extension` refuses by design (`web-extension/README.md`).
 
 ## Graph rows of an unlisted domain
 
@@ -471,13 +535,36 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
 
 ### keeper's background service (KD/AD-16)
 
-- **Longer exposure.** With daemon mode on, the socket can answer while no keeper window is open. The switches are the
+- **Longer exposure.** With daemon mode on, the socket answers while no keeper window is open. The switches are the
   same (`wire.enabled`, `wire.domains`, `wire.writes`, `wire.surfaces`), read from `wire/state.db` at every call, and
-  every door's rules are the app's; Settings will say "keeper keeps answering on this computer while its window is
-  closed" when it offers daemon mode. Without a window only `app.*` answers.
+  every door's rules are the app's; Settings › Agents › Local socket says "keeper keeps answering on this computer
+  while its window is closed." Without a window only `app.*`, `a2ui.*` (agent panels, stored and shown when the window
+  opens; drawing one never opens or focuses a window) and the window-less refusals answer.
 - **Launcher frame.** With daemon mode on, `wire.sock` exists while the wire is off. Any process running as you can
-  send `open_window`, which only focuses keeper's window (or, once a later rung starts one, starts it) — what running
-  `keeper` does anyway. It reaches no operation, and the launcher's `hello` names no catalogue digest and no module.
+  send `open_window`, which only focuses keeper's window or starts the installed one — what running `keeper` does
+  anyway. It reaches no operation, and the launcher's `hello` names no catalogue digest and no module.
+- **Shell channel.** keeper's window holds the person's authority only through the socket-pair end keeperd handed the
+  process it started (an inherited descriptor, inheritable only in that child): no door of `wire.sock` yields
+  `Caller::Local`, no path, pid or token on disk does, a frame on `wire.sock` never reaches the window as `local`, and
+  the window's children inherit neither the descriptor nor its number. A same-uid process cannot open
+  `/proc/<pid>/fd/<n>` of the window (`ENXIO`) or take it with `pidfd_getfd` (`EPERM` under Yama); the window sets
+  `PR_SET_DUMPABLE 0` so that holds where Yama's `ptrace_scope` is `0`.
+  - A same-uid process can start keeper's own binary itself with one end of a `socketpair()` of its own in
+    `KEEPER_SHELL_FD` and play keeperd for that window (which stays hidden until told to show). It still does not get
+    the person: the window runs a relay as `"caller":"local"` only when it matches, once, a request the window itself
+    has in flight over its pair — the same call or stream, operation and input (keeperd's proxies relay them
+    verbatim), or, while the window's own `wire.proposal_decide` is in flight, the one `graph.decide` of that
+    proposal, revision, digest and decision, or the one `files.decide` of that proposal and revision (`ids`
+    `["<proposal>/<revision>"]`; a file decision carries no digest) and decision — neither naming a `change_set`.
+    Every other relay as the person, and every caller form keeperd never sends, is answered `NOT_FOUND`, the bytes of
+    an unknown operation.
+  - Not defended: such a forged parent can relay `"caller":"wire","door":…` and so run the window's shell-hosted
+    Read, Write and Present handlers without `WireDispatcher`'s checks that keeperd would have applied — the switch
+    (`wire.enabled`), reach, the write mode, the operation's `wire_forbid` (input a wire caller may not set) and
+    `wire_fix` (input the dispatcher sets for one), and the rate — until those modules move into keeperd (E05). `decide` and `secret` stay out of its reach (a wire
+    caller never holds them).
+  - Not defended: code injected into the window process itself (a debugger with the privilege to attach, which
+    `PR_SET_DUMPABLE 0` and Yama refuse on Linux and the hardened runtime refuses on macOS).
 - **Settings and decisions.** The `wire.*` settings and proposal operations are `secret` and `decide`: no door reaches
   them, and a socket caller is never `Caller::Local`.
 - **Service manager** (story E03 S1). Started by the user's systemd at login, `keeperd` runs with the session's
@@ -493,8 +580,9 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   another extension with `nativeMessaging` cannot start `keeper-web-host` for itself, and the host refuses any other
   `argv[1]` before it dials. Through the door, writes are capped at `propose`, `decide` and `secret` are unknown ids,
   no `a2ui.*` operation is reached, and nothing answers while `wire.web` is off (its default). The keeper extension's own page
-  rendering hostile content is contained by Manifest V3's content security policy and A2UI's closed catalogs (E04 S2):
-  what such a page could do is what the door allows, never a decision.
+  rendering hostile content is contained by Manifest V3's content security policy (`script-src 'self'`, no remote
+  code, E04 S2), and the page draws no agent surface at all: what such a page could do is what the door allows,
+  never a decision.
 - **Native-messaging origin.** `argv[1]` is the browser's word, not a credential: any process running as you can start
   `keeper-web-host` with the pinned origin and speak the Web door. The door's boundary is therefore the same uid, as
   for `keeper-cli` and `keeper-cli mcp`, and it widens nothing such a process could not already reach through the

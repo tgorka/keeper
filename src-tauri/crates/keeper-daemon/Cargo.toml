@@ -22,6 +22,9 @@ keeper-runtime = { path = "../keeper-runtime" }
 keeper-runtime-api = { path = "../keeper-runtime-api" }
 keeper-app-api = { path = "../keeper-app-api", features = ["catalogue"] }
 keeper-files = { path = "../keeper-files", features = ["module"] }
+# `link` (KD/AD-8): listed by `keeperd`'s manifest as shell-hosted, its
+# catalogue proxied (`headless::catalogue`).
+keeper-link-api = { path = "../keeper-link-api" }
 sha2 = { workspace = true }
 
 # The desktop half (`src/desktop.rs`): the modules bound to this device's
@@ -37,7 +40,7 @@ keeper-jobs = { path = "../keeper-jobs", features = ["module"] }
 keeper-ports = { path = "../keeper-ports" }
 keeper-wire = { path = "../keeper-wire" }
 keeper-wire-api = { path = "../keeper-wire-api" }
-tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "rt"] }
+tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "rt", "process"] }
 tracing = { workspace = true }
 # Where `wire.web`'s browser host manifests go (`settings::Manifests`,
 # story E04 S1).
@@ -61,6 +64,13 @@ rustix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 ulid = { workspace = true }
+# keeperd starts keeper's window with one end of a socket pair (KD/AD-7,
+# story E02 S3): `command-fds` passes the shell's end at its own number,
+# inheritable only in the forked child (`preserved_fds`, an `fcntl` in
+# `pre_exec`), on Linux and macOS (owner decision 2026-12-19, answer "b").
+# Apache-2.0; its boundary and the fork-safety invariant are in
+# `docs/constraints-and-limitations.md`.
+command-fds = { version = "0.3.4", features = ["tokio"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }

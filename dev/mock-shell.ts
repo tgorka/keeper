@@ -203,6 +203,8 @@ import {
   MOCK_NIX,
 } from "./mock-desktop";
 import { graphMockHandlers } from "./mock-graph";
+import { RIVER_DOMAIN } from "./river-fixture";
+import { riverTransport } from "./river-transport";
 import { transcriptionMockHandlers } from "./transcription-fixture";
 import UNIFIEDPUSH_FIXTURE from "./unifiedpush-fixture.json";
 
@@ -1345,6 +1347,8 @@ const ANSWERS: Record<string, unknown> = {
   app_ping: "ok",
   build_commit: "0000000mock",
   shell_registry: MOCK_SHELL_REGISTRY,
+  // The committed registry never moves here: the follow is registered and never told.
+  shell_registry_follow: null,
   // A few registry actions for the palette and the ⌘? sheet, their chords
   // spelled as Rust spells them for this build (`chord_label`: the Mac's
   // glyphs, or Linux's Alt/Ctrl+Alt). A viewing aid; the Rust tests own it.
@@ -9934,6 +9938,10 @@ const wireSettings: WireSettingsVm = {
   surfaces: false,
   // E04 (KD/AD-6): the browser extension's switch, off by default.
   web: false,
+  // Daemon E02 S3: which process hosts keeper's core (`&host=daemon` or
+  // `embedded_fallback`), and agent panels kept local (`&panels=local`).
+  host: new URLSearchParams(window.location.search).get("host") ?? "embedded",
+  panelsLocal: new URLSearchParams(window.location.search).get("panels") === "local",
 };
 const wireOp = (kind: string, title: string | null, id: string): WireOperationVm => ({
   kind,
@@ -10197,6 +10205,40 @@ let mockGitRetirementNotice: GitRetirementNoticeVm | null = {
  * the opener shows it in a panel. Any other operation answers the runtime's unknown-operation error.
  */
 const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
+
+/**
+ * The River view's operations (journey E02 S2, S3) over the fixture drive
+ * `tgdrive › Notes › Journal › 2026` (`dev/river-fixture.ts`) through `dev/river-transport.ts`, so
+ * the Vite dev server walks Flows A–E with no Rust: `app.domains`, `graph.river`,
+ * `graph.view_node`, `graph.find`, `graph.edit` and the `graph.watch` stream. An edit kept in the
+ * queue is accepted 1.5 s later with a watch tick, as the server's answer would land.
+ * `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
+ * this device does; `?door=web` answers every edit as a proposal (E02-REQ-31).
+ */
+const riverParam = new URLSearchParams(window.location.search).get("river");
+const RIVER_OPERATIONS = [
+  "app.domains",
+  "graph.river",
+  "graph.view_node",
+  "graph.find",
+  "graph.edit",
+];
+const riverFake = riverTransport({
+  door: new URLSearchParams(window.location.search).get("door") === "web" ? "web" : "local",
+  acceptAfterMs: 1500,
+  domains: riverParam === "none" ? [] : [RIVER_DOMAIN],
+});
+function riverCall(operation: string, input: unknown): Promise<unknown> {
+  if (riverParam === "unavailable" && operation !== "app.domains") {
+    return Promise.reject({
+      code: "UNAVAILABLE",
+      reason: "graph_unavailable",
+      message: "This domain's graph is not on this device yet.",
+      retryable: true,
+    });
+  }
+  return riverFake.call(operation, input);
+}
 const a2uiFake = createMemoryA2uiTransport();
 const coreWatches = new Map<number, () => void>();
 let coreWatchSeq = 0;
@@ -10209,6 +10251,9 @@ const unknownOperation = () => ({
 const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown> = {
   core_call: (payload) => {
     const operation = String(payload.operation);
+    if (RIVER_OPERATIONS.includes(operation)) {
+      return riverCall(operation, payload.input);
+    }
     if (!["a2ui.action_emit", "a2ui.state_get", "a2ui.surface_delete"].includes(operation)) {
       return Promise.reject(unknownOperation());
     }
@@ -10219,6 +10264,17 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
   },
   core_watch: (payload) => {
     const operation = String(payload.operation);
+    if (operation === "graph.watch") {
+      // Quiet until an accepted edit moves the fixture's revision.
+      const channel = payload.channel as MockChannel<CoreFrame>;
+      return riverFake
+        .watch(operation, payload.input, (frame) => channel.onmessage?.(frame))
+        .then((riverId) => {
+          coreWatchSeq += 1;
+          coreWatches.set(coreWatchSeq, () => void riverFake.cancel(riverId));
+          return coreWatchSeq;
+        });
+    }
     if (operation !== "a2ui.state_watch") {
       return Promise.reject(unknownOperation());
     }
@@ -10266,6 +10322,9 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     return null;
   },
   core_describe: () => ({ appVersion: "dev", catalogueDigest: CATALOGUE_DIGEST, operations: [] }),
+  // KD/AD-8: no OS hands the browser rig a `keeper://` link: the channel is kept by nothing and
+  // no target waits for the webview.
+  link_listen: () => null,
 };
 
 const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = {

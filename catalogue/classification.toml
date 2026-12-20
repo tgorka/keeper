@@ -313,9 +313,9 @@ sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
 [[classified]]
 id = "graph.river"
 change = "added"
-reviewer = "journey E01 story 1 (graph.river and graph.view_node), Opus 5.5 implementer; the review lane's check against the built code is owed (R-HQ-18)"
-reason = "read (RJ/AD-3, INV-3): one frame of the river map computed from this device's replica of the domain only (INV-18: no remote call, no link wait, no fence); a node or domain not here is the wire's unknown_domain NOT_FOUND; input enums layout (journey, chart) and min_priority (low, normal, high); proposal \"none\", no wire rule"
-sha256 = "59ccb47f3dc686139e3777f2a51482cc462df98f84efd157fa403e5351213119"
+reviewer = "journey E01 story 1 (graph.river and graph.view_node), Opus 5.5 implementer; inputs page_size and mode added by journey E02 story 2 (River view), Opus 5.5 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "read (RJ/AD-3, INV-3): one frame of the river map computed from this device's replica of the domain only (INV-18: no remote call, no link wait, no fence); a node or domain not here is the wire's unknown_domain NOT_FOUND; input enums layout (journey, chart), min_priority (low, normal, high) and mode (title, names, records: a display-mode override for every stone, read-only like rows_per_stone and sort, E02-REQ-19); optional page_size, Journey's child stones per page, 1 to 5 (InvalidArgument /page_size outside, 4 when absent, E02-REQ-47); proposal \"none\", no wire rule"
+sha256 = "0d7189c97748666e05e725f9583777ca4971488bcbae6aff0e6ebf6430316810"
 
 [[classified]]
 id = "graph.status"
@@ -561,3 +561,10 @@ change = "added"
 reviewer = "socket rungs C and D, Opus 5.5 integrator (code by Gemini 4 Neon slices); the audit lane's review against the built code is owed (DR-9 a)"
 reason = "write: retitles one note's file in its own folder with the view's filename rule, as the person, the note moved as the entry it is (a link at the note moves as a link); both ends' folders are reached from the vault root's descriptor with no-follow opens, component by component, a folder link on the way followed only when its target stays in the vault (out, dangling, looping or reserved targets refused), and the move is a no-replace rename relative to them, so an occupied name (a racing writer's included) is refused and never replaced, and where the file system has no no-replace rename it is refused (unsupported_filesystem); no proposal form, so refused under refuse and propose, done under apply; wire_forbid []"
 sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
+
+[[classified]]
+id = "link.resolve"
+change = "added"
+reviewer = "1.3 build, Opus 5.5, keeper daemon/d1-3-keeper-links; independent review Gemini Neon (R-HQ-18), request-changes addressed in the follow-up"
+reason = "read (KD/AD-8): turns a keeper:// link into the target it addresses through the one grammar (keeper-link-api, syncular/link.vectors.json); reads only the runtime's own bound domains, opens no replica and checks no node's existence; scope App, so a wire caller's answer is bound to its visible set after the handler and an unlisted domain answers the bytes of an unknown one; an app link answers its kind only; nothing written, no link ever reaches a write, present, decide or secret (INV-10); proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"

@@ -2,11 +2,15 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
+import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
+import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "a4553f34685f1b29136db659f049b8cda175f344df702d2ab4eaa8289c3afb21";
+export const CATALOGUE_DIGEST = "2e86301db048d0f9a3035841ca2081fb99babff35aa7c74c566f32d3e639982d";
 
 export type { A2uiBatchVm };
+export type { LinkResolveInput };
+export type { LinkTargetVm };
 
 /**
  * `(server, domain)`: the one domain a caller asks about (SR-7).
@@ -1477,9 +1481,19 @@ export type GraphRiverInput = {
    */
   min_priority?: GraphRiverPriority;
   /**
+   * A display mode for every stone, over its stored view (Chart's zoom
+   * stops, E02-REQ-19).
+   */
+  mode?: GraphStoneMode | null;
+  /**
    * Journey's page, from 0.
    */
   page?: number;
+  /**
+   * Journey's child stones per page: 1 to 5, the landscape's right-bank
+   * slots (E02-REQ-47); 4 when absent.
+   */
+  page_size?: number | null;
   /**
    * Rows per stone: 1 to `graphRiverMaxRows`.
    */
@@ -1657,6 +1671,13 @@ export type HistoryAnswer = {
 };
 
 /**
+ * Which process hosts keeper's core now (KD/AD-1): keeper's background
+ * service, the app itself, or the app because the background service did
+ * not answer and nothing held the data directory (E02-REQ-19).
+ */
+export type HostState = "daemon" | "embedded" | "embedded_fallback";
+
+/**
  * `graph.inspect`. `entity` is read as text so that another word keeps the
  * command line's own answer (`query_unsupported`); its schema is the enum.
  */
@@ -1820,7 +1841,7 @@ export type LedgerEntry = {
   digest: string;
   domain: string;
   /**
-   * The door the caller declared (`cli` or `mcp`); verified by nothing.
+   * The door the caller declared (`cli`, `mcp` or `web`); verified by nothing.
    */
   door: string;
   expires_at_ms?: number | null;
@@ -3422,6 +3443,16 @@ export type WireSettingsAnswer = {
    */
   enabled: boolean;
   /**
+   * Which process hosts it now.
+   */
+  host: HostState;
+  /**
+   * Agent panels stay on this device for now: daemon mode with a sync
+   * target set, until keeper's background service opens the domains
+   * (KD/AD-11, E02-REQ-32).
+   */
+  panels_local: boolean;
+  /**
    * Agents on this computer may draw their own panels in keeper.
    */
   surfaces: boolean;
@@ -3842,6 +3873,12 @@ export interface CoreOperations {
     effect: "write";
     input: SubmitInput;
     output: SentAnswer;
+  };
+  "link.resolve": {
+    kind: "query";
+    effect: "read";
+    input: LinkResolveInput;
+    output: LinkTargetVm;
   };
   "notes.create": {
     kind: "command";

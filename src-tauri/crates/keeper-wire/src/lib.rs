@@ -39,7 +39,10 @@ use tokio::task::JoinSet;
 
 pub use dispatch::{Dispatch, Launcher, Stream};
 pub use keeper_runtime::WireDispatcher;
-pub use switch::{debug_override, follow_switch, follow_switch_daemon, DEBUG_ON_VAR, SWITCH_POLL};
+pub use switch::{
+    debug_override, follow_switch, follow_switch_daemon, follow_switch_daemon_on, DEBUG_ON_VAR,
+    SWITCH_POLL,
+};
 
 /// Every number of the envelope (MA/AD-3 *Limits*, *Streamed answers*,
 /// *Deadlines*). The composition root passes [`Limits::default`].
@@ -194,6 +197,51 @@ pub(crate) struct Shared {
     pub longest_line_held: AtomicUsize,
 }
 
+impl Shared {
+    /// What a listener, or one channel served with no listener
+    /// ([`serve_channel`]), shares with its connections.
+    fn new(mode: Mode, launcher: Option<Arc<dyn Launcher>>, limits: Limits, hooks: Hooks) -> Self {
+        Self {
+            calls: Arc::new(Counter::new(limits.listener_calls)),
+            connections: Arc::new(Counter::new(limits.connections)),
+            limits,
+            hooks,
+            mode: watch::channel(mode).0,
+            launcher,
+            draining: watch::channel(false).0,
+            open_streams: AtomicUsize::new(0),
+            longest_line_held: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Serve one `keeper.wire.v1` connection over `read` and `write` through
+/// `dispatch`, with no listener (KD/AD-7, story E02 S3): `keeperd`'s end of
+/// the shell's inherited socket pair. The connection gets the envelope's
+/// framing, limits, order, cancellation and deadlines exactly as a socket's
+/// (`conn`), with the catalogue fixed (no launcher, no switch) and no peer
+/// check: the caller vouches for the stream, which only the process it
+/// started holds. Returns when the connection ends or `shutdown` turns
+/// `true`.
+pub async fn serve_channel<R, W>(
+    read: R,
+    write: W,
+    dispatch: Arc<dyn Dispatch>,
+    limits: Limits,
+    shutdown: watch::Receiver<bool>,
+) where
+    R: tokio::io::AsyncRead + Send + Unpin + 'static,
+    W: tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    let shared = Arc::new(Shared::new(
+        Mode::Catalogue(dispatch),
+        None,
+        limits,
+        Hooks::default(),
+    ));
+    conn::serve_halves(Box::new(read), Box::new(write), shared, shutdown).await;
+}
+
 /// Why the server did not start.
 #[derive(Debug)]
 pub enum ServeError {
@@ -311,17 +359,7 @@ impl Server {
             std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
                 .map_err(bind_error)?;
         }
-        let shared = Arc::new(Shared {
-            calls: Arc::new(Counter::new(limits.listener_calls)),
-            connections: Arc::new(Counter::new(limits.connections)),
-            limits,
-            hooks,
-            mode: watch::channel(mode).0,
-            launcher,
-            draining: watch::channel(false).0,
-            open_streams: AtomicUsize::new(0),
-            longest_line_held: AtomicUsize::new(0),
-        });
+        let shared = Arc::new(Shared::new(mode, launcher, limits, hooks));
         let (shutdown, watching) = watch::channel(false);
         let accept = tokio::spawn(accept_loop(listener, Arc::clone(&shared), watching));
         tracing::info!(socket = %socket.display(), "keeper's socket is listening");

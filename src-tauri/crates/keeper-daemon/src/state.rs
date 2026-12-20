@@ -8,9 +8,9 @@
 //! migration marker, it copies those keys once from `keeper.db`'s
 //! `settings` table — read-only, only when `keeper.db` exists, and never
 //! through `keeper-core`, whose reader creates and migrates `keeper.db`
-//! (Decision (d)) — then never reads `keeper.db` again. Until D2.3 moves
-//! Settings, only `keeperd` reads this store; the embedded app keeps
-//! `keeper.db` (Decision (e)).
+//! (Decision (d)) — then never reads `keeper.db` again. Both hosts of the
+//! core use it (story E02 S3): `keeperd`, and the embedded app once it holds
+//! `keeper.lock`, so both modes read the same switches.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -37,6 +37,9 @@ pub const KEYS: [&str; 9] = [
     "a2ui.sync_target",
     "a2ui.sync_actions",
 ];
+/// `keeperd`'s mirror of the shell's `agents.server_url` (KD/AD-18): the
+/// shell sends it on attach and on change until E05 S2 moves its readers.
+pub const SERVER_URL: &str = "agents.server_url";
 /// `meta`'s key that says the migration ran.
 pub const MIGRATED: &str = "migrated";
 /// The app's settings store, read once by the migration.
@@ -75,6 +78,9 @@ impl std::error::Error for StateError {}
 pub struct StateStore {
     path: PathBuf,
     conn: Mutex<Connection>,
+    /// Bumped after every write this store makes: what `keeperd`'s switch
+    /// follower wakes on instead of polling the file.
+    changes: tokio::sync::watch::Sender<u64>,
 }
 
 impl StateStore {
@@ -85,7 +91,23 @@ impl StateStore {
     pub fn open(lock: &DataLock) -> Result<Self, StateError> {
         let data_dir = lock.data_dir();
         keeper_wire_api::place::prepare_wire_dir(data_dir).map_err(StateError::Place)?;
-        let path = data_dir.join(STATE_DB);
+        // SQLite's `NOFOLLOW` refuses a symbolic link anywhere in the path
+        // (`SQLITE_CANTOPEN_SYMLINK`), and macOS reaches `/tmp` and
+        // `/var/folders` through `/private`'s. `wire/` itself was just checked
+        // (`prepare_wire_dir` refuses a link there), so its canonical path is
+        // where the store goes; the file is still opened never through a link.
+        let logical = data_dir.join(STATE_DB);
+        let wire = logical.parent().unwrap_or(data_dir);
+        let path = match (std::fs::canonicalize(wire), logical.file_name()) {
+            (Ok(dir), Some(name)) => dir.join(name),
+            (Err(error), _) => {
+                return Err(StateError::Io {
+                    path: wire.to_path_buf(),
+                    error,
+                })
+            }
+            (Ok(_), None) => logical.clone(),
+        };
         {
             use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
             let io = |error| StateError::Io {
@@ -122,9 +144,20 @@ impl StateStore {
         let this = Self {
             conn: Mutex::new(conn),
             path,
+            changes: tokio::sync::watch::Sender::new(0),
         };
         this.migrate(data_dir)?;
         Ok(this)
+    }
+
+    /// A receiver that sees a change after each write of this store.
+    #[must_use]
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    fn changed(&self) {
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
@@ -189,6 +222,51 @@ impl StateStore {
             .map_err(|error| self.sqlite(error))
     }
 
+    /// The data directory this store is in.
+    #[must_use]
+    pub fn data_dir(&self) -> &Path {
+        // `<data dir>/wire/state.db`: two levels up.
+        self.path
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new("."))
+    }
+
+    /// Remove `key`.
+    pub fn remove(&self, key: &str) -> Result<(), StateError> {
+        let removed = self
+            .lock()
+            .execute("DELETE FROM settings WHERE key = ?1", [key])
+            .map(|_| ())
+            .map_err(|error| self.sqlite(error));
+        self.changed();
+        removed
+    }
+
+    /// The A2UI sync settings (`a2ui.sync_target`, `a2ui.sync_actions`), as
+    /// stored.
+    #[must_use]
+    pub fn a2ui_sync(&self) -> (Option<String>, Option<String>) {
+        (
+            self.read("a2ui.sync_target"),
+            self.read("a2ui.sync_actions"),
+        )
+    }
+
+    /// The mirror of the shell's `agents.server_url`.
+    #[must_use]
+    pub fn server_url(&self) -> Option<String> {
+        self.read(SERVER_URL)
+    }
+
+    /// Write the mirror; `None` removes it.
+    pub fn set_server_url(&self, value: Option<&str>) -> Result<(), StateError> {
+        match value {
+            Some(value) => self.set(SERVER_URL, value),
+            None => self.remove(SERVER_URL),
+        }
+    }
+
     /// Set `key` to `value`.
     pub fn set(&self, key: &str, value: &str) -> Result<(), StateError> {
         self.set_many(&[(key, value.to_owned())])
@@ -206,7 +284,10 @@ impl StateStore {
             )
             .map_err(|error| self.sqlite(error))?;
         }
-        tx.commit().map_err(|error| self.sqlite(error))
+        tx.commit().map_err(|error| self.sqlite(error))?;
+        drop(conn);
+        self.changed();
+        Ok(())
     }
 
     /// `key`'s value, a failed read logged and read as absent (the closed
@@ -241,8 +322,15 @@ impl StateStore {
     /// This call's policy under [`Listener::Daemon`] (MA/AD-5 step 1).
     #[must_use]
     pub fn policy(&self) -> WirePolicy {
+        self.policy_for(Listener::Daemon)
+    }
+
+    /// This call's policy under `listener` (the embedded app's is
+    /// [`Listener::App`]).
+    #[must_use]
+    pub fn policy_for(&self, listener: Listener) -> WirePolicy {
         parse_policy(
-            Listener::Daemon,
+            listener,
             self.read("wire.domains").as_deref(),
             self.read("wire.writes").as_deref(),
             self.read("wire.surfaces").as_deref(),
@@ -327,4 +415,69 @@ fn read_keeper_db(
         }
     }
     Ok(copied)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Security review MED 6: where `wire/state.db` opens.
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::os::unix::fs::{symlink, PermissionsExt as _};
+    use std::path::Path;
+
+    use super::*;
+
+    /// A directory `0700` at `path`.
+    fn private(path: &Path) {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// A data directory reached through a symbolic link above it (macOS's
+    /// `/tmp` and `/var/folders` are) opens the store under the canonical
+    /// `wire/`.
+    #[test]
+    fn a_symlinked_ancestor_opens() {
+        let tmp = tempfile::tempdir().unwrap();
+        private(&tmp.path().join("real/data"));
+        symlink(tmp.path().join("real"), tmp.path().join("alias")).unwrap();
+        let lock = DataLock::acquire(&tmp.path().join("alias/data"), "test").unwrap();
+        let store = StateStore::open(&lock).expect("opens through the ancestor's link");
+        store.set("daemon.mode", "daemon").unwrap();
+        assert_eq!(store.daemon_mode(), DaemonMode::Daemon);
+        assert!(tmp.path().join("real/data").join(STATE_DB).is_file());
+    }
+
+    /// A symbolic link at `wire/` is refused, and nothing is written where
+    /// it points.
+    #[test]
+    fn a_symlink_at_wire_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let elsewhere = tmp.path().join("elsewhere");
+        private(&data);
+        private(&elsewhere);
+        symlink(&elsewhere, data.join("wire")).unwrap();
+        let lock = DataLock::acquire(&data, "test").unwrap();
+        assert!(StateStore::open(&lock).is_err());
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    /// A symbolic link at `wire/state.db` is refused, and the file it
+    /// points at is untouched.
+    #[test]
+    fn a_symlink_at_the_store_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        private(&data.join("wire"));
+        let target = tmp.path().join("target");
+        std::fs::write(&target, b"not a database").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&target, data.join(STATE_DB)).unwrap();
+        let lock = DataLock::acquire(&data, "test").unwrap();
+        assert!(StateStore::open(&lock).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"not a database");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644, "never narrowed through the link");
+    }
 }
