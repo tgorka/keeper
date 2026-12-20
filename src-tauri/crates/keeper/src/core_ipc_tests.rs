@@ -9,7 +9,10 @@ use keeper_runtime::{AppInfo, LocalDispatcher, Runtime};
 use keeper_runtime_api::{ErrorCode, Module, OpError};
 use serde_json::json;
 
-use super::{admit, call, describe, forward, hosted, named, open, CoreError, CoreFrame, Watches};
+use super::{
+    admit, admit_main, call, describe, forward, hosted, is_core_window, is_main_window, named,
+    open, CoreError, CoreFrame, Watches,
+};
 
 fn info() -> AppInfo {
     keeper_daemon::info("test".to_owned(), Vec::new(), Vec::new())
@@ -426,6 +429,38 @@ fn only_the_app_window_reaches_the_core_api() {
     }
 }
 
+/// Journey E02 S4: a node's own window reaches the Core API as the person,
+/// by its label's predicate; a label that only looks like one does not, and
+/// only `main` passes the main-only check (`link_listen`, the registry
+/// follower).
+#[test]
+fn a_journey_window_reaches_the_core_api_but_is_not_main() {
+    let journey =
+        crate::journey_window::journey_label(&keeper_link_api::node_link("tgdrive", "n-journal"));
+    assert!(admit(&journey).is_ok());
+    assert!(is_core_window(&journey));
+    assert!(!is_main_window(&journey));
+    let refused = admit_main(&journey).expect_err("main only");
+    assert_eq!(refused.code, "REFUSED");
+    assert_eq!(refused.reason, "core_window_refused");
+    assert!(admit_main("main").is_ok());
+    for label in [
+        "journey-",
+        "journey-XYZ",
+        "journey-0123456789ABCDEF",
+        "print-journey-0123456789abcdef",
+        "quick-capture-0123456789abcdef",
+        "voice",
+    ] {
+        assert_eq!(
+            admit(label).expect_err(label).reason,
+            "core_window_refused",
+            "{label}"
+        );
+        assert!(admit_main(label).is_err(), "{label}");
+    }
+}
+
 /// E01-REQ-05: a watch from a new document of a webview aborts that
 /// webview's watches from older documents, never its own document's nor
 /// another webview's.
@@ -822,4 +857,141 @@ mod a2ui {
         assert_eq!(read.surface_id, "s1_surface");
         assert!(dir.path().join("a2ui").join("a2ui.db").exists());
     }
+}
+
+/// D2.3 merge (journey E02 S4 security gate): in daemon mode the call
+/// travels over `keeperd`'s pair, and the per-window rule reads the effect
+/// from `keeperd`'s catalogue there — a real `Headless`, a real socket
+/// pair, the shell's `ShellChannel`. A journey window reads the river and
+/// edits a node; it is refused every `decide` (`graph.decide`,
+/// `a2ui.action_emit`), `secret` (`wire.settings`), `present`
+/// (`a2ui.surface_upsert`), every other write, and an operation `keeperd`
+/// does not list (fail closed).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod daemon_mode {
+    #![allow(clippy::unwrap_used)]
+
+    use std::sync::Arc;
+
+    use keeper_daemon::attach::{AttachReport, RelayHost, ShellChannel};
+    use keeper_daemon::manifest::{Hosting, MODULES};
+    use keeper_daemon::state::StateStore;
+    use keeper_daemon::Headless;
+    use keeper_runtime::Relayed;
+    use keeper_runtime_api::{BoxFuture, BoxStream, Effect, ErrorCode, OpError, Reply};
+    use keeper_wire_api::DataLock;
+    use serde_json::Value;
+
+    use super::super::{listed_effect, Transport};
+    use crate::window_gate::admit_effect;
+
+    /// keeper's window, for `keeperd`'s relays: nothing runs here.
+    struct NoWindow;
+
+    impl RelayHost for NoWindow {
+        fn relayed_call(&self, _: Relayed, _: String, _: Value) -> BoxFuture<'static, Reply> {
+            Box::pin(async { Err(OpError::new(ErrorCode::Unavailable, "no_window", "none")) })
+        }
+        fn relayed_watch(&self, _: Relayed, _: String, _: Value) -> BoxStream<'static, Reply> {
+            keeper_runtime_api::stream_error(OpError::new(ErrorCode::Unavailable, "no", "none"))
+        }
+        fn open_window(&self, _: Option<String>) -> BoxFuture<'static, Result<(), ()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_journey_window_in_daemon_mode_reads_and_edits_and_decides_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let lock = Arc::new(DataLock::acquire(dir.path(), "core_ipc test").expect("the lock"));
+        StateStore::open(&lock)
+            .expect("the store")
+            .set_many(&[("daemon.mode", "daemon".to_owned())])
+            .expect("daemon mode");
+        let headless =
+            Headless::start_with(lock, "test-build".into(), Default::default(), None).unwrap();
+        let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+        let report = AttachReport {
+            modules: MODULES
+                .iter()
+                .filter(|(_, hosting)| *hosting == Hosting::Shell)
+                .map(|(id, _)| (*id).to_owned())
+                .collect(),
+            domains: Vec::new(),
+            vaults: Vec::new(),
+            server_url: None,
+            agents: Default::default(),
+        };
+        let digest = keeper_daemon::info(String::new(), Vec::new(), Vec::new()).snapshot_digest;
+        let window: Arc<dyn RelayHost> = Arc::new(NoWindow);
+        let (attached, channel) = tokio::join!(
+            headless.attach_shell(theirs),
+            ShellChannel::connect(ours, &digest, report, window)
+        );
+        attached.expect("keeperd attached the shell");
+        let transport = Transport::Pair(Arc::new(channel.expect("the shell attached")));
+
+        let journey =
+            crate::journey_window::journey_label(&keeper_link_api::node_link("work", "n"));
+        let gate = |id: &'static str, effect: Option<Effect>| admit_effect(&journey, id, effect);
+        let mut seen = Vec::new();
+        for (id, admitted) in [
+            ("graph.river", true),
+            ("graph.view_node", true),
+            ("app.domains", true),
+            ("link.resolve", true),
+            ("graph.edit", true),
+            ("graph.decide", false),
+            ("graph.acknowledge", false),
+            ("files.decide", false),
+            ("wire.settings", false),
+            ("wire.proposals", false),
+            // A decide of the agent surfaces' module, and a real `present`.
+            ("a2ui.action_emit", false),
+            ("a2ui.surface_upsert", false),
+            ("graph.annotate", false),
+            ("files.ls", false),
+            ("graph.no_such_operation", false),
+        ] {
+            let effect = listed_effect(&transport, id)
+                .await
+                .expect("keeperd's catalogue");
+            seen.push((id, effect));
+            match gate(id, effect) {
+                Ok(()) => assert!(admitted, "{id} admitted"),
+                Err(refused) => {
+                    assert!(!admitted, "{id} refused");
+                    assert_eq!(refused.code, "REFUSED", "{id}");
+                    assert_eq!(refused.reason, "core_window_refused", "{id}");
+                }
+            }
+            // keeper's own window dispatches all of them, as the person.
+            assert!(admit_effect("main", id, effect).is_ok(), "{id}");
+        }
+        // The effects were keeperd's: the catalogue over the pair named them.
+        let effect_of = |id: &str| seen.iter().find(|(i, _)| *i == id).and_then(|(_, e)| *e);
+        assert_eq!(effect_of("graph.river"), Some(Effect::Read));
+        assert_eq!(effect_of("graph.decide"), Some(Effect::Decide));
+        assert_eq!(effect_of("wire.settings"), Some(Effect::Secret));
+        assert_eq!(effect_of("graph.edit"), Some(Effect::Write));
+        assert_eq!(effect_of("a2ui.action_emit"), Some(Effect::Decide));
+        assert_eq!(effect_of("a2ui.surface_upsert"), Some(Effect::Present));
+        // A refusal over the pair is logged on the pair's channel, not as embedded.
+        assert_eq!(super::super::channel_of(&transport), "shell");
+        assert_eq!(effect_of("graph.no_such_operation"), None);
+        drop(transport);
+        drop(headless.stop().await);
+    }
+}
+
+/// A call in process is logged on the embedded channel (the pair's is
+/// `daemon_mode`'s).
+#[test]
+fn an_embedded_transport_logs_as_embedded() {
+    assert_eq!(
+        super::channel_of(&super::Transport::Embedded(embedded())),
+        "embedded"
+    );
 }

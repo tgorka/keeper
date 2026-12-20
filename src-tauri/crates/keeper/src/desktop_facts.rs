@@ -33,7 +33,7 @@ pub fn nix_install() -> bool {
 fn lasting_secrets() -> bool {
     #[cfg(target_os = "linux")]
     {
-        crate::linux_secrets::persistent()
+        keeper_daemon::linux_secrets::persistent()
     }
     #[cfg(not(target_os = "linux"))]
     {

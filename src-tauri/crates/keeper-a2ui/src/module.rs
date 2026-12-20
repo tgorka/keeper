@@ -13,6 +13,12 @@
 //! - `state_get`, `state_snapshot` and `action_poll` are reads, and
 //!   `state_watch` a read stream.
 //!
+//! A surface may ask for a slot (RJ/AD-7) only when a module of the
+//! composition declares it: [`Module::start`] keeps the slots its
+//! [`StartContext`] lists, and `surface_upsert` hands them to the store,
+//! which refuses any other `a2ui_slot` (E03-REQ-16). Before start, none is
+//! declared.
+//!
 //! The person (`Caller::Local`) is the store's [`Caller::Person`]; a door
 //! (`Caller::Wire`) is an [`Caller::Agent`], which reaches an existing
 //! surface only with its owner token. Every store call that may write runs
@@ -22,7 +28,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll};
 
 use keeper_a2ui_api::catalogue::{MODULE, OPERATIONS};
@@ -33,7 +39,7 @@ use keeper_a2ui_api::op::{
 use keeper_a2ui_api::{A2uiBatchVm, A2uiPanelKind};
 use keeper_runtime_api::{
     stream_error, Bindings, BoxStream, CallContext, Caller as RuntimeCaller, Contributions, Decide,
-    ErrorCode, Manifest, Module, OpError, PanelKindDecl, Present, Read, Reply,
+    ErrorCode, Manifest, Module, OpError, PanelKindDecl, Present, Read, Reply, StartContext,
 };
 
 use crate::error::{A2uiError, Code};
@@ -70,6 +76,18 @@ pub const FAILED_REASON: &str = "a2ui_store_failed";
 /// The a2ui module, over the one store the composition root opened.
 pub struct A2uiModule {
     source: Source,
+    /// The slots the composition's modules declare, set at start.
+    slots: Slots,
+}
+
+/// The slot ids a started module's composition declares: empty until
+/// [`Module::start`].
+type Slots = Arc<RwLock<Vec<&'static str>>>;
+
+/// The declared slots, read for one call; none when the lock is poisoned,
+/// which refuses every slotted upsert rather than admit one.
+fn declared(slots: &Slots) -> Vec<&'static str> {
+    slots.read().map(|slots| slots.clone()).unwrap_or_default()
 }
 
 /// Where the module finds its store.
@@ -113,6 +131,7 @@ impl A2uiModule {
     pub fn new(store: Arc<Store>) -> Self {
         Self {
             source: Source::Open(store),
+            slots: Slots::default(),
         }
     }
 
@@ -128,6 +147,7 @@ impl A2uiModule {
     pub fn opening(slot: &'static OnceLock<Arc<Store>>) -> Self {
         Self {
             source: Source::Later(slot, None),
+            slots: Slots::default(),
         }
     }
 
@@ -141,6 +161,7 @@ impl A2uiModule {
         match self.source {
             Source::Later(slot, _) => Self {
                 source: Source::Later(slot, Some(failed)),
+                slots: self.slots,
             },
             Source::Open(_) => self,
         }
@@ -202,8 +223,9 @@ fn surface_upsert(
     _: &Present,
     caller: Caller,
     input: SurfaceUpsertInput,
+    declared: &[&str],
 ) -> Result<keeper_a2ui_api::op::SurfaceUpsertOutput, A2uiError> {
-    store.surface_upsert(caller, input)
+    store.surface_upsert_declared(caller, input, declared)
 }
 
 fn surface_delete(
@@ -327,17 +349,31 @@ impl Module for A2uiModule {
         }
     }
 
+    fn start(&self, context: &StartContext) -> Result<(), OpError> {
+        let mut slots = self.slots.write().map_err(|_| {
+            OpError::new(
+                ErrorCode::Internal,
+                INTERNAL_REASON,
+                "the a2ui module's slots are poisoned",
+            )
+        })?;
+        *slots = context.slots().to_vec();
+        Ok(())
+    }
+
     fn bind(&self, bindings: &mut Bindings) {
         let source = self.source.clone();
+        let slots = Arc::clone(&self.slots);
         bindings.present(
             "a2ui.surface_upsert",
             move |context: CallContext<Present>, input: SurfaceUpsertInput| {
                 let store = source.get();
+                let declared = declared(&slots);
                 async move {
                     let store = store?;
                     blocking(move || {
                         let who = caller(context.caller());
-                        surface_upsert(&store, context.witness(), who, input)
+                        surface_upsert(&store, context.witness(), who, input, &declared)
                     })
                     .await
                 }

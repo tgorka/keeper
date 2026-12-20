@@ -64,6 +64,10 @@ pub const BLOB_BYTES: &str = "a2ui_blob_bytes";
 /// `INVALID_ARGUMENT`: a snapshot or delta blob the codec cannot read (no
 /// codec header, or bytes it cannot decode).
 pub const CODEC: &str = "a2ui_codec";
+/// `INVALID_ARGUMENT`: a `slot` no module of the composition declares, or
+/// one outside the `<host module>/<place>/v<n>` grammar (RJ/AD-7).
+pub const SLOT: &str = "a2ui_slot";
+
 /// `RESOURCE_EXHAUSTED`: a definition (with its envelope) or an action's
 /// context nested deeper than `a2uiJsonMaxDepth` containers, which no
 /// replica could carry.
@@ -101,6 +105,7 @@ pub const ALL: &[(&str, &str)] = &[
     (BLOB_BYTES, RESOURCE_EXHAUSTED),
     (CODEC, INVALID_ARGUMENT),
     (JSON_DEPTH, RESOURCE_EXHAUSTED),
+    (SLOT, INVALID_ARGUMENT),
 ];
 
 /// The code `reason` is refused with, when it is one of the module's.

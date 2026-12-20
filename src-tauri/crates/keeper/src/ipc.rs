@@ -517,11 +517,22 @@ static NEXT_SUBSCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
 /// macOS Keychain service name under which all keeper secrets are stored (AD-3).
 /// Apple's keychains and the desktop's only: Android keeps its secrets in
 /// `keeper_core::secret_file`, which has no service name.
-#[cfg(any(desktop, target_os = "ios"))]
+// Linux reads `keeper_daemon::secrets::SERVICE` through the shared rule.
+#[cfg(any(all(desktop, not(target_os = "linux")), target_os = "ios"))]
 pub(crate) const KEYCHAIN_SERVICE: &str = "dev.tgorka.keeper";
 
+/// keeperd reads and writes the same items (story E05 S1).
+#[cfg(all(test, target_os = "macos"))]
+mod keychain_service_tests {
+    #[test]
+    fn the_window_and_keeperd_use_one_keychain_service() {
+        assert_eq!(super::KEYCHAIN_SERVICE, keeper_daemon::secrets::SERVICE);
+    }
+}
+
 /// The desktop's OS secret store, by key: the Mac's Keychain through keyring.
-/// Linux has its own (`linux_secrets`: Secret Service, keyutils fallback).
+/// Linux has its own (`keeper_daemon::linux_secrets`: Secret Service, keyutils
+/// fallback), the rule keeperd reads by too.
 #[cfg(all(desktop, not(target_os = "linux")))]
 mod os_secrets {
     use super::KEYCHAIN_SERVICE;
@@ -553,8 +564,9 @@ mod os_secrets {
         }
     }
 }
+// One rule with keeperd's (story E05 S1): `keeper-daemon`'s.
 #[cfg(target_os = "linux")]
-use crate::linux_secrets as os_secrets;
+use keeper_daemon::linux_secrets as os_secrets;
 
 /// The Tauri app handle used by the desktop `Platform::notify` port to post native
 /// notifications (Story 10.1). Set exactly once in `lib.rs` `setup()` via

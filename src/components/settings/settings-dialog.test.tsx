@@ -102,6 +102,12 @@ vi.mock("@/lib/ipc/client", () => ({
   pushGatewaySet: vi.fn(() => Promise.resolve({ url: null, refusal: null })),
   launchAtLoginGet: vi.fn(() => Promise.resolve(false)),
   launchAtLoginSet: vi.fn(() => Promise.resolve()),
+  // Settings › Background service (E03 S1): not Linux here, so the row is absent
+  // (`background-service-row.test.tsx` covers it).
+  daemonServiceGet: vi.fn(() =>
+    Promise.reject({ code: "unsupported", message: "", accountId: null, retriable: false }),
+  ),
+  daemonServiceSet: vi.fn(() => Promise.resolve()),
   menuBarPresenceGet: vi.fn(() => Promise.resolve(false)),
   menuBarPresenceSet: vi.fn(() => Promise.resolve()),
   undoSendWindow: vi.fn(() => Promise.resolve(10)),

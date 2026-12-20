@@ -17,6 +17,12 @@ import {
   startA2uiSurfaces,
 } from "./a2ui-app";
 import { createMemoryA2uiTransport, type MemoryA2uiTransport } from "./a2ui-memory-transport";
+import {
+  A2UI_HOSTED_SLOTS,
+  isHostedSlot,
+  JOURNEY_FINDER_AGENT_SLOT,
+  JOURNEY_INSPECTOR_AGENT_SLOT,
+} from "./a2ui-slots";
 import type { A2uiTransport } from "./a2ui-transport";
 import { panelsStore, resetPanelsStoreForTest } from "./panels";
 
@@ -110,6 +116,60 @@ describe("the opener (E03-REQ-05, E03-REQ-08)", () => {
     fake.agent.remove(X.surfaceId);
     fake.agent.upsert(X.surfaceId, { components: TEXT });
     expect(shown()).toEqual([FILE, X]);
+  });
+
+  it("opens no panel for a surface in a slot the journey hosts; one for any other (RJ/AD-7)", () => {
+    panels().openPanel(FILE);
+    startA2uiSurfaces();
+    fake.agent.upsert(X.surfaceId, {
+      components: TEXT,
+      catalogId: "keeper:graph/v1",
+      slot: JOURNEY_FINDER_AGENT_SLOT,
+    });
+    fake.agent.upsert("surface_z", {
+      components: TEXT,
+      catalogId: "keeper:graph/v1",
+      slot: JOURNEY_INSPECTOR_AGENT_SLOT,
+    });
+    expect(shown()).toEqual([FILE]);
+    expect(a2uiApp().store.getState().surfaces[X.surfaceId]?.slot).toBe(JOURNEY_FINDER_AGENT_SLOT);
+    // Its definition changes in the slot: still no panel.
+    fake.agent.upsert(X.surfaceId, {
+      components: BADGE,
+      catalogId: "keeper:graph/v1",
+      slot: JOURNEY_FINDER_AGENT_SLOT,
+    });
+    expect(shown()).toEqual([FILE]);
+    // A slot no view of keeper's hosts (another device's module) opens in the strip.
+    fake.agent.upsert(Y.surfaceId, { components: TEXT, slot: "notes/side/v1" });
+    expect(shown()).toEqual([FILE, Y]);
+    // Leaving the slot is a new definition: the surface opens in the strip.
+    fake.agent.upsert(X.surfaceId, { components: BADGE, catalogId: "keeper:graph/v1" });
+    expect(shown()).toEqual([FILE, Y, X]);
+    expect(isHostedSlot(null)).toBe(false);
+    expect(A2UI_HOSTED_SLOTS).toEqual([JOURNEY_FINDER_AGENT_SLOT, JOURNEY_INSPECTOR_AGENT_SLOT]);
+  });
+
+  it("closes the panel of a surface whose slot the journey hosts: restored at the baseline, or moved into it", () => {
+    fake.agent.upsert(X.surfaceId, {
+      components: TEXT,
+      catalogId: "keeper:graph/v1",
+      slot: JOURNEY_FINDER_AGENT_SLOT,
+    });
+    panels().openPanel(FILE);
+    panels().presentPanel(X);
+    expect(shown()).toEqual([FILE, X]);
+    startA2uiSurfaces();
+    expect(shown()).toEqual([FILE]);
+
+    fake.agent.upsert(Y.surfaceId, { components: TEXT });
+    expect(shown()).toEqual([FILE, Y]);
+    fake.agent.upsert(Y.surfaceId, {
+      components: TEXT,
+      catalogId: "keeper:graph/v1",
+      slot: JOURNEY_INSPECTOR_AGENT_SLOT,
+    });
+    expect(shown()).toEqual([FILE]);
   });
 
   it("starts once per document", () => {

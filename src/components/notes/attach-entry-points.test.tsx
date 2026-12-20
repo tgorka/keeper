@@ -47,9 +47,18 @@ const pickFiles = vi.fn<() => Promise<string[] | string | null>>();
 const notesEmbedPaths = vi.fn<(v: string, targets: string[]) => Promise<(string | null)[]>>();
 const notesGallery = vi.fn<(v: string, folder: string, scope?: string) => Promise<NoteGalleryVm>>();
 
-vi.mock("@tauri-apps/plugin-dialog", () => ({
-  open: () => pickFiles(),
-}));
+/**
+ * `notes_attach_pick` (journey E02 S4 security review): Rust opens the native dialog and attaches
+ * what the person chose. Its stand-in here does what Rust does — the dialog (`pickFiles`, a
+ * cancel is `null`), then the attach of exactly those paths (`notesAttachSources`, whose Rust
+ * resolution the command reuses) — so every assertion below about what the picker attaches still
+ * reads the paths the dialog returned.
+ */
+async function attachPick(vaultId: string): Promise<NoteAttachSourceVm[] | null> {
+  const picked = await pickFiles();
+  if (picked === null) return null;
+  return await notesAttachSources(vaultId, Array.isArray(picked) ? picked : [picked]);
+}
 
 /**
  * The mock factory is the minimum the boot path actually reaches, and the
@@ -87,6 +96,7 @@ vi.mock("@/lib/ipc/client", () => ({
   notesClose: vi.fn(async () => {}),
   notesSave: (id: string, text: string, rev: string) => notesSave(id, text, rev),
   notesAttachSources: (v: string, s: string[]) => notesAttachSources(v, s),
+  notesAttachPick: (v: string) => attachPick(v),
   notesAttachTargets: (v: string, q: string, n: string[]) => notesAttachTargets(v, q, n),
   notesBodyRead: (v: string, n: string) => notesBodyRead(v, n),
   notesBodyWrite: (v: string, n: string, text: string, rev: string) =>
@@ -757,22 +767,21 @@ describe("the file picker's answers", () => {
   });
 
   /**
-   * The case the type says cannot happen, which is exactly why it needs a
-   * sentence rather than a fall-through: handing a bare string to
-   * `notesAttachSources` would send Rust a shape it cannot read, and the person
-   * would watch the picker close and nothing happen.
+   * The webview no longer reads the dialog's answer at all: Rust opens it and attaches what it
+   * returns (`notes_attach_pick`), so a picker that broke its contract is Rust's to refuse — the
+   * button names no path and hands none over.
    */
-  it("says so when the picker breaks its own contract, rather than attaching nothing in silence", async () => {
-    pickFiles.mockResolvedValue(ABSOLUTE as unknown as string[]);
+  it("hands Rust no path: the dialog is Rust's", async () => {
+    pickFiles.mockResolvedValue([ABSOLUTE]);
+    notesAttachSources.mockResolvedValue([
+      { name: "photo.png", relPath: "attachments/photo.png", copied: true, refusal: null },
+    ]);
     await mountEditor();
 
     await pickFromComputer();
 
-    expect(await screen.findByRole("status")).toHaveTextContent(
-      "keeper could not read what the file picker returned",
-    );
-    expect(notesAttachSources).not.toHaveBeenCalled();
-    expect(readNoteDocument("v1", "n1").text).toBe(OPENED);
+    await waitFor(() => expect(pickFiles).toHaveBeenCalledTimes(1));
+    expect(notesAttachSources).toHaveBeenCalledWith("v1", [ABSOLUTE]);
   });
 });
 describe("what the picker hands Rust", () => {

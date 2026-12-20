@@ -48,7 +48,8 @@ if [ "${1:-}" = "--spawn" ]; then
   starter="$crates/keeper-daemon/src/start.rs"
   [ -f "$starter" ] || fail "no $starter"
   command -v perl >/dev/null || fail "perl is needed to read calls across lines"
-  names='pre_exec|before_exec|fd_mappings|preserved_fds|CommandFdExt|posix_spawn'
+  # `posix_spawnp?`: a bare `\bposix_spawn\b` misses `posix_spawnp`.
+  names='pre_exec|before_exec|fd_mappings|preserved_fds|CommandFdExt|posix_spawnp?'
   # Anywhere else, any mention at all, comments included.
   others="$(grep -rnE "\b($names)\b" --include='*.rs' "$crates/keeperd" "$crates/keeper-daemon" |
     grep -v "^$starter:" || true)"

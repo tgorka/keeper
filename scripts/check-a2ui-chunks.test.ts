@@ -5,6 +5,7 @@ import {
   blindEntries,
   type ChunkFacts,
   DEFAULT_OPTIONS,
+  GRAPH_CATALOG_MODULE,
   wrapperReached,
 } from "./check-a2ui-chunks";
 
@@ -240,5 +241,54 @@ describe("check:a2ui-chunks' analysis", () => {
       { ...DEFAULT_OPTIONS, marginKb: 0 },
     );
     expect(vacuous.marginWarning).toBeNull();
+  });
+
+  describe("the graph catalog (E03-REQ-14)", () => {
+    for (const module of ["graph-catalog.tsx", "graph-catalog-api.ts"]) {
+      it(`fails on ${module} in an initial chunk, naming entry, chunk and module`, () => {
+        const id = `/repo/src/components/a2ui/${module}`;
+        const chunks = clean().map((item) =>
+          item.fileName === "assets/vendor-x.js"
+            ? { ...item, moduleIds: [...item.moduleIds, id] }
+            : item,
+        );
+        const report = analyseA2uiChunks(chunks);
+        expect(report.ok).toBe(false);
+        expect(report.violations).toEqual([
+          `main › assets/vendor-x.js › ${id}`,
+          `capture › assets/vendor-x.js › ${id}`,
+        ]);
+      });
+    }
+
+    it("passes the graph catalog in the lazy chunk, and reports as before", () => {
+      const chunks = clean().map((item) =>
+        item.fileName === "assets/surface-view-x.js"
+          ? {
+              ...item,
+              moduleIds: [
+                ...item.moduleIds,
+                "/repo/src/components/a2ui/graph-catalog.tsx",
+                "/repo/src/components/a2ui/graph-catalog-api.ts",
+              ],
+            }
+          : item,
+      );
+      const report = analyseA2uiChunks(chunks);
+      expect(report.ok).toBe(true);
+      expect(report.lazyA2uiModules).toBe(3);
+      expect(report.summary).toMatch(/A2UI lazy chunk \d+\.\d KB gzip \/ 120 KB \(OK\)$/);
+    });
+
+    it("names the catalog's modules and nothing else of src/components/a2ui", () => {
+      expect(GRAPH_CATALOG_MODULE.test("/repo/src/components/a2ui/graph-catalog.tsx")).toBe(true);
+      expect(GRAPH_CATALOG_MODULE.test("/repo/src/components/a2ui/graph-catalog-api.ts")).toBe(
+        true,
+      );
+      expect(GRAPH_CATALOG_MODULE.test("/repo/src/components/a2ui/node-ref-context.ts")).toBe(
+        false,
+      );
+      expect(GRAPH_CATALOG_MODULE.test("/repo/src/components/a2ui/lazy-surface.tsx")).toBe(false);
+    });
   });
 });

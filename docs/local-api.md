@@ -106,14 +106,15 @@ On Linux a second launch normally never gets that far: keeper is one per session
 
 ## keeper's background service, `keeperd`
 
-`keeperd [--data-dir <dir>]` (story E02 S2) is keeper's core with no window, on macOS and Linux. Its data directory
+`keeperd [--data-dir <dir>] [--service]` (story E02 S2) is keeper's core with no window, on macOS and Linux. Its data directory
 is the app's unless `--data-dir` names another. It takes `<data dir>/keeper.lock` before it opens any store; held by
 another process (the app, say), it exits `3` naming the holder and opens nothing. It runs only while the device's
-`daemon.mode` is `daemon` (default `embedded`: it exits `3`, "daemon mode is off for this data directory").
-`keeperd` reads it from `wire/state.db`, or, before that store exists, from `keeper.db` read-only, and exits `3` while
-it is `embedded`, creating nothing: no `wire/` and no `state.db`, so the one-time copy waits for the first start in
-daemon mode. In this build it becomes `daemon` only where `keeper.db` or `wire/state.db` already says so (a later rung
-adds the switch, with the service manager's unit).
+`daemon.mode` is `daemon` (default `embedded`: it exits `3`, "daemon mode is off for this data directory"), unless the
+person's service manager started it (`--service`, below). `keeperd` reads it from `wire/state.db`, or, before that store
+exists, from `keeper.db` read-only, and exits `3` while it is `embedded`, creating nothing: no `wire/` and no
+`state.db`, so the one-time copy waits for the first host of the core to hold the lock in daemon mode, or the first
+`keeperd --service` start. Both hosts read the switches from `wire/state.db` after that copy (story E02 S3), so a
+switch changed in keeper's window reaches a `keeperd --service` started later.
 
 - **Its own state**: `<data dir>/wire/state.db` (mode `0600`) holds the socket's switches, `daemon.mode` and the A2UI
   sync keys (`docs/settings-keys.md`), and a mirror of keeper's window's `agents.server_url`. The first host of the
@@ -158,11 +159,17 @@ adds the switch, with the service manager's unit).
   embeds: it says "keeper's background service is not answering." and offers Restart, the service manager's restart,
   never a kill.
 - **Ready and stores**: `RUST_LOG=info keeperd` logs `daemon.ready` (`listener`, `state`, `doors`, `socket`) and
-  `daemon.stores` (the stores it owns: `wire/state.db`, `wire/proposals.jsonl`, `a2ui/a2ui.db`) on stderr.
+`daemon.mode` is `daemon` (default `embedded`: it exits `3`, "daemon mode is off for this data directory"), unless the
+person's service manager started it (`--service`, below). `keeperd` reads it from `wire/state.db`, or, before that store
+exists, from `keeper.db` read-only, and exits `3` while it is `embedded`, creating nothing: no `wire/` and no
+`state.db`, so the one-time copy waits for the first host of the core to hold the lock in daemon mode, or the first
+`keeperd --service` start. Both hosts read the switches from `wire/state.db` after that copy (story E02 S3), so a
+switch changed in keeper's window reaches a `keeperd --service` started later.
 - **Stop**: on SIGTERM or SIGINT it stops accepting, ends every open stream with `end` (`UNAVAILABLE`, `stopping`),
   refuses every new frame `stopping`, lets each call in flight finish within its deadline (a command past it is
-  answered `DEADLINE_EXCEEDED` and runs on), then closes each connection and the window's pair, unlinks the socket,
-  releases the lock and exits `0`.
+  answered `DEADLINE_EXCEEDED` and runs on), then closes each connection and the window's pair, waits up to 10 s for
+  the windows it started to exit (story E03 S1: under the service manager they share its unit, and what outlives
+  keeperd there is killed), unlinks the socket, releases the lock and exits `0`.
 
 ### The shell channel
 
@@ -538,9 +545,11 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   "keeper's window is not open".
 - **Device credential and replicas (E05 S1).** In daemon mode keeperd holds this device's agents-server credential and
   every replica, and keeps them in sync with no window open; keeper's window builds no agents server and opens nothing
-  under `hq/`. keeperd reads the credential from the Secret Service (Linux) or the login keychain (macOS) under
-  keeper's own item, never from the session's keyutils keyring: a credential kept only there leaves the domains
-  closed, with one warning. Since E05 S2 the agents server's settings it reads (its address, the default agent, the
+  under `hq/`. keeperd reads the credential by the window's own rule (Linux: the Secret Service, with a keyutils
+  copy beside it winning a read; macOS: the login keychain) under keeper's own item, so a token either of them
+  rotated is the one the other reads. Only its start check may raise the desktop's unlock prompt, once; every
+  retry and every later read is quiet. A store that does not answer leaves the domains closed, with one warning,
+  and is asked again in the background; a stop during the check ends it at once and nothing opens after. Since E05 S2 the agents server's settings it reads (its address, the default agent, the
   view mode, this device's name, the default-agent chooser put away) live in `wire/state.db`: keeper's window mirrors
   them there from its `keeper.db` while it hosts the core (daemon mode off), and keeperd reads them there alone; keeperd
   never opens `keeper.db` for them after the store's one-time copy, and never writes it. A debug build
@@ -585,6 +594,12 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
     `PR_SET_DUMPABLE 0` and Yama refuse on Linux and the hardened runtime refuses on macOS).
 - **Settings and decisions.** The `wire.*` settings and proposal operations are `secret` and `decide`: no door reaches
   them, and a socket caller is never `Caller::Local`.
+- **Service manager** (story E03 S1). Started by the user's systemd at login, `keeperd` runs with the session's
+  environment; it reads no secret from it, and neither the unit nor the Nix modules write any `wire.*` switch: the
+  socket's catalogue stays off until the person turns it on. `READY=1` and `STOPPING=1` go to the address
+  `$NOTIFY_SOCKET` names, from an unbound datagram socket; nothing new listens. A unit written by keeper's Settings
+  names the `keeperd` beside the running `keeper` by absolute path; a same-uid program can rewrite that file as it can
+  rewrite any of the person's files.
 
 ### The browser door (KD/AD-16, story E04 S1)
 

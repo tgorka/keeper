@@ -16,6 +16,15 @@ import type { A2uiPanelKind } from "@/lib/ipc/gen/A2uiPanelKind";
 /** The catalog id this renderer draws; a surface naming another shows that keeper needs an update. */
 export const A2UI_CATALOG_ID = "keeper:a2ui/v1";
 
+/**
+ * The graph catalog an agent may draw from (RJ/AD-6): v1's primitives plus the reference components
+ * keeper resolves itself. Rust's `keeper_a2ui_api::GRAPH_CATALOG_ID`.
+ */
+export const A2UI_GRAPH_CATALOG_ID = "keeper:graph/v1";
+
+/** Every catalog this keeper draws; Rust also says, per batch, when a digest is not one of its. */
+export const A2UI_KNOWN_CATALOG_IDS: readonly string[] = [A2UI_CATALOG_ID, A2UI_GRAPH_CATALOG_ID];
+
 /** The event of the system action a person's dismissal appends (`keeper-a2ui-api`'s `DISMISSED_EVENT`). */
 export const A2UI_DISMISSED_EVENT = "surface_dismissed";
 

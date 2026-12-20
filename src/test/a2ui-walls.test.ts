@@ -163,7 +163,9 @@ function walled(file: string): boolean {
     (RENDERER.test(file) ||
       /^src\/lib\/stores\/a2ui([^/]*$|\/)/.test(file) ||
       /^src\/hooks\/use-a2ui[^/]*$/.test(file) ||
-      /^src\/lib\/ipc\/a2ui[^/]*$/.test(file)) &&
+      /^src\/lib\/ipc\/a2ui[^/]*$/.test(file) ||
+      // The journey's agent slots host agent surfaces outside the renderer (RJ/AD-7).
+      file === "src/components/graph-journey/agent-slot.tsx") &&
     !/\.test\.(ts|tsx)$/.test(file)
   );
 }
@@ -331,6 +333,16 @@ describe("E03-REQ-22: the A2UI renderer never reaches approvals (INV-3, C2)", ()
         "src/hooks/use-a2ui-surfaces.ts",
         'import { agentSessionApprovalDecide } from "@/lib/ipc/client";',
       ),
+    );
+    expect(violations).toHaveLength(1);
+  });
+
+  it("guards the journey's agent slot host (Neon review)", () => {
+    const host = "src/components/graph-journey/agent-slot.tsx";
+    expect([...tree().keys()].filter(walled)).toContain(host);
+    expect(walled("src/components/graph-journey/agent-slot.test.tsx")).toBe(false);
+    const violations = approvalViolations(
+      mutated(host, 'import { agentSessionApprovalDecide } from "@/lib/ipc/client";'),
     );
     expect(violations).toHaveLength(1);
   });

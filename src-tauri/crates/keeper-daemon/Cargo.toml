@@ -77,10 +77,13 @@ keeper-replica = { path = "../keeper-replica" }
 # A scheduled release slot is this device's local time (keeper-files' probes).
 chrono = { workspace = true }
 
-# keeperd's keychain port (story E05 S1, D-2): the Secret Service only on
-# Linux, never the session's keyutils keyring.
+# keeperd's keychain port and keeper's window's (story E05 S1, D-2 as the
+# security review amended it): one rule over the Secret Service and keyutils.
 [target.'cfg(target_os = "linux")'.dependencies]
 dbus-secret-service = { workspace = true }
+# The one keychain rule of keeper's window and keeperd (`src/linux_secrets.rs`,
+# E05 S1 security review): the Secret Service, and keyutils beside it.
+keyring = { workspace = true, features = ["linux-native"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { workspace = true }

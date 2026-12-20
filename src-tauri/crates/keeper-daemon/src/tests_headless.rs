@@ -434,6 +434,98 @@ async fn embedded_mode_refuses_to_start_and_creates_nothing() {
     drop(headless.stop().await);
 }
 
+/// E03-REQ-02 (story E03 S1): started by the service manager, `embedded`
+/// (the default, and an explicit value) is no refusal: `keeperd` serves,
+/// migrates once as any first start does, and writes no `daemon.mode`.
+#[tokio::test]
+async fn the_service_start_serves_in_embedded_mode_and_writes_no_mode() {
+    let dir = private_dir();
+    keeper_db(dir.path(), &[("wire.enabled", "1")]);
+    let headless = Headless::start_service(lock(dir.path()), "test".into(), None)
+        .expect("the service starts in embedded mode");
+    assert!(headless.socket().exists(), "wire.sock is bound");
+    assert!(headless.store().switched_on());
+    let (settings, meta) = state_rows(dir.path());
+    assert_eq!(meta, vec![MIGRATED.to_owned()]);
+    assert!(
+        !settings.iter().any(|(key, _)| key == "daemon.mode"),
+        "{settings:?}"
+    );
+    drop(headless.stop().await);
+
+    let lock = lock(dir.path());
+    seed(&lock, &[("daemon.mode", "embedded")]);
+    let headless = Headless::start_service(lock, "test".into(), None)
+        .expect("an explicit embedded is no refusal");
+    assert_eq!(
+        headless.store().get("daemon.mode").unwrap().as_deref(),
+        Some("embedded")
+    );
+    drop(headless.stop().await);
+}
+
+/// Neon review MED 5 (story E03 S1), closed by D2.3: after the one-time copy
+/// at the first `keeperd --service` start, a wire switch changed in keeper's
+/// window — the embedded host's Settings (`wire.settings_set` over its local
+/// dispatcher, into `wire/state.db`) — is what the next `keeperd --service`
+/// serves, off and on alike. Nothing reads `keeper.db` for it again.
+#[tokio::test]
+async fn a_switch_changed_in_the_window_reaches_the_next_service_start() {
+    use std::sync::OnceLock;
+
+    use crate::{Core, HostState, Start, StateSlot};
+
+    let dir = private_dir();
+    keeper_db(dir.path(), &[("wire.enabled", "1")]);
+    let headless =
+        Headless::start_service(lock(dir.path()), "test".into(), None).expect("the service starts");
+    assert!(headless.store().switched_on(), "the copy carried it over");
+    drop(headless.stop().await);
+
+    // keeper.db now says the opposite of what the window will set: it must
+    // never be read again.
+    for (in_window, keeper_db_says) in [(false, "1"), (true, "0")] {
+        rusqlite::Connection::open(dir.path().join("keeper.db"))
+            .unwrap()
+            .execute(
+                "UPDATE settings SET value = ?1 WHERE key = 'wire.enabled'",
+                [keeper_db_says],
+            )
+            .unwrap();
+        // keeper's window in embedded mode: the core's host under the lock,
+        // its Settings writing through `wire.settings_set`.
+        {
+            let lock = lock(dir.path());
+            let slot = StateSlot {
+                store: Box::leak(Box::new(OnceLock::new())),
+                host: HostState::Embedded,
+            };
+            let store = Arc::new(StateStore::open(&lock).expect("wire/state.db opens"));
+            assert!(slot.store.set(store).is_ok());
+            let core = Core::start(Start {
+                build: "test-build".to_owned(),
+                reserved_actions: Vec::new(),
+                a2ui: None,
+                state: Some(slot),
+            })
+            .expect("the window's core starts");
+            core.local()
+                .call("wire.settings_set", json!({ "enabled": in_window }))
+                .await
+                .expect("Settings switches the wire");
+            drop(core);
+        }
+        let headless = Headless::start_service(lock(dir.path()), "test".into(), None)
+            .expect("the service starts again");
+        assert_eq!(
+            headless.store().switched_on(),
+            in_window,
+            "keeperd --service serves what the window set, not keeper.db's {keeper_db_says}"
+        );
+        drop(headless.stop().await);
+    }
+}
+
 /// Review LOW 4: an existing `wire/state.db` is narrowed to 0600; a
 /// symbolic link in its place is refused, and its target is untouched.
 #[test]
@@ -1434,6 +1526,23 @@ async fn a_report_and_the_surfaces_switch_are_read_at_every_call() {
         .await
         .expect("drawn in keeperd");
     assert!(drawn["owner_token"].is_string(), "{drawn}");
+    // RJ/AD-7 (Neon review): keeperd's proxy of graph declares the journey's
+    // agent slots, so a surface may ask for one; a fill-only slot (Files'
+    // header) stays refused.
+    let mut slotted = upsert("s1_finder");
+    slotted["slot"] = Value::from(keeper_graph_api::JOURNEY_FINDER_AGENT_SLOT);
+    wire.call("a2ui.surface_upsert", slotted, door(Door::Mcp))
+        .await
+        .expect("a journey slot in daemon mode");
+    let mut fill = upsert("s1_fill");
+    fill["slot"] = Value::from("files/selection-actions/v1");
+    let refused = wire
+        .call("a2ui.surface_upsert", fill, door(Door::Mcp))
+        .await
+        .unwrap_err();
+    // The wire names an `INVALID_ARGUMENT`'s reason as its field.
+    assert_eq!(refused.code, Code::InvalidArgument, "{refused:?}");
+    assert_eq!(refused.field.as_deref(), Some("/a2ui_slot"), "{refused:?}");
     assert!(double
         .seen()
         .iter()

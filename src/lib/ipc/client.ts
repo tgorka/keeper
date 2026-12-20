@@ -21,6 +21,7 @@ import type { Collide } from "./gen/Collide";
 import type { CoreDescriptionVm } from "./gen/CoreDescriptionVm";
 import type { CoreFrame } from "./gen/CoreFrame";
 import type { CorrectionResultVm } from "./gen/CorrectionResultVm";
+import type { DaemonServiceVm } from "./gen/DaemonServiceVm";
 import type { DefaultAgentVm } from "./gen/DefaultAgentVm";
 import type { DeletePlanVm } from "./gen/DeletePlanVm";
 import type { DictionaryTermVm } from "./gen/DictionaryTermVm";
@@ -69,6 +70,7 @@ import type { PushGatewayVm } from "./gen/PushGatewayVm";
 import type { PushOpenVm } from "./gen/PushOpenVm";
 import type { ReadOnlyListingVm } from "./gen/ReadOnlyListingVm";
 import type { ReadOnlyRootVm } from "./gen/ReadOnlyRootVm";
+import type { ReadOnlyTextVm } from "./gen/ReadOnlyTextVm";
 import type { ReleaseCheckVm } from "./gen/ReleaseCheckVm";
 import type { ReleaseMode } from "./gen/ReleaseMode";
 import type { SignInLinkVm } from "./gen/SignInLinkVm";
@@ -516,6 +518,7 @@ export type { ConnectionStatusBatch } from "./gen/ConnectionStatusBatch";
 export type { ConsoleFolderVm } from "./gen/ConsoleFolderVm";
 export type { ConsoleModeVm } from "./gen/ConsoleModeVm";
 export type { CouplingCaveatVm } from "./gen/CouplingCaveatVm";
+export type { DaemonServiceVm } from "./gen/DaemonServiceVm";
 export type { DefaultAgentChoiceVm } from "./gen/DefaultAgentChoiceVm";
 export type { DefaultAgentVm } from "./gen/DefaultAgentVm";
 export type { DemoBatch } from "./gen/DemoBatch";
@@ -708,6 +711,7 @@ export type { ReactionGroupVm } from "./gen/ReactionGroupVm";
 export type { ReadOnlyEntryVm } from "./gen/ReadOnlyEntryVm";
 export type { ReadOnlyListingVm } from "./gen/ReadOnlyListingVm";
 export type { ReadOnlyRootVm } from "./gen/ReadOnlyRootVm";
+export type { ReadOnlyTextVm } from "./gen/ReadOnlyTextVm";
 export type { ReadState } from "./gen/ReadState";
 export type { RecordingApplicationVm } from "./gen/RecordingApplicationVm";
 export type { RecordingCaptureSourcesPatchVm } from "./gen/RecordingCaptureSourcesPatchVm";
@@ -1131,6 +1135,19 @@ export async function linkListen(
   // Armed BEFORE invoking: a link may arrive before the command answers.
   channel.onmessage = onOpened;
   return await invoke<LinkTargetVm | null>("link_listen", { channel });
+}
+
+/** What {@link journeyOpenWindow} did: built the node's window, or showed the one already open. */
+export type JourneyWindowOpened = "opened" | "focused";
+
+/**
+ * Open the node a `keeper://view/journey?focus=<node link>` link focuses in its own keeper window
+ * (journey E02 S4, RJ/AD-8), titled `keeper · <title>`, or show the window already open for it. Rust
+ * resolves the link through `link.resolve` as the person. Rejects with the Core API's
+ * {@link CoreError}: `not_a_journey_link`, `core_window_refused`, or `UNSUPPORTED` on a phone.
+ */
+export async function journeyOpenWindow(link: string, title: string): Promise<JourneyWindowOpened> {
+  return await invoke<JourneyWindowOpened>("journey_open_window", { link, title });
 }
 
 /**
@@ -3532,6 +3549,24 @@ export async function launchAtLoginSet(enabled: boolean): Promise<void> {
 }
 
 /**
+ * Read keeper's background service (story E03 S1, KD/AD-12): whether `keeperd`'s systemd user
+ * unit starts with the session, who sets it on a Nix install (`setBy`), and a sentence to show.
+ * Linux only: rejects `unsupported` elsewhere, and the row is then absent.
+ */
+export async function daemonServiceGet(): Promise<DaemonServiceVm> {
+  return await invoke<DaemonServiceVm>("daemon_service_get");
+}
+
+/**
+ * Switch keeper's background service on (write and enable the unit for the `keeperd` beside this
+ * keeper; it starts at the next login) or off (`disable --now`). Refused on a Nix install, where
+ * `programs.keeper.daemon.enable` is the switch. Resolves with the state after.
+ */
+export async function daemonServiceSet(on: boolean): Promise<DaemonServiceVm> {
+  return await invoke<DaemonServiceVm>("daemon_service_set", { on });
+}
+
+/**
  * Read the menu-bar (tray) presence toggle (Story 10.3, FR-53). Reads the persisted
  * `system.menu_bar_presence` setting; off by default. Rejects with the {@link IpcError}
  * envelope on a registry failure.
@@ -4719,6 +4754,16 @@ export async function filesReadonlyList(
  */
 export async function filesReadonlyGet(domain: string, entryId: string): Promise<void> {
   await invoke<null>("files_readonly_get", { domain, entryId });
+}
+
+/**
+ * The text of one file of a read-only root, from the device cache {@link filesReadonlyGet} filled
+ * (journey E02 S4, the river's leaf viewer). Only keeper's app window and a journey window may ask.
+ * Rejects with the Core API's {@link CoreError}: `not_cached` (retry after a get), `too_large` (over
+ * 2 MiB) or `not_text` (not UTF-8), each with a sentence.
+ */
+export async function filesReadonlyText(domain: string, entryId: string): Promise<ReadOnlyTextVm> {
+  return await invoke<ReadOnlyTextVm>("files_readonly_text", { domain, entryId });
 }
 
 /** Choose an absolute folder on this device for a drive (119.1). */
@@ -5969,6 +6014,16 @@ export async function notesAttachSources(
   sources: string[],
 ): Promise<NoteAttachSourceVm[]> {
   return await invoke<NoteAttachSourceVm[]>("notes_attach_sources", { vaultId, sources });
+}
+
+/**
+ * Attach files from this computer to a note of `vaultId`: Rust opens the native file dialog and
+ * attaches exactly what the person chose in it — this names no path (journey E02 S4 security
+ * review). One {@link NoteAttachSourceVm} per chosen file, refused ones included, as
+ * {@link notesAttachSources} answers; `null` when the dialog was cancelled.
+ */
+export async function notesAttachPick(vaultId: string): Promise<NoteAttachSourceVm[] | null> {
+  return await invoke<NoteAttachSourceVm[] | null>("notes_attach_pick", { vaultId });
 }
 
 /**

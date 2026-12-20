@@ -14,8 +14,9 @@ use keeper_runtime::{
     app_module, AppInfo, LocalDispatcher, Runtime, WireDispatcher, PRESENT_LIMIT,
 };
 use keeper_runtime_api::{
-    BoxStream, DomainRef, Door, EdgeFacts, Effect, ErrorCode, Facts, Listener, Module, OpError,
-    OpenProposals, ProposalMade, RegistryPanelKindVm, Reply, WireHost, WirePolicy, WriteMode,
+    Bindings, BoxStream, Contributions, DomainRef, Door, EdgeFacts, Effect, ErrorCode, Facts,
+    Listener, Manifest, Module, OpError, OpenProposals, ProposalMade, RegistryPanelKindVm, Reply,
+    SlotDecl, WireHost, WirePolicy, WriteMode,
 };
 use serde_json::{json, Value};
 
@@ -562,4 +563,149 @@ async fn an_agents_recreated_surface_continues_above_its_deleted_revision() {
         revisions[0] < revisions[1] && revisions[1] < revisions[2],
         "{revisions:?}"
     );
+}
+
+/// A module that hosts one agent slot, as the graph module hosts the
+/// journey's, and one slot for fills only, as Files hosts its header's;
+/// it serves nothing.
+struct Hosting;
+
+static HOSTING: Contributions = Contributions {
+    slots: &[
+        SlotDecl {
+            id: "hosting/finder-agent/v1",
+            agents: true,
+            order: &[],
+        },
+        SlotDecl {
+            id: "hosting/fill-actions/v1",
+            agents: false,
+            order: &[],
+        },
+    ],
+    ..Contributions::NONE
+};
+
+impl Module for Hosting {
+    fn manifest(&self) -> Manifest {
+        Manifest {
+            id: "hosting",
+            requires: &[],
+            operations: &[],
+            contributions: &HOSTING,
+        }
+    }
+
+    fn bind(&self, _: &mut Bindings) {}
+}
+
+fn slotted(surface_id: &str, slot: &str) -> Value {
+    json!({
+        "surface_id": surface_id,
+        "catalog_id": "keeper:graph/v1",
+        "slot": slot,
+        "components": [
+            {"id": "root", "component": "NodeRef", "node": "keeper://d/tgdrive/node/harbor_walk"},
+        ],
+    })
+}
+
+/// E03-REQ-15, E03-REQ-16: through the runtime, a surface may ask for a
+/// slot a module of the composition declares for agent surfaces and for no
+/// other, a fill-only one included; while no
+/// module declares one, every slotted upsert is refused `a2ui_slot`. The
+/// person's `node_focused` click comes back to the agent's poll, and an
+/// agent still cannot emit an action (INV-3).
+#[tokio::test]
+async fn a_surface_asks_only_for_a_declared_slot() {
+    let dir = tempfile::tempdir().expect("dir");
+    let shared = store(dir.path());
+    let module: Arc<dyn Module> = Arc::new(A2uiModule::new(Arc::clone(&shared)));
+    let (runtime, local) = Runtime::build(info(), vec![app_module(), Arc::new(Hosting), module])
+        .expect("the composition starts");
+    let host = Arc::new(Host::default());
+    host.surfaces.store(true, Ordering::SeqCst);
+    let wire = runtime.wire_dispatcher(host);
+    let created = wire
+        .call(
+            Door::Mcp,
+            "s1",
+            "a2ui.surface_upsert",
+            slotted("finder_help", "hosting/finder-agent/v1"),
+        )
+        .await
+        .expect("a declared slot");
+    let token = created["owner_token"].clone();
+    let nope = wire
+        .call(
+            Door::Mcp,
+            "s2",
+            "a2ui.surface_upsert",
+            slotted("finder_nope", "hosting/nope/v1"),
+        )
+        .await
+        .expect_err("an undeclared slot");
+    assert_eq!(nope.code, ErrorCode::InvalidArgument);
+    assert_eq!(nope.reason, keeper_a2ui_api::reason::SLOT);
+    // A slot for modules' fills is never an agent's (Neon review).
+    let fill = wire
+        .call(
+            Door::Mcp,
+            "s3",
+            "a2ui.surface_upsert",
+            slotted("finder_fill", "hosting/fill-actions/v1"),
+        )
+        .await
+        .expect_err("a fill-only slot");
+    assert_eq!(fill.code, ErrorCode::InvalidArgument);
+    assert_eq!(fill.reason, keeper_a2ui_api::reason::SLOT);
+
+    local
+        .call(
+            "a2ui.action_emit",
+            json!({"surface_id": "finder_help", "action_id": "01J0000000000000000000000A",
+                   "source_component_id": "root", "event": "node_focused",
+                   "context": {"node": "keeper://d/tgdrive/node/harbor_walk"}}),
+        )
+        .await
+        .expect("the person's click");
+    let polled = wire
+        .call(
+            Door::Mcp,
+            "p1",
+            "a2ui.action_poll",
+            json!({"surface_id": "finder_help", "owner_token": token}),
+        )
+        .await
+        .expect("the agent polls");
+    assert_eq!(polled["actions"][0]["event"], json!("node_focused"));
+    assert_eq!(
+        polled["actions"][0]["context"],
+        json!({"node": "keeper://d/tgdrive/node/harbor_walk"})
+    );
+    let forged = wire
+        .call(
+            Door::Mcp,
+            "e1",
+            "a2ui.action_emit",
+            json!({"surface_id": "finder_help", "action_id": "01J0000000000000000000000B",
+                   "source_component_id": "root", "event": "node_focused", "context": {}}),
+        )
+        .await
+        .expect_err("an agent never emits");
+    assert_eq!(forged.code, ErrorCode::NotFound);
+
+    // A composition no module of which declares a slot.
+    let other = tempfile::tempdir().expect("dir");
+    let (_, _, bare) = compose(&store(other.path()), true);
+    let refused = bare
+        .call(
+            Door::Mcp,
+            "s3",
+            "a2ui.surface_upsert",
+            slotted("finder_help", "hosting/finder-agent/v1"),
+        )
+        .await
+        .expect_err("no slot is declared");
+    assert_eq!(refused.reason, keeper_a2ui_api::reason::SLOT);
 }

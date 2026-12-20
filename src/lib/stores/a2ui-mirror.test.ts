@@ -11,6 +11,7 @@ vi.mock("@/lib/failure", () => ({
 import { KEEPER_A2UI_CATALOG_ID } from "@/components/a2ui/catalog-api";
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
+import GRAPH_CATALOG from "../../../syncular/a2ui-catalog-graph-v1.json";
 import CATALOG from "../../../syncular/a2ui-catalog-v1.json";
 import A2UI_LIMITS from "../../../syncular/limits.json";
 import { createMemoryA2uiTransport } from "./a2ui-memory-transport";
@@ -27,6 +28,8 @@ import {
   A2UI_CATALOG_ID,
   A2UI_CHROME_SOURCE,
   A2UI_DISMISSED_EVENT,
+  A2UI_GRAPH_CATALOG_ID,
+  A2UI_KNOWN_CATALOG_IDS,
   type A2uiCalls,
   type A2uiTransport,
 } from "./a2ui-transport";
@@ -1102,5 +1105,48 @@ describe("the opening boundary (E03.1b)", () => {
     fake.transport.subscribe(vi.fn(), late)();
     await flush();
     expect(late).not.toHaveBeenCalled();
+  });
+});
+
+describe("the graph catalog and slots (RJ/AD-6, RJ/AD-7)", () => {
+  const SLOT = "graph/journey-finder-agent/v1";
+
+  it("names the graph catalog file's id among the catalogs this keeper draws", () => {
+    expect(A2UI_GRAPH_CATALOG_ID).toBe(GRAPH_CATALOG.catalogId);
+    expect(A2UI_KNOWN_CATALOG_IDS).toEqual([A2UI_CATALOG_ID, A2UI_GRAPH_CATALOG_ID]);
+  });
+
+  it("draws a keeper:graph/v1 surface and holds a newer keeper:graph/vN undrawn", () => {
+    const { mirror, report } = setup();
+    mirror.receive(create(ID, 1, { catalogId: A2UI_GRAPH_CATALOG_ID }));
+    expect(entryOf(mirror)).toMatchObject({
+      catalogId: A2UI_GRAPH_CATALOG_ID,
+      catalogKnown: true,
+      components: COMPONENTS,
+    });
+    mirror.receive(create("graph_next", 1, { catalogId: "keeper:graph/v2" }));
+    expect(entryOf(mirror, "graph_next")).toMatchObject({ catalogKnown: false, components: [] });
+    mirror.receive({
+      ...create("graph_digest", 1, { catalogId: A2UI_GRAPH_CATALOG_ID }),
+      newerCatalog: true,
+    });
+    expect(entryOf(mirror, "graph_digest")).toMatchObject({ catalogKnown: false });
+    expect(report).toHaveBeenCalled();
+  });
+
+  it("keeps the slot a definition batch says; a /state batch keeps it, a definition without one clears it", () => {
+    const { mirror } = setup();
+    mirror.receive({ ...create(ID, 1, { catalogId: A2UI_GRAPH_CATALOG_ID }), slot: SLOT });
+    expect(entryOf(mirror)?.slot).toBe(SLOT);
+    mirror.receive(patch(ID, 2, "/state/status", "done"));
+    expect(entryOf(mirror)?.slot).toBe(SLOT);
+    mirror.receive({
+      surfaceId: ID,
+      revision: 3,
+      messages: [{ version: "1.0", updateComponents: { surfaceId: ID, components: COMPONENTS } }],
+    });
+    expect(entryOf(mirror)?.slot).toBeNull();
+    mirror.receive({ ...create("plain", 1), slot: undefined });
+    expect(entryOf(mirror, "plain")?.slot).toBeNull();
   });
 });

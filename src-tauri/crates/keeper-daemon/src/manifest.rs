@@ -98,7 +98,16 @@ pub static STORES: &[Store] = &[
         path: "hq",
         owner: Owner::Daemon,
         module: Some("hq"),
-        openers: &["SyncularOpener", "Hq::new"],
+        // The `Hq`, its opener, and a replica opened or named directly
+        // (security review, finding 4).
+        openers: &[
+            "SyncularOpener",
+            "Hq::new",
+            "SyncularReplica::open",
+            "open_pull_only",
+            "databases::replica",
+            "local_replica",
+        ],
         directory: true,
     },
 ];
@@ -182,6 +191,14 @@ pub static EMBEDDED_ONLY: &[Allowance] = &[
         why: "the embedded A2UI store's tests read its sync target from wire/state.db opened \
               under keeper.lock, as the embedded app does; daemon mode never runs them: \
               keeperd/tests/shell_e2e.rs `the_shell_attaches_and_opens_no_daemon_store`",
+    },
+    Allowance {
+        file: "core_ipc_tests.rs",
+        store: "wire/state.db",
+        why: "its daemon-mode test (story J2.4) plays keeperd itself: a real `Headless` under \
+              keeper.lock over a temporary directory, whose state store it seeds; no code path of \
+              keeper's window reaches it: keeperd/tests/shell_e2e.rs \
+              `the_shell_attaches_and_opens_no_daemon_store`",
     },
     Allowance {
         file: "core_ipc_tests.rs",

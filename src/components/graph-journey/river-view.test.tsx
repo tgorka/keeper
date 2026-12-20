@@ -2,11 +2,15 @@
  * The River view against a fake `CoreClient` (journey E02 S2): the plan's I/O matrix — open, travel,
  * page size, rows, pager, edges, Chart, keyboard, marks, error, stale frame — and axe on both
  * layouts (E02-REQ-44). The fake answers `app.domains`, `graph.river` (the fixture drive of
- * `dev/river-fixture.ts`) and `graph.watch`; nothing else reaches the view (INV-18).
+ * `dev/river-fixture.ts`), `graph.view_node` and `graph.watch`; nothing else reaches the view
+ * (INV-18). Journey E02 S4: New window (`Ctrl Enter`, the button), the leaf viewer and the map kept
+ * after it closes, a detached window's start focus, and a journey link opened in keeper's window —
+ * the shell's commands stubbed at the IPC client.
  */
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { desktopJourneyShell } from "@/lib/contributions/journey-shell";
 import {
   type CoreClient,
   type CoreError,
@@ -18,9 +22,26 @@ import type {
   GraphRiverInput,
   GraphRiverOutput,
   GraphWatchOutput,
+  ViewNode,
 } from "@/lib/core/gen/operations";
-import { RIVER_DOMAIN, RIVER_IDS, riverFrame } from "../../../dev/river-fixture";
-import RiverView from "./river-view";
+import { filesReadonlyGet, filesReadonlyText, journeyOpenWindow } from "@/lib/ipc/client";
+import { openedLinkStore } from "@/lib/links/open-link";
+import {
+  RIVER_DOMAIN,
+  RIVER_IDS,
+  riverFrame,
+  riverLeafText,
+  riverViewNode,
+} from "../../../dev/river-fixture";
+import RiverView, { resetFollowedLinksForTest } from "./river-view";
+import type { JourneyShell } from "./shell-port";
+
+vi.mock("@/lib/ipc/client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
+  journeyOpenWindow: vi.fn(),
+  filesReadonlyGet: vi.fn(),
+  filesReadonlyText: vi.fn(),
+}));
 
 interface Fake {
   rivers: GraphRiverInput[];
@@ -58,6 +79,9 @@ function fakeClient(domains: DomainVm[] = [RIVER_DOMAIN]): Fake {
         if (fake.domainsGate !== null) await fake.domainsGate;
         if (fake.domainsFail !== null) throw fake.domainsFail;
         return { domains };
+      }
+      if (operation === "graph.view_node") {
+        return riverViewNode(input as ViewNode);
       }
       if (operation === "graph.river") {
         fake.rivers.push(input as GraphRiverInput);
@@ -119,8 +143,8 @@ const STORAGE_FAILED: CoreError = {
   retryable: true,
 };
 
-async function opened(fake: Fake) {
-  render(<RiverView />);
+async function opened(fake: Fake, shell: JourneyShell | null = desktopJourneyShell) {
+  render(<RiverView shell={shell ?? undefined} />);
   await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
   return fake;
 }
@@ -148,6 +172,8 @@ afterEach(() => {
   window.__KEEPER_JOURNEY_MARKS__ = undefined;
   resetCoreClientForTest();
   vi.restoreAllMocks();
+  openedLinkStore.setState({ latest: null, count: 0, held: null });
+  resetFollowedLinksForTest();
 });
 
 describe("open (E02-REQ-09, E02-REQ-16)", () => {
@@ -943,6 +969,275 @@ describe("axe (E02-REQ-44, OKR-7)", () => {
     fireEvent.click(screen.getByRole("button", { name: "River chart" }));
     await waitFor(() => expect(places("chart").length).toBeGreaterThan(0));
     expect(await axeSerious(view)).toEqual([]);
+  });
+});
+
+const JOURNAL_LINK = `keeper://d/tgdrive/node/${RIVER_IDS.journal}`;
+const journalView = `keeper://view/journey?focus=${encodeURIComponent(JOURNAL_LINK)}`;
+
+describe("new window (E02-REQ-32)", () => {
+  beforeEach(() => {
+    vi.mocked(journeyOpenWindow).mockReset().mockResolvedValue("opened");
+  });
+
+  it("Ctrl Enter on Journal, twice: one invoke per press, the same view link and title", async () => {
+    await opened(fakeClient());
+    await travel(RIVER_IDS.notes);
+    button(RIVER_IDS.journal).focus();
+    fireEvent.keyDown(document.activeElement as Element, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(document.activeElement as Element, { key: "Enter", ctrlKey: true });
+    await waitFor(() => expect(journeyOpenWindow).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(journeyOpenWindow).mock.calls).toEqual([
+      [journalView, "Journal"],
+      [journalView, "Journal"],
+    ]);
+    // A chord never travels the map.
+    expect(stoneOf(RIVER_IDS.notes)?.dataset.place).toBe("river");
+  });
+
+  it("on a row opens the row's own stone, never the leaf (INV-13)", async () => {
+    await opened(fakeClient());
+    await travel(RIVER_IDS.notes);
+    await travel(RIVER_IDS.journal);
+    await travel(RIVER_IDS.y2026);
+    const rows = within(stoneOf(RIVER_IDS.y2026) as HTMLElement).getAllByRole("link");
+    rows[0].focus();
+    fireEvent.keyDown(rows[0], { key: "Enter", metaKey: true });
+    await waitFor(() => expect(journeyOpenWindow).toHaveBeenCalledTimes(1));
+    expect(journeyOpenWindow).toHaveBeenCalledWith(
+      `keeper://view/journey?focus=${encodeURIComponent(`keeper://d/tgdrive/node/${RIVER_IDS.y2026}`)}`,
+      "2026",
+    );
+  });
+
+  it("the New window button opens the selected row's stone, else the current stone", async () => {
+    await opened(fakeClient());
+    await travel(RIVER_IDS.notes);
+    fireEvent.click(screen.getByRole("button", { name: "New window" }));
+    await waitFor(() => expect(journeyOpenWindow).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(journeyOpenWindow).mock.calls[0]?.[1]).toBe("Notes");
+    // The legend names the chord.
+    expect(screen.getByText("Ctrl Enter").closest("span")?.textContent).toBe(
+      "Ctrl EnterNew window",
+    );
+  });
+});
+
+describe("the leaf viewer and the map it leaves (E02-REQ-33, E02-REQ-34)", () => {
+  beforeEach(() => {
+    vi.mocked(filesReadonlyGet).mockReset().mockResolvedValue(undefined);
+    vi.mocked(filesReadonlyText)
+      .mockReset()
+      .mockImplementation(async (_domain, entryId) => ({
+        text: riverLeafText(entryId) ?? "",
+        truncated: false,
+      }));
+  });
+
+  async function atYear(fake: Fake) {
+    await opened(fake);
+    await travel(RIVER_IDS.notes);
+    await travel(RIVER_IDS.journal);
+    await travel(RIVER_IDS.y2026);
+    return within(stoneOf(RIVER_IDS.y2026) as HTMLElement).getAllByRole("link");
+  }
+
+  it("Open is offered for a selected row only, and Enter on the selected row opens it", async () => {
+    const rows = await atYear(fakeClient());
+    const open = screen.getByRole("button", { name: "Open" });
+    expect(open).toBeDisabled();
+    rows[0].focus();
+    fireEvent.keyDown(rows[0], { key: "Enter" });
+    expect(rows[0]).toHaveAttribute("aria-current", "true");
+    expect(open).toBeEnabled();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.keyDown(rows[0], { key: "Enter" });
+    const dialog = await screen.findByRole("dialog", { name: "Harbor walk" });
+    expect(
+      within(within(dialog).getByRole("navigation", { name: "Breadcrumb" }))
+        .getAllByRole("listitem")
+        .map((li) => li.textContent),
+    ).toEqual(["tgdrive", "Notes", "Journal", "2026", "Harbor walk"]);
+  });
+
+  it("closing the viewer keeps the focus, selection, layout and page, and focus returns to the row", async () => {
+    const fake = fakeClient();
+    const rows = await atYear(fake);
+    fireEvent.click(rows[1]);
+    const before = {
+      focus: last(fake.rivers)?.focus,
+      layout: last(fake.rivers)?.layout,
+      page: last(fake.rivers)?.page,
+      asked: fake.rivers.length,
+      crumbs: crumbs(),
+    };
+    fireEvent.click(screen.getByRole("button", { name: "Open" }));
+    const dialog = await screen.findByRole("dialog", { name: "Winter light" });
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(fake.rivers).toHaveLength(before.asked);
+    expect(last(fake.rivers)?.focus).toBe(before.focus);
+    expect(last(fake.rivers)?.layout).toBe(before.layout);
+    expect(last(fake.rivers)?.page).toBe(before.page);
+    expect(crumbs()).toEqual(before.crumbs);
+    const after = within(stoneOf(RIVER_IDS.y2026) as HTMLElement).getAllByRole("link");
+    expect(after[1]).toHaveAttribute("aria-current", "true");
+    expect(stoneOf(RIVER_IDS.y2026)?.dataset.place).toBe("river");
+    await waitFor(() => expect(document.activeElement).toBe(after[1]));
+
+    // While a leaf is open, L and M are the viewer's: neither the light nor Motion behind it moves.
+    fireEvent.click(screen.getByRole("button", { name: "Open" }));
+    const reading = await screen.findByRole("dialog", { name: "Winter light" });
+    const river = screen.getByRole("region", { name: "River" });
+    const lightBefore = river.dataset.light;
+    const motionBefore = river.dataset.motion;
+    fireEvent.keyDown(reading, { key: "l" });
+    fireEvent.keyDown(reading, { key: "M" });
+    expect(river.dataset.light).toBe(lightBefore);
+    expect(river.dataset.motion).toBe(motionBefore);
+    fireEvent.keyDown(reading, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // Back to river does the same.
+    fireEvent.click(screen.getByRole("button", { name: "Open" }));
+    fireEvent.click(await screen.findByRole("button", { name: /Back to river/ }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(fake.rivers).toHaveLength(before.asked);
+    expect(after[1]).toHaveAttribute("aria-current", "true");
+  });
+});
+
+describe("the Web UI's binding (RJ/AD-14)", () => {
+  it("offers no Open and opens no shell window without the shell", async () => {
+    vi.mocked(journeyOpenWindow).mockClear();
+    await opened(fakeClient(), null);
+    await travel(RIVER_IDS.notes);
+    expect(screen.queryByRole("button", { name: "Open" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "New window" })).toBeNull();
+    button(RIVER_IDS.journal).focus();
+    fireEvent.keyDown(document.activeElement as Element, { key: "Enter", ctrlKey: true });
+    expect(journeyOpenWindow).not.toHaveBeenCalled();
+  });
+});
+
+describe("a detached window (E02-REQ-32, INV-14)", () => {
+  it("starts at its focus with the breadcrumb from the root, and says the title", async () => {
+    const fake = fakeClient();
+    const onFocusTitle = vi.fn();
+    render(
+      <RiverView
+        focus={{ domain: "tgdrive", server: RIVER_DOMAIN.server, node: RIVER_IDS.journal }}
+        detached
+        onFocusTitle={onFocusTitle}
+      />,
+    );
+    await waitFor(() => expect(stoneOf(RIVER_IDS.journal)?.dataset.place).toBe("river"));
+    expect(fake.rivers[0]?.focus).toBe(RIVER_IDS.journal);
+    expect(crumbs()).toEqual(["tgdrive", "Notes", "Journal"]);
+    expect(onFocusTitle).toHaveBeenLastCalledWith("Journal");
+  });
+
+  it("says a focus's domain is not on this device, with no Settings link", async () => {
+    const fake = fakeClient();
+    render(<RiverView focus={{ domain: "neuradrive", node: "n-1" }} detached />);
+    expect(await screen.findByText("neuradrive is not on this device.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Settings › Drives" })).toBeNull();
+    expect(fake.rivers).toHaveLength(0);
+    // The breadcrumb and the map's landmark name the domain, never "Reading drives…".
+    expect(crumbs()).toEqual(["neuradrive"]);
+    expect(within(breadcrumb()).getByText("neuradrive")).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("navigation", { name: "River map, neuradrive" })).toBeInTheDocument();
+  });
+
+  it("never follows a link opened in keeper's window", async () => {
+    const fake = fakeClient();
+    render(<RiverView focus={{ domain: "tgdrive", node: RIVER_IDS.journal }} detached />);
+    await waitFor(() => expect(stoneOf(RIVER_IDS.journal)?.dataset.place).toBe("river"));
+    const asked = fake.rivers.length;
+    act(() => {
+      openedLinkStore.getState().keep({
+        kind: "view",
+        view: "journey",
+        focus: { kind: "node", domain: "tgdrive", node: RIVER_IDS.y2026 },
+      });
+    });
+    await act(async () => {});
+    expect(fake.rivers).toHaveLength(asked);
+  });
+});
+
+describe("a journey link opened in keeper's window (D1.3 hand-off)", () => {
+  const to2026 = {
+    kind: "view" as const,
+    view: "journey",
+    focus: {
+      kind: "node" as const,
+      server: RIVER_DOMAIN.server,
+      domain: "tgdrive",
+      node: RIVER_IDS.y2026,
+    },
+  };
+
+  it("travels there, once per opened link", async () => {
+    const fake = await opened(fakeClient());
+    act(() => openedLinkStore.getState().keep(to2026));
+    await waitFor(() => expect(stoneOf(RIVER_IDS.y2026)?.dataset.place).toBe("river"));
+    expect(crumbs()).toEqual(["tgdrive", "Notes", "Journal", "2026"]);
+    const asked = fake.rivers.length;
+    // The same store state again (a re-render, another subscriber) is not a new link.
+    act(() => openedLinkStore.setState({ held: null }));
+    await act(async () => {});
+    expect(fake.rivers).toHaveLength(asked);
+  });
+
+  it("opens at a link that switched to the view before it mounted, and not again on a remount", async () => {
+    openedLinkStore.getState().keep(to2026);
+    const fake = fakeClient();
+    const first = render(<RiverView />);
+    await waitFor(() => expect(stoneOf(RIVER_IDS.y2026)?.dataset.place).toBe("river"));
+    expect(fake.rivers[0]?.focus).toBe(RIVER_IDS.y2026);
+    first.unmount();
+    const again = fakeClient();
+    render(<RiverView />);
+    await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
+    expect(again.rivers[0]?.focus).toBeNull();
+  });
+
+  it("keeps the map walked and says in the error bar that a link's domain is not here", async () => {
+    const fake = await opened(fakeClient());
+    await travel(RIVER_IDS.notes);
+    const asked = fake.rivers.length;
+    act(() =>
+      openedLinkStore.getState().keep({
+        ...to2026,
+        focus: { ...to2026.focus, domain: "neuradrive" },
+      }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent("neuradrive is not on this device.");
+    expect(stoneOf(RIVER_IDS.notes)?.dataset.place).toBe("river");
+    expect(crumbs()).toEqual(["tgdrive", "Notes"]);
+    expect(fake.rivers).toHaveLength(asked);
+    expect(screen.queryByRole("button", { name: "Settings › Drives" })).toBeNull();
+  });
+
+  it("says a link's domain is not here, naming it in the breadcrumb, before any drive is walked", async () => {
+    openedLinkStore
+      .getState()
+      .keep({ ...to2026, focus: { ...to2026.focus, domain: "neuradrive" } });
+    fakeClient();
+    render(<RiverView />);
+    expect(await screen.findByText("neuradrive is not on this device.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Settings › Drives" })).toBeInTheDocument();
+    expect(crumbs()).toEqual(["neuradrive"]);
+    expect(screen.getByRole("navigation", { name: "River map, neuradrive" })).toBeInTheDocument();
+  });
+
+  it("ignores a link to another view", async () => {
+    const fake = await opened(fakeClient());
+    const asked = fake.rivers.length;
+    act(() => openedLinkStore.getState().keep({ kind: "view", view: "graph" }));
+    await act(async () => {});
+    expect(fake.rivers).toHaveLength(asked);
   });
 });
 

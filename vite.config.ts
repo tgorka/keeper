@@ -3,6 +3,7 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 import { a2uiTrim } from "./scripts/vite-a2ui-trim";
+import { journeyCspPlugin } from "./scripts/vite-journey-csp";
 
 const host = process.env.TAURI_DEV_HOST;
 
@@ -41,7 +42,9 @@ export default defineConfig(async () => ({
   // `a2uiTrim` stubs the parts of `@a2ui/web_core` the renderer never calls, in the production
   // build only (OKR-3): `bun run check:a2ui-trim` runs the renderer's suites under the same stubs,
   // and `bun run check:a2ui-chunks` measures what it leaves (see `scripts/vite-a2ui-trim.ts`).
-  plugins: [react(), tailwindcss(), mockShell, a2uiTrim({ apply: "build" })],
+  // `journeyCspPlugin` writes the detached journey window's Content-Security-Policy into the built
+  // `journey.html` only (`scripts/vite-journey-csp.ts`).
+  plugins: [react(), tailwindcss(), mockShell, a2uiTrim({ apply: "build" }), journeyCspPlugin()],
 
   resolve: {
     alias: {
@@ -49,14 +52,16 @@ export default defineConfig(async () => ({
     },
   },
 
-  // Five entry points, not one (AD-60, AD-185). `index.html` is the app;
+  // Six entry points, not one (AD-60, AD-185; journey E02 S4). `index.html` is the app;
   // `capture.html` is the quick-capture panel's own document, loaded by the
   // statically declared `quick-capture` window; `voice.html` is the voice
   // pill's, loaded by the window `voice_window.rs` creates when voice is a
   // real answer. Keeping them separate is what keeps the NFR-27 budget honest:
   // the capture bundle imports neither the editor nor mermaid, so the panel
   // paints without touching either lazy chunk, and the pill imports one
-  // component and one listener.
+  // component and one listener. `journey.html` is a node of the river map in its own window
+  // (`journey_window.rs`): the theme and the River view's lazy wrapper, so its initial chunk holds no
+  // journey module and none of the app's listeners (`check:journey-chunks`).
   build: {
     rollupOptions: {
       input: {
@@ -64,6 +69,7 @@ export default defineConfig(async () => ({
         capture: path.resolve(__dirname, "capture.html"),
         print: path.resolve(__dirname, "print.html"),
         voice: path.resolve(__dirname, "voice.html"),
+        journey: path.resolve(__dirname, "journey.html"),
         study: path.resolve(__dirname, "study.html"),
       },
     },

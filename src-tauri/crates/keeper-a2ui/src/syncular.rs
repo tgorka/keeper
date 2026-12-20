@@ -17,6 +17,13 @@
 //! tombstone over its definition row and the deletion of this device's
 //! state and action rows.
 //! A draft is never a row (INV-5): only definitions and state blobs travel.
+//!
+//! A commit the server refuses (an older keeper-hq refusing a
+//! `keeper:graph/v1` definition with `hq.a2ui.definition`, RJ/AD-6) leaves
+//! the surface on this device: after each sync round the backend reads the
+//! replica's standing refusals of `a2ui_surfaces` commits and logs each
+//! once, its surface id when well formed and its rejection code, never a
+//! payload (E03-REQ-11). The local store is never touched by it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -26,7 +33,7 @@ use keeper_a2ui_api::{
     reason, Arrival, Change, Floors, PeerId, PortError, Receipt, Remote, RemoteCallback,
     SnapshotRow, StateBackend, StoredSurface, SurfaceRow, LIMITS,
 };
-use keeper_ports::{LinkState, ReplicaError, RowOp, Source, Unit};
+use keeper_ports::{LinkState, RefusedCommit, ReplicaError, RowOp, Source, Unit};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
@@ -199,6 +206,91 @@ struct State {
     /// device's own, an undrawn one of a newer catalog, which this device
     /// never validated, above all (review of E03.2, important 2).
     adopted: BTreeSet<String>,
+    /// The refused `a2ui_surfaces` commits already logged: each refusal is
+    /// logged once while it stands, across restarts too (E03-REQ-11).
+    /// `None` until read from `a2ui.db`.
+    refusals_logged: Option<BTreeSet<String>>,
+    /// The definitions the server refused while its refusal stands, as
+    /// `(surface_id, epoch, definition_rev)`: never written again until
+    /// the surface's definition changes, so a refusal is no upload loop.
+    /// `None` until the outcome journal has been read once: unknown is
+    /// never read as "nothing refused" (Neon round 3, finding 1).
+    refused_definitions: Option<BTreeSet<Refused>>,
+    /// The surfaces a catch-up skipped because the journal could not be
+    /// read: caught up by the first pull that reads it (Neon round 3,
+    /// finding 2).
+    catch_up_pending: BTreeSet<String>,
+    /// Whether this outage of the journal was warned about already.
+    journal_outage_warned: bool,
+}
+
+/// Whether `row`'s definition is known refused; unknown is not.
+fn known_refused(refused: Option<&BTreeSet<Refused>>, row: &SurfaceRow) -> bool {
+    refused.is_some_and(|refused| is_refused(refused, row))
+}
+
+/// A refused definition: its surface, epoch and definition revision.
+type Refused = (String, u64, u64);
+
+/// The `(surface_id, epoch, definition_rev)` of each `a2ui_surfaces` row
+/// the commits in `refused` wrote.
+fn refused_definitions(refused: &[RefusedCommit]) -> BTreeSet<Refused> {
+    let table = Table::Surfaces.name();
+    refused
+        .iter()
+        .flat_map(|commit| commit.rows.iter())
+        .filter(|(row_table, _)| row_table == table)
+        .filter_map(|(_, values)| {
+            let surface_id = values.get("surface_id").and_then(Value::as_str)?;
+            let epoch = values.get("epoch").and_then(Value::as_u64)?;
+            let rev = values.get("definition_rev").and_then(Value::as_u64)?;
+            Some((surface_id.to_owned(), epoch, rev))
+        })
+        .collect()
+}
+
+/// Whether `op` writes a row of `table` (an upsert, a patch or a delete).
+fn op_writes_surface(op: &RowOp, table: &str) -> bool {
+    match op {
+        RowOp::Upsert { table: t, .. }
+        | RowOp::Patch { table: t, .. }
+        | RowOp::Delete { table: t, .. } => t == table,
+    }
+}
+
+/// The ids of the standing refused commits in `refused` that wrote an
+/// `a2ui_surfaces` row of `surface_id`.
+fn refused_commits_of(refused: &[RefusedCommit], surface_id: &str) -> Vec<String> {
+    let table = Table::Surfaces.name();
+    refused
+        .iter()
+        .filter(|commit| {
+            commit.rows.iter().any(|(row_table, values)| {
+                row_table == table
+                    && values.get("surface_id").and_then(Value::as_str) == Some(surface_id)
+            })
+        })
+        .map(|commit| commit.commit_id.clone())
+        .collect()
+}
+
+/// Whether `row`'s definition is one the server refused.
+fn is_refused(refused: &BTreeSet<Refused>, row: &SurfaceRow) -> bool {
+    refused.contains(&(row.surface_id.clone(), row.epoch, row.definition_rev))
+}
+
+/// A rejection code fit to log: the server's text only when it is a short
+/// dotted or underscored identifier, never a sentence or a payload.
+fn shown_code(code: &str) -> &str {
+    let well_formed = (1..=64).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if well_formed {
+        code
+    } else {
+        "<invalid>"
+    }
 }
 
 struct Inner {
@@ -585,7 +677,7 @@ impl SyncularBackend {
         for surface_id in revive {
             if let Some(stored) = self.inner.local.surface(&surface_id)? {
                 let origins = self.inner.local.origins(&surface_id)?;
-                self.catch_up(&[(stored, origins)], Some(&surface_id))?;
+                self.catch_up(&[(stored, origins)], Some(&surface_id), false)?;
             }
         }
         Ok(())
@@ -671,6 +763,15 @@ impl SyncularBackend {
                                 let values = self.surface_values(row, now);
                                 let row_id = self.surface_row_id(id);
                                 Self::put(state, now, id, Table::Surfaces, row_id, values);
+                                // A refused definition replaced: the state
+                                // held back while it stood goes with it.
+                                if row.definition.is_some()
+                                    && before.as_ref().is_some_and(|before| {
+                                        known_refused(state.refused_definitions.as_ref(), before)
+                                    })
+                                {
+                                    revive.push(id.to_owned());
+                                }
                             } else if row.definition.is_some() && !state.replicated.contains(id) {
                                 // Held here before the policy let it go.
                                 revive.push(id.to_owned());
@@ -712,6 +813,11 @@ impl SyncularBackend {
                     if origin == Origin::Arrival || !replicable(&row, policy) {
                         continue;
                     }
+                    // A refused definition's state waits for a definition
+                    // the server takes (Neon round 3, finding 4).
+                    if known_refused(state.refused_definitions.as_ref(), &row) {
+                        continue;
+                    }
                     match snapshot {
                         Some(SnapshotRow { bytes, .. }) if too_large(bytes) => {
                             tracing::warn!(
@@ -738,6 +844,9 @@ impl SyncularBackend {
                         continue;
                     };
                     if origin == Origin::Arrival || !replicable(&row, policy) {
+                        continue;
+                    }
+                    if known_refused(state.refused_definitions.as_ref(), &row) {
                         continue;
                     }
                     if too_large(bytes) {
@@ -953,10 +1062,17 @@ impl SyncularBackend {
     /// arrived from a replica is ever written as this device's (Review 2
     /// (Neon), findings 3 and 12). A surface that is not replicable but
     /// whose live document the replica holds is withdrawn.
+    ///
+    /// `retry` is a pull's retry of surfaces an earlier catch-up skipped
+    /// (Neon round 4): it runs beside the store's writes, so each surface's
+    /// row is taken only while this backend still knows it as loaded; one
+    /// deleted meanwhile is dropped, one changed meanwhile is read again by
+    /// the next pull.
     fn catch_up(
         &self,
         stored: &[(StoredSurface, Origins)],
         surface: Option<&str>,
+        retry: bool,
     ) -> Result<(), PortError> {
         let policy = self.policy();
         let surfaces = self.rows(
@@ -1014,21 +1130,60 @@ impl SyncularBackend {
             .filter_map(|row| text(row, "id"))
             .collect();
 
+        // A definition the server refused is not written again (E03-REQ-11);
+        // while the journal cannot be read, no surface's rows are written
+        // here at all, since any of them might be (Neon re-check, finding 1).
+        let refused = self.refused_definitions();
         let now = self.inner.clock.now_ms();
         let mut state = self.state()?;
         let state = &mut *state;
+        match &refused {
+            Some(refused) => {
+                state.refused_definitions = Some(refused.clone());
+                state.journal_outage_warned = false;
+            }
+            None if !state.journal_outage_warned => {
+                state.journal_outage_warned = true;
+                tracing::warn!(
+                    "a2ui: the replica's refusals cannot be read; surfaces catch up once they can"
+                );
+            }
+            None => {}
+        }
         for (surface, origins) in stored {
             let row = &surface.row;
             let id = row.surface_id.as_str();
-            state.known.insert(id.to_owned(), row.clone());
-            state.actions.insert(
-                id.to_owned(),
-                surface
-                    .actions
-                    .iter()
-                    .map(|action| (action.seq, action.action_id.clone()))
-                    .collect(),
-            );
+            if retry {
+                if state.deleted.contains_key(id) || !state.known.contains_key(id) {
+                    // Deleted since it was read: nothing of it goes.
+                    state.catch_up_pending.remove(id);
+                    continue;
+                }
+                let same = state.known.get(id).is_some_and(|known| {
+                    (known.epoch, known.definition_rev, known.revision)
+                        == (row.epoch, row.definition_rev, row.revision)
+                });
+                if !same {
+                    // Changed since it was read: the next pull reads it
+                    // again (it stays pending).
+                    continue;
+                }
+            }
+            // A retry's row and actions were read beside the store's writes:
+            // what this backend holds of them is already live (an action
+            // emitted since moves no key the check above reads), so only a
+            // load takes them from `a2ui.db` (Neon round 5).
+            if !retry {
+                state.known.insert(id.to_owned(), row.clone());
+                state.actions.insert(
+                    id.to_owned(),
+                    surface
+                        .actions
+                        .iter()
+                        .map(|action| (action.seq, action.action_id.clone()))
+                        .collect(),
+                );
+            }
             if row.definition.is_some()
                 && (replicable(row, policy) || replica_live.get(id) == Some(&row.epoch))
             {
@@ -1041,7 +1196,19 @@ impl SyncularBackend {
             } else {
                 state.adopted.remove(id);
             }
+            // Refused (or unknown): neither its definition nor its snapshot
+            // and deltas go again until the definition changes (Neon
+            // re-check, findings 1 and 4). Its replica rows were read above,
+            // so a pending retry of it is done here, whatever comes next.
+            let Some(refused) = &refused else {
+                state.catch_up_pending.insert(id.to_owned());
+                continue;
+            };
+            state.catch_up_pending.remove(id);
             if !replicable(row, policy) {
+                continue;
+            }
+            if is_refused(refused, row) {
                 continue;
             }
             let local_key = definition_key(row);
@@ -1198,10 +1365,27 @@ impl SyncularBackend {
             due
         };
 
+        // A new definition row (or tombstone) of a surface sets aside the
+        // standing refusals of its earlier ones, so a refused surface keeps
+        // at most one refused commit however often it is written (Neon
+        // re-check, finding 2). An unreadable journal supersedes nothing.
+        let standing = self.standing_refusals().unwrap_or_default();
         let mut written = 0;
         let mut outcomes = Vec::with_capacity(due.len());
         for (surface_id, ops) in due {
-            let outcome = self.inner.source.replica.mutate(ops);
+            let writes_definition = ops
+                .iter()
+                .any(|op| op_writes_surface(op, Table::Surfaces.name()));
+            let earlier: Vec<String> = if writes_definition {
+                refused_commits_of(&standing, &surface_id)
+            } else {
+                Vec::new()
+            };
+            let outcome = if earlier.is_empty() {
+                self.inner.source.replica.mutate(ops)
+            } else {
+                self.inner.source.replica.mutate_superseding(ops, earlier)
+            };
             if outcome.is_ok() {
                 written += 1;
             }
@@ -1412,6 +1596,8 @@ impl SyncularBackend {
     /// # Errors
     /// [`PortError::Storage`]: the replica could not be read.
     pub fn pull(&self) -> Result<(), PortError> {
+        let journal_read = self.log_refusals();
+        self.retry_catch_up()?;
         let callback = match self.inner.callback.lock() {
             Ok(callback) => callback.clone(),
             Err(_) => {
@@ -1460,6 +1646,21 @@ impl SyncularBackend {
                             && replicable(&local, policy)
                             && !state.adopted.contains(&held.surface_id)
                         {
+                            let refused = if journal_read {
+                                state.refused_definitions.as_ref()
+                            } else {
+                                None
+                            };
+                            let Some(refused) = refused else {
+                                // Unknown whether ours was refused: neither
+                                // written again nor settled; the next pull
+                                // that reads the journal decides.
+                                continue;
+                            };
+                            if is_refused(refused, &local) {
+                                state.settled.insert(held.key);
+                                continue;
+                            }
                             let values = self.surface_values(&local, now);
                             let row_id = self.surface_row_id(&local.surface_id);
                             Self::put(
@@ -1540,6 +1741,194 @@ impl SyncularBackend {
         self.state()?.settled.extend(settle);
         self.inner.wake.notify_one();
         Ok(())
+    }
+
+    /// Catch up the surfaces a catch-up skipped while the journal could
+    /// not be read, once it can (Neon round 3, finding 2).
+    fn retry_catch_up(&self) -> Result<(), PortError> {
+        let pending: Vec<String> = {
+            let state = self.state()?;
+            if state.refused_definitions.is_none() || state.catch_up_pending.is_empty() {
+                return Ok(());
+            }
+            state.catch_up_pending.iter().cloned().collect()
+        };
+        let mut stored = Vec::with_capacity(pending.len());
+        let mut gone = Vec::new();
+        for surface_id in &pending {
+            match self.inner.local.surface(surface_id)? {
+                Some(surface) => {
+                    let origins = self.inner.local.origins(surface_id)?;
+                    stored.push((surface, origins));
+                }
+                None => gone.push(surface_id),
+            }
+        }
+        if !gone.is_empty() {
+            let mut state = self.state()?;
+            for surface_id in gone {
+                state.catch_up_pending.remove(surface_id);
+            }
+        }
+        // Each surface leaves the pending set only once its replica rows
+        // were read: a failed read keeps it for the next pull (Neon round 4).
+        if !stored.is_empty() {
+            self.catch_up(&stored, None, true)?;
+        }
+        Ok(())
+    }
+
+    /// The standing refusals of commits this device wrote to
+    /// `a2ui_surfaces`, as the replica's outcome journal keeps them; `None`
+    /// when it cannot be read, which a caller never reads as "none": it
+    /// keeps what it knew and writes nothing it might have refused.
+    fn standing_refusals(&self) -> Option<Vec<RefusedCommit>> {
+        match self
+            .inner
+            .source
+            .replica
+            .refused_commits(Table::Surfaces.name())
+        {
+            Ok(refused) => Some(refused),
+            Err(error) => {
+                tracing::debug!(%error, "a2ui: the replica's refusals were not read");
+                None
+            }
+        }
+    }
+
+    /// The definitions the server refused while its refusal stands
+    /// (E03-REQ-11): `(surface_id, epoch, definition_rev)` of each refused
+    /// commit's `a2ui_surfaces` row; `None` when the journal cannot be read.
+    fn refused_definitions(&self) -> Option<BTreeSet<Refused>> {
+        self.standing_refusals()
+            .map(|refused| refused_definitions(&refused))
+    }
+
+    /// Log, once each, the standing refusals of commits this device wrote to
+    /// `a2ui_surfaces` (E03-REQ-11): an older keeper-hq refuses a graph
+    /// definition, and the surface stays here. Only the surface id (when
+    /// well formed) and the rejection code are logged; which refusals were
+    /// logged is kept in `a2ui.db`, so a restart does not log one again,
+    /// and a refusal no longer standing is forgotten. The refused
+    /// definitions are kept too: pull and catch-up never write one again
+    /// until the surface's definition changes. Nothing of the store changes.
+    ///
+    /// Answers whether the journal was read: a pull that could not read it
+    /// neither writes a lower remote's surface again nor settles it, while
+    /// the last known refusals still hold back what they name (Neon round
+    /// 4, finding 3).
+    fn log_refusals(&self) -> bool {
+        let table = Table::Surfaces.name();
+        // A journal that cannot be read changes nothing: neither what is
+        // known refused nor what was logged (Neon re-check, finding 1).
+        let Some(refused) = self.standing_refusals() else {
+            if let Ok(mut state) = self.state() {
+                if !state.journal_outage_warned {
+                    state.journal_outage_warned = true;
+                    tracing::warn!(
+                        "a2ui: the replica's refusals cannot be read; surfaces catch up once they can"
+                    );
+                }
+            }
+            return false;
+        };
+        let Ok(mut state) = self.state() else {
+            return false;
+        };
+        state.refused_definitions = Some(refused_definitions(&refused));
+        state.journal_outage_warned = false;
+        let mut logged = match state.refusals_logged.take() {
+            Some(logged) => logged,
+            None => match self.inner.local.logged_refusals() {
+                Ok(logged) => logged,
+                Err(error) => {
+                    // Unknown: log nothing now rather than everything again.
+                    tracing::debug!(%error, "a2ui: the logged refusals were not read");
+                    return true;
+                }
+            },
+        };
+        let standing: BTreeSet<&str> = refused.iter().map(|c| c.commit_id.as_str()).collect();
+        let gone: Vec<String> = logged
+            .iter()
+            .filter(|id| !standing.contains(id.as_str()))
+            .cloned()
+            .collect();
+        let mut added = Vec::new();
+        for commit in &refused {
+            if logged.contains(&commit.commit_id) {
+                continue;
+            }
+            added.push(commit.commit_id.clone());
+            let surfaces: Vec<&str> = commit
+                .rows
+                .iter()
+                .filter(|(row_table, _)| row_table == table)
+                .filter_map(|(_, values)| values.get("surface_id").and_then(Value::as_str))
+                .collect();
+            if surfaces.is_empty() {
+                tracing::warn!(
+                    code = shown_code(&commit.rejection.code),
+                    "a2ui: the server refused a surface; it stays on this device"
+                );
+            }
+            for surface_id in surfaces {
+                tracing::warn!(
+                    surface = %shown(surface_id),
+                    code = shown_code(&commit.rejection.code),
+                    "a2ui: the server refused a surface; it stays on this device"
+                );
+            }
+        }
+        if !gone.is_empty() || !added.is_empty() {
+            // Only the rows that changed: what stopped standing goes, what
+            // was logged now is added.
+            match self.inner.local.change_logged_refusals(&gone, &added) {
+                Ok(()) => {
+                    for id in &gone {
+                        logged.remove(id);
+                    }
+                    logged.extend(added);
+                }
+                Err(error) => {
+                    // Kept in memory: this process logs it once all the same.
+                    tracing::debug!(%error, "a2ui: the logged refusals were not kept");
+                    for id in &gone {
+                        logged.remove(id);
+                    }
+                    logged.extend(added);
+                }
+            }
+        }
+        state.refusals_logged = Some(logged);
+        true
+    }
+
+    /// Test seam: `surface_id` as `a2ui.db` holds it now, as a pull's retry
+    /// reads it before it takes the state lock.
+    #[cfg(test)]
+    pub(crate) fn stored(&self, surface_id: &str) -> Result<Option<StoredSurface>, PortError> {
+        self.inner.local.surface(surface_id)
+    }
+
+    /// Test seam: the action ids this backend holds of `surface_id`.
+    #[cfg(test)]
+    pub(crate) fn action_ids(&self, surface_id: &str) -> Result<Vec<String>, PortError> {
+        Ok(self
+            .state()?
+            .actions
+            .get(surface_id)
+            .map(|actions| actions.iter().map(|(_, id)| id.clone()).collect())
+            .unwrap_or_default())
+    }
+
+    /// Test seam: a pull's retry of catch-up with `stored` read earlier, as
+    /// when the store wrote the surface between the read and the write.
+    #[cfg(test)]
+    pub(crate) fn retry_with(&self, stored: StoredSurface) -> Result<(), PortError> {
+        let origins = self.inner.local.origins(&stored.row.surface_id)?;
+        self.catch_up(&[(stored, origins)], None, true)
     }
 
     /// Follow the replica until its state stream ends or it is closed: pull
@@ -1668,7 +2057,7 @@ impl StateBackend for SyncularBackend {
                 }
             }
         }
-        self.catch_up(&with_origins, None)?;
+        self.catch_up(&with_origins, None, false)?;
         self.inner.wake.notify_one();
         Ok(stored)
     }

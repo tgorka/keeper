@@ -1,0 +1,34 @@
+# keeper's background service as a systemd user unit (KD/AD-12, story E03 S1).
+# One source: the Linux tarball ships it as lib/systemd/user/keeperd.service,
+# the Nix package points its start line at the store's keeperd, and keeper's
+# Settings switch writes it under ~/.config/systemd/user with the keeperd
+# beside the running keeper. keeperd tells systemd it is ready (READY=1) once
+# it holds the data directory's lock and wire.sock is bound.
+[Unit]
+Description=keeper's background service
+PartOf=graphical-session.target
+After=graphical-session.target dbus.socket
+# Restart=on-failure every 2 s never reaches systemd's default limit (5 starts
+# in 10 s); 5 in a minute stops a keeperd that keeps failing.
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/keeperd --service
+Restart=on-failure
+RestartSec=2
+RestartPreventExitStatus=2 3
+KillMode=mixed
+# keeperd and the window it starts share this unit's session keyring with
+# the service manager's (never a private one): a device token rotated in
+# keyutils by one is the copy the other reads (story E05 S1, security
+# review). A copy the login session's keeper wrote there carries its
+# generation, so it never overrides a newer one keeperd wrote.
+KeyringMode=inherit
+TimeoutStopSec=45
+SyslogIdentifier=keeperd
+
+[Install]
+WantedBy=graphical-session.target

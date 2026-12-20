@@ -486,7 +486,14 @@ pub fn read_keeper_db(
     data_dir: &Path,
     keys: &[&'static str],
 ) -> Result<Vec<(&'static str, String)>, StateError> {
-    let path = data_dir.join(KEEPER_DB);
+    // `NOFOLLOW` refuses a symbolic link anywhere in the name: the
+    // directory's canonical path, as `wire/state.db` is opened (macOS's
+    // `/private`), with the file itself never a link (security review).
+    let dir = match std::fs::canonicalize(data_dir) {
+        Ok(dir) => dir,
+        Err(_) => return Ok(Vec::new()),
+    };
+    let path = dir.join(KEEPER_DB);
     if !path.is_file() {
         return Ok(Vec::new());
     }
@@ -497,7 +504,9 @@ pub fn read_keeper_db(
     };
     let conn = Connection::open_with_flags(
         &path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(sqlite)?;
     // Wait on the app's briefly-held write lock, as keeper-core's own

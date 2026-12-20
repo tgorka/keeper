@@ -2,14 +2,13 @@
 //! credential of the agents server (`agents-server/<server>`) is read, so
 //! `keeperd`'s own `Hq` opens this device's domains with no window.
 //!
-//! - Linux: the freedesktop **Secret Service** only, with the items' own
-//!   attributes as keeper's window stores them (`service` =
-//!   `dev.tgorka.keeper`, `username` = the key, `target` = `default`) and the
-//!   same bound on the desktop's unlock prompt. The window keeps a second
-//!   store, the kernel's keyutils session keyring, for desktops with no Secret
-//!   Service; `keeperd` never reads it (another session's keyring, under a
-//!   user service manager). A credential kept only there reads as "the secret
-//!   store did not answer", and the domains stay closed.
+//! - Linux: keeper's one rule (`crate::linux_secrets`, shared with the
+//!   window since the E05 S1 security review, finding 3): the freedesktop
+//!   **Secret Service**, and the kernel's keyutils session keyring beside it,
+//!   whose copy wins a read. Under a user service manager keeperd's session
+//!   keyring may not be the login session's; a credential only there reads
+//!   as no credential. Reads are quiet ([`Secrets::get`]: a locked item is an
+//!   error, no prompt) except the one start check ([`Secrets::get_prompting`]).
 //! - macOS: `keyring`'s apple-native backend under the same service (owed: not
 //!   run on a Mac by this story).
 //!
@@ -45,7 +44,14 @@ impl std::error::Error for SecretError {}
 
 /// One secret store, by key.
 pub trait Secrets: Send + Sync {
+    /// Read `key` without asking the desktop for anything: a locked item is
+    /// an error, never an unlock prompt (every read but [`Secrets::get_prompting`]).
     fn get(&self, key: &str) -> Result<Option<String>, SecretError>;
+    /// Read `key`, unlocking a locked item (the desktop's prompt, bounded):
+    /// keeperd's one start check, at most once per start (finding 2).
+    fn get_prompting(&self, key: &str) -> Result<Option<String>, SecretError> {
+        self.get(key)
+    }
     fn set(&self, key: &str, value: &str) -> Result<(), SecretError>;
     fn delete(&self, key: &str) -> Result<(), SecretError>;
 }
@@ -77,103 +83,28 @@ fn platform() -> Arc<dyn Secrets> {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    //! The Secret Service over D-Bus, as the window's
-    //! `linux_secrets::SecretServiceStore` keeps it: get, set and delete,
-    //! never its keyutils half.
+    //! The window's own rule (`crate::linux_secrets`): the Secret Service,
+    //! and the keyutils copy beside it that wins a read, so keeperd and the
+    //! window agree on a token either of them rotated (finding 3). Every read
+    //! but the start check's is quiet (finding 2).
 
-    use std::collections::HashMap;
-
-    use dbus_secret_service::{EncryptionType, SecretService as Service};
-
-    use super::{SecretError, Secrets, SERVICE};
-
-    /// How long a call waits on the desktop's unlock prompt (the window's
-    /// `PROMPT_SECONDS`).
-    const PROMPT_SECONDS: u64 = 60;
-
-    /// The label of a login keyring created where none exists.
-    const LOGIN_COLLECTION_LABEL: &str = "Login";
+    use super::{SecretError, Secrets};
+    use crate::linux_secrets;
 
     pub(super) struct SecretService;
 
-    fn connect() -> Result<Service, dbus_secret_service::Error> {
-        Service::connect_with_max_prompt_timeout(EncryptionType::Plain, PROMPT_SECONDS)
-    }
-
-    fn attributes(key: &str) -> HashMap<&str, &str> {
-        HashMap::from([
-            ("service", SERVICE),
-            ("username", key),
-            ("target", "default"),
-        ])
-    }
-
-    fn worded(what: &'static str) -> impl Fn(dbus_secret_service::Error) -> SecretError {
-        move |error| SecretError(format!("could not {what} secret: {error}"))
-    }
-
     impl Secrets for SecretService {
         fn get(&self, key: &str) -> Result<Option<String>, SecretError> {
-            let worded = worded("read");
-            let ss = connect().map_err(&worded)?;
-            let found = ss.search_items(attributes(key)).map_err(&worded)?;
-            let item = if let Some(item) = found.unlocked.first() {
-                item
-            } else if let Some(item) = found.locked.first() {
-                item.unlock().map_err(&worded)?;
-                item
-            } else {
-                return Ok(None);
-            };
-            let bytes = item.get_secret().map_err(&worded)?;
-            String::from_utf8(bytes)
-                .map(Some)
-                .map_err(|_| SecretError("could not read secret: it is not text".to_owned()))
+            linux_secrets::get_quiet(key).map_err(SecretError)
         }
-
+        fn get_prompting(&self, key: &str) -> Result<Option<String>, SecretError> {
+            linux_secrets::get(key).map_err(SecretError)
+        }
         fn set(&self, key: &str, value: &str) -> Result<(), SecretError> {
-            let worded = worded("store");
-            let ss = connect().map_err(&worded)?;
-            let found = ss.search_items(attributes(key)).map_err(&worded)?;
-            if let Some(item) = found.unlocked.first() {
-                return item
-                    .set_secret(value.as_bytes(), "text/plain")
-                    .map_err(&worded);
-            }
-            if let Some(item) = found.locked.first() {
-                item.unlock().map_err(&worded)?;
-                return item
-                    .set_secret(value.as_bytes(), "text/plain")
-                    .map_err(&worded);
-            }
-            let collection = match ss.get_default_collection() {
-                Err(dbus_secret_service::Error::NoResult) => {
-                    ss.create_collection(LOGIN_COLLECTION_LABEL, "default")
-                }
-                other => other,
-            }
-            .map_err(&worded)?;
-            collection.ensure_unlocked().map_err(&worded)?;
-            collection
-                .create_item(
-                    &format!("keeper: {key}"),
-                    attributes(key),
-                    value.as_bytes(),
-                    true,
-                    "text/plain",
-                )
-                .map(drop)
-                .map_err(&worded)
+            linux_secrets::set(key, value).map_err(SecretError)
         }
-
         fn delete(&self, key: &str) -> Result<(), SecretError> {
-            let worded = worded("delete");
-            let ss = connect().map_err(&worded)?;
-            let found = ss.search_items(attributes(key)).map_err(&worded)?;
-            for item in found.unlocked.iter().chain(found.locked.iter()) {
-                item.delete().map_err(&worded)?;
-            }
-            Ok(())
+            linux_secrets::delete(key).map_err(SecretError)
         }
     }
 }

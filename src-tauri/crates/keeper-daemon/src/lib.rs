@@ -53,6 +53,8 @@ mod desktop;
 pub mod drives;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod headless;
+#[cfg(target_os = "linux")]
+pub mod linux_secrets;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod manifest;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -63,6 +65,8 @@ pub mod ports;
 pub mod proxy;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod secrets;
+#[cfg(target_os = "linux")]
+pub mod service;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod settings;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
