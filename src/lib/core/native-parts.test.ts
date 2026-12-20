@@ -134,6 +134,14 @@ describe("createReassembler", () => {
     );
   });
 
+  it("refuses a slice longer than the limit before encoding it", () => {
+    const reassemble = createReassembler();
+    const data = "x".repeat(MAX_LINE_BYTES + 1);
+    expect(() => reassemble({ type: "part", id: 1, index: 0, count: 2, data })).toThrow(
+      /longer than/,
+    );
+  });
+
   it("stays broken after a refusal: a later line is not delivered", () => {
     const reassemble = createReassembler();
     expect(() => reassemble({ type: "part", id: 1, index: 1, count: 2, data: "x" })).toThrow();

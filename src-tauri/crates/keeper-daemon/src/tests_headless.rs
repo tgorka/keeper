@@ -1403,6 +1403,29 @@ async fn the_web_door_reaches_no_agent_surface_whatever_the_frame() {
         .unwrap_err();
     assert_eq!(mismatched.code, Code::InvalidArgument);
     assert_eq!(mismatched.field.as_deref(), Some("/type"));
+
+    // `a2ui.action_emit` is `decide` (a person's click): through Web, with a
+    // call frame and a watch frame alike, it does not exist — the bytes of
+    // an unknown id, so the door's reach never names a walled operation.
+    let unknown = wire
+        .call("a2ui.nope", json!({}), door(Door::Web))
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.code, Code::NotFound);
+    let emitted = wire
+        .call("a2ui.action_emit", json!({}), door(Door::Web))
+        .await
+        .unwrap_err();
+    let mut watched = wire
+        .watch("a2ui.action_emit", json!({}), door(Door::Web))
+        .await;
+    let watched = watched.next().await.expect("an end").unwrap_err();
+    let mut watched_unknown = wire.watch("a2ui.nope", json!({}), door(Door::Web)).await;
+    let watched_unknown = watched_unknown.next().await.expect("an end").unwrap_err();
+    let bytes = |error: &keeper_wire_api::WireError| serde_json::to_string(error).unwrap();
+    assert_eq!(bytes(&emitted), bytes(&unknown), "a call frame");
+    assert_eq!(bytes(&watched), bytes(&watched_unknown), "a watch frame");
+    assert_eq!(bytes(&watched), bytes(&unknown));
     double.hang_up().await;
     drop(headless.stop().await);
 }

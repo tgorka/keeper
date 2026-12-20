@@ -132,6 +132,20 @@ fn sync_user_manifests_for(
     config_dir: &Path,
     nix: bool,
 ) -> io::Result<Vec<PathBuf>> {
+    sync_named(os, on, host_exe, config_dir, nix, &mut || {
+        ulid::Ulid::new().to_string()
+    })
+}
+
+/// [`sync_user_manifests_for`], each temporary file named by `unique`.
+fn sync_named(
+    os: Option<Os>,
+    on: bool,
+    host_exe: &Path,
+    config_dir: &Path,
+    nix: bool,
+    unique: &mut dyn FnMut() -> String,
+) -> io::Result<Vec<PathBuf>> {
     let Some(os) = os else {
         return Ok(Vec::new());
     };
@@ -173,16 +187,30 @@ fn sync_user_manifests_for(
     }
     let mut text = serde_json::to_vec_pretty(&manifest(host_exe)).map_err(io::Error::other)?;
     text.push(b'\n');
+    // Each browser's manifest on its own: one that cannot be written does
+    // not leave the other's stale; every failure is named at the end.
     let mut written = Vec::new();
+    let mut failed = Vec::new();
     for path in paths {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+        let done = match path.parent() {
+            Some(dir) => std::fs::create_dir_all(dir),
+            None => Ok(()),
         }
-        if replace_0644(&path, &text)? {
-            written.push(path);
+        .and_then(|()| replace_0644(&path, &text, unique));
+        match done {
+            Ok(true) => written.push(path),
+            Ok(false) => {}
+            Err(error) => failed.push(format!("{}: {error}", path.display())),
         }
     }
-    Ok(written)
+    if failed.is_empty() {
+        Ok(written)
+    } else {
+        Err(io::Error::other(format!(
+            "browser manifests not written: {}",
+            failed.join("; ")
+        )))
+    }
 }
 
 /// Whether `path` itself is a symbolic link (not followed).
@@ -222,8 +250,17 @@ fn refuse_linked_dirs(base: &Path, path: &Path) -> io::Result<()> {
 /// `path` — a browser reading the manifest sees the old file or the new one,
 /// never an empty or partial one. A symbolic link at `path` is managed
 /// elsewhere and left as it is (`Ok(false)`).
+/// How many temporary names [`replace_0644`] tries before it gives up.
+const TEMP_TRIES: usize = 4;
+
+/// Write `text` to `path` whole or not at all: a 0644 file made beside it
+/// (created exclusively, never through a link, named by `unique` and tried
+/// again under a new name if one is taken), synced, then renamed over
+/// `path` — a browser reading the manifest sees the old file or the new one,
+/// never an empty or partial one. A symbolic link at `path` is managed
+/// elsewhere and left as it is (`Ok(false)`).
 #[cfg(unix)]
-fn replace_0644(path: &Path, text: &[u8]) -> io::Result<bool> {
+fn replace_0644(path: &Path, text: &[u8], unique: &mut dyn FnMut() -> String) -> io::Result<bool> {
     use rustix::fs::{Mode, OFlags};
     use std::io::Write as _;
     let Some(dir) = path.parent() else {
@@ -236,17 +273,17 @@ fn replace_0644(path: &Path, text: &[u8]) -> io::Result<bool> {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.subsec_nanos());
-    let temp = dir.join(format!(".{name}.{}.{nanos}.tmp", std::process::id()));
     let mode = Mode::from_raw_mode(0o644);
-    let fd = rustix::fs::open(
-        &temp,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        mode,
-    )
-    .map_err(io::Error::from)?;
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut tries = 0;
+    let (temp, fd) = loop {
+        let temp = dir.join(format!(".{name}.{}.tmp", unique()));
+        match rustix::fs::open(&temp, flags, mode) {
+            Ok(fd) => break (temp, fd),
+            Err(rustix::io::Errno::EXIST) if tries + 1 < TEMP_TRIES => tries += 1,
+            Err(error) => return Err(io::Error::from(error)),
+        }
+    };
     let written = (|| {
         // The umask may have narrowed it: the manifest is world-readable,
         // as the browser's own directory expects.
@@ -267,7 +304,7 @@ fn replace_0644(path: &Path, text: &[u8]) -> io::Result<bool> {
 }
 
 #[cfg(not(unix))]
-fn replace_0644(path: &Path, text: &[u8]) -> io::Result<bool> {
+fn replace_0644(path: &Path, text: &[u8], _unique: &mut dyn FnMut() -> String) -> io::Result<bool> {
     std::fs::write(path, text).map(|()| true)
 }
 
@@ -477,6 +514,50 @@ mod tests {
             .filter(|name| name.to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn a_taken_temporary_name_is_tried_again_and_a_failing_browser_leaves_the_other_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config");
+        let host = host_in(tmp.path());
+        let [chromium, chrome] = user_manifest_paths_for(Os::Linux, &config);
+        for path in [&chromium, &chrome] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        let taken = |path: &Path, unique: &str| {
+            let dir = path.parent().unwrap();
+            let name = path.file_name().unwrap().to_string_lossy();
+            std::fs::write(dir.join(format!(".{name}.{unique}.tmp")), b"someone's").unwrap();
+        };
+        // One taken name per browser: each is tried again under the next.
+        taken(&chromium, "taken");
+        taken(&chrome, "taken");
+        let mut names = ["taken", "a", "taken", "b"].into_iter().map(str::to_owned);
+        let written = sync_named(Some(Os::Linux), true, &host, &config, false, &mut || {
+            names.next().unwrap()
+        })
+        .unwrap();
+        assert_eq!(written, vec![chromium.clone(), chrome.clone()]);
+        for path in [&chromium, &chrome] {
+            let new: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(new, manifest(&host));
+        }
+
+        // Chromium's every try is taken: it fails, named, and Chrome's is
+        // still written.
+        std::fs::remove_file(&chrome).unwrap();
+        let mut names = std::iter::repeat_n("taken".to_owned(), TEMP_TRIES)
+            .chain(std::iter::once("c".to_owned()));
+        let error = sync_named(Some(Os::Linux), true, &host, &config, false, &mut || {
+            names.next().unwrap()
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains(&chromium.display().to_string()),
+            "{error}"
+        );
+        assert!(chrome.exists(), "the other browser's manifest is written");
     }
 
     #[test]

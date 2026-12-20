@@ -100,6 +100,11 @@ export function createReassembler(): Reassembler {
         `keeper's line ${pending.id}: part ${message.index} came where ${pending.data.length} was due`,
       );
     }
+    // Every UTF-16 unit is at least one UTF-8 byte: a slice longer in units
+    // than the room left is refused before it is encoded.
+    if (message.data.length > MAX_LINE_BYTES - pending.bytes) {
+      return fail(`keeper's line ${pending.id} is longer than ${MAX_LINE_BYTES} bytes`);
+    }
     pending.bytes += encoder.encode(message.data).length;
     if (pending.bytes > MAX_LINE_BYTES) {
       return fail(`keeper's line ${pending.id} is longer than ${MAX_LINE_BYTES} bytes`);
