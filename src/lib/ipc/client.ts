@@ -47,6 +47,7 @@ import type { IpcError } from "./gen/IpcError";
 import type { JobsVm } from "./gen/JobsVm";
 import type { LifecyclePhase } from "./gen/LifecyclePhase";
 import type { LineEditVm } from "./gen/LineEditVm";
+import type { LinkTargetVm } from "./gen/LinkTargetVm";
 import type { LogUploadVm } from "./gen/LogUploadVm";
 import type { MarkerEditReq } from "./gen/MarkerEditReq";
 import type { MediaAdoptionVm } from "./gen/MediaAdoptionVm";
@@ -1115,6 +1116,21 @@ export async function coreCancel(watch: number): Promise<void> {
 /** The live runtime's version, catalogue digest and operations (KD/AD-2). */
 export async function coreDescribe(): Promise<CoreDescriptionVm> {
   return await invoke<CoreDescriptionVm>("core_describe");
+}
+
+/**
+ * Listen for `keeper://d/…` and `keeper://view/…` links the OS opens (KD/AD-8): the shell resolves
+ * each through `link.resolve` and sends its target on this one channel, which replaces any earlier
+ * one (a reload). Only the main window may listen. Answers the target of a link that opened keeper
+ * before anything listened, once, or `null`.
+ */
+export async function linkListen(
+  onOpened: (target: LinkTargetVm) => void,
+): Promise<LinkTargetVm | null> {
+  const channel = new Channel<LinkTargetVm>();
+  // Armed BEFORE invoking: a link may arrive before the command answers.
+  channel.onmessage = onOpened;
+  return await invoke<LinkTargetVm | null>("link_listen", { channel });
 }
 
 /**
