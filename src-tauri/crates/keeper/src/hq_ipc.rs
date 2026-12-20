@@ -40,6 +40,82 @@ pub const PAIR_OFFER_EVENT: &str = "hq-pair-offer";
 /// The process's agents server service, set once by [`init`].
 static HQ: OnceLock<Arc<Hq>> = OnceLock::new();
 
+/// What an Hq-backed feature of keeper's window answers in daemon mode
+/// (story E05 S1, D-1): `keeperd` owns the agents server — the replicas,
+/// their sync and the device credential — and the window builds none, so
+/// a feature not yet re-routed through the Core API refuses with this
+/// sentence.
+pub(crate) const DAEMON_REFUSAL: &str =
+    "Not available while keeper runs as a background service (daemon mode).";
+
+/// Whether this process builds keeper-core's `Hq`: the embedded app does
+/// (under `keeper.lock`); keeper's window attached to `keeperd`
+/// (`is_shell`) never does (INV-1: one owner of `hq/`).
+pub(crate) fn builds_here(is_shell: bool) -> bool {
+    !is_shell
+}
+
+/// Whether this process is keeper's window attached to `keeperd`.
+pub(crate) fn in_daemon_mode() -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        crate::shell_mode::is_shell()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// [`DAEMON_REFUSAL`] as the webview's error: not supported here, not
+/// retriable.
+pub(crate) fn daemon_refusal() -> IpcError {
+    IpcError {
+        code: IpcErrorCode::Unsupported,
+        message: DAEMON_REFUSAL.to_owned(),
+        account_id: None,
+        retriable: false,
+    }
+}
+
+/// The service, or why there is none: [`DAEMON_REFUSAL`] in daemon mode,
+/// else "not started yet" (retriable).
+pub(crate) fn require() -> Result<Arc<Hq>, IpcError> {
+    hq().map(Arc::clone)
+}
+
+/// [`require`]'s refusal as a sentence, for a caller that answers in
+/// words (a protocol handler, an approval card).
+pub(crate) fn unavailable_sentence() -> &'static str {
+    if in_daemon_mode() {
+        DAEMON_REFUSAL
+    } else {
+        "the agents server is not started yet"
+    }
+}
+
+/// [`unavailable_sentence`] as a view shows it, capitalised (the Graph
+/// view, macOS only).
+#[cfg(target_os = "macos")]
+pub(crate) fn unavailable_sentence_shown() -> &'static str {
+    if in_daemon_mode() {
+        DAEMON_REFUSAL
+    } else {
+        "The agents server is not started yet."
+    }
+}
+
+/// What a byte scheme over the agents server answers with none here:
+/// `503` with [`DAEMON_REFUSAL`] in daemon mode, else `404` (the webview's
+/// retry affordance, as before).
+pub(crate) fn protocol_refusal() -> tauri::http::Response<Vec<u8>> {
+    if in_daemon_mode() {
+        crate::media_protocol::unavailable(DAEMON_REFUSAL)
+    } else {
+        crate::media_protocol::not_found()
+    }
+}
+
 /// Whether the service's start has finished (its replicas opened, or the
 /// start failed): until then a Core API call waiting for keeper's first
 /// binding to this device's domains keeps waiting (`keeper_daemon::Shell::hq_ready`).
@@ -102,9 +178,22 @@ static PUSH_TARGET: Mutex<Option<Option<PushTarget>>> = Mutex::new(None);
 
 /// Build the service and open what this device holds. Called from setup
 /// after the settings layers are installed, so `agents.server_url` is read
-/// through them.
+/// through them. keeper's window in daemon mode builds nothing
+/// ([`builds_here`]): `keeperd` holds the agents server; the start is marked
+/// finished at once, so nothing waits for one.
 pub fn init(app: &tauri::App) {
+    if !builds_here(in_daemon_mode()) {
+        init_shell();
+        return;
+    }
     ensure(app.handle());
+}
+
+/// keeper's window in daemon mode: no agents server is built here; its
+/// start is marked finished, so nothing waits for one.
+pub fn init_shell() {
+    tracing::info!("keeper's background service holds the agents server; the window builds none");
+    STARTED.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// The service, built and started now if it is not yet: setup's, or — on
@@ -240,7 +329,7 @@ pub fn stores() -> Vec<String> {
 /// it and keeps it; the window opens Settings, where the person confirms.
 pub fn link_arrived(app: &tauri::AppHandle, link: &str) {
     let Some(hq) = HQ.get() else {
-        tracing::warn!("a pairing link arrived before the agents server started");
+        tracing::warn!("a pairing link was not taken: {}", unavailable_sentence());
         return;
     };
     if let Err(error) = hq.offer_link(link) {
@@ -255,6 +344,9 @@ pub fn link_arrived(app: &tauri::AppHandle, link: &str) {
 }
 
 fn hq() -> Result<&'static Arc<Hq>, IpcError> {
+    if in_daemon_mode() {
+        return Err(daemon_refusal());
+    }
     HQ.get().ok_or_else(|| IpcError {
         code: IpcErrorCode::Internal,
         message: "the agents server is not started yet".to_owned(),
@@ -1375,6 +1467,37 @@ pub(crate) async fn spoken_heard(
 mod tests {
     use super::*;
     use keeper_core::hq::attachments::{too_large, ATTACHMENT_MAX_BYTES};
+
+    /// Story E05 S1 (D-1): the embedded app builds the `Hq`; keeper's
+    /// window attached to keeperd never does.
+    #[test]
+    fn only_the_embedded_app_builds_the_agents_server() {
+        assert!(builds_here(false));
+        assert!(!builds_here(true));
+    }
+
+    /// Story E05 S1 (D-1, E05-REQ-04): in daemon mode every Hq-backed
+    /// command answers one sentence, not supported and not retriable, and
+    /// no `Hq` exists in the window.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn in_daemon_mode_an_hq_backed_command_answers_the_refusal() {
+        crate::shell_mode::act_as_shell_for_test();
+        let Err(refused) = require() else {
+            panic!("no agents server in the window");
+        };
+        assert_eq!(refused.message, DAEMON_REFUSAL);
+        assert_eq!(refused.code, IpcErrorCode::Unsupported);
+        assert!(!refused.retriable);
+        assert_eq!(unavailable_sentence(), DAEMON_REFUSAL);
+        assert!(service().is_none());
+        let refused = hq_pair_offer_dismiss().expect_err("refused");
+        assert_eq!(refused.message, DAEMON_REFUSAL);
+        // A rename of this device (Settings › This device's name) says the
+        // same, never "not started".
+        let renamed = crate::account_ipc::refuse_in_daemon_mode(None).expect_err("refused");
+        assert_eq!(renamed.message, DAEMON_REFUSAL);
+    }
 
     fn headers(pairs: &[(&'static str, &str)]) -> tauri::http::HeaderMap {
         let mut headers = tauri::http::HeaderMap::new();

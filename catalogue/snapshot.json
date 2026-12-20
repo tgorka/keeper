@@ -14563,6 +14563,31 @@
             ],
             "type": "string"
           },
+          "HeldDomain": {
+            "additionalProperties": false,
+            "description": "One domain the core's host holds (`SettingsAnswer::held`).",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "eligible": {
+                "default": null,
+                "description": "Why it may not join the reach list now; `None` when it may.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          },
           "HostState": {
             "description": "Which process hosts keeper's core now (KD/AD-1): keeper's background\nservice, the app itself, or the app because the background service did\nnot answer and nothing held the data directory (E02-REQ-19).",
             "enum": [
@@ -14617,6 +14642,14 @@
           "enabled": {
             "description": "The local socket serves the catalogue.",
             "type": "boolean"
+          },
+          "held": {
+            "default": [],
+            "description": "The domains the core's host holds now, each with why it may not be\nlisted (`None`: it may), as keeperd's own replicas answer (E05 S1).\nEmpty from the embedded host, whose window reads its own.",
+            "items": {
+              "$ref": "#/$defs/HeldDomain"
+            },
+            "type": "array"
           },
           "host": {
             "$ref": "#/$defs/HostState",
@@ -14805,6 +14838,31 @@
             ],
             "type": "string"
           },
+          "HeldDomain": {
+            "additionalProperties": false,
+            "description": "One domain the core's host holds (`SettingsAnswer::held`).",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "eligible": {
+                "default": null,
+                "description": "Why it may not join the reach list now; `None` when it may.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          },
           "HostState": {
             "description": "Which process hosts keeper's core now (KD/AD-1): keeper's background\nservice, the app itself, or the app because the background service did\nnot answer and nothing held the data directory (E02-REQ-19).",
             "enum": [
@@ -14859,6 +14917,14 @@
           "enabled": {
             "description": "The local socket serves the catalogue.",
             "type": "boolean"
+          },
+          "held": {
+            "default": [],
+            "description": "The domains the core's host holds now, each with why it may not be\nlisted (`None`: it may), as keeperd's own replicas answer (E05 S1).\nEmpty from the embedded host, whose window reads its own.",
+            "items": {
+              "$ref": "#/$defs/HeldDomain"
+            },
+            "type": "array"
           },
           "host": {
             "$ref": "#/$defs/HostState",

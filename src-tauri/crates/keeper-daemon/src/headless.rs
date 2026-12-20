@@ -13,16 +13,25 @@
 //! An `open_window` frame with no shell attached starts keeper's window
 //! ([`ShellStarter`]) with one end of a socket pair, the only channel whose
 //! frames are the person's ([`crate::pair`]).
+//!
+//! Story E05 S1 (D-1): it owns keeper-core's `Hq` too
+//! ([`crate::daemon_hq::DaemonHq`]): this device's replicas, their Syncular
+//! links and the device credential. The modules bound over it (`graph`,
+//! `files`, `jobs`, `accounts`, `sessions`, `agents`, `hq`, `link`) live in
+//! an inner [`Core`] that rebinds whenever the `Hq`'s domains change, and
+//! the fixed outer runtime reaches them through [`crate::bound::DaemonBound`]
+//! after its own dispatcher's steps. `notes` alone stays the window's.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use keeper_daemon_api::{DaemonMode, HostState};
-use keeper_graph::wire_host::{read_record, record_proposal};
-use keeper_runtime::{system_now_ms, LocalDispatcher, Runtime, StartError, WireDispatcher};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use keeper_daemon_api::{DaemonMode, HeldDomain, HostState};
+use keeper_runtime::{LocalDispatcher, Runtime, StartError, WireDispatcher};
 use keeper_runtime_api::{
-    BoxFuture, Contributions, DomainRef, EdgeFacts, Facts, Module, OpError, OpenProposals,
+    BoxFuture, Contributions, DomainRef, Facts, Listener, Module, OpError, OpenProposals,
     OperationSpec, ProposalMade, Reply, WireHost, WirePolicy,
 };
 use keeper_wire::{Dispatch, Hooks, Launcher, Limits, ServeError, Server};
@@ -30,13 +39,16 @@ use keeper_wire_api::DataLock;
 use tokio::net::UnixStream;
 use tokio::sync::watch;
 
+use crate::bound::DaemonBound;
+use crate::daemon_hq::DaemonHq;
 use crate::manifest::{Hosting, Owner, MODULES, STORES};
 use crate::pair::{attach_pair, LocalChannel};
+use crate::ports::DaemonPorts;
 use crate::proxy::ShellHosted;
-use crate::settings::{Manifests, StateSource, WireModule, LEDGER};
+use crate::settings::{HostView, Manifests, StateSource, WireModule};
 use crate::shell::{window_cooling_down, window_unstarted, AttachError, ShellLink};
 use crate::state::{StateError, StateStore};
-use crate::store;
+use crate::{store, A2uiSlot, Core, Start, StateSlot};
 
 /// The doors `keeperd` serves while the wire is on.
 pub const DOORS: &str = "cli,mcp";
@@ -84,18 +96,10 @@ pub fn catalogue(module: &str) -> Option<&'static [OperationSpec]> {
     })
 }
 
-/// What `graph` contributes through `keeperd`'s proxy: the journey's
-/// agent slots (RJ/AD-7), so `keeperd`'s a2ui store takes a surface that
-/// asks for one. Its views stay the shell's until `keeperd` owns graph
-/// (D5.1).
-static GRAPH_AGENT_SLOTS: Contributions = Contributions {
-    slots: keeper_graph_api::AGENT_SLOTS,
-    ..Contributions::NONE
-};
-
-/// A shell-hosted module's contributions to the interface, as its own
-/// module declares them: `files` declares the slot `app` fills, `graph` the
-/// journey's agent slots; the other modules add nothing.
+/// A proxied module's contributions to the interface, as its own module
+/// declares them: `files` declares the slot `app` fills, `graph` its views
+/// and the journey's agent slots (`keeper_graph_api::AGENT_SLOTS`, story
+/// J3.1); the other modules add nothing.
 fn contributions(module: &str) -> &'static Contributions {
     match module {
         "files" => {
@@ -103,7 +107,15 @@ fn contributions(module: &str) -> &'static Contributions {
                 .manifest()
                 .contributions
         }
-        "graph" => &GRAPH_AGENT_SLOTS,
+        // keeperd hosts the graph (story E05 S1): its own declarations (the
+        // River view, the agent slots its views offer) are keeperd's
+        // registry's, so `a2ui` admits a surface into them in daemon mode.
+        "graph" => {
+            crate::graph_parts("", PathBuf::new(), Vec::new())
+                .1
+                .manifest()
+                .contributions
+        }
         _ => &Contributions::NONE,
     }
 }
@@ -137,44 +149,41 @@ impl std::fmt::Display for HeadlessError {
 
 impl std::error::Error for HeadlessError {}
 
-struct NoFacts;
-
-impl Facts for NoFacts {
-    fn node_kind(&self, _: &str) -> Option<String> {
-        None
-    }
-    fn edge(&self, _: &str) -> Option<EdgeFacts> {
-        None
-    }
-}
-
 /// `keeperd`'s answers to the wire rule (MA/AD-5): the policy from
-/// `wire/state.db` at every call; the domains, their eligibility and the
-/// person from the attached shell's report (none while detached); no replica
-/// facts (it holds no replica until E05); the ticked vaults the shell holds.
+/// `wire/state.db` at every call (`Listener::Daemon`); the domains, their
+/// eligibility, the person in each, a replica's facts and the proposals
+/// open from the inner core's live binding over keeperd's own `Hq` (story
+/// E05 S1; none before it binds, or with no `Hq`); the ticked vaults keeper's
+/// window holds, from its report.
 pub struct DaemonHost {
     store: Arc<StateStore>,
     link: ShellLink,
-    data_dir: PathBuf,
+    inner: Arc<Core>,
 }
 
 impl DaemonHost {
     #[must_use]
-    pub fn new(store: Arc<StateStore>, link: ShellLink, data_dir: PathBuf) -> Self {
-        Self {
-            store,
-            link,
-            data_dir,
-        }
+    pub fn new(store: Arc<StateStore>, link: ShellLink, inner: Arc<Core>) -> Self {
+        Self { store, link, inner }
     }
 
-    fn reported(&self, domain: &DomainRef) -> Option<crate::shell::ReportedDomain> {
-        self.link.report().and_then(|report| {
-            report
-                .domains
-                .into_iter()
-                .find(|d| d.server == domain.server && d.domain == domain.domain)
-        })
+    fn live(&self) -> Arc<dyn WireHost> {
+        self.inner.live_host()
+    }
+}
+
+/// A domain's facts as the live binding answers them.
+struct BoundFacts {
+    host: Arc<dyn WireHost>,
+    domain: DomainRef,
+}
+
+impl Facts for BoundFacts {
+    fn node_kind(&self, id: &str) -> Option<String> {
+        self.host.facts(&self.domain).node_kind(id)
+    }
+    fn edge(&self, id: &str) -> Option<keeper_runtime_api::EdgeFacts> {
+        self.host.facts(&self.domain).edge(id)
     }
 }
 
@@ -184,53 +193,36 @@ impl WireHost for DaemonHost {
     }
 
     fn held(&self) -> Vec<DomainRef> {
-        self.link.report().map_or_else(Vec::new, |report| {
-            report
-                .domains
-                .into_iter()
-                .map(|d| DomainRef::new(d.server, d.domain))
-                .collect()
-        })
+        self.live().held()
     }
 
     fn eligible(&self, domain: &DomainRef) -> Result<(), String> {
-        match self.reported(domain) {
-            Some(reported) => reported.eligible.map_or(Ok(()), Err),
-            None => Err("keeper's window is not open".to_owned()),
-        }
+        self.live().eligible(domain)
     }
 
-    fn facts(&self, _: &DomainRef) -> Box<dyn Facts + Send + '_> {
-        Box::new(NoFacts)
+    fn facts(&self, domain: &DomainRef) -> Box<dyn Facts + Send + '_> {
+        Box::new(BoundFacts {
+            host: self.live(),
+            domain: domain.clone(),
+        })
     }
 
     fn actor(&self, domain: &DomainRef) -> Option<String> {
-        self.reported(domain).and_then(|d| d.actor)
+        self.live().actor(domain)
     }
 
     fn now_ms(&self) -> u64 {
-        system_now_ms()
+        self.live().now_ms()
     }
 
-    /// Decision (f): with no replica to read a proposal's status, every
-    /// unexpired record counts as open; proposals carry an expiry, so the
-    /// count is bounded.
     fn open_proposals(&self, now_ms: u64) -> OpenProposals {
-        store::opened(LEDGER);
-        let mut open = OpenProposals::default();
-        for record in read_record(&self.data_dir) {
-            if record.expires_at_ms.is_some_and(|at| now_ms >= at) {
-                continue;
-            }
-            open.count += 1;
-            open.bytes = open.bytes.saturating_add(record.bytes);
-        }
-        open
+        store::opened(crate::settings::LEDGER);
+        self.live().open_proposals(now_ms)
     }
 
     fn proposed(&self, made: &ProposalMade<'_>) -> Result<(), OpError> {
-        store::opened(LEDGER);
-        record_proposal(&self.data_dir, made)
+        store::opened(crate::settings::LEDGER);
+        self.live().proposed(made)
     }
 
     fn vaults(&self) -> Vec<String> {
@@ -473,37 +465,266 @@ fn spawn(starter: &ShellStarter, windows: &Windows) -> std::io::Result<UnixStrea
 }
 
 /// The modules `keeperd` composes, in order: `app`, `wire`, `a2ui` over
-/// its own store, then one proxy per shell-hosted module of the manifest.
+/// its own store's slot, then, for each other module of the manifest, a
+/// [`DaemonBound`] over `inner` (daemon-hosted) or a proxy to keeper's
+/// window (shell-hosted).
 fn modules(
     store: &Arc<StateStore>,
-    a2ui: &Arc<keeper_a2ui::Store>,
+    a2ui: A2uiSlot,
     link: &ShellLink,
+    inner: &Arc<Core>,
     local: &Arc<OnceLock<LocalDispatcher>>,
     manifests: Option<Manifests>,
+    view: HostView,
 ) -> Result<Vec<Arc<dyn Module>>, HeadlessError> {
     let mut modules: Vec<Arc<dyn Module>> = vec![
         keeper_runtime::app_module(),
-        Arc::new(WireModule::new(
-            StateSource::Open(Arc::clone(store)),
-            HostState::Daemon,
-            Arc::clone(local),
-            manifests,
-        )),
-        Arc::new(keeper_a2ui::A2uiModule::new(Arc::clone(a2ui))),
+        Arc::new(
+            WireModule::new(
+                StateSource::Open(Arc::clone(store)),
+                HostState::Daemon,
+                Arc::clone(local),
+                manifests,
+            )
+            .with_view(view),
+        ),
+        crate::desktop::a2ui_module(a2ui),
     ];
     for (module, hosting) in MODULES {
-        if *hosting != Hosting::Shell {
-            continue;
+        match hosting {
+            Hosting::Daemon => {
+                // `app`, `wire` and `a2ui` are keeperd's own, above.
+                let Some(operations) = catalogue(module) else {
+                    continue;
+                };
+                modules.push(Arc::new(DaemonBound::new(
+                    module,
+                    operations,
+                    contributions(module),
+                    Arc::clone(inner),
+                )));
+            }
+            Hosting::Shell => {
+                let operations = catalogue(module).ok_or(HeadlessError::NoCatalogue(module))?;
+                modules.push(Arc::new(ShellHosted::new(
+                    module,
+                    operations,
+                    contributions(module),
+                    link.clone(),
+                )));
+            }
         }
-        let operations = catalogue(module).ok_or(HeadlessError::NoCatalogue(module))?;
-        modules.push(Arc::new(ShellHosted::new(
-            module,
-            operations,
-            contributions(module),
-            link.clone(),
-        )));
     }
     Ok(modules)
+}
+
+/// The held domains as Settings lists them, from the inner core's live
+/// binding: each with why it may not join the reach list now.
+fn held_domains(inner: &Core) -> Vec<HeldDomain> {
+    let host = inner.live_host();
+    host.held()
+        .into_iter()
+        .map(|d| HeldDomain {
+            eligible: host.eligible(&d).err(),
+            server: d.server,
+            domain: d.domain,
+        })
+        .collect()
+}
+
+/// Each held domain's stores under the data directory: its replica and its
+/// jobs queue (E05-REQ-03, E05-REQ-08).
+fn domain_stores(data_dir: &Path, hq: &keeper_core::hq::Hq) -> Vec<String> {
+    let Some(server) = hq.status().borrow().server.clone() else {
+        return Vec::new();
+    };
+    let Ok(Some(server)) = keeper_ports::server::ServerUrl::parse(&server) else {
+        return Vec::new();
+    };
+    let relative = |path: PathBuf| {
+        path.strip_prefix(data_dir)
+            .map_or_else(|_| path.clone(), Path::to_path_buf)
+            .display()
+            .to_string()
+    };
+    let mut stores = Vec::new();
+    for source in hq.sources() {
+        let replica =
+            keeper_core::hq::databases::replica(data_dir, &server, &source.database, &source.actor);
+        stores.push(relative(replica.clone()));
+        stores.push(relative(replica.with_extension("jobs")));
+    }
+    stores
+}
+
+/// The data directory's one A2UI store, `keeperd`'s, and what runs it.
+struct A2uiOwned {
+    slot: A2uiSlot,
+    /// Set once a sync backend runs (agent panels sync, E05-REQ-11).
+    synced: Arc<AtomicBool>,
+    /// The opening's task, then the backend's run loop, stopped at
+    /// [`Headless::stop`].
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The sync backend while it runs: its last write at the stop.
+    backend: Mutex<Option<keeper_a2ui::SyncularBackend>>,
+    /// Set by [`Headless::stop`]: an opening still under way opens nothing
+    /// more (checked right before the compose and before the backend runs),
+    /// and a running backend ends (INV-1: nothing opens after the lock is
+    /// handed back).
+    stopping: watch::Sender<bool>,
+}
+
+/// How long the stop waits, in all, for the inner core's tasks and the A2UI
+/// opening to see the stop (a compose already under way finishes inside
+/// it). With the window's wait ([`WINDOW_EXIT_WITHIN`]), [`A2UI_FLUSH`] and
+/// [`HQ_STOP_WITHIN`], the stop's part after the socket's drain stays under
+/// 35 s, inside the unit's `TimeoutStopSec=45` (story E03 S1).
+const A2UI_STOP_WAIT: Duration = Duration::from_secs(10);
+
+/// How long the stop waits for the agents server to close its replicas
+/// before it hands back the lock. Past it the stop goes on, and the lock is
+/// kept until the process exits (a replica's own thread may still hold its
+/// file; INV-1).
+const HQ_STOP_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long the stop waits for the rows still in the coalescing window to
+/// reach the replica's outbox (the app's `QUIT_FLUSH`); what does not is
+/// sent by the next start's catch-up.
+const A2UI_FLUSH: Duration = Duration::from_secs(2);
+
+/// A slot of its own for this `keeperd`: leaked, as the app's static one.
+fn a2ui_slot() -> A2uiSlot {
+    A2uiSlot {
+        store: Box::leak(Box::new(OnceLock::new())),
+        failed: Box::leak(Box::new(AtomicBool::new(false))),
+    }
+}
+
+/// Open the A2UI store into `owned.slot` (KD/AD-11): at once, local only,
+/// with no `a2ui.sync_target` set (`Err` fails the start); with one set, in
+/// the background, through the target's domain once keeperd's `Hq` links it
+/// within [`crate::a2ui_sync::LINK_WAIT`], else local only with one warning
+/// (E05-REQ-11).
+fn open_a2ui(
+    data_dir: &Path,
+    store: &Arc<StateStore>,
+    hq: Option<&DaemonHq>,
+    owned: &Arc<A2uiOwned>,
+) -> Result<(), HeadlessError> {
+    let settings = keeper_a2ui::SyncSettings::parse(store.a2ui_sync().0.as_deref(), None);
+    if settings.target.is_none() {
+        store::opened(A2UI_DB);
+        let composed = keeper_a2ui::compose(data_dir, Arc::new(keeper_a2ui::SystemClock), None)
+            .map_err(|error| HeadlessError::A2ui(error.to_string()))?;
+        let _ = owned.slot.store.set(composed.store);
+        return Ok(());
+    }
+    let (dir, state, running) = (data_dir.to_path_buf(), Arc::clone(store), Arc::clone(owned));
+    let hq = hq.map(DaemonHq::hq);
+    let task = tokio::spawn(async move {
+        let mut stop = running.stopping.subscribe();
+        // The server through the settings layers keeperd installed: never a
+        // read of `keeper.db` here, and none at all with no `Hq`.
+        let stored = match &hq {
+            Some(_) => keeper_core::registry::get_agents_server_url(&dir)
+                .ok()
+                .flatten()
+                .and_then(|raw| keeper_ports::server::ServerUrl::parse(&raw).ok().flatten())
+                .map(|server| server.as_str().to_owned()),
+            None => None,
+        };
+        let link = tokio::select! {
+            link = crate::a2ui_sync::sync_link(
+                Some(state),
+                &settings,
+                stored.as_deref(),
+                hq,
+                Listener::Daemon,
+            ) => link,
+            _ = stop.wait_for(|stopping| *stopping) => return,
+        };
+        let linked = link.is_some();
+        let stopped = running.stopping.subscribe();
+        let opened = tokio::task::spawn_blocking(move || {
+            // The last moment before `a2ui.db` opens: a stop that came first
+            // opens nothing.
+            if *stopped.borrow() {
+                return None;
+            }
+            store::opened(A2UI_DB);
+            let clock: Arc<dyn keeper_a2ui::Clock> = Arc::new(keeper_a2ui::SystemClock);
+            Some(match keeper_a2ui::compose(&dir, Arc::clone(&clock), link) {
+                Err(error) if linked => {
+                    tracing::warn!(target: "keeper::daemon", %error, "a2ui: the sync target's replica did not take the store; surfaces stay on this device until the next start");
+                    keeper_a2ui::compose(&dir, clock, None)
+                }
+                composed => composed,
+            })
+        })
+        .await;
+        let composed = match opened {
+            Ok(Some(Ok(composed))) => composed,
+            Ok(None) => return,
+            Ok(Some(Err(error))) => {
+                running.slot.failed.store(true, Ordering::Release);
+                tracing::error!(target: "keeper::daemon", %error, "a2ui: the surfaces store did not open; agents cannot draw surfaces");
+                return;
+            }
+            Err(error) => {
+                running.slot.failed.store(true, Ordering::Release);
+                tracing::error!(target: "keeper::daemon", %error, "a2ui: the surfaces store's opening did not finish");
+                return;
+            }
+        };
+        let _ = running.slot.store.set(composed.store);
+        let Some(backend) = composed.sync else {
+            return;
+        };
+        // No backend runs over the replica once the stop came.
+        if *stop.borrow() {
+            return;
+        }
+        running.synced.store(true, Ordering::Release);
+        *running
+            .backend
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(backend.clone());
+        tracing::info!(target: "keeper::daemon", "a2ui: surfaces sync through the target's domain; a target changed later takes effect at the next start");
+        tokio::select! {
+            () = backend.run() => {
+                running.synced.store(false, Ordering::Release);
+                tracing::warn!(target: "keeper::daemon", "a2ui: the sync target's replica closed; surfaces stay on this device until the next start");
+            }
+            _ = stop.wait_for(|stopping| *stopping) => {}
+        }
+    });
+    *owned.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
+    Ok(())
+}
+
+/// How keeperd was started, and what it owns: whether `daemon.mode` must say
+/// `daemon` (a start by hand; the service manager's unit *is* daemon mode,
+/// story E03 S1), and its own `Hq` (story E05 S1; a test's keeperd may have
+/// none).
+struct Owned {
+    require_mode: bool,
+    hq: Option<DaemonHq>,
+}
+
+impl Owned {
+    fn daemon_mode(hq: Option<DaemonHq>) -> Self {
+        Self {
+            require_mode: true,
+            hq,
+        }
+    }
+
+    fn service(hq: Option<DaemonHq>) -> Self {
+        Self {
+            require_mode: false,
+            hq,
+        }
+    }
 }
 
 /// `keeperd`, running.
@@ -515,7 +736,15 @@ pub struct Headless {
     wire: WireDispatcher,
     link: ShellLink,
     store: Arc<StateStore>,
-    a2ui: Arc<keeper_a2ui::Store>,
+    a2ui: Arc<A2uiOwned>,
+    /// The modules bound over keeperd's `Hq` (story E05 S1).
+    inner: Arc<Core>,
+    hq: Option<DaemonHq>,
+    /// Ends the inner core's binding and the stores' log.
+    inner_quit: watch::Sender<bool>,
+    /// The inner core's binding, the listed domains' follower and the
+    /// stores' log: awaited at the stop, so no binding runs after it.
+    inner_tasks: Vec<tokio::task::JoinHandle<()>>,
     channel: Arc<dyn Dispatch>,
     limits: Limits,
     quit: watch::Sender<bool>,
@@ -541,7 +770,13 @@ impl Headless {
 
     /// [`Self::start`] with the installed `keeper` as the starter of
     /// keeper's window (`keeperd`'s own start, on Linux and macOS).
-    pub fn start_installed(lock: Arc<DataLock>, build: String) -> Result<Self, HeadlessError> {
+    /// keeperd's own `Hq` is `hq` (story E05 S1): started here once the
+    /// mode allows the start.
+    pub fn start_installed(
+        lock: Arc<DataLock>,
+        build: String,
+        hq: Option<DaemonHq>,
+    ) -> Result<Self, HeadlessError> {
         Self::start_inner(
             lock,
             build,
@@ -549,7 +784,7 @@ impl Headless {
             installed_starter(),
             START_WITHIN,
             Manifests::this_install(),
-            true,
+            Owned::daemon_mode(hq),
         )
     }
 
@@ -562,7 +797,32 @@ impl Headless {
         limits: Limits,
         starter: Option<ShellStarter>,
     ) -> Result<Self, HeadlessError> {
-        Self::start_inner(lock, build, limits, starter, START_WITHIN, None, true)
+        Self::start_inner(
+            lock,
+            build,
+            limits,
+            starter,
+            START_WITHIN,
+            None,
+            Owned::daemon_mode(None),
+        )
+    }
+
+    /// [`Self::start_with`] over `hq` (a test's `Hq`), with no starter.
+    pub fn start_holding(
+        lock: Arc<DataLock>,
+        limits: Limits,
+        hq: DaemonHq,
+    ) -> Result<Self, HeadlessError> {
+        Self::start_inner(
+            lock,
+            "test-build".into(),
+            limits,
+            None,
+            START_WITHIN,
+            None,
+            Owned::daemon_mode(Some(hq)),
+        )
     }
 
     /// [`Self::start_with`] whose started windows have `within` to attach:
@@ -581,7 +841,7 @@ impl Headless {
             starter,
             within,
             None,
-            true,
+            Owned::daemon_mode(None),
         )
     }
 
@@ -594,7 +854,15 @@ impl Headless {
         limits: Limits,
         manifests: Option<Manifests>,
     ) -> Result<Self, HeadlessError> {
-        Self::start_inner(lock, build, limits, None, START_WITHIN, manifests, true)
+        Self::start_inner(
+            lock,
+            build,
+            limits,
+            None,
+            START_WITHIN,
+            manifests,
+            Owned::daemon_mode(None),
+        )
     }
 
     /// Started by the person's service manager (`keeperd --service`, story
@@ -603,8 +871,13 @@ impl Headless {
     /// a removed Nix option leaves no stale value behind. Everything else is
     /// [`Self::start_installed`]'s (the installed window starts on
     /// `open_window`): the lock is the caller's, held before this runs.
-    pub fn start_service(lock: Arc<DataLock>, build: String) -> Result<Self, HeadlessError> {
-        Self::start_service_with(lock, build, Limits::default(), installed_starter())
+    /// keeperd's own `Hq` is `hq` (story E05 S1).
+    pub fn start_service(
+        lock: Arc<DataLock>,
+        build: String,
+        hq: Option<DaemonHq>,
+    ) -> Result<Self, HeadlessError> {
+        Self::start_service_with(lock, build, Limits::default(), installed_starter(), hq)
     }
 
     /// [`Self::start_service`] with the envelope's `limits` and the
@@ -614,6 +887,7 @@ impl Headless {
         build: String,
         limits: Limits,
         starter: Option<ShellStarter>,
+        hq: Option<DaemonHq>,
     ) -> Result<Self, HeadlessError> {
         Self::start_inner(
             lock,
@@ -622,7 +896,7 @@ impl Headless {
             starter,
             START_WITHIN,
             Manifests::this_install(),
-            false,
+            Owned::service(hq),
         )
     }
 
@@ -633,8 +907,9 @@ impl Headless {
         starter: Option<ShellStarter>,
         start_within: Duration,
         manifests: Option<Manifests>,
-        require_mode: bool,
+        owned: Owned,
     ) -> Result<Self, HeadlessError> {
+        let Owned { require_mode, hq } = owned;
         let data_dir = lock.data_dir().to_path_buf();
         // A refused start creates nothing and leaves the one-time migration
         // to the first start in daemon mode or the first `--service` start
@@ -656,13 +931,36 @@ impl Headless {
         if let Some(manifests) = manifests.as_ref().filter(|_| store.web()) {
             manifests.refresh();
         }
-        // KD/AD-11, E02-REQ-32: the one A2UI store, on this device alone —
-        // `keeperd` holds no replica to sync it through until E05 S1.
-        store::opened(A2UI_DB);
-        let a2ui = keeper_a2ui::compose(&data_dir, Arc::new(keeper_a2ui::SystemClock), None)
-            .map_err(|error| HeadlessError::A2ui(error.to_string()))?
-            .store;
         let link = ShellLink::new();
+        // Story E05 S1: the modules bound over keeperd's `Hq`, in an inner
+        // core that rebinds whenever its domains change. Its own `wire`
+        // module (over keeperd's store) is listed and never reached: the
+        // switch, the policy and the reach list read keeperd's `state.db`
+        // with no second path.
+        let state_slot: &'static OnceLock<Arc<StateStore>> = Box::leak(Box::new(OnceLock::new()));
+        let _ = state_slot.set(Arc::clone(&store));
+        let inner = Arc::new(
+            Core::start(Start {
+                build: build.clone(),
+                reserved_actions: Vec::new(),
+                a2ui: None,
+                state: Some(StateSlot {
+                    store: state_slot,
+                    host: HostState::Daemon,
+                }),
+            })
+            .map_err(HeadlessError::Start)?,
+        );
+        // KD/AD-11, E05-REQ-11: the one A2UI store, synced through keeperd's
+        // own replica of the target's domain when one is set.
+        let a2ui = Arc::new(A2uiOwned {
+            slot: a2ui_slot(),
+            synced: Arc::new(AtomicBool::new(false)),
+            task: Mutex::new(None),
+            backend: Mutex::new(None),
+            stopping: watch::channel(false).0,
+        });
+        open_a2ui(&data_dir, &store, hq.as_ref(), &a2ui)?;
         let mirror = Arc::clone(&store);
         link.on_server_url(Arc::new(move |value: Option<String>| {
             if let Err(error) = mirror.set_server_url(value.as_deref()) {
@@ -673,16 +971,33 @@ impl Headless {
         let info = crate::info(build, Vec::new(), Vec::new());
         let version = info.version.clone();
         let digest = info.snapshot_digest.clone();
-        let (runtime, local) =
-            Runtime::build(info, modules(&store, &a2ui, &link, &local_slot, manifests)?)
-                .map_err(HeadlessError::Start)?;
+        let view = HostView {
+            held: {
+                let inner = Arc::clone(&inner);
+                Arc::new(move || held_domains(&inner))
+            },
+            synced: {
+                let synced = Arc::clone(&a2ui.synced);
+                Arc::new(move || synced.load(Ordering::Acquire))
+            },
+        };
+        let composed = modules(
+            &store,
+            a2ui.slot,
+            &link,
+            &inner,
+            &local_slot,
+            manifests,
+            view,
+        )?;
+        let (runtime, local) = Runtime::build(info, composed).map_err(HeadlessError::Start)?;
         let _ = local_slot.set(local.clone());
         let channel: Arc<dyn Dispatch> =
             Arc::new(LocalChannel::new(local.clone(), version.clone(), digest));
         let host: Arc<dyn WireHost> = Arc::new(DaemonHost::new(
             Arc::clone(&store),
             link.clone(),
-            data_dir.clone(),
+            Arc::clone(&inner),
         ));
         let wire = runtime.wire_dispatcher(host);
         let (quit, watching) = watch::channel(false);
@@ -740,6 +1055,15 @@ impl Headless {
             stores = %owned_stores().join(","),
             "daemon.stores"
         );
+        let inner_quit = watch::channel(false).0;
+        let inner_tasks = follow_hq(
+            &inner,
+            &data_dir,
+            hq.as_ref(),
+            &link,
+            &store,
+            inner_quit.subscribe(),
+        );
         Ok(Self {
             server,
             lock,
@@ -749,6 +1073,10 @@ impl Headless {
             link,
             store,
             a2ui,
+            inner,
+            hq,
+            inner_quit,
+            inner_tasks,
             channel,
             limits,
             quit,
@@ -803,10 +1131,16 @@ impl Headless {
         &self.link
     }
 
-    /// The data directory's one A2UI store (KD/AD-11).
+    /// The data directory's one A2UI store (KD/AD-11), once it opened.
     #[must_use]
-    pub fn a2ui(&self) -> &Arc<keeper_a2ui::Store> {
-        &self.a2ui
+    pub fn a2ui(&self) -> Option<Arc<keeper_a2ui::Store>> {
+        self.a2ui.slot.store.get().cloned()
+    }
+
+    /// The inner core over keeperd's `Hq` (story E05 S1).
+    #[must_use]
+    pub fn inner(&self) -> &Arc<Core> {
+        &self.inner
     }
 
     /// Serve the shell at the other end of `stream` ([`crate::pair`]): its
@@ -839,6 +1173,11 @@ impl Headless {
             quit,
             pair_quit,
             follow,
+            inner_quit,
+            inner_tasks,
+            hq,
+            a2ui,
+            link,
             windows,
             ..
         } = self;
@@ -846,10 +1185,14 @@ impl Headless {
         let _ = follow.await;
         server.drain().await;
         tracing::info!(target: "keeper::daemon", "keeper's socket drained");
-        // Relayed calls have been answered: the shell's pair ends now, and
-        // keeper's window exits with it. keeperd waits for the windows it
-        // started (story E03 S1): under the service manager they share its
-        // unit, and whatever outlives keeperd there is killed, not closed.
+        // Relayed calls have been answered; a stream still relayed from the
+        // window (one keeperd's own code opened, not a socket's) ends
+        // `stopping`, and the window is told `cancel` for it. The shell's
+        // pair ends now, and keeper's window exits with it. keeperd waits
+        // for the windows it started (story E03 S1): under the service
+        // manager they share its unit, and whatever outlives keeperd there
+        // is killed, not closed.
+        link.end_streams(stopping());
         pair_quit.send_replace(true);
         let started: Vec<_> =
             std::mem::take(&mut *windows.lock().unwrap_or_else(PoisonError::into_inner));
@@ -868,8 +1211,181 @@ impl Headless {
                 );
             }
         }
+        // Story E05 S1: the inner core stops binding, the A2UI store's sync
+        // loop ends, and the `Hq` closes every replica before the lock goes.
+        inner_quit.send_replace(true);
+        let task = a2ui
+            .task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        a2ui.stopping.send_replace(true);
+        // One bound for the inner tasks and the A2UI opening together.
+        let until = tokio::time::Instant::now() + A2UI_STOP_WAIT;
+        for mut task in inner_tasks {
+            if tokio::time::timeout_at(until, &mut task).await.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+        if let Some(mut task) = task {
+            if tokio::time::timeout_at(until, &mut task).await.is_err() {
+                tracing::warn!(target: "keeper::daemon", "a2ui: the store's opening did not end within the stop's bound");
+                task.abort();
+                let _ = task.await;
+            }
+        }
+        let backend = a2ui
+            .backend
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(backend) = backend {
+            let flushed = tokio::time::timeout(
+                A2UI_FLUSH,
+                tokio::task::spawn_blocking(move || backend.flush_all()),
+            )
+            .await;
+            if !matches!(flushed, Ok(Ok(Ok(_)))) {
+                tracing::warn!(target: "keeper::daemon", "a2ui: rows were not all written at the stop; the next start sends them");
+            }
+        }
+        if let Some(hq) = hq {
+            if tokio::time::timeout(HQ_STOP_WITHIN, hq.shutdown())
+                .await
+                .is_ok()
+            {
+                tracing::info!(target: "keeper::daemon", "keeper's agents server closed its replicas");
+            } else {
+                // A replica's owner may still hold its SQLite file on a
+                // thread of its own that keeperd's runtime does not wait
+                // for: the lock is kept until this process exits (the
+                // kernel lets go of it with the descriptor), never handed
+                // back while a replica may be open (INV-1).
+                std::mem::forget(Arc::clone(&lock));
+                tracing::warn!(target: "keeper::daemon", within_s = HQ_STOP_WITHIN.as_secs(), "keeper's agents server did not close its replicas within the stop's bound; keeperd keeps the data directory's lock until it exits");
+            }
+        }
         lock
     }
+}
+
+/// Start keeperd's `Hq` (once the start is allowed) and bind the inner core
+/// to its domains now and whenever they change, until `quit`; log
+/// `daemon.stores` again at each binding, with each held domain's replica
+/// and queue (E05-REQ-03, E05-REQ-08). With no `Hq` (a test's keeperd)
+/// the modules are bound to no domain, as the embedded app binds them, and
+/// the listed domains are followed whenever the switch or the list changes.
+fn follow_hq(
+    inner: &Arc<Core>,
+    data_dir: &Path,
+    hq: Option<&DaemonHq>,
+    link: &ShellLink,
+    store: &Arc<StateStore>,
+    quit: watch::Receiver<bool>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let ports: Arc<dyn crate::Shell> = Arc::new(DaemonPorts::new(hq.cloned(), link.clone()));
+    let mut tasks = vec![tokio::spawn(Arc::clone(inner).follow_domains(
+        data_dir.to_path_buf(),
+        Arc::clone(&ports),
+        quit.clone(),
+    ))];
+    tasks.push(follow_listed(inner, data_dir, ports, store, quit.clone()));
+    // With no `Hq` (a test's keeperd) the modules are bound to no domain,
+    // as the embedded app binds them before its agents server starts.
+    let Some(hq) = hq else {
+        return tasks;
+    };
+    let nudged = Arc::clone(inner);
+    hq.start(move || nudged.nudge());
+    let (mut bindings, mut quit) = (inner.registry_changes(), quit);
+    let (dir, hq) = (data_dir.to_path_buf(), hq.hq());
+    tasks.push(tokio::spawn(async move {
+        let mut last: Vec<String> = Vec::new();
+        loop {
+            tokio::select! {
+                changed = bindings.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                ended = quit.changed() => {
+                    if ended.is_err() || *quit.borrow() {
+                        return;
+                    }
+                    continue;
+                }
+            }
+            let held = domain_stores(&dir, &hq);
+            if held == last {
+                continue;
+            }
+            let mut stores: Vec<String> = owned_stores().into_iter().map(str::to_owned).collect();
+            stores.extend(held.iter().cloned());
+            tracing::info!(
+                target: "keeper::daemon",
+                stores = %stores.join(","),
+                "daemon.stores"
+            );
+            last = held;
+        }
+    }));
+    tasks
+}
+
+/// While the switch is on, subscribe the listed domains (`wire.domains`)
+/// to the graph's units on keeperd's replicas whenever `wire/state.db`
+/// changes the switch or the list, until `quit` (a binding made while it is
+/// on, the start's included, follows them itself: `Core::bind_if_changed`).
+fn follow_listed(
+    inner: &Arc<Core>,
+    data_dir: &Path,
+    ports: Arc<dyn crate::Shell>,
+    store: &Arc<StateStore>,
+    mut quit: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let (inner, dir, store) = (Arc::clone(inner), data_dir.to_path_buf(), Arc::clone(store));
+    let mut changes = store.changes();
+    tokio::spawn(async move {
+        // What the start found is the binding's to follow (it follows the
+        // listed domains while the switch is on); only a change is this
+        // task's.
+        let mut last: Option<Vec<DomainRef>> = store.switched_on().then(|| store.policy().domains);
+        loop {
+            tokio::select! {
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                ended = quit.changed() => {
+                    if ended.is_err() || *quit.borrow() {
+                        return;
+                    }
+                }
+            }
+            let now = store.switched_on().then(|| store.policy().domains);
+            if now != last {
+                if let Some(listed) = now.clone().filter(|listed| !listed.is_empty()) {
+                    let (inner, dir, ports) = (Arc::clone(&inner), dir.clone(), Arc::clone(&ports));
+                    let _ = tokio::task::spawn_blocking(move || {
+                        inner.follow_graph(&dir, &ports, &listed);
+                    })
+                    .await;
+                }
+                last = now;
+            }
+        }
+    })
+}
+
+/// `UNAVAILABLE` (`stopping`): keeperd is stopping.
+fn stopping() -> OpError {
+    OpError::new(
+        keeper_runtime_api::ErrorCode::Unavailable,
+        "stopping",
+        "keeper is stopping",
+    )
 }
 
 /// The stores the manifest gives `keeperd`.
@@ -1005,7 +1521,8 @@ mod stop_tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let lock = Arc::new(DataLock::acquire(dir.path(), "keeperd test").unwrap());
         let headless =
-            Headless::start_service_with(lock, "test".into(), Limits::default(), None).unwrap();
+            Headless::start_service_with(lock, "test".into(), Limits::default(), None, None)
+                .unwrap();
         // A window that takes a moment to close once its channel ends.
         let window = tokio::process::Command::new("sh")
             .arg("-c")

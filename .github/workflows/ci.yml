@@ -107,6 +107,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # keeperd's keychain port reads the Secret Service over D-Bus (story
+      # E05 S1): keeper-daemon links libdbus.
+      - name: System libraries for keeper-daemon on Linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:

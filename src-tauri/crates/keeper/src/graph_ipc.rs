@@ -111,7 +111,7 @@ mod linked {
     /// The held domain's replica, its graph rows unit held.
     fn source(domain: &str) -> Result<Source, IpcError> {
         let hq = crate::hq_ipc::service()
-            .ok_or_else(|| internal("the agents server is not started yet"))?;
+            .ok_or_else(|| internal(crate::hq_ipc::unavailable_sentence()))?;
         let source = hq
             .domain_link(domain)
             .map(|link| link.source)
@@ -249,7 +249,7 @@ mod linked {
             let Some(hq) = crate::hq_ipc::service() else {
                 return Ok(GraphDomainsVm {
                     domains: Vec::new(),
-                    sentence: Some("The agents server is not started yet.".to_owned()),
+                    sentence: Some(crate::hq_ipc::unavailable_sentence_shown().to_owned()),
                 });
             };
             let domains: Vec<GraphDomainVm> = hq
@@ -335,7 +335,7 @@ mod linked {
             let graph = Graph::new(source.replica.as_ref(), &domain);
             let overlay = overlay(&graph, &source);
             let hq = crate::hq_ipc::service()
-                .ok_or_else(|| internal("the agents server is not started yet"))?;
+                .ok_or_else(|| internal(crate::hq_ipc::unavailable_sentence()))?;
             let files = crate::files_readonly_ipc::open_cached(&hq, &domain).map_err(internal)?;
             let rel = crate::notes_files::drive_rel(&vault, &path);
             match files.resolve_path(&held.drive, &rel) {

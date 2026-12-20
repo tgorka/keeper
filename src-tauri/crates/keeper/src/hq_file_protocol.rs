@@ -49,8 +49,8 @@ pub fn handle<R: Runtime>(
         return;
     };
     let Some(hq) = crate::hq_ipc::service() else {
-        tracing::debug!("keeper-hq-file: the agents server is not started yet");
-        responder.respond(media_protocol::not_found());
+        tracing::debug!("keeper-hq-file: {}", crate::hq_ipc::unavailable_sentence());
+        responder.respond(crate::hq_ipc::protocol_refusal());
         return;
     };
     // Replica reads and the file read stay off the webview's thread.

@@ -2239,6 +2239,7 @@ pub async fn device_name_set(
 ) -> Result<DeviceNameVm, IpcError> {
     let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
     let hq = crate::hq_ipc::service();
+    refuse_in_daemon_mode(hq.as_ref())?;
     let directory = rename_directory(hq.as_ref());
     let after = device_name::plan_set(&data_dir, &name, &system_host(), &directory)
         .map_err(device_name_error)?;
@@ -2251,6 +2252,7 @@ pub async fn device_name_set(
 pub async fn device_name_reset(state: State<'_, AppState>) -> Result<DeviceNameVm, IpcError> {
     let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
     let hq = crate::hq_ipc::service();
+    refuse_in_daemon_mode(hq.as_ref())?;
     let directory = rename_directory(hq.as_ref());
     let after = device_name::plan_reset(&data_dir, &system_host(), &directory)
         .map_err(device_name_error)?;
@@ -2259,6 +2261,15 @@ pub async fn device_name_reset(state: State<'_, AppState>) -> Result<DeviceNameV
 
 /// The agents server's directory as this device holds it; unread — a
 /// rename refused, saying so — while the service has not started.
+/// keeper's window in daemon mode holds no agents server (story E05 S1):
+/// a rename answers [`crate::hq_ipc::DAEMON_REFUSAL`], never "not started".
+pub(crate) fn refuse_in_daemon_mode(hq: Option<&Arc<keeper_core::hq::Hq>>) -> Result<(), IpcError> {
+    if hq.is_none() && crate::hq_ipc::in_daemon_mode() {
+        return Err(crate::hq_ipc::daemon_refusal());
+    }
+    Ok(())
+}
+
 fn rename_directory(hq: Option<&Arc<keeper_core::hq::Hq>>) -> device_name::DirectoryRead {
     hq.map_or_else(
         || Err(device_name::Unread::default()),

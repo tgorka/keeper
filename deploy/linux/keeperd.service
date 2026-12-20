@@ -21,6 +21,12 @@ Restart=on-failure
 RestartSec=2
 RestartPreventExitStatus=2 3
 KillMode=mixed
+# keeperd and the window it starts share this unit's session keyring with
+# the service manager's (never a private one): a device token rotated in
+# keyutils by one is the copy the other reads (story E05 S1, security
+# review). A copy the login session's keeper wrote there carries its
+# generation, so it never overrides a newer one keeperd wrote.
+KeyringMode=inherit
 TimeoutStopSec=45
 SyslogIdentifier=keeperd
 

@@ -43,7 +43,7 @@ pub const SERVER_URL: &str = "agents.server_url";
 /// `meta`'s key that says the migration ran.
 pub const MIGRATED: &str = "migrated";
 /// The app's settings store, read once by the migration.
-const KEEPER_DB: &str = "keeper.db";
+pub(crate) const KEEPER_DB: &str = "keeper.db";
 /// How long a read of `keeper.db` waits on the app's write lock
 /// (keeper-core's `registry::BUSY_TIMEOUT`).
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -370,11 +370,18 @@ pub fn mode_before_state(lock: &DataLock) -> Result<Option<DaemonMode>, StateErr
 
 /// `keys`' values in `<data_dir>/keeper.db`'s `settings` table, opened
 /// read-only; nothing when the file does not exist or holds no such table.
-fn read_keeper_db(
+pub(crate) fn read_keeper_db(
     data_dir: &Path,
     keys: &[&'static str],
 ) -> Result<Vec<(&'static str, String)>, StateError> {
-    let path = data_dir.join(KEEPER_DB);
+    // `NOFOLLOW` refuses a symbolic link anywhere in the name: the
+    // directory's canonical path, as `wire/state.db` is opened (macOS's
+    // `/private`), with the file itself never a link (security review).
+    let dir = match std::fs::canonicalize(data_dir) {
+        Ok(dir) => dir,
+        Err(_) => return Ok(Vec::new()),
+    };
+    let path = dir.join(KEEPER_DB);
     if !path.is_file() {
         return Ok(Vec::new());
     }
@@ -385,7 +392,9 @@ fn read_keeper_db(
     };
     let conn = Connection::open_with_flags(
         &path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(sqlite)?;
     // Wait on the app's briefly-held write lock, as keeper-core's own

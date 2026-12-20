@@ -242,7 +242,9 @@ fn keeperd_with(home: &Home, seam: bool) -> Running {
 /// `keeper` (its child), which attaches; a second launch starts none. The
 /// daemon's stores are open in keeperd and not in the window, the window
 /// holds `shell.lock` (keeperd `keeper.lock`; the debug build's
-/// `KEEPER_TEST_DUMPABLE` seam lets the test read its descriptors), and a
+/// `KEEPER_TEST_DUMPABLE` seam lets the test read its descriptors), keeperd
+/// alone holds keeper-core's agents server (no file under `hq/` in the
+/// window, story E05 S1), and a
 /// decide operation on `wire.sock` answers
 /// `NOT_FOUND` while the window is attached. keeperd's stop ends the window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -296,6 +298,24 @@ async fn the_shell_attaches_and_opens_no_daemon_store() {
             "the window holds {store}: {window:?}"
         );
     }
+    // Story E05 S1 (D-1, E05-REQ-04, INV-1): keeperd holds keeper-core's
+    // agents server — here, unpaired, its local replica — and the window
+    // holds no file under `hq/`.
+    assert!(
+        until(Duration::from_secs(20), || holds(
+            daemon.pid(),
+            &data,
+            "hq/local/local.sqlite"
+        )),
+        "keeperd holds the agents server's replica: {:?}",
+        open_files(daemon.pid())
+    );
+    let hq = data.join("hq").display().to_string();
+    let window = open_files(shell);
+    assert!(
+        window.iter().all(|target| !target.starts_with(&hq)),
+        "the window holds a file under hq/: {window:?}"
+    );
     let shell_lock = keeper_wire_api::DataLock::acquire_shell(&data, "shell-e2e").unwrap_err();
     assert!(
         shell_lock

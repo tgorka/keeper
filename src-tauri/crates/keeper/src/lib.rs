@@ -64,9 +64,6 @@ mod hq_ipc;
 mod ipc;
 mod jobs_ipc;
 mod lifecycle;
-// The Linux credential store: Secret Service with a keyutils fallback.
-#[cfg(target_os = "linux")]
-mod linux_secrets;
 #[cfg(target_os = "macos")]
 mod macos_open_probe;
 mod macos_version;
@@ -777,7 +774,17 @@ pub fn run_with(mode: Mode) {
             }
             // The agents server (AD-418): after the layers, so its address is
             // read through them; opens the replicas this device holds.
-            hq_ipc::init(app);
+            // keeperd's window builds none (story E05 S1, D-1): keeperd holds
+            // the agents server, and `init` there only marks the start done.
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let builds = hq_ipc::builds_here(shell_mode::is_shell());
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            let builds = true;
+            if builds {
+                hq_ipc::init(app);
+            } else {
+                hq_ipc::init_shell();
+            }
             // keeper's local socket follows `wire.enabled` from here on
             // (story 123.3); off unless the person switched it on. Its task
             // opens the one A2UI store (A2UI/AD-12) under the data
