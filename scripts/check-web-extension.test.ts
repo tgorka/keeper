@@ -59,7 +59,7 @@ describe("check:web-extension", () => {
     const manifest = extensionManifest(ROOT);
     expect(manifest.manifest_version).toBe(3);
     expect(manifest.permissions).toEqual(["nativeMessaging"]);
-    expect(extensionIdOfKey(String(manifest.key))).toBe("jdemncdipgfaehipjieehipahajnjeio");
+    expect(extensionIdOfKey(String(manifest.key))).toBe("lebdgneckmnncgjalmcdhkpcncbmjfhh");
   });
 
   it("fails on an https: script source", () => {

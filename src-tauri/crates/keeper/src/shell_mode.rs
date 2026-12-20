@@ -99,26 +99,32 @@ pub(crate) fn embed(host: HostState) {
     let _ = HOSTING.set(Hosting::Embedded(host));
 }
 
-/// The embedded app holds `shell.lock` for the process's life (INV-1), once
-/// it holds `keeper.lock` (security review HIGH 2): a window keeperd
-/// started, still closing after keeperd died, keeps `keeper.db` open until
-/// it releases it. Waits up to five seconds for such a window; `Err` (exit
-/// 3) when it still holds it. See [`shell_lock_for_app`].
+/// The embedded app holds `shell.lock` for the process's life (INV-1), and
+/// only once it holds `keeper.lock` or that lock proved unsupported here
+/// (security review HIGH 2 and its re-check): a window keeperd started,
+/// still closing after keeperd died, keeps `keeper.db` open until it
+/// releases it. Waits up to five seconds for such a window; `Err` (exit 3)
+/// when it still holds it. A process that found another app holding
+/// `keeper.lock` never calls this. See [`shell_lock_for_app`].
 pub(crate) fn hold_shell_lock(data_dir: &Path) -> Result<(), String> {
     if SHELL_LOCK.get().is_some() {
         return Ok(());
     }
     let holder = format!("keeper (the app), pid {}", std::process::id());
-    if let Some(lock) = shell_lock_for_app(data_dir, &holder, SHELL_LOCK_WAIT)? {
+    let data_lock = crate::wire::holds_lock();
+    if let Some(lock) = shell_lock_for_app(data_dir, &holder, SHELL_LOCK_WAIT, data_lock)? {
         let _ = SHELL_LOCK.set(lock);
     }
     Ok(())
 }
 
 /// `shell.lock` for the embedded app: `Ok(Some)` held; `Ok(None)` another
-/// app holds it (a second app goes on the app's own path, which the
-/// single-instance plugin or the data lock answers), or the lock cannot be
-/// asked for on this file system (logged, as the data lock's own policy);
+/// app holds it while this one holds no `keeper.lock` (`data_lock` false:
+/// it proved unsupported, so a second app goes on the app's own path, which
+/// the single-instance plugin answers), or the lock cannot be asked for on
+/// this file system (logged, as the data lock's own policy). The holder of
+/// `keeper.lock` never yields `shell.lock` to another app: it waits for it
+/// as for a closing window;
 /// `Err` a window still holding it after `wait`, or anything else
 /// (security review MED 3: never skipped in silence). A data directory that
 /// does not exist yet (a fresh install) is made, private, once, and asked
@@ -127,6 +133,7 @@ pub(crate) fn shell_lock_for_app(
     data_dir: &Path,
     holder: &str,
     wait: Duration,
+    data_lock: bool,
 ) -> Result<Option<DataLock>, String> {
     use keeper_wire_api::LockError;
     let until = std::time::Instant::now() + wait;
@@ -134,7 +141,9 @@ pub(crate) fn shell_lock_for_app(
     loop {
         match DataLock::acquire_shell(data_dir, holder) {
             Ok(lock) => return Ok(Some(lock)),
-            Err(LockError::Held { holder, .. }) if holder.starts_with("keeper (the app)") => {
+            Err(LockError::Held { holder, .. })
+                if !data_lock && holder.starts_with("keeper (the app)") =>
+            {
                 return Ok(None);
             }
             Err(error @ LockError::Held { .. }) => {
@@ -490,7 +499,7 @@ mod tests {
     fn a_fresh_install_makes_the_directory_and_holds_the_lock() {
         let parent = private();
         let data = parent.path().join("dev.tgorka.keeper");
-        let lock = shell_lock_for_app(&data, "keeper (the app), pid 1", Duration::ZERO)
+        let lock = shell_lock_for_app(&data, "keeper (the app), pid 1", Duration::ZERO, true)
             .expect("held")
             .expect("a lock");
         let mode = std::fs::metadata(&data).unwrap().permissions().mode() & 0o777;
@@ -511,6 +520,7 @@ mod tests {
             dir.path(),
             "keeper (the app), pid 1",
             Duration::from_millis(400),
+            true,
         )
         .unwrap_err();
         assert!(asked.elapsed() >= Duration::from_millis(400));
@@ -523,14 +533,15 @@ mod tests {
             dir.path(),
             "keeper (the app), pid 1",
             Duration::from_secs(3),
+            true,
         )
         .expect("held once released");
         released.join().unwrap();
         assert!(held.is_some());
     }
 
-    /// A second app meets the first's `shell.lock` and goes on the app's own
-    /// path at once.
+    /// Where `keeper.lock` is unsupported, a second app meets the first's
+    /// `shell.lock` and goes on the app's own path at once.
     #[test]
     fn a_second_app_goes_on_the_apps_path() {
         let dir = private();
@@ -539,11 +550,33 @@ mod tests {
         assert!(shell_lock_for_app(
             dir.path(),
             "keeper (the app), pid 3",
-            Duration::from_secs(5)
+            Duration::from_secs(5),
+            false,
         )
         .expect("the app's path")
         .is_none());
         assert!(asked.elapsed() < Duration::from_secs(1));
+    }
+
+    /// Security re-check of HIGH 2: the holder of `keeper.lock` never yields
+    /// `shell.lock` to another app's holder line; it waits as for a closing
+    /// window, then refuses, and holds it once it is released.
+    #[test]
+    fn the_data_lock_holder_never_yields_shell_lock_to_another_app() {
+        let dir = private();
+        let other = DataLock::acquire_shell(dir.path(), "keeper (the app), pid 3").unwrap();
+        let refused = shell_lock_for_app(
+            dir.path(),
+            "keeper (the app), pid 2",
+            Duration::from_millis(300),
+            true,
+        )
+        .unwrap_err();
+        assert!(refused.contains("pid 3"), "{refused}");
+        drop(other);
+        let held = shell_lock_for_app(dir.path(), "keeper (the app), pid 2", Duration::ZERO, true)
+            .expect("held");
+        assert!(held.is_some());
     }
 
     /// An unsafe data directory fails closed with a sentence.
@@ -551,7 +584,10 @@ mod tests {
     fn an_unsafe_directory_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(shell_lock_for_app(dir.path(), "keeper (the app), pid 1", Duration::ZERO).is_err());
+        assert!(
+            shell_lock_for_app(dir.path(), "keeper (the app), pid 1", Duration::ZERO, true)
+                .is_err()
+        );
     }
 
     /// keeperd's window holds `shell.lock`, never `keeper.lock`; a second
@@ -565,7 +601,10 @@ mod tests {
             shell_lock_for_window(dir.path()),
             Err(EnterError::Held(_))
         ));
-        assert!(shell_lock_for_app(dir.path(), "keeper (the app), pid 1", Duration::ZERO).is_err());
+        assert!(
+            shell_lock_for_app(dir.path(), "keeper (the app), pid 1", Duration::ZERO, true)
+                .is_err()
+        );
         drop((window, data));
     }
 }

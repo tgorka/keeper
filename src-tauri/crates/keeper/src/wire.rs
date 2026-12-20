@@ -207,6 +207,11 @@ fn take_lock_at(data_dir: &Path, wait: Duration) -> Option<String> {
     }
 }
 
+/// Whether this process holds the data directory's lock (`keeper.lock`).
+pub(crate) fn holds_lock() -> bool {
+    LOCK.get().is_some()
+}
+
 /// The app's holder line.
 fn app_holder() -> String {
     format!("keeper (the app), pid {}", std::process::id())
@@ -439,7 +444,21 @@ pub(crate) fn held_elsewhere() -> Option<String> {
 #[cfg(target_os = "linux")]
 async fn hold_then_serve(data_dir: PathBuf, wait: Duration) {
     let dir = data_dir.clone();
-    let asked = tauri::async_runtime::spawn_blocking(move || take_lock_at(&dir, wait)).await;
+    let asked = tauri::async_runtime::spawn_blocking(move || {
+        let refused = take_lock_at(&dir, wait);
+        // The holder of `keeper.lock` holds `shell.lock` too (security
+        // re-check of HIGH 2): already when the launcher handed the lock on;
+        // now when this task took it (or found it unsupported). A window of
+        // keeperd's still holding it after the wait: exit 3, as `hosting`.
+        if refused.is_none() {
+            if let Err(sentence) = crate::shell_mode::hold_shell_lock(&dir) {
+                tracing::error!("{sentence}");
+                std::process::exit(3);
+            }
+        }
+        refused
+    })
+    .await;
     announce();
     match asked {
         Ok(None) => {}
@@ -471,7 +490,7 @@ fn holder_named(data_dir: &Path, sentence: &str) -> String {
         if let Ok(written) =
             std::fs::read_to_string(data_dir.join(keeper_wire_api::lock::LOCK_FILE))
         {
-            let written = written.trim();
+            let written = written.lines().next().unwrap_or("").trim();
             if !written.is_empty() {
                 return written.to_owned();
             }

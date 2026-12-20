@@ -182,10 +182,10 @@ describe("pack:web-extension", () => {
     const dir = extension(key.spki);
     const before = readdirSync(dir).sort();
     expect(() =>
-      pack({ dir, pem: key.pem, expectedId: "jdemncdipgfaehipjieehipahajnjeio" }),
+      pack({ dir, pem: key.pem, expectedId: "lebdgneckmnncgjalmcdhkpcncbmjfhh" }),
     ).toThrow(
       new PackError(
-        `the signing key derives the extension id ${key.id}, not the pinned jdemncdipgfaehipjieehipahajnjeio (web-extension/extension-id)`,
+        `the signing key derives the extension id ${key.id}, not the pinned lebdgneckmnncgjalmcdhkpcncbmjfhh (web-extension/extension-id)`,
       ),
     );
     expect(readdirSync(dir).sort()).toEqual(before);
@@ -268,7 +268,7 @@ describe("pack:web-extension", () => {
     const other = run(key.pem);
     expect(other.status).toBe(1);
     expect(other.stderr).toContain(`derives the extension id ${key.id}`);
-    expect(other.stderr).toContain("jdemncdipgfaehipjieehipahajnjeio");
+    expect(other.stderr).toContain("lebdgneckmnncgjalmcdhkpcncbmjfhh");
     const body = key.pem.split("\n")[1] ?? "";
     expect(body.length).toBeGreaterThan(20);
     expect(other.stdout + other.stderr).not.toContain(body);

@@ -148,6 +148,19 @@ pub fn window_unstarted() -> OpError {
     )
 }
 
+/// `UNAVAILABLE` (`window_cooling_down`, retryable): the last start of
+/// keeper's window failed, and its cooldown (1 s doubling to 60 s) has not
+/// passed (security review MED 5). The wait itself is keeperd's log line,
+/// never in the fixed sentence.
+#[must_use]
+pub fn window_cooling_down() -> OpError {
+    OpError::new(
+        ErrorCode::Unavailable,
+        "window_cooling_down",
+        "keeper's window failed to start recently; keeper tries again within a minute",
+    )
+}
+
 /// The channel to the attached shell, shared by every proxy.
 #[derive(Clone, Default)]
 pub struct ShellLink {

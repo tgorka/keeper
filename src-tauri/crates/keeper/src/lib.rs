@@ -357,8 +357,37 @@ enum Hosted {
     Build,
     /// Done: exit with this code.
     Exit(i32),
+    /// `keeperd` refused to open keeper's window with `UNAVAILABLE`: show
+    /// this sentence (OK only), then exit 1.
+    Unavailable(&'static str),
     /// `keeperd` holds the data directory and does not answer.
     NotAnswering,
+}
+
+/// The launcher decided to embed: the app hosts keeper's core as `host`.
+/// The lock the launcher decided under is the app's from here, never
+/// dropped and asked for again (security review HIGH 2). `shell.lock`
+/// comes only after `keeper.lock` (its re-check): now, when the launcher
+/// held it or it proved unsupported; otherwise when the app's own path takes
+/// `keeper.lock` (`run_with` on macOS, `wire::start`'s task on Linux). A
+/// launch that found another app holding `keeper.lock` takes no
+/// `shell.lock`: single-instance hands it to that app. `Err`: a window of
+/// keeperd's still holds `shell.lock` (exit 3).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn embed_launch(
+    data_dir: &std::path::Path,
+    host: keeper_daemon::HostState,
+    lock: launch::LaunchLock,
+) -> Result<(), String> {
+    shell_mode::embed(host);
+    match lock {
+        launch::LaunchLock::Held(lock) => {
+            wire::hand_lock(lock);
+            shell_mode::hold_shell_lock(data_dir)
+        }
+        launch::LaunchLock::Unsupported => shell_mode::hold_shell_lock(data_dir),
+        launch::LaunchLock::NotHeld => Ok(()),
+    }
 }
 
 /// Decide who hosts keeper's core, before anything opens the data
@@ -388,28 +417,15 @@ fn hosting(mode: Mode) -> Hosted {
             }
         },
         Mode::Launch => match launch::decide(&data_dir) {
-            launch::Launch::Embed(host, lock) => {
-                shell_mode::embed(host);
-                // Security review HIGH 2: the lock the launcher decided
-                // under is the app's from here, never dropped and asked for
-                // again. `shell.lock` comes only after `keeper.lock`: now,
-                // when the launcher held it; on macOS after `take_lock`
-                // otherwise (`run_with`); on Linux now, on the app's own
-                // path (its data lock is asked for in `setup`).
-                let held = lock.is_some();
-                if let Some(lock) = lock {
-                    wire::hand_lock(lock);
+            launch::Launch::Embed(host, lock) => match embed_launch(&data_dir, host, lock) {
+                Ok(()) => Hosted::Build,
+                Err(sentence) => {
+                    launch::say(|| tracing::error!("{sentence}"));
+                    Hosted::Exit(3)
                 }
-                if held || cfg!(target_os = "linux") {
-                    // INV-1: never beside a window of keeperd's still closing.
-                    if let Err(sentence) = shell_mode::hold_shell_lock(&data_dir) {
-                        launch::say(|| tracing::error!("{sentence}"));
-                        return Hosted::Exit(3);
-                    }
-                }
-                Hosted::Build
-            }
+            },
             launch::Launch::Exit(code) => Hosted::Exit(code),
+            launch::Launch::Unavailable(sentence) => Hosted::Unavailable(sentence),
             launch::Launch::NotAnswering => Hosted::NotAnswering,
         },
     }
@@ -441,6 +457,10 @@ pub fn run_with(mode: Mode) {
     match hosting(mode) {
         Hosted::Build => {}
         Hosted::Exit(code) => std::process::exit(code),
+        Hosted::Unavailable(sentence) => {
+            launch::run_notice(context, sentence);
+            return;
+        }
         Hosted::NotAnswering => {
             launch::run_dialog(context, launch::NOT_ANSWERING);
             return;

@@ -63,6 +63,11 @@ describe("check-keeperd-frameworks --spawn", () => {
       "use std::os::unix::process::CommandExt;\nuse CommandExt::pre_exec as hook;",
     ],
     ["a trailing comment", "fn f() {} // c.pre_exec is fine here"],
+    [
+      "posix_spawn",
+      "fn f() { unsafe { libc::posix_spawn(std::ptr::null_mut(), p, a, b, c, d); } }",
+    ],
+    ["posix_spawnp, named", "use libc::posix_spawnp as spawn;"],
   ])("refuses %s in start.rs", (_, code) => {
     const { dir, start } = crates();
     seedStart(start, code);

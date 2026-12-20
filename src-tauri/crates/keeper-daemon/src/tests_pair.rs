@@ -600,7 +600,7 @@ fn sleeping_children() -> Vec<u32> {
 /// (`{"window":"started"}`); a second while it starts starts no second
 /// process; once the window time passes with no attach, the start clears
 /// (nothing is killed), the next `open_window` inside the failure's
-/// cooldown answers `window_unstarted` (security review MED 5), and the one
+/// cooldown answers `window_cooling_down` (security review MED 5), and the one
 /// after it starts again.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -648,7 +648,12 @@ async fn open_window_starts_one_window_and_clears_a_start_that_never_attaches() 
             answer => break answer.expect_err("inside the cooldown"),
         }
     };
-    assert_eq!(cooling.reason.as_deref(), Some("window_unstarted"));
+    assert_eq!(cooling.reason.as_deref(), Some("window_cooling_down"));
+    assert_eq!(
+        cooling.message,
+        "keeper's window failed to start recently; keeper tries again within a minute"
+    );
+    assert!(cooling.retryable, "a cooldown passes");
     assert_eq!(sleeping_children().len(), 1, "the cooldown starts nothing");
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     let third = launcher.open_window(None).await.expect("starts again");

@@ -182,7 +182,9 @@ fn allows(expect: &Expect, kind: RelayKind, operation: &str, input: &Value) -> b
             digest,
             approve,
         } => {
-            if kind != RelayKind::Call {
+            // `decide_input`'s shapes carry no change set: a relayed decide
+            // that names one is not the decision the window rendered.
+            if kind != RelayKind::Call || input.get("change_set").is_some() {
                 return false;
             }
             let decision = if *approve { "approve" } else { "reject" };
@@ -206,6 +208,14 @@ fn allows(expect: &Expect, kind: RelayKind, operation: &str, input: &Value) -> b
 }
 
 impl Pending {
+    /// The window's request `call_id` is done (answered, ended or dropped):
+    /// its waiter and what it allowed go together (security re-check: an
+    /// idle window's `wire.settings` poll left one entry a poll behind).
+    fn forget(&mut self, call_id: &str) -> Option<Waiter> {
+        self.expects.remove(call_id);
+        self.waiters.remove(call_id)
+    }
+
     /// Consume the one expectation, of a request of the window's still in
     /// flight, that allows this relay as the person.
     fn take_local(&mut self, kind: RelayKind, operation: &str, input: &Value) -> bool {
@@ -242,6 +252,7 @@ impl Inner {
         let (waiters, relays) = {
             let mut pending = self.lock();
             pending.ended = true;
+            pending.expects.clear();
             (
                 std::mem::take(&mut pending.waiters),
                 std::mem::take(&mut pending.relays),
@@ -456,6 +467,13 @@ impl ShellChannel {
         *self.inner.closed.borrow()
     }
 
+    /// How many of the window's requests still allow a relay as the person
+    /// (tests: none once every request is done).
+    #[cfg(test)]
+    pub(crate) fn expectations(&self) -> usize {
+        self.inner.lock().expects.len()
+    }
+
     fn register(
         &self,
         call_id: &str,
@@ -568,7 +586,7 @@ impl Drop for Guard {
         if !self.armed {
             return;
         }
-        if self.inner.lock().waiters.remove(&self.call_id).is_some() {
+        if self.inner.lock().forget(&self.call_id).is_some() {
             self.inner
                 .send(&json!({"type": "cancel", "call_id": self.call_id}));
         }
@@ -609,7 +627,7 @@ fn received(inner: &Arc<Inner>, host: &Arc<dyn RelayHost>, bytes: &[u8]) {
         .to_owned();
     match frame.get("type").and_then(Value::as_str) {
         Some("reply") => {
-            let waiter = inner.lock().waiters.remove(&call_id);
+            let waiter = inner.lock().forget(&call_id);
             if let Some(Waiter::Call(tx)) = waiter {
                 let _ = tx.send(answer_of(&frame));
             }
@@ -621,7 +639,7 @@ fn received(inner: &Arc<Inner>, host: &Arc<dyn RelayHost>, bytes: &[u8]) {
             }
         }
         Some("end") => {
-            let waiter = inner.lock().waiters.remove(&call_id);
+            let waiter = inner.lock().forget(&call_id);
             if let Some(Waiter::Watch(tx)) = waiter {
                 if let Err(error) = answer_of(&frame) {
                     let _ = tx.send(Err(error));

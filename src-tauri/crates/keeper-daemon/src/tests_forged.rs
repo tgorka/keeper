@@ -390,3 +390,113 @@ async fn a_proposal_decide_allows_its_one_decide() {
     own.await.unwrap().unwrap();
     assert_eq!(window.ran.lock().unwrap().len(), 2);
 }
+
+/// Security re-check (INFO): a relayed decide that names a `change_set` is
+/// not the decision the window rendered: refused, and the window's one
+/// decide stays for the decide that matches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_decide_naming_a_change_set_is_refused() {
+    let window = Arc::new(Window::default());
+    let (channel, mut parent) = forged(Arc::clone(&window)).await;
+    let own = {
+        let channel = Arc::clone(&channel);
+        tokio::spawn(async move {
+            channel
+                .call(
+                    "wire.proposal_decide",
+                    json!({"proposal_id": "p1", "revision": "r1", "digest": "d1",
+                           "approve": true}),
+                )
+                .await
+        })
+    };
+    let request = parent.next().await;
+    let target = json!({"server": "s", "domain": "d"});
+    let decide = json!({"target": target, "proposal_id": "p1", "proposal_revision": "r1",
+                        "proposal_digest": "d1", "decision": "approve"});
+    let mut with_change = decide.clone();
+    with_change["change_set"] = json!({"ops": []});
+    not_found(
+        &parent
+            .relay("call", "graph.decide", with_change, local())
+            .await,
+    );
+    let mut files = json!({"target": target, "ids": ["p1/r1"], "approve": true});
+    files["change_set"] = json!({});
+    not_found(&parent.relay("call", "files.decide", files, local()).await);
+    let decided = parent.relay("call", "graph.decide", decide, local()).await;
+    assert_eq!(decided["output"]["ran"], "graph.decide", "{decided}");
+    parent
+        .send(json!({"type": "reply", "call_id": request["call_id"], "output": {}}))
+        .await;
+    own.await.unwrap().unwrap();
+    assert_eq!(window.ran.lock().unwrap().len(), 1);
+}
+
+/// Security re-check (LOW): what a request of the window's allows ends with
+/// it — answered, ended, dropped, or the pair closed — so an idle window's
+/// `wire.settings` poll leaves nothing behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expectations_end_with_their_requests() {
+    let window = Arc::new(Window::default());
+    let (channel, mut parent) = forged(Arc::clone(&window)).await;
+
+    // Answered calls, never relayed back.
+    for _ in 0..3 {
+        let own = {
+            let channel = Arc::clone(&channel);
+            tokio::spawn(async move { channel.call("wire.settings", json!({})).await })
+        };
+        let request = parent.next().await;
+        assert_eq!(channel.expectations(), 1);
+        parent
+            .send(json!({"type": "reply", "call_id": request["call_id"], "output": {}}))
+            .await;
+        own.await.unwrap().unwrap();
+        assert_eq!(channel.expectations(), 0);
+    }
+
+    // A stream that ends.
+    let mut watching = channel.watch("sessions.follow", json!({"x": 1}));
+    let request = parent.next().await;
+    assert_eq!(channel.expectations(), 1);
+    parent
+        .send(json!({"type": "end", "call_id": request["call_id"]}))
+        .await;
+    let ended = tokio::time::timeout(
+        Duration::from_secs(5),
+        std::future::poll_fn(|cx| futures_core::Stream::poll_next(watching.as_mut(), cx)),
+    )
+    .await
+    .expect("the stream ends");
+    assert!(ended.is_none());
+    assert_eq!(channel.expectations(), 0);
+
+    // A stream and a call dropped before their answers.
+    let watching = channel.watch("sessions.follow", json!({"x": 2}));
+    let _ = parent.next().await;
+    let own = {
+        let channel = Arc::clone(&channel);
+        tokio::spawn(async move { channel.call("sessions.list", json!({})).await })
+    };
+    let _ = parent.next().await;
+    assert_eq!(channel.expectations(), 2);
+    drop(watching);
+    own.abort();
+    let _ = own.await;
+    assert_eq!(channel.expectations(), 0);
+    assert_eq!(parent.next().await["type"], "cancel");
+    assert_eq!(parent.next().await["type"], "cancel");
+
+    // The pair closes with a request in flight.
+    let own = {
+        let channel = Arc::clone(&channel);
+        tokio::spawn(async move { channel.call("sessions.list", json!({"y": 1})).await })
+    };
+    let _ = parent.next().await;
+    assert_eq!(channel.expectations(), 1);
+    drop(parent);
+    assert!(own.await.unwrap().is_err());
+    assert_eq!(channel.expectations(), 0);
+    assert!(window.ran.lock().unwrap().is_empty());
+}

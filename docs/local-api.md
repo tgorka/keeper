@@ -141,7 +141,9 @@ adds the switch, with the service manager's unit).
   `{"window":"started"}`, never what the window said. With no window, keeperd starts one: the `keeper` beside its
   own executable (on macOS the bundle's `Contents/MacOS/keeper`, exec'd directly, never through LaunchServices;
   never a path a caller names), with one end of a socket pair (below); a second `open_window` while it starts starts
-  nothing. Where it cannot (no `keeper` there) it answers `UNAVAILABLE` (`window_unstarted`).
+  nothing. Where it cannot (no `keeper` there) it answers `UNAVAILABLE` (`window_unstarted`). After a start that
+  failed to spawn or attach, starts cool down (1 s, doubling to 60 s, reset by an attach); inside the cooldown it
+  answers `UNAVAILABLE` (`window_cooling_down`, retryable), and the launcher shows that sentence in a dialog.
 - **keeper's window**: the window keeperd started is keeperd's client. It holds `<data dir>/shell.lock`, never
   `keeper.lock`, and opens only the stores that are the window's (`keeper.db`, `archive.db`, the agents server's
   replicas). Its own requests — the webview's `core_*` commands and Settings › Agents › Local socket — travel over
@@ -224,7 +226,7 @@ mcp`: it binds nothing, holds no rule, store or credential, and keeper's dispatc
 - **Manifests.** A host manifest names the host's absolute path and admits only the pinned extension:
 
   ```json
-  {"name":"dev.tgorka.keeper","description":"keeper's browser door","path":"/abs/keeper-web-host","type":"stdio","allowed_origins":["chrome-extension://jdemncdipgfaehipjieehipahajnjeio/"]}
+  {"name":"dev.tgorka.keeper","description":"keeper's browser door","path":"/abs/keeper-web-host","type":"stdio","allowed_origins":["chrome-extension://lebdgneckmnncgjalmcdhkpcncbmjfhh/"]}
   ```
 
   On NixOS `programs.keeper.web.enable = true` writes `/etc/chromium/native-messaging-hosts/dev.tgorka.keeper.json`
@@ -554,14 +556,17 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
     `KEEPER_SHELL_FD` and play keeperd for that window (which stays hidden until told to show). It still does not get
     the person: the window runs a relay as `"caller":"local"` only when it matches, once, a request the window itself
     has in flight over its pair — the same call or stream, operation and input (keeperd's proxies relay them
-    verbatim), or, while the window's own `wire.proposal_decide` is in flight, the one `graph.decide` or
-    `files.decide` of that proposal, revision, digest and decision. Every other relay as the person, and every caller
-    form keeperd never sends, is answered `NOT_FOUND`, the bytes of an unknown operation.
+    verbatim), or, while the window's own `wire.proposal_decide` is in flight, the one `graph.decide` of that
+    proposal, revision, digest and decision, or the one `files.decide` of that proposal and revision (`ids`
+    `["<proposal>/<revision>"]`; a file decision carries no digest) and decision — neither naming a `change_set`.
+    Every other relay as the person, and every caller form keeperd never sends, is answered `NOT_FOUND`, the bytes of
+    an unknown operation.
   - Not defended: such a forged parent can relay `"caller":"wire","door":…` and so run the window's shell-hosted
-    Read, Write and Present handlers without `WireDispatcher`'s checks (reach, write mode, rate) that keeperd would
-    have applied. Since E05 S1 that is `notes` alone (the domains' modules run in keeperd, and the window holds no
-    replica and no credential): the person's ticked vaults as the window reads them. `decide` and `secret` stay out of
-    its reach (a wire caller never holds them).
+    Read, Write and Present handlers without `WireDispatcher`'s checks that keeperd would have applied — the switch
+    (`wire.enabled`), reach, the write mode, the operation's `wire_forbid` (input a wire caller may not set) and
+    `wire_fix` (input the dispatcher sets for one), and the rate. Since E05 S1 that is `notes` alone (the domains'
+    modules run in keeperd, and the window holds no replica and no credential): the person's ticked vaults as the
+    window reads them. `decide` and `secret` stay out of its reach (a wire caller never holds them).
   - Not defended: code injected into the window process itself (a debugger with the privilege to attach, which
     `PR_SET_DUMPABLE 0` and Yama refuse on Linux and the hardened runtime refuses on macOS).
 - **Settings and decisions.** The `wire.*` settings and proposal operations are `secret` and `decide`: no door reaches
