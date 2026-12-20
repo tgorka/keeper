@@ -17,6 +17,10 @@
  * a detached window, and in keeper's window travels to the focus of a
  * `keeper://view/journey?focus=…` link opened there (`openedLinkStore`, once per opened link).
  *
+ * Over and among the art (journey E02 S5): the light (Soft shade, Original, Dusk; `L`), water,
+ * lanterns and the calico (`ambience.tsx`), run by `useAmbience` only while the person's Motion is
+ * on (`M`; off at start under reduced motion) and the window is visible and focused (INV-16).
+ *
  * The default export of the lazy `graph-journey` chunk: only `src/lib/contributions/journey-view.tsx`
  * imports it, through `React.lazy` (INV-15).
  */
@@ -33,7 +37,6 @@ import {
 } from "react";
 import { useStore } from "zustand";
 import { nodeRefResolver, type ResolvedNode } from "@/components/a2ui/node-ref-resolver";
-import { useReducedMotion } from "@/hooks/use-reduced-motion";
 import { coreClient } from "@/lib/core";
 import type {
   DomainVm,
@@ -49,6 +52,15 @@ import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { readWireReach, wireReachStore } from "@/lib/stores/wire-reach";
 import { cn } from "@/lib/utils";
+import { type Light, SCENES } from "./ambience.ts";
+import {
+  AmbienceControls,
+  Calico,
+  Lanterns,
+  LightOverlay,
+  RiverRipples,
+  WaterLayer,
+} from "./ambience.tsx";
 import { artSources, preloadArt } from "./art";
 import { ChartControls, Legend, LevelInset, Pager, PanelToggles } from "./bottom-bar";
 import { Breadcrumb, pathLabel } from "./breadcrumb";
@@ -79,6 +91,7 @@ import { canOpenWindow, openNodeWindow } from "./new-window";
 import { drawnEdges, RiverEdges, type StoneBox, useRowBoxes } from "./river-edges";
 import type { JourneyShell } from "./shell-port";
 import { Stone, type StonePlace } from "./stone";
+import { type Ambience, useAmbience } from "./use-ambience";
 import { type FinderHit, useFinder } from "./use-finder";
 import { useInspector } from "./use-inspector";
 import { type RiverFocus, type RiverLayout, sameDomain, useRiver } from "./use-river";
@@ -191,8 +204,8 @@ interface MapProps {
  * inside it (`contain`) while a panel is open, so no stone is cropped by a narrower map
  * (`journeyPlane`).
  */
-function JourneyMap(props: MapProps & { fit: PlaneFit }) {
-  const { frame, selectedRow, onActivate, onSelectRow, onAllEntries, fit } = props;
+function JourneyMap(props: MapProps & { fit: PlaneFit; ambience: Ambience }) {
+  const { frame, selectedRow, onActivate, onSelectRow, onAllEntries, fit, ambience } = props;
   const depth = Math.max(frame.path.length, 1);
   const id = landscapeFor(depth);
   const landscape = LANDSCAPES[id];
@@ -211,8 +224,18 @@ function JourneyMap(props: MapProps & { fit: PlaneFit }) {
   const next = landscapeFor(depth + 1);
   return (
     <>
-      <div className="journey-stage journey-backdrop" data-landscape={id} aria-hidden>
+      <div
+        ref={ambience.backdropRef}
+        className="journey-stage journey-backdrop"
+        data-landscape={id}
+        aria-hidden
+      >
         <Landscape id={id} />
+        <LightOverlay scene={id} light={ambience.light} />
+        <Lanterns scene={id} hot={ambience.hot} lit={ambience.lit} />
+        {ambience.motion && (
+          <WaterLayer scene={id} ripple={ambience.ripple} onRippleEnd={ambience.clearRipple} />
+        )}
       </div>
       <div
         ref={stage}
@@ -221,6 +244,7 @@ function JourneyMap(props: MapProps & { fit: PlaneFit }) {
         data-fit={fit === "contain" ? "contain" : undefined}
         onTransitionEnd={measure}
       >
+        {ambience.motion && <RiverRipples slot={landscape.river} />}
         <RiverEdges key={frame.focus} edges={edges} />
         <ul className="journey-stones" aria-label="Stones">
           {placed.map(({ stone, place, slot }) => (
@@ -243,6 +267,9 @@ function JourneyMap(props: MapProps & { fit: PlaneFit }) {
             />
           ))}
         </ul>
+        {/* Beside the parent on the art: while the plane is `contain` (a panel open) the stones
+            leave the art's places, and the cat would stand on water. */}
+        {fit === "cover" && <Calico at={SCENES[id].calico} pose={ambience.pose} />}
       </div>
     </>
   );
@@ -252,11 +279,12 @@ interface ChartMapProps extends MapProps {
   slots: ChartSlots;
   unfold: readonly string[];
   onToggleUnfold(id: string): void;
+  light: Light;
 }
 
 /** Chart (E02-REQ-17 … 19): stones on grid slots over a darkened bend, unfolded in place. */
 function ChartMap(props: ChartMapProps) {
-  const { frame, slots, unfold, selectedRow, onActivate, onSelectRow, onAllEntries } = props;
+  const { frame, slots, unfold, selectedRow, onActivate, onSelectRow, onAllEntries, light } = props;
   const stage = useRef<HTMLDivElement>(null);
   const [rows, measure] = useRowBoxes(stage, frame);
   const grid = CHART.grids[gridFor(frame.budget)];
@@ -286,6 +314,7 @@ function ChartMap(props: ChartMapProps) {
       onTransitionEnd={measure}
     >
       <Landscape id="bend" shaded />
+      <LightOverlay scene="bend" light={light} />
       <RiverEdges edges={edges} />
       <ul className="journey-stones" aria-label="Stones">
         {placed.map(({ stone, x, y }) => {
@@ -458,8 +487,6 @@ export default function RiverView({
   const mapRef = useRef<HTMLElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const selectedRow = selection?.id ?? null;
-  // Reduced motion: K0 → K2 at once (EXPERIENCE.md › Keyframes); the CSS reads `data-motion`.
-  const reducedMotion = useReducedMotion();
   /**
    * A travel the map started while focus was inside it: its target. When that frame lands and the
    * focused stone went with the old one (focus fell to the page), the current stone takes focus.
@@ -482,6 +509,13 @@ export default function RiverView({
   const path = frame?.path ?? [];
   const depth = Math.max(path.length, 1);
   const focusNode = path[path.length - 1] ?? null;
+  // Light, water, lanterns and the calico (journey E02 S5). Motion off — reduced motion at start,
+  // or the person's toggle — is K0 → K2 at once too (EXPERIENCE.md › Keyframes): the CSS reads
+  // `data-motion`.
+  const ambience = useAmbience(
+    frame !== null && frame.layout === "journey" ? landscapeFor(depth) : null,
+    frame?.focus ?? null,
+  );
 
   const finder = useFinder(domain, focusNode, path.length <= 1, river.tick);
   const panelsOpen = inspectorOpen || finder.open;
@@ -875,6 +909,12 @@ export default function RiverView({
       case "inspector":
         setInspector(!inspectorOpen);
         return;
+      case "light":
+        ambience.cycleLight();
+        return;
+      case "motion":
+        ambience.toggleMotion();
+        return;
     }
   };
 
@@ -889,6 +929,9 @@ export default function RiverView({
       return;
     }
     if (event.isDefaultPrevented() || isTyping(event.target)) return;
+    // While a leaf is open the viewer has the keys: nothing behind it (the light, Motion, the
+    // inspector) answers them.
+    if (viewing !== null) return;
     if (event.target instanceof Node && mapRef.current?.contains(event.target)) return;
     if (frame === null || event.ctrlKey || event.metaKey || event.altKey) return;
     if (event.key === "Escape" && panelsOpen) {
@@ -898,6 +941,12 @@ export default function RiverView({
     } else if (event.key === "i" || event.key === "I") {
       event.preventDefault();
       setInspector(!inspectorOpen);
+    } else if (event.key === "l" || event.key === "L") {
+      event.preventDefault();
+      ambience.cycleLight();
+    } else if (event.key === "m" || event.key === "M") {
+      event.preventDefault();
+      ambience.toggleMotion();
     }
   };
 
@@ -922,7 +971,9 @@ export default function RiverView({
       ref={viewRef}
       className="journey-view"
       aria-label="River"
-      data-motion={reducedMotion ? "reduce" : "full"}
+      data-motion={ambience.motion ? "full" : "reduce"}
+      data-light={ambience.light}
+      data-ambient={ambience.ambient}
       onKeyDown={onViewKeyDown}
     >
       {/* While a leaf is open, the viewer is the only thing reachable: the rest is inert behind it. */}
@@ -1036,7 +1087,9 @@ export default function RiverView({
           className="journey-map"
           aria-label={`River map, ${crumbs}`}
           aria-busy={status === "loading"}
+          data-lantern={ambience.hot >= 0 ? "" : undefined}
           onKeyDown={onKeyDown}
+          {...ambience.handlers}
         >
           {/* The stones' headings sit under this one (heading order, E02-REQ-44). */}
           <h2 className="sr-only">River map</h2>
@@ -1070,6 +1123,7 @@ export default function RiverView({
               onActivate={activate}
               onSelectRow={selectRow}
               onAllEntries={(stone) => askEntries(stone.node)}
+              ambience={ambience}
             />
           )}
           {frame !== null && frame.layout === "chart" && (
@@ -1082,6 +1136,7 @@ export default function RiverView({
               onSelectRow={selectRow}
               onAllEntries={(stone) => askEntries(stone.node)}
               onToggleUnfold={river.toggleUnfold}
+              light={ambience.light}
             />
           )}
         </nav>
@@ -1144,6 +1199,12 @@ export default function RiverView({
             if (finder.open) finder.setOpen(false);
             else if (focusNode !== null) askEntries(focusNode);
           }}
+        />
+        <AmbienceControls
+          light={ambience.light}
+          motion={ambience.motion}
+          onLight={ambience.cycleLight}
+          onMotion={ambience.toggleMotion}
         />
         <Legend layout={layout} />
       </footer>
