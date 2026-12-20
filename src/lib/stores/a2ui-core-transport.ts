@@ -18,12 +18,45 @@
  *
  * This module imports no `@a2ui/*`: only `src/components/a2ui/**` may (A2UI/AD-13).
  */
-import { type CoreClient, type CoreError, type CoreWatch, coreClient } from "@/lib/core";
+import {
+  type CoreCallId,
+  type CoreClient,
+  type CoreError,
+  type CoreInput,
+  type CoreOutput,
+  type CoreWatch,
+  coreClient,
+} from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import type { A2uiCalls, A2uiTransport } from "@/lib/stores/a2ui-transport";
 
 /** The reason a follower the store cut off for lagging ends with (`keeper-a2ui`'s `FELL_BEHIND`). */
 export const A2UI_FELL_BEHIND_REASON = "fell_behind";
+
+/** Whether every `T` is a `U`. */
+type Assignable<T, U> = [T] extends [U] ? true : false;
+
+/**
+ * The A2UI calls whose hand-written types (`a2ui-transport.ts`) disagree with the catalogue's
+ * generated ones: an input that is not the operation's input, or an output the hand-written type
+ * does not accept. `never` while they agree.
+ */
+type A2uiCallsDrift = {
+  [K in keyof A2uiCalls]: K extends CoreCallId
+    ? Assignable<A2uiCalls[K]["input"], CoreInput<K>> extends true
+      ? Assignable<CoreOutput<K>, A2uiCalls[K]["output"]> extends true
+        ? never
+        : K
+      : K
+    : K;
+}[keyof A2uiCalls];
+
+/**
+ * Compile-time: `true` only while {@link A2uiCallsDrift} is `never`, so a catalogue change that
+ * drifts from `A2uiCalls` fails `tsc` here, naming the operation, instead of hiding behind the
+ * call's cast below.
+ */
+export const A2UI_CALLS_AGREE: [A2uiCallsDrift] extends [never] ? true : A2uiCallsDrift = true;
 
 /** The stream ended before its opening, with no error of its own. */
 function endedEarly(): Error {
@@ -37,8 +70,10 @@ export function createCoreA2uiTransport(client: () => CoreClient = coreClient): 
       operation: K,
       input: A2uiCalls[K]["input"],
     ): Promise<A2uiCalls[K]["output"]> {
-      // The runtime answers the operation's output as the store wrote it (`op.rs`).
-      return client().call(operation, input as never) as Promise<A2uiCalls[K]["output"]>;
+      // `A2UI_CALLS_AGREE` holds each call's types to the catalogue's; TypeScript cannot carry
+      // that across the generic `K`, so the call names it.
+      const id = operation as K & CoreCallId;
+      return client().call(id, input as CoreInput<typeof id>) as Promise<A2uiCalls[K]["output"]>;
     },
     subscribe(onBatch, onOpened, onFailed) {
       let live = true;
