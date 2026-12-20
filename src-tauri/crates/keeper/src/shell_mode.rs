@@ -125,8 +125,11 @@ pub(crate) fn hold_shell_lock(data_dir: &Path) -> Result<(), String> {
 /// this file system (logged, as the data lock's own policy). The holder of
 /// `keeper.lock` never yields `shell.lock` to another app: it waits for it
 /// as for a closing window;
-/// `Err` a window still holding it after `wait`, or anything else
-/// (security review MED 3: never skipped in silence). A data directory that
+/// `Ok(None)` too, logged, when the lock file cannot be opened
+/// (`LockError::Io`: `admit`'s policy, so a broken lock file never exits
+/// the app after its window is built); `Err` a window still holding it after
+/// `wait`, or an unsafe directory (security review MED 3: never skipped in
+/// silence). A data directory that
 /// does not exist yet (a fresh install) is made, private, once, and asked
 /// again.
 pub(crate) fn shell_lock_for_app(
@@ -164,6 +167,18 @@ pub(crate) fn shell_lock_for_app(
                 if let Some(done) = crate::wire::prepare_data_dir_at(data_dir) {
                     return Err(format!("keeper's data directory: {done}"));
                 }
+            }
+            // A broken lock file (a directory or a link in its place, no
+            // permission to open it): `keeper_wire_api::admit`'s policy for
+            // `keeper.lock` — it never locks the person out of keeper. Said,
+            // never silent (security review MED 3), and the app goes on
+            // without `shell.lock` instead of exiting after its window exists.
+            Err(error @ LockError::Io { .. }) => {
+                tracing::warn!(
+                    %error,
+                    "shell.lock cannot be opened; keeper goes on without it, as with its data lock"
+                );
+                return Ok(None);
             }
             Err(error) => {
                 return Err(format!("keeper cannot hold its window's lock: {error}"));
@@ -577,6 +592,37 @@ mod tests {
         let held = shell_lock_for_app(dir.path(), "keeper (the app), pid 2", Duration::ZERO, true)
             .expect("held");
         assert!(held.is_some());
+    }
+
+    /// D2.3 follow-up: a broken `shell.lock` (a directory, or a link, in
+    /// its place: `LockError::Io`) never exits the app; it goes on without
+    /// the lock, as `admit` does for `keeper.lock`. Both the holder of
+    /// `keeper.lock` and an app without it.
+    #[test]
+    fn a_broken_shell_lock_file_never_locks_the_person_out() {
+        for data_lock in [true, false] {
+            let dir = private();
+            std::fs::create_dir(dir.path().join("shell.lock")).unwrap();
+            let answer = shell_lock_for_app(
+                dir.path(),
+                "keeper (the app), pid 1",
+                Duration::from_millis(200),
+                data_lock,
+            );
+            assert!(matches!(answer, Ok(None)), "{data_lock}: {answer:?}");
+
+            let dir = private();
+            std::os::unix::fs::symlink(dir.path().join("elsewhere"), dir.path().join("shell.lock"))
+                .unwrap();
+            let answer = shell_lock_for_app(
+                dir.path(),
+                "keeper (the app), pid 1",
+                Duration::ZERO,
+                data_lock,
+            );
+            assert!(matches!(answer, Ok(None)), "{data_lock}: {answer:?}");
+            assert!(!dir.path().join("elsewhere").exists(), "never followed");
+        }
     }
 
     /// An unsafe data directory fails closed with a sentence.

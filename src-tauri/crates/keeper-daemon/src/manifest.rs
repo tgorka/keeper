@@ -191,6 +191,14 @@ pub static EMBEDDED_ONLY: &[Allowance] = &[
     },
     Allowance {
         file: "core_ipc_tests.rs",
+        store: "wire/state.db",
+        why: "its daemon-mode test (story J2.4) plays keeperd itself: a real `Headless` under \
+              keeper.lock over a temporary directory, whose state store it seeds; no code path of \
+              keeper's window reaches it: keeperd/tests/shell_e2e.rs \
+              `the_shell_attaches_and_opens_no_daemon_store`",
+    },
+    Allowance {
+        file: "core_ipc_tests.rs",
         store: "a2ui/a2ui.db",
         why: "the embedded runtime's test opens the one A2UI store as its holder; in daemon mode \
               the shell's commands go over the pair: keeperd/tests/shell_e2e.rs \

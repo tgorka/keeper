@@ -1,0 +1,369 @@
+//! A node of the river map in its own keeper window (journey E02 S4,
+//! E02-REQ-32; RJ/AD-8).
+//!
+//! `journey_open_window(link, title)` takes a `keeper://view/journey?focus=…`
+//! link from keeper's app window, asks the Core API's `link.resolve` for its
+//! target as the person (`core_ipc::call`, `Caller::Local`) — the grammar and
+//! the domain's reach are the `link` module's, never parsed here — and opens
+//! that node's window, or shows the one already open.
+//!
+//! - **One window per node.** The label is `journey-` and the first 8 bytes
+//!   of `sha256(node link)` in lowercase hex, the node link being the
+//!   canonical `keeper://d/<domain>/node/<id>` built from the resolved target
+//!   (`keeper_link_api::node_link`): two spellings of one node resolve to the
+//!   same target, so they share a window. A second call shows, unminimises and
+//!   focuses it and answers `focused`; the first builds it and answers
+//!   `opened`.
+//! - **What it loads.** `journey.html?link=<encoded view link>`, the canonical
+//!   view link of that node: the entry resolves it through `link.resolve`
+//!   again and mounts the same lazy river chunk at its focus.
+//! - **What it may reach.** Exactly what keeper's app window reaches through
+//!   `core_*` (`core_ipc::is_core_window` admits [`is_journey_label`]) and the
+//!   registry read; its capability file (`capabilities/journey.json`) grants
+//!   `core:default` and nothing else. It never listens for opened links
+//!   (`link_ipc`, main only) and never follows the registry.
+//! - **Title.** The webview's word for the node (it read the frame), with
+//!   control characters removed and at most [`TITLE_MAX`] characters:
+//!   `keeper · <title>`, or `keeper` when nothing is left. A wrong title
+//!   costs a label, never authority.
+//! - **Refusals.** A window other than keeper's own app window or a journey
+//!   window answers `REFUSED` `core_window_refused` before anything resolves;
+//!   a link `link.resolve` refuses, or one that is not the journey view with a
+//!   node focus, answers `INVALID_ARGUMENT` `not_a_journey_link` and opens
+//!   nothing; a phone answers `UNSUPPORTED` right after the window check,
+//!   before any link is resolved.
+//!
+//! No line logs the link or the title.
+
+// A phone builds no window: the get-or-build half is the desktop's.
+#![cfg_attr(not(desktop), allow(dead_code))]
+
+use std::fmt::Write as _;
+
+use keeper_link_api::{LinkKind, LinkTargetVm};
+use keeper_runtime_api::{ErrorCode, OpError};
+use sha2::{Digest as _, Sha256};
+
+use crate::core_ipc::CoreError;
+
+/// Every journey window's label starts with this; `capabilities/journey.json`
+/// scopes its grant to `journey-*`.
+pub(crate) const JOURNEY_LABEL_PREFIX: &str = "journey-";
+
+/// The journey window's own document, a Vite entry (`vite.config.ts`).
+pub(crate) const JOURNEY_DOCUMENT: &str = "journey.html";
+
+/// The view a journey link names.
+pub(crate) const JOURNEY_VIEW: &str = "journey";
+
+/// The most characters of a node's title a window's title keeps.
+pub(crate) const TITLE_MAX: usize = 120;
+
+/// A new journey window's size, and the least it may be resized to.
+#[cfg(desktop)]
+const WINDOW_SIZE: (f64, f64) = (1180.0, 780.0);
+#[cfg(desktop)]
+const WINDOW_MIN_SIZE: (f64, f64) = (720.0, 480.0);
+
+/// The hex digits of the label's hash: 8 bytes.
+const LABEL_HEX: usize = 16;
+
+/// What `journey_open_window` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opened {
+    /// A new window was built for the node.
+    Opened,
+    /// The node's window was already open: shown and focused.
+    Focused,
+}
+
+impl Opened {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Opened => "opened",
+            Self::Focused => "focused",
+        }
+    }
+}
+
+/// The window label of the node whose canonical link is `node_link`.
+#[must_use]
+pub(crate) fn journey_label(node_link: &str) -> String {
+    let digest = Sha256::digest(node_link.as_bytes());
+    let mut label = String::with_capacity(JOURNEY_LABEL_PREFIX.len() + LABEL_HEX);
+    label.push_str(JOURNEY_LABEL_PREFIX);
+    for byte in digest.iter().take(LABEL_HEX / 2) {
+        // Writing to a `String` cannot fail.
+        let _ = write!(label, "{byte:02x}");
+    }
+    label
+}
+
+/// Whether webview `label` is a journey window's: [`JOURNEY_LABEL_PREFIX`]
+/// and exactly sixteen lowercase hex digits, as [`journey_label`] makes it.
+#[must_use]
+pub(crate) fn is_journey_label(label: &str) -> bool {
+    label.strip_prefix(JOURNEY_LABEL_PREFIX).is_some_and(|hex| {
+        hex.len() == LABEL_HEX && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// The window title for a node titled `title`: control characters and
+/// byte-order marks removed, trimmed, at most [`TITLE_MAX`] characters, as
+/// `keeper · <title>`; `keeper` when nothing is left.
+#[must_use]
+pub(crate) fn window_title(title: &str) -> String {
+    let clean: String = title
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\u{feff}')
+        .collect();
+    let capped: String = clean.trim().chars().take(TITLE_MAX).collect();
+    let capped = capped.trim_end();
+    if capped.is_empty() {
+        "keeper".to_owned()
+    } else {
+        format!("keeper · {capped}")
+    }
+}
+
+fn not_a_journey_link() -> CoreError {
+    CoreError::from(&OpError::new(
+        ErrorCode::InvalidArgument,
+        "not_a_journey_link",
+        "this link does not open a node of the river map",
+    ))
+}
+
+/// The `(domain, node)` a resolved target focuses: the journey view with a
+/// node focus, and nothing else.
+pub(crate) fn journey_focus(target: &LinkTargetVm) -> Result<(String, String), CoreError> {
+    if target.kind != LinkKind::View || target.view.as_deref() != Some(JOURNEY_VIEW) {
+        return Err(not_a_journey_link());
+    }
+    let Some(focus) = target.focus.as_deref() else {
+        return Err(not_a_journey_link());
+    };
+    match (focus.kind, focus.domain.as_deref(), focus.node.as_deref()) {
+        (LinkKind::Node, Some(domain), Some(node)) => Ok((domain.to_owned(), node.to_owned())),
+        _ => Err(not_a_journey_link()),
+    }
+}
+
+/// Where a journey window goes: its label and the document URL carrying the
+/// canonical view link of `(domain, node)`.
+pub(crate) fn placement(domain: &str, node: &str) -> (String, String) {
+    let node_link = keeper_link_api::node_link(domain, node);
+    let view_link = keeper_link_api::view_link(JOURNEY_VIEW, Some(&node_link));
+    let url = format!(
+        "{JOURNEY_DOCUMENT}?link={}",
+        keeper_link_api::encode(&view_link)
+    );
+    (journey_label(&node_link), url)
+}
+
+/// Where keeper serves its own pages to a window it builds: `tauri://localhost`
+/// on macOS and Linux, `http://tauri.localhost` on Windows and Android (a
+/// journey window is built without `use_https_scheme`, so never `https`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AppOrigin {
+    /// `tauri://localhost`.
+    TauriScheme,
+    /// `http://tauri.localhost`.
+    HttpLocalhost,
+}
+
+/// This platform's [`AppOrigin`].
+pub(crate) const APP_ORIGIN: AppOrigin = if cfg!(any(windows, target_os = "android")) {
+    AppOrigin::HttpLocalhost
+} else {
+    AppOrigin::TauriScheme
+};
+
+/// Whether a journey window may navigate to `url` (security review H1, re-check
+/// M1): only to its own document, `journey.html`, at this platform's app
+/// origin ([`AppOrigin`]: no port, no user name or password), or at the dev
+/// server's origin when `dev` names one — which a release build never passes
+/// (`cfg!(dev)`). A link a page holds, a PDF's link annotation or a refresh
+/// can never take the window anywhere else.
+#[must_use]
+pub(crate) fn navigation_allowed(
+    url: &url::Url,
+    origin: AppOrigin,
+    dev: Option<&url::Url>,
+) -> bool {
+    if url.path() != format!("/{JOURNEY_DOCUMENT}")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    if dev.is_some_and(|dev| dev.origin() == url.origin()) {
+        return true;
+    }
+    if url.port().is_some() {
+        return false;
+    }
+    match origin {
+        AppOrigin::TauriScheme => url.scheme() == "tauri" && url.host_str() == Some("localhost"),
+        AppOrigin::HttpLocalhost => {
+            url.scheme() == "http" && url.host_str() == Some("tauri.localhost")
+        }
+    }
+}
+
+/// The windows a journey window is found in or built among: the app's, or a
+/// test's record.
+pub(crate) trait Windows {
+    type Window;
+    /// The open window labelled `label`.
+    fn find(&self, label: &str) -> Option<Self::Window>;
+    /// Show, unminimise and focus `window`.
+    fn raise(&self, window: &Self::Window);
+    /// Build a window labelled `label` at `url`, titled `title`.
+    fn build(&self, label: &str, url: &str, title: &str) -> Result<Self::Window, String>;
+}
+
+fn window_failed() -> CoreError {
+    CoreError::from(&OpError::new(
+        ErrorCode::Internal,
+        "window_failed",
+        "keeper could not open a window for this node",
+    ))
+}
+
+/// The window labelled `label`: raised when open (`Focused`), else built at
+/// `url` (`Opened`). A build that lost a race to another call for the same
+/// node raises the window that call built.
+pub(crate) fn get_or_build<W: Windows>(
+    windows: &W,
+    label: &str,
+    url: &str,
+    title: &str,
+) -> Result<Opened, CoreError> {
+    if let Some(window) = windows.find(label) {
+        windows.raise(&window);
+        return Ok(Opened::Focused);
+    }
+    match windows.build(label, url, title) {
+        Ok(_) => Ok(Opened::Opened),
+        Err(error) => {
+            if let Some(window) = windows.find(label) {
+                windows.raise(&window);
+                return Ok(Opened::Focused);
+            }
+            tracing::warn!(%error, "journey: could not open a window");
+            Err(window_failed())
+        }
+    }
+}
+
+/// The app's own windows.
+#[cfg(desktop)]
+struct AppWindows<'a>(&'a tauri::AppHandle);
+
+#[cfg(desktop)]
+impl Windows for AppWindows<'_> {
+    type Window = tauri::WebviewWindow;
+
+    fn find(&self, label: &str) -> Option<Self::Window> {
+        use tauri::Manager as _;
+        self.0.get_webview_window(label)
+    }
+
+    fn raise(&self, window: &Self::Window) {
+        if window.is_minimized().unwrap_or(false) {
+            if let Err(error) = window.unminimize() {
+                tracing::warn!(%error, "journey: could not unminimise a window");
+            }
+        }
+        if let Err(error) = window.show() {
+            tracing::warn!(%error, "journey: could not show a window");
+        }
+        if let Err(error) = window.set_focus() {
+            tracing::warn!(%error, "journey: could not focus a window");
+        }
+    }
+
+    fn build(&self, label: &str, url: &str, title: &str) -> Result<Self::Window, String> {
+        // The dev server is a navigation target in a dev build only: a release
+        // build carries its URL in its config but never honours it here.
+        let dev = if cfg!(dev) {
+            self.0.config().build.dev_url.clone()
+        } else {
+            None
+        };
+        tauri::WebviewWindowBuilder::new(self.0, label, tauri::WebviewUrl::App(url.into()))
+            .on_navigation(move |to| {
+                let allowed = navigation_allowed(to, APP_ORIGIN, dev.as_ref());
+                if !allowed {
+                    tracing::warn!("journey: a navigation away from the window's document refused");
+                }
+                allowed
+            })
+            .title(title)
+            // `http://tauri.localhost` on Windows and Android, as `APP_ORIGIN` and
+            // the navigation guard expect.
+            .use_https_scheme(false)
+            .inner_size(WINDOW_SIZE.0, WINDOW_SIZE.1)
+            .min_inner_size(WINDOW_MIN_SIZE.0, WINDOW_MIN_SIZE.1)
+            .build()
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// Resolve `link` as the person — through this process's transport, in
+/// process or over `keeperd`'s pair in daemon mode — and require a journey
+/// view with a node focus.
+async fn focus_of(link: &str) -> Result<(String, String), CoreError> {
+    let answer = crate::core_ipc::person_call(
+        keeper_link_api::RESOLVE,
+        serde_json::json!({ "link": link }),
+    )
+    .await
+    .map_err(|_| not_a_journey_link())?;
+    let target: LinkTargetVm = serde_json::from_value(answer).map_err(|_| not_a_journey_link())?;
+    journey_focus(&target)
+}
+
+/// Open the node `link` focuses (`keeper://view/journey?focus=<node link>`)
+/// in its own window, titled from `title`, or show the window already open
+/// for it: answers `opened` or `focused`.
+#[tauri::command]
+pub async fn journey_open_window(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    link: String,
+    title: String,
+) -> Result<&'static str, CoreError> {
+    crate::core_ipc::admit(webview.label())?;
+    // A phone opens no window: said before any link is resolved.
+    #[cfg(not(desktop))]
+    {
+        let _ = (&app, &link, &title);
+        return Err(CoreError {
+            code: "UNSUPPORTED".to_owned(),
+            reason: "desktop_only".to_owned(),
+            message: "keeper opens a node in its own window on the desktop only".to_owned(),
+            retryable: false,
+        });
+    }
+    #[cfg(desktop)]
+    let (domain, node) = match focus_of(&link).await {
+        Ok(focus) => focus,
+        Err(error) => {
+            tracing::debug!(code = %error.code, reason = %error.reason, "journey: no window opened");
+            return Err(error);
+        }
+    };
+    #[cfg(desktop)]
+    {
+        let (label, url) = placement(&domain, &node);
+        let opened = get_or_build(&AppWindows(&app), &label, &url, &window_title(&title))?;
+        tracing::debug!(outcome = opened.as_str(), "journey: window");
+        Ok(opened.as_str())
+    }
+}
+
+#[cfg(test)]
+#[path = "journey_window_tests.rs"]
+mod tests;

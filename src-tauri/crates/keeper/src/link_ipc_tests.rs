@@ -55,7 +55,10 @@ fn a_window_other_than_main_is_refused_and_takes_nothing() {
     let pending = target("keeper://view/journey");
     delivery.arrive(pending.clone());
     let stolen = Arc::new(Mutex::new(Vec::new()));
-    for label in ["voice", "print", "quick-capture", ""] {
+    // A journey window reaches the Core API (journey E02 S4) but never drains
+    // an opened link.
+    let journey = crate::journey_window::journey_label("keeper://d/tgdrive/node/x");
+    for label in ["voice", "print", "quick-capture", "", journey.as_str()] {
         let refused = delivery
             .listen(label, sink(&stolen, true))
             .expect_err("refused");

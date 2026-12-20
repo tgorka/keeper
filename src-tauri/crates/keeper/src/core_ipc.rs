@@ -29,9 +29,10 @@
 //!   every listed operation with its schemas.
 //!
 //! The person's authority (`Caller::Local`: `write`, `decide`, `secret`)
-//! reaches the Core API only from keeper's app window ([`is_core_window`]):
-//! `core_call`, `core_watch` and `core_describe` from any other webview
-//! (print, voice, quick capture) answer `REFUSED` `core_window_refused`
+//! reaches the Core API only from keeper's app window and the river map's
+//! detached node windows ([`is_core_window`]): `core_call`, `core_watch` and
+//! `core_describe` from any other webview (print, voice, quick capture)
+//! answer `REFUSED` `core_window_refused`
 //! before anything is dispatched. A destroyed webview's watches end with
 //! it ([`close_webview`], from the shell's window events), and a
 //! `core_watch` of it still waiting starts nothing.
@@ -72,7 +73,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use keeper_runtime::LocalDispatcher;
-use keeper_runtime_api::{BoxStream, ErrorCode, Kind, OpError, OperationSpec, Reply};
+use keeper_runtime_api::{BoxStream, Effect, ErrorCode, Kind, OpError, OperationSpec, Reply};
 use serde::Serialize;
 use serde_json::Value;
 use tauri::ipc::Channel;
@@ -324,14 +325,30 @@ fn not_attached() -> CoreError {
     ))
 }
 
+/// Whether webview `label` is keeper's app window, `main`: the one window
+/// that listens for opened links (`link_ipc`) and follows the registry.
+pub(crate) fn is_main_window(label: &str) -> bool {
+    label == "main"
+}
+
 /// Whether webview `label`'s page is keeper's app, the one `CoreClient`
 /// runs in: the person's authority (`Caller::Local`: `decide`, `secret`,
 /// `write`) reaches the Core API from it and from no other window (print,
-/// voice, quick capture). Today that is `main`; a detached view window
-/// joins here by its label's own predicate, as
+/// voice, quick capture). That is `main`, and a node of the river map in
+/// its own window (journey E02 S4), named by its label's own predicate
+/// (`journey_window::is_journey_label`), as
 /// `keeper_core::capture::is_capture_label` names capture windows.
 pub(crate) fn is_core_window(label: &str) -> bool {
-    label == "main"
+    is_main_window(label) || crate::journey_window::is_journey_label(label)
+}
+
+/// The refusal of a window that does not reach what it asked for.
+pub(crate) fn window_refused() -> CoreError {
+    CoreError::from(&OpError::new(
+        ErrorCode::Refused,
+        "core_window_refused",
+        "this window does not reach keeper's Core API",
+    ))
 }
 
 /// Whether webview `label` may reach the Core API ([`is_core_window`]).
@@ -339,11 +356,18 @@ pub(crate) fn admit(label: &str) -> Result<(), CoreError> {
     if is_core_window(label) {
         Ok(())
     } else {
-        Err(CoreError::from(&OpError::new(
-            ErrorCode::Refused,
-            "core_window_refused",
-            "this window does not reach keeper's Core API",
-        )))
+        Err(window_refused())
+    }
+}
+
+/// Whether webview `label` may do what only keeper's app window does
+/// ([`is_main_window`]): a journey window is refused as print, voice and
+/// quick capture are.
+pub(crate) fn admit_main(label: &str) -> Result<(), CoreError> {
+    if is_main_window(label) {
+        Ok(())
+    } else {
+        Err(window_refused())
     }
 }
 
@@ -364,7 +388,23 @@ pub async fn core_call(
         );
         return Err(refused);
     }
-    person_call(&operation, input).await
+    let transport = ready(&operation).await?;
+    // Which operations a window other than `main` dispatches is `window_gate`'s rule, by the
+    // effect the transport's catalogue lists (keeperd's over the pair in daemon mode); this door
+    // decides nothing by an operation's name.
+    let effect = listed_effect(&transport, &operation).await?;
+    let admitted = crate::window_gate::admit_effect(webview.label(), &operation, effect);
+    if let Err(refused) = admitted {
+        log(
+            "core.call",
+            (channel_of(&transport), hosted(&operation)),
+            &operation,
+            Instant::now(),
+            Some(&refused),
+        );
+        return Err(refused);
+    }
+    call_on(transport, &operation, input).await
 }
 
 /// `operation` once as the person, through this process's transport: what
@@ -375,6 +415,41 @@ pub(crate) async fn person_call(operation: &str, input: Value) -> Result<Value, 
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Transport::Pair(channel) => pair::call(&channel, operation, input).await,
     }
+}
+
+/// `operation` once over `transport`, already made ready.
+async fn call_on(transport: Transport, operation: &str, input: Value) -> Result<Value, CoreError> {
+    match transport {
+        Transport::Embedded(local) => call(&local, operation, input).await,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Transport::Pair(channel) => pair::call(&channel, operation, input).await,
+    }
+}
+
+/// The channel a call over `transport` travels, as its `core.call` and
+/// `core.watch` lines name it: `embedded` in process, `shell` over
+/// `keeperd`'s pair.
+fn channel_of(transport: &Transport) -> &'static str {
+    match transport {
+        Transport::Embedded(_) => CHANNEL,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Transport::Pair(_) => pair::CHANNEL,
+    }
+}
+
+/// The effect `transport`'s catalogue lists for `operation` — the live
+/// runtime's spec in process, `keeperd`'s catalogue entry over the pair —
+/// or `None` when it lists none (or an effect this build does not know):
+/// `window_gate` refuses that to every window but `main`.
+pub(crate) async fn listed_effect(
+    transport: &Transport,
+    operation: &str,
+) -> Result<Option<Effect>, CoreError> {
+    Ok(match transport {
+        Transport::Embedded(local) => spec(local, operation).map(|listed| listed.effect),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Transport::Pair(channel) => pair::effect(channel, operation).await?,
+    })
 }
 
 /// Follow stream `operation` over `channel`, for `document` of `webview`;
@@ -403,13 +478,25 @@ pub async fn core_watch(
     // whichever start reaches the registry first.
     WATCHES.enter(&label, &document);
     let transport = ready(&operation).await?;
+    let effect = listed_effect(&transport, &operation).await?;
+    let admitted = crate::window_gate::admit_effect(&label, &operation, effect);
+    if let Err(refused) = admitted {
+        log(
+            "core.watch",
+            (channel_of(&transport), hosted(&operation)),
+            &operation,
+            Instant::now(),
+            Some(&refused),
+        );
+        return Err(refused);
+    }
     // A page replaced (or a window closed) while this call waited opens no
     // stream at all.
     if !WATCHES.is_current(&label, &document) {
         let refused = superseded();
         log(
             "core.watch",
-            (CHANNEL, hosted(&operation)),
+            (channel_of(&transport), hosted(&operation)),
             &operation,
             Instant::now(),
             Some(&refused),
@@ -649,7 +736,7 @@ mod pair {
     use super::{log, unknown, CoreDescriptionVm, CoreError, CoreOperationVm};
 
     /// The channel's name in the `core.call` line.
-    const CHANNEL: &str = "shell";
+    pub(super) const CHANNEL: &str = "shell";
 
     /// `keeperd`'s catalogue, read once per run (one release, one
     /// catalogue: the attach checked the digest).
@@ -730,6 +817,16 @@ mod pair {
             opened.as_ref().err(),
         );
         opened
+    }
+
+    /// The effect `keeperd`'s catalogue lists for `operation`, or `None`.
+    pub(super) async fn effect(
+        channel: &ShellChannel,
+        operation: &str,
+    ) -> Result<Option<keeper_runtime_api::Effect>, CoreError> {
+        Ok(entry(channel, operation)
+            .await?
+            .and_then(|listed| crate::window_gate::effect_named(&listed.effect)))
     }
 
     pub(super) async fn describe(channel: &ShellChannel) -> Result<CoreDescriptionVm, CoreError> {

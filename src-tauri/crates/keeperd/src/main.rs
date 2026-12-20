@@ -1,7 +1,7 @@
 //! `keeperd`, keeper's background service (KD/AD-1, story E02 S2): keeper's
 //! core with no window, on macOS and Linux.
 //!
-//! `keeperd [--data-dir <dir>]` (default: the app's data directory,
+//! `keeperd [--data-dir <dir>] [--service]` (default: the app's data directory,
 //! `<data dir>/dev.tgorka.keeper`) takes `<data dir>/keeper.lock` before it
 //! opens any store, opens `wire/state.db`, and — while `daemon.mode` is
 //! `daemon` — serves `<data dir>/wire/wire.sock` under `Listener::Daemon`:
@@ -18,13 +18,24 @@
 //! their deadline, the shell's pair ends, the socket is unlinked and the lock
 //! released.
 //!
+//! `--service` (story E03 S1, KD/AD-12) is how the person's service manager
+//! starts it (`deploy/linux/keeperd.service`): the enabled unit is daemon
+//! mode, so `daemon.mode` is not consulted and not written. Under systemd
+//! (`$NOTIFY_SOCKET` set, Linux) it sends `READY=1` with a `STATUS=` line
+//! once the lock is held and `wire.sock` is bound, and `STOPPING=1` when a
+//! signal stops it; a held lock exits `3` before any `READY=1`.
+//!
 //! Exit codes: `0` stopped by a signal; `2` a usage error; `3` the data
 //! directory's lock is held elsewhere, the directory is unsafe or cannot be
-//! locked, or daemon mode is off for it; `1` any other failure to start.
+//! locked, or daemon mode is off for it (never with `--service`); `1` any
+//! other failure to start. The unit restarts it on failure but not after
+//! `2` or `3` (`RestartPreventExitStatus=2 3`).
 //! Everything it says goes to stderr through `tracing` (`RUST_LOG`, default
 //! `info`).
 
 use std::process::ExitCode;
+
+mod notify;
 
 /// Stopped by a signal.
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
@@ -79,15 +90,25 @@ mod desktop {
     /// (keeper-core's `container::DATA_DIR_NAME`, as keeper-cli names it).
     const APP_DATA_DIR: &str = "dev.tgorka.keeper";
 
-    const USAGE: &str = "usage: keeperd [--data-dir <dir>]";
+    const USAGE: &str = "usage: keeperd [--data-dir <dir>] [--service]";
 
-    /// `--data-dir`, or the app's data directory.
-    fn data_dir() -> Result<PathBuf, u8> {
+    /// What the command line asked for.
+    struct Args {
+        /// `--data-dir`, or the app's data directory.
+        dir: PathBuf,
+        /// `--service`: started by the person's service manager.
+        service: bool,
+    }
+
+    fn args() -> Result<Args, u8> {
         let mut args = std::env::args_os().skip(1);
         let mut chosen = None;
+        let mut service = false;
         while let Some(arg) = args.next() {
             let text = arg.to_string_lossy();
-            if text == "--data-dir" {
+            if text == "--service" {
+                service = true;
+            } else if text == "--data-dir" {
                 let Some(dir) = args.next() else {
                     tracing::error!("{USAGE}");
                     return Err(EXIT_USAGE);
@@ -101,7 +122,7 @@ mod desktop {
             }
         }
         match chosen.or_else(|| dirs::data_dir().map(|base| base.join(APP_DATA_DIR))) {
-            Some(dir) => Ok(dir),
+            Some(dir) => Ok(Args { dir, service }),
             None => {
                 tracing::error!("this platform names no data directory; pass --data-dir");
                 Err(EXIT_FAILURE)
@@ -141,8 +162,11 @@ mod desktop {
     }
 
     pub(super) fn run() -> u8 {
-        let dir = match data_dir() {
-            Ok(dir) => dir,
+        // Before any thread exists: `$NOTIFY_SOCKET` is taken out of the
+        // environment, so nothing keeperd starts inherits it.
+        let notifier = crate::notify::take();
+        let Args { dir, service } = match args() {
+            Ok(args) => args,
             Err(code) => return code,
         };
         if let Err(code) = ensure(&dir) {
@@ -162,7 +186,7 @@ mod desktop {
                 return EXIT_FAILURE;
             }
         };
-        let (code, held) = runtime.block_on(serve(lock));
+        let (code, held) = runtime.block_on(serve(lock, service, notifier.as_ref()));
         // A command answered `DEADLINE_EXCEEDED` runs on in its task and may
         // still write the ledger: the lock is released only once the
         // runtime, and every task on it, is gone (INV-1).
@@ -176,7 +200,11 @@ mod desktop {
 
     /// Serve until a signal: the exit code, and the lock once the socket
     /// has drained (`None` when keeperd did not start).
-    async fn serve(lock: Arc<DataLock>) -> (u8, Option<Arc<DataLock>>) {
+    async fn serve(
+        lock: Arc<DataLock>,
+        service: bool,
+        notifier: Option<&crate::notify::Notifier>,
+    ) -> (u8, Option<Arc<DataLock>>) {
         use tokio::signal::unix::{signal, SignalKind};
         // The handlers exist before the socket does: a signal never finds
         // keeperd serving without them.
@@ -196,8 +224,14 @@ mod desktop {
         install_layers(&data_dir);
         let hq = DaemonHq::open(&data_dir);
         // Story E02 S3: `open_window` with no window starts the installed
-        // `keeper` beside this executable (Linux and macOS).
-        let headless = match Headless::start_installed(lock, build, Some(hq)) {
+        // `keeper` beside this executable (Linux and macOS), under the service
+        // manager too (story E03 S1, E03-REQ-15).
+        let started = if service {
+            Headless::start_service(lock, build, Some(hq))
+        } else {
+            Headless::start_installed(lock, build, Some(hq))
+        };
+        let headless = match started {
             Ok(headless) => headless,
             Err(error @ HeadlessError::Embedded) => {
                 tracing::error!("{error}");
@@ -208,9 +242,22 @@ mod desktop {
                 return (EXIT_FAILURE, None);
             }
         };
+        // The lock is held and `wire.sock` bound: the service manager may
+        // count keeperd started (E03-REQ-03).
+        let state = if headless.store().switched_on() {
+            "catalogue"
+        } else {
+            "launcher"
+        };
+        if let Some(notifier) = notifier {
+            notifier.notify(&format!("READY=1\nSTATUS={state}"));
+        }
         tokio::select! {
             _ = interrupt.recv() => {}
             _ = terminate.recv() => {}
+        }
+        if let Some(notifier) = notifier {
+            notifier.notify("STOPPING=1");
         }
         tracing::info!(target: "keeper::daemon", "keeperd is stopping");
         let lock = headless.stop().await;

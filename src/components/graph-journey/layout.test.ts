@@ -31,11 +31,13 @@ import {
   pagerCopy,
   pageSizeFor,
   panelWidths,
+  pathTo,
   type Rect,
   rowOf,
   type Slot,
   shortDate,
   stoneDepth,
+  stoneOfRow,
   stoneRect,
   ZOOM_STOPS,
 } from "./layout";
@@ -229,10 +231,54 @@ describe("the keyboard map (E02-REQ-20)", () => {
 
   it("leaves chords to the shell and ignores keys typed in a field", () => {
     expect(keyAction("ArrowLeft", { ...none, ctrl: true }, "journey")).toBeNull();
+    // E02-REQ-32: Ctrl Enter (⌘ Enter) is the map's one chord, New window; Alt Enter is not.
+    expect(keyAction("Enter", { ...none, ctrl: true }, "journey")).toEqual({ type: "new-window" });
+    expect(keyAction("Enter", { ...none, meta: true }, "chart")).toEqual({ type: "new-window" });
+    expect(keyAction("Enter", { ...none, alt: true }, "journey")).toBeNull();
+    expect(keyAction("Enter", { ...none, ctrl: true, alt: true }, "journey")).toBeNull();
     const input = document.createElement("input");
     const button = document.createElement("button");
     expect(isTyping(input)).toBe(true);
     expect(isTyping(button)).toBe(false);
+  });
+});
+
+describe("a row's stone and path (journey E02 S4)", () => {
+  it("finds the stone a row is on and the path from the root to it", () => {
+    const frame = riverFrame({ target, focus: RIVER_IDS.y2026, layout: "journey", page_size: 4 });
+    expect(stoneOfRow(frame, "f-2026-0")?.node.id).toBe(RIVER_IDS.y2026);
+    expect(stoneOfRow(frame, "nope")).toBeUndefined();
+    expect(pathTo(frame, RIVER_IDS.y2026).map((n) => n.title)).toEqual([
+      "tgdrive",
+      "Notes",
+      "Journal",
+      "2026",
+    ]);
+    expect(pathTo(frame, RIVER_IDS.notes).map((n) => n.title)).toEqual(["tgdrive", "Notes"]);
+    const notes = riverFrame({ target, focus: RIVER_IDS.notes, layout: "journey", page_size: 4 });
+    expect(pathTo(notes, RIVER_IDS.journal).map((n) => n.title)).toEqual([
+      "tgdrive",
+      "Notes",
+      "Journal",
+    ]);
+  });
+
+  it("walks an unfolded Chart grandchild's owner chain: the focus, its child, the stone", () => {
+    const chart = riverFrame({
+      target,
+      focus: RIVER_IDS.root,
+      layout: "chart",
+      budget: 16,
+      unfold: [RIVER_IDS.notes],
+    });
+    expect(chart.stones.some((s) => s.node.id === RIVER_IDS.journal)).toBe(true);
+    expect(pathTo(chart, RIVER_IDS.journal).map((n) => n.title)).toEqual([
+      "tgdrive",
+      "Notes",
+      "Journal",
+    ]);
+    // A crumb jump to the stone is at its own depth.
+    expect(pathTo(chart, RIVER_IDS.journal)).toHaveLength(stoneDepth(chart, RIVER_IDS.journal));
   });
 });
 

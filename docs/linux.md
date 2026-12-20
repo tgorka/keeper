@@ -43,6 +43,27 @@ schemas) and disappears at the next garbage collection. If your session does
 not run XDG autostart entries (Hyprland started without a session manager
 such as uwsm), put `exec-once = keeper` in the Hyprland config instead.
 
+**keeper's background service at login:** `programs.keeper.daemon.enable = true;`
+(default `false`) starts `keeperd` (`docs/local-api.md` § keeper's background
+service) with every graphical session: the package's systemd user unit
+`keeperd.service`, wanted by `graphical-session.target`, which runs that
+package's `keeperd --service`. The unit comes from the package, so it survives
+updates and garbage collection with it. It is independent of `autostart`, which
+starts the window. The local socket stays off until you turn it on in Settings ›
+Agents › Local socket; nothing in the module writes keeper's switches. Settings
+› Background & dock shows the service's state with its switch disabled: "Set by
+your system configuration".
+
+**home-manager**, on NixOS or any other Linux: `imports = [ keeper.homeManagerModules.default ];`
+then `programs.keeper.enable = true;` (installs the package into the profile)
+and `programs.keeper.daemon.enable = true;` (links the package's unit as
+`~/.config/systemd/user/keeperd.service` and into
+`graphical-session.target.wants`; Linux only, and it needs a package that ships
+`keeperd`). `programs.keeper.package` picks another package. A switch that
+changes the unit reloads the user manager (`systemctl --user daemon-reload`,
+when the user's bus is reachable); a running `keeperd` keeps its old binary
+until it restarts (`systemctl --user restart keeperd`, or the next login).
+
 Without the module: `environment.systemPackages = [ keeper.packages.x86_64-linux.default ];`
 (or `home.packages` under home-manager), or the overlay
 `nixpkgs.overlays = [ keeper.overlays.default ];` and `pkgs.keeper`.
@@ -78,13 +99,20 @@ nix profile install --impure .#keeper-local    # or install it into your profile
 version `rust-toolchain.toml` names), bun, and the development files of
 WebKitGTK 4.1, GTK 3, libsoup 3 and D-Bus (Debian/Ubuntu:
 `libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev pkg-config`).
-It builds keeper-cli, the frontend and the app (`tauri build --no-bundle`), and
-packs a deterministic tarball (`bin/keeper`, `bin/keeper-cli`, the desktop
-entry, icons, NOTICE/LICENSE and `build-sha.txt`) with its `.sha256` and the
-SRI hash Nix pins. `CARGO_BUILD_JOBS=2` keeps it inside a small machine.
+It builds keeper-cli, `keeperd`, the frontend and the app (`tauri build --no-bundle`), and
+packs a deterministic tarball (`bin/keeper`, `bin/keeper-cli`, `bin/keeperd`,
+`lib/systemd/user/keeperd.service`, the desktop entry, icons, NOTICE/LICENSE and
+`build-sha.txt`) with its `.sha256` and the SRI hash Nix pins. `CARGO_BUILD_JOBS=2` keeps it inside a small machine.
 
 `scripts/smoke-linux.sh <keeper>` starts a build on a virtual display with a
 fresh home and its own session bus and fails on an early exit or a panic.
+
+`scripts/test-linux-daemon.sh <tarball>` builds the Nix package from a tarball
+and runs `nix/tests/daemon.nix`, a NixOS VM test of two machines (the NixOS
+module, and home-manager's NixOS module with keeper's home-manager module): at
+login `keeperd` is `active`, `keeper-cli app health` answers with no `keeper`
+process, a held data-directory lock leaves the unit `failed`, and a killed
+`keeperd` is restarted.
 
 The Nix package (`nix/package.nix`) is a binary package over that tarball:
 `autoPatchelfHook` points the executables at nixpkgs' GTK/WebKitGTK/libsoup,
@@ -109,6 +137,55 @@ cannot carry its own artifact's hash, so after the upload:
 scripts/pin-linux-release.sh v<version>        # writes nix/release.json
 git commit -m "pin the v<version> linux tarball" nix/release.json
 ```
+
+## keeper's background service
+
+`keeperd` (`docs/local-api.md` § keeper's background service) starts at login as
+a systemd user unit, `keeperd.service` (the tarball's
+`lib/systemd/user/keeperd.service`, from `deploy/linux/keeperd.service`):
+
+- `Type=notify`: `keeperd --service` sends `READY=1` once it holds
+  `keeper.lock` and `wire.sock` is bound, so `systemctl --user start keeperd`
+  returns when it answers. Another holder of the lock (keeper's window running
+  in embedded mode) makes it exit `3` before that, and the unit is `failed`
+  without a restart (`RestartPreventExitStatus=2 3`); any other failure is
+  restarted after two seconds, at most five starts a minute
+  (`StartLimitIntervalSec=60s`, `StartLimitBurst=5`): a `keeperd` that keeps
+  failing ends `failed` (`start-limit-hit`) instead of restarting for ever.
+- It is wanted by, ordered after and part of `graphical-session.target`, so it
+  starts with the session and takes the environment the session manager (uwsm
+  on nixarchy) imports into the user manager, and stops with it. On a stop it
+  drains for up to 45 seconds (`TimeoutStopSec`), closes the channel of the
+  window it started and waits up to 10 seconds for that window to exit on its
+  own (it shares the unit's cgroup); only what is left — WebKit's helper
+  processes of a window already gone — is killed.
+  A session that never reaches `graphical-session.target` (Hyprland started
+  without uwsm or another session manager) never starts the enabled unit:
+  start it from the compositor's autostart instead, e.g. Hyprland's
+  `exec-once = systemctl --user start keeperd`.
+- Its log is the journal: `journalctl --user -u keeperd`.
+- There is no socket activation: an idle `keeperd` is cheap
+  (`docs/performance.md`), and with it stopped `keeper-cli` says "keeper is not
+  running, or its wire is off".
+
+**Installing it:** with Nix, the module options above. From the tarball,
+Settings › Background & dock › *Background service*: on, keeper writes
+`~/.config/systemd/user/keeperd.service` (`$XDG_CONFIG_HOME/systemd/user/` when
+set) with `ExecStart=` naming the `keeperd` beside the running `keeper`, then
+runs `systemctl --user daemon-reload`, checks that systemd loaded it
+(`LoadState=loaded`; anything else is an error and the switch stays off), and
+runs `systemctl --user enable keeperd.service`; off, it runs `systemctl --user
+disable --now keeperd.service` and leaves the file. The file is written whole
+(a temporary file beside it, then a rename) and never through a symbolic link:
+when the unit, `systemd/` or `systemd/user/` is a link (home-manager, a
+dotfiles folder), keeper writes nothing and says something else manages it. Switching on does not start it now: while keeper's window
+holds the data directory (embedded mode) a started `keeperd` would only exit
+`3`, so it starts at the next login, as Settings says. A `keeper` in a folder
+whose path holds a quote (`"` or `'`), a backslash, a dollar sign, `*`, `?`, `[`,
+`]` or a control character is refused with a sentence (systemd refuses an
+executable path with `'*?[` even quoted, and expands `$`); a `%` is written
+`%%`. Move
+the unpacked tarball and switch it on again to point the unit at the new place.
 
 ## What is different on Linux
 

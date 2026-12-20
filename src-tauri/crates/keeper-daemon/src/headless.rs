@@ -1,7 +1,8 @@
 //! `keeperd`'s composition (KD/AD-1, KD/AD-5, KD/AD-17, KD/AD-18; story E02
 //! S2): keeper's core with no window. Holding the data directory's lock it
 //! opens `wire/state.db` (migrated once from `keeper.db`), refuses to run
-//! while `daemon.mode` is `embedded`, and serves `wire.sock` under
+//! while `daemon.mode` is `embedded` — unless the person's service manager
+//! started it ([`Headless::start_service`], story E03 S1) — and serves `wire.sock` under
 //! [`Listener::Daemon`] — the launcher alone while the wire is off, the
 //! catalogue while it is on. It hosts `app` and the Local-only `wire`
 //! module, and proxies every other module to an attached shell
@@ -59,6 +60,17 @@ pub const A2UI_DB: &str = "a2ui/a2ui.db";
 /// killed, the start is logged and cleared, and the pair closes (the shell
 /// then exits).
 pub const START_WITHIN: Duration = Duration::from_secs(30);
+
+/// How long [`Headless::stop`] waits, after ending the pair, for the windows
+/// it started to exit on their own (story E03 S1): under a service manager
+/// they live in keeperd's unit, and what is left when keeperd exits is
+/// killed (`KillMode=mixed`), so keeperd outlives them when it can. Well
+/// inside the unit's `TimeoutStopSec=45`.
+pub const WINDOW_EXIT_WITHIN: Duration = Duration::from_secs(10);
+
+/// The reapers of the windows keeperd started: each ends when its window
+/// has exited.
+type Windows = Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>;
 
 /// How often `keeperd` reads its switch when nothing signalled a change.
 pub const SWITCH_FALLBACK: Duration = Duration::from_secs(5);
@@ -321,6 +333,8 @@ struct Starts {
     limits: Limits,
     shutdown: watch::Receiver<bool>,
     starting: Arc<Mutex<Starting>>,
+    /// The windows started, for [`Headless::stop`] to wait for.
+    windows: Windows,
 }
 
 /// `open_window` on `keeperd`'s listener (KD/AD-17): the attached shell
@@ -391,7 +405,7 @@ fn start_window(
         starting: Arc::clone(&starts.starting),
         finished: false,
     };
-    let started = match spawn(&starter) {
+    let started = match spawn(&starter, &starts.windows) {
         Ok(started) => started,
         Err(error) => {
             guard.finish(false);
@@ -439,10 +453,13 @@ fn installed_starter() -> Option<ShellStarter> {
 }
 
 /// Start the shell and hand back `keeperd`'s end of its pair; its process is
-/// reaped in a task.
-fn spawn(starter: &ShellStarter) -> std::io::Result<UnixStream> {
+/// reaped in a task, kept in `windows`.
+fn spawn(starter: &ShellStarter, windows: &Windows) -> std::io::Result<UnixStream> {
     let started = starter.start()?;
-    crate::start::reap(started.child);
+    let reaper = crate::start::reap(started.child);
+    let mut windows = windows.lock().unwrap_or_else(PoisonError::into_inner);
+    windows.retain(|reaper| !reaper.is_finished());
+    windows.push(reaper);
     Ok(started.stream)
 }
 
@@ -556,9 +573,18 @@ struct A2uiOwned {
     stopping: watch::Sender<bool>,
 }
 
-/// How long the stop waits for the A2UI opening to see [`A2uiOwned`]'s
-/// stop: a compose already under way finishes inside it.
+/// How long the stop waits, in all, for the inner core's tasks and the A2UI
+/// opening to see the stop (a compose already under way finishes inside
+/// it). With the window's wait ([`WINDOW_EXIT_WITHIN`]), [`A2UI_FLUSH`] and
+/// [`HQ_STOP_WITHIN`], the stop's part after the socket's drain stays under
+/// 35 s, inside the unit's `TimeoutStopSec=45` (story E03 S1).
 const A2UI_STOP_WAIT: Duration = Duration::from_secs(10);
+
+/// How long the stop waits for the agents server to close its replicas
+/// before it hands back the lock. Past it the stop goes on; the lock is
+/// dropped only after keeperd's runtime, and every blocking close on it,
+/// is gone (`keeperd`'s `main`, INV-1).
+const HQ_STOP_WITHIN: Duration = Duration::from_secs(10);
 
 /// How long the stop waits for the rows still in the coalescing window to
 /// reach the replica's outbox (the app's `QUIT_FLUSH`); what does not is
@@ -699,6 +725,8 @@ pub struct Headless {
     /// Ends the shell's pair, after the socket has drained.
     pair_quit: watch::Sender<bool>,
     follow: tokio::task::JoinHandle<()>,
+    /// The windows keeperd started, waited for at [`Self::stop`].
+    windows: Windows,
 }
 
 impl Headless {
@@ -730,6 +758,7 @@ impl Headless {
             installed_starter(),
             START_WITHIN,
             Manifests::this_install(),
+            true,
             hq,
         )
     }
@@ -743,7 +772,7 @@ impl Headless {
         limits: Limits,
         starter: Option<ShellStarter>,
     ) -> Result<Self, HeadlessError> {
-        Self::start_inner(lock, build, limits, starter, START_WITHIN, None, None)
+        Self::start_inner(lock, build, limits, starter, START_WITHIN, None, true, None)
     }
 
     /// [`Self::start_with`] over `hq` (a test's `Hq`), with no starter.
@@ -759,6 +788,7 @@ impl Headless {
             None,
             START_WITHIN,
             None,
+            true,
             Some(hq),
         )
     }
@@ -779,6 +809,7 @@ impl Headless {
             starter,
             within,
             None,
+            true,
             None,
         )
     }
@@ -792,7 +823,52 @@ impl Headless {
         limits: Limits,
         manifests: Option<Manifests>,
     ) -> Result<Self, HeadlessError> {
-        Self::start_inner(lock, build, limits, None, START_WITHIN, manifests, None)
+        Self::start_inner(
+            lock,
+            build,
+            limits,
+            None,
+            START_WITHIN,
+            manifests,
+            true,
+            None,
+        )
+    }
+
+    /// Started by the person's service manager (`keeperd --service`, story
+    /// E03 S1, KD/AD-12): the enabled unit *is* daemon mode, so both
+    /// `daemon.mode` refusals are skipped and `daemon.mode` is not written —
+    /// a removed Nix option leaves no stale value behind. Everything else is
+    /// [`Self::start_installed`]'s (the installed window starts on
+    /// `open_window`): the lock is the caller's, held before this runs.
+    /// keeperd's own `Hq` is `hq` (story E05 S1).
+    pub fn start_service(
+        lock: Arc<DataLock>,
+        build: String,
+        hq: Option<DaemonHq>,
+    ) -> Result<Self, HeadlessError> {
+        Self::start_service_with(lock, build, Limits::default(), installed_starter(), hq)
+    }
+
+    /// [`Self::start_service`] with the envelope's `limits` and the
+    /// `starter` (tests pass none).
+    pub fn start_service_with(
+        lock: Arc<DataLock>,
+        build: String,
+        limits: Limits,
+        starter: Option<ShellStarter>,
+        hq: Option<DaemonHq>,
+    ) -> Result<Self, HeadlessError> {
+        Self::start_inner(
+            lock,
+            build,
+            limits,
+            starter,
+            START_WITHIN,
+            Manifests::this_install(),
+            false,
+            hq,
+        )
     }
 
     fn start_inner(
@@ -802,17 +878,22 @@ impl Headless {
         starter: Option<ShellStarter>,
         start_within: Duration,
         manifests: Option<Manifests>,
+        require_mode: bool,
         hq: Option<DaemonHq>,
     ) -> Result<Self, HeadlessError> {
         let data_dir = lock.data_dir().to_path_buf();
         // A refused start creates nothing and leaves the one-time migration
-        // to the first start in daemon mode.
-        let before = crate::state::mode_before_state(&lock).map_err(HeadlessError::State)?;
-        if before.is_some_and(|mode| mode != DaemonMode::Daemon) {
-            return Err(HeadlessError::Embedded);
+        // to the first start in daemon mode or the first `--service` start
+        // (which skips the refusal and runs the migration as it opens the
+        // store).
+        if require_mode {
+            let before = crate::state::mode_before_state(&lock).map_err(HeadlessError::State)?;
+            if before.is_some_and(|mode| mode != DaemonMode::Daemon) {
+                return Err(HeadlessError::Embedded);
+            }
         }
         let store = Arc::new(StateStore::open(&lock).map_err(HeadlessError::State)?);
-        if store.daemon_mode() != DaemonMode::Daemon {
+        if require_mode && store.daemon_mode() != DaemonMode::Daemon {
             return Err(HeadlessError::Embedded);
         }
         // `wire.web` on: the manifests point at this install's host again
@@ -892,6 +973,7 @@ impl Headless {
         let wire = runtime.wire_dispatcher(host);
         let (quit, watching) = watch::channel(false);
         let pair_quit = watch::channel(false).0;
+        let windows: Windows = Arc::default();
         let launcher = Arc::new(DaemonLauncher {
             link: link.clone(),
             version,
@@ -902,6 +984,7 @@ impl Headless {
                 limits: limits.clone(),
                 shutdown: pair_quit.subscribe(),
                 starting: Arc::new(Mutex::new(Starting::default())),
+                windows: Arc::clone(&windows),
             }),
         });
         // The first read of the switch before the socket is bound: its first
@@ -970,6 +1053,7 @@ impl Headless {
             quit,
             pair_quit,
             follow,
+            windows,
         })
     }
 
@@ -1065,6 +1149,7 @@ impl Headless {
             hq,
             a2ui,
             link,
+            windows,
             ..
         } = self;
         quit.send_replace(true);
@@ -1074,32 +1159,48 @@ impl Headless {
         // Relayed calls have been answered; a stream still relayed from the
         // window (one keeperd's own code opened, not a socket's) ends
         // `stopping`, and the window is told `cancel` for it. The shell's
-        // pair ends now, and keeper's window exits with it.
+        // pair ends now, and keeper's window exits with it. keeperd waits
+        // for the windows it started (story E03 S1): under the service
+        // manager they share its unit, and whatever outlives keeperd there
+        // is killed, not closed.
         link.end_streams(stopping());
         pair_quit.send_replace(true);
+        let started: Vec<_> =
+            std::mem::take(&mut *windows.lock().unwrap_or_else(PoisonError::into_inner));
+        if !started.is_empty() {
+            let exited = tokio::time::timeout(WINDOW_EXIT_WITHIN, async {
+                for reaper in started {
+                    let _ = reaper.await;
+                }
+            })
+            .await;
+            if exited.is_err() {
+                tracing::warn!(
+                    target: "keeper::daemon",
+                    within_s = WINDOW_EXIT_WITHIN.as_secs(),
+                    "keeper's window did not exit after its channel closed; keeperd stops without it"
+                );
+            }
+        }
         // Story E05 S1: the inner core stops binding, the A2UI store's sync
         // loop ends, and the `Hq` closes every replica before the lock goes.
         inner_quit.send_replace(true);
-        for mut task in inner_tasks {
-            if tokio::time::timeout(A2UI_STOP_WAIT, &mut task)
-                .await
-                .is_err()
-            {
-                task.abort();
-                let _ = task.await;
-            }
-        }
         let task = a2ui
             .task
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         a2ui.stopping.send_replace(true);
+        // One bound for the inner tasks and the A2UI opening together.
+        let until = tokio::time::Instant::now() + A2UI_STOP_WAIT;
+        for mut task in inner_tasks {
+            if tokio::time::timeout_at(until, &mut task).await.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
+        }
         if let Some(mut task) = task {
-            if tokio::time::timeout(A2UI_STOP_WAIT, &mut task)
-                .await
-                .is_err()
-            {
+            if tokio::time::timeout_at(until, &mut task).await.is_err() {
                 tracing::warn!(target: "keeper::daemon", "a2ui: the store's opening did not end within the stop's bound");
                 task.abort();
                 let _ = task.await;
@@ -1121,8 +1222,14 @@ impl Headless {
             }
         }
         if let Some(hq) = hq {
-            hq.shutdown().await;
-            tracing::info!(target: "keeper::daemon", "keeper's agents server closed its replicas");
+            if tokio::time::timeout(HQ_STOP_WITHIN, hq.shutdown())
+                .await
+                .is_ok()
+            {
+                tracing::info!(target: "keeper::daemon", "keeper's agents server closed its replicas");
+            } else {
+                tracing::warn!(target: "keeper::daemon", within_s = HQ_STOP_WITHIN.as_secs(), "keeper's agents server did not close its replicas within the stop's bound; the lock goes with keeperd's runtime");
+            }
         }
         lock
     }
@@ -1352,6 +1459,53 @@ mod cooldown_tests {
         assert!(
             !after.active && !after.cooling(Instant::now()),
             "an attach clears the cooldown"
+        );
+    }
+}
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod stop_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::{Arc, PoisonError};
+    use std::time::{Duration, Instant};
+
+    use keeper_wire::Limits;
+    use keeper_wire_api::DataLock;
+
+    use super::Headless;
+
+    /// Story E03 S1 (found in the VM e2e): `stop` ends the pair, then waits
+    /// for the windows keeperd started to exit before it hands the lock back,
+    /// so a service manager stopping keeperd finds no window left to kill.
+    #[tokio::test]
+    async fn stop_waits_for_the_windows_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let lock = Arc::new(DataLock::acquire(dir.path(), "keeperd test").unwrap());
+        let headless =
+            Headless::start_service_with(lock, "test".into(), Limits::default(), None, None)
+                .unwrap();
+        // A window that takes a moment to close once its channel ends.
+        let window = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 1")
+            .spawn()
+            .unwrap();
+        let reaper = crate::start::reap(window);
+        headless
+            .windows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(reaper);
+        let started = Instant::now();
+        drop(headless.stop().await);
+        assert!(
+            started.elapsed() >= Duration::from_millis(800),
+            "stop returned before the window exited: {:?}",
+            started.elapsed()
         );
     }
 }

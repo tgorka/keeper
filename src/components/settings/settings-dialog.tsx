@@ -8,6 +8,7 @@ import {
   SDK_STORE_UNENCRYPTED_STATUS,
   STORAGE_HONESTY_SENTENCE,
 } from "@/components/settings/at-rest-encryption-choice";
+import { BackgroundServiceRow } from "@/components/settings/background-service-row";
 import { FileControlled } from "@/components/settings/config-source-section";
 import { BADGE_NOT_LIVE_SENTENCE } from "@/components/settings/no-background-sync-disclosure";
 import { PhonePush } from "@/components/settings/phone-push";
@@ -798,6 +799,7 @@ export function BackgroundSection({ open }: { open: boolean }) {
       {!launchAtLogin && LAUNCH_AT_LOGIN_ELSEWHERE !== null && (
         <p className="mt-1 text-muted-foreground">{LAUNCH_AT_LOGIN_ELSEWHERE}</p>
       )}
+      <BackgroundServiceRow open={open} />
       {trayIcon && (
         <div className="flex items-center justify-between gap-2">
           <Label htmlFor="menu-bar-presence">Keep in menu bar</Label>

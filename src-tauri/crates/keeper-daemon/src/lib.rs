@@ -63,6 +63,8 @@ pub mod ports;
 pub mod proxy;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod secrets;
+#[cfg(target_os = "linux")]
+pub mod service;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod settings;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
