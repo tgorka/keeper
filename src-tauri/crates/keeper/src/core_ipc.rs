@@ -36,10 +36,11 @@
 //! it ([`close_webview`], from the shell's window events), and a
 //! `core_watch` of it still waiting starts nothing.
 //!
-//! On macOS and Linux an operation the live list does not hold yet (a
-//! domain's, before the lock holder's first binding,
-//! `keeper_daemon::Core::follow_domains`) waits, bounded by `BIND_WAIT`, for
-//! that binding, then dispatches.
+//! On macOS and Linux every operation that reads a binding ([`binding_free`]
+//! says which do not) waits, bounded by `BIND_WAIT`, for the lock holder's
+//! first binding to this device's domains
+//! (`keeper_daemon::Core::follow_domains`), then dispatches — whether or not
+//! the start's list already holds it.
 //!
 //! A refusal keeps the module's code, reason and detail ([`CoreError`]): the
 //! shell is `Local`, not a wire door, and Dismiss must tell a gone surface
@@ -218,7 +219,7 @@ const A2UI_MODULE: &str = "a2ui";
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const OPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// How long an operation the start's list lacks waits for the core's first
+/// How long an operation that reads a binding waits for the core's first
 /// binding to this device's domains (`keeper_daemon::Core::bound`): the lock
 /// holder binds as `setup` ends, so only a binding that never comes runs
 /// into it.
@@ -230,8 +231,8 @@ const BIND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// the store's opening) and the binary's own facts. Every other operation
 /// reads a binding — a domain's or a vault's (`Scope::Domain`,
 /// `Scope::Vault`), the held domains (`app.domains`, `files.drives`,
-/// `notes.vaults`), or the list itself (`app.modules`, and an id the start's
-/// list lacks) — so it waits for the first one.
+/// `notes.vaults`), or the list itself (`app.modules`, `app.capabilities`,
+/// and an id the start's list lacks) — so it waits for the first one.
 pub(crate) fn binding_free(operation: &str) -> bool {
     let module = operation
         .split_once('.')
@@ -240,7 +241,7 @@ pub(crate) fn binding_free(operation: &str) -> bool {
 }
 
 /// The `app` operations no binding changes.
-const BINDING_FREE: [&str; 3] = ["app.version", "app.health", "app.capabilities"];
+const BINDING_FREE: [&str; 2] = ["app.version", "app.health"];
 
 /// Wait, bounded by `wait`, for `core`'s first binding to this device's
 /// domains when `operation` reads one ([`binding_free`]); at once
