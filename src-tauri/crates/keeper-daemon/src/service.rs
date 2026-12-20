@@ -20,23 +20,14 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::user_file::{self, UserFileError};
+pub use crate::user_file::{beside, Output, KEEPERD};
+
 /// The unit, as the tarball ships it and the Nix package substitutes it.
 pub const UNIT: &str = include_str!("../../../../deploy/linux/keeperd.service");
 
 /// The unit's name under the user manager.
 pub const UNIT_NAME: &str = "keeperd.service";
-
-/// The executable's name beside `keeper`.
-pub const KEEPERD: &str = "keeperd";
-
-/// What `systemctl` answered.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Output {
-    /// Whether it exited 0.
-    pub success: bool,
-    pub stdout: String,
-    pub stderr: String,
-}
 
 /// Why the unit could not be rendered, written, read or switched.
 #[derive(Debug)]
@@ -256,92 +247,18 @@ pub fn unit_dir(base: &Path) -> PathBuf {
     base.join("systemd").join("user")
 }
 
-/// `keeperd` beside the executable `exe` (the running `keeper`).
-pub fn beside(exe: &Path) -> Option<PathBuf> {
-    exe.parent().map(|dir| dir.join(KEEPERD))
-}
-
-/// Whether `path` itself is a symbolic link (not followed).
-fn is_link(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
-}
-
-/// Refuse when a directory below `base` on the way to `path` is a symbolic
-/// link, or `path` itself is one: the write would land where something else
-/// manages the unit. Directories not there yet are made as directories.
-fn refuse_links(base: &Path, path: &Path) -> Result<(), ServiceError> {
-    if let Some(below) = path.parent().and_then(|dir| dir.strip_prefix(base).ok()) {
-        let mut at = base.to_path_buf();
-        for part in below.components() {
-            at.push(part);
-            if is_link(&at) {
-                return Err(ServiceError::Linked(at));
-            }
-        }
-    }
-    if is_link(path) {
-        return Err(ServiceError::Linked(path.to_path_buf()));
-    }
-    Ok(())
-}
-
-/// How many temporary names [`write_atomically`] tries before it gives up.
-const TEMP_TRIES: usize = 4;
-
-/// Write `contents` to `path` whole or not at all (the pattern of
-/// `keeper_wire_api::browser`'s manifests): refused through a linked
-/// directory below `base` or over a linked unit; a 0644 file made beside it
-/// exclusively, never through a link, named by `unique` and tried again
-/// under a new name if one is taken; synced; checked again that `path` is
-/// no link; then renamed over it.
+/// Write the unit (`user_file::write_atomically`), its errors as this
+/// module's.
 fn write_atomically(
     base: &Path,
     path: &Path,
     contents: &str,
     unique: &mut dyn FnMut() -> String,
 ) -> Result<(), ServiceError> {
-    use rustix::fs::{Mode, OFlags};
-    use std::io::Write as _;
-    let io = |error| ServiceError::Io {
-        path: path.to_path_buf(),
-        error,
-    };
-    refuse_links(base, path)?;
-    let dir = path.parent().ok_or_else(|| {
-        io(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "no parent directory",
-        ))
-    })?;
-    std::fs::create_dir_all(dir).map_err(io)?;
-    // `create_dir_all` follows links: a link made meanwhile is refused here.
-    refuse_links(base, path)?;
-    let mode = Mode::from_raw_mode(0o644);
-    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut tries = 0;
-    let (temporary, fd) = loop {
-        let temporary = dir.join(format!(".{UNIT_NAME}.{}.tmp", unique()));
-        match rustix::fs::open(&temporary, flags, mode) {
-            Ok(fd) => break (temporary, fd),
-            Err(rustix::io::Errno::EXIST) if tries + 1 < TEMP_TRIES => tries += 1,
-            Err(error) => return Err(io(io::Error::from(error))),
-        }
-    };
-    let written = (|| {
-        // The umask may have narrowed it: a unit is world-readable.
-        rustix::fs::fchmod(&fd, mode).map_err(|error| io(io::Error::from(error)))?;
-        let mut file = std::fs::File::from(fd);
-        file.write_all(contents.as_bytes()).map_err(io)?;
-        file.sync_all().map_err(io)?;
-        if is_link(path) {
-            return Err(ServiceError::Linked(path.to_path_buf()));
-        }
-        std::fs::rename(&temporary, path).map_err(io)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    written
+    user_file::write_atomically(base, path, contents, unique).map_err(|error| match error {
+        UserFileError::Linked(at) => ServiceError::Linked(at),
+        UserFileError::Io { path, error } => ServiceError::Io { path, error },
+    })
 }
 
 /// Switch the service on (E03-REQ-06): the unit for `keeperd` written to
@@ -352,9 +269,7 @@ pub fn switch_on(
     base: &Path,
     keeperd: &Path,
 ) -> Result<(), ServiceError> {
-    switch_on_named(systemctl, base, keeperd, &mut || {
-        ulid::Ulid::new().to_string()
-    })
+    switch_on_named(systemctl, base, keeperd, &mut user_file::ulid_name)
 }
 
 fn switch_on_named(

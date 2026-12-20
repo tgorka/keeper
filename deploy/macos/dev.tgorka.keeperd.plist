@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  keeper's background service as a per-user LaunchAgent (KD/AD-12, story E03 S2).
+  One source: the bundle carries it as Contents/Library/LaunchAgents/dev.tgorka.keeperd.plist,
+  and keeper's Settings switch renders it for the keeperd beside the running keeper and writes it
+  to ~/Library/LaunchAgents/dev.tgorka.keeperd.plist (keeper-daemon's launchd.rs). The render
+  replaces the keeperd path and the log path, nothing else.
+  KeepAlive restarts keeperd only after a crash: exit 1, 2 or 3 (a held lock while keeper's own
+  window embeds the core) stays down, as RestartPreventExitStatus=2 3 does under systemd.
+  ExitTimeOut mirrors the unit's TimeoutStopSec. No wire.* switch is set here (INV-6).
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>dev.tgorka.keeperd</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Applications/keeper.app/Contents/MacOS/keeperd</string>
+		<string>--service</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>Crashed</key>
+		<true/>
+	</dict>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>ExitTimeOut</key>
+	<integer>45</integer>
+	<key>AssociatedBundleIdentifiers</key>
+	<string>dev.tgorka.keeper</string>
+	<key>StandardOutPath</key>
+	<string>/tmp/keeperd.log</string>
+	<key>StandardErrorPath</key>
+	<string>/tmp/keeperd.log</string>
+</dict>
+</plist>
