@@ -657,6 +657,149 @@ mod desktop_tests {
         );
     }
 
+    /// A device paired as `ana` on `server`: its one keychain item.
+    struct Paired {
+        dir: PathBuf,
+        key: String,
+        item: String,
+    }
+
+    impl Platform for Paired {
+        fn data_dir(&self) -> Result<PathBuf, CoreError> {
+            Ok(self.dir.clone())
+        }
+        fn keychain_set(&self, _: &str, _: &str) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn keychain_get(&self, key: &str) -> Result<Option<String>, CoreError> {
+            Ok((key == self.key).then(|| self.item.clone()))
+        }
+        fn keychain_delete(&self, _: &str) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn open_url(&self, _: &str) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn notify(
+            &self,
+            _: &str,
+            _: &str,
+            _: &keeper_core::vm::NotifyTarget,
+        ) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn sidecar_path(&self, _: &str) -> Result<PathBuf, CoreError> {
+            Err(CoreError::Unsupported("no sidecars".to_owned()))
+        }
+        fn exclude_from_backup(&self, _: &Path) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn set_badge_count(&self, _: Option<u32>) -> Result<(), CoreError> {
+            Ok(())
+        }
+    }
+
+    /// An `Hq` paired as `ana` on an agents server nothing answers, holding
+    /// `tgdrive` (its replica already on disk), started.
+    async fn holding_tgdrive(data_dir: &Path) -> Arc<Hq> {
+        use keeper_ports::Replica as _;
+        let server = keeper_ports::server::ServerUrl::parse("http://127.0.0.1:9")
+            .expect("url")
+            .expect("an address");
+        keeper_core::registry::set_agents_server_url(data_dir, Some(&server)).expect("server");
+        let path = keeper_core::hq::databases::replica(data_dir, &server, "tgdrive", "ana");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        let replica = keeper_replica::SyncularReplica::open(keeper_ports::ReplicaSpec {
+            database: "tgdrive".to_owned(),
+            path,
+            client_id: Some("dev1".to_owned()),
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        })
+        .expect("opens");
+        replica.close();
+        replica.join();
+        let device = Paired {
+            dir: data_dir.to_path_buf(),
+            key: format!("agents-server/{}", server.as_str()),
+            item:
+                json!({"token": "keeper-test", "actorId": "ana", "clientId": "dev1", "name": "x"})
+                    .to_string(),
+        };
+        let hq = Hq::new(
+            Arc::new(device),
+            Arc::new(keeper_replica::SyncularOpener),
+            Arc::new(keeper_core::hq::routes::HttpRoutes::new()),
+            Arc::new(keeper_core::hq::signin::NoAccount),
+            "keeper on test".to_owned(),
+            || keeper_core::hq::DeviceHosts::same("test"),
+        );
+        hq.start().await.expect("starts");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while hq.sources().is_empty() {
+            assert!(Instant::now() < deadline, "tgdrive's replica did not open");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        hq
+    }
+
+    /// Story D1.3, review item 10 a (KD/AD-8): with the switch off, after
+    /// the first binding, the person's dispatcher resolves a `d/` link and a
+    /// view's focus to the bound pair; before it, the start's list binds no
+    /// domain.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_the_switch_off_a_link_resolves_to_the_bound_pair() {
+        let slot = slot!();
+        let dir = tempfile::tempdir().expect("dir");
+        let hq = holding_tgdrive(dir.path()).await;
+        assert!(!crate::switched_on(dir.path()), "off by default");
+        let core = start(slot);
+        let link = json!({"link": "keeper://d/tgdrive/node/01JF0000000000000000000001"});
+        let before = core
+            .local()
+            .call("link.resolve", link.clone())
+            .await
+            .expect_err("nothing bound yet");
+        assert_eq!(before.reason, "unknown_domain");
+
+        let shell: Arc<dyn Shell> = Arc::new(Ports(Some(hq)));
+        assert!(core.bind_if_changed(dir.path(), &shell).expect("binds"));
+        let domains = core
+            .local()
+            .call("app.domains", json!({}))
+            .await
+            .expect("app.domains");
+        let server = domains["domains"][0]["server"].clone();
+        assert_eq!(domains["domains"][0]["domain"], "tgdrive", "{domains}");
+        assert!(server
+            .as_str()
+            .is_some_and(|s| s.starts_with("http://127.0.0.1:9")));
+        let node = core
+            .local()
+            .call("link.resolve", link)
+            .await
+            .expect("resolves");
+        assert_eq!(
+            node,
+            json!({"kind": "node", "server": server, "domain": "tgdrive",
+                   "node": "01JF0000000000000000000001"})
+        );
+        let view = core
+            .local()
+            .call(
+                "link.resolve",
+                json!({"link": "keeper://view/journey?focus=keeper%3A%2F%2Fd%2Ftgdrive%2Fpath%2Fnotes"}),
+            )
+            .await
+            .expect("resolves");
+        assert_eq!(
+            view,
+            json!({"kind": "view", "view": "journey",
+                   "focus": {"kind": "path", "server": server, "domain": "tgdrive", "path": "notes"}})
+        );
+    }
+
     /// A shell whose `Hq` the test hands over later.
     struct Later(Mutex<Option<Arc<Hq>>>);
 

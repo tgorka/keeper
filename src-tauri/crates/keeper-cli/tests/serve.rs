@@ -338,7 +338,15 @@ fn ac4_held_lock_touches_nothing() {
 #[tokio::test]
 async fn ac6_serve_follows_the_wire_rule() {
     let dir = fresh_state_dir();
-    let mut server = spawn_serve(dir.path());
+    // `d1` and, for `link.resolve`'s rows (whose grammar takes domain names
+    // only, story D1.3), `drive1`: both opened, neither listed.
+    let mut server = Reaped(
+        serve_cmd(dir.path())
+            .args(["--database", "drive1"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn keeper-cli serve"),
+    );
     let _sock = wait_serving(&mut server);
 
     let client = Client::connect(dir.path(), "test")
@@ -472,22 +480,29 @@ async fn ac6_serve_follows_the_wire_rule() {
         );
     }
     // Story D1.3, E01-REQ-12 (KD/AD-8): `link.resolve` of an opened but
-    // unlisted domain and of an unknown one — as a link and as a view's
-    // focus — is the bytes of an unknown id through both doors; an app link
-    // answers its kind.
+    // unlisted domain (`drive1`) and of an unknown one — as a link and as a
+    // view's focus — is the bytes of an unknown id through both doors; an app
+    // link answers its kind.
     for door in [Door::Cli, Door::Mcp] {
         let options = keeper_wire_api::client::CallOptions {
             door: Some(door),
             ..Default::default()
         };
         for link in [
-            keeper_link_api::node_link("d1", "01JF0000000000000000000001"),
-            keeper_link_api::path_link("d1", "notes/journal"),
+            keeper_link_api::node_link("drive1", "01JF0000000000000000000001"),
+            keeper_link_api::path_link("drive1", "notes/journal"),
             keeper_link_api::node_link("elsewhere", "01JF0000000000000000000001"),
             keeper_link_api::view_link(
                 "journey",
                 Some(&keeper_link_api::node_link(
-                    "d1",
+                    "drive1",
+                    "01JF0000000000000000000001",
+                )),
+            ),
+            keeper_link_api::view_link(
+                "journey",
+                Some(&keeper_link_api::node_link(
+                    "elsewhere",
                     "01JF0000000000000000000001",
                 )),
             ),
@@ -1352,6 +1367,40 @@ mod fresh_state_standin {
                 digest, empty_digest,
                 "unlisted domain `other` must advertise only the empty registration digest"
             );
+        }
+
+        // Story D1.3 (KD/AD-8): over the real wire.sock, `link.resolve` of the
+        // listed domain answers its target with the server; the bound but
+        // unlisted `other` and an unknown domain answer an unknown id's bytes.
+        for door in [keeper_wire_api::Door::Cli, keeper_wire_api::Door::Mcp] {
+            let options = keeper_wire_api::client::CallOptions {
+                door: Some(door),
+                ..Default::default()
+            };
+            let listed = client
+                .call(
+                    keeper_link_api::RESOLVE,
+                    json!({"link": keeper_link_api::path_link("mine", "notes/journal")}),
+                    options.clone(),
+                )
+                .await
+                .expect("a listed domain resolves");
+            assert_eq!(
+                listed,
+                json!({"kind": "path", "server": &url, "domain": "mine", "path": "notes/journal"}),
+                "{door:?}"
+            );
+            for domain in ["other", "elsewhere"] {
+                let err = client
+                    .call(
+                        keeper_link_api::RESOLVE,
+                        json!({"link": keeper_link_api::node_link(domain, "01JF0000000000000000000001")}),
+                        options.clone(),
+                    )
+                    .await
+                    .expect_err("out of reach");
+                assert_eq!(err, unknown, "{domain} over {door:?}");
+            }
         }
 
         drop(client);

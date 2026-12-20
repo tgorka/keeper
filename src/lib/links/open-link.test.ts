@@ -5,12 +5,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { primaryViewStore } from "@/lib/stores/primary-view";
+import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import { openedLinkStore, openLinkTarget } from "./open-link";
 
 describe("openLinkTarget", () => {
   beforeEach(() => {
     primaryViewStore.setState({ view: "inbox" });
-    openedLinkStore.setState({ latest: null, count: 0 });
+    openedLinkStore.setState({ latest: null, count: 0, held: null });
     capabilitiesStore.getState().applySnapshot(DEFAULT_CAPABILITIES);
   });
 
@@ -46,5 +47,41 @@ describe("openLinkTarget", () => {
     expect(openLinkTarget(target)).toBe(false);
     expect(primaryViewStore.getState().view).toBe("inbox");
     expect(openedLinkStore.getState()).toMatchObject({ latest: target, count: 2 });
+  });
+
+  it("holds a view that arrives before the registry, and shows it once the registry hydrates", () => {
+    const registry = shellRegistryStore.getState().registry;
+    shellRegistryStore.setState({ registry: null });
+    try {
+      expect(openLinkTarget({ kind: "view", view: "graph" })).toBe(false);
+      expect(primaryViewStore.getState().view).toBe("inbox");
+      expect(openedLinkStore.getState().held).toEqual({ kind: "view", view: "graph" });
+      shellRegistryStore.setState({ registry });
+      expect(primaryViewStore.getState().view).toBe("graph");
+      expect(openedLinkStore.getState().held).toBeNull();
+    } finally {
+      shellRegistryStore.setState({ registry });
+    }
+  });
+
+  it("holds a view until the capabilities hydrate too", () => {
+    capabilitiesStore.setState({ hydrated: false });
+    expect(openLinkTarget({ kind: "view", view: "settings" })).toBe(false);
+    expect(primaryViewStore.getState().view).toBe("inbox");
+    capabilitiesStore.getState().applySnapshot(DEFAULT_CAPABILITIES);
+    expect(primaryViewStore.getState().view).toBe("settings");
+  });
+
+  it("drops a held view when a newer target arrives", () => {
+    const registry = shellRegistryStore.getState().registry;
+    shellRegistryStore.setState({ registry: null });
+    try {
+      openLinkTarget({ kind: "view", view: "graph" });
+      openLinkTarget({ kind: "node", server: "s", domain: "tgdrive", node: "x" });
+      shellRegistryStore.setState({ registry });
+      expect(primaryViewStore.getState().view).toBe("inbox");
+    } finally {
+      shellRegistryStore.setState({ registry });
+    }
   });
 });

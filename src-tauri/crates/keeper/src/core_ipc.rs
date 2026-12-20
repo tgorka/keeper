@@ -223,7 +223,7 @@ const OPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// holder binds as `setup` ends, so only a binding that never comes runs
 /// into it.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-const BIND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const BIND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The live dispatcher for `operation`, once what it needs is open: an
 /// `a2ui.*` operation in a process that opens the A2UI store waits for the

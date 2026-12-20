@@ -107,38 +107,70 @@ impl Lcg {
         self.0 >> 33
     }
 
-    /// A non-empty string over ASCII (every byte but NUL, the reserved ones
-    /// included), two- three- and four-byte characters and U+FFFD.
+    fn below(&mut self, n: u64) -> usize {
+        usize::try_from(self.next() % n).unwrap_or(0)
+    }
+
+    /// A non-empty string over every ASCII byte (NUL, the controls, DEL and
+    /// the reserved ones included), two- three- and four-byte characters,
+    /// U+FFFD and U+FEFF.
     fn string(&mut self) -> String {
-        const WIDE: [char; 6] = ['ż', 'é', '€', '日', '\u{1F30A}', '\u{FFFD}'];
+        const WIDE: [char; 7] = ['ż', 'é', '€', '日', '\u{1F30A}', '\u{FFFD}', '\u{FEFF}'];
         let len = 1 + self.next() % 12;
         (0..len)
             .map(|_| {
                 let pick = self.next();
                 if pick.is_multiple_of(4) {
-                    WIDE[usize::try_from(pick / 4 % 6).unwrap_or(0)]
+                    WIDE[self.below(7)]
                 } else {
-                    char::from(u8::try_from(1 + pick % 127).unwrap_or(b'a'))
+                    char::from(u8::try_from(pick % 128).unwrap_or(b'a'))
                 }
             })
             .collect()
     }
+
+    /// A domain name: a lowercase letter, then 2 to 55 lowercase letters
+    /// and digits.
+    fn domain(&mut self) -> String {
+        const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
+        const TAIL: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+        let mut name = String::from(char::from(LETTERS[self.below(26)]));
+        for _ in 0..2 + self.below(54) {
+            name.push(char::from(TAIL[self.below(36)]));
+        }
+        name
+    }
 }
 
-/// E01-REQ-10: `node_link`'s output parses back to its arguments, whatever
-/// non-empty strings they are (unreserved bytes verbatim, the rest `%XX`
-/// uppercase).
+/// What the grammar refuses in a decoded name.
+fn refused_char(c: char) -> bool {
+    c.is_ascii_control() || c == '\u{FEFF}'
+}
+
+/// E01-REQ-10: `node_link`'s output parses back to its arguments for any
+/// domain name and any non-empty id over every byte, exactly when the id
+/// holds no control character and no byte-order mark (unreserved bytes
+/// verbatim, the rest `%XX` uppercase).
 #[test]
-fn a_node_link_of_any_strings_reads_back() {
+fn a_node_link_of_any_id_reads_back_unless_it_holds_a_refused_character() {
     let mut gen = Lcg(0x5eed_1ce5);
+    let (mut accepted, mut refused) = (0, 0);
     for _ in 0..5000 {
-        let (domain, id) = (gen.string(), gen.string());
+        let (domain, id) = (gen.domain(), gen.string());
         let link = node_link(&domain, &id);
         assert!(
             link.bytes().all(|b| b.is_ascii_alphanumeric()
                 || matches!(b, b'-' | b'.' | b'_' | b'~' | b'%' | b'/' | b':')),
             "{link}"
         );
+        let view = view_link("journey", Some(&link));
+        if id.chars().any(refused_char) {
+            refused += 1;
+            assert_eq!(parse(&link), Err(LinkError::Control), "{id:?}");
+            assert!(parse(&view).is_err(), "{id:?}");
+            continue;
+        }
+        accepted += 1;
         assert_eq!(
             parse(&link),
             Ok(Link::Resource(Resource::Node {
@@ -148,7 +180,6 @@ fn a_node_link_of_any_strings_reads_back() {
             "{domain:?} {id:?}"
         );
         // As a view's focus too.
-        let view = view_link("journey", Some(&link));
         assert_eq!(
             parse(&view),
             Ok(Link::View {
@@ -158,6 +189,31 @@ fn a_node_link_of_any_strings_reads_back() {
             "{view}"
         );
     }
+    assert!(accepted > 1000 && refused > 1000, "{accepted} {refused}");
+}
+
+/// A focus never re-enters the grammar: a view nested in a focus as deep as
+/// a link may be is refused, not followed.
+#[test]
+fn a_nested_focus_is_refused_however_deep() {
+    let mut link = view_link("v", Some(&node_link("tgdrive", "x")));
+    assert!(parse(&link).is_ok(), "one level is a view with a focus");
+    let mut depth = 1;
+    while link.len() <= MAX_LINK_BYTES {
+        let raw = format!("keeper://view/v?focus={link}");
+        link = view_link("v", Some(&link));
+        depth += 1;
+        assert!(parse(&raw).is_err(), "raw, depth {depth}");
+        assert!(parse(&link).is_err(), "encoded, depth {depth}");
+    }
+    assert_eq!(parse(&link), Err(LinkError::TooLong));
+    assert_eq!(
+        parse(&format!(
+            "keeper://d/tgdrive/node/{}",
+            "a".repeat(MAX_LINK_BYTES)
+        )),
+        Err(LinkError::TooLong)
+    );
 }
 
 /// Each refusal names a kind, never the link.
@@ -166,13 +222,15 @@ fn a_refusal_says_what_kind_it_is_and_never_the_link() {
     for (link, error) in [
         ("https://x", LinkError::Scheme),
         ("keeper://voice-wake", LinkError::Form),
-        ("keeper://d/t/node/x#f", LinkError::Fragment),
-        ("keeper://d/t/node/x?y", LinkError::Query),
+        ("keeper://d/tgdrive/node/x#f", LinkError::Fragment),
+        ("keeper://d/tgdrive/node/x?y", LinkError::Query),
         ("keeper://d//node/x", LinkError::Empty),
-        ("keeper://d/t/node/a b", LinkError::Byte),
-        ("keeper://d/t/node/%zz", LinkError::Escape),
-        ("keeper://d/t/node/%FF", LinkError::Utf8),
-        ("keeper://d/t/path/a/../b", LinkError::Path),
+        ("keeper://d/tgdrive/node/a b", LinkError::Byte),
+        ("keeper://d/tgdrive/node/%zz", LinkError::Escape),
+        ("keeper://d/tgdrive/node/%FF", LinkError::Utf8),
+        ("keeper://d/tgdrive/path/a/../b", LinkError::Path),
+        ("keeper://d/tgdrive/node/%00", LinkError::Control),
+        ("keeper://d/tg/node/x", LinkError::Domain),
         ("keeper://view/v?focus=keeper://view/w", LinkError::Focus),
     ] {
         assert_eq!(parse(link), Err(error), "{link}");

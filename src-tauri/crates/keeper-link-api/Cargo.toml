@@ -15,6 +15,9 @@ workspace = true
 # AD-65): a path link's segments are checked there, never by new arithmetic.
 [dependencies]
 keeper-paths = { path = "../keeper-paths" }
+# keeper's one domain-name grammar (`agent_write::is_domain_name`); its
+# default features link neither keeper-runtime-api nor schemars.
+keeper-files-api = { path = "../keeper-files-api" }
 keeper-runtime-api = { path = "../keeper-runtime-api" }
 schemars = { workspace = true }
 serde = { workspace = true }

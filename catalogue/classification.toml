@@ -565,6 +565,6 @@ sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
 [[classified]]
 id = "link.resolve"
 change = "added"
-reviewer = "1.3 build, Opus 5.5, keeper daemon/d1-3-keeper-links"
+reviewer = "1.3 build, Opus 5.5, keeper daemon/d1-3-keeper-links; independent review Gemini Neon (R-HQ-18), request-changes addressed in the follow-up"
 reason = "read (KD/AD-8): turns a keeper:// link into the target it addresses through the one grammar (keeper-link-api, syncular/link.vectors.json); reads only the runtime's own bound domains, opens no replica and checks no node's existence; scope App, so a wire caller's answer is bound to its visible set after the handler and an unlisted domain answers the bytes of an unknown one; an app link answers its kind only; nothing written, no link ever reaches a write, present, decide or secret (INV-10); proposal \"none\", wire_forbid []"
 sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"

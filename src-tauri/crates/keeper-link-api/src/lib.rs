@@ -28,10 +28,17 @@
 //!   [`keeper_paths::plain_segments`] unchanged — the same number of
 //!   segments, so a decoded `/`, a `.` or a `..` never passes (AD-65: no new
 //!   path arithmetic here).
-//! - A domain, a node id and a view id are names: any non-empty UTF-8 value,
-//!   a decoded `/` included ([`node_link`] encodes every byte but RFC 3986's
-//!   unreserved ones, so any node id round-trips).
-//! - `focus` is percent-decoded once and must parse as a `d/` form.
+//! - No decoded segment carries a control character (U+0000–U+001F, U+007F)
+//!   or U+FEFF (a byte-order mark one decoder strips and another keeps).
+//! - A domain is a domain name in keeper's one grammar (`^[a-z][a-z0-9]{2,55}$`,
+//!   [`keeper_files_api::agent_write::is_domain_name`]); a node id and a view
+//!   id are names: any other non-empty UTF-8 value, a decoded `/` included
+//!   ([`node_link`] encodes every byte but RFC 3986's unreserved ones, so a
+//!   node id round-trips).
+//! - `focus` is percent-decoded once and must be a `d/` form, read by the
+//!   `d/` reader alone (never the whole grammar again, so a focus cannot nest
+//!   another view); a raw or decoded `?` in it is refused.
+//! - A link is at most [`MAX_LINK_BYTES`] bytes.
 //!
 //! The shared vectors are `syncular/link.vectors.json`: this crate's tests and
 //! the webview's twin (`src/lib/links/keeper-link.ts`) pass every one.
@@ -49,6 +56,9 @@ pub const RESOLVE: &str = "link.resolve";
 
 /// The reason of every refused link (`INVALID_ARGUMENT`).
 pub const INVALID_LINK: &str = "invalid_link";
+
+/// The most bytes a link may have; a longer string is not a link.
+pub const MAX_LINK_BYTES: usize = 8192;
 
 /// The first segments of the app links keeper already routes (KD/AD-8).
 pub const APP_FIRST_SEGMENTS: [&str; 8] = [
@@ -121,10 +131,19 @@ pub enum LinkError {
     Path,
     #[error("a focus that is not a d/ link")]
     Focus,
+    #[error("a control character or a byte-order mark in a segment")]
+    Control,
+    #[error("a domain that is not a domain name")]
+    Domain,
+    #[error("longer than a link may be")]
+    TooLong,
 }
 
 /// Parse `link` (the whole string, nothing trimmed).
 pub fn parse(link: &str) -> Result<Link, LinkError> {
+    if link.len() > MAX_LINK_BYTES {
+        return Err(LinkError::TooLong);
+    }
     let (scheme, rest) = link.split_once(':').ok_or(LinkError::Scheme)?;
     if scheme.eq_ignore_ascii_case("dev.tgorka.keeper") {
         return Ok(Link::AppLink);
@@ -181,6 +200,9 @@ fn resource(after: &str) -> Result<Resource, LinkError> {
     let rest = after.strip_prefix('/').ok_or(LinkError::Form)?;
     let mut segments = rest.split('/');
     let domain = decode(segments.next().ok_or(LinkError::Form)?)?;
+    if !keeper_files_api::agent_write::is_domain_name(&domain) {
+        return Err(LinkError::Domain);
+    }
     match segments.next() {
         Some("node") => {
             let node = decode(segments.next().ok_or(LinkError::Form)?)?;
@@ -225,17 +247,39 @@ fn view(after: &str) -> Result<Link, LinkError> {
             let value = query.strip_prefix("focus=").ok_or(LinkError::Query)?;
             if !value
                 .bytes()
-                .all(|b| is_pchar(b) || matches!(b, b'%' | b'/' | b'?'))
+                .all(|b| is_pchar(b) || matches!(b, b'%' | b'/'))
             {
                 return Err(LinkError::Byte);
             }
-            match parse(&percent_decode(value)?) {
-                Ok(Link::Resource(resource)) => Some(resource),
-                _ => return Err(LinkError::Focus),
+            let focus = percent_decode(value)?;
+            if has_refused_char(&focus) {
+                return Err(LinkError::Control);
             }
+            Some(parse_resource(&focus).map_err(|_| LinkError::Focus)?)
         }
     };
     Ok(Link::View { view, focus })
+}
+
+/// A `keeper://d/…` link alone, by the `d/` reader: a view's focus. It never
+/// enters [`parse`], so nothing nests.
+fn parse_resource(link: &str) -> Result<Resource, LinkError> {
+    let (scheme, rest) = link.split_once(':').ok_or(LinkError::Scheme)?;
+    if !scheme.eq_ignore_ascii_case("keeper") {
+        return Err(LinkError::Scheme);
+    }
+    let rest = rest.strip_prefix("//").ok_or(LinkError::Form)?;
+    let (first, after) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    if !first.eq_ignore_ascii_case("d") {
+        return Err(LinkError::Form);
+    }
+    resource(after)
+}
+
+/// A control character (U+0000–U+001F, U+007F) or a byte-order mark.
+fn has_refused_char(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_ascii_control() || c == '\u{FEFF}')
 }
 
 /// A new form carries no fragment.
@@ -270,7 +314,8 @@ fn is_pchar(byte: u8) -> bool {
         )
 }
 
-/// One path segment: non-empty, raw bytes `pchar` or `%XX`, decoded UTF-8.
+/// One path segment: non-empty, raw bytes `pchar` or `%XX`, decoded UTF-8
+/// with no control character and no byte-order mark.
 fn decode(segment: &str) -> Result<String, LinkError> {
     if segment.is_empty() {
         return Err(LinkError::Empty);
@@ -278,7 +323,11 @@ fn decode(segment: &str) -> Result<String, LinkError> {
     if !segment.bytes().all(|b| is_pchar(b) || b == b'%') {
         return Err(LinkError::Byte);
     }
-    percent_decode(segment)
+    let decoded = percent_decode(segment)?;
+    if has_refused_char(&decoded) {
+        return Err(LinkError::Control);
+    }
+    Ok(decoded)
 }
 
 /// Decode every `%XX` of `text` once; the result must be UTF-8.

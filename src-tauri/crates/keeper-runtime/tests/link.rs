@@ -37,7 +37,7 @@ fn info() -> AppInfo {
             },
             DomainVm {
                 server: SERVER.to_owned(),
-                domain: "t".to_owned(),
+                domain: "teamdrive".to_owned(),
             },
             DomainVm {
                 server: OTHER_SERVER.to_owned(),
@@ -89,6 +89,33 @@ struct Counting {
     non_reads: Arc<AtomicUsize>,
 }
 
+/// The one module that may declare a `present` operation (A2UI/AD-8): its
+/// `present` handler counts too.
+static PRESENT_OPS: &[OperationSpec] = &[op("a2ui.draw", Kind::Command, Effect::Present)];
+
+struct CountingA2ui {
+    non_reads: Arc<AtomicUsize>,
+}
+
+impl Module for CountingA2ui {
+    fn manifest(&self) -> Manifest {
+        Manifest {
+            id: "a2ui",
+            requires: &[],
+            operations: PRESENT_OPS,
+            contributions: &Contributions::NONE,
+        }
+    }
+
+    fn bind(&self, bindings: &mut Bindings) {
+        let hits = Arc::clone(&self.non_reads);
+        bindings.present("a2ui.draw", move |_ctx, _: Value| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            async move { Ok(json!({})) }
+        });
+    }
+}
+
 impl Module for Counting {
     fn manifest(&self) -> Manifest {
         Manifest {
@@ -119,7 +146,7 @@ impl Module for Counting {
     }
 }
 
-/// A host holding `tgdrive` and `t` on [`SERVER`] and `neuradrive` on
+/// A host holding `tgdrive` and `teamdrive` on [`SERVER`] and `neuradrive` on
 /// [`OTHER_SERVER`], listing only `tgdrive` and `neuradrive`.
 struct Host {
     proposed: Mutex<usize>,
@@ -151,7 +178,7 @@ impl WireHost for Host {
     fn held(&self) -> Vec<DomainRef> {
         vec![
             DomainRef::new(SERVER, "tgdrive"),
-            DomainRef::new(SERVER, "t"),
+            DomainRef::new(SERVER, "teamdrive"),
             DomainRef::new(OTHER_SERVER, "neuradrive"),
         ]
     }
@@ -191,6 +218,9 @@ fn composed() -> Composed {
             app_module(),
             link_module(),
             Arc::new(Counting {
+                non_reads: Arc::clone(&non_reads),
+            }),
+            Arc::new(CountingA2ui {
                 non_reads: Arc::clone(&non_reads),
             }),
         ],
@@ -244,14 +274,14 @@ async fn a_local_caller_resolves_a_bound_domain_with_its_server() {
         .local
         .call(
             "link.resolve",
-            input(&view_link("journey", Some(&node_link("t", "x")))),
+            input(&view_link("journey", Some(&node_link("teamdrive", "x")))),
         )
         .await
         .expect("resolves");
     assert_eq!(
         view,
         json!({"kind": "view", "view": "journey",
-               "focus": {"kind": "node", "server": SERVER, "domain": "t", "node": "x"}})
+               "focus": {"kind": "node", "server": SERVER, "domain": "teamdrive", "node": "x"}})
     );
     let app = c
         .local
@@ -338,9 +368,9 @@ async fn a_wire_caller_reaches_its_visible_set_only() {
         assert_eq!(unknown.code, ErrorCode::NotFound);
         for link in [
             // Bound here, not listed.
-            node_link("t", "x"),
-            "keeper://d/t/path/notes".to_owned(),
-            view_link("journey", Some(&node_link("t", "x"))),
+            node_link("teamdrive", "x"),
+            "keeper://d/teamdrive/path/notes".to_owned(),
+            view_link("journey", Some(&node_link("teamdrive", "x"))),
             view_link("journey", Some(&node_link("elsewhere", "x"))),
         ] {
             let error = c
@@ -394,4 +424,9 @@ async fn no_link_reaches_anything_but_a_read() {
         .await
         .expect("a write");
     assert_eq!(c.non_reads.load(Ordering::SeqCst), 1);
+    c.local
+        .call("a2ui.draw", json!({}))
+        .await
+        .expect("a present");
+    assert_eq!(c.non_reads.load(Ordering::SeqCst), 2);
 }

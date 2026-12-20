@@ -14,7 +14,9 @@
  *   `keeper://view/<id>[?focus=<d/ link>]` are the new forms: no `#`, no query but the view's one
  *   `focus`; each segment non-empty, raw bytes RFC 3986 `pchar` or `%XX`, decoded UTF-8; a path's
  *   segments are plain (not `.` or `..`, no decoded `/`, no U+FFFD — `keeper_paths::plain_segments`);
- *   `focus` is decoded once and must be a `d/` link.
+ *   no decoded name holds a control character or U+FEFF; a domain is a domain name; `focus` is
+ *   decoded once and must be a `d/` link read by the `d/` reader alone (no nesting, no `?`); a link
+ *   is at most {@link MAX_LINK_BYTES} bytes.
  */
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 
@@ -37,7 +39,31 @@ export const APP_FIRST_SEGMENTS = [
 
 const PCHAR = /^[A-Za-z0-9\-._~!$&'()*+,;=:@]$/;
 const HEX = /^[0-9A-Fa-f]{2}$/;
-const UTF8 = new TextDecoder("utf-8", { fatal: true });
+// `ignoreBOM: true` keeps a leading U+FEFF, as Rust's `String::from_utf8` does, so the check below
+// sees it rather than the decoder silently stripping it.
+const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/** The most bytes a link may have (`keeper_link_api::MAX_LINK_BYTES`). */
+export const MAX_LINK_BYTES = 8192;
+
+/** Whether `text` holds a control character (U+0000–U+001F, U+007F) or a byte-order mark. */
+export function hasRefusedChar(text: string): boolean {
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0;
+    if (code < 0x20 || code === 0x7f || code === 0xfeff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * keeper's one domain-name grammar, `^[a-z][a-z0-9]{2,55}$`: the twin of
+ * `keeper_files_api::agent_write::is_domain_name`, which the Rust grammar calls.
+ */
+export function isDomainName(name: string): boolean {
+  return /^[a-z][a-z0-9]{2,55}$/.test(name);
+}
 
 /** `text` with ASCII letters only folded to lowercase, as Rust's `eq_ignore_ascii_case` compares. */
 function asciiLower(text: string): string {
@@ -82,7 +108,8 @@ function decodeSegment(segment: string): string | null {
       return null;
     }
   }
-  return percentDecode(segment);
+  const decoded = percentDecode(segment);
+  return decoded === null || hasRefusedChar(decoded) ? null : decoded;
 }
 
 /** `keeper_paths::plain_segments`' rule on one decoded segment, as Linux and macOS read it. */
@@ -113,7 +140,7 @@ function resource(after: string): KeeperLinkTarget | null {
   }
   const [rawDomain, kind, ...rest] = after.slice(1).split("/");
   const domain = decodeSegment(rawDomain ?? "");
-  if (domain === null) {
+  if (domain === null || !isDomainName(domain)) {
     return null;
   }
   if (kind === "node") {
@@ -164,20 +191,34 @@ function view(after: string): KeeperLinkTarget | null {
   }
   const value = query.slice("focus=".length);
   for (const char of value) {
-    if (!isPchar(char) && char !== "%" && char !== "/" && char !== "?") {
+    if (!isPchar(char) && char !== "%" && char !== "/") {
       return null;
     }
   }
   const decoded = percentDecode(value);
-  const focus = decoded === null ? null : parseKeeperLink(decoded);
-  if (focus === null || (focus.kind !== "node" && focus.kind !== "path")) {
+  if (decoded === null || hasRefusedChar(decoded)) {
     return null;
   }
-  return { kind: "view", view: viewId, focus };
+  const focus = parseResource(decoded);
+  return focus === null ? null : { kind: "view", view: viewId, focus };
+}
+
+/** A `keeper://d/…` link alone, by the `d/` reader: a view's focus. It never re-enters the grammar. */
+function parseResource(link: string): KeeperLinkTarget | null {
+  const split = splitScheme(link);
+  if (split === null || asciiLower(split[0]) !== "keeper" || !split[1].startsWith("//")) {
+    return null;
+  }
+  const rest = split[1].slice(2);
+  const end = firstSegmentEnd(rest);
+  return asciiLower(rest.slice(0, end)) === "d" ? resource(rest.slice(end)) : null;
 }
 
 /** Read `link` (the whole string, nothing trimmed) as the grammar does, or `null` when refused. */
 export function parseKeeperLink(link: string): KeeperLinkTarget | null {
+  if (new TextEncoder().encode(link).length > MAX_LINK_BYTES) {
+    return null;
+  }
   const split = splitScheme(link);
   if (split === null) {
     return null;

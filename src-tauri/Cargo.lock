@@ -4487,6 +4487,7 @@ dependencies = [
 name = "keeper-link-api"
 version = "0.13.1"
 dependencies = [
+ "keeper-files-api",
  "keeper-paths",
  "keeper-runtime-api",
  "schemars 1.2.1",
@@ -8940,7 +8941,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tauri",
- "tauri-plugin-deep-link",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

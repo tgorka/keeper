@@ -101,6 +101,27 @@ fn link_resolve_prints_the_target_of_an_opened_domain() {
     let _ = std::fs::remove_dir_all(state.parent().expect("dir"));
 }
 
+/// E01-REQ-14: a path link of the opened domain prints its decoded path
+/// with the server; a path with a parent segment is refused.
+#[test]
+fn link_resolve_prints_a_path_target() {
+    let state = seeded_state("path");
+    let (answer, code) = resolve(
+        &state,
+        &keeper_link_api::path_link(DB, "notes/journal/2026/harbor walk.md"),
+    );
+    assert_eq!(code, Some(0), "{answer}");
+    assert_eq!(
+        answer,
+        json!({"kind": "path", "server": URL, "domain": DB,
+               "path": "notes/journal/2026/harbor walk.md"})
+    );
+    let (refused, code) = resolve(&state, "keeper://d/tgdrive/path/notes/%2E%2E/secrets");
+    assert_eq!(refused["error"], "invalid_link", "{refused}");
+    assert_ne!(code, Some(0));
+    let _ = std::fs::remove_dir_all(state.parent().expect("dir"));
+}
+
 /// E01-REQ-10, E01-REQ-12: a refused link prints `invalid_link`, an unknown
 /// domain `unknown_domain`, and neither exits 0.
 #[test]

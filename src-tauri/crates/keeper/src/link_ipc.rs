@@ -6,125 +6,207 @@
 //! `link.resolve` as the person (`core_ipc::call`, `Caller::Local`) — the one
 //! grammar and the domain's reach are the `link` module's. The shell only
 //! navigates: on an answer it brings the main window forward on desktop and
-//! hands the target to the webview (`keeper-link-opened`); on a refusal it
-//! writes one debug line with the error's code and does nothing else. A link
-//! never causes a `write`, `present`, `decide` or `secret` operation
-//! (INV-10), and no line logs the link.
+//! hands the target to the webview; on a refusal it writes one debug line
+//! with the error's code and does nothing else. A link never causes a
+//! `write`, `present`, `decide` or `secret` operation (INV-10), and no line
+//! logs the link.
 //!
-//! A link that launched keeper arrives before the webview listens (Linux
-//! reads it with `get_current()` in `setup`), so the latest target waits
-//! until the webview calls [`link_listen`] — the `account_subscribe`
-//! pattern. `link_listen` is a shell command, not a catalogue operation: it
-//! reads the shell's deep-link delivery.
+//! - **One listener.** The webview's `main` window, and no other
+//!   (`core_ipc::admit`), registers one channel with [`link_listen`]; a later
+//!   call (a reload) replaces it. Targets travel on that channel only, never
+//!   as a global event another window could forge or read.
+//! - **Pending until listening.** A link that launched keeper arrives before
+//!   the webview listens (Linux reads it with `get_current()` in `setup`), and
+//!   a send can fail: the latest target then waits, and the next
+//!   `link_listen` answers it — the `account_subscribe` pattern.
+//! - **After the first binding.** A link names a domain (a `d/` link, a
+//!   view's focus) that only the core's first binding to this device's
+//!   domains lists, which `setup` makes after a launch link arrives: every
+//!   new-form link waits for that binding (`Core::bound`, bounded by
+//!   `core_ipc::BIND_WAIT`, as `core_ipc::ready` does for an operation the
+//!   start's list lacks) before `link.resolve` is asked, so a cold launch does
+//!   not race to `unknown_domain`.
+//! - **The raw string, on Linux.** `url::Url` removes `.`/`..` segments (and
+//!   their `%2e` spellings) before keeper sees a deep link; on Linux the
+//!   string the OS handed keeper (the launch arguments, and a second launch's
+//!   through the single-instance plugin) is kept ([`keep_raw`]) and resolved
+//!   instead when it parses to the same URL ([`raw_for`]), so the grammar's
+//!   refusals hold. On macOS the deep-link plugin hands keeper only the
+//!   parsed URL: a link with `..` there is resolved as the URL parser
+//!   normalised it — still only navigation, still under the domain's reach,
+//!   but not refused as the grammar would refuse the string (owed).
+//!
+//! `link_listen` is a shell command, not a catalogue operation: it reads the
+//! shell's deep-link delivery (as KD/AD-17's `open_window` is no operation).
 
+use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::{Mutex, PoisonError};
 
 use keeper_link_api::{LinkTargetVm, RESOLVE};
-use tauri::{AppHandle, Emitter};
+use keeper_runtime::LocalDispatcher;
+use tauri::ipc::Channel;
+use tauri::AppHandle;
 
-/// The event that carries an opened link's target to the webview.
-pub const LINK_OPENED_EVENT: &str = "keeper-link-opened";
+use crate::core_ipc::CoreError;
 
-/// Whether the webview listens yet, and the latest target that arrived
-/// before it did.
-#[derive(Debug, Default)]
+/// Where an opened target goes: the listening window's channel. `false`
+/// when the send failed.
+pub(crate) type Sink = Box<dyn Fn(&LinkTargetVm) -> bool + Send>;
+
+/// The one listener, and the latest target that found none.
+#[derive(Default)]
 pub(crate) struct Delivery {
-    listening: bool,
+    sink: Option<Sink>,
     pending: Option<LinkTargetVm>,
 }
 
 impl Delivery {
-    /// A resolved target arrived: the target to emit now, or `None` when it
-    /// was kept (replacing an older one) until the webview listens.
-    pub(crate) fn arrive(&mut self, target: LinkTargetVm) -> Option<LinkTargetVm> {
-        if self.listening {
-            Some(target)
-        } else {
-            self.pending = Some(target);
-            None
-        }
+    /// Webview `label` listens on `sink`, replacing any earlier listener:
+    /// answers the target kept for it, once. Any window but keeper's own is
+    /// refused (`core_ipc::admit`) and changes nothing.
+    pub(crate) fn listen(
+        &mut self,
+        label: &str,
+        sink: Sink,
+    ) -> Result<Option<LinkTargetVm>, CoreError> {
+        crate::core_ipc::admit(label)?;
+        self.sink = Some(sink);
+        Ok(self.pending.take())
     }
 
-    /// The webview listens: the target kept for it, if any.
-    pub(crate) fn listen(&mut self) -> Option<LinkTargetVm> {
-        self.listening = true;
-        self.pending.take()
+    /// A resolved target arrived: sent on the listener's channel (answers
+    /// `true`), or kept, replacing an older one, when nothing listens or the
+    /// send failed (the listener is then forgotten).
+    pub(crate) fn arrive(&mut self, target: LinkTargetVm) -> bool {
+        if self.sink.as_ref().is_some_and(|sink| sink(&target)) {
+            return true;
+        }
+        self.sink = None;
+        self.pending = Some(target);
+        false
     }
 }
 
-static DELIVERY: Mutex<Delivery> = Mutex::new(Delivery {
-    listening: false,
-    pending: None,
-});
+static DELIVERY: Mutex<Option<Delivery>> = Mutex::new(None);
 
-fn delivery() -> std::sync::MutexGuard<'static, Delivery> {
-    DELIVERY.lock().unwrap_or_else(PoisonError::into_inner)
+fn with_delivery<T>(f: impl FnOnce(&mut Delivery) -> T) -> T {
+    let mut guard = DELIVERY.lock().unwrap_or_else(PoisonError::into_inner);
+    f(guard.get_or_insert_with(Delivery::default))
+}
+
+/// `link`'s target, asked of `local`'s `link.resolve` as the person.
+pub(crate) async fn resolve(
+    local: &LocalDispatcher,
+    link: &str,
+) -> Result<LinkTargetVm, CoreError> {
+    let answer = crate::core_ipc::call(local, RESOLVE, serde_json::json!({ "link": link })).await?;
+    serde_json::from_value(answer).map_err(|_| CoreError {
+        code: "INTERNAL".to_owned(),
+        reason: "output".to_owned(),
+        message: "link.resolve answered no target".to_owned(),
+        retryable: false,
+    })
+}
+
+/// One arrived link: wait for `bound` (the first binding), then take the
+/// live dispatcher (`live`, read after the wait: the binding replaces it),
+/// resolve, and deliver through `deliver`. Answers whether the target was
+/// sent now (`false`: kept pending); an `Err` delivers nothing.
+pub(crate) async fn arrive(
+    bound: impl Future<Output = bool>,
+    live: impl FnOnce() -> Result<LocalDispatcher, CoreError>,
+    link: &str,
+    deliver: impl FnOnce(LinkTargetVm) -> bool,
+) -> Result<bool, CoreError> {
+    let _ = bound.await;
+    let target = resolve(&live()?, link).await?;
+    Ok(deliver(target))
+}
+
+/// The core's first binding to this device's domains, or `true` where there
+/// is none to wait for.
+async fn first_binding() -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Ok(core) = crate::shell_registry::core() {
+        return core.bound(crate::core_ipc::BIND_WAIT).await;
+    }
+    true
 }
 
 /// Resolve `link` through the Core API as the person, then bring keeper
-/// forward and hand the target to the webview (or keep it until it
+/// forward and hand the target to the listening window (or keep it until one
 /// listens). A refusal is one debug line naming its code.
 pub fn link_arrived(app: &AppHandle, link: &str) {
     let app = app.clone();
-    let input = serde_json::json!({ "link": link });
+    let link = link.to_owned();
     tauri::async_runtime::spawn(async move {
-        let answer = match crate::core_ipc::live() {
-            Ok(local) => crate::core_ipc::call(&local, RESOLVE, input).await,
-            Err(error) => Err(error),
-        };
-        let target = match answer.map(serde_json::from_value::<LinkTargetVm>) {
-            Ok(Ok(target)) => target,
-            Ok(Err(_)) => {
-                tracing::debug!(code = "INTERNAL", "deep-link: keeper link not opened");
-                return;
+        let answer = arrive(first_binding(), crate::core_ipc::live, &link, |target| {
+            with_delivery(|delivery| delivery.arrive(target))
+        })
+        .await;
+        match answer {
+            Ok(_) => {
+                #[cfg(desktop)]
+                crate::tray::show_main_window(&app);
+                #[cfg(not(desktop))]
+                let _ = &app;
             }
             Err(error) => {
                 tracing::debug!(code = %error.code, "deep-link: keeper link not opened");
-                return;
-            }
-        };
-        #[cfg(desktop)]
-        crate::tray::show_main_window(&app);
-        let emit = delivery().arrive(target);
-        if let Some(target) = emit {
-            if let Err(error) = app.emit(LINK_OPENED_EVENT, target) {
-                tracing::warn!(%error, "deep-link: could not hand the link's target to the window");
             }
         }
     });
 }
 
-/// The webview listens for [`LINK_OPENED_EVENT`] now: answers the target of
-/// a link that arrived before it did, once.
+/// The `main` window listens for opened links on `channel`, replacing any
+/// earlier listener: answers the target of a link that arrived before
+/// anything listened, once. Any other window is refused.
 #[tauri::command]
-pub fn link_listen() -> Option<LinkTargetVm> {
-    delivery().listen()
+pub fn link_listen(
+    webview: tauri::Webview,
+    channel: Channel<LinkTargetVm>,
+) -> Result<Option<LinkTargetVm>, CoreError> {
+    let sink: Sink = Box::new(move |target| channel.send(target.clone()).is_ok());
+    with_delivery(|delivery| delivery.listen(webview.label(), sink))
+}
+
+/// How many raw link strings are kept.
+const RAW_KEPT: usize = 16;
+
+static RAW: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+/// Keep the new-form link strings among `args` (Linux: the launch arguments,
+/// a second launch's), the newest last, at most [`RAW_KEPT`].
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn keep_raw(args: impl IntoIterator<Item = String>) {
+    let mut raw = RAW.lock().unwrap_or_else(PoisonError::into_inner);
+    for arg in args {
+        if keeper_link_api::is_new_form(&arg) && arg.len() <= keeper_link_api::MAX_LINK_BYTES {
+            if raw.len() == RAW_KEPT {
+                raw.pop_front();
+            }
+            raw.push_back(arg);
+        }
+    }
+}
+
+/// The newest of `kept` that parses to `url`: the string the OS handed
+/// keeper before `url::Url` normalised it.
+pub(crate) fn raw_for<'a>(
+    url: &url::Url,
+    kept: impl DoubleEndedIterator<Item = &'a String>,
+) -> Option<&'a String> {
+    kept.rev()
+        .find(|raw| url::Url::parse(raw).is_ok_and(|parsed| parsed == *url))
+}
+
+/// The string to resolve for `url`: the raw one kept for it, else its own.
+pub(crate) fn link_for(url: &url::Url) -> String {
+    let raw = RAW.lock().unwrap_or_else(PoisonError::into_inner);
+    raw_for(url, raw.iter()).map_or_else(|| url.as_str().to_owned(), Clone::clone)
 }
 
 #[cfg(test)]
-mod tests {
-    use keeper_link_api::{parse, LinkTargetVm};
-
-    use super::Delivery;
-
-    fn target(link: &str) -> LinkTargetVm {
-        LinkTargetVm::of(&parse(link).unwrap_or_else(|e| panic!("{link}: {e}")))
-    }
-
-    /// E01-REQ-13: while the webview has not listened, the latest target is
-    /// kept and answered on the first `link_listen`, once; after that each
-    /// target is emitted at once.
-    #[test]
-    fn the_latest_target_waits_for_the_first_listen() {
-        let mut delivery = Delivery::default();
-        let first = target("keeper://view/journey");
-        let latest = target("keeper://view/journey?focus=keeper://d/tgdrive/node/x");
-        assert_eq!(delivery.arrive(first), None);
-        assert_eq!(delivery.arrive(latest.clone()), None);
-        assert_eq!(delivery.listen(), Some(latest));
-        assert_eq!(delivery.listen(), None, "answered once");
-        let later = target("keeper://d/tgdrive/node/y");
-        assert_eq!(delivery.arrive(later.clone()), Some(later));
-        assert_eq!(delivery.listen(), None);
-    }
-}
+#[path = "link_ipc_tests.rs"]
+mod tests;

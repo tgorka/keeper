@@ -1106,26 +1106,18 @@ export async function coreDescribe(): Promise<CoreDescriptionVm> {
 }
 
 /**
- * Raised when the OS opened a `keeper://d/…` or `keeper://view/…` link and the shell resolved it
- * through `link.resolve` (KD/AD-8): the payload is the target, to navigate to.
+ * Listen for `keeper://d/…` and `keeper://view/…` links the OS opens (KD/AD-8): the shell resolves
+ * each through `link.resolve` and sends its target on this one channel, which replaces any earlier
+ * one (a reload). Only the main window may listen. Answers the target of a link that opened keeper
+ * before anything listened, once, or `null`.
  */
-export const LINK_OPENED_EVENT = "keeper-link-opened";
-
-/** Subscribe to {@link LINK_OPENED_EVENT}; resolves with an unlisten function. */
-export async function listenLinkOpened(
+export async function linkListen(
   onOpened: (target: LinkTargetVm) => void,
-): Promise<() => void> {
-  return await listen<LinkTargetVm>(LINK_OPENED_EVENT, (event) => {
-    onOpened(event.payload);
-  });
-}
-
-/**
- * Say the webview listens for {@link LINK_OPENED_EVENT}: answers the target of a link that opened
- * keeper before it did, once, or `null`.
- */
-export async function linkListen(): Promise<LinkTargetVm | null> {
-  return await invoke<LinkTargetVm | null>("link_listen");
+): Promise<LinkTargetVm | null> {
+  const channel = new Channel<LinkTargetVm>();
+  // Armed BEFORE invoking: a link may arrive before the command answers.
+  channel.onmessage = onOpened;
+  return await invoke<LinkTargetVm | null>("link_listen", { channel });
 }
 
 /**

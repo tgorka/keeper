@@ -162,7 +162,9 @@ fn route_links(app: &AppHandle, urls: &[url::Url], oauth: &dyn Fn(&str) -> bool)
             // Core API's `link.resolve`, never parsed here.
             Route::Link => {
                 tracing::debug!("deep-link: received a keeper:// resource or view link");
-                crate::link_ipc::link_arrived(app, url.as_str());
+                // On Linux, the string the OS handed keeper, not the URL
+                // `url::Url` normalised from it (`link_ipc::link_for`).
+                crate::link_ipc::link_arrived(app, &crate::link_ipc::link_for(url));
             }
             Route::Oauth => {
                 let handled = oauth(url.as_str());
