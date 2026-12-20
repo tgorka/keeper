@@ -198,6 +198,33 @@ mcp`: it binds nothing, holds no rule, store or credential, and keeper's dispatc
   is left as it is, both ways. When the host is missing the switch is set all the same
   and Settings says why no manifest was written. Firefox is not served.
 
+### keeper's extension, "keeper web" (story E04 S2)
+
+The page that speaks through the host is keeper's own Manifest V3 extension (`web-extension/`, `src/web/`). Its one
+permission is `nativeMessaging`: no host permission, no content script, no remote code. Every script is bundled and
+served from the extension (`script-src 'self'`, `object-src 'none'`, `connect-src 'none'`; inline styles only, for
+the toast library). Its `CoreClient` runs over the native port (`src/lib/core/native-transport.ts`): call ids are
+ULIDs, a `part`ed line is joined before it is read, and when the port ends (keeper stopped, the host's `close`) every
+call in flight fails `UNAVAILABLE` (`disconnected`) and the page connects again after 250 ms, doubling to at most
+10 s, re-sending each open stream under a new `call_id`. It lists the bundled registry's views that say `web: true`
+and whose module `app.modules` reports `ready`, shows keeper's version, and never calls an `a2ui.*` operation: agent
+panels open in keeper's window (`bun run check:web-extension` fails a build that names one).
+
+- **Build and load.** `bun run build:web-extension` writes `dist-web-extension/`; load it unpacked
+  (`--load-extension=dist-web-extension`). The manifest's `key` is `web-extension/extension-key.txt`, so the unpacked
+  id is the pinned one.
+- **Pack.** `op run --env-file=.env.1p -- bun run pack:web-extension` signs a CRX3,
+  `dist-web-extension/keeper-web-<version>.crx`, with the RSA key `op run` puts in `KEEPER_WEB_EXTENSION_KEY` (from
+  1Password; never on disk, never logged). A key whose public half derives another id than
+  `web-extension/extension-id` is refused and nothing is written. `bun run check:secrets` (and the pre-commit hook)
+  refuses a private key anywhere in the tree.
+- **Install on nixarchy.** home-manager: `programs.keeper.web.enable = true` for the host manifests, and
+  `programs.chromium.extensions = [{ id = "<extension-id>"; crxPath = "<…>/keeper-web-<version>.crx"; version =
+  "<version>"; }]` for the extension.
+- **Owed (owner).** The pinned id is still a development key's whose private half was discarded: until the signing
+  key is created in 1Password and `extension-key.txt` and `extension-id` are swapped for its public half and id in
+  one commit, `pack:web-extension` refuses by design (`web-extension/README.md`).
+
 ## Graph rows of an unlisted domain
 
 A domain taken off the list keeps its graph rows until it is revoked: there is no unsubscribe yet.
@@ -473,8 +500,9 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   another extension with `nativeMessaging` cannot start `keeper-web-host` for itself, and the host refuses any other
   `argv[1]` before it dials. Through the door, writes are capped at `propose`, `decide` and `secret` are unknown ids,
   no `a2ui.*` operation is reached, and nothing answers while `wire.web` is off (its default). The keeper extension's own page
-  rendering hostile content is contained by Manifest V3's content security policy and A2UI's closed catalogs (E04 S2):
-  what such a page could do is what the door allows, never a decision.
+  rendering hostile content is contained by Manifest V3's content security policy (`script-src 'self'`, no remote
+  code, E04 S2), and the page draws no agent surface at all: what such a page could do is what the door allows,
+  never a decision.
 - **Native-messaging origin.** `argv[1]` is the browser's word, not a credential: any process running as you can start
   `keeper-web-host` with the pinned origin and speak the Web door. The door's boundary is therefore the same uid, as
   for `keeper-cli` and `keeper-cli mcp`, and it widens nothing such a process could not already reach through the
