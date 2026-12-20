@@ -262,6 +262,7 @@ impl Dispatch for Composition {
                 output_schema: None,
                 write_as: None,
                 page: None,
+                hosted: None,
             });
             entries.sort_by(|a, b| a.id.cmp(&b.id));
         }

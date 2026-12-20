@@ -6,7 +6,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use keeper_runtime::WireDispatcher;
-use keeper_runtime_api::{Door, Kind, Reply};
+use keeper_runtime_api::{Door, Hosted, Kind, Reply};
 use keeper_wire_api::{Detail, OperationEntry, OperationPage};
 use serde_json::Value;
 
@@ -14,6 +14,15 @@ use serde_json::Value;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// A stream's items.
 pub type Stream = Pin<Box<dyn futures_core::Stream<Item = Reply> + Send + 'static>>;
+
+/// What answers the launcher frame on `keeperd`'s listener (KD/AD-17): it
+/// focuses keeper's window or starts one, and reaches no operation.
+pub trait Launcher: Send + Sync + 'static {
+    /// `app_version` of the launcher's `hello`.
+    fn app_version(&self) -> String;
+    /// `open_window`, with the `keeper://` link the launcher was given.
+    fn open_window(&self, link: Option<String>) -> BoxFuture<'static, Reply>;
+}
 
 /// The dispatcher a wire caller reaches.
 pub trait Dispatch: Send + Sync + 'static {
@@ -89,6 +98,10 @@ impl Dispatch for WireDispatcher {
                     limit: page.limit.to_owned(),
                     next: page.next.to_owned(),
                 }),
+                hosted: match self.hosted(spec.id) {
+                    Hosted::Here => None,
+                    Hosted::Shell { .. } => Some("shell".to_owned()),
+                },
             })
             .collect()
     }

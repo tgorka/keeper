@@ -98,3 +98,56 @@ pub async fn follow_switch<On, Compose>(
         server.stop().await;
     }
 }
+
+/// `keeperd`'s switch (KD/AD-17, E02-REQ-25): read `on()` every
+/// [`SWITCH_POLL`]; at each switch-on serve the catalogue `compose` builds,
+/// at each switch-off the launcher alone, until `quit` turns `true`. The
+/// socket stays bound throughout: stopping it is [`crate::Server::drain`]'s.
+/// A refused composition is logged once per switch-on and asked again at
+/// the next read. Must run inside a tokio runtime.
+pub async fn follow_switch_daemon<On, Compose>(
+    switch: crate::Switch,
+    on: On,
+    compose: Compose,
+    mut quit: watch::Receiver<bool>,
+) where
+    On: Fn() -> bool,
+    Compose: Fn() -> Result<Arc<dyn Dispatch>, String>,
+{
+    let mut warned = false;
+    loop {
+        if *quit.borrow() {
+            break;
+        }
+        if on() {
+            if !switch.serves_catalogue() {
+                match compose() {
+                    Ok(dispatch) => {
+                        switch.serve_catalogue(dispatch);
+                        warned = false;
+                        tracing::info!(target: "keeper::daemon", "keeper's wire is switched on");
+                    }
+                    Err(error) if !warned => {
+                        tracing::warn!(%error, "keeper's wire is switched on but its catalogue did not start");
+                        warned = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+        } else {
+            warned = false;
+            if switch.serves_catalogue() {
+                switch.serve_launcher();
+                tracing::info!(target: "keeper::daemon", "keeper's wire is switched off");
+            }
+        }
+        tokio::select! {
+            () = tokio::time::sleep(SWITCH_POLL) => {}
+            changed = quit.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}

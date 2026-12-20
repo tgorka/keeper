@@ -77,21 +77,26 @@ describe("the shell's commands for agent surfaces", () => {
     expect(registered(splice("#[cfg(not(desktop))]"), "core_")).toEqual([]);
   });
 
-  it("decide nothing: no branch on an operation's name, and no operation named but app.version", () => {
+  it("decide nothing: no authority by an operation's name; names only the binding-free app reads", () => {
     const code = production();
     // A guard on the guard: a vacuous read would pass everything below.
     expect(code.length).toBeGreaterThan(4000);
     expect(code).toContain("#[tauri::command]");
-    // `core_describe` reads the version through `app.version`; nothing else names an operation
-    // (`core.call` and `core.watch` name the log records).
-    const literals = [...code.matchAll(/"([a-z0-9]+\.[a-z0-9_]+)"/g)].map(([, id]) => id).sort();
-    expect(literals).toEqual(["app.version", "core.call", "core.watch"]);
+    // `core_describe` reads the version through `app.version`; the two `app` reads no binding
+    // changes skip the first binding's wait (`binding_free`: readiness, never authority); nothing
+    // else names an operation (`core.call` and `core.watch` name the span and the log records).
+    const literals = [
+      ...new Set([...code.matchAll(/"([a-z0-9]+\.[a-z0-9_]+)"/g)].map(([, id]) => id)),
+    ].sort();
+    expect(literals).toEqual(["app.health", "app.version", "core.call", "core.watch"]);
     const branches = code
       .split("\n")
       .filter((line) => /\b(if|match)\b/.test(line) && /\boperation\b/.test(line))
       .map((line) => line.trim());
-    // Whether the live catalogue lists the id is the only test of it.
+    // Whether the live catalogue lists the id is the only test of it; whether to wait for the
+    // first binding is the one other (`binding_free`).
     expect(branches).toEqual([
+      "if !binding_free(operation) {",
       "let answer = match spec(local, operation) {",
       "let opened = match spec(local, operation) {",
     ]);

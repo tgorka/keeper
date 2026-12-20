@@ -622,6 +622,10 @@ pub fn run() {
             if let Ok(data_dir) = app.state::<ipc::AppState>().platform.data_dir() {
                 module_ports::set_app(app.handle().clone());
                 wire::start(data_dir);
+            } else {
+                // No data directory: no socket, no store and no binding, and
+                // a Core API call waiting for them answers at once.
+                wire::serves_nothing(None);
             }
 
             // Forward every incoming `keeper://` deep link: `keeper://voice/talk`
@@ -1645,6 +1649,10 @@ pub fn run() {
     // Desktop-only: on iOS the OS owns app lifecycle — there is no window close.
     #[cfg(desktop)]
     let builder = builder.on_window_event(|window, event| {
+        // Any window: its Core API watches end with it (KD/AD-2).
+        if matches!(event, WindowEvent::Destroyed) {
+            core_ipc::close_webview(window.label());
+        }
         if window.label() == "main" {
             match event {
                 WindowEvent::Destroyed => {
@@ -1715,6 +1723,10 @@ pub fn run() {
     });
     #[cfg(not(desktop))]
     let builder = builder.on_window_event(|window, event| {
+        // Any window: its Core API watches end with it (KD/AD-2).
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            core_ipc::close_webview(window.label());
+        }
         if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
             let _ = window
                 .state::<std::sync::Arc<keeper_core::telemetry::Telemetry>>()

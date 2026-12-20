@@ -19,14 +19,16 @@
 //! target's link, E04 story 1), and the module reaches it once it does. It
 //! contributes the `a2ui` panel kind (A2UI/AD-13). The live runtime's
 //! [`LocalDispatcher`] ([`local`]) serves the webview's `core_*` commands as
-//! the person (`crate::core_ipc`, KD/AD-2). At each switch-on the socket's task
-//! recomposes the same list with the domains' modules (`graph` among them)
-//! and that runtime becomes the live one for the shell and the socket alike;
-//! of those, only `graph` adds to the interface: its River view (`journey`,
-//! E02-REQ-48). So the registry is the desktop's on macOS and Linux —
-//! `catalogue/shell-registry.json`, keeper-cli's list with `a2ui` — without
-//! the views of modules the start list lacks (`graph`'s River view until a
-//! switch-on), and a phone's lacks the `a2ui` kind too
+//! the person (`crate::core_ipc`, KD/AD-2). Once the agents server has
+//! started, the lock holder's task binds the same list to this device's
+//! domains (`graph` among them), switch on or off, and again whenever they
+//! change; that runtime becomes the live one for the shell and the socket
+//! alike. Of those modules only `graph` adds to the interface: its River view
+//! (`journey`, E02-REQ-48). So the registry is the desktop's on macOS and
+//! Linux — `catalogue/shell-registry.json`, keeper-cli's list with `a2ui` —
+//! once bound, and before the first binding the same without the views of
+//! modules the start list lacks (`graph`'s River view); a phone's lacks the
+//! `a2ui` kind too
 //! (iOS and Android link no A2UI crate). The start check refuses a
 //! contributed action that takes one of `palette_actions()`' ids; a refusal
 //! stops keeper.
@@ -40,7 +42,7 @@ use keeper_runtime::{LocalDispatcher, StartError};
 use keeper_runtime_api::{ActionContribution, CapabilityFlag, ShellRegistryVm};
 
 /// The one live runtime of the data directory (KD/AD-1): composed at start,
-/// recomposed by the socket's task at each switch-on (`crate::wire`).
+/// bound to this device's domains by the lock holder's task (`crate::wire`).
 static CORE: OnceLock<Arc<Core>> = OnceLock::new();
 
 /// What the app hands its core: this build's id as `build.rs` stamped it
@@ -78,6 +80,12 @@ pub(crate) fn core() -> Result<Arc<Core>, StartError> {
 /// `Err`: a module's declaration is malformed, and keeper must not open.
 pub(crate) fn start() -> Result<(), StartError> {
     core().map(|_| ())
+}
+
+/// The app's core, when [`start`] has run; never starts it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn started_core() -> Option<Arc<Core>> {
+    CORE.get().cloned()
 }
 
 /// The live runtime's local dispatcher, once [`start`] has run: the
@@ -183,7 +191,8 @@ mod tests {
                 .expect("catalogue/shell-registry.json");
         // The start list: `app` and `files`, and on macOS and Linux `a2ui`. A
         // phone links no A2UI crate (review (Neon) minor 5); no start list
-        // holds `graph`, whose River view joins at a switch-on (E02-REQ-48).
+        // holds `graph`, whose River view joins at the first binding, switch on or
+        // off (E02-REQ-48).
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let listed: &[&str] = &["a2ui", "app", "files"];
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]

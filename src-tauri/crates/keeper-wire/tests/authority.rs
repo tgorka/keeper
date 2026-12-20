@@ -70,7 +70,8 @@ fn expected(listener: Listener, mode: WriteMode, door: &str, op: &str, domain: &
             }
         }
         "fx.write" | "fx.propose" | "fx.plain" => match listener {
-            Listener::App => {
+            // `keeperd` answers as the app does (KD/AD-3, E02-REQ-21).
+            Listener::App | Listener::Daemon => {
                 let cap = if door == "cli" {
                     WriteMode::Apply
                 } else {
@@ -263,6 +264,71 @@ async fn the_matrix_answers_from_the_rules_table() {
                 s, d,
                 "socket/duplex mismatch at {i} for ({listener:?}, {mode:?})"
             );
+        }
+    }
+}
+
+/// E02-REQ-21, E02-REQ-12: `keeperd`'s listener (`Listener::Daemon`)
+/// under `mode`: every row answers the app's column, over the socket and in
+/// memory alike, and the frames equal the app's own byte for byte.
+async fn the_daemon_row(mode: WriteMode) {
+    let domains = [LISTED, UNLISTED, NOWHERE];
+    let daemon = serve(TestHost::new(Listener::Daemon, mode));
+    let mut sock = daemon.raw().await;
+    let daemon_frames = run_matrix!(daemon, sock, Listener::Daemon, mode, domains);
+    let daemon_dup = serve(TestHost::new(Listener::Daemon, mode));
+    let mut dup = daemon_dup.duplex().await;
+    let dup_frames = run_matrix!(daemon_dup, dup, Listener::Daemon, mode, domains);
+    assert_eq!(
+        daemon_frames, dup_frames,
+        "socket/duplex mismatch ({mode:?})"
+    );
+    let app = serve(TestHost::new(Listener::App, mode));
+    let mut raw = app.raw().await;
+    let app_frames = run_matrix!(app, raw, Listener::App, mode, domains);
+    assert_eq!(
+        daemon_frames, app_frames,
+        "Daemon differs from App ({mode:?})"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_daemon_listener_answers_the_apps_column_under_refuse() {
+    the_daemon_row(WriteMode::Refuse).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_daemon_listener_answers_the_apps_column_under_propose() {
+    the_daemon_row(WriteMode::Propose).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_daemon_listener_answers_the_apps_column_under_apply() {
+    the_daemon_row(WriteMode::Apply).await;
+}
+
+/// E02-REQ-21: `describe` on `keeperd`'s listener lists what the app's
+/// does, with the same `write_as`, on both doors; no `decide` or `secret`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn describe_on_the_daemon_listener_is_the_apps() {
+    for mode in [WriteMode::Refuse, WriteMode::Propose, WriteMode::Apply] {
+        for door in ["cli", "mcp"] {
+            let mut lists = Vec::new();
+            for listener in [Listener::Daemon, Listener::App] {
+                let served = serve(TestHost::new(listener, mode));
+                let mut raw = served.raw().await;
+                let id = common::id();
+                raw.send(&json!({"type": "describe", "call_id": id, "door": door}))
+                    .await;
+                let frame = raw.terminal(&id, &mut Vec::new()).await;
+                let ops = frame["output"]["operations"]
+                    .as_array()
+                    .expect("operations array")
+                    .clone();
+                assert_common_describe(&ops);
+                lists.push(ops);
+            }
+            assert_eq!(lists[0], lists[1], "describe differs ({mode:?}, {door})");
         }
     }
 }

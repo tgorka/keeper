@@ -21,10 +21,26 @@
 //!   a new document aborts that webview's watches from older ones, and a
 //!   watch from an older document that starts later answers `CANCELLED`
 //!   `superseded_document`, spawning nothing.
-//! - `core_cancel(watch)`: end one watch; its stream is dropped at once. An
-//!   unknown id is a no-op.
+//!   An empty `document` is `INVALID_ARGUMENT`.
+//! - `core_cancel(watch)`: end one watch of the calling webview; its stream
+//!   is dropped at once. An unknown id, or another webview's watch, is a
+//!   no-op.
 //! - `core_describe()`: the live runtime's version, the catalogue digest and
 //!   every listed operation with its schemas.
+//!
+//! The person's authority (`Caller::Local`: `write`, `decide`, `secret`)
+//! reaches the Core API only from keeper's app window ([`is_core_window`]):
+//! `core_call`, `core_watch` and `core_describe` from any other webview
+//! (print, voice, quick capture) answer `REFUSED` `core_window_refused`
+//! before anything is dispatched. A destroyed webview's watches end with
+//! it ([`close_webview`], from the shell's window events), and a
+//! `core_watch` of it still waiting starts nothing.
+//!
+//! On macOS and Linux every operation that reads a binding ([`binding_free`]
+//! says which do not) waits, bounded by `BIND_WAIT`, for the lock holder's
+//! first binding to this device's domains
+//! (`keeper_daemon::Core::follow_domains`), then dispatches — whether or not
+//! the start's list already holds it.
 //!
 //! A refusal keeps the module's code, reason and detail ([`CoreError`]): the
 //! shell is `Local`, not a wire door, and Dismiss must tell a gone surface
@@ -53,6 +69,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tauri::ipc::Channel;
 use tokio::task::AbortHandle;
+use tracing::Instrument as _;
 use ts_rs::TS;
 
 /// A refused or failed operation as the webview receives it: the runtime's
@@ -202,9 +219,51 @@ const A2UI_MODULE: &str = "a2ui";
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const OPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long an operation that reads a binding waits for the core's first
+/// binding to this device's domains (`keeper_daemon::Core::bound`): the lock
+/// holder binds as `setup` ends, so only a binding that never comes runs
+/// into it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const BIND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether `operation` answers the same before and after keeper binds to
+/// this device's domains: the A2UI store's operations (their own wait is
+/// the store's opening) and the binary's own facts. Every other operation
+/// reads a binding — a domain's or a vault's (`Scope::Domain`,
+/// `Scope::Vault`), the held domains (`app.domains`, `files.drives`,
+/// `notes.vaults`), or the list itself (`app.modules`, `app.capabilities`,
+/// and an id the start's list lacks) — so it waits for the first one.
+pub(crate) fn binding_free(operation: &str) -> bool {
+    let module = operation
+        .split_once('.')
+        .map_or(operation, |(module, _)| module);
+    module == "a2ui" || BINDING_FREE.contains(&operation)
+}
+
+/// The `app` operations no binding changes.
+const BINDING_FREE: [&str; 2] = ["app.version", "app.health"];
+
+/// Wait, bounded by `wait`, for `core`'s first binding to this device's
+/// domains when `operation` reads one ([`binding_free`]); at once
+/// otherwise, and at once after the first binding settled.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) async fn wait_for_binding(
+    core: &keeper_daemon::Core,
+    operation: &str,
+    wait: std::time::Duration,
+) {
+    if !binding_free(operation) {
+        let _ = core.bound(wait).await;
+    }
+}
+
 /// The live dispatcher for `operation`, once what it needs is open: an
 /// `a2ui.*` operation in a process that opens the A2UI store waits for the
-/// opening to settle first (the module answers for itself after it).
+/// opening to settle first (the module answers for itself after it), and
+/// any operation that reads a binding waits for the first one
+/// ([`wait_for_binding`]): a present operation dispatched against the
+/// start's list, or a binding made before the agents server's start, would
+/// answer an empty domain list.
 async fn ready(operation: &str) -> Result<LocalDispatcher, CoreError> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -214,15 +273,49 @@ async fn ready(operation: &str) -> Result<LocalDispatcher, CoreError> {
         if module == A2UI_MODULE && crate::a2ui_store::will_open() {
             let _ = crate::a2ui_store::opened(OPEN_WAIT).await;
         }
+        if let Ok(core) = crate::shell_registry::core() {
+            wait_for_binding(&core, operation, BIND_WAIT).await;
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = operation;
     live()
 }
 
+/// Whether webview `label`'s page is keeper's app, the one `CoreClient`
+/// runs in: the person's authority (`Caller::Local`: `decide`, `secret`,
+/// `write`) reaches the Core API from it and from no other window (print,
+/// voice, quick capture). Today that is `main`; a detached view window
+/// joins here by its label's own predicate, as
+/// `keeper_core::capture::is_capture_label` names capture windows.
+pub(crate) fn is_core_window(label: &str) -> bool {
+    label == "main"
+}
+
+/// Whether webview `label` may reach the Core API ([`is_core_window`]).
+pub(crate) fn admit(label: &str) -> Result<(), CoreError> {
+    if is_core_window(label) {
+        Ok(())
+    } else {
+        Err(CoreError::from(&OpError::new(
+            ErrorCode::Refused,
+            "core_window_refused",
+            "this window does not reach keeper's Core API",
+        )))
+    }
+}
+
 /// Call `operation` once as the person.
 #[tauri::command]
-pub async fn core_call(operation: String, input: Value) -> Result<Value, CoreError> {
+pub async fn core_call(
+    webview: tauri::Webview,
+    operation: String,
+    input: Value,
+) -> Result<Value, CoreError> {
+    if let Err(refused) = admit(webview.label()) {
+        log("core.call", &operation, Instant::now(), Some(&refused));
+        return Err(refused);
+    }
     let local = ready(&operation).await?;
     call(&local, &operation, input).await
 }
@@ -238,10 +331,22 @@ pub async fn core_watch(
     document: String,
 ) -> Result<u64, CoreError> {
     let label = webview.label().to_owned();
+    if let Err(refused) = admit(&label) {
+        log("core.watch", &operation, Instant::now(), Some(&refused));
+        return Err(refused);
+    }
+    named(&document)?;
     // Before any wait: a reloaded page's watch supersedes the old page's,
     // whichever start reaches the registry first.
     WATCHES.enter(&label, &document);
     let local = ready(&operation).await?;
+    // A page replaced (or a window closed) while this call waited opens no
+    // stream at all.
+    if !WATCHES.is_current(&label, &document) {
+        let refused = superseded();
+        log("core.watch", &operation, Instant::now(), Some(&refused));
+        return Err(refused);
+    }
     let stream = open(&local, &operation, input)?;
     WATCHES
         .start(&label, &document, |id| {
@@ -255,6 +360,19 @@ pub async fn core_watch(
         .ok_or_else(superseded)
 }
 
+/// A watch names the page that asks for it: an empty `document` is
+/// `INVALID_ARGUMENT`.
+pub(crate) fn named(document: &str) -> Result<(), CoreError> {
+    if document.is_empty() {
+        Err(CoreError::from(&OpError::invalid_argument(
+            "/document",
+            "a watch names the page that asks for it",
+        )))
+    } else {
+        Ok(())
+    }
+}
+
 /// A watch from a document its webview has since replaced (it reloaded).
 fn superseded() -> CoreError {
     CoreError::from(&OpError::new(
@@ -264,16 +382,30 @@ fn superseded() -> CoreError {
     ))
 }
 
-/// End watch `watch`; an unknown id is a no-op.
+/// End watch `watch` of this webview; an unknown id, or another webview's
+/// watch, is a no-op.
 #[tauri::command]
-pub fn core_cancel(watch: u64) {
-    WATCHES.cancel(watch);
+pub fn core_cancel(webview: tauri::Webview, watch: u64) {
+    WATCHES.cancel(watch, webview.label());
 }
 
 /// The live runtime's catalogue.
 #[tauri::command]
-pub async fn core_describe() -> Result<CoreDescriptionVm, CoreError> {
+pub async fn core_describe(webview: tauri::Webview) -> Result<CoreDescriptionVm, CoreError> {
+    admit(webview.label())?;
+    // The domains' operations join the live list at the first binding: a
+    // description asked for at the start waits for it, as a call does.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Ok(core) = crate::shell_registry::core() {
+        let _ = core.bound(BIND_WAIT).await;
+    }
     describe(&live()?).await
+}
+
+/// Webview `label` was destroyed: end its watches and forget its pages, so
+/// a `core_watch` of it still waiting starts nothing.
+pub(crate) fn close_webview(label: &str) {
+    WATCHES.close(label);
 }
 
 /// Dispatch `operation` to `local`, refusing an id its catalogue does not
@@ -284,14 +416,23 @@ pub(crate) async fn call(
     input: Value,
 ) -> Result<Value, CoreError> {
     let started = Instant::now();
+    // The call's span: a module's own lines nest under it (OKR-1).
+    let span = tracing::debug_span!(
+        target: "core",
+        "core.call",
+        channel = CHANNEL,
+        hosted = hosted(operation),
+        operation,
+    );
     let answer = match spec(local, operation) {
         None => Err(unknown()),
         Some(_) => local
             .call(operation, input)
+            .instrument(span.clone())
             .await
             .map_err(|error| CoreError::from(&error)),
     };
-    log("core.call", operation, started, answer.as_ref().err());
+    span.in_scope(|| log("core.call", operation, started, answer.as_ref().err()));
     answer
 }
 
@@ -402,7 +543,7 @@ struct Watching {
 /// them: the newest, and every one it superseded.
 #[derive(Default)]
 struct Documents {
-    newest: String,
+    newest: Option<String>,
     superseded: BTreeSet<String>,
 }
 
@@ -441,11 +582,12 @@ impl Watches {
     pub(crate) fn enter(&self, label: &str, document: &str) {
         self.with(|state| {
             let documents = state.documents.entry(label.to_owned()).or_default();
-            if documents.newest == document || documents.superseded.contains(document) {
+            if documents.newest.as_deref() == Some(document)
+                || documents.superseded.contains(document)
+            {
                 return;
             }
-            let older = std::mem::replace(&mut documents.newest, document.to_owned());
-            if !older.is_empty() {
+            if let Some(older) = documents.newest.replace(document.to_owned()) {
                 documents.superseded.insert(older);
             }
             let superseded = &documents.superseded;
@@ -459,10 +601,23 @@ impl Watches {
         });
     }
 
+    /// Whether `document` is webview `label`'s newest page: not replaced,
+    /// and the window not closed since `core_watch` met it.
+    pub(crate) fn is_current(&self, label: &str, document: &str) -> bool {
+        self.with(|state| {
+            state
+                .documents
+                .get(label)
+                .and_then(|documents| documents.newest.as_deref())
+                == Some(document)
+        })
+    }
+
     /// Start a watch for `document` of webview `label` with `spawn` (handed
-    /// the new id), unless a newer document of that webview superseded it:
-    /// then nothing is spawned and the answer is `None`. Under the lock, so
-    /// the task's [`Watches::finished`] never runs before it is listed.
+    /// the new id), only while it is the webview's newest page
+    /// ([`Watches::is_current`]): otherwise nothing is spawned and the
+    /// answer is `None`. Under the lock, so the task's
+    /// [`Watches::finished`] never runs before it is listed.
     pub(crate) fn start(
         &self,
         label: &str,
@@ -470,12 +625,13 @@ impl Watches {
         spawn: impl FnOnce(u64) -> AbortHandle,
     ) -> Option<u64> {
         self.with(|state| {
-            let documents = state.documents.entry(label.to_owned()).or_default();
-            if documents.superseded.contains(document) {
+            let current = state
+                .documents
+                .get(label)
+                .and_then(|documents| documents.newest.as_deref())
+                == Some(document);
+            if !current {
                 return None;
-            }
-            if documents.newest.is_empty() {
-                documents.newest = document.to_owned();
             }
             state.next = state.next.saturating_add(1);
             let id = state.next;
@@ -492,11 +648,37 @@ impl Watches {
         })
     }
 
-    /// Abort watch `id`; an unknown id is a no-op.
-    pub(crate) fn cancel(&self, id: u64) {
-        if let Some(watching) = self.with(|state| state.running.remove(&id)) {
+    /// Abort watch `id` when webview `label` owns it; an unknown id, or
+    /// another webview's, is a no-op.
+    pub(crate) fn cancel(&self, id: u64, label: &str) {
+        let removed = self.with(|state| {
+            let owned = state
+                .running
+                .get(&id)
+                .is_some_and(|watching| watching.label == label);
+            if owned {
+                state.running.remove(&id)
+            } else {
+                None
+            }
+        });
+        if let Some(watching) = removed {
             watching.abort.abort();
         }
+    }
+
+    /// Webview `label` is gone: abort its watches and forget its pages.
+    pub(crate) fn close(&self, label: &str) {
+        self.with(|state| {
+            state.documents.remove(label);
+            state.running.retain(|_, watching| {
+                let gone = watching.label == label;
+                if gone {
+                    watching.abort.abort();
+                }
+                !gone
+            });
+        });
     }
 
     /// Forget watch `id`, whose task ended by itself.
