@@ -264,6 +264,12 @@
   --river-lantern: #f2b45a;
   --river-row-selected: rgba(239, 232, 210, 0.14);
   --river-pill: rgba(14, 24, 21, 0.85);
+  /* The light and the water (journey E02 S5): Soft shade and Dusk are multiplied over the art
+     (DESIGN.md › light), the leaf and the ripple are the riverlight study's own. */
+  --river-shade: rgba(20, 48, 36, 0.28);
+  --river-dusk: rgba(10, 22, 40, 0.42);
+  --river-leaf: #cf623a;
+  --river-ripple: rgba(219, 242, 207, 0.42);
 }
 
 .dark {
@@ -356,6 +362,12 @@
   --river-lantern: #f2b45a;
   --river-row-selected: rgba(239, 232, 210, 0.14);
   --river-pill: rgba(14, 24, 21, 0.85);
+  /* The light and the water (journey E02 S5): Soft shade and Dusk are multiplied over the art
+     (DESIGN.md › light), the leaf and the ripple are the riverlight study's own. */
+  --river-shade: rgba(20, 48, 36, 0.28);
+  --river-dusk: rgba(10, 22, 40, 0.42);
+  --river-leaf: #cf623a;
+  --river-ripple: rgba(219, 242, 207, 0.42);
 }
 
 /* Long-press / swipe targets (Story 13.6): suppress the native iOS callout and

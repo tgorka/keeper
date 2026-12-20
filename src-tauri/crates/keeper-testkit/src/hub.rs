@@ -78,6 +78,37 @@ struct Server {
     /// Hold `settings_values` writes to the settings contract
     /// ([`Hub::checking_settings`]).
     settings_checks: bool,
+    /// Commits refused whole ([`Hub::refuse_writes`]): a write to the
+    /// table whose values' JSON contains the needle.
+    refusals: Vec<WriteRefusal>,
+    /// How many commits the server refused by a [`WriteRefusal`].
+    refused_commits: usize,
+}
+
+/// A server rule refusing a commit, as a server's validator would.
+struct WriteRefusal {
+    table: String,
+    needle: String,
+    rejection: Rejection,
+}
+
+/// The rejection of the first rule that refuses a commit of `ops`.
+fn write_refusal(server: &Server, ops: &[RowOp]) -> Option<Rejection> {
+    server.refusals.iter().find_map(|rule| {
+        ops.iter()
+            .any(|op| {
+                op_table(op) == rule.table
+                    && match op {
+                        RowOp::Upsert { values, .. } | RowOp::Patch { values, .. } => {
+                            Value::Object(values.clone())
+                                .to_string()
+                                .contains(&rule.needle)
+                        }
+                        RowOp::Delete { .. } => false,
+                    }
+            })
+            .then(|| rule.rejection.clone())
+    })
 }
 
 /// In-memory sync server connecting multiple replicas of one domain.
@@ -111,6 +142,29 @@ impl Hub {
                 ..Server::default()
             })),
         }
+    }
+
+    /// From now on, refuse whole every commit that writes a row of `table`
+    /// whose values' JSON contains `needle`, with `rejection`, as a
+    /// server's validator refuses a write it does not take (an older
+    /// keeper-hq refusing a newer catalog's definition). The commit's rows
+    /// come back through the writer's outcome journal
+    /// ([`Replica::refused_commits`]) and its local writes are gone.
+    pub fn refuse_writes(&self, table: &str, needle: &str, rejection: Rejection) {
+        let mut server = self.server.lock().unwrap_or_else(PoisonError::into_inner);
+        server.refusals.push(WriteRefusal {
+            table: table.to_owned(),
+            needle: needle.to_owned(),
+            rejection,
+        });
+    }
+
+    /// How many commits [`Hub::refuse_writes`]' rules refused.
+    pub fn refused_writes(&self) -> usize {
+        self.server
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .refused_commits
     }
 
     /// Creates a new online replica attached to this hub for `client`.
@@ -769,6 +823,22 @@ impl Replica for HubReplica {
                                     CONFLICT,
                                     "the row changed on the server",
                                 ),
+                                rows,
+                            },
+                        );
+                    }
+                    continue;
+                }
+
+                if let Some(rejection) = write_refusal(&server, &ops) {
+                    server.refused_commits += 1;
+                    if !local.set_aside.contains(&commit_id) {
+                        let rows = ops.iter().map(op_refused_row).collect();
+                        local.refused.insert(
+                            0,
+                            RefusedCommit {
+                                commit_id,
+                                rejection,
                                 rows,
                             },
                         );

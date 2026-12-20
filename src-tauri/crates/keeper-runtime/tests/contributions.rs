@@ -128,6 +128,7 @@ fn a_host_order_list_naming_one_id_twice_refuses() {
     static DUP_SLOT_ORDER: Contributions = Contributions {
         slots: &[SlotDecl {
             id: "host/rail/v1",
+            agents: false,
             order: &["x", "x"],
         }],
         ..Contributions::NONE
@@ -210,6 +211,7 @@ fn a_fill_of_an_undeclared_slot_of_a_required_host_refuses() {
     static HOST: Contributions = Contributions {
         slots: &[SlotDecl {
             id: "host/rail/v1",
+            agents: false,
             order: &[],
         }],
         ..Contributions::NONE
@@ -242,6 +244,7 @@ fn a_fill_of_an_unlisted_module_refuses() {
     static HOST: Contributions = Contributions {
         slots: &[SlotDecl {
             id: "host/rail/v1",
+            agents: false,
             order: &[],
         }],
         ..Contributions::NONE
@@ -332,6 +335,7 @@ fn unnamed_fills_follow_the_named_ones_by_id() {
     static HOST: Contributions = Contributions {
         slots: &[SlotDecl {
             id: "host/rail/v1",
+            agents: false,
             order: &["zeta"],
         }],
         ..Contributions::NONE
@@ -367,6 +371,7 @@ fn a_bad_slot_id_refuses() {
     static WRONG_HOST: Contributions = Contributions {
         slots: &[SlotDecl {
             id: "other/rail/v1",
+            agents: false,
             order: &[],
         }],
         ..Contributions::NONE
@@ -374,6 +379,7 @@ fn a_bad_slot_id_refuses() {
     static BAD_VERSION: Contributions = Contributions {
         slots: &[SlotDecl {
             id: "host/rail/1",
+            agents: false,
             order: &[],
         }],
         ..Contributions::NONE
@@ -476,6 +482,7 @@ fn the_app_module_declares_a_slot_its_feature_hosts() {
     static APP: Contributions = Contributions {
         slots: &[SlotDecl {
             id: "files/rail/v1",
+            agents: false,
             order: &[],
         }],
         fills: &[fill("notes.rail", "files/rail/v1")],
@@ -502,6 +509,7 @@ fn the_app_module_cannot_declare_a_slot_another_module_hosts() {
     static APP: Contributions = Contributions {
         slots: &[SlotDecl {
             id: "guest/rail/v1",
+            agents: false,
             order: &[],
         }],
         ..Contributions::NONE
@@ -509,6 +517,7 @@ fn the_app_module_cannot_declare_a_slot_another_module_hosts() {
     static BAD_FEATURE: Contributions = Contributions {
         slots: &[SlotDecl {
             id: "Files/rail/v1",
+            agents: false,
             order: &[],
         }],
         ..Contributions::NONE

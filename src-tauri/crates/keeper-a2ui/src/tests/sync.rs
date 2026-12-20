@@ -15,7 +15,8 @@ use keeper_a2ui_api::op::{
     SurfaceUpsertInput,
 };
 use keeper_a2ui_api::{
-    reason, A2uiBatchVm, A2uiMessage, Arrival, Receipt, Remote, CODEC_HEADER, LIMITS,
+    reason, A2uiBatchVm, A2uiMessage, Arrival, Receipt, Remote, CODEC_HEADER, GRAPH_CATALOG_ID,
+    LIMITS,
 };
 use keeper_ports::{
     BlobBody, CommandResult, Covered, Delivery, Peer, RefusedCommit, Replica, ReplicaError,
@@ -31,7 +32,7 @@ use tracing::{Event, Subscriber};
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::Layer;
 
-use super::{object, upsert, ManualClock, T0};
+use super::{graph_upsert, object, upsert, ManualClock, FINDER_SLOT, T0};
 use crate::store::REMOTE_MAX;
 use crate::{
     compose, Caller, Clock, Code, Composed, PolicyFn, Store, SyncLink, SyncPolicy, SyncularBackend,
@@ -406,9 +407,19 @@ fn a_window_coalesces_a_surface_into_one_write() {
 /// releases it; otherwise the hub's.
 struct Flaky {
     inner: Arc<HubReplica>,
+    /// Refusals it adds to the hub's outcome journal, as a server that
+    /// refuses a commit would record them.
     fail: AtomicBool,
     closed: AtomicBool,
     hold: AtomicBool,
+    /// Its outcome journal cannot be read while set (`refused_commits`).
+    journal_fails: AtomicBool,
+    /// Its next query fails, once.
+    query_fails_once: AtomicBool,
+    /// Its next query of `a2ui_surfaces` answers no row, once: as the real
+    /// replica shows a commit's own rows over the server's while it is in
+    /// flight (the hub shows the server's only).
+    hide_surfaces_once: AtomicBool,
     /// Told when a held write starts waiting.
     entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     /// What a held write waits for.
@@ -422,6 +433,9 @@ impl Flaky {
             fail: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             hold: AtomicBool::new(false),
+            journal_fails: AtomicBool::new(false),
+            query_fails_once: AtomicBool::new(false),
+            hide_surfaces_once: AtomicBool::new(false),
             entered: Mutex::new(None),
             release: Mutex::new(None),
         }
@@ -447,6 +461,12 @@ impl Replica for Flaky {
         self.inner.mutate(ops)
     }
     fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        if self.query_fails_once.swap(false, Ordering::SeqCst) {
+            return Err(ReplicaError::Client("the replica is busy".to_owned()));
+        }
+        if sql.contains("a2ui_surfaces") && self.hide_surfaces_once.swap(false, Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
         self.inner.query(sql, params)
     }
     fn query_covered(
@@ -498,6 +518,9 @@ impl Replica for Flaky {
         self.inner.row_writes(table, row_id, field)
     }
     fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
+        if self.journal_fails.load(Ordering::SeqCst) {
+            return Err(ReplicaError::Client("the journal is busy".to_owned()));
+        }
         self.inner.refused_commits(table)
     }
     fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
@@ -677,6 +700,20 @@ impl<S: Subscriber> Layer<S> for Warnings {
 }
 
 impl Warnings {
+    /// A collector for one test's `with_default`. The process's global
+    /// subscriber is set first, interested in every event, so no callsite's
+    /// interest is cached as "never" by a thread that ran without one: under
+    /// a plain parallel `cargo test`, events still reach each test's own
+    /// subscriber (Neon round 4).
+    fn new() -> Self {
+        static GLOBAL: std::sync::Once = std::sync::Once::new();
+        GLOBAL.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+            tracing::callsite::rebuild_interest_cache();
+        });
+        Self::default()
+    }
+
     fn take(&self) -> Vec<String> {
         self.0
             .lock()
@@ -759,7 +796,7 @@ fn bad_remote_rows_are_refused_once() {
     }
     b.replica.sync_now();
 
-    let warnings = Warnings::default();
+    let warnings = Warnings::new();
     let subscriber = tracing_subscriber::registry().with(warnings.clone());
     tracing::subscriber::with_default(subscriber, || {
         b.sync.pull().expect("pull");
@@ -2735,7 +2772,7 @@ fn a_refused_rows_surface_id_is_logged_only_when_well_formed() {
     forged.insert("author_actor".to_owned(), json!("eve"));
     hub.put("a2ui_surfaces", forged);
     a.replica.sync_now();
-    let warnings = Warnings::default();
+    let warnings = Warnings::new();
     let subscriber = tracing_subscriber::registry().with(warnings.clone());
     tracing::subscriber::with_default(subscriber, || {
         a.sync.pull().expect("pull");
@@ -3057,7 +3094,7 @@ fn a_newer_definition_is_held_only_within_its_bounds() {
             reason::FORBIDDEN_SEGMENT,
         ),
     ];
-    let warnings = Warnings::default();
+    let warnings = Warnings::new();
     let subscriber = tracing_subscriber::registry().with(warnings.clone());
     tracing::subscriber::with_default(subscriber, || {
         for (id, text, expected) in cases {
@@ -3268,4 +3305,706 @@ fn an_adopted_definition_is_never_uploaded_as_its_own() {
         .expect("create");
     settle(&clock, &[&a, &b]);
     assert_eq!(by_client(&hub, "a2ui_surfaces", "dev-b"), 1);
+}
+
+/// The definition a replica row carries, as JSON.
+fn row_definition(row: &Map<String, Value>) -> Value {
+    match &row["definition"] {
+        Value::String(text) => serde_json::from_str(text).expect("definition JSON"),
+        other => other.clone(),
+    }
+}
+
+/// E03-REQ-17: a slotted graph definition travels with its `slot` in the
+/// synced envelope, and arrives on the peer with its slot and its digest,
+/// drawn.
+#[test]
+fn a_slotted_definition_travels_with_its_slot() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    let b = device(&hub, "dev-b", &clock, false, false);
+    a.store
+        .surface_upsert_declared(
+            Caller::Person,
+            graph_upsert("finder_help", Some(FINDER_SLOT)),
+            &[FINDER_SLOT],
+        )
+        .expect("create");
+    let mut rx = b.watch();
+    drain(&mut rx);
+    settle(&clock, &[&a, &b]);
+    let envelope = row_definition(&definition_row(&hub, "finder_help"));
+    assert_eq!(envelope["slot"], json!(FINDER_SLOT));
+    assert_eq!(envelope["catalog_id"], json!("keeper:graph/v1"));
+    let graph = keeper_a2ui_api::Catalog::graph_v1().expect("graph");
+    assert_eq!(envelope["catalog_digest"], json!(graph.digest));
+    assert_eq!(
+        b.stored_definition("finder_help"),
+        a.stored_definition("finder_help")
+    );
+    let batch = only_batch(&mut rx, "finder_help");
+    assert_eq!(batch.slot.as_deref(), Some(FINDER_SLOT));
+    assert_eq!(batch.newer_catalog, None);
+    assert!(updates_components(&batch));
+    // An unslotted definition's envelope carries no `slot` key.
+    a.store
+        .surface_upsert(Caller::Person, upsert("orders"))
+        .expect("create");
+    settle(&clock, &[&a, &b]);
+    assert!(row_definition(&definition_row(&hub, "orders"))
+        .get("slot")
+        .is_none());
+}
+
+/// E03-REQ-17: a remote slot is checked for its grammar only (which slots
+/// this composition declares is no peer's question): a malformed one is
+/// refused, a well-formed one this device does not host is held. A later
+/// `keeper:graph/vN` is held undrawn.
+#[test]
+fn a_remote_slot_is_checked_for_its_grammar() {
+    let clock = ManualClock::at(T0);
+    let dir = tempfile::tempdir().expect("dir");
+    let store = super::open(dir.path(), &clock);
+    let mut rx = person_watch(&store);
+    let graph = keeper_a2ui_api::Catalog::graph_v1().expect("graph");
+    let components = graph_upsert("x", None).components;
+    let slotted = |slot: &str| {
+        let mut definition: Value = serde_json::from_str(&catalog_definition(
+            keeper_a2ui_api::GRAPH_CATALOG_ID,
+            Some(&graph.digest),
+            &components,
+        ))
+        .expect("json");
+        definition["slot"] = json!(slot);
+        definition.to_string()
+    };
+    for bad in ["../x/v1", "graph/x", "Graph/x/v1", ""] {
+        assert_eq!(
+            arrive_definition(&store, "bad_slot", 1 << 20, 1, slotted(bad)),
+            Receipt::Refused,
+            "{bad}"
+        );
+    }
+    assert!(drain(&mut rx).is_empty());
+    assert_eq!(
+        arrive_definition(&store, "elsewhere", 1 << 20, 1, slotted("notes/side/v1")),
+        Receipt::Applied
+    );
+    let batch = only_batch(&mut rx, "elsewhere");
+    assert_eq!(batch.slot.as_deref(), Some("notes/side/v1"));
+    assert_eq!(batch.newer_catalog, None);
+    let text = catalog_definition("keeper:graph/v2", Some(&graph.digest), &future_components());
+    assert_eq!(
+        arrive_definition(&store, "graph_next", 1 << 20, 1, text),
+        Receipt::Applied
+    );
+    let batch = only_batch(&mut rx, "graph_next");
+    assert_eq!(batch.newer_catalog, Some(true));
+    assert!(!updates_components(&batch));
+}
+
+/// E03-REQ-11: an older keeper-hq refuses a graph definition's commit
+/// (`hq.a2ui.definition`): the surface stays in the local store, and the
+/// refusal is logged once, with its surface id and code and no payload,
+/// The warnings an upstream refusal logged, from `lines`.
+fn refusal_lines(lines: Vec<String>) -> Vec<String> {
+    lines
+        .into_iter()
+        .filter(|line| line.contains("hq.a2ui.definition"))
+        .collect()
+}
+
+/// A hub whose server refuses every `keeper:graph/v1` definition, as a
+/// keeper-hq whose pin lacks the graph catalog does.
+fn refusing_hub() -> Hub {
+    let hub = Hub::new();
+    hub.refuse_writes(
+        "a2ui_surfaces",
+        GRAPH_CATALOG_ID,
+        keeper_ports::Rejection::new(
+            "hq.a2ui.definition",
+            "SECRET a definition outside the pinned catalog",
+        ),
+    );
+    hub
+}
+
+/// E03-REQ-11: a server that refuses a new graph surface's definition and
+/// rolls it back leaves the surface on the device; the definition is
+/// uploaded once and logged once, across many sync rounds and a restart,
+/// and the log carries no payload. A changed definition is sent once more.
+#[test]
+fn an_upstream_refusal_keeps_the_surface_and_logs_once() {
+    let clock = ManualClock::at(T0);
+    let hub = refusing_hub();
+    let mut a = device(&hub, "dev-a", &clock, false, false);
+    let warnings = Warnings::new();
+    let subscriber = tracing_subscriber::registry().with(warnings.clone());
+    tracing::subscriber::with_default(subscriber, || {
+        a.store
+            .surface_upsert_declared(
+                Caller::Person,
+                graph_upsert("finder_help", Some(FINDER_SLOT)),
+                &[FINDER_SLOT],
+            )
+            .expect("create");
+        for _ in 0..5 {
+            settle(&clock, &[&a]);
+        }
+        a.reopen(&clock);
+        for _ in 0..5 {
+            settle(&clock, &[&a]);
+        }
+    });
+    assert_eq!(hub.refused_writes(), 1, "one upload, refused once");
+    assert!(
+        hub.rows("a2ui_surfaces").is_empty(),
+        "nothing reached the server"
+    );
+    let logged = refusal_lines(warnings.take());
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(logged[0].contains("finder_help"), "{logged:?}");
+    for payload in ["SECRET", "NodeRef", "harbor_walk"] {
+        assert!(
+            !logged[0].contains(payload),
+            "a payload in the log: {payload}"
+        );
+    }
+    let snapshot = a
+        .store
+        .state_snapshot(Caller::Person, input("finder_help", None))
+        .expect("the surface stays on this device");
+    assert_eq!(snapshot.catalog_id, GRAPH_CATALOG_ID);
+
+    // A changed definition is a new one: sent (and refused) once more.
+    let mut changed = graph_upsert("finder_help", Some(FINDER_SLOT));
+    changed.title = Some("Look there".to_owned());
+    a.store
+        .surface_upsert_declared(Caller::Person, changed, &[FINDER_SLOT])
+        .expect("redefine");
+    for _ in 0..5 {
+        settle(&clock, &[&a]);
+    }
+    assert_eq!(hub.refused_writes(), 2);
+}
+
+/// E03-REQ-11, Neon review: a synced v1 surface an agent redefines under
+/// `keeper:graph/v1` is refused and rolled back to the server's v1 row; the
+/// lower remote definition never makes this device write the refused one
+/// again, before or after a restart, and the surface stays a graph one
+/// here.
+#[test]
+fn a_refused_redefinition_is_not_written_again_over_the_older_row() {
+    let clock = ManualClock::at(T0);
+    let hub = refusing_hub();
+    let mut a = device(&hub, "dev-a", &clock, false, false);
+    a.store
+        .surface_upsert(Caller::Person, upsert("orders"))
+        .expect("create v1");
+    settle(&clock, &[&a]);
+    assert_eq!(
+        hub.rows("a2ui_surfaces").len(),
+        1,
+        "the v1 definition is synced"
+    );
+    let warnings = Warnings::new();
+    let subscriber = tracing_subscriber::registry().with(warnings.clone());
+    tracing::subscriber::with_default(subscriber, || {
+        let mut graph = graph_upsert("orders", None);
+        graph.surface_id = "orders".to_owned();
+        a.store
+            .surface_upsert(Caller::Person, graph)
+            .expect("redefine as graph");
+        for _ in 0..6 {
+            settle(&clock, &[&a]);
+        }
+        a.reopen(&clock);
+        for _ in 0..6 {
+            settle(&clock, &[&a]);
+        }
+    });
+    assert_eq!(hub.refused_writes(), 1, "the refused definition went once");
+    assert_eq!(refusal_lines(warnings.take()).len(), 1);
+    let rows = hub.rows("a2ui_surfaces");
+    assert_eq!(rows.len(), 1);
+    assert!(
+        !rows[0]["definition"].to_string().contains(GRAPH_CATALOG_ID),
+        "the server keeps the v1 row"
+    );
+    let snapshot = a
+        .store
+        .state_snapshot(Caller::Person, input("orders", None))
+        .expect("orders");
+    assert_eq!(snapshot.catalog_id, GRAPH_CATALOG_ID);
+}
+
+/// A remote definition that moves a drawn surface to another catalog, over
+/// the same document, is a full batch naming the new catalog.
+#[test]
+fn a_remote_catalog_change_redraws_the_surface_whole() {
+    let clock = ManualClock::at(T0);
+    let dir = tempfile::tempdir().expect("dir");
+    let store = super::open(dir.path(), &clock);
+    let mut rx = person_watch(&store);
+    let v1 = catalog_definition(keeper_a2ui_api::CATALOG_ID, None, &upsert("x").components);
+    assert_eq!(
+        arrive_definition(&store, "moving", 1 << 20, 1, v1),
+        Receipt::Applied
+    );
+    drain(&mut rx);
+    let graph = keeper_a2ui_api::Catalog::graph_v1().expect("graph");
+    let text = catalog_definition(
+        keeper_a2ui_api::GRAPH_CATALOG_ID,
+        Some(&graph.digest),
+        &graph_upsert("x", None).components,
+    );
+    assert_eq!(
+        arrive_definition(&store, "moving", 1 << 20, 2, text),
+        Receipt::Applied
+    );
+    let batch = only_batch(&mut rx, "moving");
+    assert_eq!(
+        batch.messages[0],
+        A2uiMessage::create_surface("moving", keeper_a2ui_api::GRAPH_CATALOG_ID)
+    );
+    assert!(updates_components(&batch));
+}
+
+/// The `refusal_logged:` rows of the device's `a2ui.db` `meta`.
+fn logged_refusal_rows(dir: &Path) -> i64 {
+    let conn = Connection::open(dir.join("a2ui").join("a2ui.db")).expect("a2ui.db");
+    conn.query_row(
+        "SELECT COUNT(*) FROM meta WHERE key LIKE 'refusal_logged:%'",
+        [],
+        |r| r.get(0),
+    )
+    .expect("count")
+}
+
+/// Neon re-check, finding 1: while the replica's outcome journal cannot
+/// be read, nothing known refused is forgotten: no pull, flush or restart
+/// writes the refused definition again, no logged refusal leaves
+/// `a2ui.db`, and once the journal reads again nothing is logged twice.
+#[test]
+fn an_unreadable_refusal_journal_forgets_nothing() {
+    let clock = ManualClock::at(T0);
+    let hub = refusing_hub();
+    let flaky = Arc::new(Flaky::over(hub.replica("dev-a")));
+    let dir = tempfile::tempdir().expect("dir");
+    let link = || SyncLink {
+        source: source("dev-a", flaky.clone()),
+        policy: fixed(false, false),
+    };
+    let warnings = Warnings::new();
+    let subscriber = tracing_subscriber::registry().with(warnings.clone());
+    let round = |sync: &SyncularBackend| {
+        clock.advance(LIMITS.coalesce_window_ms);
+        sync.flush(clock.now_ms()).expect("flush");
+        flaky.sync_now();
+        sync.pull().expect("pull");
+    };
+    tracing::subscriber::with_default(subscriber, || {
+        let (store, sync) = composed(dir.path(), &clock, link());
+        store
+            .surface_upsert_declared(
+                Caller::Person,
+                graph_upsert("finder_help", Some(FINDER_SLOT)),
+                &[FINDER_SLOT],
+            )
+            .expect("create");
+        for _ in 0..4 {
+            round(&sync);
+        }
+        assert_eq!(hub.refused_writes(), 1);
+        assert_eq!(logged_refusal_rows(dir.path()), 1);
+
+        flaky.journal_fails.store(true, Ordering::SeqCst);
+        for _ in 0..4 {
+            round(&sync);
+        }
+        drop((store, sync));
+        let (_store, sync) = composed(dir.path(), &clock, link());
+        for _ in 0..4 {
+            round(&sync);
+        }
+        assert_eq!(hub.refused_writes(), 1, "nothing written while unreadable");
+        assert_eq!(logged_refusal_rows(dir.path()), 1, "nothing forgotten");
+
+        flaky.journal_fails.store(false, Ordering::SeqCst);
+        for _ in 0..4 {
+            round(&sync);
+        }
+    });
+    assert_eq!(hub.refused_writes(), 1);
+    assert_eq!(
+        refusal_lines(warnings.take()).len(),
+        1,
+        "logged once in all"
+    );
+}
+
+/// Neon re-check, finding 2: however often a refused surface is written
+/// again, its new definition sets the earlier refusal aside: the journal
+/// holds one refused commit for it and `a2ui.db` one logged row, never one
+/// per write. Its tombstone sets the last aside too.
+#[test]
+fn a_refused_surface_keeps_one_refusal_however_often_it_is_written() {
+    let clock = ManualClock::at(T0);
+    let hub = refusing_hub();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    let writes = 30;
+    for i in 0..writes {
+        let mut input = graph_upsert("finder_help", Some(FINDER_SLOT));
+        input.title = Some(format!("Look here {i}"));
+        a.store
+            .surface_upsert_declared(Caller::Person, input, &[FINDER_SLOT])
+            .expect("write");
+        settle(&clock, &[&a]);
+        let standing = a.replica.refused_commits("a2ui_surfaces").expect("journal");
+        assert_eq!(standing.len(), 1, "after write {i}: {standing:?}");
+        assert!(logged_refusal_rows(a.dir.path()) <= 1, "after write {i}");
+    }
+    assert_eq!(hub.refused_writes(), writes);
+    a.store
+        .surface_delete(Caller::Person, input("finder_help", None))
+        .expect("dismiss");
+    settle(&clock, &[&a]);
+    assert!(
+        a.replica
+            .refused_commits("a2ui_surfaces")
+            .expect("journal")
+            .len()
+            <= 1
+    );
+}
+
+/// A store over a [`Flaky`] replica of `hub`, in `dir`.
+fn over_flaky(
+    dir: &Path,
+    clock: &Arc<ManualClock>,
+    flaky: &Arc<Flaky>,
+) -> (Arc<Store>, SyncularBackend) {
+    composed(
+        dir,
+        clock,
+        SyncLink {
+            source: source("dev-a", flaky.clone()),
+            policy: fixed(false, false),
+        },
+    )
+}
+
+/// One window, written, synced and pulled.
+fn round_over(clock: &ManualClock, flaky: &Flaky, sync: &SyncularBackend) {
+    clock.advance(LIMITS.coalesce_window_ms);
+    sync.flush(clock.now_ms()).expect("flush");
+    flaky.sync_now();
+    sync.pull().expect("pull");
+}
+
+/// Neon round 3, finding 1: a synced v1 surface redefined as a graph one,
+/// refused and rolled back to the server's v1 row; after a restart whose
+/// journal cannot be read, the lower remote row never makes this device
+/// write the refused definition again (unknown is not "nothing refused"),
+/// before or after the journal reads again.
+#[test]
+fn a_cold_start_without_the_journal_never_rewrites_a_refused_redefinition() {
+    let clock = ManualClock::at(T0);
+    let hub = refusing_hub();
+    let flaky = Arc::new(Flaky::over(hub.replica("dev-a")));
+    let dir = tempfile::tempdir().expect("dir");
+    let warnings = Warnings::new();
+    let subscriber = tracing_subscriber::registry().with(warnings.clone());
+    tracing::subscriber::with_default(subscriber, || {
+        let (store, sync) = over_flaky(dir.path(), &clock, &flaky);
+        store
+            .surface_upsert(Caller::Person, upsert("orders"))
+            .expect("create v1");
+        for _ in 0..3 {
+            round_over(&clock, &flaky, &sync);
+        }
+        let mut graph = graph_upsert("orders", None);
+        graph.surface_id = "orders".to_owned();
+        store
+            .surface_upsert(Caller::Person, graph)
+            .expect("redefine as graph");
+        for _ in 0..3 {
+            round_over(&clock, &flaky, &sync);
+        }
+        assert_eq!(hub.refused_writes(), 1);
+        drop((store, sync));
+
+        flaky.journal_fails.store(true, Ordering::SeqCst);
+        let (store, sync) = over_flaky(dir.path(), &clock, &flaky);
+        for _ in 0..5 {
+            round_over(&clock, &flaky, &sync);
+        }
+        assert_eq!(hub.refused_writes(), 1, "nothing rewritten while unknown");
+        flaky.journal_fails.store(false, Ordering::SeqCst);
+        for _ in 0..5 {
+            round_over(&clock, &flaky, &sync);
+        }
+        assert_eq!(hub.refused_writes(), 1, "nothing rewritten once known");
+        let snapshot = store
+            .state_snapshot(Caller::Person, input("orders", None))
+            .expect("orders");
+        assert_eq!(snapshot.catalog_id, GRAPH_CATALOG_ID);
+    });
+    assert_eq!(refusal_lines(warnings.take()).len(), 1);
+}
+
+/// Neon round 3, finding 2: rows a restart's catch-up could not write
+/// (the journal unreadable at open) go once it reads, without a restart;
+/// the outage is warned about once.
+#[test]
+fn a_catch_up_skipped_at_open_runs_once_the_journal_reads() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let flaky = Arc::new(Flaky::over(hub.replica("dev-a")));
+    let dir = tempfile::tempdir().expect("dir");
+    {
+        let (store, _sync) = over_flaky(dir.path(), &clock, &flaky);
+        let mut created = upsert("orders");
+        created.state = Some(object(json!({"title": "one"})));
+        store
+            .surface_upsert(Caller::Person, created)
+            .expect("create");
+        // Closed before its window: the queue is lost, a2ui.db holds it.
+    }
+    assert!(hub.rows("a2ui_surfaces").is_empty());
+    flaky.journal_fails.store(true, Ordering::SeqCst);
+    let warnings = Warnings::new();
+    let subscriber = tracing_subscriber::registry().with(warnings.clone());
+    tracing::subscriber::with_default(subscriber, || {
+        let (_store, sync) = over_flaky(dir.path(), &clock, &flaky);
+        for _ in 0..3 {
+            round_over(&clock, &flaky, &sync);
+        }
+        assert!(
+            hub.rows("a2ui_surfaces").is_empty(),
+            "nothing while unknown"
+        );
+        flaky.journal_fails.store(false, Ordering::SeqCst);
+        for _ in 0..3 {
+            round_over(&clock, &flaky, &sync);
+        }
+    });
+    assert_eq!(by_client(&hub, "a2ui_surfaces", "dev-a"), 1, "caught up");
+    assert_eq!(by_client(&hub, "a2ui_snapshots", "dev-a"), 1);
+    let outage: Vec<String> = warnings
+        .take()
+        .into_iter()
+        .filter(|line| line.contains("cannot be read"))
+        .collect();
+    assert_eq!(outage.len(), 1, "{outage:?}");
+}
+
+/// Neon round 3, finding 4: the live snapshot and deltas of a refused
+/// definition wait here; once its definition is one the server takes,
+/// they go with it.
+#[test]
+fn a_refused_definitions_state_waits_for_an_accepted_definition() {
+    let clock = ManualClock::at(T0);
+    let hub = refusing_hub();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    let mut created = graph_upsert("finder_help", None);
+    created.state = Some(object(json!({"n": 0})));
+    a.store
+        .surface_upsert(Caller::Person, created)
+        .expect("create");
+    settle(&clock, &[&a]);
+    assert_eq!(hub.refused_writes(), 1);
+    for i in 1..4 {
+        a.store
+            .state_patch(
+                Caller::Person,
+                patch("finder_help", None, "/state/n", json!(i)),
+            )
+            .expect("patch");
+        settle(&clock, &[&a]);
+    }
+    assert_eq!(by_client(&hub, "a2ui_snapshots", "dev-a"), 0);
+    assert_eq!(by_client(&hub, "a2ui_deltas", "dev-a"), 0);
+    assert_eq!(
+        hub.refused_writes(),
+        1,
+        "no state row was sent to be refused"
+    );
+
+    let mut v1 = upsert("finder_help");
+    v1.state = None;
+    a.store
+        .surface_upsert(Caller::Person, v1)
+        .expect("redefine as v1");
+    settle(&clock, &[&a]);
+    assert_eq!(by_client(&hub, "a2ui_surfaces", "dev-a"), 1);
+    assert!(
+        by_client(&hub, "a2ui_snapshots", "dev-a") + by_client(&hub, "a2ui_deltas", "dev-a") > 0,
+        "the held state went with the accepted definition"
+    );
+}
+
+/// One window, written, synced and pulled; a pull's failure is the
+/// replica's for this round, and the next round goes on.
+fn round_tolerant(clock: &ManualClock, flaky: &Flaky, sync: &SyncularBackend) {
+    clock.advance(LIMITS.coalesce_window_ms);
+    let _ = sync.flush(clock.now_ms());
+    flaky.sync_now();
+    let _ = sync.pull();
+}
+
+/// Neon round 4, finding 1: a retried catch-up whose replica read fails
+/// keeps the surface pending; a later pull catches it up.
+#[test]
+fn a_failed_read_in_a_retried_catch_up_is_retried() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let flaky = Arc::new(Flaky::over(hub.replica("dev-a")));
+    let dir = tempfile::tempdir().expect("dir");
+    {
+        let (store, _sync) = over_flaky(dir.path(), &clock, &flaky);
+        store
+            .surface_upsert(Caller::Person, upsert("orders"))
+            .expect("create");
+    }
+    flaky.journal_fails.store(true, Ordering::SeqCst);
+    let (_store, sync) = over_flaky(dir.path(), &clock, &flaky);
+    round_over(&clock, &flaky, &sync);
+    assert!(hub.rows("a2ui_surfaces").is_empty());
+    flaky.journal_fails.store(false, Ordering::SeqCst);
+    // The journal reads again; the retry's first row read fails.
+    flaky.query_fails_once.store(true, Ordering::SeqCst);
+    round_tolerant(&clock, &flaky, &sync);
+    for _ in 0..3 {
+        round_tolerant(&clock, &flaky, &sync);
+    }
+    assert_eq!(
+        by_client(&hub, "a2ui_surfaces", "dev-a"),
+        1,
+        "caught up later"
+    );
+}
+
+/// Neon round 4, finding 2: a retry that read a surface before the store
+/// changed it never writes the stale row over what the store queued since.
+#[test]
+fn a_retried_catch_up_never_writes_a_stale_surface() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let flaky = Arc::new(Flaky::over(hub.replica("dev-a")));
+    let dir = tempfile::tempdir().expect("dir");
+    {
+        let (store, _sync) = over_flaky(dir.path(), &clock, &flaky);
+        store
+            .surface_upsert(Caller::Person, upsert("orders"))
+            .expect("create");
+    }
+    flaky.journal_fails.store(true, Ordering::SeqCst);
+    let (store, sync) = over_flaky(dir.path(), &clock, &flaky);
+    flaky.journal_fails.store(false, Ordering::SeqCst);
+    // The retry reads the live surface; the person dismisses it before the
+    // retry writes.
+    let stale = sync.stored("orders").expect("read").expect("held");
+    store
+        .surface_delete(Caller::Person, input("orders", None))
+        .expect("dismiss");
+    sync.retry_with(stale).expect("retry");
+    for _ in 0..3 {
+        round_over(&clock, &flaky, &sync);
+    }
+    for row in hub.rows("a2ui_surfaces") {
+        if row["surface_id"] == json!("orders") {
+            assert!(
+                row["definition"].is_null(),
+                "a stale live row went: {row:?}"
+            );
+        }
+    }
+}
+
+/// Neon round 4, finding 3: a journal that stops reading mid-session
+/// holds a lower remote's surface back (neither written again nor
+/// settled), so a redefinition refused during the outage goes once; the
+/// outage is warned about once.
+#[test]
+fn a_mid_session_journal_outage_rewrites_nothing() {
+    let clock = ManualClock::at(T0);
+    let hub = refusing_hub();
+    let flaky = Arc::new(Flaky::over(hub.replica("dev-a")));
+    let dir = tempfile::tempdir().expect("dir");
+    let warnings = Warnings::new();
+    let subscriber = tracing_subscriber::registry().with(warnings.clone());
+    tracing::subscriber::with_default(subscriber, || {
+        let (store, sync) = over_flaky(dir.path(), &clock, &flaky);
+        store
+            .surface_upsert(Caller::Person, upsert("orders"))
+            .expect("create v1");
+        for _ in 0..3 {
+            round_over(&clock, &flaky, &sync);
+        }
+        flaky.journal_fails.store(true, Ordering::SeqCst);
+        let mut graph = graph_upsert("orders", None);
+        graph.surface_id = "orders".to_owned();
+        store
+            .surface_upsert(Caller::Person, graph)
+            .expect("redefine as graph");
+        round_over(&clock, &flaky, &sync);
+        assert_eq!(hub.refused_writes(), 1);
+        // The server's v1 row stops being settled, as when the replica
+        // showed the refused commit's row over it until the refusal came.
+        flaky.hide_surfaces_once.store(true, Ordering::SeqCst);
+        for _ in 0..5 {
+            round_over(&clock, &flaky, &sync);
+        }
+        assert_eq!(
+            hub.refused_writes(),
+            1,
+            "nothing rewritten during the outage"
+        );
+        flaky.journal_fails.store(false, Ordering::SeqCst);
+        for _ in 0..5 {
+            round_over(&clock, &flaky, &sync);
+        }
+        assert_eq!(hub.refused_writes(), 1, "nothing rewritten after it");
+    });
+    let lines = warnings.take();
+    let outage = lines
+        .iter()
+        .filter(|line| line.contains("cannot be read"))
+        .count();
+    assert_eq!(outage, 1, "{lines:?}");
+}
+
+/// Neon round 5: a retry that read a surface before the person used it
+/// keeps the action this backend learned since: the stale list it read
+/// never replaces the live one (an action moves no key the retry checks).
+#[test]
+fn a_retried_catch_up_keeps_an_action_emitted_since_its_read() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let flaky = Arc::new(Flaky::over(hub.replica("dev-a")));
+    let dir = tempfile::tempdir().expect("dir");
+    {
+        let (store, _sync) = over_flaky(dir.path(), &clock, &flaky);
+        store
+            .surface_upsert(Caller::Person, upsert("orders"))
+            .expect("create");
+    }
+    flaky.journal_fails.store(true, Ordering::SeqCst);
+    let (store, sync) = over_flaky(dir.path(), &clock, &flaky);
+    flaky.journal_fails.store(false, Ordering::SeqCst);
+    let stale = sync.stored("orders").expect("read").expect("held");
+    assert!(stale.actions.is_empty());
+    let action = "01J0000000000000000000000A";
+    store
+        .action_emit(emit("orders", action))
+        .expect("the person's click");
+    assert_eq!(sync.action_ids("orders").expect("actions"), vec![action]);
+    sync.retry_with(stale).expect("retry");
+    assert_eq!(
+        sync.action_ids("orders").expect("actions"),
+        vec![action],
+        "the emitted action is still known"
+    );
 }

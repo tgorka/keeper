@@ -84,9 +84,18 @@ pub fn catalogue(module: &str) -> Option<&'static [OperationSpec]> {
     })
 }
 
+/// What `graph` contributes through `keeperd`'s proxy: the journey's
+/// agent slots (RJ/AD-7), so `keeperd`'s a2ui store takes a surface that
+/// asks for one. Its views stay the shell's until `keeperd` owns graph
+/// (D5.1).
+static GRAPH_AGENT_SLOTS: Contributions = Contributions {
+    slots: keeper_graph_api::AGENT_SLOTS,
+    ..Contributions::NONE
+};
+
 /// A shell-hosted module's contributions to the interface, as its own
-/// module declares them: `files` declares the slot `app` fills; the other
-/// modules add nothing.
+/// module declares them: `files` declares the slot `app` fills, `graph` the
+/// journey's agent slots; the other modules add nothing.
 fn contributions(module: &str) -> &'static Contributions {
     match module {
         "files" => {
@@ -94,6 +103,7 @@ fn contributions(module: &str) -> &'static Contributions {
                 .manifest()
                 .contributions
         }
+        "graph" => &GRAPH_AGENT_SLOTS,
         _ => &Contributions::NONE,
     }
 }

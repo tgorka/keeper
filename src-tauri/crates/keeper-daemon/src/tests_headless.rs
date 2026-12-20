@@ -1368,6 +1368,23 @@ async fn a_report_and_the_surfaces_switch_are_read_at_every_call() {
         .await
         .expect("drawn in keeperd");
     assert!(drawn["owner_token"].is_string(), "{drawn}");
+    // RJ/AD-7 (Neon review): keeperd's proxy of graph declares the journey's
+    // agent slots, so a surface may ask for one; a fill-only slot (Files'
+    // header) stays refused.
+    let mut slotted = upsert("s1_finder");
+    slotted["slot"] = Value::from(keeper_graph_api::JOURNEY_FINDER_AGENT_SLOT);
+    wire.call("a2ui.surface_upsert", slotted, door(Door::Mcp))
+        .await
+        .expect("a journey slot in daemon mode");
+    let mut fill = upsert("s1_fill");
+    fill["slot"] = Value::from("files/selection-actions/v1");
+    let refused = wire
+        .call("a2ui.surface_upsert", fill, door(Door::Mcp))
+        .await
+        .unwrap_err();
+    // The wire names an `INVALID_ARGUMENT`'s reason as its field.
+    assert_eq!(refused.code, Code::InvalidArgument, "{refused:?}");
+    assert_eq!(refused.field.as_deref(), Some("/a2ui_slot"), "{refused:?}");
     assert!(double
         .seen()
         .iter()

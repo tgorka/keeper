@@ -49,6 +49,13 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
     "the one fold for a list that can outgrow its card, under the global folded/unfolded sizes",
   "layout/sync-status-mark": "the one mark for a file's sync state, wherever a file is listed",
   "sync/conflict-copies": "the sync feature's published wording and constants for conflict copies",
+  "a2ui/lazy-surface":
+    "the A2UI renderer's one lazy door: a host draws an agent surface through it, never the renderer",
+  "a2ui/node-ref-context":
+    "the resolver a host of keeper:graph/v1 surfaces provides: keeper's facts for a node link",
+  "a2ui/node-ref-resolver":
+    "keeper's resolver of node links under the wire's reach, which every host of graph surfaces builds",
+  "a2ui/a2ui-panel": "an agent surface's chrome words (badge, Dismiss), shared by every host",
   "agents/agent-answer":
     "the one renderer for agent-authored Markdown: no HTML, no image, no clickable link",
   "chat/composer": "the one composer: agents reuse the whole of it on purpose",
@@ -64,7 +71,11 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
   "slash-menu/slash-menu": "the slash menu the composer and the editor share",
   "slash-menu/slash-menu-list": "the slash menu's list, shared with its inline form",
   "slash-menu/inline-slash-list": "the inline slash list the composer uses",
+  "viewers/html-view":
+    "the one HTML allowlist and link rule: the river's leaf viewer reads a clicked link through it again before it acts",
   "viewers/markdown-preview": "the one Markdown renderer",
+  "viewers/raw-rendered-view":
+    "a file's raw and rendered views over bytes its host read: the river's leaf viewer shows a read-only root's text in it, read-only",
   "viewers/text-file-frame": "the frame every text file viewer draws its row in",
   "viewers/text-file-viewer": "the text file viewer the reader and the panels share",
   "viewers/text-viewer": "the plain text renderer",
@@ -226,7 +237,7 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
         !existsSync(join(COMPONENTS, `${module}.tsx`)),
     );
     expect(missing).toEqual([]);
-    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(27);
+    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(33);
   });
 
   it("keeps the allow-list sorted, unique, and free of the edges 124.3 removed", () => {

@@ -27,4 +27,12 @@ revision: number, messages: Array<A2uiMessage>,
  * it (INV-4); the webview only mirrors it. Left out of the operation's
  * schema, as the catalogue snapshot stands (the field is optional).
  */
-newerCatalog?: boolean, };
+newerCatalog?: boolean, 
+/**
+ * The declared slot the surface asks for (RJ/AD-7), on a batch that
+ * carries its definition: the full batch and a definition change. Absent
+ * on such a batch, the surface has no slot and opens in the Panel
+ * Strip; on a `/state`-only batch a renderer keeps the slot it last
+ * saw. Left out of the operation's schema, as `newer_catalog` is.
+ */
+slot?: string, };

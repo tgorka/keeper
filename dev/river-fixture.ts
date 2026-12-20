@@ -36,6 +36,7 @@ import type {
   GraphFindInput,
   GraphFindOutput,
   GraphInspectorPropertyVm,
+  GraphLocatorVm,
   GraphLock,
   GraphRiverBankVm,
   GraphRiverEdgeVm,
@@ -621,6 +622,56 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
   };
 }
 
+/**
+ * The leaves the viewer opens (journey E02 S4): each 2026 record a drive file of one format — the
+ * Markdown, HTML (with a script and an iframe the inert allowlist drops), PDF and TOML of the
+ * matrix. Every other leaf has a Markdown body; a collection has no file.
+ */
+const LEAF_FORMATS: Record<string, { format: string; text: string | null }> = {
+  "f-2026-0": {
+    format: "markdown",
+    text: "# Harbor walk\n\nAt first light, we followed the old seawall to the north pier.\n",
+  },
+  "f-2026-1": {
+    format: "html",
+    text: '<h1>Winter light</h1><p>The low sun.</p><script>fetch("https://x.example/")</script><iframe src="https://x.example/"></iframe>',
+  },
+  "f-2026-2": { format: "pdf", text: null },
+  "f-2026-3": { format: "toml", text: '[jetty]\nrepairs = "11 Dec"\n' },
+};
+
+/** The drive entry id of leaf `id`: the fixture's locator. */
+export const leafEntryId = (id: string) => `e-${id}`;
+
+/**
+ * A leaf's locator as `graph.view_node` answers it (journey E02 S4): its drive entry and its format
+ * (`LEAF_FORMATS`, else its `$locator`'s, else Markdown); `null` for a collection with no `$locator`.
+ */
+function locatorOf(
+  node: FixtureNode,
+  stored: Record<string, string> | undefined,
+): GraphLocatorVm | null {
+  if (node.collection) {
+    return stored === undefined
+      ? null
+      : {
+          kind: stored.kind ?? null,
+          locator: stored.locator ?? null,
+          format: stored.format ?? null,
+          management: stored.management ?? null,
+          entry_id: null,
+        };
+  }
+  const entry = leafEntryId(node.id);
+  return {
+    kind: stored?.kind ?? "internal",
+    management: stored?.management ?? "drive",
+    locator: stored?.locator ?? `files:${RIVER_DOMAIN.domain}/${entry}`,
+    entry_id: entry,
+    format: LEAF_FORMATS[node.id]?.format ?? stored?.format ?? "markdown",
+  };
+}
+
 // ── graph.view_node ──────────────────────────────────────────────────────────────────────────
 
 /** A node's properties as its row holds them: importance and `okf:extra` folded back in. */
@@ -731,16 +782,7 @@ export function viewNode(input: ViewNode): GraphViewNodeOutput {
       "$locator" in accepted || "okf:directory" in accepted ? "Set by the drive's path." : null,
     tags,
     properties,
-    locator:
-      locator === undefined
-        ? null
-        : {
-            kind: locator.kind ?? null,
-            locator: locator.locator ?? null,
-            format: locator.format ?? null,
-            management: locator.management ?? null,
-            entry_id: null,
-          },
+    locator: locatorOf(node, locator),
     incoming,
     incoming_total: incoming.length,
     view: node.collection ? viewOf(node) : null,
@@ -1043,3 +1085,16 @@ export function acceptRiverEdits(): string[] {
 export function riverEditsWaiting(): boolean {
   return PENDING.size > 0;
 }
+
+/** The text of the fixture file with entry id `entryId`, as `files_readonly_text` answers it. */
+export function riverLeafText(entryId: string): string | null {
+  const id = entryId.replace(/^e-/, "");
+  const node = NODES.get(id);
+  if (node === undefined || node.collection) return null;
+  const leaf = LEAF_FORMATS[id];
+  if (leaf !== undefined) return leaf.text;
+  return `# ${node.title}\n\nA note of ${node.date ?? "this year"}.\n`;
+}
+
+/** `graph.view_node` over the fixture drive, under the name the leaf viewer's tests use. */
+export const riverViewNode = viewNode;

@@ -42,12 +42,13 @@ const entry = (name: string, facts: Partial<ChunkFacts> = {}) =>
     ...facts,
   });
 
-/** Three entries and a shared vendor chunk; no journey code yet. */
+/** Four entries (the detached journey window's among them) and a shared vendor chunk. */
 function clean(): ChunkFacts[] {
   return [
     entry("main", { imports: ["assets/vendor-x.js"] }),
     entry("capture", { imports: ["assets/vendor-x.js"] }),
     entry("voice"),
+    entry("journey", { imports: ["assets/vendor-x.js"] }),
     chunk("assets/vendor-x.js", { moduleIds: [`${NM}/react/index.js`] }),
   ];
 }
@@ -77,7 +78,7 @@ describe("check:journey-chunks' analysis (INV-15, E02-REQ-07)", () => {
     const chunks = clean();
     const report = analyseJourneyChunks(chunks, graphOf(chunks));
     expect(report.ok).toBe(true);
-    expect(report.perEntry).toEqual({ main: 0, capture: 0, voice: 0 });
+    expect(report.perEntry).toEqual({ main: 0, capture: 0, voice: 0, journey: 0 });
     expect(report.lazyLine).toBe(
       "journey lazy JS: no journey chunk yet (src/components/graph-journey/ does not exist)",
     );
@@ -102,8 +103,9 @@ describe("check:journey-chunks' analysis (INV-15, E02-REQ-07)", () => {
     expect(report.violations).toEqual([
       `main › assets/vendor-x.js › ${VIEW}`,
       `capture › assets/vendor-x.js › ${VIEW}`,
+      `journey › assets/vendor-x.js › ${VIEW}`,
     ]);
-    expect(report.perEntry).toEqual({ main: 1, capture: 1, voice: 0 });
+    expect(report.perEntry).toEqual({ main: 1, capture: 1, voice: 0, journey: 1 });
   });
 
   it("fails on a journey module main's module graph asks for, even when tree-shaking dropped it", () => {
@@ -113,9 +115,20 @@ describe("check:journey-chunks' analysis (INV-15, E02-REQ-07)", () => {
       ["/repo/src/main.tsx", [VIEW]],
       ["/repo/capture.html", []],
       ["/repo/voice.html", []],
+      ["/repo/journey.html", []],
     ]);
     const report = analyseJourneyChunks(chunks, graph);
     expect(report.violations).toEqual([`main › assets/main-x.js › ${VIEW}`]);
+  });
+
+  it("checks the detached journey window's entry: the river must stay behind its dynamic import", () => {
+    expect(DEFAULT_OPTIONS.entries).toContain("journey");
+    const chunks = clean().map((item) =>
+      item.name === "journey" ? { ...item, moduleIds: [...item.moduleIds, VIEW] } : item,
+    );
+    const report = analyseJourneyChunks(chunks, graphOf(chunks));
+    expect(report.ok).toBe(false);
+    expect(report.violations).toEqual([`journey › assets/journey-x.js › ${VIEW}`]);
   });
 
   it("names a missing entry and fails", () => {
@@ -325,7 +338,7 @@ describe("check:journey-chunks' art budgets (OKR-6, E02-REQ-08)", () => {
     expect(report.avif).toBeLessThanOrEqual(BUDGETS.sceneAvif.good);
     expect(report.webp).toBeLessThanOrEqual(BUDGETS.sceneWebp.passable);
     expect(report.derived).toBeLessThanOrEqual(BUDGETS.derived.passable);
-    expect(report.lines[0]).toMatch(/^first scene AVIF \(bend 1672 \+ 13 cut-outs\): .* \(Good\)$/);
+    expect(report.lines[0]).toMatch(/^first scene AVIF \(bend 1672 \+ 15 cut-outs\): .* \(Good\)$/);
   });
 
   it("fails over a Passable line", () => {

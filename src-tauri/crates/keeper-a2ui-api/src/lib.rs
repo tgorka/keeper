@@ -11,7 +11,8 @@
 //! - [`A2uiBatchVm`], the A2UI v1.0 messages the shell streams to the
 //!   webview ([`batch`]);
 //! - the `keeper:a2ui/v1` catalog, [`Catalog`], read from
-//!   `syncular/a2ui-catalog-v1.json` ([`catalog`]);
+//!   `syncular/a2ui-catalog-v1.json`, and the `keeper:graph/v1` one from
+//!   `syncular/a2ui-catalog-graph-v1.json` ([`catalog`]);
 //! - the `a2ui*` bounds of `syncular/limits.json`, [`LIMITS`];
 //! - the `a2ui_` refusal reasons ([`reason`]) and the operations' input and
 //!   output types ([`op`]);
@@ -37,7 +38,7 @@ pub use batch::{
     A2uiBatchVm, A2uiCreateSurface, A2uiDeleteSurface, A2uiMessage, A2uiUpdateComponents,
     A2uiUpdateDataModel, A2uiVersion,
 };
-pub use catalog::{Catalog, CATALOG_JSON};
+pub use catalog::{Catalog, CATALOG_JSON, GRAPH_CATALOG_JSON};
 pub use ports::{
     strip_header, ActionRecord, Arrival, Change, Floor, Floors, PeerId, PortError, Receipt, Remote,
     RemoteCallback, SnapshotRow, StateBackend, StateCodec, StoredSurface, SurfaceRow, CODEC,
@@ -46,8 +47,12 @@ pub use ports::{
 
 /// The module's id.
 pub const MODULE: &str = "a2ui";
-/// The one catalog a definition may name.
+/// The A2UI primitives' catalog.
 pub const CATALOG_ID: &str = "keeper:a2ui/v1";
+/// The graph catalog (RJ/AD-6): v1's primitives plus the reference
+/// components keeper resolves itself. A definition names this or
+/// [`CATALOG_ID`].
+pub const GRAPH_CATALOG_ID: &str = "keeper:graph/v1";
 /// The event of the system action a person's dismissal appends (A2UI/AD-9).
 pub const DISMISSED_EVENT: &str = "surface_dismissed";
 /// The source component of a system action: keeper's own chrome, never a

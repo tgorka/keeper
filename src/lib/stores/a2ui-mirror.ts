@@ -27,7 +27,7 @@ import {
   setAt,
 } from "@/lib/stores/a2ui-pointer";
 import {
-  A2UI_CATALOG_ID,
+  A2UI_KNOWN_CATALOG_IDS,
   type A2uiStateGetOutput,
   type A2uiTransport,
 } from "@/lib/stores/a2ui-transport";
@@ -69,10 +69,16 @@ export interface A2uiSurfaceEntry {
   revision: number;
   catalogId: string;
   /**
-   * Whether this renderer draws the surface: `catalogId` is this keeper's and its batch did not
-   * say `newerCatalog` (a digest Rust does not know). When not, keeper needs an update.
+   * Whether this renderer draws the surface: `catalogId` is one of this keeper's (`keeper:a2ui/v1`,
+   * `keeper:graph/v1`) and its batch did not say `newerCatalog` (a digest Rust does not know). When
+   * not, keeper needs an update.
    */
   catalogKnown: boolean;
+  /**
+   * The declared slot the surface asks for (RJ/AD-7), as its last definition batch said; `null`
+   * for none: such a surface opens in the Panel Strip.
+   */
+  slot: string | null;
   /** How many definitions (`updateComponents`) have been applied. */
   definitionRev: number;
   components: readonly Record<string, unknown>[];
@@ -229,9 +235,9 @@ function unexpected(error: unknown): string {
 
 /** Why the mirror marks a surface's catalog unknown, for its `CATALOG_UNKNOWN` record. */
 function unknownCatalog(catalogId: string): string {
-  return catalogId === A2UI_CATALOG_ID
-    ? `The surface is drawn from a newer ${A2UI_CATALOG_ID} than this keeper's.`
-    : `The surface is drawn from ${catalogId}; this keeper draws ${A2UI_CATALOG_ID}.`;
+  return A2UI_KNOWN_CATALOG_IDS.includes(catalogId)
+    ? `The surface is drawn from a newer ${catalogId} than this keeper's.`
+    : `The surface is drawn from ${catalogId}; this keeper draws ${A2UI_KNOWN_CATALOG_IDS.join(" and ")}.`;
 }
 
 /** Whether a batch carries what `a2ui.state_get` cannot answer: a definition. */
@@ -417,7 +423,8 @@ export function createA2uiMirror(
         }
         // Rust decides whether this keeper draws the surface (INV-4): its catalog id, and its
         // digest, which only Rust reads and which reaches the webview as `newerCatalog`.
-        const catalogKnown = body.catalogId === A2UI_CATALOG_ID && batch.newerCatalog !== true;
+        const catalogKnown =
+          A2UI_KNOWN_CATALOG_IDS.includes(body.catalogId) && batch.newerCatalog !== true;
         catalogUnknown = catalogUnknown || !catalogKnown;
         entry = {
           surfaceId: batch.surfaceId,
@@ -425,6 +432,7 @@ export function createA2uiMirror(
           revision: entry?.revision ?? 0,
           catalogId: body.catalogId,
           catalogKnown,
+          slot: entry?.slot ?? null,
           definitionRev: entry?.definitionRev ?? 0,
           // Nothing of a surface this keeper cannot draw is kept to draw.
           components: catalogKnown ? (entry?.components ?? []) : [],
@@ -501,6 +509,12 @@ export function createA2uiMirror(
     }
     if (entry !== null && typeof batch.title === "string") {
       entry = { ...entry, title: batch.title };
+    }
+    // A batch that carries a definition says the surface's slot, by its absence too; one that
+    // carries only `/state` keeps the slot the surface had.
+    if (entry !== null && definesSurface(batch)) {
+      const slot = typeof batch.slot === "string" && batch.slot !== "" ? batch.slot : null;
+      entry = { ...entry, slot };
     }
     return { entry, applied, catalogUnknown };
   };

@@ -1,6 +1,10 @@
 /**
  * One rendered surface's processor, fed from the webview's mirror (A2UI/AD-12, INV-4, INV-5).
  *
+ * The processor holds the one catalog the surface names: `keeper:graph/v1`'s implementations for a
+ * graph surface, `keeper:a2ui/v1`'s for any other, so a v1 surface never draws a reference component
+ * (RJ/AD-6).
+ *
  * The mirror holds what Rust sent; this hook turns it into the `SurfaceModel` `<A2uiSurface>` draws.
  * All processor work lives in one effect, so `<StrictMode>`'s mount, unmount and remount leave
  * exactly one live processor and a click becomes exactly one action (I3). The processor validates
@@ -19,8 +23,14 @@ import {
 } from "@a2ui/web_core";
 import { useEffect, useState } from "react";
 import { keeperA2uiCatalog } from "@/components/a2ui/catalog";
+import { keeperGraphCatalog } from "@/components/a2ui/graph-catalog";
 import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
-import type { A2uiListenMeta, A2uiMirror } from "@/lib/stores/a2ui-mirror";
+import {
+  type A2uiListenMeta,
+  type A2uiMirror,
+  useA2uiSurfaceEntry,
+} from "@/lib/stores/a2ui-mirror";
+import { A2UI_GRAPH_CATALOG_ID } from "@/lib/stores/a2ui-transport";
 
 /** The messages a keeper surface may carry; `callRendererFunction` is not one. */
 const ALLOWED_MESSAGES = ["createSurface", "updateComponents", "updateDataModel", "deleteSurface"];
@@ -54,8 +64,15 @@ interface HeldSession {
   session: SurfaceSession;
 }
 
+/** The catalog a surface drawn from `catalogId` is processed with. */
+export function catalogFor(catalogId: string | undefined) {
+  return catalogId === A2UI_GRAPH_CATALOG_ID ? keeperGraphCatalog : keeperA2uiCatalog;
+}
+
 export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): SurfaceSession {
   const [held, setHeld] = useState<HeldSession>(() => ({ mirror, surfaceId, session: EMPTY }));
+  // A definition that moves the surface to another catalog builds a new processor.
+  const catalogId = useA2uiSurfaceEntry(mirror, surfaceId)?.catalogId;
 
   useEffect(() => {
     let disposed = false;
@@ -68,7 +85,14 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
       mirror.recordError(surfaceId, "CATALOG_REFUSED", message);
     };
 
-    const processor = new MessageProcessor<ReactCatalogComponent>([keeperA2uiCatalog], undefined, {
+    const catalog = catalogFor(catalogId);
+    // The mirror moved the surface to another catalog than this processor holds (or the entry
+    // arrived after a mount that assumed v1): this effect does nothing more, and the next render's
+    // effect builds the right processor, so no message reaches the wrong catalog.
+    const stale = () =>
+      catalogFor(mirror.store.getState().surfaces[surfaceId]?.catalogId) !== catalog;
+
+    const processor = new MessageProcessor<ReactCatalogComponent>([catalog], undefined, {
       version: "v1.0",
       validationConfig: {
         ...STRICT_VALIDATION,
@@ -187,11 +211,13 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
       }));
     };
 
-    settle(build(), true);
+    if (!stale()) {
+      settle(build(), true);
+    }
     publish(null);
 
     const unlisten = mirror.listen(surfaceId, (messages, meta) => {
-      if (disposed) {
+      if (disposed || stale()) {
         return;
       }
       // A definition is replaced whole (A2UI/AD-2), while the processor upserts components by id:
@@ -219,7 +245,7 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
       detachDraft();
       processor.dispose();
     };
-  }, [mirror, surfaceId]);
+  }, [mirror, surfaceId, catalogId]);
 
   // Retargeted and not yet redrawn: nothing of the last surface, not even for one render.
   return held.mirror === mirror && held.surfaceId === surfaceId ? held.session : EMPTY;
