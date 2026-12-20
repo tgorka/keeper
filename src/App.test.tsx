@@ -22,8 +22,11 @@ const mockCapabilities = vi.hoisted(() => vi.fn(() => new Promise(() => {})));
 // setup can stick*). Pending is never the default here: every test above the
 // first-run path needs a resolved answer, since the boot decision waits for it.
 const mockFirstRunSetupSkipped = vi.hoisted(() => vi.fn<() => Promise<boolean>>());
-// Agent surfaces' subscription (E03.1b). Pending: the app mirror starts and nothing arrives.
-const mockA2uiSubscribe = vi.hoisted(() => vi.fn(() => new Promise<number>(() => {})));
+// Agent surfaces' watch through the Core API (E03.1b, KD/AD-2). Pending: the app mirror starts and
+// nothing arrives.
+const mockCoreWatch = vi.hoisted(() =>
+  vi.fn((..._args: unknown[]) => new Promise<number>(() => {})),
+);
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/ipc/client")>();
@@ -45,7 +48,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     telemetryStudyStop: vi.fn(async () => {}),
     firstRunSetupSkippedGet: mockFirstRunSetupSkipped,
     firstRunSetupSkippedSet: vi.fn(async () => {}),
-    a2uiSubscribe: mockA2uiSubscribe,
+    coreWatch: mockCoreWatch,
   };
 });
 
@@ -380,10 +383,11 @@ describe("App", () => {
    */
   it("subscribes to agent surfaces as soon as the app mounts", async () => {
     resetA2uiAppForTest();
-    mockA2uiSubscribe.mockClear();
+    mockCoreWatch.mockClear();
     render(<App />);
 
-    await waitFor(() => expect(mockA2uiSubscribe).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mockCoreWatch).toHaveBeenCalledTimes(1));
+    expect(mockCoreWatch.mock.calls[0]?.[0]).toBe("a2ui.state_watch");
     resetA2uiAppForTest();
   });
 });

@@ -1,30 +1,41 @@
 //! The desktop half of the composition (macOS and Linux, story 123.3,
-//! E02.2): the modules a switch-on binds to this device's domains, the one
+//! E02.2, E01 S2): the modules bound to this device's domains, the one
 //! A2UI store's module, and the socket's switch.
 //!
-//! At each switch-on [`Core::recompose`] composes the one list with the
-//! `graph` module, worker-free, over `Hq::sources()` with the person as
-//! caller, and the `accounts`, `jobs`, `files`, `notes` (and, with an `Hq`,
-//! `sessions`, `agents`, `hq`) modules over the same domains; each listed
-//! domain's replica is subscribed to the graph's units. The reach list
-//! (`wire.domains`) starts empty (A-9); the dispatcher reads `wire.domains`,
-//! `wire.writes` and `wire.surfaces` at every call (123.4, MA/AD-5,
-//! A2UI/AD-8) through [`policy`]. The data directory's lock is the shell's
-//! to take; [`Core::follow_switch`] is handed it.
+//! [`Core::follow_domains`] (the data directory's lock holder runs it from
+//! the shell's `setup`, switch on or off) binds the one list — the `graph`
+//! module, worker-free, over `Hq::sources()` with the person as caller, and
+//! the `accounts`, `jobs`, `files`, `notes` (and, with an `Hq`, `sessions`,
+//! `agents`, `hq`) modules over the same domains — and binds it again
+//! whenever the paired server, the `Hq` or its domains change
+//! ([`DomainsKey`]). Each binding is the live runtime for the shell and the
+//! socket. [`Core::follow_switch`] only starts and stops `wire.sock` over
+//! the live runtime ([`LiveDispatch`]); at a switch-on, and at a binding
+//! while it is on, each listed domain's replica is subscribed to the
+//! graph's units. The reach list (`wire.domains`) starts empty (A-9); the
+//! dispatcher reads `wire.domains`, `wire.writes` and `wire.surfaces` at
+//! every call (123.4, MA/AD-5, A2UI/AD-8) through [`policy`]. The data
+//! directory's lock is the shell's to take; [`Core::follow_switch`] is
+//! handed it.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, PoisonError};
+use std::time::Duration;
 
 use keeper_core::hq::Hq;
 use keeper_core_adapter::notes::NotesVaults;
 use keeper_files::Files;
 use keeper_graph::module::{DomainBinding, GraphConfig, GraphModule};
 use keeper_graph::wire_host::{GraphWireHost, HeldDomain};
-use keeper_runtime::{parse_policy, system_now_ms, AppInfo, LocalDispatcher, Runtime};
-use keeper_runtime_api::{DomainRef, Listener, Module, WireHost, WirePolicy};
-use keeper_wire::{Dispatch, Limits};
-use keeper_wire_api::DataLock;
+use keeper_runtime::{
+    parse_policy, system_now_ms, AppInfo, LocalDispatcher, Runtime, WireDispatcher,
+};
+use keeper_runtime_api::{
+    BoxFuture, DomainRef, Door, Kind, Listener, Module, Reply, WireHost, WirePolicy,
+};
+use keeper_wire::{Dispatch, Limits, Stream};
+use keeper_wire_api::{DataLock, Detail, OperationEntry};
 use tokio::sync::watch;
 
 use crate::{info, modules, Core};
@@ -44,6 +55,12 @@ pub struct A2uiSlot {
 pub trait Shell: Send + Sync + 'static {
     /// The agents server, once the shell has started it.
     fn hq(&self) -> Option<Arc<Hq>>;
+    /// Whether the agents server's start has finished (opened, or failed):
+    /// until then its domains may not be held yet, so a call waiting for
+    /// the first binding keeps waiting. A shell with no such start: `true`.
+    fn hq_ready(&self) -> bool {
+        true
+    }
     /// `domain` opened as `keeper-files` reads it, with its transfer, as the
     /// Files view opens it.
     fn open_files(&self, hq: &Hq, domain: &str) -> Result<Files, String>;
@@ -318,11 +335,116 @@ fn bind(data_dir: &Path, shell: &Arc<dyn Shell>) -> (AppInfo, Domains, Arc<Graph
     (info, domains, host)
 }
 
+/// What a binding is bound to: the paired server (as the `Hq`'s status
+/// names it), the `Hq` itself, and each domain this device holds — its
+/// replica as an object, with who it is there. Identity, not names: on a
+/// paired device's start the `Hq` opens local replicas, then retires them
+/// and installs linked ones under the same names; a binding made between
+/// the two would otherwise stay on the retired replicas. The key holds the
+/// `Arc`s it compares, so a retired replica's address is never reused while
+/// the key lives.
+#[derive(Clone)]
+pub(crate) struct DomainsKey {
+    server: Option<String>,
+    hq: Option<Arc<Hq>>,
+    domains: Vec<HeldKey>,
+}
+
+/// One held domain in a [`DomainsKey`].
+#[derive(Clone)]
+struct HeldKey {
+    database: String,
+    actor: String,
+    client: String,
+    replica: Arc<dyn keeper_ports::Replica>,
+}
+
+impl PartialEq for HeldKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.database == other.database
+            && self.actor == other.actor
+            && self.client == other.client
+            && Arc::ptr_eq(&self.replica, &other.replica)
+    }
+}
+
+impl PartialEq for DomainsKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.server == other.server
+            && match (&self.hq, &other.hq) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+            && self.domains == other.domains
+    }
+}
+
+impl DomainsKey {
+    /// The key of what `shell` holds now. Reads memory only (the `Hq`'s
+    /// status and sources), never `keeper.db`, so it is cheap at every tick.
+    fn now(shell: &Arc<dyn Shell>) -> Self {
+        let hq = shell.hq();
+        let server = hq
+            .as_ref()
+            .and_then(|hq| hq.status().borrow().server.clone());
+        let sources = hq.as_ref().map(|hq| hq.sources()).unwrap_or_default();
+        Self::of(server, hq, sources)
+    }
+
+    pub(crate) fn of(
+        server: Option<String>,
+        hq: Option<Arc<Hq>>,
+        sources: Vec<keeper_ports::Source>,
+    ) -> Self {
+        let mut domains: Vec<HeldKey> = sources
+            .into_iter()
+            .map(|source| HeldKey {
+                database: source.database,
+                actor: source.actor,
+                client: source.client,
+                replica: source.replica,
+            })
+            .collect();
+        domains.sort_by(|a, b| {
+            (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
+        });
+        Self {
+            server,
+            hq,
+            domains,
+        }
+    }
+}
+
+/// How long [`Core::follow_domains`] sleeps when nothing wakes it: a
+/// fallback, since the `Hq`'s changes, its status and the shell's nudge wake
+/// it at once.
+const DOMAINS_FALLBACK: Duration = Duration::from_secs(30);
+
+/// Subscribe each domain the reach list (`wire.domains`) names to the
+/// graph's units, as the socket's callers read them.
+fn follow_listed(data_dir: &Path, shell: &Arc<dyn Shell>) {
+    let (server, _) = server_and_state(data_dir);
+    let listed: Vec<String> = policy(data_dir)
+        .domains
+        .into_iter()
+        .filter(|d| d.server == server)
+        .map(|d| d.domain)
+        .collect();
+    let sources = shell.hq().map(|hq| hq.sources()).unwrap_or_default();
+    for (database, followed) in keeper_graph::client::follow(&sources, &listed) {
+        if let Err(error) = followed {
+            tracing::warn!(%database, %error, "the graph of a listed domain was not subscribed");
+        }
+    }
+}
+
 impl Core {
     /// The one list composed over `data_dir`'s domains through `shell`'s
     /// ports, without making it live: Settings' transient composition (its
     /// host answers the section's reach list, its dispatcher decides the
-    /// socket's proposals), and each switch-on's.
+    /// socket's proposals), and each binding's.
     pub fn compose(&self, data_dir: &Path, shell: &Arc<dyn Shell>) -> Result<Composed, String> {
         let (mut info, domains, host) = bind(data_dir, shell);
         info.build.clone_from(&self.build);
@@ -337,37 +459,147 @@ impl Core {
         })
     }
 
-    /// A switch-on: compose the one list over `data_dir`'s domains, make it
-    /// the live runtime (the shell's and the socket's), subscribe each
-    /// listed domain's replica to the graph's units, and answer the
-    /// dispatcher the socket serves.
-    pub fn recompose(
-        &self,
-        data_dir: &Path,
-        shell: &Arc<dyn Shell>,
-    ) -> Result<keeper_runtime::WireDispatcher, String> {
-        let composed = self.compose(data_dir, shell)?;
-        self.replace(composed.runtime.clone(), composed.local);
-        let (server, _) = server_and_state(data_dir);
-        let listed: Vec<String> = policy(data_dir)
-            .domains
-            .into_iter()
-            .filter(|d| d.server == server)
-            .map(|d| d.domain)
-            .collect();
-        let sources = shell.hq().map(|hq| hq.sources()).unwrap_or_default();
-        for (database, followed) in keeper_graph::client::follow(&sources, &listed) {
-            if let Err(error) = followed {
-                tracing::warn!(%database, %error, "the graph of a listed domain was not subscribed");
+    /// Bind the one list to `data_dir`'s domains and make it live, for the
+    /// shell and the socket alike, unless the live runtime is already bound
+    /// to what `shell` holds ([`DomainsKey`]): answers whether it bound.
+    /// While the socket is switched on, each listed domain's replica is
+    /// subscribed to the graph's units. Once the shell's agents server has
+    /// finished its start (`Shell::hq_ready`), settles [`Core::bound`].
+    ///
+    /// Composing reads `keeper.db` and builds the modules: run it off the
+    /// async runtime (`Core::follow_domains` does). The key's lock is never
+    /// held while composing; bindings are serialised by their own lock.
+    pub fn bind_if_changed(&self, data_dir: &Path, shell: &Arc<dyn Shell>) -> Result<bool, String> {
+        if self.is_bound_to(&DomainsKey::now(shell)) {
+            self.settle_if_ready(shell);
+            return Ok(false);
+        }
+        let _binding = self.binding.lock().unwrap_or_else(PoisonError::into_inner);
+        // What `shell` holds as this binding starts: a change while it
+        // composes is the next binding's.
+        let key = DomainsKey::now(shell);
+        if self.is_bound_to(&key) {
+            self.settle_if_ready(shell);
+            return Ok(false);
+        }
+        let composed = match self.compose(data_dir, shell) {
+            Ok(composed) => composed,
+            Err(error) => {
+                // A waiting call answers from the live runtime rather than
+                // waiting out its bound.
+                self.settle_if_ready(shell);
+                return Err(error);
+            }
+        };
+        let host: Arc<dyn WireHost> = composed.host;
+        self.replace(composed.runtime, composed.local, host);
+        *self.bound_to.lock().unwrap_or_else(PoisonError::into_inner) = Some(key);
+        self.settle_if_ready(shell);
+        if switched_on(data_dir) {
+            follow_listed(data_dir, shell);
+        }
+        Ok(true)
+    }
+
+    fn is_bound_to(&self, key: &DomainsKey) -> bool {
+        self.bound_to
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            == Some(key)
+    }
+
+    fn settle_if_ready(&self, shell: &Arc<dyn Shell>) {
+        if shell.hq_ready() {
+            self.settle();
+        }
+    }
+
+    /// Bind the list to `data_dir`'s domains now, and again whenever what
+    /// the shell holds changes, until `quit` turns `true`: the lock
+    /// holder's, from the shell's `setup`, switch on or off. Woken by the
+    /// `Hq`'s changes and status, by [`Core::nudge`], and at worst every
+    /// [`DOMAINS_FALLBACK`]; a binding composes on a blocking thread. Must
+    /// run inside a tokio runtime.
+    pub async fn follow_domains(
+        self: Arc<Self>,
+        data_dir: PathBuf,
+        shell: Arc<dyn Shell>,
+        mut quit: watch::Receiver<bool>,
+    ) {
+        let mut warned = false;
+        loop {
+            if *quit.borrow() {
+                return;
+            }
+            // Subscribed before the key is read: a change after it wakes the
+            // wait below.
+            let hq = shell.hq();
+            let mut changes = hq.as_ref().map(|hq| hq.changes());
+            let mut status = hq.as_ref().map(|hq| hq.status());
+            if self.is_bound_to(&DomainsKey::now(&shell)) {
+                self.settle_if_ready(&shell);
+            } else {
+                let (core, dir, ports) = (Arc::clone(&self), data_dir.clone(), Arc::clone(&shell));
+                match tokio::task::spawn_blocking(move || core.bind_if_changed(&dir, &ports)).await
+                {
+                    Ok(Ok(_)) => warned = false,
+                    Ok(Err(error)) if !warned => {
+                        warned = true;
+                        tracing::warn!(%error, "keeper's modules were not bound to this device's domains");
+                    }
+                    Ok(Err(_)) => {}
+                    Err(error) => {
+                        tracing::error!(%error, "binding keeper's modules did not finish");
+                    }
+                }
+            }
+            tokio::select! {
+                () = tokio::time::sleep(DOMAINS_FALLBACK) => {}
+                () = self.nudged.notified() => {}
+                () = changed(&mut changes) => {}
+                () = changed(&mut status) => {}
+                ended = quit.changed() => {
+                    if ended.is_err() {
+                        return;
+                    }
+                }
             }
         }
-        let host: Arc<dyn WireHost> = composed.host;
-        Ok(composed.runtime.wire_dispatcher(host))
+    }
+
+    /// Wake [`Core::follow_domains`] now: the shell's agents server finished
+    /// its start, or something it holds changed outside the `Hq`'s ticks.
+    pub fn nudge(&self) {
+        self.nudged.notify_one();
+    }
+
+    /// No binding will be made in this process (it does not hold the data
+    /// directory, or has none): [`Core::bound`] stops waiting.
+    pub fn no_binding(&self) {
+        self.settle();
+    }
+
+    fn settle(&self) {
+        self.settled.send_replace(true);
+    }
+
+    /// Wait, up to `wait`, for the first binding (or for [`Core::no_binding`]);
+    /// answers whether it came. A call for an operation the start's list
+    /// lacks waits here, so the person's first call does not race `setup`.
+    pub async fn bound(&self, wait: Duration) -> bool {
+        let mut settled = self.settled.subscribe();
+        tokio::time::timeout(wait, settled.wait_for(|done| *done))
+            .await
+            .is_ok_and(|done| done.is_ok())
     }
 
     /// Serve `<data dir>/wire/wire.sock` while the switch is on, under
-    /// `lock` (the shell's), recomposing at each switch-on, until `quit`
-    /// turns `true`. Must run inside a tokio runtime.
+    /// `lock` (the shell's), until `quit` turns `true`: a switch-on binds the
+    /// list when it is not bound yet, subscribes the listed domains' graph,
+    /// and serves the live runtime ([`LiveDispatch`]); a switch-off stops the
+    /// socket. Neither swaps the runtime the shell reaches. Must run inside a
+    /// tokio runtime.
     pub async fn follow_switch(
         self: Arc<Self>,
         data_dir: PathBuf,
@@ -380,12 +612,68 @@ impl Core {
             lock,
             move || switched_on(&on_dir),
             move || {
-                self.recompose(&data_dir, &shell)
-                    .map(|dispatcher| Arc::new(dispatcher) as Arc<dyn Dispatch>)
+                if !self.bind_if_changed(&data_dir, &shell)? {
+                    follow_listed(&data_dir, &shell);
+                }
+                Ok(Arc::new(LiveDispatch(Arc::clone(&self))) as Arc<dyn Dispatch>)
             },
             Limits::default(),
             quit,
         )
         .await;
+    }
+}
+
+/// What `wire.sock` dispatches through: the core's live runtime at each
+/// frame, so a binding made while the socket serves is what it serves next
+/// (one runtime, KD/AD-1). A call runs on one binding's runtime and host,
+/// read together ([`Core::call_dispatcher`]); a stream asks the live
+/// binding's host at each recheck ([`Core::wire`]), so it ends once its
+/// domain is no longer held.
+pub struct LiveDispatch(pub Arc<Core>);
+
+impl Dispatch for LiveDispatch {
+    fn app_version(&self) -> String {
+        Dispatch::app_version(&self.0.call_dispatcher())
+    }
+
+    fn catalogue_digest(&self) -> String {
+        Dispatch::catalogue_digest(&self.0.call_dispatcher())
+    }
+
+    fn kind(&self, door: Door, operation: &str) -> Option<Kind> {
+        Dispatch::kind(&self.0.call_dispatcher(), door, operation)
+    }
+
+    fn call(
+        &self,
+        door: Door,
+        call_id: &str,
+        operation: &str,
+        input: serde_json::Value,
+    ) -> BoxFuture<'static, Reply> {
+        let wire: WireDispatcher = self.0.call_dispatcher();
+        Dispatch::call(&wire, door, call_id, operation, input)
+    }
+
+    fn watch(&self, door: Door, operation: &str, input: serde_json::Value) -> Stream {
+        Dispatch::watch(&self.0.wire(), door, operation, input)
+    }
+
+    fn describe(&self, door: Door, detail: Detail) -> Vec<OperationEntry> {
+        Dispatch::describe(&self.0.call_dispatcher(), door, detail)
+    }
+}
+
+/// The next change a watch receiver sees; never, when there is none to
+/// watch or its sender is gone.
+async fn changed<T>(receiver: &mut Option<watch::Receiver<T>>) {
+    match receiver {
+        Some(receiver) => {
+            if receiver.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
     }
 }

@@ -9,8 +9,7 @@
 import { Channel, invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { isA2uiCallError } from "./a2ui-call-error";
-import type { A2uiBatchVm } from "./gen/A2uiBatchVm";
+import { isCoreError } from "@/lib/core/error";
 import type { AgentCommandResultVm } from "./gen/AgentCommandResultVm";
 import type { AgentSettingsChange } from "./gen/AgentSettingsChange";
 import type { AgentSettingsChangedVm } from "./gen/AgentSettingsChangedVm";
@@ -19,6 +18,8 @@ import type { AutoUpdateRestartVm } from "./gen/AutoUpdateRestartVm";
 import type { AutoUpdateVm } from "./gen/AutoUpdateVm";
 import type { ChatNotifyMode } from "./gen/ChatNotifyMode";
 import type { Collide } from "./gen/Collide";
+import type { CoreDescriptionVm } from "./gen/CoreDescriptionVm";
+import type { CoreFrame } from "./gen/CoreFrame";
 import type { CorrectionResultVm } from "./gen/CorrectionResultVm";
 import type { DefaultAgentVm } from "./gen/DefaultAgentVm";
 import type { DeletePlanVm } from "./gen/DeletePlanVm";
@@ -1026,8 +1027,8 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
   try {
     return await tauriInvoke<T>(cmd, args);
   } catch (raw) {
-    // `a2ui_call`'s own refusal keeps its code: a gone surface is not a failure (E03.1b, D2).
-    if (isIpcError(raw) || isA2uiCallError(raw)) {
+    // The Core API's own refusal (`core_*`) keeps its code: a gone surface is not a failure (KD/AD-2).
+    if (isIpcError(raw) || isCoreError(raw)) {
       throw raw;
     }
     // Backend contract guarantees an IpcError; anything else is unexpected.
@@ -1066,25 +1067,41 @@ export async function shellRegistry(): Promise<ShellRegistryVm> {
 }
 
 /**
- * Call one `a2ui.*` operation as the person (A2UI/AD-12): the shell forwards it to the store and
- * decides nothing. Rejects with an `A2uiCallError` (`{code, reason, message, retryable}`, `code` one
- * of the runtime's: `NOT_FOUND` for a gone surface or an operation outside `a2ui.`).
+ * Call one operation of the Core API as the person (KD/AD-2): the shell dispatches it to the live
+ * runtime and decides nothing. Rejects with a `CoreError` (`{code, reason, message, retryable}`,
+ * `code` one of the runtime's: `NOT_FOUND` `unknown_operation` for an id the catalogue does not list).
+ * Typed callers use `coreClient()` (`@/lib/core`).
  */
-export async function a2uiCall(operation: string, input: unknown): Promise<unknown> {
-  return await invoke<unknown>("a2ui_call", { operation, input });
+export async function coreCall(operation: string, input: unknown): Promise<unknown> {
+  return await invoke<unknown>("core_call", { operation, input });
 }
 
 /**
- * Follow every agent surface as the person (A2UI/AD-12): one `Channel` carrying each
- * `a2ui.state_watch` batch verbatim, armed before the command runs. Resolves with how many opening
- * batches (one full batch per live surface) were sent before the answer; every later batch is a
- * live change. There is no unsubscribe: the one app-level subscription lives with the document.
+ * Follow one stream of the Core API as the person (KD/AD-2): one `Channel` carrying its frames
+ * (`{type: "event", seq, output}` …, then `{type: "end", error?}`), armed before the command runs.
+ * `document` is this page's id: a watch from a new document of the webview ends the old document's.
+ * Resolves with the watch's id for {@link coreCancel}.
  */
-export async function a2uiSubscribe(onBatch: (batch: A2uiBatchVm) => void): Promise<number> {
-  const channel = new Channel<A2uiBatchVm>();
-  // Armed BEFORE invoking: the opening batches are sent before the command answers.
-  channel.onmessage = onBatch;
-  return await invoke<number>("a2ui_subscribe", { channel });
+export async function coreWatch(
+  operation: string,
+  input: unknown,
+  document: string,
+  onFrame: (frame: CoreFrame) => void,
+): Promise<number> {
+  const channel = new Channel<CoreFrame>();
+  // Armed BEFORE invoking: the stream may send before the command answers.
+  channel.onmessage = onFrame;
+  return await invoke<number>("core_watch", { operation, input, channel, document });
+}
+
+/** End a {@link coreWatch} stream; an unknown or ended id is a no-op. */
+export async function coreCancel(watch: number): Promise<void> {
+  await invoke<void>("core_cancel", { watch });
+}
+
+/** The live runtime's version, catalogue digest and operations (KD/AD-2). */
+export async function coreDescribe(): Promise<CoreDescriptionVm> {
+  return await invoke<CoreDescriptionVm>("core_describe");
 }
 
 /**
