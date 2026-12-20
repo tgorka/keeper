@@ -23,23 +23,23 @@ use crate::module::{DomainBinding, GraphConfig, GraphModule};
 use crate::protocol::assertion;
 use crate::protocol::generated::MODEL_NAME;
 
-const DB: &str = "tgdrive";
-const SERVER: &str = "https://hq.example";
+pub(crate) const DB: &str = "tgdrive";
+pub(crate) const SERVER: &str = "https://hq.example";
 
 // ── fixture ────────────────────────────────────────────────────────────
 
-fn id(n: u32) -> String {
+pub(crate) fn id(n: u32) -> String {
     format!("01JF{n:022}")
 }
 
-fn obj(value: Value) -> Map<String, Value> {
+pub(crate) fn obj(value: Value) -> Map<String, Value> {
     match value {
         Value::Object(map) => map,
         other => panic!("expected JSON object, got {other}"),
     }
 }
 
-fn upsert(table: &str, values: Value) -> RowOp {
+pub(crate) fn upsert(table: &str, values: Value) -> RowOp {
     RowOp::Upsert {
         table: table.to_owned(),
         values: obj(values),
@@ -47,7 +47,7 @@ fn upsert(table: &str, values: Value) -> RowOp {
     }
 }
 
-fn node(n: u32, kind: &str, title: &str, properties: Value) -> RowOp {
+pub(crate) fn node(n: u32, kind: &str, title: &str, properties: Value) -> RowOp {
     upsert(
         "kg_nodes",
         json!({
@@ -60,7 +60,7 @@ fn node(n: u32, kind: &str, title: &str, properties: Value) -> RowOp {
     )
 }
 
-fn edge(n: u32, relation: &str, from: u32, to: u32, properties: Value) -> RowOp {
+pub(crate) fn edge(n: u32, relation: &str, from: u32, to: u32, properties: Value) -> RowOp {
     upsert(
         "kg_edges",
         json!({
@@ -73,31 +73,31 @@ fn edge(n: u32, relation: &str, from: u32, to: u32, properties: Value) -> RowOp 
 }
 
 /// Builds the fixture's rows: nodes, and edges numbered from 100 000.
-struct Seed {
-    ops: Vec<RowOp>,
+pub(crate) struct Seed {
+    pub(crate) ops: Vec<RowOp>,
     next_edge: u32,
 }
 
 impl Seed {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             ops: Vec::new(),
             next_edge: 100_000,
         }
     }
 
-    fn node(&mut self, n: u32, kind: &str, title: &str, properties: Value) {
+    pub(crate) fn node(&mut self, n: u32, kind: &str, title: &str, properties: Value) {
         self.ops.push(node(n, kind, title, properties));
     }
 
-    fn edge(&mut self, relation: &str, from: u32, to: u32, properties: Value) {
+    pub(crate) fn edge(&mut self, relation: &str, from: u32, to: u32, properties: Value) {
         self.next_edge += 1;
         self.ops
             .push(edge(self.next_edge, relation, from, to, properties));
     }
 
     /// A member `n` of `owner` at order key `key` (none when `None`).
-    fn member(
+    pub(crate) fn member(
         &mut self,
         owner: u32,
         n: u32,
@@ -367,7 +367,7 @@ fn seeded(replica: &SyncularReplica) {
     replica.mutate(s.ops).expect("seeded");
 }
 
-fn open(dir: &Path) -> Arc<SyncularReplica> {
+pub(crate) fn open(dir: &Path) -> Arc<SyncularReplica> {
     Arc::new(
         SyncularReplica::open(ReplicaSpec {
             database: DB.to_owned(),
@@ -381,7 +381,10 @@ fn open(dir: &Path) -> Arc<SyncularReplica> {
     )
 }
 
-fn dispatcher(state: &Path, replica: &Arc<SyncularReplica>) -> keeper_runtime::LocalDispatcher {
+pub(crate) fn dispatcher(
+    state: &Path,
+    replica: &Arc<SyncularReplica>,
+) -> keeper_runtime::LocalDispatcher {
     let module = GraphModule::new(
         GraphConfig {
             state: state.to_path_buf(),
@@ -433,7 +436,7 @@ fn world() -> World {
     }
 }
 
-fn target() -> Value {
+pub(crate) fn target() -> Value {
     json!({"server": SERVER, "domain": DB})
 }
 
@@ -477,7 +480,7 @@ fn stone(frame: &GraphRiverFrameVm, n: u32) -> &keeper_graph_api::GraphRiverSton
         .unwrap_or_else(|| panic!("stone {n} drawn"))
 }
 
-fn unknown() -> OpError {
+pub(crate) fn unknown() -> OpError {
     OpError::new(ErrorCode::NotFound, "unknown_domain", "unknown_domain")
 }
 

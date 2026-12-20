@@ -1,8 +1,8 @@
 //! The graph module's catalogue (story 123.2; A-4): one operation per verb
-//! of `keeper-cli graph` — twenty-three (113.5's seventeen, 116.5's
+//! of `keeper-cli graph` — twenty-six (113.5's seventeen, 116.5's
 //! `annotate`, 117.5's `outline` and `neighbours`, and the river journey's
-//! `river` and `view-node`, RJ/AD-3) — each naming the `(server, domain)`
-//! pair it addresses at `/target`.
+//! `river`, `view-node`, `find`, `watch` and `edit`, RJ/AD-3) — each naming
+//! the `(server, domain)` pair it addresses at `/target`.
 //!
 //! A crate of its own, not a feature of `keeper-graph-protocol`: cargo
 //! unifies features across one build, so a feature there would change the
@@ -18,15 +18,20 @@
 
 mod gate;
 mod inputs;
+mod journey_vm;
 mod river_vm;
 pub mod schemas;
 mod ui_vm;
 mod wire_vm;
 
-pub use gate::{propose_gate, to_proposal, wire_gate};
+pub use gate::{edit_gate, edit_to_proposal, propose_gate, to_proposal, wire_gate};
 pub use inputs::{
-    Acknowledge, Annotate, Direction, Discard, Entity, EventId, Inspect, Neighbours, Outline, Page,
-    ProposalRead, Proposals, Query, Reverse, River, Sync, Target, TargetOnly, Targeted, ViewNode,
+    Acknowledge, Annotate, Direction, Discard, Edit, Entity, EventId, Find, Inspect, Neighbours,
+    Outline, Page, ProposalRead, Proposals, Query, Reverse, River, Sync, Target, TargetOnly,
+    Targeted, ViewNode, Watch,
+};
+pub use journey_vm::{
+    GraphEditAnswerVm, GraphFindGroupVm, GraphFindHitVm, GraphFindVm, GraphWatchEventVm,
 };
 pub use river_vm::{
     node_link, GraphInspectorPropertyVm, GraphLocatorVm, GraphLock, GraphRiverBankVm,
@@ -115,6 +120,122 @@ fn status() -> Schema {
 }
 fn derived<T: schemars::JsonSchema>() -> Schema {
     schemars::schema_for!(T)
+}
+
+/// `T`'s schema without its words: every `description` and `title`
+/// removed at any depth, no `$schema`, and none of [`plain`]'s noise (B3:
+/// `describe_operation` stays well within its budget). For the journey's
+/// outputs, whose words are the view models' own documentation, not a
+/// caller's guide.
+fn lean<T: schemars::JsonSchema>() -> Schema {
+    let mut value = schemars::schema_for!(T).to_value();
+    strip(&mut value);
+    plain(&mut value);
+    if let Some(object) = value.as_object_mut() {
+        object.remove("$schema");
+    }
+    schema_of(value)
+}
+
+/// Remove every `description` and `title` keyword under `value`; the keys
+/// of a map of names (`properties`, `$defs`) are names, never keywords.
+fn strip(value: &mut serde_json::Value) {
+    keywords(value, &mut |object| {
+        object.remove("description");
+        object.remove("title");
+    });
+}
+
+/// Remove what says nothing a caller acts on, at any depth: an integer's
+/// Rust `format` (`uint32`, `uint8`, …) with the `minimum: 0` and `u8`
+/// `maximum: 255` it brings, and `default: null`; and write a `oneOf` of
+/// string constants as the `enum` it is. Every value admitted before is
+/// admitted after, and no other.
+fn plain(value: &mut serde_json::Value) {
+    keywords(value, &mut |object| {
+        let format = object
+            .get("format")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        if let Some(format) = format.filter(|f| f.starts_with("uint") || f.starts_with("int")) {
+            object.remove("format");
+            if format.starts_with("uint") && object.get("minimum") == Some(&serde_json::json!(0)) {
+                object.remove("minimum");
+            }
+            if format == "uint8" && object.get("maximum") == Some(&serde_json::json!(255)) {
+                object.remove("maximum");
+            }
+        }
+        if object.get("default") == Some(&serde_json::Value::Null) {
+            object.remove("default");
+        }
+        let constants: Option<Vec<serde_json::Value>> = object
+            .get("oneOf")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|branches| {
+                branches
+                    .iter()
+                    .map(|branch| {
+                        let branch = branch.as_object()?;
+                        (branch.len() == 2 && branch.get("type")? == "string")
+                            .then(|| branch.get("const").cloned())
+                            .flatten()
+                    })
+                    .collect()
+            });
+        if let Some(constants) = constants {
+            object.remove("oneOf");
+            object.insert("type".to_owned(), serde_json::json!("string"));
+            object.insert("enum".to_owned(), serde_json::Value::Array(constants));
+        }
+    });
+}
+
+/// Run `edit` on every schema object under `value`; the keys of a map of
+/// names (`properties`, `$defs`) are names, never keywords.
+fn keywords(
+    value: &mut serde_json::Value,
+    edit: &mut dyn FnMut(&mut serde_json::Map<String, serde_json::Value>),
+) {
+    match value {
+        serde_json::Value::Object(object) => {
+            edit(object);
+            for (key, child) in object.iter_mut() {
+                match (key.as_str(), child) {
+                    (
+                        "properties" | "$defs" | "definitions" | "patternProperties",
+                        serde_json::Value::Object(names),
+                    ) => names.values_mut().for_each(|child| keywords(child, edit)),
+                    (_, child) => keywords(child, edit),
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            items.iter_mut().for_each(|child| keywords(child, edit));
+        }
+        _ => {}
+    }
+}
+
+/// An input's schema with its own members' words kept (keeper-cli's help
+/// reads them), its definitions lean, none of [`plain`]'s noise, and no
+/// `$schema` or type-name `title` (`graph.edit`'s edit, the river's and the
+/// search's inputs): B3's budget. `additionalProperties: false` stays, as
+/// the decode refuses an unknown member.
+fn lean_defs<T: schemars::JsonSchema>() -> Schema {
+    let mut value = schemars::schema_for!(T).to_value();
+    if let Some(defs) = value
+        .get_mut("$defs")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        defs.values_mut().for_each(strip);
+    }
+    plain(&mut value);
+    if let Some(object) = value.as_object_mut() {
+        object.remove("$schema");
+        object.remove("title");
+    }
+    schema_of(value)
 }
 
 const APPLY_FORBID: &[&str] = &["/approval_id", "/event_time_ms"];
@@ -207,6 +328,13 @@ const WALKED: Option<PageSpec> = Some(PageSpec {
     cursor: "/after",
     limit: "/limit",
     next: "/page/after",
+});
+
+/// `graph.find`: the page's own `next` offset.
+const FOUND: Option<PageSpec> = Some(PageSpec {
+    cursor: "/after",
+    limit: "/limit",
+    next: "/next",
 });
 
 /// `graph.proposals`: the page's `next` revision id.
@@ -427,15 +555,51 @@ pub static OPERATIONS: &[OperationSpec] = &[
     read(
         "graph.river",
         "one frame of the river map: path, parent, stones with their rows, banks, edges and hidden counts, from this device's replica",
-        (derived::<River>, derived::<GraphRiverFrameVm>),
+        (lean_defs::<River>, lean::<GraphRiverFrameVm>),
         &["graph", "river"],
         &[],
     ),
     read(
         "graph.view_node",
         "the inspector's model of one node: properties with their locks, source locator and incoming links, from this device's replica",
-        (derived::<ViewNode>, derived::<GraphViewNodeVm>),
+        (derived::<ViewNode>, lean::<GraphViewNodeVm>),
         &["graph", "view-node"],
         &["/node"],
     ),
+    OperationSpec {
+        page: FOUND,
+        ..read(
+            "graph.find",
+            "a search over titles and properties with filters, or a collection's members in order, one page grouped by collection, from this device's replica",
+            (lean_defs::<Find>, lean::<GraphFindVm>),
+            &["graph", "find"],
+            &[],
+        )
+    },
+    base(
+        "graph.watch",
+        Kind::Stream,
+        Effect::Read,
+        "a tick with the changed node ids after each replica commit that changes the domain's graph rows, from this device's replica",
+        (derived::<Watch>, lean::<GraphWatchEventVm>),
+        &["graph", "watch"],
+        &[],
+    ),
+    OperationSpec {
+        proposal: ProposalForm::Via("graph.propose"),
+        to_proposal: Some(edit_to_proposal),
+        wire_gate: Some(edit_gate),
+        vectors: &[
+            "catalogue/vectors/graph.edit.to_proposal.json",
+            "catalogue/vectors/graph.edit.wire_gate.json",
+        ],
+        ..command(
+            "graph.edit",
+            Effect::Write,
+            "one edit a person asks for, planned over this device's replica and kept in its queue (offline too), or proposed",
+            (lean_defs::<Edit>, lean::<GraphEditAnswerVm>),
+            &["graph", "edit"],
+            &[],
+        )
+    },
 ];

@@ -1,0 +1,1056 @@
+{
+  "about": "journey story 1.2 (RJ/AD-3, CR-4): committed vectors of keeper-graph-api's edit_gate for graph.edit, wire_gate's parity over what an edit names; the snapshot carries this file's digest, so a changed case fails scripts/check-catalogue.py until its classification line is written.",
+  "cases": [
+    {
+      "id": "set-property-on-a-resource-passes",
+      "input": {
+        "edit": {
+          "kind": "set_property",
+          "node_id": "01JF0000000000000000000001",
+          "key": "okf:status",
+          "value": {
+            "kind": "text",
+            "value": "Reviewed"
+          }
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance",
+          "01JF0000000000000000000004": "Vocabulary",
+          "01JF0000000000000000000005": "Concept"
+        },
+        "edges": {
+          "01JF0000000000000000000020": {
+            "type": "guidance_scope",
+            "from_kind": "Guidance",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000021": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Guidance"
+          },
+          "01JF0000000000000000000022": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000023": {
+            "type": "okf:links_to",
+            "from_kind": "Resource"
+          }
+        }
+      },
+      "expect": "pass"
+    },
+    {
+      "id": "set-title-on-guidance-propose-only",
+      "input": {
+        "edit": {
+          "kind": "set_title",
+          "node_id": "01JF0000000000000000000003",
+          "title": "T"
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance",
+          "01JF0000000000000000000004": "Vocabulary",
+          "01JF0000000000000000000005": "Concept"
+        },
+        "edges": {
+          "01JF0000000000000000000020": {
+            "type": "guidance_scope",
+            "from_kind": "Guidance",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000021": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Guidance"
+          },
+          "01JF0000000000000000000022": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000023": {
+            "type": "okf:links_to",
+            "from_kind": "Resource"
+          }
+        }
+      },
+      "expect": {
+        "propose_only": "gated_kind:Guidance"
+      }
+    },
+    {
+      "id": "add-tag-on-vocabulary-propose-only",
+      "input": {
+        "edit": {
+          "kind": "add_tag",
+          "node_id": "01JF0000000000000000000004",
+          "tag": "t"
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance",
+          "01JF0000000000000000000004": "Vocabulary",
+          "01JF0000000000000000000005": "Concept"
+        },
+        "edges": {
+          "01JF0000000000000000000020": {
+            "type": "guidance_scope",
+            "from_kind": "Guidance",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000021": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Guidance"
+          },
+          "01JF0000000000000000000022": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000023": {
+            "type": "okf:links_to",
+            "from_kind": "Resource"
+          }
+        }
+      },
+      "expect": {
+        "propose_only": "gated_kind:Vocabulary"
+      }
+    },
+    {
+      "id": "remove-property-on-unknown-node-propose-only",
+      "input": {
+        "edit": {
+          "kind": "remove_property",
+          "node_id": "01JF0000000000000000000009",
+          "key": "k"
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance",
+          "01JF0000000000000000000004": "Vocabulary",
+          "01JF0000000000000000000005": "Concept"
+        },
+        "edges": {
+          "01JF0000000000000000000020": {
+            "type": "guidance_scope",
+            "from_kind": "Guidance",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000021": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Guidance"
+          },
+          "01JF0000000000000000000022": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000023": {
+            "type": "okf:links_to",
+            "from_kind": "Resource"
+          }
+        }
+      },
+      "expect": {
+        "propose_only": "unknown_node"
+      }
+    },
+    {
+      "id": "set-priority-on-unknown-node-propose-only",
+      "input": {
+        "edit": {
+          "kind": "set_priority",
+          "node_id": "01JF0000000000000000000009",
+          "priority": "low"
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance",
+          "01JF0000000000000000000004": "Vocabulary",
+          "01JF0000000000000000000005": "Concept"
+        },
+        "edges": {
+          "01JF0000000000000000000020": {
+            "type": "guidance_scope",
+            "from_kind": "Guidance",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000021": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Guidance"
+          },
+          "01JF0000000000000000000022": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000023": {
+            "type": "okf:links_to",
+            "from_kind": "Resource"
+          }
+        }
+      },
+      "expect": {
+        "propose_only": "unknown_node"
+      }
+    },
+    {
+      "id": "set-view-on-a-collection-passes",
+      "input": {
+        "edit": {
+          "kind": "set_view",
+          "node_id": "01JF0000000000000000000002",
+          "mode": "records",
+          "rows": 4,
+          "sort": "date"
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance",
+          "01JF0000000000000000000004": "Vocabulary",
+          "01JF0000000000000000000005": "Concept"
+        },
+        "edges": {
+          "01JF0000000000000000000020": {
+            "type": "guidance_scope",
+            "from_kind": "Guidance",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000021": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Guidance"
+          },
+          "01JF0000000000000000000022": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000023": {
+            "type": "okf:links_to",
+            "from_kind": "Resource"
+          }
+        }
+      },
+      "expect": "pass"
+    },
+    {
+      "id": "archive-guidance-propose-only",
+      "input": {
+        "edit": {
+          "kind": "archive_node",
+          "node_id": "01JF0000000000000000000003"
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance",
+          "01JF0000000000000000000004": "Vocabulary",
+          "01JF0000000000000000000005": "Concept"
+        },
+        "edges": {
+          "01JF0000000000000000000020": {
+            "type": "guidance_scope",
+            "from_kind": "Guidance",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000021": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Guidance"
+          },
+          "01JF0000000000000000000022": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000023": {
+            "type": "okf:links_to",
+            "from_kind": "Resource"
+          }
+        }
+      },
+      "expect": {
+        "propose_only": "gated_kind:Guidance"
+      }
+    },
+    {
+      "id": "create-guidance-propose-only",
+      "input": {
+        "edit": {
+          "kind": "create_node",
+          "title": "T",
+          "node_kind": "Guidance"
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance",
+          "01JF0000000000000000000004": "Vocabulary",
+          "01JF0000000000000000000005": "Concept"
+        },
+        "edges": {
+          "01JF0000000000000000000020": {
+            "type": "guidance_scope",
+            "from_kind": "Guidance",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000021": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Guidance"
+          },
+          "01JF0000000000000000000022": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000023": {
+            "type": "okf:links_to",
+            "from_kind": "Resource"
+          }
+        }
+      },
+      "expect": {
+        "propose_only": "gated_kind:Guidance"
+      }
+    },
+    {
+      "id": "create-concept-passes",
+      "input": {
+        "edit": {
+          "kind": "create_node",
+          "title": "T",
+          "node_kind": "Concept"
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance",
+          "01JF0000000000000000000004": "Vocabulary",
+          "01JF0000000000000000000005": "Concept"
+        },
+        "edges": {
+          "01JF0000000000000000000020": {
+            "type": "guidance_scope",
+            "from_kind": "Guidance",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000021": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Guidance"
+          },
+          "01JF0000000000000000000022": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000023": {
+            "type": "okf:links_to",
+            "from_kind": "Resource"
+          }
+        }
+      },
+      "expect": "pass"
+    },
+    {
+      "id": "connect-by-guidance-scope-propose-only",
+      "input": {
+        "edit": {
+          "kind": "connect",
+          "node_id": "01JF0000000000000000000005",
+          "relation": "guidance_scope",
+          "outgoing": false,
+          "target": {
+            "kind": "existing",
+            "id": "01JF0000000000000000000001"
+          }
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance",
+          "01JF0000000000000000000004": "Vocabulary",
+          "01JF0000000000000000000005": "Concept"
+        },
+        "edges": {
+          "01JF0000000000000000000020": {
+            "type": "guidance_scope",
+            "from_kind": "Guidance",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000021": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Guidance"
+          },
+          "01JF0000000000000000000022": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000023": {
+            "type": "okf:links_to",
+            "from_kind": "Resource"
+          }
+        }
+      },
+      "expect": {
+        "propose_only": "gated_edge:guidance_scope"
+      }
+    },
+    {
+      "id": "connect-to-vocabulary-propose-only",
+      "input": {
+        "edit": {
+          "kind": "connect",
+          "node_id": "01JF0000000000000000000001",
+          "relation": "okf:links_to",
+          "outgoing": true,
+          "target": {
+            "kind": "existing",
+            "id": "01JF0000000000000000000004"
+          }
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance",
+          "01JF0000000000000000000004": "Vocabulary",
+          "01JF0000000000000000000005": "Concept"
+        },
+        "edges": {
+          "01JF0000000000000000000020": {
+            "type": "guidance_scope",
+            "from_kind": "Guidance",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000021": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Guidance"
+          },
+          "01JF0000000000000000000022": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000023": {
+            "type": "okf:links_to",
+            "from_kind": "Resource"
+          }
+        }
+      },
+      "expect": {
+        "propose_only": "gated_kind:Vocabulary"
+      }
+    },
+    {
+      "id": "connect-to-unknown-node-propose-only",
+      "input": {
+        "edit": {
+          "kind": "connect",
+          "node_id": "01JF0000000000000000000001",
+          "relation": "okf:links_to",
+          "outgoing": true,
+          "target": {
+            "kind": "existing",
+            "id": "01JF0000000000000000000009"
+          }
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance",
+          "01JF0000000000000000000004": "Vocabulary",
+          "01JF0000000000000000000005": "Concept"
+        },
+        "edges": {
+          "01JF0000000000000000000020": {
+            "type": "guidance_scope",
+            "from_kind": "Guidance",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000021": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Guidance"
+          },
+          "01JF0000000000000000000022": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000023": {
+            "type": "okf:links_to",
+            "from_kind": "Resource"
+          }
+        }
+      },
+      "expect": {
+        "propose_only": "unknown_node"
+      }
+    },
+    {
+      "id": "connect-to-a-new-guidance-propose-only",
+      "input": {
+        "edit": {
+          "kind": "connect",
+          "node_id": "01JF0000000000000000000001",
+          "relation": "okf:links_to",
+          "outgoing": true,
+          "target": {
+            "kind": "new",
+            "title": "T",
+            "node_kind": "Guidance"
+          }
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance",
+          "01JF0000000000000000000004": "Vocabulary",
+          "01JF0000000000000000000005": "Concept"
+        },
+        "edges": {
+          "01JF0000000000000000000020": {
+            "type": "guidance_scope",
+            "from_kind": "Guidance",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000021": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Guidance"
+          },
+          "01JF0000000000000000000022": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000023": {
+            "type": "okf:links_to",
+            "from_kind": "Resource"
+          }
+        }
+      },
+      "expect": {
+        "propose_only": "gated_kind:Guidance"
+      }
+    },
+    {
+      "id": "connect-to-a-new-concept-passes",
+      "input": {
+        "edit": {
+          "kind": "connect",
+          "node_id": "01JF0000000000000000000001",
+          "relation": "okf:links_to",
+          "outgoing": true,
+          "target": {
+            "kind": "new",
+            "title": "T",
+            "node_kind": "Concept"
+          }
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance",
+          "01JF0000000000000000000004": "Vocabulary",
+          "01JF0000000000000000000005": "Concept"
+        },
+        "edges": {
+          "01JF0000000000000000000020": {
+            "type": "guidance_scope",
+            "from_kind": "Guidance",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000021": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Guidance"
+          },
+          "01JF0000000000000000000022": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000023": {
+            "type": "okf:links_to",
+            "from_kind": "Resource"
+          }
+        }
+      },
+      "expect": "pass"
+    },
+    {
+      "id": "connect-between-known-nodes-passes",
+      "input": {
+        "edit": {
+          "kind": "connect",
+          "node_id": "01JF0000000000000000000001",
+          "relation": "okf:links_to",
+          "outgoing": true,
+          "target": {
+            "kind": "existing",
+            "id": "01JF0000000000000000000005"
+          }
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance",
+          "01JF0000000000000000000004": "Vocabulary",
+          "01JF0000000000000000000005": "Concept"
+        },
+        "edges": {
+          "01JF0000000000000000000020": {
+            "type": "guidance_scope",
+            "from_kind": "Guidance",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000021": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Guidance"
+          },
+          "01JF0000000000000000000022": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000023": {
+            "type": "okf:links_to",
+            "from_kind": "Resource"
+          }
+        }
+      },
+      "expect": "pass"
+    },
+    {
+      "id": "archive-guidance-scope-edge-propose-only",
+      "input": {
+        "edit": {
+          "kind": "archive_connection",
+          "edge_id": "01JF0000000000000000000020"
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance",
+          "01JF0000000000000000000004": "Vocabulary",
+          "01JF0000000000000000000005": "Concept"
+        },
+        "edges": {
+          "01JF0000000000000000000020": {
+            "type": "guidance_scope",
+            "from_kind": "Guidance",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000021": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Guidance"
+          },
+          "01JF0000000000000000000022": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000023": {
+            "type": "okf:links_to",
+            "from_kind": "Resource"
+          }
+        }
+      },
+      "expect": {
+        "propose_only": "gated_edge:guidance_scope"
+      }
+    },
+    {
+      "id": "archive-edge-ending-at-guidance-propose-only",
+      "input": {
+        "edit": {
+          "kind": "archive_connection",
+          "edge_id": "01JF0000000000000000000021"
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance",
+          "01JF0000000000000000000004": "Vocabulary",
+          "01JF0000000000000000000005": "Concept"
+        },
+        "edges": {
+          "01JF0000000000000000000020": {
+            "type": "guidance_scope",
+            "from_kind": "Guidance",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000021": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Guidance"
+          },
+          "01JF0000000000000000000022": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000023": {
+            "type": "okf:links_to",
+            "from_kind": "Resource"
+          }
+        }
+      },
+      "expect": {
+        "propose_only": "gated_kind:Guidance"
+      }
+    },
+    {
+      "id": "restore-edge-with-unknown-end-propose-only",
+      "input": {
+        "edit": {
+          "kind": "restore_connection",
+          "edge_id": "01JF0000000000000000000023"
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance",
+          "01JF0000000000000000000004": "Vocabulary",
+          "01JF0000000000000000000005": "Concept"
+        },
+        "edges": {
+          "01JF0000000000000000000020": {
+            "type": "guidance_scope",
+            "from_kind": "Guidance",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000021": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Guidance"
+          },
+          "01JF0000000000000000000022": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000023": {
+            "type": "okf:links_to",
+            "from_kind": "Resource"
+          }
+        }
+      },
+      "expect": {
+        "propose_only": "unknown_node"
+      }
+    },
+    {
+      "id": "restore-unknown-edge-propose-only",
+      "input": {
+        "edit": {
+          "kind": "restore_connection",
+          "edge_id": "01JF0000000000000000000029"
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance",
+          "01JF0000000000000000000004": "Vocabulary",
+          "01JF0000000000000000000005": "Concept"
+        },
+        "edges": {
+          "01JF0000000000000000000020": {
+            "type": "guidance_scope",
+            "from_kind": "Guidance",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000021": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Guidance"
+          },
+          "01JF0000000000000000000022": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000023": {
+            "type": "okf:links_to",
+            "from_kind": "Resource"
+          }
+        }
+      },
+      "expect": {
+        "propose_only": "unknown_edge"
+      }
+    },
+    {
+      "id": "archive-plain-edge-passes",
+      "input": {
+        "edit": {
+          "kind": "archive_connection",
+          "edge_id": "01JF0000000000000000000022"
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance",
+          "01JF0000000000000000000004": "Vocabulary",
+          "01JF0000000000000000000005": "Concept"
+        },
+        "edges": {
+          "01JF0000000000000000000020": {
+            "type": "guidance_scope",
+            "from_kind": "Guidance",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000021": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Guidance"
+          },
+          "01JF0000000000000000000022": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000023": {
+            "type": "okf:links_to",
+            "from_kind": "Resource"
+          }
+        }
+      },
+      "expect": "pass"
+    },
+    {
+      "id": "create-entry-node-passes",
+      "input": {
+        "edit": {
+          "kind": "create_entry_node",
+          "entry_id": "01JF0000000000000000000040",
+          "title": "a.md"
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance",
+          "01JF0000000000000000000004": "Vocabulary",
+          "01JF0000000000000000000005": "Concept"
+        },
+        "edges": {
+          "01JF0000000000000000000020": {
+            "type": "guidance_scope",
+            "from_kind": "Guidance",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000021": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Guidance"
+          },
+          "01JF0000000000000000000022": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000023": {
+            "type": "okf:links_to",
+            "from_kind": "Resource"
+          }
+        }
+      },
+      "expect": "pass"
+    },
+    {
+      "id": "undecodable-edit-passes",
+      "input": {
+        "edit": {
+          "kind": "set_title",
+          "node_id": "01JF0000000000000000000003",
+          "title": "T",
+          "bogus": 1
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance",
+          "01JF0000000000000000000004": "Vocabulary",
+          "01JF0000000000000000000005": "Concept"
+        },
+        "edges": {
+          "01JF0000000000000000000020": {
+            "type": "guidance_scope",
+            "from_kind": "Guidance",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000021": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Guidance"
+          },
+          "01JF0000000000000000000022": {
+            "type": "okf:links_to",
+            "from_kind": "Resource",
+            "to_kind": "Concept"
+          },
+          "01JF0000000000000000000023": {
+            "type": "okf:links_to",
+            "from_kind": "Resource"
+          }
+        }
+      },
+      "expect": "pass"
+    }
+  ]
+}
