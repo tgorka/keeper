@@ -58,4 +58,19 @@ describe("useKeeperLink", () => {
     await waitFor(() => expect(primaryViewStore.getState().view).toBe("graph"));
     expect(openedLinkStore.getState().count).toBe(1);
   });
+
+  it("opens a target sent on a cleaned-up mount's channel before a later mount replaces it", async () => {
+    let deliver: ((target: LinkTargetVm) => void) | undefined;
+    mockListen.mockImplementationOnce(async (onOpened) => {
+      deliver = onOpened;
+      return null;
+    });
+    // StrictMode's first mount: its channel is the shell's until the second mount's call lands.
+    const first = renderHook(() => useKeeperLink());
+    await waitFor(() => expect(deliver).toBeDefined());
+    first.unmount();
+    deliver?.({ kind: "view", view: "settings" });
+    expect(primaryViewStore.getState().view).toBe("settings");
+    expect(openedLinkStore.getState().count).toBe(1);
+  });
 });

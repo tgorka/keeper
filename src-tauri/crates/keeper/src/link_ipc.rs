@@ -29,12 +29,21 @@
 //! - **The raw string, on Linux.** `url::Url` removes `.`/`..` segments (and
 //!   their `%2e` spellings) before keeper sees a deep link; on Linux the
 //!   string the OS handed keeper (the launch arguments, and a second launch's
-//!   through the single-instance plugin) is kept ([`keep_raw`]) and resolved
-//!   instead when it parses to the same URL ([`raw_for`]), so the grammar's
+//!   through the single-instance plugin) is recorded under the URL
+//!   `url::Url` parses it to ([`keep_raw`], the plugin's own parse, so an
+//!   argument with surrounding whitespace or an inner tab is recorded too)
+//!   and resolved instead ([`link_for`]); one longer than a link may be is
+//!   refused before any resolve, even where its normalised URL fits, so the grammar's
 //!   refusals hold. On macOS the deep-link plugin hands keeper only the
 //!   parsed URL: a link with `..` there is resolved as the URL parser
 //!   normalised it — still only navigation, still under the domain's reach,
 //!   but not refused as the grammar would refuse the string (owed).
+//!
+//! - **A reload in place (owed).** A channel answers `Ok` while its page
+//!   reloads, until the new page calls `link_listen`: a link resolved in that
+//!   window is sent to the old page and not kept. Closing it needs the page
+//!   to acknowledge each target (a second command); an in-place reload of
+//!   keeper's window happens in development or on a webview crash.
 //!
 //! `link_listen` is a shell command, not a catalogue operation: it reads the
 //! shell's deep-link delivery (as KD/AD-17's `open_window` is no operation).
@@ -171,40 +180,73 @@ pub fn link_listen(
     with_delivery(|delivery| delivery.listen(webview.label(), sink))
 }
 
-/// How many raw link strings are kept.
+/// How many raw link arguments are kept.
 const RAW_KEPT: usize = 16;
 
-static RAW: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+/// What keeper was handed for one link URL, by that URL's string as
+/// `url::Url` parses it (the plugin's own parse).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Raw {
+    /// The argument as the OS handed it, whitespace, `..` and all: the
+    /// grammar reads this, never the normalised URL.
+    Kept(String),
+    /// Longer than a link may be (`MAX_LINK_BYTES`), whatever `url::Url`
+    /// made of it: never resolved.
+    TooLong,
+}
 
-/// Keep the new-form link strings among `args` (Linux: the launch arguments,
-/// a second launch's), the newest last, at most [`RAW_KEPT`].
+/// One argument's entry: the parsed URL's string and what was handed, for
+/// every argument `url::Url` reads as a `keeper://` new-form URL (`None`
+/// for any other).
+pub(crate) fn raw_entry(arg: &str) -> Option<(String, Raw)> {
+    let url = url::Url::parse(arg).ok()?;
+    if !keeper_link_api::is_new_form(url.as_str()) {
+        return None;
+    }
+    let raw = if arg.len() > keeper_link_api::MAX_LINK_BYTES {
+        Raw::TooLong
+    } else {
+        Raw::Kept(arg.to_owned())
+    };
+    Some((url.as_str().to_owned(), raw))
+}
+
+static RAW: Mutex<VecDeque<(String, Raw)>> = Mutex::new(VecDeque::new());
+
+/// Keep an entry for each of `args` that `url::Url` reads as a `keeper://`
+/// new-form URL (Linux: the launch arguments, a second launch's), the
+/// newest last, at most [`RAW_KEPT`].
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn keep_raw(args: impl IntoIterator<Item = String>) {
     let mut raw = RAW.lock().unwrap_or_else(PoisonError::into_inner);
-    for arg in args {
-        if keeper_link_api::is_new_form(&arg) && arg.len() <= keeper_link_api::MAX_LINK_BYTES {
-            if raw.len() == RAW_KEPT {
-                raw.pop_front();
-            }
-            raw.push_back(arg);
+    for entry in args.into_iter().filter_map(|arg| raw_entry(&arg)) {
+        if raw.len() == RAW_KEPT {
+            raw.pop_front();
         }
+        raw.push_back(entry);
     }
 }
 
-/// The newest of `kept` that parses to `url`: the string the OS handed
-/// keeper before `url::Url` normalised it.
+/// The newest of `kept` recorded for `url`.
 pub(crate) fn raw_for<'a>(
     url: &url::Url,
-    kept: impl DoubleEndedIterator<Item = &'a String>,
-) -> Option<&'a String> {
+    kept: impl DoubleEndedIterator<Item = &'a (String, Raw)>,
+) -> Option<&'a Raw> {
     kept.rev()
-        .find(|raw| url::Url::parse(raw).is_ok_and(|parsed| parsed == *url))
+        .find(|(parsed, _)| parsed == url.as_str())
+        .map(|(_, raw)| raw)
 }
 
-/// The string to resolve for `url`: the raw one kept for it, else its own.
-pub(crate) fn link_for(url: &url::Url) -> String {
+/// The string to resolve for `url`: the raw argument kept for it, else its
+/// own string; `None` when what was handed is refused before any resolve
+/// (longer than a link may be).
+pub(crate) fn link_for(url: &url::Url) -> Option<String> {
     let raw = RAW.lock().unwrap_or_else(PoisonError::into_inner);
-    raw_for(url, raw.iter()).map_or_else(|| url.as_str().to_owned(), Clone::clone)
+    match raw_for(url, raw.iter()) {
+        Some(Raw::Kept(link)) => Some(link.clone()),
+        Some(Raw::TooLong) => None,
+        None => Some(url.as_str().to_owned()),
+    }
 }
 
 #[cfg(test)]

@@ -164,7 +164,13 @@ fn route_links(app: &AppHandle, urls: &[url::Url], oauth: &dyn Fn(&str) -> bool)
                 tracing::debug!("deep-link: received a keeper:// resource or view link");
                 // On Linux, the string the OS handed keeper, not the URL
                 // `url::Url` normalised from it (`link_ipc::link_for`).
-                crate::link_ipc::link_arrived(app, &crate::link_ipc::link_for(url));
+                match crate::link_ipc::link_for(url) {
+                    Some(link) => crate::link_ipc::link_arrived(app, &link),
+                    None => tracing::debug!(
+                        code = "INVALID_ARGUMENT",
+                        "deep-link: keeper link not opened"
+                    ),
+                }
             }
             Route::Oauth => {
                 let handled = oauth(url.as_str());
