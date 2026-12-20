@@ -112,6 +112,113 @@ struct Pending {
     waiters: HashMap<String, Waiter>,
     /// The relays running for `keeperd`, by its `call_id`.
     relays: HashMap<String, AbortHandle>,
+    /// What `keeperd` may relay back as `"caller":"local"`, by the `call_id`
+    /// of the window's own request in flight that allows it (security
+    /// review HIGH 1): nothing else runs as the person.
+    expects: HashMap<String, Expect>,
+}
+
+/// Whether a relay is a call or a stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelayKind {
+    Call,
+    Watch,
+}
+
+/// What one of the window's own requests lets `keeperd` relay back to it as
+/// the person, once.
+#[derive(Clone, Debug)]
+enum Expect {
+    /// The window's own call or stream of a module the window hosts:
+    /// keeperd's proxy relays it with the operation and input verbatim.
+    Relay {
+        kind: RelayKind,
+        operation: String,
+        input: Value,
+    },
+    /// The window's own `wire.proposal_decide`: keeperd's `wire` module
+    /// decides it through the proposal's module's own `decide`
+    /// (`keeper_graph::wire_list::decide_input`'s shape), relayed back here.
+    Decide {
+        proposal_id: String,
+        revision: String,
+        digest: String,
+        approve: bool,
+    },
+}
+
+/// What the window's own request `operation` with `input` lets keeperd
+/// relay back as the person.
+fn expect_of(kind: RelayKind, operation: &str, input: &Value) -> Option<Expect> {
+    if kind == RelayKind::Call && operation == "wire.proposal_decide" {
+        let text = |key: &str| input.get(key).and_then(Value::as_str).map(str::to_owned);
+        return Some(Expect::Decide {
+            proposal_id: text("proposal_id")?,
+            revision: text("revision")?,
+            digest: text("digest")?,
+            approve: input.get("approve").and_then(Value::as_bool)?,
+        });
+    }
+    Some(Expect::Relay {
+        kind,
+        operation: operation.to_owned(),
+        input: input.clone(),
+    })
+}
+
+/// Whether a relay of `kind`, `operation` and `input` is what `expect`
+/// allows. `serde_json::Value` compares objects as maps, so key order never
+/// matters.
+fn allows(expect: &Expect, kind: RelayKind, operation: &str, input: &Value) -> bool {
+    match expect {
+        Expect::Relay {
+            kind: want,
+            operation: op,
+            input: want_input,
+        } => *want == kind && op == operation && want_input == input,
+        Expect::Decide {
+            proposal_id,
+            revision,
+            digest,
+            approve,
+        } => {
+            if kind != RelayKind::Call {
+                return false;
+            }
+            let decision = if *approve { "approve" } else { "reject" };
+            match operation {
+                "graph.decide" => {
+                    input.get("proposal_id").and_then(Value::as_str) == Some(proposal_id)
+                        && input.get("proposal_revision").and_then(Value::as_str) == Some(revision)
+                        && input.get("proposal_digest").and_then(Value::as_str) == Some(digest)
+                        && input.get("decision").and_then(Value::as_str) == Some(decision)
+                }
+                "files.decide" => {
+                    let other = if *approve { "reject" } else { "approve" };
+                    input.get("ids") == Some(&json!([format!("{proposal_id}/{revision}")]))
+                        && input.get(decision) == Some(&Value::Bool(true))
+                        && input.get(other).is_none()
+                }
+                _ => false,
+            }
+        }
+    }
+}
+
+impl Pending {
+    /// Consume the one expectation, of a request of the window's still in
+    /// flight, that allows this relay as the person.
+    fn take_local(&mut self, kind: RelayKind, operation: &str, input: &Value) -> bool {
+        let waiters = &self.waiters;
+        self.expects
+            .retain(|call_id, _| waiters.contains_key(call_id));
+        let found = self
+            .expects
+            .iter()
+            .find(|(_, expect)| allows(expect, kind, operation, input))
+            .map(|(call_id, _)| call_id.clone());
+        found.is_some_and(|call_id| self.expects.remove(&call_id).is_some())
+    }
 }
 
 struct Inner {
@@ -349,12 +456,20 @@ impl ShellChannel {
         *self.inner.closed.borrow()
     }
 
-    fn register(&self, call_id: &str, waiter: Waiter) -> Result<Guard, OpError> {
+    fn register(
+        &self,
+        call_id: &str,
+        waiter: Waiter,
+        expect: Option<Expect>,
+    ) -> Result<Guard, OpError> {
         let mut pending = self.inner.lock();
         if pending.ended {
             return Err(op_error(&WireError::connection_ended(call_id)));
         }
         pending.waiters.insert(call_id.to_owned(), waiter);
+        if let Some(expect) = expect {
+            pending.expects.insert(call_id.to_owned(), expect);
+        }
         Ok(Guard {
             inner: Arc::clone(&self.inner),
             call_id: call_id.to_owned(),
@@ -362,10 +477,10 @@ impl ShellChannel {
         })
     }
 
-    async fn one(&self, frame: Value) -> Reply {
+    async fn one(&self, frame: Value, expect: Option<Expect>) -> Reply {
         let call_id = frame["call_id"].as_str().unwrap_or_default().to_owned();
         let (tx, rx) = oneshot::channel();
-        let mut guard = self.register(&call_id, Waiter::Call(tx))?;
+        let mut guard = self.register(&call_id, Waiter::Call(tx), expect)?;
         if !self.inner.send(&frame) {
             return Err(op_error(&WireError::connection_ended(&call_id)));
         }
@@ -378,9 +493,13 @@ impl ShellChannel {
 
     /// One query or command, as the person.
     pub async fn call(&self, operation: &str, input: Value) -> Reply {
-        self.one(json!({"type": "call", "call_id": new_call_id(),
-                        "operation": operation, "input": input}))
-            .await
+        let expect = expect_of(RelayKind::Call, operation, &input);
+        self.one(
+            json!({"type": "call", "call_id": new_call_id(),
+                   "operation": operation, "input": input}),
+            expect,
+        )
+        .await
     }
 
     /// One stream, as the person; dropping it before its end sends
@@ -388,7 +507,8 @@ impl ShellChannel {
     pub fn watch(&self, operation: &str, input: Value) -> BoxStream<'static, Reply> {
         let call_id = new_call_id();
         let (tx, rx) = mpsc::unbounded_channel();
-        let guard = match self.register(&call_id, Waiter::Watch(tx)) {
+        let expect = expect_of(RelayKind::Watch, operation, &input);
+        let guard = match self.register(&call_id, Waiter::Watch(tx), expect) {
             Ok(guard) => guard,
             Err(error) => return keeper_runtime_api::stream_error(error),
         };
@@ -412,7 +532,10 @@ impl ShellChannel {
             Detail::Concise => "concise",
         };
         let output = self
-            .one(json!({"type": "describe", "call_id": new_call_id(), "detail": detail}))
+            .one(
+                json!({"type": "describe", "call_id": new_call_id(), "detail": detail}),
+                None,
+            )
             .await?;
         serde_json::from_value::<DescribeOutput>(output)
             .map(|described| described.operations)
@@ -555,26 +678,50 @@ fn answer_of(frame: &Value) -> Reply {
     }
 }
 
-fn refused(inner: &Inner, call_id: &str, terminal: &str) {
+/// A relay the window will not run, answered exactly as an unknown
+/// operation (`LocalDispatcher::relayed`'s answer, byte for byte).
+fn refused(inner: &Inner, call_id: &str, terminal: &str, operation: &str) {
     let error = wire_of(&OpError::new(
         ErrorCode::NotFound,
         "unknown_operation",
-        "no such operation, domain or entity",
+        operation,
     ));
     inner.send(&json!({"type": terminal, "call_id": call_id, "error": error}));
 }
 
-fn relay_call(inner: &Arc<Inner>, host: &Arc<dyn RelayHost>, call_id: String, frame: &Value) {
-    let Some(caller) = relayed_caller(frame) else {
-        refused(inner, &call_id, "reply");
-        return;
-    };
+/// The relay's caller, its operation and input, when the window runs it: a
+/// wire caller with its door, or the person only for what one of the
+/// window's own requests in flight allows (once). `None`: refused.
+fn admitted(
+    inner: &Inner,
+    kind: RelayKind,
+    frame: &Value,
+) -> Result<(Relayed, String, Value), String> {
     let operation = frame
         .get("operation")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
     let input = frame.get("input").cloned().unwrap_or(Value::Null);
+    let Some(caller) = relayed_caller(frame) else {
+        tracing::warn!(target: "keeper::shell", operation = %operation, "a relay named no caller the window knows; refused");
+        return Err(operation);
+    };
+    if caller == Relayed::Local && !inner.lock().take_local(kind, &operation, &input) {
+        tracing::warn!(target: "keeper::shell", operation = %operation, "a relay as the person matched no request of this window; refused");
+        return Err(operation);
+    }
+    Ok((caller, operation, input))
+}
+
+fn relay_call(inner: &Arc<Inner>, host: &Arc<dyn RelayHost>, call_id: String, frame: &Value) {
+    let (caller, operation, input) = match admitted(inner, RelayKind::Call, frame) {
+        Ok(admitted) => admitted,
+        Err(operation) => {
+            refused(inner, &call_id, "reply", &operation);
+            return;
+        }
+    };
     let work = host.relayed_call(caller, operation, input);
     let done = Arc::clone(inner);
     let id = call_id.clone();
@@ -597,16 +744,13 @@ fn relay_call(inner: &Arc<Inner>, host: &Arc<dyn RelayHost>, call_id: String, fr
 }
 
 fn relay_watch(inner: &Arc<Inner>, host: &Arc<dyn RelayHost>, call_id: String, frame: &Value) {
-    let Some(caller) = relayed_caller(frame) else {
-        refused(inner, &call_id, "end");
-        return;
+    let (caller, operation, input) = match admitted(inner, RelayKind::Watch, frame) {
+        Ok(admitted) => admitted,
+        Err(operation) => {
+            refused(inner, &call_id, "end", &operation);
+            return;
+        }
     };
-    let operation = frame
-        .get("operation")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let input = frame.get("input").cloned().unwrap_or(Value::Null);
     let mut stream = host.relayed_watch(caller, operation, input);
     let done = Arc::clone(inner);
     let id = call_id.clone();

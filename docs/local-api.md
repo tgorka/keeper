@@ -179,7 +179,8 @@ pair carries `keeper.wire.v1` both ways, told apart by `type`:
    envelope's limits and order and one audit line each (`channel="shell"`). keeperd's `call`, `watch`, `cancel` and
    `open_window` relay its hosted modules' calls, each naming its caller (`"caller":"wire","door":"cli"|"mcp"` or
    `"caller":"local"`); the window runs them as that caller and decides nothing, and answers with `reply`, `event`
-   and `end`.
+   and `end`. A relay as `local` runs only as the echo of a request the window itself has in flight (Threat model,
+   *Shell channel*); anything else is `NOT_FOUND`.
 4. `{"type":"domains",…}` replaces the report; `{"type":"server_url","value":<string|null>}` updates keeperd's mirror
    of `agents.server_url` (`null` removes it).
 
@@ -512,13 +513,20 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   `Caller::Local`, no path, pid or token on disk does, a frame on `wire.sock` never reaches the window as `local`, and
   the window's children inherit neither the descriptor nor its number. A same-uid process cannot open
   `/proc/<pid>/fd/<n>` of the window (`ENXIO`) or take it with `pidfd_getfd` (`EPERM` under Yama); the window sets
-  `PR_SET_DUMPABLE 0` so that holds where Yama's `ptrace_scope` is `0`. Not defended:
-  - code injected into the window process (a library preloaded by whoever starts keeperd, a debugger with the
-    privilege to attach), which acts as the window does;
-  - a same-uid process that starts keeper's own binary itself, with one end of a `socketpair()` of its own in
-    `KEEPER_SHELL_FD`: it plays keeperd for that window, and its `"caller":"local"` relays run there as `Local`. It
-    needs arbitrary code running as the person — the same power as the `LD_PRELOAD`/injection case — and no door of
-    the socket reaches it.
+  `PR_SET_DUMPABLE 0` so that holds where Yama's `ptrace_scope` is `0`.
+  - A same-uid process can start keeper's own binary itself with one end of a `socketpair()` of its own in
+    `KEEPER_SHELL_FD` and play keeperd for that window (which stays hidden until told to show). It still does not get
+    the person: the window runs a relay as `"caller":"local"` only when it matches, once, a request the window itself
+    has in flight over its pair — the same call or stream, operation and input (keeperd's proxies relay them
+    verbatim), or, while the window's own `wire.proposal_decide` is in flight, the one `graph.decide` or
+    `files.decide` of that proposal, revision, digest and decision. Every other relay as the person, and every caller
+    form keeperd never sends, is answered `NOT_FOUND`, the bytes of an unknown operation.
+  - Not defended: such a forged parent can relay `"caller":"wire","door":…` and so run the window's shell-hosted
+    Read, Write and Present handlers without `WireDispatcher`'s checks (reach, write mode, rate) that keeperd would
+    have applied, until those modules move into keeperd (E05). `decide` and `secret` stay out of its reach (a wire
+    caller never holds them).
+  - Not defended: code injected into the window process itself (a debugger with the privilege to attach, which
+    `PR_SET_DUMPABLE 0` and Yama refuse on Linux and the hardened runtime refuses on macOS).
 - **Settings and decisions.** The `wire.*` settings and proposal operations are `secret` and `decide`: no door reaches
   them, and a socket caller is never `Caller::Local`.
 

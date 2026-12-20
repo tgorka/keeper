@@ -421,6 +421,8 @@ fn extra_modules(_: &Start) -> (Vec<Arc<dyn Module>>, Wired) {
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests_forged;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_headless;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_pair;
