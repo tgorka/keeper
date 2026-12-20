@@ -45,6 +45,12 @@ interface Module {
   functions: Map<string, ts.FunctionLikeDeclaration>;
   /** Exported name → local name. */
   exports: Map<string, string>;
+  /** Modules re-exported whole (`export * from`). */
+  stars: string[];
+  /** Client functions bound from a dynamic import (`const { f } = await import(client)`). */
+  bound: { from: string; name: string }[];
+  /** Ways this module reaches the client or Tauri's core that the walk cannot follow. */
+  blind: string[];
 }
 
 const cache = new Map<string, Module>();
@@ -87,7 +93,14 @@ function load(file: string): Module {
     edges: [],
     functions: new Map(),
     exports: new Map(),
+    stars: [],
+    bound: [],
+    blind: [],
   };
+  /** Whether `from` is the IPC client or Tauri's core: a module the walk reads call by call. */
+  const opaque = (from: string) => from === CLIENT || from === TAURI_CORE;
+  const where = (node: ts.Node) =>
+    `${relative(ROOT, file)}:${source.getLineAndCharacterOfPosition(node.getStart()).line + 1}`;
   for (const statement of source.statements) {
     if (ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier)) {
       const clause = statement.importClause;
@@ -120,7 +133,14 @@ function load(file: string): Module {
         const from = resolveSpecifier(file, spec.text);
         if (isLocal(from)) module.edges.push(from);
         const clause = statement.exportClause;
-        if (clause !== undefined && ts.isNamedExports(clause)) {
+        if (clause === undefined) {
+          // `export * from`: a name asked of this module may be one of `from`'s.
+          module.stars.push(from);
+        } else if (ts.isNamespaceExport(clause)) {
+          // `export * as ns from`: followed as a whole module when local; the client or Tauri's
+          // core behind a namespace the walk does not track is a blind spot.
+          if (opaque(from)) module.blind.push(where(statement));
+        } else if (ts.isNamedExports(clause)) {
           for (const element of clause.elements) {
             if (element.isTypeOnly) continue;
             const local = `__reexport_${element.name.text}`;
@@ -154,16 +174,45 @@ function load(file: string): Module {
     }
   }
   const dynamic = (node: ts.Node): void => {
-    if (
-      ts.isCallExpression(node) &&
-      node.expression.kind === ts.SyntaxKind.ImportKeyword &&
-      node.arguments.length > 0 &&
-      ts.isStringLiteralLike(node.arguments[0])
-    ) {
-      const from = resolveSpecifier(file, node.arguments[0].text);
-      if (isLocal(from)) module.edges.push(from);
+    if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+      const first = node.arguments[0];
+      if (first === undefined || !ts.isStringLiteralLike(first)) {
+        // A computed import: the walk cannot say what it loads.
+        module.blind.push(where(node));
+      } else {
+        const from = resolveSpecifier(file, first.text);
+        if (isLocal(from) && from !== CLIENT) module.edges.push(from);
+        if (opaque(from)) bindDynamic(node, from);
+      }
     }
     ts.forEachChild(node, dynamic);
+  };
+  /**
+   * A dynamic import of the client or Tauri's core: followed only as `const { a, b } = await
+   * import(…)` of the client, whose names count as called; any other shape — and any binding of
+   * Tauri's own `invoke` — is a blind spot, reported.
+   */
+  const bindDynamic = (call: ts.CallExpression, from: string): void => {
+    const awaited = call.parent;
+    const declaration =
+      awaited !== undefined && ts.isAwaitExpression(awaited) ? awaited.parent : null;
+    if (
+      from === CLIENT &&
+      declaration !== null &&
+      ts.isVariableDeclaration(declaration) &&
+      ts.isObjectBindingPattern(declaration.name)
+    ) {
+      for (const element of declaration.name.elements) {
+        const name = element.propertyName ?? element.name;
+        if (!ts.isIdentifier(name) || element.dotDotDotToken !== undefined) {
+          module.blind.push(where(element));
+          continue;
+        }
+        module.bound.push({ from, name: name.text });
+      }
+      return;
+    }
+    module.blind.push(where(call));
   };
   dynamic(source);
   cache.set(file, module);
@@ -209,7 +258,19 @@ function exportedFn(
   seen.add(id);
   const module = load(file);
   const local = module.exports.get(name) ?? (module.functions.has(name) ? name : undefined);
-  if (local === undefined) return null;
+  if (local === undefined) {
+    // `export * from`: the first star module that exports it.
+    for (const star of module.stars) {
+      if (star === TAURI_CORE) {
+        if (name === "invoke") return { kind: "tauri" };
+        continue;
+      }
+      if (!isLocal(star)) continue;
+      const found = exportedFn(star, name, seen);
+      if (found !== null) return found;
+    }
+    return null;
+  }
   if (module.functions.has(local)) return { kind: "fn", key: key(file, local) };
   const imported = module.imports.get(local);
   if (imported === undefined) return null;
@@ -300,7 +361,11 @@ function scan(module: Module, scope: ts.Node, firstParam: string | null): FnFact
         }
       } else {
         const ns = module.namespaces.get(node.text);
-        if (ns !== undefined && isLocal(ns)) {
+        if (ns === TAURI_CORE) {
+          // Tauri's core handed on whole: its `invoke` may be called anywhere.
+          const line = module.source.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+          out.unresolved.push(`${relative(ROOT, module.file)}:${line}`);
+        } else if (ns !== undefined && isLocal(ns)) {
           for (const name of load(ns).exports.keys()) {
             const fn = exportedFn(ns, name);
             if (fn?.kind === "fn") out.calls.add(fn.key);
@@ -419,9 +484,14 @@ function factsOf(fn: FnKey): FnFacts {
 
 /** The app commands the page whose entry is `entry` (relative to the repository) can invoke. */
 export function windowCommands(entry: string): WindowCommands {
+  // Every call reads the tree as it is now: nothing carried over from an earlier walk.
+  cache.clear();
+  dispatchers.clear();
+  facts.clear();
   const modules = closure(entry);
   // Every module a function can come from: the closure plus what its imports name.
-  findDispatchers(modules);
+  // The client's own dispatchers are found whether or not the page imports it statically.
+  findDispatchers(modules.some((m) => m.file === CLIENT) ? modules : [...modules, load(CLIENT)]);
   const commands = new Set<string>();
   const unresolved = new Set<string>();
   const done = new Set<FnKey>();
@@ -433,7 +503,13 @@ export function windowCommands(entry: string): WindowCommands {
     const top = scan(module, module.source, null);
     for (const command of top.commands) commands.add(command);
     for (const where of top.unresolved) unresolved.add(where);
+    for (const where of module.blind) unresolved.add(where);
     queue.push(...top.calls);
+    for (const { from, name } of module.bound) {
+      const fn = exportedFn(from, name);
+      if (fn?.kind === "fn") queue.push(fn.key);
+      else unresolved.add(`${relative(ROOT, module.file)}: ${name}`);
+    }
   }
   while (queue.length > 0) {
     const fn = queue.pop() as FnKey;

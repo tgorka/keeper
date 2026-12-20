@@ -1743,6 +1743,9 @@ pub fn run_with(mode: Mode) {
                 notes_ipc::notes_resolve_conflict,
                 notes_ipc::notes_attachment_paste,
                 notes_ipc::notes_attach_sources,
+                // Attach from this computer: Rust's own file dialog, no
+                // webview-named path (journey E02 S4 security review).
+                notes_ipc::notes_attach_pick,
                 notes_ipc::notes_attach_targets,
                 notes_ipc::notes_body_read,
                 notes_ipc::notes_body_write,

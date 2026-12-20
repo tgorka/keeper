@@ -10,7 +10,7 @@
  *   — the shared note editor and viewers reach more, and those are refused there by design;
  * - no list holds a main-only family (`window_gate::main_only`, mirrored below).
  */
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { windowCommands } from "../../scripts/window-commands";
@@ -125,12 +125,14 @@ describe("each window's allowlist", () => {
       "notes_close",
       "notes_capture_draft",
       "notes_vaults",
-      "notes_attach_sources",
+      "notes_attach_pick",
       "frontend_error_report",
     ]) {
       expect(granted.has(command), command).toBe(true);
     }
     for (const command of [
+      // A host path the page names, copied into a vault it can read back (round 4).
+      "notes_attach_sources",
       "reveal_path",
       "notes_export",
       "sync_export_entry",
@@ -149,5 +151,104 @@ describe("each window's allowlist", () => {
     ]) {
       expect(granted.has(command), command).toBe(false);
     }
+  });
+});
+
+/**
+ * Security round 4 (L): the shapes that would hide a command from the walk fail closed — named as
+ * unresolved — or are followed; and each walk reads the tree as it is now.
+ */
+describe("what the walk cannot see, it says", () => {
+  const DIR = "src/__window_commands_fixture";
+
+  /** Write `files` (name → source) into a throwaway folder under `src/`, run `body`, remove it. */
+  function withFixture(files: Record<string, string>, body: () => void) {
+    const dir = resolve(ROOT, DIR);
+    mkdirSync(dir, { recursive: true });
+    try {
+      for (const [name, text] of Object.entries(files)) writeFileSync(resolve(dir, name), text);
+      body();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("follows a destructured dynamic import of the client", () => {
+    withFixture(
+      {
+        "entry.ts":
+          'export async function go() {\n  const { notesVaults } = await import("@/lib/ipc/client");\n  return notesVaults();\n}\n',
+      },
+      () => {
+        const found = windowCommands(`${DIR}/entry.ts`);
+        expect(found.unresolved).toEqual([]);
+        expect(found.commands.has("notes_vaults")).toBe(true);
+      },
+    );
+  });
+
+  it.each([
+    [
+      "the client imported dynamically as a whole module",
+      'export async function go() {\n  const client = await import("@/lib/ipc/client");\n  return client.notesVaults();\n}\n',
+    ],
+    [
+      "Tauri's invoke imported dynamically",
+      'export async function go() {\n  const { invoke } = await import("@tauri-apps/api/core");\n  return invoke("notes_vaults");\n}\n',
+    ],
+    [
+      "a computed dynamic import",
+      "export async function go(name: string) {\n  return await import(name);\n}\n",
+    ],
+    [
+      "Tauri's core handed on as a value",
+      'import * as core from "@tauri-apps/api/core";\nexport const handed = core;\n',
+    ],
+    [
+      "Tauri's invoke handed on as a value",
+      'import { invoke } from "@tauri-apps/api/core";\nexport const handed = { run: invoke };\n',
+    ],
+    [
+      "a dispatcher called with a computed command",
+      'import { invoke } from "@/lib/ipc/client";\nexport const go = (name: string) => invoke("x_" + name);\nexport const run = () => go("y");\n',
+    ],
+  ])("names %s as unresolved", (_name, text) => {
+    withFixture({ "entry.ts": text }, () => {
+      expect(windowCommands(`${DIR}/entry.ts`).unresolved.length).toBeGreaterThan(0);
+    });
+  });
+
+  it("follows a name re-exported by `export * from`", () => {
+    withFixture(
+      {
+        "barrel.ts": 'export * from "@/lib/ipc/client";\n',
+        "entry.ts":
+          'import { notesVaults } from "./barrel";\nexport const go = () => notesVaults();\n',
+      },
+      () => {
+        const found = windowCommands(`${DIR}/entry.ts`);
+        expect(found.unresolved).toEqual([]);
+        expect(found.commands.has("notes_vaults")).toBe(true);
+      },
+    );
+  });
+
+  it("reads the tree anew on every walk", () => {
+    withFixture(
+      {
+        "entry.ts":
+          'import { notesVaults } from "@/lib/ipc/client";\nexport const go = () => notesVaults();\n',
+      },
+      () => {
+        expect(windowCommands(`${DIR}/entry.ts`).commands.has("notes_spaces")).toBe(false);
+        writeFileSync(
+          resolve(ROOT, DIR, "entry.ts"),
+          'import { notesSpaces } from "@/lib/ipc/client";\nexport const go = () => notesSpaces("v");\n',
+        );
+        const again = windowCommands(`${DIR}/entry.ts`).commands;
+        expect(again.has("notes_spaces")).toBe(true);
+        expect(again.has("notes_vaults")).toBe(false);
+      },
+    );
   });
 });

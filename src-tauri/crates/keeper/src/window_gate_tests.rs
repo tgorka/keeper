@@ -95,6 +95,7 @@ fn the_capture_window_keeps_its_own_commands() {
         "notes_open",
         "notes_close",
         "notes_capture_draft",
+        "notes_attach_pick",
     ] {
         assert!(!main_only(name), "{name}");
         assert!(admits("quick-capture", name), "{name}");
@@ -102,6 +103,9 @@ fn the_capture_window_keeps_its_own_commands() {
     }
     // What the note editor reaches beyond the capture flow fails closed there.
     for name in [
+        // A host path the page names, copied into a vault it can read back.
+        "notes_attach_sources",
+        "notes_attachment_paste",
         "reveal_path",
         "notes_export",
         "sync_export_entry",

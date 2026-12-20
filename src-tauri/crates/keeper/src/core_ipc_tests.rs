@@ -859,8 +859,10 @@ mod a2ui {
 /// travels over `keeperd`'s pair, and the per-window rule reads the effect
 /// from `keeperd`'s catalogue there — a real `Headless`, a real socket
 /// pair, the shell's `ShellChannel`. A journey window reads the river and
-/// edits a node; it is refused every `decide`, `secret` and `present`, every
-/// other write, and an operation `keeperd` does not list (fail closed).
+/// edits a node; it is refused every `decide` (`graph.decide`,
+/// `a2ui.action_emit`), `secret` (`wire.settings`), `present`
+/// (`a2ui.surface_upsert`), every other write, and an operation `keeperd`
+/// does not list (fail closed).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod daemon_mode {
     #![allow(clippy::unwrap_used)]
@@ -941,7 +943,9 @@ mod daemon_mode {
             ("files.decide", false),
             ("wire.settings", false),
             ("wire.proposals", false),
+            // A decide of the agent surfaces' module, and a real `present`.
             ("a2ui.action_emit", false),
+            ("a2ui.surface_upsert", false),
             ("graph.annotate", false),
             ("files.ls", false),
             ("graph.no_such_operation", false),
@@ -967,8 +971,22 @@ mod daemon_mode {
         assert_eq!(effect_of("graph.decide"), Some(Effect::Decide));
         assert_eq!(effect_of("wire.settings"), Some(Effect::Secret));
         assert_eq!(effect_of("graph.edit"), Some(Effect::Write));
+        assert_eq!(effect_of("a2ui.action_emit"), Some(Effect::Decide));
+        assert_eq!(effect_of("a2ui.surface_upsert"), Some(Effect::Present));
+        // A refusal over the pair is logged on the pair's channel, not as embedded.
+        assert_eq!(super::super::channel_of(&transport), "shell");
         assert_eq!(effect_of("graph.no_such_operation"), None);
         drop(transport);
         drop(headless.stop().await);
     }
+}
+
+/// A call in process is logged on the embedded channel (the pair's is
+/// `daemon_mode`'s).
+#[test]
+fn an_embedded_transport_logs_as_embedded() {
+    assert_eq!(
+        super::channel_of(&super::Transport::Embedded(embedded())),
+        "embedded"
+    );
 }

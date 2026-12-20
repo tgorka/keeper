@@ -5997,6 +5997,16 @@ export async function notesAttachSources(
 }
 
 /**
+ * Attach files from this computer to a note of `vaultId`: Rust opens the native file dialog and
+ * attaches exactly what the person chose in it — this names no path (journey E02 S4 security
+ * review). One {@link NoteAttachSourceVm} per chosen file, refused ones included, as
+ * {@link notesAttachSources} answers; `null` when the dialog was cancelled.
+ */
+export async function notesAttachPick(vaultId: string): Promise<NoteAttachSourceVm[] | null> {
+  return await invoke<NoteAttachSourceVm[] | null>("notes_attach_pick", { vaultId });
+}
+
+/**
  * Notes these files could be attached to, searched by title and path
  * (Story 45.13, FR-189).
  *

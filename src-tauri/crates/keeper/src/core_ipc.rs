@@ -396,7 +396,7 @@ pub async fn core_call(
     if let Err(refused) = admitted {
         log(
             "core.call",
-            (CHANNEL, hosted(&operation)),
+            (channel_of(&transport), hosted(&operation)),
             &operation,
             Instant::now(),
             Some(&refused),
@@ -422,6 +422,17 @@ async fn call_on(transport: Transport, operation: &str, input: Value) -> Result<
         Transport::Embedded(local) => call(&local, operation, input).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Transport::Pair(channel) => pair::call(&channel, operation, input).await,
+    }
+}
+
+/// The channel a call over `transport` travels, as its `core.call` and
+/// `core.watch` lines name it: `embedded` in process, `shell` over
+/// `keeperd`'s pair.
+fn channel_of(transport: &Transport) -> &'static str {
+    match transport {
+        Transport::Embedded(_) => CHANNEL,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Transport::Pair(_) => pair::CHANNEL,
     }
 }
 
@@ -471,7 +482,7 @@ pub async fn core_watch(
     if let Err(refused) = admitted {
         log(
             "core.watch",
-            (CHANNEL, hosted(&operation)),
+            (channel_of(&transport), hosted(&operation)),
             &operation,
             Instant::now(),
             Some(&refused),
@@ -484,7 +495,7 @@ pub async fn core_watch(
         let refused = superseded();
         log(
             "core.watch",
-            (CHANNEL, hosted(&operation)),
+            (channel_of(&transport), hosted(&operation)),
             &operation,
             Instant::now(),
             Some(&refused),
@@ -724,7 +735,7 @@ mod pair {
     use super::{log, unknown, CoreDescriptionVm, CoreError, CoreOperationVm};
 
     /// The channel's name in the `core.call` line.
-    const CHANNEL: &str = "shell";
+    pub(super) const CHANNEL: &str = "shell";
 
     /// `keeperd`'s catalogue, read once per run (one release, one
     /// catalogue: the attach checked the digest).

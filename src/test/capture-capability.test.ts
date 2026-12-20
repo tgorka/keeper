@@ -245,7 +245,9 @@ describe("the quick-capture capability", () => {
     // link opens through the opener plugin. Either one missing is a control
     // that works in the main window and silently rejects in this one — the same
     // affordance with a different outcome, which is worse than not having it.
-    expect(capability.permissions).toContain("dialog:allow-open");
+    // Attach a File's dialog is Rust's (`notes_attach_pick`), which attaches only what the person
+    // chose: this page names no host path, so it needs no dialog permission of its own.
+    expect(capability.permissions).not.toContain("dialog:allow-open");
     // The opener only for web and mail links: no `tel:`, no path, no reveal (journey E02 S4
     // security review).
     expect(capability.permissions).toContainEqual({
@@ -285,7 +287,6 @@ describe("the quick-capture capability", () => {
     // stated in a comment and enforced nowhere.
     for (const [permission, word] of [
       ["opener:allow-open-url", "opener"],
-      ["dialog:allow-open", "dialog"],
       ["core:window:allow-close", "close"],
       ["core:window:allow-start-dragging", "drag"],
     ] as const) {
