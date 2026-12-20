@@ -3650,3 +3650,169 @@ fn a_refused_surface_keeps_one_refusal_however_often_it_is_written() {
             <= 1
     );
 }
+
+/// A store over a [`Flaky`] replica of `hub`, in `dir`.
+fn over_flaky(
+    dir: &Path,
+    clock: &Arc<ManualClock>,
+    flaky: &Arc<Flaky>,
+) -> (Arc<Store>, SyncularBackend) {
+    composed(
+        dir,
+        clock,
+        SyncLink {
+            source: source("dev-a", flaky.clone()),
+            policy: fixed(false, false),
+        },
+    )
+}
+
+/// One window, written, synced and pulled.
+fn round_over(clock: &ManualClock, flaky: &Flaky, sync: &SyncularBackend) {
+    clock.advance(LIMITS.coalesce_window_ms);
+    sync.flush(clock.now_ms()).expect("flush");
+    flaky.sync_now();
+    sync.pull().expect("pull");
+}
+
+/// Neon round 3, finding 1: a synced v1 surface redefined as a graph one,
+/// refused and rolled back to the server's v1 row; after a restart whose
+/// journal cannot be read, the lower remote row never makes this device
+/// write the refused definition again (unknown is not "nothing refused"),
+/// before or after the journal reads again.
+#[test]
+fn a_cold_start_without_the_journal_never_rewrites_a_refused_redefinition() {
+    let clock = ManualClock::at(T0);
+    let hub = refusing_hub();
+    let flaky = Arc::new(Flaky::over(hub.replica("dev-a")));
+    let dir = tempfile::tempdir().expect("dir");
+    let warnings = Warnings::default();
+    let subscriber = tracing_subscriber::registry().with(warnings.clone());
+    tracing::subscriber::with_default(subscriber, || {
+        let (store, sync) = over_flaky(dir.path(), &clock, &flaky);
+        store
+            .surface_upsert(Caller::Person, upsert("orders"))
+            .expect("create v1");
+        for _ in 0..3 {
+            round_over(&clock, &flaky, &sync);
+        }
+        let mut graph = graph_upsert("orders", None);
+        graph.surface_id = "orders".to_owned();
+        store
+            .surface_upsert(Caller::Person, graph)
+            .expect("redefine as graph");
+        for _ in 0..3 {
+            round_over(&clock, &flaky, &sync);
+        }
+        assert_eq!(hub.refused_writes(), 1);
+        drop((store, sync));
+
+        flaky.journal_fails.store(true, Ordering::SeqCst);
+        let (store, sync) = over_flaky(dir.path(), &clock, &flaky);
+        for _ in 0..5 {
+            round_over(&clock, &flaky, &sync);
+        }
+        assert_eq!(hub.refused_writes(), 1, "nothing rewritten while unknown");
+        flaky.journal_fails.store(false, Ordering::SeqCst);
+        for _ in 0..5 {
+            round_over(&clock, &flaky, &sync);
+        }
+        assert_eq!(hub.refused_writes(), 1, "nothing rewritten once known");
+        let snapshot = store
+            .state_snapshot(Caller::Person, input("orders", None))
+            .expect("orders");
+        assert_eq!(snapshot.catalog_id, GRAPH_CATALOG_ID);
+    });
+    assert_eq!(refusal_lines(warnings.take()).len(), 1);
+}
+
+/// Neon round 3, finding 2: rows a restart's catch-up could not write
+/// (the journal unreadable at open) go once it reads, without a restart;
+/// the outage is warned about once.
+#[test]
+fn a_catch_up_skipped_at_open_runs_once_the_journal_reads() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let flaky = Arc::new(Flaky::over(hub.replica("dev-a")));
+    let dir = tempfile::tempdir().expect("dir");
+    {
+        let (store, _sync) = over_flaky(dir.path(), &clock, &flaky);
+        let mut created = upsert("orders");
+        created.state = Some(object(json!({"title": "one"})));
+        store
+            .surface_upsert(Caller::Person, created)
+            .expect("create");
+        // Closed before its window: the queue is lost, a2ui.db holds it.
+    }
+    assert!(hub.rows("a2ui_surfaces").is_empty());
+    flaky.journal_fails.store(true, Ordering::SeqCst);
+    let warnings = Warnings::default();
+    let subscriber = tracing_subscriber::registry().with(warnings.clone());
+    tracing::subscriber::with_default(subscriber, || {
+        let (_store, sync) = over_flaky(dir.path(), &clock, &flaky);
+        for _ in 0..3 {
+            round_over(&clock, &flaky, &sync);
+        }
+        assert!(
+            hub.rows("a2ui_surfaces").is_empty(),
+            "nothing while unknown"
+        );
+        flaky.journal_fails.store(false, Ordering::SeqCst);
+        for _ in 0..3 {
+            round_over(&clock, &flaky, &sync);
+        }
+    });
+    assert_eq!(by_client(&hub, "a2ui_surfaces", "dev-a"), 1, "caught up");
+    assert_eq!(by_client(&hub, "a2ui_snapshots", "dev-a"), 1);
+    let outage: Vec<String> = warnings
+        .take()
+        .into_iter()
+        .filter(|line| line.contains("cannot be read"))
+        .collect();
+    assert_eq!(outage.len(), 1, "{outage:?}");
+}
+
+/// Neon round 3, finding 4: the live snapshot and deltas of a refused
+/// definition wait here; once its definition is one the server takes,
+/// they go with it.
+#[test]
+fn a_refused_definitions_state_waits_for_an_accepted_definition() {
+    let clock = ManualClock::at(T0);
+    let hub = refusing_hub();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    let mut created = graph_upsert("finder_help", None);
+    created.state = Some(object(json!({"n": 0})));
+    a.store
+        .surface_upsert(Caller::Person, created)
+        .expect("create");
+    settle(&clock, &[&a]);
+    assert_eq!(hub.refused_writes(), 1);
+    for i in 1..4 {
+        a.store
+            .state_patch(
+                Caller::Person,
+                patch("finder_help", None, "/state/n", json!(i)),
+            )
+            .expect("patch");
+        settle(&clock, &[&a]);
+    }
+    assert_eq!(by_client(&hub, "a2ui_snapshots", "dev-a"), 0);
+    assert_eq!(by_client(&hub, "a2ui_deltas", "dev-a"), 0);
+    assert_eq!(
+        hub.refused_writes(),
+        1,
+        "no state row was sent to be refused"
+    );
+
+    let mut v1 = upsert("finder_help");
+    v1.state = None;
+    a.store
+        .surface_upsert(Caller::Person, v1)
+        .expect("redefine as v1");
+    settle(&clock, &[&a]);
+    assert_eq!(by_client(&hub, "a2ui_surfaces", "dev-a"), 1);
+    assert!(
+        by_client(&hub, "a2ui_snapshots", "dev-a") + by_client(&hub, "a2ui_deltas", "dev-a") > 0,
+        "the held state went with the accepted definition"
+    );
+}

@@ -213,7 +213,20 @@ struct State {
     /// The definitions the server refused while its refusal stands, as
     /// `(surface_id, epoch, definition_rev)`: never written again until
     /// the surface's definition changes, so a refusal is no upload loop.
-    refused_definitions: BTreeSet<Refused>,
+    /// `None` until the outcome journal has been read once: unknown is
+    /// never read as "nothing refused" (Neon round 3, finding 1).
+    refused_definitions: Option<BTreeSet<Refused>>,
+    /// The surfaces a catch-up skipped because the journal could not be
+    /// read: caught up by the first pull that reads it (Neon round 3,
+    /// finding 2).
+    catch_up_pending: BTreeSet<String>,
+    /// Whether this outage of the journal was warned about already.
+    journal_outage_warned: bool,
+}
+
+/// Whether `row`'s definition is known refused; unknown is not.
+fn known_refused(refused: Option<&BTreeSet<Refused>>, row: &SurfaceRow) -> bool {
+    refused.is_some_and(|refused| is_refused(refused, row))
 }
 
 /// A refused definition: its surface, epoch and definition revision.
@@ -750,6 +763,13 @@ impl SyncularBackend {
                                 let values = self.surface_values(row, now);
                                 let row_id = self.surface_row_id(id);
                                 Self::put(state, now, id, Table::Surfaces, row_id, values);
+                                // A refused definition replaced: the state
+                                // held back while it stood goes with it.
+                                if before.as_ref().is_some_and(|before| {
+                                    known_refused(state.refused_definitions.as_ref(), before)
+                                }) {
+                                    revive.push(id.to_owned());
+                                }
                             } else if row.definition.is_some() && !state.replicated.contains(id) {
                                 // Held here before the policy let it go.
                                 revive.push(id.to_owned());
@@ -791,6 +811,11 @@ impl SyncularBackend {
                     if origin == Origin::Arrival || !replicable(&row, policy) {
                         continue;
                     }
+                    // A refused definition's state waits for a definition
+                    // the server takes (Neon round 3, finding 4).
+                    if known_refused(state.refused_definitions.as_ref(), &row) {
+                        continue;
+                    }
                     match snapshot {
                         Some(SnapshotRow { bytes, .. }) if too_large(bytes) => {
                             tracing::warn!(
@@ -817,6 +842,9 @@ impl SyncularBackend {
                         continue;
                     };
                     if origin == Origin::Arrival || !replicable(&row, policy) {
+                        continue;
+                    }
+                    if known_refused(state.refused_definitions.as_ref(), &row) {
                         continue;
                     }
                     if too_large(bytes) {
@@ -1100,8 +1128,18 @@ impl SyncularBackend {
         let now = self.inner.clock.now_ms();
         let mut state = self.state()?;
         let state = &mut *state;
-        if let Some(refused) = &refused {
-            state.refused_definitions.clone_from(refused);
+        match &refused {
+            Some(refused) => {
+                state.refused_definitions = Some(refused.clone());
+                state.journal_outage_warned = false;
+            }
+            None if !state.journal_outage_warned => {
+                state.journal_outage_warned = true;
+                tracing::warn!(
+                    "a2ui: the replica's refusals cannot be read; surfaces catch up once they can"
+                );
+            }
+            None => {}
         }
         for (surface, origins) in stored {
             let row = &surface.row;
@@ -1134,8 +1172,10 @@ impl SyncularBackend {
             // and deltas go again until the definition changes (Neon
             // re-check, findings 1 and 4).
             let Some(refused) = &refused else {
+                state.catch_up_pending.insert(id.to_owned());
                 continue;
             };
+            state.catch_up_pending.remove(id);
             if is_refused(refused, row) {
                 continue;
             }
@@ -1525,6 +1565,7 @@ impl SyncularBackend {
     /// [`PortError::Storage`]: the replica could not be read.
     pub fn pull(&self) -> Result<(), PortError> {
         self.log_refusals();
+        self.retry_catch_up()?;
         let callback = match self.inner.callback.lock() {
             Ok(callback) => callback.clone(),
             Err(_) => {
@@ -1572,8 +1613,17 @@ impl SyncularBackend {
                         if remote < definition_key(&local)
                             && replicable(&local, policy)
                             && !state.adopted.contains(&held.surface_id)
-                            && !is_refused(&state.refused_definitions, &local)
                         {
+                            let Some(refused) = &state.refused_definitions else {
+                                // Unknown whether ours was refused: neither
+                                // written again nor settled; the next pull
+                                // that reads the journal decides.
+                                continue;
+                            };
+                            if is_refused(refused, &local) {
+                                state.settled.insert(held.key);
+                                continue;
+                            }
                             let values = self.surface_values(&local, now);
                             let row_id = self.surface_row_id(&local.surface_id);
                             Self::put(
@@ -1656,6 +1706,35 @@ impl SyncularBackend {
         Ok(())
     }
 
+    /// Catch up the surfaces a catch-up skipped while the journal could
+    /// not be read, once it can (Neon round 3, finding 2).
+    fn retry_catch_up(&self) -> Result<(), PortError> {
+        let pending: Vec<String> = {
+            let state = self.state()?;
+            if state.refused_definitions.is_none() || state.catch_up_pending.is_empty() {
+                return Ok(());
+            }
+            state.catch_up_pending.iter().cloned().collect()
+        };
+        let mut stored = Vec::with_capacity(pending.len());
+        for surface_id in &pending {
+            if let Some(surface) = self.inner.local.surface(surface_id)? {
+                let origins = self.inner.local.origins(surface_id)?;
+                stored.push((surface, origins));
+            }
+        }
+        {
+            let mut state = self.state()?;
+            for surface_id in &pending {
+                state.catch_up_pending.remove(surface_id);
+            }
+        }
+        if !stored.is_empty() {
+            self.catch_up(&stored, None)?;
+        }
+        Ok(())
+    }
+
     /// The standing refusals of commits this device wrote to
     /// `a2ui_surfaces`, as the replica's outcome journal keeps them; `None`
     /// when it cannot be read, which a caller never reads as "none": it
@@ -1701,7 +1780,8 @@ impl SyncularBackend {
         let Ok(mut state) = self.state() else {
             return;
         };
-        state.refused_definitions = refused_definitions(&refused);
+        state.refused_definitions = Some(refused_definitions(&refused));
+        state.journal_outage_warned = false;
         let mut logged = match state.refusals_logged.take() {
             Some(logged) => logged,
             None => match self.inner.local.logged_refusals() {

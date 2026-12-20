@@ -53,14 +53,14 @@ describe("readWireReach (Neon re-check, finding 3)", () => {
     wireReachChanged();
     const after = readWireReach();
     expect(wireSettingsGet).toHaveBeenCalledTimes(2);
-    pending.resolves[1]?.({ domains: [] });
-    await expect(after).resolves.toEqual([]);
+    // The old read settles first, while the new one is pending: it must not clear the new one's
+    // slot, so a read now joins the new one.
     pending.resolves[0]?.({ domains: listed });
     await expect(before).resolves.toEqual(listed);
-    // The old read settling late does not clear the new one's slot wrongly.
-    const next = readWireReach();
-    expect(wireSettingsGet).toHaveBeenCalledTimes(3);
-    pending.resolves[2]?.({ domains: listed });
-    await next;
+    const joined = readWireReach();
+    expect(wireSettingsGet).toHaveBeenCalledTimes(2);
+    pending.resolves[1]?.({ domains: [] });
+    await expect(after).resolves.toEqual([]);
+    await expect(joined).resolves.toEqual([]);
   });
 });
