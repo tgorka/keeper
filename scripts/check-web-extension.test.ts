@@ -283,6 +283,37 @@ describe("check:web-extension", () => {
     ]);
   });
 
+  it("never reads data-src or data-href as src or href", () => {
+    expect(
+      htmlProblems(
+        "index.html",
+        '<script type="module" data-src="./assets/a.js" src="https://x.example/a.js"></script>',
+      ),
+    ).toEqual(["index.html loads a script that is not relative: https://x.example/a.js"]);
+    expect(htmlProblems("index.html", '<script data-src="./assets/a.js"></script>')).toEqual([
+      "index.html has an inline script",
+    ]);
+    expect(
+      htmlProblems(
+        "index.html",
+        '<link rel="stylesheet" data-href="./assets/a.css" href="https://evil.example/a.css">',
+      ),
+    ).toEqual(["index.html links something that is not relative: https://evil.example/a.css"]);
+  });
+
+  it("reports a content_security_policy that is not an object instead of throwing", () => {
+    for (const policy of ["script-src 'self'; object-src 'none'", ["script-src 'self'"], null]) {
+      const problems = checkWebExtension(
+        built((m) => ({ ...m, content_security_policy: policy })),
+        ROOT,
+      );
+      expect(problems).toContain(
+        "the manifest's content_security_policy is not an object (MV3 keys it by page)",
+      );
+      expect(problems).toContain("the manifest sets no content_security_policy.extension_pages");
+    }
+  });
+
   it("fails on a built script that names an agent surface", () => {
     const problems = checkWebExtension(
       built(undefined, { "assets/chunk.js": 'call("a2ui.state_watch")' }),

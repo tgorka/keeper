@@ -6,6 +6,12 @@
  * `coreClient()` — never a shell command, a platform port or an agent surface. None does on this
  * base; the river view (J2.2) is the first, and binds itself here when it lands.
  *
+ * A web view that follows a stream must handle `watch.started`'s rejection
+ * (`coreClient().watch(…).started.catch(…)`): over the native port a refusal the page decides
+ * itself arrives there, not at `onEnd` — the 65th open watch (`RESOURCE_EXHAUSTED`
+ * `too_many_watches`) and any `a2ui.*` operation (`REFUSED` `surfaces_refused`). A refusal keeper
+ * sends (an unknown operation, a shut door) arrives as the stream's `end`, at `onEnd`.
+ *
  * `src/web/views.test.ts` fails on a `web: true` view of the committed registry that this table
  * does not bind, and on a binding no `web: true` view names.
  */

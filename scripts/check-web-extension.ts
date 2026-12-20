@@ -138,11 +138,16 @@ export function cspProblems(policy: unknown): string[] {
   return problems;
 }
 
-/** The value of `attribute` in an element's attribute text, trimmed; `null` when absent. */
+/**
+ * The value of `attribute` in an element's attribute text, trimmed; `null` when absent. The name is
+ * anchored at the start or after whitespace, so `data-src` or `data-href` never stands in for
+ * `src` or `href`.
+ */
 function attributeOf(attributes: string, attribute: string): string | null {
-  const found = new RegExp(`\\b${attribute}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i").exec(
-    attributes,
-  );
+  const found = new RegExp(
+    `(?:^|\\s)${attribute}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`,
+    "i",
+  ).exec(attributes);
   return found === null ? null : (found[1] ?? found[2] ?? found[3] ?? "").trim();
 }
 
@@ -185,7 +190,12 @@ export function checkWebExtension(dir: string, root: string): string[] {
   if (manifest.manifest_version !== 3) {
     problems.push("the manifest is not Manifest V3");
   }
-  const csp = manifest.content_security_policy as Record<string, unknown> | undefined;
+  const rawCsp = manifest.content_security_policy;
+  const cspIsObject = typeof rawCsp === "object" && rawCsp !== null && !Array.isArray(rawCsp);
+  if (rawCsp !== undefined && !cspIsObject) {
+    problems.push("the manifest's content_security_policy is not an object (MV3 keys it by page)");
+  }
+  const csp = cspIsObject ? (rawCsp as Record<string, unknown>) : undefined;
   problems.push(...cspProblems(csp?.extension_pages));
   for (const field of OPENINGS) {
     if (field in manifest) {

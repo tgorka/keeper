@@ -238,6 +238,7 @@ describe("the native-port transport: calls", () => {
   it("asks describe with full detail and reads its snake_case answer", async () => {
     const { transport, port } = setup();
     const answer = transport.describe();
+    port(0).send(HELLO);
     const frame = port(0).last();
     expect(frame).toMatchObject({ type: "describe", detail: "full" });
     port(0).send({
@@ -429,21 +430,35 @@ describe("the native-port transport: reconnect", () => {
     expect(delays).toEqual([250, 500, 1000, 2000, 4000, 8000, 10_000, 10_000]);
   });
 
-  it("resets the backoff on a port's first successful reply", async () => {
+  it("keeps climbing for a host that says hello, answers once, then dies", async () => {
     const { transport, port, timers } = setup();
     void transport.call("app.version", {}).catch(() => {});
-    for (let i = 0; i < 4; i += 1) {
+    const delays: number[] = [];
+    for (let i = 0; i < 8; i += 1) {
+      port(i).send(HELLO);
+      const answer = transport.call("app.version", {});
+      port(i).send({ type: "reply", call_id: port(i).last().call_id, output: { version: "1" } });
+      await expect(answer).resolves.toEqual({ version: "1" });
       port(i).drop();
-      timers.fire();
+      // The stability window was cleared with the port; only the reconnect waits.
+      expect(timers.pending()).toBe(1);
+      delays.push(timers.fire());
     }
-    port(4).send(HELLO);
-    const answer = transport.call("app.version", {});
-    port(4).send({ type: "reply", call_id: port(4).last().call_id, output: { version: "1" } });
-    await expect(answer).resolves.toEqual({ version: "1" });
-    // The stability window is no longer waiting either.
-    expect(timers.pending()).toBe(0);
-    port(4).drop();
+    expect(delays).toEqual([250, 500, 1000, 2000, 4000, 8000, 10_000, 10_000]);
+  });
+
+  it("treats an answer before keeper's hello as a broken host", async () => {
+    const { transport, port, timers } = setup();
+    const pending = transport.call("app.version", {});
+    port(0).send({ type: "reply", call_id: port(0).last().call_id, output: { version: "1" } });
+    await expect(pending).rejects.toMatchObject({ reason: "disconnected" });
+    expect(port(0).disconnected).toBe(true);
+    expect(transport.state().status).toBe("reconnecting");
     expect(timers.fire()).toBe(250);
+    port(1).send(HELLO);
+    const answer = transport.call("app.version", {});
+    port(1).send({ type: "reply", call_id: port(1).last().call_id, output: { version: "2" } });
+    await expect(answer).resolves.toEqual({ version: "2" });
   });
 
   it("resets the backoff once a port has stayed up for the stability window", () => {

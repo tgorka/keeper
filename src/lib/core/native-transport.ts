@@ -15,8 +15,9 @@
  * - **Disconnects.** A call in flight rejects `UNAVAILABLE` (`disconnected`, retryable). A `close`
  *   from the host (`not_running`, …) is remembered for the state line, then treated as a
  *   disconnect. The port is opened again after 250 ms, doubling to at most 10 s, without limit: the
- *   page waits for keeper. The backoff resets on a port's first successful reply, or once it has
- *   stayed up {@link STABLE_MS}; a second `hello` on one port is a broken host, treated as a
+ *   page waits for keeper. The backoff resets only once a port has stayed up {@link STABLE_MS}
+ *   (a host that answers once and dies is retried ever more slowly); a second `hello` on one
+ *   port, or a `reply`, `event` or `end` before its `hello`, is a broken host, treated as a
  *   disconnect. A call made while no port is open rejects the same way.
  * - **Watches across a disconnect** (KD/AD-9: resume by re-subscribing). An open watch keeps its
  *   local id and its handler; after the next `hello` it is sent again under a new `call_id`, and
@@ -44,9 +45,9 @@ export const FIRST_DELAY_MS = 250;
 /** The longest wait between two reconnects. */
 export const MAX_DELAY_MS = 10_000;
 /**
- * A port that stays up this long has proved itself: the backoff resets, as it does on the port's
- * first successful reply. A `hello` alone does not reset it, so a host that greets and dies is
- * retried ever more slowly, not every 250 ms.
+ * A port that stays up this long has proved itself: the backoff resets. Neither a `hello` nor a
+ * reply resets it, so a host that greets, answers once and dies is retried ever more slowly, not
+ * every 250 ms.
  */
 export const STABLE_MS = 30_000;
 /** The most streams the page follows at once: the wire's in-flight limit. */
@@ -271,15 +272,6 @@ export function createNativePortTransport(
     }
   };
 
-  /** The port proved itself: the next reconnect waits the shortest time again. */
-  const settled = () => {
-    attempt = 0;
-    if (stable !== null) {
-      timers.clearTimeout(stable);
-      stable = null;
-    }
-  };
-
   const schedule = () => {
     const delay = Math.min(FIRST_DELAY_MS * 2 ** attempt, MAX_DELAY_MS);
     attempt += 1;
@@ -341,6 +333,11 @@ export function createNativePortTransport(
       lost(from, null);
       return;
     }
+    if (!greeted && (frame.type === "reply" || frame.type === "event" || frame.type === "end")) {
+      // keeper's `hello` comes first on every connection: an answer before it is a broken host.
+      lost(from, null);
+      return;
+    }
     switch (frame.type) {
       case "hello": {
         if (greeted) {
@@ -379,7 +376,6 @@ export function createNativePortTransport(
         if (frame.error !== undefined && frame.error !== null) {
           call.reject(coreError(frame.error));
         } else {
-          settled();
           call.resolve(call.map(frame.output ?? null));
         }
         return;
