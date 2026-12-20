@@ -47,10 +47,23 @@ export function linkOf(search: string): string | null {
   return link === null || link === "" ? null : link;
 }
 
-/** The document title for a focus titled `title`. */
+/** The most characters of a node's title a window's title keeps (Rust's `TITLE_MAX`). */
+export const TITLE_MAX = 120;
+
+/**
+ * The document title for a focus titled `title`, as `journey_window::window_title` makes the
+ * window's: control characters and byte-order marks removed, trimmed, at most {@link TITLE_MAX}
+ * characters, `keeper · <title>`; `keeper` when nothing is left.
+ */
 export function journeyTitle(title: string): string {
-  const clean = title.trim();
-  return clean === "" ? "keeper" : `keeper · ${clean}`;
+  let clean = "";
+  for (const char of title) {
+    const point = char.codePointAt(0) ?? 0;
+    const control = point < 0x20 || (point >= 0x7f && point <= 0x9f) || point === 0xfeff;
+    if (!control) clean += char;
+  }
+  const capped = Array.from(clean.trim()).slice(0, TITLE_MAX).join("").trimEnd();
+  return capped === "" ? "keeper" : `keeper · ${capped}`;
 }
 
 /** Resolve `link` as the person: the journey view's node focus, else `null`. */

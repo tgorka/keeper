@@ -301,7 +301,7 @@ pub(crate) fn is_core_window(label: &str) -> bool {
 }
 
 /// The refusal of a window that does not reach what it asked for.
-fn window_refused() -> CoreError {
+pub(crate) fn window_refused() -> CoreError {
     CoreError::from(&OpError::new(
         ErrorCode::Refused,
         "core_window_refused",
@@ -341,6 +341,13 @@ pub async fn core_call(
         return Err(refused);
     }
     let local = ready(&operation).await?;
+    // Which operations a window other than `main` dispatches is `window_gate`'s rule, by the
+    // listed operation's effect; this door decides nothing by an operation's name.
+    let listed = spec(&local, &operation);
+    if let Err(refused) = crate::window_gate::admit_spec(webview.label(), listed) {
+        log("core.call", &operation, Instant::now(), Some(&refused));
+        return Err(refused);
+    }
     call(&local, &operation, input).await
 }
 
@@ -364,6 +371,11 @@ pub async fn core_watch(
     // whichever start reaches the registry first.
     WATCHES.enter(&label, &document);
     let local = ready(&operation).await?;
+    let listed = spec(&local, &operation);
+    if let Err(refused) = crate::window_gate::admit_spec(&label, listed) {
+        log("core.watch", &operation, Instant::now(), Some(&refused));
+        return Err(refused);
+    }
     // A page replaced (or a window closed) while this call waited opens no
     // stream at all.
     if !WATCHES.is_current(&label, &document) {

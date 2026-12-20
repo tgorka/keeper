@@ -233,7 +233,10 @@ function buildSvg(from: Element): SVGElement | null {
       continue;
     }
     if (KEPT_SVG_ATTRS.has(name)) {
-      element.setAttribute(name, attribute.value);
+      const value = safeSvgValue(attribute.value);
+      if (value !== null) {
+        element.setAttribute(name, value);
+      }
     }
   }
   for (const child of Array.from(from.childNodes)) {
@@ -285,26 +288,118 @@ const KEPT_ATTRIBUTES: Record<string, readonly string[]> = {
  */
 export function safeCss(text: string): string {
   return (
-    text
+    plainCss(text)
       // `@import "x";` and `@import url(x);` alike — the whole statement, to the
-      // semicolon or the block that follows it.
-      .replace(/@import[^;{]*(;|(?=\{))/gi, "")
+      // semicolon, the block that follows it, or the end of the sheet.
+      .replace(/@import[^;{]*(;|(?=\{)|$)/gi, "")
+      // Any `@import` that survived that (it cannot import anything renamed).
+      .replace(/@import/gi, "@blocked-import")
       // Anything that would be fetched. `data:` survives; nothing else does.
       .replace(/url\(\s*(['"]?)([^)]*?)\1\s*\)/gi, (whole, _quote, target: string) =>
         /^data:/i.test(target.trim()) ? whole : 'url("data:,")',
       )
+      // A `url(` the pattern above did not close (one left open at the end of
+      // the sheet is still fetched) is renamed, so its declaration is invalid.
+      .replace(/url\((?!\s*['"]?data:)/gi, "blocked-url(")
+      // The functions that fetch a bare string, not only a `url()`:
+      // `image-set("x.png" 1x)`, `image("x.png")`, `cross-fade`, `src()`.
+      .replace(
+        /(^|[^\w-])((?:-webkit-)?image-set|image|cross-fade|element|src)(\s*\()/gi,
+        (_whole, before: string, name: string, open: string) => `${before}blocked-${name}${open}`,
+      )
   );
+}
+
+/**
+ * `text` as the CSS tokenizer reads it, so the filters above see what the
+ * browser will: comments removed (`u/**\/rl(` is not a call, but removing it
+ * makes one, which the filters then catch), escapes decoded (`u\72 l(` is
+ * `url(`, `@\69 mport` is `@import`), and every backslash left over dropped
+ * so nothing can be escaped back in after the filters ran.
+ */
+function plainCss(text: string): string {
+  return text
+    .replace(/\/\*[\s\S]*?(\*\/|$)/g, "")
+    .replace(/\\(\r\n|[\n\r\f])/g, "")
+    .replace(/\\([0-9a-fA-F]{1,6})(\r\n|[ \t\n\r\f])?/g, (_whole, hex: string) => {
+      const point = Number.parseInt(hex, 16);
+      const valid = point > 0 && point <= 0x10ffff && (point < 0xd800 || point > 0xdfff);
+      return valid ? String.fromCodePoint(point) : "\uFFFD";
+    })
+    .replace(/\\([\s\S])/g, "$1")
+    .replace(/\\/g, "");
+}
+
+/**
+ * An SVG presentation attribute's value, or `null` when it would fetch: a
+ * `url(...)` is kept only as a reference into this document (`url(#grad)`,
+ * which is how a gradient fills a shape); any other `url(`, `image-set(` or
+ * escape is dropped with the attribute.
+ */
+function safeSvgValue(value: string): string | null {
+  const plain = plainCss(value);
+  if (plain !== value && /[\\]/.test(value)) {
+    return null;
+  }
+  const calls = plain.match(/[\w-]+\s*\(/g) ?? [];
+  for (const call of calls) {
+    const name = call.replace(/\s*\($/, "").toLowerCase();
+    if (name === "url") {
+      continue;
+    }
+    if (/image|cross-fade|element|src/.test(name)) {
+      return null;
+    }
+  }
+  const urls = plain.match(/url\(([^)]*)\)?/gi) ?? [];
+  for (const url of urls) {
+    if (!/^url\(\s*(['"]?)#[\w.:-]+\1\s*\)$/i.test(url)) {
+      return null;
+    }
+  }
+  return value;
 }
 
 /** A URL this app is willing to put in front of a reader as a link. Never a
  *  request: an anchor is not followed until somebody clicks it, and the app's
  *  own link handling decides what happens then. */
 function safeHref(value: string): string | null {
-  const trimmed = value.trim();
-  if (/^(javascript|data|vbscript):/i.test(trimmed)) {
-    return null;
+  const href = urlParserForm(value);
+  const scheme = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(href)?.[1]?.toLowerCase();
+  return scheme !== undefined && LINK_SCHEMES.has(scheme) ? href : null;
+}
+
+/**
+ * The schemes a link keeps: the web, mail and keeper's own links. Anything
+ * else — `javascript:`, `data:`, `vbscript:`, `file:`, a relative path that
+ * would navigate keeper's own window — loses its `href` and keeps its text.
+ */
+const LINK_SCHEMES: ReadonlySet<string> = new Set(["http", "https", "mailto", "keeper"]);
+
+/**
+ * `value` as the URL parser reads it: every ASCII tab and newline removed
+ * wherever it is (`java&#x0a;script:` is `javascript:`), and leading and
+ * trailing C0 controls and spaces trimmed (`&#x01;javascript:` too). A
+ * control left inside the scheme makes it no scheme at all, so it is refused.
+ */
+function urlParserForm(value: string): string {
+  let out = "";
+  for (const char of value) {
+    if (char !== "\t" && char !== "\n" && char !== "\r") {
+      out += char;
+    }
   }
-  return trimmed === "" ? null : trimmed;
+  const isC0OrSpace = (char: string | undefined) =>
+    char !== undefined && (char.codePointAt(0) ?? 0x21) <= 0x20;
+  let start = 0;
+  let end = out.length;
+  while (start < end && isC0OrSpace(out[start])) {
+    start += 1;
+  }
+  while (end > start && isC0OrSpace(out[end - 1])) {
+    end -= 1;
+  }
+  return out.slice(start, end);
 }
 
 /**

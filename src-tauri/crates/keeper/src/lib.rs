@@ -221,6 +221,9 @@ mod link_ipc;
 // A node of the river map in its own keeper window (journey E02 S4, RJ/AD-8):
 // its label, its admission to the Core API and `journey_open_window`.
 mod journey_window;
+// Which window may invoke which of keeper's commands (journey E02 S4): one
+// check in front of the one handler registration.
+mod window_gate;
 // The ports keeper-core's adapter reads through (story 123.8): beside the
 // socket that serves it.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -997,7 +1000,9 @@ pub fn run() {
     // second registration is ever added back.
     macro_rules! keeper_with_commands {
         ($builder:expr $(, $extra:path)* $(,)?) => {
-            $builder.invoke_handler(tauri::generate_handler![
+            // Every invoke passes `window_gate` first: a window that may not
+            // invoke a command is refused before it runs (journey E02 S4).
+            $builder.invoke_handler(window_gate::gated(tauri::generate_handler![
                 $($extra,)*
                 ipc::app_ping,
                 ipc::build_commit,
@@ -1604,7 +1609,7 @@ pub fn run() {
                 notes_ipc::notes_subscribe_changes,
                 notes_ipc::notes_unsubscribe_changes,
                 notes_ipc::notes_subscribe_index,
-            ])
+            ]))
         };
     }
 

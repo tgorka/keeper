@@ -4,8 +4,10 @@
  * `journey_window.rs` names three things other files must spell the same way — the pattern of
  * `voice-capability.test.ts`:
  *
- * - the **label prefix**, which `capabilities/journey.json` scopes its grant to (a window whose
- *   label matches no capability renders and can invoke nothing), granting `core:default` alone;
+ * - the **label prefix**, which `capabilities/journey.json` scopes its plugin grants to (a window
+ *   whose label matches no capability renders and can invoke nothing): `core:default` and
+ *   `opener:default`. That file does not scope keeper's own commands (there is no app manifest):
+ *   `window_gate.rs` does, by label, and its Rust tests enumerate them;
  * - the **document**, which Vite must build as an entry and Rust must load;
  * - the **commands**, registered in `lib.rs` and invoked by `client.ts`.
  *
@@ -47,10 +49,10 @@ const document = /pub\(crate\) const JOURNEY_DOCUMENT: &str = "([^"]+)";/.exec(
 )?.[1];
 
 describe("the detached journey window", () => {
-  it("is scoped by its label prefix to core:default and nothing else", () => {
+  it("is scoped by its label prefix to the invoke path and the opener, no other plugin", () => {
     expect(prefix).toBe("journey-");
     expect(capability.windows).toEqual([`${prefix}*`]);
-    expect(capability.permissions).toEqual(["core:default"]);
+    expect(capability.permissions).toEqual(["core:default", "opener:default"]);
     expect(capability.platforms).toEqual(["macOS", "windows", "linux"]);
   });
 
@@ -82,6 +84,16 @@ describe("the detached journey window", () => {
     expect(FILES_READONLY_RS).toMatch(
       /pub async fn files_readonly_text\([^)]*\) -> Result<[^{]*\{\s*crate::core_ipc::admit\(webview\.label\(\)\)\?;/,
     );
+    expect(FILES_READONLY_RS).toMatch(
+      /pub async fn files_readonly_get\([^)]*\) -> Result<[^{]*\{\s*if !crate::core_ipc::is_core_window\(webview\.label\(\)\)/,
+    );
+    // Every Core API dispatch from a window other than `main` passes the per-operation check.
+    expect(CORE_IPC_RS.match(/crate::window_gate::admit_spec\(/g)).toHaveLength(2);
+  });
+
+  it("passes every invoke through the window gate before its command runs", () => {
+    expect(LIB_RS.match(/\.invoke_handler\(/g)).toHaveLength(1);
+    expect(LIB_RS).toContain(".invoke_handler(window_gate::gated(tauri::generate_handler![");
   });
 
   it("has its commands registered and invoked under one spelling", () => {

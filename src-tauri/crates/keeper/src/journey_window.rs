@@ -161,6 +161,26 @@ pub(crate) fn placement(domain: &str, node: &str) -> (String, String) {
     (journey_label(&node_link), url)
 }
 
+/// Whether a journey window may navigate to `url` (security review H1): only
+/// to its own document, `journey.html`, at the app's own origin —
+/// `tauri://localhost` (macOS, Linux), `http(s)://tauri.localhost` (Windows,
+/// Android) or the dev server's origin (`dev`). A link a page holds, a PDF's
+/// link annotation or a refresh can never take the window anywhere else.
+#[must_use]
+pub(crate) fn navigation_allowed(url: &url::Url, dev: Option<&url::Url>) -> bool {
+    if url.path() != format!("/{JOURNEY_DOCUMENT}") {
+        return false;
+    }
+    match url.scheme() {
+        "tauri" => url.host_str() == Some("localhost"),
+        "http" | "https" => {
+            url.host_str() == Some("tauri.localhost")
+                || dev.is_some_and(|dev| dev.origin() == url.origin())
+        }
+        _ => false,
+    }
+}
+
 /// The windows a journey window is found in or built among: the app's, or a
 /// test's record.
 pub(crate) trait Windows {
@@ -235,7 +255,15 @@ impl Windows for AppWindows<'_> {
     }
 
     fn build(&self, label: &str, url: &str, title: &str) -> Result<Self::Window, String> {
+        let dev = self.0.config().build.dev_url.clone();
         tauri::WebviewWindowBuilder::new(self.0, label, tauri::WebviewUrl::App(url.into()))
+            .on_navigation(move |to| {
+                let allowed = navigation_allowed(to, dev.as_ref());
+                if !allowed {
+                    tracing::warn!("journey: a navigation away from the window's document refused");
+                }
+                allowed
+            })
             .title(title)
             .inner_size(WINDOW_SIZE.0, WINDOW_SIZE.1)
             .min_inner_size(WINDOW_MIN_SIZE.0, WINDOW_MIN_SIZE.1)

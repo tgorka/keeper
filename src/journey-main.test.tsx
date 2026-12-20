@@ -67,6 +67,10 @@ describe("the journey window's entry", () => {
     expect(linkOf("")).toBeNull();
     expect(journeyTitle("Journal")).toBe("keeper · Journal");
     expect(journeyTitle("  ")).toBe("keeper");
+    // As Rust's `window_title`: controls and byte-order marks gone, at most 120 characters.
+    expect(journeyTitle("Jour\u0000nal\u001b\u0085\ufeff")).toBe("keeper · Journal");
+    expect(journeyTitle("\u0007 \t")).toBe("keeper");
+    expect(journeyTitle("é".repeat(500))).toBe(`keeper · ${"é".repeat(120)}`);
   });
 
   it("resolves ?link= through link.resolve and shows the breadcrumb from the root to Journal", async () => {

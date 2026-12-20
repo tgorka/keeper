@@ -556,6 +556,26 @@
   flex-direction: column;
   min-height: 12rem;
   overflow: auto;
+  /* The file's own CSS stays inside this box (security review M5): layout and paint containment
+     make it the containing block of anything `position: fixed`, so nothing a file styles can cover
+     the breadcrumb, the close button or Back to river. */
+  contain: layout paint;
+  isolation: isolate;
+}
+
+.journey-viewer-link {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+
+.journey-viewer-url {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  overflow-wrap: anywhere;
 }
 
 .journey-viewer-note {

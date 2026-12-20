@@ -7,11 +7,12 @@
  */
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DOCUMENT_PDF_TESTID } from "@/components/viewers/document-viewer";
 import { HTML_PANE_TESTID } from "@/components/viewers/raw-rendered-view";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { GraphRiverNodeVm, GraphRiverOutput, ViewNode } from "@/lib/core/gen/operations";
 import { filesReadonlyGet, filesReadonlyText } from "@/lib/ipc/client";
-import { UNKNOWN_VIEWER_TESTID } from "@/lib/viewers";
+import { readOnlyFileUrl, UNKNOWN_VIEWER_TESTID } from "@/lib/viewers";
 import {
   leafEntryId,
   RIVER_DOMAIN,
@@ -108,13 +109,42 @@ afterEach(() => {
 });
 
 describe("which viewer (E02-REQ-33)", () => {
-  it("names the file by its title, else its locator's format", () => {
+  it("names the file by its locator's format first, else its title's extension", () => {
     expect(leafFileName("Harbor walk", "markdown")).toBe("Harbor walk.md");
     expect(leafFileName("Winter light", "html")).toBe("Winter light.html");
     expect(leafFileName("Pilot station", "pdf")).toBe("Pilot station.pdf");
     expect(leafFileName("Jetty repairs", "toml")).toBe("Jetty repairs.toml");
     expect(leafFileName("Notes", "csv-ish")).toBe("Notes.txt");
-    expect(leafFileName("config.yaml", "markdown")).toBe("config.yaml");
+    // The drive's format wins over a person's title (security review L8).
+    expect(leafFileName("config.yaml", "markdown")).toBe("config.yaml.md");
+    expect(leafFileName("page.html", "html")).toBe("page.html");
+    expect(leafFileName("evil.html", "markdown")).toBe("evil.html.md");
+    expect(leafFileName("config.yaml", null)).toBe("config.yaml");
+  });
+
+  it("brings nothing to the device for a format it cannot show", async () => {
+    const client = {
+      async call(operation: string, input: unknown) {
+        if (operation !== "graph.view_node") throw new Error(operation);
+        const answer = riverViewNode({ ...(input as ViewNode), node: "f-2026-0" });
+        return { ...answer, locator: { ...answer.locator, entry_id: "e-zip", format: null } };
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(client as unknown as CoreClient);
+    render(
+      <LeafViewer
+        domain={RIVER_DOMAIN}
+        node={{ ...rowNode("f-2026-0"), title: "archive.zip" }}
+        path={year().path}
+        onClose={() => {}}
+        onJump={() => {}}
+      />,
+    );
+    expect(await screen.findByTestId(UNKNOWN_VIEWER_TESTID)).toBeInTheDocument();
+    expect(filesReadonlyGet).not.toHaveBeenCalled();
+    expect(filesReadonlyText).not.toHaveBeenCalled();
   });
 
   it("renders Markdown in the read-only raw/rendered viewer, with the breadcrumb to the row", async () => {
@@ -150,6 +180,14 @@ describe("which viewer (E02-REQ-33)", () => {
     open("f-2026-2");
     const viewer = await screen.findByTestId("document-viewer");
     expect(viewer.dataset.format).toBe("pdf");
+    // The platform's renderer over the cache's own URL, typed as a PDF: never a page of its own.
+    const embed = await screen.findByTestId(DOCUMENT_PDF_TESTID);
+    expect(embed.tagName).toBe("EMBED");
+    expect(embed.getAttribute("src")).toBe(readOnlyFileUrl("tgdrive", leafEntryId("f-2026-2")));
+    expect(embed.getAttribute("src")).toMatch(
+      /^(keeper-hq-file:|https?:\/\/keeper-hq-file\.localhost)/,
+    );
+    expect(embed.getAttribute("type")).toBe("application/pdf");
     expect(filesReadonlyGet).toHaveBeenCalledWith("tgdrive", leafEntryId("f-2026-2"));
     expect(filesReadonlyText).not.toHaveBeenCalled();
     expect(within(dialog()).getByText("Pilot station.pdf")).toBeInTheDocument();
@@ -243,5 +281,91 @@ describe("closing (E02-REQ-34)", () => {
     fireEvent.click(within(dialog()).getByRole("button", { name: "Journal" }));
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(onJump).toHaveBeenCalledWith(expect.objectContaining({ id: RIVER_IDS.journal }), 3);
+  });
+});
+
+/**
+ * Security review H1 (b): a link in the file never navigates keeper's window. An `http(s)`/`mailto`
+ * address waits in a bar that shows it until the person opens it outside keeper; a `keeper://`
+ * link goes to the River view (which resolves it); a link the sanitizer left without an `href`
+ * does nothing.
+ */
+describe("links in a file", () => {
+  const HOSTILE = [
+    "<h1>Links</h1>",
+    '<p><a href="https://example.org/harbor">the harbor</a></p>',
+    '<p><a href="keeper://d/tgdrive/node/n-journal">the journal</a></p>',
+    '<p><a href="java&#x0a;script:alert(1)">trap</a></p>',
+    '<p><a href="/index.html">home</a></p>',
+  ].join("");
+
+  async function shadowLinks(): Promise<Map<string, HTMLAnchorElement>> {
+    vi.mocked(filesReadonlyText).mockResolvedValue({ text: HOSTILE, truncated: false });
+    return await waitFor(() => {
+      const host = document.querySelector<HTMLElement>(`[data-testid="${HTML_PANE_TESTID}"]`);
+      const anchors = Array.from(host?.shadowRoot?.querySelectorAll("a") ?? []);
+      expect(anchors).toHaveLength(4);
+      return new Map(anchors.map((a) => [a.textContent ?? "", a]));
+    });
+  }
+
+  function openHtml(handlers: { onKeeperLink?: (link: string) => void } = {}) {
+    const openExternal = vi.fn(() => Promise.resolve());
+    render(
+      <LeafViewer
+        domain={RIVER_DOMAIN}
+        node={rowNode("f-2026-1")}
+        path={year().path}
+        onClose={() => {}}
+        onJump={() => {}}
+        onKeeperLink={handlers.onKeeperLink}
+        openExternal={openExternal}
+      />,
+    );
+    return openExternal;
+  }
+
+  it("shows an outside address first, opens it outside keeper only on Open, never navigates", async () => {
+    const openExternal = openHtml();
+    const links = await shadowLinks();
+    const harbor = links.get("the harbor") as HTMLAnchorElement;
+    expect(fireEvent.click(harbor)).toBe(false);
+    const bar = screen.getByRole("alertdialog", { name: "Open a link outside keeper" });
+    expect(bar.textContent).toContain("https://example.org/harbor");
+    expect(openExternal).not.toHaveBeenCalled();
+    fireEvent.click(within(bar).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    fireEvent.click(harbor);
+    fireEvent.click(screen.getByRole("button", { name: "Open" }));
+    expect(openExternal).toHaveBeenCalledWith("https://example.org/harbor");
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("hands a keeper link to the River view and opens nothing outside", async () => {
+    const onKeeperLink = vi.fn();
+    const openExternal = openHtml({ onKeeperLink });
+    const links = await shadowLinks();
+    expect(fireEvent.click(links.get("the journal") as HTMLAnchorElement)).toBe(false);
+    expect(onKeeperLink).toHaveBeenCalledWith("keeper://d/tgdrive/node/n-journal");
+    expect(openExternal).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  it("does nothing for a link the sanitizer left without an address", async () => {
+    const onKeeperLink = vi.fn();
+    const openExternal = openHtml({ onKeeperLink });
+    const links = await shadowLinks();
+    for (const name of ["trap", "home"]) {
+      const anchor = links.get(name) as HTMLAnchorElement;
+      expect(anchor.hasAttribute("href")).toBe(false);
+      expect(fireEvent.click(anchor)).toBe(false);
+      fireEvent(
+        anchor,
+        new MouseEvent("auxclick", { bubbles: true, composed: true, cancelable: true, button: 1 }),
+      );
+    }
+    expect(onKeeperLink).not.toHaveBeenCalled();
+    expect(openExternal).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
   });
 });

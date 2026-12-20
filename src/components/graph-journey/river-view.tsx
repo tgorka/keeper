@@ -27,12 +27,14 @@ import {
   useState,
 } from "react";
 import { useReducedMotion } from "@/hooks/use-reduced-motion";
+import { coreClient } from "@/lib/core";
 import type {
   DomainVm,
   GraphRiverNodeVm,
   GraphRiverOutput,
   GraphRiverStoneVm,
 } from "@/lib/core/gen/operations";
+import { logFailure } from "@/lib/failure";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 import { openedLinkStore } from "@/lib/links/open-link";
 import { primaryViewStore } from "@/lib/stores/primary-view";
@@ -460,6 +462,28 @@ export default function RiverView({
     setViewing({ node, path: pathTo(frame, stone.node.id) });
   }, [frame, selectedRow, shell]);
 
+  /**
+   * A `keeper://` link clicked inside the viewer: resolved through `link.resolve` as the person,
+   * and when it names a node of the river, the viewer closes and the map travels there. Any other
+   * target does nothing (a link only navigates, never writes).
+   */
+  const keeperLink = useCallback(
+    (link: string) => {
+      coreClient()
+        .call("link.resolve", { link })
+        .then((target) => {
+          const next = journeyFocusOf(target);
+          if (next === null) return;
+          setViewing(null);
+          setSelectedRow(null);
+          setChart(NO_CHART);
+          goTo(next);
+        })
+        .catch(logFailure("journey.viewer.link"));
+    },
+    [goTo],
+  );
+
   /** Close the viewer: the map is as it was (E02-REQ-34), focus back on the row. */
   const closeViewer = useCallback(() => setViewing(null), []);
   useEffect(() => {
@@ -758,6 +782,7 @@ export default function RiverView({
             path={viewing.path}
             onClose={closeViewer}
             onJump={jump}
+            onKeeperLink={keeperLink}
           />
         </Suspense>
       )}

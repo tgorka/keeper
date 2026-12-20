@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use keeper_core::hq::{DomainLink, Hq};
 use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_files::readonly::{ReadOnlyListingVm, ReadOnlyRootVm, Writes};
-use keeper_files::{Files, Layout, Target};
+use keeper_files::{Files, FilesError, Layout, Target};
 use keeper_ports::transfer::ScopedFileTransfer;
 use keeper_replica::transfer::{HttpGrants, StoreTransfer, TransferConfig};
 use keeper_runtime_api::{ErrorCode, OpError};
@@ -219,8 +219,22 @@ pub async fn files_readonly_list(
 /// Bring one file of a read-only root into the device cache: the cached
 /// body when it is valid, else fetched, continuing from the bytes already
 /// on disk. `keeper-hq-file://` then serves it.
+/// keeper's app window and a journey window only (`core_ipc::is_core_window`:
+/// the leaf viewer); print, voice and quick capture are refused unrun.
 #[tauri::command]
-pub async fn files_readonly_get(domain: String, entry_id: String) -> Result<(), IpcError> {
+pub async fn files_readonly_get(
+    webview: tauri::Webview,
+    domain: String,
+    entry_id: String,
+) -> Result<(), IpcError> {
+    if !crate::core_ipc::is_core_window(webview.label()) {
+        return Err(IpcError {
+            code: IpcErrorCode::Unsupported,
+            message: "this window does not reach keeper's files".to_owned(),
+            account_id: None,
+            retriable: false,
+        });
+    }
     let hq = hq()?;
     tauri::async_runtime::spawn_blocking(move || {
         let files = open(&hq, &domain, true)?;
@@ -254,8 +268,12 @@ pub(crate) enum TextRefusal {
     TooLarge,
     /// Not UTF-8.
     NotText,
-    /// Not in the cache at its size, or not readable now.
+    /// Not in the cache at its size, or not readable now: worth asking again
+    /// after `files_readonly_get`.
     Unreadable,
+    /// No live file answers it, or its path or name is refused: asking again
+    /// changes nothing.
+    Gone,
 }
 
 impl TextRefusal {
@@ -264,6 +282,7 @@ impl TextRefusal {
             Self::TooLarge => "too_large",
             Self::NotText => "not_text",
             Self::Unreadable => "not_cached",
+            Self::Gone => "not_found",
         }
     }
 }
@@ -287,8 +306,27 @@ impl From<TextRefusal> for CoreError {
                 refusal.reason(),
                 "keeper could not read this file on this device.",
             ),
+            TextRefusal::Gone => OpError::new(
+                ErrorCode::NotFound,
+                refusal.reason(),
+                "This file is no longer in the drive.",
+            )
+            .retryable(false),
         };
         CoreError::from(&error)
+    }
+}
+
+/// How a files refusal reads to the viewer: gone for good, or worth asking
+/// again.
+pub(crate) fn refusal_of(error: &FilesError) -> TextRefusal {
+    match error {
+        FilesError::NotFound(_)
+        | FilesError::NotAFile(_)
+        | FilesError::PathRefused(_)
+        | FilesError::NameRefused(_)
+        | FilesError::Refused { .. } => TextRefusal::Gone,
+        _ => TextRefusal::Unreadable,
     }
 }
 
@@ -333,7 +371,7 @@ pub async fn files_readonly_text(
         let files = open_served(&hq, &domain).map_err(|_| TextRefusal::Unreadable)?;
         let cached = files
             .cached_file(&domain, &entry_id)
-            .map_err(|_| TextRefusal::Unreadable)?;
+            .map_err(|error| refusal_of(&error))?;
         read_text(&cached.file, TEXT_MAX_BYTES)
     })
     .await
@@ -391,6 +429,29 @@ mod text_tests {
         let error = CoreError::from(TextRefusal::NotText);
         assert_eq!(error.code, "INVALID_ARGUMENT");
         assert_eq!(error.reason, "not_text");
+    }
+
+    /// A file that is gone, or refused, is not worth a retry; one not
+    /// cached yet is.
+    #[test]
+    fn a_permanent_refusal_is_not_retryable() {
+        for error in [
+            FilesError::NotFound("x".into()),
+            FilesError::NotAFile("x".into()),
+            FilesError::PathRefused("x".into()),
+            FilesError::NameRefused("x".into()),
+        ] {
+            assert_eq!(refusal_of(&error), TextRefusal::Gone, "{error}");
+        }
+        let gone = CoreError::from(TextRefusal::Gone);
+        assert_eq!(gone.code, "NOT_FOUND");
+        assert!(!gone.retryable);
+        for error in [
+            FilesError::Offline("x".into()),
+            FilesError::Storage("x".into()),
+        ] {
+            assert_eq!(refusal_of(&error), TextRefusal::Unreadable, "{error}");
+        }
     }
 
     #[test]

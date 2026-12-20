@@ -176,3 +176,138 @@ describe("splicing an edit back", () => {
     expect(spliceText(source, runs[0], "")).toEqual({ ok: true, text: "<p></p><p>beta</p>" });
   });
 });
+
+/**
+ * Journey E02 S4 security review (H1, M4, M7): the vectors that got past the
+ * first filters, asserted on the built DOM itself — what a reader's click or
+ * the style engine would act on — never on a spy of a request.
+ */
+describe("hostile documents, as the built DOM holds them", () => {
+  /** Every attribute value and stylesheet the built view carries. */
+  function carried(source: string): string[] {
+    const view = buildHtmlView(source);
+    const host = document.createElement("div");
+    host.appendChild(view.node);
+    const values: string[] = [...view.styles];
+    for (const element of Array.from(host.querySelectorAll("*"))) {
+      for (const attribute of Array.from(element.attributes)) {
+        values.push(`${element.tagName.toLowerCase()}[${attribute.name}]=${attribute.value}`);
+      }
+    }
+    return values;
+  }
+
+  /** Whether `value` names anything the engine would fetch or run. */
+  const fetches = (value: string) =>
+    /(^|[^\w-])url\(\s*(?!['"]?(data:|#))|(^|[^\w-])(image-set|image|cross-fade|src)\s*\(|@import|\\/i.test(
+      value,
+    );
+
+  it.each([
+    ["an entity newline", '<a href="java&#x0a;script:alert(1)">x</a>'],
+    ["an entity tab", '<a href="java&#x09;script:alert(1)">x</a>'],
+    ["an entity carriage return", '<a href="java&#x0d;script:alert(1)">x</a>'],
+    ["a leading C0 control", '<a href="&#x01;javascript:alert(1)">x</a>'],
+    ["leading spaces and a NUL", '<a href=" &#x00;javascript:alert(1)">x</a>'],
+    ["a control inside the scheme", '<a href="java&#x01;script:alert(1)">x</a>'],
+    ["upper case", '<a href="JaVaScRiPt:alert(1)">x</a>'],
+    ["data", '<a href="data:text/html,<script>alert(1)</script>">x</a>'],
+    ["vbscript", '<a href="vbscript:msgbox(1)">x</a>'],
+    ["file", '<a href="file:///etc/passwd">x</a>'],
+    ["a relative path into keeper's own origin", '<a href="/index.html">x</a>'],
+    ["a fragment", '<a href="#top">x</a>'],
+  ])("drops a link's href: %s", (_name, source) => {
+    const anchor = built(source).querySelector("a");
+    expect(anchor).not.toBeNull();
+    expect(anchor?.getAttribute("href")).toBeNull();
+    expect(anchor?.textContent).toBe("x");
+  });
+
+  it.each([
+    ["https", "https://example.org/x"],
+    ["http", "http://example.org/x"],
+    ["mailto", "mailto:a@example.org"],
+    ["keeper", "keeper://d/tgdrive/node/n1"],
+  ])("keeps a %s link", (_name, href) => {
+    expect(built(`<a href="${href}">x</a>`).querySelector("a")?.getAttribute("href")).toBe(href);
+  });
+
+  it("strips the URL parser's ignorable characters from a kept link", () => {
+    expect(
+      built('<a href=" htt&#x0a;ps://example.org/x ">x</a>')
+        .querySelector("a")
+        ?.getAttribute("href"),
+    ).toBe("https://example.org/x");
+  });
+
+  it("drops every event handler, form, meta refresh and remote image", () => {
+    const host = built(
+      [
+        '<meta http-equiv="refresh" content="0;url=https://example.org/">',
+        '<p onclick="alert(1)" onmouseover="alert(2)">p</p>',
+        '<img src="x" onerror="alert(3)">',
+        '<img src="https://example.org/pixel.png" alt="pixel">',
+        '<form action="https://example.org/" method="post"><input name="q" value="v"><button formaction="javascript:alert(4)">go</button></form>',
+        '<svg onload="alert(5)"><a href="javascript:alert(6)"><text>t</text></a><image href="https://example.org/i.png"/><use href="https://example.org/s.svg#a"/></svg>',
+      ].join(""),
+    );
+    expect(host.querySelector("meta, form, input, button, image, use, script")).toBeNull();
+    for (const element of Array.from(host.querySelectorAll("*"))) {
+      for (const attribute of Array.from(element.attributes)) {
+        expect(attribute.name.startsWith("on"), attribute.name).toBe(false);
+        expect(attribute.value, attribute.name).not.toMatch(/javascript:|https?:/i);
+      }
+    }
+    expect(host.querySelector("img[src]")).toBeNull();
+  });
+
+  it.each([
+    [
+      "@import at the end of a sheet",
+      '<style>p{color:red} @import "https://example.org/a.css"</style>',
+    ],
+    ["@import with an escape", "<style>@\\69 mport url(https://example.org/a.css);</style>"],
+    ["url() with escapes", "<style>p{background:u\\72 l(https://example.org/a.png)}</style>"],
+    ["url() split by a comment", "<style>p{background:u/**/rl(https://example.org/a.png)}</style>"],
+    ["url() left open at the end", "<style>p{background:url(https://example.org/a.png</style>"],
+    [
+      "image-set with a bare string",
+      '<style>p{background:image-set("https://example.org/a.png" 1x)}</style>',
+    ],
+    [
+      "-webkit-image-set",
+      "<style>p{background:-webkit-image-set('https://example.org/a.png' 1x)}</style>",
+    ],
+    ["image()", '<style>p{background:image("https://example.org/a.png")}</style>'],
+    [
+      "inline style with an escape",
+      '<p style="background:\\75 rl(https://example.org/a.png)">p</p>',
+    ],
+    [
+      "inline image-set",
+      "<p style=\"background-image:image-set('https://example.org/a.png' 1x)\">p</p>",
+    ],
+    ["a font face", "<style>@font-face{font-family:x;src:url(https://example.org/f.woff)}</style>"],
+    ["an SVG fill", '<svg><rect fill="url(https://example.org/p.svg#g)"/></svg>'],
+    [
+      "an SVG stroke with an escape",
+      '<svg><rect stroke="\\75 rl(https://example.org/p.svg#g)"/></svg>',
+    ],
+    ["an SVG style", '<svg><rect style="fill:url(https://example.org/p.svg#g)"/></svg>'],
+  ])("carries no fetching CSS value: %s", (_name, source) => {
+    const values = carried(source);
+    for (const value of values) {
+      expect(fetches(value), value).toBe(false);
+      expect(value, value).not.toContain('example.org/a.css")');
+    }
+  });
+
+  it("keeps a gradient reference, a colour and a data: image", () => {
+    const values = carried(
+      '<svg><rect fill="url(#grad)" stroke="#336699"/></svg><p style="background:url(data:image/png;base64,AAAA)">p</p>',
+    );
+    expect(values).toContain("rect[fill]=url(#grad)");
+    expect(values).toContain("rect[stroke]=#336699");
+    expect(values.some((v) => v.includes("url(data:image/png;base64,AAAA)"))).toBe(true);
+  });
+});

@@ -217,10 +217,47 @@ fn the_capability_glob_matches_journey_labels() {
     assert!(label.starts_with(glob.trim_end_matches('*')));
     assert_eq!(
         capability["permissions"],
-        serde_json::json!(["core:default"])
+        serde_json::json!(["core:default", "opener:default"])
     );
     assert_eq!(
         capability["platforms"],
         serde_json::json!(["macOS", "windows", "linux"])
     );
+}
+
+/// Security review H1: a journey window navigates only to its own
+/// document at the app's own origin.
+#[test]
+fn a_journey_window_navigates_only_to_its_document() {
+    let parse = |s: &str| url::Url::parse(s).expect(s);
+    let dev = parse("http://localhost:1420/");
+    for allowed in [
+        "tauri://localhost/journey.html?link=keeper%3A%2F%2Fview%2Fjourney",
+        "http://tauri.localhost/journey.html",
+        "https://tauri.localhost/journey.html?link=x",
+        "http://localhost:1420/journey.html?link=x",
+    ] {
+        assert!(navigation_allowed(&parse(allowed), Some(&dev)), "{allowed}");
+    }
+    for refused in [
+        "tauri://localhost/index.html",
+        "tauri://evil/journey.html",
+        "https://example.com/journey.html",
+        "http://localhost:1421/journey.html",
+        "javascript:alert(1)",
+        "data:text/html,<script>1</script>",
+        "keeper-hq-file://localhost/tgdrive/e1",
+        "file:///etc/passwd",
+        "about:blank",
+        "http://tauri.localhost/journey.html/../index.html",
+    ] {
+        assert!(
+            !navigation_allowed(&parse(refused), Some(&dev)),
+            "{refused}"
+        );
+    }
+    assert!(!navigation_allowed(
+        &parse("http://localhost:1420/journey.html"),
+        None
+    ));
 }

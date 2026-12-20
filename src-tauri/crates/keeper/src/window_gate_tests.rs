@@ -1,0 +1,188 @@
+use super::*;
+
+/// Every command `lib.rs` registers, read from its one `generate_handler!`
+/// list and the platform lists spliced into it (`module::command` paths).
+fn registered() -> Vec<String> {
+    let src = include_str!("lib.rs");
+    let start = src
+        .find("macro_rules! keeper_with_commands")
+        .expect("the handler macro");
+    let mut names: Vec<String> = src[start..]
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("//"))
+        .filter_map(|line| {
+            let path = line.strip_suffix(',')?;
+            let (module, name) = path.rsplit_once("::")?;
+            let plain = |s: &str| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            };
+            (plain(module) && plain(name)).then(|| name.to_owned())
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The sensitive families the security review named, each as it is
+/// registered: every one is refused to every window but `main`.
+#[test]
+fn every_sensitive_command_is_main_only() {
+    let all = registered();
+    assert!(all.len() > 300, "the command list was read: {}", all.len());
+    let sensitive: Vec<&String> = all
+        .iter()
+        .filter(|name| {
+            name.starts_with("wire_")
+                || name.contains("approval")
+                || name.ends_with("_decide")
+                || name.starts_with("backup_")
+                || name.contains("recovery")
+                || name.starts_with("account_")
+                || name.as_str() == "sign_out"
+                || name.starts_with("provider_")
+                || name.starts_with("files_delete")
+                || name.starts_with("sync_write")
+                || name.as_str() == "send_text"
+                || (name.ends_with("_set") && !name.starts_with("notes_capture_"))
+        })
+        .collect();
+    assert!(sensitive.len() > 40, "{sensitive:?}");
+    for name in [
+        "wire_settings_set",
+        "agent_session_approval_decide",
+        "backup_save_recovery_key",
+        "account_sign_out",
+        "sign_out",
+        "provider_save",
+        "files_delete",
+        "sync_write_entry",
+        "send_text",
+        "telemetry_consent_set",
+    ] {
+        assert!(
+            sensitive.iter().any(|s| s.as_str() == name),
+            "{name} is registered"
+        );
+    }
+    for name in sensitive {
+        assert!(main_only(name), "{name}");
+        assert!(admits("main", name), "{name}");
+        for label in [
+            "voice",
+            "print-a1",
+            "quick-capture",
+            "quick-capture-7",
+            "journey-0123456789abcdef",
+        ] {
+            assert!(!admits(label, name), "{label} {name}");
+        }
+    }
+}
+
+/// The capture window keeps what it uses: saving a note, its own lock and
+/// placement.
+#[test]
+fn the_capture_window_keeps_its_own_commands() {
+    for name in [
+        "notes_capture_set_locked",
+        "notes_capture_set_always_on_top",
+        "notes_capture_close",
+        "notes_save",
+    ] {
+        assert!(!main_only(name), "{name}");
+        assert!(admits("quick-capture", name), "{name}");
+    }
+}
+
+/// A journey window invokes exactly its allowlist, each registered; a
+/// read the capture window may still invoke is refused to it.
+#[test]
+fn a_journey_window_invokes_only_its_allowlist() {
+    let all = registered();
+    let journey = crate::journey_window::journey_label("keeper://d/tgdrive/node/n");
+    for name in JOURNEY_COMMANDS {
+        assert!(all.iter().any(|n| n == name), "{name} is registered");
+        assert!(admits(&journey, name), "{name}");
+        assert!(!main_only(name), "{name}");
+    }
+    for name in all
+        .iter()
+        .filter(|n| !JOURNEY_COMMANDS.contains(&n.as_str()))
+    {
+        assert!(!admits(&journey, name), "{name}");
+    }
+    assert!(!admits(&journey, "notes_save"));
+    assert!(!admits(&journey, "files_readonly_list"));
+}
+
+/// The gate is the handler: `lib.rs` wraps the one registration with it.
+#[test]
+fn the_one_registration_passes_the_gate() {
+    let src = include_str!("lib.rs");
+    assert_eq!(src.matches(".invoke_handler(").count(), 1);
+    assert!(src.contains(".invoke_handler(window_gate::gated(tauri::generate_handler!["));
+    let refused = serde_json::to_value(REFUSED).expect("json");
+    assert_eq!(refused["code"], "REFUSED");
+    assert_eq!(refused["reason"], "window_refused");
+}
+
+/// Security review H2: a journey window dispatches the `read` operations
+/// of `app`, `link` and `graph`, and `graph.edit` among the writes — never
+/// a `decide`, `secret` or `present`, and no other write; `main` dispatches
+/// all of them; print, voice and quick capture none.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_journey_window_dispatches_only_reads_and_the_graph_edit() {
+    use keeper_runtime_api::Effect;
+
+    let journey = crate::journey_window::journey_label(&keeper_link_api::node_link("tgdrive", "n"));
+    let specs = keeper_app_api::OPERATIONS
+        .iter()
+        .chain(keeper_link_api::OPERATIONS)
+        .chain(keeper_graph_api::OPERATIONS)
+        .chain(keeper_a2ui_api::catalogue::OPERATIONS);
+    let mut refused_effects = Vec::new();
+    for spec in specs {
+        assert!(admit_operation("main", spec).is_ok(), "{}", spec.id);
+        for other in ["voice", "print-a1", "quick-capture-2"] {
+            assert!(admit_operation(other, spec).is_err(), "{other} {}", spec.id);
+        }
+        let module = spec.id.split_once('.').map_or(spec.id, |(m, _)| m);
+        let expected = match spec.effect {
+            Effect::Read => DETACHED_READ_MODULES.contains(&module),
+            Effect::Write => spec.id == "graph.edit",
+            _ => false,
+        };
+        match admit_operation(&journey, spec) {
+            Ok(()) => assert!(expected, "{} admitted", spec.id),
+            Err(refused) => {
+                assert!(!expected, "{} refused", spec.id);
+                assert_eq!(refused.code, "REFUSED");
+                assert_eq!(refused.reason, "core_window_refused");
+                refused_effects.push(spec.effect);
+            }
+        }
+    }
+    assert_eq!(DETACHED_WRITES, ["graph.edit"]);
+    // The catalogue holds each kind a journey window must not reach.
+    for effect in [Effect::Write, Effect::Decide, Effect::Present] {
+        assert!(refused_effects.contains(&effect), "{effect:?}");
+    }
+    let edit = keeper_graph_api::OPERATIONS
+        .iter()
+        .find(|spec| spec.id == "graph.edit")
+        .expect("graph.edit");
+    assert!(admit_operation(&journey, edit).is_ok());
+}
+
+/// An id the live catalogue does not list is the dispatch's to answer
+/// (`unknown_operation`), never this rule's.
+#[test]
+fn an_unlisted_operation_is_left_to_the_dispatch() {
+    assert!(admit_spec("journey-0123456789abcdef", None).is_ok());
+    assert!(admit_spec("main", None).is_ok());
+}
