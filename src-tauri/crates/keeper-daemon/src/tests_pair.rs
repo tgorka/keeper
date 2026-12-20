@@ -590,7 +590,9 @@ fn sleeping_children() -> Vec<u32> {
 /// E02-REQ-14: `open_window` with no window starts one through the starter
 /// (`{"window":"started"}`); a second while it starts starts no second
 /// process; once the window time passes with no attach, the start clears
-/// (nothing is killed) and the next `open_window` starts again.
+/// (nothing is killed), the next `open_window` inside the failure's
+/// cooldown answers `window_unstarted` (security review MED 5), and the one
+/// after it starts again.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn open_window_starts_one_window_and_clears_a_start_that_never_attaches() {
@@ -620,10 +622,26 @@ async fn open_window_starts_one_window_and_clears_a_start_that_never_attaches() 
         "a second frame starts nothing"
     );
 
-    // The window never attaches: past its time the start clears.
-    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    // The window never attaches: past its time the start clears and cools
+    // the next one down for a second.
+    tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(!headless.link().attached());
     assert_eq!(sleeping_children().len(), 1, "nothing was killed");
+    // A frame while the start is still clearing answers `started` and
+    // starts nothing; the first after it, inside the cooldown, is refused.
+    let until = Instant::now() + Duration::from_secs(3);
+    let cooling = loop {
+        match launcher.open_window(None).await {
+            Ok(answer) if Instant::now() < until => {
+                assert_eq!(answer, json!({"window": "started"}));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            answer => break answer.expect_err("inside the cooldown"),
+        }
+    };
+    assert_eq!(cooling.reason.as_deref(), Some("window_unstarted"));
+    assert_eq!(sleeping_children().len(), 1, "the cooldown starts nothing");
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
     let third = launcher.open_window(None).await.expect("starts again");
     assert_eq!(third, json!({"window": "started"}));
     assert!(eventually(Duration::from_secs(5), || sleeping_children().len() == 2).await);

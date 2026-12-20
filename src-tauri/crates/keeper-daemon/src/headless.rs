@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use keeper_daemon_api::{DaemonMode, HostState};
 use keeper_graph::wire_host::{read_record, record_proposal};
@@ -226,6 +226,42 @@ impl WireHost for DaemonHost {
 struct Starting {
     active: bool,
     link: Option<String>,
+    /// No start before this instant: the last start failed to spawn or to
+    /// attach (security review MED 5).
+    cooling_until: Option<Instant>,
+    /// The cooldown the last failure set; zero after an attach.
+    backoff: Duration,
+}
+
+/// The cooldown after the first failed start; each failure in a row doubles
+/// it, up to [`COOLDOWN_MAX`]; an attach resets it (security review MED 5:
+/// any process running as the person may send `open_window`, so a window
+/// that keeps failing is not started again at the rate of its frames).
+const COOLDOWN_FIRST: Duration = Duration::from_secs(1);
+/// The longest cooldown between failed starts.
+const COOLDOWN_MAX: Duration = Duration::from_secs(60);
+
+impl Starting {
+    /// Whether a start may run at `now`.
+    fn cooling(&self, now: Instant) -> bool {
+        self.cooling_until.is_some_and(|until| now < until)
+    }
+
+    /// A start failed at `now`: cool down, twice as long as last time.
+    fn failed(&mut self, now: Instant) {
+        self.backoff = if self.backoff.is_zero() {
+            COOLDOWN_FIRST
+        } else {
+            (self.backoff * 2).min(COOLDOWN_MAX)
+        };
+        self.cooling_until = Some(now + self.backoff);
+    }
+
+    /// A start attached: the next failure cools down from the start again.
+    fn attached(&mut self) {
+        self.backoff = Duration::ZERO;
+        self.cooling_until = None;
+    }
 }
 
 /// What `open_window` needs to start keeper's window and serve its pair.
@@ -243,7 +279,9 @@ struct Starts {
 /// focuses its window (`{"window":"focused"}`); with none, the starter
 /// starts one (`{"window":"started"}`; a second frame while it starts starts
 /// nothing, and the newest link waits for the attach); with no starter, or
-/// a start that failed, `window_unstarted`. Any process running as the
+/// a start that failed, `window_unstarted`, and so does every frame until the
+/// failure's cooldown has passed (1 s, doubling to 60 s while starts keep
+/// failing, reset by an attach). Any process running as the
 /// person may send it while the wire is off, so it answers one fixed
 /// acknowledgement and never what the shell said (the launcher frame carries
 /// no data).
@@ -273,7 +311,8 @@ impl Launcher for DaemonLauncher {
 }
 
 /// Start keeper's window once, unless a start is in progress (then keep the
-/// newest link for it). `Err`: no starter, or the start failed.
+/// newest link for it). `Err`: no starter, the start failed, or the last
+/// one failed and its cooldown has not passed ([`Starting::failed`]).
 fn start_window(
     starts: &Arc<Starts>,
     shell: &ShellLink,
@@ -293,21 +332,31 @@ fn start_window(
             }
             return Ok(());
         }
+        if starting.cooling(Instant::now()) {
+            return Err(window_unstarted());
+        }
         starting.active = true;
         starting.link = link;
     }
-    let clear = |starts: &Starts| {
+    // Clear the start; `attached` says whether it attached, or failed and
+    // cools the next one down.
+    let clear = |starts: &Starts, attached: bool| {
         let mut starting = starts
             .starting
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         starting.active = false;
+        if attached {
+            starting.attached();
+        } else {
+            starting.failed(Instant::now());
+        }
         starting.link.take()
     };
     let started = match spawn(&starter) {
         Ok(started) => started,
         Err(error) => {
-            clear(starts);
+            clear(starts, false);
             tracing::warn!(target: "keeper::daemon", %error, "keeper's window could not be started");
             return Err(window_unstarted());
         }
@@ -323,7 +372,7 @@ fn start_window(
             starts.shutdown.clone(),
         )
         .await;
-        let link = clear(&starts);
+        let link = clear(&starts, attached.is_ok());
         match attached {
             Ok(()) => {
                 if let Err(error) = shell.open_window(link).await {
@@ -705,4 +754,39 @@ pub fn owned_stores() -> Vec<&'static str> {
         .filter(|store| store.owner == Owner::Daemon)
         .map(|store| store.path)
         .collect()
+}
+
+#[cfg(test)]
+mod cooldown_tests {
+    use std::time::{Duration, Instant};
+
+    use super::{Starting, COOLDOWN_FIRST, COOLDOWN_MAX};
+
+    /// Security review MED 5: a failed start cools the next one down for
+    /// 1 s, doubling while starts keep failing, never past 60 s; an attach
+    /// resets it.
+    #[test]
+    fn failed_starts_back_off_and_an_attach_resets() {
+        let mut starting = Starting::default();
+        let now = Instant::now();
+        assert!(!starting.cooling(now), "a first start runs at once");
+
+        starting.failed(now);
+        assert!(starting.cooling(now));
+        assert!(starting.cooling(now + COOLDOWN_FIRST - Duration::from_millis(1)));
+        assert!(!starting.cooling(now + COOLDOWN_FIRST));
+
+        starting.failed(now);
+        assert_eq!(starting.backoff, COOLDOWN_FIRST * 2);
+        for _ in 0..10 {
+            starting.failed(now);
+        }
+        assert_eq!(starting.backoff, COOLDOWN_MAX);
+        assert!(starting.cooling(now + COOLDOWN_MAX - Duration::from_millis(1)));
+
+        starting.attached();
+        assert!(!starting.cooling(now));
+        starting.failed(now);
+        assert_eq!(starting.backoff, COOLDOWN_FIRST, "an attach starts over");
+    }
 }
