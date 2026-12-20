@@ -4,11 +4,13 @@
  * on every target decodes AVIF and WebP), and the calico is not imported until it has a place on
  * the map (journey E02 S5). File names are `<name>.<width>.<format>` (`scripts/journey-art.sh`).
  */
+// Through the `@/` alias, not `/src/…`: a root-absolute glob is read from Vite's root, which is
+// `web-extension/` in the keeper web extension's build, and would find no art there.
 const FILES = import.meta.glob<string>(
   [
-    "/src/assets/graph-journey/*.avif",
-    "/src/assets/graph-journey/*.webp",
-    "!/src/assets/graph-journey/calico-*",
+    "@/assets/graph-journey/*.avif",
+    "@/assets/graph-journey/*.webp",
+    "!@/assets/graph-journey/calico-*",
   ],
   { eager: true, query: "?url", import: "default" },
 );
