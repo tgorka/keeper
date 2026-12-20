@@ -4309,6 +4309,7 @@ dependencies = [
  "keeper-graph-api",
  "keeper-jobs",
  "keeper-jobs-api",
+ "keeper-link-api",
  "keeper-notes-api",
  "keeper-ports",
  "keeper-replica",

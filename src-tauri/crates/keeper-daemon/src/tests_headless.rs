@@ -30,8 +30,9 @@ const WINDOW_CLOSED: &str = "keeper's window is not open";
 
 /// The bound list of the embedded core with an `Hq` (`desktop_tests`'
 /// `BOUND`), as `app.modules` sorts it.
-const BOUND: [&str; 10] = [
-    "a2ui", "accounts", "agents", "app", "files", "graph", "hq", "jobs", "notes", "sessions",
+const BOUND: [&str; 11] = [
+    "a2ui", "accounts", "agents", "app", "files", "graph", "hq", "jobs", "link", "notes",
+    "sessions",
 ];
 
 fn private_dir() -> tempfile::TempDir {

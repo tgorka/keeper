@@ -22,6 +22,9 @@ keeper-runtime = { path = "../keeper-runtime" }
 keeper-runtime-api = { path = "../keeper-runtime-api" }
 keeper-app-api = { path = "../keeper-app-api", features = ["catalogue"] }
 keeper-files = { path = "../keeper-files", features = ["module"] }
+# `link` (KD/AD-8): listed by `keeperd`'s manifest as shell-hosted, its
+# catalogue proxied (`headless::catalogue`).
+keeper-link-api = { path = "../keeper-link-api" }
 sha2 = { workspace = true }
 
 # The desktop half (`src/desktop.rs`): the modules bound to this device's
