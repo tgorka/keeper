@@ -168,6 +168,29 @@ which is how the local signed path reuses the same chain.
 > script produces an identity-based requirement instead and fails loudly if it cannot. See
 > [recording.md](recording.md#for-developers-dev-builds).
 
+## keeper's background service (keeperd) on macOS
+
+`keeperd` is the shell's fourth `externalBin` (story E03 S2): `scripts/build-keeper-cli.sh` builds
+it on macOS (with `KEEPER_BUILD_SHA`, else the build-sha stamp) and stages
+`binaries/keeperd-<triple>`, signing it like `keeper-cli` when `APPLE_SIGNING_IDENTITY` is set and
+smoke-running it (`keeperd --bogus` exits 2). The bundle carries it as `Contents/MacOS/keeperd`, and
+the LaunchAgent template `deploy/macos/dev.tgorka.keeperd.plist` as
+`Contents/Library/LaunchAgents/dev.tgorka.keeperd.plist` (`bundle.macOS.files`).
+`scripts/posthog/release-build.mjs` refuses a bundle without either.
+
+The owner has **no Apple Developer Program membership** (2026-12-20), so there is no Developer ID
+signature and no notarisation: macOS builds are made locally and signed ad-hoc (`codesign -s -`), or
+with the keychain's Apple Development identity by `bun run tauri:build:signed`. The tag-triggered
+workflow's signing jobs (Import Developer ID certificate, the `keeper-rec` and `keeper-cli` signing
+steps, tauri-action's notarisation) need that membership and fail at their credential gate without
+it; they are left as they are. When a membership exists, `keeperd` joins the
+`for name in keeper-cli keeper-web-host` signing loop of "Build & codesign keeper-cli and
+keeper-web-host" before tauri-action bundles: an `externalBin` must already carry its hardened-runtime
+Developer ID signature, or notarisation fails (tauri#11992). Login start does not depend on the
+signature: the Settings switch writes a plain LaunchAgent naming `keeperd`'s path, never an
+`SMAppService` registration, which would pin one build's signature
+(`docs/constraints-and-limitations.md` § Should not do).
+
 ## What `commit=` and `sha_source=` mean
 
 Every log starts with a `build_identity` line: `keeper <version> commit=<sha>[-dirty]
