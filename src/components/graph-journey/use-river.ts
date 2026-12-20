@@ -122,6 +122,24 @@ export function sameDomain(a: DomainVm, b: DomainVm): boolean {
   return a.domain === b.domain && a.server === b.server;
 }
 
+/**
+ * A node the map starts at or travels to (journey E02 S4): a detached window's focus, or a
+ * `keeper://view/journey?focus=…` link opened in keeper's window — `link.resolve`'s target, so its
+ * `server` is the bound pair's when it has one.
+ */
+export interface RiverFocus {
+  domain: string;
+  server?: string | null;
+  node: string;
+}
+
+/** The listed domain `focus` names, if this device lists it. */
+export function domainOf(domains: readonly DomainVm[], focus: RiverFocus): DomainVm | undefined {
+  return domains.find(
+    (d) => d.domain === focus.domain && (focus.server == null || d.server === focus.server),
+  );
+}
+
 /** The sentence a failed read shows. */
 function sentence(error: unknown): string {
   if (isCoreError(error) && error.message.trim() !== "") return error.message;
@@ -144,6 +162,8 @@ export interface RiverState {
   domains: DomainVm[];
   /** The domain walked: the first listed until the person picks another. */
   domain: DomainVm | null;
+  /** A focus's domain this device does not list: the map says it is not here. */
+  absent: string | null;
   /** The frame on screen: the last one read, kept through a failure. */
   frame: GraphRiverOutput | null;
   /** The request the frame on screen answers. */
@@ -173,6 +193,8 @@ export const TICKS_KEPT = 32;
 export interface River extends RiverState {
   /** Walk another domain from its root. */
   chooseDomain(domain: DomainVm): void;
+  /** Travel to `focus`, on its domain (journey E02 S4: a link opened in keeper's window). */
+  goTo(focus: RiverFocus): void;
   travel(focus: string, depth: number): void;
   turnPage(delta: 1 | -1): void;
   reveal(): void;
@@ -190,6 +212,7 @@ const INITIAL: RiverState = {
   status: "loading",
   domains: [],
   domain: null,
+  absent: null,
   frame: null,
   shown: FIRST_REQUEST,
   asked: FIRST_REQUEST,
@@ -197,8 +220,11 @@ const INITIAL: RiverState = {
   tick: { seq: 0, event: null, recent: [] },
 };
 
-export function useRiver(): River {
+/** The map's data; with `start`, its first frame is that node's on that domain, not the root. */
+export function useRiver(start?: RiverFocus): River {
   const client = useMemo<CoreClient>(() => coreClient(), []);
+  /** The focus to open once the domains answer: `start`, or a `goTo` that came before them. */
+  const wanted = useRef<RiverFocus | null>(start ?? null);
   const [state, setState] = useState<RiverState>(INITIAL);
   /** Bumped when a step settles: its id waits in `toPaint` for the paint mark. */
   const [settled, setSettled] = useState(0);
@@ -269,19 +295,43 @@ export function useRiver(): River {
     [client],
   );
 
-  // The domains, then the first one's root frame. A failed `app.domains` is asked again by Retry.
+  // The domains, then the wanted focus's frame on its domain, else the first one's root frame. A
+  // failed `app.domains` is asked again by Retry.
   const live = useRef(true);
   const loadDomains = useCallback(() => {
     setState((s) => ({ ...s, status: "loading", error: null }));
     client.call("app.domains", {}).then(
       (answer) => {
         if (!live.current) return;
+        const focus = wanted.current;
+        if (focus !== null) {
+          const domain = domainOf(answer.domains, focus);
+          if (domain === undefined) {
+            setState((s) => ({
+              ...s,
+              status: "unavailable",
+              domains: answer.domains,
+              domain: null,
+              absent: focus.domain,
+              frame: null,
+            }));
+            return;
+          }
+          wanted.current = null;
+          setState((s) => ({ ...s, domains: answer.domains, domain, absent: null }));
+          void load(
+            domain,
+            { ...FIRST_REQUEST, focus: focus.node, panelsOpen: panels.current },
+            false,
+          );
+          return;
+        }
         const domain = answer.domains[0] ?? null;
         if (domain === null) {
           setState((s) => ({ ...s, status: "no-domain", domains: [], domain: null }));
           return;
         }
-        setState((s) => ({ ...s, domains: answer.domains, domain }));
+        setState((s) => ({ ...s, domains: answer.domains, domain, absent: null }));
         void load(domain, { ...FIRST_REQUEST, panelsOpen: panels.current }, false);
       },
       (error: unknown) => {
@@ -425,6 +475,7 @@ export function useRiver(): River {
           ...s,
           status: "loading",
           domain,
+          absent: null,
           frame: null,
           shown: FIRST_REQUEST,
           asked: FIRST_REQUEST,
@@ -433,6 +484,63 @@ export function useRiver(): River {
         void load(domain, { ...FIRST_REQUEST, panelsOpen: panels.current }, false);
       },
       [load],
+    ),
+    goTo: useCallback(
+      (focus) => {
+        const now = latest.current;
+        if (now.domains.length === 0) {
+          // The domains are being read (their answer opens it) or answered none (read again).
+          wanted.current = focus;
+          if (now.status !== "loading") loadDomains();
+          return;
+        }
+        const domain = domainOf(now.domains, focus);
+        if (domain === undefined && now.domain !== null && now.frame !== null) {
+          // A drive is being walked: it stays on screen, and the error bar says the link's is not here.
+          setState((s) => ({ ...s, error: `${focus.domain} is not on this device.` }));
+          return;
+        }
+        seq.current += 1;
+        pending.current = null;
+        if (domain === undefined) {
+          wanted.current = focus;
+          setState((s) => ({
+            ...s,
+            status: "unavailable",
+            domain: null,
+            absent: focus.domain,
+            frame: null,
+            error: null,
+          }));
+          return;
+        }
+        wanted.current = null;
+        if (now.domain !== null && sameDomain(now.domain, domain) && now.frame !== null) {
+          // On the domain walked: a step, from the frame on screen.
+          void load(
+            domain,
+            { ...now.shown, focus: focus.node, page: 0, minPriority: "normal", unfold: [] },
+            true,
+          );
+          return;
+        }
+        setState((s) => ({
+          ...s,
+          status: "loading",
+          domain,
+          absent: null,
+          frame: null,
+          shown: FIRST_REQUEST,
+          asked: FIRST_REQUEST,
+          error: null,
+        }));
+        void load(
+          domain,
+          { ...FIRST_REQUEST, focus: focus.node, panelsOpen: panels.current },
+          false,
+        );
+      },
+      [load, loadDomains],
     ),
     travel: useCallback(
       (focus, depth) =>
@@ -503,7 +611,7 @@ export function useRiver(): River {
     ),
     retry: useCallback(() => {
       const now = latest.current;
-      if (now.domain === null) {
+      if (now.domain === null || now.absent !== null) {
         loadDomains();
         return;
       }

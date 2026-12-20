@@ -133,7 +133,7 @@ pub fn shell_registry_follow(
     webview: tauri::Webview,
     on_change: tauri::ipc::Channel<u64>,
 ) -> Result<(), IpcError> {
-    if !crate::core_ipc::is_core_window(webview.label()) {
+    if !crate::core_ipc::is_main_window(webview.label()) {
         return Err(IpcError {
             code: IpcErrorCode::Unsupported,
             message: "this window does not follow keeper's registry".to_owned(),

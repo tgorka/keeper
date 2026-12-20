@@ -171,6 +171,7 @@ import type { DeletePlanVm } from "@/lib/ipc/gen/DeletePlanVm";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
 import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
+import { parseKeeperLink } from "@/lib/links/keeper-link";
 import { createMemoryA2uiTransport } from "@/lib/stores/a2ui-memory-transport";
 import type { A2uiCalls } from "@/lib/stores/a2ui-transport";
 import { DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
@@ -203,7 +204,7 @@ import {
   MOCK_NIX,
 } from "./mock-desktop";
 import { graphMockHandlers } from "./mock-graph";
-import { RIVER_DOMAIN } from "./river-fixture";
+import { RIVER_DOMAIN, riverLeafText } from "./river-fixture";
 import { riverTransport } from "./river-transport";
 import { transcriptionMockHandlers } from "./transcription-fixture";
 import UNIFIEDPUSH_FIXTURE from "./unifiedpush-fixture.json";
@@ -10225,6 +10226,25 @@ const riverFake = riverTransport({
   domains: riverParam === "none" ? [] : [RIVER_DOMAIN],
 });
 function riverCall(operation: string, input: unknown): Promise<unknown> {
+  if (operation === "link.resolve") {
+    // `link.resolve` stands in for the Rust grammar here: the TypeScript twin of it, plus the
+    // fixture's server for a `d/` target, as the runtime adds the bound pair's.
+    const target = parseKeeperLink(String((input as { link?: unknown }).link ?? ""));
+    if (target === null) {
+      return Promise.reject({
+        code: "INVALID_ARGUMENT",
+        reason: "invalid_link",
+        message: "This is not a keeper link keeper can open.",
+        retryable: false,
+      });
+    }
+    const withServer = (t: typeof target): Record<string, unknown> => ({
+      ...t,
+      ...(t.domain === undefined ? {} : { server: RIVER_DOMAIN.server }),
+      ...(t.focus === undefined ? {} : { focus: withServer(t.focus) }),
+    });
+    return Promise.resolve(withServer(target));
+  }
   if (riverParam === "unavailable" && operation !== "app.domains") {
     return Promise.reject({
       code: "UNAVAILABLE",
@@ -10247,7 +10267,7 @@ const unknownOperation = () => ({
 const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown> = {
   core_call: (payload) => {
     const operation = String(payload.operation);
-    if (RIVER_OPERATIONS.includes(operation)) {
+    if (RIVER_OPERATIONS.includes(operation) || operation === "link.resolve") {
       return riverCall(operation, payload.input);
     }
     if (!["a2ui.action_emit", "a2ui.state_get", "a2ui.surface_delete"].includes(operation)) {
@@ -10321,6 +10341,25 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
   // KD/AD-8: no OS hands the browser rig a `keeper://` link: the channel is kept by nothing and
   // no target waits for the webview.
   link_listen: () => null,
+  // Journey E02 S4: the browser rig has no second keeper window, so a node's window is a tab of
+  // the journey entry at its link, as the extension's would be.
+  journey_open_window: (payload) => {
+    const link = String(payload.link ?? "");
+    window.open(`/journey.html?link=${encodeURIComponent(link)}`, "_blank", "noopener");
+    return "opened";
+  },
+  files_readonly_text: (payload) => {
+    const text = riverLeafText(String(payload.entryId ?? ""));
+    if (text === null) {
+      return Promise.reject({
+        code: "INVALID_ARGUMENT",
+        reason: "not_text",
+        message: "This file is not text keeper can show here.",
+        retryable: false,
+      });
+    }
+    return { text, truncated: false };
+  },
 };
 
 const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = {

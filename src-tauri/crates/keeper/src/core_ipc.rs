@@ -29,9 +29,10 @@
 //!   every listed operation with its schemas.
 //!
 //! The person's authority (`Caller::Local`: `write`, `decide`, `secret`)
-//! reaches the Core API only from keeper's app window ([`is_core_window`]):
-//! `core_call`, `core_watch` and `core_describe` from any other webview
-//! (print, voice, quick capture) answer `REFUSED` `core_window_refused`
+//! reaches the Core API only from keeper's app window and the river map's
+//! detached node windows ([`is_core_window`]): `core_call`, `core_watch` and
+//! `core_describe` from any other webview (print, voice, quick capture)
+//! answer `REFUSED` `core_window_refused`
 //! before anything is dispatched. A destroyed webview's watches end with
 //! it ([`close_webview`], from the shell's window events), and a
 //! `core_watch` of it still waiting starts nothing.
@@ -264,7 +265,7 @@ pub(crate) async fn wait_for_binding(
 /// ([`wait_for_binding`]): a present operation dispatched against the
 /// start's list, or a binding made before the agents server's start, would
 /// answer an empty domain list.
-async fn ready(operation: &str) -> Result<LocalDispatcher, CoreError> {
+pub(crate) async fn ready(operation: &str) -> Result<LocalDispatcher, CoreError> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let module = operation
@@ -282,14 +283,30 @@ async fn ready(operation: &str) -> Result<LocalDispatcher, CoreError> {
     live()
 }
 
+/// Whether webview `label` is keeper's app window, `main`: the one window
+/// that listens for opened links (`link_ipc`) and follows the registry.
+pub(crate) fn is_main_window(label: &str) -> bool {
+    label == "main"
+}
+
 /// Whether webview `label`'s page is keeper's app, the one `CoreClient`
 /// runs in: the person's authority (`Caller::Local`: `decide`, `secret`,
 /// `write`) reaches the Core API from it and from no other window (print,
-/// voice, quick capture). Today that is `main`; a detached view window
-/// joins here by its label's own predicate, as
+/// voice, quick capture). That is `main`, and a node of the river map in
+/// its own window (journey E02 S4), named by its label's own predicate
+/// (`journey_window::is_journey_label`), as
 /// `keeper_core::capture::is_capture_label` names capture windows.
 pub(crate) fn is_core_window(label: &str) -> bool {
-    label == "main"
+    is_main_window(label) || crate::journey_window::is_journey_label(label)
+}
+
+/// The refusal of a window that does not reach what it asked for.
+pub(crate) fn window_refused() -> CoreError {
+    CoreError::from(&OpError::new(
+        ErrorCode::Refused,
+        "core_window_refused",
+        "this window does not reach keeper's Core API",
+    ))
 }
 
 /// Whether webview `label` may reach the Core API ([`is_core_window`]).
@@ -297,11 +314,18 @@ pub(crate) fn admit(label: &str) -> Result<(), CoreError> {
     if is_core_window(label) {
         Ok(())
     } else {
-        Err(CoreError::from(&OpError::new(
-            ErrorCode::Refused,
-            "core_window_refused",
-            "this window does not reach keeper's Core API",
-        )))
+        Err(window_refused())
+    }
+}
+
+/// Whether webview `label` may do what only keeper's app window does
+/// ([`is_main_window`]): a journey window is refused as print, voice and
+/// quick capture are.
+pub(crate) fn admit_main(label: &str) -> Result<(), CoreError> {
+    if is_main_window(label) {
+        Ok(())
+    } else {
+        Err(window_refused())
     }
 }
 
@@ -317,6 +341,13 @@ pub async fn core_call(
         return Err(refused);
     }
     let local = ready(&operation).await?;
+    // Which operations a window other than `main` dispatches is `window_gate`'s rule, by the
+    // listed operation's effect; this door decides nothing by an operation's name.
+    let listed = spec(&local, &operation);
+    if let Err(refused) = crate::window_gate::admit_spec(webview.label(), listed) {
+        log("core.call", &operation, Instant::now(), Some(&refused));
+        return Err(refused);
+    }
     call(&local, &operation, input).await
 }
 
@@ -340,6 +371,11 @@ pub async fn core_watch(
     // whichever start reaches the registry first.
     WATCHES.enter(&label, &document);
     let local = ready(&operation).await?;
+    let listed = spec(&local, &operation);
+    if let Err(refused) = crate::window_gate::admit_spec(&label, listed) {
+        log("core.watch", &operation, Instant::now(), Some(&refused));
+        return Err(refused);
+    }
     // A page replaced (or a window closed) while this call waited opens no
     // stream at all.
     if !WATCHES.is_current(&label, &document) {

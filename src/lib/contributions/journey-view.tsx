@@ -7,6 +7,10 @@
  * The shell's view slot has no boundary of its own, so one sits here (as `a2ui/lazy-surface.tsx`
  * does for surfaces): a chunk that fails to load, or a map that throws, blanks this view alone with
  * one sentence and Retry, and is logged.
+ *
+ * A detached journey window (`journey.html`, journey E02 S4) mounts this same wrapper — the same
+ * lazy chunk — with the map's props (`RiverViewProps`: its `focus`, `detached`), forwarded as given.
+ * The props' type is imported as a type only: no module of the chunk enters this file's graph.
  */
 import {
   Component,
@@ -18,7 +22,16 @@ import {
   Suspense,
   useState,
 } from "react";
+import type { RiverViewProps } from "@/components/graph-journey/river-view";
 import { logFailure } from "@/lib/failure";
+
+export interface JourneyViewProps extends RiverViewProps {
+  /**
+   * What stands above the loading and failure sentences until the map draws its own: a detached
+   * window's breadcrumb (INV-14, every state). Never drawn beside the map.
+   */
+  crumb?: ReactNode;
+}
 
 /**
  * The lazy view of this generation, at module scope so every mount of the view shares one load.
@@ -26,8 +39,8 @@ import { logFailure } from "@/lib/failure";
  * generation — in the loader itself, so it holds even when no boundary is mounted to catch it (the
  * view left while the chunk was loading). Retry, and coming back, load the chunk again.
  */
-function generation(): LazyExoticComponent<ComponentType> {
-  const view: LazyExoticComponent<ComponentType> = lazy(() =>
+function generation(): LazyExoticComponent<ComponentType<RiverViewProps>> {
+  const view: LazyExoticComponent<ComponentType<RiverViewProps>> = lazy(() =>
     import("@/components/graph-journey/river-view").catch((error: unknown) => {
       nextGeneration(view);
       throw error;
@@ -39,7 +52,7 @@ function generation(): LazyExoticComponent<ComponentType> {
 let riverView = generation();
 
 /** After a failure of `view` (its import, or its render), the next mount loads a fresh one. */
-function nextGeneration(view: LazyExoticComponent<ComponentType>): void {
+function nextGeneration(view: LazyExoticComponent<ComponentType<RiverViewProps>>): void {
   if (view === riverView) riverView = generation();
 }
 
@@ -49,8 +62,9 @@ export const JOURNEY_LOADING_SENTENCE = "Opening the river map…";
 export const JOURNEY_FAILED_SENTENCE = "The river map could not open.";
 
 interface BoundaryProps {
-  view: LazyExoticComponent<ComponentType>;
+  view: LazyExoticComponent<ComponentType<RiverViewProps>>;
   onRetry(): void;
+  crumb?: ReactNode;
   children: ReactNode;
 }
 
@@ -69,41 +83,52 @@ class JourneyErrorBoundary extends Component<BoundaryProps, { failed: boolean }>
   override render(): ReactNode {
     if (!this.state.failed) return this.props.children;
     return (
-      <section
-        aria-label="River"
-        className="flex min-w-0 flex-1 flex-col items-center justify-center gap-2 p-4 text-sm"
-      >
-        <p role="alert">{JOURNEY_FAILED_SENTENCE}</p>
-        <button
-          type="button"
-          className="rounded-md border border-border px-2 py-1 text-xs hover:bg-secondary focus-visible:outline-2 focus-visible:outline-ring"
-          onClick={this.props.onRetry}
+      <>
+        {this.props.crumb}
+        <section
+          aria-label="River"
+          className="flex min-w-0 flex-1 flex-col items-center justify-center gap-2 p-4 text-sm"
         >
-          Retry
-        </button>
-      </section>
+          <p role="alert">{JOURNEY_FAILED_SENTENCE}</p>
+          <button
+            type="button"
+            className="rounded-md border border-border px-2 py-1 text-xs hover:bg-secondary focus-visible:outline-2 focus-visible:outline-ring"
+            onClick={this.props.onRetry}
+          >
+            Retry
+          </button>
+        </section>
+      </>
     );
   }
 }
 
-export function JourneyView() {
+export function JourneyView({ crumb, ...props }: JourneyViewProps) {
   // Retry remounts the boundary, whose render then reads the generation a failure started.
   const [attempt, setAttempt] = useState(0);
   const View = riverView;
   return (
-    <JourneyErrorBoundary key={attempt} view={View} onRetry={() => setAttempt((n) => n + 1)}>
+    <JourneyErrorBoundary
+      key={attempt}
+      view={View}
+      crumb={crumb}
+      onRetry={() => setAttempt((n) => n + 1)}
+    >
       <Suspense
         fallback={
-          <section
-            aria-busy="true"
-            aria-label="River"
-            className="flex min-w-0 flex-1 items-center justify-center p-4 text-muted-foreground text-sm"
-          >
-            {JOURNEY_LOADING_SENTENCE}
-          </section>
+          <>
+            {crumb}
+            <section
+              aria-busy="true"
+              aria-label="River"
+              className="flex min-w-0 flex-1 items-center justify-center p-4 text-muted-foreground text-sm"
+            >
+              {JOURNEY_LOADING_SENTENCE}
+            </section>
+          </>
         }
       >
-        <View />
+        <View {...props} />
       </Suspense>
     </JourneyErrorBoundary>
   );

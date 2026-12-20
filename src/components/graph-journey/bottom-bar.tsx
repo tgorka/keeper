@@ -172,6 +172,7 @@ export function Legend({ layout }: { layout: RiverLayout }) {
     ["I", "Inspector"],
     [chord, "Search"],
     ["Esc", "Close · deselect"],
+    ["Ctrl Enter", "New window"],
     ["L", "Light"],
     ["M", "Motion"],
   ];
