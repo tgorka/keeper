@@ -351,36 +351,104 @@ impl GraphWireHost {
             .find(|held| &held.domain == domain)
             .map(|held| &held.source)
     }
+}
 
-    /// Append a proposal the wire made to the record, under the module of
-    /// the operation that made it (`None`: the graph's).
-    fn record(
-        &self,
-        made: &ProposalMade<'_>,
-        proposal_id: &str,
-        revision: &str,
-        digest: &str,
-    ) -> Result<(), OpError> {
-        let module = made
-            .operation
-            .split_once('.')
-            .map(|(module, _)| module)
-            .filter(|module| *module != GRAPH);
-        let entry = WireProposalRecord {
-            proposal_id: proposal_id.to_owned(),
-            revision: revision.to_owned(),
-            digest: digest.to_owned(),
-            server: made.domain.server.clone(),
-            domain: made.domain.domain.clone(),
-            at_ms: made.at_ms,
-            expires_at_ms: made.expires_at_ms,
-            door: door_name(made.door).to_owned(),
-            bytes: made.change_bytes,
-            gated: made.gated,
-            module: module.map(str::to_owned),
+/// Append a proposal the wire made to `data_dir`'s record, under the module
+/// of the operation that made it (`None`: the graph's).
+fn record(
+    data_dir: &Path,
+    made: &ProposalMade<'_>,
+    proposal_id: &str,
+    revision: &str,
+    digest: &str,
+) -> Result<(), OpError> {
+    let module = made
+        .operation
+        .split_once('.')
+        .map(|(module, _)| module)
+        .filter(|module| *module != GRAPH);
+    let entry = WireProposalRecord {
+        proposal_id: proposal_id.to_owned(),
+        revision: revision.to_owned(),
+        digest: digest.to_owned(),
+        server: made.domain.server.clone(),
+        domain: made.domain.domain.clone(),
+        at_ms: made.at_ms,
+        expires_at_ms: made.expires_at_ms,
+        door: door_name(made.door).to_owned(),
+        bytes: made.change_bytes,
+        gated: made.gated,
+        module: module.map(str::to_owned),
+    };
+    append_record(data_dir, &entry)
+        .map_err(|err| OpError::new(ErrorCode::Internal, "record", err.to_string()))
+}
+
+/// The ledger's one writer (`wire/proposals.jsonl`), for every host of the
+/// wire (the app's [`GraphWireHost`] and `keeperd`'s): record the proposal
+/// `made`'s answer names, or turn a rejection into the wire's refusal
+/// (A-21 c). An answer that names no proposal records nothing.
+///
+/// # Errors
+///
+/// `REFUSED` (`not_reviewer`) for a change keeper-hq rejected as invalid or
+/// forbidden; `INTERNAL` when the ledger cannot be written.
+pub fn record_proposal(data_dir: &Path, made: &ProposalMade<'_>) -> Result<(), OpError> {
+    // A module's flat answer (a file's proposal, 123.7): `{"outcome":
+    // "proposed", "proposal_id", "proposal_revision", …}`.
+    if made.answer.get("outcome").and_then(Value::as_str) == Some("proposed") {
+        let field = |name: &str| made.answer.get(name).and_then(Value::as_str);
+        return match (field("proposal_id"), field("proposal_revision")) {
+            (Some(proposal_id), Some(revision)) => record(
+                data_dir,
+                made,
+                proposal_id,
+                revision,
+                field("proposal_digest").unwrap_or_default(),
+            ),
+            _ => Ok(()),
         };
-        append_record(&self.data_dir, &entry)
-            .map_err(|err| OpError::new(ErrorCode::Internal, "record", err.to_string()))
+    }
+    // The graph's answer: `{"ok", "request_id", "outcome": {"outcome",
+    // "detail" | "reason", …}}`.
+    let outcome = made.answer.get("outcome").unwrap_or(&Value::Null);
+    match outcome.get("outcome").and_then(Value::as_str) {
+        Some("proposed") => {
+            let detail = outcome.get("detail");
+            let field = |name: &str| -> Option<&str> {
+                detail
+                    .and_then(|obj| obj.get(name))
+                    .and_then(Value::as_str)
+                    .or_else(|| outcome.get(name).and_then(Value::as_str))
+            };
+            let (Some(proposal_id), Some(revision)) =
+                (field("proposal_id"), field("proposal_revision"))
+            else {
+                return Ok(());
+            };
+            record(
+                data_dir,
+                made,
+                proposal_id,
+                revision,
+                field("proposal_digest").unwrap_or_default(),
+            )
+        }
+        Some("rejected") => {
+            let reason = outcome.get("reason").and_then(Value::as_str).or_else(|| {
+                outcome
+                    .get("detail")
+                    .and_then(|detail| detail.get("reason"))
+                    .and_then(Value::as_str)
+            });
+            match reason {
+                Some(reason @ ("invalid_change" | "forbidden")) => {
+                    Err(OpError::new(ErrorCode::Refused, "not_reviewer", reason))
+                }
+                _ => Ok(()),
+            }
+        }
+        _ => Ok(()),
     }
 }
 
@@ -452,59 +520,6 @@ impl WireHost for GraphWireHost {
     }
 
     fn proposed(&self, made: &ProposalMade<'_>) -> Result<(), OpError> {
-        // A module's flat answer (a file's proposal, 123.7): `{"outcome":
-        // "proposed", "proposal_id", "proposal_revision", …}`.
-        if made.answer.get("outcome").and_then(Value::as_str) == Some("proposed") {
-            let field = |name: &str| made.answer.get(name).and_then(Value::as_str);
-            return match (field("proposal_id"), field("proposal_revision")) {
-                (Some(proposal_id), Some(revision)) => self.record(
-                    made,
-                    proposal_id,
-                    revision,
-                    field("proposal_digest").unwrap_or_default(),
-                ),
-                _ => Ok(()),
-            };
-        }
-        // The graph's answer: `{"ok", "request_id", "outcome": {"outcome",
-        // "detail" | "reason", …}}`.
-        let outcome = made.answer.get("outcome").unwrap_or(&Value::Null);
-        match outcome.get("outcome").and_then(Value::as_str) {
-            Some("proposed") => {
-                let detail = outcome.get("detail");
-                let field = |name: &str| -> Option<&str> {
-                    detail
-                        .and_then(|obj| obj.get(name))
-                        .and_then(Value::as_str)
-                        .or_else(|| outcome.get(name).and_then(Value::as_str))
-                };
-                let (Some(proposal_id), Some(revision)) =
-                    (field("proposal_id"), field("proposal_revision"))
-                else {
-                    return Ok(());
-                };
-                self.record(
-                    made,
-                    proposal_id,
-                    revision,
-                    field("proposal_digest").unwrap_or_default(),
-                )
-            }
-            Some("rejected") => {
-                let reason = outcome.get("reason").and_then(Value::as_str).or_else(|| {
-                    outcome
-                        .get("detail")
-                        .and_then(|detail| detail.get("reason"))
-                        .and_then(Value::as_str)
-                });
-                match reason {
-                    Some(reason @ ("invalid_change" | "forbidden")) => {
-                        Err(OpError::new(ErrorCode::Refused, "not_reviewer", reason))
-                    }
-                    _ => Ok(()),
-                }
-            }
-            _ => Ok(()),
-        }
+        record_proposal(&self.data_dir, made)
     }
 }

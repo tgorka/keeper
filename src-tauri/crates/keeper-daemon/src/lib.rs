@@ -37,11 +37,27 @@ use sha2::{Digest as _, Sha256};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod desktop;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod headless;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod manifest;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod proxy;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod settings;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod shell;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod state;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod store;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use desktop::{
     graph_parts, policy, reached_vaults, server_and_state, switched_on, A2uiSlot, Composed, Shell,
 };
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use headless::{Headless, HeadlessError};
 
 /// The one committed catalogue snapshot (SR-20), as keeper-cli embeds it.
 const SNAPSHOT: &[u8] = include_bytes!("../../../../catalogue/snapshot.json");
@@ -211,3 +227,5 @@ fn a2ui_module(_: &Start) -> Option<Arc<dyn Module>> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests_headless;

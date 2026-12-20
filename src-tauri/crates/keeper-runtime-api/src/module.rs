@@ -113,6 +113,18 @@ impl StartContext {
     }
 }
 
+/// Where a module's handlers run (KD/AD-5, story E02 S2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hosted {
+    /// In the process that composes it.
+    Here,
+    /// In keeper's window, reached through the shell channel: `attached`
+    /// while a shell that registered the module is attached. A wire call to
+    /// a module whose shell is not attached answers `UNAVAILABLE`
+    /// (`window_closed`) after the dispatcher's own steps and before reach.
+    Shell { attached: bool },
+}
+
 /// A module of keeper, as a binary composes it.
 pub trait Module: Send + Sync {
     fn manifest(&self) -> Manifest;
@@ -127,6 +139,11 @@ pub trait Module: Send + Sync {
     /// and unavailable, never silently absent.
     fn unavailable(&self, _id: &str) -> Option<String> {
         None
+    }
+    /// Where its handlers run now (KD/AD-5): [`Hosted::Here`] for every
+    /// module but `keeperd`'s proxies of shell-hosted ones.
+    fn hosted(&self) -> Hosted {
+        Hosted::Here
     }
 }
 

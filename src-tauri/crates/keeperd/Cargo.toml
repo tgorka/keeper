@@ -1,0 +1,36 @@
+[package]
+name = "keeperd"
+description = "keeper's background service: keeper's core with no window, serving the local socket (KD/AD-1)"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+# Role `composition-root` (KD/AD-1): a binary over `keeper-daemon`'s
+# headless composition. It links no `tauri*`, no webview and no `rmcp`
+# (`bun run check:daemon-lean`), and binds no socket itself: `keeper-wire`
+# stays the only binder (`bun run check:one-listener`).
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+keeper-daemon = { path = "../keeper-daemon" }
+keeper-wire-api = { path = "../keeper-wire-api" }
+dirs = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "signal", "net"] }
+
+[dependencies]
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+# The real processes: `keeperd`, `keeper-cli` (found beside the test binary,
+# as the shell's tests find it) and a test double of the shell.
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
+keeper-wire-api = { path = "../keeper-wire-api" }
+rusqlite = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "macros", "time"] }

@@ -37,8 +37,8 @@ pub use contribution::{
 pub use error::{ErrorCode, OpError};
 pub use host::{DomainRef, Listener, OpenProposals, ProposalMade, WireHost, WirePolicy, WriteMode};
 pub use module::{
-    stream_error, Bindings, BoxFuture, BoxStream, Handler, HandlerFn, Manifest, Module, Reply,
-    Requirement, StartContext, StreamFn,
+    stream_error, Bindings, BoxFuture, BoxStream, Handler, HandlerFn, Hosted, Manifest, Module,
+    Reply, Requirement, StartContext, StreamFn,
 };
 pub use schema::{enums, has_pointer, snapshot_entry};
 pub use spec::{

@@ -209,6 +209,7 @@ impl Dispatch for FixtureDispatch {
                 output_schema: None,
                 write_as: None,
                 page: None,
+                hosted: None,
             })
             .collect()
     }

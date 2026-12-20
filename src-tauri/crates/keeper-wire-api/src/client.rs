@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::frame::{
     line, Call, Cancel, ClientFrame, ClientHello, Describe, DescribeOutput, Detail, Door,
-    ServerFrame, ServerHello, Watch, WireError, MAX_LINE_BYTES, WIRE_V1,
+    OpenWindow, ServerFrame, ServerHello, Watch, WireError, MAX_LINE_BYTES, WIRE_V1,
 };
 use crate::place::{check_for_dial, effective_uid, PlaceError};
 use crate::{new_call_id, Code};
@@ -321,6 +321,18 @@ impl Client {
             .await?;
         serde_json::from_value(output)
             .map_err(|_| WireError::fixed(Code::Internal, "describe").retryable(false))
+    }
+
+    /// The launcher frame (KD/AD-17): ask keeper's background service to
+    /// focus or start keeper's window, opening `link` when one is given.
+    /// Answered whether the wire is on or off.
+    pub async fn open_window(&self, link: Option<String>) -> Result<Value, WireError> {
+        let call_id = new_call_id();
+        let frame = ClientFrame::OpenWindow(OpenWindow {
+            call_id: call_id.clone(),
+            link,
+        });
+        self.one_answer(call_id, frame).await
     }
 
     /// Open a stream.
