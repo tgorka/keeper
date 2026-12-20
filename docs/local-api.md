@@ -175,7 +175,8 @@ switch changed in keeper's window reaches a `keeperd --service` started later.
   Background & dock › Background service renders it for the `keeperd` beside the running `keeper`, writes it to
   `~/Library/LaunchAgents/dev.tgorka.keeperd.plist` (`0644`, whole or not at all, never through a symbolic link or
   over a linked file) and runs `launchctl bootstrap gui/<uid>` on it; off runs `launchctl bootout
-  gui/<uid>/dev.tgorka.keeperd` (keeperd gets SIGTERM) and removes the file. The agent runs `keeperd --service` in the
+  gui/<uid>/dev.tgorka.keeperd` (keeperd gets SIGTERM), waits up to 50 s for launchd to let the job go, and removes
+  the file. The agent runs `keeperd --service` in the
   person's Aqua session (`RunAtLoad`, `LimitLoadToSessionType=Aqua`, `ExitTimeOut=45`), and launchd starts it again
   only after a crash (`KeepAlive` = `Crashed`): exit `1`, `2` or `3` stays down, so switching it on while keeper's
   window embeds the core (which holds `keeper.lock`) makes it exit `3` once, and it starts at the next login or at
