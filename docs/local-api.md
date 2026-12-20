@@ -104,6 +104,45 @@ keeper holds `<data dir>/keeper.lock` for its whole run, wire on or off. On macO
 
 On Linux a second launch normally never gets that far: keeper is one per session, and launching it again brings the running window forward. A second keeper that does start (no usable session bus, so nothing ends it) takes the lock as it finishes starting, asking again for ten seconds; still refused, it runs on with the socket off and agent panels closed, logs one warning naming the holder, and Settings › Agents › Local socket names the holder and changes nothing there: the switches are the holder's. Quit the other keeper and start this one again.
 
+## keeper's background service, `keeperd`
+
+`keeperd [--data-dir <dir>]` (story E02 S2) is keeper's core with no window, on macOS and Linux. Its data directory
+is the app's unless `--data-dir` names another. It takes `<data dir>/keeper.lock` before it opens any store; held by
+another process (the app, say), it exits `3` naming the holder and opens nothing. It runs only while the device's
+`daemon.mode` is `daemon` (default `embedded`: it exits `3`, "daemon mode is off for this data directory"). Until D2.3
+nothing in keeper sets `daemon.mode`: `keeperd` reads it from `wire/state.db`, or, before that store exists, from
+`keeper.db` read-only, and exits `3` while it is `embedded`, creating nothing: no `wire/` and no `state.db`, so the
+one-time copy waits for the first start in daemon mode. In this build it becomes `daemon` only where `keeper.db` or
+`wire/state.db` already says so.
+
+- **Its own state**: `<data dir>/wire/state.db` (mode `0600`) holds the socket's switches, `daemon.mode` and the A2UI
+  sync keys (`docs/settings-keys.md`). Its first start in daemon mode copies them once from `keeper.db`, read-only,
+  and never reads `keeper.db` for them again. The proposal record stays `<data dir>/wire/proposals.jsonl`, beside it. The settings and the
+  proposal list are operations of module `wire` (`wire.settings`, `wire.settings_set`, `wire.proposals`,
+  `wire.proposal_decide`) that only keeper's own window may call: every door answers `NOT_FOUND`, the bytes of an
+  unknown operation, and `describe` lists none of them.
+- **The socket**: in daemon mode `keeperd` binds `wire.sock` whatever `wire.enabled` says. While the wire is off it is
+  the launcher alone: `hello` carries `"state": "launcher"` and an empty `catalogue_digest`, every `call`, `watch` and
+  `describe` is `REFUSED` (`wire_off`, "keeper's wire is off: switch it on in keeper's Settings"; `keeper-cli` exits
+  `3`), and the one frame it accepts is `{"type":"open_window","call_id":…,"link":<optional keeper:// link>}`. While
+  the wire is on it serves the catalogue under the app's rules (`Listener::Daemon`: the MCP door at most `propose`,
+  agent panels under `wire.surfaces`) and still accepts `open_window`. A switch either way closes the connections of
+  the other mode (`UNAVAILABLE`, `switched_off` / `switched_on`); the next connection meets the new state within one
+  poll, and the socket stays bound.
+- **No window**: `keeperd` runs module `app` itself; every other module runs in keeper's window and is listed in
+  `describe` with `"hosted": "shell"`. With no window attached, such an operation answers `UNAVAILABLE` "keeper's
+  window is not open" (`window_closed`; `keeper-cli` exits `1`) after every rule of the dispatcher and before the
+  domain is looked up. With a window attached, `keeperd` runs every rule first and the window only executes, as the
+  caller (`cli` or `mcp`) the call came with. `open_window` answers only `{"window":"focused"}`, never what the window said, and with no window
+  `UNAVAILABLE` (`window_unstarted`):
+  this build does not start one.
+- **Ready and stores**: `RUST_LOG=info keeperd` logs `daemon.ready` (`listener`, `state`, `doors`, `socket`) and
+  `daemon.stores` (the stores it owns: `wire/state.db`, `wire/proposals.jsonl`) on stderr.
+- **Stop**: on SIGTERM or SIGINT it stops accepting, ends every open stream with `end` (`UNAVAILABLE`, `stopping`),
+  refuses every new frame `stopping`, lets each call in flight finish within its deadline (a command past it is
+  answered `DEADLINE_EXCEEDED` and runs on), then closes each connection, unlinks the socket, releases the lock and
+  exits `0`.
+
 ## Graph rows of an unlisted domain
 
 A domain taken off the list keeps its graph rows until it is revoked: there is no unsubscribe yet.
@@ -357,6 +396,18 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
 | Predictable path | `0700` directory and `0600` socket at `<data dir>/wire/wire.sock`. | 123.3 #2 |
 | Second socket | One listener per data directory under the data directory lock. | 123.3 #7; 123.4 authority matrix (socket and in-memory transport answer byte-identical) |
 | Proxied privileged socket | No operation dials an address its caller names. | No dial operation exists |
+
+### keeper's background service (KD/AD-16)
+
+- **Longer exposure.** With daemon mode on, the socket can answer while no keeper window is open. The switches are the
+  same (`wire.enabled`, `wire.domains`, `wire.writes`, `wire.surfaces`), read from `wire/state.db` at every call, and
+  every door's rules are the app's; Settings will say "keeper keeps answering on this computer while its window is
+  closed" when it offers daemon mode. Without a window only `app.*` answers.
+- **Launcher frame.** With daemon mode on, `wire.sock` exists while the wire is off. Any process running as you can
+  send `open_window`, which only focuses keeper's window (or, once a later rung starts one, starts it) — what running
+  `keeper` does anyway. It reaches no operation, and the launcher's `hello` names no catalogue digest and no module.
+- **Settings and decisions.** The `wire.*` settings and proposal operations are `secret` and `decide`: no door reaches
+  them, and a socket caller is never `Caller::Local`.
 
 ### Not defended
 

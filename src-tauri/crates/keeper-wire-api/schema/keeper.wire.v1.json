@@ -169,6 +169,25 @@
         ],
         "type": "string"
       },
+      "OpenWindow": {
+        "description": "Asks keeper's background service to focus keeper's window, or start one\n(KD/AD-17): accepted whether the wire is on or off, answered by one\n`reply`. It reaches no operation; `link` is for the window to resolve.",
+        "properties": {
+          "call_id": {
+            "type": "string"
+          },
+          "link": {
+            "description": "A `keeper://` link the window opens on, when the launcher was given one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "call_id"
+        ],
+        "type": "object"
+      },
       "Watch": {
         "description": "One stream, answered by `event` frames and exactly one `end`.",
         "properties": {
@@ -276,6 +295,20 @@
           "type"
         ],
         "type": "object"
+      },
+      {
+        "$ref": "#/$defs/OpenWindow",
+        "description": "The launcher frame (KD/AD-17): not an operation and in no catalogue.",
+        "properties": {
+          "type": {
+            "const": "open_window",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
       }
     ],
     "title": "ClientFrame"
@@ -288,6 +321,13 @@
           "effect": {
             "description": "`read`, `present` or `write`.",
             "type": "string"
+          },
+          "hosted": {
+            "description": "`shell` for an operation keeper's window runs (KD/AD-5): it answers\n`UNAVAILABLE` while no window is open. Absent where the listener runs\nit itself.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "id": {
             "type": "string"
@@ -496,6 +536,7 @@
             "type": "string"
           },
           "catalogue_digest": {
+            "description": "Empty while the listener serves no catalogue (`state` `launcher`).",
             "type": "string"
           },
           "max_in_flight": {
@@ -507,6 +548,13 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "state": {
+            "description": "`launcher` while keeper's background service answers only\n`open_window` (its wire is off, KD/AD-17); absent while it serves the\ncatalogue.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "wire": {
             "type": "string"
