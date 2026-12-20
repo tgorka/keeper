@@ -140,9 +140,41 @@ else
   fail "LaunchServices does not know the running bundle"
 fi
 note "front: $(lsappinfo info -only name -only pid "$(lsappinfo front)" | tr -s '\n' ' ')"
-WINDOWS=$("$APP/Contents/MacOS/KeeperSpike" --windows "$SHELL_PID")
-note "$WINDOWS"
-grep -q 'onscreen=true' <<<"$WINDOWS" || fail "the window server lists no on-screen window for the shell"
+# AppKit orders the window in after shell.ready, and on a loaded Mac that
+# lags by seconds: the first run read the window list ~0.5 s after
+# shell.ready, found onscreen=false, and the shell was killed ~1.4 s later,
+# before its window or Dock icon could appear. Wait for each, up to 20 s.
+dock_items() {
+  osascript -e 'tell application "System Events" to get name of every UI element of list 1 of application process "Dock"' 2>&1 |
+    tr ',' '\n' | sed 's/^ *//' | grep -iE 'keeper ?spike'
+}
+W0=$(ms)
+WINDOW_MS='' DOCK_MS=''
+DEADLINE=$((SECONDS + 20))
+while ((SECONDS < DEADLINE)); do
+  if [[ -z "$WINDOW_MS" ]] && "$APP/Contents/MacOS/KeeperSpike" --windows "$SHELL_PID" | grep -q 'onscreen=true'; then
+    WINDOW_MS=$(($(ms) - W0))
+  fi
+  if [[ -z "$DOCK_MS" ]] && [[ -n "$(dock_items)" ]]; then DOCK_MS=$(($(ms) - W0)); fi
+  [[ -n "$WINDOW_MS" && -n "$DOCK_MS" ]] && break
+  sleep 0.2
+done
+note "$("$APP/Contents/MacOS/KeeperSpike" --windows "$SHELL_PID" | grep -E 'name=keeper-spike-d21|windows owned')"
+note "lsappinfo now: $(lsappinfo info -only bundlepath -only executablepath -only ApplicationType "$ASN" | tr -s ' \n' ' ')"
+note "dock items naming the shell: $(dock_items | tr '\n' ' ')"
+if command -v peekaboo >/dev/null; then
+  note "peekaboo: $(peekaboo list windows --app "PID:$SHELL_PID" --json 2>/dev/null |
+    grep -E '"(title|isOnScreen|isFrontmost|isKeyWindow|subrole)"' | tr -d ' \n')"
+fi
+if [[ -n "$WINDOW_MS" ]]; then note "shell.ready -> window on screen: <= $WINDOW_MS ms after the first check"; else
+  fail "the window server lists no on-screen window for the shell after 20 s"
+fi
+if [[ -n "$DOCK_MS" ]]; then note "shell.ready -> Dock item: <= $DOCK_MS ms after the first check"; else
+  fail "the Dock lists no item for the shell after 20 s"
+fi
+if wait_for "$LOGS/swift.log" "shell.window" 10; then
+  note "the shell's own view, 2 s after shell.ready: $(grep 'shell.window' "$LOGS/swift.log" | tail -1 | sed 's/.*shell.window //')"
+fi
 
 say "impostor: same uid (this ssh session), not a descendant of the daemon"
 set +e
