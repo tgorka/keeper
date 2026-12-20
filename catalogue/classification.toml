@@ -313,9 +313,9 @@ sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
 [[classified]]
 id = "graph.river"
 change = "added"
-reviewer = "journey E01 story 1 (graph.river and graph.view_node), Opus 5.5 implementer; the review lane's check against the built code is owed (R-HQ-18)"
-reason = "read (RJ/AD-3, INV-3): one frame of the river map computed from this device's replica of the domain only (INV-18: no remote call, no link wait, no fence); a node or domain not here is the wire's unknown_domain NOT_FOUND; input enums layout (journey, chart) and min_priority (low, normal, high); proposal \"none\", no wire rule"
-sha256 = "59ccb47f3dc686139e3777f2a51482cc462df98f84efd157fa403e5351213119"
+reviewer = "journey E01 story 1 (graph.river and graph.view_node), Opus 5.5 implementer; inputs page_size and mode added by journey E02 story 2 (River view), Opus 5.5 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "read (RJ/AD-3, INV-3): one frame of the river map computed from this device's replica of the domain only (INV-18: no remote call, no link wait, no fence); a node or domain not here is the wire's unknown_domain NOT_FOUND; input enums layout (journey, chart), min_priority (low, normal, high) and mode (title, names, records: a display-mode override for every stone, read-only like rows_per_stone and sort, E02-REQ-19); optional page_size, Journey's child stones per page, 1 to 5 (InvalidArgument /page_size outside, 4 when absent, E02-REQ-47); proposal \"none\", no wire rule"
+sha256 = "0d7189c97748666e05e725f9583777ca4971488bcbae6aff0e6ebf6430316810"
 
 [[classified]]
 id = "graph.status"

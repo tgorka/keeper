@@ -8890,6 +8890,14 @@
             ],
             "type": "string"
           },
+          "GraphStoneMode": {
+            "enum": [
+              "title",
+              "names",
+              "records"
+            ],
+            "type": "string"
+          },
           "Target": {
             "additionalProperties": false,
             "properties": {
@@ -8932,10 +8940,28 @@
             "default": "normal",
             "description": "The lowest priority drawn."
           },
+          "mode": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/GraphStoneMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A display mode for every stone, over its stored view (Chart's zoom\nstops, E02-REQ-19)."
+          },
           "page": {
             "default": 0,
             "description": "Journey's page, from 0.",
             "type": "integer"
+          },
+          "page_size": {
+            "description": "Journey's child stones per page: 1 to 5, the landscape's right-bank\nslots (E02-REQ-47); 4 when absent.",
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "rows_per_stone": {
             "description": "Rows per stone: 1 to `graphRiverMaxRows`.",
@@ -8985,6 +9011,11 @@
           "low",
           "normal",
           "high"
+        ],
+        "/mode": [
+          "title",
+          "names",
+          "records"
         ]
       },
       "kind": "query",
