@@ -53,6 +53,10 @@ mod desktop;
 pub mod drives;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod headless;
+// Its tests run on Linux too: the plist and the switch over a recorded
+// launchctl. Only the switch's caller (keeper's Settings) is macOS-only.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod launchd;
 #[cfg(target_os = "linux")]
 pub mod linux_secrets;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -77,6 +81,8 @@ pub mod start;
 pub mod state;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod store;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod user_file;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod window;
 

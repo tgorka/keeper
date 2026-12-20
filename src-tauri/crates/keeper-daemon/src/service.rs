@@ -20,23 +20,14 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::user_file::{self, UserFileError};
+pub use crate::user_file::{beside, Output, KEEPERD};
+
 /// The unit, as the tarball ships it and the Nix package substitutes it.
 pub const UNIT: &str = include_str!("../../../../deploy/linux/keeperd.service");
 
 /// The unit's name under the user manager.
 pub const UNIT_NAME: &str = "keeperd.service";
-
-/// The executable's name beside `keeper`.
-pub const KEEPERD: &str = "keeperd";
-
-/// What `systemctl` answered.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Output {
-    /// Whether it exited 0.
-    pub success: bool,
-    pub stdout: String,
-    pub stderr: String,
-}
 
 /// Why the unit could not be rendered, written, read or switched.
 #[derive(Debug)]
@@ -46,6 +37,9 @@ pub enum ServiceError {
     Path(PathBuf),
     /// No `keeperd` beside the running `keeper`.
     Missing(PathBuf),
+    /// `keeperd`, or a folder on the way to it, lets another user change it
+    /// ([`user_file::trusted_executable`]).
+    Untrusted { path: PathBuf, why: &'static str },
     /// The unit names no single `ExecStart=` line.
     NoExecStart,
     /// Neither `$XDG_CONFIG_HOME` nor `$HOME` names a directory.
@@ -71,6 +65,13 @@ impl std::fmt::Display for ServiceError {
                 "keeper's background service cannot be started from {}: move keeper to a folder \
                  whose path has no quote, backslash, dollar sign, ', *, ?, [, ] or control \
                  character",
+                path.display()
+            ),
+            Self::Untrusted { path, why } => write!(
+                f,
+                "keeper's background service will not start from {}: {why}, so another user could put \
+                 a program there that would run as you at every login. Move keeper to a folder only you \
+                 or the system can change",
                 path.display()
             ),
             Self::Missing(path) => write!(
@@ -256,92 +257,18 @@ pub fn unit_dir(base: &Path) -> PathBuf {
     base.join("systemd").join("user")
 }
 
-/// `keeperd` beside the executable `exe` (the running `keeper`).
-pub fn beside(exe: &Path) -> Option<PathBuf> {
-    exe.parent().map(|dir| dir.join(KEEPERD))
-}
-
-/// Whether `path` itself is a symbolic link (not followed).
-fn is_link(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
-}
-
-/// Refuse when a directory below `base` on the way to `path` is a symbolic
-/// link, or `path` itself is one: the write would land where something else
-/// manages the unit. Directories not there yet are made as directories.
-fn refuse_links(base: &Path, path: &Path) -> Result<(), ServiceError> {
-    if let Some(below) = path.parent().and_then(|dir| dir.strip_prefix(base).ok()) {
-        let mut at = base.to_path_buf();
-        for part in below.components() {
-            at.push(part);
-            if is_link(&at) {
-                return Err(ServiceError::Linked(at));
-            }
-        }
-    }
-    if is_link(path) {
-        return Err(ServiceError::Linked(path.to_path_buf()));
-    }
-    Ok(())
-}
-
-/// How many temporary names [`write_atomically`] tries before it gives up.
-const TEMP_TRIES: usize = 4;
-
-/// Write `contents` to `path` whole or not at all (the pattern of
-/// `keeper_wire_api::browser`'s manifests): refused through a linked
-/// directory below `base` or over a linked unit; a 0644 file made beside it
-/// exclusively, never through a link, named by `unique` and tried again
-/// under a new name if one is taken; synced; checked again that `path` is
-/// no link; then renamed over it.
+/// Write the unit (`user_file::write_atomically`), its errors as this
+/// module's.
 fn write_atomically(
     base: &Path,
     path: &Path,
     contents: &str,
     unique: &mut dyn FnMut() -> String,
 ) -> Result<(), ServiceError> {
-    use rustix::fs::{Mode, OFlags};
-    use std::io::Write as _;
-    let io = |error| ServiceError::Io {
-        path: path.to_path_buf(),
-        error,
-    };
-    refuse_links(base, path)?;
-    let dir = path.parent().ok_or_else(|| {
-        io(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "no parent directory",
-        ))
-    })?;
-    std::fs::create_dir_all(dir).map_err(io)?;
-    // `create_dir_all` follows links: a link made meanwhile is refused here.
-    refuse_links(base, path)?;
-    let mode = Mode::from_raw_mode(0o644);
-    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut tries = 0;
-    let (temporary, fd) = loop {
-        let temporary = dir.join(format!(".{UNIT_NAME}.{}.tmp", unique()));
-        match rustix::fs::open(&temporary, flags, mode) {
-            Ok(fd) => break (temporary, fd),
-            Err(rustix::io::Errno::EXIST) if tries + 1 < TEMP_TRIES => tries += 1,
-            Err(error) => return Err(io(io::Error::from(error))),
-        }
-    };
-    let written = (|| {
-        // The umask may have narrowed it: a unit is world-readable.
-        rustix::fs::fchmod(&fd, mode).map_err(|error| io(io::Error::from(error)))?;
-        let mut file = std::fs::File::from(fd);
-        file.write_all(contents.as_bytes()).map_err(io)?;
-        file.sync_all().map_err(io)?;
-        if is_link(path) {
-            return Err(ServiceError::Linked(path.to_path_buf()));
-        }
-        std::fs::rename(&temporary, path).map_err(io)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    written
+    user_file::write_atomically(base, path, contents, unique).map_err(|error| match error {
+        UserFileError::Linked(at) => ServiceError::Linked(at),
+        UserFileError::Io { path, error } => ServiceError::Io { path, error },
+    })
 }
 
 /// Switch the service on (E03-REQ-06): the unit for `keeperd` written to
@@ -352,9 +279,7 @@ pub fn switch_on(
     base: &Path,
     keeperd: &Path,
 ) -> Result<(), ServiceError> {
-    switch_on_named(systemctl, base, keeperd, &mut || {
-        ulid::Ulid::new().to_string()
-    })
+    switch_on_named(systemctl, base, keeperd, &mut user_file::ulid_name)
 }
 
 fn switch_on_named(
@@ -363,10 +288,12 @@ fn switch_on_named(
     keeperd: &Path,
     unique: &mut dyn FnMut() -> String,
 ) -> Result<(), ServiceError> {
-    if !keeperd.is_file() {
-        return Err(ServiceError::Missing(keeperd.to_path_buf()));
-    }
-    let rendered = render(UNIT, keeperd)?;
+    // The unit names the resolved file, and only one nobody else can change.
+    let keeperd = user_file::trusted_executable(keeperd).map_err(|error| match error {
+        user_file::UntrustedError::Missing(path) => ServiceError::Missing(path),
+        user_file::UntrustedError::Untrusted { path, why } => ServiceError::Untrusted { path, why },
+    })?;
+    let rendered = render(UNIT, &keeperd)?;
     let path = unit_dir(base).join(UNIT_NAME);
     write_atomically(base, &path, &rendered, unique)?;
     checked(systemctl, &["daemon-reload"])?;
@@ -604,7 +531,7 @@ mod tests {
     #[test]
     fn switch_on_writes_the_unit_then_reloads_checks_then_enables() {
         use std::os::unix::fs::PermissionsExt as _;
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::user_file::scratch();
         let keeperd = keeperd_in(root.path());
         let base = root.path().join("config");
         let units = unit_dir(&base);
@@ -639,7 +566,7 @@ mod tests {
     /// is enabled.
     #[test]
     fn switch_on_refuses_a_unit_systemd_did_not_load() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::user_file::scratch();
         let keeperd = keeperd_in(root.path());
         let manager = Recording::answering(vec![(
             "show",
@@ -656,7 +583,7 @@ mod tests {
 
     #[test]
     fn switch_on_refuses_a_missing_keeperd_and_calls_nothing() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::user_file::scratch();
         let base = root.path().join("config");
         let manager = Recording::default();
         let missing = root.path().join("bin").join(KEEPERD);
@@ -667,9 +594,39 @@ mod tests {
         assert!(!base.exists());
     }
 
+    /// Neon review of E03 S2, the same rule as the LaunchAgent's: a keeperd
+    /// another user could change is refused before the unit is written.
+    #[test]
+    fn switch_on_refuses_a_keeperd_another_user_could_change() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for (what, mode) in [
+            ("keeperd", 0o757),
+            ("its folder", 0o777),
+            ("its folder", 0o1777),
+        ] {
+            let root = crate::user_file::scratch();
+            let base = root.path().join("config");
+            let keeperd = keeperd_in(root.path());
+            let target = if what == "keeperd" {
+                keeperd.clone()
+            } else {
+                keeperd.parent().unwrap().to_path_buf()
+            };
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).unwrap();
+            let manager = Recording::default();
+            let refused = switch_on(&manager, &base, &keeperd).unwrap_err();
+            assert!(
+                matches!(refused, ServiceError::Untrusted { .. }),
+                "{what} {mode:o}: {refused}"
+            );
+            assert!(manager.calls().is_empty());
+            assert!(!base.join("systemd/user/keeperd.service").exists());
+        }
+    }
+
     #[test]
     fn switch_on_surfaces_systemctls_stderr() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::user_file::scratch();
         let keeperd = keeperd_in(root.path());
         let manager = Recording::answering(vec![(
             "enable",
@@ -686,7 +643,7 @@ mod tests {
     /// dotfiles checkout) is left as it is, and its target untouched.
     #[test]
     fn switch_on_leaves_a_linked_unit_alone() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::user_file::scratch();
         let keeperd = keeperd_in(root.path());
         let base = root.path().join("config");
         let units = unit_dir(&base);
@@ -716,7 +673,7 @@ mod tests {
     #[test]
     fn switch_on_refuses_a_linked_directory_on_the_way() {
         for linked in ["systemd", "systemd/user"] {
-            let root = tempfile::tempdir().unwrap();
+            let root = crate::user_file::scratch();
             let keeperd = keeperd_in(root.path());
             let base = root.path().join("config");
             let elsewhere = root.path().join("elsewhere");
@@ -740,7 +697,7 @@ mod tests {
     /// taken one is untouched.
     #[test]
     fn a_taken_temporary_name_is_tried_again() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::user_file::scratch();
         let keeperd = keeperd_in(root.path());
         let base = root.path().join("config");
         let units = unit_dir(&base);

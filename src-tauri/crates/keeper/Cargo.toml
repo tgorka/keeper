@@ -128,6 +128,9 @@ percent-encoding = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+# The Background service switch's tests vouch for their scratch folder's
+# ancestors (`user_file::vouch_above_for_tests`, story E03 S2 review).
+keeper-daemon = { path = "../keeper-daemon", features = ["test-support"] }
 # `core_ipc`'s tests feed `forward` a stream of their own (KD/AD-2). Already
 # in the tree through keeper-runtime-api; only the edge is new.
 futures-core = { workspace = true }

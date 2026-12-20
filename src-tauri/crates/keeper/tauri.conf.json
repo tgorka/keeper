@@ -63,7 +63,12 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "externalBin": ["binaries/keeper-rec", "binaries/keeper-cli", "binaries/keeper-web-host"],
+    "externalBin": [
+      "binaries/keeper-rec",
+      "binaries/keeper-cli",
+      "binaries/keeper-web-host",
+      "binaries/keeperd"
+    ],
     "createUpdaterArtifacts": true,
     "icon": [
       "icons/32x32.png",
@@ -76,6 +81,7 @@
       "minimumSystemVersion": "14.0",
       "entitlements": "./keeper-rec.entitlements",
       "files": {
+        "Library/LaunchAgents/dev.tgorka.keeperd.plist": "../../../deploy/macos/dev.tgorka.keeperd.plist",
         "Resources/NOTICE": "../../../NOTICE",
         "Resources/licenses/onnxruntime-1.28.0/LICENSE": "../../../licenses/onnxruntime-1.28.0/LICENSE",
         "Resources/licenses/onnxruntime-1.28.0/ThirdPartyNotices.txt": "../../../licenses/onnxruntime-1.28.0/ThirdPartyNotices.txt",
