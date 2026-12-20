@@ -79,6 +79,12 @@ pub(crate) fn start() -> Result<(), StartError> {
     core().map(|_| ())
 }
 
+/// The app's core, when [`start`] has run; never starts it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn started_core() -> Option<Arc<Core>> {
+    CORE.get().cloned()
+}
+
 /// The live runtime's local dispatcher, once [`start`] has run: the
 /// person's door to the modules it lists (the webview's `core_*` commands).
 pub(crate) fn local() -> Option<LocalDispatcher> {

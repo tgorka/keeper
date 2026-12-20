@@ -26,6 +26,8 @@ pub enum ClientFrame {
     Watch(Watch),
     Describe(Describe),
     Cancel(Cancel),
+    /// The launcher frame (KD/AD-17): not an operation and in no catalogue.
+    OpenWindow(OpenWindow),
 }
 
 /// What a frame from the server is.
@@ -149,15 +151,32 @@ pub struct Cancel {
     pub call_id: String,
 }
 
+/// Asks keeper's background service to focus keeper's window, or start one
+/// (KD/AD-17): accepted whether the wire is on or off, answered by one
+/// `reply`. It reaches no operation; `link` is for the window to resolve.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OpenWindow {
+    pub call_id: String,
+    /// A `keeper://` link the window opens on, when the launcher was given one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+
 /// The server's first line: the version chosen, and what a client needs to
 /// know before it calls.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ServerHello {
     pub wire: String,
     pub app_version: String,
+    /// Empty while the listener serves no catalogue (`state` `launcher`).
     pub catalogue_digest: String,
     pub max_line_bytes: u64,
     pub max_in_flight: u32,
+    /// `launcher` while keeper's background service answers only
+    /// `open_window` (its wire is off, KD/AD-17); absent while it serves the
+    /// catalogue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }
 
 /// The one answer of a `call` or a `describe`: `output` or `error`.
@@ -276,6 +295,11 @@ pub struct OperationEntry {
     /// How a listing pages, for an operation that pages (any detail).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<OperationPage>,
+    /// `shell` for an operation keeper's window runs (KD/AD-5): it answers
+    /// `UNAVAILABLE` while no window is open. Absent where the listener runs
+    /// it itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted: Option<String>,
 }
 
 /// How a listing pages: JSON pointers into its input and its output.

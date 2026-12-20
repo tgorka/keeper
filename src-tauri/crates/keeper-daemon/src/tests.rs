@@ -817,9 +817,9 @@ mod desktop_tests {
 
     /// Review (Neon, c2199e03) HIGH 1: `Core::follow_domains` binds at once,
     /// switch off, settling the start's wait; when what it is bound to
-    /// changes after the start (here the agents server arrives) it binds
-    /// again, and the new modules are reachable; unchanged, it composes
-    /// nothing more.
+    /// changes after the start (here the agents server arrives, with the
+    /// shell's nudge) it binds again, and the new modules are reachable;
+    /// unchanged, it composes nothing more.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn follow_domains_binds_at_once_and_again_when_the_domains_change() {
         let slot = slot!();
@@ -844,7 +844,10 @@ mod desktop_tests {
         assert_eq!(core.compositions(), 2);
         assert_eq!(module_ids(&core.local()).await, BOUND_NO_HQ);
 
+        // The agents server arrives outside any `Hq` tick: the shell nudges,
+        // as `hq_ipc` does when the server's start finishes.
         *later.0.lock().expect("hq") = Some(hq(dir.path()));
+        core.nudge();
         assert!(
             until(Duration::from_secs(10), || core.compositions() == 3).await,
             "a change binds again"
@@ -872,6 +875,295 @@ mod desktop_tests {
             .await
             .expect("the domains' task ends on quit")
             .expect("no panic");
+    }
+
+    /// A replica opened on this device alone at `path`.
+    fn replica(path: &Path) -> Arc<dyn keeper_ports::Replica> {
+        use keeper_ports::Opener as _;
+        keeper_replica::SyncularOpener
+            .open(keeper_ports::ReplicaSpec {
+                database: "tgdrive".to_owned(),
+                path: path.to_path_buf(),
+                client_id: None,
+                link: None,
+                units: Vec::new(),
+                watch_presence: None,
+            })
+            .expect("the replica opens")
+    }
+
+    /// Review (Neon, 5b0a91cc) HIGH 1: a binding is keyed on the replicas
+    /// it holds, not on their names. A paired device's start opens a local
+    /// replica, then retires it for a linked one under the same database,
+    /// actor and client: the second is a new binding; the same replica is
+    /// not; another server is.
+    #[test]
+    fn a_replica_replaced_under_the_same_names_is_a_new_binding() {
+        let dir = tempfile::tempdir().expect("dir");
+        let local = replica(&dir.path().join("local.sqlite"));
+        let linked = replica(&dir.path().join("linked.sqlite"));
+        let held = |replica: &Arc<dyn keeper_ports::Replica>| keeper_ports::Source {
+            database: "tgdrive".to_owned(),
+            replica: Arc::clone(replica),
+            actor: "actor-1".to_owned(),
+            client: "client-1".to_owned(),
+        };
+        let key = |server: &str, replica: &Arc<dyn keeper_ports::Replica>| {
+            crate::desktop::DomainsKey::of(Some(server.to_owned()), None, vec![held(replica)])
+        };
+        let before = key("https://hq.example", &local);
+        assert!(
+            before == key("https://hq.example", &local),
+            "the same replica"
+        );
+        assert!(
+            before != key("https://hq.example", &linked),
+            "the linked replica"
+        );
+        assert!(
+            before != key("https://other.example", &local),
+            "another server"
+        );
+        let none = crate::desktop::DomainsKey::of(None, None, Vec::new());
+        assert!(before != none);
+    }
+
+    /// A shell whose agents server's start the test finishes.
+    struct Starting(std::sync::atomic::AtomicBool);
+
+    impl Shell for Starting {
+        fn hq(&self) -> Option<Arc<Hq>> {
+            None
+        }
+        fn hq_ready(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+        fn open_files(&self, _: &Hq, domain: &str) -> Result<Files, String> {
+            Err(format!("{domain} is not held here"))
+        }
+        fn vaults(&self) -> Arc<dyn NotesVaults> {
+            Arc::new(HeldVaults(Vec::new()))
+        }
+    }
+
+    /// Review (Neon, 5b0a91cc) MED 2: a binding made before the agents
+    /// server finished its start binds (the shell reaches the list) but
+    /// does not settle the first-binding wait; the shell's nudge after the
+    /// start settles it at once, long before the fallback.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_wait_settles_only_once_the_agents_server_started() {
+        let slot = slot!();
+        let dir = tempfile::tempdir().expect("dir");
+        let core = Arc::new(start(slot));
+        let starting = Arc::new(Starting(AtomicBool::new(false)));
+        let shell: Arc<dyn Shell> = Arc::clone(&starting) as Arc<dyn Shell>;
+        let (quit, watching) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(Arc::clone(&core).follow_domains(
+            dir.path().to_path_buf(),
+            shell,
+            watching,
+        ));
+        assert!(
+            until(Duration::from_secs(10), || core.compositions() == 2).await,
+            "it binds before the start finished"
+        );
+        assert!(
+            !core.bound(Duration::from_millis(300)).await,
+            "but does not settle the wait"
+        );
+        starting.0.store(true, Ordering::Release);
+        core.nudge();
+        assert!(
+            core.bound(Duration::from_secs(5)).await,
+            "the nudge after the start settles it"
+        );
+        assert_eq!(core.compositions(), 2, "nothing more is composed");
+        quit.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the domains' task ends on quit")
+            .expect("no panic");
+    }
+
+    /// The next event of `stream`, within five seconds.
+    async fn next(
+        stream: &mut keeper_runtime_api::BoxStream<'static, keeper_runtime_api::Reply>,
+    ) -> Value {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)),
+        )
+        .await
+        .expect("an event in time")
+        .expect("the stream goes on")
+        .expect("an event")
+    }
+
+    /// Review (Neon, 5b0a91cc) MED 3: a binding keeps the socket's
+    /// dispatcher's tables and host. A create replayed with its `call_id`
+    /// after a binding answers the first token (it ran once); a stream the
+    /// socket opened before the binding keeps carrying changes made after
+    /// it; and a dispatcher taken before the binding asks the new binding's
+    /// host.
+    #[tokio::test]
+    async fn a_binding_keeps_the_sockets_tables_streams_and_host() {
+        let slot = slot!();
+        let dir = tempfile::tempdir().expect("dir");
+        keeper_core::registry::set_setting(dir.path(), "wire.surfaces", "on").expect("surfaces on");
+        let store = keeper_a2ui::Store::open_local(dir.path(), Arc::new(keeper_a2ui::SystemClock))
+            .expect("the store opens");
+        assert!(slot.store.set(Arc::new(store)).is_ok());
+        let core = start(slot);
+        let later = Arc::new(Later(Mutex::new(None)));
+        let shell: Arc<dyn Shell> = Arc::clone(&later) as Arc<dyn Shell>;
+        assert!(core.bind_if_changed(dir.path(), &shell).expect("binds"));
+        let before = core.wire();
+        let created = before
+            .call(Door::Mcp, "kept", "a2ui.surface_upsert", upsert("kept_1"))
+            .await
+            .expect("drawn");
+        let token = created["owner_token"].as_str().expect("a token").to_owned();
+        let mut stream = before.watch(
+            Door::Cli,
+            "a2ui.state_watch",
+            json!({"surface_id": "kept_1", "owner_token": token}),
+        );
+        assert_eq!(
+            next(&mut stream).await["surfaceId"],
+            "kept_1",
+            "the opening"
+        );
+        assert!(
+            keeper_runtime_api::opening_count(&next(&mut stream).await).is_some(),
+            "the boundary"
+        );
+
+        *later.0.lock().expect("hq") = Some(hq(dir.path()));
+        assert!(core
+            .bind_if_changed(dir.path(), &shell)
+            .expect("binds again"));
+        let after = core.wire();
+        let replayed = after
+            .call(Door::Mcp, "kept", "a2ui.surface_upsert", upsert("kept_1"))
+            .await
+            .expect("replayed from the table");
+        assert_eq!(replayed["owner_token"], created["owner_token"]);
+        assert_eq!(after.remembered_commands(), before.remembered_commands());
+
+        after
+            .call(
+                Door::Mcp,
+                "patch",
+                "a2ui.state_patch",
+                json!({"surface_id": "kept_1", "owner_token": token,
+                       "patches": [{"path": "/state/title", "value": "after"}]}),
+            )
+            .await
+            .expect("patched after the binding");
+        assert_eq!(
+            next(&mut stream).await["surfaceId"],
+            "kept_1",
+            "the stream opened before carries it"
+        );
+        assert!(Arc::ptr_eq(before.host(), after.host()), "one live host");
+    }
+
+    /// A shell holding the notes vaults it names, whose `Hq` arrives later.
+    struct Holding(Mutex<Option<Arc<Hq>>>, Vec<String>);
+
+    impl Shell for Holding {
+        fn hq(&self) -> Option<Arc<Hq>> {
+            self.0.lock().expect("hq").clone()
+        }
+        fn open_files(&self, _: &Hq, domain: &str) -> Result<Files, String> {
+            Err(format!("{domain} is not held here"))
+        }
+        fn vaults(&self) -> Arc<dyn NotesVaults> {
+            Arc::new(HeldVaults(self.1.clone()))
+        }
+    }
+
+    /// Review (Neon, 01712b30) HIGH: the socket's host answers every
+    /// question of the live binding's, its defaulted `vaults` included: a
+    /// ticked vault this device holds is reached over the socket after a
+    /// binding (the vault's own answer, not `unknown_domain`), through the
+    /// streams' dispatcher and a call's alike; an unticked one is not.
+    #[tokio::test]
+    async fn a_ticked_vault_is_reached_over_the_socket_after_a_binding() {
+        let slot = slot!();
+        let dir = tempfile::tempdir().expect("dir");
+        keeper_core::registry::set_setting(dir.path(), "wire.vaults", r#"["v1"]"#).expect("tick");
+        let core = start(slot);
+        let shell: Arc<dyn Shell> = Arc::new(Holding(
+            Mutex::new(None),
+            vec!["v1".to_owned(), "v2".to_owned()],
+        ));
+        assert!(core.bind_if_changed(dir.path(), &shell).expect("binds"));
+        assert_eq!(core.wire().host().vaults(), ["v1"]);
+        // The handler is reached only past the dispatcher's reach step (the
+        // fake vault then answers its own `NOT_FOUND`): count the reaches.
+        let runtime = core.runtime();
+        for (n, wire) in [core.wire(), core.call_dispatcher()]
+            .into_iter()
+            .enumerate()
+        {
+            let before = runtime.wire_handler_calls();
+            let _ = wire
+                .call(
+                    Door::Cli,
+                    &format!("r{n}"),
+                    "notes.list",
+                    json!({"vault": "v1"}),
+                )
+                .await;
+            assert_eq!(
+                runtime.wire_handler_calls(),
+                before + 1,
+                "v1 reaches the handler"
+            );
+            let unticked = wire
+                .call(
+                    Door::Cli,
+                    &format!("u{n}"),
+                    "notes.list",
+                    json!({"vault": "v2"}),
+                )
+                .await
+                .expect_err("not ticked");
+            assert_eq!(unticked.code, ErrorCode::NotFound);
+            assert_eq!(unticked.reason, "unknown_domain");
+            assert_eq!(runtime.wire_handler_calls(), before + 1, "v2 never does");
+        }
+    }
+
+    /// Review (Neon, 01712b30) MED: a call reads one binding's runtime and
+    /// host together. A call dispatcher taken before a binding keeps the
+    /// host of its own binding; one taken after, and the streams'
+    /// dispatcher, ask the new binding's.
+    #[tokio::test]
+    async fn a_call_runs_on_one_binding() {
+        let slot = slot!();
+        let dir = tempfile::tempdir().expect("dir");
+        keeper_core::registry::set_setting(dir.path(), "wire.vaults", r#"["v1"]"#).expect("tick");
+        let core = start(slot);
+        let none: Arc<dyn Shell> = Arc::new(Holding(Mutex::new(None), Vec::new()));
+        assert!(core.bind_if_changed(dir.path(), &none).expect("binds"));
+        let before = core.call_dispatcher();
+        let holding = Arc::new(Holding(
+            Mutex::new(Some(hq(dir.path()))),
+            vec!["v1".to_owned()],
+        ));
+        let shell: Arc<dyn Shell> = Arc::clone(&holding) as Arc<dyn Shell>;
+        assert!(core
+            .bind_if_changed(dir.path(), &shell)
+            .expect("binds again"));
+        assert!(
+            before.host().vaults().is_empty(),
+            "the first binding's host"
+        );
+        assert_eq!(core.call_dispatcher().host().vaults(), ["v1"]);
+        assert_eq!(core.wire().host().vaults(), ["v1"]);
+        assert_eq!(module_ids(&core.local()).await, BOUND);
     }
 
     /// A process that will bind nothing (it does not hold the data

@@ -1247,6 +1247,7 @@ mod tests {
             output_schema: None,
             write_as: None,
             page: None,
+            hosted: None,
         };
         let verb = Verb::described(&entry, None);
         assert_eq!(

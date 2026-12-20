@@ -14309,6 +14309,533 @@
       "wire_forbid": [],
       "wire_gate": false,
       "wire_refuse": true
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "wire",
+          "proposal-decide"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "wire.proposal_decide",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`wire.proposal_decide`'s input: a proposal the ledger holds, the digest\nof the change as the person saw it rendered (DR-12), and the decision.",
+        "properties": {
+          "approve": {
+            "type": "boolean"
+          },
+          "digest": {
+            "type": "string"
+          },
+          "proposal_id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "proposal_id",
+          "revision",
+          "digest",
+          "approve"
+        ],
+        "title": "ProposalDecideInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`wire.proposal_decide`'s answer: the module's `decide` that ran and its\nanswer, as that module gave it.",
+        "properties": {
+          "answer": true,
+          "operation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation",
+          "answer"
+        ],
+        "title": "ProposalDecided",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "approve or reject a proposal a program made through the local socket, as rendered",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "wire",
+          "proposals"
+        ]
+      },
+      "concise": [],
+      "effect": "secret",
+      "id": "wire.proposals",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "An input that names nothing.",
+        "title": "NoInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "LedgerEntry": {
+            "additionalProperties": false,
+            "description": "One proposal the wire made, as the ledger records it.",
+            "properties": {
+              "bytes": {
+                "description": "The size of the change, in bytes of its JSON.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "digest": {
+                "type": "string"
+              },
+              "domain": {
+                "type": "string"
+              },
+              "door": {
+                "description": "The door the caller declared (`cli` or `mcp`); verified by nothing.",
+                "type": "string"
+              },
+              "expires_at_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "gated": {
+                "description": "A gate made it a proposal under `apply`.",
+                "type": "boolean"
+              },
+              "made_at_ms": {
+                "description": "When the wire made it, in ms since the epoch.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "module": {
+                "description": "The module whose proposal it is (`graph`, `files`).",
+                "type": "string"
+              },
+              "proposal_id": {
+                "type": "string"
+              },
+              "revision": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "module",
+              "proposal_id",
+              "revision",
+              "digest",
+              "server",
+              "domain",
+              "made_at_ms",
+              "door",
+              "bytes",
+              "gated"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`wire.proposals`' answer: the ledger, oldest first.",
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/$defs/LedgerEntry"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "entries"
+        ],
+        "title": "LedgerAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "the proposals programs made through the local socket, as this device recorded them",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "wire",
+          "settings"
+        ]
+      },
+      "concise": [],
+      "effect": "secret",
+      "id": "wire.settings",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "An input that names nothing.",
+        "title": "NoInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "DaemonMode": {
+            "description": "Which process hosts keeper's core on this device (`daemon.mode`,\nKD/AD-1): the app itself, or keeper's background service.",
+            "enum": [
+              "embedded",
+              "daemon"
+            ],
+            "type": "string"
+          },
+          "WirePair": {
+            "additionalProperties": false,
+            "description": "A `(server, domain)` pair (SR-7): never a bare domain name.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          },
+          "WriteModeName": {
+            "description": "How a write through the wire is treated (`wire.writes`).",
+            "enum": [
+              "refuse",
+              "propose",
+              "apply"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`wire.settings`' answer: the switches as `wire/state.db` holds them. A\nvalue that does not parse reads as its closed default.",
+        "properties": {
+          "daemon_mode": {
+            "$ref": "#/$defs/DaemonMode",
+            "description": "Which process hosts keeper's core on this device."
+          },
+          "domains": {
+            "description": "The reach list: the domains the socket reaches.",
+            "items": {
+              "$ref": "#/$defs/WirePair"
+            },
+            "type": "array"
+          },
+          "enabled": {
+            "description": "The local socket serves the catalogue.",
+            "type": "boolean"
+          },
+          "surfaces": {
+            "description": "Agents on this computer may draw their own panels in keeper.",
+            "type": "boolean"
+          },
+          "vaults": {
+            "description": "The notes vaults the socket reads, by id.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "web": {
+            "description": "The browser extension's door (KD/AD-6), on top of `enabled`.",
+            "type": "boolean"
+          },
+          "writes": {
+            "$ref": "#/$defs/WriteModeName",
+            "description": "How a change through the socket lands."
+          }
+        },
+        "required": [
+          "enabled",
+          "domains",
+          "writes",
+          "vaults",
+          "surfaces",
+          "web",
+          "daemon_mode"
+        ],
+        "title": "SettingsAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "the local socket's switches on this device: on or off, the reach list, the write mode, the ticked vaults, surfaces, the Web door and daemon mode",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "wire",
+          "settings-set"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "wire.settings_set",
+      "input": {
+        "$defs": {
+          "DaemonMode": {
+            "description": "Which process hosts keeper's core on this device (`daemon.mode`,\nKD/AD-1): the app itself, or keeper's background service.",
+            "enum": [
+              "embedded",
+              "daemon"
+            ],
+            "type": "string"
+          },
+          "WirePair": {
+            "additionalProperties": false,
+            "description": "A `(server, domain)` pair (SR-7): never a bare domain name.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          },
+          "WriteModeName": {
+            "description": "How a write through the wire is treated (`wire.writes`).",
+            "enum": [
+              "refuse",
+              "propose",
+              "apply"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`wire.settings_set`'s input: a field left out stays as it is.",
+        "properties": {
+          "daemon_mode": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DaemonMode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "domains": {
+            "items": {
+              "$ref": "#/$defs/WirePair"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "surfaces": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "vaults": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "web": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "writes": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WriteModeName"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "SettingsChange",
+        "type": "object"
+      },
+      "input_enums": {
+        "/daemon_mode": [
+          "embedded",
+          "daemon"
+        ],
+        "/writes": [
+          "refuse",
+          "propose",
+          "apply"
+        ]
+      },
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "DaemonMode": {
+            "description": "Which process hosts keeper's core on this device (`daemon.mode`,\nKD/AD-1): the app itself, or keeper's background service.",
+            "enum": [
+              "embedded",
+              "daemon"
+            ],
+            "type": "string"
+          },
+          "WirePair": {
+            "additionalProperties": false,
+            "description": "A `(server, domain)` pair (SR-7): never a bare domain name.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          },
+          "WriteModeName": {
+            "description": "How a write through the wire is treated (`wire.writes`).",
+            "enum": [
+              "refuse",
+              "propose",
+              "apply"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`wire.settings`' answer: the switches as `wire/state.db` holds them. A\nvalue that does not parse reads as its closed default.",
+        "properties": {
+          "daemon_mode": {
+            "$ref": "#/$defs/DaemonMode",
+            "description": "Which process hosts keeper's core on this device."
+          },
+          "domains": {
+            "description": "The reach list: the domains the socket reaches.",
+            "items": {
+              "$ref": "#/$defs/WirePair"
+            },
+            "type": "array"
+          },
+          "enabled": {
+            "description": "The local socket serves the catalogue.",
+            "type": "boolean"
+          },
+          "surfaces": {
+            "description": "Agents on this computer may draw their own panels in keeper.",
+            "type": "boolean"
+          },
+          "vaults": {
+            "description": "The notes vaults the socket reads, by id.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "web": {
+            "description": "The browser extension's door (KD/AD-6), on top of `enabled`.",
+            "type": "boolean"
+          },
+          "writes": {
+            "$ref": "#/$defs/WriteModeName",
+            "description": "How a change through the socket lands."
+          }
+        },
+        "required": [
+          "enabled",
+          "domains",
+          "writes",
+          "vaults",
+          "surfaces",
+          "web",
+          "daemon_mode"
+        ],
+        "title": "SettingsAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "change the local socket's switches on this device; a field left out stays",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
     }
   ]
 }

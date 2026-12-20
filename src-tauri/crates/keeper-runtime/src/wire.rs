@@ -17,6 +17,11 @@
 //! 5. the entry's `wire_forbid` pointers are `INVALID_ARGUMENT`, and so is
 //!    an input its `wire_refuse` refuses — both checked before the write
 //!    mode, so they are refused the same way in every mode (123.4-AC4);
+//!    then the input must be an object. A module hosted in keeper's window
+//!    while no window is attached answers `UNAVAILABLE` (`window_closed`)
+//!    here, after every step above and before reach (KD/AD-5, story E02 S2):
+//!    with no shell, `keeperd` holds no domain, and reach would answer
+//!    `NOT_FOUND` before the sentence that says why;
 //! 6. the domain at the entry's pointer must be in the visible set (listed ∩
 //!    held ∩ eligible now), and a vault (`Scope::Vault`, 123.8) must be one
 //!    the host reaches (ticked ∩ held): anything else is `NOT_FOUND`,
@@ -37,7 +42,8 @@
 //!    [`IDEMPOTENCY_ENTRIES`];
 //! 10. a stream ([`WireDispatcher::watch`]) is reached again at each of its
 //!     events and every [`STREAM_RECHECK_MS`]: once its domain or vault left
-//!     the reach it ends `NOT_FOUND` (123.8);
+//!     the reach it ends `NOT_FOUND` (123.8), and once its module's window
+//!     closed, `UNAVAILABLE` (`window_closed`);
 //! 11. one log line: operation, class, door, outcome code; for an `a2ui.*`
 //!     call also the `surface` and `revision` its answer names (empty when
 //!     it names none), never the input.
@@ -54,7 +60,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use keeper_app_api::{DomainVm, DomainsVm};
 use keeper_runtime_api::{
     runtime_only, stream_error, BoxStream, Caller, DomainRef, Door, EdgeFacts, Effect, ErrorCode,
-    Facts, Fixed, Gate, Handler, Kind, Listener, OpError, OpenProposals, OperationSpec,
+    Facts, Fixed, Gate, Handler, Hosted, Kind, Listener, OpError, OpenProposals, OperationSpec,
     ProposalForm, ProposalMade, Reply, Scope, WireHost, WirePolicy, WriteMode,
 };
 use serde_json::Value;
@@ -144,6 +150,9 @@ pub mod reason {
     pub const SURFACES_REFUSED: &str = "surfaces_refused";
     /// Too many `present` calls in a minute (A2UI/AD-8).
     pub const PRESENT_RATE: &str = "present_rate";
+    /// A module hosted in keeper's window while no window is attached
+    /// (KD/AD-5).
+    pub const WINDOW_CLOSED: &str = "window_closed";
 }
 
 /// `app.domains`: the one operation whose answer lists domains.
@@ -158,7 +167,8 @@ const LINK_RESOLVE: &str = keeper_link_api::RESOLVE;
 /// shell and the test composition share. A value that does not parse is the
 /// closed default — nothing listed, writes refused, no surface drawn — never
 /// a guess. `wire.surfaces` reads `true` only when it is exactly `on` (no
-/// trimming, no case folding) and only on [`Listener::App`] (A2UI/AD-8).
+/// trimming, no case folding) and only on keeper's own listener,
+/// [`Listener::App`] or [`Listener::Daemon`] (A2UI/AD-8, KD/AD-11).
 #[must_use]
 pub fn parse_policy(
     listener: Listener,
@@ -188,14 +198,29 @@ pub fn parse_policy(
         listener,
         domains,
         writes,
-        surfaces: listener == Listener::App && surfaces == Some("on"),
+        surfaces: keepers_own(listener) && surfaces == Some("on"),
     }
+}
+
+/// Whether keeper itself listens (its app, or `keeperd`), not `keeper-cli
+/// serve`: the listener a person decides proposals and sees surfaces on.
+fn keepers_own(listener: Listener) -> bool {
+    matches!(listener, Listener::App | Listener::Daemon)
 }
 
 /// Whether a `present` call through a door is admitted under `policy`
 /// (A2UI/AD-8): the switch is on and keeper itself listens.
 fn surfaces(policy: &WirePolicy) -> bool {
-    policy.surfaces && policy.listener == Listener::App
+    policy.surfaces && keepers_own(policy.listener)
+}
+
+/// A module hosted in keeper's window while no window is attached.
+fn window_closed() -> OpError {
+    OpError::new(
+        ErrorCode::Unavailable,
+        reason::WINDOW_CLOSED,
+        "keeper's window is not open",
+    )
 }
 
 /// Parse `wire.vaults` (story 123.8): the ticked vault ids, a JSON list of
@@ -451,6 +476,35 @@ impl WireDispatcher {
         }
     }
 
+    /// The same dispatcher over `runtime`: the host, the idempotency table
+    /// and the limits (burst, present, open proposals) are this one's,
+    /// shared, so a composition root that makes another runtime live keeps
+    /// them — a `call_id` replayed after it answers from the table, and no
+    /// limit starts over.
+    #[must_use]
+    pub fn with_runtime(&self, runtime: Runtime) -> Self {
+        Self {
+            runtime,
+            host: Arc::clone(&self.host),
+            table: Arc::clone(&self.table),
+            limits: Arc::clone(&self.limits),
+        }
+    }
+
+    /// The same dispatcher asking `host`: the runtime, the idempotency table
+    /// and the limits are this one's, shared. A composition root hands one
+    /// call the host of the binding it dispatches on, so every step of that
+    /// call reads one binding.
+    #[must_use]
+    pub fn with_host(&self, host: Arc<dyn WireHost>) -> Self {
+        Self {
+            runtime: self.runtime.clone(),
+            host,
+            table: Arc::clone(&self.table),
+            limits: Arc::clone(&self.limits),
+        }
+    }
+
     /// The running binary's version and catalogue digest.
     #[must_use]
     pub fn info(&self) -> &AppInfo {
@@ -505,6 +559,18 @@ impl WireDispatcher {
         .then_some(spec)
     }
 
+    /// Where operation `id`'s module runs now (KD/AD-5): `describe` marks a
+    /// shell-hosted one, and the dispatcher answers `window_closed` for one
+    /// whose shell is not attached. An unknown id is [`Hosted::Here`].
+    #[must_use]
+    pub fn hosted(&self, id: &str) -> Hosted {
+        self.runtime
+            .inner
+            .operations
+            .get(id)
+            .map_or(Hosted::Here, |entry| entry.module.hosted())
+    }
+
     /// Everything a wire caller may reach, sorted by id (`describe`).
     #[must_use]
     pub fn reachable_operations(&self) -> Vec<&'static OperationSpec> {
@@ -520,7 +586,7 @@ impl WireDispatcher {
     fn mode(policy: &WirePolicy, door: Door) -> WriteMode {
         let cap = match (door, policy.listener) {
             (Door::Cli, _) => WriteMode::Apply,
-            (Door::Mcp, Listener::App) => WriteMode::Propose,
+            (Door::Mcp, Listener::App | Listener::Daemon) => WriteMode::Propose,
             (Door::Mcp, Listener::Serve) => WriteMode::Refuse,
         };
         policy.writes.min(cap)
@@ -659,6 +725,11 @@ impl WireDispatcher {
         // 5. The input is an object.
         if !input.is_object() {
             return Err(OpError::invalid_argument("", "the input is not an object"));
+        }
+        // The hosted step (KD/AD-5): a shell-hosted module with no window
+        // attached says so, after every step above and before reach.
+        if self.hosted(spec.id) == (Hosted::Shell { attached: false }) {
+            return Err(window_closed());
         }
         // 6. The reach.
         let domain = self.reach(&policy, spec, &input)?;
@@ -1033,7 +1104,7 @@ impl WireDispatcher {
     }
 
     /// Follow stream `id` for a wire caller through `door` (steps 1, 2, 5,
-    /// 6, then 10 for as long as it runs). Every refusal is the stream's one
+    /// the hosted step, 6, then 10 for as long as it runs). Every refusal is the stream's one
     /// answer.
     pub fn watch(&self, door: Door, id: &str, input: Value) -> BoxStream<'static, Reply> {
         self.forget_stale();
@@ -1050,6 +1121,9 @@ impl WireDispatcher {
         }
         if !input.is_object() {
             return stream_error(OpError::invalid_argument("", "the input is not an object"));
+        }
+        if self.hosted(spec.id) == (Hosted::Shell { attached: false }) {
+            return stream_error(window_closed());
         }
         if let Err(error) = self.reach(&policy, spec, &input) {
             return stream_error(error);
@@ -1091,9 +1165,16 @@ impl WireDispatcher {
         })
     }
 
-    /// Step 10: whether a stream's domain or vault is still reached.
-    fn still_reached(&self, spec: &OperationSpec, input: &Value) -> bool {
-        self.reach(&self.host.policy(), spec, input).is_ok()
+    /// Step 10: why a stream may no longer run, or `None` while it may: its
+    /// module's window closed (the hosted step, KD/AD-5), or its domain or
+    /// vault left the reach.
+    fn ended_by(&self, spec: &OperationSpec, input: &Value) -> Option<OpError> {
+        if self.hosted(spec.id) == (Hosted::Shell { attached: false }) {
+            return Some(window_closed());
+        }
+        self.reach(&self.host.policy(), spec, input)
+            .err()
+            .map(|_| not_found(reason::UNKNOWN_DOMAIN))
     }
 }
 
@@ -1119,18 +1200,17 @@ impl futures_core::Stream for Reached {
         if this.ended {
             return Poll::Ready(None);
         }
-        let left = Poll::Ready(Some(Err(not_found(reason::UNKNOWN_DOMAIN))));
         while this.check.poll_tick(cx).is_ready() {
-            if !this.dispatcher.still_reached(this.spec, &this.input) {
+            if let Some(error) = this.dispatcher.ended_by(this.spec, &this.input) {
                 this.ended = true;
-                return left;
+                return Poll::Ready(Some(Err(error)));
             }
         }
         match this.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(item)) => {
-                if !this.dispatcher.still_reached(this.spec, &this.input) {
+                if let Some(error) = this.dispatcher.ended_by(this.spec, &this.input) {
                     this.ended = true;
-                    return left;
+                    return Poll::Ready(Some(Err(error)));
                 }
                 this.ended = item.is_err();
                 Poll::Ready(Some(item))

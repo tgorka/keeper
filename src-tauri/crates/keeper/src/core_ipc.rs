@@ -29,17 +29,18 @@
 //!   every listed operation with its schemas.
 //!
 //! The person's authority (`Caller::Local`: `write`, `decide`, `secret`)
-//! reaches the Core API only from keeper's app window ([`CORE_WINDOWS`]):
+//! reaches the Core API only from keeper's app window ([`is_core_window`]):
 //! `core_call`, `core_watch` and `core_describe` from any other webview
 //! (print, voice, quick capture) answer `REFUSED` `core_window_refused`
 //! before anything is dispatched. A destroyed webview's watches end with
 //! it ([`close_webview`], from the shell's window events), and a
 //! `core_watch` of it still waiting starts nothing.
 //!
-//! On macOS and Linux an operation the live list does not hold yet (a
-//! domain's, before the lock holder's first binding,
-//! `keeper_daemon::Core::follow_domains`) waits, bounded by `BIND_WAIT`, for
-//! that binding, then dispatches.
+//! On macOS and Linux every operation that reads a binding ([`binding_free`]
+//! says which do not) waits, bounded by `BIND_WAIT`, for the lock holder's
+//! first binding to this device's domains
+//! (`keeper_daemon::Core::follow_domains`), then dispatches — whether or not
+//! the start's list already holds it.
 //!
 //! A refusal keeps the module's code, reason and detail ([`CoreError`]): the
 //! shell is `Local`, not a wire door, and Dismiss must tell a gone surface
@@ -218,18 +219,51 @@ const A2UI_MODULE: &str = "a2ui";
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const OPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// How long an operation the start's list lacks waits for the core's first
+/// How long an operation that reads a binding waits for the core's first
 /// binding to this device's domains (`keeper_daemon::Core::bound`): the lock
 /// holder binds as `setup` ends, so only a binding that never comes runs
 /// into it.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) const BIND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Whether `operation` answers the same before and after keeper binds to
+/// this device's domains: the A2UI store's operations (their own wait is
+/// the store's opening) and the binary's own facts. Every other operation
+/// reads a binding — a domain's or a vault's (`Scope::Domain`,
+/// `Scope::Vault`), the held domains (`app.domains`, `files.drives`,
+/// `notes.vaults`), or the list itself (`app.modules`, `app.capabilities`,
+/// and an id the start's list lacks) — so it waits for the first one.
+pub(crate) fn binding_free(operation: &str) -> bool {
+    let module = operation
+        .split_once('.')
+        .map_or(operation, |(module, _)| module);
+    module == "a2ui" || BINDING_FREE.contains(&operation)
+}
+
+/// The `app` operations no binding changes.
+const BINDING_FREE: [&str; 2] = ["app.version", "app.health"];
+
+/// Wait, bounded by `wait`, for `core`'s first binding to this device's
+/// domains when `operation` reads one ([`binding_free`]); at once
+/// otherwise, and at once after the first binding settled.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) async fn wait_for_binding(
+    core: &keeper_daemon::Core,
+    operation: &str,
+    wait: std::time::Duration,
+) {
+    if !binding_free(operation) {
+        let _ = core.bound(wait).await;
+    }
+}
+
 /// The live dispatcher for `operation`, once what it needs is open: an
 /// `a2ui.*` operation in a process that opens the A2UI store waits for the
 /// opening to settle first (the module answers for itself after it), and
-/// an operation the live list does not hold yet (a domain's, called before
-/// the first binding) waits for that binding.
+/// any operation that reads a binding waits for the first one
+/// ([`wait_for_binding`]): a present operation dispatched against the
+/// start's list, or a binding made before the agents server's start, would
+/// answer an empty domain list.
 async fn ready(operation: &str) -> Result<LocalDispatcher, CoreError> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -239,10 +273,8 @@ async fn ready(operation: &str) -> Result<LocalDispatcher, CoreError> {
         if module == A2UI_MODULE && crate::a2ui_store::will_open() {
             let _ = crate::a2ui_store::opened(OPEN_WAIT).await;
         }
-        if spec(&live()?, operation).is_none() {
-            if let Ok(core) = crate::shell_registry::core() {
-                let _ = core.bound(BIND_WAIT).await;
-            }
+        if let Ok(core) = crate::shell_registry::core() {
+            wait_for_binding(&core, operation, BIND_WAIT).await;
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -250,15 +282,19 @@ async fn ready(operation: &str) -> Result<LocalDispatcher, CoreError> {
     live()
 }
 
-/// The windows whose page is keeper's app, the one `CoreClient` runs in:
-/// the person's authority (`Caller::Local`: `decide`, `secret`, `write`)
-/// reaches the Core API from these and from no other window (print,
-/// voice, quick capture). A detached view window joins by its label here.
-const CORE_WINDOWS: [&str; 1] = ["main"];
+/// Whether webview `label`'s page is keeper's app, the one `CoreClient`
+/// runs in: the person's authority (`Caller::Local`: `decide`, `secret`,
+/// `write`) reaches the Core API from it and from no other window (print,
+/// voice, quick capture). Today that is `main`; a detached view window
+/// joins here by its label's own predicate, as
+/// `keeper_core::capture::is_capture_label` names capture windows.
+pub(crate) fn is_core_window(label: &str) -> bool {
+    label == "main"
+}
 
-/// Whether webview `label` may reach the Core API.
+/// Whether webview `label` may reach the Core API ([`is_core_window`]).
 pub(crate) fn admit(label: &str) -> Result<(), CoreError> {
-    if CORE_WINDOWS.contains(&label) {
+    if is_core_window(label) {
         Ok(())
     } else {
         Err(CoreError::from(&OpError::new(
@@ -357,6 +393,12 @@ pub fn core_cancel(webview: tauri::Webview, watch: u64) {
 #[tauri::command]
 pub async fn core_describe(webview: tauri::Webview) -> Result<CoreDescriptionVm, CoreError> {
     admit(webview.label())?;
+    // The domains' operations join the live list at the first binding: a
+    // description asked for at the start waits for it, as a call does.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Ok(core) = crate::shell_registry::core() {
+        let _ = core.bound(BIND_WAIT).await;
+    }
     describe(&live()?).await
 }
 

@@ -297,23 +297,46 @@ async fn serve(data_dir: PathBuf, lock: Arc<DataLock>) {
             return;
         }
     };
-    tauri::async_runtime::spawn(Arc::clone(&core).follow_domains(
-        data_dir.clone(),
-        crate::daemon_shell::ports(),
-        watching.clone(),
-    ));
+    bind_domains(&core, data_dir.clone(), watching.clone());
     crate::a2ui_store::open(data_dir.clone()).await;
     core.follow_switch(data_dir, lock, crate::daemon_shell::ports(), watching)
         .await;
 }
 
-/// This process serves nothing: it does not hold the data directory's lock,
-/// or could not ask for it. No A2UI store opens and the core binds no
-/// domain, so a call waiting for either answers at once.
-fn serves_nothing() {
+/// Bind `core` to this device's domains for the rest of the run, on a task
+/// of its own (`keeper_daemon::Core::follow_domains`), until `quit` says so.
+fn bind_domains(
+    core: &Arc<keeper_daemon::Core>,
+    data_dir: PathBuf,
+    quit: tokio::sync::watch::Receiver<bool>,
+) {
+    tauri::async_runtime::spawn(Arc::clone(core).follow_domains(
+        data_dir,
+        crate::daemon_shell::ports(),
+        quit,
+    ));
+}
+
+/// This process serves no socket and opens no A2UI store: it does not hold
+/// the data directory's lock, the lock cannot be asked for here, or the data
+/// directory could not be named (`data_dir` is `None`). Where the lock
+/// cannot be asked for at all (a file system without locks) keeper opens
+/// its data anyway, so the core still binds to its domains for the person;
+/// otherwise it binds nothing. Either way a call waiting for the store or
+/// the first binding answers without waiting out its bound.
+pub(crate) fn serves_nothing(data_dir: Option<PathBuf>) {
     crate::a2ui_store::none_opens();
-    if let Ok(core) = crate::shell_registry::core() {
-        core.no_binding();
+    let Ok(core) = crate::shell_registry::core() else {
+        return;
+    };
+    match data_dir {
+        Some(data_dir) if UNSUPPORTED.get().is_some() => {
+            // The app never quits the binding: the process's end stops it.
+            let (quit, watching) = tokio::sync::watch::channel(false);
+            std::mem::forget(quit);
+            bind_domains(&core, data_dir, watching);
+        }
+        _ => core.no_binding(),
     }
 }
 
@@ -362,7 +385,7 @@ async fn hold_then_serve(data_dir: PathBuf, wait: Duration) {
     }
     match LOCK.get().cloned() {
         Some(lock) => serve(data_dir, lock).await,
-        None => serves_nothing(),
+        None => serves_nothing(Some(data_dir)),
     }
 }
 
@@ -392,7 +415,7 @@ pub(crate) fn start(data_dir: PathBuf) {
     #[cfg(target_os = "macos")]
     {
         let Some(lock) = LOCK.get().cloned() else {
-            serves_nothing();
+            serves_nothing(Some(data_dir));
             return;
         };
         tauri::async_runtime::spawn(serve(data_dir, lock));

@@ -615,6 +615,7 @@ impl Dispatch for FixtureDispatch {
                 kind: kind.as_str().to_owned(),
                 effect: effect.to_owned(),
                 summary,
+                hosted: None,
             })
             .collect()
     }

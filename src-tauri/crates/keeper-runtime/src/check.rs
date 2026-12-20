@@ -317,11 +317,66 @@ fn dfs(
 }
 
 /// Whether `output` (a stream's event schema) names the opening boundary's
-/// reserved key among its top-level properties.
+/// reserved key among the top-level properties of the event or of any of
+/// its `anyOf`, `oneOf` or `allOf` variants, a variant written as a local
+/// `$ref` (`#/$defs/…`, as schemars writes an enum's) read where it points.
 fn takes_the_boundary_key(output: &keeper_runtime_api::Schema) -> bool {
-    output
-        .as_value()
-        .get("properties")
-        .and_then(serde_json::Value::as_object)
-        .is_some_and(|properties| properties.contains_key(keeper_runtime_api::OPENING_COMPLETE))
+    use serde_json::Value;
+    let root = output.as_value();
+    let resolve = |node: &'_ Value| -> Option<Value> {
+        match node.get("$ref").and_then(Value::as_str) {
+            Some(reference) => {
+                let name = reference.strip_prefix("#/$defs/")?;
+                root.get("$defs").and_then(|defs| defs.get(name)).cloned()
+            }
+            None => Some(node.clone()),
+        }
+    };
+    let names_it = |node: &Value| {
+        node.get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|properties| properties.contains_key(keeper_runtime_api::OPENING_COMPLETE))
+    };
+    if names_it(root) {
+        return true;
+    }
+    ["anyOf", "oneOf", "allOf"]
+        .iter()
+        .filter_map(|key| root.get(*key).and_then(Value::as_array))
+        .flatten()
+        .filter_map(resolve)
+        .any(|variant| names_it(&variant))
+}
+
+#[cfg(test)]
+mod boundary_key_tests {
+    use super::takes_the_boundary_key;
+
+    fn schema(value: serde_json::Value) -> keeper_runtime_api::Schema {
+        serde_json::from_value(value).expect("a schema")
+    }
+
+    /// Review (Neon, 5b0a91cc) LOW 6: the reserved key is found on the
+    /// event, in an `anyOf`/`oneOf`/`allOf` variant, and behind a variant's
+    /// `$ref`; an event without it is not refused.
+    #[test]
+    fn the_reserved_key_is_found_in_every_variant_form() {
+        let named = serde_json::json!({"type": "object", "properties": {"opening_complete": {}}});
+        assert!(takes_the_boundary_key(&schema(named.clone())));
+        for key in ["anyOf", "oneOf", "allOf"] {
+            let inline = serde_json::json!({key: [{"type": "object"}, named.clone()]});
+            assert!(takes_the_boundary_key(&schema(inline)), "{key}");
+        }
+        let referenced = serde_json::json!({
+            "$defs": {"Boundary": named},
+            "oneOf": [{"$ref": "#/$defs/Boundary"}]
+        });
+        assert!(takes_the_boundary_key(&schema(referenced)));
+        let clean = serde_json::json!({
+            "type": "object",
+            "properties": {"surfaceId": {}},
+            "anyOf": [{"type": "object", "properties": {"revision": {}}}]
+        });
+        assert!(!takes_the_boundary_key(&schema(clean)));
+    }
 }

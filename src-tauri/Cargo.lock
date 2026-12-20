@@ -4169,6 +4169,7 @@ dependencies = [
  "keeper-app-api",
  "keeper-core",
  "keeper-core-adapter",
+ "keeper-daemon-api",
  "keeper-files",
  "keeper-files-api",
  "keeper-graph",
@@ -4293,26 +4294,48 @@ dependencies = [
 name = "keeper-daemon"
 version = "0.13.1"
 dependencies = [
+ "futures-core",
  "keeper-a2ui",
+ "keeper-a2ui-api",
  "keeper-accounts",
+ "keeper-accounts-api",
  "keeper-app-api",
  "keeper-core",
  "keeper-core-adapter",
+ "keeper-daemon-api",
  "keeper-files",
+ "keeper-files-api",
  "keeper-graph",
+ "keeper-graph-api",
  "keeper-jobs",
+ "keeper-jobs-api",
  "keeper-notes-api",
  "keeper-ports",
  "keeper-replica",
  "keeper-runtime",
  "keeper-runtime-api",
+ "keeper-sessions-api",
  "keeper-wire",
  "keeper-wire-api",
+ "rusqlite",
+ "rustix",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",
+ "ulid 1.2.1",
+]
+
+[[package]]
+name = "keeper-daemon-api"
+version = "0.13.1"
+dependencies = [
+ "keeper-runtime-api",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4729,6 +4752,21 @@ dependencies = [
  "tokio",
  "tracing",
  "ulid 1.2.1",
+]
+
+[[package]]
+name = "keeperd"
+version = "0.13.1"
+dependencies = [
+ "dirs 6.0.0",
+ "keeper-daemon",
+ "keeper-wire-api",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

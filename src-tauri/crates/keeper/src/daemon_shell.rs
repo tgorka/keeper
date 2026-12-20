@@ -17,6 +17,10 @@ impl keeper_daemon::Shell for ShellPorts {
         crate::hq_ipc::service()
     }
 
+    fn hq_ready(&self) -> bool {
+        crate::hq_ipc::started()
+    }
+
     fn open_files(&self, hq: &Hq, domain: &str) -> Result<Files, String> {
         crate::files_readonly_ipc::open(hq, domain, true)
     }
