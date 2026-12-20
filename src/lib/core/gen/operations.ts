@@ -2,15 +2,11 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
-import type { GraphRiverFrameVm } from "@/lib/ipc/gen/GraphRiverFrameVm";
-import type { GraphViewNodeVm } from "@/lib/ipc/gen/GraphViewNodeVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "e7207599a91e0d620512cd6c66883f223b2f834d02906b926558c0150a12537d";
+export const CATALOGUE_DIGEST = "a0f0143a992d3a55f4de0eb3bc0edae2882489efb65acb5b4a495f60ce4f3f74";
 
 export type { A2uiBatchVm };
-export type { GraphRiverFrameVm };
-export type { GraphViewNodeVm };
 
 /**
  * `(server, domain)`: the one domain a caller asks about (SR-7).
@@ -32,7 +28,7 @@ export type AccountsDomainTarget = {
 export type Acknowledge = {
   delta_digest: string;
   event_id: string;
-  target: Target;
+  target: GraphAcknowledgeTarget;
 };
 
 /**
@@ -190,7 +186,7 @@ export type Annotate = {
    * One `--tag` per tag on the command line (`x-cli-flag`, story 123.5).
    */
   tags?: Array<string>;
-  target: Target;
+  target: GraphAcknowledgeTarget;
 };
 
 export type AppCapabilitiesVm = {
@@ -441,7 +437,7 @@ export type Direction = "in" | "out" | "both";
  */
 export type Discard = {
   request_id: string;
-  target: Target;
+  target: GraphAcknowledgeTarget;
 };
 
 /**
@@ -577,7 +573,7 @@ export type Entity = "node" | "edge" | "content";
  */
 export type EventId = {
   event_id: string;
-  target: Target;
+  target: GraphAcknowledgeTarget;
 };
 
 /**
@@ -909,6 +905,15 @@ export type GraphAcknowledgeOutput = {
   request_id?: string;
 };
 
+/**
+ * The domain an operation addresses: the agents server's address and the
+ * database.
+ */
+export type GraphAcknowledgeTarget = {
+  domain: string;
+  server: string;
+};
+
 export type GraphAnnotateOutput = {
   created?: boolean;
   descriptor?: string;
@@ -1051,6 +1056,177 @@ export type GraphDiscardOutput = {
   state?: string;
 };
 
+/**
+ * `graph.edit` (RJ/AD-3): one edit a person asks for, planned over the
+ * domain's replica; kept in this device's queue, or proposed from a door
+ * that writes only proposals.
+ */
+export type GraphEditInput = {
+  /**
+   * The edit, as JSON on the command line (`--edit`); decoded strictly
+   * ([`GraphEditVm::strict`]).
+   */
+  edit: GraphEditVm;
+  target: GraphEditTarget;
+};
+
+export type GraphEditOutput = {
+  created_node?: string | null;
+  kept: boolean;
+  ok: boolean;
+  request_id?: string | null;
+  sentence: string;
+};
+
+export type GraphEditTarget = {
+  domain: string;
+  server: string;
+};
+
+export type GraphEditVm = {
+  kind: "set_title";
+  node_id: string;
+  title: string;
+} | {
+  description?: string | null;
+  kind: "set_description";
+  node_id: string;
+} | {
+  key: string;
+  kind: "set_property";
+  node_id: string;
+  value: GraphValueInput;
+} | {
+  key: string;
+  kind: "remove_property";
+  node_id: string;
+} | {
+  kind: "add_tag";
+  node_id: string;
+  tag: string;
+} | {
+  kind: "remove_tag";
+  node_id: string;
+  tag: string;
+} | {
+  kind: "connect";
+  node_id: string;
+  outgoing: boolean;
+  relation: string;
+  target: GraphTargetVm;
+} | {
+  edge_id: string;
+  kind: "archive_connection";
+} | {
+  edge_id: string;
+  kind: "restore_connection";
+} | {
+  kind: "create_node";
+  node_kind: string;
+  title: string;
+} | {
+  kind: "archive_node";
+  node_id: string;
+} | {
+  kind: "restore_node";
+  node_id: string;
+} | {
+  entry_id: string;
+  kind: "create_entry_node";
+  title: string;
+} | {
+  kind: "set_priority";
+  node_id: string;
+  priority: GraphRiverPriority;
+} | {
+  kind: "set_view";
+  mode?: GraphStoneMode | null;
+  node_id: string;
+  rows?: number | null;
+  sort?: string | null;
+};
+
+export type GraphFindGroupVm = {
+  collection?: GraphRiverNodeVm | null;
+  hits: Array<GraphFindHitVm>;
+  path: Array<GraphRiverNodeVm>;
+};
+
+export type GraphFindHitVm = {
+  incoming: number;
+  node: GraphRiverNodeVm;
+};
+
+/**
+ * `graph.find` (RJ/AD-3): a search over the domain's local replica, or a
+ * collection's members in order, one page of hits grouped by collection.
+ */
+export type GraphFindInput = {
+  /**
+   * The page cursor the previous page answered (`next`).
+   */
+  after?: string | null;
+  /**
+   * Search under this collection only (its members, theirs and so on);
+   * without `text`, its own members in its order.
+   */
+  collection?: string | null;
+  /**
+   * Only nodes an active edge of each of these types ends on. One
+   * `--incoming` per type.
+   */
+  incoming?: Array<string>;
+  /**
+   * Only nodes of this kind.
+   */
+  kind?: string | null;
+  /**
+   * 1 to `graphFindPage`.
+   */
+  limit?: number;
+  /**
+   * Only nodes an active edge of each of these types starts from. One
+   * `--outgoing` per type.
+   */
+  outgoing?: Array<string>;
+  /**
+   * Only nodes in one of these priority bands. One `--priority` per band.
+   */
+  priorities?: Array<GraphRiverPriority>;
+  /**
+   * Only nodes whose property `key` reads `value` as text, each written
+   * `key=value`. One `--property` per pair.
+   */
+  properties?: Array<string>;
+  /**
+   * `order` (the drive's own order; the default when listing), `title`
+   * (the default when searching), `date` (newest first) or a property
+   * key (ascending), within each priority band.
+   */
+  sort?: string | null;
+  /**
+   * Only nodes holding every one of these tags. One `--tag` per tag on
+   * the command line (`x-cli-flag`).
+   */
+  tags?: Array<string>;
+  target: GraphEditTarget;
+  /**
+   * Words to find in a node's title, description or text properties
+   * (case-insensitive for ASCII letters), 1 to 200 characters once
+   * trimmed. Without it, `collection`'s members are listed.
+   */
+  text?: string | null;
+};
+
+export type GraphFindOutput = {
+  count: number;
+  domain: string;
+  groups: Array<GraphFindGroupVm>;
+  next?: string | null;
+  ok: boolean;
+  revision: string;
+};
+
 export type GraphHistoryOutput = {
   ok: boolean;
   page?: unknown;
@@ -1069,6 +1245,27 @@ export type GraphInspectOutput = {
   source?: string;
 };
 
+export type GraphInspectorPropertyVm = {
+  display: string;
+  editable: boolean;
+  key: string;
+  kind: GraphValueKind;
+  lock: GraphLock;
+  pending?: string | null;
+  reason?: string | null;
+  value: unknown;
+};
+
+export type GraphLocatorVm = {
+  entry_id?: string | null;
+  format?: string | null;
+  kind?: string | null;
+  locator?: string | null;
+  management?: string | null;
+};
+
+export type GraphLock = "source" | "derived" | "server" | "none";
+
 export type GraphPendingOutput = {
   entries?: Array<Record<string, unknown>>;
   ok: boolean;
@@ -1086,7 +1283,7 @@ export type GraphProposalOutput = {
 
 export type GraphProposeInput = {
   base_revision: string | null;
-  change: {
+  change?: {
     approval_id?: string;
     event_time_ms?: number | null;
     ops: Array<{
@@ -1195,6 +1392,9 @@ export type GraphProposeInput = {
       }>;
     }>;
   };
+  edit?: {
+    kind: string;
+  };
   expires_at_ms: number | null;
   proposal_id: string;
   reviewers: Array<string>;
@@ -1226,18 +1426,130 @@ export type GraphReverseOutput = {
   request_id?: string;
 };
 
-/**
- * How the frame is laid out (RJ/AD-2): one level at a time, or the chart
- * of up to [`RiverLimits::max_stones`] stones with unfolded branches.
- */
-export type GraphRiverLayout = "journey" | "chart";
+export type GraphRiverBankVm = {
+  below_priority: number;
+  first: number;
+  hidden_edges: number;
+  hidden_nodes: number;
+  owner: string;
+  stones: Array<string>;
+  total: number;
+};
+
+export type GraphRiverEdgeVm = {
+  from: string;
+  from_stone: string;
+  id: string;
+  relation: string;
+  to: string;
+  to_stone: string;
+};
 
 /**
- * A node's priority (RJ/AD-4): its `okf:importance` read as a band —
- * high at 67 or more, low at 33 or less, normal otherwise, absent or not a
- * valid importance.
+ * One frame of the river map (RJ/AD-3), from the replica.
  */
+export type GraphRiverInput = {
+  /**
+   * The most stones: 1 to `graphRiverMaxStones`.
+   */
+  budget?: number;
+  /**
+   * The collection to frame (a member: its collection); else the root.
+   */
+  focus?: string | null;
+  /**
+   * `journey` (one level) or `chart` (unfolded banks).
+   */
+  layout?: GraphRiverLayout;
+  /**
+   * The lowest priority drawn.
+   */
+  min_priority?: GraphRiverPriority;
+  /**
+   * Journey's page, from 0.
+   */
+  page?: number;
+  /**
+   * Rows per stone: 1 to `graphRiverMaxRows`.
+   */
+  rows_per_stone?: number | null;
+  /**
+   * The row whose incoming links are drawn.
+   */
+  selected?: string | null;
+  /**
+   * A sort for every stone: `order`, `title`, `date` or a property key.
+   */
+  sort?: string | null;
+  target: GraphEditTarget;
+  /**
+   * Chart: collections drawn unfolded.
+   */
+  unfold?: Array<string>;
+};
+
+export type GraphRiverLayout = "journey" | "chart";
+
+export type GraphRiverLinkVm = {
+  collection?: GraphRiverNodeVm | null;
+  edge_id: string;
+  relation: string;
+  source: GraphRiverNodeVm;
+};
+
+export type GraphRiverNodeVm = {
+  date?: string | null;
+  id: string;
+  importance?: number | null;
+  kind: string;
+  link: string;
+  priority: GraphRiverPriority;
+  title: string;
+};
+
+export type GraphRiverOutput = {
+  banks: Array<GraphRiverBankVm>;
+  below_priority: number;
+  budget: number;
+  domain: string;
+  edges: Array<GraphRiverEdgeVm>;
+  focus: string;
+  hidden_edges: number;
+  hidden_nodes: number;
+  layout: GraphRiverLayout;
+  min_priority: GraphRiverPriority;
+  ok: boolean;
+  page: number;
+  parent?: string | null;
+  path: Array<GraphRiverNodeVm>;
+  revision: string;
+  selected?: GraphRiverNodeVm | null;
+  stones: Array<GraphRiverStoneVm>;
+};
+
 export type GraphRiverPriority = "low" | "normal" | "high";
+
+export type GraphRiverRole = "current" | "parent" | "child" | "source";
+
+export type GraphRiverRowVm = {
+  incoming: number;
+  node: GraphRiverNodeVm;
+  selected: boolean;
+};
+
+export type GraphRiverStoneVm = {
+  bank?: string | null;
+  below_priority: number;
+  collections: number;
+  entries: number;
+  hidden_edges: number;
+  hidden_nodes: number;
+  node: GraphRiverNodeVm;
+  role: GraphRiverRole;
+  rows: Array<GraphRiverRowVm>;
+  unfolded: boolean;
+  view: GraphStoneViewVm;
+};
 
 export type GraphStatusOutput = {
   checkpoint?: unknown;
@@ -1248,11 +1560,70 @@ export type GraphStatusOutput = {
   runtime?: string;
 };
 
+export type GraphStoneMode = "title" | "names" | "records";
+
+export type GraphStoneViewVm = {
+  mode: GraphStoneMode;
+  rows: number;
+  sort: string;
+  stored: boolean;
+};
+
 export type GraphSyncOutput = {
   built?: unknown;
   completeness?: string;
   graph_seq?: unknown;
   ok: boolean;
+};
+
+export type GraphTargetVm = {
+  id: string;
+  kind: "existing";
+} | {
+  kind: "new";
+  node_kind: string;
+  title: string;
+};
+
+export type GraphValueInput = {
+  kind: "text";
+  value: string;
+} | {
+  kind: "number";
+  value: string;
+} | {
+  kind: "boolean";
+  value: boolean;
+};
+
+export type GraphValueKind = "text" | "number" | "boolean" | "structured";
+
+export type GraphViewNodeOutput = {
+  description?: string | null;
+  domain: string;
+  editable: boolean;
+  incoming: Array<GraphRiverLinkVm>;
+  incoming_total: number;
+  lifecycle: string;
+  locator?: GraphLocatorVm | null;
+  node: GraphRiverNodeVm;
+  node_revision?: string | null;
+  ok: boolean;
+  parent?: GraphRiverNodeVm | null;
+  parent_lock?: string | null;
+  properties: Array<GraphInspectorPropertyVm>;
+  queue_sentence?: string | null;
+  read_only_reason?: string | null;
+  revision: string;
+  tags: Array<string>;
+  view?: GraphStoneViewVm | null;
+};
+
+export type GraphWatchOutput = {
+  changed: Array<string>;
+  domain: string;
+  more: boolean;
+  revision: string;
 };
 
 export type HealthState = "serving" | "degraded" | "stopped";
@@ -1283,7 +1654,7 @@ export type Inspect = {
   entity: Entity;
   id: string;
   include_archived?: boolean;
-  target: Target;
+  target: GraphAcknowledgeTarget;
 };
 
 /**
@@ -1663,7 +2034,7 @@ export type Neighbours = {
   limit?: number;
   node?: string | null;
   tag?: string | null;
-  target: Target;
+  target: GraphAcknowledgeTarget;
   /**
    * Edge types to follow (`HAS_TAG` for tags); every type when empty.
    * One `--type` per type on the command line (`x-cli-flag`, story 123.5).
@@ -1942,7 +2313,7 @@ export type Outline = {
    * 1 to 500.
    */
   limit?: number;
-  target: Target;
+  target: GraphAcknowledgeTarget;
 };
 
 /**
@@ -1951,7 +2322,7 @@ export type Outline = {
 export type Page = {
   after?: string;
   limit?: number;
-  target: Target;
+  target: GraphAcknowledgeTarget;
 };
 
 /**
@@ -2019,7 +2390,7 @@ export type ProposalInput = {
  */
 export type ProposalRead = {
   proposal_id: string;
-  target: Target;
+  target: GraphAcknowledgeTarget;
 };
 
 /**
@@ -2035,7 +2406,7 @@ export type Proposals = {
    * 1 to 100.
    */
   limit?: number;
-  target: Target;
+  target: GraphAcknowledgeTarget;
 };
 
 /**
@@ -2218,7 +2589,7 @@ export type Query = {
    * One `KG-Cypher/1` query.
    */
   source: string;
-  target: Target;
+  target: GraphAcknowledgeTarget;
 };
 
 /**
@@ -2260,7 +2631,7 @@ export type Reverse = {
    */
   approval_id?: string | null;
   event_id: string;
-  target: Target;
+  target: GraphAcknowledgeTarget;
 };
 
 /**
@@ -2310,55 +2681,6 @@ export type RevokeInput = {
    */
   grant: string;
   target: AgentsDomainTarget;
-};
-
-/**
- * `graph.river` (RJ/AD-3): one frame of the river map, from the domain's
- * local replica only.
- */
-export type River = {
-  /**
-   * The most stones to draw: 1 to `graphRiverMaxStones` (9 with both
-   * panels open, 16 with both folded).
-   */
-  budget?: number;
-  /**
-   * The collection to frame; a member that is no collection frames its
-   * collection with it selected. The domain's root when none is named.
-   */
-  focus?: string | null;
-  layout?: GraphRiverLayout;
-  /**
-   * The lowest priority shown; lower stones and rows are counted, not
-   * drawn.
-   */
-  min_priority?: GraphRiverPriority;
-  /**
-   * Journey's page of the current stone's member collections, from 0.
-   */
-  page?: number;
-  /**
-   * Rows per stone for every stone, over each stone's own view: 1 to
-   * `graphRiverMaxRows`.
-   */
-  rows_per_stone?: number | null;
-  /**
-   * A row whose incoming `okf:links_to` edges the frame draws, with
-   * their sources' collections as stones.
-   */
-  selected?: string | null;
-  /**
-   * A sort for every stone, over each stone's own view (`order`,
-   * `title`, `date` or a property key).
-   */
-  sort?: string | null;
-  target: Target;
-  /**
-   * Chart: member collections of the current stone whose own members
-   * are drawn as the next bank. One `--unfold` per stone on the command
-   * line (`x-cli-flag`).
-   */
-  unfold?: Array<string>;
 };
 
 /**
@@ -2855,7 +3177,7 @@ export type SurfaceUpsertOutput = {
  * `graph.sync`.
  */
 export type Sync = {
-  target: Target;
+  target: GraphAcknowledgeTarget;
   /**
    * How long to wait for the domain's graph, in seconds.
    */
@@ -2890,19 +3212,10 @@ export type TagsInput = {
 };
 
 /**
- * The domain an operation addresses: the agents server's address and the
- * database.
- */
-export type Target = {
-  domain: string;
-  server: string;
-};
-
-/**
  * `graph.pending`, `graph.resume`, `graph.status`.
  */
 export type TargetOnly = {
-  target: Target;
+  target: GraphAcknowledgeTarget;
 };
 
 /**
@@ -3002,7 +3315,15 @@ export type VersionVm = {
  */
 export type ViewNode = {
   node: string;
-  target: Target;
+  target: GraphAcknowledgeTarget;
+};
+
+/**
+ * `graph.watch` (RJ/AD-3, KD/AD-9): a tick after each replica commit that
+ * changes the domain's graph rows.
+ */
+export type Watch = {
+  target: GraphAcknowledgeTarget;
 };
 
 /** Every operation of the catalogue, by id: its kind, effect, input and output. */
@@ -3235,11 +3556,23 @@ export interface CoreOperations {
     input: Discard;
     output: GraphDiscardOutput;
   };
+  "graph.edit": {
+    kind: "command";
+    effect: "write";
+    input: GraphEditInput;
+    output: GraphEditOutput;
+  };
   "graph.enqueue": {
     kind: "command";
     effect: "write";
     input: GraphApplyInput;
     output: GraphDiscardOutput;
+  };
+  "graph.find": {
+    kind: "query";
+    effect: "read";
+    input: GraphFindInput;
+    output: GraphFindOutput;
   };
   "graph.history": {
     kind: "query";
@@ -3316,8 +3649,8 @@ export interface CoreOperations {
   "graph.river": {
     kind: "query";
     effect: "read";
-    input: River;
-    output: GraphRiverFrameVm;
+    input: GraphRiverInput;
+    output: GraphRiverOutput;
   };
   "graph.status": {
     kind: "query";
@@ -3341,7 +3674,13 @@ export interface CoreOperations {
     kind: "query";
     effect: "read";
     input: ViewNode;
-    output: GraphViewNodeVm;
+    output: GraphViewNodeOutput;
+  };
+  "graph.watch": {
+    kind: "stream";
+    effect: "read";
+    input: Watch;
+    output: GraphWatchOutput;
   };
   "hq.status": {
     kind: "query";
