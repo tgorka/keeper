@@ -640,10 +640,13 @@ no framework outside its pinned allowlist, each entry naming its crate):
   and no start runs after the stop.
 - Each write is stamped with a generation: the wall clock in milliseconds, past the process's last and
   past every stamp the write can see in either store (read with no prompt), so a clock stepped back
-  or two processes in one millisecond still stamp the later write higher. The stamp lands with the
-  value or before it (a new item is created stamped; an existing one is stamped, then given the
-  value; keyutils writes the stamp key first), and a keyutils copy that cannot be stamped beside a
-  stamped Secret Service copy fails the write rather than be kept unstamped. keyutils alone (no
+  or two processes in one millisecond still stamp the later write higher. An old value never
+  carries a new stamp: a new Secret Service item is created stamped; an existing entry (in either
+  store) is given its value first, then its stamp, so a failure or a cut between leaves the new
+  value under its old stamp; a new keyutils entry is stamped first, and its stamp cleared if the
+  value cannot be written. A write the Secret Service refused falls back to keyutils stamped past
+  the attempt, never at a tie, and a keyutils copy that cannot be stamped beside a stamped Secret
+  Service copy fails the write rather than be kept unstamped. keyutils alone (no
   Secret Service) is stamped too. Where it lands:
   an item attribute `keeper_generation` in the Secret Service, a `<key>#keeper_generation` key in
   keyutils. A keyutils copy wins a read only when it is newer than the Secret Service's; an older or

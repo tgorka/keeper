@@ -49,6 +49,7 @@
 //! move writes the Secret Service, which may prompt).
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
 
 use dbus_secret_service::{EncryptionType, SecretService};
@@ -101,29 +102,51 @@ fn now_ms() -> u64 {
 /// steps back or two writes land in one millisecond (security review of
 /// E05 S1): the later write always stamps above every copy it could see.
 fn next_generation(seen: Option<u64>) -> u64 {
-    next_generation_at(now_ms(), seen)
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    next_generation_at(now_ms(), seen, &LAST)
 }
 
-/// [`next_generation`] at the wall clock `now`.
-fn next_generation_at(now: u64, seen: Option<u64>) -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static LAST: AtomicU64 = AtomicU64::new(0);
+/// [`next_generation`] at the wall clock `now`, past `last` (the last one
+/// this process gave, moved on).
+fn next_generation_at(now: u64, seen: Option<u64>, last: &AtomicU64) -> u64 {
     let floor = seen.map_or(0, |seen| seen.saturating_add(1));
-    let mut last = LAST.load(Ordering::Relaxed);
+    let mut given = last.load(Ordering::Relaxed);
     loop {
-        let next = now.max(last.saturating_add(1)).max(floor);
-        match LAST.compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed) {
+        let next = now.max(given.saturating_add(1)).max(floor);
+        match last.compare_exchange_weak(given, next, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return next,
-            Err(seen) => last = seen,
+            Err(moved) => given = moved,
         }
     }
 }
 
-/// The higher generation `key` was stamped at in `primary` or `legacy`.
-fn seen(primary: &dyn Store, legacy: Option<&dyn Store>, key: &str) -> Option<u64> {
-    primary
-        .generation(key)
-        .max(legacy.and_then(|legacy| legacy.generation(key)))
+/// The order of the two writes of a stamped set, for a store that keeps a
+/// value and its stamp apart: an old value never carries a new stamp
+/// (security review of E05 S1).
+///
+/// - An `existing` entry: the value first, then the stamp. A stamp that fails
+///   or is cut off leaves the new value under its old stamp, which can never
+///   bring the old value back; the write answers the failure, and the copy
+///   the caller falls back to is stamped past it.
+/// - A new one: the stamp first, then the value. A value that cannot be
+///   written clears the stamp it left; a stamp left with no value (a cut)
+///   is never read, since a read asks for it only beside a value.
+fn stamped_set(
+    existing: bool,
+    write_value: impl FnOnce() -> Result<(), String>,
+    write_stamp: impl FnOnce() -> Result<(), String>,
+    clear_stamp: impl FnOnce(),
+) -> Result<(), String> {
+    if existing {
+        write_value()?;
+        return write_stamp();
+    }
+    write_stamp()?;
+    if let Err(error) = write_value() {
+        clear_stamp();
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// How long keeper waits on the desktop's unlock prompt (a locked login
@@ -200,10 +223,9 @@ impl Store for SecretServiceStore {
         if let Some(stamp) = &stamp {
             stamped.insert(GENERATION, stamp);
         }
-        // An item that exists is stamped first, then given the value, on the
-        // item `set` unlocks as it did before stamps: a write cut between
-        // the two leaves the old value under the new stamp (the write did not
-        // happen), never the new value unstamped.
+        // An item that exists is given the value, then its stamp
+        // ([`stamped_set`]), on the item `set` unlocks as it did before
+        // stamps.
         let item = if let Some(item) = found.unlocked.first() {
             Some(item)
         } else if let Some(item) = found.locked.first() {
@@ -213,12 +235,18 @@ impl Store for SecretServiceStore {
             None
         };
         if let Some(item) = item {
-            if stamp.is_some() {
-                item.set_attributes(stamped).map_err(worded)?;
-            }
-            return item
-                .set_secret(value.as_bytes(), "text/plain")
-                .map_err(worded);
+            return stamped_set(
+                true,
+                || {
+                    item.set_secret(value.as_bytes(), "text/plain")
+                        .map_err(worded)
+                },
+                || match &stamp {
+                    Some(_) => item.set_attributes(stamped).map_err(worded),
+                    None => Ok(()),
+                },
+                || {},
+            );
         }
         let collection = default_or_created(ss.get_default_collection(), || {
             ss.create_collection(LOGIN_COLLECTION_LABEL, "default")
@@ -324,22 +352,31 @@ impl Store for KeyutilsStore {
     }
 
     fn set(&self, key: &str, value: &str, generation: Option<u64>) -> Result<(), String> {
-        // The stamp first: a stamp left with no value is never read (a read
-        // asks for it only beside a value), and a value never lands
-        // unstamped once its stamp could not be written.
+        // The two writes in [`stamped_set`]'s order; an entry exists when
+        // its value reads.
+        let existing = matches!(self.get(key), Ok(Some(_)));
+        let entry = self.entry(key)?;
         let stamp = self.entry(&generation_key(key))?;
-        match generation {
-            Some(generation) => stamp
-                .set_password(&generation.to_string())
-                .map_err(|error| format!("could not stamp secret: {error}"))?,
-            None => match stamp.delete_credential() {
-                Ok(()) | Err(Error::NoEntry) => {}
-                Err(error) => return Err(format!("could not clear a secret's stamp: {error}")),
+        stamped_set(
+            existing,
+            || {
+                entry
+                    .set_password(value)
+                    .map_err(|error| format!("could not store secret: {error}"))
             },
-        }
-        self.entry(key)?
-            .set_password(value)
-            .map_err(|error| format!("could not store secret: {error}"))
+            || match generation {
+                Some(generation) => stamp
+                    .set_password(&generation.to_string())
+                    .map_err(|error| format!("could not stamp secret: {error}")),
+                None => match stamp.delete_credential() {
+                    Ok(()) | Err(Error::NoEntry) => Ok(()),
+                    Err(error) => Err(format!("could not clear a secret's stamp: {error}")),
+                },
+            },
+            || {
+                let _ = stamp.delete_credential();
+            },
+        )
     }
 
     fn delete(&self, key: &str) -> Result<(), String> {
@@ -610,7 +647,8 @@ fn write(
     let lasting = LastingSecret::of_key(key);
     // Past every stamp this write can see, read with no prompt.
     let primary_seen = primary.generation(key);
-    let generation = next_generation(seen(primary, legacy, key));
+    let generation =
+        next_generation(primary_seen.max(legacy.and_then(|legacy| legacy.generation(key))));
     let Some(legacy) = legacy else {
         if let Some(secret) = lasting {
             return Err(secret.refusal().to_owned());
@@ -624,7 +662,10 @@ fn write(
         if lasting.is_some() {
             return Err(error);
         }
-        if let Err(kept) = legacy.set(key, value, Some(generation)) {
+        // Past the generation the failed write used, which it may have left
+        // on the Secret Service's copy: the fallback is never a tie it loses.
+        let fallback = next_generation(Some(generation));
+        if let Err(kept) = legacy.set(key, value, Some(fallback)) {
             // Unstamped, beside a stamped Secret Service copy, it would lose
             // the next read and be cleared: the write fails instead.
             if primary_seen.is_some() {
@@ -698,6 +739,12 @@ mod tests {
         refuse_deletes: bool,
         /// A stamp cannot be written (EDQUOT, a quota full).
         refuse_stamps: bool,
+        /// A value cannot be written (the store locked again, a lost D-Bus
+        /// reply, EDQUOT), while a stamp can.
+        refuse_values: bool,
+        /// The process dies between the two writes: the first lands, the
+        /// second never runs.
+        cut: bool,
     }
 
     impl Fake {
@@ -735,27 +782,55 @@ mod tests {
             }
             Ok(self.held.lock().expect("lock").get(key).cloned())
         }
+        /// The real stores' order ([`stamped_set`]), with the failures the
+        /// flags name.
         fn set(&self, key: &str, value: &str, generation: Option<u64>) -> Result<(), String> {
             if self.refuse_writes {
                 return Err("refused".to_owned());
             }
-            match generation {
-                Some(_) if self.refuse_stamps => return Err("quota".to_owned()),
-                Some(generation) => {
-                    self.gens
+            let existing = self.has(key);
+            let wrote = std::cell::Cell::new(0_u8);
+            let step = || {
+                if self.cut && wrote.get() == 1 {
+                    return Err("cut".to_owned());
+                }
+                wrote.set(wrote.get() + 1);
+                Ok(())
+            };
+            stamped_set(
+                existing,
+                || {
+                    step()?;
+                    if self.refuse_values {
+                        return Err("value refused".to_owned());
+                    }
+                    self.held
                         .lock()
                         .expect("lock")
-                        .insert(key.to_owned(), generation);
-                }
-                None => {
+                        .insert(key.to_owned(), value.to_owned());
+                    Ok(())
+                },
+                || {
+                    step()?;
+                    match generation {
+                        Some(_) if self.refuse_stamps => Err("quota".to_owned()),
+                        Some(generation) => {
+                            self.gens
+                                .lock()
+                                .expect("lock")
+                                .insert(key.to_owned(), generation);
+                            Ok(())
+                        }
+                        None => {
+                            self.gens.lock().expect("lock").remove(key);
+                            Ok(())
+                        }
+                    }
+                },
+                || {
                     self.gens.lock().expect("lock").remove(key);
-                }
-            }
-            self.held
-                .lock()
-                .expect("lock")
-                .insert(key.to_owned(), value.to_owned());
-            Ok(())
+                },
+            )
         }
         fn delete(&self, key: &str) -> Result<(), String> {
             if self.refuse_deletes {
@@ -1347,15 +1422,133 @@ mod tests {
     /// process's, still stamps above the copy it replaces.
     #[test]
     fn a_generation_passes_what_it_saw_whatever_the_clock() {
+        // A counter of this test's own: the process's is shared with every
+        // other test in it (plain `cargo test`).
+        let last = AtomicU64::new(0);
         // The clock stepped back below another process's stamp.
-        assert_eq!(next_generation_at(1_000, Some(9_000)), 9_001);
+        assert_eq!(next_generation_at(1_000, Some(9_000), &last), 9_001);
         // Another process stamped this very millisecond.
+        let last = AtomicU64::new(0);
         let now = 50_000;
-        assert_eq!(next_generation_at(now, Some(now)), now + 1);
+        assert_eq!(next_generation_at(now, Some(now), &last), now + 1);
+        // And past the last one given, the clock and `seen` lower.
+        assert_eq!(next_generation_at(10, Some(5), &last), now + 2);
         // And a write sees the stamps of both stores before it writes.
         let ss = Fake::stamped("token", "T1", u64::MAX / 2);
         let keyutils = Fake::default();
         write(&ss, Some(&keyutils), "token", "T2").expect("written");
         assert!(ss.gen("token") > Some(u64::MAX / 2));
+    }
+
+    /// Neon on `ce34466d`, scenario 1: the Secret Service takes the stamp of
+    /// no write whose value it refused. The value write fails, so the item
+    /// keeps its old value and its old stamp; the fallback copy, stamped past
+    /// the attempt, answers.
+    #[test]
+    fn a_refused_value_never_takes_the_new_stamp() {
+        let ss = Fake {
+            refuse_values: true,
+            ..Fake::stamped("token", "T1", 100)
+        };
+        let keyutils = Fake::default();
+        write(&ss, Some(&keyutils), "token", "T2").expect("kept in keyutils");
+        assert_eq!(ss.value("token").as_deref(), Some("T1"));
+        assert_eq!(
+            ss.gen("token"),
+            Some(100),
+            "the old value keeps its old stamp"
+        );
+        assert_eq!(
+            read(&ss, Some(&keyutils), "token", false),
+            Ok(Some("T2".to_owned()))
+        );
+        assert!(keyutils.has("token"), "the move failed too; T2 stays");
+    }
+
+    /// Scenario 2, cut between the two writes of an existing item: the new
+    /// value under the old stamp. The fallback copy, stamped past it, wins.
+    #[test]
+    fn a_write_cut_between_value_and_stamp_never_brings_the_old_value_back() {
+        let ss = Fake {
+            cut: true,
+            ..Fake::stamped("token", "T1", 100)
+        };
+        let keyutils = Fake::default();
+        write(&ss, Some(&keyutils), "token", "T2").expect("kept in keyutils");
+        assert_eq!(ss.value("token").as_deref(), Some("T2"));
+        assert_eq!(ss.gen("token"), Some(100));
+        assert!(keyutils.gen("token") > Some(100));
+        assert_eq!(
+            read(&ss, Some(&keyutils), "token", true),
+            Ok(Some("T2".to_owned()))
+        );
+        // A new keyutils entry cut after its stamp: the stamp alone is
+        // never read, and the Secret Service answers.
+        let orphan = Fake {
+            cut: true,
+            ..Fake::default()
+        };
+        assert!(orphan.set("other", "T9", Some(7)).is_err());
+        assert!(!orphan.has("other"));
+        let fresh = Fake::stamped("other", "T3", 1);
+        assert_eq!(
+            read(&fresh, Some(&orphan), "other", true),
+            Ok(Some("T3".to_owned()))
+        );
+    }
+
+    /// Scenario 3: keyutils holds a stale entry and cannot take the new value
+    /// (a full quota) while the Secret Service refuses the write: the stale
+    /// value keeps its old stamp, loses to the Secret Service's newer copy,
+    /// and the write fails.
+    #[test]
+    fn a_refused_keyutils_value_over_a_stale_entry_keeps_its_old_stamp() {
+        let ss = Fake {
+            refuse_writes: true,
+            ..Fake::stamped("token", "T2", 200)
+        };
+        let keyutils = Fake {
+            refuse_values: true,
+            ..Fake::stamped("token", "T1", 100)
+        };
+        assert!(write(&ss, Some(&keyutils), "token", "T3").is_err());
+        assert_eq!(keyutils.gen("token"), Some(100), "no new stamp on T1");
+        assert_eq!(
+            read(&ss, Some(&keyutils), "token", true),
+            Ok(Some("T2".to_owned()))
+        );
+    }
+
+    /// Scenario 4: the failed primary write may have left its stamp (a lost
+    /// D-Bus reply after the stamp landed); the fallback is stamped strictly
+    /// past it, so a read never meets a tie it resolves to the stale side.
+    #[test]
+    fn the_fallback_is_stamped_past_the_attempt() {
+        // Stamped, then answered as a failure.
+        struct LostReply(Fake);
+        impl Store for LostReply {
+            fn get(&self, key: &str) -> Result<Option<String>, String> {
+                self.0.get(key)
+            }
+            fn set(&self, key: &str, value: &str, generation: Option<u64>) -> Result<(), String> {
+                self.0.set(key, value, generation)?;
+                Err("no reply".to_owned())
+            }
+            fn delete(&self, key: &str) -> Result<(), String> {
+                self.0.delete(key)
+            }
+            fn generation(&self, key: &str) -> Option<u64> {
+                self.0.generation(key)
+            }
+        }
+        let ss = LostReply(Fake::stamped("token", "T1", 100));
+        let keyutils = Fake::default();
+        write(&ss, Some(&keyutils), "token", "T2").expect("kept in keyutils");
+        let attempt = ss.0.gen("token").expect("the attempt's stamp");
+        assert!(keyutils.gen("token") > Some(attempt), "never a tie");
+        assert_eq!(
+            read(&ss, Some(&keyutils), "token", true),
+            Ok(Some("T2".to_owned()))
+        );
     }
 }
