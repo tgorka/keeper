@@ -39,11 +39,16 @@ impl WriteMode {
 }
 
 /// Which process listens: keeper's app, which can decide a proposal in its
-/// window, or `keeper-cli serve`, which holds no `propose` mode (DR-5).
+/// window, `keeperd`, keeper's background service, which answers as the app
+/// does (KD/AD-3), or `keeper-cli serve`, which holds no `propose` mode
+/// (DR-5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Listener {
     App,
     Serve,
+    /// `keeperd` (KD/AD-3, story E02 S2): the app's column of every rule; the
+    /// person decides its proposals in keeper's window.
+    Daemon,
 }
 
 /// A `(server, domain)` pair (SR-7): never a bare domain name.
@@ -72,8 +77,9 @@ pub struct WirePolicy {
     pub writes: WriteMode,
     /// `wire.surfaces` (A2UI/AD-8): whether a `present` call through a door
     /// may draw, change or remove an agent surface on this device. Read as
-    /// `true` only from exactly `on`, and only on [`Listener::App`]: nothing
-    /// renders a surface where `keeper-cli serve` listens. It never makes a
+    /// `true` only from exactly `on`, and only on [`Listener::App`] or
+    /// [`Listener::Daemon`]: nothing renders a surface where `keeper-cli
+    /// serve` listens. It never makes a
     /// proposal and never reads `writes`.
     pub surfaces: bool,
 }

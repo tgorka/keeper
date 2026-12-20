@@ -51,6 +51,12 @@ pub enum StartError {
         module: String,
         id: String,
     },
+    /// A stream whose events name the opening boundary's reserved key
+    /// (KD/AD-9).
+    ReservedOutput {
+        module: String,
+        id: String,
+    },
     BadProposalForm {
         module: String,
         id: String,
@@ -138,6 +144,7 @@ impl StartError {
             Self::ClassMismatch { .. } => "class_mismatch",
             Self::PresentOutsideA2ui { .. } => "present_outside_a2ui",
             Self::StreamMismatch { .. } => "stream_mismatch",
+            Self::ReservedOutput { .. } => "reserved_output",
             Self::BadProposalForm { .. } => "bad_proposal_form",
             Self::BadWireRule { .. } => "bad_wire_rule",
             Self::MissingRequired { .. } => "missing_required",
@@ -197,6 +204,10 @@ impl fmt::Display for StartError {
             Self::StreamMismatch { module, id } => write!(
                 f,
                 "module '{module}' operation '{id}': a stream takes a stream handler, and only it does"
+            ),
+            Self::ReservedOutput { module, id } => write!(
+                f,
+                "module '{module}' operation '{id}': a stream's events may not name 'opening_complete', its opening boundary's key"
             ),
             Self::BadProposalForm { module, id, reason } => {
                 write!(f, "module '{module}' operation '{id}' has invalid proposal form: {reason}")
