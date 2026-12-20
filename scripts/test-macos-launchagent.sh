@@ -93,11 +93,17 @@ cleanup() (
   if "$LSREGISTER" -dump 2>/dev/null | grep -q "$APP"; then echo "cleanup: LaunchServices still lists $APP"; left=1; fi
   if pgrep -f "$APP/Contents/MacOS/" >/dev/null; then echo "cleanup: a scratch process runs"; left=1; fi
   [ "$left" = 0 ] && echo "cleanup: no scratch job, plist, process or LaunchServices entry left"
+  # Its status: 0 only when nothing is left.
+  [ "$left" = 0 ]
 )
 
 # A run before this one that did not finish.
-cleanup >/dev/null
-trap cleanup EXIT
+if ! residue="$(cleanup)"; then
+  printf '%s\n' "$residue"
+  fail "an earlier run left scratch residue that cleanup could not remove (above); remove it by hand and run again"
+fi
+# Residue at the end fails the run, whatever it printed before.
+trap 'cleanup || { echo "FAIL: the run left scratch residue (above)"; exit 1; }' EXIT
 mkdir -p "$WORK"
 
 # --- 1. The bundle ----------------------------------------------------------

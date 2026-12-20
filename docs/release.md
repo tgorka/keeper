@@ -183,10 +183,13 @@ signature and no notarisation: macOS builds are made locally and signed ad-hoc (
 with the keychain's Apple Development identity by `bun run tauri:build:signed`. The tag-triggered
 workflow's signing jobs (Import Developer ID certificate, the `keeper-rec` and `keeper-cli` signing
 steps, tauri-action's notarisation) need that membership and fail at their credential gate without
-it; they are left as they are. When a membership exists, `keeperd` joins the
-`for name in keeper-cli keeper-web-host` signing loop of "Build & codesign keeper-cli and
-keeper-web-host" before tauri-action bundles: an `externalBin` must already carry its hardened-runtime
-Developer ID signature, or notarisation fails (tauri#11992). Login start does not depend on the
+it; they are left as they are. `bun run cli:build` (`scripts/build-keeper-cli.sh`) already signs
+`keeperd` with `--options runtime` whenever `APPLE_SIGNING_IDENTITY` is set, so the release job's step
+"Build & codesign keeper-cli and keeper-web-host" signs it through that script. When a membership exists,
+the places to look are that step's explicit re-sign loop (`for name in keeper-cli keeper-web-host`, which
+names `keeperd` only if it should be re-signed there too) and `scripts/posthog/release-build.mjs`'s
+executable list, which already names `keeperd`: an `externalBin` must carry its hardened-runtime Developer ID
+signature before tauri-action bundles, or notarisation fails (tauri#11992). Login start does not depend on the
 signature: the Settings switch writes a plain LaunchAgent naming `keeperd`'s path, never an
 `SMAppService` registration, which would pin one build's signature
 (`docs/constraints-and-limitations.md` § Should not do).

@@ -12,6 +12,10 @@
 //! the login start (`OS_REASON_CODESIGNING`, measured on hesperia). A plist
 //! naming a path needs no FFI and launchd loads it at every login.
 //!
+//! The render ([`render`]) replaces four strings of the template and nothing
+//! else: the label, the `keeperd` path, the log path (stdout and stderr) and
+//! the bundle id in `AssociatedBundleIdentifiers`.
+//!
 //! - **On** ([`switch_on`]): write the agent whole or not at all (never
 //!   through a symbolic link, never over a linked plist), then
 //!   `launchctl bootstrap gui/<uid> <plist>`. `RunAtLoad` starts `keeperd` at
@@ -20,8 +24,12 @@
 //!   the next login or the launcher's `kickstart`. An agent the person has
 //!   not allowed in the background (System Settings › General › Login Items)
 //!   is written and not bootstrapped: launchd would refuse it.
-//! - **Off** ([`switch_off`]): `launchctl bootout gui/<uid>/<label>` (keeperd
-//!   gets SIGTERM), then the plist is removed.
+//! - **Off** ([`switch_off`]): the plist is removed first, then `launchctl
+//!   bootout gui/<uid>/<label>` (keeperd gets SIGTERM) and a wait until
+//!   launchd lets the job go. In that order because a window attached to
+//!   keeperd is its child: it exits as the pair closes, and launchd kills the
+//!   job's process group, so a switch made from that window may not outlive
+//!   the bootout.
 //! - **State** ([`status`]): the plist on disk, `launchctl print
 //!   gui/<uid>/<label>` and `launchctl print-disabled gui/<uid>`.
 //!
@@ -41,18 +49,25 @@ pub const PLIST: &str = include_str!("../../../../deploy/macos/dev.tgorka.keeper
 /// The agent's label: its job name in `gui/<uid>` and its file's stem.
 pub const LABEL: &str = "dev.tgorka.keeperd";
 
+/// keeper's bundle id, the agent's `AssociatedBundleIdentifiers` (the app
+/// Login Items lists it under).
+pub const BUNDLE_ID: &str = "dev.tgorka.keeper";
+
 /// The template's strings the render replaces, each a whole `<string>`.
 const TEMPLATE_LABEL: &str = "<string>dev.tgorka.keeperd</string>";
 const TEMPLATE_KEEPERD: &str = "<string>/Applications/keeper.app/Contents/MacOS/keeperd</string>";
 const TEMPLATE_LOG: &str = "<string>/tmp/keeperd.log</string>";
+const TEMPLATE_BUNDLE: &str = "<string>dev.tgorka.keeper</string>";
 
-/// The agent to render: its label, the `keeperd` it starts and the file
-/// its stdout and stderr go to.
+/// The agent to render: its label, the `keeperd` it starts, the file its
+/// stdout and stderr go to, and the bundle id it is associated with
+/// ([`BUNDLE_ID`]; a scratch one in tests).
 #[derive(Debug, Clone, Copy)]
 pub struct Agent<'a> {
     pub label: &'a str,
     pub keeperd: &'a Path,
     pub log: &'a Path,
+    pub bundle_id: &'a str,
 }
 
 /// Why the agent could not be rendered, written, read or switched.
@@ -61,8 +76,12 @@ pub enum LaunchdError {
     /// A path cannot stand in the plist: not absolute, not UTF-8, or holding
     /// a control character.
     Path(PathBuf),
-    /// A label launchd would not take as a file name and a job name.
+    /// A label launchd would not take as a file name and a job name, or a
+    /// bundle id of other characters.
     Label(String),
+    /// `keeperd` lies in a copy macOS made to run a downloaded app from where
+    /// it was opened (App Translocation): the path is gone at the next login.
+    Translocated(PathBuf),
     /// No `keeperd` beside the running `keeper`.
     Missing(PathBuf),
     /// The template does not hold each string the render replaces.
@@ -89,14 +108,20 @@ impl std::fmt::Display for LaunchdError {
                 path.display()
             ),
             Self::Label(label) => write!(f, "{label:?} is not a launchd label keeper writes"),
+            Self::Translocated(path) => write!(
+                f,
+                "keeper's background service cannot be started from {}: macOS runs this keeper \
+                 from a temporary copy; move keeper to a folder such as /Applications first",
+                path.display()
+            ),
             Self::Missing(path) => write!(
                 f,
                 "keeper's background service is missing: there is no keeperd at {}",
                 path.display()
             ),
             Self::Template => f.write_str(
-                "dev.tgorka.keeperd.plist does not hold the label, keeperd path and log path \
-                 keeper replaces",
+                "dev.tgorka.keeperd.plist does not hold the label, keeperd path, log path and \
+                 bundle id keeper replaces",
             ),
             Self::NoHome => f.write_str("HOME names no folder"),
             Self::Linked(path) => write!(
@@ -284,26 +309,43 @@ fn xml_path(path: &Path) -> Result<String, LaunchdError> {
     Ok(format!("<string>{escaped}</string>"))
 }
 
-/// `template` for `agent`: its label, the `keeperd` it starts and its log
-/// file put in place of the template's, each XML-escaped; nothing else
-/// changes. A path that is not absolute or UTF-8, or holds a control
-/// character, is refused rather than escaped.
+/// `template` for `agent`: its label, the `keeperd` it starts, its log file
+/// (stdout and stderr) and its bundle id put in place of the template's,
+/// each XML-escaped; nothing else changes. Each template string must stand
+/// there exactly as often as the render expects (the log twice, the others
+/// once). A path that is not absolute or UTF-8, or holds a control
+/// character, is refused rather than escaped, and so is a `keeperd` under
+/// App Translocation.
 pub fn render(template: &str, agent: &Agent<'_>) -> Result<String, LaunchdError> {
-    if !label_ok(agent.label) {
-        return Err(LaunchdError::Label(agent.label.to_owned()));
+    for name in [agent.label, agent.bundle_id] {
+        if !label_ok(name) {
+            return Err(LaunchdError::Label(name.to_owned()));
+        }
+    }
+    if agent
+        .keeperd
+        .to_string_lossy()
+        .contains("/AppTranslocation/")
+    {
+        return Err(LaunchdError::Translocated(agent.keeperd.to_path_buf()));
     }
     let keeperd = xml_path(agent.keeperd)?;
     let log = xml_path(agent.log)?;
     if template.matches(TEMPLATE_LABEL).count() != 1
         || template.matches(TEMPLATE_KEEPERD).count() != 1
         || template.matches(TEMPLATE_LOG).count() != 2
+        || template.matches(TEMPLATE_BUNDLE).count() != 1
     {
         return Err(LaunchdError::Template);
     }
     Ok(template
         .replace(TEMPLATE_LABEL, &format!("<string>{}</string>", agent.label))
         .replace(TEMPLATE_KEEPERD, &keeperd)
-        .replace(TEMPLATE_LOG, &log))
+        .replace(TEMPLATE_LOG, &log)
+        .replace(
+            TEMPLATE_BUNDLE,
+            &format!("<string>{}</string>", agent.bundle_id),
+        ))
 }
 
 /// `$HOME`, when it names an absolute folder.
@@ -434,10 +476,14 @@ fn gone(launchctl: &dyn Launchctl, job: &str) {
     }
 }
 
-/// Switch the service off (E03-REQ-11): `bootout gui/<uid>/<label>` while
-/// launchd holds the job (keeperd gets SIGTERM), a wait until launchd lets
-/// it go, then the plist removed. A
-/// linked folder or plist is refused before anything is booted out.
+/// Switch the service off (E03-REQ-11): the plist removed first, then
+/// `bootout gui/<uid>/<label>` while launchd holds the job (keeperd gets
+/// SIGTERM) and a wait until launchd lets it go. The file goes first because
+/// a switch made from keeper's window attached to keeperd may not outlive the
+/// bootout (the window is keeperd's child: it exits as the pair closes, and
+/// launchd kills the job's process group); with the file gone, keeperd does
+/// not start at the next login either way. A linked folder or plist is
+/// refused before anything is removed or booted out.
 pub fn switch_off(
     launchctl: &dyn Launchctl,
     uid: u32,
@@ -449,15 +495,15 @@ pub fn switch_off(
     }
     let plist = plist_path(agents_dir, label);
     refuse_links(agents_dir, &plist)?;
-    let job = target(uid, label);
-    if launchctl.run(&["print", &job])?.success {
-        checked(launchctl, &["bootout", &job])?;
-        gone(launchctl, &job);
-    }
     match std::fs::remove_file(&plist) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(LaunchdError::Io { path: plist, error }),
+    }
+    let job = target(uid, label);
+    if launchctl.run(&["print", &job])?.success {
+        checked(launchctl, &["bootout", &job])?;
+        gone(launchctl, &job);
     }
     tracing::info!(target: "keeper::daemon", label, "daemon.agent booted out");
     Ok(())
@@ -484,6 +530,9 @@ mod tests {
     /// A launchd that records each call and answers from a script.
     struct Recording {
         calls: Mutex<Vec<String>>,
+        /// A file whose presence each `bootout` call records beside it
+        /// (`… [plist present]` / `… [plist gone]`).
+        watched: Option<PathBuf>,
         /// `(args prefix, answer)`: the first whose prefix the call starts
         /// with answers; `print gui/…/<label>` otherwise answers "not found"
         /// (not loaded), `print-disabled` [`NOT_DISABLED`], anything else
@@ -495,6 +544,7 @@ mod tests {
         fn answering(answers: Vec<(&'static str, Output)>) -> Self {
             Self {
                 calls: Mutex::new(Vec::new()),
+                watched: None,
                 answers,
             }
         }
@@ -530,7 +580,13 @@ mod tests {
                 calls.push(joined);
                 return Ok(failed("Bad request.\nCould not find service"));
             }
-            calls.push(joined.clone());
+            match &self.watched {
+                Some(file) if joined.starts_with("bootout") => {
+                    let seen = if file.exists() { "present" } else { "gone" };
+                    calls.push(format!("{joined} [plist {seen}]"));
+                }
+                _ => calls.push(joined.clone()),
+            }
             drop(calls);
             Ok(self
                 .answers
@@ -583,6 +639,7 @@ mod tests {
                 label: LABEL,
                 keeperd: &self.keeperd,
                 log: &self.log,
+                bundle_id: BUNDLE_ID,
             }
         }
 
@@ -657,6 +714,7 @@ mod tests {
                 label: "dev.tgorka.keeperd.d32probe",
                 keeperd,
                 log,
+                bundle_id: "dev.tgorka.keeper.d32probe",
             },
         )
         .unwrap();
@@ -674,7 +732,10 @@ mod tests {
             2
         );
         assert!(rendered.contains("<string>dev.tgorka.keeperd.d32probe</string>"));
-        assert!(rendered.contains("<string>dev.tgorka.keeper</string>"));
+        assert!(rendered.contains(
+            "<key>AssociatedBundleIdentifiers</key>\n\t<string>dev.tgorka.keeper.d32probe</string>"
+        ));
+        assert!(!rendered.contains(TEMPLATE_BUNDLE));
         assert_eq!(rendered.lines().count(), PLIST.lines().count());
         let back = rendered
             .replace("<string>dev.tgorka.keeperd.d32probe</string>", TEMPLATE_LABEL)
@@ -685,7 +746,8 @@ mod tests {
             .replace(
                 "<string>/Users/p q/Library/Logs/keeper/keeperd.log</string>",
                 TEMPLATE_LOG,
-            );
+            )
+            .replace("<string>dev.tgorka.keeper.d32probe</string>", TEMPLATE_BUNDLE);
         assert_eq!(back, PLIST);
     }
 
@@ -707,6 +769,7 @@ mod tests {
                     label: LABEL,
                     keeperd,
                     log,
+                    bundle_id: BUNDLE_ID,
                 },
             );
             assert!(matches!(refused, Err(LaunchdError::Path(_))), "{keeperd:?}");
@@ -717,6 +780,7 @@ mod tests {
                 label: LABEL,
                 keeperd: Path::new("/A/keeperd"),
                 log: Path::new("logs/keeperd.log"),
+                bundle_id: BUNDLE_ID,
             },
         );
         assert!(matches!(refused, Err(LaunchdError::Path(_))));
@@ -727,6 +791,17 @@ mod tests {
                     label,
                     keeperd: Path::new("/A/keeperd"),
                     log,
+                    bundle_id: BUNDLE_ID,
+                },
+            );
+            assert!(matches!(refused, Err(LaunchdError::Label(_))), "{label:?}");
+            let refused = render(
+                PLIST,
+                &Agent {
+                    label: LABEL,
+                    keeperd: Path::new("/A/keeperd"),
+                    log,
+                    bundle_id: label,
                 },
             );
             assert!(matches!(refused, Err(LaunchdError::Label(_))), "{label:?}");
@@ -737,6 +812,7 @@ mod tests {
                 label: LABEL,
                 keeperd: Path::new("k"),
                 log,
+                bundle_id: BUNDLE_ID,
             },
         )
         .unwrap_err()
@@ -750,6 +826,7 @@ mod tests {
             label: LABEL,
             keeperd: Path::new("/A/keeperd"),
             log: Path::new("/l/keeperd.log"),
+            bundle_id: BUNDLE_ID,
         };
         assert!(matches!(
             render("<plist/>", &agent),
@@ -760,6 +837,71 @@ mod tests {
             render(&twice, &agent),
             Err(LaunchdError::Template)
         ));
+        // The bundle id exactly once.
+        let no_bundle = PLIST.replace(TEMPLATE_BUNDLE, "<string>x</string>");
+        assert!(matches!(
+            render(&no_bundle, &agent),
+            Err(LaunchdError::Template)
+        ));
+        let two_bundles = PLIST.replace(
+            TEMPLATE_BUNDLE,
+            "<string>dev.tgorka.keeper</string><string>dev.tgorka.keeper</string>",
+        );
+        assert!(matches!(
+            render(&two_bundles, &agent),
+            Err(LaunchdError::Template)
+        ));
+    }
+
+    /// A downloaded build opened where it lies runs from a translocated
+    /// copy, gone at the next login: refused with where to move keeper, and
+    /// nothing written.
+    #[test]
+    fn a_translocated_keeperd_is_refused() {
+        let translocated = Path::new(
+            "/private/var/folders/xy/abc/T/AppTranslocation/0A1B/d/keeper.app/Contents/MacOS/keeperd",
+        );
+        let error = render(
+            PLIST,
+            &Agent {
+                label: LABEL,
+                keeperd: translocated,
+                log: Path::new("/l/keeperd.log"),
+                bundle_id: BUNDLE_ID,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, LaunchdError::Translocated(_)), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("move keeper to a folder such as /Applications first"),
+            "{error}"
+        );
+
+        // Through the switch: refused before anything is written or asked.
+        let scratch = Scratch::new();
+        let bin = scratch
+            ._root
+            .path()
+            .join("AppTranslocation/0A1B/d/keeper.app/Contents/MacOS");
+        std::fs::create_dir_all(&bin).unwrap();
+        let keeperd = bin.join(KEEPERD);
+        std::fs::write(&keeperd, b"").unwrap();
+        let launchd = Recording::answering(Vec::new());
+        let error = switch_on(
+            &launchd,
+            UID,
+            &scratch.agents,
+            &Agent {
+                keeperd: &keeperd,
+                ..scratch.agent()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, LaunchdError::Translocated(_)), "{error}");
+        assert!(launchd.calls().is_empty());
+        assert!(!scratch.plist().exists());
     }
 
     #[test]
@@ -933,18 +1075,25 @@ mod tests {
         assert!(launchd.calls().is_empty());
     }
 
-    /// E03-REQ-11: off boots the job out, then removes the plist; a job
-    /// launchd does not hold is only removed.
+    /// E03-REQ-11: off removes the plist, then boots the job out and waits
+    /// for launchd to let it go; a job launchd does not hold is only removed.
     #[test]
-    fn switch_off_boots_out_then_removes() {
+    fn switch_off_removes_then_boots_out() {
         let scratch = Scratch::new();
         std::fs::create_dir_all(&scratch.agents).unwrap();
         std::fs::write(scratch.plist(), "x").unwrap();
-        let launchd = Recording::answering(vec![(PRINT, ok(RUNNING))]);
+        let mut launchd = Recording::answering(vec![(PRINT, ok(RUNNING))]);
+        launchd.watched = Some(scratch.plist());
         switch_off(&launchd, UID, &scratch.agents, LABEL).unwrap();
+        // The file is gone before bootout: a switch made from keeper's
+        // window attached to keeperd may not outlive the bootout.
         assert_eq!(
             launchd.calls(),
-            [PRINT, "bootout gui/501/dev.tgorka.keeperd", PRINT]
+            [
+                PRINT,
+                "bootout gui/501/dev.tgorka.keeperd [plist gone]",
+                PRINT
+            ]
         );
         assert!(!scratch.plist().exists());
 
@@ -952,6 +1101,8 @@ mod tests {
         switch_off(&launchd, UID, &scratch.agents, LABEL).unwrap();
         assert_eq!(launchd.calls(), [PRINT]);
 
+        // A failed bootout is reported; the file is gone all the same, so
+        // keeperd does not start at the next login.
         let launchd = Recording::answering(vec![
             (PRINT, ok(RUNNING)),
             ("bootout", failed("Boot-out failed: 5: Input/output error")),
@@ -959,7 +1110,7 @@ mod tests {
         std::fs::write(scratch.plist(), "x").unwrap();
         let error = switch_off(&launchd, UID, &scratch.agents, LABEL).unwrap_err();
         assert!(error.to_string().contains("Boot-out failed"), "{error}");
-        assert!(scratch.plist().exists(), "kept while the job is loaded");
+        assert!(!scratch.plist().exists());
     }
 
     #[test]
@@ -1049,10 +1200,12 @@ mod tests {
         // On while the data directory's lock is held (the embedded app):
         // keeperd exits 3 and launchd does not start it again.
         let lock = keeper_wire_api::DataLock::acquire(&data, "the launchd test").unwrap();
+        // A scratch bundle id too: the owner's keeper is never associated.
         let agent = Agent {
             label: &label,
             keeperd: &wrapper,
             log: &log,
+            bundle_id: "dev.tgorka.keeper.d32probe",
         };
         switch_on(&launchd, uid, &agents, &agent).unwrap();
         assert!(plist.is_file());

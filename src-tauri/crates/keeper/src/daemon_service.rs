@@ -212,7 +212,9 @@ mod linux {
 mod macos {
     use std::path::Path;
 
-    use keeper_daemon::launchd::{self, Agent, AgentState, Launchctl, LaunchdError, LABEL};
+    use keeper_daemon::launchd::{
+        self, Agent, AgentState, Launchctl, LaunchdError, BUNDLE_ID, LABEL,
+    };
 
     use super::{
         failure, DaemonServiceVm, IpcError, IpcErrorCode, ALLOW_IN_LOGIN_ITEMS, ANSWERS_CLOSED,
@@ -245,19 +247,30 @@ mod macos {
         }
     }
 
+    fn state(
+        launchctl: &dyn Launchctl,
+        uid: u32,
+        agents_dir: &Path,
+    ) -> Result<AgentState, IpcError> {
+        let plist = launchd::plist_path(agents_dir, LABEL);
+        launchd::status(launchctl, uid, LABEL, &plist).map_err(|error| internal(&error))
+    }
+
     pub(super) fn get_with(
         launchctl: &dyn Launchctl,
         uid: u32,
         agents_dir: &Path,
     ) -> Result<DaemonServiceVm, IpcError> {
-        let plist = launchd::plist_path(agents_dir, LABEL);
-        let state =
-            launchd::status(launchctl, uid, LABEL, &plist).map_err(|error| internal(&error))?;
-        Ok(view(&state))
+        Ok(view(&state(launchctl, uid, agents_dir)?))
     }
 
     /// The switch, for the `keeper` at `exe`: the agent for the `keeperd`
     /// beside it goes to `agents_dir`, its output to `log`.
+    ///
+    /// Straight after a bootstrap, `RunAtLoad`'s keeperd may still read
+    /// `running` before it exits 3 on the embedded app's lock: when the job
+    /// was not running before the switch-on, the answer does not take that
+    /// for a running service (it starts at the next login).
     pub(super) fn set_with(
         launchctl: &dyn Launchctl,
         uid: u32,
@@ -266,21 +279,26 @@ mod macos {
         log: &Path,
         on: bool,
     ) -> Result<DaemonServiceVm, IpcError> {
-        if on {
-            let keeperd = launchd::beside(exe)
-                .ok_or_else(|| internal(&LaunchdError::Missing(exe.to_path_buf())))?;
-            let agent = Agent {
-                label: LABEL,
-                keeperd: &keeperd,
-                log,
-            };
-            launchd::switch_on(launchctl, uid, agents_dir, &agent)
-                .map_err(|error| internal(&error))?;
-        } else {
+        if !on {
             launchd::switch_off(launchctl, uid, agents_dir, LABEL)
                 .map_err(|error| internal(&error))?;
+            return get_with(launchctl, uid, agents_dir);
         }
-        get_with(launchctl, uid, agents_dir)
+        let keeperd = launchd::beside(exe)
+            .ok_or_else(|| internal(&LaunchdError::Missing(exe.to_path_buf())))?;
+        let agent = Agent {
+            label: LABEL,
+            keeperd: &keeperd,
+            log,
+            bundle_id: BUNDLE_ID,
+        };
+        let before = state(launchctl, uid, agents_dir)?;
+        launchd::switch_on(launchctl, uid, agents_dir, &agent).map_err(|error| internal(&error))?;
+        let mut after = state(launchctl, uid, agents_dir)?;
+        if !before.running {
+            after.running = false;
+        }
+        Ok(view(&after))
     }
 
     #[cfg(target_os = "macos")]
@@ -553,6 +571,8 @@ mod tests_macos {
     struct Recording {
         calls: Mutex<Vec<String>>,
         printed: Option<&'static str>,
+        /// What `print` answers once a `bootstrap` ran (`None`: as before).
+        after_bootstrap: Option<&'static str>,
         disabled: bool,
         bootstrap_fails: bool,
     }
@@ -562,6 +582,7 @@ mod tests_macos {
             Self {
                 calls: Mutex::new(Vec::new()),
                 printed,
+                after_bootstrap: None,
                 disabled: false,
                 bootstrap_fails: false,
             }
@@ -593,13 +614,15 @@ mod tests_macos {
                 )
             } else if joined.starts_with("print ") {
                 // launchd lets a booted-out job go.
-                let booted = self
-                    .calls
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|call| call.starts_with("bootout"));
-                match self.printed.filter(|_| !booted) {
+                let calls = self.calls.lock().unwrap();
+                let booted = calls.iter().any(|call| call.starts_with("bootout"));
+                let bootstrapped = calls.iter().any(|call| call.starts_with("bootstrap"));
+                drop(calls);
+                let printed = match self.after_bootstrap {
+                    Some(after) if bootstrapped => Some(after),
+                    _ => self.printed,
+                };
+                match printed.filter(|_| !booted) {
                     Some(printed) => answer(true, printed, ""),
                     None => answer(false, "", "Could not find service"),
                 }
@@ -651,14 +674,19 @@ mod tests_macos {
         // job (keeperd exited 3) is read below.
         set_with(&launchd, 501, &mac.exe, &mac.agents, &mac.log, true).unwrap();
         let calls = launchd.calls();
+        // The state before the switch, the switch's own reading, then the
+        // bootstrap.
         assert_eq!(
-            calls[..3],
+            calls[..5],
             [
+                "print gui/501/dev.tgorka.keeperd".to_owned(),
+                "print-disabled gui/501".to_owned(),
                 "print gui/501/dev.tgorka.keeperd".to_owned(),
                 "print-disabled gui/501".to_owned(),
                 format!("bootstrap gui/501 {}", plist(&mac).display()),
             ]
         );
+        assert!(written_bundle_is_keepers(&mac));
         let written = std::fs::read_to_string(plist(&mac)).unwrap();
         assert!(
             written.contains("A b &amp; c/keeper.app/Contents/MacOS/keeperd</string>"),
@@ -669,6 +697,37 @@ mod tests_macos {
         assert!(vm.on);
         assert_eq!(vm.set_by, None);
         assert_eq!(vm.note.as_deref(), Some(STARTS_AT_LOGIN));
+    }
+
+    fn written_bundle_is_keepers(mac: &Mac) -> bool {
+        std::fs::read_to_string(plist(mac)).unwrap().contains(
+            "<key>AssociatedBundleIdentifiers</key>\n\t<string>dev.tgorka.keeper</string>",
+        )
+    }
+
+    const RUNNING: &str = "\tstate = running\n\tpid = 4242\n\tlast exit code = (never exited)\n";
+
+    /// Straight after the bootstrap `RunAtLoad`'s keeperd may still read
+    /// running before it exits 3 on the embedded app's lock: the answer is
+    /// the next-login sentence, not "keeps answering".
+    #[test]
+    fn daemon_service_macos_on_right_after_bootstrap_says_next_login() {
+        let mac = mac();
+        let mut launchd = Recording::new(None);
+        launchd.after_bootstrap = Some(RUNNING);
+        let vm = set_with(&launchd, 501, &mac.exe, &mac.agents, &mac.log, true).unwrap();
+        assert!(launchd
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("bootstrap")));
+        assert!(vm.on);
+        assert_eq!(vm.note.as_deref(), Some(STARTS_AT_LOGIN));
+
+        // A job that already ran before the switch still reads running.
+        let mut launchd = Recording::new(Some(RUNNING));
+        launchd.after_bootstrap = Some(RUNNING);
+        let vm = set_with(&launchd, 501, &mac.exe, &mac.agents, &mac.log, true).unwrap();
+        assert_eq!(vm.note.as_deref(), Some(ANSWERS_CLOSED));
     }
 
     #[test]
@@ -682,7 +741,9 @@ mod tests_macos {
             "{}",
             error.message
         );
-        assert!(launchd.calls().is_empty());
+        // Only the state was read: nothing written, nothing bootstrapped.
+        assert!(launchd.calls().iter().all(|call| call.starts_with("print")));
+        assert!(!plist(&mac).exists());
     }
 
     #[test]

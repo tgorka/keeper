@@ -174,9 +174,12 @@ switch changed in keeper's window reaches a `keeperd --service` started later.
   `Contents/Library/LaunchAgents/dev.tgorka.keeperd.plist` (`deploy/macos/dev.tgorka.keeperd.plist`). Settings ›
   Background & dock › Background service renders it for the `keeperd` beside the running `keeper`, writes it to
   `~/Library/LaunchAgents/dev.tgorka.keeperd.plist` (`0644`, whole or not at all, never through a symbolic link or
-  over a linked file) and runs `launchctl bootstrap gui/<uid>` on it; off runs `launchctl bootout
-  gui/<uid>/dev.tgorka.keeperd` (keeperd gets SIGTERM), waits up to 50 s for launchd to let the job go, and removes
-  the file. The agent runs `keeperd --service` in the
+  over a linked file) and runs `launchctl bootstrap gui/<uid>` on it; off removes the file first, then runs
+  `launchctl bootout gui/<uid>/dev.tgorka.keeperd` (keeperd gets SIGTERM) and waits up to 50 s for launchd to let the
+  job go. The file goes first because a switch made from keeper's window attached to keeperd may not outlive the
+  bootout (the window is keeperd's child and exits with it); with the file gone keeperd does not start at the next
+  login either way. A `keeperd` under App Translocation (a downloaded build opened where it lies) is refused: move
+  keeper to a folder such as /Applications first. The agent runs `keeperd --service` in the
   person's Aqua session (`RunAtLoad`, `LimitLoadToSessionType=Aqua`, `ExitTimeOut=45`), and launchd starts it again
   only after a crash (`KeepAlive` = `Crashed`): exit `1`, `2` or `3` stays down, so switching it on while keeper's
   window embeds the core (which holds `keeper.lock`) makes it exit `3` once, and it starts at the next login or at
