@@ -214,6 +214,7 @@ fn host_with(
             domains: listed.clone(),
             writes: WriteMode::Propose,
             surfaces: false,
+            web: false,
         },
         domains,
         listable,

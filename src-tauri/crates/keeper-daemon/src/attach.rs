@@ -250,6 +250,7 @@ fn relayed_caller(frame: &Value) -> Option<Relayed> {
         (Some("local"), None) => Some(Relayed::Local),
         (Some("wire"), Some("cli")) => Some(Relayed::Wire(Door::Cli)),
         (Some("wire"), Some("mcp")) => Some(Relayed::Wire(Door::Mcp)),
+        (Some("wire"), Some("web")) => Some(Relayed::Wire(Door::Web)),
         _ => None,
     }
 }

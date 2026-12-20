@@ -1,7 +1,9 @@
 //! The one runtime (E01-REQ-01, E01-REQ-02): the start list answers the
-//! committed registry; a binding composes the same list with the domains'
-//! modules, switch on or off, and makes it live for the shell and the
-//! socket alike; the switch only starts and stops the socket; the `a2ui`
+//! committed registry restricted to its own modules (no `graph`, so no River
+//! view); a binding composes the same list with the domains' modules, switch
+//! on or off, makes it live for the shell and the socket alike and the
+//! registry the whole committed snapshot (the bound `graph` adds its River
+//! view, E02-REQ-48); the switch only starts and stops the socket; the `a2ui`
 //! module reaches the one store through its slot.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -34,6 +36,27 @@ fn committed() -> ShellRegistryVm {
         .expect("catalogue/shell-registry.json")
 }
 
+/// The committed snapshot as a composition of only `modules` answers it:
+/// the snapshot is keeper-cli's list with `a2ui`, so a list without `graph`
+/// lacks its River view (E02-REQ-48), and one without `a2ui` its kind.
+fn committed_for(modules: &[&str]) -> ShellRegistryVm {
+    let mut registry = committed();
+    let listed = |module: &String| modules.contains(&module.as_str());
+    registry.views.retain(|view| listed(&view.module));
+    registry.panel_kinds.retain(|kind| listed(&kind.module));
+    registry.slots.retain(|slot| listed(&slot.module));
+    for slot in &mut registry.slots {
+        slot.fills.retain(|fill| listed(&fill.module));
+    }
+    for category in &mut registry.categories {
+        category.sections.retain(|section| listed(&section.module));
+    }
+    registry
+        .categories
+        .retain(|category| listed(&category.module));
+    registry
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) mod desktop_tests {
     use std::path::{Path, PathBuf};
@@ -52,7 +75,7 @@ pub(crate) mod desktop_tests {
     use keeper_wire_api::client::{CallOptions, Client};
     use serde_json::{json, Value};
 
-    use super::{committed, ids, module_ids};
+    use super::{committed, committed_for, ids, module_ids};
     use crate::state::StateStore;
     use crate::{A2uiSlot, Core, HostState, Shell, Start, StateSlot};
 
@@ -225,24 +248,55 @@ pub(crate) mod desktop_tests {
     }
 
     /// E01-REQ-01: the start composes one runtime, which answers the
-    /// committed registry snapshot (the desktop's, with the `a2ui` kind) and
-    /// lists `app`, `files` and `a2ui`.
+    /// committed registry snapshot restricted to `app`, `files` and `a2ui`
+    /// (with the `a2ui` kind; no `graph`, so no River view) and lists them.
     #[tokio::test]
     async fn the_start_list_answers_the_committed_registry() {
         let slot = slot!();
         let core = start(slot);
         assert_eq!(core.compositions(), 1);
-        assert_eq!(core.runtime().shell_registry(), committed());
+        assert_eq!(
+            core.runtime().shell_registry(),
+            committed_for(&["a2ui", "app", "files"])
+        );
         assert_eq!(
             module_ids(&core.local()).await,
             ["a2ui", "app", "files", "wire"]
         );
     }
 
+    /// E02-REQ-48: the registry a page read at the start lacks the bound
+    /// `graph`'s River view, so each binding moves the registry's
+    /// generation, and the first settle does too (once); a binding to the
+    /// same domains composes nothing and moves nothing.
+    #[tokio::test]
+    async fn a_binding_and_the_first_settle_move_the_registry_generation() {
+        let slot = slot!();
+        let dir = tempfile::tempdir().expect("dir");
+        let core = start(slot);
+        let mut changes = core.registry_changes();
+        assert!(!changes.has_changed().expect("open"));
+        let shell: Arc<dyn Shell> = Arc::new(Ports(Some(hq(dir.path()))));
+        assert!(core.bind_if_changed(dir.path(), &shell).expect("binds"));
+        assert!(changes.has_changed().expect("open"));
+        let bound = *changes.borrow_and_update();
+        assert!(bound >= 1);
+        assert_eq!(core.runtime().shell_registry(), committed());
+        assert!(!core.bind_if_changed(dir.path(), &shell).expect("unchanged"));
+        assert!(!changes.has_changed().expect("open"));
+        core.no_binding();
+        let settled = *changes.borrow_and_update();
+        // The binding settled already, or this is the first settle: never two moves.
+        assert!(settled <= bound + 1);
+        core.no_binding();
+        assert!(!changes.has_changed().expect("open"));
+    }
+
     /// E01-REQ-01, E01-REQ-02: a binding composes the one list with the
     /// domains' modules (with an `Hq`: sessions, agents and hq join) and
     /// makes it live; the shell's `local()` and the socket's dispatcher
-    /// answer the same list, and the registry is unchanged.
+    /// answer the same list, and the registry becomes the whole committed
+    /// snapshot: the bound `graph` adds its River view (E02-REQ-48).
     #[tokio::test]
     async fn a_binding_makes_the_bound_list_live_for_the_shell_and_the_socket() {
         let slot = slot!();
@@ -1171,8 +1225,9 @@ async fn a_phone_lists_app_and_files() {
         reserved_actions: Vec::new(),
     })
     .expect("the list starts");
-    let mut committed = committed();
-    committed.panel_kinds.retain(|kind| kind.module != "a2ui");
-    assert_eq!(core.runtime().shell_registry(), committed);
+    assert_eq!(
+        core.runtime().shell_registry(),
+        committed_for(&["app", "files"])
+    );
     assert_eq!(module_ids(&core.local()).await, ["app", "files"]);
 }

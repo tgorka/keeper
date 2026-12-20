@@ -33,6 +33,11 @@ vaults: Array<WireVaultVm>,
  */
 surfaces: boolean, 
 /**
+ * `wire.web`: keeper's browser extension may use keeper on this device
+ * (KD/AD-6).
+ */
+web: boolean, 
+/**
  * Which process hosts keeper's core now (KD/AD-1, story E02 S3):
  * `daemon` (keeper's background service), `embedded` (this app), or
  * `embedded_fallback` (this app, because the background service did not

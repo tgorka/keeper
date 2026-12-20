@@ -65,6 +65,7 @@ fn who(caller: &Caller) -> &'static str {
         Caller::Local(_) => "local",
         Caller::Wire { door: Door::Cli } => "cli",
         Caller::Wire { door: Door::Mcp } => "mcp",
+        Caller::Wire { door: Door::Web } => "web",
     }
 }
 
@@ -186,7 +187,7 @@ async fn a_local_relay_is_the_persons_call() {
 #[tokio::test]
 async fn a_wire_relay_keeps_its_door_and_never_decides() {
     let (local, seen) = composed();
-    for door in [Door::Cli, Door::Mcp] {
+    for door in [Door::Cli, Door::Mcp, Door::Web] {
         let read = local
             .relayed(Relayed::Wire(door), "relay.read", json!({}))
             .await

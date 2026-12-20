@@ -267,6 +267,11 @@ pub struct Core {
     /// (`Core::set_ticked_vaults`).
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     ticked_vaults: Arc<RwLock<Vec<String>>>,
+    /// The live registry's generation ([`Core::registry_changes`]): one more
+    /// each time a binding makes a runtime live, and when the first binding
+    /// settles.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    registry: tokio::sync::watch::Sender<u64>,
 }
 
 impl Core {
@@ -311,6 +316,7 @@ impl Core {
             nudged: tokio::sync::Notify::new(),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             ticked_vaults: Arc::new(RwLock::new(Vec::new())),
+            registry: tokio::sync::watch::channel(0).0,
         })
     }
 
@@ -390,6 +396,9 @@ impl Core {
         };
         drop(live);
         self.compositions.fetch_add(1, Ordering::Relaxed);
+        // A new live runtime may draw another registry (the bound `graph`'s
+        // River view): whoever follows it reads it again.
+        self.registry.send_modify(|generation| *generation += 1);
     }
 }
 

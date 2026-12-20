@@ -23,6 +23,8 @@ import {
   WIRE_UNRESOLVED,
   WIRE_VAULTS_EMPTY,
   WIRE_VAULTS_TITLE,
+  WIRE_WEB_SENTENCE,
+  WIRE_WEB_SWITCH,
   WIRE_WRITE_SENTENCES,
 } from "@/components/settings/local-api-section";
 import type {
@@ -90,6 +92,7 @@ function makeSettings(overrides: Partial<WireSettingsVm> = {}): WireSettingsVm {
     lockHolder: null,
     vaults: [],
     surfaces: false,
+    web: false,
     host: "embedded",
     panelsLocal: false,
     ...overrides,
@@ -220,6 +223,61 @@ describe("LocalApiSection", () => {
     expect(mockWireSettingsSet.mock.calls[1]?.[0]).toEqual({ surfaces: false });
     await waitFor(() => {
       expect(isChecked(screen.getByRole("switch", { name: WIRE_SURFACES_SWITCH }))).toBe(false);
+    });
+  });
+
+  it("renders the browser switch off under the surfaces switch with its sentence (E04)", async () => {
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ enabled: false, web: false }));
+    render(<LocalApiSection open />);
+
+    const web = await screen.findByRole("switch", { name: WIRE_WEB_SWITCH });
+    expect(isChecked(web)).toBe(false);
+    expect(isDisabled(web)).toBe(false);
+    const sentence = screen.getByText(WIRE_WEB_SENTENCE);
+    expect(web.getAttribute("aria-describedby")).toBe(sentence.id);
+    const surfaces = screen.getByRole("switch", { name: WIRE_SURFACES_SWITCH });
+    expect(surfaces.compareDocumentPosition(web) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("switches the browser door on and off, sending only that field (E04)", async () => {
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ web: false }));
+    mockWireSettingsSet.mockResolvedValueOnce(makeSettings({ web: true }));
+    render(<LocalApiSection open />);
+
+    fireEvent.click(await screen.findByRole("switch", { name: WIRE_WEB_SWITCH }));
+    await waitFor(() => {
+      expect(mockWireSettingsSet).toHaveBeenCalledTimes(1);
+    });
+    expect(mockWireSettingsSet.mock.calls[0]?.[0]).toEqual({ web: true });
+    await waitFor(() => {
+      expect(isChecked(screen.getByRole("switch", { name: WIRE_WEB_SWITCH }))).toBe(true);
+    });
+
+    mockWireSettingsSet.mockResolvedValueOnce(makeSettings({ web: false }));
+    fireEvent.click(screen.getByRole("switch", { name: WIRE_WEB_SWITCH }));
+    await waitFor(() => {
+      expect(mockWireSettingsSet).toHaveBeenCalledTimes(2);
+    });
+    expect(mockWireSettingsSet.mock.calls[1]?.[0]).toEqual({ web: false });
+    await waitFor(() => {
+      expect(isChecked(screen.getByRole("switch", { name: WIRE_WEB_SWITCH }))).toBe(false);
+    });
+  });
+
+  it("shows why the browser's manifests failed and where the switch now stands (E04)", async () => {
+    mockWireSettingsGet.mockResolvedValueOnce(makeSettings({ web: false }));
+    mockWireSettingsSet.mockRejectedValueOnce({
+      code: "internal",
+      message: "keeper's browser host is missing",
+    });
+    mockWireSettingsGet.mockResolvedValueOnce(makeSettings({ web: true }));
+    render(<LocalApiSection open />);
+
+    fireEvent.click(await screen.findByRole("switch", { name: WIRE_WEB_SWITCH }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("keeper's browser host is missing");
+    await waitFor(() => {
+      expect(isChecked(screen.getByRole("switch", { name: WIRE_WEB_SWITCH }))).toBe(true);
     });
   });
 

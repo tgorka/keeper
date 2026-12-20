@@ -249,6 +249,21 @@
   --bot-ink-steel: #066c7e;
   --bot-ink-lapis: #0466a1;
   --bot-ink-madder: #9e3378;
+  /* The river journey's delta (journey E02 DESIGN.md), sampled from the
+     riverlight stills. The map is art, the same in both themes, so each token is
+     written twice with one value. Labels sit on `--river-scrim` (or the strong
+     one over bright water); `--river-jade` is the level inset's water only, never
+     an accent. */
+  --river-jade: #1f6f66;
+  --river-jade-deep: #14524c;
+  --river-scrim: rgba(12, 20, 18, 0.62);
+  --river-scrim-strong: rgba(12, 20, 18, 0.78);
+  --river-edge-contains: #efe8d2;
+  --river-edge-links-to: #e7b866;
+  --river-flag: #e0583f;
+  --river-lantern: #f2b45a;
+  --river-row-selected: rgba(239, 232, 210, 0.14);
+  --river-pill: rgba(14, 24, 21, 0.85);
 }
 
 .dark {
@@ -330,6 +345,17 @@
   --bot-ink-steel: #0a9eb8;
   --bot-ink-lapis: #0b94e7;
   --bot-ink-madder: #d162a5;
+  /* The river journey's delta, as in `:root`: one value in both themes. */
+  --river-jade: #1f6f66;
+  --river-jade-deep: #14524c;
+  --river-scrim: rgba(12, 20, 18, 0.62);
+  --river-scrim-strong: rgba(12, 20, 18, 0.78);
+  --river-edge-contains: #efe8d2;
+  --river-edge-links-to: #e7b866;
+  --river-flag: #e0583f;
+  --river-lantern: #f2b45a;
+  --river-row-selected: rgba(239, 232, 210, 0.14);
+  --river-pill: rgba(14, 24, 21, 0.85);
 }
 
 /* Long-press / swipe targets (Story 13.6): suppress the native iOS callout and

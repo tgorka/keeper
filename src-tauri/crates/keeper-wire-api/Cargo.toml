@@ -23,3 +23,6 @@ ulid = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# The pinned extension id is derived from its public key in a test (E04 S1).
+base64 = { workspace = true }
+sha2 = { workspace = true }

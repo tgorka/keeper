@@ -1091,6 +1091,9 @@ pub fn run_with(mode: Mode) {
                 // On every target (story 124.1): the registry view model of
                 // the app's own composition.
                 shell_registry::shell_registry,
+                // The main page's channel for registry moves (a binding made
+                // live; E02-REQ-48).
+                shell_registry::shell_registry_follow,
                 // On every target (KD/AD-2): the webview's generic door to
                 // the live runtime's catalogue, as the person.
                 core_ipc::core_call,

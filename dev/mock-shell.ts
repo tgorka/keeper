@@ -54,6 +54,7 @@ import {
 } from "@/components/a2ui/fixtures";
 import { IDLE_RECORDING_STATUS } from "@/hooks/use-recording-session";
 import { CATALOGUE_DIGEST, type CoreFrame } from "@/lib/core";
+import type { GraphRiverInput } from "@/lib/core/gen/operations";
 import type {
   AccountDeviceVm,
   AccountOffersVm,
@@ -203,6 +204,7 @@ import {
   MOCK_NIX,
 } from "./mock-desktop";
 import { graphMockHandlers } from "./mock-graph";
+import { RIVER_DOMAIN, riverFrame } from "./river-fixture";
 import { transcriptionMockHandlers } from "./transcription-fixture";
 import UNIFIEDPUSH_FIXTURE from "./unifiedpush-fixture.json";
 
@@ -1345,6 +1347,8 @@ const ANSWERS: Record<string, unknown> = {
   app_ping: "ok",
   build_commit: "0000000mock",
   shell_registry: MOCK_SHELL_REGISTRY,
+  // The committed registry never moves here: the follow is registered and never told.
+  shell_registry_follow: null,
   // A few registry actions for the palette and the ⌘? sheet, their chords
   // spelled as Rust spells them for this build (`chord_label`: the Mac's
   // glyphs, or Linux's Alt/Ctrl+Alt). A viewing aid; the Rust tests own it.
@@ -9932,6 +9936,8 @@ const wireSettings: WireSettingsVm = {
   ],
   // E02 (A2UI/AD-8): the surfaces switch, off by default.
   surfaces: false,
+  // E04 (KD/AD-6): the browser extension's switch, off by default.
+  web: false,
   // Daemon E02 S3: which process hosts keeper's core (`&host=daemon` or
   // `embedded_fallback`), and agent panels kept local (`&panels=local`).
   host: new URLSearchParams(window.location.search).get("host") ?? "embedded",
@@ -10126,9 +10132,11 @@ const wireHandlers: Record<string, (payload: Record<string, unknown>) => unknown
       domains?: Array<{ server: string; domain: string }>;
       vaults?: string[];
       surfaces?: boolean;
+      web?: boolean;
     };
     if (change.enabled !== undefined) wireSettings.enabled = change.enabled;
     if (change.surfaces !== undefined) wireSettings.surfaces = change.surfaces;
+    if (change.web !== undefined) wireSettings.web = change.web;
     if (change.vaults !== undefined) {
       const ticked = change.vaults;
       wireSettings.vaults = wireSettings.vaults.map((v) => ({
@@ -10197,6 +10205,31 @@ let mockGitRetirementNotice: GitRetirementNoticeVm | null = {
  * the opener shows it in a panel. Any other operation answers the runtime's unknown-operation error.
  */
 const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
+
+/**
+ * The River view's reads (journey E02 S2) over the fixture drive `tgdrive › Notes › Journal › 2026`
+ * (`dev/river-fixture.ts`), so the Vite dev server renders Flow A with no Rust. `?river=none` holds
+ * no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on this device does.
+ */
+const riverParam = new URLSearchParams(window.location.search).get("river");
+function riverCall(operation: string, input: unknown): Promise<unknown> {
+  if (operation === "app.domains") {
+    return Promise.resolve({ domains: riverParam === "none" ? [] : [RIVER_DOMAIN] });
+  }
+  if (riverParam === "unavailable") {
+    return Promise.reject({
+      code: "UNAVAILABLE",
+      reason: "graph_unavailable",
+      message: "This domain's graph is not on this device yet.",
+      retryable: true,
+    });
+  }
+  try {
+    return Promise.resolve(riverFrame(input as GraphRiverInput));
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
 const a2uiFake = createMemoryA2uiTransport();
 const coreWatches = new Map<number, () => void>();
 let coreWatchSeq = 0;
@@ -10209,6 +10242,9 @@ const unknownOperation = () => ({
 const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown> = {
   core_call: (payload) => {
     const operation = String(payload.operation);
+    if (operation === "app.domains" || operation === "graph.river") {
+      return riverCall(operation, payload.input);
+    }
     if (!["a2ui.action_emit", "a2ui.state_get", "a2ui.surface_delete"].includes(operation)) {
       return Promise.reject(unknownOperation());
     }
@@ -10219,6 +10255,12 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
   },
   core_watch: (payload) => {
     const operation = String(payload.operation);
+    if (operation === "graph.watch") {
+      // The fixture drive never changes on its own: a watch that stays open and quiet.
+      coreWatchSeq += 1;
+      coreWatches.set(coreWatchSeq, () => {});
+      return coreWatchSeq;
+    }
     if (operation !== "a2ui.state_watch") {
       return Promise.reject(unknownOperation());
     }

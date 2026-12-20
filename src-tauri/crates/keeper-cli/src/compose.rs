@@ -578,14 +578,28 @@ mod tests {
             committed == generated,
             "catalogue/shell-registry.json is stale: rerun this test with KEEPER_WRITE_CATALOGUE=1"
         );
-        // `graph` adds nothing (F15): the views are `app`'s alone, and the
+        // The app's thirteen views and the graph module's River view
+        // (E02-REQ-48), placed after Graph by the app's `view_order`; the
         // one panel kind no `app` declaration holds is `a2ui`'s.
         let registry = runtime.shell_registry();
-        assert!(registry.views.iter().all(|view| view.module == "app"));
-        assert_eq!(registry.views.len(), 13);
-        // E01-REQ-19: no view runs in the Web UI yet (KD/AD-6); the snapshot
-        // carries the flag.
-        assert!(registry.views.iter().all(|view| !view.web));
+        assert_eq!(registry.views.len(), 14);
+        let ids: Vec<&str> = registry.views.iter().map(|view| view.id.as_str()).collect();
+        let graph_at = ids.iter().position(|id| *id == "graph").expect("Graph");
+        assert_eq!(ids.get(graph_at + 1), Some(&"journey"));
+        for view in &registry.views {
+            if view.id == "journey" {
+                assert_eq!(
+                    (view.module.as_str(), view.component.as_deref()),
+                    ("graph", Some("journey"))
+                );
+                // E02-REQ-48, KD/AD-6: the one view that runs in the Web UI.
+                assert!(view.web);
+            } else {
+                assert_eq!(view.module, "app", "{}", view.id);
+                assert!(!view.web, "{}", view.id);
+            }
+        }
+        assert!(committed.contains("\"web\": true"));
         assert!(committed.contains("\"web\": false"));
         let a2ui: Vec<&str> = registry
             .panel_kinds

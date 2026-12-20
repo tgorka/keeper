@@ -144,6 +144,19 @@
       "web": false
     },
     {
+      "id": "journey",
+      "module": "graph",
+      "title": "River",
+      "icon": "waves-horizontal",
+      "component": "journey",
+      "documentArea": "none",
+      "condition": {
+        "capability": null,
+        "tier": null
+      },
+      "web": true
+    },
+    {
       "id": "sessions",
       "module": "app",
       "title": "Sessions",

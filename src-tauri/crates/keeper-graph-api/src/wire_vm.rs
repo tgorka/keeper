@@ -163,6 +163,9 @@ pub struct WireSettingsVm {
     /// `wire.surfaces`: agents may draw surfaces in keeper on this device
     /// (A2UI/AD-8).
     pub surfaces: bool,
+    /// `wire.web`: keeper's browser extension may use keeper on this device
+    /// (KD/AD-6).
+    pub web: bool,
     /// Which process hosts keeper's core now (KD/AD-1, story E02 S3):
     /// `daemon` (keeper's background service), `embedded` (this app), or
     /// `embedded_fallback` (this app, because the background service did not

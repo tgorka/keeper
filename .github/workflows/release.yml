@@ -139,19 +139,22 @@ jobs:
             --sign "$APPLE_SIGNING_IDENTITY" "$BIN"
           codesign -dv --verbose=2 "$BIN"
 
-      # keeper-cli, the shell's second externalBin (story 123.5, SR-11): built
-      # by the one staging script and signed here, before tauri-action bundles
-      # it as keeper.app/Contents/MacOS/keeper-cli.
-      - name: Build & codesign keeper-cli
+      # keeper-cli and keeper-web-host, the shell's second and third
+      # externalBin (story 123.5, SR-11; story E04 S1, KD/AD-6): built by the
+      # one staging script and signed here, before tauri-action bundles them as
+      # keeper.app/Contents/MacOS/keeper-cli and keeper-web-host.
+      - name: Build & codesign keeper-cli and keeper-web-host
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           KEEPER_CLI_TARGET: aarch64-apple-darwin
         run: |
           set -euo pipefail
           bun run cli:build
-          BIN="src-tauri/crates/keeper/binaries/keeper-cli-aarch64-apple-darwin"
-          codesign --force --options runtime --sign "$APPLE_SIGNING_IDENTITY" "$BIN"
-          codesign -dv --verbose=2 "$BIN"
+          for name in keeper-cli keeper-web-host; do
+            BIN="src-tauri/crates/keeper/binaries/$name-aarch64-apple-darwin"
+            codesign --force --options runtime --sign "$APPLE_SIGNING_IDENTITY" "$BIN"
+            codesign -dv --verbose=2 "$BIN"
+          done
 
       - name: Build, sign, notarize, scan, and upload draft release
         uses: tauri-apps/tauri-action@v0

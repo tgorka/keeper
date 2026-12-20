@@ -32,7 +32,7 @@ use tokio::sync::watch;
 use crate::manifest::{Hosting, Owner, MODULES, STORES};
 use crate::pair::{attach_pair, LocalChannel};
 use crate::proxy::ShellHosted;
-use crate::settings::{StateSource, WireModule, LEDGER};
+use crate::settings::{Manifests, StateSource, WireModule, LEDGER};
 use crate::shell::{window_unstarted, AttachError, ShellLink};
 use crate::state::{StateError, StateStore};
 use crate::store;
@@ -365,6 +365,7 @@ fn modules(
     a2ui: &Arc<keeper_a2ui::Store>,
     link: &ShellLink,
     local: &Arc<OnceLock<LocalDispatcher>>,
+    manifests: Option<Manifests>,
 ) -> Result<Vec<Arc<dyn Module>>, HeadlessError> {
     let mut modules: Vec<Arc<dyn Module>> = vec![
         keeper_runtime::app_module(),
@@ -372,6 +373,7 @@ fn modules(
             StateSource::Open(Arc::clone(store)),
             HostState::Daemon,
             Arc::clone(local),
+            manifests,
         )),
         Arc::new(keeper_a2ui::A2uiModule::new(Arc::clone(a2ui))),
     ];
@@ -415,27 +417,35 @@ impl Headless {
     /// refuse `embedded` again as it says, compose, bind `wire.sock` under
     /// [`keeper_runtime_api::Listener::Daemon`], follow the switch, and log
     /// `daemon.ready` and `daemon.stores`. Must run inside a tokio runtime.
+    /// A change of `wire.web` writes or removes this install's browser
+    /// host manifests ([`Manifests::this_install`]).
     pub fn start(lock: Arc<DataLock>, build: String) -> Result<Self, HeadlessError> {
-        Self::start_with(lock, build, Limits::default(), None)
+        Self::start_with_manifests(lock, build, Limits::default(), Manifests::this_install())
     }
 
     /// [`Self::start`] with the installed `keeper` as the starter of
     /// keeper's window (`keeperd`'s own start, on Linux and macOS).
     pub fn start_installed(lock: Arc<DataLock>, build: String) -> Result<Self, HeadlessError> {
-        Self::start_with(lock, build, Limits::default(), installed_starter())
+        Self::start_inner(
+            lock,
+            build,
+            Limits::default(),
+            installed_starter(),
+            START_WITHIN,
+            Manifests::this_install(),
+        )
     }
 
     /// [`Self::start`] with the envelope's `limits` (a test sets short
     /// deadlines) and the `starter` `open_window` starts keeper's window
-    /// with (`keeperd` passes the installed one on Linux; none answers
-    /// `window_unstarted`).
+    /// with (none answers `window_unstarted`), touching no browser manifest.
     pub fn start_with(
         lock: Arc<DataLock>,
         build: String,
         limits: Limits,
         starter: Option<ShellStarter>,
     ) -> Result<Self, HeadlessError> {
-        Self::start_inner(lock, build, limits, starter, START_WITHIN)
+        Self::start_inner(lock, build, limits, starter, START_WITHIN, None)
     }
 
     /// [`Self::start_with`] whose started windows have `within` to attach:
@@ -453,7 +463,20 @@ impl Headless {
             Limits::default(),
             starter,
             within,
+            None,
         )
+    }
+
+    /// [`Self::start`] with the envelope's `limits` and `wire.web`'s
+    /// manifests written to `manifests` (`None` writes none), with no
+    /// starter.
+    pub fn start_with_manifests(
+        lock: Arc<DataLock>,
+        build: String,
+        limits: Limits,
+        manifests: Option<Manifests>,
+    ) -> Result<Self, HeadlessError> {
+        Self::start_inner(lock, build, limits, None, START_WITHIN, manifests)
     }
 
     fn start_inner(
@@ -462,6 +485,7 @@ impl Headless {
         limits: Limits,
         starter: Option<ShellStarter>,
         start_within: Duration,
+        manifests: Option<Manifests>,
     ) -> Result<Self, HeadlessError> {
         let data_dir = lock.data_dir().to_path_buf();
         // A refused start creates nothing and leaves the one-time migration
@@ -473,6 +497,12 @@ impl Headless {
         let store = Arc::new(StateStore::open(&lock).map_err(HeadlessError::State)?);
         if store.daemon_mode() != DaemonMode::Daemon {
             return Err(HeadlessError::Embedded);
+        }
+        // `wire.web` on: the manifests point at this install's host again
+        // (a moved bundle, an updated tarball); a failure never fails the
+        // start.
+        if let Some(manifests) = manifests.as_ref().filter(|_| store.web()) {
+            manifests.refresh();
         }
         // KD/AD-11, E02-REQ-32: the one A2UI store, on this device alone —
         // `keeperd` holds no replica to sync it through until E05 S1.
@@ -491,8 +521,9 @@ impl Headless {
         let info = crate::info(build, Vec::new(), Vec::new());
         let version = info.version.clone();
         let digest = info.snapshot_digest.clone();
-        let (runtime, local) = Runtime::build(info, modules(&store, &a2ui, &link, &local_slot)?)
-            .map_err(HeadlessError::Start)?;
+        let (runtime, local) =
+            Runtime::build(info, modules(&store, &a2ui, &link, &local_slot, manifests)?)
+                .map_err(HeadlessError::Start)?;
         let _ = local_slot.set(local.clone());
         let channel: Arc<dyn Dispatch> =
             Arc::new(LocalChannel::new(local.clone(), version.clone(), digest));

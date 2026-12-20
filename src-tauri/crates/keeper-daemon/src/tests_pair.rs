@@ -67,6 +67,7 @@ fn who(caller: Relayed) -> &'static str {
         Relayed::Local => "local",
         Relayed::Wire(Door::Cli) => "cli",
         Relayed::Wire(Door::Mcp) => "mcp",
+        Relayed::Wire(Door::Web) => "web",
     }
 }
 
@@ -163,6 +164,7 @@ fn door(door: Door) -> CallOptions {
         door: Some(match door {
             Door::Cli => keeper_wire_api::Door::Cli,
             Door::Mcp => keeper_wire_api::Door::Mcp,
+            Door::Web => keeper_wire_api::Door::Web,
         }),
         ..CallOptions::default()
     }

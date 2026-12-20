@@ -35,6 +35,9 @@ pub struct WireSettingsChange {
     /// Whether agents may draw surfaces in keeper (`wire.surfaces`,
     /// A2UI/AD-8): written `on` or `off`.
     pub surfaces: Option<bool>,
+    /// Whether keeper's browser extension may use keeper (`wire.web`,
+    /// KD/AD-6): written `on` or `off`.
+    pub web: Option<bool>,
 }
 
 /// A `(server, domain)` pair as the section sends it.
@@ -86,6 +89,8 @@ pub(crate) mod linked {
     use serde_json::{json, Value};
     use tauri::async_runtime::JoinHandle;
     use tauri::ipc::Channel;
+
+    use keeper_daemon::settings::Manifests;
 
     use super::{failure, WireSettingsChange};
     use crate::core_ipc::CoreError;
@@ -201,6 +206,7 @@ pub(crate) mod linked {
             lock_holder: crate::wire::lock_holder(),
             vaults: vaults(&answer.vaults),
             surfaces: answer.surfaces,
+            web: answer.web,
             host: host_name(answer.host).to_owned(),
             panels_local: answer.panels_local,
         })
@@ -224,10 +230,24 @@ pub(crate) mod linked {
 
     /// Change the switches: what only this window can check (a domain it
     /// holds and may list, a vault it holds) here, then `wire.settings_set`
-    /// as the person; the section's settings as they now stand.
+    /// as the person; the section's settings as they now stand. A change of
+    /// `wire.web` writes or removes this install's browser host manifests
+    /// (none on a Nix install, whose module writes them).
     pub(crate) async fn set_in(
         data_dir: &Path,
         change: WireSettingsChange,
+    ) -> Result<WireSettingsVm, IpcError> {
+        set_in_with(data_dir, change, Manifests::this_install().as_ref()).await
+    }
+
+    /// [`set_in`], with `wire.web`'s manifests written to `manifests`
+    /// (`None` writes none). The setting is written first: a manifest that
+    /// cannot be written is the set's error, naming why, with the switch
+    /// already where the person put it.
+    pub(crate) async fn set_in_with(
+        data_dir: &Path,
+        change: WireSettingsChange,
+        manifests: Option<&Manifests>,
     ) -> Result<WireSettingsVm, IpcError> {
         // A keeper refused the lock (Linux) changes nothing here: the
         // switches are the holder's, read by its live socket. keeper's
@@ -301,10 +321,26 @@ pub(crate) mod linked {
             }
             sent.enabled = Some(enabled);
         }
+        sent.web = change.web;
         let input = serde_json::to_value(&sent).map_err(|e| internal(e.to_string()))?;
         person("wire.settings_set", input)
             .await
             .map_err(|error| refused(&error))?;
+        // The embedded app's manifests are this window's to write (keeperd
+        // writes its own in daemon mode); the switch is already where the
+        // person put it, and a manifest that cannot be written is this
+        // set's error, naming why.
+        if let (Some(web), Some(manifests)) = (change.web, manifests) {
+            if !crate::shell_mode::is_shell() {
+                let value = if web { "on" } else { "off" };
+                manifests.sync(web).map_err(|error| {
+                    internal(format!(
+                        "the browser extension's switch is {value}, but its host manifests could not be {}: {error}",
+                        if web { "written" } else { "removed" }
+                    ))
+                })?;
+            }
+        }
         settings_in(data_dir).await
     }
 
