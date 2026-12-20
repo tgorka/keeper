@@ -416,3 +416,68 @@ fn read_keeper_db(
     }
     Ok(copied)
 }
+
+#[cfg(test)]
+mod tests {
+    //! Security review MED 6: where `wire/state.db` opens.
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::os::unix::fs::{symlink, PermissionsExt as _};
+    use std::path::Path;
+
+    use super::*;
+
+    /// A directory `0700` at `path`.
+    fn private(path: &Path) {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// A data directory reached through a symbolic link above it (macOS's
+    /// `/tmp` and `/var/folders` are) opens the store under the canonical
+    /// `wire/`.
+    #[test]
+    fn a_symlinked_ancestor_opens() {
+        let tmp = tempfile::tempdir().unwrap();
+        private(&tmp.path().join("real/data"));
+        symlink(tmp.path().join("real"), tmp.path().join("alias")).unwrap();
+        let lock = DataLock::acquire(&tmp.path().join("alias/data"), "test").unwrap();
+        let store = StateStore::open(&lock).expect("opens through the ancestor's link");
+        store.set("daemon.mode", "daemon").unwrap();
+        assert_eq!(store.daemon_mode(), DaemonMode::Daemon);
+        assert!(tmp.path().join("real/data").join(STATE_DB).is_file());
+    }
+
+    /// A symbolic link at `wire/` is refused, and nothing is written where
+    /// it points.
+    #[test]
+    fn a_symlink_at_wire_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let elsewhere = tmp.path().join("elsewhere");
+        private(&data);
+        private(&elsewhere);
+        symlink(&elsewhere, data.join("wire")).unwrap();
+        let lock = DataLock::acquire(&data, "test").unwrap();
+        assert!(StateStore::open(&lock).is_err());
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    /// A symbolic link at `wire/state.db` is refused, and the file it
+    /// points at is untouched.
+    #[test]
+    fn a_symlink_at_the_store_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        private(&data.join("wire"));
+        let target = tmp.path().join("target");
+        std::fs::write(&target, b"not a database").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&target, data.join(STATE_DB)).unwrap();
+        let lock = DataLock::acquire(&data, "test").unwrap();
+        assert!(StateStore::open(&lock).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"not a database");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644, "never narrowed through the link");
+    }
+}

@@ -179,6 +179,29 @@ mod tests {
         adopted
     }
 
+    /// Security review MED 6: once a pair end is adopted, the window is not
+    /// dumpable (a same-uid process cannot `ptrace` it or read its
+    /// `/proc/<pid>/fd`), with the debug seam left unset.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_adopted_window_is_not_dumpable() {
+        std::env::remove_var("KEEPER_TEST_DUMPABLE");
+        assert_eq!(
+            rustix::process::dumpable_behavior().unwrap(),
+            rustix::process::DumpableBehavior::Dumpable,
+            "a test process starts dumpable"
+        );
+        let (_ours, theirs) = UnixStream::pair().unwrap();
+        rustix::io::fcntl_setfd(theirs.as_fd(), rustix::io::FdFlags::empty()).unwrap();
+        let _adopted = with_var(&theirs.into_raw_fd().to_string())
+            .unwrap()
+            .expect("adopted");
+        assert_eq!(
+            rustix::process::dumpable_behavior().unwrap(),
+            rustix::process::DumpableBehavior::NotDumpable
+        );
+    }
+
     /// No variable: a launch, not a shell.
     #[test]
     fn no_variable_is_no_shell() {
