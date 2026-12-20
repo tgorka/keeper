@@ -28,7 +28,7 @@ import { NotesPane } from "@/components/notes/notes-pane";
 import { RecordingsPane } from "@/components/recordings/recordings-pane";
 import { SessionsPane } from "@/components/sessions/sessions-pane";
 import { DrivesSyncPane } from "@/components/sync/drives-sync-panel";
-import { JourneyView } from "@/lib/contributions/journey-view";
+import { DesktopJourneyView } from "@/lib/contributions/journey-shell";
 import { logFailure } from "@/lib/failure";
 
 /** View component id → its pane. */
@@ -42,7 +42,7 @@ export const VIEWS: Readonly<Record<string, ComponentType>> = {
   files: FilesPane,
   notes: NotesPane,
   graph: GraphPane,
-  journey: JourneyView,
+  journey: DesktopJourneyView,
   sessions: SessionsPane,
   settings: SettingsPane,
 };

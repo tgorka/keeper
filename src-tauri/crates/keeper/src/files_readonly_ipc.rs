@@ -9,15 +9,22 @@
 //! A domain this device does not hold has no link, so it has no root, no
 //! listing and no file here (DF/OQ-16): nothing is asked of its server.
 
+use std::io::Read as _;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use keeper_core::hq::{DomainLink, Hq};
 use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_files::readonly::{ReadOnlyListingVm, ReadOnlyRootVm, Writes};
-use keeper_files::{Files, Layout, Target};
+use keeper_files::{Files, FilesError, Layout, Target};
 use keeper_ports::transfer::ScopedFileTransfer;
 use keeper_replica::transfer::{HttpGrants, StoreTransfer, TransferConfig};
+use keeper_runtime_api::{ErrorCode, OpError};
+use serde::Serialize;
+use ts_rs::TS;
+
+use crate::core_ipc::CoreError;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -212,8 +219,22 @@ pub async fn files_readonly_list(
 /// Bring one file of a read-only root into the device cache: the cached
 /// body when it is valid, else fetched, continuing from the bytes already
 /// on disk. `keeper-hq-file://` then serves it.
+/// keeper's app window and a journey window only (`core_ipc::is_core_window`:
+/// the leaf viewer); print, voice and quick capture are refused unrun.
 #[tauri::command]
-pub async fn files_readonly_get(domain: String, entry_id: String) -> Result<(), IpcError> {
+pub async fn files_readonly_get(
+    webview: tauri::Webview,
+    domain: String,
+    entry_id: String,
+) -> Result<(), IpcError> {
+    if !crate::core_ipc::is_core_window(webview.label()) {
+        return Err(IpcError {
+            code: IpcErrorCode::Unsupported,
+            message: "this window does not reach keeper's files".to_owned(),
+            account_id: None,
+            retriable: false,
+        });
+    }
     let hq = hq()?;
     tauri::async_runtime::spawn_blocking(move || {
         let files = open(&hq, &domain, true)?;
@@ -225,6 +246,236 @@ pub async fn files_readonly_get(domain: String, entry_id: String) -> Result<(), 
     .await
     .map_err(|error| refusal(error.to_string()))?
     .map_err(refusal)
+}
+
+/// The most bytes [`files_readonly_text`] hands the webview: 2 MiB.
+pub(crate) const TEXT_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// A cached file's text, as `files_readonly_text` answers it (journey E02
+/// S4): the whole body, never a prefix.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct ReadOnlyTextVm {
+    pub text: String,
+    /// Always `false`: a body over the cap is refused, never cut.
+    pub truncated: bool,
+}
+
+/// Why a cached body is not handed over as text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextRefusal {
+    /// Over [`TEXT_MAX_BYTES`].
+    TooLarge,
+    /// Not UTF-8.
+    NotText,
+    /// Not in the cache at its size, or not readable now: worth asking again
+    /// after `files_readonly_get`.
+    Unreadable,
+    /// No live file answers it, or its path or name is refused: asking again
+    /// changes nothing.
+    Gone,
+}
+
+impl TextRefusal {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::TooLarge => "too_large",
+            Self::NotText => "not_text",
+            Self::Unreadable => "not_cached",
+            Self::Gone => "not_found",
+        }
+    }
+}
+
+impl From<TextRefusal> for CoreError {
+    fn from(refusal: TextRefusal) -> Self {
+        let error = match refusal {
+            TextRefusal::TooLarge => OpError::new(
+                ErrorCode::ResourceExhausted,
+                refusal.reason(),
+                "This file is too large to show here.",
+            )
+            .retryable(false),
+            TextRefusal::NotText => OpError::new(
+                ErrorCode::InvalidArgument,
+                refusal.reason(),
+                "This file is not text keeper can show here.",
+            ),
+            TextRefusal::Unreadable => OpError::new(
+                ErrorCode::Unavailable,
+                refusal.reason(),
+                "keeper could not read this file on this device.",
+            ),
+            TextRefusal::Gone => OpError::new(
+                ErrorCode::NotFound,
+                refusal.reason(),
+                "This file is no longer in the drive.",
+            )
+            .retryable(false),
+        };
+        CoreError::from(&error)
+    }
+}
+
+/// How a files refusal reads to the viewer: gone for good, or worth asking
+/// again.
+pub(crate) fn refusal_of(error: &FilesError) -> TextRefusal {
+    match error {
+        FilesError::NotFound(_)
+        | FilesError::NotAFile(_)
+        | FilesError::PathRefused(_)
+        | FilesError::NameRefused(_)
+        | FilesError::Refused { .. } => TextRefusal::Gone,
+        _ => TextRefusal::Unreadable,
+    }
+}
+
+/// The text of the file at `path`: at most `cap` bytes, UTF-8, whole.
+pub(crate) fn read_text(path: &Path, cap: u64) -> Result<String, TextRefusal> {
+    let size = std::fs::metadata(path)
+        .map_err(|_| TextRefusal::Unreadable)?
+        .len();
+    if size > cap {
+        return Err(TextRefusal::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(cap.saturating_add(1)).read_to_end(&mut bytes))
+        .map_err(|_| TextRefusal::Unreadable)?;
+    // A body that grew past the cap since its size was read is still refused.
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > cap {
+        return Err(TextRefusal::TooLarge);
+    }
+    String::from_utf8(bytes).map_err(|_| TextRefusal::NotText)
+}
+
+/// The text of one file of a read-only root, from the device cache
+/// `files_readonly_get` filled (journey E02 S4: the river's leaf viewer).
+/// Asked as `keeper-hq-file://` serves it (`open_served`, `cached_file`:
+/// the entry's download grant asked, no byte fetched). Only keeper's app
+/// window and a journey window may ask (`core_ipc::admit`); a body over
+/// [`TEXT_MAX_BYTES`] or not UTF-8 is refused with a sentence, and a body
+/// not cached answers `UNAVAILABLE` `not_cached`. No line names the domain's
+/// entry.
+#[tauri::command]
+pub async fn files_readonly_text(
+    webview: tauri::Webview,
+    domain: String,
+    entry_id: String,
+) -> Result<ReadOnlyTextVm, CoreError> {
+    crate::core_ipc::admit(webview.label())?;
+    let Some(hq) = crate::hq_ipc::service() else {
+        return Err(TextRefusal::Unreadable.into());
+    };
+    let read = tauri::async_runtime::spawn_blocking(move || {
+        let files = open_served(&hq, &domain).map_err(|_| TextRefusal::Unreadable)?;
+        let cached = files
+            .cached_file(&domain, &entry_id)
+            .map_err(|error| refusal_of(&error))?;
+        read_text(&cached.file, TEXT_MAX_BYTES)
+    })
+    .await
+    .unwrap_or(Err(TextRefusal::Unreadable));
+    match read {
+        Ok(text) => Ok(ReadOnlyTextVm {
+            text,
+            truncated: false,
+        }),
+        Err(refusal) => {
+            tracing::info!(
+                refusal = refusal.reason(),
+                "files: a file's text is not shown"
+            );
+            Err(refusal.into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::*;
+
+    fn written(bytes: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("body");
+        std::fs::write(&path, bytes).expect("write");
+        (dir, path)
+    }
+
+    /// E02-REQ-33: a cached text body is handed over whole.
+    #[test]
+    fn a_text_body_within_the_cap_is_read_whole() {
+        let body = "# Harbor walk\n\n<script>alert(1)</script> é";
+        let (_dir, path) = written(body.as_bytes());
+        assert_eq!(read_text(&path, 1024), Ok(body.to_owned()));
+        let (_dir, exact) = written(&[b'a'; 16]);
+        assert_eq!(read_text(&exact, 16), Ok("a".repeat(16)));
+    }
+
+    #[test]
+    fn a_body_over_the_cap_is_refused() {
+        let (_dir, path) = written(&[b'a'; 17]);
+        assert_eq!(read_text(&path, 16), Err(TextRefusal::TooLarge));
+        let error = CoreError::from(TextRefusal::TooLarge);
+        assert_eq!(error.reason, "too_large");
+        assert!(!error.retryable);
+        assert_eq!(TEXT_MAX_BYTES, 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn a_body_that_is_not_utf8_is_refused() {
+        let (_dir, path) = written(&[0x25, 0x50, 0x44, 0x46, 0xff, 0xfe, 0x00]);
+        assert_eq!(read_text(&path, 1024), Err(TextRefusal::NotText));
+        let error = CoreError::from(TextRefusal::NotText);
+        assert_eq!(error.code, "INVALID_ARGUMENT");
+        assert_eq!(error.reason, "not_text");
+    }
+
+    /// A file that is gone, or refused, is not worth a retry; one not
+    /// cached yet is.
+    #[test]
+    fn a_permanent_refusal_is_not_retryable() {
+        for error in [
+            FilesError::NotFound("x".into()),
+            FilesError::NotAFile("x".into()),
+            FilesError::PathRefused("x".into()),
+            FilesError::NameRefused("x".into()),
+        ] {
+            assert_eq!(refusal_of(&error), TextRefusal::Gone, "{error}");
+        }
+        let gone = CoreError::from(TextRefusal::Gone);
+        assert_eq!(gone.code, "NOT_FOUND");
+        assert!(!gone.retryable);
+        for error in [
+            FilesError::Offline("x".into()),
+            FilesError::Storage("x".into()),
+        ] {
+            assert_eq!(refusal_of(&error), TextRefusal::Unreadable, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_body_not_on_disk_is_unavailable_and_retryable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            read_text(&dir.path().join("absent"), 1024),
+            Err(TextRefusal::Unreadable)
+        );
+        let error = CoreError::from(TextRefusal::Unreadable);
+        assert_eq!(error.code, "UNAVAILABLE");
+        assert_eq!(error.reason, "not_cached");
+        assert!(error.retryable);
+    }
+
+    /// Security: the same gate as the Core API — print, voice and quick
+    /// capture are refused before any read.
+    #[test]
+    fn only_core_windows_may_ask() {
+        for label in ["print-0a1b", "voice", "quick-capture", "quick-capture-2"] {
+            let refused = crate::core_ipc::admit(label).expect_err(label);
+            assert_eq!(refused.reason, "core_window_refused");
+        }
+    }
 }
 
 #[cfg(test)]

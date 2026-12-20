@@ -1,0 +1,290 @@
+use super::*;
+
+/// Every command `lib.rs` registers, read from its one `generate_handler!`
+/// list and the platform lists spliced into it (`module::command` paths).
+fn registered() -> Vec<String> {
+    let src = include_str!("lib.rs");
+    let start = src
+        .find("macro_rules! keeper_with_commands")
+        .expect("the handler macro");
+    let mut names: Vec<String> = src[start..]
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("//"))
+        .filter_map(|line| {
+            let path = line.strip_suffix(',')?;
+            let (module, name) = path.rsplit_once("::")?;
+            let plain = |s: &str| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            };
+            (plain(module) && plain(name)).then(|| name.to_owned())
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The sensitive families the security review named, each as it is
+/// registered: every one is refused to every window but `main`.
+#[test]
+fn every_sensitive_command_is_main_only() {
+    let all = registered();
+    assert!(all.len() > 300, "the command list was read: {}", all.len());
+    let sensitive: Vec<&String> = all
+        .iter()
+        .filter(|name| {
+            name.starts_with("wire_")
+                || name.contains("approval")
+                || name.ends_with("_decide")
+                || name.starts_with("backup_")
+                || name.contains("recovery")
+                || name.starts_with("account_")
+                || name.as_str() == "sign_out"
+                || name.starts_with("provider_")
+                || name.starts_with("files_delete")
+                || name.starts_with("sync_write")
+                || name.as_str() == "send_text"
+                || (name.ends_with("_set") && !name.starts_with("notes_capture_"))
+        })
+        .collect();
+    assert!(sensitive.len() > 40, "{sensitive:?}");
+    for name in [
+        "wire_settings_set",
+        "agent_session_approval_decide",
+        "backup_save_recovery_key",
+        "account_sign_out",
+        "sign_out",
+        "provider_save",
+        "files_delete",
+        "sync_write_entry",
+        "send_text",
+        "telemetry_consent_set",
+    ] {
+        assert!(
+            sensitive.iter().any(|s| s.as_str() == name),
+            "{name} is registered"
+        );
+    }
+    for name in sensitive {
+        assert!(main_only(name), "{name}");
+        assert!(admits("main", name), "{name}");
+        for label in [
+            "voice",
+            "print-a1",
+            "quick-capture",
+            "quick-capture-7",
+            "journey-0123456789abcdef",
+        ] {
+            assert!(!admits(label, name), "{label} {name}");
+        }
+    }
+}
+
+/// The capture window keeps what it uses: saving a note, its own lock and
+/// placement.
+#[test]
+fn the_capture_window_keeps_its_own_commands() {
+    for name in [
+        "notes_capture_set_locked",
+        "notes_capture_set_always_on_top",
+        "notes_capture_close",
+        "notes_save",
+        "notes_open",
+        "notes_close",
+        "notes_capture_draft",
+        "notes_attach_pick",
+    ] {
+        assert!(!main_only(name), "{name}");
+        assert!(admits("quick-capture", name), "{name}");
+        assert!(admits("quick-capture-2", name), "{name}");
+    }
+    // What the note editor reaches beyond the capture flow fails closed there.
+    for name in [
+        // A host path the page names, copied into a vault it can read back.
+        "notes_attach_sources",
+        "notes_attachment_paste",
+        "reveal_path",
+        "notes_export",
+        "sync_export_entry",
+        "sync_open_entry",
+        "recording_open_path",
+        "recording_start",
+        "recording_stop",
+        "recording_remove",
+        "transcription_models_fetch",
+        "voices_person_delete",
+        "voices_person_set_self",
+        "sessions_file_rename",
+        "notes_delete",
+        "notes_vault_set_active",
+        "notes_set_flag",
+        "notes_reveal",
+        "notes_rename",
+    ] {
+        assert!(!admits("quick-capture", name), "{name}");
+    }
+}
+
+/// A journey window invokes exactly its allowlist, each registered; a
+/// read the capture window may still invoke is refused to it.
+#[test]
+fn a_journey_window_invokes_only_its_allowlist() {
+    let all = registered();
+    let journey = crate::journey_window::journey_label("keeper://d/tgdrive/node/n");
+    for name in JOURNEY_COMMANDS {
+        assert!(all.iter().any(|n| n == name), "{name} is registered");
+        assert!(admits(&journey, name), "{name}");
+        assert!(!main_only(name), "{name}");
+    }
+    for name in all
+        .iter()
+        .filter(|n| !JOURNEY_COMMANDS.contains(&n.as_str()))
+    {
+        assert!(!admits(&journey, name), "{name}");
+    }
+    assert!(!admits(&journey, "notes_save"));
+    assert!(!admits(&journey, "files_readonly_list"));
+}
+
+/// The gate is the handler: `lib.rs` wraps the one registration with it.
+#[test]
+fn the_one_registration_passes_the_gate() {
+    let src = include_str!("lib.rs");
+    assert_eq!(src.matches(".invoke_handler(").count(), 1);
+    assert!(src.contains(".invoke_handler(window_gate::gated(tauri::generate_handler!["));
+    let refused = serde_json::to_value(REFUSED).expect("json");
+    assert_eq!(refused["code"], "REFUSED");
+    assert_eq!(refused["reason"], "window_refused");
+}
+
+/// Security review H2: a journey window dispatches the `read` operations
+/// of `app`, `link` and `graph`, and `graph.edit` among the writes — never
+/// a `decide`, `secret` or `present`, and no other write; `main` dispatches
+/// all of them; print, voice and quick capture none.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_journey_window_dispatches_only_reads_and_the_graph_edit() {
+    use keeper_runtime_api::Effect;
+
+    let journey = crate::journey_window::journey_label(&keeper_link_api::node_link("tgdrive", "n"));
+    let specs = keeper_app_api::OPERATIONS
+        .iter()
+        .chain(keeper_link_api::OPERATIONS)
+        .chain(keeper_graph_api::OPERATIONS)
+        .chain(keeper_a2ui_api::catalogue::OPERATIONS);
+    let mut refused_effects = Vec::new();
+    for spec in specs {
+        assert!(
+            admit_effect("main", spec.id, Some(spec.effect)).is_ok(),
+            "{}",
+            spec.id
+        );
+        for other in ["voice", "print-a1", "quick-capture-2"] {
+            assert!(
+                admit_effect(other, spec.id, Some(spec.effect)).is_err(),
+                "{other} {}",
+                spec.id
+            );
+        }
+        let module = spec.id.split_once('.').map_or(spec.id, |(m, _)| m);
+        let expected = match spec.effect {
+            Effect::Read => DETACHED_READ_MODULES.contains(&module),
+            Effect::Write => spec.id == "graph.edit",
+            _ => false,
+        };
+        match admit_effect(&journey, spec.id, Some(spec.effect)) {
+            Ok(()) => assert!(expected, "{} admitted", spec.id),
+            Err(refused) => {
+                assert!(!expected, "{} refused", spec.id);
+                assert_eq!(refused.code, "REFUSED");
+                assert_eq!(refused.reason, "core_window_refused");
+                refused_effects.push(spec.effect);
+            }
+        }
+    }
+    assert_eq!(DETACHED_WRITES, ["graph.edit"]);
+    // The catalogue holds each kind a journey window must not reach.
+    for effect in [Effect::Write, Effect::Decide, Effect::Present] {
+        assert!(refused_effects.contains(&effect), "{effect:?}");
+    }
+    let edit = keeper_graph_api::OPERATIONS
+        .iter()
+        .find(|spec| spec.id == "graph.edit")
+        .expect("graph.edit");
+    assert!(admit_effect(&journey, edit.id, Some(edit.effect)).is_ok());
+}
+
+/// An operation no catalogue lists, or one whose effect this build does not
+/// know, is refused to every window but `main`: fail closed (D2.3 merge).
+#[test]
+fn an_unlisted_operation_is_refused_to_every_window_but_main() {
+    let journey = "journey-0123456789abcdef";
+    assert!(admit_effect(journey, "graph.no_such_operation", None).is_err());
+    assert!(admit_effect(journey, "graph.river", effect_named("frobnicate")).is_err());
+    assert!(admit_effect("main", "graph.no_such_operation", None).is_ok());
+    for (name, effect) in [
+        ("read", Effect::Read),
+        ("present", Effect::Present),
+        ("write", Effect::Write),
+        ("decide", Effect::Decide),
+        ("secret", Effect::Secret),
+    ] {
+        assert_eq!(effect_named(name), Some(effect));
+    }
+    assert_eq!(effect_named("Read"), None);
+}
+
+/// Security re-check M2: every window but `main` invokes its own allowlist
+/// only — each listed command registered, none of a main-only family, the
+/// lists sorted and without repeats — and a label keeper does not build
+/// invokes nothing.
+#[test]
+fn every_window_but_main_invokes_only_its_allowlist() {
+    let all = registered();
+    let lists: [(&str, &[&str]); 4] = [
+        ("journey-0123456789abcdef", JOURNEY_COMMANDS),
+        ("print-a1b2", PRINT_COMMANDS),
+        ("voice", VOICE_COMMANDS),
+        ("quick-capture", CAPTURE_COMMANDS),
+    ];
+    for (label, list) in lists {
+        assert_eq!(allowlist(label), list, "{label}");
+        let mut sorted = list.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if label != "journey-0123456789abcdef" {
+            assert_eq!(sorted, list, "{label} is sorted and unique");
+        }
+        for name in list {
+            assert!(
+                all.iter().any(|n| n == name),
+                "{label}: {name} is registered"
+            );
+            assert!(!main_only(name), "{label}: {name}");
+            assert!(admits(label, name), "{label}: {name}");
+        }
+        for name in all.iter().filter(|n| !list.contains(&n.as_str())) {
+            assert!(!admits(label, name), "{label}: {name}");
+        }
+    }
+    assert!(VOICE_COMMANDS.is_empty());
+    assert_eq!(PRINT_COMMANDS, ["frontend_error_report", "sync_read_text"]);
+    assert_eq!(allowlist("quick-capture-3"), CAPTURE_COMMANDS);
+    for label in [
+        "",
+        "mainx",
+        "Main",
+        "settings",
+        "journey-xyz",
+        "voice-2",
+        "printer",
+    ] {
+        assert!(allowlist(label).is_empty(), "{label}");
+        for name in &all {
+            assert!(!admits(label, name), "{label}: {name}");
+        }
+    }
+}
