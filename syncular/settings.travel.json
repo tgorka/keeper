@@ -479,6 +479,12 @@
       "family": false,
       "key": "wire.surfaces",
       "settable": "never"
+    },
+    {
+      "class": "never",
+      "family": false,
+      "key": "wire.web",
+      "settable": "never"
     }
   ]
 }

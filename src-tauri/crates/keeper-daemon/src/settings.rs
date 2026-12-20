@@ -26,6 +26,75 @@ use crate::store;
 /// The ledger's path under the data directory.
 pub const LEDGER: &str = "wire/proposals.jsonl";
 
+/// Where the browser door's user-level host manifests go when `wire.web`
+/// changes (KD/AD-6, E04-REQ-16): the host beside this executable, the
+/// platform's configuration directory, and whether Nix installed keeper
+/// (then its module writes them and keeper writes none).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Manifests {
+    pub host_exe: PathBuf,
+    pub config_dir: PathBuf,
+    pub nix: bool,
+}
+
+impl Manifests {
+    /// This install's: `keeper-web-host` beside the running executable,
+    /// `dirs::config_dir()`. `None` where either cannot be named.
+    #[must_use]
+    pub fn this_install() -> Option<Self> {
+        let exe = std::env::current_exe().ok()?;
+        let host_exe = exe.parent()?.join("keeper-web-host");
+        Some(Self {
+            host_exe,
+            config_dir: dirs::config_dir()?,
+            nix: keeper_core::platform::desktop::installed_by_nix(&exe),
+        })
+    }
+
+    /// Write (`on`) or remove the manifests
+    /// (`keeper_wire_api::browser::sync_user_manifests`): the files written
+    /// or removed, none on a Nix install.
+    pub fn sync(&self, on: bool) -> std::io::Result<Vec<PathBuf>> {
+        keeper_wire_api::browser::sync_user_manifests(
+            on,
+            &self.host_exe,
+            &self.config_dir,
+            self.nix,
+        )
+    }
+
+    /// [`Self::sync`] on, at a start with `wire.web` on: a failure is
+    /// logged and fails nothing.
+    pub fn refresh(&self) {
+        if let Err(error) = self.sync(true) {
+            tracing::warn!(
+                target: "keeper::daemon",
+                %error,
+                "the browser door's host manifests could not be refreshed"
+            );
+        }
+    }
+
+    /// [`Self::sync`], a failure logged: it leaves the setting as it was
+    /// set.
+    fn sync_logged(&self, on: bool) {
+        match self.sync(on) {
+            Ok(paths) => tracing::info!(
+                target: "keeper::daemon",
+                on,
+                files = paths.len(),
+                "the browser door's host manifests were synced"
+            ),
+            Err(error) => tracing::warn!(
+                target: "keeper::daemon",
+                on,
+                %error,
+                "the browser door's host manifests could not be synced"
+            ),
+        }
+    }
+}
+
 /// The `wire` module.
 pub struct WireModule {
     store: Arc<StateStore>,
@@ -33,6 +102,9 @@ pub struct WireModule {
     /// The composition's local dispatcher, set once it is built: a decision
     /// runs the proposal's module's own `decide`.
     local: Arc<OnceLock<LocalDispatcher>>,
+    /// Where `wire.web`'s manifests go; `None` touches none (a test's
+    /// composition).
+    manifests: Option<Manifests>,
 }
 
 impl WireModule {
@@ -41,11 +113,13 @@ impl WireModule {
         store: Arc<StateStore>,
         data_dir: PathBuf,
         local: Arc<OnceLock<LocalDispatcher>>,
+        manifests: Option<Manifests>,
     ) -> Self {
         Self {
             store,
             data_dir,
             local,
+            manifests,
         }
     }
 }
@@ -92,8 +166,15 @@ fn word(field: String, value: &str) -> Result<(), OpError> {
     Ok(())
 }
 
-/// The change's form checked, then written in one transaction.
-fn set(store: &StateStore, change: SettingsChange) -> Result<SettingsAnswer, OpError> {
+/// The change's form checked, then written in one transaction; a change of
+/// `wire.web` then writes or removes the browser door's host manifests
+/// (E04-REQ-16), whose failure is logged and fails nothing.
+fn set(
+    store: &StateStore,
+    manifests: Option<&Manifests>,
+    change: SettingsChange,
+) -> Result<SettingsAnswer, OpError> {
+    let web = change.web;
     let mut values: Vec<(&str, String)> = Vec::new();
     if let Some(domains) = &change.domains {
         for (at, pair) in domains.iter().enumerate() {
@@ -129,6 +210,9 @@ fn set(store: &StateStore, change: SettingsChange) -> Result<SettingsAnswer, OpE
         values.push(("wire.enabled", if enabled { "1" } else { "0" }.to_owned()));
     }
     store.set_many(&values).map_err(|e| internal(&e))?;
+    if let (Some(on), Some(manifests)) = (web, manifests) {
+        manifests.sync_logged(on);
+    }
     settings(store)
 }
 
@@ -220,8 +304,9 @@ impl Module for WireModule {
             async move { answer }
         });
         let store = Arc::clone(&self.store);
+        let manifests = self.manifests.clone();
         bindings.decide("wire.settings_set", move |_, change: SettingsChange| {
-            let answer = set(&store, change);
+            let answer = set(&store, manifests.as_ref(), change);
             async move { answer }
         });
         let data_dir = self.data_dir.clone();

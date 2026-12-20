@@ -47,11 +47,15 @@ fn specific(code: Code, kind: &str) -> Option<&'static str> {
         (Code::Unavailable, "switched_off") => "keeper's wire was switched off",
         (Code::Unavailable, "switched_on") => "keeper's wire was switched on; connect again",
         (Code::Refused, "wire_off") => "keeper's wire is off: switch it on in keeper's Settings",
+        (Code::Refused, "web_off") => {
+            "keeper's browser door is off: switch it on in keeper's Settings"
+        }
         (Code::Unavailable, "window_closed") => "keeper's window is not open",
         (Code::Unavailable, "window_unstarted") => {
             "keeper's background service cannot open keeper's window in this build"
         }
         (Code::Unavailable, "stopping") => "keeper is stopping",
+        (Code::Unavailable, "not_running") => "keeper is not running, or its wire is off",
         (Code::Unavailable, "connection_ended") => {
             "the connection ended before the answer; ask again with the same id"
         }

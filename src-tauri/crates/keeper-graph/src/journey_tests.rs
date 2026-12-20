@@ -1270,6 +1270,7 @@ impl WireHost for Host {
             domains: vec![DomainRef::new(SERVER, DB)],
             writes: WriteMode::Apply,
             surfaces: false,
+            web: true,
         }
     }
     fn held(&self) -> Vec<DomainRef> {
@@ -1354,13 +1355,26 @@ fn ops_in(value: &Value) -> Option<&Vec<Value>> {
 /// called once.
 #[tokio::test(flavor = "current_thread")]
 async fn a_proposing_doors_edit_is_proposed_as_its_planned_change() {
+    a_doors_edit_is_proposed(Door::Mcp).await;
+}
+
+/// E04-REQ-08 (story E04 S1): the browser door's edit is the MCP door's —
+/// capped at `propose` on keeper's own listener, proposed as its planned
+/// change, nothing kept.
+#[tokio::test(flavor = "current_thread")]
+async fn the_web_doors_edit_is_proposed_as_its_planned_change() {
+    a_doors_edit_is_proposed(Door::Web).await;
+}
+
+/// J1.2's proposal through `door`, a door capped at `propose`.
+async fn a_doors_edit_is_proposed(door: Door) {
     let w = wire();
     let edit = json!({"kind": "set_property", "node_id": id(HARBOR), "key": "okf:status",
                       "value": {"kind": "text", "value": "Reviewed"}});
     let answer = w
         .wire
         .call(
-            Door::Mcp,
+            door,
             "c1",
             "graph.edit",
             json!({"target": target(), "edit": edit}),
@@ -1406,7 +1420,7 @@ async fn a_proposing_doors_edit_is_proposed_as_its_planned_change() {
     let refused = w
         .wire
         .call(
-            Door::Mcp,
+            door,
             "c2",
             "graph.edit",
             json!({"target": target(), "edit": {"kind": "set_property", "node_id": id(HARBOR),

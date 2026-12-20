@@ -82,10 +82,16 @@ pub struct WirePolicy {
     /// serve` listens. It never makes a
     /// proposal and never reads `writes`.
     pub surfaces: bool,
+    /// `wire.web` (KD/AD-6): whether the browser door ([`crate::Door::Web`])
+    /// answers at all. Read as `true` only from exactly `on`, and only on
+    /// [`Listener::App`] or [`Listener::Daemon`]: `keeper-cli serve` has no
+    /// browser door. Session state, never reachable over the wire (INV-6).
+    pub web: bool,
 }
 
 impl WirePolicy {
-    /// Nothing listed, every write refused, no surface drawn.
+    /// Nothing listed, every write refused, no surface drawn, the browser
+    /// door shut.
     #[must_use]
     pub fn closed(listener: Listener) -> Self {
         Self {
@@ -93,6 +99,7 @@ impl WirePolicy {
             domains: Vec::new(),
             writes: WriteMode::Refuse,
             surfaces: false,
+            web: false,
         }
     }
 }

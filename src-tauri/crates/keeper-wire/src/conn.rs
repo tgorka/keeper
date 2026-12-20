@@ -816,7 +816,26 @@ impl Reader {
         let rt_door = match door {
             Door::Cli => RtDoor::Cli,
             Door::Mcp => RtDoor::Mcp,
+            Door::Web => RtDoor::Web,
         };
+        // The door itself, before anything is looked up: a shut browser door
+        // answers every call, stream and `describe` alike (KD/AD-6), so a
+        // `decide`, a `secret` and an unknown id stay identical there.
+        if let Err(error) = dispatch.door_open(rt_door) {
+            let named = operation.as_deref().unwrap_or("describe");
+            // Step 11's line, for a call the door refused before dispatch.
+            tracing::info!(
+                target: "keeper::wire",
+                operation = named,
+                door = ?rt_door,
+                outcome = "REFUSED",
+                reason = %error.reason,
+                "wire call"
+            );
+            let error = wire_error(named, &error);
+            self.answer_now(frame_kind, &call_id, place, error);
+            return Next::Read;
+        }
         if is_describe {
             let work = Box::pin(async move {
                 let operations = dispatch
@@ -846,6 +865,22 @@ impl Reader {
             self.answer_now(frame_kind, &call_id, place, error);
             return Next::Read;
         };
+        // The door's reach, before the frame's kind is checked: a browser
+        // asking for an `a2ui.*` operation with either frame gets the same
+        // refusal, logged as step 11 logs it (KD/AD-6).
+        if let Err(error) = dispatch.door_reach(rt_door, &operation) {
+            tracing::info!(
+                target: "keeper::wire",
+                operation = operation.as_str(),
+                door = ?rt_door,
+                outcome = "REFUSED",
+                reason = %error.reason,
+                "wire call"
+            );
+            let error = wire_error(&operation, &error);
+            self.answer_now(frame_kind, &call_id, place, error);
+            return Next::Read;
+        }
         if (frame_kind == Kind::Stream) != (op_kind == Kind::Stream) {
             let error = WireError::fixed(Code::InvalidArgument, "framing").with_field("/type");
             self.answer_now(frame_kind, &call_id, place, error);

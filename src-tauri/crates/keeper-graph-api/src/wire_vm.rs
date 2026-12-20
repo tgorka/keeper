@@ -163,6 +163,9 @@ pub struct WireSettingsVm {
     /// `wire.surfaces`: agents may draw surfaces in keeper on this device
     /// (A2UI/AD-8).
     pub surfaces: bool,
+    /// `wire.web`: keeper's browser extension may use keeper on this device
+    /// (KD/AD-6).
+    pub web: bool,
 }
 
 /// What a decision in the list came to.
