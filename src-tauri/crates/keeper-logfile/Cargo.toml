@@ -1,0 +1,21 @@
+[package]
+name = "keeper-logfile"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+description = "The rotating log file and filter keeper's hosts write, and the panic hook (leaf, no first-party dependency)"
+
+[dependencies]
+tracing = { workspace = true }
+
+[dev-dependencies]
+# `default_filter` is proven against the real `EnvFilter` parser both hosts
+# install it into (Epic 70). Already in the workspace catalog and linked by
+# both hosts, so no new crate is resolved.
+tracing-subscriber = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,2332 @@
+# generated: 2026-07-03
+# last_updated: 2026-09-09
+# project: keeper
+# project_key: NOKEY
+# tracking_system: file-system
+# story_location: _bmad-output/implementation-artifacts
+
+# STATUS DEFINITIONS:
+# ==================
+# Epic Status:
+#   - backlog: Epic not yet started
+#   - in-progress: Epic actively being worked on
+#   - done: All stories in epic completed
+#
+# Epic Status Transitions:
+#   - backlog -> in-progress: Automatically when first story is created (via create-story)
+#   - in-progress -> done: Manually when all stories reach 'done' status
+#
+# Story Status:
+#   - backlog: Story only exists in epic file
+#   - ready-for-dev: Story file created in stories folder
+#   - in-progress: Developer actively working on implementation
+#   - review: Ready for code review (via Dev's code-review workflow)
+#   - done: Story completed
+#
+# Retrospective Status:
+#   - optional: Can be completed but not required
+#   - done: Retrospective has been completed
+#
+# Action Item Status:
+#   - open: Committed during a retrospective, not yet addressed
+#   - in-progress: Actively being worked on
+#   - done: Completed
+#
+# WORKFLOW NOTES:
+# ===============
+# - Epic transitions to 'in-progress' automatically when first story is created
+# - Stories can be worked in parallel if team capacity allows
+# - Developer typically creates next story after previous one is 'done' to incorporate learnings
+# - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
+# - Retrospective appends its action items to action_items; sprint-status surfaces open ones
+
+generated: 2026-07-03
+last_updated: 2026-10-13
+project: keeper
+project_key: NOKEY
+tracking_system: file-system
+story_location: _bmad-output/implementation-artifacts
+
+development_status:
+  # The agents program (epics 89–99), planned 2026-10-02. Its committed records: the coordinator's rulings _bmad-output/planning-artifacts/agents-coordinator-decisions-2026-10-02.md (P1–P15, R1–R29), the program map _bmad-output/planning-artifacts/agents-program-map-2026-10-02.md, the security review _bmad-output/planning-artifacts/agents-review-security-2026-10-02.md (S-01…S-35, ruling R28) and the consistency review _bmad-output/planning-artifacts/agents-review-consistency-2026-10-02.md (F1…F25, ruling R29), every finding accepted; the architecture _bmad-output/planning-artifacts/architecture/architecture-keeper-2026-07-03/ARCHITECTURE-AGENTS.md; the epics in _bmad-output/planning-artifacts/: epic-89-an-agent-is-a-file-in-your-drive.md, epic-90-one-turn-loop-on-the-mac-and-on-the-server.md, epic-91-nixi-one-door-and-the-note-you-both-see.md, epic-92-stewards-that-hand-work-to-each-other.md, epic-93-an-action-waits-for-you.md, epic-94-workflows-the-way-bmad-writes-them.md, epic-95-memory-that-improves-knowledge-that-lands.md, epic-96-agents-that-use-tools-and-the-computer.md, epic-97-a-voice-that-takes-turns.md, epic-98-your-phone-and-your-tablet.md, epic-99-gates-for-outside-systems.md; D-31…D-36 in docs/decisions.md; deferred items in _bmad-output/implementation-artifacts/deferred-work.md. Each epic's "Review wave 2026-10-02" line below supersedes its older notes where they differ.
+  # Epic 99: the owner's round 2 of 2026-10-01 (verbatim in the epic) — a "quick free speak model with no workflow" that is a proxy between a person and the agents, and "the same proxy bot can be between non hyman but other system or service with sync/async matter". PLANNED 2026-10-02 on the agents stack; the build follows in story order. The door for a system is its own kind of agent, a gate, so Nixi stays tgorka's door alone.
+  # Stack rungs (planned), on top of epic 98's last rung: epic99-gates (99.1, 99.2: [[gate]] tables in agent.toml's grammar — system, peer, audience, delegates, deadline_ms_max, modes, max_tickets_per_hour; keeper-core agents/gate.rs — the dev.keeper.agent.gate content grammar, deadlines by the server's clock, tickets, the per-peer token bucket rebuilt from the log, the hour's card window, the gate room's creation content and power levels (state_default 100, the claim at 100); the gate session's untrusted opening label and the selection rule for recipient/path/target arguments; keeper-agent gate.rs — answer or ticket, refused: busy past the allowance, approval-gated delegation on the hour's coalesced card, callback against the ticket; `keeper-agentd agents gate`; the gate room's rendering and the card; docs/agents.md § Gates; 95.3's gate_proposals_expire_unread re-run). No shell change.
+  # Decisions: implements AD-415, AD-416 under D-32 and D-34 (docs/decisions.md); binds FR-821, FR-822, NFR-115 (the gate room as a sink); UX-DR147, UX-DR160. Open questions Q1–Q7 in the epic, every reading accepted as ruling R24 ([[gate]] in agent.toml; the gate content key's answer/ticket/result/refused shapes; "derived from the message" read as free text vs a configured closed set; an unencrypted gate room only with audience ["*"]; the peer may post but not write state; sync needs a Matrix-speaking caller, webhook bridges are async; a reply to the requester in the gate's own room is exempt from the untrusted-send approval while check_sink allows it, and every delegation waits for a person).
+  # Owed when built (operator-verified): on electra, one gate in tgdrive with a peer account the owner controls — a sync request answered, an async request ticketed, approved by tgorka on the hour's card, delegated and called back; a request to read and post back a tgdrive note held for tgorka's declassification in Nixi's DM; if a webhook system is wanted, the owner runs a webhook bridge appservice on tuwunel (appservice support on tuwunel unverified) and its puppet is the gate's peer.
+  # Review wave 2026-10-02 (R28, R29): S-23 max_tickets_per_hour (1–1 000, default 10) as a per-peer token bucket rebuilt from the gate session's log, a ticket past it answered refused: busy, and one coalesced card per peer per hour (93.3's {records: […]} request shape, later lines by edits that do not push; UX-DR160); S-27 the proxy never stays a member of a gate room; S-16 status and scope edits in a gate room pass check_sink(Room), progress carries counts, never paths; S-11 a session-scope approval lasts at most 24 h; F4 gate proposals left pending by 95.2's consolidator and expired by 95.3's curator at 30 days, and a gate's nudge pass offered neither memory_propose nor skill_propose (AD-400); F5 92.1's join-then-brief order for a ticket's delegation; F22 the epic's header cites these files and its deferred items.
+  # Closed out 2026-10-13: #502–#506 open in GitHub stack #486 (agents-99-room, -sync, -tickets, -untrusted, -ui; final agents-99-ui c966a4de), each rung reviewed by Claude Fable 5.1 and fixed. Retrospective: _bmad-output/implementation-artifacts/epic-99-retro-2026-10-13.md. Device and host runs still owed: docs/owed-device-runs.md.
+  epic-99: in-progress
+  99-1-a-gate-agent: review
+  99-2-untrusted-ingress: review
+  epic-99-retrospective: done
+  # Epic 100: the owner's round of 2026-10-14 (verbatim in _bmad-output/planning-artifacts/epic-100-the-owners-round-of-2026-10-14.md) — errors that reach someone (and Marta's silent sign-in), a model and reasoning level per agent, Agents at launch on a default agent, avatars from the agent's folder, a slash menu in every chat. Rulings R381–R386; DW-1386…DW-1439.
+  epic-100: in-progress
+  100-1-every-error-reaches-a-person-and-the-log: in-progress
+  100-2-a-model-and-a-reasoning-level-per-agent: in-progress
+  100-3-agents-open-at-launch-on-the-default-agent: in-progress
+  100-4-an-agents-picture-from-its-folder: in-progress
+  100-5-a-slash-menu-in-every-chat: in-progress
+  epic-100-retrospective: optional
+  # Epic 101: the owner's round of 2026-10-15 (verbatim in _bmad-output/planning-artifacts/epic-101-the-owners-round-of-2026-10-15.md). Rulings R416–R423; DW-1440…DW-1509.
+  epic-101: in-progress
+  101-1-your-agents-rooms-are-found-named-and-opened: in-progress
+  101-2-files-and-photos-reach-the-agent: in-progress
+  101-3-a-composer-that-waits-and-does-not-rewrite-you: in-progress
+  101-4-web-search-for-the-agents-you-choose: in-progress
+  101-5-a-console-per-agent-with-guardrails: in-progress
+  101-6-see-who-is-working-and-delegation-that-says-why: in-progress
+  101-7-electras-agent-host-deployed-by-makistack: in-progress
+  epic-101-retrospective: optional
+  # Epic 102: the owner's round of 2026-10-19 (verbatim in _bmad-output/planning-artifacts/epic-102-the-owners-round-of-2026-10-19.md). Rulings R461–R470; DW-1510…DW-1609.
+  epic-102: in-progress
+  102-1-every-error-reaches-posthog-with-consent-that-travels: in-progress
+  102-2-a-push-never-waits-on-something-already-fixed: in-progress
+  102-3-agent-tools-you-can-see-trust-and-switch: in-progress
+  102-4-every-file-is-taken-and-the-tick-tells-the-truth: in-progress
+  102-5-the-agents-list-is-there-at-once: in-progress
+  102-6-opening-an-agent-shows-its-conversation-at-once: in-progress
+  102-7-keeper-opens-into-your-default-agent: in-progress
+  102-8-settings-in-categories: in-progress
+  102-9-sign-in-by-hand-and-an-iphone-that-knows-its-version: in-progress
+  102-10-electra-runs-the-current-agent-host: in-progress
+  epic-102-retrospective: optional
+  # DW-414…DW-417 are opened by this plan (DW-414 placed by the architecture); DW-416 was closed on 2026-10-02 by S-23.
+  # Epic 98: the owner's rounds 1–2 of 2026-10-01 (verbatim in the epic) — "I want my mac, iphone, sever on linux to use it"; "you can assume ios will have paid apple account in the future. also make sure it will be working on my android tablet"; approvals before dangerous actions "style like in Violoop". PLANNED 2026-10-02 on the agents stack; the build follows in story order. Everything that needs the paid Apple program, an APNs key, a running Sygnal or ntfy, or the tablet is an operator action and a device run, never a claim: FR-817, FR-819 and FR-820 close on device runs recorded in docs/agents.md § Measured (F14).
+  # Stack rungs (planned), on top of epic 97's last rung: epic98-ios (98.1, 98.2: keeper-core agents/push.rs — the two notifying events, the two approval categories and fits, the latest edit within the budget, the event_id_only pusher; push.gateway_url and its egress row; the keeper-nse staticlib crate and check:nse-lean; the KeeperNotify extension target, the App Group and the extended entitlements tests; push_ios.rs, the notification actions, IosPlatform::data_dir in the group container with a journaled one-time move; the phone's sessions read verbs and sessions_task_move on iOS, the writers cfg'd out of mobile builds, the honest sessions gate, the phone board; IOS_DISCLOSURE_LINES and docs/ios.md), epic98-android (98.3, 98.4: AndroidPlatform with Keystore-backed secrets and Auth Tab sign-in (DW-290); the compile_error narrowed; gen/android; the Android CI job (cargo check + unsigned debug APK) and the Gradle licence scan; android:build / install:android; the media-URL helper; the tablet layout; UnifiedPush through the owner's ntfy with gateway discovery; the Android voice port — on-device recogniser in segmented sessions, AcousticEchoCanceler, TextToSpeech, turn models or the pause fallback; voice_on_device's Android scan; a new docs/android.md and ANDROID_DISCLOSURE_LINES).
+  # Decisions: implements D-35 and D-36 (docs/decisions.md) and AD-412…AD-414; takes DW-237 (read half) and DW-290; binds FR-817…FR-820, NFR-121, NFR-119 (the Gradle dependencies); UX-DR144…UX-DR146. Open questions Q1–Q12 in the epic, every reading accepted as ruling R24 (a keeper-nse staticlib crate; ordinary messages do not push; the App Group data move; push.gateway_url and the APNs app ids; tuwunel's pusher and suppress_edits unverified; the gateway's egress row; DW-237's stale location; an Android CI job; ort on Android; Android listens only in front; UnifiedPush gateway discovery; actions need an unlocked device).
+  # Operator actions (outside this repo): enrol in the paid Apple Developer Program; App IDs dev.tgorka.keeper + dev.tgorka.keeper.notify, App Group group.dev.tgorka.keeper, profiles; an APNs .p8 key (1Password, never the repo); Sygnal (AGPL) on electra with apps dev.tgorka.keeper.ios / .ios.dev; ntfy (Apache-2.0) on electra; the ntfy app on the tablet as UnifiedPush distributor; Android SDK/NDK/JDK and `tauri android init` once; the owner's Android signing keystore via KEEPER_ANDROID_KEYSTORE*; Tailscale and USB debugging on the tablet.
+  # Owed when built (device runs, recorded in docs/agents.md § Measured — 98.1 #12, 98.3 #7, 98.4 #10): on kalypso — the pusher on tuwunel with event_id_only, tuwunel pushes and does not push per edit, a T3 approval whose payload fits approved from the lock screen with Face ID and consumed on the owning host, a long payload and a T4 offering Deny only, no notification for status/surface events, the extension under 24 MB, push latency p95, the existing install's data intact after the move; the phone board shows run badges, a phone move reaches hesperia with only status/order changed, an approval decided from the board is consumed; on the tablet — the signed APK installs, no blank webview, Matrix and Auth Tab sign-in, Nixi answers in the dock, the tablet's device verified, the board and an approval card, push with actions while in background, voice in front with AEC availability, recognition-during-TTS and the turn-model branch recorded, push latency p95.
+  # Review wave 2026-10-02 (R28, R29): S-10 a lock-screen approval is titled with keeper's composed summary and offers Approve once only when its whole payload fits on one line (≤ 120 characters, no newline), never for a Paseo prompt or at T4, Deny always (98.1 #11, UX-DR144); F14 FR-817, FR-819 and FR-820 reworded to what the repo proves, each closed by a device run recorded in docs/agents.md § Measured; F15 the iOS check (--workspace --exclude keeper-agentd) compiles keeper-nse, one Android cargo check command, and a Gradle licence scan for NFR-119 (98.3 #6); DW-237's location corrected to ipc.rs:1481; F22 the epic's header.
+  # Closed out 2026-10-13: #492–#501 open in GitHub stack #486 (push-setting, group, nse, apns, phone-sessions, phone-board, android, tablet, unifiedpush, android-voice), each rung reviewed by Claude Fable 5.1 and fixed; first iOS shell compile (#492–#497) and first Android build (#498) in CI. Retrospective: _bmad-output/implementation-artifacts/epic-98-retro-2026-10-13.md. Device and host runs still owed: docs/owed-device-runs.md.
+  epic-98: in-progress
+  98-1-push-and-approvals-on-the-iphone: review
+  98-2-the-sessions-board-on-the-phone: review
+  98-3-keeper-on-android: review
+  98-4-android-push-and-voice: review
+  epic-98-retrospective: done
+  # DW-407…DW-413 are opened by this plan (DW-407 and DW-408 placed by the architecture).
+  # Epic 97: the owner's round 3 of 2026-10-02 ("**Private option** (keeps D-5 - yes for the option", verbatim in the epic) and the coordinator's pin of that option (P13; rulings R14, R20) — on-device turn-taking: Silero VAD + Smart Turn v3 from the owner's config repository's _models/ (nothing bundled, nothing downloaded), a backchannel rule before barge-in stops speech, the assistant turn truncated at the played sentence with heard_until logged. PLANNED 2026-10-02 on the agents stack; the build follows in story order.
+  # Stack rungs (planned), on top of epic 96's last rung: epic97-models (97.1: transcription/models.rs gains the vad and smart_turn roles with their own required files; transcription.vad_model / transcription.smart_turn_model; the TurnModels port in keeper-core voice/; hydrate_lfs_dir takes role directories so the phone fetches only the turn models; the shell's ort runtime for macOS and iOS and the fetch's role choice; Settings › Voice's turn-models line), epic97-turns (97.2, 97.3: keeper-ported smart_turn/ — feature extraction only, BSD-2-Clause, with its first consumer; voice/end_of_turn.rs, backchannel.rs; turn.rs gains UtteranceEnd/Finishing/FinishRecognition and Paused/PauseSpeaking/ContinueSpeaking, the stop-first pinning tests rewritten to pause-first; Segmenter's sentence offsets; agents/heard.rs and keeper-agent's heard handler; both Apple voice ports; the agent room's "You stopped listening here" mark).
+  # Decisions: implements D-36 (docs/decisions.md) and AD-410, AD-411 (AD-208 amended to pause-first); binds FR-814…FR-816, NFR-114, NFR-119; UX-DR142…UX-DR143. Open questions Q1–Q8 in the epic, every reading accepted as ruling R24 (a TurnModels port beside SpeechEngine; "no" is a backchannel in Polish only; the interrupted sentence is not counted as heard; UtteranceEnd finishes recognition before sending; no models → word list only; the phone hydrates only the turn roles; upstream pre-processing read at build time; false onsets measured).
+  # Owed when built (device runs, hardware CI lacks): the owner adds _models/silero-vad and _models/smart-turn-v3 (LFS, with licences) and the [vad]/[smart_turn] sections to models.toml; the ONNX Runtime library's licence read and recorded; install:ios to the iPhone; on hesperia and the iPhone, 20 or more spoken questions each — p95 speech_end_ms → finish_recognition_ms ≤ 300 ms on complete sentences, sent ≤ 600 ms later, no last word lost; "mhm"/"yeah"/"no"/"tak" pause ≤ 150 ms after onset and resume ≤ 300 ms; "stop" leaves the heard mark; ten silent minutes of speech counted for false onsets; every figure recorded in docs/agents.md § Measured (97.2 #8, 97.3 #11).
+  # Review wave 2026-10-02 (R29): F10 NFR-114's clock points named — the voice log's turn_end and pause records (speech_end_ms, utterance_end_ms, finish_recognition_ms, final_words_ms, sent_ms, onset_ms, pause_ms, resume_ms) in keeper-core voice/timings.rs, whose measure refuses fewer than 20 turns; F14 FR-815 reworded, closed by device runs on hesperia and the iPhone recorded in docs/agents.md § Measured; F22 the epic's header.
+  # Closed out 2026-10-13: #459, #461, #462, #489–#491 open in GitHub stack #486 (models, models-line, turns, heard, pause, mark), reviewed (GPT-6 Astra, then Claude Fable 5.1) and fixed. Retrospective: _bmad-output/implementation-artifacts/epic-97-retro-2026-10-13.md. Device and host runs still owed: docs/owed-device-runs.md.
+  epic-97: in-progress
+  97-1-turn-models-from-models: review
+  97-2-end-of-turn-by-meaning: review
+  97-3-mhm-is-not-an-interruption-and-the-agent-knows-where-you-stopped-it: review
+  epic-97-retrospective: done
+  # DW-402…DW-406 are opened by this plan (DW-402 placed by the architecture).
+  # Epic 96: the owner's rounds 1–2 of 2026-10-01 (verbatim in the epic) — agents with different tools, "local drive or notes or use the keeper itself or the whole computer"; "heavy bots (like language server, debugger tools for coding)"; "kvm (like NanoKVM-Go+) to use other devices as a connectors"; "connectors for dangerous actions before proceed … style like in Violoop". PLANNED 2026-10-02 on the agents stack; the build follows in story order.
+  # Stack rungs (planned), on top of epic 95's last rung: epic96-run (96.1: keeper-core agents/run.rs — argv grammar, shell-string refusals, SandboxPlan, SBPL text, ExecBinding, the result's label and summary; the run tier rows with code the session holds; keeper-agent run/ — landlock (nothing under /proc) + seccompiler on Linux, /usr/bin/sandbox-exec with process-info* and mach-lookup denied on macOS, a fresh HOME and TMPDIR per run, a networked run that sees only workspace/ and releases its SHA-256 set, process groups, timeout, 64 KiB caps; agentd's sandbox capability and [sandbox] read_exec; docs/agents.md, docs/egress.md; DW-213's resolution line), epic96-mcp (96.2, 96.3: keeper-core agents/mcp.rs with trust_annotations and [[mcp.tier]], and paseo.rs; keeper-agent mcp/ over rmcp — streamable HTTP everywhere, child process where the host may spawn; wire names mcp__<server>__<tool>; egress rows; the Mac's keeper.db agent_mcp_servers table, agents_ipc.rs's three commands and their lib.rs registration, Settings → Agents → MCP servers, macOS-gated; the Paseo broker fixture and the follow card), epic96-screen (96.4, 96.5: keeper-core agents/screen.rs and kvm.rs with [[kvm]] owning every KVM's readers, fingerprint and credential; keeper-ported nanokvm/ with UPSTREAM.md (MIT reference only); keeper-agent kvm/ with pinned TLS; previews under the zone's .keeper/previews/; the screen fixtures).
+  # Decisions: implements D-33 (docs/decisions.md) and AD-405…AD-409; binds FR-809…FR-813, NFR-115 (run/MCP/KVM sinks), NFR-119, NFR-121; UX-DR139…UX-DR141. Open questions Q1–Q12 in the epic, every reading accepted as ruling R24 and amended where the review wave says (MCP/KVM sink audience `*` vs automatic T0 reads → a configured `readers`; [[mcp]] gains command/readers/role/fingerprint; kvm_snapshot/kvm_act join AD-397's vocabulary; Paseo's broker has no annotations → role = "paseo" rows; landlock is TCP-only → seccomp; toolchains → [sandbox] read_exec; pixel hashes drift → AX path + difference hash; wire names; 96.2's Mac Settings touches the shell; run with network vs NFR-121; Peekaboo's TCC attribution; following Paseo by a scheduled card).
+  # Owed when built (operator-verified, hardware CI lacks): electra's `keeper-agentd status` shows landlock ABI ≥ 4 and seccomp ok; check:rust:macos runs run_macos on hesperia; Paseo end to end from agentd-tgorka on electra (approved create_agent, the follow card ticked by a person → PR link); Peekaboo on hesperia as a url server with the grants on Peekaboo, not keeper, its tools/list captured as a fixture, one approved click from the phone, a drift refusal; a NanoKVM/NanoKVM-Go on the tailnet when the owner has one (fingerprint pinned, one approved click).
+  # Review wave 2026-10-02 (R28, R29): S-03 a networked run mounts only workspace/ and its approval declassifies the workspace's SHA-256 set, re-checked at consume; S-07/S-08 landlock denies /proc, seccomp denies ptrace, process_vm_*, kcmp, pidfd_getfd and perf_event_open, SBPL denies process-info* and mach-lookup, HOME is a fresh empty directory, GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 and -c core.hooksPath=/dev/null, the workspace root's dotfiles and runnable .git/hooks are code the session holds (T4, hashed operands), agentd's PR_SET_DUMPABLE=0, secret scrub and LoadCredential-first are 90.3's; S-14 annotations lower a tier only with trust_annotations = true or a person's [[mcp.tier]] row, otherwise T3, command servers never below T2; S-18 previews under <zone>/.keeper/previews/, never committed, sent only as the encrypted attachment; S-29 Paseo's readers default to *, its T3 card declassifies the prompt, reads pass only on broker-returned ids; S-21 the Paseo follow card waits for a person's tick; S-22/S-28 a T4 screen or KVM decision comes from another device, by the requester; S-10 keeper-composed summaries; S-17 run and MCP output redacted in the log; S-01 no effect before the consumed event; S-02 a run's result is labelled by what it could read; F15 [[kvm]] owns KVM readers/fingerprint/credential, 96.2's shell files named, cargo deny for landlock and seccompiler; F22 the epic's header.
+  # Closed out 2026-10-13: #482–#485, #487, #488 open in GitHub stack #486 (run, mcp, mcp-mac, paseo, screen, kvm), reviewed (GPT-6 Astra, then Claude Fable 5.1 for screen/kvm) and fixed. Retrospective: _bmad-output/implementation-artifacts/epic-96-retro-2026-10-13.md. Device and host runs still owed: docs/owed-device-runs.md.
+  epic-96: in-progress
+  96-1-a-sandboxed-run-tool: review
+  96-2-mcp-servers-per-agent: review
+  96-3-coding-through-paseo: review
+  96-4-the-macs-screen: review
+  96-5-another-machine-through-a-kvm: review
+  epic-96-retrospective: done
+  # DW-393…DW-401 are opened by this plan (DW-393 and DW-394 placed by the architecture); DW-450 and DW-451 by the 2026-10-02 review wave; DW-366 is merged into DW-395 (F24).
+  # Epic 95: the owner's rounds 1–3 of 2026-10-01/02 (verbatim in the epic) — "i like hermes self improvement mehanism and continues memory"; "The data from sessions can be used after to update the knowledge in the main drive (or drives)"; "nixi needs to be told to use what drive context - but can multiple"; "memory, skills, soul, etc bot data find a right place in the drives"; "rewriting to rusr recommended parts (add separate source module)". PLANNED 2026-10-02 on the agents stack; the build follows in story order.
+  # Stack rungs (planned), on top of epic 94's last rung (epic94-workflows): epic95-memory (95.1, 95.2, 95.3: keeper-ported hermes/ — memory store, threat scan, curator — and openclaw/ (written from documentation, R21); Hermes' test_memory_tool.py ported; journal_append on ChunkWriter, memory_propose/skill_propose scanned and pinned, nudges on helper; keeper-sync Engine::commit_paths with Memory-Origin/Source-Session trailers; the nightly consolidator under the consolidate:<drive> lease on always-on hosts, 25 % loss cap, shared drives through a T2 approval; the weekly curator under curate:<drive>, stale 14 d, archive 30 d, never delete, only proposal-born skills), epic95-knowledge (95.4, 95.5: keeper-ported okf/ ported from tgdrive's .okf/bin with parity against the drive's own answers; drive_search over bundles, the vault index, listings and a bounded literal scan, every result labelled; harvest notes in the steward's harvest session stamped agent:<agent>@<host>, human_reviewed false; the promote panel FR-243/FR-244 plus promote-out into the drive's vault — shell commands macOS-gated, promote-panel.tsx).
+  # Decisions: implements AD-364 (write half), AD-396 (hermes, openclaw, okf), AD-400…AD-404; binds FR-804…FR-808, NFR-118, NFR-115's propose and promote sinks; realises the phase-7 FR-243/FR-244; UX-DR137 (the panel), UX-DR138 (a memory change waiting for its person). Open questions Q1–Q9 in the epic (FR-229/235/236/241 are not the promote panel — FR-243/244 are; harvest writes the steward's own session, not the closed one; agent:<agent>@<host> and human_reviewed vs verified[]; OpenClaw's recall measured as repeated proposals; skills skip score/recall; USER.md approver = the source session's requester; 03:00 on the host's offset; what "a workflow names" means; the drive's 60-sessions/**/workspace/** exclusion is inert).
+  # Owed when built (operator actions, outside this repo): OA-95-1 electra's agentd-tgorka/agentd-neuraffica always_on and neuradrive pushing (R17, epic 90); OA-95-2 the owner states .okf/bin's licence and whether .okf/config.yaml may be a fixture here; OA-95-3 fix the drive's inert workspace exclusion; OA-95-4 decide 80-agents/'s OKF bundle membership; a night's Memory-Origin commit on electra; a harvested note ticked and promoted into 10-notes on hesperia.
+  # Review wave 2026-10-02 (R28, R29): S-12 a skill an agent proposed is offered to no agent until a person adopts it (DW-440); S-13 a private-drive promotion needs at least one contributing session with owner or peer input, otherwise the review card; S-32 harvested notes capped at 64 KiB and shown whole; S-35 the never-clobber guard compares git blob ids; S-04 embeddings pass the model sink (Sink::Model); F4 gate-origin proposals left pending by the consolidator and expired unread by the curator at 30 days, and a gate session's nudge pass offered neither memory_propose nor skill_propose (AD-400; 99.2 re-runs gate_proposals_expire_unread); F20 UX-DR137 states what it adds to UX-DR90; F24 DW-391 reworded; F22 the epic's header.
+  # Closed out 2026-10-13: 95.1–95.4 merged (#474 memory, #475 consolidate, #476 curate, #477 search); 95.5 open in GitHub stack #486 (#480 knowledge, #481 panel) on the #479 agents-ci-green rung. Retrospective: _bmad-output/implementation-artifacts/epic-95-retro-2026-10-13.md. Device and host runs still owed: docs/owed-device-runs.md.
+  epic-95: in-progress
+  95-1-memory-files-and-the-journal-and-proposal-tools: done
+  95-2-the-nightly-consolidation: done
+  95-3-the-weekly-curator-for-skills: done
+  95-4-drive-search-over-the-drives-okf-bundles: done
+  95-5-from-session-to-knowledge: review
+  epic-95-retrospective: done
+  # DW-385…DW-392 are opened by this plan (DW-385…DW-387 placed by the architecture); DW-440 by the 2026-10-02 review wave.
+  # Epic 94: the owner's rounds 1–3 of 2026-10-01/02 (verbatim in the epic) — "i want to support what bmad method have in the workflow ... but also quick free speak model with no workflow"; "nixi will alsways be a proxy between tgorka and rest of the system"; "delegate work for different bots instead of sub-agents"; "rewriting to rusr recommended parts (add separate source module)". PLANNED 2026-10-02 on the agents stack; the build follows in story order.
+  # Stack rungs (planned), on top of epic 93's last rung (epic93-card): epic94-bmad (94.1, 94.2: keeper-ported bmad/ — central 4-layer config, render tokens with BMAD's exact refusals, memlog, the bmad-help.csv phase graph, the party roster; BMAD v6.12.0 @05bfbd46's own tests ported plus parity fixtures from the Python; keeper-core agents/workflow.rs (the 19-row G4 §5 capability map) and ask.rs; keeper-agent bmad.rs, skills.rs (skills_list/skill_view), ask.rs (ask_human through the proxy, parked on 93.2)), epic94-workflows (94.3, 94.4: the workflow.toml grammar, workflow_start, workflow cards opening one fresh session per due window, checkpoints through ask_human, resume across hosts, re-render on takeover; agents init seeds _workflows/triage and _workflows/dispatch; helper — read-only, context-free, parallel, in the log and out of the replay; review layers as helpers).
+  # Decisions: implements AD-396 (bmad module), AD-397, AD-398, AD-399 and AD-380's ask_human; binds FR-800…FR-803, NFR-119. The BMAD config defect (planning_artifacts, implementation_artifacts and project_knowledge duplicated in [modules.bmm] and [modules.gds]; bmad-build halts) is reported by the port exactly as render_skill.py reports it (AD-397). Open questions Q1–Q9 in the epic (install root vs output root = the session's artifacts/; drive-relative render paths and a workspace/ generation; the .memlog.md dotted-name exception; ask_human's default; a workflow card run = a new session; workflow_start = hand-off to oneself; a review layer's bot key; party modes subagent/agent-team run as session; the workflow folder carries the BMAD skill's name).
+  # Owed when built (operator actions, outside this repo): OA-94-1 drop the gds duplicates from /workspace/bmad-plugin's template and /bmad:init the three installs (optional — keeper refuses as BMAD does until then); OA-94-2 copy a BMAD skill plus workflow.toml into tgdrive's 80-agents/_workflows/; OA-94-3 register test users on keeper-test-synapse (delectra) for the ask_human round trip; a workflow card's checkpoint answered from the phone through Nixi, resuming on electra.
+  # Review wave 2026-10-02 (R28, R29): S-27 the proxy invited for an ask_human relay leaves the room once the relay is answered; S-04 a review layer's bot passes the model sink (Sink::Model) like any other model call; F22 the epic's header.
+  # Closed out 2026-10-13: #468–#473 merged. Retrospective: _bmad-output/implementation-artifacts/agents-program-89-94-retro-2026-10-13.md.
+  epic-94: done
+  94-1-keeper-ported-bmad: done
+  94-2-the-workflow-tool-surface: done
+  94-3-workflow-toml-and-workflow-cards-checkpoints-through-the-proxy: done
+  94-4-helper-sessions-and-review-layers: done
+  epic-94-retrospective: done
+  # DW-381…DW-384 are opened by this plan (DW-381 placed by the architecture).
+  # Epic 93: the owner's round of 2026-10-01 (verbatim in the epic and in _bmad-output/planning-artifacts/agents-coordinator-decisions-2026-10-02.md) — "I want to have connectors for dangerous actions before proceed (to review data in sessions to proceed after programaticly). - style like in Violoop"; "I dont want sidecar. I want my mac, iphone, sever on linux to use it"; "In the future I want to include kvm (like NanoKVM-Go+)". PLANNED 2026-10-02; the build follows in story order on the agents stack.
+  # Stack rungs (planned), the architecture's, on top of epic92-stewards: epic93-approvals (93.1 keeper-core agents/tier.rs — a pure, exhaustive tier table T0–T5 with one raise for delegated/unattended/untrusted/KVM, scopes never "always", expiry — and agents/approval.rs — the strict record and decision grammar, RFC 8785 canonical JSON, binding_digest; 93.2 keeper-agent approvals.rs park (record fsynced before the request, run: blocked, nothing held) and resume (digest, preconditions, the claim holder, consumed line fsynced before the effect, exactly once across crashes, restarts and takeovers); 93.4 the session's context for the raise, an audit row before every effect, the interim refusals of 92.1/92.3/92.6 turned into parking) — merged alone it changes no behaviour, because only 93.3 installs a decision source; epic93-card (93.3 keeper-core agents/trust.rs — only an encrypted decision from a device cross-signed by its owner, whose master key is the pinned one, of a reader listed in approvers; the approval card in the room and the dock on the Mac and the iPhone; MatrixApprover writing decision.json once as the claim holder; declassification decided in the owner's proxy DM; master-key fingerprints in Settings › Account and in keeper-agentd status). Shell crate: 93.3 only — by inspection on Linux, gated by CI's macOS job / check:rust:macos.
+  # Decisions: binds FR-796…FR-799, NFR-117 (shared with 89.5 and 90.2), AD-392…AD-395 (all allocated in ARCHITECTURE-AGENTS.md); completes FR-784's card (91.1) and FR-795's lift (92.6); placeholders UX-DR136, DW-379, DW-380. Open questions Q1–Q9 in the epic (a takeover is not drift: the consumer must hold the current claim; any reader decides a shared session, first valid wins; the rung below the card parks nothing; the card's state beside the stream; tiers for delegate/reply/card_update; canonical JSON written in keeper-core; declassification decided in the proxy DM; "every device" is every keeper client until 98.1; the desktop pins the person's own verified identity).
+  # Owed when built: the same pending card on hesperia and kalypso, decided on the iPhone; a scheduled run on electra parking at night and resumed by a morning approval; a takeover of a parked session consuming once. Operator action: pin @tgorka (and @marta on agentd-neuraffica) in each host's agentd.toml [[trust]] after comparing the fingerprint keeper-agentd status prints with the one keeper shows under Settings › Account.
+  # Review wave 2026-10-02 (R28, R29; supersedes the rung notes above where they differ): S-01 before any effect the owning host sends dev.keeper.agent.approval.consumed {id, epoch, host} and waits for the server's event id, the log line mirrors it, resume on any host checks the room first, and 93.2 gains the crash-before-push takeover test; S-06/F3 TOFU withdrawn — a person writes the [[trust]] pin after comparing fingerprints, and an unpinned person's decision is not accepted; S-10 summaries are keeper's per-tool templates, a notification offers Approve once only for a payload it shows whole and never at T4; S-11 main sessions offer once only, session scope lasts at most 24 h; S-22 a T4 decision comes from a device other than the owning host's own process; S-24 binding_digest covers id, session and agent; S-28 at T4 the requester in dispatch_chain decides; F11 canonical JSON keys in UTF-16 order, integers only in digested fields (a float refuses the record), RFC 8785 string escapes; F12 keeper_agent::host::UNATTENDED_REFUSAL cited; a gate's coalesced card as {records: […]} (S-23, 99.1 #10); F22 the epic's header.
+  # Closed out 2026-10-13: #460, #463–#467 merged. Retrospective: _bmad-output/implementation-artifacts/agents-program-89-94-retro-2026-10-13.md.
+  epic-93: done
+  93-1-tiers-and-the-approval-record: done
+  93-2-a-run-that-parks-and-resumes: done
+  93-3-the-approval-card-on-every-device: done
+  93-4-unattended-and-delegated-runs: done
+  epic-93-retrospective: done
+  # DW-379 and DW-380 are opened by this plan; DW-418 by the 2026-10-02 review wave (S-22's residue, opened by the architecture).
+  # Epic 92: the owner's rounds of 2026-10-01 and 2026-10-02 (verbatim in the epic and in _bmad-output/planning-artifacts/agents-coordinator-decisions-2026-10-02.md) — "This persons could connect to each other (sent a message, or use the kaban board - look grok bot, hermes)"; "I want also the scheduled job on the kaban to work on (tasks on keeper)"; "electra (because is always on) can configue work of hesperia once this one is goes off"; "delegate work for different bots instead of sub-agents - to avoid confustion and make one point of true - also want to make suere its fast"; "some bots can be shared ... some might be only for tgorka (nixi) or marta (dixi)"; "make sure the sensitive part goes only to the private bots/drives"; round 3: Dr Tola Grey and Dr Lucyna Novak. PLANNED 2026-10-02; the build follows in story order on the agents stack.
+  # Stack rungs (planned), on top of epic91-notes — three, not the architecture's two (the epic's Q1: 92.5 needs 92.2's card_update and 92.3's schedule; 92.6 wraps the sinks 92.2 and 92.4 add): epic92-delegate (92.1: the pure check_sink with every sink arm, delegation.rs limits and the delegate event, keeper-agent delegate.rs with delegate/reply and the target-owned session, the brief drawn in the room); epic92-board (92.2: card.rs grammar of run/assignee/host/requested_by/schedule/last_run/workflow, SessionTaskVm.agent with every literal and fixture named, the run badge on four unchanged columns, card_update, the host's run: writer, the AGENTS.md texts and their pins, the card merge test; 92.3: due cards on each host's own tick, claim-guarded, host pin and waiting, missed windows once; 92.4: keeper-sync queue_remote_poll + the tick_profile paced pull with its failing-first test a_quiet_live_watcher_folder_asks_the_remote_every_remote_poll, Engine::pull_now, push_tap, has_commit, remote_polls, keeper-agent doorbell.rs, docs/sync.md:3467 and :3490-3495 corrected); epic92-stewards (92.5: the steward default tools, triage/harvest sessions and cards, the harvest trigger in the steward's own session; 92.6: every sink through check_sink, the integrity rule, declassify_request routed to the owner's proxy DM, the every-sink suite). Shell crate: 92.2 (sessions_root.rs projection), 92.3 (the desktop tick), 92.4 (the desktop doorbell) — by inspection on Linux, gated by CI's macOS job / check:rust:macos.
+  # Decisions: binds FR-789…FR-795, NFR-115 (shared with 89.4 and 90.3), NFR-122, AD-360, AD-372, AD-377, AD-379, AD-385…AD-391 (all allocated in ARCHITECTURE-AGENTS.md); placeholders UX-DR134, UX-DR135, DW-374…DW-378. Open questions Q1–Q14 in the epic (three rungs; check_sink pure in 92.1, wired everywhere in 92.6; declassification decided only from 93.3; every Nixi → Dr Lucyna Novak hand-off is a declassification; steward tools per AD-389 not AD-397; the harvest runs in the steward's own session, with 95.5; run: gains waiting, written only by the owning host (ruling R25 over the epic's first reading, F7); the always-on host records an unservable window; scheduled cards run only in their assignee's session; agent keys kept apart from status:/order:; verbatim provenance for untrusted arguments; what an exchange is; the stewards' own cards; docs/sync.md line drift).
+  # Owed when built: NFR-122 measured on the tailnet (electra ↔ hesperia) into docs/agents.md; the quiet-folder test's failing run recorded in the PR; a real agent card on the board on hesperia while nixi@electra runs it; a @daily triage by Dr Tola Grey on the real tgdrive after 91.5's operator actions; Nixi's hand-off to Dr Lucyna Novak seen refused with Marta named.
+  # Review wave 2026-10-02 (R28, R29): S-02 a card made from untrusted content opens its delegated session untrusted; S-04 Sink::Model in 92.6's exhaustive sink match; S-16 every status and scope edit passes check_sink(Room), progress carries counts, never paths, and a room wider than the label gets one fixed sentence, the details going to the requester's proxy DM; S-21 schedule:/workflow: through card_update are T3 at every kind, and a card an agent scheduled (scheduled_by:) waits for a person's tick before its first run; S-25 the scheduled window recorded in the claim anchor; F5 92.1 joins on an agent user's invite, reads the delegate event, places, then creates (idempotent on the event id), the brief sent only after the target's join; F7 run: gains waiting; F8 every proxy hand-off to a wider audience is a declassification; F19 a drive mounted by several principals rings every listing principal's control room; F22 the epic's header.
+  # Closed out 2026-10-13: #450–#458 merged. Retrospective: _bmad-output/implementation-artifacts/agents-program-89-94-retro-2026-10-13.md.
+  epic-92: done
+  92-1-delegation-opens-a-session: done
+  92-2-the-board-shows-who-works-and-where: done
+  92-3-scheduled-cards: done
+  92-4-the-doorbell-and-the-quiet-folder-pull-fix: done
+  92-5-dr-tola-grey-and-dr-lucyna-novak: done
+  92-6-labels-enforced-at-every-send-and-delegation: done
+  epic-92-retrospective: done
+  # DW-374…DW-378 are opened by this plan (DW-374 named by the architecture).
+  # Epic 91: the owner's rounds of 2026-10-01 and 2026-10-02 (verbatim in the epic and in _bmad-output/planning-artifacts/agents-coordinator-decisions-2026-10-02.md) — "there will be one main person (like nixi for me) to talk to on everyday basis"; "nixi will alsways be a proxy between tgorka and rest of the system"; "As a person i want to use my assistant first (nixi) and the note view - nixi can operate and we both can see explain or write over notes view"; "nixi needs to be told to use what drive context - but can multiple"; round 3: Dr Lucyna Novak, Dr Tola Grey, the private voice option (D-5 kept), no drawing for now, a right place in tgdrive and neuradrive for the agents' soul, memory and skills. PLANNED 2026-10-02; the build follows in story order on the agents stack.
+  # Stack rungs (planned), on top of epic90-hosts: epic91-rooms (91.1 agent rooms: the timeline's agent filter, the room header with run badge, scope and label chips, RoomVm.agent_room and the Agents window, streamed answers never marked edited; 91.5 the seed: keeper-core agents/seed with the zone guide, rules, _drive.toml, _template and the souls of Nixi, Dr Tola Grey and Dr Lucyna Novak, keeper-agent seed.rs (create-new, never overwrite), keeper-agentd agents init / agents new, Set up agents in Settings › Agents) and epic91-notes (91.2 the dock beside the notes, drives in scope per session, the one-door rule; 91.3 presence and the five surface tools, proposals applied only by the person; 91.4 Talk to → the proxy room, the answer spoken from its edits). Every story touches the shell crate: by inspection on Linux, gated by CI's macOS job / check:rust:macos on hesperia.
+  # Decisions: binds FR-784…FR-788 and NFR-113 (shared with 90.5), AD-360, AD-361, AD-362, AD-372, AD-373, AD-380…AD-384 (all allocated in ARCHITECTURE-AGENTS.md); placeholders UX-DR129…UX-DR133 and DW-370…DW-373. Open questions Q1–Q12 in the epic (agent state as a header beside the item stream; approval cards are 93.3's; the proxy's DM found by m.direct plus the room type; further proxy conversations are kind main; surface ranges are 1-based line ranges; the answering anchor and no Undo-Send hold for a spoken turn; where the DM is made; "the keeper lane" read as makistack's review lane; letter marks Nx/TG/LN; surface tools proxy-only and audience-exact; the [folder.agents] edit is the operator's; every Nixi → Dr Lucyna Novak hand-off is a declassification).
+  # Owed when built: real-WKWebView proof of an agent room and of the dock beside two notes on hesperia; a surface request from nixi@electra landing on the focused device (hesperia, kalypso); a spoken question to Nixi answered aloud while it streams; NFR-113 measured on tuwunel into docs/agents.md; the operator actions of 91.5 — tuwunel users @nixi, @tola-grey, @lucyna-novak and their copies logged in; every machine that loads the folder tier upgraded before [folder.agents] lands in each drive's .keeper/keeper.toml; the tgdrive seed through the keeper lane (push-only + lane worktree profile) and an fj PR; the neuradrive seed from agentd-neuraffica's own checkout on electra.
+  # Review wave 2026-10-02 (R28, R29): F1 a main session's room lets the person post (m.room.message and dev.keeper.agent.scope at power level 0), asserted by 91.5; S-09 a main session's integrity is per turn, reset at each line of the person, its readers cumulative; S-16 status and scope stay inside the label; S-20 an operator action before 91.5 records in docs/agents.md the upstreams behind CLIProxyAPI, its cloak-mode setting and the owner's acceptance of the terms risk, `agents init` requires --bot (no default), and tests read the endpoint from the environment; F22 the epic's header.
+  # Closed out 2026-10-13: #445–#449 merged. Retrospective: _bmad-output/implementation-artifacts/agents-program-89-94-retro-2026-10-13.md.
+  epic-91: done
+  91-1-agent-rooms-in-keeper: done
+  91-2-the-assistant-beside-your-notes: done
+  91-3-presence-and-surface-tools: done
+  91-4-talk-to-your-main-agent: done
+  91-5-the-agents-zone-seeded: done
+  epic-91-retrospective: done
+  # DW-370…DW-373 are opened by this plan (DW-370 named by the architecture).
+  # Epic 90: the owner's rounds of 2026-10-01 and 2026-10-02 (verbatim in the epic and in _bmad-output/planning-artifacts/agents-coordinator-decisions-2026-10-02.md) — "I dont want sidecar. I want my mac, iphone, sever on linux to use it"; "nixi etc are everywhere - because session is sync - they can have tags (like nixi with electra or hesperia tag) to know what materialization of nixi is used. but for example electra (because is always on) can configue work of hesperia once this one is goes off"; "also want to make suere its fast"; "i own the server infrastructure and tgrive is only for tgorka". PLANNED 2026-10-02; the build follows in story order on the agents stack.
+  # Stack rungs (planned), on top of epic89-session: epic90-extract (90.1 keeper-agent with D1 §4's move list — turn.rs, drive.rs, host.rs, task.rs — and the ports TurnSink/ApprovalPort/VaultWriter/ProfileSource, TurnOrigin {Typed, Spoken, Task} computed in the shell from voice_ipc::spoken_turn, characterisation goldens captured from the pre-move shell on hesperia, check:agent-tauri-free; 90.2 keeper_agent::sessions with the zone mutex plus an fs4 lock file, resume_all at start, caller-supplied ids, canonical containment, session_write), epic90-agentd (90.3 keeper_sync::xdg shared with syncd, HeadlessPlatform/HeadlessSyncPlatform, agentd.toml, the mount rule, agentd's own engine; 90.4 keeper_core::agents::{matrix, events}, the lean client on matrix-sdk 0.18; 90.5 keeper-agentd init/login/agents list/run/status, GrantSource, SessionWriter, MatrixSink with R18 pacing, event-id dedupe, the R23 cut measured, TurnOrigin::Agent, the release job, the iOS exclusion, check:agentd-lean) and epic90-hosts (90.6 claims with epochs and the server read-back, manifests, pure placement, HostRuntime on both hosts, agents_copy_sign_in and the Settings › Agents row).
+  # Decisions: binds FR-777…FR-783, NFR-112, NFR-113 (90.5's share), NFR-115 (90.3's share), NFR-117 (90.2's share), NFR-120; AD-367, AD-368, AD-370…AD-379 (AD-372 and AD-377 shared; all allocated in ARCHITECTURE-AGENTS.md); placeholders UX-DR128 and DW-361…DW-369. Plan choices C1–C12 in the epic (TurnOrigin::Agent with its caller in 90.5; agent turns over arm_turn, not open_turn; a fifth port, GrantSource; every ask refused before Epic 93; epoch 0 before claims; an interrupted turn not re-run; agentd's secrets in $XDG_STATE_HOME; the mount rule after the first checkout; the claim read-back through GET /rooms/{id}/state (the architecture's Ambiguity 5); hand-back when idle; the desktop copy sign-in in 90.6; agents init in 91.5).
+  # Owed when built: the hesperia characterisation capture and the before/after keeper.db comparison (90.1); the delectra Synapse users keeper-smoke-admin, nixi-smoke (admin override_ratelimit), nixi-paced (no override), tgorka-smoke (operator, register_new_matrix_user -c /data/homeserver.yaml in keeper-test-synapse-1); the live tests agents_matrix_live, live_turn (with CLIProxyAPI) and live_claims; NFR-112's p95 on tuwunel with two registration-token smoke users, and electra's tuwunel rate limits read; the Megolm cut measured into FINAL_CUT_BYTES; the OS users agentd-<principal>, Forgejo write:repository tokens per principal (UI only) and LoadCredential files (operator, 90.3); the desktop takeover and hand-back on hesperia against electra's daemon (90.6); bun run check:rust:macos green on epic90-extract and epic90-hosts.
+  # Review wave 2026-10-02 (R28, R29): S-05 a claim is re-read after a settle, every log line carries the fence key (epoch, claim event id), and two acquired lines at one epoch mark the session conflicted and refuse replay (DW-432); S-07 agentd sets PR_SET_DUMPABLE=0, scrubs KEEPER_AGENTD_SECRET_* once read, and looks in $CREDENTIALS_DIRECTORY first; S-15 agentd.toml [[drives]] (and the desktop's device-local profile) pin readers and owner, a differing _drive.toml hosts nothing; S-19 no observability sink in keeper-agent or agentd, check:agentd-lean forbids the PostHog and OTLP crates; S-26 what the store passphrase protects, stated; S-30 agentd releases minisign-signed; S-33 host manifests publish provider ids; S-34 the secrets directory 0700, owned, not a symlink; S-06/F3 a person writes the [[trust]] pin; F1 main rooms' power levels; F2 SessionContext per (session, claim), a served session's second turn opens no log file (DW-431); F5 the join rule for delegation invites; F10 NFR-113 asserted in the Synapse harness (anchor ≤ 1 s, final edit ≤ 1 s after the stream ends, p95 over ≥ 50 turns), tuwunel the published figure; F12 keeper_agent::host::UNATTENDED_REFUSAL; F16 citations corrected; F21 the system unit's directives; F24 DW-366 merged into DW-395; F25 RequestConfig::disable_retry; F22 the epic's header.
+  # Closed out 2026-10-13: #438–#444 merged. Retrospective: _bmad-output/implementation-artifacts/agents-program-89-94-retro-2026-10-13.md.
+  epic-90: done
+  90-1-extract-keeper-agent: done
+  90-2-the-sessions-runtime-moves-into-keeper-agent-made-safe: done
+  90-3-keeper-sync-xdg-headless-platforms-and-agentd-toml: done
+  90-4-a-lean-matrix-client-for-agents: done
+  90-5-keeper-agentd-init-login-run: done
+  90-6-hosts-claims-and-placement: done
+  epic-90-retrospective: done
+  # DW-361…DW-369 are opened by this plan (DW-361…DW-364 named by the architecture); DW-431 and DW-432 by the 2026-10-02 review wave; DW-366 is merged into DW-395 (F24).
+  # Epic 89: the owner's rounds of 2026-10-01 and 2026-10-02 (verbatim in the epic and in _bmad-output/planning-artifacts/agents-coordinator-decisions-2026-10-02.md) — "i want bmad style personalities and different purposes"; "Use sessions in the drives as a working place of the agent with all the data he needs … logs but also the message history and actions taken - so the session can be used after … (data is all he needs) - but make sure its fast to operate"; "it could connect to model provider cliproxy like this omp"; "make sure the sensitive part goes only to the private bots/drives"; round 3: "memory, skills, soul, etc bot data find a right place in the drives", "rewriting to rusr recommended parts (add separate source module)". PLANNED 2026-10-02; the build follows in story order on the agents stack.
+  # Stack rungs (planned), on top of the plan rung: epic89-home (89.1 the keeper-ported crate — agentskills' validator from agentskills/agentskills@69ef37e9 (Apache-2.0) and BMAD's structural merge from BMAD-METHOD v6.12.0 @05bfbd46 (MIT, trademark noted), each with UPSTREAM.md, check:ported-pure, the record test; 89.2 [folder.agents] (default 80-agents, needs [folder.sessions]) on the voices recipe with its shell, account and form hunks, keeper_core::agents::{drive, zone}; 89.3 keeper_core::agents::{home, soul, memory, skills, prompt}, soul_from_bmad as keeper-ported's first consumer, the golden prompt, WriteScope::with_agents armed in bots_tools.rs; 89.4 keeper_core::agents::label, the lattice and the input labellers) and epic89-session (89.5 the session agent.toml, the line schema, ChunkWriter (O_APPEND, torn tail, rotation before min(192 KiB, 3/4 threshold), blobs over 16 KiB), the reader with the epoch fence, replay byte-exact with tool steps, <zone>/.keeper/agents.db, the AGENTS.md paragraph; 89.6 ProviderKind::OpenAi at every site of D3 inventory A, the third toggle, the live CLIProxyAPI test). Every shell hunk (89.2, 89.3's one call, 89.6) awaits CI's macOS job and check:rust:macos on hesperia.
+  # Decisions: binds FR-767…FR-776, NFR-115 (89.4's share), NFR-116, NFR-117 (89.5's share), NFR-118 (89.3's share), NFR-119 (89.1's share), NFR-121 (89.6's share); AD-360…AD-366, AD-369, AD-390, AD-396 (all allocated in ARCHITECTURE-AGENTS.md); placeholders UX-DR127 and DW-355…DW-360. Plan choices C1–C9 in the epic (the chunk writer in keeper-core with keeper-agent's SessionWriter over it; core parses text and the host walks the drive through browse::resolve; an over-cap memory file left out of the snapshot and disclosed, never cut; the frame's local time; tool_call.args is arguments_raw; with_agents armed in the shell in 89.3; BMAD pinned at v6.12.0; steward defaults per AD-389 over AD-397; no real drive gains [folder.agents] until every machine syncing it is upgraded).
+  # Owed when built: the CLIProxyAPI live test (KEEPER_OPENAI_SMOKE_BASE_URL set by the operator to ruling R13's endpoint — tests and fixtures read it from the environment, never a literal (S-20); token from ~/.omp/cliproxyapi.token, never logged) with the quirks row set from the observed [DONE]/usage and the golden prompt's prompt_tokens recorded against Ollama's 16 384; the openai provider added, tested and chatting with a drive_read on hesperia; [folder.agents] on a scratch folder on hesperia; the 10 000-line repository-growth measurement, kept as an #[ignore] test (F23), its figures in docs/agents.md; bun run check:rust:macos green on both rungs.
+  # Review wave 2026-10-02 (R28, R29; epic 89 is being built with these): A1/S-02 `_drive.toml [integrity] untrusted = [globs]` (default 00-inbox/**, 70-comms/**, recordings/**; a present table replaces it), ReadFacts { path, okf_external_source }, an untrusted read gives Integrity::Untrusted; A2/S-04 Label.local_only (join = OR) and Label::may_use_model; A3/S-05 LogLine.claim and two acquired claim lines at one epoch marking the session conflicted; A4/S-17 keeper_core::agents::redact::redact_secrets in ChunkWriter::append (DW-430); S-31 owner integrity means committed by a reader's keeper; F16 code citations corrected; F17 the architecture's bot:openai example stands; F18 the steward default set is the specialist's plus delegate; F23 the growth measurement an #[ignore] test; F22 the epic's header.
+  # Closed out 2026-10-13: #433–#436 merged. Retrospective: _bmad-output/implementation-artifacts/agents-program-89-94-retro-2026-10-13.md.
+  epic-89: done
+  89-1-keeper-ported-crate-agentskills-and-bmad-merge: done
+  89-2-the-agents-zone: done
+  89-3-an-agents-home-soul-memory-caps-and-the-system-prompt: done
+  89-4-labels-readers-and-integrity: done
+  89-5-a-session-an-agent-works-in: done
+  89-6-a-generic-openai-compatible-provider: done
+  epic-89-retrospective: done
+  # DW-355…DW-360 are opened by this plan (DW-355 named by the architecture); DW-430 by the 2026-10-02 review wave.
+  # Epic 88: the owner's message of 2026-09-29 (Polish, verbatim in the epic; its closing paragraph — the rest is story 87.10) — plan an embed ("plugin") for markdown notes, as in Obsidian, that renders the transcript view in a note (the automatic notes after recording) and plays the video inside the note; its configuration holds only references to the files (video/audio parts in order, cameras and microphones), as a named code block with a TOML/JSON-like body or a link to such a config in the drive; named time markers and time windows to scroll to in the note; copy the block to another note with only a marker's or a part of the time. Planned first (the owner asked for a plan), then built on 2026-09-29 (below).
+  # Stack rungs (planned): epic88-plan (the epic file, this entry, DW-347…DW-354, D-30 in docs/decisions.md) on top of epic87-reading; later epic88-core (keeper-core notes/media_block.rs: grammar, NPT times, toml_edit edits, clip, stub_block, find_marker, resolve; transcription/media.rs's keeper-recording MediaRef; bindings) and epic88-surface (transcribe_ipc.rs media_block_* commands and keeper://transcript-written; the media-block.ts layer and the meeting panel; the player's window, visibility mount and one-per-pane; markers and [[note#name]] links; Copy clip in the block and the viewer; recording_note.rs's stub block and the attachments panel, riding here so no rung writes a block nothing draws; docs/notes.md, docs/transcription.md, docs/recording.md).
+  # Decisions: AD-351…AD-359, UX-DR124…UX-DR126, FR-759…FR-766, NFR-110…NFR-111. Open questions Q1–Q8 in the epic (the block's name; the stub drops its video embeds; a marker link seeks paused; the owner's Obsidian vault root; markers per note; words on by default in a clip; "po renderowaniu" read as after recording; track numbers count from 1).
+  # Owed when built: a four-block note in a real WKWebView on hesperia (first frames, one player, release on scroll); a stub from a real recording drawing its block before and after the transcript lands; a clip pasted into a note in the other drive; the pasted clip opened in the owner's Obsidian.
+  # Built 2026-09-29 at the owner's request, with amendments (Polish, verbatim in local://epic88-build.md; the epic's § Build amendments): N1 the block is `keeper-media` (not keeper-meeting); N2 `![[media]]` no longer mounts a player — a chip with Play in a player (media_block_for_embed), recording-transport.ts removed; N3 Insert widget in the notes toolbar and a `/` menu, picked media composed by media_block_compose; N4 a block before its transcript plays and shows "Not transcribed yet."; N5 recording_notes_adopt_media_block rewrites old stubs' per-file embeds into one block, on the person's action. Lanes Core88 (keeper-core notes/media_block.rs, transcription/media.rs resolve_block + MediaRef::Recording, the shell's media_block_ipc.rs and keeper://transcript-written, the stub's block, bindings), Widget88 (notes editor, chip, Insert widget, slash, attachments panel), Viewer88 (story 87.11 and the viewer's clip entries). The shell crate is by inspection and awaits CI's macOS job.
+  epic-88: in-progress
+  88-1-the-blocks-grammar-and-what-it-names: review
+  88-2-a-meeting-plays-inside-a-note: review
+  88-3-named-moments-and-windows: review
+  88-4-a-clip-of-the-meeting-in-another-note: review
+  88-5-the-automatic-note-carries-its-meeting: review
+  # Story 88.6 (the owner's field report of 2026-09-30, Polish/English, verbatim in local://epic88-fr2.md; the epic's § 88.6): W1 the note's block is the transcript viewer itself (TranscriptLinesBox deleted, DW-354 closed); W2 one scrollbar (lines windowed against the editor's scrollDOM, pinned player sticky to it); W3 transparent block; W4 a keeper-media fence reads "▶ Media · title · length" in the notes list and search (INDEX_SCHEMA 7); W5 the Properties-fold hang pinned by a no-remount test; W6 Preview | Note | Source in the note header (global, keeper_viewer_modes); W7 the viewer's header/meta row/pinned block; W8 "Go to their next line"; W9 every block keeper writes lists its optional keys commented out, and adopt rewrites a stub's bare block; W10 Edit block source / Remove widget in the block's ⋯; W11 lines exactly as wide as the player.
+  88-6-field-report: review
+  # Story 88.7 (the owner's third field report of 2026-09-30, Polish/English, verbatim in local://epic88-fr3.md; the epic's § 88.7): M1 the empty window on unfolding Properties reproduced in WebKit and fixed; M2 clicks never reveal a block's source (only ⋯ Edit block source); M3 "Go to their next line" removed; M4 Preview is the minimal widget; M5 no header above the video; M6 the "Read and correct…" sentence removed; M7 the meta row one line in the UI font; M8 hints while writing a keeper-media block (media_block_schema / media_block_check).
+  88-7-field-report-3: review
+  # Story 88.8 (fr3 M9; the epic's § 88.8): the recordings index rebuilt from every recordings root once a day on the tray tick after account_ipc::daily_tick (recordings.last_reconcile_ms, reconcile_due, ArchiveHandle::settled()), the launch rebuild counting as a run; one session under two roots keeps the newest manifest.json; keeper://recordings-reconciled refreshes the Recordings pane; its header ⋯ Reconcile now (recordings_reconcile_now).
+  88-8-daily-reconcile: review
+  # Story 88.9 (fr3 M10; the epic's § 88.9): `record = "new"` (Source::Record) records from a note — Insert widget's New recording tab, media-recorder-panel.tsx, recording_start's note link (meta.linkedNote), the note tagged recording + recording/<host> while it records, the block rewritten to `session = "<id>"` and the tags removed at finalize and in recovery, no stub unless the note or its block is gone. Owed: a real note-started recording on hesperia and a quit mid-recording finished at the next launch.
+  88-9-record-from-a-note: review
+  # Story 88.10 (the owner's fourth field report of 2026-09-30, local://epic88-fr4.md; the epic's § 88.10): F1 Start at the top of the New recording widget; F2 Remove recording… in a note widget's ⋯ and a Recordings row's ⋯ (recording_remove_preview / recording_remove: folder deleted from the drive, index row forgotten, notes cleaned, keeper://recording-removed for open editors); F3 the part line first in the meta line; F4 the window-scroll guard; F5 the app version in devices/<slug>.toml; F6 the transcription model choice. Owed: a real removal on hesperia (open and closed notes, the drive's other device).
+  88-10-field-report-4: review
+  # DW-347…DW-354 are opened by this plan.
+
+  # Epic 87: the owner's two messages of 2026-09-28 (Polish, verbatim in the epic) — transcribe recordings (optionally automatically after a meeting) and any audio/video file, into segmented transcripts with speaker ids; a bank of voice embeddings synced in a drive to recognise people in later meetings; correct words and speaker matches, and a confirmed match updates the bank; inside keeper's Rust; English and maybe Polish; mostly Zoom/Meet video; offline. Second message: no sidecar, fluidaudio-rs on the Mac; a voices folder chosen per drive like recordings, embeddings under a model prefix; a Files glyph for it and a place in tgdrive and neuradrive (70-comms/voices); on by default where possible; use the microphone track; privacy/RODO not now; a dictionary kept like voices; change the "recording transcribes nothing" promise; models from the config repo unless they must be compiled (they are precompiled .mlmodelc); no NAS option; keep voice clips; a gh stack, ready to merge.
+  # Stack rungs: epic87-plan (the epic file, research-transcription-2026-09-28.md, this entry, DW-331…DW-342, D-29 in docs/decisions.md), then epic87-core (keeper-core transcription/: engine port, models, plan, words, assemble, bank, dictionary, corrections, render, vm; the two settings keys and settings-keys.md; FilesFolderRoleVm::Voices; keeper-sync's voices profile role, [folder.voices] and hydrate_lfs_dir; bindings; plus the one-line shell and front hunks the new fields force: the FilesFolderRoles literal in sync_ipc.rs and the FOLDER_ROLE_ICON/TITLE records), then epic87-engine (the vendored tools/fluidaudio-rs fork at FluidAudio 0.17.4 and keeper/src/transcribe_macos.rs, the macOS path dependency), then epic87-surface (transcribe_ipc.rs with AbsentEngine, jobs and commands; the finalize hook; CapabilitiesVm.transcription; account_ipc's model hydration; sync_ipc's voices fields; the viewer, Settings › Transcription, the Files actions, the folder-form switch and the Recording toggle; the zero-egress gate edit, AGENTS.md:144 and the docs). The shell crate and the fork are by inspection on Linux and await CI's macOS job and the hesperia gate.
+  # Contract: local://epic87-contract.md (AD-339…AD-350 pinned by the coordinator). Open questions Q1–Q6 are in the epic (Files' Transcribe on a session folder; replacing an edited transcript; a source scan enforcing NFR-105; one media-extension list; the re-embed call site; "traslacji" read as transcription).
+  # Owed on hesperia: the fork builds and links into the app; the owner's config repo gets _models/ (LFS, models.toml, licence files) and hydration reads ready; tgdrive and neuradrive get [folder.voices] subfolder = "70-comms/voices"; a recorded Meet call transcribes after recording with the owner as You; a Polish file transcribes; a confirmed speaker's clip and embedding reach the other clone; first-load time and peak memory recorded; LFS object addresses stay on electra. Front's real-browser proof of the viewer and Settings › Transcription is owed too.
+  epic-87: in-progress
+  87-1-the-transcript-format-and-the-pure-pipeline: in-progress
+  87-2-the-voices-bank-and-the-dictionary: in-progress
+  87-3-models-from-the-config-repository: in-progress
+  87-4-the-on-device-engine: in-progress
+  87-5-transcription-jobs-commands-and-the-after-recording-hook: in-progress
+  87-6-the-surfaces: in-progress
+  87-7-the-promise-changes: in-progress
+  # DW-331…DW-342 are opened by this plan.
+  # Review wave (2026-09-28): A1–A14, S1–S3, H1–H12 and F1–F10 from three reviews are implemented (the epic's § Review-wave amendments); Q1–Q6 ruled; the macOS minimumSystemVersion rises 11.0 → 14.0 with an rpath to /usr/lib/swift; DW-343…DW-345 opened.
+  # Field report 2026-09-29 (the owner on hesperia's kelly-sync transcript; local://epic87-followup.md): B1 one person = one speaker per track, B2 the md legend lists only speakers with lines, B3 split a line, B4 add a line after, B5 the microphone is diarized (ME = the self person's voice, else the longest talker; other mic voices are numbered speakers), B6 "Transcribe a File…" in Recording (menu, palette, cheat sheet), B7 docs. Story 87.8 in the epic.
+  87-8-the-field-report: review
+  # Field report 2 2026-09-29 (the owner on hesperia's mounica-sync transcript; local://epic87-fr2.md): C1 ME is matched against the bank, C2 confirming ME moves self, C3 one voice split on one track is one speaker (SAME_VOICE 0.45, DW-333), C4 a merged-away speaker is removed (and dropped on read), C5 add a speaker, C6 progress fraction + heartbeat, C7 transcript_media for the player, C8 Recordings rows know transcripts; F1–F8 the viewer's player, follow, search, Source tab, progress bars and Recordings actions. Story 87.9 in the epic.
+  87-9-field-report-2: review
+  # Field report 3 2026-09-29 (the owner on the 87.9 build; local://epic87-fr3.md): R1 a wide dialog, R2 scrubbing moves the followed transcript, R3 icon toggle groups, R4 read mode first (per-line ⋯ menu, speaker chips with popovers), R5 Source tab margins, R6 "Transcribe again…" with a confirm (transcription_start replace, TranscriptionProgressVm.replaceable, TranscriptVm.sourcePath), R7 the Files panel player shows its first frame; DW-346 opened. Story 87.10 in the epic.
+  87-10-field-report-3: review
+  # Story 87.11 (the owner's message of 2026-09-29, first seven bullets; local://epic88-build.md V1–V7): the line's ⋯ right after its time; the speaker's square plays from the line; the line's duration beside its start; lines as wide as the player; every player toggle shows on/off; a speaker chip's "Go to their nearest line"; the read-mode lines extracted (TranscriptLines) for the note's media block.
+  87-11-transcript-viewer-tweaks: review
+
+  # Epic 86: the owner's ask on the epic-85 build — a button in Sync that lists repositories to add as drives, for GitHub (with the person's organizations) and Forgejo, with the best UI/UX keeper can design, fetching through makistack's OAuth token proxy. Owner decided 2026-09-24: GitHub lists the person's repos plus every organization they belong to; keeper builds the client side only. The proxy turned out to exist as tgorka/makistack#863 (github-broker: open, deployed on electra :8455 from its branch, not merged; tgbot unconfigured, tgdev installed nowhere), so contract amendment A2 dropped RFC 8693 and keeper speaks github-broker's own /v1/whoami + /v1/token.
+  # Stack rungs: epic86-plan (this epic file + ledgers), then epic86-core (keeper-core forges/ module: sources, tokens, broker, device_flow, listing, mark; descriptor [[forges]] + [github_broker]; AccountSetupVm.broker_host; registry forge:<id>; settings_sync's forge: travel and origin rule; egress; bindings and the TS fixture ripple), then epic86-surface (the shell's forge_ipc.rs with the broker and device-flow runtimes, forge_repos_add, drive_credential's forge: branch, folder_accepts pub(crate), registration and egress wiring; the browse sheet, entry points, batch view, the add-folder form's forge: option, mock-shell; docs/account.md and docs/egress.md). The shell crate is by inspection and awaits CI's macOS job.
+  # Contract amendments A1 (forge:<source-id> on the wire; bots refuse it), A2 (the broker is makistack#863's github-broker; RFC 8693 dropped; [github_broker] { url, app? } serves only github; per-owner installation/repositories listing with per-owner notices; drive tokens scoped to one repo, contents: write) and A3 (forge_connect_open opens the verification page; nothing else opens a browser) are in the epic's text.
+  # Amendment A4, the review wave (ReviewCore86 B1, M1–M5, m1–m15, t1–t5; ReviewSurface86 1–21; local://epic86-fixwave.md; lanes CoreFix, ShellFix, FrontFix): a github.com web_base needs api.github.com and any other api_base stays on its web_base's host, and the setup sheet lists every host that receives a token (AccountSetupVm.forge_hosts); a Forgejo [[forges]] entry is refused (DW-330 done); the keychain item is forge/<id>/<client_id>/session and reads never delete; the broker picks a grant covering owner + repo + permission, and a drive gets contents: write only when a grant allows it, else read (download-only); read-only, archived and mirror repos are added pullOnly with a sentence; the batch refuses repos already synced here, relative paths, nested drives and folders a drive already uses; a pulled forge:<id> applies only where this device can get that token; no-access is its own state and sentence; caches are per identity and cleared on sign-in, sign-out, forget and setup; ForgeSourceVm gains credential, canConnect, appsUrl and ForgeRepoVm gains pullOnly, pullOnlySentence.
+  # Owed on hesperia: the install; electra's Forgejo listing keeper/keeper-config under the existing grant, and a two-repo batch that fetches on the forge token; once #863 serves, whoami + a tgbot listing of tgorka and neuraffica and a GitHub drive fetching and pushing (DW-325); once the owner registers keeper's OAuth App, the Connect GitHub flow (DW-323). Front's real-browser proof of the sheet is owed too.
+  epic-86: in-progress
+  86-1-your-repository-sources: in-progress
+  86-2-a-token-from-the-broker-the-forge-or-github: in-progress
+  86-3-your-repositories-by-owner: in-progress
+  86-4-add-one-or-several: in-progress
+  86-5-the-browse-sheet: in-progress
+  86-6-the-broker-documented-for-operators: review
+  # DW-323…DW-330 are opened by this plan. DW-330 (a Forgejo [[forges]] entry validated but not browsable) is done: A4 refuses the entry at validation.
+
+  # Epic 85: the owner's four asks on the epic-84 build — every setting in the config repository, device-linked ones too, so a device can be restored from it (only tokens and passwords stay local, and OAuth replaces them); a pull at least daily, even in the background; tgdrive-light missing from the repository on hesperia (two drives on one remote); and OAuth for every drive and bot on hesperia, plus Matrix @tgorka on electra through the account. Owner answered 2026-09-24: Matrix — change makistack and deploy (Tuwunel 1.8.1 gets ZITADEL and its OIDC server; @tgorka kept); Hermes keeps its own key; restore is automatic. Coordinator pushback accepted: a restore never arms the microphone.
+  # Stack rungs: epic85-plan (docs + ledgers), then epic85-core (85.1–85.3's keeper-core rules, device_state.rs, layout, the restore registry keys, free_device_slug, AccountRestoreVm, bindings, the OrgAccountVm fixture ripple and the one-line shell hunks the new fields force), then epic85-surface (the shell's device file, restore, forge-token drives, Matrix sheet and dev.tgorka.keeper scheme with oauth.rs's REDIRECT_URI, daily tick and its guard; the restore line, listening offer, sheet note and SSO offer; mock-shell; docs/account.md). makistack is its own PR stack (#860 merged as d1e4405; the OIDC-server follow-up). Shell crate by inspection; CI macOS is the gate.
+  # Contract amendments A1 (bots.wake_enabled is Settable::Never, so no pin arms the microphone), A2 (the setup sheet promises a restore only when registered is already true; a reinstall adopts its name at the first sync), A3 (the Matrix redirect is dev.tgorka.keeper:/oauth/callback), A4 (restore_pending also keeps grants on drives that wait) and A5 (a reinstall adopts its name only on the same machine: new device records carry machine = sha256(OS machine id + sub)) are in the epic's text.
+  # Owed on hesperia: the install; settings.hesperia.toml, device.hesperia.toml and drives.toml in the forge (both tgdrive drives, no secret); drives fetching and pushing on the forge token; Matrix @tgorka through the sheet with no password; a second install restoring itself with listening left off; the daily pull in the log. Front's real-browser proof of the restore line and the SSO offer is owed too.
+  epic-85: in-progress
+  85-1-every-setting-travels: review
+  85-2-two-drives-on-one-remote-stay-two: review
+  85-3-the-device-state-file: review
+  85-4-this-device-restores-itself: review
+  85-5-drives-use-the-forge-sign-in: review
+  85-6-matrix-signs-in-through-the-account: review
+  85-7-a-daily-pull-while-keeper-runs: review
+  # DW-306…DW-318 are opened by this plan; DW-302 closes here (AD-327). Notes are added to DW-294 and DW-295.
+
+  # Epic 84: the owner's question on the account build — "is all the settings will be reflected in the file on the sync?": pull them if the file exists, else take them from another of the person's devices, else create them from the template. Owner answered 2026-09-24: synced and editable (new files beside the pins; keeper.toml stays the lock), carry everything (drives, bot providers, Matrix accounts, the preference keys), and a new device's machine-local settings come from the latest device of the same class.
+  # Stack rungs: epic84-plan (docs + ledgers), then epic84-core (84.1–84.4 and 84.5's registry observer: settings_sync, manifest, offers VMs, layout::is_rewritable and plan_rename, Shape::to_toml, config_repo Write.replace + last_change_secs, bindings, the OrgAccountVm fixture ripple, and the one-line shell hunks the new fields force), then epic84-surface (84.5's shell sync/apply/command, 84.6's offers UI, mock-shell, docs/account.md). Shell crate by inspection; CI macOS is the gate.
+  # Contract amendments A1 (an AbsolutePath value applies only where its directory exists), A2' (superseding A2: a value that cannot be applied here is not applied, and both bases record the local value, so it is never dirty) and A3 (a rename moves settings.<device>.toml and keeps the device base) are in the epic's text.
+  # A two-device check on hesperia (a change travels both ways, a pin still wins, a new desktop seeds from the latest desktop, an offline change pushes later, no secret in the forge) is owed, as is 84.6's real-browser proof.
+  epic-84: in-progress
+  84-1-your-settings-are-two-files-merged-key-by-key: review
+  84-2-a-drive-or-a-bot-travels-by-name-not-by-number: review
+  84-3-a-new-device-starts-from-your-latest-one: review
+  84-4-drives-bots-and-matrix-accounts-travel-as-offers: review
+  84-5-a-change-here-reaches-the-repository-by-itself: review
+  84-6-from-your-account: review
+  # DW-300…DW-305 are opened by this plan; none closes here.
+
+  # Epic 83: the owner's two asks on the epic-82 build — read the setup QR code with the camera on desktop, and let the sidebar's Add account add a Matrix account or set up / change the keeper account. Grounded with three measurements on hesperia (WKWebView camera exposure, zxing-wasm vs jsqr on the owner's real 1447-char code) before planning.
+  # Stack rungs: epic83-plan (docs), then epic83-core (83.3's keeper-core rule + AccountSetupVm.replaces + binding and fixture ripple), then epic83-surface (83.1 menu + dialog, 83.2 scanner, 83.3 sheet sentence and shell call site, Info.plist, docs/account.md).
+  epic-83: in-progress
+  83-1-add-account-offers-a-matrix-or-a-keeper-account: review
+  83-2-a-camera-reads-the-setup-code: review
+  83-3-a-change-says-which-account-it-replaces: review
+  # DW-298…DW-299 are opened by this plan; none closes here.
+
+  # Epic 82: an optional account (OIDC sign-in whose token is a general credential) and a per-person config repository synced to every device, bootstrapped from one input (setup link / QR / paste). Owner approved the model 2026-09-23 with one amendment: the account's tiers sit above ~/.keeper and below the main folder.
+  # Stack rungs: epic82-plan (docs), then epic82-core (82.1–82.4: descriptor, OIDC client, repository layout, account layer tiers in keeper-core; the config-repository transport in keeper-sync; generated bindings), then epic82-shell-surface (82.5–82.7: shell IPC, web-auth port, deep links, Settings › Account, setup and share sheets, drive and bot credential choice, durable docs). The tip passed the full macOS gate (scripts/check-macos.sh on hesperia) and the Linux gate; each rung passed the Linux gate alone. The iOS compile is CI's job (hesperia's Xcode links swift-rs for macOS).
+  # Review wave: three lanes (security audit, repository + layers, frontend UX) -> binding fix-wave rulings, every fix with a regression test (core fixes mutation-proved). Settings › Account (signed out, setup sheet, signed in, share QR, blocked, offline) proved in Chrome against the dev harness.
+  # Task acceptance 2 (fresh macOS + iOS installs, a 1Password passkey, both repository auth modes against a real provider) is owed on hesperia and an iPhone.
+  # Contract amendments A1 (module org_account, TS OrgAccountVm) and A2 (egress, Forget this account, the drive's credential spelling) are in the epic's text.
+  epic-82: in-progress
+  82-1-a-setup-link-names-the-account: review
+  82-2-keeper-signs-you-in-itself: review
+  82-3-your-directory-in-the-config-repository: review
+  82-4-the-accounts-files-are-layers: review
+  82-5-the-shell-carries-the-sign-in: review
+  82-6-settings-account-and-one-setup-sheet: review
+  82-7-the-account-opens-drives-and-bots: review
+  # DW-290…DW-297 are opened by this plan; none closes here.
+
+  # Epic 81: the owner's five notes on 0.8.32 — the caret that jumps on save, space definitions as service files, the empty new note that leaves, a scope of several spaces (one or more per drive, a union), history that takes its space with it — triaged, then two items clarified with the owner, before planning.
+  # Stack rungs: epic81-plan (docs), then epic81-fixes (81.1 cursor, 81.2 service files + spaces revision, 81.3 empty note), then epic81-spaces (81.4 multi-space, 81.5 history follows scope). Each rung passed the full macOS gate (scripts/check-macos.sh on hesperia: fmt, clippy -D warnings, workspace tests, bindings) and the Linux frontend gate alone before publication.
+  # Review wave: three bmad-review lanes (shell-as-compiler, core, frontend) -> amendments A1-A11 in the epic's Review-wave amendments; the tip equals the gated tree.
+  epic-81: in-progress
+  81-1-the-caret-stays-where-you-type: review
+  81-2-space-definitions-are-service-files: review
+  81-3-an-untouched-new-note-leaves: review
+  81-4-a-scope-is-a-selection-of-spaces: review
+  81-5-history-takes-its-space-with-it: review
+  # DW-283…DW-289 are opened by this plan; DW-287 closes with 81.3 (review wave A6).
+
+  # Epic 80: the tasks half of the 0.8.31 field report — the ledger a chosen drive never got, a tasks drive flagged like a notes drive, a copy row that names its drives, a name over the id, a form that hides what its mode ignores, Finder for both paths.
+  # Stack rungs: epic80-tasks-core (80.1 engine/writer/VMs/daemon, 80.2 request/VM/role, 80.3 path facts) then epic80-tasks-surface (80.1 Settings, 80.2 form row + Files icon, 80.3 row/detail/hint primitive, 80.4, 80.5, 80.6).
+  # Stack publication is reserved for the coordinator by this checkout's rules.
+  epic-80: backlog
+  80-1-choosing-the-drive-is-the-whole-act: backlog
+  80-2-a-tasks-drive-is-marked-like-a-notes-drive: backlog
+  80-3-a-task-says-what-it-acts-on: backlog
+  80-4-a-task-gets-a-name: backlog
+  80-5-a-form-shows-only-what-its-mode-uses: backlog
+  80-6-every-path-is-one-click-from-finder: backlog
+  # DW-258 closes with 80-2; the coordinator marks it so.
+
+  # Epic 79: the notes half of the owner's field report on 0.8.31 — chips, the one-line bar, switches, the multi-drive rail, rail verbs, hover hints, row tags, the spaces folder, the history caret, new-note-from-space — triaged before planning.
+  # Stack rungs: epic79-notes-core (79.5 composition half, 79.6's one rail.rs line, 79.9) then epic79-notes-surface (79.1, 79.2, 79.3, 79.4, 79.5 rendering half, 79.6, 79.7, 79.8, 79.10, 79.11); epic 80's rungs land below both.
+  epic-79: backlog
+  79-1-the-chips-sign-is-the-control: backlog
+  79-2-one-line-one-row-of-controls: backlog
+  79-3-include-and-exclude-are-drawn: backlog
+  79-4-switches-not-checkboxes: backlog
+  79-5-the-rail-follows-the-drives: backlog
+  79-6-the-rail-says-less-and-shows-more: backlog
+  79-7-a-truncated-string-has-one-hover-contract: backlog
+  79-8-a-tag-in-a-row-proposes: backlog
+  79-9-the-spaces-folder-is-a-setting: backlog
+  79-10-the-history-has-a-visible-handle: backlog
+  79-11-new-note-from-a-search-keeps-its-space: backlog
+  # Stack (bottom → top), merged 2026-09-20 into main as 92d4375:
+  #   #375 epic7778/plan (docs only) → #376 epic77/notes (keeper-core + shell + React, epic 77)
+  #   → #377 epic78/tasks (keeper-sync + shell + daemon + React, epic 78).
+  # Every rung was gated alone before publication, and CI was green per rung on macOS (Rust,
+  # Frontend, iOS compile check, recording sidecar, licence firewall, Tauri build). The shell
+  # crate in both feature rungs was written by inspection on Linux; CI's macOS job is what
+  # proved it. No spec-*.md files were cut for these two epics — the epic documents carry the
+  # acceptance criteria — so there are no final_revision stamps to land.
+  # Epic 78: the copy-task half of the 2026-09-20 field report (items 24–33) — the wall-clock mark, two named options, a log that lists what changed, a run you can open, a settings section, daemon parity.
+  # Stack publication is reserved for the coordinator by this checkout's rules.
+  epic-78: done
+  78-1-a-run-that-marks-nothing-does-not-hide-the-next-one: done
+  78-2-deletion-and-restoration-are-options-with-names: done
+  78-3-the-log-lists-what-changed: done
+  78-4-a-run-is-a-list-you-can-open: done
+  78-5-settings-says-where-the-ledger-lives: done
+  78-6-the-daemon-offers-every-option-the-app-does: done
+  # 74-6 is superseded by 78-4; the coordinator marks it so and closes DW-259 with it.
+
+  # Epic 77: the owner's field report on 0.8.30, items 1–23 — spaces rail, search bar, note rows, transient surfaces, editor navigation — triaged before planning.
+  # Stack rungs: epic77-core (77.2, 77.3 core half, 77.4, 77.5 core half) then epic77-surface (77.1, 77.3 surface half, 77.5 row, 77.6, 77.7, 77.8).
+  epic-77: done
+  77-1-a-saved-search-becomes-a-space-you-can-see: done
+  77-2-a-space-remembers-its-query-its-pin-and-its-lifetime: done
+  77-3-the-rail-is-a-tree-you-can-right-click: done
+  77-4-the-query-says-how-to-sort-where-to-look-and-whether-to-include-private: done
+  77-5-a-row-says-something-the-title-does-not: done
+  77-6-one-box-icons-above-chips-inside-a-suggestion-under-the-caret: done
+  77-7-transient-surfaces-wear-the-apps-colours-and-name-their-row: done
+  77-8-navigation-leads-the-editor-and-carries-its-own-history: done
+  # Epic 76: the owner's four-paragraph note on note-list search — words, marks, meaning, service files, icons — triaged before planning.
+  # Stack publication is reserved for the coordinator by this checkout's rules.
+  # Stack (bottom → top): #371 epic76/plan (docs only) → #372 epic76/search-index (keeper-core + shell wire, the rung the
+  # macOS CI job actually compiles) → #373 epic76/search-surface (React). #372 is what unblocks the rest; the shell crate
+  # in it was written by inspection on Linux. final_revision stamps land in a chore(bmad) PR after the merge.
+  # Merged 2026-09-20 (#371, #372, #373 all in main); the stack landed and the surface has been
+  # in the owner's hands since 0.8.30 — its field report is what epics 77 and 78 answer.
+  epic-76: done
+  76-1-a-search-index-beside-the-model: done
+  76-2-a-list-that-ranks-and-marks-what-matched: done
+  76-3-the-open-note-marks-the-same-words: done
+  76-4-service-files-hidden-by-default: done
+  76-5-a-bar-that-speaks-in-icons: done
+  76-6-meaning-from-the-model-you-already-have: done
+  # Epic 75: the owner's four notes on the quick-capture floating window.
+  # Stack publication is reserved for the coordinator by this checkout's rules.
+  epic-75: done
+  75-1-a-lock-freezes-the-size-you-chose: done
+  75-2-the-lock-is-off-when-it-opens: done
+  75-3-one-header-row: done
+  # Epic 74: the owner's five notes on the Tasks surface, triaged before planning.
+  # Stack publication is reserved for the coordinator by this checkout's rules.
+  epic-74: in-progress
+  74-1-the-add-form-fits-one-screen: review
+  74-2-the-copy-date-window-is-gone: review
+  74-3-a-folder-in-the-drive-holds-the-ledger: review
+  74-4-every-run-leaves-a-mark: review
+  74-5-a-run-says-why-it-ran: review
+  74-6-runs-are-a-list-you-can-open: backlog
+# Epic 73: the field investigation of 2026-09-17 plus the first full triage of
+  # the deferred-work ledger (274 open entries verified against the tree).
+  # Stack publication is reserved for the coordinator by this checkout's rules.
+  epic-73: in-progress
+  73-1-an-excluded-path-is-not-counted: review
+  73-2-a-fast-forward-that-cannot-start-says-so: review
+  73-3-nothing-is-published-without-its-bytes: backlog
+  73-4-routing-settings-can-change-after-a-folder-exists: backlog
+  73-5-the-ledger-says-what-is-true: review
+  73-6-a-recording-this-machine-does-not-hold: review
+  # Epic 72: the owner's 0.8.29 field report, triaged claim-by-claim before planning.
+  # Stack publication is reserved for the coordinator by this checkout's rules.
+  epic-72: done
+  72-1-the-rail-opens-on-everything-and-leads-with-the-newest: done
+  72-2-a-hint-you-can-read-on-every-row-and-every-icon: done
+  72-3-the-tasks-header-has-a-budget: done
+  72-4-the-recording-pane-fills-the-pane: done
+  72-5-back-and-forward-through-the-notes-you-followed: done
+  72-6-the-clock-work-every-folder-has-is-listed: done
+  72-7-the-task-row-carries-every-kind: done
+  72-8-the-bot-a-task-runs-on-the-host-that-can-run-it: done
+  72-9-a-form-that-creates-every-kind: done
+  # Epic 71: optional content-free observability; no new hosted server.
+  # Stack publication is reserved for the coordinator by this checkout's rules.
+  epic-71: in-progress
+  71-1-consent-and-destination-honesty: review
+  71-2-bounded-diagnostics-and-traces: review
+  71-3-product-statistics-errors-and-performance: review
+  71-4-maintainer-remote-configuration: review
+  71-5-restricted-usability-studies: review
+  71-6-posthog-project-tooling: review
+  71-7-marketing-and-future-server-contracts: review
+  71-8-ci-security-and-platform-evidence: in-progress
+  epic-71-retrospective: optional
+  epic-1: backlog
+  1-1-cargo-workspace-split-and-typed-ipc-foundation: done
+  1-2-app-shell-three-pane-frame-and-keeper-theme: done
+  1-3-password-login-with-sliding-sync-verification: done
+  1-4-sliding-sync-room-list: done
+  1-5-timeline-view-receive-text: done
+  1-6-send-text-with-local-echo-and-visible-send-states: done
+  1-7-offline-resilience-queued-sends-and-reconnect-convergence: done
+  1-8-session-restore-and-sign-out: done
+  epic-1-retrospective: optional
+  epic-2: backlog
+  2-1-account-manager-unlimited-concurrent-accounts: done
+  2-2-oidc-login-mas-msc3861: done
+  2-3-beeper-email-code-login: done
+  2-4-beeper-coverage-disclosure: done
+  2-5-account-switcher-and-per-account-state: done
+  2-6-at-rest-encryption-first-run-choice: done
+  epic-2-retrospective: optional
+  epic-3: backlog
+  3-1-encrypted-rooms-decrypt-encrypt-and-honest-utd-states: done
+  3-2-device-verification-emoji-sas-and-qr: done
+  3-3-key-backup-enable-and-restore: done
+  3-4-replies-and-edits: done
+  3-5-reactions: done
+  3-6-receive-media-thumbnails-protocol-streaming-preview: done
+  3-7-send-media-and-files: done
+  3-8-delete-for-everyone-redaction: done
+  3-9-receipts-typing-and-history-pagination: done
+  epic-3-retrospective: optional
+  epic-4: backlog
+  4-1-unread-management: done
+  4-2-archive-view-with-auto-return: done
+  4-3-pins: done
+  4-4-favorites: done
+  4-5-spaces-as-room-group-views: done
+  4-6-network-account-attribution-and-network-filter: done
+  epic-4-retrospective: optional
+  epic-5: in-progress
+  5-1-archive-ingestion-pipeline: done
+  5-2-durability-against-remote-rewrites-edit-history: done
+  5-3-offline-full-text-search-engine: done
+  5-4-search-ui-global-and-in-chat: done
+  5-5-export-to-json-and-markdown: done
+  5-6-archive-first-pagination: done
+  5-7-archive-survives-sign-out-and-deletes-only-on-command: done
+  epic-5-retrospective: optional
+  epic-6: backlog
+  6-1-bridges-surface-with-data-driven-risk-tiers: done
+  6-2-bridge-discovery: done
+  6-3-native-bridge-login-via-provisioning-api: done
+  6-4-bridge-bot-fallback-driver: done
+  6-5-bridge-session-health-and-re-login-prompts: done
+  6-6-start-new-chats-via-bridge: done
+  6-7-bbctl-integration-for-beeper-self-hosted-bridges: done
+  6-8-first-run-wizard: done
+  epic-6-retrospective: optional
+  epic-7: backlog
+  7-1-persistent-per-chat-drafts: done
+  7-2-cross-device-draft-mirroring-with-local-wins-conflicts: done
+  7-3-approval-pane: done
+  7-4-explicit-approval-invariant-enforced-and-tested: done
+  epic-7-retrospective: optional
+  epic-8: backlog
+  8-1-incognito-read-receipts-with-scoped-policy: done
+  8-2-typing-presence-suppression-coupling-caveats-and-manual-release: done
+  8-3-undo-send-window: done
+  8-4-post-dispatch-delete-for-everyone: done
+  epic-8-retrospective: optional
+  epic-9: backlog
+  9-1-command-palette: done
+  9-2-keyboard-navigation-and-quick-switcher: done
+  9-3-cheat-sheet-and-native-menu-bar-from-the-action-registry: done
+  9-4-global-hotkey: done
+  epic-9-retrospective: optional
+  epic-10: backlog
+  10-1-native-notifications-from-the-sync-loop: done
+  10-2-mutes-mention-only-and-do-not-disturb: done
+  10-3-background-operation-and-honest-quit: done
+  10-4-click-through-and-bridge-health-alerts: done
+  epic-10-retrospective: optional
+  epic-11: backlog
+  11-1-signed-notarized-release-pipeline: done
+  11-2-signed-auto-updates-and-egress-honesty: done
+  11-3-performance-and-reliability-release-gates: done
+  epic-11-retrospective: optional
+  epic-12: backlog
+  12-1-ios-project-init-and-repo-integration: done
+  12-2-desktop-mobile-compile-seam-and-capability-handshake: done
+  12-3-ios-platform-port-keychain-spike-and-data-directory: done
+  12-4-media-protocol-on-wkurlschemehandler-with-capped-buffers: done
+  12-5-ios-compile-check-in-ci: done
+  12-6-on-device-walking-skeleton-validation-sm-7-gate: optional
+  epic-12-retrospective: optional
+  epic-13: backlog
+  13-1-phone-layout-tier-and-navigation-stack: done
+  13-2-phone-header-push-pop-transitions-and-edge-swipe-back: done
+  13-3-leading-drawer-with-status-cluster: done
+  13-4-merged-full-screen-search-surface: done
+  13-5-safe-areas-and-the-keyboard-avoiding-composer: done
+  13-6-touch-idioms-long-press-row-swipes-pull-to-refresh: done
+  13-7-capability-gated-surfaces-and-on-this-iphone-disclosure: done
+  epic-13-retrospective: optional
+  epic-14: backlog
+  14-1-lifecycle-pause-resume-through-one-rust-entry: done
+  14-2-honest-no-background-sync-disclosure: done
+  14-3-foreground-notifications-and-the-all-accounts-badge: done
+  14-4-resume-integrity-blank-webview-guard-and-stale-resume-pill: done
+  14-5-memory-hygiene-under-jetsam: done
+  14-6-flaky-network-resilience: done
+  14-7-backup-exclusion-and-file-protection: done
+  epic-14-retrospective: optional
+  epic-15: backlog
+  15-1-app-icons-and-launch-assets: done
+  15-2-docs-ios-md-free-signing-walkthrough: done
+  15-3-shareable-ipa-build-path-unsigned-export-for-re-signing: done
+  15-4-required-ios-ci-gate-and-release-hygiene: done
+  15-5-paid-program-decision-gate-recorded: done
+  15-6-final-device-install-and-phase-acceptance: optional
+  epic-15-retrospective: optional
+  epic-16: backlog
+  16-1-keeper-rec-swiftpm-scaffold-codesign-and-externalbin-wiring: done
+  16-2-recording-core-module-and-recorder-port: done
+  16-3-recording-capability-flag-and-gated-recording-surface: done
+  16-4-ndjson-rpc-handshake-getcapabilities-and-listsources: done
+  16-5-screen-recording-permission-pre-flight: done
+  16-6-full-screen-system-audio-capture-to-a-single-fmp4: done
+  epic-16-retrospective: optional
+  epic-17: backlog
+  17-1-dual-writer-gapless-size-based-rotation-in-keeper-rec: done
+  17-2-session-folder-manifest-json-and-segment-ledger: done
+  17-3-startup-recovery-of-orphaned-segments: done
+  17-4-automated-gapless-concat-test-nfr-22: done
+  17-5-segment-size-and-duration-cap-settings: done
+  epic-17-retrospective: optional
+  epic-18: in-progress
+  18-1-tray-recording-state-elapsed-segment-size-stop-open-folder: done
+  18-2-forced-tray-presence-and-honest-quit-while-recording: done
+  18-3-in-app-active-recording-banner-and-segment-meter: done
+  18-4-loud-failure-triad-tray-error-notification-banner: done
+  18-5-disk-space-guard-warn-and-graceful-stop-and-finalize: done
+  epic-18-retrospective: optional
+  epic-19: in-progress
+  19-1-application-window-picker-scshareablecontent-live-list: done
+  19-2-system-audio-toggle-and-per-app-audio-scoping: done
+  19-3-microphone-picker-and-separate-track: done
+  19-4-microphone-hot-unplug-resilience: done
+  19-5-destination-folder-chooser-and-fps-advanced-control: done
+  epic-19-retrospective: optional
+  epic-20: backlog
+  20-1-optional-webcam-as-a-separate-synchronized-file: done
+  20-2-microphone-and-camera-tcc-pre-flight-rows: done
+  20-3-completion-reveal-in-finder-and-startup-recovery-notice: done
+  20-4-palette-actions-global-hotkey-capability-gating-and-zero-egress-audit: done
+  20-5-reliability-envelope-4-h-soak-and-cpu-memory-verification: done
+  20-6-sm-9-sm-10-phase-acceptance-docs-recording-md-and-retrospective-inputs: done
+  epic-20-retrospective: optional
+  21-1-codec-choice-h264-hevc-hardware-accelerated: done
+  21-2-resolution-scaling-100-75-50: done
+  21-3-audio-only-recording-no-video-track: done
+  21-4-template-white-tray-icons-native-menu-bar-look: done
+  21-5-session-naming-and-metadata-title-participants-notes-times: done
+  22-1-quarter-scale-and-live-resolution-hint: done
+  22-2-flicker-free-source-refresh-indicator: done
+  22-3-session-tags-and-custom-metadata-fields: done
+  22-4-microphone-track-in-the-webcam-file: done
+  22-5-debug-mode-event-and-error-logs-on-disk: done
+  22-6-file-based-config-overrides: done
+  # Field report 2026-08-04: recording without headphones puts the far end on the
+  # mic track a second time, delayed — audible as reverb. Epic 22 is the home for
+  # user-requested recording follow-ups, so the AEC fix is 22-7 rather than a new
+  # epic. Requirement + the measurement that must justify it: epics.md, Story 22.7.
+  # Measured on hesperia 2026-08-04 through the app: the far end drops ~24 dB out
+  # of the mic track, so Apple's voice-processing unit does cancel another
+  # process's playback — the premise held. The owner then recorded five sessions
+  # of their own on 2026-08-05 and decided the switch ships OFF: the cancellation
+  # is real but it costs a mono track and non-defeatable voice-band noise
+  # suppression, and headphones remove the reverb without any processing. Opt-in,
+  # documented, with the numbers in the spec.
+  22-7-the-microphone-stops-recording-the-speakers: done
+
+  # Phase 4 — Folder Sync (Epics 23–31, added 2026-07-25)
+  epic-23: done
+  23-1-keeper-sync-crate-workspace-wiring-and-license-firewall: done
+  23-2-syncplatform-port-and-syncerror-taxonomy: done
+  23-3-sync-db-profiles-work-journal-and-file-state-cache: done
+  23-4-device-identity-and-provenance-trailer-composer: done
+  23-5-git-binary-probe-and-capabilities-sync-flag: done
+  23-6-structured-logging-and-the-xdg-log-path-branch: done
+  23-7-egress-disclosure-for-git-remotes: done
+  epic-23-retrospective: optional
+  epic-24: done
+  24-1-repository-lifecycle-open-and-clone-with-mandatory-overrides: done
+  24-2-credentials-through-the-port-not-a-subprocess: done
+  24-3-fetch-shallow-progress-reporting-interruptible: done
+  24-4-working-tree-to-index-to-commit: done
+  24-5-the-git-cli-shim-push-worktree-sparse-gc: done
+  24-6-applying-remote-changes-fast-forward-checkout: done
+  24-7-divergence-without-prompts-conflict-copies: done
+  epic-24-retrospective: optional
+  epic-25: done
+  25-1-lfs-pointer-and-content-addressed-store: done
+  25-2-endpoint-derivation-and-the-batch-api-client: done
+  25-3-the-basic-transfer-adapter-resumable-down-verified-both-ways: done
+  25-4-in-process-gitattributes-filtering-and-automatic-tracking: done
+  25-5-path-filtered-lfs-fetch: done
+  25-6-end-to-end-verification-and-the-verify-operation: done
+  epic-25-retrospective: optional
+  epic-26: done
+  26-1-tier-0-name-and-shape-exclusion: done
+  26-2-the-watcher-events-debounce-rescan-and-self-echo-suppression: done
+  26-3-tier-2-the-quiescence-gate: done
+  26-4-tier-3-the-linux-open-writer-veto: done
+  26-5-tier-4-verify-on-read-and-the-sf-dataless-guard: done
+  26-6-the-scheduler-journal-supervisor-backoff-and-offline: done
+  epic-26-retrospective: optional
+  epic-27: done
+  27-1-concurrent-multi-profile-supervision: done
+  27-2-sparse-profiles-subpath-selection: done
+  27-3-removable-volume-identity: done
+  27-4-absence-semantics-pause-never-delete-resume: done
+  27-5-profile-import-export-and-config-json-overrides: done
+  epic-27-retrospective: optional
+  epic-28: done
+  28-1-provenance-on-every-change: done
+  28-2-worktree-lanes-create-list-prune: done
+  28-3-one-way-lanes-push-only-never-force: done
+  28-4-pull-request-handoff-to-a-human: done
+  epic-28-retrospective: optional
+  epic-29: done
+  29-1-sync-view-models-commands-and-progress-streaming: done
+  29-2-tray-sync-glyphs-and-one-composed-tray-decision: done
+  29-3-tray-status-line-and-menu-actions: done
+  29-4-settings-sync-profiles-add-and-edit: done
+  29-5-in-app-progress-and-the-warning-banner: done
+  29-6-notifications-exactly-once-on-onset: done
+  epic-29-retrospective: optional
+  epic-30: done
+  30-1-the-bin-crate-and-its-syncplatform: done
+  30-2-toml-configuration-to-syncprofile: done
+  30-3-core-subcommands: done
+  30-4-verify-doctor-logs-and-headless-secrets: done
+  30-5-systemd-unit-graceful-shutdown-and-packaging: done
+  epic-30-retrospective: optional
+  epic-31: in-progress
+  31-1-scale-envelope-100000-files: done
+  31-2-durability-matrix-kill9-unplug-network-loss: done
+  31-3-large-blob-memory-ceiling: done
+  31-4-live-forgejo-integration: in-progress
+  31-5-cross-host-field-test: done
+  31-6-docs-sync-md-and-phase-acceptance: done
+  epic-31-retrospective: optional
+  epic-34: done
+  34-1-tray-glyph-stops-repainting-itself: done
+  34-2-one-titlebar-inset-and-a-drawer-that-scrolls: done
+  34-3-window-stays-draggable-on-the-recording-tab: done
+  34-4-access-token-can-be-revealed: done
+  34-5-machine-name-commit-subject-and-hidden-knobs: done
+  34-6-activity-says-what-changed-and-how-big: done
+  34-7-discard-an-add-remove-a-folder-clear-the-secret: done
+  34-8-progress-you-can-watch: done
+  34-9-files-sync-when-they-land: done
+  34-10-sync-now-proves-it-ran: done
+  # 34-11..34-13 have specs on disk and shipped in 2dcd018/92437ee/1be95be but
+  # were never added here, so sprint-status has been under-reporting the epic.
+  34-11-a-kill-during-a-ref-update-must-not-strand-a-folder: done
+  34-12-the-access-token-arrives-in-the-field: done
+  34-13-the-index-can-recognise-its-own-lfs-pointers: done
+  # 34-14..34-19 have specs (DW-123, closed 2026-07-29) and are now through
+  # code-review: an adversarial pass over the six (four review layers — two
+  # blind hunters, an edge-case hunter and an acceptance auditor — plus a docs
+  # and ledger audit) returned 41 acceptance criteria checked and a verdict of
+  # `incorrect`, naming four blocking durability holes. All four are fixed in
+  # 62d7cbd, released in v0.6.4, and the narrower findings are either fixed
+  # there or filed as DW-124..DW-129. So these six are `done`.
+  #
+  # 34-1..34-13 stay `review` deliberately: they shipped in 0.6.2/0.6.3 without
+  # a code-review pass, and `review` is what that state means here. Epic-34
+  # therefore stays `in-progress` — reviewing them is the next step for it.
+  34-14-find-a-git-that-works: done
+  34-15-a-pointer-is-never-published-ahead-of-its-object: done
+  34-16-activity-says-how-far-each-file-got: done
+  34-17-lfs-over-an-ssh-remote: done
+  34-18-lfs-over-a-filesystem-remote: done
+  34-19-the-app-binary-can-be-the-lfs-filter: done
+  epic-34-retrospective: optional
+
+  # Phase 6 — Recording x Sync (Epics 40-42, added 2026-08-05). Owner ask of
+  # 2026-08-05: a configurable recording folder NAME (not only the root), date-first
+  # and nested by year; recordings bound to a sync profile and a subfolder; a closed
+  # segment synced without waiting on the quiescence gate; and the recordings archive
+  # with notes and tags. Spine: product-inputs-recording-sync-2026-08-05.md.
+  # Epics 35-39 (Notes, Phase 5) are tracked in their own planning artifacts and are
+  # deliberately not restated here.
+  epic-40: done
+  40-1-the-path-template-rendered-purely: done
+  40-2-the-template-is-a-setting-and-the-preview-is-the-manual: done
+  40-3-recording-start-uses-it-and-the-session-gets-an-identity: done
+  40-4-retitle-moves-the-folder-not-the-identity: done
+  epic-40-retrospective: optional
+  epic-41: in-progress
+  41-1-a-profile-can-say-it-holds-recordings: review
+  41-2-choosing-where-recordings-live-once: review
+  41-3-partial-while-writing-final-on-close: review
+  41-4-the-gate-learns-the-word-finished: review
+  41-5-committed-at-close-pushed-on-policy: review
+  41-6-durability-you-can-read: review
+  # Added 2026-08-08 from a field report on the owner's own machine. Story 41.1
+  # built `RecordingsConfig` and 41.2 built the destination picker, but nothing
+  # in the app could ever write the flag they both depend on: the notes vault
+  # got its switch and recordings did not, so every profile stays
+  # `recordings: null` and the picker never appears. The reporter's two profiles
+  # are also both on a pendrive, which `DestinationProfileRow` could not see —
+  # so a chosen profile on a detached drive was indistinguishable from one on an
+  # internal disk.
+  41-7-recording-into-a-synced-folder-you-can-choose: review
+  epic-41-retrospective: optional
+  epic-42: in-progress
+  # 42.1 went through an adversarial pass (an acceptance auditor against all 11
+  # I/O-matrix rows and the 4 ACs, plus a defect hunter) before it was committed.
+  # Verdict on the first pass was `incorrect`: two panics reachable from any
+  # on-disk manifest in the hand-rolled RFC 3339 parser, `rebuild_from_disk` with
+  # no production caller at all, matrix row 11 (a retitle repointing the row)
+  # unimplemented, and a rebuild that nulled the three columns no manifest
+  # carries. All are fixed here, and the macOS gate — the only one that compiles
+  # the shell crate — is green.
+  42-1-a-session-is-a-row: review
+  42-2-searchable-sessions: review
+  42-3-the-recordings-browser: review
+  42-4-the-note-stub-at-the-only-moment-it-will-be-written: review
+  42-5-one-tag-vocabulary: review
+  # Added 2026-08-08 from a field report on the owner's own machine. 42.4's stub
+  # named the session FOLDER and nothing inside it, and neither the folder nor a
+  # file in it could be acted on from the note - so the one artifact written at
+  # the only moment anyone documents a recording could not take you to the
+  # recording. Files are listed in the same root-relative frame as `recording:`;
+  # the actions resolve BY SESSION ID through 42.1's index, because a Story 40.4
+  # retitle moves the folder after the note is written and the index row follows
+  # the session while the note does not.
+  42-6-a-note-knows-where-its-files-are: review
+  epic-42-retrospective: optional
+
+  # Epic 43, opened 2026-08-09 from a field report after epics 41/42 merged and
+  # the owner used the result. Eight items, and seven of them are one sentence
+  # from different seats: keeper knows where a file is and still will not show
+  # it. The eighth is a plain editor bug. See
+  # planning-artifacts/epic-43-a-note-can-show-you-the-file.md for the positions
+  # taken, chiefly AD-73 (one attachment vocabulary, not three widgets) and
+  # AD-75 (the files tab is a reader and stays one).
+  epic-43: in-progress
+  43-1-tab-belongs-to-the-editor: review
+  43-2-a-recording-note-says-it-is-one: review
+  43-3-include-exclude-off: review
+  43-4-spaces-you-can-edit: review
+  43-5-one-attachment-vocabulary: review
+  43-6-two-videos-one-transport: review
+  43-7-the-attachment-panel: review
+  43-8-the-files-tab: review
+  # Found while proving 43.1 — the `/` menu shipped in 37.6 has never opened for
+  # anybody: `slashMenuSource` reported a match span that included the leading
+  # slash, so the fuzzy matcher rejected every command label. Separate story so
+  # it reverts on its own rather than riding inside a Tab fix.
+  43-9-the-slash-menu-can-open: review
+  epic-43-retrospective: optional
+
+  # Epic 44, opened 2026-08-09 from a second field report after epic 43 was
+  # installed and used. Twenty-two items that are four sentences: the rail lies
+  # about its own vocabulary (four hard-coded rows beside a weaker Spaces, and
+  # one of them - Today - has never worked); a note can be typed but not
+  # authored (no New Note, no template, no formatting menu, no table); every
+  # list is a fixed-width guess with no counts and no virtualisation; and 43.6's
+  # two-video case is not finished. See
+  # planning-artifacts/epic-44-the-vocabulary-is-the-space.md, chiefly AD-79
+  # (the fixed rows BECOME spaces), AD-80 (Today is deleted, not fixed), AD-81
+  # (order is the note's, sort is the space's) and AD-82 (a template is a note
+  # and its tag is the marker that leaves).
+  epic-44: in-progress
+  44-1-two-videos-properly: review
+  44-2-the-stub-embeds-its-own-videos: review
+  44-3-default-spaces-replace-the-fixed-rail: review
+  44-4-a-space-has-an-icon-an-order-and-a-sort: review
+  44-5-a-note-has-an-order-you-can-see: review
+  44-6-new-note: review
+  44-7-templates: review
+  44-8-update-notes-from-their-template: review
+  44-9-a-formatting-menu: review
+  44-10-lists-that-render-what-you-can-see: review
+  44-11-counts: review
+  44-12-columns-you-can-size-content-you-can-read: review
+  44-13-tag-entry-that-completes: review
+  44-14-recording-notes-are-editable-notes: review
+  44-15-a-gallery-in-a-note: review
+  44-16-csv-as-a-table-you-can-edit: review
+  44-17-sync-status-in-files: review
+  epic-44-retrospective: optional
+
+  # Epic 45, opened 2026-08-10 from a third field report after epics 43/44 were
+  # installed and used. Thirty-nine items, one sentence: keeper shows you the
+  # name of a thing where it should show you the thing.
+  epic-45: in-progress
+  45-1-a-panel-shows-a-target: review
+  45-2-one-viewer-registry: review
+  45-3-the-files-surface-can-write: review
+  45-4-raw-and-rendered: review
+  45-5-a-file-says-what-it-is-and-how-big: review
+  45-6-text-and-code-files-open-and-save: review
+  45-7-media-opens: review
+  45-8-documents-render: review
+  45-9-a-table-you-can-edit: review
+  45-10-the-editors-missing-marks: review
+  45-11-emoji: review
+  45-12-embeds-render-and-edit-in-place: review
+  45-13-attachments-from-anywhere: review
+  45-14-quick-capture-is-the-note-editor: review
+  45-15-quick-capture-is-a-window-you-own: review
+  45-16-quick-capture-knows-its-template-and-its-tag: review
+  45-17-tags-you-can-edit-spaces-and-notes-you-can-delete: review
+  45-18-a-note-knows-its-file-a-file-knows-its-note: review
+  45-19-recording-remembers-the-last-session: review
+  45-20-chrome-that-makes-room: review
+  45-21-export-and-comments-on-a-pdf: review
+  epic-45-retrospective: optional
+  epic-46: in-progress
+  46-1-a-path-with-a-space-is-one-pattern: review
+  46-2-attachments-lists-what-you-attached: review
+  46-3-the-tree-stays-where-you-left-it: review
+  46-4-a-save-does-not-move-the-toolbar: review
+  46-5-delete-a-note-where-you-look-for-it: review
+  46-6-a-settings-value-is-resolved-not-imported: review
+  46-7-the-main-sync-folder-holds-the-shared-settings: review
+  46-8-a-folder-and-a-machine-can-each-say-something: review
+  46-9-every-setting-reaches-the-file: review
+  46-10-the-recording-destination-in-one-place: review
+  46-11-attach-from-a-folder-you-already-sync: review
+  46-12-several-notes-at-once: review
+  46-13-a-file-row-has-a-menu-and-a-panel-can-fold: review
+  46-14-edit-and-delete-outside-the-vault: review
+  46-15-a-capture-window-you-can-resize: review
+  46-16-start-a-recording-from-the-tray: review
+  epic-46-retrospective: optional
+  epic-47: in-progress
+  47-1-repair-the-lines-the-old-writer-broke: review
+  47-2-a-name-keeper-cannot-spell: review
+  47-3-every-rail-section-folds: review
+  47-4-a-name-keeper-claimed-and-labels-that-follow: review
+  47-5-the-small-tail: review
+  epic-47-retrospective: optional
+  epic-48: in-progress
+  48-1-every-column-folds-and-resizes: review
+  48-2-locking-stops-discarding-your-size: review
+  48-3-open-any-note-as-a-capture-window: review
+  48-4-always-on-top-beside-the-lock: review
+  48-5-the-header-stops-hiding-everything: review
+  48-6-a-remembered-folder-is-re-read-once: review
+  epic-48-retrospective: optional
+  # ── EPIC 49, 2026-08-16: the fifth field report, as a four-PR stack ──────────
+  #
+  # Bottom to top, and the order matters because each branch is the next one's
+  # base:
+  #
+  #   #141  feat/49-1-templates-you-can-enter        -> main
+  #   #142  feat/49-2-a-space-you-can-write-into     -> #141
+  #   #143  feat/49-3-spaces-fold-by-default         -> #142
+  #   #144  fix/an-assertion-that-asserted-nothing   -> #143
+  #
+  # The one non-obvious fact: **#141 unblocks the rest**. Nothing above it can
+  # land first, and #144 is not epic-49 work at all — it is two defects the macOS
+  # gate found (a `|| true` assertion that has asserted nothing since epic 47, and
+  # nine `unwrap()`s in 49.1's new shell-crate tests that `-D warnings` refuses).
+  # It sits at the top because that is where the gate ran, not because it depends
+  # on the fold.
+  #
+  # Triage first, and it changed the epic: four read-only scouts checked all eight
+  # claims against the code before the spine was written. Five of the eight were
+  # `unreachable` rather than absent — the capability was built and nothing
+  # rendered it — and ONE was already true: a session space has always held N
+  # notes (`Vec` in the domain, `Vec` on the wire, `files.map` in the UI, a
+  # two-file listing asserted since it shipped). What the owner felt as a cap was
+  # the WRITE path: no space could create into itself, so About/References/Tasks
+  # held exactly what the template wrote, forever. Nothing was built for
+  # multiplicity; the create verb is the fix.
+  #
+  # Every story was reviewed adversarially before its PR. All six passes returned
+  # `incorrect` and the findings were real: a refusal contract that could never
+  # fire (`naming::slug` falls back to `"untitled"`, so `rename(x, "###")` moved a
+  # template into `_template/untitled`), an async mirror with no root stamp
+  # (live Rename buttons addressing the wrong zone), a create offered where its
+  # own result would be invisible, an opener that silently took the file surface
+  # while the vault mirror was still null, and a fold that flashed open before its
+  # cookie was read. 27 findings fixed across the stack, 0 disputed.
+  #
+  # HESPERIA, 2026-08-16 — the gate and the install, both over the stack tip:
+  #
+  #   `bun run check:rust:macos` PASSED — full-workspace `cargo fmt --check`,
+  #   `clippy --workspace --all-targets -D warnings` and `cargo test --workspace`,
+  #   plus the binding-drift check (250 generated files, no drift). It is also
+  #   what found the two defects in #144: the Mac is pinned to an older stable
+  #   (1.96.0) than the dev box (1.97.1), and the older clippy is the one that
+  #   fires `overly_complex_bool_expr`. Green clippy on Linux is not evidence
+  #   about that class of defect.
+  #
+  #   `cargo test -p keeper --lib -- sessions_ipc::tests sessions_exec::tests`
+  #   13 passed — POSITIVE PROOF that the nine new shell-crate tests executed,
+  #   not merely compiled. That distinction is the whole reason this line exists.
+  #
+  #   `bun run install:macos` — signed release build installed to
+  #   /Applications/keeper.app, running as PID 16160. Proven to be THIS build by
+  #   string-probing the Mach-O: `sessions_template_rename`,
+  #   `sessions_template_entries`, `sessions.spaces_folded`,
+  #   `sessions_spaces_folded_get` and both new refusal sentences are all present
+  #   in the installed binary and ABSENT from the retained keeper.app.previous.
+  #   The frontend cannot be probed that way — Tauri embeds it compressed — and a
+  #   version string cannot distinguish two builds of 0.8.8, so the binary
+  #   contrast is the honest evidence.
+  #
+  #   NOT DONE: the on-screen smoke test. `system.menu_bar_presence = 1` on that
+  #   machine, so keeper is tray-resident and reports zero windows; the display
+  #   also kept sleeping and Arc was frontmost, i.e. a person may be at the
+  #   keyboard. Driving their UI to prove a chip renders was not worth the
+  #   intrusion. What is owed is one pass through each spec's "Manual smoke test
+  #   on hesperia" paragraph.
+  epic-49: in-progress
+  49-1-templates-are-a-room-you-can-enter: review
+  49-2-a-space-you-can-write-into: review
+  49-3-spaces-fold-and-the-fold-has-a-default: review
+  epic-49-retrospective: optional
+
+  # ── EPIC 50, 2026-08-16: the owner ran the epic-49 build and reported three ──
+  # things missing. Each was measured on their machine before this epic existed,
+  # and one of them is a verdict on epic 49 itself:
+  #
+  #   1. No create button in a space. Their sessions are FOLDER-shaped; story
+  #      49.2's `shape === "flat"` gate suppresses every one. The gate's reason was
+  #      true (a folder-shaped pool cannot see the session root, where the writer
+  #      writes) and it treated a symptom. The counts they see are 0 because the
+  #      live README carries no frontmatter at all, so no space selects it.
+  #   2. No opening in a notes window. Story 49.2's note arm CANNOT EXECUTE IN ANY
+  #      VALID CONFIGURATION: `notePathForFile` resolves only when the vault
+  #      contains the zone, and `SessionsConfig::validate` refuses that containment
+  #      in either direction with a reason that has teeth (two indexers over one
+  #      tree). The arm, three matrix rows and a race guard were written for a
+  #      state the product forbids. Epic 50 deletes them and corrects 49.2's spec.
+  #      What the owner is actually missing is the editor CHROME — FR-233 has
+  #      promised the format toolbar, slash menu and properties panel since phase
+  #      7 and none of them has ever been on a file target.
+  #   3. No file/folder CRUD inside a template. Absent, no refusal to relax. The
+  #      plan vocabulary has every step but `MoveFile`.
+  #
+  # The lesson worth keeping: 49.2 shipped a branch nobody could reach and six
+  # review layers did not catch it, because every layer read the code and the spec
+  # and neither says what the CONFIG VALIDATOR refuses. A spec's "Block if" clause
+  # that names a configuration must be checked against the validator, not only
+  # against the code that reads it.
+  #
+  # SHIPPED as a four-PR stack on top of epic 49's five, 2026-08-16:
+  #
+  #   #148  feat/50-1-write-where-the-session-keeps-it  -> chore/the-epic-49-ledger
+  #   #149  feat/50-2-a-templates-files-and-folders     -> #148
+  #   #150  feat/50-3-one-editor-host                   -> #149
+  #   #151  feat/50-4-a-files-own-properties            -> #150
+  #
+  # Two review layers again returned `incorrect` on all three of the first
+  # stories, and the findings were worth the pass:
+  #
+  #   P1  50.2's `New folder` created a folder the room could never render — the
+  #       listing emitted files only and the tree invented folders from the
+  #       ancestors of FILE paths, so an empty directory had no row and therefore
+  #       no rename, no delete and no prefill. That is this story's own complaint
+  #       reproduced for the folder half, and the test that missed it asserted
+  #       the wire call and that no panel opened, never that a row appeared.
+  #   50.1 shipped a DATA defect in its first cut: the shape-aware destination
+  #       made the seeded reference title `refs/references`, which is also the
+  #       row label the References space shows.
+  #   50.3's central claim was false — the toolbar was gated on a render-time
+  #       boolean while the mount resolves six dynamic imports later, so every
+  #       press in that window was silently discarded; and the guard its own doc
+  #       said kept the writing tools off a `workspace/` markdown file did not
+  #       exist at all.
+  #
+  # 25 findings fixed across the four stories, 0 disputed. The recurring shape,
+  # now three epics deep: a claim in a comment or a spec that no test owns. Every
+  # one of these was a sentence that was true when it was written and false by
+  # the time it shipped.
+  epic-50: in-progress
+  50-1-a-space-you-can-write-into-wherever-the-session-keeps-it: review
+  50-2-a-templates-files-and-folders: review
+  50-3-one-editor-host-one-set-of-writing-tools: review
+  50-4-a-files-own-properties: review
+  epic-50-retrospective: optional
+
+  # ── EPIC 51, 2026-08-16: fourteen items, and four of them were not what they ──
+  # looked like. Five read-only scouts checked every one against the code before
+  # the spine existed, which changed the epic twice over:
+  #
+  #   ALREADY SHIPPED, UNREACHABLE (2). Tasks drag-and-drop has worked since the
+  #     board was written — the BOARD renders only for a flat session, and his are
+  #     folder-shaped, so he had never seen it. And the "spaces directory" he asked
+  #     for exists at zone level (`_spaces/`, AD-121); what he could not do was put
+  #     markdown in a subdirectory and have anything read it.
+  #   ONE CAPABILITY BEHIND THREE ITEMS. `read_ref_sources` read one level, files
+  #     only. That single fact hid `spaces/`, `log/` AND his root `references.md`.
+  #   PUSHED BACK, NOT BUILT (1). Renaming the flat record `about.md` → `README.md`
+  #     is UNSAFE as asked: `shape()` keys on the presence of `about.md`, so adding
+  #     `README.md` to that predicate flips every folder-shaped session to Flat in
+  #     one rescan — his live, unmigrated data. The safe form deletes a documented
+  #     fallback, promotes `AGENTS.md` to mandatory and needs `migrate` rewritten,
+  #     and it reverses his own earlier instruction ("the navigation file is
+  #     AGENTS.md, and a README beside it would be a second answer"). Two options
+  #     are written into the epic; neither was taken unilaterally.
+  #   DELIBERATE, KEPT (2). A second `about` record would give `shape()` two
+  #     answers, so About still offers no create — it now SAYS so, in Rust's words,
+  #     and offers *Open the record* instead. And `kind_dir(Flat) → root` stays, so
+  #     a `log/` works if the operator makes one and keeper does not file there.
+  #
+  # Shipped as a five-PR stack on top of epic 50's five and epic 49's five:
+  #
+  #   #153  feat/51-1-markdown-found-wherever-it-sits   -> chore/the-epic-50-ledger
+  #   #154  feat/51-2-a-folder-you-can-make             -> #153
+  #   #155  feat/51-5-note-mode                         -> #154
+  #   #156  feat/51-wave-b-spaces-templates-rename-board -> #155  (51.3/51.4/51.6/51.7)
+  #   #157  fix/what-epic-51s-review-found              -> #156
+  #
+  # Two review layers over wave A both returned `incorrect` with four P1s, and the
+  # sharpest one is worth keeping: the wave's own thesis was "one walk, so the row
+  # and the pool cannot disagree" — and `pool::group` was never re-keyed, so the
+  # board row and the detail's Log named different newest sittings. A test hid it
+  # by sorting before asserting. Third epic running, the same shape: a claim in a
+  # comment that no test owns.
+  #
+  # Two finds worth recording beyond their stories: `notesRename` (FR-97) has been
+  # shipped with ZERO call sites since epic 39 — story 51.6 is its first — and the
+  # workspace fence (AD-113) was case-blind in BOTH predicates, so `Workspace/x`
+  # was writable scratch on every Mac keeper ships to.
+  epic-51: in-progress
+  51-1-markdown-is-found-wherever-it-sits: review
+  51-2-a-folder-you-can-make: review
+  51-3-a-space-that-says-how-it-opens: review
+  51-4-a-template-that-defines-spaces: review
+  51-5-note-mode: review
+  51-6-a-row-you-can-right-click: review
+  51-7-about-explains-itself: review
+  51-8-the-record-is-called-readme: blocked
+  epic-51-retrospective: optional
+
+  # -- EPIC 52, 2026-08-17: the sixth field report, fourteen items ----------
+  #
+  # Six read-only scouts measured every claim against main c873fa6 before the
+  # spine was written. Four items turned out to be recorded refusals, and the
+  # owner asked for three of them anyway:
+  #   8  about.md -> README.md  - refused as 51.8, now built by NARROWING
+  #      shape()'s predicate to AGENTS alone plus one journaled migration
+  #   9  Note as the default    - spec-51-5:62 recorded the opposite as a
+  #      non-goal; the owner overrides his own earlier instruction
+  #   7  About's add button     - the single-record rule stays; the refusal
+  #      becomes visible instead of absent
+  #   4  creates land in a space's folder - AD-120 stands; a space may name a
+  #      create DESTINATION, and reading still derives kind from the tag
+  # Two items a shipped story claimed and did not deliver: 1 (no toolbar in
+  # Note mode) and 11 (the FILES tree never got the 51.6 menu). One shipped
+  # feature is broken only on WebKit: 6, because no drag ever called setData -
+  # and jsdom cannot see that, which is why its tests were green.
+  epic-52: in-progress
+  52-1-the-record-is-called-readme: review
+  52-2-a-rename-the-open-pane-follows: review
+  52-3-note-mode-is-a-place-you-can-write: review
+  52-4-spaces-first-and-one-for-the-untagged: review
+  52-5-a-space-can-say-where-its-creates-land: review
+  52-6-a-form-you-can-reach-both-ends-of: review
+  52-7-a-card-you-can-actually-drop: review
+  52-8-a-file-row-you-can-right-click: review
+  52-9-fractions-and-an-icon-at-the-root: review
+  epic-52-retrospective: optional
+
+  # -- EPIC 53, 2026-08-17: the gesture, the fold, and the folder --------------
+  #
+  # The seventh field report. Five items, five PRs #172..#176 bottom to top.
+  # 53.4 and 53.5 share #175 (one Rust surface, 60-odd interleaved hunks).
+  #
+  # ITEM 4 WAS THE THIRD REPORT OF THE SAME BUG, and the first two fixes failed
+  # because the JavaScript was never wrong. A librarian read Tauri's own source:
+  # tauri-runtime-wry installs a drag-drop handler that always returns `true`,
+  # and wry's macOS WryWebView implements NSDraggingDestination ON the WKWebView
+  # subclass, forwarding to `super` only when that closure returns `false`. So
+  # `performDragOperation:` is claimed in Rust and the page's `drop` can never
+  # fire. `dragDropEnabled: false` would fix it and break Story 3.7's
+  # file-drop-to-attach, so the gesture moved to pointer events instead.
+  #
+  # ITEM 3 WAS NOT A CODE DEFECT. `spaces.rs` has always had `tag:about`; the
+  # two-term query is in the owner's own `_spaces/about.md`, and a persisted
+  # definition shadows the default completely (AD-121). Editing the const would
+  # have looked like the fix and changed nothing, so the story is a repair he
+  # presses instead.
+  #
+  # ITEM 5 SHIPPED LAST NIGHT AND DID NOTHING FOR HIM: 52.5 gave `create_dir` a
+  # default of empty and specified empty as "today's behaviour". The rule that
+  # actually reaches an existing zone is absent-vs-empty, on READ.
+  #
+  # REVIEW FOUND A P1 IN THE FIX FOR ITEM 4, in the one half jsdom still cannot
+  # see: React moves the pressed node when the preview reorders a keyed list,
+  # DOM pre-insert removes it from its parent first, and the implicit pointer
+  # release tore the press down on step one of every strip drag. Fixed in the
+  # shared hook by discriminating moved-vs-unmounted on `isConnected`.
+  epic-53: in-progress
+  53-1-a-card-you-can-drag-with-a-finger: review
+  53-2-a-chooser-that-closes-when-you-are-done: review
+  53-3-one-title-bar-and-two-folds: review
+  53-4-a-space-you-can-narrow-in-one-press: review
+  53-5-a-create-that-lands-where-the-space-says: review
+  epic-53-retrospective: optional
+
+  # -- EPIC 54, 2026-08-17: two regressions from epic 53's own fixes ----------
+  #
+  # Three PRs #184..#186. Both items were caused by the PREVIOUS round:
+  #   54.1  the pointer gesture replaced HTML5 drag and gave back none of what
+  #         `draggable` was quietly doing besides starting a drag - the card did
+  #         not move at all (the whole visual inventory was opacity-50), and the
+  #         selection suppression covered only the element the pointer had
+  #         already left, because a native drag never selects text and that was
+  #         the second thing `draggable` bought.
+  #   54.2  the properties fold defaulted CLOSED and a closed fold UNMOUNTED the
+  #         form, so `formBlock` stayed null and the Note tab drew the `---`
+  #         block as the reader's first lines - undoing story 52.3's ask by
+  #         changing its antecedent without re-checking it.
+  #
+  # REVIEW THEN FOUND FOUR MORE, three of them in the new code:
+  #   * a translated card's rect is the TRANSFORMED box, so the slot tally
+  #     counted the dragged card and wrote the wrong index - a card dragged to
+  #     the bottom of its column landed at the top. Both boards' test fixtures
+  #     froze getBoundingClientRect, so the test named for that off-by-one
+  #     passed with and without the fix; the fixture was repaired first.
+  #   * cancelling the press killed `mousedown`, and panel focus rides on it -
+  #     a card in panel 2 opened its note over panel 1's document.
+  #   * the settle glided every successful drop BACKWARDS to the slot it left.
+  #   * and the two spec-53-3 overrides 54.2's commit claimed to have recorded
+  #     were never written into that file at all - the same antecedent-drift
+  #     that caused the epic, aimed at a fourth report.
+  #
+  # Owed: the on-screen click-through. jsdom has no layout, no compositor, no
+  # WebKit selection and stubs setPointerCapture, which is why every one of
+  # these shipped green.
+  epic-54: in-progress
+  54-1-a-card-that-follows-the-finger: review
+  54-2-properties-you-can-see-and-never-in-your-prose: review
+  epic-54-retrospective: optional
+
+  # -- EPIC 56, 2026-08-22: virtual files ------------------------------------
+  #
+  # Planned from research, not from a report: four web research passes and three
+  # read-only repository scouts ran before the spine was written
+  # (planning-artifacts/research-virtual-files-2026-08-22.md, run folder
+  # research/virtual-files-2026-08-22/). AD-122..AD-134 in
+  # architecture/architecture-keeper-2026-07-03/ARCHITECTURE-VIRTUAL-FILES.md.
+  #
+  # The load-bearing separation, and the reason the epic is shaped this way:
+  # git-lfs shipped "a gitignore-style list of paths not to download" and "the
+  # rule that authorizes deleting them" as ONE mechanism, and lost data for it
+  # (git-lfs#3092). AD-123 splits them permanently: the pattern file authorizes
+  # HYDRATION decisions; only per-object proof authorizes DELETION.
+  #
+  # 56.4 and 56.5 are the data-loss stories. Both must assert against a real
+  # git fixture, a real rename(2), a real index stat and a real process holding
+  # the file open - story 34.11's model, not a pure function over a TestPlatform.
+  # The two failures the suite cannot otherwise see: a released path that reads
+  # MODIFIED forever (DW-140's shape), and a released path whose bytes existed
+  # nowhere else.
+  #
+  # Ask 5 (Finder / ls integration) is CLOSED, not deferred - macOS File
+  # Provider cannot virtualize a path the user chose, SF_DATALESS is unsettable
+  # from user space, and macFUSE/fuse-t both fail the licence firewall (AD-130).
+  #
+  # SECOND PASS, 2026-08-22 (owner): FR-340..FR-345 and AD-131..AD-134 added.
+  # Three deltas a spec author must not miss:
+  #   (a) AD-131 NARROWS AD-126. For content created or modified locally the
+  #       release clock starts at the SYNC-CONFIRMED edge, not last use, and
+  #       such a path is not eligible at any age until that confirmation
+  #       exists. The materialized ledger's at_ms is the materialization
+  #       clock; synced_at_ms is a NEW column. Two clocks, one selector.
+  #   (b) AD-132. The desktop app and keeper-syncd do NOT share a profile
+  #       store (profiles table in sync.db vs [[profile]] in config.toml) or
+  #       a data dir. Config both surfaces must honour lives in the folder
+  #       TOML tier. Every new SyncProfileReq field is Option or it erases a
+  #       daemon-set value (DW-116 verbatim).
+  #   (c) AD-134. Adding a FilesSyncStatusVm variant is not done when the row
+  #       renders: FilesDeletePlanVm::compose (vm.rs:4402-4422) would classify
+  #       a virtual path as "stays on this machine" by default, so the delete
+  #       confirmation would lie about a deletion that travels. 56.7 carries
+  #       the test.
+  # The first draft's claim that this tree refuses timer-driven work was WRONG
+  # (docs/sync.md:889-893 refuses unattended BINARY replacement only), and its
+  # success-edge citation engine.rs:3052-3066 was adopt_volume; the edge is
+  # mark_synced, engine.rs:3185-3197. Both corrected in the epic.
+  # 56.9 is new and runs after 56.7; 56.8 (docs) stays last.
+  #
+  # IMPLEMENTED 2026-08-25 as one gh-stack of nine PRs on main, bottom to top:
+  #   #268 56.1 feat/56-1-a-policy-that-says-which-files-may-stay-away
+  #   #269 56.2 feat/56-2-a-listing-that-knows-what-it-does-not-hold
+  #   #270 56.3 feat/56-3-a-file-you-can-ask-for
+  #   #271 56.4 feat/56-4-a-release-that-refuses-five-times-before-it-deletes
+  #   #272 56.5 feat/56-5-it-lets-go-a-day-after-it-landed
+  #   #273 56.6 feat/56-6-the-checks-stop-calling-the-normal-state-a-fault
+  #   #274 56.7 feat/56-7-the-row-says-what-it-is-and-what-a-delete-will-do
+  #   #275 56.9 feat/56-9-the-button-and-the-time-you-have-left
+  #   #276 56.8 docs/56-8-a-virtual-files-chapter
+  # #268 unblocks the rest: it holds VirtualPolicy AND the sync_ipc.rs
+  # EXPRESSED/PRESERVED classification for the two profile fields it adds.
+  # Every branch above it fails `a_save_cannot_move_a_field_no_request_can_express`
+  # without it, and that test cannot run on the Linux dev box.
+  #
+  # Each story ran one bmad-dev-auto iteration (spec -> implement -> Blind
+  # Hunter + Edge Case Hunter -> triage). Zero intent_gaps and zero bad_spec
+  # loopbacks across all nine; 0 review_loop_iterations. Totals: 3488 Rust tests
+  # (from 3199 on main), 4916 frontend tests (from 4869), clippy clean.
+  #
+  # THE THREE FACTS A LATER STORY WILL WANT, and none of them is in the epic:
+  #   1. A release is gated on lfsMode BEFORE any per-path refusal:
+  #      release_mode_gate returns Ok only for PointerOnly, so on a DEFAULT
+  #      (Materialize) folder nothing ever releases - it refuses
+  #      AlwaysMaterializes. Found by writing 56.8's docs, not by testing.
+  #   2. A higher-tier virtualPatterns list holding ONLY `!` protections still
+  #      triggers the wholesale override (says_something is
+  #      !patterns.is_empty() || !never.is_empty()), installing an empty
+  #      positive list and silently un-authorizing the committed zone.
+  #      Deferred, not fixed - a docs branch may not edit the engine.
+  #   3. The macOS gate is not optional for this epic. It caught the profile
+  #      -field classification twice, and the shell crate holds the workspace's
+  #      only exhaustive match over EntrySyncStatus (sync_mark) plus the
+  #      browse/status_of/browse_root arity that 56.7 changed in three files.
+  #
+  # Verified on hesperia over the whole stack: fmt, clippy incl. the shell
+  # crate, cargo test --workspace (keeper: 432 passed), and no binding drift
+  # (256 generated files). Two load-sensitive flakes are logged in
+  # deferred-work.md rather than silenced.
+  epic-56: in-progress
+  56-1-a-policy-that-says-which-files-may-stay-away: review
+  56-2-a-listing-that-knows-what-it-does-not-hold: review
+  56-3-a-file-you-can-ask-for: review
+  56-4-a-release-that-refuses-five-times-before-it-deletes: review
+  56-5-it-lets-go-a-day-after-it-landed: review
+  56-6-the-checks-stop-calling-the-normal-state-a-fault: review
+  56-7-the-row-says-what-it-is-and-what-a-delete-will-do: review
+  56-9-the-button-and-the-time-you-have-left: review
+  56-8-a-virtual-files-chapter: review
+  #
+  # THE OWNER COULD NOT SEE ANY OF IT. 2026-08-28: reported "virtual files
+  # developed but I don't see it in the keeper app UI (settings, drive
+  # settings, files)". He was right, and it was not a UI gap:
+  #   VirtualPolicy had exactly ONE production consumer, Engine::verify. The
+  #   arrival path (materialize_pending) still branched only on
+  #   profile.lfs_mode == PointerOnly, so virtualPatterns could not keep a
+  #   single file virtual. Nothing ever became virtual, so the row states, the
+  #   countdown and the verbs had nothing to render. FR-328 says "which paths
+  #   are allowed to stay unmaterialized AFTER A PULL" and no story's
+  #   acceptance criteria owned that path. The epic's fault, not the stories'.
+  # Two more reasons it was invisible: there was no control anywhere for
+  # virtualPatterns / virtualOverBytes / releaseTtlMs (and all three were
+  # PRESERVED, so no form could have saved them), and
+  # SyncPlatform::open_file_state answered Unknown on every host, so AD-125
+  # turned every release into a refusal.
+  #
+  # FIVE FOLLOW-UP STORIES, a second gh-stack on main, bottom to top:
+  #   #284 56.10 feat/56-10-the-policy-decides-what-arrives
+  #   #285 56.11 feat/56-11-is-this-file-open-answered-for-real
+  #   #286 56.12 feat/56-12-drive-settings-for-virtual-files
+  #   #287 56.13 fix/56-13-what-the-end-to-end-run-found
+  #   #288 56.14 fix/56-14-the-deferred-work-sweep
+  #
+  # PROVEN END TO END through the SHIPPED keeper-syncd binary, against a real
+  # bare remote and two real keeper clones (/tmp/vf-e2e.sh, 10/10 checks):
+  # pointer text arrives with the true oid and size, no object is fetched, a
+  # below-floor path arrives whole, the tree stays clean, ls-files reports
+  # 4194304 not ~130 bytes, materialize lands the bytes inline, an OPEN
+  # descriptor REFUSES the release, and closing it releases back to the
+  # pointer. That refusal is 56.11's /proc probe answering for real.
+  #
+  # WHAT A LATER STORY STILL NEEDS TO KNOW:
+  #   1. macOS still answers open_file_state = Unknown, so a release refuses
+  #      there. libproc drags bindgen into every macOS release build; the
+  #      hand-written FFI needs a struct libc does not supply; lsof exists at
+  #      /usr/sbin/lsof on the target and is the cheapest honest option.
+  #      Until then virtual files RELEASE only on Linux.
+  #   2. A profile with an unborn HEAD (new folder, empty remote) commits
+  #      nothing and reports "0 file(s)" forever. Pre-existing, found by the
+  #      e2e, in deferred-work.md with the reproduction.
+  #   3. The deferred ledger is fully triaged for this epic: 28 fixed, 5 stale
+  #      with quoted proof, 23 kept with the condition that would change the
+  #      answer. Five kept entries are blocked on the shell crate and name
+  #      their symbol.
+  #   4. UI evidence is DOM-level plus 26 new frontend cases, not pixels: the
+  #      Mac's GUI session belongs to the owner and was not driven.
+  56-10-the-policy-decides-what-arrives: review
+  56-11-is-this-file-open-answered-for-real: review
+  56-12-drive-settings-for-virtual-files: review
+  56-13-what-the-end-to-end-run-found: review
+  56-14-the-deferred-work-sweep: review
+  # -- 2026-08-29, from the owner's 0.8.23 install (hesperia) ----------------
+  # He added a folder with virtual files configured and nothing downloaded.
+  # Two engine-level defects, shipping as ONE pull request with 56.16:
+  #   56.15 a clone that stopped now says so, is retried on the journal's own
+  #         backoff, and a repository with commits and an EMPTY INDEX is
+  #         refused instead of being read as 155 625 deletions. An offline
+  #         profile buys no status walk.
+  56-15-a-clone-that-stopped-says-so: review
+  56-16-a-floor-on-its-own-means-something: done
+  56-17-materialize-for-a-while: done
+  epic-56-retrospective: optional
+
+  # -- EPIC 57, 2026-08-22: scheduled tasks ----------------------------------
+  #
+  # Split out of epic 56's fourth ask ("cron job like ... widok w ui do
+  # taskow"). AD-135..AD-137 in
+  # architecture/architecture-keeper-2026-07-03/ARCHITECTURE-SCHEDULED-TASKS.md.
+  #
+  # The constraint this epic is shaped by is AD-62, not the anti-timer prose:
+  # ONE CLOCK PER HOST PROCESS, because "two schedulers over one git
+  # repository is how you get concurrent index locks". A due task is a
+  # due-gate on a tick that already exists - the engine's TICK_MS supervisor
+  # tick, or the app's own 1 Hz interval at keeper/src/lib.rs:509-541 which
+  # already hosts notes_vault::cadence_tick(). No new interval, anywhere.
+  #
+  # What is genuinely absent is a RECORD: the journal DELETEs rows on success
+  # (db.rs:826-832) and activity is "a human-facing log, not a source of
+  # truth" (db.rs:99-101), so neither can back a tasks view. 57.1 creates
+  # tasks + task_runs.
+  #
+  # The impure-shell risk here is NOT the schedule maths - keep decide() pure
+  # over an injected clock, and never prove a schedule by sleeping. It is TWO
+  # PROCESSES ON ONE sync.db (the daemon and the app both write it -
+  # ipc.rs:4926-4930): 57.2's lease must be raced with two real connections,
+  # the way db::claim_ready is proven. Second risk is SILENCE: an enabled,
+  # unhosted, quiet task looks identical to a working one, so 57.6 asserts the
+  # unhosted state.
+  #
+  # Platform truth (AD-137): macOS has NO daemon - keeper-syncd is
+  # "Linux-first, unix-only" (keeper-syncd/src/platform.rs:11-19) and no
+  # launchd plist exists - so on macOS the desktop app is the only host and a
+  # task runs only while keeper runs. Linux has the user service and gets a
+  # .timer that calls the same one-shot verb.
+  #
+  # `update` may NOT be a task kind: docs/sync.md:889-893 refuses unattended
+  # binary replacement, and that refusal stands.
+  #
+  # 57.4 is the story that closes the owner's ask and can ship before any UI.
+  #
+  # IMPLEMENTED 2026-08-30 as four PRs on the epic-56 stack, bottom to top:
+  #   #292  57.1 + 57.2  feat/57-1-a-task-is-something-keeper-remembers
+  #   #293  57.3 + 57.4  feat/57-3-the-verb-a-cron-can-call
+  #   #295  57.5 + 57.6 + 57.7 (and the review loopback all three nearly
+  #         shipped without: their step-04 fan-out was cut by a budget and the
+  #         spec recorded the pass as NOT RUN. Run afterwards: 17 findings, 14
+  #         after dedup, 1 high — the quit path freed a task lease while that
+  #         task's run was still executing.)
+  # Three claims the epic asserted turned out false against the code and are
+  # corrected in those PRs: `tasks run` performs its work unconditionally so
+  # `OnCalendar` IS the cadence (the first timer draft would have run a nightly
+  # sweep 24 times a day); `keeper-syncd` DOES build and ship for Darwin, the
+  # provable fact being that no launchd plist exists anywhere in the tree; and
+  # `enable-linger` was named in the architecture and present in no line of code.
+  # SYNCED 2026-08-31: #295 merged, so all seven shipped in v0.8.24. 57.2, 57.4
+  # and 57.6 have no spec of their own — they shipped inside 57.1, 57.3 and 57.5's
+  # specs, which is why only four spec files exist for seven stories.
+  epic-57: done
+  57-1-a-task-is-something-keeper-remembers: done
+  57-2-a-schedule-that-refuses-what-it-cannot-parse: done
+  57-3-the-verb-a-cron-can-call: done
+  57-4-release-becomes-a-task: done
+  57-5-the-app-runs-them-too: done
+  57-6-a-view-of-what-runs-and-when-it-last-did: done
+  57-7-packaging-and-the-chapter: done
+  epic-57-retrospective: optional
+
+  # -- EPIC 59, 2026-08-31: a task you can FIND --------------------------------
+  #
+  # The owner's second Tasks-view pass, written while running v0.8.24 — the first
+  # release whose ⌘8 actually holds tasks. Epic doc:
+  # epic-59-a-task-you-can-find-and-a-run-you-can-read.md. Six read-only scouts
+  # over main @ 0224d31; every verdict in that doc carries its file:line.
+  #
+  # FIVE OF HIS SEVEN ASKS WERE ONE DEFECT, and none of the five was a missing
+  # capability. Run now already ignores the window on a scheduled task
+  # (workflow_dispatch semantics, engine.rs:2381-2407) and its button is on every
+  # row; the run list already exists, already sorted newest-first in SQL. What
+  # does not exist is a VIEW: one flat unbounded column of ~250px cards, level 1
+  # and level 2 fused, level 3 absent. So Wave 1 is navigation and no Rust.
+  #
+  # Wave 1 is NOT parallelisable — all four stories rewrite tasks-pane.tsx and
+  # 59.1 restructures it. Epic 58's Wave 1 collided in that same file with one
+  # Field each; here the collision IS the story. 59.1 lands alone.
+  #
+  # The script-kind ask hit ARCHITECTURE-SCHEDULED-TASKS.md:364-369, a Deferred
+  # (not a Never) with a stated reopening condition. Resolved with the owner:
+  # BOTH, IN THAT ORDER — 59.9 ships a closed-vocabulary kind that reopens
+  # nothing, and the general exec kind is epic 60 with the threat model, the
+  # egress-disclosure answer and the missing task timeout as its first story.
+  # SHIPPED 2026-09-01. Seven stories went out as PR #301 on main; the last
+  # three followed as #306 (59.7), #307 (59.1) and #308 (59.4), stacked over
+  # #305, which reconciles epic 58's governance with PR #303.
+  # COMPLETE 2026-09-01. All ten stories shipped; `review` because in this file
+  # `done` means merged, and the stack #301 -> #305 -> #306 -> #307 -> #308 is
+  # open. 59.4 shipped by OVERTURNING this epic's own refusal of it, on the
+  # epic's own test: the refusal held only while every task write was single-id,
+  # so 59.4 built the batched consumer first (in its own commit, with no
+  # frontend file in it) and only then copied the Files pane's selection model.
+  # The `aria-current` 59.1 chose was flipped to `aria-selected` by agreement
+  # between the two stories once a set could genuinely be chosen.
+  # AMENDED 2026-09-01. Two stories were added after the epic closed, both from
+  # the owner running 0.8.24 — the build this epic produced — and reporting what
+  # it still would not do. 59.11 fills in the kind picker 59.9 deliberately left
+  # one word short, and guards the two lists against drifting again. 59.12
+  # retires this epic's OWN refusal of a task as a panel target: the epic wrote
+  # "a task is not a document and must never become a panel target", the owner
+  # asked to open a task in a tab, and the refusal's own comment had already
+  # conceded it was scope rather than teeth. Overturned the way 59.4 overturned
+  # the multi-select refusal — the consumer first, then the gesture, and the
+  # retired refusal left on the page with the reason it expired.
+  epic-59: review
+  59-1-a-list-of-names-and-one-task-at-a-time: review
+  59-2-a-run-you-can-open: review
+  59-3-the-row-says-its-mode-and-run-now-says-what-it-does: review
+  59-4-several-tasks-at-once: review
+  59-5-a-task-you-can-name: review
+  59-6-how-long-is-the-delay: review
+  59-7-help-for-writing-a-schedule: review
+  59-8-home-in-one-click: review
+  59-9-a-task-that-runs-a-verb-keeper-already-owns: review
+  59-10-the-chapter-grows-a-view: review
+  59-11-every-kind-this-build-can-write: review
+  59-12-a-task-you-can-open-in-a-tab: review
+  epic-59-retrospective: optional
+
+  # -- EPIC 58, 2026-08-31: a task you can drive ------------------------------
+  #
+  # The owner's Tasks-view pass, after installing the app and opening ⌘8.
+  # AD-138..AD-142 in
+  # architecture/architecture-keeper-2026-07-03/ARCHITECTURE-SCHEDULED-TASKS.md.
+  # Epic doc: epic-58-a-task-you-can-drive-and-a-window-that-passed.md.
+  # Stacks on epic 57, which is NOT merged.
+  #
+  # FIVE OF HIS NINE ASKS WERE UNREACHABLE, NOT ABSENT. sync_task_save,
+  # sync_task_forget and sync_task_history are implemented, registered in
+  # generate_handler! (keeper/src/lib.rs:977-982), typed in keeper-core,
+  # wrapped in src/lib/ipc/client.ts, mocked in dev/mock-shell.ts - and have
+  # ZERO production callers. task_runs.detail is written on every completed run
+  # (engine.rs:2417-2418) and read by no component. The pane's own copy says so:
+  # "it cannot create one yet" (tasks-pane.tsx:70-74, :107). Second epic in two
+  # where a complete backend shipped with no door (56: VirtualPolicy had one
+  # consumer). So WAVE 1 IS PURE FRONTEND: no Rust, no schema, no new IPC.
+  #
+  # THE LOAD-BEARING SEPARATION IS PROJECTION vs MIGRATION, and collapsing it
+  # ships a folder that syncs twice. "Widziec joby synchronizacji git ... w tym
+  # widoku i tym mechanizmie" is two sentences: IN THIS VIEW is 58.7 and is
+  # cheap; IN THIS MECHANISM is 58.8 and is expensive, because TaskKind::Sync is
+  # a SECOND BODY (perform_sync_task -> sync_once, engine.rs:2353/:7946) beside
+  # tick_profile -> scan_due -> drain_journal (:2750/:3099), and nothing
+  # suppresses scan_is_due when a Sync task exists. Not a corrupt index - both
+  # take Engine::reserve - but duplicated work and A LYING RECORD. The only
+  # sanctioned pattern is release_governance (engine.rs:8165-8221): the task row
+  # as a knob over the pre-existing gate, "the schedule drives it AND the
+  # success edge keeps working" (:8226). 58.8 SURRENDERS scan_is_due; it does
+  # not race it. Everything else keeper paces stays read-only forever, because a
+  # task row over a still-standing look-gate is a schedule that does not
+  # schedule (57.1's own note: "a nightly release task would have fired at 03:00
+  # and been declined by an interval that knows nothing about schedules").
+  #
+  # "ZALEGLY RUN ... TYLKO RAZ" IS ALREADY TRUE. No story builds it. next_due_ms
+  # is one i64, not a queue (tasks.rs:735-739), and the next window is computed
+  # from the FINISH instant so missed windows are overwritten, never enumerated
+  # (engine.rs:2231-2236). Regression-tested at db.rs:6300-6305. Epic 57
+  # deferred this and half the deferral was wrong: the "once, not seven times"
+  # sentence described shipped behaviour and now has teeth (AD-138 - the release
+  # kind DELETES content, so N sweeps are N deletion passes nobody chose,
+  # db.rs:6289-6294). Only "a knob nobody has asked for" was scope, and 58.4
+  # answers it.
+  #
+  # THE IMPURE-SHELL RISK IS NOT 57.2's. 57.2 raced two connections over one
+  # lease. 58.6's hole is ONE HOST, TWO TRIGGERS: the timer's `tasks run` is
+  # TaskTrigger::Requested, which sets due_at_most = None (engine.rs:2215) and
+  # bypasses claim_task's window condition (db.rs:3303), while the daemon's next
+  # tick claims the same past window as Scheduled. Two runs, one window.
+  # Recorded at deferred-work.md:5036-5042 as reachable in normal operation.
+  # Linux only; macOS has no daemon host. A copy of 57.2's test finds nothing.
+  #
+  # 58.4 SHIPS THE CLI FLAG AND THE FORM CONTROL IN ONE STORY. Not a
+  # preference - a policy writable from neither surface is born unreachable,
+  # which is the exact defect this epic exists to fix. Splitting them produces a
+  # column nobody can set from the app and a story that reports itself done.
+  #
+  # 58.5 exists because a declined window leaves NO ROW ANYWHERE today:
+  # task_runs rows are minted only by claim_task (db.rs:3331), which needs a
+  # host to have been present. Busy/Deferred/Abandoned all require that too
+  # (tasks.rs:184-205), and Deferred specifically means "retry within 60s"
+  # (engine.rs:2295-2301) - the OPPOSITE of skip. Reusing it turns
+  # on_missed=skip into on_missed=retry in a minute.
+  #
+  # AD-62 constrains CLOCKS, NOT VISIBILITY (AD-142). A read-only projection
+  # registers no scheduler; the pane's 30s display clock is already argued past
+  # it (tasks-pane.tsx:424-429) and src/test/task-host-tick.test.ts is the
+  # mechanical guard. No second due-gate for work an existing gate already
+  # paces.
+  #
+  # ensure_task_columns DOES NOT EXIST - only the DDL comment demanding it
+  # (db.rs:184-189). 58.4 writes it on the ensure_journal_columns shape
+  # (db.rs:429-432) and calls it at db.rs:234-236. Action is {None,Arm,Run}
+  # (tasks.rs:293-300) and cannot express skip; db::arm_task is WHERE
+  # next_due_ms IS NULL and cannot be reused for it (db.rs:3256-3260).
+  #
+  # AD-137's macOS paragraph was WRONG and is corrected in this epic's pass:
+  # keeper-syncd DOES build and ship for Darwin (release.yml:238-243). The
+  # provable fact is narrower and stronger - NO LAUNCHD PLIST EXISTS ANYWHERE IN
+  # THE TREE, so nothing starts it in the background.
+  #
+  # Wave 1's three stories are disjoint and parallelisable; they collide only in
+  # tasks-pane.tsx, so one owns the file and the other two coordinate. 58.1
+  # closes the loudest ask and needs no Rust at all.
+  #
+  # SYNCED 2026-08-31 from the story specs, which had run ahead of this table:
+  # every one of the nine carries `status: done` with a `final_revision`, and
+  # 58.7/58.8/58.9's review passes are recorded in their own triage logs. The
+  # epic reads `review` rather than `done` for epic-57's reason — the stories are
+  # finished, the epic has not been merged or retrospected.
+  # #297 merged 2026-08-31T09:33Z and shipped in v0.8.24.
+  epic-58: done
+  58-1-a-task-you-can-create-and-edit: done
+  58-2-the-row-says-what-the-run-said: done
+  58-3-a-list-of-runs-you-can-open: done
+  58-4-a-window-that-passed-while-nobody-was-home: done
+  58-5-a-window-nobody-ran-is-still-a-fact: done
+  58-6-two-hosts-one-missed-window-one-run: done
+  58-7-everything-else-this-host-paces: done
+  58-8-a-sync-task-that-governs-instead-of-duplicating: done
+  58-9-the-chapter-grows-a-policy: done
+  epic-58-retrospective: optional
+
+  # -- EPIC 61, 2026-09-02: a model you can talk to ---------------------------
+  #
+  # The owner's fourteen-line capability request after v0.8.24: talk to Hermes
+  # and Ollama over the OpenAI API standard, with bot mode, discovery, pins,
+  # sessions, slash commands, grants over the drive, and images. Epic doc:
+  # epic-61-a-model-you-can-talk-to-in-the-app-that-holds-your-drive.md, over
+  # main @ 9e06c2b. Thirteen stories. Epic 60 stays RESERVED for the general
+  # exec kind epic 59 deferred (D-3), and voice/wake word is deliberately Epic
+  # 62: every credible permissive voice stack needs native dependencies the
+  # dev host cannot compile, and the keyword-spotting/ASR model weights carry
+  # dataset licence terms their code's Apache-2.0 does not imply.
+  epic-61: review
+  61-1-a-provider-is-something-keeper-remembers: review
+  61-2-one-wire-and-the-divergences-are-data: review
+  61-3-what-can-this-endpoint-actually-do: review
+  61-4-a-conversation-you-can-have: review
+  61-5-the-answer-is-readable: review
+  61-6-a-list-an-archive-and-continue: review
+  61-7-pinned-bots-with-an-identity: review
+  61-8-metadata-you-can-switch-on: review
+  61-9-slash-commands-that-refuse-honestly: review
+  61-10-a-grant-you-can-see-and-revoke: review
+  61-11-the-drive-as-tools: review
+  61-12-an-image-you-can-paste-a-path-you-can-open: review
+  61-13-the-gates-the-docs-and-the-honest-row: review
+  epic-61-retrospective: optional
+
+# Epic 62 (`epic-62-a-model-you-can-talk-to-on-the-phone-and-a-phrase-that-starts-it.md`)
+# shipped as PRs #319-#322 and merged to main at 687d2aa without ever being
+# registered here: no 62-* rows were written, so this file's story table has a
+# hole where an entire epic went past. Recorded rather than back-filled -
+# inventing seven rows after the fact would be a worse lie than the gap.
+  epic-62-unregistered: done
+
+# Epic 63 (`epic-63-one-conversation-two-devices-and-a-voice-on-the-mac.md`).
+# The Mac voice half that D-5 deferred under DW-219 is collected here.
+  63-1-the-phone-surface-reachable-and-true: backlog
+  63-2-a-bundle-that-cannot-be-a-dev-build: backlog
+  63-3-the-voice-ports-neutral-half: backlog
+  63-4-the-mac-can-hear-you: backlog
+  63-5-reach-on-the-mac-when-its-not-in-front: backlog
+  63-6-one-conversation-one-identity: backlog
+  63-7-follow-from-the-other-device: backlog
+  63-8-the-docs-the-disclosures-the-guards: backlog
+
+# Epic 64 (`epic-64-a-voice-that-shows-itself-and-speaks-a-language-it-has.md`).
+  64-1-the-transcript-gets-its-space-back: backlog
+  64-2-spoken-in-a-voice-it-has: backlog
+  64-3-a-turn-that-has-a-level-and-a-middle: backlog
+  64-4-a-pill-that-shows-it-hears: backlog
+  64-5-the-record-and-the-gates: backlog
+
+# Epic 65 (`epic-65-a-phone-that-keeps-its-shape-and-says-what-its-ear-is-doing.md`).
+  65-1-a-phone-that-keeps-its-shape: backlog
+  65-2-a-switch-that-tells-the-truth-and-re-arms-itself: backlog
+  65-3-what-the-port-did-on-the-phone: backlog
+  65-4-listening-that-survives-the-background-measured: backlog
+  65-5-a-glance-from-the-island: backlog
+  65-6-the-record-and-the-gates: backlog
+
+  # Epic 66 — the rest of the Mac a phone can carry (2026-09-05)
+  66-1-approvals-bridges-and-the-thumb: backlog
+  66-2-the-folder-on-the-phone: backlog
+  66-3-files-on-the-phone: backlog
+  66-4-notes-and-capture-on-the-phone: backlog
+  66-5-a-push-keeper-does-itself: backlog
+  66-6-the-disclosure-the-docs-and-the-gates: backlog
+
+  # Epic 67 — a turn that finishes without the screen (2026-09-05)
+  67-1-the-turn-lives-in-rust: backlog
+  67-2-the-lock-screen-says-what-keeper-heard: backlog
+  67-3-stop-and-an-ear-that-does-not-hear-itself: backlog
+  67-4-the-record-and-the-gates: backlog
+
+  # Epic 68 — an answer you can stop, and a wait you can see (2026-09-05)
+  68-1-a-stop-that-stops: backlog
+  68-2-the-mac-keeps-its-ear-open: backlog
+  68-3-the-first-sentence-spoken-when-it-arrives-the-wait-counted: backlog
+  68-4-a-bot-you-choose-with-numbers-a-model-that-can-chat-and-listening-in-the-menu: backlog
+  68-5-the-record-and-the-gates: backlog
+
+  # Epic 69 — the file you can fetch, and the task a bot can run (2026-09-05)
+  69-1-the-verb-you-can-find: backlog
+  69-2-marks-that-stay-known-and-a-clone-that-finishes: backlog
+  69-3-release-on-every-platform: backlog
+  69-4-a-task-a-bot-can-run: backlog
+  69-5-the-record-in-the-session: backlog
+  69-6-the-record-and-the-gates: backlog
+
+  # Epic 70 — a pass that costs what changed, and a folder that says when it is cut off (2026-09-09).
+  # From the sync review (review-sync-2026-09-08.md); eight stories, one PR
+  # (#337, stacked on #336) merged into main @ 766a11f, released as v0.8.25.
+  epic-70: done
+  70-1-a-walk-that-costs-what-changed: done
+  70-2-offline-is-a-word-the-folder-reaches: done
+  70-3-a-merge-that-does-not-finish-is-undone-and-the-matrix-decides: done
+  70-4-what-must-never-become-a-pointer-and-what-must-never-be-pruned: done
+  70-5-the-gate-keeps-its-promises: done
+  70-6-one-folder-does-not-stall-another-and-a-pass-does-its-own-work: done
+  70-7-both-stores-are-maintained-and-a-countdown-that-cannot-end-says-so: done
+  70-8-the-record-and-the-gates: done
+
+  # -- EPIC 52, 2026-08-17: the stack, and what review caught ----------------
+  #
+  # Nine stories, nine PRs on main, #161..#169 bottom to top. 52.4 and 52.5
+  # share one PR (#165): they touch spaces.rs, vm.rs, sessions_ipc.rs and
+  # session-spaces.tsx across 60-odd interleaved hunks, so a hunk split would
+  # have produced two branches that each fail to compile alone.
+  #
+  #   #161  52.1  the record is called README        -> main
+  #   #162  52.2  a rename the open pane follows     -> #161
+  #   #163  52.3  note mode is a place you can write -> #162
+  #   #164  52.9  fractions, and an icon at the root -> #163
+  #   #165  52.4 + 52.5  spaces first, untagged, and where creates land -> #164
+  #   #166  52.6  a form you can reach both ends of  -> #165
+  #   #167  52.7  a card you can actually drop       -> #166
+  #   #168  52.8  a file row you can right-click     -> #167
+  #   #169  fix   what epic 52's review pass found   -> #168
+  #
+  # TWO REVIEWERS, BOTH `incorrect`, TWO P1s that would have reached the drive:
+  #   * 52.1 registered and wrapped `sessions_record_migrate` and invoked it
+  #     from nowhere, while narrowing shape() and repointing row_for at
+  #     README.md - so every flat session already on the drive would have
+  #     parsed an EMPTY record on the next rescan (id -> `path:`, title, pin
+  #     and lineage gone) with the only remedy unreachable.
+  #   * 52.2 replaced onWritten with onRenamed unconditionally, so a retitle
+  #     that does not MOVE the file - the record itself, or any title whose
+  #     slug is unchanged - reloaded nothing and the next Save silently wrote
+  #     the old title back. Invisible because every fixture was a README while
+  #     every mock returned a moved path, which the real command cannot answer
+  #     for those files.
+  #
+  # THE MACOS GATE EARNED ITS KEEP AGAIN. The shell crate does not compile on
+  # Linux, so `bun run check:rust:macos` was the FIRST compile of four call
+  # sites: 4 x E0433 (`model` unresolved in scopes that never imported it) and
+  # then 3 shell-crate test failures whose fixtures built a flat session the
+  # old way - about.md with no AGENTS.md, which after the narrowing reads as
+  # folder-shaped. All of it landed in 52.1, where the code lives, not at the
+  # tip.
+  #
+  # OWED, and honest about it:
+  #   * the 900x900 browser measurement for 52.6 (no Chromium in the container;
+  #     jsdom shims every rect to 1024x768, so the panel top and the icon
+  #     grid's height after shrink-0 are unmeasured here)
+  #   * the WebKit drag click-through for 52.7 (jsdom implements no
+  #     DataTransfer and no drag session, which is exactly why four green
+  #     desktop-drag tests sat on a dead drag for two epics)
+
+  # PHASE 6 IS CODE-COMPLETE as of 2026-08-08. Every story of epics 40, 41 and 42
+  # is implemented, gated and open as a stacked PR; none is `done`, because in
+  # this repo `done` means the PR merged and the ledger closed, and the stack has
+  # not landed yet. The three epics therefore stay `in-progress` rather than being
+  # marked from optimism.
+  #
+  # The stack, bottom to top (stack #52 on GitHub):
+  #   #51  feat/story-41-6-durability-you-can-read -> main   (40.4 + all of epic 41)
+  #   #50  42.1  a session is a row
+  #   #53  42.2  searchable sessions
+  #   #54  42.3  the recordings browser
+  #   #55  42.4  the note stub
+  #   #56  42.5  one tag vocabulary
+  #
+  # NOTE on #51, because it is the one thing here that is not obvious: PRs #44-#48
+  # each merged into the branch BELOW them rather than into `main`, so `main` stood
+  # at #43 while five stories accumulated on a feature branch. #51 is the PR that
+  # puts them on `main`; nothing else in this stack can land until it does.
+  #
+  # Verified on hesperia (macOS 26.5, arm64) against the full stack — the only host
+  # that can compile the Tauri shell crate: fmt, clippy --workspace -D warnings,
+  # cargo test --workspace, and the generated-binding drift check (160 files).
+  # On Linux: 1200 keeper-core tests, 1871 frontend tests across 164 files, the
+  # 10 000-session recordings search gate, and the three dependency-boundary checks.
+  #
+  # 42.1 was reviewed adversarially before it was committed and the first pass came
+  # back `incorrect`; what that found is recorded above. 42.2-42.5 were built
+  # against specs written from that lesson, and every one of them carries its
+  # Design Notes.
+
+# Phase 4 state as of 2026-07-25 — what is actually true, not what was planned.
+#
+# NOTE on the Forgejo claim below (added 2026-07-25): story 31-4 is NOT done.
+#   Its AC demands clone + bidirectional sync + LFS round trip + sparse profile
+#   + lane + PR against the makistack instance. What the line below actually
+#   attests is narrower: the HTTP transport. The LFS evidence elsewhere in this
+#   file says "an LFS server", not Forgejo. The instance at 192.168.86.20:3000
+#   is reachable and has HTTP git + LFS enabled, but self-registration is
+#   disabled and no credential for it exists on any dev host, so the remaining
+#   legs could not be run. Unblocking needs one Forgejo access token supplied
+#   out of band. Recorded rather than left implied, because the sentence below
+#   reads broader than the evidence behind it.
+#
+# VERIFIED LIVE against real git remotes (a local bare repo, plus the makistack
+# Forgejo instance for the HTTP transport): clone, commit with provenance
+# trailers, push, fetch + fast-forward apply, divergence converging into
+# conflict copies with no prompt, the four-tier completeness gate holding and
+# releasing files, watch mode syncing a deeply nested new directory while
+# excluding a Chrome .crdownload and an Office ~$ lock file, removable-media
+# absence pausing without ever propagating a deletion, and SIGTERM performing a
+# bounded graceful finalize.
+#
+# LFS IS NOW WIRED AND VERIFIED END TO END (epic 25): a 12 MiB file commits as a
+# 133-byte pointer with the real bytes left in the worktree, uploads to an LFS
+# server byte-identically, and a second peer clones, downloads and materializes
+# it byte-identically. keeper also registers itself as the repository's
+# clean/smudge filter, so plain `git status`, `git checkout` and `git commit`
+# inside a synced folder all agree with keeper.
+#
+# REVIEW LANES ARE WIRED AND VERIFIED (epic 28): a pushOnly+worktree profile
+# publishes only `keeper/<profile>/<id>` — verified live that the bot's draft
+# reached the lane branch while `main` stayed byte-for-byte untouched — and
+# hands off by calling the Forgejo pull-request API, degrading to an actionable
+# notice naming the branch when there is no token or no forge behind the remote.
+#
+# EPIC 29 IS NOW LIVE AND VERIFIED. hesperia came back, and the keeper shell
+# builds on macOS once the Swift keeper-rec sidecar exists — so the whole
+# surface could finally be compile-verified: capability flag, nine commands,
+# the Channel<SyncProgressVm> stream, seven tray glyphs composed so recording
+# always wins the icon and sync never forces presence, and a capability-gated
+# Settings section. `bun run check:rust:macos` now runs the REAL workspace gate
+# (fmt + clippy -D warnings + tests) on that host, and the pre-push hook lints
+# every crate that can build locally while naming the one it cannot. 29.6
+# (onset-deduped notifications) is the remainder: the engine already raises
+# them once per onset through the platform port, but the desktop notifier is
+# not yet asserted end to end.
+#   31-5 — DONE across THREE machines and two OSes. A bare repo on delectra
+#   (Ubuntu 25.10, x86_64) with electra (Linux container) and hesperia
+#   (macOS 26.5, arm64) both joining over ssh://, all three writing the SAME
+#   filename with different content at the same moment. Result: three surviving
+#   files — the winner plus one conflict copy per losing device, each named
+#   after the device that made it — byte-identical on every peer, no prompt,
+#   nothing lost. Merges are now attributable too.
+#
+#   That run found four defects that no single-machine test could:
+#     * an empty remote could not be cloned (the "sync to the repo I just
+#       created in the forge" case), nor fetched from;
+#     * a first pass with every file still inside the settle window pushed
+#       anyway and failed with "src refspec main does not match any";
+#     * a host with no `git config --global user.email` — the state of a fresh
+#       server, which is where a sync daemon gets installed — could clone but
+#       never fetch again, because gitoxide will not write a reflog without a
+#       committer. This is also the pendrive/local-path transport.
+#     * merge commits carried no provenance, and could not have: the merge
+#       message was flattened to one line, folding the trailer block onto the
+#       subject where git stops parsing it.
+#
+#   Earlier two-host coverage: a bare repo on hesperia synced from electra over
+#   ssh:// (gix's ssh transport), both machines editing the same file
+#   concurrently, converging to byte-identical trees with the loser preserved
+#   as a conflict copy named after the device that made it. Running on macOS
+#   also exposed a bug no Linux test could: provenance read `unknown-host`
+#   there, because macOS has neither /etc/hostname nor $HOSTNAME.
+#
+#   Earlier local coverage, kept for the record: Two independent peers (own
+#   config, own database, own device identity) were driven against one remote
+#   locally: concurrent edits to the same file converged to byte-identical trees
+#   on both, provenance attributed each change to the device that made it, and
+#   an offline period queued the network work while local commits continued and
+#   drained cleanly on reconnect. What is NOT covered is genuinely different
+#   machines and a real pendrive — `delectra` was unreachable for the whole session
+#   and `hesperia` went offline partway through, so neither named test host
+#   could be used. 31-1 and 31-3 were measured locally instead and are recorded
+#   in docs/sync.md §16: 100 000 files reach steady state in 0.76 s at 70 MiB,
+#   and a 2 GiB file is handled in 17.5 MiB — the streaming claim, proven.
+
+# ── 2026-08-08: the tail of epics 23, 27, 29 and 31 ───────────────────────────
+#
+# Four stories implemented, gated on Linux AND on hesperia, and open as a second
+# stacked chain rooted on main (#57 -> #58 -> #59 -> #60). They are deliberately
+# a SEPARATE stack from the phase-6 chain: unrelated subsystems, and they can
+# land without waiting on #51.
+#
+# Each turned out to be a real gap rather than a rubber stamp:
+#   23.7  Settings -> About disclosed accounts only; folder sync has been pushing
+#         to git remotes since epic 24. docs/egress.md — the file the release
+#         workflow diffs per tag — still said sync remotes were daemon-only.
+#   29.6  The onset was keyed on the message TEXT, and three callers embed a
+#         count that moves with the condition: 3600 notifications/hour/folder,
+#         measured. Both existing tests were blind to it by construction.
+#   27.2  index.sparse=false was enforced in .git/config, but `git
+#         sparse-checkout` switches the repo to WORKTREE-scoped config, which
+#         gitoxide reads last — so the enforced value was dead text one scope
+#         lower and gix::status hard-failed. Also: the cone ran only on the
+#         clone/adopt branch, sparse_disable had no caller at all, and
+#         subpaths[] drove no LFS filtering.
+#   31.2  The existing syncd sweep is a distribution over kill instants, not a
+#         grid; it can never say "the commit boundary is covered". Added the
+#         per-stage-boundary half, incl. the first volume-disappears and
+#         network-loss cells in the repo.
+#
+# 31.4 (live Forgejo) stays in-progress and is the one story here that is NOT
+# agent-actionable: its AC needs a credential for the makistack instance, and
+# self-registration is disabled. Unblocking is one access token supplied out of
+# band — nothing else about it is missing.
+#
+# EPIC 34 IS NOW AUDITED, and the audit is NOT clean. See deferred-work for the
+# entries it produced; the two blocking findings are recorded there and are not
+# fixed by this stack.
+
+# ── 2026-08-08: epic 34's thirteen unreviewed stories have now had their pass ──
+#
+# 34-1..34-13 shipped in 0.6.2/0.6.3 without a code-review pass, which is what
+# `review` has meant for them since. Four layers have now audited them against
+# their frozen intent-contracts — durability (34-9/11/13), a security review
+# (34-4/7/12), sync-visibility (34-5/6/8/10) and window-chrome (34-1/2/3):
+#
+#   VERDICT: 2 correct (34-11, 34-6), 11 incorrect.
+#
+# The same shape the 34-14..34-19 pass produced. Three blocking findings, all
+# user-affecting, all fixed in `fix/epic-34-review-findings` (#61):
+#
+#   34-9   the sticky wake re-armed a 1 Hz full-tree walk for exactly the
+#          directories the story added to tier 0 — the exclusion was applied
+#          downstream of the walk it existed to prevent.
+#   34-13  the LFS guard discriminated on the blob's SHAPE, not the path's
+#          ROUTING, so a tracked text file containing a pointer had real edits
+#          dismissed permanently.
+#   34-8/  a failed pass stranded `phase`, leaving a half-full bar and a frozen
+#   34-10  rate over a folder that had permanently stopped, directly above the
+#          error text 34-10 added.
+#
+# Everything not fixed is filed as DW-132..DW-161 with reasons a future reader
+# can act on. The ledger is now 157 entries, 125 open.
+#
+# These thirteen stay `review` until #61 merges, then they are `done` — the same
+# rule the 34-14..34-19 group followed after its own pass shipped as v0.6.4.
+#
+# The recurring lesson, worth writing down because it has now cost two rounds:
+# every story that came back `incorrect` asserts its central claim through a
+# pure function or a hand-placed input while the risk lives in the impure shell.
+# 34-11 is the counter-example and the model — it SIGKILLs a real binary and
+# validates that its own fixture reached the states it claims to cover.
+
+# ── 2026-08-08: the ledger closed for everything that merged ──────────────────
+#
+# All eleven PRs of stack #63 are on main (13db998). The 29 stories that were
+# `review` are now `done` with `final_revision` stamped into their specs, and the
+# seven epics whose every story is done are marked done: 23, 27, 29, 34, 40, 41,
+# 42.
+#
+# Two deliberate non-changes, so the next reader does not think they were missed:
+#
+#   epic-31 stays `in-progress`. 31-4 (live Forgejo) needs one access token for
+#   the makistack instance, supplied out of band; self-registration is disabled
+#   and no credential for it exists on any dev host. Nothing else about it is
+#   missing, and it is the only story in the tracker an agent cannot move.
+#
+#   epics 1-20 keep the `backlog` word they have carried since they were written,
+#   even though every story under them is `done`. That is a pre-existing
+#   inconsistency between this file's own status definitions and how the epic
+#   lines were maintained, and flipping ~15 epics inside a commit about phase 6
+#   would bury a real change under a bulk edit. Worth its own pass.
+#
+# 23-7, 27-2, 29-6 and 31-2 have no spec file on disk: they were implemented from
+# their epic paragraph and its AC, which was the contract for them. Their
+# `final_revision` therefore lives only here and in the commit messages.
+
+# ── 2026-09-02: epic 61 registered ─────────────────────────────────────────────
+#
+# Epic 61 — a model you can talk to, in the app that already holds your drive —
+# is registered with its thirteen stories (61.1..61.13, see the epic block above).
+# 61.1..61.3 are in-progress with the first implementation wave; the rest are
+# backlog in the epic's stack order. Epic 60 stays RESERVED for the general exec
+# kind that epic 59 deferred to it (docs/decisions.md D-3) — this epic does not
+# build it and does not take its number. Voice/wake word is deliberately Epic 62,
+# not a story of 61: every credible permissive voice stack needs native
+# dependencies that cannot be compiled or exercised on the development host, and
+# the keyword-spotting and ASR model weights carry dataset licence terms their
+# code's Apache-2.0 licence does not imply.
+
+# ── 2026-10-13: the agents program (epics 89–99) closed out ─────────────────────
+#
+# Action items from the six retrospectives written at the close-out (lane CLOSE): the
+# program's own (AI-P-*, in agents-program-89-94-retro-2026-10-13.md § The program as a
+# whole) and each epic's (AI-NN-*). Every one starts `open`; `owner` is `operator` or the
+# kind of future lane that takes it. The full wording, with its evidence, is the row of the
+# same id in the named retrospective. Owed device runs are listed in docs/owed-device-runs.md
+# (95–99) and in the 89–94 retrospective (B1–B24).
+action_items:
+  - id: AI-P-1
+    epic: "89-99"
+    retrospective: _bmad-output/implementation-artifacts/agents-program-89-94-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "Rotate `AGENT_DESKTOP_TOKEN` (deskctl's bearer): it leaked URL-encoded into the 98tablet lane's transcript on 2026-10-12. Update every stack's `.env` that carries it."
+  - id: AI-P-2
+    epic: "89-99"
+    retrospective: _bmad-output/implementation-artifacts/agents-program-89-94-retro-2026-10-13.md
+    owner: "future lane (tooling)"
+    status: open
+    action: "Make `scripts/check-macos.sh` run `cargo nextest run --workspace` under `ulimit -n 65536` instead of `cargo test` (DW-1380)."
+  - id: AI-P-3
+    epic: "89-99"
+    retrospective: _bmad-output/implementation-artifacts/agents-program-89-94-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "Merge stack #486 bottom-up, #479 `agents-ci-green` first — main `6744d468` is CI-red without it."
+  - id: AI-P-4
+    epic: "89-99"
+    retrospective: _bmad-output/implementation-artifacts/agents-program-89-94-retro-2026-10-13.md
+    owner: "future lane (bmad-review / bmad-audit)"
+    status: open
+    action: "One independent review pass with a non-Anthropic model (GPT-6 Astra once its quota returns, or the `mixed` profile) over everything only Anthropic models reviewed and every unreviewed delta: AI-89-94-4, AI-95-8, AI-95-9, AI-96-1, AI-96-2, AI-97-3, AI-98-9, AI-99-2."
+  - id: AI-P-5
+    epic: "89-99"
+    retrospective: _bmad-output/implementation-artifacts/agents-program-89-94-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "Work through the 107 owed runs: B1–B24 in this file, then `docs/owed-device-runs.md`, starting with what needs no purchase (the free-team iPhone runs, hesperia's screen and MCP runs, electra's sandbox status). Record each where its row says."
+  - id: AI-P-6
+    epic: "89-99"
+    retrospective: _bmad-output/implementation-artifacts/agents-program-89-94-retro-2026-10-13.md
+    owner: "future lane (bmad-scribe)"
+    status: open
+    action: "Bring the planning records up to date (docs only): every epic 89–99 header still says `status: planned 2026-10-02` and its *Stack rungs* lists the planned rungs; stack-notes § *Numbering* gives R158–R164 to 97 (they are 92's) and DW blocks 640–699 that were never used; number 97 mark's `R-NEW-1` (AI-97-4); commit the artifact-only rule to the decisions file (AI-89-94-5); fix the Android docs CI made stale (AI-98-7)."
+  - id: AI-P-7
+    epic: "89-99"
+    retrospective: _bmad-output/implementation-artifacts/agents-program-89-94-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "Decide the container's budget: raise the cgroup above 8 GiB or cap the coordinator at one compiling lane plus reviews. Several OOM kills a day cost a finisher lane each."
+  - id: AI-P-8
+    epic: "89-99"
+    retrospective: _bmad-output/implementation-artifacts/agents-program-89-94-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "Keep delectra's disk from filling: a scheduled prune of `~/kg-target` and docker build cache (a makistack change)."
+  - id: AI-P-9
+    epic: "89-99"
+    retrospective: _bmad-output/implementation-artifacts/agents-program-89-94-retro-2026-10-13.md
+    owner: "future lane (bmad-dev)"
+    status: open
+    action: "Fix or quarantine, each with a DW, the CI flakes named above (recordings_search_p95, notes-agent-dock D4, add-folder-form draft, nse perf, CodeMirror-not-mounted)."
+  - id: AI-89-94-1
+    epic: "89-94"
+    retrospective: _bmad-output/implementation-artifacts/agents-program-89-94-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "Write the owner's provider record in `docs/agents.md` § *The provider*: CLIProxyAPI's upstreams, the cloak-mode setting, and the owner's acceptance of the terms risk. It must come before any real drive is seeded (S-20; 91.5 operator action 0)."
+  - id: AI-89-94-2
+    epic: "89-94"
+    retrospective: _bmad-output/implementation-artifacts/agents-program-89-94-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "Do the production rollout on electra, in the epics' order: 90.3's OS users, Forgejo tokens and pins; 90.5 #15's binary, unit and tuwunel agent users; 91.5's seeding of tgdrive (keeper lane and `fj` PR) and neuradrive; 93's `[[trust]]` pins after comparing fingerprints; 92's invite of `@lucyna-novak` (Q15); OA-94-2."
+  - id: AI-89-94-3
+    epic: "89-94"
+    retrospective: _bmad-output/implementation-artifacts/agents-program-89-94-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "Run the 24 owed device runs listed in `docs/owed-device-runs.md`. Record each one in `docs/agents.md` § *Measured* where its epic says so."
+  - id: AI-89-94-4
+    epic: "89-94"
+    retrospective: _bmad-output/implementation-artifacts/agents-program-89-94-retro-2026-10-13.md
+    owner: "future lane (bmad-review, GPT-6 Astra once its quota returns)"
+    status: open
+    action: "Rerun with a non-Anthropic reviewer the reviews that shared the author's vendor: #433–#436, #438, #439, #444 and #446. Name the reviewer of #440–#443, #445, #447, #448 and #468, or review them again."
+  - id: AI-89-94-5
+    epic: "89-94"
+    retrospective: _bmad-output/implementation-artifacts/agents-program-89-94-retro-2026-10-13.md
+    owner: "future lane (bmad-scribe)"
+    status: open
+    action: "Reconcile the records (docs only): see the list after this table."
+  - id: AI-89-94-6
+    epic: "89-94"
+    retrospective: _bmad-output/implementation-artifacts/agents-program-89-94-retro-2026-10-13.md
+    owner: "future lane (bmad-dev)"
+    status: open
+    action: "Build the two-host `Pair` harness that DW-487 and DW-503 describe. Close DW-454, DW-487, DW-503 and DW-541 with it: claim, park, crash and takeover across two host runtimes and two git checkouts."
+  - id: AI-89-94-7
+    epic: "89-94"
+    retrospective: _bmad-output/implementation-artifacts/agents-program-89-94-retro-2026-10-13.md
+    owner: "future lane (coordinator ruling)"
+    status: open
+    action: "Rule who decides an unattended run's T4 action (DW-510). Today every such run waits until its approval expires."
+  - id: AI-95-1
+    epic: "95"
+    retrospective: _bmad-output/implementation-artifacts/epic-95-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "Merge #479 `agents-ci-green` with or before #480/#481. Main `6744d468` stays CI-red without it (stack-notes 2026-10-11 02:00; report-ci486.md)."
+  - id: AI-95-2
+    epic: "95"
+    retrospective: _bmad-output/implementation-artifacts/epic-95-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "OA-95-1: run electra's `agentd-tgorka` and `agentd-neuraffica` with `always_on = true`, and make neuradrive's checkout push (R17, epic 90). Without it nothing consolidates, and a shared drive's review never reaches its owner. Prerequisite of the electra runs."
+  - id: AI-95-3
+    epic: "95"
+    retrospective: _bmad-output/implementation-artifacts/epic-95-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "Copy the new `HV` prompt from `steward-menu.toml` into the `[[menu]]` of Dr Tola Grey's `agent.toml`. A seed never overwrites a file (docs/agents.md § *Knowledge from sessions*, R140). Without it the harvest writes no candidate notes, and the hesperia run has nothing to promote."
+  - id: AI-95-4
+    epic: "95"
+    retrospective: _bmad-output/implementation-artifacts/epic-95-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "OA-95-2: state the licence of `tgdrive:.okf/bin/` and whether `.okf/config.yaml` may be a fixture here, as one line in `keeper-ported/src/okf/UPSTREAM.md`. Closes DW-713, so the parity test can stop being `#[ignore]`."
+  - id: AI-95-5
+    epic: "95"
+    retrospective: _bmad-output/implementation-artifacts/epic-95-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "OA-95-3: fix the drive's inert `60-sessions/**/workspace/**` exclusion (`config.yaml:75` or `okf_lib.py`'s `_match`), run `okf index --check` and `okf validate`, then regenerate keeper-ported's okf fixtures (DW-389)."
+  - id: AI-95-6
+    epic: "95"
+    retrospective: _bmad-output/implementation-artifacts/epic-95-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "OA-95-4: decide whether `80-agents/` is its own OKF bundle, excluded, or stays in the root bundle. Journals and proposals are searchable today."
+  - id: AI-95-7
+    epic: "95"
+    retrospective: _bmad-output/implementation-artifacts/epic-95-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "Decide whether proposals at `owner` integrity deserve lower consolidation thresholds. The epic's Q4 calls it \"the owner's call\"; no decision is recorded."
+  - id: AI-95-8
+    epic: "95"
+    retrospective: _bmad-output/implementation-artifacts/epic-95-retro-2026-10-13.md
+    owner: "future lane (bmad-review)"
+    status: open
+    action: "Review the panel's UI half (#481) with a model other than GPT-6 Astra, which built it (bmad-design) and gave it its first review. Claude Fable 5.1 under the `mixed` profile is available now."
+  - id: AI-95-9
+    epic: "95"
+    retrospective: _bmad-output/implementation-artifacts/epic-95-retro-2026-10-13.md
+    owner: "future lane (bmad-review)"
+    status: open
+    action: "Review #479 `agents-ci-green` and CI486's edits to #480/#481, or record where that review is: no review artifact exists."
+  - id: AI-95-10
+    epic: "95"
+    retrospective: _bmad-output/implementation-artifacts/epic-95-retro-2026-10-13.md
+    owner: "future lane (bmad-dev)"
+    status: open
+    action: "DW-704: consolidate a drive whose agents are split across hosts (per-home completion windows), or at least tell the person that no night runs."
+  - id: AI-95-11
+    epic: "95"
+    retrospective: _bmad-output/implementation-artifacts/epic-95-retro-2026-10-13.md
+    owner: "future lane (bmad-dev)"
+    status: open
+    action: "DW-1070: in consolidate's `put_back`, write the before blob back where `HEAD` holds the before-image again and the path is empty, with the regression the DW names (report-95cur-restack2.json, owed)."
+  - id: AI-95-12
+    epic: "95"
+    retrospective: _bmad-output/implementation-artifacts/epic-95-retro-2026-10-13.md
+    owner: "future lane (bmad-dev, shell)"
+    status: open
+    action: "DW-1093: fence the shell's `sync_create_entry` like the promotions, with a behaviour test and the macOS gate (report-95know-fix8.json, left to do)."
+  - id: AI-96-1
+    epic: "96"
+    retrospective: _bmad-output/implementation-artifacts/epic-96-retro-2026-10-13.md
+    owner: "future lane (bmad-review)"
+    status: open
+    action: "Review the deltas no review file covers, at the final shas: CI486's changes to `agents-96-run` `143c5759` (the `sbpl` self rule and `kern.procargs` deny, `run::macos::strays`) and to `agents-96-mcp` `03b1d670` (`checked_url`'s `without_userinfo`, sha2 `opt-level`); RS9697's merge decisions in `agents-96-screen`/`agents-96-kvm` (`mcp_call` classifying by `mcp_facts`, one `outside_moved`); and R328's fixes at `24576c7e`/`e0276d20`."
+  - id: AI-96-2
+    epic: "96"
+    retrospective: _bmad-output/implementation-artifacts/epic-96-retro-2026-10-13.md
+    owner: "future lane (bmad-review under Astra)"
+    status: open
+    action: "Once GPT-6 Astra's quota returns, re-review with a non-Anthropic model what only Anthropic models reviewed: mcp-mac's restack (R308), paseo R309–R312, screen (R315, R316, R328) and the KVM (R320–R323, R328)."
+  - id: AI-96-3
+    epic: "96"
+    retrospective: _bmad-output/implementation-artifacts/epic-96-retro-2026-10-13.md
+    owner: "future lane (records, bmad-scribe)"
+    status: open
+    action: "Records: give DW-1222 and DW-1223 a `status:` line and name them in 96.4's *As built*. (R313/R314, CI486's R-NEW-1 and R-NEW-2, were written into the decisions file by the close-out commit.)"
+  - id: AI-96-4
+    epic: "96"
+    retrospective: _bmad-output/implementation-artifacts/epic-96-retro-2026-10-13.md
+    owner: "operator (decision), then future lane (bmad-plan → bmad-dev)"
+    status: open
+    action: "Decide the vision sink (DW-1163, DW-1175), gated by the frame's label and the model's vision flag. Until then the KVM is unusable by an agent in practice and FR-813 is unmet."
+  - id: AI-96-5
+    epic: "96"
+    retrospective: _bmad-output/implementation-artifacts/epic-96-retro-2026-10-13.md
+    owner: "future lane (bmad-design + bmad-dev)"
+    status: open
+    action: "Close DW-1160 (draw the preview on screen and KVM cards: a view model, a shell command for the decrypted attachment, the card) and DW-1161 (offer `screen:mac` only while Peekaboo's grants read granted) before the hesperia screen run."
+  - id: AI-96-6
+    epic: "96"
+    retrospective: _bmad-output/implementation-artifacts/epic-96-retro-2026-10-13.md
+    owner: "future lane (tooling)"
+    status: open
+    same_as: AI-P-2
+    action: "Make `bun run check:rust:macos` run `cargo nextest` with `ulimit -n 65536`. Under ssh's 256-fd limit its `cargo test --workspace` fails `agent_turns`, which blocks 96.1's own hesperia check. Tracked once as AI-P-2 in the program retrospective (`agents-program-89-94-retro-2026-10-13.md` § *The program as a whole*)."
+  - id: AI-96-7
+    epic: "96"
+    retrospective: _bmad-output/implementation-artifacts/epic-96-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "Work through epic 96's 23 rows in `docs/owed-device-runs.md`. Start with electra's Paseo run, which settles DW-860's status words and DW-1099's electra half, and put a NanoKVM (firmware ≥ 2.3.1) on the tailnet."
+  - id: AI-97-1
+    epic: "97"
+    retrospective: _bmad-output/implementation-artifacts/epic-97-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "Add the turn models to the owner's config repository in the epic's order. First, `_models/silero-vad/` and `_models/smart-turn-v3/` as LFS objects with their LICENSE files and two `_models/README.md` rows (files, sources and sha256 in epic §97.1 As built, *Operator actions*). Second, only after every signed-in Mac runs a 97.1 build, add `[vad]` and `[smart_turn]` to `_models/models.toml`, because an older keeper refuses the whole file and stops transcribing. Every device run waits on this."
+  - id: AI-97-2
+    epic: "97"
+    retrospective: _bmad-output/implementation-artifacts/epic-97-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "Install the stack tip on hesperia and run `bun run install:ios` to kalypso. Then do epic 97's eight runs in `docs/owed-device-runs.md` and fill the four rows of `docs/agents.md` § *Measured: a spoken turn's end* and § *Measured: talking over an answer*. Report more than one false onset per ten minutes to the coordinator before 97.3 closes. This closes DW-495 and decides DW-496, DW-497, DW-1210–DW-1213, DW-1217 and DW-1218 from real logs."
+  - id: AI-97-3
+    epic: "97"
+    retrospective: _bmad-output/implementation-artifacts/epic-97-retro-2026-10-13.md
+    owner: "future lane (bmad-review / bmad-audit on a non-Anthropic model)"
+    status: open
+    action: "Re-review #489–#491 with a model outside the authors' family (GPT-6 Astra when its quota returns, or the `mixed` profile), together with their fix rounds (R319, R326, R327) and the restack deltas no review saw (S97's restack of rungs 1–3, RS9697's fixture line, the F9697 cascade)."
+  - id: AI-97-4
+    epic: "97"
+    retrospective: _bmad-output/implementation-artifacts/epic-97-retro-2026-10-13.md
+    owner: "future lane (records, bmad-scribe)"
+    status: done
+    action: "Number rung 6's \"R-NEW-1 (rung `agents-97-mark`)\" in the decisions file (the last number taken is R379, stack-notes 2026-10-13) and replace \"number pending\" in the epic's rung-6 As built. Add ruling lines for rung 1's (R97-01…08) and rung 3's (R97-R3-01…10) review dispositions."
+  - id: AI-97-5
+    epic: "97"
+    retrospective: _bmad-output/implementation-artifacts/epic-97-retro-2026-10-13.md
+    owner: "future lane (bmad-dev, voice shell)"
+    status: open
+    action: "Settle review r1's telemetry caveat: `ort` 2.0.0-rc.13's default environment enables telemetry in its source, and nothing in `src-tauri` turns it off (no `with_telemetry`). Either initialise it off, or record with evidence why the Apple builds send nothing, since `docs/egress.md` already says nothing leaves."
+  - id: AI-97-6
+    epic: "97"
+    retrospective: _bmad-output/implementation-artifacts/epic-97-retro-2026-10-13.md
+    owner: "future lane (bmad-dev)"
+    status: open
+    action: "Give the shell a test seam for `agent_heard_send`, so the heard-mark arms and the 10 s wait are pinned by `CountingPort` tests and mutated (DW-1216). Serialise the two racing `voice_ipc` tests behind one test-wide guard (DW-1219)."
+  - id: AI-98-1
+    epic: "98"
+    retrospective: _bmad-output/implementation-artifacts/epic-98-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "Enrol the owner's Apple ID in the paid Apple Developer Program. Create the App IDs `dev.tgorka.keeper` and `dev.tgorka.keeper.notify`, the App Group `group.dev.tgorka.keeper`, both profiles, and an APNs `.p8` key (kept in 1Password). Then run 98.1 #12 on kalypso and the paid `install:ios` on hesperia (`docs/owed-device-runs.md`)."
+  - id: AI-98-2
+    epic: "98"
+    retrospective: _bmad-output/implementation-artifacts/epic-98-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "Deploy Sygnal on electra as its own container (a makistack change), with the apps `dev.tgorka.keeper.ios` and `dev.tgorka.keeper.ios.dev` and the `.p8`. Expose `/_matrix/push/v1/notify` over HTTPS where tuwunel can reach it."
+  - id: AI-98-3
+    epic: "98"
+    retrospective: _bmad-output/implementation-artifacts/epic-98-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "Run now, before enrolment: the free-team `install:ios` with `KEEPER_IOS_FREE_TEAM=1` (proves the KeeperNotify drop, DW-1257, and that the app starts without an App Group), and the 98.2 checklist on kalypso."
+  - id: AI-98-4
+    epic: "98"
+    retrospective: _bmad-output/implementation-artifacts/epic-98-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "Set up an Android build machine (JDK 17, SDK, NDK r27+), a signing keystore with the `KEEPER_ANDROID_*` variables, and USB debugging and Tailscale on the tablet. Then run 98.3 #7."
+  - id: AI-98-5
+    epic: "98"
+    retrospective: _bmad-output/implementation-artifacts/epic-98-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "Deploy ntfy on electra behind `https://`, reachable by tuwunel and by the tablet; install the ntfy app on the tablet as the distributor. Then run 98.4 #10 (push and voice)."
+  - id: AI-98-6
+    epic: "98"
+    retrospective: _bmad-output/implementation-artifacts/epic-98-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    same_as: AI-P-1
+    action: "Rotate `AGENT_DESKTOP_TOKEN`: it leaked, URL-encoded, into the 98tablet lane's transcript on 2026-10-12. Tracked once as AI-P-1 in the program retrospective (`agents-program-89-94-retro-2026-10-13.md` § *The program as a whole*)."
+  - id: AI-98-7
+    epic: "98"
+    retrospective: _bmad-output/implementation-artifacts/epic-98-retro-2026-10-13.md
+    owner: "future lane (docs)"
+    status: open
+    action: "Correct the docs that CI made stale. `docs/android.md:18-21` and `:287` and `docs/constraints-and-limitations.md:104-110` say Gradle never ran and no APK exists; #498 built one. `docs/android.md:105-106` says the build asks for no microphone permission, but `AndroidManifest.xml:12` asks for `RECORD_AUDIO`. Also narrow DW-1313 and DW-1320 to \"not run on a device\", and mark the epic's CI-owed lines as met."
+  - id: AI-98-8
+    epic: "98"
+    retrospective: _bmad-output/implementation-artifacts/epic-98-retro-2026-10-13.md
+    owner: "future lane (docs)"
+    status: open
+    action: "Add the epic-98 tables to `docs/agents.md` § *Measured* — 98.1 #12, 98.3 #7, 98.4 #10 — with owed rows, as 97.2 and 97.3 have."
+  - id: AI-98-9
+    epic: "98"
+    retrospective: _bmad-output/implementation-artifacts/epic-98-retro-2026-10-13.md
+    owner: "future lane (independent review)"
+    status: open
+    action: "Re-review the four HIGH fix rounds (R335, R343, R346, R355) with a non-Anthropic reviewer — GPT-6 Astra, once its quota is back. Every epic-98 review was Fable 5.1 on Opus 5.5's code, and no fix round was reviewed again."
+  - id: AI-98-10
+    epic: "98"
+    retrospective: _bmad-output/implementation-artifacts/epic-98-retro-2026-10-13.md
+    owner: "future lane (tooling)"
+    status: open
+    same_as: AI-P-2
+    action: "Make `scripts/check-macos.sh` run `cargo nextest` under `ulimit -n 65536` instead of `cargo test`; tracked as DW-1380. Tracked once as AI-P-2 in the program retrospective (`agents-program-89-94-retro-2026-10-13.md` § *The program as a whole*)."
+  - id: AI-98-11
+    epic: "98"
+    retrospective: _bmad-output/implementation-artifacts/epic-98-retro-2026-10-13.md
+    owner: "future lane (dev)"
+    status: open
+    action: "Settle DW-1273 before the phone board is used daily: replay a move after divergence, or give the phone a reset that keeps its unpushed moves."
+  - id: AI-99-1
+    epic: "99"
+    retrospective: _bmad-output/implementation-artifacts/epic-99-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "Stand up one real gate on electra and run the owed electra rows. This needs an always-on agentd, a gate agent in tgdrive with its own Matrix user, a peer account the owner controls, Nixi on the same agentd (DW-1361), and tgorka pinned in `[[trust]]`. The hesperia, kalypso and tablet rows need this gate."
+  - id: AI-99-2
+    epic: "99"
+    retrospective: _bmad-output/implementation-artifacts/epic-99-retro-2026-10-13.md
+    owner: "future lane (bmad-review, Astra)"
+    status: open
+    action: "Re-review #502–#506, fix rounds included, with a reviewer that is not an Anthropic model, such as GPT-6 Astra on bmad-review once its quota returns. No fix round was ever reviewed."
+  - id: AI-99-3
+    epic: "99"
+    retrospective: _bmad-output/implementation-artifacts/epic-99-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "Decide whether any webhook-only system needs a gate (DW-415). If one does, first verify that tuwunel hosts appservices and that the bridge has an outbound side. Note that its clear room cannot hand work on (DW-1350)."
+  - id: AI-99-4
+    epic: "99"
+    retrospective: _bmad-output/implementation-artifacts/epic-99-retro-2026-10-13.md
+    owner: "future lane (bmad-plan, then bmad-dev)"
+    status: open
+    action: "Plan one story for the gate's stop and takeover windows, which can duplicate or lose a ticket or spend an approval: DW-1340, DW-1341, DW-1343, DW-1351, DW-1353, DW-1362."
+  - id: AI-99-5
+    epic: "99"
+    retrospective: _bmad-output/implementation-artifacts/epic-99-retro-2026-10-13.md
+    owner: "operator"
+    status: open
+    action: "Decide whether an outside system may learn the host's name and the session's path. If not, drop them from the gate's anchor and prompt frame (DW-1335, DW-1345)."
+  - id: AI-99-6
+    epic: "99"
+    retrospective: _bmad-output/implementation-artifacts/epic-99-retro-2026-10-13.md
+    owner: "future lane (coordinator records)"
+    status: open
+    action: "Add a lane rule: a surviving mutant is either killed by a test that reaches it or reported as a survivor, never closed by deleting the code it mutated (M25 → R99S-01)."

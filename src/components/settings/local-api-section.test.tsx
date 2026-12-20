@@ -1,0 +1,962 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  LocalApiSection,
+  WIRE_CHANGED_SINCE_PROPOSED,
+  WIRE_DIR_UNSAFE,
+  WIRE_EGRESS,
+  WIRE_FILE_KIND,
+  WIRE_GATED,
+  WIRE_LIMITS,
+  WIRE_LOCK_HELD,
+  WIRE_LOCK_PENDING,
+  WIRE_NO_PROPOSED_REVISION,
+  WIRE_PROPOSALS_EMPTY,
+  WIRE_PROPOSALS_TITLE,
+  WIRE_REACH_EMPTY,
+  WIRE_SURFACES_SENTENCE,
+  WIRE_SURFACES_SWITCH,
+  WIRE_SWITCH,
+  WIRE_UNRESOLVED,
+  WIRE_VAULTS_EMPTY,
+  WIRE_VAULTS_TITLE,
+  WIRE_WEB_SENTENCE,
+  WIRE_WEB_SWITCH,
+  WIRE_WRITE_SENTENCES,
+} from "@/components/settings/local-api-section";
+import type {
+  WireOperationVm,
+  WireProposalsVm,
+  WireProposalVm,
+  WireReachVm,
+  WireSettingsVm,
+} from "@/lib/ipc/client";
+import {
+  wireProposalDecide,
+  wireProposalsSubscribe,
+  wireProposalsUnsubscribe,
+  wireSettingsGet,
+  wireSettingsSet,
+} from "@/lib/ipc/client";
+import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
+
+vi.mock("@/lib/ipc/client", () => ({
+  wireSettingsGet: vi.fn(),
+  wireSettingsSet: vi.fn(),
+  wireProposalsSubscribe: vi.fn(),
+  wireProposalsUnsubscribe: vi.fn(),
+  wireProposalDecide: vi.fn(),
+}));
+
+vi.mock("@/lib/stores/capabilities", () => ({
+  useIsReducedCapabilityPlatform: vi.fn(() => false),
+}));
+
+const mockWireSettingsGet = vi.mocked(wireSettingsGet);
+const mockWireSettingsSet = vi.mocked(wireSettingsSet);
+const mockWireProposalsSubscribe = vi.mocked(wireProposalsSubscribe);
+const mockWireProposalsUnsubscribe = vi.mocked(wireProposalsUnsubscribe);
+const mockWireProposalDecide = vi.mocked(wireProposalDecide);
+const mockUseIsReducedCapabilityPlatform = vi.mocked(useIsReducedCapabilityPlatform);
+
+let proposalListener: ((list: WireProposalsVm) => void) | null = null;
+
+function emit(list: WireProposalsVm): void {
+  if (proposalListener === null) {
+    throw new Error("wireProposalsSubscribe callback was not registered");
+  }
+  const listener = proposalListener;
+  act(() => {
+    listener(list);
+  });
+}
+
+function makeReach(overrides: Partial<WireReachVm> = {}): WireReachVm {
+  return {
+    server: "srv-a",
+    domain: "personal",
+    listed: false,
+    reason: null,
+    ...overrides,
+  };
+}
+
+function makeSettings(overrides: Partial<WireSettingsVm> = {}): WireSettingsVm {
+  return {
+    enabled: true,
+    writes: "propose",
+    domains: [],
+    lockHolder: null,
+    vaults: [],
+    surfaces: false,
+    web: false,
+    ...overrides,
+  };
+}
+
+function makeOperation(overrides: Partial<WireOperationVm> = {}): WireOperationVm {
+  return {
+    kind: "create_node",
+    names: [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FAV", title: "Note" }],
+    values: [],
+    changedSinceProposed: false,
+    ...overrides,
+  };
+}
+
+function makeProposal(overrides: Partial<WireProposalVm> = {}): WireProposalVm {
+  return {
+    module: "graph",
+    proposalId: "p1",
+    revision: "1",
+    server: "srv-a",
+    domain: "personal",
+    madeAtMs: 1_700_000_000_000,
+    expiresAtMs: 1_700_000_600_000,
+    door: "mcp",
+    status: "open",
+    gated: false,
+    eventTimeMs: null,
+    operations: [makeOperation()],
+    counts: [{ kind: "create_node", count: 1 }],
+    digest: "sha256:abc123",
+    approvable: true,
+    ...overrides,
+  };
+}
+
+function isChecked(element: HTMLElement): boolean {
+  const ariaChecked = element.getAttribute("aria-checked");
+  if (ariaChecked !== null) {
+    return ariaChecked === "true";
+  }
+  return element instanceof HTMLInputElement && element.checked;
+}
+
+function isDisabled(element: HTMLElement): boolean {
+  if (element.getAttribute("aria-disabled") === "true") {
+    return true;
+  }
+  if (element instanceof HTMLButtonElement || element instanceof HTMLInputElement) {
+    return element.disabled;
+  }
+  return element.hasAttribute("disabled");
+}
+
+async function renderEnabledAndWaitForSubscription(
+  settings: Partial<WireSettingsVm> = {},
+): Promise<void> {
+  mockWireSettingsGet.mockResolvedValue(makeSettings({ enabled: true, ...settings }));
+  render(<LocalApiSection open />);
+  await waitFor(() => {
+    expect(mockWireProposalsSubscribe).toHaveBeenCalled();
+  });
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  proposalListener = null;
+  mockUseIsReducedCapabilityPlatform.mockReturnValue(false);
+  mockWireSettingsGet.mockResolvedValue(makeSettings());
+  mockWireSettingsSet.mockResolvedValue(makeSettings());
+  mockWireProposalsSubscribe.mockImplementation(async (onList) => {
+    proposalListener = onList;
+    return "sub-1";
+  });
+  mockWireProposalsUnsubscribe.mockResolvedValue(undefined);
+  mockWireProposalDecide.mockResolvedValue({ ok: true, sentence: null });
+});
+
+afterEach(() => {
+  cleanup();
+});
+
+describe("LocalApiSection", () => {
+  it("renders switch unchecked and hides proposals heading when off", async () => {
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ enabled: false }));
+    render(<LocalApiSection open />);
+
+    const toggle = await screen.findByRole("switch", { name: WIRE_SWITCH });
+    expect(isChecked(toggle)).toBe(false);
+    expect(screen.queryByText(WIRE_PROPOSALS_TITLE)).toBeNull();
+  });
+
+  it("renders the surfaces switch off under the socket switch with its sentence (E02)", async () => {
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ enabled: false, surfaces: false }));
+    render(<LocalApiSection open />);
+
+    const surfaces = await screen.findByRole("switch", { name: WIRE_SURFACES_SWITCH });
+    expect(isChecked(surfaces)).toBe(false);
+    expect(isDisabled(surfaces)).toBe(false);
+    const sentence = screen.getByText(WIRE_SURFACES_SENTENCE);
+    expect(surfaces.getAttribute("aria-describedby")).toBe(sentence.id);
+    const socket = screen.getByRole("switch", { name: WIRE_SWITCH });
+    expect(
+      socket.compareDocumentPosition(surfaces) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it("switches surfaces on and off, sending only that field (E02)", async () => {
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ surfaces: false }));
+    mockWireSettingsSet.mockResolvedValueOnce(makeSettings({ surfaces: true }));
+    render(<LocalApiSection open />);
+
+    fireEvent.click(await screen.findByRole("switch", { name: WIRE_SURFACES_SWITCH }));
+    await waitFor(() => {
+      expect(mockWireSettingsSet).toHaveBeenCalledTimes(1);
+    });
+    expect(mockWireSettingsSet.mock.calls[0]?.[0]).toEqual({ surfaces: true });
+    await waitFor(() => {
+      expect(isChecked(screen.getByRole("switch", { name: WIRE_SURFACES_SWITCH }))).toBe(true);
+    });
+
+    mockWireSettingsSet.mockResolvedValueOnce(makeSettings({ surfaces: false }));
+    fireEvent.click(screen.getByRole("switch", { name: WIRE_SURFACES_SWITCH }));
+    await waitFor(() => {
+      expect(mockWireSettingsSet).toHaveBeenCalledTimes(2);
+    });
+    expect(mockWireSettingsSet.mock.calls[1]?.[0]).toEqual({ surfaces: false });
+    await waitFor(() => {
+      expect(isChecked(screen.getByRole("switch", { name: WIRE_SURFACES_SWITCH }))).toBe(false);
+    });
+  });
+
+  it("renders the browser switch off under the surfaces switch with its sentence (E04)", async () => {
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ enabled: false, web: false }));
+    render(<LocalApiSection open />);
+
+    const web = await screen.findByRole("switch", { name: WIRE_WEB_SWITCH });
+    expect(isChecked(web)).toBe(false);
+    expect(isDisabled(web)).toBe(false);
+    const sentence = screen.getByText(WIRE_WEB_SENTENCE);
+    expect(web.getAttribute("aria-describedby")).toBe(sentence.id);
+    const surfaces = screen.getByRole("switch", { name: WIRE_SURFACES_SWITCH });
+    expect(surfaces.compareDocumentPosition(web) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("switches the browser door on and off, sending only that field (E04)", async () => {
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ web: false }));
+    mockWireSettingsSet.mockResolvedValueOnce(makeSettings({ web: true }));
+    render(<LocalApiSection open />);
+
+    fireEvent.click(await screen.findByRole("switch", { name: WIRE_WEB_SWITCH }));
+    await waitFor(() => {
+      expect(mockWireSettingsSet).toHaveBeenCalledTimes(1);
+    });
+    expect(mockWireSettingsSet.mock.calls[0]?.[0]).toEqual({ web: true });
+    await waitFor(() => {
+      expect(isChecked(screen.getByRole("switch", { name: WIRE_WEB_SWITCH }))).toBe(true);
+    });
+
+    mockWireSettingsSet.mockResolvedValueOnce(makeSettings({ web: false }));
+    fireEvent.click(screen.getByRole("switch", { name: WIRE_WEB_SWITCH }));
+    await waitFor(() => {
+      expect(mockWireSettingsSet).toHaveBeenCalledTimes(2);
+    });
+    expect(mockWireSettingsSet.mock.calls[1]?.[0]).toEqual({ web: false });
+    await waitFor(() => {
+      expect(isChecked(screen.getByRole("switch", { name: WIRE_WEB_SWITCH }))).toBe(false);
+    });
+  });
+
+  it("shows why the browser's manifests failed and where the switch now stands (E04)", async () => {
+    mockWireSettingsGet.mockResolvedValueOnce(makeSettings({ web: false }));
+    mockWireSettingsSet.mockRejectedValueOnce({
+      code: "internal",
+      message: "keeper's browser host is missing",
+    });
+    mockWireSettingsGet.mockResolvedValueOnce(makeSettings({ web: true }));
+    render(<LocalApiSection open />);
+
+    fireEvent.click(await screen.findByRole("switch", { name: WIRE_WEB_SWITCH }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("keeper's browser host is missing");
+    await waitFor(() => {
+      expect(isChecked(screen.getByRole("switch", { name: WIRE_WEB_SWITCH }))).toBe(true);
+    });
+  });
+
+  it("shows the section's error when the surfaces switch fails to save (E02)", async () => {
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ surfaces: false }));
+    mockWireSettingsSet.mockRejectedValueOnce({ code: "internal", message: "could not save" });
+    render(<LocalApiSection open />);
+
+    fireEvent.click(await screen.findByRole("switch", { name: WIRE_SURFACES_SWITCH }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("could not save");
+    expect(isChecked(screen.getByRole("switch", { name: WIRE_SURFACES_SWITCH }))).toBe(false);
+  });
+
+  it("shows empty reach copy when enabled with no domains", async () => {
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ enabled: true, domains: [] }));
+    render(<LocalApiSection open />);
+
+    expect(await screen.findByText(WIRE_REACH_EMPTY)).toBeTruthy();
+  });
+
+  it("toggling an unlisted domain sends both listed and newly checked pairs", async () => {
+    const domains: Array<WireReachVm> = [
+      makeReach({ server: "srv-a", domain: "notes", listed: true, reason: null }),
+      makeReach({ server: "srv-b", domain: "work", listed: false, reason: null }),
+    ];
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ enabled: true, domains }));
+    mockWireSettingsSet.mockResolvedValue(
+      makeSettings({
+        enabled: true,
+        domains: domains.map((entry) => ({ ...entry, listed: true })),
+      }),
+    );
+
+    render(<LocalApiSection open />);
+
+    const listedBox = await screen.findByRole("checkbox", { name: "List notes on srv-a" });
+    const unlistedBox = screen.getByRole("checkbox", { name: "List work on srv-b" });
+    expect(isChecked(listedBox)).toBe(true);
+    expect(isChecked(unlistedBox)).toBe(false);
+
+    fireEvent.click(unlistedBox);
+
+    await waitFor(() => {
+      expect(mockWireSettingsSet).toHaveBeenCalledTimes(1);
+    });
+    const sentDomains = mockWireSettingsSet.mock.calls[0]?.[0].domains;
+    expect(sentDomains).toHaveLength(2);
+    expect(sentDomains).toEqual(
+      expect.arrayContaining([
+        { server: "srv-a", domain: "notes" },
+        { server: "srv-b", domain: "work" },
+      ]),
+    );
+  });
+
+  it("ticks a vault beside the ticked ones, naming no sync remote (123.8, 121.4)", async () => {
+    const vaults = [
+      { id: "v-main", name: "Notes", ticked: true },
+      { id: "v-scratch", name: "Scratch", ticked: false },
+    ];
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ vaults }));
+    mockWireSettingsSet.mockResolvedValue(
+      makeSettings({ vaults: vaults.map((v) => ({ ...v, ticked: true })) }),
+    );
+    render(<LocalApiSection open />);
+
+    expect(await screen.findByText(WIRE_VAULTS_TITLE)).toBeTruthy();
+    const main = screen.getByRole("checkbox", { name: "Let programs read the notes of Notes" });
+    const scratch = screen.getByRole("checkbox", {
+      name: "Let programs read the notes of Scratch",
+    });
+    expect(isChecked(main)).toBe(true);
+    expect(isChecked(scratch)).toBe(false);
+    // Git folder sync ended with 121.4: a vault has no sync remote to name.
+    expect(screen.queryByText(/synced with/i)).toBeNull();
+
+    fireEvent.click(scratch);
+    await waitFor(() => {
+      expect(mockWireSettingsSet).toHaveBeenCalledTimes(1);
+    });
+    expect(mockWireSettingsSet.mock.calls[0]?.[0]).toEqual({ vaults: ["v-main", "v-scratch"] });
+
+    fireEvent.click(
+      await screen.findByRole("checkbox", { name: "Let programs read the notes of Notes" }),
+    );
+    await waitFor(() => {
+      expect(mockWireSettingsSet).toHaveBeenCalledTimes(2);
+    });
+    expect(mockWireSettingsSet.mock.calls[1]?.[0]).toEqual({ vaults: ["v-scratch"] });
+  });
+
+  it("says no vault is held when there is none (123.8)", async () => {
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ vaults: [] }));
+    render(<LocalApiSection open />);
+    expect(await screen.findByText(WIRE_VAULTS_EMPTY)).toBeTruthy();
+  });
+
+  it("reflects each write mode, shows all three sentences, and updates to apply", async () => {
+    const modes = ["refuse", "propose", "apply"] as const;
+
+    for (const activeMode of modes) {
+      mockWireSettingsGet.mockResolvedValueOnce(
+        makeSettings({ enabled: true, writes: activeMode }),
+      );
+      const { unmount } = render(<LocalApiSection open />);
+      await screen.findByRole("switch", { name: WIRE_SWITCH });
+
+      for (const mode of modes) {
+        const radio = screen.getByRole("radio", {
+          name: new RegExp(`^${WIRE_WRITE_SENTENCES[mode].label}`),
+        });
+        expect(isChecked(radio)).toBe(mode === activeMode);
+        expect(screen.getByText(WIRE_WRITE_SENTENCES[mode].sentence)).toBeTruthy();
+      }
+
+      unmount();
+    }
+
+    mockWireSettingsGet.mockResolvedValueOnce(makeSettings({ enabled: true, writes: "propose" }));
+    mockWireSettingsSet.mockResolvedValueOnce(makeSettings({ enabled: true, writes: "apply" }));
+    render(<LocalApiSection open />);
+
+    const applyRadio = await screen.findByRole("radio", {
+      name: new RegExp(`^${WIRE_WRITE_SENTENCES.apply.label}`),
+    });
+    fireEvent.click(applyRadio);
+
+    await waitFor(() => {
+      expect(mockWireSettingsSet).toHaveBeenCalledWith({ writes: "apply" });
+    });
+  });
+
+  it("shows reason and disabled state for ineligible domains and checked state for stale listed ones", async () => {
+    const domains: Array<WireReachVm> = [
+      makeReach({
+        server: "srv-a",
+        domain: "shared",
+        listed: false,
+        reason: "Shared with another person",
+      }),
+      makeReach({
+        server: "srv-a",
+        domain: "stale",
+        listed: true,
+        reason: "No longer held alone on this device",
+      }),
+    ];
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ enabled: true, domains }));
+    render(<LocalApiSection open />);
+
+    const ineligibleBox = await screen.findByRole("checkbox", {
+      name: "List shared on srv-a",
+    });
+    expect(isChecked(ineligibleBox)).toBe(false);
+    expect(isDisabled(ineligibleBox)).toBe(true);
+    expect(screen.getByText("Shared with another person")).toBeTruthy();
+
+    const staleBox = screen.getByRole("checkbox", { name: "List stale on srv-a" });
+    expect(isChecked(staleBox)).toBe(true);
+    expect(screen.getByText("No longer held alone on this device")).toBeTruthy();
+  });
+
+  it("disables the switch and shows the lock-held message when another process holds the lock", async () => {
+    mockWireSettingsGet.mockResolvedValue(
+      makeSettings({ enabled: false, lockHolder: "keeper, pid 7" }),
+    );
+    render(<LocalApiSection open />);
+
+    const toggle = await screen.findByRole("switch", { name: WIRE_SWITCH });
+    expect(isDisabled(toggle)).toBe(true);
+    expect(screen.getByText(WIRE_LOCK_HELD("keeper, pid 7"))).toBeTruthy();
+  });
+
+  it("disables every control and subscribes to no proposals when the lock is another keeper's", async () => {
+    mockWireSettingsGet.mockResolvedValue(
+      makeSettings({
+        enabled: true,
+        lockHolder: "keeper (the app), pid 4242",
+        domains: [{ server: "srv-a", domain: "tgdrive", listed: false, reason: null }],
+        vaults: [{ id: "v1", name: "Notes", ticked: false }],
+      }),
+    );
+    render(<LocalApiSection open />);
+
+    const surfaces = await screen.findByRole("switch", { name: WIRE_SURFACES_SWITCH });
+    expect(isDisabled(surfaces)).toBe(true);
+    for (const radio of screen.getAllByRole("radio")) {
+      expect(isDisabled(radio)).toBe(true);
+    }
+    for (const box of screen.getAllByRole("checkbox")) {
+      expect(isDisabled(box)).toBe(true);
+    }
+    expect(screen.queryByText(WIRE_PROPOSALS_TITLE)).toBeNull();
+    expect(mockWireProposalsSubscribe).not.toHaveBeenCalled();
+  });
+
+  it("tells an unsafe data directory and a start still asking apart from a held lock", async () => {
+    const unsafe =
+      "data_dir_unsafe: /home/p/.local/share/dev.tgorka.keeper may be written by others; keeper uses only a data directory of your own that nobody else can write";
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ lockHolder: unsafe }));
+    render(<LocalApiSection open />);
+    expect(
+      await screen.findByText(
+        WIRE_DIR_UNSAFE(
+          "/home/p/.local/share/dev.tgorka.keeper may be written by others; keeper uses only a data directory of your own that nobody else can write",
+        ),
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText(WIRE_LOCK_HELD(unsafe))).toBeNull();
+    cleanup();
+
+    mockWireSettingsGet.mockResolvedValue(
+      makeSettings({
+        lockHolder: "lock_pending: keeper is still asking for this data directory's lock",
+      }),
+    );
+    render(<LocalApiSection open />);
+    expect(await screen.findByText(WIRE_LOCK_PENDING)).toBeTruthy();
+  });
+
+  it("renders the egress sentence and all three limit lines verbatim", async () => {
+    mockWireSettingsGet.mockResolvedValue(makeSettings({ enabled: true }));
+    render(<LocalApiSection open />);
+
+    expect(await screen.findByText(WIRE_EGRESS)).toBeTruthy();
+    expect(WIRE_LIMITS).toHaveLength(3);
+    for (const line of WIRE_LIMITS) {
+      expect(screen.getByText(line)).toBeTruthy();
+    }
+  });
+
+  it("shows empty copy when proposals list is empty", async () => {
+    await renderEnabledAndWaitForSubscription();
+
+    emit({ entries: [] });
+    expect(screen.getByText(WIRE_PROPOSALS_EMPTY)).toBeTruthy();
+  });
+
+  it("approves and rejects an open proposal", async () => {
+    await renderEnabledAndWaitForSubscription();
+
+    emit({
+      entries: [
+        makeProposal({ proposalId: "p1", revision: "1", status: "open", approvable: true }),
+      ],
+    });
+
+    const article = screen.getByRole("article", { name: "Proposal p1" });
+    const approveButton = within(article).getByRole("button", { name: "Approve" });
+    const rejectButton = within(article).getByRole("button", { name: "Reject" });
+    expect(isDisabled(approveButton)).toBe(false);
+    expect(isDisabled(rejectButton)).toBe(false);
+
+    fireEvent.click(approveButton);
+    await waitFor(() => {
+      expect(mockWireProposalDecide).toHaveBeenCalledWith("p1", "1", "approve");
+    });
+
+    await waitFor(() => {
+      expect(isDisabled(rejectButton)).toBe(false);
+    });
+    fireEvent.click(rejectButton);
+    await waitFor(() => {
+      expect(mockWireProposalDecide).toHaveBeenCalledWith("p1", "1", "reject");
+    });
+  });
+
+  it.each([
+    ["approve", "approved"],
+    ["reject", "rejected"],
+  ] as const)("after %s the entry shows %s with nothing left to decide", async (decision, status) => {
+    await renderEnabledAndWaitForSubscription();
+    const open = makeProposal({ proposalId: "p1", status: "open", approvable: true });
+    emit({ entries: [open] });
+
+    const article = screen.getByRole("article", { name: "Proposal p1" });
+    const label = decision === "approve" ? "Approve" : "Reject";
+    fireEvent.click(within(article).getByRole("button", { name: label }));
+    await waitFor(() => {
+      expect(mockWireProposalDecide).toHaveBeenCalledWith("p1", "1", decision);
+    });
+    emit({ entries: [{ ...open, status, approvable: false }] });
+
+    const after = screen.getByRole("article", { name: "Proposal p1" });
+    expect(within(after).getByText(status)).toBeTruthy();
+    await waitFor(() => {
+      expect(isDisabled(within(after).getByRole("button", { name: "Approve" }))).toBe(true);
+      expect(isDisabled(within(after).getByRole("button", { name: "Reject" }))).toBe(true);
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("says a decision keeper-hq has not answered yet may still land, never that it was refused", async () => {
+    const pending = "keeper-hq has not answered yet: the decision may still land";
+    mockWireProposalDecide.mockResolvedValueOnce({ ok: true, sentence: pending });
+    await renderEnabledAndWaitForSubscription();
+    emit({ entries: [makeProposal({ proposalId: "p1" })] });
+
+    const article = screen.getByRole("article", { name: "Proposal p1" });
+    fireEvent.click(within(article).getByRole("button", { name: "Approve" }));
+
+    const note = await within(article).findByRole("status");
+    expect(note.textContent).toBe(pending);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("lists a file put through the socket beside a graph proposal and approves it there (123.7)", async () => {
+    await renderEnabledAndWaitForSubscription();
+    emit({
+      entries: [
+        makeProposal({
+          module: "files",
+          proposalId: "pf",
+          operations: [
+            makeOperation({
+              kind: "create",
+              names: [
+                { id: "01ARZ3NDEKTSV4RRFFQ69G5FB1", title: "w.txt" },
+                { id: "01ARZ3NDEKTSV4RRFFQ69G5FB2", title: "A" },
+              ],
+              values: [{ field: "size", old: null, new: "25", generated: false }],
+            }),
+          ],
+          counts: [{ kind: "create", count: 1 }],
+        }),
+        makeProposal({ proposalId: "pg" }),
+      ],
+    });
+
+    const file = screen.getByRole("article", { name: "File proposal pf" });
+    expect(within(file).getByText(WIRE_FILE_KIND)).toBeTruthy();
+    expect(within(file).getByText(/w\.txt/)).toBeTruthy();
+    expect(within(file).getByText("1 × create")).toBeTruthy();
+    const graph = screen.getByRole("article", { name: "Proposal pg" });
+    expect(within(graph).queryByText(WIRE_FILE_KIND)).toBeNull();
+
+    fireEvent.click(within(file).getByRole("button", { name: "Approve" }));
+    await waitFor(() => {
+      expect(mockWireProposalDecide).toHaveBeenCalledWith("pf", "1", "approve");
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("shows a proposed delete as it was proposed, and says when the file changed since (123.7)", async () => {
+    await renderEnabledAndWaitForSubscription();
+    const deleting = (changed: boolean) =>
+      makeOperation({
+        kind: "delete",
+        names: [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FB3", title: "d.txt" }],
+        values: [
+          { field: "path", old: null, new: JSON.stringify("notes/A/d.txt"), generated: false },
+          { field: "revision", old: null, new: JSON.stringify("2"), generated: false },
+          ...(changed
+            ? []
+            : [
+                {
+                  field: "content_id",
+                  old: null,
+                  new: JSON.stringify("sha256:before"),
+                  generated: false,
+                },
+              ]),
+        ],
+        changedSinceProposed: changed,
+      });
+    emit({
+      entries: [
+        makeProposal({
+          module: "files",
+          proposalId: "p-same",
+          operations: [deleting(false)],
+          counts: [{ kind: "delete", count: 1 }],
+        }),
+        makeProposal({
+          module: "files",
+          proposalId: "p-changed",
+          approvable: false,
+          operations: [deleting(true)],
+          counts: [{ kind: "delete", count: 1 }],
+        }),
+      ],
+    });
+
+    const same = screen.getByRole("article", { name: "File proposal p-same" });
+    expect(within(same).getByText('"sha256:before"')).toBeTruthy();
+    expect(within(same).queryByText(WIRE_CHANGED_SINCE_PROPOSED)).toBeNull();
+    expect(
+      (within(same).getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+
+    const changed = screen.getByRole("article", { name: "File proposal p-changed" });
+    expect(within(changed).getByText(WIRE_CHANGED_SINCE_PROPOSED)).toBeTruthy();
+    expect(within(changed).getByText('"2"')).toBeTruthy();
+    expect(within(changed).queryByText('"sha256:before"')).toBeNull();
+    expect(
+      (within(changed).getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it("says a proposed delete recorded no revision, not that the file changed (123.7)", async () => {
+    await renderEnabledAndWaitForSubscription();
+    emit({
+      entries: [
+        makeProposal({
+          module: "files",
+          proposalId: "p-unrecorded",
+          approvable: false,
+          operations: [
+            makeOperation({
+              kind: "delete",
+              names: [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FB3", title: "d.txt" }],
+              values: [
+                {
+                  field: "path",
+                  old: null,
+                  new: JSON.stringify("notes/A/d.txt"),
+                  generated: false,
+                },
+              ],
+              changedSinceProposed: true,
+            }),
+          ],
+          counts: [{ kind: "delete", count: 1 }],
+        }),
+      ],
+    });
+
+    const card = screen.getByRole("article", { name: "File proposal p-unrecorded" });
+    expect(within(card).getByText(WIRE_NO_PROPOSED_REVISION)).toBeTruthy();
+    expect(within(card).queryByText(WIRE_CHANGED_SINCE_PROPOSED)).toBeNull();
+    expect(
+      (within(card).getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it("marks a change sent under apply and kept as a proposal, and only that one", async () => {
+    await renderEnabledAndWaitForSubscription();
+    emit({
+      entries: [
+        makeProposal({ proposalId: "p-gated", gated: true }),
+        makeProposal({ proposalId: "p-plain", gated: false }),
+      ],
+    });
+
+    const gated = screen.getByRole("article", { name: "Proposal p-gated" });
+    const plain = screen.getByRole("article", { name: "Proposal p-plain" });
+    expect(within(gated).getByText(WIRE_GATED)).toBeTruthy();
+    expect(within(plain).queryByText(WIRE_GATED)).toBeNull();
+  });
+
+  it("disables Approve and keeps Reject enabled for an expired proposal", async () => {
+    await renderEnabledAndWaitForSubscription();
+
+    emit({
+      entries: [
+        makeProposal({
+          proposalId: "p-expired",
+          revision: "2",
+          status: "expired",
+          approvable: false,
+        }),
+      ],
+    });
+
+    const article = screen.getByRole("article", { name: "Proposal p-expired" });
+    expect(isDisabled(within(article).getByRole("button", { name: "Approve" }))).toBe(true);
+    expect(isDisabled(within(article).getByRole("button", { name: "Reject" }))).toBe(false);
+  });
+
+  it("shows a refused decision sentence inside an alert", async () => {
+    mockWireProposalDecide.mockResolvedValueOnce({
+      ok: false,
+      sentence: "the proposal moved; nothing was applied",
+    });
+    await renderEnabledAndWaitForSubscription();
+
+    emit({
+      entries: [
+        makeProposal({ proposalId: "p1", revision: "1", status: "open", approvable: true }),
+      ],
+    });
+
+    const article = screen.getByRole("article", { name: "Proposal p1" });
+    fireEvent.click(within(article).getByRole("button", { name: "Approve" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("the proposal moved; nothing was applied");
+  });
+
+  it("DR-12a: renders all 128 operations and the count line", async () => {
+    await renderEnabledAndWaitForSubscription();
+
+    const operations: Array<WireOperationVm> = Array.from({ length: 128 }, (_, index) =>
+      makeOperation({
+        kind: "create_node",
+        names: [{ id: `node-${index}`, title: `Node ${index}` }],
+        values: [],
+      }),
+    );
+    emit({
+      entries: [
+        makeProposal({
+          proposalId: "p-128",
+          operations,
+          counts: [{ kind: "create_node", count: 128 }],
+        }),
+      ],
+    });
+
+    const article = screen.getByRole("article", { name: "Proposal p-128" });
+    expect(within(article).getAllByTestId("wire-op")).toHaveLength(128);
+    expect(within(article).getByText(/128 × create_node/)).toBeTruthy();
+  });
+
+  it("DR-12b: shows unresolved id and disables Approve when archive_node target is unresolved", async () => {
+    await renderEnabledAndWaitForSubscription();
+
+    emit({
+      entries: [
+        makeProposal({
+          proposalId: "p-unresolved",
+          status: "open",
+          approvable: false,
+          operations: [
+            makeOperation({
+              kind: "archive_node",
+              names: [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FAV", title: null }],
+              values: [],
+            }),
+          ],
+          counts: [{ kind: "archive_node", count: 1 }],
+        }),
+      ],
+    });
+
+    const article = screen.getByRole("article", { name: "Proposal p-unresolved" });
+    expect(article.textContent).toContain(`01ARZ3NDEKTSV4RRFFQ69G5FAV (${WIRE_UNRESOLVED})`);
+    expect(isDisabled(within(article).getByRole("button", { name: "Approve" }))).toBe(true);
+  });
+
+  it("DR-12c: truncates a 32768-char value until Show all is clicked", async () => {
+    await renderEnabledAndWaitForSubscription();
+
+    const longValue = "x".repeat(32768);
+    emit({
+      entries: [
+        makeProposal({
+          proposalId: "p-long",
+          operations: [
+            makeOperation({
+              kind: "update_node",
+              names: [{ id: "node-1", title: "Long note" }],
+              values: [{ field: "body", old: null, new: longValue, generated: false }],
+            }),
+          ],
+          counts: [{ kind: "update_node", count: 1 }],
+        }),
+      ],
+    });
+
+    const article = screen.getByRole("article", { name: "Proposal p-long" });
+    expect(article.textContent).not.toContain(longValue);
+
+    const showAllButton = within(article).getByRole("button", { name: /^Show all/ });
+    fireEvent.click(showAllButton);
+
+    expect(article.textContent).toContain(longValue);
+  });
+
+  it("DR-12d: wraps bidi caller titles inside a bdi element whose parent is a q element", async () => {
+    await renderEnabledAndWaitForSubscription();
+
+    const bidiTitle = "\u202Eevil\u202C";
+    emit({
+      entries: [
+        makeProposal({
+          proposalId: "p-bidi",
+          operations: [
+            makeOperation({
+              kind: "create_node",
+              names: [{ id: "node-bidi", title: bidiTitle }],
+              values: [],
+            }),
+          ],
+          counts: [{ kind: "create_node", count: 1 }],
+        }),
+      ],
+    });
+
+    const article = screen.getByRole("article", { name: "Proposal p-bidi" });
+    const bdiElements = Array.from(article.querySelectorAll("bdi"));
+    const matchingBdi = bdiElements.find((element) => element.textContent === bidiTitle);
+    expect(matchingBdi).toBeDefined();
+    expect(matchingBdi?.parentElement?.tagName.toLowerCase()).toBe("q");
+  });
+
+  it("renders nothing on the reduced-capability phone tier", () => {
+    mockUseIsReducedCapabilityPlatform.mockReturnValue(true);
+    const { container } = render(<LocalApiSection open />);
+    expect(container.innerHTML).toBe("");
+  });
+
+  it("renders nothing when wireSettingsGet rejects with unsupported", async () => {
+    let rejectGet: ((error: unknown) => void) | null = null;
+    mockWireSettingsGet.mockImplementation(
+      () =>
+        new Promise<WireSettingsVm>((_resolve, reject) => {
+          rejectGet = reject;
+        }),
+    );
+
+    const { container } = render(<LocalApiSection open />);
+    await waitFor(() => {
+      expect(rejectGet).not.toBeNull();
+    });
+
+    await act(async () => {
+      rejectGet?.({
+        code: "unsupported",
+        message: "Local socket is not supported in this build",
+        accountId: null,
+        retriable: false,
+      });
+    });
+
+    await waitFor(() => {
+      expect(container.innerHTML).toBe("");
+    });
+  });
+
+  it("marks generated values and hides description_source id", async () => {
+    await renderEnabledAndWaitForSubscription();
+
+    const summaryId = "01J0000000000000000SUMMARY";
+    emit({
+      entries: [
+        makeProposal({
+          proposalId: "p-gen",
+          operations: [
+            makeOperation({
+              kind: "update_node",
+              names: [{ id: "node-gen", title: "Draft" }],
+              values: [
+                {
+                  field: "description",
+                  old: null,
+                  new: JSON.stringify("Generated overview."),
+                  generated: true,
+                },
+                {
+                  field: "description_source",
+                  old: null,
+                  new: JSON.stringify(summaryId),
+                  generated: true,
+                },
+                {
+                  field: "title",
+                  old: null,
+                  new: JSON.stringify("Draft"),
+                  generated: false,
+                },
+              ],
+            }),
+          ],
+          counts: [{ kind: "update_node", count: 1 }],
+        }),
+      ],
+    });
+
+    const article = screen.getByRole("article", { name: "Proposal p-gen" });
+    const op = within(article).getByTestId("wire-op");
+    const valueItems = within(within(op).getByRole("list")).getAllByRole("listitem");
+    expect(valueItems).toHaveLength(3);
+    const [descItem, sourceItem, titleItem] = valueItems;
+    if (!descItem || !sourceItem || !titleItem) {
+      throw new Error("expected 3 value items");
+    }
+
+    expect(within(descItem).getByText("generated")).toBeTruthy();
+    expect(within(sourceItem).queryByText("generated")).toBeNull();
+    expect(within(sourceItem).getByText("generated summary")).toBeTruthy();
+    expect(sourceItem.textContent).not.toContain(summaryId);
+
+    expect(within(titleItem).queryByText("generated")).toBeNull();
+  });
+});

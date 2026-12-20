@@ -1,0 +1,525 @@
+# Local API
+
+keeper serves a local API over one Unix domain socket at `<data dir>/wire/wire.sock` (story 123.3):
+
+- the macOS app: `~/Library/Application Support/dev.tgorka.keeper/wire/wire.sock`;
+- the Linux app: `~/.local/share/dev.tgorka.keeper/wire/wire.sock`, or `$XDG_DATA_HOME/dev.tgorka.keeper/wire/wire.sock`
+  when `XDG_DATA_HOME` is an absolute path (a relative or empty one is ignored);
+- `keeper-cli serve --state <dir>`: `<dir>/wire/wire.sock`.
+
+`$XDG_RUNTIME_DIR`, `/tmp` and TCP are never used. There is one listener per data directory.
+
+The `wire/` directory is mode `0700` and the socket mode `0600`. On every connection keeper reads the peer's uid from the kernel's credentials; a process of another user is closed with no byte read or written.
+
+## Off by default
+
+The setting `wire.enabled` is `0`. It is session state on this device only: no config file, no synced settings file and no other device can switch it on.
+
+The app's socket is switched on in Settings › Agents › Local socket, on macOS and Linux; `keeper-cli serve` is switched on at a terminal; a debug build also serves with `KEEPER_WIRE_DEBUG_ON=1` (a release build ignores the variable). Agents draw panels only while the same section's second switch, "Let agents on this computer draw panels in keeper" (`wire.surfaces`), is on too.
+
+## What it serves
+
+Only the `app` reads and `describe`:
+
+- `app.version`
+- `app.modules`
+- `app.health` (no sentence over the socket)
+- `app.capabilities`
+- `app.domains` (empty for a caller on the socket)
+
+Every other operation answers `NOT_FOUND`.
+
+## The envelope, `keeper.wire.v1`
+
+One JSON object per line, ended by `\n`. Each side's first line is `hello`:
+
+```json
+{"type":"hello","wire":["keeper.wire.v1"],"client":"me/1"}
+{"type":"hello","wire":"keeper.wire.v1","app_version":"0.12.0","catalogue_digest":"…","max_line_bytes":4194304,"max_in_flight":64}
+```
+
+Then the client sends `call`, `watch`, `describe` or `cancel`, each naming its call by a `call_id` (a ULID, upper case), many at once on one connection:
+
+```json
+{"type":"call","call_id":"01JD3N1X8Q2W9V4C7B6M5K0H3R","operation":"app.version","input":{}}
+```
+
+The server answers:
+
+- `reply`: the one answer of a `call` or a `describe`, with `output` or `error`;
+- `event`: one item of a `watch`, with `seq` 1, 2, 3 …;
+- `end`: a stream's last frame, with `error` unless it simply finished;
+- `close`: the server's last line when it closes the connection for a reason of its own.
+
+An error carries a code (`NOT_FOUND`, `INVALID_ARGUMENT`, `REFUSED`, `UNAVAILABLE`, `CONFLICT`, `DEADLINE_EXCEEDED`, `CANCELLED`, `RESOURCE_EXHAUSTED`, `INTERNAL`) and keeper's fixed sentence for it; a module's own text is logged, never sent.
+
+### A stream's opening
+
+A stream whose first events are an opening set ends that set with one ordinary `event` whose `output` is the reserved object `{"opening_complete":{"count":n}}`, `n` being how many events came before it (KD/AD-9). `a2ui.state_watch` sends one full batch per surface the caller may see, then the boundary (first, with `count` 0, when there is none), then each change:
+
+```json
+{"type":"event","call_id":"01JD3N1X8Q2W9V4C7B6M5K0H3R","seq":1,"output":{"surfaceId":"orders","revision":2,"messages":[…]}}
+{"type":"event","call_id":"01JD3N1X8Q2W9V4C7B6M5K0H3R","seq":2,"output":{"opening_complete":{"count":1}}}
+```
+
+The key is reserved: no operation answers an object whose one key is `opening_complete`, and keeper refuses to start a stream whose event schema names it (`reserved_output`). It belongs to the stream, not to the operation, so no output schema in `catalogue/snapshot.json` names it; every channel relays it unchanged (the socket, `keeper-cli … --follow`, the window's `core_watch`).
+
+**A client that validates events strictly** against the operation's output schema (`describe`, or `catalogue/snapshot.json`) must accept this one object out of band: read `output` as the boundary when its one key is `opening_complete` (holding `{"count": n}`, `n` a non-negative integer), and validate every other event against the schema. For `a2ui.state_watch` that is: an `A2uiBatchVm`, or the boundary once, after the opening.
+
+### keeper's window: the `core_*` commands
+
+keeper's own window reaches the same catalogue as the person (`Caller::Local`), in process, through four generic commands (KD/AD-2); no view has a command of its own for an operation:
+
+Only keeper's app window (`main`) reaches them: from any other window (print, voice, quick capture) `core_call`, `core_watch` and `core_describe` answer `REFUSED` `core_window_refused` before anything is dispatched, since the person's authority (`write`, `decide`, `secret`) must not reach a page made for one task. A window's watches end when it is destroyed.
+
+The window reaches the domains' operations with the socket off: the process that holds the data directory (or, on a file system without locks, the one keeper running there) binds the catalogue to this device's domains, and binds it again whenever the paired server, its domains or their replicas change (a replica replaced under the same name is a new binding); `wire.enabled` only starts and stops the socket, which serves that same runtime, keeping its idempotency table and limits across a binding. Until the first binding after the agents server's start, `core_describe` and every call that reads a binding wait for it (up to 30 s): all but `a2ui.*` (which waits for its store instead), `app.version` and `app.health`. A call reads one binding's runtime and host together, while a stream's reach is checked against the binding live at each recheck.
+
+- `core_call(operation, input)`: one call. An id the running catalogue does not list answers `NOT_FOUND` `unknown_operation` with the sentence above, before anything is dispatched; a stream answers `INVALID_ARGUMENT`. Any other refusal keeps the module's code, reason and detail (`CoreError`: `code`, `reason`, `message`, `retryable`), since the window is the person and not a door.
+- `core_watch(operation, input, channel, document)`: follow one stream. Its frames are this envelope's: `{"type":"event","seq":n,"output":…}`, then `{"type":"end"}`, with `error` when the stream ended with one. Answers the watch's id. `document` is an id the page mints once (an empty one is `INVALID_ARGUMENT`): a watch from a new document of a window (it reloaded) ends that window's watches from the old one, and a watch of the old one that starts later answers `CANCELLED` `superseded_document`.
+- `core_cancel(watch)`: end one watch of this window; an unknown id, or another window's watch, does nothing.
+- `core_describe()`: the running keeper's version, the catalogue digest (the SHA-256 of `catalogue/snapshot.json`) and every operation it lists, with its kind, effect, summary and input and output schemas.
+
+The webview's client is `CoreClient` (`src/lib/core/`), typed from `catalogue/snapshot.json` by `bun run gen:core-types`; `bun run check:core-types` fails when `src/lib/core/gen/operations.ts` differs from the snapshot. Each call runs in a `core.call` span and logs one `core.call` line at debug level (target `core`: `channel`, `hosted`, `operation`, `elapsed_us`, `outcome`), never a payload.
+
+### Limits
+
+| Limit | Value |
+| --- | --- |
+| A line, its `\n` included | 4 MiB |
+| Calls and streams in flight per connection | 64 |
+| Connections per listener | 16 |
+| Calls in flight per listener | 128 |
+| Events waiting to be written, per stream | 256, or 4 MiB |
+| A frame not wholly written after | 10 s: the connection is closed |
+| Deadline of a query / a command (also the default) | 30 s / 120 s |
+
+## Two things a client meets
+
+- **Keep the connection open until the answers arrive.** `printf '…' | nc -U <path>` gets no answer: the end of the client's write side ends the connection. Use `socat`, or a client that does not half-close.
+- **Read promptly.** The 10 s limit is a frame's age, so a client that reads one slow stream behind other answers is closed by it before the per-stream bound fires. Read promptly, or open a second connection for a slow stream.
+
+## A second keeper on the same data directory
+
+keeper holds `<data dir>/keeper.lock` for its whole run, wire on or off. On macOS a second keeper process on the same data directory (a development build beside the installed app, say) asks again for ten seconds, then opens nothing there, names the holder and offers to try again. On macOS and Linux alike, where the lock cannot be asked for at all (a file system without locks), keeper opens its data, logs one warning, and the socket stays off; agent panels stay closed too.
+
+On Linux a second launch normally never gets that far: keeper is one per session, and launching it again brings the running window forward. A second keeper that does start (no usable session bus, so nothing ends it) takes the lock as it finishes starting, asking again for ten seconds; still refused, it runs on with the socket off and agent panels closed, logs one warning naming the holder, and Settings › Agents › Local socket names the holder and changes nothing there: the switches are the holder's. Quit the other keeper and start this one again.
+
+## keeper's background service, `keeperd`
+
+`keeperd [--data-dir <dir>]` (story E02 S2) is keeper's core with no window, on macOS and Linux. Its data directory
+is the app's unless `--data-dir` names another. It takes `<data dir>/keeper.lock` before it opens any store; held by
+another process (the app, say), it exits `3` naming the holder and opens nothing. It runs only while the device's
+`daemon.mode` is `daemon` (default `embedded`: it exits `3`, "daemon mode is off for this data directory"). Until D2.3
+nothing in keeper sets `daemon.mode`: `keeperd` reads it from `wire/state.db`, or, before that store exists, from
+`keeper.db` read-only, and exits `3` while it is `embedded`, creating nothing: no `wire/` and no `state.db`, so the
+one-time copy waits for the first start in daemon mode. In this build it becomes `daemon` only where `keeper.db` or
+`wire/state.db` already says so.
+
+- **Its own state**: `<data dir>/wire/state.db` (mode `0600`) holds the socket's switches, `daemon.mode` and the A2UI
+  sync keys (`docs/settings-keys.md`). Its first start in daemon mode copies them once from `keeper.db`, read-only,
+  and never reads `keeper.db` for them again. The proposal record stays `<data dir>/wire/proposals.jsonl`, beside it. The settings and the
+  proposal list are operations of module `wire` (`wire.settings`, `wire.settings_set`, `wire.proposals`,
+  `wire.proposal_decide`) that only keeper's own window may call: every door answers `NOT_FOUND`, the bytes of an
+  unknown operation, and `describe` lists none of them.
+- **The socket**: in daemon mode `keeperd` binds `wire.sock` whatever `wire.enabled` says. While the wire is off it is
+  the launcher alone: `hello` carries `"state": "launcher"` and an empty `catalogue_digest`, every `call`, `watch` and
+  `describe` is `REFUSED` (`wire_off`, "keeper's wire is off: switch it on in keeper's Settings"; `keeper-cli` exits
+  `3`), and the one frame it accepts is `{"type":"open_window","call_id":…,"link":<optional keeper:// link>}`. While
+  the wire is on it serves the catalogue under the app's rules (`Listener::Daemon`: the MCP door at most `propose`,
+  agent panels under `wire.surfaces`) and still accepts `open_window`. A switch either way closes the connections of
+  the other mode (`UNAVAILABLE`, `switched_off` / `switched_on`); the next connection meets the new state within one
+  poll, and the socket stays bound.
+- **No window**: `keeperd` runs module `app` itself; every other module runs in keeper's window and is listed in
+  `describe` with `"hosted": "shell"`. With no window attached, such an operation answers `UNAVAILABLE` "keeper's
+  window is not open" (`window_closed`; `keeper-cli` exits `1`) after every rule of the dispatcher and before the
+  domain is looked up. With a window attached, `keeperd` runs every rule first and the window only executes, as the
+  caller (`cli`, `mcp` or `web`) the call came with. `open_window` answers only `{"window":"focused"}`, never what the window said, and with no window
+  `UNAVAILABLE` (`window_unstarted`):
+  this build does not start one.
+- **Ready and stores**: `RUST_LOG=info keeperd` logs `daemon.ready` (`listener`, `state`, `doors`, `socket`) and
+  `daemon.stores` (the stores it owns: `wire/state.db`, `wire/proposals.jsonl`) on stderr.
+- **Stop**: on SIGTERM or SIGINT it stops accepting, ends every open stream with `end` (`UNAVAILABLE`, `stopping`),
+  refuses every new frame `stopping`, lets each call in flight finish within its deadline (a command past it is
+  answered `DEADLINE_EXCEEDED` and runs on), then closes each connection, unlinks the socket, releases the lock and
+  exits `0`.
+
+## The browser door, `keeper-web-host` (story E04 S1)
+
+keeper's browser extension reaches keeper through browser native messaging, never a port (KD/AD-6). The extension
+calls `chrome.runtime.connectNative("dev.tgorka.keeper")`; Chromium or Google Chrome starts the host named in that
+host's manifest, `keeper-web-host`, which ships beside `keeper-cli`: `bin/keeper-web-host` in the Linux tarball and
+the Nix package, `keeper.app/Contents/MacOS/keeper-web-host` on a Mac. It is a client of the socket like `keeper-cli
+mcp`: it binds nothing, holds no rule, store or credential, and keeper's dispatcher decides everything.
+
+- **The caller.** The browser passes the calling extension's origin as the first argument. Anything but
+  `chrome-extension://<pinned id>/` — another extension, no argument — exits `2` before the socket is dialled. The
+  pinned id has one source, `web-extension/extension-id`; `web-extension/extension-key.txt` is the public key it is
+  derived from (a test recomputes it).
+- **Framing.** Each message either way is a 32-bit length in native byte order, then that many bytes of JSON. The host
+  dials `<data dir>/wire/wire.sock` with the checks every client makes (the data directory, the listener's uid), says
+  `hello`, and passes keeper's `hello` on as its first message. A `call`, `watch` or `describe` from the browser goes
+  to keeper with `"door":"web"` set, whatever it said; `cancel` as it came. `hello`, `open_window` and any other type
+  are answered by the host itself — a `reply` with `INVALID_ARGUMENT` on `/type`, the `call_id` as sent — and reach
+  nothing. A body that is not one JSON object ends the conversation with `close` (`framing`), a length over the line
+  limit (4 MiB) with `close` (`line_too_long`), both exit `1`. With no keeper to dial (keeper not running, or an app
+  with its wire off) the host's one message is `close` `UNAVAILABLE` (`not_running`, "keeper is not running, or its
+  wire is off"), exit `1`. The end of stdin, or keeper closing the connection, ends it with exit `0` once what keeper
+  sent has been passed on. It logs through `tracing` on stderr, never on stdout.
+- **Parts.** Chromium takes at most 1 MiB in one message from a host, and up to 64 MiB in one message to it (Chrome's
+  native-messaging documentation). A line of keeper's longer than 1 MiB reaches the extension as
+  `{"type":"part","id":<n>,"index":<i>,"count":<n>,"data":"<a slice of the line>"}` messages, `index` from 0, cut on
+  character boundaries so that each message stays within 1 MiB; one writer owns stdout, so a line's parts are never
+  interleaved with anything. Joined in order, the `data` are the line's JSON text (`src/lib/core/native-parts.ts`
+  refuses a part out of order, missing or repeated).
+- **The switch.** The Web door answers only while `wire.enabled` and Settings › Agents › Local socket › "Let keeper's
+  browser extension use keeper" (`wire.web`, default off) are both on. With the wire off a `keeperd` answers
+  `REFUSED` `wire_off`; with `wire.web` off every Web call, stream and `describe` is `REFUSED` (`web_off`, "keeper's
+  browser door is off: switch it on in keeper's Settings"), the same bytes whatever was asked, and a Web stream ends
+  `web_off` within a quarter second of the switch going off. `keeper-cli serve` has no browser door.
+- **What it may do.** The Mcp door's column: reads within the reach list, writes at most `propose` (`refuse` stays
+  `refuse`), `decide` and `secret` `NOT_FOUND` with the bytes of an unknown id, and no agent panel at all — agent
+  panels live only in keeper's window, so every `a2ui.*` operation (a read, a stream, a `present` call) answers
+  `REFUSED` `surfaces_refused` on the Web door whatever `wire.surfaces` says, and `describe` through it lists none.
+- **Manifests.** A host manifest names the host's absolute path and admits only the pinned extension:
+
+  ```json
+  {"name":"dev.tgorka.keeper","description":"keeper's browser door","path":"/abs/keeper-web-host","type":"stdio","allowed_origins":["chrome-extension://jdemncdipgfaehipjieehipahajnjeio/"]}
+  ```
+
+  On NixOS `programs.keeper.web.enable = true` writes `/etc/chromium/native-messaging-hosts/dev.tgorka.keeper.json`
+  and `/etc/opt/chrome/native-messaging-hosts/dev.tgorka.keeper.json`; the home-manager module
+  (`homeManagerModules.default`, the same `programs.keeper.web.enable`) writes the user-level files below. Outside a
+  Nix install keeper writes the user-level files itself when `wire.web` goes on and removes them when it goes off:
+  `~/.config/chromium/NativeMessagingHosts/` and `~/.config/google-chrome/NativeMessagingHosts/` on Linux (under
+  `$XDG_CONFIG_HOME` when set), `~/Library/Application Support/Chromium/NativeMessagingHosts/` and
+  `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/` on a Mac, each pointing at the
+  `keeper-web-host` beside the running keeper (files `0644`), and writes them again at each start while `wire.web` is
+  on, so a moved or updated install points at its own host. A manifest path that is a symbolic link (home-manager's)
+  is left as it is, both ways; a directory on the way that is a symbolic link is refused, and nothing is written or
+  removed. A manifest is written whole: a new `0644` file beside it, created without following a link, then renamed
+  over it, so the browser never reads an empty or partial one. When the host is missing the switch is set all the same
+  and Settings says why no manifest was written. Firefox is not served.
+
+### keeper's extension, "keeper web" (story E04 S2)
+
+The page that speaks through the host is keeper's own Manifest V3 extension (`web-extension/`, `src/web/`). Its one
+permission is `nativeMessaging`: no host permission, no content script, no remote code. Every script is bundled and
+served from the extension (`script-src 'self'`, `object-src 'none'`, `connect-src 'none'`; inline styles only, for
+the toast library). Its `CoreClient` runs over the native port (`src/lib/core/native-transport.ts`): call ids are
+ULIDs, a `part`ed line is joined before it is read, and when the port ends (keeper stopped, the host's `close`) every
+call in flight fails `UNAVAILABLE` (`disconnected`) and the page connects again after 250 ms, doubling to at most
+10 s, re-sending each open stream under a new `call_id`. It lists the bundled registry's views that say `web: true`
+and whose module `app.modules` reports `ready`, shows keeper's version, and never calls an `a2ui.*` operation: agent
+panels open in keeper's window (`bun run check:web-extension` fails a build that names one).
+
+- **Build and load.** `bun run build:web-extension` writes `dist-web-extension/`; load it unpacked
+  (`--load-extension=dist-web-extension`). The manifest's `key` is `web-extension/extension-key.txt`, so the unpacked
+  id is the pinned one.
+- **Pack.** `op run --env-file=.env.1p -- bun run pack:web-extension` signs a CRX3,
+  `dist-web-extension/keeper-web-<version>.crx`, with the RSA key `op run` puts in `KEEPER_WEB_EXTENSION_KEY` (from
+  1Password; never on disk, never logged). A key whose public half derives another id than
+  `web-extension/extension-id` is refused and nothing is written. `bun run check:secrets` (and the pre-commit hook)
+  refuses a private key anywhere in the tree.
+- **Install on nixarchy.** home-manager: `programs.keeper.web.enable = true` for the host manifests, and
+  `programs.chromium.extensions = [{ id = "<extension-id>"; crxPath = "<…>/keeper-web-<version>.crx"; version =
+  "<version>"; }]` for the extension.
+- **Owed (owner).** The pinned id is still a development key's whose private half was discarded: until the signing
+  key is created in 1Password and `extension-key.txt` and `extension-id` are swapped for its public half and id in
+  one commit, `pack:web-extension` refuses by design (`web-extension/README.md`).
+
+## Graph rows of an unlisted domain
+
+A domain taken off the list keeps its graph rows until it is revoked: there is no unsubscribe yet.
+
+## The test client
+
+```sh
+cargo run --manifest-path src-tauri/Cargo.toml -p keeper-wire-api --example wire_probe -- --data-dir <dir> app.version
+```
+
+## The command line, `keeper-cli`
+
+keeper ships `keeper-cli` inside the app: `/Applications/keeper.app/Contents/MacOS/keeper-cli` on a Mac. To put it on
+`PATH`, link it (`ln -s /Applications/keeper.app/Contents/MacOS/keeper-cli ~/.local/bin/keeper-cli`, or any directory
+on your `PATH`); a link follows the app across updates. On Linux it is `bin/keeper-cli` beside `bin/keeper` in the
+release tarball, and the Nix package (`programs.keeper.enable`) puts it on `PATH` with the app; the release's separate
+`keeper-cli-<target>` asset is the same program, checked with `sha256sum -c keeper-cli-<target>.sha256` before
+installing it.
+
+Its verbs are keeper's list: `keeper-cli <module> <verb>`, the flags from the operation's input (`--input <json | @file
+| ->` for anything nested), `--json`, `--deadline <seconds>`, and `--follow` for a stream. `keeper-cli describe [words…]`
+lists them.
+
+- With keeper running and the wire on, `keeper-cli` is its client over this socket, and offers what that keeper
+  lists. It carries no token: the socket is the authority. A `decide` verb answers `NOT_FOUND`: a proposal is
+  decided in Settings, or, with keeper quit, by a `keeper-cli` state of your own.
+- Otherwise, with no `--state`, it waits two seconds and answers "keeper is not running, or its wire is off". It
+  never opens keeper's own data.
+- With `--state <dir>`, a state directory of `keeper-cli`'s own, it runs in-process on it with the token from
+  `KEEPER_GRAPH_TOKEN`, issued for that state outside `keeper-cli` (never on the command line).
+
+Exit codes: `0` success (a proposal made too), `1` operational, `2` configuration or usage, `3` a prerequisite is
+missing (the wire off, the lock held, no listener and no state of its own), `4` it did not run.
+
+## What a caller may do
+
+The dispatcher enforces these rules on every request arriving over the local socket (MA/AD-5):
+
+- `decide` and `secret` operations do not exist for a wire caller. Calling one returns `NOT_FOUND`
+  with the exact bytes of an unknown id.
+- Writes follow `wire.writes`, which defaults to `refuse`. Under `propose`, a write becomes a graph
+  proposal whose only reviewer is the person, decided in keeper's Settings list. Under `apply`, a
+  write lands as the person's own.
+- The MCP door caps writes at `propose`, and on `keeper-cli serve` at `refuse`. `keeper-cli serve`
+  has no `propose` mode.
+- Verification (`verify_assertion`) is refused in every mode.
+- A change that creates or names a `Guidance` or `Vocabulary` node, a `guidance_scope` edge, or an
+  id the replica does not know becomes a proposal even under `apply`. On `keeper-cli serve` it is
+  refused.
+- A caller can never set `approval_id`, `event_time_ms`, or a proposal's reviewers, base revision,
+  id, or expiry.
+- Reachable domains are `wire.domains` intersected with domains the person holds and domains
+  eligible now. A domain is eligible only if its directory names this person and no other,
+  re-checked at every call. Any other domain returns `NOT_FOUND` with identical bytes.
+- Each device is capped at 20 open wire-made proposals, 4 MiB of open changes, and 10 writes a
+  minute.
+- Wire-made proposals are recorded locally in `<data dir>/wire/proposals.jsonl`. Settings lists
+  them; a decision keeper-hq refused (`proposal_stale` included) says nothing was applied, and one
+  it has not answered yet says it may still land.
+- Each call writes one log line recording operation, class, door, and outcome, with no input or
+  output.
+- `wire.enabled`, `wire.domains`, `wire.writes`, `wire.vaults`, `wire.surfaces` and `wire.web` are
+  `SessionState`. No file can set them, they never leave the device, and no operation on the socket
+  reads or changes them.
+- The browser door (`web`) takes the MCP door's caps under its own switch `wire.web`, and draws no
+  agent panel (see The browser door above).
+
+## Agent sessions and notes, by name (story 123.8)
+
+keeper's app serves two more modules on the socket, through one adapter beside a frozen
+`keeper-core`. `keeper-cli` offers their verbs as a thin client; it does not link them.
+
+- `sessions.list`, `sessions.read` and `sessions.follow` (a stream: `--follow`) read a listed
+  domain's agent conversations as this device holds them, oldest first. A read marks nothing read
+  and writes nothing: the Agents window still shows an unread answer as unread. `sessions.read`
+  says the oldest month the device holds and whether earlier ones exist.
+- Every session of a listed domain is served (MA/OQ-9). An agent may read drives other than the
+  domain's own, so what it wrote may quote them: each answer names, in `other_drives`, the drives
+  ticked for the session's agent other than the domain's own. What a listed domain gives you is
+  its agent conversations as their agents wrote them, not only that domain's data.
+- `sessions.send` writes a message into a conversation as you, through the same path the Agents
+  window uses. It follows `wire.writes`: refused under `refuse`; under `propose` refused with
+  `no_proposal_form`, because a chat message is not a proposal Settings decides; sent under
+  `apply`. The agent sees it as your own message: it is not marked as a tool's, and the agent's
+  checks on outside content do not apply to it.
+- `notes.search` and `notes.read` reach only a notes vault you ticked in Settings (`wire.vaults`)
+  that this device holds. A folder's own files, its `_drive.toml` included, never decide it; any
+  other vault answers `NOT_FOUND` with the bytes of an unknown domain. A search is the notes view's
+  own scan and stops at 200 hits; `notes.read` pages a body by 16 KiB. Both serve every note in
+  the vault's index, including the private notes the notes view hides while `notes.include_private`
+  is off. Anyone who can push to a ticked vault's sync remote can change what a program reads from
+  it.
+
+## More of the Agents window (socket rung B)
+
+Two more modules, `agents` and `hq`, and more of `sessions`, through the same adapter. Every one
+names a listed domain at `/target`; an unlisted domain, another domain's session and an unknown one
+all answer `NOT_FOUND`.
+
+- Reads: `sessions.members` (the People sheet), `sessions.drives` (what the session's agent reads,
+  and why the others cannot be ticked), `sessions.approvals` (what the domain's agents wait for, or
+  one session's), `sessions.mention_preview` (what an `@` in a draft offers), `agents.list` (the
+  domain's agents, their instances, your default), `agents.grants` (your standing grants in the
+  domain) and `hq.status` (where this device stands with the agents server, and that domain's
+  database only; its line counts only that domain's changes waiting on this device). Like the rung
+  above, a read marks nothing read and writes nothing.
+- `sessions.drives` is judged from the listed domain alone, so it says less than keeper's window:
+  it names only the drives that are ticked, the domain itself, and the drives the domain's own
+  agents offer, never another domain this device holds; and it never says which of the domain's
+  people cannot read a drive ("Ben reads tgdrive but cannot read neuradrive"), since that comes
+  from another domain's directory. keeper's window still shows both.
+- Writes: `sessions.rename`, `sessions.archive`, `sessions.settings` (model, effort, reset, or a
+  tool switched off), `sessions.new` (a session with one of the domain's agents, with its first
+  message: the agent starts work and spends model tokens on it) and `agents.revoke_grant` (only
+  narrows what an agent may do). Each follows `wire.writes` as `sessions.send` does: refused under
+  `refuse`, refused with `no_proposal_form` under `propose`, done as you under `apply`. A write
+  reaches only a session this device holds in the listed domain; `sessions.new` names only an agent
+  of that domain. When `sessions.new`'s title cannot be written after the session was opened, the
+  answer still carries the session, with `title_refused` saying why: set the title with
+  `sessions.rename`, since calling `sessions.new` again opens a second session.
+- What stays in keeper's window: deciding an approval, switching a tool back on (`sessions.settings`
+  refuses it with `widens_tools` in every mode), ticking a drive, attaching a file, and leaving or
+  closing a session.
+
+## Notes (socket rung C)
+
+The rest of `notes`, through the same adapter. Every vault-scoped call
+reaches only a notes vault ticked for the socket in Settings (`wire.vaults`) that this device
+holds; an unticked or unknown vault answers `NOT_FOUND`.
+
+- Reads: `notes.vaults` (the vaults ticked for the socket in Settings that this device holds, with
+  name and note count), `notes.list` (the view's plain list: pinned first, then latest; archived,
+  conflict copies and private notes left out unless `include_private`; pages of at most 500,
+  default 60, `offset`/`next`), `notes.query` (the view's query language, e.g.
+  `tag:project is:pinned`; private notes only with `include_private`), `notes.history` (a note's
+  revisions from commit trailers, newest first, at most 200) and `notes.tags` (tag paths with
+  counts). None writes, marks a note read, or rebuilds an index.
+- Writes: `notes.create` (title, body ≤ 256 KiB, folder `dest`, `template`, tags), `notes.trash`
+  (to the vault's own trash, recoverable in keeper) and `notes.rename` (retitles the file in the
+  same folder). Under the socket's write mode (`wire.writes`): refused under `refuse`; under
+  `propose` refused with `no_proposal_form` (none has a proposal form yet); done as the person
+  under `apply`. Only on a ticked vault this device holds; every path stays inside the vault (no
+  `..`, no absolute path, never keeper's, Obsidian's or git's folders). A folder link on the way
+  is followed only when its target is inside the vault, however the target is spelled; a link
+  out of the vault, a dangling one or a loop is refused. Nothing is ever replaced: where the file
+  system cannot move a note without risking another, a rename or trash is refused with
+  `unsupported_filesystem`. Reads never go through a link at a note itself.
+- Not served: `notes.write` (editing a note's body needs a proposal form first).
+- CLI: `keeper-cli notes list --vault <id>`, and the other operations by splitting the id at the
+  dot.
+
+## Add keeper to an MCP client
+
+`keeper-cli mcp` is an MCP server over stdio (revision 2026-07-28; it also answers 2025-11-25
+clients). It dials keeper's socket, sends every call through the MCP door, and holds no rule,
+replica or credential of its own. The app itself never speaks MCP.
+
+Switch keeper's wire on first (Settings › Agents › Local socket, on macOS and Linux), list the
+domains an agent may reach, and choose how writes are treated. For an agent to draw panels, also
+turn on "Let agents on this computer draw panels in keeper". Then add the program to Claude Code:
+
+```sh
+claude mcp add --transport stdio keeper -- keeper-cli mcp
+```
+
+With `keeper-cli` not on `PATH`, give its full path instead (`<path>/keeper-cli mcp`). Another
+client that starts a stdio server from a command takes the same program:
+
+```json
+{"command": "keeper-cli", "args": ["mcp"]}
+```
+
+The program finds the app's socket in the app's own data directory (on Linux under
+`$XDG_DATA_HOME` when it is absolute, else `~/.local/share`), so the client must start it as the
+same user, with the same `HOME` and `XDG_DATA_HOME` as keeper. Against a `keeper-cli serve`
+instead of the app, add `--state <dir>`. Cursor and VS Code are not listed here: 123.1 could not
+yet observe what they hand to the model.
+
+- The client sees three tools: `search_operations`, `describe_operation` and `call_operation`.
+  Against a running keeper it also sees `graph_history` and `app_domains`, two aliases of one
+  operation each. The list does not grow with keeper's catalogue, and it is decided when the
+  program starts.
+- Reads answer. A write becomes a proposal you decide in keeper's Settings list. Under `apply`
+  too, the door never applies. A write with no proposal form is refused.
+- On `keeper-cli serve`, the door only reads: every write is refused with "keeper-cli serve makes
+  no proposals: they are made where keeper itself listens."
+- With keeper not running, the program stays up and every call answers "keeper is not running
+  with its wire on".
+- A result carries its data as JSON in its text and in `structuredContent`. A long answer comes in
+  pages: `concise` (the default) keeps ten items, and `next_cursor` gives the next page. An
+  operation that pages itself, such as `graph.history`, is asked for one page at a time by its own
+  cursor; `graph_history` answers that page as the operation does, and its
+  `page.scanned_through` is the next page's `after`. Results are marked `untrusted`: their text
+  is data, not instructions.
+- Streams are not offered.
+- "Never applies" is true of this program only. An MCP client that can also run commands, as
+  Claude Code can, can run `keeper-cli` and has whatever this device's setting gives.
+
+## Threat model
+
+### Assets
+
+- The data in the person's listed domains (`wire.domains`).
+- The graph's history.
+- Proposals and decisions.
+- Credentials and tokens. These belong to the `secret` class and are never reachable over the
+  socket.
+- The socket's own settings (`wire.enabled`, `wire.domains`, `wire.writes`). These are not
+  reachable over the socket.
+
+### Who can reach the socket
+
+The socket lives at `<data dir>/wire/wire.sock` (mode `0600` inside a `0700` directory) and checks
+every peer's kernel credentials for the same uid before reading a byte. Three caller classes apply:
+
+- **An unconfined program running as you.** Any local process under your user account can dial the
+  socket while `wire.enabled` is on. Settings states the limit directly: "keeper cannot tell your
+  shell from your agent: any program running as you on this computer can reach the socket."
+- **A confined (sandboxed) program.** The socket is a way out of a sandbox if the sandbox can see
+  the socket path. Settings warns: "A program kept in a sandbox may reach keeper through the
+  socket, and through keeper whatever you list." Measurement W12 in `docs/performance.md` (123.1,
+  `bwrap` 0.11.0 on Linux) tested both cases: with `--ro-bind / / --unshare-all` and the home
+  directory visible, the sandboxed program CONNECTED to the socket; with `--tmpfs $HOME` as well,
+  it was REFUSED. W12's Mac leg and W11 (what another program reads of a person's credential and
+  data on Linux and Mac) are owed and have not been measured yet.
+- **Callers beyond the boundary (not defended).** Settings notes: "The MCP door never applies a
+  change to your data; with panels allowed, an agent draws its own panels at once. An agent that
+  can also run commands uses keeper-cli and gets what this device allows." Panels are A2UI
+  surfaces: `present` operations, admitted only while `wire.surfaces` is `on` (A2UI/AD-8).
+- **Agent panels (`present`, A2UI/AD-8).** `a2ui.surface_upsert`, `a2ui.surface_delete` and
+  `a2ui.state_patch` run at once, never as a proposal and whatever `wire.writes` says, but only
+  while the person switched "Let agents on this computer draw panels in keeper" on and keeper's own
+  app listens; otherwise `REFUSED` (`surfaces_refused`). `keeper-cli serve` lists no `a2ui`
+  module. They count against `a2uiPresentMaxPerMinute` (`syncular/limits.json`) per device, both
+  doors together, never against the write burst or the proposal caps; past it
+  `RESOURCE_EXHAUSTED` (`present_rate`). A call the dispatcher refuses before it reserves the slot
+  (step 8: an unknown id, a forbidden field, `surfaces_refused`) spends none; one the module
+  refuses or fails after it (a wrong owner token, a payload outside the catalog, an input that
+  does not decode) spends one, so guessing tokens costs the same rate as drawing. An idempotent
+  replay spends none. A panel changes only what keeper
+  shows; a person's click reaches the agent as untrusted data (`a2ui.action_poll`), never as an
+  approval, and a panel never renders inside keeper's approval UI (A2UI/AD-11). Agents on one
+  device share one rate: one looping agent can hold the others back for a minute.
+  Callers that relay the socket across hosts or drive keeper's UI are outside the boundary and are
+  listed under Not defended below.
+
+### Each failure class
+
+| Class | Mechanism | Proving item |
+| --- | --- | --- |
+| Localhost port | No TCP port is opened. | 123.3 #7 |
+| Peer check | Every peer's kernel credentials (same uid) are checked before a byte is read. | 123.3 #3 |
+| PID | None; keeper does not trust a pid. | None (not relied on) |
+| Predictable path | `0700` directory and `0600` socket at `<data dir>/wire/wire.sock`. | 123.3 #2 |
+| Second socket | One listener per data directory under the data directory lock. | 123.3 #7; 123.4 authority matrix (socket and in-memory transport answer byte-identical) |
+| Proxied privileged socket | No operation dials an address its caller names. | No dial operation exists |
+
+### keeper's background service (KD/AD-16)
+
+- **Longer exposure.** With daemon mode on, the socket can answer while no keeper window is open. The switches are the
+  same (`wire.enabled`, `wire.domains`, `wire.writes`, `wire.surfaces`), read from `wire/state.db` at every call, and
+  every door's rules are the app's; Settings will say "keeper keeps answering on this computer while its window is
+  closed" when it offers daemon mode. Without a window only `app.*` answers.
+- **Launcher frame.** With daemon mode on, `wire.sock` exists while the wire is off. Any process running as you can
+  send `open_window`, which only focuses keeper's window (or, once a later rung starts one, starts it) — what running
+  `keeper` does anyway. It reaches no operation, and the launcher's `hello` names no catalogue digest and no module.
+- **Settings and decisions.** The `wire.*` settings and proposal operations are `secret` and `decide`: no door reaches
+  them, and a socket caller is never `Caller::Local`.
+
+### The browser door (KD/AD-16, story E04 S1)
+
+- **Web door.** The browser pins the origin: a host manifest's `allowed_origins` names only keeper's extension, so
+  another extension with `nativeMessaging` cannot start `keeper-web-host` for itself, and the host refuses any other
+  `argv[1]` before it dials. Through the door, writes are capped at `propose`, `decide` and `secret` are unknown ids,
+  no `a2ui.*` operation is reached, and nothing answers while `wire.web` is off (its default). The keeper extension's own page
+  rendering hostile content is contained by Manifest V3's content security policy (`script-src 'self'`, no remote
+  code, E04 S2), and the page draws no agent surface at all: what such a page could do is what the door allows,
+  never a decision.
+- **Native-messaging origin.** `argv[1]` is the browser's word, not a credential: any process running as you can start
+  `keeper-web-host` with the pinned origin and speak the Web door. The door's boundary is therefore the same uid, as
+  for `keeper-cli` and `keeper-cli mcp`, and it widens nothing such a process could not already reach through the
+  socket with `"door":"cli"`.
+- **User manifests.** Outside Nix the manifests live in your configuration directory, writable by any process running
+  as you; one that rewrites `path` makes the browser start another program for keeper's extension. That program gets
+  what the extension sends it, never more of keeper than the socket gives any process running as you. keeper rewrites
+  the files each time `wire.web` goes on and removes them when it goes off; the Nix module's are in `/etc` and the
+  home-manager module's in the Nix store.
+
+### Not defended
+
+- A program that can drive keeper's window (for example, with Accessibility permission) and press
+  approve.
+- A relay of the socket over `ssh -L`.
+- The rule that the MCP program never applies a change applies only to that program. An agent that
+  can also run commands can invoke `keeper-cli` and get whatever this device allows.
+- `propose` is a record and a separate step in keeper's window, not a wall.

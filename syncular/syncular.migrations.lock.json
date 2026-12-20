@@ -1,0 +1,3485 @@
+{
+  "formatVersion": 3,
+  "migrations": [
+    {
+      "name": "0001_initial",
+      "sha256": "62ca56a80d227c1e53e7e564b049a9453b546a04c83f17de67034de6396750e5",
+      "schemaVersion": 1
+    },
+    {
+      "name": "0002_session_trust",
+      "sha256": "c7b8cb3bdd61e7199aa178b0b639dbc412de77c51a044b3830c8b7bdaf2a6edc",
+      "schemaVersion": 2
+    },
+    {
+      "name": "0003_agent_profile_tools",
+      "sha256": "cfbe97c7f13cf5b4f3bb7c12f776a71914c5d96f14bfc6b1cdedad2c1f1558d0",
+      "schemaVersion": 3
+    },
+    {
+      "name": "0004_grants_settings_drives",
+      "sha256": "5d82cb2d4c59120f429537ba3fc16040050418f3ab6fccf9991f60d3987d06c2",
+      "schemaVersion": 4
+    },
+    {
+      "name": "0005_session_drive_ticks",
+      "sha256": "3c527ed867f6cbe5b7fe16525d902a2d91cdedd4726e108c19a270b85c38f653",
+      "schemaVersion": 5
+    },
+    {
+      "name": "0006_knowledge_graph",
+      "sha256": "5a227272f5124d5dd80936d6c05d9e2b198f41dd2192d8859d8512ffdc7d1c7c",
+      "schemaVersion": 6
+    },
+    {
+      "name": "0007_knowledge_graph_contents",
+      "sha256": "08ddca222e8214cd2d2eb6132b20d1cbdb69ab0a0ffc36f2bb8b1d330ed355bf",
+      "schemaVersion": 7
+    },
+    {
+      "name": "0008_knowledge_graph_review",
+      "sha256": "8da0350aa0e8277211ccdf717df39aee06e43e326e9a0dee733948280219d267",
+      "schemaVersion": 8
+    },
+    {
+      "name": "0009_knowledge_graph_history",
+      "sha256": "575ef00b77c5b2990d45a8647ae248093f73cf99daf7967088c038338474424b",
+      "schemaVersion": 9
+    },
+    {
+      "name": "0010_files",
+      "sha256": "ba7691fbabccffd83e7c284d62c856c67fa1e6169909056e23d225e4dafd6c7b",
+      "schemaVersion": 10
+    },
+    {
+      "name": "0011_settings",
+      "sha256": "af8f2c82c9938684ff89c78c19625bcdd58d0b6a18cad76cd3f7cf0e54b4bdec",
+      "schemaVersion": 11
+    },
+    {
+      "name": "0012_jobs",
+      "sha256": "f9e7d3bac1a3f06ec3d2f10454b9549052d1428fd9a759f5f8d22a57610969a0",
+      "schemaVersion": 12
+    },
+    {
+      "name": "0013_knowledge_graph_file_refs",
+      "sha256": "ff49bd8a30492547747080c688607e8844f2c4783e1a48dfdc85223fc24d7fc9",
+      "schemaVersion": 13
+    },
+    {
+      "name": "0014_files_review",
+      "sha256": "538863b51634fd8a229581981735cf1134013afdd43b8e062701c3924f836910",
+      "schemaVersion": 14
+    },
+    {
+      "name": "0015_files_facts",
+      "sha256": "a2c1e378adb726ec05bace8ea4407cb7a9b2d7052d5e7c74620d2baac560f1b9",
+      "schemaVersion": 15
+    },
+    {
+      "name": "0016_knowledge_graph_reviewers",
+      "sha256": "a82a75cda5df2a597aabb1ba405cacacd778cc8093e53b0e65cf4638c237f5f3",
+      "schemaVersion": 16
+    },
+    {
+      "name": "0017_files_agent_writes",
+      "sha256": "cc152d5dfee2ba47829a015ac4ab5de83f40615135da40f5d1ceddf861d7a9e6",
+      "schemaVersion": 17
+    },
+    {
+      "name": "0018_knowledge_graph_generated",
+      "sha256": "a07c0c0ca0baf49b8a4796b3eb234b5cc080f43958fcb8296b7d25e49737d28a",
+      "schemaVersion": 18
+    },
+    {
+      "name": "0019_a2ui",
+      "sha256": "6646a59484fe3f665e8d24e708d44324c1ca76edf8b5013720814db17c4527c4",
+      "schemaVersion": 19
+    }
+  ],
+  "head": {
+    "tables": [
+      {
+        "name": "a2ui_actions",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "owner_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "surface_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "epoch",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "action_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "source_component_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "event",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "context",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "a2ui_deltas",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "owner_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "surface_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "epoch",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "bytes",
+            "type": "bytes",
+            "nullable": false
+          },
+          {
+            "name": "created_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "a2ui_snapshots",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "owner_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "surface_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "epoch",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "bytes",
+            "type": "bytes",
+            "nullable": false
+          },
+          {
+            "name": "updated_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "a2ui_surfaces",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "owner_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "surface_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "epoch",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "definition_rev",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "title",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "definition",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "updated_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "actors",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "kind",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "display_name",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "family",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "dir",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "created_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "agent_memory",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "agent_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "family",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "kind",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "text",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "source_session",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "created_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "agent_profiles",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "actor_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "name",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "description",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "avatar_blob",
+            "type": "blob_ref",
+            "nullable": true
+          },
+          {
+            "name": "definition_hash",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "image_digest",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "started_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "dir",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "tools",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "models",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "default_model",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "efforts",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "default_effort",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "drives",
+            "type": "json",
+            "nullable": true
+          }
+        ]
+      },
+      {
+        "name": "approvals",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "session_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "page_key",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "tool_call_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "tier",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "binding_digest",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "summary",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "approvers",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "state",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "decided_by_actor",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "decided_by_client",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "consumed_by_client",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "expires_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "created_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "grant_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "kind",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "release_sources",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "outcome",
+            "type": "json",
+            "nullable": true
+          }
+        ]
+      },
+      {
+        "name": "attachments",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "session_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "message_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "blob_ref",
+            "type": "blob_ref",
+            "nullable": false
+          },
+          {
+            "name": "name",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "mime",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "size",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "created_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "claims",
+        "primaryKey": "session_id",
+        "columns": [
+          {
+            "name": "session_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "holder_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "holder_client",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "epoch",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "renewed_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "released",
+            "type": "boolean",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "clients",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "actor_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "kind",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "name",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "host",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "created_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "revoked_at_ms",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "dir",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "config_values",
+        "primaryKey": "key",
+        "columns": [
+          {
+            "name": "key",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "dir",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "value",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "value_blob",
+            "type": "blob_ref",
+            "nullable": true
+          },
+          {
+            "name": "revision",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "issuer",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "updated_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "files_entries",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "domain",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "drive_key",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "parent_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "name",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "name_fold",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "kind",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "content_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "size",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "media_type",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "mtime_ms",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "mode",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "revision",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "lifecycle",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "created_event_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "updated_event_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "updated_seq",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "files_entry_sources",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "domain",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "revision",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "sources",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "files_event_ops",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "domain",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "event_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "ordinal",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "page_key",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "entity_type",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "entity_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "operation",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "before_revision",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "after_revision",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "before_value",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "after_value",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "before_content_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "after_content_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "files_events",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "domain",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "seq",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "page_key",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "descriptor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "request_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "request_digest",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "actor_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "client_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "origin_class",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "origin_actor",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "origin_chain",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "context_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "approval_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "approval_basis",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "proposal_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "change_set_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "job_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "job_ordinal",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "job_attempt_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "reverses_event_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "event_time_ms",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "recorded_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "op_count",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "delta_digest",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "files_facts",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "domain",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "facts_key",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "content_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "extractor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "extractor_version",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "media_type",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "status",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "reason",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "facts",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "bytes_read",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "extracted_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "job_id",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "files_head",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "domain",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "seq",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "event_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "digest",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "drives",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "files_proposal_reviewers",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "domain",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "reviewer_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "proposal_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "revision",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "status",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "proposer_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "change_set_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "expires_at_ms",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "op_count",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "files_proposals",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "domain",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "proposal_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "revision",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "status",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "reason",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "digest",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "change",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "reviewers",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "expires_at_ms",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "proposer_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "proposer_client",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "proposer_context",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "origin_actor",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "origin_chain",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "source_labels",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "created_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "decided_at_ms",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "decided_by",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "decided_event_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "change_set_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "job_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "job_ordinal",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "job_attempt_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "files_receipts",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "client_scope",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "descriptor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "request_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "request_digest",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "outcome",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "reason",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "event_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "seq",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "detail",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "recorded_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "files_reviews",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "domain",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "page_key",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "target_event_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "target_delta_digest",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "kind",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "reviewer_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "revision",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "created_event_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "instance_prefs",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "person_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "agent_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "default_client",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "fallback",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "updated_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "job_capabilities",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "domain",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "actor_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "client_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "capabilities",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "declared_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "revision",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "job_claims",
+        "primaryKey": "job_id",
+        "columns": [
+          {
+            "name": "job_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "domain",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "page_key",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "holder_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "holder_client",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "attempt_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "epoch",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "lease_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "acquired_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "renewed_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "released",
+            "type": "boolean",
+            "nullable": false
+          },
+          {
+            "name": "revision",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "jobs",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "domain",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "page_key",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "kind",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "input",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "input_blob",
+            "type": "blob_ref",
+            "nullable": true
+          },
+          {
+            "name": "input_digest",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "runs_on",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "state",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "attempt",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "max_attempts",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "not_before_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "plan_blob",
+            "type": "blob_ref",
+            "nullable": true
+          },
+          {
+            "name": "plan_attempt_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "note",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "result",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "result_blob",
+            "type": "blob_ref",
+            "nullable": true
+          },
+          {
+            "name": "effects",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "error_code",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "error_sentence",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "submitter_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "submitter_client",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "submitter_context",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "submitted_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "updated_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "ended_at_ms",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "cancel_requested_at_ms",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "revision",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "kg_contents",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "graph",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "owner_node_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "revision",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "body",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "created_event_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "updated_event_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "generated_by",
+            "type": "string",
+            "nullable": true
+          }
+        ]
+      },
+      {
+        "name": "kg_edges",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "graph",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "from_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "to_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "type",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "properties",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "lifecycle",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "revision",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "created_event_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "updated_event_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "kg_event_ops",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "graph",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "event_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "ordinal",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "entity_type",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "entity_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "operation",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "before_revision",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "after_revision",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "before_value",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "after_value",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "kg_events",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "graph",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "graph_seq",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "descriptor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "request_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "request_digest",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "actor_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "client_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "origin_class",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "origin_actor",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "origin_chain",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "context_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "approval_basis",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "reverses_event_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "event_time_ms",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "recorded_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "op_count",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "delta_digest",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "kg_file_refs",
+        "primaryKey": "entry_id",
+        "columns": [
+          {
+            "name": "entry_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "graph",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "node_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "node_kind",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "kg_head",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "graph",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "graph_seq",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "event_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "kg_node_tags",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "graph",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "node_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "tag_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "created_event_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "kg_nodes",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "graph",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "kind",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "title",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "description",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "description_source_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "properties",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "lifecycle",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "merged_into_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "revision",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "lifecycle_revision",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "created_event_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "updated_event_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "kg_proposal_reviewers",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "graph",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "reviewer_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "proposal_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "revision",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "status",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "proposer_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "expires_at_ms",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "created_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "op_count",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "kg_proposals",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "graph",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "proposal_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "revision",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "status",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "reason",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "digest",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "change",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "reviewers",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "expires_at_ms",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "proposer_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "proposer_client",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "proposer_context",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "origin_actor",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "origin_chain",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "source_labels",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "created_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "decided_at_ms",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "decided_by",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "decided_event_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "kg_receipts",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "client_scope",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "descriptor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "request_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "request_digest",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "outcome",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "reason",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "event_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "graph_seq",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "detail",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "recorded_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "kg_reviews",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "graph",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "target_event_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "target_delta_digest",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "kind",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "reviewer_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "revision",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "created_event_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "kg_tags",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "graph",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "text",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "label",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "revision",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "created_event_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "updated_event_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "messages",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "session_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "page_key",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "turn_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "role",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "body",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "body_blob",
+            "type": "blob_ref",
+            "nullable": true
+          },
+          {
+            "name": "metadata",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "created_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "reasoning",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "session_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "page_key",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "turn_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "seq",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "compacted",
+            "type": "boolean",
+            "nullable": false
+          },
+          {
+            "name": "text",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "created_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "session_drives",
+        "primaryKey": "session_id",
+        "columns": [
+          {
+            "name": "session_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "drives",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "updated_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "tick_ids",
+            "type": "json",
+            "nullable": true
+          }
+        ]
+      },
+      {
+        "name": "session_members",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "session_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "actor_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "role",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "reads_trace",
+            "type": "boolean",
+            "nullable": false
+          },
+          {
+            "name": "added_by_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "added_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "read_until",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "session_settings",
+        "primaryKey": "session_id",
+        "columns": [
+          {
+            "name": "session_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "model",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "effort",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "updated_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "session_tool_switches",
+        "primaryKey": "session_id",
+        "columns": [
+          {
+            "name": "session_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "tools_off",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "updated_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "sessions",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "title",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "status",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "agent_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "created_by_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "created_by_client",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "preferred_client",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "parent_session",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "invite",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "archived",
+            "type": "boolean",
+            "nullable": false
+          },
+          {
+            "name": "heard_until",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "created_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "last_activity_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "trust",
+            "type": "string",
+            "nullable": true
+          }
+        ]
+      },
+      {
+        "name": "settings_devices",
+        "primaryKey": "device_id",
+        "columns": [
+          {
+            "name": "device_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "owner_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "client_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "name",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "device_class",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "platform",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "version",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "machine",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "updated_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "settings_values",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "owner_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "device",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "key",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "value",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "value_blob",
+            "type": "blob_ref",
+            "nullable": true
+          },
+          {
+            "name": "revision",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "updated_by_client",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "updated_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "standing_grants",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "person_agent_key",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "person_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "agent_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "session_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "tool",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "args_match",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "max_tier",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "expires_at_ms",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "revoked_at_ms",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "granted_by_client",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "created_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "tool_calls",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "session_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "page_key",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "turn_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "name",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "args",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "status",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "result",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "result_blob",
+            "type": "blob_ref",
+            "nullable": true
+          },
+          {
+            "name": "started_at_ms",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "ended_at_ms",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "created_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "turn_chunks",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "session_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "turn_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "seq",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "text",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "created_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      }
+    ]
+  }
+}

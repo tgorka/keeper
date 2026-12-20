@@ -1,0 +1,96 @@
+{
+  "about": "The extractors' data file (syncular/README.md, The drive, What a file says about itself; story 122.6, J-4). Per extractor and version: the media types it reads, decided by the file's signature and never by its name, its budget family, and its closed keys with type and bound. Hand-written, never generated. A new extractor, media type or key is a new entry; an existing entry is never edited and every version stays. Read by keeper-files-api (keeper) and hq-jobs (keeper-hq).",
+  "version": 1,
+  "descriptor": "files.record_facts",
+  "bounds": {
+    "sniff_bytes": 4096,
+    "text_max_bytes": 256,
+    "facts_max_bytes": 4096,
+    "rows_per_call": 100,
+    "time_budget_ms": 10000,
+    "concurrency": { "min": 1, "max": 8, "default": 2 }
+  },
+  "budgets": {
+    "image": 1048576,
+    "audio": 16777216,
+    "video": 16777216,
+    "pdf": 67108864
+  },
+  "statuses": ["extracted", "not_extracted"],
+  "reasons": ["unsupported_type", "byte_budget", "time_budget", "unreadable"],
+  "marker": { "extractor": "sniff", "version": 1, "reason": "unsupported_type" },
+  "extractors": [
+    {
+      "name": "image",
+      "version": 1,
+      "budget": "image",
+      "media_types": [
+        "image/jpeg",
+        "image/png",
+        "image/gif",
+        "image/webp",
+        "image/tiff",
+        "image/heif",
+        "image/heic"
+      ],
+      "keys": {
+        "width": { "type": "integer", "min": 1, "max": 1000000 },
+        "height": { "type": "integer", "min": 1, "max": 1000000 },
+        "orientation": { "type": "integer", "min": 1, "max": 8 },
+        "captured_at": { "type": "text" },
+        "camera_make": { "type": "text" },
+        "camera_model": { "type": "text" }
+      }
+    },
+    {
+      "name": "audio",
+      "version": 1,
+      "budget": "audio",
+      "media_types": [
+        "audio/mpeg",
+        "audio/mp4",
+        "audio/aac",
+        "audio/wav",
+        "audio/flac",
+        "audio/ogg",
+        "audio/opus"
+      ],
+      "keys": {
+        "duration_ms": { "type": "integer", "min": 0, "max": 9007199254740991 },
+        "container": { "type": "text" },
+        "codec": { "type": "text" },
+        "sample_rate_hz": { "type": "integer", "min": 1, "max": 10000000 },
+        "channels": { "type": "integer", "min": 1, "max": 255 }
+      }
+    },
+    {
+      "name": "video",
+      "version": 1,
+      "budget": "video",
+      "media_types": ["video/mp4", "video/quicktime", "video/x-matroska", "video/webm"],
+      "keys": {
+        "duration_ms": { "type": "integer", "min": 0, "max": 9007199254740991 },
+        "container": { "type": "text" },
+        "width": { "type": "integer", "min": 1, "max": 1000000 },
+        "height": { "type": "integer", "min": 1, "max": 1000000 },
+        "video_codec": { "type": "text" },
+        "audio_codec": { "type": "text" },
+        "captured_at": { "type": "text" }
+      }
+    },
+    {
+      "name": "pdf",
+      "version": 1,
+      "budget": "pdf",
+      "media_types": ["application/pdf"],
+      "keys": {
+        "page_count": { "type": "integer", "min": 0, "max": 1000000 },
+        "title": { "type": "text" },
+        "author": { "type": "text" },
+        "created_at": { "type": "text" },
+        "pdf_version": { "type": "text" },
+        "encrypted": { "type": "boolean" }
+      }
+    }
+  ]
+}

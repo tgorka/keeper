@@ -1,0 +1,2528 @@
+# Project decisions
+
+Durable, project-level decisions — the ones that shape what keeper will and won't build,
+recorded so they stay discoverable instead of living only in planning artifacts. Each entry
+cross-references its source (PRD / architecture spine) so a reader can always trace a decision
+back to where it was made. Entries are numbered D-1, D-2, … as they are made.
+
+## D-1 — Paid Apple Developer Program: deferred by decision
+
+keeper defers the $99/yr Apple Developer Program. This is a deliberate deferral, not an
+oversight and not a purchase — recorded here because the deferral is load-bearing.
+
+- **Unlocks (only the paid program grants these):** APNs push; the Notification Service
+  Extension (NSE) for background notification decryption, with its 24 MB memory ceiling and
+  App-Group store-layout implications; TestFlight; App Groups; and AltStore PAL notarization for
+  EU distribution. (PRD §13.5; architecture spine "Deferred")
+- **Opening trigger:** the gate opens only when push becomes a product goal. (PRD §13.5; §13.8,
+  the paid-program-timing open question)
+- **Constraint it forces:** once push is on the table, keeper's client-only posture makes it a
+  PRD-level question — push must ride a homeserver operator's gateway, Beeper's, or a user-run
+  Sygnal. It must **never** ride project infrastructure. (NFR-11; PRD §13.5) This is the
+  load-bearing reason the gate exists: keeper contacts only user-configured homeservers/bridges,
+  Beeper's API when a Beeper account exists, and the signed-update endpoint — running push
+  infrastructure would break that invariant.
+- **Cheap-now mitigations already paid for:** the single `Platform::data_dir()` root keeps all
+  account state under one path, so a future App Group container move (NSE era) is a path change,
+  not a data migration. (AD-29; FR-65) *Corrected by Epic 98 (story 98.1):* it is a data
+  migration — the bytes move once, and a phone folder's absolute path was stored in `sync.db`
+  (Epic 66) — so the move is journaled (`keeper_core::container`) and phone folders are stored
+  relative to the data directory; `docs/ios.md`, *Where keeper keeps its data*. Plan B (UniFFI + native SwiftUI shell) stays shelved with
+  its revisit triggers recorded — the blank-webview bug class proving unfixable across Tauri
+  releases, or NSE work beginning. (PRD §13.8)
+- **Status / owner:** deferred. Revisit is owned by the PM/owner, when push demand is real.
+  (PRD §13.8, the paid-program-timing open question) Reopened by D-35 (2026-10-02): the paid
+  program is assumed, and push rides a gateway the owner runs, never project infrastructure.
+
+## D-2 — Virtual files are pointer files, not filesystem virtualization
+
+> **Amended by D-45 (story 120.4).** For tgdrive and neuradrive, a virtual file is no longer a
+> committed LFS pointer: it is a manifest entry whose bytes are in the object store the server names,
+> and nothing is at its path on a device where it is not (D-42, story 119.1). The refusals below —
+> File Provider, FUSE, `fanotify`, on-read hydration — stand. Folders still synced through git keep
+> this entry as written until story 121.4. The entry is kept as written.
+
+keeper will let a clone hold LFS-tracked content as metadata only, materialize it on request and
+release it again — but it will **not** make that content appear at its true size in `ls` or in
+Finder. This is a closed question on macOS and a deferred one on Linux, and it is recorded here
+because the "why not" will otherwise be re-asked every time somebody sees Dropbox do it.
+
+- **What is built:** the virtual state is the committed git-LFS pointer in the worktree,
+  byte-for-byte. Metadata (true size, oid, modification time, provenance, where the bytes really
+  are) is answered from the index, the pointer, keeper's own ledger and `git log` — never from the
+  worktree stat for the size. Hydrate and dehydrate are explicit verbs; release is lazy, budgeted,
+  and rides a successful sync. (AD-122…AD-134; Epic 56)
+- **When a locally-authored file may be released:** never until keeper has confirmed that exact
+  path reached the remote, and then a TTL (24 h by default) after that confirmation — not after
+  last use. Content that merely arrived from the remote and was never modified here keys off last
+  use instead. Two clocks, because only one of the two cases can lose data, and that case gets the
+  stricter one. (AD-131; Epic 56, story 56.5)
+- **Automatic release is the default, not the only path:** release is a keeper *task* with three
+  modes — off, manual, scheduled — so "a nightly script" is a supported way to run it rather than
+  a workaround. (AD-136; Epic 57, story 57.4)
+- **Why not macOS File Provider:** `NSFileProviderReplicatedExtension` has exactly the right
+  semantics — dataless items, `fetchContents` on read, `evictItem` — but its storage is exposed
+  under `~/Library/CloudStorage/<Provider>` and its container path is relative to an app-group
+  container. There is no documented API to virtualize a path the *user* chose, which is the only
+  path a synced folder ever has. `SF_DATALESS` *"may not be set or unset from user space"*
+  (`chflags(2)`), so keeper cannot mark its own files dataless either. Kexts are policy-dead.
+  (research §4.1, §11.3; AD-130)
+- **Why not FUSE on macOS:** macFUSE's licence forbids redistributing binaries "bundled with
+  commercial software … including the automated download or installation", and its kext is
+  closed-source; fuse-t is free for personal use only. Both fail the permissive-only cargo-deny
+  firewall that D-1's sibling rules already impose. (research §4.1, §11.4)
+- **Why not `fanotify` HSM on Linux yet:** it is the only mechanism that can decorate paths in
+  place, and it is immature — kernel ≥ 6.14, `CAP_SYS_ADMIN`, `mmap` materializes whole files
+  because the page-fault hook was merged and backed out, directory events and filesystem freeze
+  deadlock, and every read re-fires the event because the planned BPF suppression is
+  unimplemented. (research §4.2, §11.5)
+- **Why no on-read hydration at all:** a `grep -r`, Spotlight, a backup agent or a `du` walks the
+  tree and hydrates everything. Microsoft documents "large-scale hydration and unexpected data
+  consumption"; Nextcloud shipped an infinite implicit-hydration loop; Lustre HSM ships a mode
+  that returns `ENODATA` instead of restoring. keeper already chose this side once, for iCloud
+  placeholders (`docs/sync.md` §4). (research §8; AD-128)
+- **The cost accepted, stated so it is chosen and not discovered:** `ls -l`, `du` and third-party
+  applications see ~130 bytes of pointer text for a virtual file. That representation is not a
+  shortcut — it is the only one `git status` tolerates, because the pointer *is* the committed
+  blob. (research §2.1; AD-124)
+- **Revisit triggers:** an Apple API that virtualizes an arbitrary path; or the `fanotify`
+  page-fault hook plus BPF event suppression both landing. A read-only Linux FUSE **mirror**
+  mount (never a virtualization of the worktree itself) is deferred with its shape already
+  recorded. (AD-130)
+- **Status / owner:** decided. Owner is the architect; Epic 56 implements the pointer design.
+
+## D-3 — Scheduled work is keeper's own; scheduled *self-update* is not
+
+> **Superseded by D-46 (121.4).**
+
+keeper will hold named tasks with a schedule, a last run and a last result, runnable on the sync
+daemon and on the desktop app and drivable from `cron`. It will **not** let a schedule replace or
+restart a keeper binary. Recorded here because the two look like one feature and only one of them
+is safe.
+
+- **What is built:** a task record, a schedule validated when it is saved, a due-gate on the tick
+  each host already runs, a one-shot CLI verb a `cron` entry or systemd timer can call, and a view
+  that states which host will actually run each task. (AD-135…AD-137; Epic 57)
+- **Why not a second scheduler:** one clock per host process, because two schedulers over one git
+  repository produce concurrent index locks — the rule the notes cadence already follows. (AD-62)
+- **Why `update` is excluded:** the daemon holds a durable journal and can be mid-push at any
+  moment; swapping its binary unattended is how a routine release becomes a corrupted transfer.
+  That refusal predates this decision and survives it. (`docs/sync.md` §13; AD-136)
+- **The platform asymmetry, stated so it is not discovered:** on Linux the systemd user service is
+  a real background host, and a timer/oneshot pair ships beside it calling the same one-shot verb;
+  both need `loginctl enable-linger` to survive logout. That condition is checked rather than
+  assumed — `systemctl --user is-enabled` means *wanted at login*, not *survives logout*, so the
+  Tasks view stats the file `enable-linger` creates and shows a lingering box *"logged in or not"*
+  and a non-lingering one *"its schedule stops when your session ends"*. On **macOS keeper ships no
+  background host at all** — the `keeper-syncd` binary *is* built and published for macOS, and its
+  one-shot verbs work there, but no launchd plist exists anywhere in the tree, so nothing starts
+  `watch` and nothing triggers a task. The desktop app is therefore the only host keeper provides,
+  a task runs only while keeper is running, and the UI says so rather than implying a schedule that
+  cannot fire. (AD-137; `docs/sync.md` §14)
+- **Revisit trigger:** a launchd agent for `keeper-syncd` on macOS. The blocker is not the crate —
+  it builds and ships there — it is deciding what a background daemon on macOS should own when the
+  app is already a real background host. Until then the asymmetry is visible in the product, not
+  hidden.
+- **Status / owner:** decided. Owner is the architect; Epic 57 implements it. D-33 (2026-10-02)
+  lets an *agent* run an argument list inside an OS sandbox behind an approval tier; it adds no
+  task kind and no shell string, so this entry's refusals stand.
+
+## D-4 — The endpoint is yours, never keeper's
+
+> **Amended by D-37 (2026-10-20).** The ⌘9 surface below is gone (Story 108.3a). "The endpoint
+> is yours" survives in two places: the agents server's address, which keeper ships none of
+> (`agents.server_url`, `docs/agents.md` § *The agents server and pairing*), and the model provider
+> rows notes search reads (`docs/egress.md` § *A model provider is a destination you typed*). The
+> entry is kept as written.
+
+keeper will talk to a model — a Hermes Agent profile, an Ollama model or any OpenAI-compatible
+endpoint, over the OpenAI-compatible wire, from a surface of its own at ⌘9 — and it will **not**
+decide where that model lives. There is
+no default endpoint, no hosted model, no keeper-operated proxy, no telemetry about what you asked,
+and no opt-in scaffolding for any of them, because there is nothing to opt into (`docs/egress.md`,
+*The no-telemetry invariant*). Recorded here because a chat feature is where every one of those is
+first proposed as a convenience, and the refusal has to be findable before the proposal is made.
+
+- **What is built:** a provider is a record you create — a kind (`hermes` | `ollama` |
+  `openai`), a base URL, a credential behind the keychain port — and a bot is (provider,
+  model-or-profile, identity).
+  Because keeper ships no endpoint, the base URL is **required, not defaulted**: a fresh install has
+  no provider row, no egress row and no pane content beyond the sentence that says so, and typing
+  the URL is the explicit act that creates the destination. Every configured provider then appears
+  in Settings → About as a derived, host-only egress entry through the same reduction git remotes
+  use, and a loopback or private-network host is accepted and disclosed rather than blocked, since
+  that is where Hermes and Ollama live by default. (AD-146…AD-148, extending AD-53; Epic 61,
+  stories 61.1, 61.4, 61.13)
+- **The third kind, and why it is not a contradiction of the closed set:** AD-146 closed the
+  kinds at two and named its own revisit trigger — a third kind with a real endpoint to read
+  (DW-214). CLIProxyAPI met it, so `openai` speaks to any OpenAI-compatible endpoint:
+  bearer-authenticated, the model in the body, models listed from `/v1/models` with no stated
+  capability, keeper running the tools. The endpoint is still yours; there is no default base URL
+  for it either, and `omp` stays closed. (AD-369, FR-776, NFR-121; Epic 89, story 89.6)
+- **Why no default, no hosted model, no proxy:** each would make keeper a party to the
+  conversation. A default endpoint is a destination the user did not choose; a hosted model or a
+  keeper-operated relay is project infrastructure on the traffic path, which is the invariant D-1
+  already refuses to break for push and this decision refuses to break for chat. The client-only
+  posture (NFR-11) is not a posture about Matrix; it is a posture about keeper. (AD-148; PRD §13.5)
+- **Why a Hermes bot gets no drive grant:** Hermes executes its own tools on its own host under
+  its own permission model — `/v1/capabilities` declares `tool_execution: "server"`, no route lets
+  a client register a tool, and an api-server session defaults to `unattended_mode: deny`. A grant
+  keeper offered there could never be exercised, and an affordance that cannot act is the lie AD-27
+  forbids, so the Hermes pane offers none and says why in one sentence. The drive tools are offered
+  only where keeper is the thing that would run them: an Ollama bot whose model advertises `tools`,
+  or an `openai` bot, whose endpoint states no capability and so is offered them with the
+  unknown-tools warning.
+  (AD-151, AD-158, AD-159; Epic 61, coordinator correction to 61.10; research §2.6, §2.13)
+- **The honest route to that capability, deferred and not rejected:** keeper *serving* MCP. Hermes
+  loads `mcp_servers:` from its own configuration over stdio or HTTP, so keeper could serve the same
+  seven verbs, behind the same grant, to a bot running on another host. That inverts the direction
+  of the connection — a listening socket is not an outbound request — so it needs its own threat
+  model and must not be designed from the client side by analogy. (DW-215; research §2.14)
+- **Why voice and the wake word are Epic 62, not a story here:** every credible permissive stack
+  needs native dependencies that cannot be compiled or exercised on the development host, and the
+  largest open licence question in the research is the one that would ship in the bundle — the
+  pretrained keyword-spotting and ASR model weights carry dataset terms the code's Apache-2.0
+  licence does not imply. The recording feature's promise that it transcribes nothing is stated in
+  six places and enforced by a source scan, and a voice surface that borrowed the recording
+  pipeline would make that promise false (superseded by D-29: recording now transcribes on this
+  Mac, and still adds no network destination). The direction is recorded so 62 does not
+  re-research it.
+  (Epic 61, *What stays out*; research §10)
+- **Revisit triggers:** a third provider kind with a real endpoint to read against (the enum stays
+  closed at two until then, DW-214); the MCP threat model being written (DW-215); the model-weight
+  licences resolving and the native voice stack becoming buildable on the development host (Epic
+  62). None of them reopens the first paragraph: a default endpoint is not a revisit, it is a
+  different product.
+- **Status / owner:** decided. Owner is the architect; Epic 61 implements the provider, the surface
+  and the grant; Epic 62 owns talk mode. The third provider kind this entry's revisit trigger
+  waited for is `openai` (AD-369, Epic 89 story 89.6), an endpoint the person configures; the first paragraph
+  stands.
+
+## D-5 — Voice is the system's, on the device, armed by a person
+
+keeper will listen for a phrase and talk to a model on the phone and on the Mac — speech becomes
+text on the device, the text is sent to the bot as an ordinary message, and the answer is spoken —
+and it will **not** ship a model of its own, send a voice anywhere, or start its own microphone.
+Recorded here because each of those three is the first thing proposed when voice is "almost
+working", and the epic that built this got one of them wrong in its first draft; the corrected
+reasoning has to be findable before it is re-argued.
+
+- **What is built:** a turn is a state machine in `keeper_core::voice` — `Idle → Listening →
+  Heard → Sending → Speaking → Idle`, abandonable from every state so the microphone is released,
+  with a bounded silence timeout — tested on the dev host against a fake port. Two ports implement
+  it in the shell crate and decide nothing: the iOS half over `SFSpeechRecognizer`,
+  `AVAudioEngine`, `AVAudioSession` and `AVSpeechSynthesizer` (`crates/keeper/src/voice_ios.rs`),
+  and the macOS half over the same recogniser, engine and synthesiser without an audio session
+  (`crates/keeper/src/voice_macos.rs`, Epic 63, Story 63.4). Each names its platform through
+  `keeper_core::voice::VoicePlatform` (`keeper-core/src/voice/platform.rs:29-32`, `:51`, `:65`),
+  so every refusal sentence is composed once and says "this phone" or "this Mac", and the rule
+  "may the port record right now" is `keeper_core::voice::may_record`
+  (`keeper-core/src/voice/turn.rs:249-252`): false while an utterance speaks on a half-duplex
+  platform, which the Mac is. The wake phrase is validated by `keeper-core` (one word is allowed,
+  the default is `nixie`, a letter floor refuses something too short to be safe), off until a
+  person switches it on, and shown as a live chip whenever it listens. (AD-165…AD-171, AD-175;
+  Epic 62, stories 62.4–62.6; Epic 63, stories 63.3–63.4)
+- **Why no bundled model weights, ever:** Apple's recogniser and synthesiser are system frameworks,
+  so keeper ships no weights at all — and that is the whole reason voice exists on both Apple
+  platforms and on neither of the others. Epic 61 deferred voice because every permissive desktop
+  stack needs pretrained keyword-spotting and ASR weights whose dataset terms the code's
+  Apache-2.0 licence does not imply, and that is still true for Linux and Windows: nothing with
+  clear weight provenance exists for desktop wake-word spotting. What Epic 62 recorded as the
+  Mac's own open question (DW-219: "macOS's own `SFSpeechRecognizer` is a separate port with its
+  own entitlement story") Epic 63 collected: the Mac spots the phrase in the same on-device
+  transcript it already produces, so no spotter and no weights are needed there either, and the
+  entitlement story is two usage strings in `crates/keeper/Info.plist:22-33`. The port exists and
+  passes every test that runs on the dev host; it has not yet been compiled or run on a Mac, and
+  that gap is DW-228, worded as a gap. (`objc2-speech` and `objc2-avf-audio`, both `Zlib OR
+  Apache-2.0 OR MIT`; D-4, *Why voice and the wake word are Epic 62*; Epic 62, *Why this is
+  possible now*; Epic 63, Story 63.4)
+- **Why on-device recognition only, with no server fallback:** `docs/egress.md` claims to be the
+  record of every network destination keeper contacts, and NFR-11 rests on that claim. Apple's
+  recogniser will fall back to Apple's servers unless told not to, and that fallback would be a
+  destination the file does not name. So every request sets `requiresOnDeviceRecognition = true`,
+  the recogniser's `supportsOnDeviceRecognition` is checked first, and a locale whose model is not
+  on the phone gets a sentence naming the language to download — never a quiet round trip. This is
+  enforced, not asserted: a source scan over the voice modules of both crates fails the build if a
+  request is ever built without the flag, if the flag is ever `false`, or if a network API appears.
+  (AD-166; FR-402, NFR-50; `voice_on_device` in `keeper-core`'s tests)
+- **Why armed in the foreground, and why keeper never arms itself:** what iOS forbids is
+  *starting* the microphone from the background — "apps will not in general be allowed to start
+  recording while in the background" is Apple's sentence, not a limitation of this implementation.
+  What iOS supports is the other half: a session armed while keeper is in front keeps running with
+  another app in front and with the screen locked, under `UIBackgroundModes: audio` and the
+  `.playAndRecord` category. So listening is one deliberate act and then hands-free, and four
+  things stop it: the person turning it off, iOS ending the audio session (a call, Siri, another
+  app taking the microphone — the port re-arms when the interruption ends, and says it stopped when
+  it cannot), keeper being force-quit, and a reboot. Waking on the phrase after a force-quit or a
+  reboot, or without keeper ever having been opened, is **refused by iOS**, not unbuilt by keeper —
+  and the system microphone indicator stays lit for the whole of an armed session, which no app can
+  hide. All of that is one `const` in `keeper-core`, rendered beside the switch and nowhere else.
+  (AD-168, AD-169; FR-404…FR-406; Apple DTS, `developer.apple.com/forums/thread/120038`; Epic 62,
+  *What the phone cannot have*, corrected 2026-09-03)
+- **What the Mac does differently, named rather than discovered:** `AVAudioSession` does not exist
+  on macOS, so the two things the iOS port leans on — `.playAndRecord` and `duckOthers` — have no
+  counterpart. Half-duplex therefore lives in `keeper-core` (`may_record` is false while the Mac
+  speaks, and the turn releases the microphone before every utterance) and keeper does not lower
+  other audio on the Mac; both are said in Settings → About, in `docs/egress.md` *On this Mac*, and
+  nowhere else. Armed listening on the Mac is a foreground app's capture kept alive by an App Nap
+  activity assertion held only while a capture is up (`voice_macos.rs:94-98`); a closed lid
+  disconnects the microphone physically and no assertion changes that (DW-227). The three ways to
+  reach a turn while keeper is not in front are D-6's. (AD-175; Epic 63, Story 63.4)
+- **What App Review has to say about any of this: nothing.** The epic's first draft weighed App
+  Store Guideline 2.5.4 against background listening and rejected the feature partly on that
+  ground. That was wrong: keeper on iPhone is a free-Personal-Team sideload (D-1, `docs/ios.md`),
+  never TestFlight or the App Store, so no review guideline governs this build. What governs it is
+  what iOS itself permits and refuses, and that is the list above. (Epic 62, *What the phone cannot
+  have*)
+- **Revisit triggers:** a Live Activity for the listening state, which needs a widget extension
+  and its own signing story on a free Personal Team (DW-222); the macOS port's first compile and
+  first run on a Mac (DW-228), which may move sentences but not this decision. None of them
+  reopens the second paragraph: a server fallback is not a revisit, it is a new row in
+  `docs/egress.md` that this decision refuses to write.
+- **Status / owner:** decided. Owner is the architect; Epic 62 implements the turn machine, the iOS
+  port, the phrase and the surface; Epic 63 implements the platform vocabulary, the macOS port and
+  its reach (DW-219 collected). Amended by D-36 (2026-10-02): turn-taking models from the
+  account's `_models/`, still on the device, nothing bundled or downloaded.
+
+## D-6 — The Siri button stays Siri's; keeper's reach on the Mac is the hotkey, the tray and a Shortcut
+
+keeper will start a voice turn on the Mac while it is not the frontmost app — from a global
+hotkey, from a menu-bar tray item, and from a `keeper://voice/talk` link a Shortcut can open —
+and it will **not** put itself on the Touch Bar's Control Strip or replace the Siri button there.
+Recorded here because the owner asked for exactly that, the refusal rests on facts about macOS
+rather than on effort, and the same request will be made again the next time someone holds a
+Touch Bar Mac.
+
+- **What is built:** an OS-global accelerator under `hotkey.voice`, unset by default, registered
+  only where `voice_availability` does not answer `unsupported`
+  (`crates/keeper/src/hotkey.rs:297-301`; `keeper-core/src/config/keys.rs:457-461`); a tray row
+  that shows idle / listening / speaking and starts or stops a turn; a Settings → Bots voice
+  section holding the wake switch and phrase; and the deep link, whose grammar and idempotence are
+  `keeper-core`'s (`keeper-core/src/voice_reach.rs:4-8`, `:37`, `:83-87`) — one event asks at most
+  once however many `keeper://voice/talk` URLs it carries, and the ask is idempotent against an
+  open turn. All four are absent, never disabled, where there is no port. (AD-174, AD-179; FR-420,
+  FR-421, FR-422; Epic 63, Story 63.5)
+- **Why the Control Strip is out of reach:** it is system-supplied and accepts no third-party
+  items; Apple's `NSTouchBar` API places items only in the app region, and only while the app is
+  frontmost (Apple, *NSTouchBar*, `https://developer.apple.com/documentation/appkit/nstouchbar`;
+  Apple HIG, *Touch Bar*, `https://developer.apple.com/design/human-interface-guidelines/touch-bar`;
+  Epic 63, research pass on the Touch Bar, 2026-09-03). The apps that do put
+  themselves there — Pock, MTMR, BetterTouchTool — reach it through the private `DFRFoundation`
+  framework (`DFRElementSetControlStripPresenceForIdentifier`, `NSTouchBarItem.addSystemTrayItem`),
+  which needs a non-sandboxed bundle with library validation disabled. Pock's newest release is
+  the `0.9.0-22` pre-release of 2021-09-28 and MTMR's is `v0.27.0` of 2020-11-20, and Pock carries
+  an open bug "not working on Macos 26.0 (25A354)" filed 2026-07-24
+  (`https://github.com/pock/pock/releases`, `https://github.com/Toxblh/MTMR/releases`,
+  `https://github.com/pock/pock/issues/655`, all read 2026-09-03). A signed, notarised,
+  Apache-2.0 app the owner installs from a release does not ship a private-framework call that
+  macOS may refuse next year, and keeper will not weaken its hardened runtime to make one work.
+- **Why an `NSTouchBar` item inside keeper's own window is deferred, not built:** it is
+  supported, and it is visible only while keeper is frontmost — which is the one case the hotkey
+  and the tray already cover, and the one case the owner did not ask about (he wanted voice
+  "especially in the background"). A nicety, recorded as DW-225.
+- **The supported route to the Touch Bar:** the Touch Bar's own Quick Actions button lists
+  Shortcuts the user pins, and a Shortcut that opens `keeper://voice/talk` starts a turn from
+  there. That is the Touch Bar reach keeper offers, and Settings names it.
+- **Revisit triggers:** Apple documenting a third-party Control Strip API; a Mac that still has a
+  Touch Bar shipping with a macOS keeper supports (the last was 2021's, so the trigger shrinks
+  yearly). Neither reopens the private-framework route.
+- **Status / owner:** decided. Owner is the architect; Epic 63, Story 63.5 implements the reach.
+
+## D-7 — Following another device's conversation is step-level, never token-level
+
+keeper will show a conversation held on the other device growing on this one — the user turn as
+it is sent, each tool call as it starts, each assistant message as it lands — and it will **not**
+pretend to stream it. Recorded here because the owner asked for the transcript word by word, the
+refusal is forced by a mechanism in Hermes rather than chosen, and the one route around it
+changes where transcripts live.
+
+- **What is built:** one conversation identity, Hermes's own `session.id`, sent on every turn as
+  `X-Hermes-Session-Id` so two devices land in one session instead of minting one each
+  (`keeper-core/src/bots/remote.rs:6-12`, `:68`); a session list that reads `GET /api/sessions`
+  when `GET /v1/capabilities` says the endpoint has one and `keeper.db` alone when it does not; a
+  row read from Hermes labelled as remote, with which device wrote it and when it was last active;
+  a dismissal tombstone so a session deleted here is never adopted back (`remote.rs:425-448`);
+  and following, which is the history read `GET /api/sessions/{id}/messages` repeated at 2 s, 5 s
+  and 15 s as the session quietens, stopped after five cold minutes, and merged under one rule: a
+  turn this device sent is shown as this device wrote it, every other turn as the gateway holds
+  it (`keeper-core/src/bots/follow.rs:13-39`, `:44-63`). The interface says "following", not
+  "streaming", in one sentence (`src/components/bots/bot-conversation.tsx:185-188`). (AD-176,
+  AD-177, AD-181; FR-423…FR-426; Epic 63, stories 63.6–63.7)
+- **The mechanism that forces step-level:** `GET /v1/runs/{id}/events` is one `asyncio.Queue`
+  per run with a destructive read. A second subscriber steals events from the first, and either
+  side disconnecting pops the queue out from under the survivor. So keeper **never opens an SSE
+  against a run it did not start**, and a test against a fake gateway that would answer the
+  route proves the path is never requested
+  (`keeper-core/tests/bots_remote_session.rs:1074`,
+  `keeper_never_opens_the_run_events_stream_of_a_run_it_did_not_start`; `follow.rs:7-11`; Epic
+  63, research pass on Hermes session transports, 2026-09-03). What Hermes does persist is
+  step-granular — the user turn at turn start, the assistant's tool-call block before the tools
+  run, the final text before the loop exits — and that is what the other device reads.
+- **Why the route around it is not taken:** relaying the live transcript into a Matrix room via
+  `m.replace` edits would add no host and would still make the homeserver a place transcripts
+  persist, which `docs/egress.md` records as an architecture-level change under NFR-11 with its
+  arithmetic: Synapse's default `rc_message` of 0.2 events per second with a burst of 10 throttles
+  a 1 Hz edit loop after about twelve seconds; an event is capped at 65536 bytes and an edit
+  carries the whole new body; `m.relates_to` stays in cleartext in an encrypted room.
+  (`docs/egress.md`, *Why the token-by-token mirror is a destination change*; DW-224)
+- **Why Hermes is not made the Matrix bot:** it would give both devices the transcript for almost
+  no keeper code, and it moves every conversation off the `/v1` API onto Matrix, turns approvals
+  into reactions, and puts transcripts on the homeserver. That is a product decision, not a story;
+  recorded as DW-226 so it is decided rather than drifted into.
+- **Revisit triggers:** Hermes serving a fan-out or replayable event stream per run; the owner
+  deciding the Matrix-bot product question. Neither reopens the first paragraph without also
+  reopening `docs/egress.md`.
+- **Status / owner:** decided. Owner is the architect; Epic 63, stories 63.6–63.7 implement it.
+
+## D-8 — Voice is a runtime answer, not a capability flag
+
+keeper will decide whether every voice surface exists — the wake switch, the tray row, the
+hotkey, the Settings section, the About disclosure — from one runtime question,
+`voice_availability`, and it will **not** add a `voice` field to `CapabilitiesVm`. Recorded here
+because a capability flag is the obvious shape (every other tier-telling surface has one) and it
+would be wrong for this one.
+
+- **What is built:** `voice_availability` answers `null` when voice works and otherwise one of
+  `notAuthorized`, `noOnDeviceModel`, `noOnDeviceRecognition`, `noMicrophone`, `noRecognizer`,
+  `unsupported` with the sentence to show (`src/lib/ipc/gen/VoiceUnavailableVm.ts`). Every surface
+  reads that answer from one store — `unsupported` is every build without a port and renders the
+  surface away; any other refusal renders the surface with its sentence and remedy; an unanswered
+  question renders nothing, so absence is never decided from a question not yet asked
+  (`src/hooks/use-voice-facts.ts`, `src/lib/stores/voice.ts:31-34`). `CapabilitiesVm` gained no
+  field. (AD-179; Epic 63, Story 63.5)
+- **Why not a flag:** a capability is `cfg!`-shaped — it says what the build *can* do and never
+  changes while the app runs. Voice on a Mac changes: Dictation is turned on, a language is
+  downloaded, a microphone is unplugged, a permission is granted in System Settings. A flag would
+  either be true for a Mac that cannot listen right now (a dead control, AD-27) or would have to
+  be recomputed on every probe, at which point it is the runtime answer under another name, with
+  two callers who can disagree. One probe governs every surface.
+- **Revisit triggers:** none foreseen. A third platform with a port reads the same answer.
+- **Status / owner:** decided. Owner is the architect; Epic 63, Story 63.5 implements it.
+
+## D-9 — A spoken answer is spoken in a language this device has a voice for, and the model is told which
+
+keeper will read an answer aloud in the voice of the language the answer is written in, when
+this device has such a voice, and will ask the model — on a turn that began by voice — to answer
+in the language the person is speaking; it will **not** read text in the voice of another
+language, bundle a language model to tell which language a text is in, or send the text
+anywhere to find out. Recorded here because the first Mac voice read a Polish answer in an
+English voice and the owner could not understand it, because the fix rests on a measured fact
+about Apple's inventories that is easy to forget, and because the obvious shortcut — "just use
+the listening language" — is wrong in a way that only shows up with a bilingual model.
+
+- **The measured fact this rests on:** recognition and synthesis are different inventories.
+  On the owner's Mac, `SFSpeechRecognizer.supportedLocales` lists 63 locales, of which **four**
+  support on-device recognition, all of them English; `AVSpeechSynthesisVoice.speechVoices`
+  lists **180** voices, one of them Polish (`crates/keeper/src/voice_macos.rs:1161-1162`,
+  `:1453-1456`; `keeper-core/src/voice/speech.rs:4-9`; Epic 64, *Facts this epic stands on*,
+  probed on hesperia 2026-09-04). So the listening language does not bound the speaking
+  language: a person listening in English whose bot answers in Polish *can* hear Polish, and
+  before this epic nothing chose a voice at all — the utterance was built with no `setVoice:`,
+  so the system default spoke.
+- **What is built:** two halves. *Before the turn*, a voice-originated request carries one
+  system sentence — *"The person asked this aloud and your answer will be read aloud to them.
+  Answer in Polish (pl-PL)."* — naming the listening language (`speech.rs:108-117`, prepended
+  in `crates/keeper/src/bots_ipc.rs:1148-1168`); a typed turn's body is byte for byte what it
+  was (`keeper-core/tests/bots_remote_session.rs:631`). *After the answer*, the port detects the
+  text's dominant language on-device with `NLLanguageRecognizer`, constrained to the languages
+  this device has voices for plus the listening one (`speech.rs:49-64`; `voice_macos.rs:1493-
+  1518`), and `speech::choose_voice` answers which language to speak in (`speech.rs:66-84`): a
+  detected language with a voice gets that voice, the listening locale's own where the languages
+  agree; an undetermined text gets the listening language's voice; a detected language with no
+  voice is `VoiceUnavailable::NoVoice`, which names the language and the platform's voice
+  download page and leaves the answer on the screen (`keeper-core/src/voice/mod.rs:127-130`,
+  `:165-168`; `keeper-core/src/voice/platform.rs:69`, `:84`). Every utterance is given its voice
+  explicitly (`voice_macos.rs:1524-1533`; `voice_ios.rs:1673-1682`) and the chosen language and
+  voice name are logged, so "utterance voice pl-PL" can be read from the console. (AD-182,
+  AD-183, AD-188; FR-429…FR-432; Epic 64, Story 64.2)
+- **Why the decision is the core's and the detector is the port's:** `choose_voice` is a pure
+  function over (detected, listening, voices) with a truth table in its tests, and the port only
+  enumerates, detects and obeys. That keeps the rule testable on the dev host, where the shell
+  crate does not compile, and keeps `keeper-core` free of a platform `cfg`, a model weight or a
+  network. (AD-183; `speech.rs:38-44`)
+- **Why `NaturalLanguage` and not a Rust crate:** `objc2-natural-language 0.3.2` (`Zlib OR
+  Apache-2.0 OR MIT`, `src-tauri/Cargo.toml:380`) binds a system framework that is on-device
+  and has no network path, so `docs/egress.md` gains a paragraph and no destination. The Rust
+  candidates were rejected on provenance: `whatlang`'s corpus terms are unverified and
+  `lingua`'s models derive from a CC BY-NC corpus, which D-5's "no bundled weights" already
+  refuses. (AD-188; Epic 64, *Facts this epic stands on*)
+- **Why a missing voice is a refusal and not a fallback:** a wrong voice is exactly the failure
+  this epic opens with, and AD-27 says absence, never a dead control. The answer stays on the
+  screen, which the person can act on, and the sentence names where a voice is downloaded.
+- **What is not chosen:** a *named* voice (Samantha, Zosia). The language is chosen and the
+  system's default voice for it is used (`voiceWithLanguage:`); picking among a language's
+  voices is DW-232.
+- **Revisit triggers:** a platform whose synthesiser lists voices by something other than a
+  BCP-47 language tag; the owner wanting a specific voice (DW-232). Neither reopens the first
+  paragraph.
+- **Status / owner:** decided. Owner is the architect; Epic 64, Story 64.2 implements it.
+
+## D-10 — The voice block in the Bots pane is folded by default, and folded it is one line
+
+keeper will show the desktop Bots pane's voice block — switch, phrase, language, the "Listens
+in…" sentence, the note, the limits paragraph — folded to a single truthful line by default,
+unfolded by one click that is remembered, and it will **not** remove any of those controls from
+the pane or from Settings → Bots. Recorded here because the block did not exist on the Mac before
+Epic 63 gave it a voice, so the epic that made the Mac talk also took the transcript's space,
+and because "everything starts open" is the default someone will propose again.
+
+- **What was measured:** with `dev/measure-bots.ts` on Chrome at 1440×900 over the dev shell,
+  whose fixture is the owner's own case (a Polish system language with English-only on-device
+  assets, so the refusal is on screen): before, the block was **223 px** and the transcript
+  **259 px of the 872 px pane — 29.7 %**; folded, the block is a **39 px** line and the
+  transcript **444 px — 50.9 %**. Unfolded by the person the block is 257 px and the transcript
+  226 px (25.9 %) — the disclosure row is what the unfold costs, and unfolding is their choice.
+  Every number is a `getBoundingClientRect` height (`src/components/bots/bots-pane.tsx:71-79`;
+  `dev/measure-bots.ts:31-32`). (Epic 64, Story 64.1, measured on hesperia 2026-09-04)
+- **What is built:** the folded line says what matters while a conversation is on screen —
+  `Listening for "nixie" · en-US`, or `Listening off`, with the refusal's first clause when the
+  port refuses (`src/components/bots/bot-voice-wake.tsx:128-146`, `voiceFoldedLine`). The fold
+  is the repo's cookie-persisted fold idiom with its own cookie, `keeper_bots_pane_fold`,
+  folded by default (`src/lib/stores/bots-pane-fold.ts:39`, `:63-65`) — not a key in the column
+  fold's set, for the reason that file's header gives: the block is a band inside the transcript
+  level, not a column. The layout contract test still pins exactly one `flex-1` child in the
+  transcript level (`src/components/bots/bots-pane.test.tsx:628-636`, `:740-743`). Settings →
+  Bots keeps the unfolded block, so folding removes no path to any
+  control. (AD-184; FR-427, FR-428; Epic 64, Story 64.1)
+- **Why folded by default:** the surface's one job is the transcript, and a default is a claim
+  about what the surface is for. The notes rail's Files section is the precedent for a band
+  that starts closed (`bots-pane-fold.ts:15-23`). A person who wants the block open opens it
+  once and it stays open.
+- **Why measured before and after, with the pane's own rig:** jsdom computes no layout, so a
+  fold that "should" free space is unverifiable in the suite; the number is read from a real
+  engine at the owner's viewport or it is not claimed. The rig is checked in beside the pane so
+  the next band that folds is measured the same way.
+- **Revisit triggers:** a second band in the pane folding (the store's `BOTS_PANE_BANDS` is a
+  closed set of one); a pane taller than the block makes the fold moot, which no laptop is.
+- **Status / owner:** decided. Owner is the architect; Epic 64, Story 64.1 implements it.
+
+## D-11 — Hearing is shown by a floating window that can never become key, and it does not go over a full-screen Space
+
+keeper will show that it hears — the turn's state, a level meter, the words as they arrive — in
+a small, prewarmed, undecorated window that floats above other apps on every normal Space,
+never becomes key, never activates keeper, and cannot be clicked; and it will **not** make that
+window transparent, and will **not** — yet — make it appear over another app's full-screen
+Space. Recorded here because the two refusals rest on facts about Tauri and macOS rather than
+on taste, and both will be asked for again the first time the pill looks like a rectangle or
+fails to show over a full-screen browser.
+
+- **What is built:** a window of about 220×40 pt (AD-185) on the lifecycle `notes_window.rs` established for
+  quick-capture — declared in `tauri.conf.json`, created hidden at boot, never destroyed, only
+  shown and hidden (`crates/keeper/src/notes_window.rs:5-6`; the quick-capture declaration is
+  `crates/keeper/tauri.conf.json:31-44`) — with `always_on_top`, `visible_on_all_workspaces`,
+  `focusable(false)`, `focused(false)` and `set_ignore_cursor_events(true)`, so it floats over
+  the app the person is talking into and cannot take a click. It exists only on the desktop,
+  only when `voice_availability` is a real answer (D-8), and only while the turn is not
+  idle-and-unarmed. It draws the state, a level the core's meter computes from the input tap's
+  RMS and lets through at most every 40 ms and only on change (Story 64.3, AD-186;
+  `keeper-core/src/voice/level.rs:52-59`, `:90`), and the heard words; under `prefers-reduced-motion`
+  the meter is a static fill. The window module is Story 64.4's `crates/keeper/src/voice_window.rs`.
+  (AD-185, AD-186; FR-436…FR-439, NFR-54; Epic 64, Story 64.4)
+- **Why never key, and why click-through rather than merely unfocusable:** tao implements
+  `focusable(false)` by overriding `canBecomeKeyWindow`/`canBecomeMainWindow`, which keeps the
+  window from becoming key but does not stop a click on it from activating keeper — only
+  `NSWindowStyleMaskNonactivatingPanel` does that, and tao's style mask never includes it. A
+  click-through window cannot be clicked, so it cannot activate anything. (tao
+  `src/platform_impl/macos/window.rs:414-431`, `:686-693`, `:966-969`, read 2026-09-04;
+  Apple, `NSWindow.StyleMask.nonactivatingPanel`,
+  `https://developer.apple.com/documentation/appkit/nswindow/stylemask-swift.struct/nonactivatingpanel`,
+  accessed 2026-09-04)
+- **Why not transparent:** `transparent(true)` on macOS requires Tauri's `macos-private-api`
+  feature, enabled under `tauri > macOSPrivateApi`, and Tauri's own configuration documentation
+  warns that using private APIs on macOS prevents App Store acceptance (tauri-utils
+  `crates/tauri-utils/src/config.rs:2039-2042`,
+  `https://raw.githubusercontent.com/tauri-apps/tauri/dev/crates/tauri-utils/src/config.rs`,
+  accessed 2026-09-04). keeper enables neither — `tauri.conf.json` has no `macOSPrivateApi` and
+  no Cargo manifest names the feature — and will not turn on a private-API flag for a rounded
+  corner. The pill is opaque.
+- **Why not over a full-screen Space, and what it would cost:** a plain `NSWindow` cannot be
+  displayed over another app's full-screen window; `always_on_top` is
+  `NSFloatingWindowLevel` only and does not set `fullScreenAuxiliary`, and
+  `visible_on_all_workspaces` joins normal Spaces only. The route is an `NSPanel` subclass —
+  `nonactivatingPanel` + `fullScreenAuxiliary` + `canJoinAllSpaces` + `hidesOnDeactivate = NO`
+  (the last because an `NSPanel` hides when its app deactivates by default, which is the
+  opposite of what the owner's case needs) — which `tauri-nspanel` provides at the price of a
+  git dependency from a single maintainer whose `v2.1` branch turns on `macos-private-api` as a
+  hard feature of tauri, whose `Cargo.toml` has no `license` field so keeper's licence firewall
+  trips, and whose open defects abort the process on a style-mask call and on close. The owner's
+  stated case — Maps, music, a browser in front — is normal Spaces, which the native builder
+  covers. Deferred as DW-229 with the numbers. (AD-187; tauri-apps/tauri#11488, closed not
+  planned, `https://github.com/tauri-apps/tauri/issues/11488`; Apple, *How Panels Work*,
+  `https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/WinPanel/Concepts/UsingPanels.html`;
+  both accessed 2026-09-04)
+- **Revisit triggers:** `tauri-nspanel` publishing a licence field and closing its style-mask
+  and close aborts (DW-229); Tauri growing a non-activating or full-screen-auxiliary option in
+  its own builder, which would make the panel subclass unnecessary; keeper ever enabling
+  `macOSPrivateApi` for a reason of its own, which would reopen only the transparency clause.
+- **Status / owner:** decided. Owner is the architect; Epic 64, Story 64.4 implements the window,
+  Story 64.5 records the limit.
+
+## D-12 — The phone tier is the platform's, not the width's
+
+keeper will render the phone tier — the single-pane stack — on a reduced-capability platform in
+every orientation, size its root by the dynamic viewport, and treat a rotation as a resize; and it
+will **not** choose the tier from the viewport's width on such a platform, or let the desktop
+frame's cookies be written or read there. Recorded here because the width rule was right for
+two years of desktop windows and wrong the first time a phone was turned sideways, and because
+"just add a height breakpoint" is the fix that will be proposed next.
+
+- **What was measured:** `src/hooks/use-shell-layout.ts` decided the phone tier by
+  `(max-width: 767px)` and nothing else. An iPhone 14 Pro Max is 430×932 pt; rotated it is 932
+  wide, so the **desktop tier** rendered at 430 pt tall — a rail, "MENU", a Conversation list
+  column, the desktop pane's header and voice block, the Talk and Send controls clipped at the
+  bottom edge. Reproduced on the simulator, then on the phone rig (`dev/measure-bots.ts --phone`
+  and `--phone-landscape`, hesperia's headless Chrome, iPhone 14 Pro Max metrics, 2026-09-05),
+  the Bots conversation open: before, 430×932 was the phone tier with the transcript 742 of 932
+  px (79.6 %) and 932×430 was the desktop tier with the transcript 48 of 430 px (11.2 %); rotated
+  from upright, the open conversation was gone and the transcript 24 px (5.6 %). After: both
+  orientations are the phone tier, 79.6 % upright and 240 of 430 px (55.8 %) rotated — a 52 px
+  back bar, a 37 px state line, a 102 px composer, the bottom edge at 430, inside the viewport —
+  and rotating either way keeps the same conversation level open
+  (`src/components/layout/app-shell.tsx:304-322`; `dev/measure-bots.ts:52-59`; Epic 65, *What he
+  saw, and what was measured*, 1; commit `26816fb`).
+- **What is built:** `useShellLayout` returns `phone: true` on a reduced-capability platform at
+  every width, and keeps the width rule — below 768 px — only off such a platform, so the desktop
+  dev harness and a narrow Mac window get the stack as they always have
+  (`src/hooks/use-shell-layout.ts:18-23`, `:42`, `:84`; tests
+  `src/hooks/use-shell-layout.test.ts:82-99` and `src/components/layout/app-shell.test.tsx:185`).
+  The root is `h-dvh`, not `h-screen`: on a phone `100vh` is the largest viewport, the one with
+  the browser chrome retracted, so a root sized by it ends below the screen; `100dvh` is the
+  height the viewport has right now and follows a rotation (`app-shell.tsx:296-302`, `:323`).
+  The four cookie hydrations — the sidebar fold, the panel strip, the Files tree, the surface
+  columns — never run on the phone tier, because all four are desktop state, and until this
+  decision the rotated desktop frame wrote them and the phone tier read them back
+  (`app-shell.tsx:138-188`). The platform answer is `useIsReducedCapabilityPlatform`, computed
+  from `CapabilitiesVm` — the same capability that gates every other tier-telling surface
+  (AD-137). (AD-189, AD-195; FR-441…FR-443; Epic 65, Story 65.1)
+- **Why the platform and not a height breakpoint:** a height rule would make the tier flip on
+  the keyboard, on the browser chrome, on a split-screen Mac window, and would still let a
+  landscape phone write desktop cookies for the few frames before it flipped. The phone is a
+  fact about the build, already answered in `CapabilitiesVm` and already the thing that decides
+  what the phone tier lacks (AD-31, AD-137); the width was only ever a proxy for it. Before Rust
+  has answered `capabilities()` the width decides alone — the honest default, because it is
+  what every build rendered until now and it corrects itself the moment the answer lands, where
+  the reverse guess would flash the stack over every desktop window
+  (`use-shell-layout.ts:25-32`).
+- **Why measured in both orientations with the pane's own rig:** the owner's report was a
+  rotation, and jsdom computes no layout, so the rig that measured the Mac's fold (D-10) grew a
+  phone mode that emulates the device, loads the app with `?platform=phone` so the mock shell
+  answers the iPhone's capabilities, measures, rotates the emulated device and measures again
+  (`dev/measure-bots.ts:34-50`; AD-195). A number from a real engine in both orientations is the
+  acceptance; a screenshot is the picture.
+- **What is not decided:** a tablet tier. An iPad rotates too, and at 1024 pt wide the width rule
+  would render the desktop frame on a reduced-capability platform that this decision now calls
+  the phone tier; whether that is right for an iPad is its own decision, recorded as DW-234
+  (Epic 65, *What stays out*).
+- **Revisit triggers:** an iPad build (DW-234); a platform that is reduced in capability and
+  yet wants columns. Neither reopens the first paragraph for the phone.
+- **Status / owner:** decided. Owner is the architect; Epic 65, Story 65.1 implements it.
+
+## D-13 — The switch persists what the person chose, shows what the port did, and keeper re-arms itself
+
+keeper will keep `bots.wake_enabled` as the person's intent, show a refusal at arming time
+beside the switch as a refusal with its reason and remedy, and arm the phrase again — without
+being asked — when the refusal clears; and it will **not** persist a "no" the person did not
+say, or retry a port that still refuses. Recorded here because the first phone build saved
+"no" silently and nobody could tell, because the fix needed a core defect found only by the
+re-arm test, and because "if it failed, turn the switch off" is the tidy-looking rule that
+will be proposed again.
+
+- **What was wrong:** `bot-voice-wake.tsx` wrote `voiceWakeSet(enabled && unavailable === null)`,
+  so toggling on while the port refused — a Polish system language with no on-device asset, a
+  microphone not yet granted — persisted OFF and rendered the switch off; nothing re-armed when
+  the refusal cleared, and a grant given through the switch did not clear the stale sentence.
+  The phrase on the owner's phone was never armed (Epic 65, *What he saw, and what was
+  measured*, 2; `src/components/bots/bot-voice-wake.tsx:51-60`, which records the old rule).
+- **What is built:** the switch writes what the person chose, whatever the port answered
+  (`voice_ipc.rs:532-533` persists the phrase and the intent before arming; `bot-voice-wake.tsx:
+  221-236`); a refusal is rendered beside the switch — the availability sentence, or the turn's
+  own `failed` reason when the probe did not predict it — with the switch on
+  (`bot-voice-wake.tsx:350-366`; the refusal is also pushed to the phone's record,
+  `voice_ipc.rs:508`). The rule "arm again now?" is one pure function in the core,
+  `keeper_core::voice::should_rearm(intent, armed, refusal_cleared)`: never with the intent off,
+  never while `Turn::armed` already holds, never while the port still refuses
+  (`keeper-core/src/voice/mod.rs:576-589`; `Turn::armed`, `:386-395`). The shell gathers the
+  three facts — the registry's `bots.wake_enabled`, the turn, the port's availability — in
+  `rearm_locked` (`src-tauri/crates/keeper/src/voice_ipc.rs:586-593`) and runs it on a grant
+  (`voice_authorize`), on a language change that makes the locale capable (`voice_locale_set`),
+  on keeper coming back in front (`RunEvent::Resumed` on the phone, the main window's focus on
+  the desktop — `lib.rs:1372`, `:1539-1540`, through `voice_ipc::voice_rearm`, `voice_ipc.rs:601-611`)
+  and on the port's own resume. On the phone's face the setting, the refusal's first clause and
+  the live state are one caption above the composer (`src/components/bots/bots-phone-pane.tsx:
+  38-44`, `:169-191`; the desktop's equivalent is D-10's folded line). (AD-190, AD-191;
+  FR-444…FR-447; Epic 65, Story 65.2)
+- **The core defect the frontend fix alone would not have reached:** `Turn::set_wake` from
+  `Failed` recorded the phrase and opened nothing — the arm after a refusal left the turn in
+  `Failed` with the device released, so every later toggle was inert however the switch was
+  drawn. `set_wake` now treats `Failed` as `Idle` with a reason attached: set moves to `Idle`
+  and opens the device, clear moves to `Idle` and releases it, and the stale reason goes with
+  either (`keeper-core/src/voice/mod.rs:397-421`). The proof is by mutation: reverting that
+  line fails `voice_driver_rearms_from_a_refusal_once_it_clears`
+  (`keeper-core/tests/voice_turn.rs:1099-1159` — refused arm leaves `Failed` with the intent
+  kept and `armed()` false; `should_rearm` says no while refused and yes once cleared; the
+  second arm yields `OpenMicrophone`, `Idle`, `armed()` true, and a third foreground changes
+  nothing), which the wave A commit `26816fb` records as run. The companion
+  `voice_driver_clearing_the_phrase_from_a_refusal_rests_idle` (`:1164`) pins the other half.
+- **Why intent and not outcome:** the switch is the one place the person says what they want,
+  and a port's refusal is a fact about the device now — a language not yet downloaded, a
+  permission not yet given — that the person is about to change. A switch that flips itself off
+  turns the person's "yes" into a "no" they have to notice and repeat, after doing the very
+  thing keeper asked of them. Absence, never a dead control (AD-27) cuts the same way: a switch
+  drawn on while nothing listens must say why beside itself, and it does.
+- **Why never re-arm while the port still refuses:** a refusal retried on every foreground
+  would be a loop — the port that refused would refuse again — which is the reason the turn's
+  own end never re-arms from `Failed` (`mod.rs:308-311`;
+  `voice_driver_does_not_rearm_after_failure_because_the_port_would_refuse_again`,
+  `voice_turn.rs:507`). The third argument to `should_rearm` is what keeps the two rules from
+  contradicting each other.
+- **Revisit triggers:** a refusal that clears without any of the four triggers firing (none is
+  known: a grant, a language, a foreground and a resume are the four ways a refusal ends);
+  a platform where availability cannot be probed cheaply enough to ask on every foreground.
+  Neither reopens the first paragraph.
+- **Status / owner:** decided. Owner is the architect; Epic 65, Story 65.2 implements it.
+
+## D-14 — The island is Swift, because Swift is the only door; the free team's costs are paid knowingly
+
+keeper will show its name and its ear's state — armed, listening, heard, speaking — in the
+Dynamic Island and on the Lock Screen through a Live Activity, built as the first Swift in the
+repository: a `@_cdecl` bridge in the app target and a widget-extension target with the four
+presentations; and it will **not** push-update it, will **not** take an App Group for it, and
+will **not** claim it works on a free Personal Team until the extension has signed, installed
+and been photographed on kalypso. Recorded here because "no Swift in this repo" was a real
+discipline until now, because the decision rests on a fact about ActivityKit that is easy to
+re-litigate, and because each free-team cost will be rediscovered the next time a profile
+lapses.
+
+- **What the owner has today, and why it is not enough:** the orange dot. It is the system's
+  privacy indicator, driven by microphone use and not by keeper; it says *some* app holds the
+  microphone, it never appears on the Lock Screen, Apple names the app only in Control Center,
+  and no tap on it opens keeper. Voice Memos gets its name in the island because Apple's app
+  ships a Live Activity, not because it records (Apple Support 108331,
+  `https://support.apple.com/en-us/108331`; Apple, *View Live Activities in the Dynamic
+  Island*; both read 2026-09-05; Epic 65 research, §4; DW-222).
+- **The fact the shape rests on:** ActivityKit is Swift-only. `Activity<Attributes>` is a
+  generic Swift class whose symbol is Swift-mangled (`s:11ActivityKit0A0C`) and which has no
+  `@objc` surface, so there is no Objective-C runtime class for `objc2` to message — compare
+  `SFSpeechRecognizer`, `c:objc(cs)SFSpeechRecognizer`, which every voice port reaches that way
+  (Apple, `https://developer.apple.com/documentation/activitykit/activity`, read 2026-09-05).
+  The Rust-only route does not exist; the choice was Swift or nothing.
+- **What is built:** `Sources/keeper/KeeperIsland.swift`, compiled into the app target, exports
+  `keeper_island_start` / `_update` / `_end` / `_free` with `@_cdecl`; `crates/keeper/src/
+  voice_island.rs` (`#[cfg(target_os = "ios")]`) declares them `extern "C"` and calls them from
+  the one hook in `voice_ipc::push`, so the activity is started when the phrase is armed,
+  updated on every turn state, ended on disarm, and — because Apple ends every activity at eight
+  hours — ended and requested again at 7 h 45 m while still armed
+  (`keeper_core::voice::island::RENEW_AFTER`, `keeper-core/src/voice/island.rs:43`); a request
+  refused in the background is recorded once as `island:refused` and retried on
+  `RunEvent::Resumed`. The decisions — the state word, the renewal, the 30 s a failure card
+  lingers (`FAILURE_LINGER`, `:38`) — are the core's, pure and tested on the dev host; the bridge
+  is three audited `#[allow(unsafe_code)]` fns over one `extern "C"` block
+  (`voice_island.rs:182-187`, `:197-238`; `docs/constraints-and-limitations.md`). The extension's
+  deployment target is 16.2, above the app's 16.0, because `ActivityContent` is a 16.2 API; an
+  older phone gets a refusal sentence and nothing else changes
+  (`gen/apple/project.yml:175`; `KeeperIsland.swift:140-141`). `KeeperIsland/KeeperIslandAttributes.swift` is
+  the `ActivityAttributes`, a member of both targets; `KeeperIsland/KeeperIslandLiveActivity.swift`
+  holds the `ActivityConfiguration` with the Lock Screen, compact leading/trailing, minimal and
+  expanded presentations Apple makes mandatory; the `KeeperIsland` target
+  (`com.apple.widgetkit-extension`, `dev.tgorka.keeper.island`) is declared in `project.yml`
+  and embedded by `keeper_iOS`; `NSSupportsLiveActivities` is in `project.yml` and restated in
+  `Info.ios.plist`. The `extern` block compiles on the Linux host and only the Mac link proves
+  it, so the Mac gate is the first compile of every Swift line. (AD-194; FR-453…FR-455, NFR-56;
+  Epic 65, Story 65.5; `docs/ios.md`, *Live Activity*)
+- **Why the app process updates it, and never a push:** `Activity.request(…, pushType: nil)` is
+  accepted and updates from the app need no APNs, no push entitlement and no token (Apple,
+  *Displaying live data with Live Activities*, read 2026-09-05). Push would be a new
+  destination, which AD-196 and `docs/egress.md` refuse, and the free tier cannot hold the push
+  capability anyway (Apple, *Supported capabilities (iOS)*, read 2026-09-05). Recorded as
+  DW-235.
+- **Why no App Group:** Apple's Live Activity guide never mentions one; data flows through
+  ActivityKit, and the shared attributes file is compiled into both targets. An App Group is
+  needed only if the extension read the app's files, which an indicator does not — and the
+  third-party Tauri guidance that says widgets need a paid team is about App Groups, not
+  activities (tauri-plugin-widgets iOS setup, read 2026-09-05; Epic 65 research, §3).
+- **The free team's costs, stated so they are chosen:** a second App ID against the free
+  tier's budget of roughly ten per seven days; a second automatic profile that lapses with the
+  app's every seven days and is re-signed by the same ritual; the four presentations in
+  SwiftUI; the eight-hour end; a foreground-only start, which the arm tap satisfies; and the
+  residual risk that a Personal-Team automatic profile trips
+  `ActivityAuthorizationError.unentitled` — Apple's table says nothing is needed, and the same
+  table mis-predicted Data Protection for this team on 2026-09-03 (`docs/ios.md`, *Signing on
+  a free Personal Team*). No new environment variable: the `KEEPER_IOS_REGISTER_DEVICE=1`
+  build already mints both profiles because the `keeper_iOS` scheme depends on the extension,
+  and the install script prints whether the `.appex` and `NSSupportsLiveActivities` are in the
+  installed bundle. (`docs/ios.md`, *Live Activity*; Epic 65 research, §3 and *Verdict* (b))
+- **The refusal rule:** if the free team refuses to sign the extension, the refusal is measured
+  — the exact xcodebuild sentence, the profile it asked for — and the story ends in a DW row
+  with that measurement, never in a quietly narrowed feature (AD-194). Until the coordinator's
+  install report and the owner's photograph exist, DW-222 stays open and this decision claims
+  a design, not a working island.
+- **Revisit triggers:** Apple exposing ActivityKit to Objective-C (none announced); a paid team,
+  which reopens only the push clause and only under AD-196's egress rule; the free-team
+  refusal measuring true, which reopens the whole shape. None reopens the first paragraph's
+  "Swift where Swift is the only door".
+- **Status / owner:** decided. Owner is the architect; Epic 65, Story 65.5 implements it; the
+  hardware proof is Story 65.6's gate.
+
+## D-15 — The folder on the phone is a mirror, the remote is the hub, the phone never merges
+
+> **Amended by D-45 (story 120.4).** For tgdrive and neuradrive the phone holds what story 119.5
+> decided (a `keeper-files` drive in the app's container, D-44 "The phone holds keeper-files
+> drives"), the hub is the person's keeper-hq, and nothing on a phone speaks git for a drive. D-16
+> stays in force for what is still git on a phone (the config repository) until story 121.4 amends
+> it. The entry is kept as written.
+
+keeper will give the phone a folder: a profile that is a remote URL plus a credential in
+the keychain, cloned by gitoxide into the app container, fully virtual by default, fetched
+and fast-forwarded on open, on foreground and on pull-to-refresh; and it will **not** merge
+on the phone, will **not** make the Mac serve the phone, and will **not** link a second git
+implementation to get there. Recorded here because the phone lived eight epics without the
+folder on a belief nobody had measured, because "just merge like the Mac does" is the tidy
+rule that will be proposed the first time a divergence sentence is read, and because the
+inverted route was deferred once already (DW-220) and would be re-proposed as the obvious
+shortcut.
+
+- **What was measured:** `keeper-sync` sat in the desktop-only target table of
+  `crates/keeper/Cargo.toml` from Epic 29 on the belief that gitoxide had no place in an
+  iOS bundle, and `cargo check -p keeper-sync --target aarch64-apple-ios` passed on
+  hesperia in 25 s (2026-09-05, Epic 66, *What was measured*, 3). The crate was never
+  excluded because it could not compile — only because nobody had linked it. What the
+  phone genuinely cannot do is spawn: iOS denies `posix_spawn` to third-party apps
+  (Apple DTS, Developer Forums thread 747499, cited by Epic 66's research pass,
+  2026-09-05), and `git/cli.rs` is the one module in the workspace that spawns `git`, for
+  exactly the four things gitoxide lacks — push, worktree mutation, sparse-checkout
+  patterns, gc (gitoxide issue #306, closed NOT_PLANNED 2026-07-22). Fetch, clone, commit,
+  ancestry, the LFS batch client and the pointer model were already in-process.
+- **The question:** how does a phone that cannot run `git` carry a folder the Mac syncs
+  with `git` — and what happens when the two histories disagree?
+- **Options refused, and why:**
+  - *The Mac serves the phone* (DW-220's inverted route, Epic 61's DW-215 for Hermes):
+    keeper serving files or MCP to something that reaches them inverts the direction of
+    every connection this app makes, turns a client-only app into a server with its own
+    threat model, needs the Mac awake and reachable, and adds a device-to-device
+    destination `docs/egress.md` would have to name. Refused for the reason it was
+    deferred; the remote the Mac already pushes to is a hub that exists, is reachable
+    from anywhere, and is already disclosed.
+  - *A merge on the phone* (`-X theirs` with the conflict copies, as `do_pull` does on the
+    Mac, `engine.rs:6171-6190`): the Mac's reconcile is a `git merge` — one of the CLI
+    verbs — so it would have to be rewritten over gitoxide's merge machinery, with the
+    conflict-copy contract (AD-43) reproduced exactly, and it would run on a battery, off
+    the foreground, with no supervisor to retry and no person watching. A merge that can
+    write a conflict copy is a decision, and the phone is the wrong device to take it on
+    silently. Divergence on a phone is also rare by construction: the phone writes notes
+    and captures and pushes each commit at once (D-16), so the ordinary case is a
+    fast-forward in both directions.
+  - *libgit2* (`git2`), which has push, merge and worktrees: a second git implementation
+    beside gitoxide, a C library with its own TLS and ssh stacks to audit for AD-53, a
+    second LFS story, and a second place every refusal would have to be worded. gitoxide
+    already carries fetch, clone, commit and the filter pipeline keeper forked;
+    what it lacked for the phone was one wire protocol, which D-16 writes in nine hundred lines.
+  - *Sparse or materialised by default*: sparse-checkout patterns are a CLI verb, and a
+    materialising clone would pull every LFS object onto a phone over the air on first
+    sync. Fully virtual is the only default that is honest without a filter driver — a
+    driver is a process — and it is what Epic 56 built pointers to be (D-2).
+- **The decision:** the phone mirrors a profile the Mac already syncs; the remote is the
+  hub and the two devices never talk to each other. A profile on the phone is a remote
+  URL, a branch, a name and a credential (`sync_set_credential`, the keychain under
+  `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, `crates/keeper/src/ipc.rs:841-849`),
+  and its folder is `<app data dir>/sync/<profile id>`, assigned by Rust and excluded from
+  backup (`crates/keeper/src/sync_ipc.rs:1313-1355`). It is fully virtual by default
+  (`SyncProfile::make_fully_virtual`, `keeper-sync/src/profile/mod.rs:1024`, `:1076-1080`;
+  applied at `sync_ipc.rs:1284-1288`), and an open materialises through the batch client.
+  The engine is gitoxide alone: `GitEngine::HOST` is `Gix` on iOS
+  (`keeper-sync/src/git/cli.rs:118-122`), every shim verb refuses before `Command::new` with
+  a sentence naming the phone and the in-process route (`cli.rs:157-184`), and
+  `git_report` answers `state: ok, engine: gix` so `CapabilitiesVm.sync` is true there
+  (`ipc.rs:1704-1713`). The phone syncs on open, on `RunEvent::Resumed` and on
+  pull-to-refresh and at no other time (`crates/keeper/src/lib.rs:686-690`, `:1565-1572`;
+  `sync.rs:600-654`, NFR-57). The apply step is `Engine::apply_in_process`
+  (`engine.rs:6112-6169`): the remote's tip already in our history means nothing to do;
+  ours in the remote's means a fast-forward by `git::repo::fast_forward`
+  (`git/repo.rs:2448-2482`, worktree then index then reference); neither means the pass
+  ends with `phone_divergence_sentence` — *"this phone has N commits the remote does not;
+  push them, or reset this copy — nothing is merged on a phone"* (`engine.rs:719-725`) —
+  recorded beside the profile and shown as its status. (AD-198, AD-199; FR-460…FR-463,
+  NFR-57; Epic 66, Story 66.2; `docs/ios.md`, *The folder on the phone*)
+- **The costs, stated so they are chosen:** a divergence needs a person and a Mac — the
+  phone names it and can only *reset this copy* (`Engine::phone_reset`: the remote wins
+  every path, the phone's revisions are kept beside them as conflict copies and pushed,
+  its history under `refs/keeper/reset/<stamp>`), so choosing between the two revisions
+  happens on the Mac; a phone's history starts one commit deep at its first fetch
+  (`PHONE_FIRST_FETCH_DEPTH`, kalypso 2026-10-18); a worktree lane and a profile with subpaths refuse on the phone
+  at their first sync (the `cli.rs` sentences); nothing repacks on the phone, so the Mac
+  keeps the folder's objects bounded; a folder converges only while keeper is in front,
+  so a note written on the Mac arrives on the phone the next time keeper opens, not
+  before; a fully virtual folder means the first open of every large file is a fetch, so
+  the phone is a reader of what it has asked for and not an offline copy of everything;
+  and an `ssh://` remote is not refused at the sheet yet (DW-241).
+- **The evidence:** `a_phone_clones_and_fast_forwards_with_gitoxide` and
+  `a_phone_names_a_divergence_and_merges_nothing` (`engine.rs:25697`, `:25773` — two bare
+  repositories, a git-driven "Mac" and a Gix engine; the second asserts the sentence, the
+  count and an untouched worktree), `a_fully_virtual_profile_keeps_every_path_away_until_opened`
+  (`:25841`), the three boundary tests in `cli.rs` that assert every refusal without
+  spawning, and on hesperia `cargo check -p keeper --target aarch64-apple-ios` with
+  `keeper-sync` and `gix` in the iOS closure and the five desktop plugins absent
+  (2026-09-05, Story 66.2's report). The run on kalypso against the owner's real remote is
+  Story 66.2's acceptance and is not yet recorded here.
+- **Revisit triggers:** gitoxide growing a merge that reproduces AD-43's conflict-copy
+  contract, which reopens only the merge clause and only with a person-in-front rule;
+  Apple permitting third-party `posix_spawn` (none announced); a second phone-shaped
+  device that needs the Mac reachable for something the remote cannot carry, which
+  reopens DW-220 rather than this decision. None reopens "the remote is the hub".
+- **Status / owner:** decided. Owner is the architect; Epic 66, Story 66.2 implements it.
+
+## D-16 — A push keeper does itself
+
+> **Superseded by D-46 (121.4).**
+
+keeper will push a phone's commits by speaking `git-receive-pack` over smart HTTP itself —
+one `GET` for the advertisement, one `POST` with a single ref update and a pack written by
+`gix-pack` — and it will **not** force, will **not** talk to the LFS endpoint from that
+code, will **not** carry the credential anywhere but a header, and will **not** replace
+`git push` on the desktop. Recorded here because "just add a push to gitoxide" and "just
+shell out on the phone too" are both dead ends someone will walk into again, and because
+the client-side fast-forward guard is a rule that looks removable.
+
+- **The question:** gitoxide has no push and will not grow one (issue #306, closed
+  NOT_PLANNED 2026-07-22); the phone may not spawn `git` (D-15). How does a note written
+  on the phone reach the remote?
+- **Options refused, and why:**
+  - *Wait for upstream*: closed as not planned; there is nothing to wait for.
+  - *A push through the Mac* (DW-220's inverted route again): the phone would hand its
+    commits to a Mac that must be awake and reachable, and the Mac would push them under
+    its own credential — a device-to-device destination, a second identity on the
+    commit's journey, and every refusal now two hops away from the person who wrote the
+    note.
+  - *libgit2 for push alone*: a whole second git implementation for one verb (D-15).
+  - *A server-side guard only*: `git push` relies on `receive-pack`'s `non-fast-forward`
+    and the desktop keeps doing so; but a phone whose history the remote has moved past
+    would then upload a whole pack to be told no, over the air, on every sync until a
+    person noticed. The guard belongs before the first byte.
+  - *Deltas and thin packs*: a smaller pack for a large history, at the price of the
+    delta machinery and a negotiation the receiver must support. A note or a captured
+    file on a phone is a handful of objects; the trade is wrong for this caller and is
+    recorded as left out, not as a defect.
+- **The decision:** `keeper_sync::git::push_http::push` (`keeper-sync/src/git/push_http.rs:127`):
+  `GET …/info/refs?service=git-receive-pack` (protocol v0, no `Git-Protocol` header),
+  the advertisement parsed for the ref's tip and the capability words; a client-side
+  fast-forward guard that refuses as `SyncError::Diverged` — naming both ids and which of
+  the two shapes it is, a tip never fetched or a rewritten history, because the remedies
+  differ — before a pack is built (`:289-328`, AD-50); a pack of every object reachable
+  from the local tip and not from the remote's, found the way `pack-objects --revs` finds
+  them (`gix-pack`'s `TreeAdditionsComparedToAncestor`, plain base entries, v2, SHA-1
+  trailer — `src-tauri/Cargo.toml:285` is the one new workspace edge, the `generate`
+  feature gix leaves off); one `POST …/git-receive-pack` whose body is `old new
+  refs/heads/<lane>` with `report-status` and `side-band-64k` requested only when
+  advertised, then a flush, then the pack; the status table 401 → `Auth`, 403 →
+  `Forbidden`, 404 → the two-reasons `Config` sentence, 5xx → `Network` (`:472-490`); the
+  side-band demuxed and `report-status` parsed, an `ng` or a fatal becoming *"`<host>`
+  refused the push: …"* unless it classifies as a divergence first, and a report naming
+  the ref neither `ok` nor `ng` an error rather than a claimed success (`:186-237`). The
+  credential is RFC 7617 Basic through `lfs::batch::sensitive_auth` (`:454-461`, AD-53),
+  userinfo is stripped from the URL before use (`:434-440`), and every server line passes
+  `scrub_userinfo` (`:204-207`, NFR-26). The phone calls it from one seam,
+  `Engine::push_after_commit` (`engine.rs:6547-6572`), on the Gix arm of `push_once` only
+  (`:6518-6538`) — the desktop's arm still spawns `git push` (`:6539-6541`, AD-41) — and
+  behind the same gate the desktop's `do_push` keeps: no push while an LFS upload is
+  outstanding (`:6679-6689`), so a pointer never lands ahead of its object, and nothing
+  is sent when the remote already holds every commit here (`:6709-6714`). Pointers travel
+  in the pack as their pointer text; the module never talks to the LFS endpoint. (AD-202;
+  FR-470, FR-471; Epic 66, Story 66.5; `docs/ios.md`, *A push keeper does itself*;
+  `docs/egress.md`, *The phone reaches the same remote*)
+- **The costs:** bandwidth on a long history (base objects only — no deltas, no thin
+  pack); one ref per call and never a deletion; no `push-options`, no atomic multi-ref,
+  no signed push; a 401 is `Auth` and not a refresh loop; a redirect that changes host is
+  reported under the original host's name; and `Diverged` carries the folder's directory
+  name as its label, which on a phone is the container path's last segment rather than
+  the profile's name (Story 66.5's report, open question 1).
+- **The evidence:** `crates/keeper-sync/tests/push_http.rs` — a loopback HTTP/1.1 listener
+  running the real `git receive-pack --stateless-rpc` on Linux, hermetic
+  (`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM`, a fixed identity and clock, after
+  the dev box's global `core.hooksPath` silently replaced the fixture's hook on the first
+  run): a first push to an empty bare and a second commit read back as `ok refs/heads/lane`
+  and visible in `git log`; an up-to-date push making no `POST`; an amended history and an
+  unrelated root both refused with the `POST` count unchanged
+  (`a_non_fast_forward_is_refused_before_a_pack_is_sent`, `tests/push_http.rs:325`); an
+  LFS pointer blob byte-identical via `git cat-file` plus `git fsck --strict`; a
+  pre-receive hook whose stderr carried `http://bob:hunter2@…` reaching the caller as
+  `http://***@forge.invalid/rules` with none of the secrets; a wrong credential answered
+  as `Auth` without the token in the text. Fourteen tests, and the guard proven by
+  mutation: with `fast_forward_guard` made non-fatal the refusal test fails on a second
+  `POST` and passes again once restored (Story 66.5's report, 2026-09-05). The run on
+  kalypso against the owner's real remote — a capture from the phone appearing on the
+  remote and on the Mac after its next sync — is Story 66.4/66.5's acceptance and is not
+  yet recorded here.
+- **Revisit triggers:** gitoxide shipping a push (which reopens only the transport, under
+  the same client-side guard); a forge that refuses protocol v0 `receive-pack` (none
+  known — `--stateless-rpc` speaks v0 and `receive-pack` has no v2); a phone use that
+  writes more than a note or a capture per commit, which reopens the delta clause. None
+  reopens "never a force" or "the credential is a header".
+- **Status / owner:** decided. Owner is the architect; Epic 66, Story 66.5 implements it;
+  the hardware proof is Story 66.6's gate.
+
+## D-17 — The turn is Rust's; the screen watches
+
+keeper will finish a hands-free voice turn — the phrase, the question, the send, the
+answer, the speaking, the stop — in the Rust process, with the webview as an observer of
+state it already streams and never as a participant; it will say what it heard and
+answered on the lock screen through a local notification every build can post; it will
+end an answer on a spoken stop word; and it will **not** keep the webview alive to do any
+of this, will **not** move the turn into a web worker, and will **not** ask iOS for a
+background task. Recorded here because the turn was designed with the screen as a
+participant across four epics and nobody noticed — on the Mac the screen is always there
+— and because "just keep the page alive" is the tidy fix that will be proposed the next
+time a webview is found not running.
+
+- **What was measured:** the turn was Rust's until it had heard, and the webview's after.
+  `Turn::perform` treated `Effect::SendText` as a no-op (`voice/mod.rs:561` before
+  `a5e3399`); the send was `BotVoiceMic`'s `onHeard` → `botsChatSend`
+  (`bot-voice-mic.tsx:135-146`, `bots-phone-pane.tsx:587-594`) and the speak was the
+  pane's reaction to the stream's `closed` (`speakIfHeard`, `bot-voice-mic.tsx:116-124`,
+  `bots-pane.tsx:181-183`). On the phone that JavaScript ran only while a Bots
+  conversation was the pushed level (`phone-shell.tsx:990-1009`, `:229-231`), and WebKit
+  keeps the WebContent process runnable only for a visible view, a page that itself
+  plays audio, or a page that itself captures (`WebPageProxy.cpp:3823-3893`); keeper's
+  audio is native, so the page qualified for none. Speech was fine in the background —
+  `.playAndRecord` activated while armed, `duckOthers` while speaking
+  (`voice_ios.rs:1368-1385`, `:1119-1134` at the time), Apple's "obeys the same rules as
+  other audio" — and had simply never been reached from there. The lock screen had one
+  surface the build could not draw (the island, `voice_ipc::push` fanning out to it
+  alone, `voice_ipc.rs:330-333` at the time) and one it had never used: a local
+  notification, delivered at once from any thread with no entitlement. And barge-in
+  threw the word away: `SpeechDetected` carried no text (`voice_ios.rs:1074-1077` at
+  the time), so "stop" stopped the answer and then waited for a question (Epic 67, *What
+  was measured*, 1–4, 2026-09-05; `agent://TurnFlow`, `agent://IosBgSpeech`).
+- **The question:** how does a turn that began with the screen locked *finish* with the
+  screen locked — and who is allowed to know where the question goes when nobody is
+  looking?
+- **Options refused, and why:**
+  - *Keep the webview alive* — a page that plays a silent audio element or holds a
+    `getUserMedia` capture so WebKit's `WebPageProxy` keeps its process runnable: it
+    spends a second audio session and a second microphone claim to keep a renderer
+    awake for a hand-off that is two function calls, it is a behaviour Apple ships and
+    revises without notice (the three-flag rule is one file of WebKit and has moved
+    before), and it would make the phone's own privacy indicators lie about who holds
+    the microphone. Refused for the reason the turn was wrong in the first place: it
+    keeps the screen a participant.
+  - *A web worker*: a worker lives in the same WebContent process the rule suspends;
+    it changes nothing about when JavaScript runs.
+  - *A background task* (`beginBackgroundTask`, `BGProcessingTask`): thirty seconds or
+    the system's discretion, neither of which is "until the answer is spoken", and the
+    app already has the background mode that matters (`audio`) — the process was never
+    the problem, the webview inside it was.
+  - *Guess the target from what is open*: the pane that was open when the phone was
+    locked is not a decision a person made about where a question at three in the
+    morning goes. Refused; a target is chosen on the screen or inferred by one stated
+    rule, or the turn is refused with its remedy (AD-206).
+  - *Barge-in on any speech ends the turn*: FR-403's shape — any speech stops the answer
+    and asks — is what a person interrupting to say more wants; only the stop word ends
+    it (AD-208).
+- **The decision:** `voice_ipc::transition` performs `Effect::SendText` itself by
+  spawning `bots_ipc::send_spoken` off the voice lock (`crates/keeper/src/voice_ipc.rs:267-293`);
+  `send_spoken` resolves the target and the model in core
+  (`keeper-core/src/bots/voice_target.rs:77-101`, `:110`, over `bots.voice_target`, the
+  pinned bots and the conversation list — chosen bot, else the pinned bot most recently
+  talked to, else "Nothing to talk to yet: choose a bot to talk to under Bots.",
+  `NO_TARGET_SENTENCE`, `:32`), opens a Rust `Channel` that re-emits the stream as the
+  app event `keeper://bots-spoken-stream` and runs the one `open_turn` a typed send runs
+  (`bots_ipc.rs:1330-1359`, `:1224`); the driver notes `Sent` and the first token
+  (`:1738`, `:1760`), and the stream's close calls `answer_complete` / `answer_stopped` /
+  `answer_failed` (`:1919-1925`, `:1942-1944` → `voice_ipc.rs:300`, `:324`, `:312`), which
+  drive `AnswerDone` → `Speaking` with `[Speak(text)]` (`turn.rs:238-244`). The webview
+  observes through `listenSpokenStream` (`src/lib/ipc/client.ts:7405`,
+  `src/hooks/use-spoken-stream.ts:25`) and the snapshots it already had; `speakIfHeard`,
+  the `onHeard` hand-off and the `voice_speak` command are gone. On every island-word
+  change while `UIApplication.applicationState` is not `Active` — read on the main
+  thread, never the JS lifecycle — `voice_notify` posts a local notification under the
+  one identifier `keeper.voice`, `.active`, no sound, with `banner::sentence`'s words
+  (`crates/keeper/src/voice_notify.rs:116-136`, `:169-171`, `:175-193`;
+  `keeper-core/src/voice/banner.rs:50-70`), cleared when the turn ends or keeper comes
+  to front (`:196-205`, `:140-142`). `SpeechDetected` carries its transcript; while
+  `Speaking`, `Turn::apply` turns one that matches `bots.stop_phrase` — `parse_stop`,
+  three letters, "stop" by default — into `StopHeard`, and `(Speaking, StopHeard)` is
+  `Idle` with `[StopSpeaking, ReleaseMicrophone]` and the phrase re-armed
+  (`voice/mod.rs:462-491`, `turn.rs:212-214`, `phrase.rs:50`, `:112-114`). The session mode
+  is `voiceChat` explicitly and every utterance's end opens an 800 ms gate in which
+  transcripts are dropped and recorded as `echo_dropped` with their words, before the
+  owed `Silence` is reported (`voice_ios.rs:221`, `:855-867`, `:903-908`, `:1139-1143`,
+  `:1458-1459`). (AD-205…AD-209; FR-473…FR-482; Epic 67, Stories 67.1–67.3;
+  `docs/ios.md`, *A turn that finishes without the screen*; `docs/egress.md`, the
+  provider chapter's last paragraph)
+- **The costs, stated so they are chosen:** the target must be chosen, or it is the bot
+  most recently talked to — never the one on the screen — and with no pinned bot ever
+  talked to a hands-free question is refused; a refusal leaves the turn in `Failed` with
+  its sentence until keeper is next in front (D-13's re-arm), so on a locked phone a
+  no-target refusal ends listening until keeper is opened (DW-244); a button turn no
+  longer fills the composer to be checked before it is sent — Story 62.6's hand-off is
+  gone on both tiers, `BotComposer.heard` with it, and the status reads "Heard —
+  sending it" (`bot-voice-mic.tsx:82`), because Rust cannot tell a button's turn from
+  the phrase's once it performs the send and one turn was the ask; a spoken question
+  opens or continues a conversation the person may not be looking at; the lock screen
+  shows the first 120 characters of what was heard and the first sentence of the answer
+  to anyone who can see the phone; "Thinking" and "Answering" flash as title-only
+  banners between "Heard" and "Answer"; a `Listening stopped` banner stays until keeper
+  is opened; a whole sentence said within 800 ms of an answer's end is dropped with the
+  roll (its words in the ring); and the default stop word is "stop" whatever the
+  listening locale, which a recogniser writing another script never spells that way
+  (DW-245).
+- **The evidence:** `keeper-core/tests/voice_spoken_turn.rs` — a fake port and a fake bot
+  host, never an `AppHandle` or an event listener: `WakeMatched → Heard` yields exactly
+  one `SendText`, one stream on the resolved target and one utterance
+  (`a_heard_question_becomes_one_stream_on_the_target_and_its_answer_is_spoken`, `:147`),
+  a button turn takes the same path (`:220`), no target refuses with the sentence and
+  sends nothing (`:253`), a failed stream ends the turn with its reason (`:297`), a stop
+  abandons and re-arms (`:316`); `bots_ipc.rs:2262` reads the target from a real store
+  and refuses when there is none; `banner.rs:128-256` — every word's sentence, the
+  first-sentence and clipping rules, and in front posts nothing for every word
+  (`:240`); `keeper-core/tests/voice_turn.rs:309-378`, `:912` — the stop word mid-`Speaking`
+  is `Idle` with the device released and the phrase re-armed, another word is today's
+  `Listening`, a Polish stop word matches normalised, "stopped" and "nonstop" do not;
+  frontend: `bot-voice-target.test.tsx`, `bots-section.test.tsx` and
+  `bots-phone-pane.test.tsx` (the picker on both tiers), `use-spoken-stream.test.ts`,
+  `bot-voice-mic.test.tsx` (no `botsChatSend`, no `voiceSpeak`),
+  `src/test/voice-capability.test.ts` (the event name spelled the same in Rust and TS,
+  `SendText` performed in `voice_ipc` and `Speak` driven from `bots_ipc::close`,
+  `voice_speak` gone). On hesperia, 2026-09-05: `cargo check -p keeper --target
+  aarch64-apple-ios` and `cargo check -p keeper --all-targets` clean over the final tree
+  (Story 67.3's report). The run on kalypso with the screen locked — the phrase, a
+  question, the banner, the spoken answer, "stop" mid-answer, and the ring naming
+  `wake_matched`, `turn:heard`, `notified heard`, `turn:sending`, `turn:speaking`,
+  `spoken`, `notified speaking`, `stop_matched` and any `echo_dropped` with timestamps —
+  is Story 67.4's gate (AD-210) and is not yet recorded here; `docs/ios.md`, *What the
+  run on kalypso must show*, is the prediction it is checked against, and DW-243 is
+  where its reading goes.
+- **Revisit triggers:** the island signing on the free team (DW-222), which adds a richer
+  surface beside the banner and removes nothing; a locale whose recogniser cannot hear
+  the stop word at all, which reopens only the default (DW-245); a measured echo the
+  gate does not catch (DW-243), which reopens the mode and the gate, not the ownership.
+  None reopens "the turn is Rust's".
+- **Status / owner:** decided. Owner is the architect; Epic 67, Stories 67.1–67.3
+  implement it; the hardware proof is Story 67.4's gate.
+
+## D-18 — The store is git, and what that costs
+
+> **Superseded by D-45 for the drives (story 120.4).** tgdrive and neuradrive are manifest rows in
+> their domain and bytes in its object store; their git repositories are frozen and archived as
+> their history, which is not imported. Folders still synced through `keeper-sync` keep this entry
+> until story 121.4 removes it. The entry is kept as written.
+
+> **Superseded by D-46 for the repositories not cut over (121.4).**
+
+keeper's folder sync stores the tree in a git repository with git-LFS for content above a
+threshold, and it will keep doing so. This is recorded here because it was never a decision
+before: `epics.md` enters git as an owner premise ("synchronize a local folder with a server
+over the git protocol, built on gitoxide"), and the sync research of 2026-07-25 scoped itself
+to *how*, not *whether* — it surveyed Syncthing, Nextcloud, rclone, gut-sync and Dropbox for
+file-completeness mechanics and rejected Syncthing's block protocol *given* git. The review of
+2026-09-08 (`_bmad-output/planning-artifacts/review-sync-2026-09-08.md`, §7) asked the question
+against the owner's real folder — 155 626 entries, ~450 GB, 72 641 LFS pointers, on a USB APFS
+volume, with one person and at most three clients on one Forgejo — and this is the answer.
+
+- **What git buys, for this owner:** a browsable folder any `git` can read, history and
+  provenance trailers for free, an agent airlock that is a branch, a server that already exists
+  (Forgejo), offline-first by construction, and a causality model (the commit DAG) instead of a
+  vector clock. Every alternative that was weighed — an object store (rustfs / S3-shaped) as the
+  tree, PostgreSQL on the server with SQLite on the client, a Syncthing-like peer protocol — means
+  owning a server, a wire protocol, a migration and a conflict model, and loses the checkout.
+  (review §7; research §2.1's REJECT of BEP; AD-40…AD-53)
+- **What git costs, stated so nobody re-discovers it:** the per-pass cost is a full index ↔
+  worktree comparison and the per-commit cost is the whole tree, neither proportional to the
+  change; an LFS transfer is one round trip per object; a blob that entered history above the
+  threshold stays there (1.96 GB on the reference folder); every clone is full; two clones of one
+  remote on one machine cannot reach each other. (`docs/sync.md` §19, §20 items 6, 8, 9, 11)
+- **Where the field cost actually was:** not in git. The 1–5 s full-tree walk cadence measured
+  on hesperia (1 371 walks in one session, 666 in one hour) was keeper discarding the watcher's
+  path list and running an unclaimed walk behind a 1 Hz poll — the class of cost git itself
+  removed with fsmonitor, and which keeper removes the same way, one layer down, because
+  gitoxide does not consult `UNTR`/`FSMN` and keeper's index write-back drops them. Epic 70 made
+  the pass proportional to the change (AD-227, AD-233) and left the store alone.
+- **The assumptions this rests on, each falsifiable:** one writer at a time on any path in
+  practice, so conflict copies rather than merges are the right shape (AD-43, now actually
+  executed — AD-229); the tree is 99.99 % static per pass, so a watcher-scoped walk is the
+  common case; the remote is a git host with an LFS batch API (Forgejo); a person, not a fleet,
+  is on the other end.
+- **Revisit triggers — any one reopens the store question, none reopens it otherwise:** a
+  folder past 10⁶ entries; more than three concurrent writers on one remote; a first materialize
+  that must finish in minutes rather than hours (the per-object round trip becomes the term);
+  a second owner whose folder is not a git host's tenant.
+- **Status / owner:** decided. Owner is the architect; Epic 70 implements the cost model the
+  decision assumes; NFR-23 (re-authored), NFR-61 and NFR-62 are the bars.
+
+## D-21 — A search index is derived and disposable; the model is still the files
+
+keeper's notes surface gains a per-vault search index — SQLite with FTS5 and f32 vectors, in
+`<vault>/.keeper/search.db` — and the in-memory index of the vault stays what it has been since
+epic 35: the only model, published over a `watch` channel, cached only advisorily. This is
+recorded here because it overturns a written position: AD-57 and `index.rs:1-10` rejected "a
+SQLite table beside `sync.db`" as "a cache-invalidation bug forever", and `docs/notes.md`
+listed "a full-text search engine" as deliberately out of scope because "the bounded parallel
+scan is never stale". Epic 76's triage of the owner's ask — rank by body, mark the words, find
+by meaning — found that none of the three can be computed by a bounded scan of ten thousand
+files inside the hundred milliseconds a keystroke allows, and this is the answer.
+
+- **What the index buys, for this owner:** a rank (FTS5 `bm25`), a match position (keeper's
+  own matcher over the raw text, so `ł` is `l` everywhere), a vector per chunk from the
+  provider the owner already runs, and a hybrid of the two with a floor under the semantic
+  half — none of which the scan can give and all of which the list needs to say *why* a note
+  is in it. (AD-261…AD-266; FR-563…FR-569; research §2, §3, §7, §8)
+- **What it costs, stated so nobody re-discovers it:** one more file the reconciler must keep
+  consistent with the files; a chunk table that is re-derived for every changed note; a vector
+  per chunk that is a provider round trip to re-derive after a model change; and the standing
+  rule that anything it says which the files do not is a bug in the reconciler, never a fact.
+  (`notes_vault.rs`; NFR-63, NFR-66, NFR-70)
+- **Why the staleness argument does not apply:** the index is fed by the same `Touched` and
+  `Rescan` deltas as the model, through the same `(size, mtime_ns, ino)` revalidation, so it
+  cannot be more stale than the list; it holds nothing a user did, so discarding it loses
+  nothing; and a schema or vault mismatch, or a rebuild, deletes it — a mismatch is a rescan,
+  never an error, which is AD-57's own rule applied to one more file. (AD-261)
+- **What stays where it was:** ⌘⇧F keeps reading the files; a space's `text:` keeps its
+  title-then-body read; the sessions surface keeps the shared matcher; `.keeper/` keeps its
+  Tier-0 exclusion so the index never reaches a commit. (AD-20, FR-121; DW-261)
+- **The assumptions this rests on, each falsifiable:** a personal vault stays under ~10⁵
+  chunks, so brute-force cosine is milliseconds (DW-262 names the threshold); the owner's
+  provider answers `/v1/embeddings` on a loopback host, so no egress row is added (D-4,
+  NFR-67); the reconciler remains the single writer per vault; the chunker's offsets are into
+  the editor's body, so a mark and a cursor share one coordinate system.
+- **Revisit triggers — any one reopens the store question, none reopens it otherwise:** a
+  vault past 10⁵ chunks with NFR-65 failing; a second writer to `search.db`; a provider kind
+  whose embeddings route is not OpenAI-shaped; a measured need for stemming (DW-260) that the
+  fold cannot meet; the owner asking for the search index to become the model (it must not,
+  and this entry says why).
+- **Status / owner:** decided. Owner is the architect; Epic 76 implements it; NFR-63…NFR-70
+  are the bars, measured on hesperia before any story closes.
+
+## D-22 — A copy stays a job; two named options let it delete and refill, and the default is unchanged
+
+> **Superseded by D-46 (121.4).**
+
+keeper's verified copy (epic 33, AD-C1) was written as a job, never a relationship: it walks
+a source once, moves the bytes, reports each file, and changes nothing about either folder
+afterwards. Epic 78 amends that sentence in place rather than quietly contradicting it. The
+owner asked for a copy that removes what the source no longer has, and for a say over whether
+a destination file he deleted comes back; the triage found that the second already depended,
+invisibly, on whether a ledger folder was configured.
+
+- **What changes:** `CopyOptions` gains `prune_destination` (default off) and `refresh_missing`
+  (default on). Pruning runs after the copy pass over the set of paths the plan walk already
+  saw, deletes only what that walk proved absent, and reports each file as `deleted`;
+  refilling examines a behind-the-mark source only when its destination file is missing.
+  Both are per-task columns, form controls, `task.toml` lines and daemon flags. (AD-282,
+  AD-286; FR-604…FR-606)
+- **Why the default stays a job:** AD-C1 was written against the tool that deletes the newer
+  file on the wrong side — the failure a person meets without having chosen it. A person who
+  turned on `prune_destination` on a form that says what it deletes has chosen it, and the
+  copy still remembers nothing but its mark: a prune is a job's last step, not a state.
+- **What it is not:** a mirror, a two-way sync, or a watch. The source is never written; no
+  journal is kept; the sync engine's stability gate is not shared (a five-minute lookback on
+  the mark answers the in-flight-write question for one subtraction). (AD-281; What stays out)
+- **The fact this makes visible:** with a ledger, a source behind the mark is not examined;
+  without one, every pass is full. `refresh_missing` names that so the answer no longer
+  depends on a `.keeper/keeper.toml` key nobody could see, and Settings now shows where the
+  ledger is. (AD-285)
+- **Revisit triggers:** the owner asking for the source side to change (that is sync, and
+  this entry says no); a measured pass where the per-file destination stat of
+  `refresh_missing` costs more than the hashing (DW-274).
+- **Status / owner:** decided. Owner is the architect; Epic 78 implements it; NFR-77 and
+  NFR-78 are the bars.
+
+## D-23 — keeper writes one key into a folder file, and a chosen drive is a ledger drive
+
+The folder tier (epic 46, AD-98…AD-101) was built read-only: a synced folder's own
+`.keeper/keeper.toml` is overlaid onto the stored profile at read time, the table never
+learns what the file said, and the file wins. Nothing in keeper wrote such a file. Epic 74
+put the task ledger's flag into that tier on purpose — a run recorded on one machine has
+to be readable on the other, so the folder has to be a fact both machines read — and
+epic 78 made the *choice* of drive machine-local. Between them, nothing set the flag, and
+the owner's chosen drive never held a log.
+
+- **What changes:** choosing a drive in Settings → Tasks writes `[folder.tasks]
+  subfolder = "…"` into that drive's `.keeper/keeper.toml` (creating it), and the engine
+  resolves an explicitly chosen drive with the default subfolder even when the key is
+  missing, so an unwritable file costs a sentence and never a ledger-less run. Tasks
+  joins notes, recordings and sessions in the folder form and the Files tree. (AD-297,
+  AD-298; FR-646…FR-652; NFR-85, NFR-87)
+- **The bounds on the write:** one block, keeper's own spelling, appended or replaced in
+  place; every other byte identical; the same value is not rewritten (the file syncs,
+  and a no-op rewrite is a commit); a file that does not parse, or spells the key
+  another way, is refused with a sentence and left alone; the result is re-parsed before
+  the rename. The reader is unchanged, so 0.8.31 reads what this build writes.
+- **What it is not:** a general settings writer for folder files, a rewrite of
+  hand-written keys, or a change to AD-98's rule that the file wins. The machine-local
+  choice stays machine-local; clearing it removes nothing from the file.
+- **What it amends:** AD-285's *"an unknown or unflagged choice costs nothing, never a
+  run"* now applies to an unknown choice only; an unflagged choice of a drive that exists
+  is honoured. Story 78.5's flagged-only picker is superseded by an every-drive picker
+  whose choice is what flags.
+- **Revisit triggers:** the daemon needing to read folder files (DW-279); a field-level
+  TOML edit being required in the field (DW-280); a second key wanting to travel the
+  same way (epic 79's spaces-folder setting names this writer; a table with more than
+  one field needs field-level editing first).
+- **Status / owner:** decided. Owner is the architect; Epic 80 implements it; NFR-85 is
+  the bar.
+
+## D-24 — keeper removes a new note nobody wrote in, and it unlinks rather than trashes
+
+NFR-30 is the notes phase's one unacceptable failure: no keeper code path deletes or
+overwrites a note body without a recoverable copy, and every delete goes to
+`<vault>/.keeper/trash/`. Story 42.4 made the first exception. A recording stub proved byte
+for byte to be what keeper composed is unlinked, because "trashing it would leave the
+empty note behind under another name, which is precisely the litter dismissing exists to
+prevent" (`ipc.rs`, `dismiss_stub`). Epic 81 makes the second, for the same reason and
+under the same discipline.
+
+- **What changes:** a note keeper created on this device with no title and no words
+  (the pane, the phone, the palette, ⌘⌥N, a space row, the tray, an empty *New note
+  from search*) is removed from disk when the last editor holding it lets it go and no
+  panel still shows it, if its file is still exactly what creation wrote. A quit or a
+  crash is caught at the drive's next registration. (AD-304; FR-665…FR-668; NFR-89)
+- **The proof it requires:** a pointer recorded at creation, read back from disk,
+  never assembled. At release, the file at the path creation wrote must have the same
+  frontmatter block once `updated` is set aside, which proves the id and that no tag,
+  pin or property was written. Its body must be the same up to surrounding whitespace.
+  The last words the editor held are written in the same command before the check, and a
+  per-subscription gate means no save can land after it.
+- **Every uncertainty keeps the file:** a read error, a rename, a different block, a
+  word, a failed flush, a second editor still open, a panel that still shows the note,
+  an orphan close whose note was opened again. Leaving an empty note behind is untidy.
+  Deleting a note somebody wrote in is the mistake this rule exists to make impossible.
+- **Why unlink and not trash:** a trashed empty note is still an empty note, in a folder
+  a person has to empty. The removal is staged and committed like any other, so if the
+  cadence already committed the creation, history holds it. Those bytes are keeper's
+  own by construction.
+- **What it is not:** a general empty-note cleaner. It never touches a note that existed
+  before this device created it, a wikilink's *create and link* note (it has a title),
+  a capture page (reused, Story 45.14), a journal entry, or anything created with words.
+  It is not a trash bypass for any other path.
+- **Revisit triggers:** a third unlink exception (then fold the three into one guarded
+  helper with one proof contract); any report of a removed note that held words (the
+  proof is wrong, so stop removing); a notes quit flush (DW-286), which would change what
+  a crash can leave behind.
+- **Status / owner:** decided. Owner is the architect. Epic 81 (AD-304, Story 81.3)
+  implements it; `unlink_untouched` in `notes_ipc.rs` is its only unlink.
+
+## D-25 — keeper does not administer other people's directories
+
+The owner asked for user management. keeper has no server, and the per-person config
+repository it syncs is a git repository that a forge's permissions may leave writable by
+everyone in it. Epic 82 decides what keeper does there, and what it refuses to be.
+
+- **What keeper manages:** the signed-in person's own identity (shown, never edited),
+  their roles (read from the identity provider, never assigned), their own directory
+  `<login>/` in the config repository, and their own devices inside it. It onboards other
+  people by showing a setup link as a QR code or a copyable link. Each person then signs
+  in as themselves, and keeper creates *their* directory from the template. (AD-312,
+  AD-313; FR-689…FR-691; UX-DR116)
+- **What it refuses:** writing, staging or pushing any path outside the signed-in
+  person's `<login>/`; rewriting a file that exists, their own `user.toml` included;
+  loading a directory whose `user.toml` records a different identity; and any surface
+  that lists, edits, resets or removes another person's directory or devices. The
+  refusal is structural. `is_own_path` guards the planner, the transport refuses `..` and
+  absolute paths again, and the planner only ever creates.
+- **Why:** people, roles and access belong to the identity provider and the forge,
+  which have audit trails, permissions and admins. A keeper that could edit another
+  person's settings would be an unaudited admin tool that anyone with repository write
+  access could use, from any device, with whatever roles their token happens to carry.
+  A forge that lets everyone write everywhere is the operator's choice. keeper must not
+  be the tool that makes the choice dangerous.
+- **What it is not:** a restriction on the operator. They may edit any directory in
+  the forge, seed `_template/`, pre-create `<login>/user.toml` for a person with an
+  `identity_field` of their choosing, or remove a leaver. keeper reads whatever it finds
+  there, subject to the identity check.
+- **Revisit triggers:** an operator for whom the forge's UI is not enough (DW-291);
+  a role-gated admin mode, which would need an IdP-decided role, a different write
+  guard, and a commit trail naming who changed whose file; a second account per install
+  (DW-297), which changes whose directory is "own".
+- **Status / owner:** decided. Owner is the architect. Epic 82 implements it:
+  `org_account::layout::is_own_path` and `plan`, and `keeper_sync::config_repo`'s path
+  refusal.
+
+## D-26 — A synced setting belongs to the device that changed it last
+
+Epic 82 put a person's settings in a git repository as two pin files keeper creates once
+and never rewrites. The owner asked for every setting to be in the repository after a
+sync, editable in the app and pushed back, and for a new device to start from the
+person's others. Epic 84 makes keeper rewrite five files in the person's own directory,
+and decides who wins when two devices disagree.
+
+- **What changes:** preferences travel in `<login>/settings.toml` (every device) and
+  `<login>/settings.<device>.toml` (this device). Drives, bot providers and Matrix
+  accounts travel in `drives.toml`, `bots.toml` and `matrix.toml`, as offers. keeper
+  merges each settings file key by key, applies the result into this device's settings
+  table (below every layer file, so `keeper.toml` still pins), and pushes. A new device
+  seeds its device file from the same-class device whose file changed most recently.
+  (AD-320…AD-325; FR-713…FR-722; NFR-97, NFR-98)
+- **Who wins:** a device's first sync against an existing file takes the file. After
+  that, per key: a key unchanged here takes the repository's value; a key changed only
+  here is pushed; a key changed both here and in the repository keeps *this* device's
+  value, because the device syncing now is the one whose change reaches the repository
+  last. "Last" means last to sync, not last to be edited: a device that was offline for a
+  week wins with a week-old edit when it comes back. A value a device cannot apply (a
+  drive, a bot or a folder it does not have) is never its change, so it never deletes or
+  replaces it.
+- **The bounds:** keeper rewrites exactly those five files, directly under the signed-in
+  person's own `<login>/`, and never through a link. `user.toml`, `keeper.toml`,
+  `keeper.<device>.toml` and `devices/*.toml` stay create-only. No secret travels: a
+  drive or a provider records only which credential it uses (`account`, `own` or
+  `none`). `sdk_encryption`, `sync.git_path`, every session-state key and every family
+  stay on the device. Nothing offered is added by itself.
+- **Why this rule:** it needs no clock. Two devices' clocks cannot be trusted to agree,
+  and git orders pushes, not edits. Per key rather than per file, because two devices
+  changing two different settings between syncs is the common case, and a whole-file
+  winner would lose one of them. Per key rather than per field, because only two keys
+  hold JSON (DW-300).
+- **What it amends:** D-25's refusal to rewrite a file that exists now excepts these
+  five files in the person's own directory. Its refusal to write another person's
+  directory is unchanged. Epic 82's AD-312 is narrowed the same way (AD-324).
+- **What it is not:** a pin. A synced value is a preference the pane can change, and a
+  layer file still wins over it. Nor is it a trust boundary: anyone who can push to the
+  repository can edit a person's settings, as they already could edit their pins (DW-303).
+- **Revisit triggers:** a report of a lost half of a JSON value (DW-300); a repository
+  shared beyond people who trust each other (DW-303); a second account per install
+  (DW-297), which would need its own answer to whose settings win.
+- **Status / owner:** decided. Owner is the architect. Epic 84 implements it:
+  `org_account::settings_sync::merge`, `layout::is_rewritable`, and
+  `keeper_sync::config_repo`'s `Write.replace`.
+
+## D-27 — A device restores itself once, then speaks for itself
+
+Epic 84 carried a person's preferences between devices and offered their drives, bot
+providers and Matrix accounts, but a device itself could not be rebuilt: half of every
+drive, every schedule and every grant lived only in local databases, and a reinstall
+was a stranger. The owner asked for every setting in the repository, device-linked
+ones too, and for the restore to be automatic. Epic 85 decides what a device may take
+back from the repository, and when it stops.
+
+- **What changes:** each device keeps `<login>/device.<device>.toml`: its drives'
+  whole profiles (minus id and volume binding) with their schedules, its bot providers
+  with their bots and grants, its Matrix accounts. The device-linked keys (the
+  encryption choice, the git path, listening, the voice language, the notes-list
+  choices, and whether each drive and provider uses the account) join
+  `settings.<device>.toml`. A reinstall on the same machine, of the same class and
+  platform, keeps its name; another machine with the same host name does not.
+  (AD-326…AD-332; FR-723…FR-733; NFR-99, NFR-100)
+- **Once:** the first successful sync of an install restores what the file lists and
+  this device lacks, then sets a marker. After that the device's own state is the
+  truth and overwrites its file, so a drive removed here stays removed. What cannot be
+  restored yet (a folder on an unmounted volume, and any grant on it) waits in the
+  file and is restored when it can be; nothing waiting is dropped.
+- **Only its own file:** a device restores from the file that bears its name, and only
+  it writes that file. Another device's drives remain offers (D-26's rule is
+  unchanged), and a removal on one device never deletes anything on another.
+- **What a restore never does:** arm the microphone. Listening travels and is shown,
+  and turning it on is the person's tap on this device. No layer file may set it
+  either. A restore never signs a Matrix account in by itself: it starts one
+  single-sign-on sign-in, which the person completes. No secret travels: a drive's
+  remote loses its userinfo, a credential is `account` or `own`, and a keychain value
+  is never read on the way to the file.
+- **Why once:** a restore that ran at every sync would undo the person's own later
+  choices, and two sources of truth for one device would need a merge nobody could
+  explain. Once, then the device speaks for itself, is the rule a person can predict.
+- **What it amends:** D-26's device-local exceptions shrink (`sdk_encryption` and
+  `sync.git_path` now travel in the device settings file, applied only where they can
+  be); epic 84's "nothing is added by itself" now excepts a device's own file.
+- **Revisit triggers:** a request to restore on demand (DW-310); a device moving to
+  another OS (DW-311); a pre-epic-85 device record taken over by another machine with
+  the same name (DW-317); two devices on Forgejo's refresh-token invalidation (DW-312).
+- **Status / owner:** decided. Owner is the architect. Epic 85 implements it:
+  `org_account::device_state`, `layout::free_device_slug`, the shell's restore, and
+  the `account.<id>.restored` marker.
+
+## D-28 — Repository tokens come from the forge or the organization's broker; keeper runs no server
+
+> **Superseded by D-46 (121.4).**
+
+> **Amended by D-43 (story 123.4).** "keeper runs no server" now reads "except the local socket of D-43": keeper
+> may open one Unix domain socket per data directory, off until a person switches it on. The rest
+> of the entry stands, and it is kept as written.
+
+The owner asked for a button that lists a person's repositories on GitHub (with their
+organizations) and on Forgejo, and adds them as drives, fetching through the OAuth token
+proxy being built in makistack. keeper is a client only, and a list of private
+repositories needs a token that can read them. Epic 86 decides where those tokens come
+from, and what keeper does and does not run to get them.
+
+- **What changes:** keeper names repository sources: the account's forge, and GitHub,
+  through the broker the descriptor names under `[github_broker]` or through a
+  device-flow connection with a public OAuth client. It lists each, marks what already
+  syncs where, and adds one repository through the existing form or several under a
+  base folder. A drive added from a source signs in through it (`account:<id>` on the
+  account's forge, `forge:<source-id>` otherwise), and that choice travels with the
+  device's settings. A repository keeper cannot push to (read-only, archived, a mirror)
+  is added as a download-only drive. (AD-333…AD-338; FR-734…FR-745; NFR-101…NFR-104)
+- **The broker is the organization's, and keeper speaks its protocol.** makistack's
+  `github-broker` (tgorka/makistack#863) turns the person's ZITADEL sign-in into one-hour
+  GitHub App installation tokens under its own policy. keeper calls `/v1/whoami` and
+  `/v1/token` and ships no broker code. RFC 8693 was considered and dropped: ZITADEL cannot
+  mint upstream tokens, and the one broker that exists speaks another protocol, so a
+  second convention would have been one keeper spoke to nobody.
+- **The least token for each job:** a listing token reads metadata only; a drive's token
+  covers its one repository, with contents write only when one of the person's grants
+  allows it, and read otherwise. keeper chooses the grant the broker's own policy would,
+  so it never asks for what the policy refuses. Forgejo is listed through
+  `/repos/search` under the grant keeper already holds, rather than widening the grant and
+  making every person revoke it first.
+- **Tokens stay where secrets stay, and with the person who got them:** the keychain for a
+  device-flow connection, one item per source and OAuth client; memory for broker tokens
+  and the list, kept for the signed-in identity and forgotten at every sign-in, sign-out,
+  forget and setup. Nothing about a list is written to disk, and nothing is polled in the
+  background.
+- **A token goes only to a host the person saw:** its own forge, whose API must sit on the
+  forge's own host (`api.github.com` for github.com), or the broker; and the setup sheet
+  lists every such host before anything is written. A descriptor cannot name a second
+  Forgejo, because keeper would have no token for it. A travelling `forge:<source-id>`
+  applies only where this device can get that token.
+- **What it amends:** AD-315's credential choice gains `forge:<source-id>` for drives (not
+  for bot providers); AD-326's travelling choice carries it, applied only on that source's
+  host. D-25 holds: approving keeper for an organization, installing the GitHub App and
+  adding someone to the broker's policy are the organization's acts, not keeper's.
+- **Revisited by the review wave (epic 86, amendment A4):** the rules above already carry
+  it. It closed a path by which a descriptor's `api_base` could receive a person's GitHub
+  connection, made caches answer only for the identity that filled them, and turned a
+  silently dropped Forgejo entry into a refusal (DW-330).
+- **Revisit triggers:** #863 merging with a changed protocol (DW-324); GitHub refusing an
+  installation token as the Basic user name (DW-325); the owner registering keeper's
+  OAuth App (DW-323); a second broker for Forgejo.
+- **Status / owner:** decided. Owner is the architect. Epic 86 implements it:
+  `keeper_core::forges`, the descriptor's `[[forges]]` and `[github_broker]`, and the
+  shell's `forge_ipc`.
+
+## D-29 — A recording is transcribed on this Mac, and still reaches no new destination
+
+The owner asked keeper to transcribe meetings — a recording after it ends, by default, and any
+audio or video file on request — into segmented transcripts with speakers; to recognise people
+in later meetings from a voices bank kept in a drive; to let a person correct both the words and
+the people; and to do it offline, inside keeper, on the Mac. Until then keeper promised the
+opposite: the recording feature "transcribes nothing", a sentence restated in six places and
+enforced by a source scan (D-4, *Why voice and the wake word are Epic 62*). On 2026-09-28 the
+owner changed that promise ("Obietnica „recording nic nie transkrybuje" - zmien obietnice -
+zmiana decyzji"). This entry records the promise that replaces it, so the old one is not
+re-argued and the new one is not stretched.
+
+keeper will transcribe on this Mac, and it will **not** send audio, a transcript or a voice
+anywhere, run or call a transcription server, offer a NAS or cloud option, or fetch a model from
+anyone but the person's own organisation.
+
+- **What changes:** a finished recording whose drive keeps voices is transcribed after it ends,
+  while *Transcribe after recording* is on (the default) and the Mac can do it; any audio or
+  video file can be transcribed from Files or Settings. A session's transcript is
+  `transcript.json` and `transcript.md` in its folder; any other file's is
+  `<name.ext>.transcript.json` and `<name.ext>.transcript.md` beside it. Speakers are diarized
+  and matched against a voices bank — people, voice clips, and embeddings kept per model — and
+  names and jargon against a dictionary, both kept one file per fact in a drive the person marks
+  as keeping voices. A person's confirmed correction adds a voice sample to the bank; nothing
+  else writes to it. keeper's macOS minimum rises from 11.0 to 14.0, FluidAudio's platform
+  floor, below which its statically linked Swift library would stop keeper from launching (the
+  app also carries an rpath to the OS's `/usr/lib/swift` for that library's Swift runtime);
+  transcription itself needs macOS 15, where FluidAudio's community-1 diarizer no longer crashes
+  (upstream #878). (AD-339…AD-350; FR-746…FR-758; NFR-105…NFR-109; Epic 87)
+- **What stays true: recording adds no network destination.** The capture sidecar is untouched
+  and its network scan stays. The recording frontend's scan keeps every network token and its
+  `Upload`, `Share` and `Cloud` words, and loses only `transcri` (AD-350). Transcripts, clips,
+  embeddings and terms are files in the drive the person chose, and leave the Mac only as that
+  drive's sync already carries its files.
+- **Where the models come from:** the account's config repository, under `_models/`, tracked by
+  git LFS and fetched by keeper's own LFS client from the host `docs/egress.md` already lists
+  for the settings repository. The LFS endpoint is derived from that repository's URL alone; a
+  `.lfsconfig` in it is never read, so the credential goes to no host the repository names.
+  Each file is checked against its sha256 before use, and the engine loads only a complete set,
+  by path, and only when a completion marker written last says the set is the one the
+  repository names now. keeper makes no request to Hugging Face. D-5 holds: keeper's bundle
+  carries no weights, and the organisation that runs the account chooses to distribute them.
+  Without an account there are no models, and Settings says so. (AD-341)
+  > **Amended by D-41 (story 121.3).** The models come from the organisation's general domain
+  > on its agents server, one published, checksummed version at a time, not the config
+  > repository; without a paired agents server there are no models.
+- **Why on this Mac, and not a NAS or the cloud:** the owner asked for offline processing and
+  refused a NAS option ("nie rob opcji nas skoro mozna miec wszystko lokalnie"). A NAS would make
+  keeper depend on a server the person runs, and add a destination; a cloud API would hand
+  meeting audio to a third party. keeper stays a client. (research-transcription-2026-09-28.md §3)
+- **Why in keeper's process, and not a sidecar:** the owner asked for no sidecar and for
+  `fluidaudio-rs`. The published crate cannot return word timings or speaker embeddings, or load
+  models from a directory, so keeper vendors a fork at `tools/fluidaudio-rs/` (MIT, attribution
+  kept) over FluidAudio 0.17.4. Its FFI stays in that dependency, and keeper's own code stays
+  free of `unsafe`. It runs on Apple Silicon with macOS 15 or later, and nowhere else yet.
+  (AD-339, AD-349; DW-335, DW-339)
+- **What it supersedes:** the sentence in D-4 that the recording feature transcribes nothing
+  (`docs/decisions.md:155-159`), and with it `docs/egress.md` § *Screen recording adds no
+  egress*, `AGENTS.md:144`'s "or a transcription", the `transcri` token in
+  `src/components/recording/zero-egress.test.ts`, and the comment in
+  `src/test/bots-surface-stays-out-of-recording.test.ts`. The planning records that restated the
+  old promise (the epic 16, 19 and 20 contexts, specs 20.3 and 20.4, epic 61) are records of
+  their time and stay as written; this entry is their pointer. The note stub keeper writes for a
+  session still carries no transcription (`notes/recording_note.rs`); the transcript is its own
+  file.
+- **What is deferred, not refused:** Nemotron 3 Diarization (DW-331), vocabulary boosting
+  (DW-332), calibrated matching (DW-333), a later pass over sessions the hook missed (DW-334), an
+  engine on the phone, Linux or Windows (DW-335), live transcription (DW-336), summaries
+  (DW-337), transcripts in search (DW-338), consent and GDPR handling for voice prints, which
+  the owner deferred (DW-342), the audio copied twice more on each engine call (DW-343), the
+  models' fetch reading the config clone outside the account gate (DW-344), and a Mac on macOS
+  11–13 that auto-updates into a bundle it cannot open (DW-345).
+- **Revisit triggers:** upstream `fluidaudio-rs` carrying token timings, embeddings and loading
+  by path (DW-339); a Nemotron 3 path that keeps the bank in one embedding space (DW-331); a
+  platform other than the Mac asking for transcription (DW-335). None of them reopens the second
+  paragraph: a transcription server, a NAS option or a cloud fallback is not a revisit, it is a
+  new row in `docs/egress.md` that this decision refuses to write.
+- **Status / owner:** decided by the owner on 2026-09-28. Owner is the architect. Epic 87
+  implements it: `keeper_core::transcription`, keeper-sync's voices role and model hydration, the
+  vendored `tools/fluidaudio-rs`, and the shell's `transcribe_macos` and `transcribe_ipc`.
+
+## D-30 — Media in a note is a `keeper-media` fence, and its grammar is a contract
+
+The owner asked for the transcript view — the player and the transcript's lines — inside a
+note, in the notes keeper writes after a recording and in any note, configured by references
+only ("tylko referencje do wlasciwych plikow"), as a named code block with a TOML- or
+JSON-like body or a link to such a file in the drive; with named moments and windows to jump
+to; and with a way to copy the block into another note for part of the time (2026-09-29).
+keeper's other blocks in a note are Obsidian callouts, by a rule written down in
+`docs/notes.md` § *Widgets in a note*. This entry records why this one is a fence, and fixes
+the grammar so notes written today still play in every later keeper.
+
+keeper will **not** write a block the person did not ask for into an existing note, rewrite
+one by itself, put an absolute path in one, or let anything but Rust read one.
+
+- **What it is:** a CommonMark fenced code block whose info string's first word is
+  `keeper-media`, with a TOML body (version 1). Exactly one source: `session` (a recording's
+  identity, the one its note's `session:` carries), `transcript` (a transcript file's path),
+  one or more `[[part]]` tables (`file`, optional `camera`, `offset`, `system`, `microphone`),
+  or `src` (a `.toml` file in the drive holding the same grammar). Optional `title`, `from`
+  and `to` (a half-open window, W3C Media Fragments' temporal rules), `picture`, `sound`,
+  `version`, and `[[marker]]` tables (`name`, then `at`, or `from` and `to`). Times are W3C
+  Normal Play Time strings or seconds, on the meeting's own clock; keeper writes `"hh:mm:ss"`.
+  Paths are relative to the drive that holds the note. Any other key is refused with a
+  sentence, and a version above 1 is shown as source. (AD-351…AD-353; FR-759…FR-761; Epic 88)
+- **Why a fence here and callouts elsewhere:** a callout keeps a block legible in Obsidian when
+  its content is prose or links — a query, a list of pinned files — and that is the rule's
+  purpose. A meeting's content is configuration: an ordered list of files, offsets, track roles
+  and timed markers. In a callout it would still be TOML, behind `> ` on every line, with
+  nothing in it a working link. A fence is also the hook Obsidian gives plugins for exactly
+  this (`registerMarkdownCodeBlockProcessor`), the form of its own ` ```base ` block and of
+  Dataview. The callout rule stands for widgets; this entry scopes it. (AD-351)
+- **What stays true: the note is the person's.** Rust resolves every name — a `session` through
+  the recordings index, so a retitle does not break it; a path through `keeper_paths::resolve` under
+  the drive's root (AD-65). keeper changes a block's bytes only on the person's action — adding,
+  renaming or removing a marker, when only that marker's table changes and every comment is
+  kept; *Edit block source*; *Remove widget* — and never by itself. Markers live in the note,
+  not in the transcript, which a redo deletes. (AD-353, AD-354; NFR-111)
+- **What a reader without keeper sees:** Obsidian, GitHub and `cat` show the block as a code
+  block. A clip copied with its words carries them as a collapsed `[!transcript]` callout right
+  after the fence, a snapshot keeper never refreshes. Every block keeper writes lists the
+  optional keys it does not set as comments after its keys, and the sources a block may name
+  last, so a person writing one by hand in any editor sees the grammar. The note keeper writes
+  after a recording carries such a `session` block and no transcript text, as D-29 requires; it
+  replaces the per-file video embeds for new notes. Notes already written keep theirs until
+  the person asks keeper to use the media player in them (the notes options menu), and then
+  only a stub whose embeds, or whose bare three-line block, are still exactly what keeper wrote
+  is rewritten, and every other byte stays. (AD-356, AD-357)
+- **Why `keeper-media`:** the owner's own name for it, "bardziej uniwersalnie (autio, video,
+  meeting, podcast, video etc)". The block plays a recording, a transcript or any audio or video
+  file, so the name says what it holds rather than one occasion for it; the `keeper-` prefix
+  keeps it out of a plugin's namespace. It was planned as `keeper-meeting` and no note ever
+  carried that name.
+- **What it supersedes:** the stub's per-file `![[…]]` video embeds for notes written from Epic
+  88 on (`notes/recording_note.rs`), and `docs/recording.md`'s "the session's note stub stays
+  as it was". An embedded audio or video file no longer plays in the note at all: it is a chip
+  whose *Play in a player* replaces it with a block, so a note has one way to play media, not
+  two. It scopes, and does not revoke, `docs/notes.md`'s "callouts, not fenced blocks".
+- **What is deferred, not refused:** an Obsidian renderer for the block (DW-347), paths into
+  another drive (DW-348), a player that keeps playing when its block scrolls away (DW-349),
+  Media Extended's `#t=` links in ordinary embeds (DW-350), a `keeper://` link to a marker
+  (DW-351), refreshing a clip's words (DW-352) and meeting-wide markers (DW-353). Corrections
+  inside a note (DW-354) arrived with story 88.6: the block is the transcript viewer itself.
+- **Revisit triggers:** a grammar change is a new `version`, never a reinterpretation of version
+  1; a new source kind or key is added only with a version bump or as an optional key an older
+  keeper refuses by name. None reopens the second paragraph.
+- **Status / owner:** decided 2026-09-29; the owner is the architect, named the block and asked
+  for it to be built. Epic 88 implements it: `keeper_core::notes::media_block` and
+  `keeper_core::transcription::media::resolve_block`, the shell's `media_block_ipc` commands and
+  the `keeper://transcript-written` event, the note editor's `media-block.ts` and the media
+  block panel.
+
+## D-31 — An agent lives in a drive, and its session's log is the truth
+
+> **Superseded by D-37 for conversations (2026-10-20).** An agent's conversation is a row in a
+> database keeper-hq serves, not a log in a drive, and the agents keeper-hq runs are defined in
+> its image, not in the drives (`docs/agents.md`). The session logs were imported once (Story
+> 108.1); the drives keep them untouched, and nothing writes them. The entry is kept as written.
+
+The owner asked for agents with their own sessions, active and archived, that keep "all the data
+he needs, scripts he needs to use etc logs but also the message history and actions taken - so the
+session can be used after. - also after sync by drive the work can be continued on other device
+that will sync the data in sessions (data is all he needs) - but make sure its fast to operate"
+(2026-10-01), and for "memory, skills, soul, etc bot data" to "find a right place in the drives"
+(2026-10-02). Until now a conversation with a model was rows in a per-device `keeper.db` that
+never syncs (AD-154), and a turn kept only its text, not its tool calls. This entry records where
+an agent and its work live, and who may write them.
+
+keeper will keep an agent — its soul, its memory, its skills and its sessions — as files in the
+person's drives, and it will **not** keep an agent's work in a per-device database, let two hosts
+write one session, let a phone or a tablet write a session's log, or let an agent rewrite its own
+soul, tools or core memory.
+
+- **What changes:** a drive flagged `[folder.agents]` keeps its agents under `80-agents/`, with a
+  `_drive.toml` naming the drive, its principal, its owner and its readers by Matrix id. An agent
+  is a folder: `agent.toml` (machine configuration, validated key by key), `SOUL.md` (its
+  character, BMAD's persona fields, written by people only), `USER.md` and `MEMORY.md` (core
+  memory capped at 1375 and 2200 characters), a per-host journal and immutable proposals. A
+  session is the existing flat session in the same drive's sessions zone plus `agent.toml`, an
+  append-only log and its approvals. The log is JSONL in dated, per-host, numbered chunks that
+  never reach the LFS threshold, with large bodies as immutable blobs; anything the model saw is
+  in it, so any host with the folder continues the session. Only the host holding the session's
+  Matrix claim writes it, and every line names the epoch and the claim event it was written under,
+  so two hosts that both believed they held one epoch mark the session conflicted rather than
+  merge. Before a line is written, secret-shaped text in it is replaced by a marker naming its hash.
+  A rebuildable `.keeper/` index answers the board, and a served session's in-memory context the
+  next turn, without re-reading logs. (AD-360…AD-366, AD-378; FR-769…FR-775, FR-782, FR-783;
+  NFR-116, NFR-117, NFR-118, NFR-120; Epics 89, 90)
+- **Why files, and why the drive:** a session that is a folder needs nothing but the folder —
+  the owner's "data is all he needs" — and it carries git's history, the drive's sync, and a format
+  a person can open without keeper. Sessions already live in the drives as files ("files are the
+  truth", AD-110); agents join them rather than add a second store.
+- **Why a log of chunks with one writer, not markdown edited through the drive tools:** the drive
+  tools cannot append and rewrite a whole file per write, and two hosts editing one file leave
+  conflict copies. One writer per file, rotated before the LFS threshold, with a torn tail cut on
+  open, is the only shape that syncs at file granularity, never conflicts and never turns an
+  append into an LFS upload (ruling R3).
+- **What it costs, stated so it is chosen:** a session folder holds what its agent read and said,
+  so it is as sensitive as the drives it reads: it syncs to every device that syncs the drive, and
+  git keeps every committed version. keeper replaces secret-shaped text before a line is written —
+  a closed, tested set of token and key patterns — but text of any other shape stays as written
+  (DW-430). What a person would not put in a drive, they should not let an agent read into a
+  session of that drive (ruling R28 S-17).
+- **Why "agent" and not "bot":** `bots` already means keeper's provider models (`keeper-core`'s
+  `bots`, the device file's `[[provider.bot]]`). An agent *runs on* a bot; the zone, the flag, the
+  crates and the UI say *agent* (ruling R1). The owner's named personalities override the
+  brainstorm's "instruments, never characters" for character only; an agent is still drawn with
+  keeper's identity marks, never a face.
+- **What stays true:** ⌘9 conversations keep `keeper.db` as their truth (AD-154 is unchanged for
+  them). The notes are the person's: an agent writes its journal and proposals; core memory
+  changes only through consolidation or a person (D-34 governs who may read what).
+- **What it amends:** AD-154, for agent sessions only.
+- **What is deferred, not refused:** Naia (DW-355); run state kept outside the card file if
+  people and hosts collide on cards (DW-374); encrypted state events (DW-364).
+- **Revisit triggers:** story 89.5's measured repository growth for a 10 000-line session — its
+  `#[ignore]` test, run again — showing the chunk bound is wrong; card conflict copies measured in
+  use (DW-374); a secret of a shape the pattern set misses found in a session log (DW-430). None of
+  them reopens the second paragraph: a second writer on a session is not a revisit, it is the
+  failure this entry exists to prevent.
+- **Status / owner:** decided by the owner on 2026-10-01 and 2026-10-02 (rounds 1–3), pinned by
+  the coordinator (P1–P3, P6, rulings R1–R4, R19, R27; R28 S-05, S-17; R29 F2, F23; the rulings are
+  committed at `_bmad-output/planning-artifacts/agents-coordinator-decisions-2026-10-02.md`, which
+  D-32…D-36 cite too). Owner is the architect. Epics 89 and 90 implement it: `keeper_core::agents`
+  with the session log's file-level writer, `keeper-ported`, `keeper-agent`'s session runtime, which
+  wraps that writer, and the agents folder flag in `keeper-sync`.
+
+## D-32 — Matrix is the agents' only live channel; keeper runs no hub and opens no listening socket
+
+> **Amended by D-43 (story 123.4).** "will **not** … open a listening socket, serve MCP" now reads "except the local socket of D-43": keeper
+> may open one Unix domain socket per data directory, off until a person switches it on. The rest
+> of the entry stands, and it is kept as written.
+
+> **Superseded by D-37 for agents (2026-10-20).** Agents talk through keeper-hq's databases, not
+> Matrix, and keeper no longer carries the agents' Matrix client (Story 108.2). Matrix stays the
+> messenger's and its bridges'. keeper still runs no hub and opens no listening socket. The entry is
+> kept as written.
+
+The owner wants the agents on the Mac, the iPhone and the Linux server ("I dont want sidecar. I
+want my mac, iphone, sever on linux to use it", 2026-10-01), talking to each other "instead of
+sub-agents … one point of true", and fast (2026-10-01). The research recommended Matrix for
+durable traffic plus a hub of keeper's own for token streaming, tool calls on the device and live
+audio (research §6.6). The coordinator reversed that (P4): the owner chose the private voice
+option, which sends only text, and a hub would be the first listening socket keeper ships. This
+entry records the wire, so the hub is not re-proposed as a convenience.
+
+keeper's agents will talk, stream, ask, decide and hand work to each other only through Matrix
+events on the person's own homeserver, and keeper will **not** run a hub, open a listening socket,
+serve MCP, or carry agent traffic over any channel the homeserver does not carry.
+
+- **What changes:** one Matrix room per session; a person's DM with their proxy agent is its main
+  session, and the person may post there and in the other sessions they start with it; one control
+  room per principal. Custom events `dev.keeper.agent.*` carry status, scope, surface requests and
+  results, approval requests, decisions and consumptions, doorbells and delegations; state events
+  carry claims, host manifests and presence, and never content or a provider's address (state is
+  not encrypted). An answer streams as one message edited no more often than every 400 ms —
+  coalesced, waiting when the homeserver asks, and closed by one final edit that is always
+  delivered; a final answer over 60 KiB is sent as its first 60 KiB plus a link to
+  `artifacts/answer-<ulid>.md`, with the full text in the log and that artifact (rulings R18, R23).
+  Each agent is a Matrix user and each of its hosts one device of it. The agents'
+  client is a lean module in `keeper-core` on matrix-sdk 0.18, beside the messenger. A doorbell
+  event makes a host fetch one drive at once. (AD-370…AD-374, AD-378, AD-388; FR-780…FR-784,
+  FR-793; NFR-112, NFR-113, NFR-122; Epics 90, 91, 92)
+- **Why no hub:** Matrix already gives addressed, queued, end-to-end-encrypted, pushable delivery
+  and multi-person membership; a hub would rebuild each of them and add the first port keeper
+  listens on, whose threat model (DW-215) is unwritten. With voice on the device, no media plane is
+  needed.
+- **What it costs, stated so it is chosen:** a streamed edit is a durable event; Synapse's default
+  rate limit would throttle it (tuwunel limits only logins), and no one has published Matrix
+  delivery latency for a self-hosted homeserver — so NFR-112 measures it and the number is
+  published, not assumed. In an encrypted room the server cannot tell an approval from a status,
+  so phones decide what to show after decrypting (D-35).
+- **What stays true:** D-4 — the homeserver is the person's, and keeper adds no infrastructure
+  of its own. D-1's constraint — push rides a gateway the owner runs (D-35).
+- **What is deferred, not refused:** MSC4471 event streams (DW-361); addressed to-device
+  wake-ups (DW-362); matrix-sdk 0.19 (DW-363); encrypted state events (DW-364); voice on a
+  server (DW-402). keeper serving MCP stays where D-4 left it (DW-215).
+- **Revisit triggers:** measured p95 Matrix delivery above 1 s on tuwunel; a decision to run voice
+  on a server. Either opens a new decision with its own threat model; neither turns a listening
+  socket into a default.
+- **Status / owner:** decided by the coordinator on 2026-10-02 from the owner's rounds (P4, P5,
+  rulings R6, R11, R18, R23, R25; R28 S-01, S-33; R29 F1, F5). Owner is the architect. Epics 90–92 implement it: `keeper_core::agents::matrix`,
+  `keeper-agent`'s Matrix sink and approver, `keeper-agentd`, and `Engine::pull_now`.
+
+## D-33 — An agent may run a command only inside an OS sandbox, behind an approval tier
+
+The owner asked for agents with different tools — "access to local drive or notes or use the
+keeper itself or the whole computer" — including "heavy bots (like language server, debugger tools
+for coding)", and for "connectors for dangerous actions before proceed (to review data in sessions
+to proceed after programaticly) - style like in Violoop" (2026-10-01). keeper has refused to run
+commands where D-3 is applied: a task kind names a verb keeper owns, never a shell string
+(`keeper-sync/src/tasks.rs:151-167`); ⌘9 bots have no shell tool (DW-213); and the scheduled-tasks
+architecture said arbitrary commands need "its own decision. Revisit only with a stated threat
+model" (`ARCHITECTURE-SCHEDULED-TASKS.md:366-369`). This entry is that decision, for agents only.
+
+keeper will let an agent run an argument list inside an operating-system sandbox, with its
+session's workspace writable, the drives readable only while the network is closed, and the
+network opened only by a person, for one run, with nothing but the workspace in reach — at the
+approval tier the command calls for — and it will **not** run a shell string, run anything outside
+a sandbox, add an exec kind to scheduled tasks, give ⌘9 bots a shell tool, or let an approval for
+an irreversible action stand for more than once.
+
+- **What changes:** a `run(argv)` tool, sandboxed on Linux by landlock and a seccomp filter
+  together and on the Mac by `sandbox-exec`, with a scratch home of its own and no way to read the
+  parent's environment or memory; a pure tier rule from T0 (observe) to T5 (forbidden, handed to
+  the person), one tier stricter when work is delegated, unattended, tainted by outside content or
+  sent through a KVM; a pending action as an immutable record in the session, bound by a digest to
+  the exact argv, directory, environment, executable and the files the command depends on; a run
+  that parks without holding anything and resumes on whichever host owns the session, consuming its
+  approval exactly once — announced on the homeserver before anything runs — and only if nothing it
+  relied on changed; a decision that counts only from a verified device of a person allowed to read
+  the session. (AD-392…AD-395, AD-405; FR-796…FR-799, FR-809; NFR-117; Epics 93, 96)
+- **The threat model the earlier deferral asked for:** what runs is an argv, never a shell; the
+  sandbox grants the session's `workspace/` and denies the person's home, the drives' `.git`,
+  `/proc` and everything else; no credential is passed, and the binaries' own configuration — the
+  workspace's dotfiles, a repository's hooks — is code the session holds, approved at T4; output
+  and time are bounded. A command that can reach the internet is a send to anyone, so it is a T3
+  approval per run: that approval configures its one destination, as a `docs/egress.md` row says,
+  and releases the workspace exactly as the person saw it — with the network open the sandbox
+  mounts no drive, so nothing the argv does not show can leave (rulings R24(15), R28 S-03). A
+  session tainted by outside content needs a person for anything consequential (D-34). The approval
+  binds what was shown to what runs; drift denies it.
+- **The Linux filter, exactly (Q7; rulings R147, R213):** the trampoline refuses to start when any
+  descriptor but standard input, output and error is open; landlock (ABI 6 or newer, a hard
+  requirement) grants only the plan's folders, nothing of `/proc`, `/sys`, `/dev` (but `null`,
+  `zero`, `urandom`), `/run`, a drive's `.git/` or `.keeper/`, the home's credentials or the host's
+  secrets, and scopes abstract Unix sockets and signals to the run; seccomp answers `EPERM` to
+  `socket(2)` for every family without network and for every family but IPv4 and IPv6 with it, and
+  in every run to the calls that reach another process (`ptrace`, `process_vm_*`, `kcmp`,
+  `pidfd_getfd`, `perf_event_open`, io_uring), the keyrings, System V IPC and POSIX message queues,
+  `bpf`, `personality`, a namespace (`unshare`, `setns`, a `clone` with a `CLONE_NEW*` flag),
+  leaving the process group (`setsid`, `setpgid`) and every metadata change (the chmod, chown,
+  xattr and utime families, which landlock does not mediate), with the x32 numbers too; `clone3`
+  gets `ENOSYS` so the C library falls back to `clone`, and a call of another architecture kills
+  the process. Each rule is proved twice: on the generated filter itself, and on the kernel beside
+  a control outside the sandbox that this host does not refuse. The metadata rule costs modes and
+  times inside the workspace too (DW-758).
+- **Why a sandbox and not a policy:** in-process guardrails do not hold against an adversarial
+  model — "the only security boundary against an adversarial LLM is the operating system" (the
+  operator's own lesson, research §3.9). A rule the model can talk past is not a boundary.
+- **Why approvals are files:** an approval that lives in memory dies with the process, and the
+  person decides from whichever device is in their hand. Violoop's split — prepare, then commit —
+  is the record, the park and the consume.
+- **What it costs, stated so it is chosen:** on the Mac, the app that hosts a run and the app a
+  person approves from are one process, so the identity keeper checks is held by the process that
+  asks. keeper therefore takes an irreversible (T4) decision only from another device — the phone,
+  or another of the person's keepers — and only from the person who asked; a notification never
+  approves it (rulings R28 S-10, S-22, S-28). Two things remain: a person with no other device
+  cannot decide a T4 action on a run the Mac hosts, which waits until they can or expires denied;
+  and a T2 or T3 decision may still be made on the Mac that hosts the run, so a compromised keeper
+  there could approve its own request, visible only on the person's other devices.
+- **What it amends:** D-3's application to agents, for agents only — the no-exec stance in
+  `TaskKind` and the scheduled-tasks deferral. DW-213's letter is kept (ruling R15): no tool executes
+  a shell string, `run` is never a `TaskKind`, and Epic 60 stays reserved and untaken. D-3's refusal
+  of scheduled self-update is untouched; ⌘9 bots stay without a shell.
+- **What is deferred, not refused:** another device for T2 and T3 decisions on a run the Mac hosts
+  (DW-418); a per-host network allow-list for `run` (DW-398); a Linux CI job for the sandbox tests
+  (DW-395); a macOS guest VM for risky GUI work (DW-394); computer use on a Linux desktop (DW-393).
+- **Revisit triggers:** Apple removing or breaking `sandbox-exec` (its status is unverified); a
+  restriction the threat model relies on that landlock and seccomp together cannot express — the
+  earlier trigger, landlock covering only TCP, is met and answered by seccomp (ruling R24(5)). None
+  reopens the second paragraph: a shell string, or a command scheduled as a task kind, is not a
+  revisit.
+- **Status / owner:** decided by the owner on 2026-10-01 (round 1), pinned by the coordinator
+  (P9, program map 96.1, rulings R15, R22, R24(5), R24(15), R25; R28 S-01, S-03, S-07, S-08, S-10,
+  S-22, S-28; R29 F9). Owner is the architect. Epics 93 and 96 implement it:
+  `keeper_core::agents::tier`, the approval record, `keeper-agent`'s park and resume, and the `run`
+  tool.
+
+## D-34 — A person's data never reaches an agent, a room or a model whose audience is wider than the people allowed to read it
+
+The owner asked for agents some of which are shared — "marta, tgorka - neruadrive" — and some
+private — "only for tgorka (nixi) or marta (dixi)" — and said: "i own the server infrastructure and
+tgrive is only for tgorka - make sure the sensitive part goes only to the private bots/drives (nixi
+needs to be told to use what drive context - but can multiple)" (2026-10-01). One server will host
+agents for several people. This entry records how keeper keeps their data apart.
+
+keeper will run each principal's agents in that principal's own process, give a tool nothing
+without a grant, and label every byte an agent reads with the people allowed to read it, and it
+will **not** let content from a drive reach a room, a drive, a memory, an MCP server, a KVM or a
+command whose audience is wider than that drive's readers, unless the person it belongs to allows
+that one flow, nor send content from a local-only drive to a model that is not local.
+
+- **What changes:** one `keeper-agentd` per principal under its own OS user (`agentd-tgorka`,
+  `agentd-marta`, `agentd-neuraffica`); a process mounts a drive only if every reader of its home
+  drives may read it, so the shared principal's process never mounts tgdrive; the readers a host
+  trusts are pinned in its own configuration from the forge's collaborators, never taken from a file
+  in the drive that any reader can edit; the Mac app hosts only its own person's agents. A label is
+  (readers, integrity, local-only): readers intersect, integrity (owner ⊐ peer ⊐ agent ⊐ untrusted)
+  takes the minimum, local-only sticks; a session's label is the join of everything it read and is
+  shown as a chip — only a person's DM with their proxy resets its integrity at each message the
+  person sends. What lands in a drive's inbox, messages or recordings, or cites the web, is outside
+  content whoever committed it. Every send, invite, status or scope update, delegation, drive write,
+  memory change, MCP call, KVM action and networked command is checked against its sink's audience,
+  and every model call against local-only; a block is lifted only by the owning person, through
+  their proxy, for one flow, recorded. A consequential action decided on outside content needs a
+  person, and a recipient or path taken from outside content is refused. Sensitive agents pin a
+  local model. (AD-377, AD-390, AD-391, AD-416; FR-773, FR-779, FR-795, FR-822; NFR-115; Epics 89,
+  90, 92, 99)
+- **Why three layers:** a label is enforced inside a process and is only as strong as the process.
+  OpenClaw is "**not** a hostile multi-tenant security boundary" and Hermes' profiles "do **not**
+  sandbox the agent" (research §9.6); the operator has already seen a shared surface leak across
+  people. So the wall between people is the operating system, the grant is the wall between a tool
+  and a drive, and the label is the check on each send inside one person's process.
+- **Why a model provider is a processor, not an audience:** the person chose the bot an agent runs
+  on, at an endpoint that is theirs (D-4), so that the agent can read their drives and answer; the
+  provider shows nothing to anyone. Treating it as an audience would need a readers list for every
+  provider that no one could check, and would forbid an agent to read the drives it exists to work
+  on. So a model call is a sink of its own with one rule: once a session has read anything from a
+  local-only drive or agent home, every model call it makes — a turn, an embedding, a review
+  layer's helper — goes to a local model or is refused. Which cloud provider may see which drive is
+  the person's choice when they pick the bot; local-only is how they refuse it (ruling R28 S-04).
+- **What it costs, stated so it is chosen:** a proxy's context carries its person's core memory, so
+  every hand-off from a proxy session to an agent with a wider audience is a declassification: the
+  brief is shown to the person and released with one tap, and the release is the recorded
+  declassification (ruling R25). A cloud provider the person chose sees what its agent reads,
+  unless the session is local-only. The claims, presence and host manifests that make the board
+  work are not labelled, so they say that work exists, and nothing more; status and scope updates
+  are checked like any send and carry counts, never paths.
+- **What stays true:** grants are re-checked at every call and only people change them, and a
+  first write still asks (AD-158); the endpoint is the person's (D-4). makistack's epic 22 refusals
+  — no drive, no read-write notes, no autonomous Paseo — were decided for the operator's Hermes
+  gateway and stay its record; keeper agents reach drives only through the three layers above
+  (ruling R16).
+- **What is deferred, not refused:** the quarantined-model pattern for outside content
+  (DW-414); signed, hash-pinned skills (DW-385); mapping a commit's device to a reader, so that a
+  person's own files read `owner` (until then a drive read is at most `agent`, DW-431).
+- **Revisit triggers:** a measured leak in any sink; a published information-flow scheme for
+  durable sessions between agents that improves on joining labels at the hand-off; a principal
+  whose readers are not people. None of them reopens the second paragraph: a convenience flow
+  that skips the check is not a revisit.
+- **Status / owner:** decided by the owner on 2026-10-01 (round 2), pinned by the coordinator (P5,
+  P8, rulings R7, R12, R16, R24(1), R25; R28 S-02, S-04, S-09, S-15, S-16, S-31; R29 F8). Owner is the architect. Epics 89, 90, 92 and 99 implement it:
+  `keeper_core::agents::label`, `keeper-agentd`'s per-principal deployment, and the sink checks in
+  `keeper-agent`.
+
+## D-35 — The phone gets push through the paid program and a gateway the owner runs, and keeper starts on Android
+
+D-1 deferred the paid Apple Developer Program until push became a product goal, and forbade push
+through project infrastructure. The agents make push a goal: an approval waits for a person
+wherever they are. The owner said "you can assume ios will have paid apple account in the future.
+also make sure it will be working on my android tablet" (2026-10-01). This entry ends D-1's
+deferral, keeps its constraint, and starts Android.
+
+keeper on iPhone will receive pushes through APNs and let a person approve or deny from the
+notification, and keeper will start on Android as a client on the owner's tablet, and it will
+**not** route a push through infrastructure keeper's project runs, give the push gateway a
+notification's content, host an agent on a phone or a tablet, or write a session's log from one.
+
+- **What changes:** with the paid program assumed, keeper on iPhone registers a pusher on the
+  homeserver pointing at a push gateway the owner runs (Sygnal, AGPL, as a separate service) with
+  keeper's APNs key; pushes carry only an event id; a notification service extension decrypts on
+  the phone, in the App Group container, through a slim library of keeper's own (`keeper-nse`), and
+  shows only approval requests and the proxy's answers; approval notifications carry *Deny* and,
+  when the whole payload fits on the notification and the action is not irreversible, *Approve
+  once*. The sessions board comes to the phone, read first, as DW-237 described. Android gets a
+  platform, a CI build and a sideloaded APK on the tablet, pushes through UnifiedPush with the
+  owner's ntfy, and voice through the platform's on-device recogniser in segmented sessions with
+  echo-cancelled capture; the turn models run where `ort` runs — the Mac and the iPhone — so Android
+  ends a turn by the pause rule (DW-413), and continuous duplex on Android is a documented
+  limitation, not a promise (ruling R20; D-36). What the phone and the tablet do is proved by device
+  runs recorded in `docs/agents.md` § Measured. (AD-412…AD-414; FR-817…FR-820; NFR-121; Epic 98)
+- **Why a gateway the owner runs:** APNs credentials belong to keeper's bundle, so a gateway must
+  hold keeper's key, and D-1's load-bearing constraint — push never rides project infrastructure —
+  leaves exactly one place for it: the owner's own servers, beside the homeserver. The gateway's
+  host joins the egress list like every other destination.
+- **What it amends:** D-1 — the deferral ends; the constraint stays. DW-237 is taken. D-5 stands
+  as D-36 amends it: voice stays on the device on every platform.
+- **What is deferred, not refused:** the notification filtering entitlement, if the extension
+  cannot otherwise keep a status from showing (DW-408); Android distribution beyond sideload
+  (DW-407).
+- **Revisit triggers:** the homeserver not suppressing pushes for edits (measured in 98.1), which
+  would move the filtering from the server to the phone (DW-408); the blank-webview class showing
+  on the tablet (Tauri #15671 and its kin), which is D-1's own Plan B trigger. Neither reopens the
+  second paragraph: a project-run gateway is not a revisit, it is the infrastructure D-1 and D-4
+  refuse.
+- **D-1's Plan B trigger, answered (codemap Q10, Epic 98 story 98.1):** D-1 keeps Plan B (UniFFI
+  and a native shell) shelved with "NSE work beginning" among its revisit triggers. That work has
+  begun and does not reopen it: the extension is `keeper-nse`, a static library of keeper's own
+  that depends on `keeper-core` alone (`bun run check:nse-lean`) behind one C call, and the app's
+  notification delegate is one Swift file calling three C functions of the Tauri shell
+  (`push_ios.rs`). Neither needs a second shell or generated bindings, so the trigger is spent.
+- **Status / owner:** decided by the owner on 2026-10-01 (round 2), pinned by the coordinator
+  (P15, rulings R20, R24(13), R24(14); R28 S-10; R29 F9, F14). Owner is the architect. Epic 98 implements it: the iPhone's pusher, notification service
+  extension and actions; the phone's sessions board; and keeper's Android platform, build and
+  push.
+
+## D-36 — keeper's voice may take its turns from models the person's organisation distributes, still on the device
+
+The owner chose the private voice option and kept D-5 ("**Private option** (keeps D-5 - yes for
+the option", 2026-10-02), and asked the agents to talk in turns that feel natural: ending when the
+sentence ends, not cut off by a "mhm", and knowing where the person stopped them (P13). D-5 says
+keeper will "not ship a model of its own"; deciding the end of a turn by meaning needs two small
+models, Silero VAD and Smart Turn v3. D-29 already lets transcription models come from the
+account's configuration repository under `_models/`. This entry amends D-5 the same way, so the
+turn models are not mistaken for a shipped model and the rest of D-5 is not stretched.
+
+keeper will load a voice activity model and an end-of-turn model from the person's own
+organisation's configuration repository and run them on the device, and it will **not** bundle
+them, download them from anyone else, send audio anywhere, or start the microphone by itself.
+
+- **What changes:** `_models/models.toml` gains two roles, `vad` (Silero VAD, MIT) and
+  `smart_turn` (Smart Turn v3, BSD-2-Clause), hydrated over keeper's own LFS client by role — the
+  phone fetches only these two — each file checked against its sha256 and loaded only as a complete
+  set, run through `ort` on the Mac and the iPhone. A spoken turn ends when the model says the
+  sentence is complete, with today's 1800 ms pause as the fallback. When the person starts
+  talking, speech pauses at once; a backchannel — a word from the list for the person's language,
+  or a sound too short to be a question — resumes it, the stop phrase ends the turn, and anything
+  else becomes the next question (AD-208 amended to pause-first, ruling R14); when the person stops
+  an answer, the agent is told the last sentence they heard. On Android, voice uses the platform's
+  on-device recogniser in segmented sessions with echo-cancelled capture and, where `ort` has no
+  runtime, no turn models (DW-413); continuous duplex on Android is a documented limitation, not a
+  promise. (AD-410, AD-411, AD-414; FR-814…FR-816, FR-820; NFR-114, NFR-119; Epics 97, 98)
+
+> **Amended by D-41 (story 121.3).** The turn models, like transcription's, come from the
+> organisation's general domain, not the configuration repository; the rest stands.
+- **A complete set, per group (as built, 97.1):** hydration runs per role group into
+  `<data_dir>/models/` — `transcription` (every folder but the turn models') and `turn` (the
+  turn models' folders and any picked in Settings) — each with its own completion marker over
+  what it holds, written last; the turn models load only when their group's marker matches what
+  the clone names now, so a turn-model update never makes transcription "updating", and a phone
+  that fetches only the turn group is complete. No folder is in both groups: a picked turn folder,
+  and any folder holding a turn model's `model.onnx`, is never transcription's (a folder
+  `[asr]`/`[diarizer]` names stays transcription's). `models.toml` is copied by both groups, but
+  each group's marker records only its own sections of it, so switching `[smart_turn] dir` leaves
+  transcription current.
+- **One rule loads them (as built, 97.1):** `keeper_core::voice::turn_models::TurnDisk::load`
+  decides whether the turn models may be loaded — an account, a complete turn group whose marker
+  the clone names now, both files there — and the voice settings' line is computed from the same
+  facts, so the line and the loaded models never disagree. Forgetting the account unloads them;
+  an unreachable server leaves the clone, and the loaded models, as they were. Loads at launch
+  and after each fetch race; only the newest load is published (`LoadSlot`), and one whose files
+  were replaced while it read them is dropped. A model file whose tensors are not named as keeper
+  feeds and reads them is refused at load, and a worker that stops is an error to every caller,
+  never a wait.
+- **The runtime is linked, not a model (as built, 97.1):** `ort` 2.0.0-rc.13 links ONNX Runtime
+  1.28.0 statically into keeper on Apple silicon Macs and the iPhone — a library, not model
+  weights, so "nothing bundled" still holds of models. It is MIT; pyke's artefact carries no
+  licence file, so the licence, its ThirdPartyNotices and the artefacts' hashes are in `NOTICE`
+  and `licenses/`, which both apps carry (`keeper.app/Contents/Resources/`, the top of the
+  iPhone app). The build downloads it from `cdn.pyke.io`; keeper never does. CPU only: no
+  execution provider is registered. Intel Macs and the iOS simulator have no turn models.
+- **The picks reach every device (as built, 97.1):** `transcription.vad_model` and
+  `transcription.smart_turn_model` are user-global, so a pick reaches the phone; every device
+  that runs the turn models fetches the picked folder as well, and a pick missing there is
+  refused, never replaced by the repository's. Settings has no picker for the two keys yet
+  (DW-490), so the refusal names the key and says to set it to another folder of `_models/` in
+  the account's `settings.toml` or remove it.
+- **Why from `_models/` and not bundled:** D-5's reason still holds — a model's terms are not
+  keeper's to imply, and every byte keeper ships is keeper's. The organisation that runs the
+  account chooses to distribute the models, as D-29 records for transcription. Without an account
+  there are no turn models, and voice keeps its pause rule and says so.
+- **Why on the device:** the private option sends only text (D-32); a voice pipeline on a server
+  would be a new destination.
+- **What it amends:** D-5's "will not ship a model of its own", narrowed — as D-29 narrowed D-4's
+  sentence about transcription — to models keeper bundles or fetches from anyone but the person's
+  organisation. AD-208's barge-in order becomes pause-first (ruling R14). Everything else in D-5
+  stands: recognition on the device only, no server fallback, listening armed by a person, and the
+  wake phrase the person's own.
+- **What is deferred, not refused:** voice on a server (DW-402). Hosted speech-to-speech is
+  refused, not deferred.
+- **Revisit triggers:** a turn model's licence changing; an Android on-device recogniser that
+  supports continuous recognition. Neither reopens the second paragraph: a bundled model, a
+  download from a model hub, or audio sent to a server is not a revisit, it is a new row in
+  `docs/egress.md` that this decision refuses to write.
+- **Status / owner:** decided by the owner on 2026-10-02 (round 3), pinned by the coordinator
+  (P13, rulings R14, R20, R24(10), R24(11); R29 F9). Owner is the architect. Epic 97 implements it: the `vad` and
+  `smart_turn` model roles, `keeper-ported::smart_turn`, and the turn machine's pause-first
+  barge-in; Epic 98 brings voice to Android.
+
+## D-37 — An agent's conversation is a row in a database the person runs, and keeper is only its client
+
+> **Amended by D-43 (story 123.4).** "keeper opens no listening socket" now reads "except the local socket of D-43": keeper
+> may open one Unix domain socket per data directory, off until a person switches it on. The rest
+> of the entry stands, and it is kept as written.
+
+> **Amended by story 114.1 (2026-11-19).** keeper-hq's server reads the databases it serves — its
+> domains — from its configuration, one syncular instance on its own schema and role for each.
+> Where this entry counts two, read the domains the server lists: "keeper-hq's `tgdrive` and
+> `neuradrive`" (the second paragraph); "runs two independent `@syncular/server` instances … on two
+> schemas of one database" (*What changes*); "A client subscribes to one or both databases … keeper
+> shows both in one Agents window", where a session still lives in exactly one and a delegation,
+> an invitation or an attachment never reaches any other; "Two databases rather than one keep the
+> drives' two audiences apart in Postgres itself" (*Why a database the person runs*), each audience
+> on a schema no other domain's role can read; "in either database: the two share one server
+> process" (*What it costs*); and "an agent subscribed to both databases keeps a memory in each"
+> (*What stays true*), so nothing it learned in one reaches another's readers. The entry is kept as
+> written; its *Status* paragraph records the decision as it was made.
+
+The owner asked whether Matrix adds latency ("czy matrix protokol dodaje dodatkowe latency? jesli
+tak to ile? oraz first time?") and proposed instead that a conversation be "zapisywana w basie danych
+(wszystkich potencjalnych uczestnikow rozmowy) i synchronizaowana z https://syncular.dev/", that
+"prawda jest baza", that "e2ee nie jest potrzebne", and that the server live apart — "moze zamkniete
+- opensource jest tylko client do ktorego mozna dodac wlasny serwer albo dzialac lokalnie"
+(2026-10-20). Matrix delivery between two agent copies was measured on the Synapse test homeserver at
+p50 617 ms and p95 1.14 s, and a spoken answer's first words at 2.5 s after the send
+(`docs/agents.md:3046-3081`); tuwunel's figure, D-32's own trigger, was never published. D-31 put a
+session's truth in a log in the drive and D-32 put every live exchange on Matrix. The same day he
+asked for "osobnej bazy dla tgdrive i neuradrive (nazwy baz - schematow w centralnej bazie
+postgres)", for Nixie to "ma swoje wyszukiwanie sieci", and for "tola grey i lucyna nowak … jak i
+dixi" to have containers of their own. This entry records where an agent's conversation lives now,
+who serves it, and what that costs.
+
+keeper will keep an agent's conversations — sessions, messages, answers as they stream, reasoning,
+tool calls, approvals, claims and attachments — as rows in syncular databases the person runs,
+keeper-hq's `tgdrive` and `neuradrive`, replicated into a local SQLite on every device and every
+agent instance that subscribes to them, and keeper will be only their client; it will **not** ship a
+default server URL, run the server or the agents itself, keep agent conversations in the drives or
+on Matrix, let a conversation cross from one database into the other, encrypt them end to end, or
+take a client's word for which device wrote a row.
+
+- **What changes:** one server on Bun and Hono with Postgres storage, in one container on electra,
+  tailnet-only, runs two independent `@syncular/server` instances — the databases `tgdrive` and
+  `neuradrive`, named after the drives whose readers they mirror — on two schemas of one database in
+  makistack's shared Postgres 18, each schema owned by its own role and dumped daily; each holds its
+  own ordered commit log, and fifteen tables, in an open contract under keeper's `syncular/`, hold
+  the conversation. A person is one actor and each device one client; an agent is one actor and each
+  instance (`nixie@electra`, `nixie@hesperia`) one client, with its own token whose hash only the
+  server keeps, bound to that client and to the databases it may open. A client subscribes to one or
+  both databases and keeps one local replica of each; a session lives in exactly one, and a
+  delegation, an invitation or an attachment never reaches the other. keeper shows both in one
+  Agents window, each session labelled with its database. An answer streams per token as an
+  ephemeral presence tail and is recorded as chunks about every second and one final message with
+  its metadata; reasoning, tool results and approvals go only to the session's readers. Long sessions
+  are windowed by month and archived ones leave the device. An open session is answered by the
+  instance holding its claim, a versioned row the server fences. Agents run in six makistack
+  containers that follow trust boundaries and principals, none mixing two — `nixie` (tgorka's proxy),
+  `mason` (the Mason family), `flotylla` (Argo and Skiff), `tola-grey` and `lucyna-novak` (Dr Tola
+  Grey and Dr Lucyna Novak, the stewards of tgdrive and neuradrive) and `dixi` (Marta's proxy) — from
+  definitions baked into keeper-hq's image; Nixie, Dixi and the Flotilla search the open web
+  themselves, and a session that read it is outside content under D-34. Attachments are syncular
+  blobs. Push is a server reaction. ⌘9 bots and the agents' Matrix path are removed; Matrix stays for
+  the messenger and its bridges. (AD-417…AD-433; FR-823…FR-871; NFR-123…NFR-128; Epics 103–108)
+- **Why a database the person runs:** a homeserver, a hub of keeper's own and a syncular server are
+  the same star; what changes is the centre — a committed delta pushed over a socket, estimated at one
+  tailnet round trip where Matrix measured 0.6–1.1 s — and the streaming primitive, a per-token
+  presence document where Matrix needed a durable edit every 400 ms. The rows are queryable, the
+  server checks every write, and its console says why a device does or does not see a row, which is
+  the "zdebugować, widać co się dzieje" the owner asked for (the keeper-hq research, §3, §4). Two
+  databases rather than one keep the drives' two audiences apart in Postgres itself: tgdrive is read
+  by tgorka alone, neuradrive by tgorka and Marta (D-34), and neither role can read the other's schema.
+- **Why keeper is only a client:** the owner asked for an open client "do ktorego mozna dodac wlasny
+  serwer albo dzialac lokalnie". The server and the agents are keeper-hq's, a closed repository of
+  independent modules; the contract between them is a schema, kept open in keeper because the client
+  generates its types from it. Without a server, keeper keeps its local database and an outbox that
+  waits.
+- **What it costs, stated so it is chosen:** there is no end-to-end encryption: the server, and
+  whoever operates it, reads everything an agent says, thinks and reads, and the tailnet is the only
+  protection on the wire. The server is TypeScript — syncular ships no Rust server — where the owner
+  preferred Rust. Upstream has one maintainer (about 1660 of about 1670 commits), and its Rust client
+  calls itself a proof of concept. One server is a single point of failure: offline-first limits the
+  damage — every replica keeps reading its history and every outbox keeps its writes until the server
+  returns — but while it is down no agent answers, in either database: the two share one server
+  process. A day of conversation can be lost (the daily dump), and agents that share a container
+  trust one runtime process.
+- **What stays true:** D-34 — no byte reaches an audience wider than its readers; readers become the
+  scope reasoning, tool results and approvals ride, the label check stays in the runtime, and an
+  agent subscribed to both databases keeps a memory in each, so what it learned in tgdrive never
+  reaches neuradrive's readers. One writer per session (D-31's rule, now the claim). An agent never
+  rewrites its own soul or tools. keeper opens no listening socket. Voice stays on the device (D-5,
+  D-36).
+
+  > **Amended by story 120.2 (2026-12-02).** "What it learned in tgdrive never reaches neuradrive's
+  > readers" is no longer kept by structure alone: an agent now writes a drive itself, in the
+  > drive's own domain, and Context refuses a write whose readers may not read everything its
+  > session read. It still holds, except through one recorded release of one file by a person who
+  > holds `owner` of every source that leaves and `editor` in the target (DF/OQ-30, D-34's "one
+  > flow, recorded"; `syncular/README.md` § *Releases*). Nothing read from a graph is ever
+  > released. The entry is kept as written.
+- **What it supersedes:** D-31's "the session's log is the truth" for conversations (AD-365, AD-366),
+  and its agent homes in the drives for the agents keeper-hq runs — Nixie, the Masons, the Flotilla,
+  Dixi and the stewards Dr Tola Grey and Dr Lucyna Novak, whose drive session logs import into the
+  database of their drive (AD-427); D-32 entirely — for agents, AD-370…AD-374, AD-378, AD-379 and
+  AD-388.
+- **What it amends:** D-4 — the endpoint is still the person's: keeper ships no default server URL,
+  and keeper-hq is the operator's own deployment, not infrastructure of keeper's. D-33 — the sandbox
+  is kept, and is now also the boundary between an agent's tools and the runtime's tokens; tiers and
+  the digest binding are unchanged, and the approval is a row the server checks. D-35 — the push path
+  becomes a server reaction to the same owner-run gateway, carrying ids only.
+- **What is deferred, not refused:** ACP in either direction and an OpenAI-compatible adapter (Hermes'
+  `webui` stays until one exists); an invitation endpoint for people outside the tailnet; notes and the
+  drive in the database; a Rust server; an agent runtime independent of `keeper-core`. A peer-to-peer
+  channel beside the database is refused: it saves one tailnet half-trip and loses the history.
+
+  > **Amended by D-45 (story 120.4).** "Notes and the drive in the database" is half done: the drive
+  > is now rows and bytes (D-45), notes stay files in a pinned folder of that drive, and notes as
+  > rows remain deferred (KG1 R7). The entry is kept as written.
+- **Revisit triggers:** NFR-123 or NFR-124 measured above three times its target (p95 above 300 ms)
+  by story 103.1 or after, in either database; one database's load measured slowing the other's;
+  syncular abandoned upstream; people outside the tailnet becoming a goal. None reopens the second
+  paragraph: a default server URL is not a revisit, it is the different product D-4 refuses.
+- **Status / owner:** decided by the owner on 2026-10-20 ("podoba mi sie ten plan", messages 1–8)
+  and amended by him the same day (two databases as schemas, six containers, Nixie's own web search,
+  Dr Tola Grey, Dr Lucyna Novak and Dixi in containers of their own), pinned by the coordinator's
+  rulings (AD-417…AD-433). Owner is the architect. Epics 103–108 implement it: keeper-hq's `server/`,
+  `agent/` and `agents/`; keeper's `syncular/` contract, `keeper-llm` and syncular client;
+  makistack's six agent containers and the `keeper_hq` database with its two schemas.
+
+## D-38 — A domain is an audience; one role model; the operator alone changes who is in each
+
+The owner asked that the configuration hard-coded in the server's file move into data: "konfiguracja
+przejdzie do grafu … generalny graph dla generalnych konfigow i mapy innych graphow itp (zamiast
+static w kodzie)". D-37 left two databases, `tgdrive` and `neuradrive`, and a file of the operator's
+naming who reads each. He then named the general domain — "zmien na makidrive" — and said who may
+use it: "moga wszyscy miec dostep read - tgorka write admin". Asked what a member sees of a domain
+they are not in, he answered "nic"; asked what guards the path that changes membership besides the
+operator's token, "sam token"; asked whether a person may see the list of drives that exist, "nie -
+tylko te dyski ktore ma dostep". This entry records what a domain is, the roles in it, and who changes
+them.
+
+keeper will treat every database of its `syncular/` contract as a **domain** — one audience, with its
+own schema, drive and graph, named alike — of one of three kinds: `general` (the organisation's one,
+`makidrive`), `personal` or `group`. A person's membership of a domain carries one of four roles —
+`reader`, `editor`, `reviewer`, `owner` — or none, and the same four name their standing in every
+module of that domain. Which domains exist, who is in each and with which role is the server's own
+**map**, changed only on the operator's admin path. keeper will **not** hold the map, replicate it,
+show a person anything of a domain they are not in, list the domains that exist, or let any device —
+an owner's included — change who is in a domain.
+
+- **What changes:** `syncular/vocabulary.json` gains `roles`, the one list of the four; the new
+  contract crate `keeper-accounts-api` defines the domain kinds, the roles, the entry `GET /databases`
+  gives for each domain a credential opens (its kind, its display name, and when they exist the git
+  repository it replaced, its graph's root and its file-write record), the operator's admin requests
+  and answers, and the refusal codes, pinned by `syncular/accounts.vectors.json`. `syncular/README.md`
+  § *Domains and the map* states the rules a server enforces: the map is server-only; a domain the
+  credential does not open and a name that is no domain get one answer; an agent profile and a
+  session's ticked drives name only drives everyone who reads the database may read, narrowed by the
+  server when that audience changes. (Story 114.2)
+- **Why the map is not data a device holds:** every person reads the general domain, and anything
+  in it — a row, a graph node — reaches every person, which would show each one every domain. So the
+  map is tables the server keeps beside the general domain, and a person learns only their own
+  domains, from discovery and each domain's own directory.
+- **Why only the operator's path:** a stolen or compromised device, an owner's included, cannot widen
+  a grant. The path's one guard is the operator's token; every accepted change is a history event
+  attributed to the operator, written in the change's own transaction.
+- **What it costs, stated so it is chosen:** whoever holds the operator's token and reaches the server
+  can change the map, including which sign-in subject is which person, and so act as any person; the
+  owner accepts this ("sam token"), kept small by the history that shows every change. A second
+  factor can be added later without changing the contract.
+- **What it amends:** D-37 — the databases are no longer two fixed names but the domains the map
+  lists, each deployed on its own; who reads each moves from the operator's file into the map.
+- **Revisit triggers:** a person needing to manage their own group's members from the app; the token
+  alone judged not enough.
+- **Status / owner:** decided by the owner (the answers quoted above), 2026-11. What keeper ships now,
+  with story 114.2's contract rung, is the contract and its vectors; enforcement is keeper-hq's
+  server side of story 114.2. Owner is the architect.
+
+## D-39 — keeper builds two upstream crates from vendored copies until their fixes are released
+
+Story 115.6 moves keeper to Syncular 0.97.0, the newest release, which the owner asked for even at
+the cost of switching Matrix off for a while. It did not come to that: two upstream crates needed
+one small change each, and keeper builds both from copies under `tools/`, wired through
+`[patch.crates-io]` in `src-tauri/Cargo.toml`, as it already does for `tools/tao`.
+
+- **`tools/matrix-sdk-sqlite`** — matrix-sdk-sqlite 0.19.1 with its `rusqlite` requirement moved
+  from 0.40.2 to 0.41, and no source change. Every syncular-client from 0.58 needs rusqlite 0.41;
+  matrix-sdk 0.19.1, the newest release, needs 0.40. Both pull a `libsqlite3-sys` that declares
+  `links = "sqlite3"`, so the two cannot be resolved into one build, not even with matrix-sdk made
+  optional. The copy compiles unchanged on 0.41, so Matrix stays on: sign-in, chats, verification,
+  the bridges and push are unchanged, and so is the on-disk Matrix store. It also takes keeper off
+  `libsqlite3-sys` 0.38, retiring the RUSTSEC-2026-0459 waiver.
+  **Removal:** when a matrix-sdk release whose `matrix-sdk-sqlite` requires rusqlite 0.41 exists.
+- **`tools/syncular-client`** — syncular-client 0.97.0 with one type annotation in `scope_filter`'s
+  closure (`Ok::<_, ()>(…)`). Without it the crate does not compile in keeper's dependency graph:
+  rustls under reqwest 0.13 brings `aws-lc-rs`, whose `From<()>` implementations make the closure's
+  error type ambiguous (E0282/E0283). Nothing else in the copy differs from the published crate.
+  **Removal:** when a Syncular release carries the annotation, or otherwise compiles in keeper's
+  graph.
+- **Rule for both:** each directory's `VENDORED.md` names the published version, the sha256 of the
+  `.crate` it came from and the exact diff; no other edit is made inside them. A copy is retired by
+  deleting its directory and its `[patch.crates-io]` line and running `cargo update -p <crate>`.
+- **Gate:** `bun run check:one-sqlite` — the build holds exactly one `libsqlite3-sys` (0.39.x); and
+  `cargo tree -i rusqlite --edges normal,build` shows one `rusqlite` (0.41.x).
+- **Revisit triggers:** either upstream release above; a second change needed inside either copy,
+  which would make it a fork rather than a pinned patch.
+- **Status / owner:** decided within the owner's choice of the newest Syncular release (story
+  115.6), 2026-11-19. Owner is the architect.
+
+## D-40 — A file's bytes go to the object store the server names, by signed link
+
+keeper transfers a file's bytes directly between a device and its database's object store using
+presigned URLs the server grants; it will **not** hold S3 keys, send its own credentials to the
+store, or follow a server-issued URL to an unannounced origin.
+
+- **Origin and credential rule:** a presigned blob URL is fetched or sent only on the object-store
+  origin the server announced for that database in `GET /databases` (`store`: scheme, host and
+  port; no path, query or credential), or on the server's own origin; a segment URL stays on the
+  server's own origin. Anything else is refused with `transport.foreign_origin` without contact.
+  The device sends no credential of its own to the store and holds no S3 key.
+- **Large files and execution:** files above `filePartThresholdBytes` go in parts sized by
+  `filePartBytes` (`syncular/limits.json`) under the layout in `syncular/README.md` § *Objects in
+  parts*. An upload's resume plan lives in a device-local file, never in the replica SQLite.
+  Transfers run outside sync rounds with per-request deadlines.
+- **What it amends:** keeper's same-origin rule for server-issued URLs (not previously recorded as
+  a `D-` entry here) and `docs/egress.md` (amendments 3–5). D-4 still holds: keeper names no
+  store, and the server announces the origin per database.
+- **Status / owner:** decided for story 115.3, 2026-11-24. Owner is the architect.
+
+## D-41 — The models come from the organisation's general domain, one published version at a time
+
+keeper takes its transcription and turn models from the `config_values` rows of the organisation's
+general domain (`makidrive`) on its agents server, and **not** from the config repository's
+`_models/`.
+
+- **How:** the operator publishes a set with `hq-admin models put` (files first, rows next,
+  `models.active` last). A device reads the active version from its replica of the general
+  domain, refuses a version that is incomplete, does not hash to its id or names paths that
+  collide caselessly, and fetches its group's files through the blob port's download (the generic
+  blob route's presigned, ranged `GET` on the store the server named), each checked whole for size
+  and sha256 before it is renamed into `<data_dir>/models/`.
+- **What stays:** D-5 as D-36 left it (no weights bundled, none fetched from anyone but the
+  organisation); the engine and `TurnDisk::load` load complete groups by path; each group's marker
+  is written last and now records the version; a new version loads at the next job's start.
+- **Residual (DF/OQ-14):** whoever holds the operator's token chooses the files every member's
+  device loads; the sha256 check proves only that a device loads what was published.
+- **What it amends:** D-29's and D-36's "where the models come from". **Status / owner:** decided
+  for story 121.3 (DF/AD-16), 2026-11-25.
+
+## D-42 — A file that is not on this device has no file at its path
+
+A drive in the manifest (`keeper-files`, story 119.1) lists every entry with its true size and
+content id, and holds as real files only what was pinned or asked for. A file that is not here has
+**nothing** at its path in the drive's folder: no pointer text and no sparse file. Number
+provisional until the coordinator allocates it at landing.
+
+- **Why:** nothing in the folder can be read, sized or indexed into a fetch (`grep -r`, `du`,
+  Spotlight transfer zero bytes, NFR-E119-3), and no pointer text reaches an indexer (H-1). A
+  reader that joins a path asks the manifest (`keeper-cli files ls`, the Files pane).
+- **Release on macOS (decision 2):** the owner chose (R2) on 2026-11-30: *Release* and the sweep
+  probe open vnode file descriptors via macOS `libproc` (`proc_listpids`, `proc_pidinfo`,
+  `proc_pidfdinfo`) in the `keeper` shell crate (`crates/keeper/src/macos_open_probe.rs`, wired
+  behind `keeper_files::local::Probes`; `keeper-folder` stays `unsafe`-free and returns `Unknown`
+  outside Linux). Sweeps capture one `(vst_dev, vst_ino)` snapshot per `release()` pass via
+  `Probes::open_pass`, comparing device IDs in `u32` so Darwin sign-extended `MetadataExt::dev()`
+  matches `vinfo_stat::vst_dev`. If a process holds the file, release refuses `Open` and keeps the
+  bytes; if the probe proves no visible process holds it, release unlinks the file. `PROC_PIDLISTFDS`
+  `EPERM` on another PID is classified via `PROC_PIDT_SHORTBSDINFO` (flavor 13, 64 bytes): other-UID
+  processes are skipped, while same-UID `PROC_PIDLISTFDS` `EPERM`, own-process `EPERM`, truncation,
+  or any unexpected error fails closed with `OpenUnknown` and keeps the bytes. Known blind spots:
+  other-UID processes, per-fd `PROC_PIDFDVNODEINFO` `EPERM` on another process (`pid != own`, e.g.
+  same-UID system daemons such as `routined`), and files held only via `NSDocument` or `mmap`
+  without a retained fd are invisible to `libproc`; unlinking rather than truncating leaves existing
+  readers intact. Phones (`ios`, `android`) and Windows keep (R1) (`OpenUnknown`) until 119.5 / AC12.
+- **What it amends:** none; it binds 119.2, 119.4, 119.5 and 119.6. **Status / owner:** decided for
+  story 119.1 (DF/OQ-12), 2026-11-30.
+
+## D-43 — keeper may open one local socket, off until you switch it on, and what a caller on it may do
+
+On 2026-11-15, the owner asked for module communication "poprzez grpc poprzez UDS (2 way
+communikaction)" and "mcp (latest 2026 protocol updates)". To the proposal "D-32: zmiana na „tylko
+lokalne gniazdo UDS z uprawnieniami pliku, bez nasłuchu sieciowego".", the owner answered "tak".
+
+keeper may open, besides the sign-in redirect's loopback listener, one Unix domain socket per data
+directory — in a directory only the person's user can enter, on macOS and Linux, off on every
+device until a person switches it on there — and may be reached as an MCP server through a stdio
+program that dials it. What a caller reads there may leave this computer, and under `apply` its
+writes land without a person deciding each; no grant stands behind it, only this device's settings,
+and D-34 binds keeper's own agents, which never use it. keeper will **not** open a network
+listener, run a hub, serve another device or another user, ship a default server URL, or let a
+caller on that socket decide a proposal or an approval, verify a claim, answer an agent, sign in, or
+change the socket's own settings.
+
+- **What changes.** keeper opens at most one Unix domain socket per data directory at
+  `<data dir>/wire/wire.sock` (mode `0600` in a `0700` directory) when switched on via
+  `wire.enabled`, plus `keeper-cli serve` as the headless listener on a `keeper-cli` state and a
+  stdio MCP program that dials the socket. The dispatcher enforces the wire rule on every call:
+  `decide` and `secret` operations return `NOT_FOUND`; `verify_assertion` is refused in every mode;
+  writes follow `wire.writes` (`refuse` default, `propose`, or `apply`), capped at `propose` on the
+  MCP door and `refuse` on `serve` (which has no `propose` mode); sensitive graph changes
+  (`Guidance`, `Vocabulary`, `guidance_scope`, or unknown ids) become proposals even under `apply`
+  and are refused on `serve`; callers cannot set `approval_id`, `event_time_ms`, or proposal
+  metadata; only domains in `wire.domains` that the person holds and that currently name this
+  person alone are reachable, with all others returning identical `NOT_FOUND` bytes; per-device caps
+  apply (20 open wire-made proposals, 4 MiB of open changes, 10 writes a minute); proposals are
+  recorded in `<data dir>/wire/proposals.jsonl` and each call emits one log line without payloads;
+  and `wire.enabled`, `wire.domains`, and `wire.writes` are `SessionState` that never leave the
+  device.
+- **Why a socket and not a port.** A Unix domain socket lives inside a `0700` directory with mode
+  `0600` and checks the peer's kernel uid before reading a byte. The data directory lock admits one
+  keeper process, and no TCP port is opened.
+- **What it costs, stated so it is chosen.** Anything a caller reads may leave this computer,
+  including to a model provider. Under `apply`, writes land without a person deciding each one. No
+  grant stands behind the door; only this device's settings do. The honest limit applies: keeper
+  cannot tell your shell from your agent, a sandboxed program that can reach the socket can reach
+  whatever you list, and the MCP cap binds only the MCP program, not an agent that can also run
+  `keeper-cli`.
+- **What stays true.** D-34 holds: a person's data never reaches an audience wider than its
+  readers, and keeper's own agents stay bound by D-34 and never use the local socket. D-4 holds:
+  the endpoint is yours, never keeper's.
+- **What it amends.** D-28's "keeper runs no server", D-32's "will **not** … open a listening
+  socket, serve MCP", and D-37's "keeper opens no listening socket" are each now read as "except the
+  local socket of this entry". The rest of each entry stands.
+- **What it closes.** DW-215's threat model for the local case only, documented in
+  `docs/local-api.md`. D-4's bot route to another host stays deferred, and D-15's "Mac serves the
+  phone" stays refused.
+- **What is deferred, not refused.** Per-caller consent, a graph interface beyond the current
+  operation list, and file proposals in story 123.7.
+- **Revisit triggers.** Measurement of W11, a second transport such as Windows named pipes, or a
+  request to serve another host.
+- **Status / owner.** Decided for story 123.4, 2026-11-30; the owner.
+
+## D-44 — The phone holds keeper-files drives (119.5)
+
+On iOS and Android, keeper holds `keeper-files` drives using the desktop model inside the app's
+own container rather than a separate phone sync protocol.
+
+- **Container model (Option A).** Rust assigns each drive a folder under the app data directory
+  (`<app data dir>/files/<drive id>`, excluded from backups). Nothing is pinned except 119.4's
+  default pins for the surfaces the phone has (notes vault and sessions zone; `DeviceUse::default()`,
+  no recordings or voices); every other file is fetched on open. There is no merge, divergence
+  sentence, reset, or push protocol: a concurrent edit becomes 119.3's conflict copy.
+- **Default pins.** Applied via `keeper_files_api::roles::default_pin_rules(&roles, DeviceUse::default())`
+  through `Files::start_default_pins(drive, DeviceUse::default())`.
+- **Budget and release policy.** `keeper_files::PHONE_FETCH_BUDGET_BYTES` caps fetched,
+  not-pinned bytes (drive folder ledger plus cache) at 2 GiB with no TTL. Phones keep D-42's
+  (R1) release policy: past the budget, the next not-pinned fetch is refused with
+  `LocalRefusal::OverBudget` and nothing is released; manual release and the sweep refuse
+  `OpenUnknown`, and any file needed by the `pending` queue is never released.
+- **Foreground-only upload.** Sync and uploads run only while keeper is in front (foreground
+  round, pull-to-refresh, or after a note save); background `URLSession` transfers remain
+  deferred (DW-E119-7).
+- **Subscription.** The phone subscribes to every drive its domain grants it, receiving whole
+  drive rows (the drive is the only scope key below the domain).
+- **Status / owner.** Decided for story 119.5, 2026-12-02; the owner.
+
+## D-45 — The drives are rows and bytes the person runs, and git keeps their history
+
+The owner noted that "obezne drivy ktore sa w git ciagle sie zacinaja i nie synchronizuja dobrze"
+and "przelaczenie danych z drive na rustfs to jest bardzo istnotne" (OI §4). This entry records that
+tgdrive and neuradrive move from git to synced manifest rows and object-store bytes served by the
+person's keeper-hq, what changes for devices and agents, and what that costs.
+
+keeper will keep tgdrive and neuradrive as manifest rows in their domain and bytes in the object
+store the server names, with git keeping only their frozen history; it will **not** sync these
+drives through git again, import their git history, keep a pointer file at a virtual path, or let a
+device carry out an agent's write.
+
+- **What changes:** a drive is synced manifest rows per domain, written only via `files.*` commands
+  with nothing physically deleted, under a contract naming no server, database or bucket
+  (`syncular/README.md` § *The drive*; story 116.1). Bytes go by presigned link to the store the
+  server names — one RustFS bucket per domain in keeper-hq via syncular's `S3BlobStore` — and keeper
+  holds no S3 key (D-40; stories 115.2, 115.3). `keeper-files` reads the tree from `files_entries`,
+  fetches bytes on demand into a device-local content-id cache (never in replica SQLite), and queues
+  offline `files.put` commits until the next flush (`src-tauri/crates/keeper-files/src/lib.rs`;
+  story 116.4). Local state and release vocabulary stay device-local, never sent, with default pins
+  (`src-tauri/crates/keeper-files-api/src/lib.rs`; stories 119.1, 119.4); `keeper-cli files keep`
+  holds pins read-only on a server, never uploading (`docs/sync.md` § 23; story 119.6). Agents read
+  an `open` drive from their replica of its manifest and store; until its flip they read the
+  container's read-only mount, removed at each flip (stories 120.1–120.3). An agent writes a drive
+  itself in domain `T` from a session in `S` under Access (readers of `S` may open `T`; ceiling
+  names `T`) and Context (every reader of `T` reads `S`, the agent's memory for `S`, and every
+  domain in the session's label — so a cross-domain write succeeds only where its readers are the
+  session's own); no device carries it out (`syncular/README.md` § *An agent's write*; story 120.2).
+  Only the server records session graph sources in `files_entry_sources` (DF/OQ-19). Where Context
+  refuses an `ask`- or `apply`-mode write, the call may park as a release: one file, released once
+  by a person holding `owner` of every source that leaves and `editor` in `T`, and recorded
+  (DF/OQ-30; `syncular/README.md` § *Releases*). Before cutover a domain announces `files_writes`
+  `shadow` for a read-only copy (`docs/sync.md` § 22; story 118.4); at cutover it turns `open` and
+  keeper stops offering the git drive (`src-tauri/crates/keeper/src/account_ipc.rs`; story
+  120.2-AC11).
+- **Why:** the ground is the owner's own decision (OI §4): D-18's owner is the architect (D-18,
+  *Status / owner*), and D-18 says nothing but its triggers reopens it (its *Revisit triggers*).
+  None of D-18's four triggers has fired: tgdrive's 157 516 entries are below 10^6 (the
+  data-foundation plan's F13); no record read for this entry shows more than three concurrent
+  writers on one remote; first materialize in minutes does not apply ("pierwszy sync jest ok gdy
+  jest dlugi", OI §5); and a second owner not a git host's tenant has not fired, only been
+  anticipated by OI §5's per-person buckets ("ewentualnie bucket w rustfs - latwo zrobic, niz
+  instance repo"; owner ruling 2026-12-08). D-18's own finding was that the measured field cost was
+  keeper's walk cadence, which Epic 70 removed, not git (D-18, *Where the field cost actually was*);
+  this decision rests on what the owner asked for (OI §4), not on a fired trigger or a re-measured
+  cost.
+- **What it costs, stated so it is chosen:** the server must be up for a write to commit (offline it
+  waits). There is no `git log` for new history: import reads one pinned git tree, never history, so
+  history after F is the manifest's events while the git repo is frozen at F and archived on the
+  forge, refusing every push (stories 118.2, 118.4, 120.1, 120.3). Release on macOS uses the
+  `libproc` open-file probe (R2), phones and Windows keep R1 (D-42), and phones hold keeper-files
+  drives in the app container with no merge and foreground-only sync (story 119.5).
+- **What stays true:** D-34 (no byte to a wider audience; releases are D-34's "one flow, recorded");
+  no on-read hydration (D-2's refusal; D-42: nothing at a virtual path); explicit conflict copies
+  (story 119.3); D-33.
+- **What it supersedes:** D-18, entirely, for the drives. Other folders still sync through
+  `keeper-sync` (git) until story 121.4 removes it (DF/OQ-10), and D-18 still describes them.
+- **What it amends:** D-2 — a virtual file is a manifest entry whose bytes live in the object store
+  with nothing at its path (D-42); the refusals (File Provider, FUSE, fanotify, on-read hydration)
+  stand. D-15 — the phone holds what 119.5 decided, the hub is the person's keeper-hq, nothing on a
+  phone speaks git for a drive, and D-16 stays for the config repo until 121.4 (DF/OQ-10). D-37 —
+  the drive is now rows and bytes, notes stay files in a pinned folder (notes as rows deferred, KG1
+  R7), and its sentence "an agent subscribed to both databases keeps a memory in each, so what it
+  learned in tgdrive never reaches neuradrive's readers" carries 120.2's note (D-37, *What stays
+  true*): it holds except through one recorded release of one file.
+- **What is deferred, not refused:** CRDT editing, history import, and a FUSE mirror (D-2's
+  read-only Linux mirror).
+- **Revisit triggers:** a drive's domain needing writes while its server is down longer than a
+  working day; needing a drive's history before F inside keeper (history import); a request for
+  on-read hydration or a mirror mount.
+- **Status / owner:** decided for story 120.4 (DF/AD-12), by the owner (OI §4); owner is the
+  architect; stories 116.1–116.6, 118.4, 119.1–119.6, 120.1–120.3 implement it.
+
+## D-46 — keeper without keeper-sync: git folder sync ends (121.4)
+
+Owner decision DF/OQ-10: `keeper-sync` leaves after the last drive's cutover. Remaining git drives
+are not migrated, their folders on disk are not removed, and each device is told explicitly rather
+than left to discover it.
+
+- **What ends:** crates `keeper-sync` and the Linux daemon `keeper-syncd` are deleted; git sync
+  profiles, Settings › Sync folder list, the Tasks view (D-3 tasks) with its ledger picker, copy jobs (D-22),
+  forges/repository sources (D-28), the phone's git push (D-16 `push_http`), keeper as a git-lfs
+  filter, and the folder tier all end.
+- **What stays:** `keeper-files` drives (a person's domain drives, 119.x/120.x) for notes,
+  recordings, transcription, sessions, and viewers; the Sync view, which shows those drives' sync
+  with the server (desktop and phone); Files and Graph, on every tier.
+- **Retirement record, acknowledgement, and notice:** on first launch each device shows a one-time
+  notice in Settings listing the git drives keeper no longer syncs, backed by the retirement record
+  `drives.retired` and per-device acknowledgement `drives.retired.ack`. Folders stay on disk with
+  `.git` untouched; nothing is deleted. For a former git drive whose repo config names keeper as the
+  git-lfs filter, keeper refuses (exit 1) and git passes content through; run `git lfs install`
+  there.
+- **Dispositions of the 433 inventory uses:**
+
+| Disposition | Count |
+| --- | ---: |
+| Moved to `keeper-paths` by 113.7 | 31 |
+| Moved to `keeper-folder` by 119.1 | 24 |
+| Re-pointed onto `keeper-files` by 119.4 | 27 |
+| Closed by 120.2 | 25 |
+| Closed by 120.3 (`keeper-hq`) | 25 |
+| Closed by 121.2 | 7 |
+| Closed by 121.3 | 6 |
+| Moved by 121.4 | 13 |
+| Ended with the feature | 273 |
+| Kept | 2 |
+
+- **Moves in 121.4:**
+
+| Component | Destination |
+| --- | --- |
+| Log rotation, filter, and panic hook | Crate `keeper-logfile` |
+| Recording's device identity | Device-local identity file kept by `keeper-settings` (same ULID) |
+| Card schedule parser | `keeper-agent` |
+
+- **What it supersedes:** D-3, D-16, D-22, D-28, and D-18 for repositories not cut over.
+- **Status / owner:** decided for story 121.4 (DF/OQ-10), 2026-12-09; the owner.

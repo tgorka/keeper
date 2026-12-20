@@ -1,0 +1,330 @@
+//! The daemon's session-state store (KD/AD-18, story E02 S2;
+//! E02-REQ-28, E02-REQ-29): `<data dir>/wire/state.db`, SQLite, mode 0600,
+//! a `daemon` store of the ownership manifest. It holds the socket's
+//! switches (`wire.*`), `daemon.mode` and the A2UI sync keys, and is read at
+//! every call (MA/AD-5 step 1).
+//!
+//! The first time a host holding `keeper.lock` opens it without its
+//! migration marker, it copies those keys once from `keeper.db`'s
+//! `settings` table — read-only, only when `keeper.db` exists, and never
+//! through `keeper-core`, whose reader creates and migrates `keeper.db`
+//! (Decision (d)) — then never reads `keeper.db` again. Until D2.3 moves
+//! Settings, only `keeperd` reads this store; the embedded app keeps
+//! `keeper.db` (Decision (e)).
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use keeper_daemon_api::DaemonMode;
+use keeper_runtime::{parse_policy, parse_vaults};
+use keeper_runtime_api::{Listener, WirePolicy};
+use keeper_wire_api::DataLock;
+use rusqlite::{Connection, OpenFlags, OptionalExtension as _};
+
+use crate::store;
+
+/// The store's path under the data directory.
+pub const STATE_DB: &str = "wire/state.db";
+/// The keys copied once from `keeper.db` (KD/AD-18).
+pub const KEYS: [&str; 9] = [
+    "wire.enabled",
+    "wire.domains",
+    "wire.writes",
+    "wire.vaults",
+    "wire.surfaces",
+    "wire.web",
+    "daemon.mode",
+    "a2ui.sync_target",
+    "a2ui.sync_actions",
+];
+/// `meta`'s key that says the migration ran.
+pub const MIGRATED: &str = "migrated";
+/// The app's settings store, read once by the migration.
+const KEEPER_DB: &str = "keeper.db";
+/// How long a read of `keeper.db` waits on the app's write lock
+/// (keeper-core's `registry::BUSY_TIMEOUT`).
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Why the store did not open, or a read or write failed.
+#[derive(Debug)]
+pub enum StateError {
+    Place(keeper_wire_api::PlaceError),
+    Io {
+        path: PathBuf,
+        error: std::io::Error,
+    },
+    Sqlite {
+        path: PathBuf,
+        error: rusqlite::Error,
+    },
+}
+
+impl std::fmt::Display for StateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Place(error) => error.fmt(f),
+            Self::Io { path, error } => write!(f, "{}: {error}", path.display()),
+            Self::Sqlite { path, error } => write!(f, "{}: {error}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for StateError {}
+
+/// `wire/state.db`, open.
+pub struct StateStore {
+    path: PathBuf,
+    conn: Mutex<Connection>,
+}
+
+impl StateStore {
+    /// Holding `lock`: make `wire/` (0700), create `wire/state.db` (0600)
+    /// when absent and narrow an existing one to 0600 — never through a
+    /// symbolic link — bring its tables up, and run the one-time migration
+    /// from `keeper.db` when its marker is absent.
+    pub fn open(lock: &DataLock) -> Result<Self, StateError> {
+        let data_dir = lock.data_dir();
+        keeper_wire_api::place::prepare_wire_dir(data_dir).map_err(StateError::Place)?;
+        let path = data_dir.join(STATE_DB);
+        {
+            use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+            let io = |error| StateError::Io {
+                path: path.clone(),
+                error,
+            };
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                .open(&path)
+                .map_err(io)?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(io)?;
+        }
+        store::opened(STATE_DB);
+        let sqlite = |error| StateError::Sqlite {
+            path: path.clone(),
+            error,
+        };
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(sqlite)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);",
+        )
+        .map_err(sqlite)?;
+        let this = Self {
+            conn: Mutex::new(conn),
+            path,
+        };
+        this.migrate(data_dir)?;
+        Ok(this)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn sqlite(&self, error: rusqlite::Error) -> StateError {
+        StateError::Sqlite {
+            path: self.path.clone(),
+            error,
+        }
+    }
+
+    /// Whether the one-time migration has run.
+    pub fn migrated(&self) -> Result<bool, StateError> {
+        self.lock()
+            .query_row("SELECT 1 FROM meta WHERE key = ?1", [MIGRATED], |_| Ok(()))
+            .optional()
+            .map(|row| row.is_some())
+            .map_err(|error| self.sqlite(error))
+    }
+
+    /// Copy [`KEYS`] from `keeper.db` once, with the marker, in one
+    /// transaction. A key `keeper.db` lacks stays absent; no `keeper.db`
+    /// leaves every key absent and creates none.
+    fn migrate(&self, data_dir: &Path) -> Result<(), StateError> {
+        if self.migrated()? {
+            return Ok(());
+        }
+        let copied = read_keeper_db(data_dir, &KEYS)?;
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(|error| self.sqlite(error))?;
+        for (key, value) in &copied {
+            tx.execute(
+                "INSERT INTO settings(key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [*key, value.as_str()],
+            )
+            .map_err(|error| self.sqlite(error))?;
+        }
+        tx.execute(
+            "INSERT INTO meta(key, value) VALUES (?1, ?2)",
+            [MIGRATED, &copied.len().to_string()],
+        )
+        .map_err(|error| self.sqlite(error))?;
+        tx.commit().map_err(|error| self.sqlite(error))?;
+        tracing::info!(
+            target: "keeper::daemon",
+            keys = copied.len(),
+            "wire/state.db: the session state was copied from keeper.db once"
+        );
+        Ok(())
+    }
+
+    /// The value of `key`, or `None`.
+    pub fn get(&self, key: &str) -> Result<Option<String>, StateError> {
+        self.lock()
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()
+            .map_err(|error| self.sqlite(error))
+    }
+
+    /// Set `key` to `value`.
+    pub fn set(&self, key: &str, value: &str) -> Result<(), StateError> {
+        self.set_many(&[(key, value.to_owned())])
+    }
+
+    /// Set every `(key, value)` in one transaction: all or none.
+    pub fn set_many(&self, values: &[(&str, String)]) -> Result<(), StateError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(|error| self.sqlite(error))?;
+        for (key, value) in values {
+            tx.execute(
+                "INSERT INTO settings(key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [key, value.as_str()],
+            )
+            .map_err(|error| self.sqlite(error))?;
+        }
+        tx.commit().map_err(|error| self.sqlite(error))
+    }
+
+    /// `key`'s value, a failed read logged and read as absent (the closed
+    /// default of every switch).
+    fn read(&self, key: &str) -> Option<String> {
+        self.get(key).unwrap_or_else(|error| {
+            tracing::warn!(target: "keeper::daemon", key, %error, "wire/state.db could not be read");
+            None
+        })
+    }
+
+    /// `daemon.mode` (KD/AD-1): `embedded` unless it says exactly `daemon`.
+    #[must_use]
+    pub fn daemon_mode(&self) -> DaemonMode {
+        self.read("daemon.mode")
+            .as_deref()
+            .map(str::trim)
+            .and_then(DaemonMode::parse)
+            .unwrap_or(DaemonMode::Embedded)
+    }
+
+    /// Whether the socket serves the catalogue: `wire.enabled` is `1`, or a
+    /// debug build's override is set (INV-6).
+    #[must_use]
+    pub fn switched_on(&self) -> bool {
+        let enabled = self
+            .read("wire.enabled")
+            .is_some_and(|value| value.trim() == "1");
+        enabled || keeper_wire::debug_override()
+    }
+
+    /// This call's policy under [`Listener::Daemon`] (MA/AD-5 step 1).
+    #[must_use]
+    pub fn policy(&self) -> WirePolicy {
+        parse_policy(
+            Listener::Daemon,
+            self.read("wire.domains").as_deref(),
+            self.read("wire.writes").as_deref(),
+            self.read("wire.surfaces").as_deref(),
+            self.read("wire.web").as_deref(),
+        )
+    }
+
+    /// The ticked notes vaults (`wire.vaults`), by id.
+    #[must_use]
+    pub fn ticked_vaults(&self) -> Vec<String> {
+        parse_vaults(self.read("wire.vaults").as_deref())
+    }
+
+    /// Whether the Web door is ticked (`wire.web`, KD/AD-6): exactly `on`.
+    #[must_use]
+    pub fn web(&self) -> bool {
+        self.read("wire.web").as_deref() == Some("on")
+    }
+}
+
+/// `daemon.mode` before anything is created (KD/AD-1): `None` when
+/// `wire/state.db` exists (the store holds it; open it to read it), else
+/// what `keeper.db` says, read-only, `embedded` when it says nothing. A
+/// refused `embedded` start so creates nothing and leaves the one-time
+/// migration for the first start in daemon mode.
+pub fn mode_before_state(lock: &DataLock) -> Result<Option<DaemonMode>, StateError> {
+    let data_dir = lock.data_dir();
+    if std::fs::symlink_metadata(data_dir.join(STATE_DB)).is_ok() {
+        return Ok(None);
+    }
+    let mode = read_keeper_db(data_dir, &["daemon.mode"])?
+        .into_iter()
+        .find_map(|(_, value)| DaemonMode::parse(value.trim()))
+        .unwrap_or(DaemonMode::Embedded);
+    Ok(Some(mode))
+}
+
+/// `keys`' values in `<data_dir>/keeper.db`'s `settings` table, opened
+/// read-only; nothing when the file does not exist or holds no such table.
+fn read_keeper_db(
+    data_dir: &Path,
+    keys: &[&'static str],
+) -> Result<Vec<(&'static str, String)>, StateError> {
+    let path = data_dir.join(KEEPER_DB);
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    store::opened(KEEPER_DB);
+    let sqlite = |error| StateError::Sqlite {
+        path: path.clone(),
+        error,
+    };
+    let conn = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(sqlite)?;
+    // Wait on the app's briefly-held write lock, as keeper-core's own
+    // read-only reader does.
+    conn.busy_timeout(BUSY_TIMEOUT).map_err(sqlite)?;
+    let table: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'settings'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sqlite)?;
+    if table.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut copied = Vec::new();
+    for &key in keys {
+        let value: Option<String> = conn
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(sqlite)?;
+        if let Some(value) = value {
+            copied.push((key, value));
+        }
+    }
+    Ok(copied)
+}

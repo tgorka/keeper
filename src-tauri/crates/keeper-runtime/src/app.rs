@@ -1,0 +1,178 @@
+//! The built-in `app` module: answers from the runtime's own state; and the
+//! slots every runtime-state module (`app`, `link`) reads that state through.
+
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
+
+use keeper_app_api::{
+    AppCapabilitiesVm, DomainsVm, HealthState, HealthVm, ModuleStatusVm, ModulesVm, NoInput,
+    OperationAvailabilityVm, VersionVm, CONTRIBUTIONS, MODULE, OPERATIONS, REQUIRES,
+};
+use keeper_runtime_api::{Bindings, ErrorCode, Manifest, Module, OpError};
+
+use crate::RuntimeInner;
+
+/// A runtime-state module's slot: the runtime that composes it fills it.
+pub(crate) type StateSlot = Arc<OnceLock<Weak<RuntimeInner>>>;
+
+/// The state slot of every live runtime-state module (`app`, `link`), by
+/// its address: the runtime that composes one fills its slot
+/// ([`attach_runtime_state`]).
+type Slots = Mutex<HashMap<usize, Weak<OnceLock<Weak<RuntimeInner>>>>>;
+
+static RUNTIME_SLOTS: LazyLock<Slots> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Make a runtime-state module over a fresh slot, registered by its address.
+pub(crate) fn runtime_state_module<M: Module + 'static>(
+    make: impl FnOnce(StateSlot) -> M,
+) -> Arc<dyn Module> {
+    let state: StateSlot = Arc::new(OnceLock::new());
+    let module = Arc::new(make(Arc::clone(&state)));
+    let key = Arc::as_ptr(&module) as usize;
+    if let Ok(mut map) = RUNTIME_SLOTS.lock() {
+        map.insert(key, Arc::downgrade(&state));
+    }
+    module
+}
+
+/// Forget `module`'s slot: its `Drop`.
+pub(crate) fn forget_runtime_state<M>(module: &M) {
+    let key = std::ptr::from_ref(module) as usize;
+    if let Ok(mut map) = RUNTIME_SLOTS.lock() {
+        map.remove(&key);
+    }
+}
+
+struct AppModule {
+    state: StateSlot,
+}
+
+impl Drop for AppModule {
+    fn drop(&mut self) {
+        forget_runtime_state(self);
+    }
+}
+
+/// Create the `app` module; its handlers read the built runtime's state.
+#[must_use]
+pub fn app_module() -> Arc<dyn Module> {
+    runtime_state_module(|state| AppModule { state })
+}
+
+/// Attach `inner` to `module` when it is a runtime-state module made by
+/// [`runtime_state_module`] (`app`, `link`).
+pub(crate) fn attach_runtime_state(module: &Arc<dyn Module>, inner: &Arc<RuntimeInner>) {
+    let key = Arc::as_ptr(module).cast::<()>() as usize;
+    let slot = RUNTIME_SLOTS
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&key).and_then(Weak::upgrade));
+    if let Some(slot) = slot {
+        let _ = slot.set(Arc::downgrade(inner));
+    }
+}
+
+pub(crate) fn runtime_state(slot: &StateSlot) -> Result<Arc<RuntimeInner>, OpError> {
+    slot.get().and_then(Weak::upgrade).ok_or_else(|| {
+        OpError::new(
+            ErrorCode::Internal,
+            "runtime_unavailable",
+            "runtime is not initialized",
+        )
+    })
+}
+
+impl Module for AppModule {
+    fn manifest(&self) -> Manifest {
+        Manifest {
+            id: MODULE,
+            // The hosts of the slots its contributions fill (`files`).
+            requires: REQUIRES,
+            operations: OPERATIONS,
+            // Today's interface, declared under `keeper-app-api`'s
+            // `catalogue` feature (DR-14); nothing without it.
+            contributions: &CONTRIBUTIONS,
+        }
+    }
+
+    fn bind(&self, bindings: &mut Bindings) {
+        let state = Arc::clone(&self.state);
+        bindings.read("app.version", move |_ctx, _: NoInput| {
+            let state = Arc::clone(&state);
+            async move {
+                let inner = runtime_state(&state)?;
+                Ok(VersionVm {
+                    version: inner.info.version.clone(),
+                    build: inner.info.build.clone(),
+                    snapshot_digest: inner.info.snapshot_digest.clone(),
+                })
+            }
+        });
+
+        let state = Arc::clone(&self.state);
+        bindings.read("app.modules", move |_ctx, _: NoInput| {
+            let state = Arc::clone(&state);
+            async move {
+                let inner = runtime_state(&state)?;
+                let modules = inner
+                    .modules()
+                    .into_iter()
+                    .map(|(id, state)| ModuleStatusVm { id, state })
+                    .collect();
+                Ok(ModulesVm { modules })
+            }
+        });
+
+        let state = Arc::clone(&self.state);
+        bindings.read("app.health", move |ctx, _: NoInput| {
+            let state = Arc::clone(&state);
+            let is_local = ctx.caller().is_local();
+            async move {
+                let _inner = runtime_state(&state)?;
+                Ok(HealthVm {
+                    state: HealthState::Serving,
+                    sentence: is_local.then(|| "keeper is serving".to_string()),
+                })
+            }
+        });
+
+        let state = Arc::clone(&self.state);
+        bindings.read("app.capabilities", move |_ctx, _: NoInput| {
+            let state = Arc::clone(&state);
+            async move {
+                let inner = runtime_state(&state)?;
+                let operations = inner
+                    .operations
+                    .values()
+                    .map(|entry| {
+                        let reason = entry.module.unavailable(entry.spec.id);
+                        OperationAvailabilityVm {
+                            id: entry.spec.id.to_string(),
+                            available: reason.is_none(),
+                            reason,
+                        }
+                    })
+                    .collect();
+                Ok(AppCapabilitiesVm {
+                    platform: std::env::consts::OS.to_string(),
+                    operations,
+                })
+            }
+        });
+
+        let state = Arc::clone(&self.state);
+        bindings.read("app.domains", move |ctx, _: NoInput| {
+            let state = Arc::clone(&state);
+            let is_local = ctx.caller().is_local();
+            async move {
+                let inner = runtime_state(&state)?;
+                let domains = if is_local {
+                    inner.info.domains.clone()
+                } else {
+                    Vec::new()
+                };
+                Ok(DomainsVm { domains })
+            }
+        });
+    }
+}

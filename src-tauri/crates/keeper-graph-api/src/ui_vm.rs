@@ -1,0 +1,500 @@
+//! keeper's own Graph view, node panel and structure view (the graph of a
+//! domain this device holds, read from its local replica): the view models
+//! the webview renders and the edits it asks for. Every decision and every
+//! sentence is `keeper-graph`'s (`ui`); these are data only.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::{GraphRiverPriority, GraphStoneMode};
+
+/// A node as another view names it: in a connection, a search result, the
+/// structure view or a collection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphNodeRefVm {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    /// `active` or `archived`.
+    pub lifecycle: String,
+    /// Created by an edit of this device that has not reached the server
+    /// yet: shown as waiting, never as accepted graph data.
+    pub pending: bool,
+}
+
+/// How a property's value is shown and edited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum GraphValueKind {
+    Text,
+    Number,
+    Boolean,
+    /// A list, an object, a typed reference or null: shown, removable, not
+    /// edited here.
+    Structured,
+}
+
+/// One property of a node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphPropertyVm {
+    pub key: String,
+    /// The value as the panel shows it (text as is, anything else as JSON).
+    pub display: String,
+    pub value_kind: GraphValueKind,
+    /// Whether a person may change its value here.
+    pub editable: bool,
+    /// Whether a person may remove it here.
+    pub removable: bool,
+    /// Why not, when it is neither.
+    pub reason: Option<String>,
+    /// `setting` or `removing` while an edit of this device waits to sync.
+    pub pending: Option<String>,
+}
+
+/// One tag of a node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphTagVm {
+    /// The canonical text.
+    pub text: String,
+    pub label: Option<String>,
+    /// `adding` or `removing` while an edit of this device waits to sync.
+    pub pending: Option<String>,
+}
+
+/// One connection of a node: an edge, seen from the node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphConnectionVm {
+    pub edge_id: String,
+    pub relation: String,
+    /// `out` (this node → other) or `in` (other → this node).
+    pub direction: String,
+    pub other: GraphNodeRefVm,
+    /// `active` or `archived`.
+    pub lifecycle: String,
+    /// `adding`, `archiving` or `restoring` while an edit of this device
+    /// waits to sync.
+    pub pending: Option<String>,
+}
+
+/// A file or folder of a drive that this node stands for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphFileVm {
+    pub entry_id: String,
+    /// Where it is (`<drive>/<path>`), or why that is not known here.
+    pub place: String,
+    /// The drive's name, when the entry is known here.
+    pub drive: Option<String>,
+    /// Its drive-relative path, when the entry is known here.
+    pub path: Option<String>,
+    /// The drive-relative folder holding it (`""` at the drive's top), the
+    /// folder Files opens to show it, when the entry is known here.
+    pub folder: Option<String>,
+}
+
+/// One edit of this device, kept in the domain's graph queue until the
+/// server resolves it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphIntentVm {
+    pub request_id: String,
+    /// What the edit does, when this device still knows (an edit resolved
+    /// before keeper restarted keeps only its outcome).
+    pub summary: Option<String>,
+    /// The queue's state name (`queued`, `submitting`, `accepted`, …).
+    pub state: String,
+    /// Whether the server resolved it (or it ended on this device).
+    pub resolved: bool,
+    /// `waiting`, `saved`, `proposed`, `conflict` or `refused`.
+    pub tone: String,
+    /// What became of it, in a sentence.
+    pub sentence: String,
+    /// The nodes it names.
+    pub nodes: Vec<String>,
+}
+
+/// A node as the node panel shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphNodeVm {
+    pub domain: String,
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub description: Option<String>,
+    /// The title is a model's (`okf.describe`), by the contract's one rule.
+    pub title_generated: bool,
+    pub description_generated: bool,
+    /// `active` or `archived`.
+    pub lifecycle: String,
+    /// The node this one was merged into: read-only, the survivor is named.
+    pub merged_into: Option<GraphNodeRefVm>,
+    /// The accepted revision (`null` for a node only an edit waiting to
+    /// sync creates).
+    pub revision: Option<String>,
+    /// Created by an edit of this device that waits to sync.
+    pub pending: bool,
+    pub properties: Vec<GraphPropertyVm>,
+    pub tags: Vec<GraphTagVm>,
+    pub connections: Vec<GraphConnectionVm>,
+    /// When the node has more connections than are listed: how many, worded.
+    pub connections_sentence: Option<String>,
+    pub files: Vec<GraphFileVm>,
+    /// This device's edits of it that wait to sync, or resolved and not
+    /// yet dismissed.
+    pub intents: Vec<GraphIntentVm>,
+    /// Whether a person may edit it here.
+    pub editable: bool,
+    /// Why not, when not.
+    pub read_only_reason: Option<String>,
+}
+
+/// What the panel shows for an id or an entry: the node, or the sentence
+/// of why there is none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphNodeAnswerVm {
+    pub domain: String,
+    pub node: Option<GraphNodeVm>,
+    /// When there is no node: why (not in the graph, the graph not here
+    /// yet, the domain not held, …).
+    pub sentence: Option<String>,
+    /// For an entry without a node: the entry, which a node can be made for.
+    pub create_for_entry: Option<String>,
+    /// The title a node made for the entry takes (the file's name).
+    pub create_title: Option<String>,
+    /// For an entry whose node is archived: that node, to restore.
+    pub archived_node: Option<GraphNodeRefVm>,
+    /// Why this device's edits of the domain cannot be read now (the
+    /// domain's graph locked, the queue unreadable): none is shown as
+    /// waiting and none can be made until then.
+    pub queue_sentence: Option<String>,
+}
+
+/// One edge of the structure view.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphStructureEdgeVm {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    pub relation: String,
+    pub pending: bool,
+}
+
+/// A node of the structure view, with its distance from the focus.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphStructureNodeVm {
+    pub node: GraphNodeRefVm,
+    pub depth: u32,
+}
+
+/// The neighbourhood around a focused node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphNeighbourhoodVm {
+    pub domain: String,
+    pub focus: String,
+    pub depth: u32,
+    pub nodes: Vec<GraphStructureNodeVm>,
+    pub edges: Vec<GraphStructureEdgeVm>,
+    /// More nodes are near than the limit shows.
+    pub truncated: bool,
+    /// Why it is empty or cut, when it is.
+    pub sentence: Option<String>,
+    /// The kinds shown, for the legend, in first-seen order.
+    pub kinds: Vec<String>,
+}
+
+/// A member of a collection, or a top-level collection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphCollectionItemVm {
+    pub node: GraphNodeRefVm,
+    /// How many members it contains (0 for a leaf).
+    pub members: u32,
+}
+
+/// One level of the `contains` hierarchy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphCollectionsVm {
+    pub domain: String,
+    pub parent: Option<GraphNodeRefVm>,
+    pub items: Vec<GraphCollectionItemVm>,
+    pub truncated: bool,
+    pub sentence: Option<String>,
+}
+
+/// A tag offered while typing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphTagSuggestionVm {
+    pub text: String,
+    pub label: Option<String>,
+    pub uses: u32,
+}
+
+/// What a field asks suggestions for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum GraphSuggestField {
+    Nodes,
+    Tags,
+    Relations,
+    PropertyKeys,
+}
+
+/// What a field offers while a person types.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphSuggestionsVm {
+    pub nodes: Vec<GraphNodeRefVm>,
+    pub tags: Vec<GraphTagSuggestionVm>,
+    pub relations: Vec<String>,
+    pub property_keys: Vec<String>,
+    /// What the typed text becomes (a tag's canonical text), or why it
+    /// cannot be used (`None` while nothing is typed).
+    pub preview: Option<String>,
+    /// Whether the typed text may be used as it is: a new tag, relation,
+    /// key or node title ("Create …").
+    pub can_create: bool,
+}
+
+/// Where a connection's other end is: an existing node or one the same
+/// edit creates.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[ts(export)]
+pub enum GraphTargetVm {
+    Existing { id: String },
+    New { title: String, node_kind: String },
+}
+
+/// A value typed into the properties editor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+#[ts(export)]
+pub enum GraphValueInput {
+    Text(String),
+    /// As typed; Rust reads the number.
+    Number(String),
+    Boolean(bool),
+}
+
+/// One edit a person asks for. Every precondition (revisions) is read by
+/// Rust from the replica; the webview never sends one. `graph.edit` takes
+/// it as its input's `edit` (RJ/AD-3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[ts(export)]
+pub enum GraphEditVm {
+    SetTitle {
+        node_id: String,
+        title: String,
+    },
+    SetDescription {
+        node_id: String,
+        description: Option<String>,
+    },
+    SetProperty {
+        node_id: String,
+        key: String,
+        value: GraphValueInput,
+    },
+    RemoveProperty {
+        node_id: String,
+        key: String,
+    },
+    AddTag {
+        node_id: String,
+        tag: String,
+    },
+    RemoveTag {
+        node_id: String,
+        tag: String,
+    },
+    Connect {
+        node_id: String,
+        relation: String,
+        outgoing: bool,
+        target: GraphTargetVm,
+    },
+    ArchiveConnection {
+        edge_id: String,
+    },
+    RestoreConnection {
+        edge_id: String,
+    },
+    CreateNode {
+        title: String,
+        node_kind: String,
+    },
+    ArchiveNode {
+        node_id: String,
+    },
+    RestoreNode {
+        node_id: String,
+    },
+    /// A node for a file or folder entry that has none: a file's
+    /// `Resource`, a folder's `Collection` (by the manifest's kind).
+    CreateEntryNode {
+        entry_id: String,
+        title: String,
+    },
+    /// A node's priority (RJ/AD-4): its `okf:importance` written as 80, 50
+    /// or 20.
+    SetPriority {
+        node_id: String,
+        priority: GraphRiverPriority,
+    },
+    /// A collection's view (RJ/AD-5): the fields given merged into its
+    /// `okf:extra.keeper.view`, every other key of `okf:extra` left as it is.
+    SetView {
+        node_id: String,
+        #[serde(default)]
+        #[ts(optional)]
+        mode: Option<GraphStoneMode>,
+        /// 1 to `graphRiverMaxRows`.
+        #[serde(default)]
+        #[ts(optional)]
+        rows: Option<u32>,
+        /// `order`, `title`, `date` or a property key.
+        #[serde(default)]
+        #[ts(optional)]
+        sort: Option<String>,
+    },
+}
+
+impl GraphEditVm {
+    /// `edit` decoded strictly: an edit whose members, or its target's or
+    /// value's, are not exactly some of its kind's is refused (serde's
+    /// `deny_unknown_fields`, which ts-rs cannot read on an enum). The
+    /// error names what is wrong.
+    ///
+    /// # Errors
+    ///
+    /// Why `edit` is not an edit.
+    pub fn strict(edit: &serde_json::Value) -> Result<Self, String> {
+        let decoded: Self = serde_json::from_value(edit.clone()).map_err(|e| e.to_string())?;
+        let again = serde_json::to_value(&decoded).map_err(|e| e.to_string())?;
+        match unknown_member(edit, &again, "") {
+            Some(at) => Err(format!("unknown field `{at}`")),
+            None => Ok(decoded),
+        }
+    }
+}
+
+/// The first member of `given` (an object, at any depth) that `known`, the
+/// same value decoded and written again, does not have.
+fn unknown_member(
+    given: &serde_json::Value,
+    known: &serde_json::Value,
+    at: &str,
+) -> Option<String> {
+    let (serde_json::Value::Object(given), serde_json::Value::Object(known)) = (given, known)
+    else {
+        return None;
+    };
+    given.iter().find_map(|(key, value)| {
+        let path = if at.is_empty() {
+            key.clone()
+        } else {
+            format!("{at}.{key}")
+        };
+        match known.get(key) {
+            None => Some(path),
+            Some(again) => unknown_member(value, again, &path),
+        }
+    })
+}
+
+/// What an edit came to at once: kept to sync (with its request id), or
+/// refused before anything was kept.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphEditResultVm {
+    pub kept: bool,
+    pub request_id: Option<String>,
+    pub sentence: String,
+    /// The node the edit created, when it made one.
+    pub created_node: Option<String>,
+}
+
+/// A domain's edits waiting to sync, and the ones resolved and not yet
+/// dismissed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphPendingVm {
+    pub domain: String,
+    /// How many edits wait to reach the server.
+    pub waiting: u32,
+    /// The count worded ("2 edits waiting to sync"), `None` at zero.
+    pub caption: Option<String>,
+    pub intents: Vec<GraphIntentVm>,
+    /// Why the queue cannot be read now (the domain's graph is locked).
+    pub sentence: Option<String>,
+}
+
+/// A domain's graph edits as the Sync pane's domain row says them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphSyncLineVm {
+    /// How many graph edits wait to reach the server.
+    pub waiting: u32,
+    /// The count worded for Sync ("2 graph edits waiting to sync"), `None`
+    /// at zero.
+    pub caption: Option<String>,
+    /// Why the domain's graph queue cannot be read (it is locked).
+    pub locked: Option<String>,
+}
+
+/// A domain the Graph view can show.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphDomainVm {
+    pub domain: String,
+    /// Whether its graph rows are on this device.
+    pub ready: bool,
+    pub nodes: u32,
+    /// The replica's link, worded.
+    pub link: String,
+    pub sentence: Option<String>,
+}
+
+/// The domains this device holds, for the Graph view's picker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct GraphDomainsVm {
+    pub domains: Vec<GraphDomainVm>,
+    /// Why there is none, when there is none.
+    pub sentence: Option<String>,
+}

@@ -1,0 +1,210 @@
+# keeper on Linux (x86_64; nixarchy / Omarchy on NixOS, Hyprland)
+
+keeper builds for `x86_64-unknown-linux-gnu` from the same project as the Mac
+app. This page is how to build it, how to install it with Nix (the one Linux
+package keeper ships), and what is different there. The per-feature list of
+differences lives in `docs/constraints-and-limitations.md` § Linux desktop.
+
+## Install on NixOS (nixarchy)
+
+keeper's repository is a flake. In the NixOS flake that builds the machine:
+
+```nix
+{
+  inputs.keeper = {
+    url = "github:tgorka/keeper";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
+
+  outputs = { nixpkgs, keeper, ... }: {
+    nixosConfigurations.<host> = nixpkgs.lib.nixosSystem {
+      modules = [
+        keeper.nixosModules.default
+        { programs.keeper.enable = true; }
+      ];
+    };
+  };
+}
+```
+
+then `nh os switch` (or `sudo nixos-rebuild switch --flake .#<host>`).
+`programs.keeper.enable` installs the package, registers `keeper://` links
+through its desktop entry, and keeps gnome-keyring on as the Secret Service
+(`programs.keeper.secretService`, default `true`; nixarchy enables
+gnome-keyring itself, so this changes nothing there).
+
+**Start at login:** `programs.keeper.autostart = true;` (default `false`)
+installs `/etc/xdg/autostart/dev.tgorka.keeper.desktop`, which runs the
+package's wrapped `bin/keeper` and stays valid across updates and garbage
+collection. A Nix install has no "Launch at login" switch in Settings (it says
+so there): the switch would write the unwrapped binary of one store
+generation, which starts without the wrapper's environment (TLS, media,
+schemas) and disappears at the next garbage collection. If your session does
+not run XDG autostart entries (Hyprland started without a session manager
+such as uwsm), put `exec-once = keeper` in the Hyprland config instead.
+
+Without the module: `environment.systemPackages = [ keeper.packages.x86_64-linux.default ];`
+(or `home.packages` under home-manager), or the overlay
+`nixpkgs.overlays = [ keeper.overlays.default ];` and `pkgs.keeper`.
+
+**Updating** is Nix's: `nix flake update keeper`, then rebuild. The store is
+read-only, so keeper's in-app updater is off in a Nix install; Settings ›
+About says so and *Check for updates* tells you when a newer release is out.
+
+**Former git drives** whose repository config still names keeper's executable
+as their Git LFS filter (`filter.lfs.clean`/`smudge`): git folder sync has
+ended (121.4), keeper refuses the filter invocation (exit 1) and git passes
+the content through. Run `git lfs install` in such a repository to restore
+standard git-lfs handling.
+
+### Before the first Linux release is published
+
+`nix/release.json` pins the published tarball. Until a release has carried a
+Linux tarball its `hash` is `null` and building `.#keeper` refuses with a
+sentence that points here (evaluation still succeeds, so `nix flake check`
+and `nix flake show` pass). Build a tarball from a checkout and install that
+instead:
+
+```sh
+scripts/build-linux.sh                         # → dist-linux/keeper-<v>-x86_64-linux.tar.gz
+KEEPER_TARBALL=$PWD/dist-linux/keeper-<v>-x86_64-linux.tar.gz \
+  nix build --impure .#keeper-local            # → ./result/bin/keeper
+nix profile install --impure .#keeper-local    # or install it into your profile
+```
+
+## Build
+
+`scripts/build-linux.sh [out-dir]` on an x86_64 Linux host with Rust (the
+version `rust-toolchain.toml` names), bun, and the development files of
+WebKitGTK 4.1, GTK 3, libsoup 3 and D-Bus (Debian/Ubuntu:
+`libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev pkg-config`).
+It builds keeper-cli, the frontend and the app (`tauri build --no-bundle`), and
+packs a deterministic tarball (`bin/keeper`, `bin/keeper-cli`, the desktop
+entry, icons, NOTICE/LICENSE and `build-sha.txt`) with its `.sha256` and the
+SRI hash Nix pins. `CARGO_BUILD_JOBS=2` keeps it inside a small machine.
+
+`scripts/smoke-linux.sh <keeper>` starts a build on a virtual display with a
+fresh home and its own session bus and fails on an early exit or a panic.
+
+The Nix package (`nix/package.nix`) is a binary package over that tarball:
+`autoPatchelfHook` points the executables at nixpkgs' GTK/WebKitGTK/libsoup,
+`wrapGAppsHook3` supplies GIO modules (TLS through glib-networking), GStreamer
+plugins (base, good, bad, ugly and libav, so the `.mp4`/`.m4a` recordings a Mac
+syncs play in the app) and schemas, and the tray's dlopened
+`libayatana-appindicator` is put on the RPATH. A tarball run outside Nix plays
+only what the distribution's GStreamer plugins decode. A source build inside
+Nix is not offered: the frontend's bun
+dependencies would need a fixed-output derivation of `node_modules` that
+changes with every lockfile bump, and the Rust build pulls a vendored Swift
+bridge path that only matters on macOS — the cost buys nothing the tarball's
+reproducible inputs (commit, `bun.lock`, `Cargo.lock`, toolchain) do not.
+
+## Releasing
+
+The release workflow's `linux-app` job builds the tarball on the tag and
+attaches it with its `.sha256` to the hand-made draft, like keeper-cli. A tag
+cannot carry its own artifact's hash, so after the upload:
+
+```sh
+scripts/pin-linux-release.sh v<version>        # writes nix/release.json
+git commit -m "pin the v<version> linux tarball" nix/release.json
+```
+
+## What is different on Linux
+
+- **Shortcuts use Alt where the Mac uses ⌘** (owner ruling, 2026-12-14):
+  `Alt+K` palette, `Alt+1`…`Alt+8` views, `Alt+Shift+F` search, `Alt+?` the
+  cheat sheet. A Mac chord with ⌘⌥ becomes `Ctrl+Alt+…` (`Ctrl+Alt+N` new
+  note), because ⌥ *is* Alt and `Alt+N` is already New Chat. Super is never
+  bound (Hyprland owns it); AltGr never fires a shortcut, so Polish letters
+  type. Text editing keeps Linux's Ctrl conventions (Ctrl+C/V/X/Z/A,
+  Ctrl+arrows, Ctrl+S in the editors, Ctrl-click to add to a selection). The
+  modifier is decided once: Rust's `PlatformVm.desktop.chord`, read by
+  `src/lib/chord.ts`; every label comes from Rust (`chord_label`).
+- **No menu bar.** Every menu item is in the palette (`Alt+K`) and the cheat
+  sheet (`Alt+?`).
+- **Window.** Under a tiling compositor (Hyprland, sway, niri, river) keeper
+  draws no title bar; elsewhere the window keeps its normal decorations. The
+  minimum width stays 960 px — the layout's floor — so on a 1920-wide screen a
+  half-screen tile with gaps is a few pixels short and Hyprland clips the
+  window's right edge; give keeper a wider tile or float it.
+- **Closing the window** hides keeper while its tray icon is on (Quit is in
+  the tray menu) and quits it when the tray icon is off. Launching keeper
+  again (from the launcher or a key you bind to `keeper`) brings the running
+  window forward; `keeper://` links reach the running keeper the same way.
+- **Global shortcuts** work on X11 only. Under Wayland keeper registers none
+  and Settings › Shortcuts says why; bind a key that runs `keeper` in your
+  Hyprland config instead (a second launch brings the window forward).
+- **Secrets** live in the Secret Service (gnome-keyring, KWallet) and survive
+  a reboot; where none answers, in the kernel session keyring, which forgets
+  them at logout. A secret an older build left in the session keyring is moved
+  to the Secret Service on first use. A Secret Service that answers but will
+  not store a secret (a locked login keyring whose unlock prompt is dismissed
+  or left unanswered for 60 seconds) does not fail the sign-in: the secret is
+  kept in the session keyring, with a warning in the log, and moved to the
+  Secret Service the next time keeper reads it there. A desktop whose Secret
+  Service has no login keyring yet is asked to create one — when keeper first
+  stores a secret, or when it first reads one an older build left in the
+  session keyring and moves it over; if you dismiss that dialog, the next
+  such read asks again. If you leave an unlock prompt alone, keeper gives up
+  on it after 60 seconds but the dialog stays on screen until you answer or
+  close it.
+- **Encryption at rest.** `keeper.db` and `archive.db` rely on your disk
+  encryption (LUKS), if you set one up; first run and Settings say so. The
+  optional passphrase for the Matrix stores, and a recovery key you save, go
+  only to the Secret Service, never to the session keyring: if the Secret
+  Service will not take one (a locked keyring you do not unlock), adding the
+  account or saving the key fails and says so. On a desktop without a Secret
+  Service keeper does not offer either, because the session keyring would
+  forget them at logout (and the encrypted stores with the passphrase); copy
+  the recovery key somewhere safe instead.
+- **Reveal** is "Show in file manager": the freedesktop `FileManager1`
+  `ShowItems` call (Nautilus, Dolphin…), falling back to the OpenURI portal on
+  the folder. Open uses the default app through xdg-open / the portal.
+- **No screen recording, no transcription, no graph worker** (macOS-only
+  engines; the graph worker runs only inside keeper-hq's agent image).
+- **Updater**: none on Linux. The Linux release carries no updater artifacts,
+  so neither a Nix install nor the tarball downloads updates itself; Settings ›
+  About says how that copy is updated, and *Check for updates* tells you when
+  a newer release is out.
+- **One keeper per session** needs a session bus. Where the session-bus
+  address cannot be read (for example `DBUS_SESSION_BUS_ADDRESS=disabled:` in
+  a container) keeper starts without that check and logs a warning. A second
+  keeper started that way finds the data directory's lock
+  (`~/.local/share/dev.tgorka.keeper/keeper.lock`, or
+  `$XDG_DATA_HOME/dev.tgorka.keeper/keeper.lock` when `XDG_DATA_HOME` is
+  absolute) held: it runs with its local socket off and agent panels closed,
+  logs a warning naming the holder, and Settings › Agents › Local socket
+  names it too and changes nothing there.
+- **Local socket and MCP.** keeper serves the same local API as on a Mac
+  (`docs/local-api.md`), at `~/.local/share/dev.tgorka.keeper/wire/wire.sock`
+  (`$XDG_DATA_HOME/dev.tgorka.keeper/wire/wire.sock` when `XDG_DATA_HOME` is
+  absolute): a Unix socket in a `0700` directory, mode `0600`, checked against
+  the caller's uid; never a TCP or UDP port. It is off until you switch it on
+  in Settings › Agents › Local socket; "Let agents on this computer draw panels
+  in keeper" lets agents draw panels there. `keeper-cli` ships beside `keeper`
+  (`bin/keeper-cli` in the tarball, on `PATH` with the Nix package), so an
+  agent reaches keeper with
+  `claude mcp add --transport stdio keeper -- keeper-cli mcp` (any other MCP
+  client: `{"command": "keeper-cli", "args": ["mcp"]}`), run as you with your
+  `HOME` and `XDG_DATA_HOME`.
+- **A file another device deleted or a release frees** leaves this disk only
+  when keeper can see that no program has it open: it reads every process's
+  `/proc/<pid>/fd`. A process of yours whose descriptors the kernel will not
+  show keeper (one running with a capability keeper lacks, or under another
+  primary group) makes keeper answer "cannot tell", and the file stays, listed
+  in Sync under its drive with "keeper cannot tell on this system whether
+  another program has it open" — nothing is lost, but deletes from other
+  devices are not applied while it runs. On NixOS this is likely
+  `gnome-keyring-daemon`, which the `services.gnome.gnome-keyring` module starts
+  through a capability wrapper (`cap_ipc_lock`); check with
+  `grep -E 'Name|CapEff' /proc/$(pgrep -f gnome-keyring-daemon)/status`. If its
+  `CapEff` is not all zeros and Sync lists such files, use gnome-keyring built
+  with `useWrappedDaemon = false` (an overlay:
+  `gnome-keyring = prev.gnome-keyring.override { useWrappedDaemon = false; }`),
+  at the cost of its secrets not being locked in memory. keeper does not skip
+  such processes itself: telling a daemon from an editor with an extra
+  capability is not something it can do safely.
+- **Light and dark** follow the desktop through the portal's Settings
+  interface, which `xdg-desktop-portal-gtk` provides (the Hyprland portal alone
+  does not).

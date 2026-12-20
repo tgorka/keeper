@@ -1,0 +1,520 @@
+[workspace]
+resolver = "2"
+members = ["crates/keeper-core", "crates/keeper-paths", "crates/keeper-logfile", "crates/keeper-folder", "crates/keeper", "crates/keeper-ported", "crates/keeper-llm", "crates/keeper-agent", "crates/keeper-nse", "crates/keeper-graph-protocol", "crates/keeper-graph-query", "crates/keeper-cli", "crates/keeper-ports", "crates/keeper-replica", "crates/keeper-testkit", "crates/keeper-graph", "crates/keeper-accounts-api", "crates/keeper-settings-api", "crates/keeper-settings", "crates/keeper-files-api", "crates/keeper-accounts", "crates/keeper-files", "crates/keeper-runtime-api", "crates/keeper-app-api", "crates/keeper-graph-api", "crates/keeper-runtime", "crates/keeper-wire-api", "crates/keeper-wire", "crates/keeper-jobs-api", "crates/keeper-jobs", "crates/keeper-sessions-api", "crates/keeper-notes-api", "crates/keeper-core-adapter", "crates/keeper-a2ui-api", "crates/keeper-a2ui", "crates/keeper-daemon", "crates/keeper-link-api", "crates/keeper-daemon-api", "crates/keeperd", "crates/keeper-web-host"]
+
+[workspace.package]
+version = "0.13.1"
+authors = ["Tomasz Gorka"]
+license = "Apache-2.0"
+repository = "https://github.com/tgorka/keeper"
+edition = "2021"
+
+# Shared lints — single source of truth; each crate opts in with `[lints] workspace = true`.
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+
+[workspace.dependencies]
+blake3 = "1.8.5"
+# A note's unified diff in the shell (121.4: replaces gix's blob diff, which
+# left with `keeper-sync`). Apache-2.0.
+similar = "3.2.1"
+# Tauri shell. The `tray-icon` feature backs the opt-in menu-bar presence (Story 10.3,
+# FR-53); the dock-badge port uses the in-core `set_badge_count` API (no extra feature).
+# The feature is desktop-only and is added by the `keeper` crate through a
+# target-gated dependency entry (Story 12.2) — Cargo target tables only understand
+# real target cfgs, so the base workspace dep stays featureless-of-tray here.
+tauri = { version = "2" }
+# 2.7 at least: earlier tauri-build finds the target dir as OUT_DIR's third
+# parent, which under cargo 1.100's build-dir layout (`build/<pkg>/<hash>/out`)
+# is `target/<profile>/build`, so an externalBin named like a workspace package
+# (`keeper-cli`) lands on that package's build-script directory and the copy
+# fails (EPERM on macOS). 2.7 walks up to `build` and takes its parent.
+tauri-build = { version = "2.7", features = [] }
+tauri-plugin-opener = "2"
+tauri-plugin-deep-link = "2"
+tauri-plugin-dialog = "2"
+# OS-level global summon/hide hotkey (Story 9.4, FR-50). Desktop-only platform port;
+# registration/unregistration happen only in Rust. MIT/Apache — passes `cargo deny check`.
+tauri-plugin-global-shortcut = "2"
+# Native OS notifications from the sync loop (Story 10.1, FR-51). The desktop
+# `Platform::notify` port posts through this; content originates only from the local
+# decrypting loop, never a push gateway. MIT/Apache — passes `cargo deny check`.
+tauri-plugin-notification = "2"
+# Opt-in launch-at-login via a macOS LaunchAgent (Story 10.3, FR-53, AD-25). The plugin
+# owns the enabled state authoritatively; off by default. Apache/MIT — passes `cargo deny`.
+tauri-plugin-autostart = "2"
+# Signed auto-updates (Story 11.2, NFR-12). The updater checks the GitHub-releases
+# `latest.json` endpoint and verifies each artifact against the committed minisign public
+# key before installing; `tauri-plugin-process` supplies `relaunch()` after an update.
+# Both are MIT/Apache — pass `cargo deny check`.
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
+# One keeper per Linux session (Lane L): a second launch or a `keeper://` link
+# (a new process's argument on Linux) reaches the running app. MIT/Apache.
+# Without its `deep-link` feature: keeper's callback keeps the raw argument
+# (`link_ipc::keep_raw`, story D1.3) and only then hands the arguments to the
+# deep-link plugin, which the feature would do before the callback runs.
+tauri-plugin-single-instance = { version = "2" }
+# The session-bus address parser the single-instance plugin `unwrap()`s at
+# setup: keeper asks it first and skips the plugin where it would panic. The
+# version the plugin already resolves (5.x, MIT); only the edge is new.
+zbus = "5.9"
+# RFC 8785 JSON canonicalization for the knowledge graph's digests
+# (`keeper-graph-protocol`): request, event-delta and vector digests are
+# SHA-256 over these bytes, and keeper-hq's server computes the same bytes in
+# TypeScript against `syncular/knowledge-graph.vectors.json`. Safe Rust over
+# serde_json and ryu-js. MIT OR Apache-2.0 — passes `cargo deny check`.
+serde_jcs = "=0.2.0"
+# Serialization + IPC bindings
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ts-rs = "12"
+# The module catalogue's schemas (story 123.2): JSON Schema 2020-12. MIT.
+schemars = "1"
+# The dispatcher names the field an input fails on (story 123.2). MIT OR Apache-2.0.
+serde_path_to_error = "0.1"
+# The catalogue contract's stream type, without an executor (story 123.2).
+futures-core = "0.3"
+# Async runtime + observability
+# `fs` was added for the folder-sync phase: the LFS transfer path streams
+# multi-GB objects off disk inside an async body, and `std::fs` there would
+# block the reactor for every chunk (AD-46, NFR-23).
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+thiserror = "2"
+# Matrix core (homed in keeper-core; unused in 1.1 but owned here per AD-6)
+matrix-sdk = { version = "0.19", features = ["e2e-encryption", "qrcode", "sqlite", "sso-login"] }
+matrix-sdk-ui = "0.19"
+# A person's encrypted file decrypted from a bounded download (story 101.2,
+# R444): the SDK's own `AttachmentDecryptor`, with its SHA-256 integrity check,
+# which `matrix-sdk` does not re-export. Already in the tree through it.
+matrix-sdk-crypto = { version = "0.19", default-features = false }
+# QR-code rendering for device-verification *display* (Story 3.2). The matrix-sdk
+# `qrcode` feature (above) pulls this same crate for `QrVerification::to_qr_code`;
+# depended on directly for the `svg` renderer. `default-features = false` drops
+# the `image`/`pic` renderers so no image codecs are linked. MIT/Apache — passes
+# `cargo deny check`.
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+# Async stream adapters for the room-list producer (already in the tree via matrix-sdk).
+futures-util = "0.3"
+# URL parsing for the OIDC callback registry + redirect metadata (already in the tree via matrix-sdk).
+url = "2"
+# Percent-decoding `keeper-media://` URL path segments (Story 3.6). Already in the
+# tree via url/matrix-sdk — a direct dep adds no new crate; permissive (MIT/Apache).
+percent-encoding = "2"
+# MIME type parsing/matching (Story 3.7, media send). Already in the tree via
+# matrix-sdk; a direct dep adds no new crate. MIT/Apache — passes `cargo deny check`.
+mime = "0.3"
+# Guessing a MIME type from a file path/extension for the media send path (Story
+# 3.7). Returns a `mime::Mime`; `application/octet-stream` fallback. MIT — passes
+# `cargo deny check`.
+mime_guess = "2"
+# HTTP client for the Beeper unofficial email-code login flow (Story 2.3, AD-17).
+# rustls-only to match matrix-sdk's TLS backend — no second TLS stack (no native-tls/OpenSSL).
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+# `Retry-After` as an HTTP date, parsed and printed (keeper-llm, R58-01). Already
+# in the tree via hyper, so a direct dep adds no new crate. MIT/Apache.
+httpdate = "1"
+# keeper's own OIDC client for the organisation account (Epic 82, AD-310):
+# discovery, PKCE S256, ID-token verification, refresh, revocation and the
+# logout URL. `default-features = false` is load-bearing — the defaults pull
+# oauth2's reqwest 0.12 client and a second reqwest (and webpki-roots) into
+# the tree. The HTTP side is `oauth2-reqwest`, the maintainer's reqwest 0.13
+# adapter, already in the lock via matrix-sdk 0.19; it is pinned exactly
+# because it is an alpha. Both MIT. `rsa` (verification only here) carries
+# RUSTSEC-2023-0071, which concerns private-key operations keeper never does.
+openidconnect = { version = "4.0.1", default-features = false }
+oauth2-reqwest = "=0.1.0-alpha.3"
+# Platform ports
+dirs = "6"
+# Destination free-space probe for the recording validate-on-Start pre-flight
+# (Story 19.5). Shell-only — keeper-core holds the pure `evaluate_destination`
+# decision and no filesystem-probe dependency (AD-33). The default `sync`
+# feature is exactly the blocking `fs4::available_space` statvfs probe; no
+# async runtime integration is pulled in. Apache-2.0/MIT — passes `cargo deny check`.
+fs4 = { version = "0.13", default-features = false, features = ["sync"] }
+# Local-time-stamped recording filenames (Story 16.6, FR-71) — clock-only, no
+# default features (no oldtime/wasm baggage). MIT/Apache — passes `cargo deny check`.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Keychain (macOS Keychain via the OS-native backend) — shell-only, the only genuinely new crate.
+keyring = { version = "3", features = ["apple-native"] }
+# The freedesktop Secret Service for keeper's Linux secrets (Lane L,
+# `crates/keeper/src/linux_secrets.rs`), used directly rather than through
+# keyring so an unlock prompt is bounded (keyring's calls wait up to a year).
+# 4.1.0 was already in the lock through keyring; no crypto feature (the plain
+# session libsecret also uses on the local bus). MIT/Apache.
+dbus-secret-service = "4.1"
+# iOS keychain fallback (Story 12.3, AD-29). Catalog entry only — 3.7.0 is already
+# resolved in the lock via keyring, so no new crate version is pulled; the only Cargo.lock
+# change is the dependency edge recorded on the `keeper` crate, and the desktop dep tree /
+# build stay byte-identical. Consumed by the `keeper` crate under an iOS-only target table
+# to pin `AfterFirstUnlockThisDeviceOnly`. MIT/Apache — passes the cargo-deny license firewall.
+security-framework = "3"
+# iOS backup exclusion (Story 14.7, FR-65, AD-29) and the macOS out-of-vault trash
+# (Story 46.14, AD-102, NFR-30). Catalog entries only — objc2 0.6 / objc2-foundation 0.3
+# are already resolved in the lock transitively (tao/wry/muda), so no new crate version is
+# pulled; the only Cargo.lock change is the dependency edge on the `keeper` crate (iOS-only
+# target table, the single audited `NSURLIsExcludedFromBackupKey` FFI behind
+# `Platform::exclude_from_backup`) and on `keeper-folder` (macOS-only target table,
+# `files_write::finder_trash`'s SAFE `NSFileManager trashItemAtURL:` binding — no unsafe).
+# The feature list names exactly the Foundation surfaces those two calls touch (NSURL + its
+# NSError result, NSString path, NSNumber value, NSFileManager). MIT — passes the cargo-deny
+# license firewall.
+objc2 = "0.6"
+# The webview behind a Tauri window, for turning a rendered page into a PDF
+# without a print dialog. Already in the tree — wry depends on it — so this is a
+# direct name for a crate that was going to be compiled either way.
+objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKPDFConfiguration"] }
+block2 = "0.6"
+# libdispatch's main queue for the iPhone sign-in sheet's retention
+# (`crates/keeper/src/web_auth_apple.rs`, R608-03): `dispatch_async` then
+# `dispatch_after` on the main queue, AppAuth's `OIDRetainSessionBriefly`
+# order. Already in the tree through tao, so only the edge is new. Safe
+# bindings; `Zlib OR Apache-2.0 OR MIT` — passes the cargo-deny license firewall.
+dispatch2 = "0.3"
+# The account sign-in sheet (Epic 82, AD-311): `ASWebAuthenticationSession`,
+# presented from `crates/keeper/src/web_auth_apple.rs` on iOS (macOS signs in
+# in the default browser) — the only new crate of the epic's shell half.
+# `Zlib OR Apache-2.0 OR MIT` (0.3.2), passes the cargo-deny license firewall.
+# No default features: the list names exactly the session, its callback
+# matcher and the presentation-anchor protocol, and nothing else.
+objc2-authentication-services = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "ASFoundation",
+    "ASWebAuthenticationSession",
+    "ASWebAuthenticationSessionCallback",
+] }
+objc2-foundation = { version = "0.3", features = [
+    "NSURL",
+    "NSError",
+    "NSString",
+    "NSValue",
+    "NSFileManager",
+    # The iOS voice port (Story 62.6) watches `AVAudioSessionInterruptionNotification`
+    # and friends through `NSNotificationCenter` block observers: NSNotification for the
+    # centre and the notification, NSOperation for the (nil) queue parameter, NSDictionary
+    # for `userInfo`, NSObject for the observer token's protocol, block2 for the block.
+    "NSNotification",
+    "NSOperation",
+    "NSDictionary",
+    "NSObject",
+    "block2",
+    # The macOS voice port (Story 63.4) holds an `NSProcessInfo` activity while a
+    # capture is up, so App Nap does not starve the tap.
+    "NSProcessInfo",
+] }
+# iOS app-icon badge (Story 14.3 fix, FR-62): safe `UNUserNotificationCenter::setBadgeCount`
+# binding (block2 feature for the optional completion handler). Already resolved in the lock
+# transitively; MIT — passes the cargo-deny license firewall. The lock-screen banner
+# (Story 67.2, AD-207) adds the content, request and (nil) trigger classes a local
+# notification is built from, reached only from `voice_notify.rs`; every binding is safe.
+objc2-user-notifications = { version = "0.3", features = [
+    "UNUserNotificationCenter",
+    "UNNotificationContent",
+    "UNNotificationRequest",
+    "UNNotificationTrigger",
+    "block2",
+] }
+# The share sheet (Story 66.3, AD-200): `UIActivityViewController` presented
+# from the window's `UIViewController`, reached only from `share_ios.rs`. Already
+# in the tree — wry and tao pull it for the webview's own view controller — so
+# this is a direct name for a crate that was going to be compiled either way;
+# the feature list names exactly the classes the one presenting function
+# touches (the popover controller for the iPad anchor). `Zlib OR Apache-2.0 OR
+# MIT` (0.3.2) — passes the cargo-deny license firewall.
+objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "UIResponder",
+    "UIView",
+    "UIViewController",
+    "UIActivity",
+    "UIActivityViewController",
+    "UIPresentationController",
+    "UIPopoverPresentationController",
+    # `UIApplication.applicationState`, read on the main thread by the
+    # lock-screen banner (Story 67.2, AD-207) — the one true "is keeper in
+    # front" the JS lifecycle cannot give from the background.
+    "UIApplication",
+] }
+# Account registry + opaque account ids. rusqlite is also matrix-sdk's store engine:
+# the graph links one libsqlite3-sys (`bun run check:one-sqlite`). 0.41 because
+# syncular-client >= 0.58 requires it (story 115.6); matrix-sdk-sqlite follows
+# through the vendored copy patched in below.
+ulid = "1"
+rusqlite = { version = "0.41", features = ["bundled"] }
+# The agents' database (AD-418, AD-421): the person's own syncular server, one
+# local replica per database the device's token opens. Consumed by keeper-replica
+# and by keeper-core's and keeper-graph's tests only, behind keeper-ports. Apache-2.0; its `native-transport`
+# is ureq 3, tungstenite 0.30 (rustls, webpki roots), url 2 and polling 3 —
+# all already in Cargo.lock — and it links the rusqlite above, so the graph
+# still holds one libsqlite3-sys (`bun run check:one-sqlite`).
+syncular-client = { version = "=0.97.0", features = ["native-transport"] }
+# The classic NanoKVM's login (96.5, `keeper-ported::nanokvm`): its password
+# travels AES-256-CBC-encrypted under a key the reference publishes. Both
+# already in Cargo.lock (matrix-sdk-crypto, vodozemac); `MIT OR Apache-2.0`.
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc", "block-padding"] }
+# A KVM's self-signed certificate is accepted only when its SHA-256 is the
+# configured `fingerprint` (AD-409): keeper's own verifier, handed to reqwest
+# as a preconfigured `ClientConfig` and to the KVM's WebSocket through
+# tokio-rustls — the TLS stack reqwest already uses, so no second one. Both in
+# Cargo.lock; rustls `Apache-2.0 OR ISC OR MIT`, tokio-rustls `MIT OR Apache-2.0`.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
+
+# ---------------------------------------------------------------------------
+# Folder machinery (first the Folder Sync phase, Epics 23–31; since 121.4,
+# when git folder sync ended, `keeper-folder` and its users). None of these
+# may ever appear in `keeper-core`'s tree — `bun run check:core-sync-free`
+# enforces that mechanically.
+# ---------------------------------------------------------------------------
+# Filesystem watching for sync watch mode (Story 26.2). inotify on Linux —
+# including IN_CLOSE_WRITE, which shortens the quiescence window — FSEvents on
+# macOS, and a PollWatcher fallback for network/FUSE mounts. CC0-1.0, which is
+# on the deny.toml allow-list.
+notify = "8"
+# Event debouncing + rename correlation on top of `notify` (Story 26.2).
+# MIT OR Apache-2.0 — passes `cargo deny check`.
+notify-debouncer-full = "0.7"
+# Tier-0 name/shape exclusion for the completeness gate (Story 26.1): one
+# compiled glob set for the industry partial-download/lock-file conventions
+# plus per-profile excludes. `Unlicense OR MIT` — the MIT arm satisfies the
+# firewall. Already resolved in the lock transitively.
+globset = "0.4"
+# The session log's secret redaction (Epic 89, S-17): a closed pattern set over
+# what an agent logs. Already in Cargo.lock at 1.12 through globset/matrix-sdk,
+# so the tree gains no package. MIT OR Apache-2.0.
+regex = "1"
+# Content verification (Stories 25.1, 25.3, 26.5): SHA-256 for LFS object OIDs
+# and verify-on-read. Already resolved in the lock transitively via
+# vodozemac/matrix-sdk, so a direct dep pulls no new crate version. Hardware
+# SHA-NI / ARMv8-SHA2 is selected at runtime through `cpufeatures`; the `asm`
+# feature is deliberately NOT enabled (it would add a C build).
+sha2 = "0.10"
+hex = "0.4"
+# Atomic staging for LFS objects, index writes and the volume marker
+# (tmp-then-rename, the recording manifest precedent). Already in the lock.
+# MIT OR Apache-2.0.
+tempfile = "3"
+# CLI argument parsing (`keeper-cli`). Not linked into the Tauri app. MIT OR
+# Apache-2.0 — passes `cargo deny check`.
+clap = { version = "4", features = ["derive", "env"] }
+# TOML configuration files. MIT OR Apache-2.0 — passes `cargo deny check`.
+toml = "0.9"
+# Byte-preserving edits of a note's `keeper-media` block (Epic 88, AD-354):
+# a marker is added, renamed or removed and every other byte, comments
+# included, stays. Already in Cargo.lock at this version through
+# `proc-macro-crate`, so the tree gains no package. MIT OR Apache-2.0.
+toml_edit = "0.25.12"
+# `geteuid` and `O_NOFOLLOW` for strict secrets directories (S-34), and the
+# sessions executor's directory handles in keeper-agent
+# (`openat`, `renameat`, `fsync`). Already in Cargo.lock at 1.1.4 through
+# tempfile and tokio, so the tree gains no package.
+# `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT`.
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process"] }
+# A self-signed certificate made per test run, for the in-test KVM and MCP
+# servers whose certificate keeper pins (96.5 #3/#4, DW-810): no private key is
+# ever committed. aws-lc-rs, the provider rustls already uses here. MIT OR
+# Apache-2.0 (yasna, pem: MIT OR Apache-2.0 / MIT).
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+# A screenshot of the Mac's screen, decoded to grey for its region's
+# difference hash (96.4, Q13). PNG only; already in Cargo.lock at 0.25.10
+# through tauri, so no new crate. MIT OR Apache-2.0.
+image = { version = "0.25", default-features = false, features = ["png"] }
+# Base64 encoding (HTTP Basic credentials and the like). Already resolved in the
+# lock through reqwest, so a direct dep pulls no new crate version. MIT OR
+# Apache-2.0 — passes `cargo deny check`.
+base64 = "0.22"
+# The Android secret store's AEAD (Epic 98, story 98.3 #2): XChaCha20-Poly1305
+# over one file whose key the Android Keystore wraps. Already resolved in the
+# lock as matrix-sdk-store-encryption's cipher, so this adds no new package.
+# Apache-2.0 OR MIT.
+chacha20poly1305 = "0.10"
+# ---------------------------------------------------------------------------
+# Document rendering (Story 45.8, FR-181, FR-182). Consumed by `keeper-core`
+# only: DOCX, PPTX and XLSX are a ZIP of XML, so keeper parses them in Rust and
+# ships a bounded view model rather than shipping a parser to the webview. The
+# rejected alternative was ~1.2 MB of SheetJS + mammoth in the JS bundle, paid
+# for by every user who never opens a spreadsheet.
+# ---------------------------------------------------------------------------
+# OOXML container reading. `default-features = false` because zip 9's defaults
+# pull aes-crypto, bzip2, deflate64, lzma, ppmd, xz and zstd (plus the `time`
+# date backend) — seven compression stacks for a format that only ever uses
+# two. `aes-crypto` in particular stays off: keeper never opens an encrypted
+# part, and the WinZip AES reader is what RUSTSEC-2026-0545 was about.
+#
+# The feature is `deflate-flate2`, NOT `deflate`. They are not synonyms: plain
+# `deflate` means `deflate-zopfli` + `deflate-flate2-zlib-rs`, which adds the
+# zopfli COMPRESSOR and a second zlib backend to the tree. keeper only ever
+# reads a document, so paying for a compressor — and pulling `zopfli`, the one
+# genuinely new package the wide feature would have added to Cargo.lock — buys
+# nothing. `deflate-flate2` is inflate through the flate2 already in the lock.
+# STORED entries need no feature at all.
+#
+# zip 9 (not 4): 9.x is the only line carrying the fixes for RUSTSEC-2026-0545
+# and RUSTSEC-2026-0548 (>= 9.0.5), and the extraction fixes behind
+# RUSTSEC-2026-0367/-0368/-0369/-0429. 9.x keeps the 4.x feature names this
+# line relies on and the read API `keeper_core::document` uses. It adds
+# `typed-path`, `zeroize` and `constant_time_eq` as unconditional dependencies,
+# all permissive. tauri-plugin-updater 2.10.1 still pulls zip 4.6.1, but only
+# for `cfg(target_os = "windows")`; see docs/constraints-and-limitations.md.
+# MIT — passes `cargo deny check`.
+#
+# It does NOT bound decompression for us: `ZipFile` is a `Read` that will
+# happily inflate a 40 kB bomb into gigabytes. `keeper_core::document` caps both
+# the per-part and the total inflated size and treats the cap as a named
+# refusal. See that module's `read_part`.
+zip = { version = "9.7", default-features = false, features = ["deflate-flate2"] }
+# OOXML part parsing — a pull parser, so a part is walked in constant memory
+# rather than built into a DOM whose size the document controls. Already
+# compiled in every keeper build (plist -> tauri-utils), so no new package
+# enters Cargo.lock. MIT — passes `cargo deny check`.
+#
+# Chosen partly BECAUSE it refuses to expand DTD entities: an unrecognised
+# entity is an error, not an expansion, so a billion-laughs `.docx` from a
+# colleague cannot be turned into gigabytes of text by parsing it. That is
+# load-bearing rather than incidental, so `keeper_core::document` has a test
+# that fails if a future version starts expanding them.
+quick-xml = "0.42"
+# Inflating a PDF's compressed object streams (Story 45.8). A PDF 1.5+ writer
+# packs the page tree into `/Type /ObjStm` streams, so a page count read only
+# from the uncompressed body is `None` for most documents a person actually
+# has. This is the same flate2 `zip` above resolves onto and the same one
+# reqwest already pulls into `keeper-core`, so the direct edge adds no package
+# to Cargo.lock. MIT OR Apache-2.0 — passes `cargo deny check`.
+flate2 = "1"
+# Wake-phrase normalisation (Epic 62, Story 62.4, FR-404): a phrase a person
+# types is matched against what the recogniser heard case- and
+# diacritic-insensitively, and the diacritic half is NFD decomposition plus
+# dropping the combining marks — a table nobody should hand-write. Already
+# resolved in Cargo.lock as matrix-sdk's own dependency (via `idna`), so the
+# direct edge on `keeper-core` adds no package to the tree and drags in neither
+# tauri nor gix. MIT OR Apache-2.0 — passes `cargo deny check`.
+unicode-normalization = "0.1"
+# Unicode full case folding (`CaseFolding.txt` C+F: `ß` → `ss`, `ſ` → `s`,
+# final sigma → σ) for `keeper_paths::names::same_entry_folded`, which must
+# answer as the Mac's APFS does (R603-08). Already resolved in Cargo.lock as
+# `mime_guess`'s dependency of `keeper-core`, so the direct edge adds no
+# package. MIT OR Apache-2.0 — passes `cargo deny check`.
+unicase = "2.9"
+# The speech recogniser and synthesiser on Apple platforms (Epic 62, Story
+# 62.4, AD-166, AD-167; Epic 63, Story 63.4, AD-175). System frameworks: keeper
+# ships no model weights, and the on-device recogniser is the only one asked
+# for (`requiresOnDeviceRecognition`), so voice adds no network destination
+# (NFR-50, NFR-53). Consumed by the `keeper` crate under its iOS and macOS
+# target tables — never on Linux. The feature lists name exactly the surfaces
+# `voice_ios.rs` and `voice_macos.rs` touch. Both are
+# `Zlib OR Apache-2.0 OR MIT` — pass the cargo-deny license firewall.
+objc2-speech = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "SFSpeechRecognizer",
+    "SFSpeechRecognitionRequest",
+    "SFSpeechRecognitionResult",
+    "SFSpeechRecognitionTask",
+    "SFTranscription",
+    "block2",
+    "objc2-avf-audio",
+] }
+objc2-avf-audio = { version = "0.3.2", default-features = false, features = [
+    "std",
+    # The microphone grant on macOS 14+ (`recordPermission`,
+    # `requestRecordPermissionWithCompletionHandler:`), where there is no
+    # `AVAudioSession` to read it from. Unused by the iOS port.
+    "AVAudioApplication",
+    "AVAudioBuffer",
+    "AVAudioEngine",
+    "AVAudioFormat",
+    "AVAudioIONode",
+    "AVAudioNode",
+    "AVAudioSession",
+    "AVAudioSessionTypes",
+    "AVAudioTime",
+    "AVAudioTypes",
+    "AVSpeechSynthesis",
+    "bitflags",
+    "block2",
+] }
+# On-device language detection for the answer a voice turn will read aloud
+# (Epic 64, Story 64.2, AD-182, AD-188): `NLLanguageRecognizer`, constrained to
+# the languages this device has synthesiser voices for, so a Polish answer on
+# an English-listening Mac is spoken by the Polish voice rather than the
+# default English one. A system framework — no model weights shipped, no
+# network path, no new destination in `docs/egress.md`. Consumed by the
+# `keeper` crate under its iOS and macOS target tables only. Chosen over the
+# Rust detectors: `whatlang`'s corpus terms are unverified and `lingua`'s
+# models derive from a CC BY-NC corpus. `Zlib OR Apache-2.0 OR MIT` — passes
+# the cargo-deny license firewall. objc2 ≥ 0.6.2 and objc2-foundation ^0.3.2,
+# both already resolved in the lock.
+objc2-natural-language = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NLLanguage",
+    "NLLanguageRecognizer",
+] }
+# ONNX Runtime for the two turn models voice loads from the account's `_models/`
+# (Epic 97, D-36, AD-410): Silero VAD and Smart Turn, run on the CPU in
+# `voice_turn_models.rs`. Only pre-releases of 2.0 exist and they break between
+# each other, so the pin is exact. Default features off: no `fetch-models` (the
+# runtime never downloads a model), no `ndarray`, no `copy-dylibs`, no execution
+# provider (so nothing shares the Neural Engine with transcription), and rustls
+# rather than native TLS for the build script. `download-binaries` makes the
+# build script fetch ONNX Runtime 1.28.0 as one static `libonnxruntime.a` from
+# pyke's CDN (`cdn.pyke.io`), checked against the sha256 `ort-sys` pins for the
+# target, at build time only — keeper itself never contacts it. That library
+# is MIT (microsoft/onnxruntime v1.28.0), is not a cargo package, and carries
+# no licence file of its own, so its licence is recorded in `NOTICE` and
+# `docs/constraints-and-limitations.md`. `ort`/`ort-sys` are MIT OR Apache-2.0.
+# Consumed by the `keeper` crate on Apple silicon macOS and the iPhone (arm64
+# iOS, not the simulator) only — the two targets whose library and hash
+# `NOTICE` records; the iOS link also needs CoreML and libc++ in
+# `gen/apple/project.yml`. The library's licence and ThirdPartyNotices ship
+# inside both apps (`licenses/onnxruntime-1.28.0/`).
+ort = { version = "=2.0.0-rc.13", default-features = false, features = [
+    "std",
+    "download-binaries",
+    "tls-rustls",
+    "api-24",
+] }
+# The FFT under Smart Turn's log-mel front end (`keeper-ported::smart_turn`,
+# Epic 97, story 97.2): a 400-point transform per 10 ms frame, which is not a
+# power of two, so a mixed-radix library rather than a hand-written radix-2.
+# Pure Rust, no network, no build script. rustfft and its dependencies
+# (`num-complex`, `num-integer`, `num-traits`, `primal-check`, `strength_reduce`,
+# `transpose`) are MIT OR Apache-2.0 — on deny.toml's allow-list.
+rustfft = "6.4"
+
+# The graph worker (`keeper-graph-query`) is built with this profile only:
+# `cargo build --profile graph-worker -p keeper-graph-query --bins`, output in
+# `target/graph-worker/` (`scripts/build-graph-worker.sh` builds it, checks its
+# abort path and writes its digest). `panic = "abort"` links `panic_abort`, so
+# no panic in the process unwinds, std's runtime init before `main` included.
+# Every other profile and test build is unchanged.
+[profile.graph-worker]
+inherits = "release"
+panic = "abort"
+
+# tao, the window layer under Tauri, from `tools/tao`: 0.35.3 as crates.io serves
+# it plus one hunk in `ios/app_state.rs`'s `connect_scene`, so a URL that LAUNCHED
+# the app (a scanned `keeper://setup?…` code while keeper is closed) is still
+# delivered once the UIScene lifecycle is on. iOS 27 requires that lifecycle, and
+# in it the launch URL exists only in the first scene's connection options, which
+# upstream (through 0.37.1) never reads; and the app delegate's two APNs-token
+# selectors, which push on the iPhone needs (Epic 98, `push_ios.rs`). See
+# tools/tao/NOTICE. Retire it when upstream has both: delete this table and the
+# directory.
+#
+# Two vendored copies, story 115.6 (decision D-39): matrix-sdk-sqlite 0.19.1 with
+# its rusqlite requirement moved to 0.41, so Matrix links beside syncular-client
+# 0.97.0 on one libsqlite3-sys; and syncular-client 0.97.0 with one type
+# annotation that keeper's graph needs. Each directory's VENDORED.md holds the
+# exact diff and the condition that retires it.
+[patch.crates-io]
+tao = { path = "../tools/tao" }
+matrix-sdk-sqlite = { path = "../tools/matrix-sdk-sqlite" }
+syncular-client = { path = "../tools/syncular-client" }

@@ -1,0 +1,55 @@
+# Git hooks managed by lefthook (https://lefthook.dev)
+# Hooks are installed automatically on `bun install` (package.json "prepare" script).
+
+
+pre-commit:
+  parallel: true
+  jobs:
+    - name: biome
+      glob: "*.{ts,tsx,js,jsx,json,css}"
+      run: bunx biome check --write --no-errors-on-unmatched {staged_files}
+      stage_fixed: true
+    - name: rustfmt
+      glob: "src-tauri/**/*.rs"
+      root: src-tauri/
+      run: PATH="$HOME/.cargo/bin:$PATH" cargo fmt --check
+    - name: no-secrets
+      # Private keys (RSA, EC, OPENSSH, DSA, ENCRYPTED, PKCS#8) and Matrix tokens in the lines this
+      # commit adds; it names files, never the lines (scripts/check-secrets.ts).
+      run: bun run check:secrets --staged
+
+pre-push:
+  parallel: true
+  jobs:
+    - name: typecheck
+      run: bunx tsc --noEmit
+    - name: clippy
+      root: src-tauri/
+      # The `keeper` shell crate needs GTK/glib development packages to build
+      # on Linux. Where they are absent (a headless container, no root to
+      # install them) the build dies inside glib-sys before any of our code is
+      # compiled, and a hook that always fails is a hook everyone bypasses.
+      #
+      # So: lint the whole workspace where that is possible, and otherwise lint
+      # every crate that CAN build here while saying plainly which one was not
+      # covered and how to cover it. `bun run check:rust:macos` runs the real
+      # workspace gate on a macOS host, and CI builds the shell on macOS too.
+      run: |
+        export PATH="$HOME/.cargo/bin:$PATH"
+        if pkg-config --exists glib-2.0 2>/dev/null; then
+          cargo clippy --workspace --all-targets -- -D warnings
+        else
+          echo "note: glib-2.0 is absent, so the tauri shell cannot be built here."
+          echo "note: linting keeper-core, keeper-ports, keeper-replica, keeper-testkit, keeper-graph, keeper-accounts-api, keeper-runtime-api, keeper-app-api, keeper-graph-api, keeper-runtime, keeper-cli, keeper-llm, keeper-paths, keeper-ported and keeper-agent only."
+          echo "note: run 'bun run check:rust:macos' to gate the shell before merging."
+          cargo clippy -p keeper-core -p keeper-ports -p keeper-replica -p keeper-testkit -p keeper-graph -p keeper-accounts-api -p keeper-runtime-api -p keeper-app-api -p keeper-graph-api -p keeper-runtime -p keeper-cli -p keeper-llm -p keeper-paths -p keeper-ported -p keeper-agent \
+            --all-targets -- -D warnings
+        fi
+    - name: frontend-tests
+      run: bun run test
+    - name: design
+      # The Keeper Room identity lives in roughly 4% of the pixels, so it cannot
+      # be defended by review. This recomputes the contrast of every token
+      # against every surface of its own theme and bans the patterns the palette
+      # was cleaned of. It caught a shipped AA failure the first time it ran.
+      run: bun run check:design

@@ -1,0 +1,138 @@
+//! keeper's fixed sentences (MA/AD-3 *Errors*, m1). A wire caller's message is
+//! chosen here from the code and the module's error kind, never copied from
+//! the module's own text, which can carry an address or a path: that text is
+//! logged, never sent.
+
+use crate::{Code, WireError};
+
+/// The fixed sentence for `code` and the module's error `kind`. An unknown
+/// kind gets the code's own sentence; nothing of `kind` is ever returned.
+#[must_use]
+pub fn sentence(code: Code, kind: &str) -> &'static str {
+    specific(code, kind).unwrap_or_else(|| general(code))
+}
+
+/// The sentence of a kind keeper names on the wire, or `None` for a kind it
+/// does not (whose text stays the module's own and is never sent).
+fn specific(code: Code, kind: &str) -> Option<&'static str> {
+    Some(match (code, kind) {
+        (Code::Refused, "writes_refused") => "this device's wire does not accept changes",
+        (Code::Refused, "no_proposal_form") => "this change cannot be made as a proposal",
+        (Code::Refused, "surfaces_refused") => {
+            "this device does not let programs draw surfaces in keeper"
+        }
+        (Code::Refused, "serve_no_proposals") => {
+            "keeper-cli serve makes no proposals: they are made where keeper itself listens."
+        }
+        (Code::Refused, "verify_assertion") => {
+            "a verification is a person's decision; it is never made from the wire"
+        }
+        (Code::Refused, "not_reviewer") => {
+            "the change is not valid here, or you are not a reviewer of this domain"
+        }
+        (Code::Refused, "widens_tools") => {
+            "a tool is switched back on in keeper's window, never through the socket"
+        }
+        (Code::ResourceExhausted, "open_proposals") => {
+            "too many open proposals: until you decide a proposal or one expires"
+        }
+        (Code::ResourceExhausted, "burst") => "too many changes this minute; try again shortly",
+        (Code::ResourceExhausted, "present_rate") => {
+            "too many surface changes this minute; try again shortly"
+        }
+        (Code::ResourceExhausted, "too_large") => "the answer is too large; ask for a page",
+        (Code::ResourceExhausted, "fell_behind") => "you fell behind; open the stream again",
+        (Code::ResourceExhausted, "line_too_long") => "the line is longer than the limit",
+        (Code::ResourceExhausted, "connections") => "too many connections to keeper's socket",
+        (Code::Unavailable, "switched_off") => "keeper's wire was switched off",
+        (Code::Unavailable, "switched_on") => "keeper's wire was switched on; connect again",
+        (Code::Refused, "wire_off") => "keeper's wire is off: switch it on in keeper's Settings",
+        (Code::Refused, "web_off") => {
+            "keeper's browser door is off: switch it on in keeper's Settings"
+        }
+        (Code::Unavailable, "window_closed") => "keeper's window is not open",
+        (Code::Unavailable, "window_unstarted") => {
+            "keeper's background service cannot open keeper's window in this build"
+        }
+        (Code::Unavailable, "stopping") => "keeper is stopping",
+        (Code::Unavailable, "not_running") => "keeper is not running, or its wire is off",
+        (Code::Unavailable, "connection_ended") => {
+            "the connection ended before the answer; ask again with the same id"
+        }
+        (Code::Unavailable, "projection_unavailable") => {
+            "the graph's projection is not available here"
+        }
+        (Code::InvalidArgument, "version") => "no envelope version in common",
+        (Code::InvalidArgument, "not_hello") => "the first line must be hello",
+        (Code::InvalidArgument, "second_hello") => "hello was already said",
+        (Code::InvalidArgument, "call_id_in_flight") => "that call_id is in flight",
+        (Code::InvalidArgument, "framing") => "the line is not a frame of keeper.wire.v1",
+        (Code::Cancelled, "not_started") => "cancelled; nothing was done",
+        (Code::Cancelled, "started") => "cancelled; the command runs to its end",
+        (Code::DeadlineExceeded, "not_started") => "the deadline passed; nothing was done",
+        (Code::DeadlineExceeded, "started") => {
+            "the deadline passed; the command runs to its end; ask again with its id"
+        }
+        _ => return None,
+    })
+}
+
+fn general(code: Code) -> &'static str {
+    match code {
+        Code::NotFound => "no such operation, domain or entity",
+        Code::InvalidArgument => "the input or the frame is not valid",
+        Code::Refused => "this device's settings refuse it",
+        Code::Unavailable => "not available now",
+        Code::Conflict => "a precondition moved",
+        Code::DeadlineExceeded => "the deadline passed",
+        Code::Cancelled => "cancelled",
+        Code::ResourceExhausted => "too many calls in flight",
+        Code::Internal => "keeper failed",
+    }
+}
+
+impl WireError {
+    /// An error with keeper's fixed sentence for `code` and `kind`; `reason`
+    /// carries `kind` only when it is one of keeper's named kinds.
+    #[must_use]
+    pub fn fixed(code: Code, kind: &str) -> Self {
+        Self {
+            code,
+            message: sentence(code, kind).to_owned(),
+            retryable: matches!(
+                code,
+                Code::Unavailable | Code::DeadlineExceeded | Code::ResourceExhausted
+            ),
+            field: None,
+            request_id: None,
+            reason: specific(code, kind).map(|_| kind.to_owned()),
+        }
+    }
+
+    #[must_use]
+    pub fn with_field(mut self, field: impl Into<String>) -> Self {
+        self.field = Some(field.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
+        self.request_id = Some(request_id.into());
+        self
+    }
+
+    #[must_use]
+    pub fn retryable(mut self, retryable: bool) -> Self {
+        self.retryable = retryable;
+        self
+    }
+
+    /// What a client reports for a call whose connection ended before its
+    /// answer, whatever a `close` frame said (MA/AD-3 *Errors*).
+    #[must_use]
+    pub fn connection_ended(call_id: &str) -> Self {
+        Self::fixed(Code::Unavailable, "connection_ended")
+            .retryable(true)
+            .with_request_id(call_id)
+    }
+}

@@ -1,0 +1,291 @@
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const logged = vi.hoisted(() => [] as { source: string; raw: unknown }[]);
+
+vi.mock("@/lib/failure", () => ({
+  logFailure: (source: string) => (raw: unknown) => {
+    logged.push({ source, raw });
+  },
+  sayFailure: () => () => undefined,
+}));
+
+import {
+  A2UI_DISMISS_NAME,
+  A2UI_PANEL,
+  A2UI_SOURCE_BADGE,
+  A2UI_UNAVAILABLE_SENTENCE,
+} from "@/components/a2ui/a2ui-panel";
+import { TRIAGE_COMPONENTS, TRIAGE_STATE, TRIAGE_TITLE } from "@/components/a2ui/fixtures";
+import { A2UI_CATALOG_UNKNOWN_SENTENCE } from "@/components/a2ui/lazy-surface";
+import { PANE_HEADER_ACTIONS_SLOT, PANE_HEADER_FRAME_SLOT } from "@/components/layout/pane-header";
+import { PANEL_CLOSE_LABEL, PANEL_FOLD_LABEL, PanelStrip } from "@/components/layout/panel-strip";
+import { PANEL_KINDS } from "@/lib/contributions/panels";
+import type { PanelTargetVm } from "@/lib/ipc/client";
+import { PANEL_RESOLVING_SENTENCE } from "@/lib/panel-kinds";
+import { a2uiApp, resetA2uiAppForTest, startA2uiSurfaces } from "@/lib/stores/a2ui-app";
+import {
+  createMemoryA2uiTransport,
+  type MemoryA2uiTransport,
+} from "@/lib/stores/a2ui-memory-transport";
+import {
+  A2UI_CATALOG_ID,
+  type A2uiCalls,
+  type A2uiSurfaceInput,
+  type A2uiTransport,
+} from "@/lib/stores/a2ui-transport";
+import { panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
+
+const ID = "triage_1";
+const TARGET: PanelTargetVm = { kind: "a2ui", surfaceId: ID };
+const FILE: PanelTargetVm = { kind: "file", profileId: "p1", relativePath: "a.md" };
+
+let fake: MemoryA2uiTransport;
+
+/** The fake store, with `a2ui.surface_delete` held until the test settles it. */
+function holdingDeletes(): {
+  transport: A2uiTransport;
+  settle: (outcome: "answer" | "fail") => void;
+} {
+  let settle: (outcome: "answer" | "fail") => void = () => undefined;
+  const transport: A2uiTransport = {
+    subscribe: (onBatch, onOpened, onFailed) =>
+      fake.transport.subscribe(onBatch, onOpened, onFailed),
+    call: ((operation: keyof A2uiCalls, input: A2uiSurfaceInput) => {
+      if (operation !== "a2ui.surface_delete") {
+        return fake.transport.call(operation, input as never);
+      }
+      return new Promise((resolve, reject) => {
+        settle = (outcome) => {
+          if (outcome === "answer") {
+            resolve(fake.transport.call("a2ui.surface_delete", input));
+          } else {
+            reject({ code: "INTERNAL", reason: "a2ui_internal", message: "x", retryable: false });
+          }
+        };
+      });
+    }) as A2uiTransport["call"],
+  };
+  return { transport, settle: (outcome) => settle(outcome) };
+}
+
+/** Two panels (so the a2ui one is closable): a file, then the surface. */
+async function mount(title: string | null = TRIAGE_TITLE, transport?: A2uiTransport) {
+  fake.agent.upsert(ID, {
+    components: TRIAGE_COMPONENTS,
+    state: TRIAGE_STATE,
+    ...(title === null ? {} : { title }),
+  });
+  resetA2uiAppForTest(transport ?? fake.transport);
+  startA2uiSurfaces();
+  panelsStore.getState().openPanel(FILE);
+  panelsStore.getState().presentPanel(TARGET);
+  render(<PanelStrip />);
+  await act(async () => {
+    await Promise.resolve();
+  });
+}
+
+function panel(name: string): HTMLElement {
+  return screen.getByRole("region", { name });
+}
+
+beforeEach(() => {
+  resetPanelsStoreForTest();
+  fake = createMemoryA2uiTransport();
+  logged.length = 0;
+});
+
+afterEach(() => {
+  resetA2uiAppForTest();
+});
+
+describe("the a2ui panel kind (E03-REQ-06, E03-REQ-09)", () => {
+  it("is bound in PANEL_KINDS, after the app's own kinds", () => {
+    expect(PANEL_KINDS.a2ui).toBe(A2UI_PANEL);
+    expect(Object.keys(PANEL_KINDS)).toEqual(["note", "a2ui"]);
+  });
+
+  it("names the panel by the surface's title and draws keeper's chrome outside the surface", async () => {
+    await mount();
+    const section = panel(TRIAGE_TITLE);
+    const badge = within(section).getByText(A2UI_SOURCE_BADGE);
+    const dismiss = within(section).getByRole("button", { name: A2UI_DISMISS_NAME });
+    const fold = within(section).getByRole("button", { name: PANEL_FOLD_LABEL });
+    const close = within(section).getByRole("button", { name: PANEL_CLOSE_LABEL });
+    expect(within(section).getAllByText(TRIAGE_TITLE).length).toBeGreaterThan(0);
+    // The surface draws below the row, through the lazy renderer.
+    const field = await within(section).findByRole("textbox");
+    const content = field.closest(".min-h-0.flex-1.overflow-auto");
+    expect(content).not.toBeNull();
+    for (const chrome of [badge, dismiss, fold, close]) {
+      expect(content?.contains(chrome)).toBe(false);
+    }
+  });
+
+  it("puts fold and close in the row's frame group, Dismiss alone in its actions, and the title in an h2 (review (Neon) 3)", async () => {
+    await mount();
+    const section = panel(TRIAGE_TITLE);
+    const heading = within(section).getByRole("heading", { level: 2, name: TRIAGE_TITLE });
+    expect(heading).toHaveAttribute("title", TRIAGE_TITLE);
+    expect(heading.className).not.toMatch(/(^|\s)flex-1(\s|$)/);
+    const frame = section.querySelector(`[data-slot="${PANE_HEADER_FRAME_SLOT}"]`);
+    const actions = section.querySelector(`[data-slot="${PANE_HEADER_ACTIONS_SLOT}"]`);
+    expect(frame).not.toBeNull();
+    for (const name of [PANEL_FOLD_LABEL, PANEL_CLOSE_LABEL]) {
+      const button = within(section).getByRole("button", { name });
+      expect(frame?.contains(button)).toBe(true);
+      expect(actions?.contains(button)).toBe(false);
+    }
+    const dismiss = within(section).getByRole("button", { name: A2UI_DISMISS_NAME });
+    expect(actions?.contains(dismiss)).toBe(true);
+  });
+
+  it("says agent surfaces are unavailable when the subscription failed, not Reading… (review (Neon) minor 2)", async () => {
+    const failing = createMemoryA2uiTransport({ startAsync: true });
+    failing.failNextStart("UNAVAILABLE");
+    resetA2uiAppForTest(failing.transport);
+    panelsStore.getState().openPanel(FILE);
+    panelsStore.getState().presentPanel(TARGET);
+    render(<PanelStrip />);
+    await act(async () => {
+      startA2uiSurfaces();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const section = panel(ID);
+    expect(within(section).getByText(A2UI_UNAVAILABLE_SENTENCE)).toBeInTheDocument();
+    expect(within(section).queryByText(PANEL_RESOLVING_SENTENCE)).toBeNull();
+  });
+
+  it("falls back to the surface id when the surface has no title", async () => {
+    await mount(null);
+    expect(panel(ID)).toBeInTheDocument();
+  });
+
+  it("offers no close on the only panel, and keeps Dismiss", async () => {
+    fake.agent.upsert(ID, { components: TRIAGE_COMPONENTS, title: TRIAGE_TITLE });
+    resetA2uiAppForTest(fake.transport);
+    startA2uiSurfaces();
+    panelsStore.getState().presentPanel(TARGET);
+    render(<PanelStrip />);
+    const section = panel(TRIAGE_TITLE);
+    expect(within(section).queryByRole("button", { name: PANEL_CLOSE_LABEL })).toBeNull();
+    expect(within(section).getByRole("button", { name: A2UI_DISMISS_NAME })).toBeEnabled();
+  });
+
+  it("keeps the row and says the surface is gone when the mirror holds none", async () => {
+    resetA2uiAppForTest(fake.transport);
+    startA2uiSurfaces();
+    panelsStore.getState().openPanel(FILE);
+    panelsStore.getState().presentPanel(TARGET);
+    render(<PanelStrip />);
+    const section = panel(ID);
+    expect(within(section).getByText(A2UI_SOURCE_BADGE)).toBeInTheDocument();
+    expect(await within(section).findByText("This surface is gone.")).toBeInTheDocument();
+  });
+
+  it("says Reading… for a restored panel until the mirror's opening arrives, then draws the surface", async () => {
+    const late = createMemoryA2uiTransport({ startAsync: true });
+    late.agent.upsert(ID, {
+      components: TRIAGE_COMPONENTS,
+      state: TRIAGE_STATE,
+      title: TRIAGE_TITLE,
+    });
+    resetA2uiAppForTest(late.transport);
+    panelsStore.getState().openPanel(FILE);
+    panelsStore.getState().presentPanel(TARGET);
+    render(<PanelStrip />);
+    // Never started: no opening, so never "gone".
+    const before = panel(ID);
+    expect(within(before).getByText(A2UI_SOURCE_BADGE)).toBeInTheDocument();
+    expect(within(before).getByText(PANEL_RESOLVING_SENTENCE)).toBeInTheDocument();
+    expect(within(before).queryByText("This surface is gone.")).toBeNull();
+    await act(async () => {
+      startA2uiSurfaces();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const after = panel(TRIAGE_TITLE);
+    expect(await within(after).findByRole("textbox")).toBeInTheDocument();
+    expect(within(after).queryByText(PANEL_RESOLVING_SENTENCE)).toBeNull();
+  });
+
+  it("E03-REQ-35 says keeper needs an update for a surface of a newer catalog, inside keeper's chrome", async () => {
+    resetA2uiAppForTest(fake.transport);
+    startA2uiSurfaces();
+    fake.deliver({
+      surfaceId: ID,
+      revision: 1,
+      title: TRIAGE_TITLE,
+      newerCatalog: true,
+      messages: [
+        { version: "1.0", createSurface: { surfaceId: ID, catalogId: A2UI_CATALOG_ID } },
+        { version: "1.0", updateDataModel: { surfaceId: ID, path: "/state", value: {} } },
+      ],
+    });
+    panelsStore.getState().openPanel(FILE);
+    panelsStore.getState().presentPanel(TARGET);
+    await act(async () => {
+      render(<PanelStrip />);
+    });
+    const section = panel(TRIAGE_TITLE);
+    expect(within(section).getByText(A2UI_CATALOG_UNKNOWN_SENTENCE)).toBeInTheDocument();
+    expect(within(section).getByText(A2UI_SOURCE_BADGE)).toBeInTheDocument();
+    expect(within(section).getByRole("button", { name: A2UI_DISMISS_NAME })).toBeEnabled();
+    expect(within(section).queryByRole("textbox")).toBeNull();
+  });
+
+  it("treats an empty title as none: the panel is named by its surface id", async () => {
+    await mount("");
+    const section = panel(ID);
+    expect(within(section).getAllByText(ID).length).toBeGreaterThan(0);
+    expect(A2UI_PANEL.name(TARGET, { surfaceId: ID, title: "" })).toBe(ID);
+  });
+});
+
+describe("Dismiss (E03-REQ-07)", () => {
+  it("sends one a2ui.surface_delete, is disabled while it is pending, and closes the panel on the answer", async () => {
+    const held = holdingDeletes();
+    await mount(TRIAGE_TITLE, held.transport);
+    const dismiss = within(panel(TRIAGE_TITLE)).getByRole("button", { name: A2UI_DISMISS_NAME });
+    fireEvent.click(dismiss);
+    fireEvent.click(dismiss);
+    expect(dismiss).toBeDisabled();
+    await act(async () => {
+      held.settle("answer");
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("region", { name: TRIAGE_TITLE })).toBeNull();
+    });
+    expect(fake.calls.filter((call) => call.operation === "a2ui.surface_delete")).toEqual([
+      { operation: "a2ui.surface_delete", input: { surface_id: ID } },
+    ]);
+    expect(panelsStore.getState().panels.map((p) => p.target)).toEqual([FILE]);
+    expect(a2uiApp().store.getState().surfaces[ID]).toBeUndefined();
+  });
+
+  it("keeps the panel, enables Dismiss again and logs on a failure", async () => {
+    const held = holdingDeletes();
+    await mount(TRIAGE_TITLE, held.transport);
+    const dismiss = within(panel(TRIAGE_TITLE)).getByRole("button", { name: A2UI_DISMISS_NAME });
+    fireEvent.click(dismiss);
+    await act(async () => {
+      held.settle("fail");
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(dismiss).toBeEnabled());
+    expect(panel(TRIAGE_TITLE)).toBeInTheDocument();
+    // The file panel beside it logs its own unmocked read; only the a2ui lines are this test's.
+    expect(
+      logged.map((entry) => entry.source).filter((source) => source.startsWith("a2ui.")),
+    ).toEqual(["a2ui.dismiss"]);
+  });
+
+  it("close (×) only closes the panel: the mirror keeps the surface", async () => {
+    await mount();
+    fireEvent.click(within(panel(TRIAGE_TITLE)).getByRole("button", { name: PANEL_CLOSE_LABEL }));
+    expect(screen.queryByRole("region", { name: TRIAGE_TITLE })).toBeNull();
+    expect(a2uiApp().store.getState().surfaces[ID]).toBeDefined();
+    expect(fake.calls).toEqual([]);
+  });
+});

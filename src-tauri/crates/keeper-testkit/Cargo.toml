@@ -1,0 +1,33 @@
+[package]
+name = "keeper-testkit"
+description = "Replica test doubles and adapter fixtures for development only"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+keeper-ports = { path = "../keeper-ports" }
+keeper-files-api = { path = "../keeper-files-api" }
+keeper-accounts-api = { path = "../keeper-accounts-api" }
+# The settings contract's commit check, held by `Hub::checking_settings`.
+keeper-settings-api = { path = "../keeper-settings-api" }
+# `jobs`: a domain's jobs server judged by the contract (story 122.4).
+keeper-jobs-api = { path = "../keeper-jobs-api" }
+serde_json = { workspace = true }
+serde = { workspace = true }
+tokio = { version = "1", default-features = false, features = ["sync"] }
+rusqlite = { workspace = true }
+# Content addresses of the fake's blob bodies (`sha256:<hex>`).
+sha2 = { workspace = true }
+hex = { workspace = true }
+# The harness's replica files.
+tempfile = { workspace = true }
+# The stand-in object store (`store`, story 115.3): part checksums, plan ids.
+base64 = { workspace = true }
+# The stand-in store's small receive window, so loopback buffers like a real link's.
+socket2 = { version = "0.6", features = ["all"] }

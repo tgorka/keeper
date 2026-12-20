@@ -1,0 +1,182 @@
+//! The list in Settings where a proposal made over keeper's local socket is
+//! decided (story 123.4; A-18, DR-12, UX-DR-E123-1): one entry per proposal
+//! this device's wire made, every operation of its change shown, nothing
+//! summarised away. Everything the caller wrote is data: the view model
+//! carries it verbatim, and the section renders it quoted.
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+/// Where an entry stands: the revision's status, or `expired` from the
+/// clock while keeper-hq still says `open` (m2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum WireProposalStatus {
+    Open,
+    Approved,
+    Rejected,
+    Expired,
+    Superseded,
+    /// keeper-hq's read of the revision is not available now.
+    Unknown,
+}
+
+/// A node, edge or content an operation names, and its title as this device
+/// resolves it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WireNameVm {
+    pub id: String,
+    /// `None`: the id does not resolve here, and approve is disabled.
+    pub title: Option<String>,
+}
+
+/// One value an operation sets: its field, the value now (when known) and
+/// the value the change sets, each as the JSON text the caller wrote.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WireValueVm {
+    pub field: String,
+    pub old: Option<String>,
+    pub new: String,
+    /// The value is text a model wrote (an `okf.describe` proposal), so the
+    /// app labels it `generated` instead of showing it as a person's text or a
+    /// bare id.
+    pub generated: bool,
+}
+
+/// One operation of the change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WireOperationVm {
+    /// The operation's kind (`create_node`, `archive_node`, …).
+    pub kind: String,
+    pub names: Vec<WireNameVm>,
+    pub values: Vec<WireValueVm>,
+    /// The file the operation names changed after it was proposed: its
+    /// revision here is not the one the proposal recorded, so keeper-hq's
+    /// revision check would refuse it, and approve is disabled.
+    pub changed_since_proposed: bool,
+}
+
+/// How many operations of one kind the change holds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WireKindCountVm {
+    pub kind: String,
+    pub count: u32,
+}
+
+/// One proposal made over the wire, as the list shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WireProposalVm {
+    /// The module whose proposal it is: `graph`, or `files` for a file
+    /// put over the socket (story 123.7); decided through its own
+    /// `decide`.
+    pub module: String,
+    pub proposal_id: String,
+    pub revision: String,
+    pub server: String,
+    pub domain: String,
+    /// When the wire made it, in ms since the epoch.
+    #[ts(type = "number")]
+    pub made_at_ms: u64,
+    #[ts(type = "number | null")]
+    pub expires_at_ms: Option<u64>,
+    /// The door the caller declared (`cli` or `mcp`); verified by nothing.
+    pub door: String,
+    pub status: WireProposalStatus,
+    /// A `Guidance` or `Vocabulary` change, or one naming an id this device
+    /// did not know, sent under `apply` and made a proposal (DR-8).
+    pub gated: bool,
+    /// The change's stated time, when it states one.
+    #[ts(type = "number | null")]
+    pub event_time_ms: Option<u64>,
+    pub operations: Vec<WireOperationVm>,
+    pub counts: Vec<WireKindCountVm>,
+    /// The digest keeper computed over the change as rendered here; approve
+    /// sends exactly this (DR-12).
+    pub digest: String,
+    /// Open, every name resolved, and the change readable.
+    pub approvable: bool,
+}
+
+/// The list (`wire_proposals_subscribe`'s channel).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WireProposalsVm {
+    pub entries: Vec<WireProposalVm>,
+}
+
+/// One domain this device holds, as the wire's reach list offers it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WireReachVm {
+    pub server: String,
+    pub domain: String,
+    /// In the reach list now.
+    pub listed: bool,
+    /// Why it may not be listed, or stopped passing while listed (MA/OQ-3);
+    /// `None` when it may.
+    pub reason: Option<String>,
+}
+
+/// One notes vault this device holds, as the socket's vault ticks offer it
+/// (`wire.vaults`, story 123.8, DR-13).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WireVaultVm {
+    /// The vault's id, as `notes.search` and `notes.read` name it.
+    pub id: String,
+    /// Its name, as the notes view shows it.
+    pub name: String,
+    /// Ticked for the socket now.
+    pub ticked: bool,
+}
+
+/// The wire's section of Settings (UX-DR-E123-1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WireSettingsVm {
+    /// `wire.enabled`.
+    pub enabled: bool,
+    /// `wire.writes`: `refuse`, `propose` or `apply`.
+    pub writes: String,
+    /// Every domain this device holds, listed or not.
+    pub domains: Vec<WireReachVm>,
+    /// The process holding the data directory's lock when it is not this
+    /// one: the socket cannot be switched on here.
+    pub lock_holder: Option<String>,
+    /// Every notes vault this device holds, ticked or not (story 123.8).
+    pub vaults: Vec<WireVaultVm>,
+    /// `wire.surfaces`: agents may draw surfaces in keeper on this device
+    /// (A2UI/AD-8).
+    pub surfaces: bool,
+    /// `wire.web`: keeper's browser extension may use keeper on this device
+    /// (KD/AD-6).
+    pub web: bool,
+}
+
+/// What a decision in the list came to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WireDecisionVm {
+    /// `false`: keeper-hq refused the decision, or it never reached
+    /// keeper-hq; nothing was applied.
+    pub ok: bool,
+    /// keeper's sentence: why it was refused, or, with `ok`, that keeper-hq
+    /// has not answered yet and the decision may still land.
+    pub sentence: Option<String>,
+}

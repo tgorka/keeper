@@ -1,0 +1,3276 @@
+//! The graph as a module of keeper's runtime (story 123.2; feature
+//! `module`): the verbs of `keeper-cli graph` (113.5's seventeen, 116.5's
+//! `annotate`, 117.5's `outline` and `neighbours`), moved here from the
+//! command line, and the river journey's `river`, `view_node`, `find` and
+//! `watch` reads and its `edit` (RJ/AD-3, [`crate::river`],
+//! [`crate::find`], [`crate::watch`]), bound by id to `keeper-graph-api`'s
+//! operations.
+//!
+//! **`graph.edit`** plans a person's edit over the domain's replica and
+//! this device's waiting edits ([`crate::ui::plan`]) and keeps it in the
+//! queue in one step ([`GraphQueue::enqueue_replacing`]): the new entry,
+//! and the withdrawal of the never-sent edits it joins, whose operations it
+//! holds. Only the person (a `Local` caller) joins waiting edits: a wire
+//! caller's edit of a node with one is refused, so no door ever withdraws
+//! a person's edit (`graph.discard` is `decide`). A door that writes only
+//! proposals reaches `graph.propose` with the edit instead (its
+//! `to_proposal`), which plans it over the replica alone into the change it
+//! proposes: a proposal never joins this device's queue.
+//!
+//! **A module opens nothing it is not given** (SR-5): the composition root
+//! opens one replica per domain and hands it in as a [`DomainBinding`]
+//! (or why it could not); this module opens the queue and the projection
+//! beside it, under [`GraphConfig::state`], as the verbs always have.
+//!
+//! **The class witness** (DR-9 b): [`GraphFacade`]'s methods each take the
+//! witness of their operation's class — `&Read`, `&Write` or `&Decide` —
+//! so a handler bound to a `read` operation holds nothing with which to call
+//! a mutating method.
+//!
+//! **Answers.** A verb's document is its answer, byte for byte as the
+//! command line printed it: `Ok` for an `ok` document (or a refusal that
+//! carries more than a code and a detail), `Err` for every `fail(code,
+//! detail)`, whose code becomes the [`OpError`]'s reason; [`render`] gives
+//! the old line back.
+//!
+//! **Without the worker** (A-20): `graph.inspect` reads through the typed
+//! reads (`GraphClient::get_node`, `get_edge`, `get_content`) where no
+//! worker is admitted; `graph.query` answers `UNAVAILABLE`
+//! (`projection_unavailable`).
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use keeper_graph_api as api;
+use keeper_ports::server::ServerUrl;
+use keeper_ports::{LinkState, ReplicaError, Source};
+use keeper_runtime_api::{
+    Bindings, Decide, ErrorCode, Manifest, Module, OpError, Read, Reply, Write,
+};
+use serde_json::{json, Map, Value};
+
+#[cfg(feature = "human-reads")]
+use crate::admission::{Admission, Process};
+use crate::annotation::{annotate, AnnotateError};
+use crate::client::{subscribed_tables, Applied, GraphClient, GraphClientError, Prepared};
+use crate::lifecycle::{Lifecycle, LifecycleError};
+use crate::outcome::{GraphOutcome, PendingCause};
+use crate::protocol::change::Change;
+use crate::protocol::generated::{GENERATOR, GENERATOR_NAME, SOURCE_NAME};
+use crate::protocol::inverse::{PreviewOutcome, Reverse};
+use crate::protocol::review::Target;
+use crate::protocol::tag::normalise;
+use crate::protocol::wire::{HistoryFilter, ProposalRow};
+use crate::protocol::worker::InspectEntity;
+use crate::protocol::{change, proposal, walk};
+#[cfg(feature = "human-reads")]
+use crate::query::{Completeness, Freshness, GraphRemote, HumanReader, Inspected, QueryResult};
+use crate::query::{GraphReads, QueryError};
+use crate::queue::{resume_sends, Binding, FenceCause, GraphQueue, QueueError, Restored, State};
+use crate::runtime::{Runtime, VerifiedWorker};
+use crate::source::{revocation_with, GraphSource, Revocation, ScopeState};
+#[cfg(feature = "human-reads")]
+use crate::supervisor::Cancellation;
+
+/// What every domain of this module shares: where its state persists and
+/// which worker may run its queries.
+#[derive(Clone, Debug)]
+pub struct GraphConfig {
+    /// Where the replicas, queues and projections persist.
+    pub state: PathBuf,
+    /// The graph worker executable (absolute path).
+    pub worker: Option<PathBuf>,
+    /// macOS only: run the worker under the evidence-only sandbox.
+    pub macos_evidence: bool,
+    /// The worker's digest, embedded at the composition root's build.
+    pub worker_sha256: Option<&'static str>,
+    /// The runtime ledger, embedded at the composition root's build (Linux).
+    pub ledger: Option<&'static str>,
+}
+
+/// One domain the composition root opened for this module.
+pub struct DomainBinding {
+    /// keeper-hq's base URL, as given.
+    pub server: String,
+    pub database: String,
+    pub actor: String,
+    pub client: String,
+    /// The replica the composition root opened, or why it could not.
+    pub source: Result<Source, OpError>,
+}
+
+/// The arguments the verb bodies read: the shared config and one domain.
+struct Args {
+    state: PathBuf,
+    url: String,
+    database: String,
+    actor: String,
+    client: String,
+    worker: Option<PathBuf>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    macos_evidence: bool,
+    worker_sha256: Option<&'static str>,
+    ledger: Option<&'static str>,
+}
+
+/// The stable codes' classes (an answer's `error` → its [`ErrorCode`]).
+fn classify(code: &str) -> ErrorCode {
+    match code {
+        "projection_unavailable"
+        | "projection_moved"
+        | "storage_unavailable"
+        | "sync_pending"
+        | "offline"
+        | "graph_unavailable"
+        | "purge_pending" => ErrorCode::Unavailable,
+        "unauthorised" | "forbidden" | "refused" | "not_fenced" | "approval_required" => {
+            ErrorCode::Refused
+        }
+        "unknown_request" | "unknown_domain" | "not_found" => ErrorCode::NotFound,
+        "conflict" | "not_ready" => ErrorCode::Conflict,
+        "change_limit" => ErrorCode::ResourceExhausted,
+        code if code.starts_with("invalid_")
+            || code.starts_with("unsupported_")
+            || code == "query_unsupported" =>
+        {
+            ErrorCode::InvalidArgument
+        }
+        _ => ErrorCode::Internal,
+    }
+}
+
+/// A verb's document as a [`Reply`]: exactly a `fail(code, detail)` is an
+/// error, anything else the answer.
+fn reply(answer: Value) -> Reply {
+    if let Some(fields) = answer.as_object() {
+        let shaped = fields.len() == 3 && fields.get("ok") == Some(&Value::Bool(false));
+        if let (true, Some(Value::String(code)), Some(Value::String(detail))) =
+            (shaped, fields.get("error"), fields.get("detail"))
+        {
+            return Err(OpError::new(classify(code), code.clone(), detail.clone()));
+        }
+    }
+    Ok(answer)
+}
+
+/// The line the command line prints for an answer: the document, or for an
+/// error `{"ok": false, "error": <reason>, "detail": <detail>}` built as the
+/// verbs always built it.
+#[must_use]
+pub fn render(answer: &Reply) -> Value {
+    match answer {
+        Ok(document) => document.clone(),
+        Err(error) => fail(&error.reason, &error.detail),
+    }
+}
+
+/// One domain, ready for a verb: its arguments, replica and lifecycle.
+struct Opened {
+    args: Args,
+    source: Source,
+    lifecycle: Arc<Lifecycle>,
+}
+
+struct Inner {
+    config: GraphConfig,
+    domains: Vec<DomainBinding>,
+}
+
+/// The facade the graph's handlers are given: one method per verb, each
+/// taking the witness of its operation's class.
+pub struct GraphFacade {
+    inner: Arc<Inner>,
+}
+
+/// Held while `graph.edit` plans and keeps an edit: two edits of this
+/// process never plan over the same waiting edits.
+static KEEPING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Why a wire caller's edit of a node with an edit of this device waiting
+/// is refused: joining it would withdraw the person's edit, a decision no
+/// door makes.
+pub const WAITING_HERE: &str = "This node has an edit waiting to sync on this device: it can \
+     be changed from keeper itself until that edit is sent.";
+
+/// The graph module: the facade bound to `keeper-graph-api`'s operations.
+pub struct GraphModule {
+    facade: Arc<GraphFacade>,
+}
+
+impl GraphModule {
+    #[must_use]
+    pub fn new(config: GraphConfig, domains: Vec<DomainBinding>) -> Self {
+        Self {
+            facade: Arc::new(GraphFacade {
+                inner: Arc::new(Inner { config, domains }),
+            }),
+        }
+    }
+
+    #[must_use]
+    pub fn facade(&self) -> Arc<GraphFacade> {
+        Arc::clone(&self.facade)
+    }
+}
+
+/// What the graph adds to the interface: the River view (E02-REQ-48,
+/// RJ/AD-2, RJ/AD-14), its own view beside the app's Graph view, which runs
+/// in the Web UI too and reads only through the Core API. The app module
+/// places it in its `view_order`.
+static CONTRIBUTIONS: keeper_runtime_api::Contributions = keeper_runtime_api::Contributions {
+    views: &[keeper_runtime_api::ViewContribution {
+        id: api::JOURNEY_VIEW,
+        title: "River",
+        icon: "waves-horizontal",
+        component: Some(api::JOURNEY_VIEW),
+        document_area: keeper_runtime_api::DocumentArea::None,
+        condition: keeper_runtime_api::Condition::ALWAYS,
+        web: true,
+    }],
+    ..keeper_runtime_api::Contributions::NONE
+};
+
+macro_rules! bind {
+    ($bindings:expr, $facade:expr, $class:ident, $id:literal, $verb:ident) => {{
+        let facade = Arc::clone($facade);
+        $bindings.$class($id, move |context, input| {
+            let facade = Arc::clone(&facade);
+            async move { facade.$verb(context.witness(), input).await }
+        });
+    }};
+}
+
+impl Module for GraphModule {
+    fn manifest(&self) -> Manifest {
+        Manifest {
+            id: api::MODULE,
+            requires: &[],
+            operations: api::OPERATIONS,
+            contributions: &CONTRIBUTIONS,
+        }
+    }
+
+    fn bind(&self, b: &mut Bindings) {
+        let f = &self.facade;
+        bind!(b, f, write, "graph.apply", apply);
+        bind!(b, f, write, "graph.enqueue", enqueue);
+        bind!(b, f, write, "graph.annotate", annotate);
+        bind!(b, f, read, "graph.pending", pending);
+        bind!(b, f, write, "graph.resume", resume);
+        bind!(b, f, decide, "graph.discard", discard);
+        bind!(b, f, write, "graph.sync", sync);
+        bind!(b, f, read, "graph.query", query);
+        bind!(b, f, read, "graph.inspect", inspect);
+        bind!(b, f, read, "graph.history", history);
+        bind!(b, f, read, "graph.unreviewed", unreviewed);
+        bind!(b, f, write, "graph.propose", propose);
+        bind!(b, f, decide, "graph.decide", decide);
+        bind!(b, f, read, "graph.proposal", proposal);
+        bind!(b, f, read, "graph.proposals", proposals);
+        bind!(b, f, read, "graph.outline", outline);
+        bind!(b, f, read, "graph.neighbours", neighbours);
+        bind!(b, f, decide, "graph.acknowledge", acknowledge);
+        bind!(b, f, read, "graph.preview_reversal", preview_reversal);
+        bind!(b, f, decide, "graph.reverse", reverse);
+        bind!(b, f, read, "graph.status", status);
+        bind!(b, f, read, "graph.river", river);
+        bind!(b, f, read, "graph.view_node", view_node);
+        bind!(b, f, read, "graph.find", find);
+        // `graph.edit` reads who calls: only the person joins waiting edits.
+        let facade = Arc::clone(f);
+        b.write("graph.edit", move |context, input| {
+            let facade = Arc::clone(&facade);
+            let local = context.caller().is_local();
+            async move { facade.edit(context.witness(), local, input).await }
+        });
+        let facade = Arc::clone(f);
+        b.stream("graph.watch", move |context, input| {
+            facade.watch(context.witness(), input)
+        });
+    }
+
+    fn unavailable(&self, id: &str) -> Option<String> {
+        if !matches!(id, "graph.query" | "graph.sync") {
+            return None;
+        }
+        if !cfg!(feature = "human-reads") {
+            return Some("projection_unavailable: human_reads".into());
+        }
+        let config = &self.facade.inner.config;
+        let args = Args {
+            state: config.state.clone(),
+            url: String::new(),
+            database: String::new(),
+            actor: String::new(),
+            client: String::new(),
+            worker: config.worker.clone(),
+            macos_evidence: config.macos_evidence,
+            worker_sha256: config.worker_sha256,
+            ledger: config.ledger,
+        };
+        runtime(&args).err().map(|e| e.to_string())
+    }
+}
+
+/// A domain not bound here, or a node not here: the wire's `NOT_FOUND`
+/// bytes for a domain out of reach (E01-REQ-13).
+fn unknown_domain() -> OpError {
+    OpError::new(ErrorCode::NotFound, "unknown_domain", "unknown_domain")
+}
+
+/// Why `graph.edit` and `graph.propose`'s edit form refuse
+/// `create_entry_node`: neither knows what the entry is (a folder's node is
+/// a `Collection`, any other file's a `Resource`), which only the file's
+/// own side does.
+const ENTRY_NODE_ELSEWHERE: &str =
+    "A file's or folder's node is made from the file itself, not here.";
+
+/// A journey read's refusal as the catalogue answers it.
+fn river_error(error: crate::river::RiverError) -> OpError {
+    match error {
+        crate::river::RiverError::Unknown => unknown_domain(),
+        crate::river::RiverError::NotHere => OpError::new(
+            ErrorCode::Unavailable,
+            "graph_unavailable",
+            crate::ui::NOT_HERE,
+        ),
+        crate::river::RiverError::Replica(detail) => {
+            OpError::new(ErrorCode::Unavailable, "storage_unavailable", detail)
+        }
+    }
+}
+
+/// `graph.query` and `graph.sync` need a person's reader; a build without
+/// `human-reads` has none.
+#[cfg(not(feature = "human-reads"))]
+fn no_human_reads() -> Value {
+    fail(
+        "projection_unavailable",
+        "projection_unavailable: human_reads",
+    )
+}
+
+impl GraphFacade {
+    /// The domain `target` addresses, its replica (or why it is not open)
+    /// first, then its queue and fence: the order the verbs always had.
+    fn open(&self, target: &api::Target) -> Result<Opened, Value> {
+        let config = &self.inner.config;
+        let Some(binding) = self
+            .inner
+            .domains
+            .iter()
+            .find(|d| d.database == target.domain && d.server == target.server)
+        else {
+            return Err(fail(
+                "unknown_domain",
+                &format!("{} is not open here", target.domain),
+            ));
+        };
+        let source = match &binding.source {
+            Ok(source) => source.clone(),
+            Err(error) => return Err(render(&Err(error.clone()))),
+        };
+        let args = Args {
+            state: config.state.clone(),
+            url: binding.server.clone(),
+            database: binding.database.clone(),
+            actor: binding.actor.clone(),
+            client: binding.client.clone(),
+            worker: config.worker.clone(),
+            macos_evidence: config.macos_evidence,
+            worker_sha256: config.worker_sha256,
+            ledger: config.ledger,
+        };
+        let lifecycle = lifecycle(&args)?;
+        Ok(Opened {
+            args,
+            source,
+            lifecycle,
+        })
+    }
+
+    pub async fn apply(&self, _: &Write, input: api::Targeted) -> Reply {
+        reply(self.apply_or_enqueue(input, false).await)
+    }
+
+    pub async fn enqueue(&self, _: &Write, input: api::Targeted) -> Reply {
+        reply(self.apply_or_enqueue(input, true).await)
+    }
+
+    async fn apply_or_enqueue(&self, input: api::Targeted, queue: bool) -> Value {
+        let Opened {
+            source, lifecycle, ..
+        } = match self.open(&input.target) {
+            Ok(opened) => opened,
+            Err(error) => return error,
+        };
+        let change = match parse_change(input.payload) {
+            Ok(change) => change,
+            Err(error) => return error,
+        };
+        if !queue {
+            return blocking(&source, &lifecycle, move |client, lifecycle| {
+                applied(lifecycle, client.apply(&change))
+            })
+            .await;
+        }
+        if let Some(error) = signals(&lifecycle, &source, None).await {
+            return error;
+        }
+        let client = GraphClient::new(source.clone());
+        let prepared = match client.mint(&change) {
+            Ok(prepared) => prepared,
+            Err(refusal) => return fail(refusal.code(), "payload"),
+        };
+        match lifecycle.with_queue(|q| q.enqueue(&prepared, now_ms())) {
+            Ok(()) => json!({"ok": true, "request_id": prepared.request().request_id,
+                                 "state": State::Queued.as_str()}),
+            Err(e) => lifecycle_error(&e),
+        }
+    }
+
+    pub async fn annotate(&self, _: &Write, input: api::Annotate) -> Reply {
+        let Opened {
+            source, lifecycle, ..
+        } = match self.open(&input.target) {
+            Ok(opened) => opened,
+            Err(error) => return reply(error),
+        };
+        let api::Annotate {
+            entry_id,
+            note,
+            tags,
+            ..
+        } = input;
+        reply(
+            blocking(
+                &source,
+                &lifecycle,
+                move |client, lifecycle| match annotate(&client, &entry_id, note, tags) {
+                    Ok(a) => {
+                        let mut v = applied(lifecycle, Ok(a.applied));
+                        v["node_id"] = json!(a.node_id);
+                        v["created"] = json!(a.created);
+                        v["retried"] = json!(a.retried);
+                        v
+                    }
+                    Err(AnnotateError::Refused(r)) => fail(r.code(), "annotation"),
+                    Err(AnnotateError::Missing(id)) => fail("not_found", &format!("entry {id}")),
+                    Err(AnnotateError::Client(e)) => applied(lifecycle, Err(e)),
+                },
+            )
+            .await,
+        )
+    }
+
+    pub async fn pending(&self, _: &Read, input: api::TargetOnly) -> Reply {
+        let Opened {
+            source, lifecycle, ..
+        } = match self.open(&input.target) {
+            Ok(opened) => opened,
+            Err(error) => return reply(error),
+        };
+        if let Some(error) = signals(&lifecycle, &source, None).await {
+            return reply(error);
+        }
+        let now = now_ms();
+        reply(match lifecycle.with_queue(|q| q.entries()) {
+            Ok(entries) => json!({
+                "ok": true,
+                "entries": entries.iter().map(|e| json!({
+                    "request_id": e.request_id, "state": e.state.as_str(),
+                    "attempts": e.attempts, "cause": e.last_cause,
+                    "age_ms": now.saturating_sub(e.enqueued_at_ms),
+                })).collect::<Vec<_>>(),
+            }),
+            Err(e) => lifecycle_error(&e),
+        })
+    }
+
+    pub async fn resume(&self, _: &Write, input: api::TargetOnly) -> Reply {
+        let Opened {
+            source, lifecycle, ..
+        } = match self.open(&input.target) {
+            Ok(opened) => opened,
+            Err(error) => return reply(error),
+        };
+        wait(&source, Duration::from_secs(30), |_| true).await;
+        if let Some(error) = signals(&lifecycle, &source, None).await {
+            return reply(error);
+        }
+        let client = GraphClient::new(source.clone());
+        let held = Arc::clone(&lifecycle);
+        reply(
+            match tokio::task::spawn_blocking(move || resume(&held, &client)).await {
+                Ok(answer) => answer,
+                Err(e) => fail("storage_unavailable", &e.to_string()),
+            },
+        )
+    }
+
+    pub async fn discard(&self, _: &Decide, input: api::Discard) -> Reply {
+        let Opened {
+            source, lifecycle, ..
+        } = match self.open(&input.target) {
+            Ok(opened) => opened,
+            Err(error) => return reply(error),
+        };
+        if let Some(error) = signals(&lifecycle, &source, None).await {
+            return reply(error);
+        }
+        let request_id = input.request_id;
+        reply(
+            match lifecycle.with_queue(|q| q.discard(&request_id, now_ms())) {
+                // `was`: the state it was withdrawn from (a never-sent entry
+                // may be kept again; a suspended or locked one never is).
+                Ok(was) => json!({"ok": true, "request_id": request_id,
+                                      "state": State::Withdrawn.as_str(), "was": was.as_str()}),
+                Err(e) => lifecycle_error(&e),
+            },
+        )
+    }
+
+    pub async fn sync(&self, _: &Write, input: api::Sync) -> Reply {
+        let Opened {
+            args,
+            source,
+            lifecycle,
+        } = match self.open(&input.target) {
+            Ok(opened) => opened,
+            Err(error) => return reply(error),
+        };
+        reply(sync(&args, &source, &lifecycle, input.wait_secs).await)
+    }
+
+    pub async fn query(&self, _: &Read, input: api::Query) -> Reply {
+        let Opened {
+            args,
+            source,
+            lifecycle,
+        } = match self.open(&input.target) {
+            Ok(opened) => opened,
+            Err(error) => return reply(error),
+        };
+        reply(query(&args, &source, &lifecycle, &input).await)
+    }
+
+    pub async fn inspect(&self, _: &Read, input: api::Inspect) -> Reply {
+        let Opened {
+            args,
+            source,
+            lifecycle,
+        } = match self.open(&input.target) {
+            Ok(opened) => opened,
+            Err(error) => return reply(error),
+        };
+        let entity = match input.entity.as_str() {
+            "node" => InspectEntity::Node,
+            "edge" => InspectEntity::Edge,
+            "content" => InspectEntity::Content,
+            _ => return reply(fail("query_unsupported", "entity is node, edge or content")),
+        };
+        // Where no worker is admitted (or no person's reader is built), the
+        // typed reads answer, online only (A-20).
+        let admitted = cfg!(feature = "human-reads") && runtime(&args).is_ok();
+        if !admitted {
+            if let Some(error) = signals(&lifecycle, &source, None).await {
+                return reply(error);
+            }
+            if let Err(e) = lifecycle.gate() {
+                return reply(query_error(&e));
+            }
+            let client = GraphClient::new(source);
+            return inspect_typed(
+                client,
+                entity,
+                input.id,
+                input.include_archived,
+                input.allow_stale,
+                args.database,
+            )
+            .await;
+        }
+        reply(inspect_projection(&args, &source, &lifecycle, entity, &input).await)
+    }
+
+    pub async fn history(&self, _: &Read, input: api::Page) -> Reply {
+        let Opened {
+            source, lifecycle, ..
+        } = match self.open(&input.target) {
+            Ok(opened) => opened,
+            Err(error) => return reply(error),
+        };
+        let client = GraphClient::new(source.clone());
+        wait(&source, Duration::from_secs(30), |_| true).await;
+        if let Some(error) = signals(&lifecycle, &source, None).await {
+            return reply(error);
+        }
+        if let Err(e) = lifecycle.gate() {
+            return reply(query_error(&e));
+        }
+        let (after, limit) = (input.after, input.limit);
+        reply(
+            match tokio::task::spawn_blocking(move || {
+                client.history(&after, limit, &HistoryFilter::default())
+            })
+            .await
+            {
+                Ok(Ok(page)) => json!({"ok": true, "page": page}),
+                Ok(Err(e)) => fail("refused", &e.to_string()),
+                Err(e) => fail("storage_unavailable", &e.to_string()),
+            },
+        )
+    }
+
+    pub async fn unreviewed(&self, _: &Read, input: api::Page) -> Reply {
+        let Opened {
+            source, lifecycle, ..
+        } = match self.open(&input.target) {
+            Ok(opened) => opened,
+            Err(error) => return reply(error),
+        };
+        let (after, limit) = (input.after, input.limit);
+        reply(
+            blocking(&source, &lifecycle, move |client, _| {
+                match client.unreviewed(&after, limit) {
+                    Ok(page) => json!({"ok": true, "page": page}),
+                    Err(e) => fail("refused", &e.to_string()),
+                }
+            })
+            .await,
+        )
+    }
+
+    pub async fn propose(&self, _: &Write, input: api::Targeted) -> Reply {
+        let Opened {
+            source, lifecycle, ..
+        } = match self.open(&input.target) {
+            Ok(opened) => opened,
+            Err(error) => return reply(error),
+        };
+        let mut payload = input.payload;
+        // `graph.edit`'s proposal form: the edit, planned over the replica
+        // alone (a proposal never joins this device's queue) into the
+        // change proposed under the fixed fields the dispatcher set.
+        if let Some(edit) = payload.remove("edit") {
+            if payload.contains_key("change") {
+                return Err(OpError::invalid_argument(
+                    "/change",
+                    "a proposal carries a change or an edit, not both",
+                ));
+            }
+            let edit = api::GraphEditVm::strict(&edit)
+                .map_err(|detail| OpError::invalid_argument("/edit", detail))?;
+            if matches!(edit, api::GraphEditVm::CreateEntryNode { .. }) {
+                return reply(fail("invalid_change", ENTRY_NODE_ELSEWHERE));
+            }
+            let planning = source.clone();
+            let planned = tokio::task::spawn_blocking(move || {
+                let graph = crate::ui::Graph::new(planning.replica.as_ref(), &planning.database);
+                let mut mint = || ulid::Ulid::new().to_string();
+                crate::ui::plan(
+                    &graph,
+                    &crate::ui::Overlay::empty(),
+                    &edit,
+                    &|_| None,
+                    &mut mint,
+                )
+            })
+            .await
+            .map_err(|e| {
+                OpError::new(ErrorCode::Unavailable, "storage_unavailable", e.to_string())
+            })?;
+            match planned {
+                Ok(planned) => {
+                    payload.insert("change".to_owned(), planned.change.payload());
+                }
+                Err(sentence) => return reply(fail("invalid_change", &sentence)),
+            }
+        }
+        let proposal = match proposal::parse(&Value::Object(payload), normalise) {
+            Ok(p) => p,
+            Err(r) => return reply(fail(r.code(), "payload")),
+        };
+        reply(
+            blocking(&source, &lifecycle, move |client, lifecycle| {
+                applied(lifecycle, client.propose(&proposal))
+            })
+            .await,
+        )
+    }
+
+    pub async fn decide(&self, _: &Decide, input: api::Targeted) -> Reply {
+        let Opened {
+            source, lifecycle, ..
+        } = match self.open(&input.target) {
+            Ok(opened) => opened,
+            Err(error) => return reply(error),
+        };
+        let decision = match proposal::parse_decide(&Value::Object(input.payload)) {
+            Ok(d) => d,
+            Err(r) => return reply(fail(r.code(), "payload")),
+        };
+        reply(
+            blocking(&source, &lifecycle, move |client, lifecycle| {
+                applied(lifecycle, client.decide(&decision))
+            })
+            .await,
+        )
+    }
+
+    pub async fn proposal(&self, _: &Read, input: api::ProposalRead) -> Reply {
+        let Opened {
+            source, lifecycle, ..
+        } = match self.open(&input.target) {
+            Ok(opened) => opened,
+            Err(error) => return reply(error),
+        };
+        let id = input.proposal_id;
+        reply(
+            blocking(&source, &lifecycle, move |client, _| {
+                proposal_answer(&client, &id)
+            })
+            .await,
+        )
+    }
+
+    pub async fn proposals(&self, _: &Read, input: api::Proposals) -> Reply {
+        let Opened {
+            source, lifecycle, ..
+        } = match self.open(&input.target) {
+            Ok(opened) => opened,
+            Err(error) => return reply(error),
+        };
+        let after = input.after;
+        let limit = input.limit;
+        reply(
+            blocking(&source, &lifecycle, move |client, _| {
+                match client.proposals(after.as_deref(), limit) {
+                    Ok(page) => json!({"ok": true, "page": page}),
+                    Err(GraphClientError::Refused(r)) => fail(r.code(), "params"),
+                    Err(e) => fail("refused", &e.to_string()),
+                }
+            })
+            .await,
+        )
+    }
+
+    /// `graph.outline` (117.5): one page from the server, online only.
+    pub async fn outline(&self, _: &Read, input: api::Outline) -> Reply {
+        let Opened {
+            source, lifecycle, ..
+        } = match self.open(&input.target) {
+            Ok(opened) => opened,
+            Err(error) => return reply(error),
+        };
+        let api::Outline {
+            collection,
+            depth,
+            after,
+            limit,
+            ..
+        } = input;
+        // Outside the read's bounds: refused at once, before any wait.
+        if let Err(refusal) =
+            walk::outline_params(None, collection.as_deref(), depth, after.as_deref(), limit)
+        {
+            return reply(fail(refusal.code(), "params"));
+        }
+        reply(
+            blocking(&source, &lifecycle, move |client, _| {
+                walked(client.outline(collection.as_deref(), depth, after.as_deref(), limit))
+            })
+            .await,
+        )
+    }
+
+    /// `graph.neighbours` (117.5): one page from the server, online only;
+    /// exactly one of `node` and `tag` names the subject.
+    pub async fn neighbours(&self, _: &Read, input: api::Neighbours) -> Reply {
+        let Opened {
+            source, lifecycle, ..
+        } = match self.open(&input.target) {
+            Ok(opened) => opened,
+            Err(error) => return reply(error),
+        };
+        let api::Neighbours {
+            node,
+            tag,
+            direction,
+            types,
+            after,
+            limit,
+            ..
+        } = input;
+        if node.is_some() == tag.is_some() {
+            return reply(fail("invalid_change", "one of node and tag"));
+        }
+        let direction = match direction {
+            api::Direction::In => walk::Direction::In,
+            api::Direction::Out => walk::Direction::Out,
+            api::Direction::Both => walk::Direction::Both,
+        };
+        let subject = match (&node, &tag) {
+            (Some(node), _) => walk::Subject::Node(node),
+            (None, Some(tag)) => walk::Subject::Tag(tag),
+            (None, None) => return reply(fail("invalid_change", "one of node and tag")),
+        };
+        if let Err(refusal) =
+            walk::neighbours_params(None, subject, direction, &types, after.as_deref(), limit)
+        {
+            return reply(fail(refusal.code(), "params"));
+        }
+        reply(
+            blocking(&source, &lifecycle, move |client, _| {
+                let subject = match (&node, &tag) {
+                    (Some(node), _) => walk::Subject::Node(node),
+                    (None, Some(tag)) => walk::Subject::Tag(tag),
+                    (None, None) => return fail("invalid_change", "one of node and tag"),
+                };
+                walked(client.neighbours(subject, direction, &types, after.as_deref(), limit))
+            })
+            .await,
+        )
+    }
+
+    pub async fn acknowledge(&self, _: &Decide, input: api::Acknowledge) -> Reply {
+        let Opened {
+            source, lifecycle, ..
+        } = match self.open(&input.target) {
+            Ok(opened) => opened,
+            Err(error) => return reply(error),
+        };
+        let target = match Target::new(&input.event_id, &input.delta_digest) {
+            Ok(t) => t,
+            Err(r) => return reply(fail(r.code(), "target")),
+        };
+        reply(
+            blocking(&source, &lifecycle, move |client, lifecycle| {
+                applied(lifecycle, client.acknowledge(&target))
+            })
+            .await,
+        )
+    }
+
+    pub async fn preview_reversal(&self, _: &Read, input: api::EventId) -> Reply {
+        let Opened {
+            source, lifecycle, ..
+        } = match self.open(&input.target) {
+            Ok(opened) => opened,
+            Err(error) => return reply(error),
+        };
+        let id = input.event_id;
+        reply(
+            blocking(&source, &lifecycle, move |client, _| {
+                match client.preview_reversal(&id) {
+                    Ok(preview) => json!({"ok": true, "preview": preview}),
+                    Err(e) => fail("refused", &e.to_string()),
+                }
+            })
+            .await,
+        )
+    }
+
+    pub async fn reverse(&self, _: &Decide, input: api::Reverse) -> Reply {
+        let Opened {
+            source, lifecycle, ..
+        } = match self.open(&input.target) {
+            Ok(opened) => opened,
+            Err(error) => return reply(error),
+        };
+        let id = input.event_id;
+        let approval_id = input.approval_id;
+        reply(
+            blocking(&source, &lifecycle, move |client, lifecycle| {
+                let preview = match client.preview_reversal(&id) {
+                    Ok(p) => p,
+                    Err(e) => return fail("refused", &e.to_string()),
+                };
+                let ready = match preview.outcome {
+                    PreviewOutcome::Ready => true,
+                    PreviewOutcome::ApprovalRequired => approval_id.is_some(),
+                    PreviewOutcome::Conflict | PreviewOutcome::Rejected => false,
+                };
+                match preview.plan.as_ref().filter(|_| ready) {
+                    Some(plan) => match Reverse::of(plan, approval_id, None) {
+                        Ok(reverse) => applied(lifecycle, client.reverse(&reverse)),
+                        Err(r) => fail(r.code(), "reverse"),
+                    },
+                    None if preview.outcome == PreviewOutcome::ApprovalRequired => {
+                        json!({"ok": false, "error": "approval_required", "preview": preview})
+                    }
+                    None => json!({"ok": false, "error": "not_ready", "preview": preview}),
+                }
+            })
+            .await,
+        )
+    }
+
+    /// The binding of `target`'s domain and its replica, nothing beside
+    /// them: the journey's reads open no fence and wait for no link
+    /// (INV-18); only `graph.view_node` reads this device's queue, and only
+    /// when its file exists. A domain not bound here is not found, in the
+    /// wire's own words.
+    fn bound(&self, target: &api::Target) -> Result<(&DomainBinding, Source), OpError> {
+        let binding = self
+            .inner
+            .domains
+            .iter()
+            .find(|d| d.database == target.domain && d.server == target.server)
+            .ok_or_else(unknown_domain)?;
+        let source = binding.source.clone()?;
+        Ok((binding, source))
+    }
+
+    /// `graph.river` (RJ/AD-3): one frame of the river map from the
+    /// domain's replica, offline too.
+    pub async fn river(&self, _: &Read, input: api::River) -> Reply {
+        let (_, source) = self.bound(&input.target)?;
+        let limits = api::RIVER_LIMITS;
+        if input
+            .sort
+            .as_deref()
+            .is_some_and(|s| !crate::river::sort_ok(s))
+        {
+            return Err(OpError::invalid_argument(
+                "/sort",
+                "order, title, date or a property key",
+            ));
+        }
+        if !(1..=limits.max_stones).contains(&input.budget) {
+            return Err(OpError::invalid_argument(
+                "/budget",
+                format!("1 to {}", limits.max_stones),
+            ));
+        }
+        if input
+            .rows_per_stone
+            .is_some_and(|rows| !(1..=limits.max_rows).contains(&rows))
+        {
+            return Err(OpError::invalid_argument(
+                "/rows_per_stone",
+                format!("1 to {}", limits.max_rows),
+            ));
+        }
+        if input
+            .page_size
+            .is_some_and(|size| !(1..=crate::river::JOURNEY_MAX_PAGE).contains(&size))
+        {
+            return Err(OpError::invalid_argument(
+                "/page_size",
+                format!("1 to {}", crate::river::JOURNEY_MAX_PAGE),
+            ));
+        }
+        let frame = tokio::task::spawn_blocking(move || crate::river::frame(&source, &input))
+            .await
+            .map_err(|e| {
+                OpError::new(ErrorCode::Unavailable, "storage_unavailable", e.to_string())
+            })?
+            .map_err(river_error)?;
+        serde_json::to_value(frame)
+            .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()))
+    }
+
+    /// `graph.find` (RJ/AD-3): one page of a search, or of a collection's
+    /// members, from the domain's replica, offline too.
+    pub async fn find(&self, _: &Read, input: api::Find) -> Reply {
+        let (_, source) = self.bound(&input.target)?;
+        let parsed = crate::find::parse(&input)?;
+        let page = tokio::task::spawn_blocking(move || crate::find::find(&source, &parsed))
+            .await
+            .map_err(|e| {
+                OpError::new(ErrorCode::Unavailable, "storage_unavailable", e.to_string())
+            })?
+            .map_err(river_error)?;
+        serde_json::to_value(page)
+            .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()))
+    }
+
+    /// `graph.watch` (RJ/AD-3, KD/AD-9): a tick after each commit that
+    /// changes the domain's graph rows, from its replica; a domain not
+    /// bound here is the stream's one answer.
+    pub fn watch(
+        &self,
+        _: &Read,
+        input: api::Watch,
+    ) -> keeper_runtime_api::BoxStream<'static, Reply> {
+        match self.bound(&input.target) {
+            Ok((_, source)) => crate::watch::watch(source),
+            Err(error) => keeper_runtime_api::stream_error(error),
+        }
+    }
+
+    /// `graph.edit` (RJ/AD-3): plan a person's edit over the domain's
+    /// replica and this device's waiting edits, and keep it in the queue in
+    /// one step with the withdrawal of the never-sent edits it joins (their
+    /// operations are in it), offline too. A wire caller (`local` false)
+    /// joins none: its edit of a node with one waiting is refused
+    /// ([`WAITING_HERE`]). A plan refused, or an edit not kept, answers
+    /// `ok: false` with the sentence of why.
+    pub async fn edit(&self, _: &Write, local: bool, input: api::Edit) -> Reply {
+        let (binding, source) = self.bound(&input.target)?;
+        let _keeping = KEEPING.lock().await;
+        let state = self.inner.config.state.clone();
+        let server = binding.server.clone();
+        let edit = input.edit;
+        let not_kept = |sentence: String| {
+            serde_json::to_value(api::GraphEditAnswerVm {
+                ok: false,
+                kept: false,
+                request_id: None,
+                sentence,
+                created_node: None,
+            })
+            .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()))
+        };
+        if matches!(edit, api::GraphEditVm::CreateEntryNode { .. }) {
+            return not_kept(ENTRY_NODE_ELSEWHERE.to_owned());
+        }
+        let planning = source.clone();
+        let (planned, link) = tokio::task::spawn_blocking(move || {
+            let graph = crate::ui::Graph::new(planning.replica.as_ref(), &planning.database);
+            let overlay = crate::river::overlay(&graph, &planning, &state, &server);
+            let mut mint = || ulid::Ulid::new().to_string();
+            (
+                crate::ui::plan(&graph, &overlay, &edit, &|_| None, &mut mint),
+                planning.replica.state().link,
+            )
+        })
+        .await
+        .map_err(|e| OpError::new(ErrorCode::Unavailable, "storage_unavailable", e.to_string()))?;
+        let planned = match planned {
+            Ok(planned) => planned,
+            Err(sentence) => return not_kept(sentence),
+        };
+        if !local && !planned.replaces.is_empty() {
+            return not_kept(WAITING_HERE.to_owned());
+        }
+        // Keeping it would lock every edit waiting here (a credential fence).
+        if link == LinkState::Refused {
+            return not_kept(crate::ui::REFUSED_DEVICE.to_owned());
+        }
+        let kept = self.keep(&input.target, &source, &planned).await;
+        if let Err(OpError { reason, .. }) = &kept {
+            if reason == "moved" {
+                return not_kept(crate::ui::SENDING.to_owned());
+            }
+        }
+        let vm = crate::ui::kept(&kept, &planned);
+        serde_json::to_value(api::GraphEditAnswerVm {
+            ok: vm.kept,
+            kept: vm.kept,
+            request_id: vm.request_id,
+            sentence: vm.sentence,
+            created_node: vm.created_node,
+        })
+        .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()))
+    }
+
+    /// Keep `planned` in `target`'s queue in one step with the withdrawal
+    /// of the edits it replaces: `graph.enqueue`'s answer, or why not (a
+    /// replaced edit the send driver took meanwhile is reason `moved`).
+    async fn keep(
+        &self,
+        target: &api::Target,
+        source: &Source,
+        planned: &crate::ui::Planned,
+    ) -> Reply {
+        let Opened { lifecycle, .. } = match self.open(target) {
+            Ok(opened) => opened,
+            Err(error) => return reply(error),
+        };
+        if let Some(error) = signals(&lifecycle, source, None).await {
+            return reply(error);
+        }
+        let prepared = match GraphClient::new(source.clone()).mint(&planned.change) {
+            Ok(prepared) => prepared,
+            Err(refusal) => return reply(fail(refusal.code(), "payload")),
+        };
+        let replaces: Vec<&str> = planned
+            .replaces
+            .iter()
+            .map(|joined| joined.request_id.as_str())
+            .collect();
+        match lifecycle.with_queue(|q| q.enqueue_replacing(&prepared, &replaces, now_ms())) {
+            Ok(()) => Ok(
+                json!({"ok": true, "request_id": prepared.request().request_id,
+                                "state": State::Queued.as_str()}),
+            ),
+            Err(LifecycleError::Queue(QueueError::Moved { .. })) => Err(OpError::new(
+                ErrorCode::Conflict,
+                "moved",
+                crate::ui::SENDING,
+            )),
+            Err(error) => reply(lifecycle_error(&error)),
+        }
+    }
+
+    /// `graph.view_node` (RJ/AD-3): the inspector's model of one node from
+    /// the domain's replica, with this device's edits waiting to sync.
+    pub async fn view_node(&self, _: &Read, input: api::ViewNode) -> Reply {
+        let (binding, source) = self.bound(&input.target)?;
+        let state = self.inner.config.state.clone();
+        let server = binding.server.clone();
+        let node = tokio::task::spawn_blocking(move || {
+            crate::river::view_node(&source, &state, &server, &input.node)
+        })
+        .await
+        .map_err(|e| OpError::new(ErrorCode::Unavailable, "storage_unavailable", e.to_string()))?
+        .map_err(river_error)?;
+        serde_json::to_value(node)
+            .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()))
+    }
+
+    pub async fn status(&self, _: &Read, input: api::TargetOnly) -> Reply {
+        let Opened {
+            args,
+            source,
+            lifecycle,
+        } = match self.open(&input.target) {
+            Ok(opened) => opened,
+            Err(error) => return reply(error),
+        };
+        let head = source.prefix_batch(0, 0).map(|b| b.head);
+        let checkpoint = source.checkpoint();
+        let runtime = runtime(&args).map(|_| ()).map_err(|e| e.to_string());
+        let fence = lifecycle
+            .fence()
+            .map(|f| f.map(|f| format!("{f:?}").to_lowercase()));
+        let counts = lifecycle.counts().map(|counts| {
+            counts
+                .into_iter()
+                .map(|(state, n)| (state.as_str().to_owned(), json!(n)))
+                .collect::<serde_json::Map<_, _>>()
+        });
+        reply(json!({
+            "ok": true,
+            "head": head.ok().flatten(),
+            "checkpoint": checkpoint.ok().map(|c| json!({"scope": format!("{:?}", c.scope).to_lowercase(), "cursor": c.cursor})),
+            "runtime": match runtime { Ok(()) => json!("admitted"), Err(e) => json!(e) },
+            "fence": fence.ok().flatten(),
+            "queue": counts.ok(),
+        }))
+    }
+}
+
+#[cfg(feature = "human-reads")]
+async fn sync(args: &Args, source: &Source, lifecycle: &Arc<Lifecycle>, wait_secs: u64) -> Value {
+    let cancel = Cancellation::default();
+    let ready = wait(source, Duration::from_secs(wait_secs), |s| {
+        s.checkpoint().is_ok_and(|c| c.scope != ScopeState::Pending)
+    })
+    .await;
+    if let Some(error) = signals(lifecycle, source, None).await {
+        return error;
+    }
+    if !ready && !lifecycle.is_locked() {
+        return fail(
+            "sync_pending",
+            "the graph subscriptions have not pulled yet",
+        );
+    }
+    let reads = if lifecycle.is_locked() {
+        match unfence(args, source, lifecycle).await {
+            Ok(reads) => reads,
+            Err(error) => return error,
+        }
+    } else {
+        match reads(args, source) {
+            Ok(reads) => reads,
+            Err(e) => return query_error(&e),
+        }
+    };
+    match reader(&reads, source, lifecycle) {
+        Ok(reader) => match reader.refresh(&cancel).await {
+            Ok(r) => json!({"ok": true, "graph_seq": r.graph_seq, "built": r.built,
+                                "completeness": format!("{:?}", r.completeness).to_lowercase()}),
+            Err(e) => query_error(&e),
+        },
+        Err(e) => query_error(&e),
+    }
+}
+
+#[cfg(not(feature = "human-reads"))]
+async fn sync(_: &Args, _: &Source, _: &Arc<Lifecycle>, _: u64) -> Value {
+    no_human_reads()
+}
+
+#[cfg(feature = "human-reads")]
+async fn query(
+    args: &Args,
+    source: &Source,
+    lifecycle: &Arc<Lifecycle>,
+    input: &api::Query,
+) -> Value {
+    let cancel = Cancellation::default();
+    let reads = match reads(args, source) {
+        Ok(reads) => reads,
+        Err(e) => return query_error(&e),
+    };
+    if let Some(error) = signals(lifecycle, source, Some(&reads)).await {
+        return error;
+    }
+    match reader(&reads, source, lifecycle) {
+        Ok(reader) => {
+            let freshness = if input.allow_stale {
+                Freshness::AllowStale
+            } else {
+                Freshness::Current
+            };
+            match reader
+                .query(&input.source, input.params.as_bytes(), freshness, &cancel)
+                .await
+            {
+                Ok(r) => result(&r, json!(r.rows)),
+                Err(e) => query_error(&e),
+            }
+        }
+        Err(e) => query_error(&e),
+    }
+}
+
+#[cfg(not(feature = "human-reads"))]
+async fn query(_: &Args, _: &Source, _: &Arc<Lifecycle>, _: &api::Query) -> Value {
+    no_human_reads()
+}
+
+#[cfg(feature = "human-reads")]
+async fn inspect_projection(
+    args: &Args,
+    source: &Source,
+    lifecycle: &Arc<Lifecycle>,
+    entity: InspectEntity,
+    input: &api::Inspect,
+) -> Value {
+    let cancel = Cancellation::default();
+    let freshness = if input.allow_stale {
+        Freshness::AllowStale
+    } else {
+        Freshness::Current
+    };
+    let reads = match reads(args, source) {
+        Ok(reads) => reads,
+        Err(e) => return query_error(&e),
+    };
+    if let Some(error) = signals(lifecycle, source, Some(&reads)).await {
+        return error;
+    }
+    let reader = match reader(&reads, source, lifecycle) {
+        Ok(reader) => reader,
+        Err(e) => return query_error(&e),
+    };
+    let lookup = document_lookup(GraphClient::new(source.clone()));
+    inspected(
+        &reader,
+        entity,
+        &input.id,
+        input.include_archived,
+        freshness,
+        lookup,
+        &cancel,
+    )
+    .await
+}
+
+/// What a composed inspection reads outside the projection: the current
+/// revision of document entry `entry_id` as the server's files read rule
+/// shows it to the person ([`GraphClient::document`]); run on a blocking
+/// thread.
+#[cfg(feature = "human-reads")]
+pub(crate) type DocumentLookup =
+    Box<dyn FnOnce(String) -> Result<Option<String>, GraphClientError> + Send>;
+
+/// The worker's [`DocumentLookup`] over `client`'s `files.resolve`.
+#[cfg(feature = "human-reads")]
+pub(crate) fn document_lookup(client: GraphClient) -> DocumentLookup {
+    Box::new(move |entry_id: String| Ok(client.document(&entry_id)?.map(|d| d.revision)))
+}
+
+/// `graph.inspect` over the projection: the entity, then its mark's inputs
+/// (review R1, R2).
+/// - Every projection read of the composition runs under the caller's
+///   `freshness`, at the entity's `graph_seq` (else `projection_moved`),
+///   and the answer's completeness is the weakest of its parts'.
+/// - The document lookup runs before the composition's last projection
+///   read, so that read's delivery gate (no fence, the server's read
+///   authority now the generation's, the offline conditions) has the last
+///   word: a revocation during the lookup refuses the inspect and fences
+///   the domain, as any read's does.
+/// - A lookup the server refused is the inspect's refusal; one that did not
+///   reach the server leaves the staleness unknown only where the caller
+///   allowed a stale answer (which it then is), and is `sync_pending`
+///   otherwise.
+#[cfg(feature = "human-reads")]
+pub(crate) async fn inspected(
+    reader: &HumanReader,
+    entity: InspectEntity,
+    id: &str,
+    include_archived: bool,
+    freshness: Freshness,
+    lookup: DocumentLookup,
+    cancel: &Cancellation,
+) -> Value {
+    let r = match reader
+        .inspect(entity, id, include_archived, freshness, cancel)
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return query_error(&e),
+    };
+    let mut completeness = r.completeness;
+    let generated = match &r.rows {
+        None | Some(Inspected::Edge(_)) => Value::Null,
+        Some(Inspected::Node(v)) => {
+            match projection_reading(reader, &v.image, r.graph_seq, freshness, lookup, cancel).await
+            {
+                Ok((reading, part)) => {
+                    completeness = weakest(completeness, part);
+                    serde_json::to_value(reading).unwrap_or(Value::Null)
+                }
+                Err(error) => return error,
+            }
+        }
+        Some(Inspected::Content(c)) => {
+            if crate::marks::is_note(c) {
+                Value::Null
+            } else {
+                let owner = match c.get("owner_node_id").and_then(Value::as_str) {
+                    Some(owner_id) => {
+                        match secondary(
+                            reader,
+                            InspectEntity::Node,
+                            owner_id,
+                            r.graph_seq,
+                            freshness,
+                            cancel,
+                        )
+                        .await
+                        {
+                            Ok((rows, part)) => {
+                                completeness = weakest(completeness, part);
+                                match rows {
+                                    Some(Inspected::Node(v)) => Some(v.image),
+                                    _ => None,
+                                }
+                            }
+                            Err(error) => return error,
+                        }
+                    }
+                    None => None,
+                };
+                content_mark(c, owner.as_ref())
+            }
+        }
+    };
+    let rows = match &r.rows {
+        None => Value::Null,
+        Some(Inspected::Node(v)) => {
+            json!({"image": v.image, "tags": v.tags})
+        }
+        Some(Inspected::Edge(e) | Inspected::Content(e)) => json!(e),
+    };
+    let mut doc = result(&QueryResult { completeness, ..r }, rows);
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert("generated".to_owned(), generated);
+    }
+    doc
+}
+
+/// The weaker of two reads' completeness: a stale part makes the whole
+/// stale.
+#[cfg(feature = "human-reads")]
+fn weakest(a: Completeness, b: Completeness) -> Completeness {
+    if a == Completeness::Stale || b == Completeness::Stale {
+        Completeness::Stale
+    } else {
+        Completeness::Current
+    }
+}
+
+/// A composed inspection's further projection read of `id`, under the
+/// caller's `freshness` and its own delivery gate, at the entity's
+/// position `graph_seq`: its rows and completeness.
+#[cfg(feature = "human-reads")]
+async fn secondary(
+    reader: &HumanReader,
+    entity: InspectEntity,
+    id: &str,
+    graph_seq: u64,
+    freshness: Freshness,
+    cancel: &Cancellation,
+) -> Result<(Option<Inspected>, Completeness), Value> {
+    let found = reader
+        .inspect(entity, id, true, freshness, cancel)
+        .await
+        .map_err(|e| query_error(&e))?;
+    if found.graph_seq != graph_seq {
+        return Err(moved());
+    }
+    Ok((found.rows, found.completeness))
+}
+
+#[cfg(not(feature = "human-reads"))]
+async fn inspect_projection(
+    _: &Args,
+    _: &Source,
+    _: &Arc<Lifecycle>,
+    _: InspectEntity,
+    _: &api::Inspect,
+) -> Value {
+    no_human_reads()
+}
+
+/// A mark's input read at another projection position than its entity's:
+/// refused rather than read across two snapshots.
+#[cfg(feature = "human-reads")]
+fn moved() -> Value {
+    fail(
+        "projection_moved",
+        "the graph moved while the entity was read; read it again",
+    )
+}
+
+/// The one rule over `node`, a node image the projection answered at
+/// `graph_seq`, and the completeness of its inputs' reads ([`inspected`]):
+/// the document's current revision first, from `lookup`, then the summary
+/// content from the same projection at the same position (for a node with
+/// a document and no summary, the node again), the composition's last
+/// delivery gate.
+#[cfg(feature = "human-reads")]
+async fn projection_reading(
+    reader: &HumanReader,
+    node: &Map<String, Value>,
+    graph_seq: u64,
+    freshness: Freshness,
+    lookup: DocumentLookup,
+    cancel: &Cancellation,
+) -> Result<(crate::marks::Reading, Completeness), Value> {
+    use crate::protocol::generated::{is_describe, read_node, source_doc, summary_ref};
+    if !is_describe(node) {
+        return Ok((read_node(node, None, None), Completeness::Current));
+    }
+    let mut completeness = Completeness::Current;
+    let doc = source_doc(node);
+    let document = match &doc {
+        None => Ok(None),
+        Some(doc) => {
+            let entry_id = doc.entry_id.clone();
+            let looked = tokio::task::spawn_blocking(move || lookup(entry_id))
+                .await
+                .map_err(|e| fail("storage_unavailable", &e.to_string()))?;
+            match looked {
+                Err(error) if error.is_unreached() => {
+                    if freshness == Freshness::Current {
+                        return Err(query_error(&QueryError::SyncPending));
+                    }
+                    completeness = Completeness::Stale;
+                    Ok(None)
+                }
+                // A refusal is answered after the gate below, which fences
+                // the domain when the server's authority is gone.
+                looked => looked,
+            }
+        }
+    };
+    let last = match (summary_ref(node), &doc) {
+        (Some((id, _)), _) => Some((InspectEntity::Content, id)),
+        (None, Some(_)) => node
+            .get("id")
+            .and_then(Value::as_str)
+            .map(|id| (InspectEntity::Node, id.to_owned())),
+        (None, None) => None,
+    };
+    // The last read runs whatever the document's answer (its gate fences
+    // the domain when the server's authority is gone), but a refused
+    // document is the answer even when that read fails: an unreachable or
+    // no longer eligible reader never replaces the refusal.
+    let read = match last {
+        Some((entity, id)) => {
+            Some(secondary(reader, entity, &id, graph_seq, freshness, cancel).await)
+        }
+        None => None,
+    };
+    let document = document.map_err(|error| fail("forbidden", &error.to_string()))?;
+    let mut summary = None;
+    if let Some(read) = read {
+        let (rows, part) = read?;
+        completeness = weakest(completeness, part);
+        if let Some(Inspected::Content(content)) = rows {
+            summary = Some(content);
+        }
+    }
+    Ok((
+        read_node(node, summary.as_ref(), document.as_deref()),
+        completeness,
+    ))
+}
+
+/// `graph.inspect` through the typed reads (A-20): online only, rows shaped
+/// as the projection gives them (`{"image", "tags"}` for a node); a stale
+/// read is not offered here.
+pub async fn inspect_typed(
+    client: GraphClient,
+    entity: InspectEntity,
+    id: String,
+    include_archived: bool,
+    allow_stale: bool,
+    domain: String,
+) -> Reply {
+    if allow_stale {
+        return Err(OpError::invalid_argument(
+            "allow_stale",
+            "a stale read needs the projection, which this host does not admit",
+        ));
+    }
+    if let Err(error) = client.online() {
+        return Err(OpError::new(
+            ErrorCode::Unavailable,
+            "offline",
+            error.to_string(),
+        ));
+    }
+    // The mark's inputs come from the same server reads as the entity,
+    // never from this device's replica (`crate::marks`); a read of them that
+    // fails is the answer, as the entity's own would be.
+    let answer = tokio::task::spawn_blocking(move || match entity {
+        InspectEntity::Node => match client.get_node(&id, include_archived)? {
+            None => Ok(None),
+            Some(v) => {
+                let reading = crate::marks::node_reading(&client, &v.image)?;
+                let generated = serde_json::to_value(reading).unwrap_or(Value::Null);
+                Ok(Some((json!({"image": v.image, "tags": v.tags}), generated)))
+            }
+        },
+        InspectEntity::Edge => client
+            .get_edge(&id, include_archived)
+            .map(|edge| edge.map(|e| (Value::Object(e), Value::Null))),
+        InspectEntity::Content => match client.get_content(&id, include_archived)? {
+            None => Ok(None),
+            Some(c) if crate::marks::is_note(&c) => Ok(Some((Value::Object(c), Value::Null))),
+            Some(c) => {
+                let owner = match c.get("owner_node_id").and_then(Value::as_str) {
+                    Some(owner_id) => client.get_node(owner_id, true)?.map(|v| v.image),
+                    None => None,
+                };
+                let generated = content_mark(&c, owner.as_ref());
+                Ok(Some((Value::Object(c), generated)))
+            }
+        },
+    })
+    .await
+    .map_err(|e| OpError::new(ErrorCode::Internal, "storage_unavailable", e.to_string()))?;
+    match answer {
+        Ok(found) => {
+            let (rows, generated) = found.unwrap_or((Value::Null, Value::Null));
+            Ok(json!({
+                "ok": true,
+                "rows": rows,
+                "generated": generated,
+                "domain": domain,
+                "source": "typed_reads",
+            }))
+        }
+        Err(GraphClientError::Offline) => Err(OpError::new(
+            ErrorCode::Unavailable,
+            "offline",
+            GraphClientError::Offline.to_string(),
+        )),
+        // A replica still connecting (`online` admits `Connecting`) or not
+        // syncing, or a query nothing came back for: the server was not
+        // reached, so the read is unavailable, not refused. `Unheard`'s
+        // `retryable` is the client's word on asking again now.
+        Err(GraphClientError::Replica(
+            error @ (ReplicaError::NotSyncing | ReplicaError::Closed),
+        )) => Err(OpError::new(
+            ErrorCode::Unavailable,
+            "offline",
+            error.to_string(),
+        )),
+        Err(GraphClientError::Replica(ReplicaError::Unheard {
+            code,
+            message,
+            retryable,
+        })) => Err(OpError::new(
+            ErrorCode::Unavailable,
+            "offline",
+            format!("{code}: {message}"),
+        )
+        .retryable(retryable)),
+        Err(error) => Err(OpError::new(
+            ErrorCode::Refused,
+            "refused",
+            error.to_string(),
+        )),
+    }
+}
+
+/// Entry ids named by `okf:source_content_id` on describe `update_node` ops
+/// across a proposal's revisions, deduplicated and sorted. An `update_node`
+/// carries a node's properties in its own `set_properties` (contract §4,
+/// `change.rs`), never under `set`.
+fn describe_sources(rows: &[ProposalRow]) -> Vec<String> {
+    let mut ids = BTreeSet::new();
+    for row in rows {
+        let Some(ops) = row.change.get("ops").and_then(Value::as_array) else {
+            continue;
+        };
+        for op in ops {
+            if op.get("op").and_then(Value::as_str) != Some("update_node") {
+                continue;
+            }
+            let Some(props) = op.get("set_properties").and_then(Value::as_object) else {
+                continue;
+            };
+            if props.get(GENERATOR_NAME).and_then(Value::as_str) != Some(GENERATOR) {
+                continue;
+            }
+            if let Some(entry_id) = props
+                .get(SOURCE_NAME)
+                .and_then(|s| s.get("entry_id"))
+                .and_then(Value::as_str)
+            {
+                ids.insert(entry_id.to_owned());
+            }
+        }
+    }
+    ids.into_iter().collect()
+}
+
+/// `graph.proposal`'s answer: the revisions, and the place of each document
+/// a describe revision was written from (`sources`, entry id → path) as the
+/// server's files read rule shows it to this person, so a device that holds
+/// no file unit (a graph-only state) names it all the same. A document the
+/// person may not see, or not resolved now, is left out: the reader prints
+/// its entry id.
+fn proposal_answer(client: &GraphClient, id: &str) -> Value {
+    match client.proposal(id) {
+        Ok(rows) => {
+            let mut sources = Map::new();
+            for entry_id in describe_sources(&rows) {
+                match client.document(&entry_id) {
+                    Ok(Some(crate::marks::Document {
+                        path: Some(path), ..
+                    })) => {
+                        sources.insert(entry_id, Value::String(path));
+                    }
+                    Ok(_) => {}
+                    // Not reached now: the reader prints the entry id.
+                    Err(e) if e.is_unreached() => {}
+                    // The caller's refusal, learnt after the revisions were
+                    // read: none of them is answered (review R1).
+                    Err(e) => return fail("refused", &e.to_string()),
+                }
+            }
+            json!({"ok": true, "revisions": rows, "sources": sources})
+        }
+        Err(e) => fail("refused", &e.to_string()),
+    }
+}
+
+/// The `generated` member of `graph.inspect` for a content image: its
+/// origin (a marked content, `in_use` while its owner still names it) and,
+/// apart from it, whether it is its owner's generated summary now by *How a
+/// reader tells* (`summary`). A person-edited summary is model-written and in
+/// use, but not a generated summary (117.3-AC4, AC17).
+fn content_mark(content: &Map<String, Value>, owner: Option<&Map<String, Value>>) -> Value {
+    use crate::protocol::generated::read_node;
+    use crate::protocol::walk::GeneratedField;
+    if crate::marks::is_note(content) {
+        return Value::Null;
+    }
+    let in_use = match (owner, content.get("id").and_then(Value::as_str)) {
+        (Some(node), Some(id)) => crate::marks::names_content(node, id),
+        _ => false,
+    };
+    let summary =
+        owner.is_some_and(|node| read_node(node, Some(content), None).has(GeneratedField::Summary));
+    json!({"in_use": in_use, "summary": summary})
+}
+
+/// A walking read's answer: the server's page, or why there is none. With
+/// no server reached it is `unavailable`, never a guess from the replica.
+fn walked(page: Result<walk::Page, GraphClientError>) -> Value {
+    match page {
+        Ok(page) => json!({"ok": true, "page": page}),
+        Err(GraphClientError::Refused(refusal)) => fail(refusal.code(), "params"),
+        Err(
+            e @ (GraphClientError::Offline
+            | GraphClientError::Replica(
+                ReplicaError::NotSyncing | ReplicaError::Closed | ReplicaError::Unheard { .. },
+            )),
+        ) => fail("unavailable", &e.to_string()),
+        Err(e) => fail("refused", &e.to_string()),
+    }
+}
+
+fn fail(code: &str, detail: &str) -> Value {
+    json!({"ok": false, "error": code, "detail": detail})
+}
+
+fn query_error(error: &QueryError) -> Value {
+    fail(error.code(), &error.to_string())
+}
+
+fn lifecycle_error(error: &LifecycleError) -> Value {
+    let code = match error {
+        LifecycleError::Queue(error) => error.code(),
+        LifecycleError::Query(error) => error.code(),
+        LifecycleError::NotFenced => "not_fenced",
+        LifecycleError::PurgePending => "purge_pending",
+        LifecycleError::NotFresh => "forbidden",
+    };
+    fail(code, &error.to_string())
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+fn outcome(outcome: &GraphOutcome) -> Value {
+    match outcome {
+        GraphOutcome::Accepted {
+            event_id,
+            graph_seq,
+            commit_seq,
+            detail,
+        } => {
+            json!({"outcome": "accepted", "event_id": event_id, "graph_seq": graph_seq,
+                       "commit_seq": commit_seq, "detail": detail})
+        }
+        GraphOutcome::Proposed { detail } => json!({"outcome": "proposed", "detail": detail}),
+        GraphOutcome::Conflict { detail } => json!({"outcome": "conflict", "detail": detail}),
+        GraphOutcome::Rejected { reason, detail } => {
+            json!({"outcome": "rejected", "reason": reason, "detail": detail})
+        }
+        GraphOutcome::PendingVisibility { commit_seq } => {
+            json!({"outcome": "pending_visibility", "commit_seq": commit_seq})
+        }
+        GraphOutcome::Pending { cause } => {
+            json!({"outcome": "pending", "cause": cause.as_str()})
+        }
+        other => json!({"outcome": "pending", "state": format!("{other:?}")}),
+    }
+}
+
+/// A command's answer: its request id, outcome and the stable code a
+/// caller reports for it. A revoking outcome (a refused `graph.outcome`
+/// or authority read) fences the domain, from its cause, before the
+/// answer.
+fn applied(lifecycle: &Lifecycle, answer: Result<Applied, GraphClientError>) -> Value {
+    let applied = match answer {
+        Ok(applied) => applied,
+        Err(e) => return fail("refused", &e.to_string()),
+    };
+    let fenced = match &applied.outcome {
+        Ok(o) => o
+            .fence_cause()
+            .map(|cause| lifecycle.lock(now_ms(), cause).is_ok()),
+        Err(_) => None,
+    };
+    json!({
+        "ok": true,
+        "request_id": applied.prepared.request().request_id,
+        "descriptor": applied.prepared.key().descriptor(),
+        "outcome": outcome_answer(
+            applied.outcome.as_ref().map(|o| (o, o.code(applied.prepared.key()))),
+        ),
+        "fenced": fenced,
+    })
+}
+
+/// A command answer's `outcome`: the outcome with its stable `code`, or,
+/// when keeper could not read the outcome, `pending` with why.
+pub(crate) fn outcome_answer(
+    answer: Result<(&GraphOutcome, Option<&str>), &GraphClientError>,
+) -> Value {
+    match answer {
+        Ok((o, code)) => {
+            let mut v = outcome(o);
+            v["code"] = json!(code);
+            v
+        }
+        Err(e) => fail("pending", &e.to_string()),
+    }
+}
+
+/// Run `call` on a blocking thread once the replica's first round is
+/// done, and only while the domain is not fenced: a revocation signal
+/// seen now locks the domain first, and a locked domain is never sent to
+/// or read from.
+async fn blocking(
+    source: &Source,
+    lifecycle: &Arc<Lifecycle>,
+    call: impl FnOnce(GraphClient, &Lifecycle) -> Value + Send + 'static,
+) -> Value {
+    let client = GraphClient::new(source.clone());
+    wait(source, Duration::from_secs(30), |_| true).await;
+    if let Some(error) = signals(lifecycle, source, None).await {
+        return error;
+    }
+    if let Err(e) = lifecycle.gate() {
+        return query_error(&e);
+    }
+    let lifecycle = Arc::clone(lifecycle);
+    tokio::task::spawn_blocking(move || call(client, &lifecycle))
+        .await
+        .unwrap_or_else(|e| fail("storage_unavailable", &e.to_string()))
+}
+
+#[cfg(feature = "human-reads")]
+fn result<T>(r: &QueryResult<T>, rows: Value) -> Value {
+    json!({
+        "ok": true, "rows": rows, "domain": r.domain, "graph_seq": r.graph_seq,
+        "checkpoint": r.checkpoint, "contract_schema": r.contract_schema,
+        "projection_version": r.projection_version, "engine": r.engine,
+        "completeness": format!("{:?}", r.completeness).to_lowercase(),
+    })
+}
+
+/// The domain's queue, fence and read authority, beside the replica.
+fn lifecycle(args: &Args) -> Result<Arc<Lifecycle>, Value> {
+    let server = ServerUrl::parse(&args.url)
+        .ok()
+        .flatten()
+        .ok_or_else(|| fail("invalid_server", "--url is not an agents server address"))?;
+    let queue = GraphQueue::open(
+        &crate::ui::queue_file(&args.state, &args.database),
+        Binding {
+            server: server.as_str().to_owned(),
+            domain: args.database.clone(),
+            actor: args.actor.clone(),
+            client: args.client.clone(),
+        },
+    )
+    .map_err(|e| fail(e.code(), &e.to_string()))?;
+    Lifecycle::open(queue)
+        .map(Arc::new)
+        .map_err(|e| lifecycle_error(&e))
+}
+
+fn runtime(args: &Args) -> Result<Arc<Runtime>, QueryError> {
+    let path = args
+        .worker
+        .as_deref()
+        .ok_or(QueryError::Unavailable("worker.path"))?;
+    let worker = VerifiedWorker::open(path, args.worker_sha256)?;
+    #[cfg(target_os = "macos")]
+    if args.macos_evidence {
+        return Runtime::macos_evidence(worker).map(Arc::new);
+    }
+    Runtime::admit(worker, args.ledger).map(Arc::new)
+}
+
+#[cfg(feature = "human-reads")]
+fn reads(args: &Args, source: &Source) -> Result<GraphReads, QueryError> {
+    let runtime = runtime(args)?;
+    let root = args.state.join(format!("{}.projection", args.database));
+    GraphReads::open(
+        Arc::new(source.clone()) as Arc<dyn GraphSource>,
+        &root,
+        Admission::process(Process::Headless)?,
+        runtime,
+    )
+}
+
+#[cfg(feature = "human-reads")]
+fn reader(
+    reads: &GraphReads,
+    source: &Source,
+    lifecycle: &Arc<Lifecycle>,
+) -> Result<HumanReader, QueryError> {
+    reads
+        .human(source)
+        .ok_or(QueryError::Forbidden)?
+        .with_lifecycle(Arc::clone(lifecycle))
+}
+
+/// The revocation signals this device can see without asking: a
+/// refused link (the device's credential was refused: a credential
+/// fence), a revoked graph, receipt or proposal subscription, or history
+/// subscriptions that no longer hold the domain (a revocation fence,
+/// which wins when both are seen). Each fences the domain (`reads`
+/// purged when held); a fence that could not be completed is the run's
+/// answer (the domain stays locked in this process).
+async fn signals(
+    lifecycle: &Lifecycle,
+    source: &Source,
+    reads: Option<&GraphReads>,
+) -> Option<Value> {
+    let link = source.replica.state().link;
+    let revoked = source
+        .checkpoint()
+        .is_ok_and(|c| c.scope == ScopeState::Revoked)
+        || revocation_with(&subscribed_tables(), |sql, params| {
+            Ok(source.replica.query(sql, params)?)
+        })
+        .is_ok_and(|r| r != Revocation::None);
+    fence_on(lifecycle, link, revoked, reads).await
+}
+
+/// The fence a signal sets (owner decision 2026-11-12, H3): a revoked
+/// subscription is a revocation, a refused link alone (the device's
+/// credential refused, as after an attestation lapsed) a credential
+/// fence; a revocation wins when both are seen. `None`: no signal.
+fn signal_cause(link: LinkState, revoked: bool) -> Option<FenceCause> {
+    if revoked {
+        Some(FenceCause::Revocation)
+    } else if link == LinkState::Refused {
+        Some(FenceCause::Credential)
+    } else {
+        None
+    }
+}
+
+/// Fence the domain on the signals `link` and `revoked` show, from
+/// their cause ([`signal_cause`]); a fence that could not be completed
+/// is the run's answer.
+async fn fence_on(
+    lifecycle: &Lifecycle,
+    link: LinkState,
+    revoked: bool,
+    reads: Option<&GraphReads>,
+) -> Option<Value> {
+    let cause = signal_cause(link, revoked)?;
+    lifecycle
+        .revoke(reads, now_ms(), cause)
+        .await
+        .err()
+        .map(|error| lifecycle_error(&error))
+}
+
+fn parse_change(payload: serde_json::Map<String, Value>) -> Result<Change, Value> {
+    change::parse(&Value::Object(payload), normalise)
+        .map_err(|refusal| fail(refusal.code(), "payload"))
+}
+
+/// A fenced domain at `sync`: finish the cleanup, record the replica's
+/// purge once seen, and unlock only with fresh authority (a successful
+/// `read_status`, granted subscriptions and a new projection instance).
+/// A credential fence needs no purge: the purge not yet observed blocks
+/// only a revocation fence ([`Lifecycle::regrant`]).
+/// The reads to go on with, or why the domain stays locked.
+#[cfg(feature = "human-reads")]
+async fn unfence(args: &Args, source: &Source, lifecycle: &Lifecycle) -> Result<GraphReads, Value> {
+    let held = reads(args, source).map_err(|e| query_error(&e))?;
+    lifecycle
+        .resume(Some(&held), now_ms())
+        .await
+        .map_err(|e| lifecycle_error(&e))?;
+    let revocation = revocation_with(&subscribed_tables(), |sql, params| {
+        Ok(source.replica.query(sql, params)?)
+    })
+    .map_err(|e| fail("storage_unavailable", &e.to_string()))?;
+    lifecycle
+        .observe_purge(revocation, now_ms())
+        .map_err(|e| lifecycle_error(&e))?;
+    let checkpoint = source
+        .checkpoint()
+        .map_err(|e| fail("storage_unavailable", &e.to_string()))?;
+    if checkpoint.scope != ScopeState::Granted {
+        return Err(fail(
+            "forbidden",
+            "this domain is fenced after a revocation",
+        ));
+    }
+    let remote = source.clone();
+    let domain = args.database.clone();
+    let status = tokio::task::spawn_blocking(move || remote.read_status(&domain))
+        .await
+        .map_err(|e| fail("sync_pending", &e.to_string()))?
+        .map_err(|e| query_error(&e))?;
+    // The revoked instance holds the projection's lock: drop it first.
+    drop(held);
+    let fresh = reads(args, source).map_err(|e| query_error(&e))?;
+    lifecycle
+        .regrant(&status, checkpoint, &fresh)
+        .map_err(|e| lifecycle_error(&e))?;
+    lifecycle
+        .record_authority(&status.authority, now_ms())
+        .map_err(|e| lifecycle_error(&e))?;
+    Ok(fresh)
+}
+
+/// Resolve or send one restored entry: its receipt first, the
+/// identical request under its own id only when the one policy says
+/// nothing is known of it ([`resume_sends`]: never after
+/// `outcome_unresolved`, never on `graph_unavailable`) and the domain is
+/// not locked. Every answer goes through the one policy
+/// ([`Lifecycle::settle`]): a revoking one fences the domain before the answer.
+fn resume_one(
+    lifecycle: &Lifecycle,
+    client: &GraphClient,
+    prepared: &Prepared,
+    state: State,
+) -> Value {
+    let id = prepared.request().request_id.clone();
+    if state == State::AwaitingApproval {
+        // An agent's, waiting for a person: never sent from here.
+        return entry(&id, state, None, None);
+    }
+    let looked = match client.outcome(prepared, None) {
+        Ok(outcome) => outcome,
+        Err(error) => return entry(&id, state, None, Some(&error.to_string())),
+    };
+    let from = state;
+    let state = match lifecycle.settle(&id, from, &looked, now_ms()) {
+        Ok(state) => state,
+        Err(error) => return entry(&id, from, None, Some(&error.to_string())),
+    };
+    let cause = looked.pending_cause();
+    let agent = prepared.request().context_id.is_some();
+    if !resume_sends(from, &looked, state, agent) {
+        return entry(&id, state, cause, None);
+    }
+    if let Err(error) = lifecycle.gate() {
+        return entry(&id, state, cause, Some(&error.to_string()));
+    }
+    // Offline: nothing starts, so the entry is not marked as sent.
+    if let Err(error) = client.online() {
+        return entry(&id, state, cause, Some(&error.to_string()));
+    }
+    let moved = match state {
+        State::Submitting => lifecycle.with_queue(|q| q.retry(&id, "resent_same_id", now_ms())),
+        from => {
+            lifecycle.with_queue(|q| q.mark(&id, from, State::Submitting, Some("sent"), now_ms()))
+        }
+    };
+    if let Err(error) = moved {
+        return entry(&id, state, cause, Some(&error.to_string()));
+    }
+    let attempt = match client.send(prepared) {
+        Ok(attempt) => attempt,
+        Err(error) => return entry(&id, State::Submitting, None, Some(&error.to_string())),
+    };
+    let outcome = match client.outcome(prepared, Some(&attempt)) {
+        Ok(outcome) => outcome,
+        Err(error) => return entry(&id, State::Submitting, None, Some(&error.to_string())),
+    };
+    match lifecycle.settle(&id, State::Submitting, &outcome, now_ms()) {
+        Ok(state) => entry(&id, state, outcome.pending_cause(), None),
+        Err(error) => entry(&id, State::Submitting, None, Some(&error.to_string())),
+    }
+}
+
+fn entry(id: &str, state: State, cause: Option<PendingCause>, error: Option<&str>) -> Value {
+    json!({"request_id": id, "state": state.as_str(),
+               "cause": cause.map(PendingCause::as_str), "error": error})
+}
+
+fn resume(lifecycle: &Lifecycle, client: &GraphClient) -> Value {
+    let restored = match lifecycle.with_queue(|q| q.restore(client, now_ms())) {
+        Ok(restored) => restored,
+        Err(error) => return lifecycle_error(&error),
+    };
+    let entries: Vec<Value> = restored
+        .into_iter()
+        .map(|restored| match restored {
+            Restored::Ready { prepared, state } => resume_one(lifecycle, client, &prepared, state),
+            Restored::Suspended { request_id } => entry(&request_id, State::Suspended, None, None),
+            Restored::Corrupt { request_id } => json!({
+                "request_id": request_id, "state": "corrupt",
+                "error": "the stored request does not match its digest",
+            }),
+        })
+        .collect();
+    json!({"ok": true, "entries": entries})
+}
+/// Wait until the replica's link has made its first round and `ready`
+/// holds, at most `limit`.
+async fn wait(source: &Source, limit: Duration, ready: impl Fn(&Source) -> bool) -> bool {
+    use keeper_ports::LinkState;
+    let started = Instant::now();
+    loop {
+        let link = source.replica.state().link;
+        if matches!(link, LinkState::Connected) && ready(source) {
+            return true;
+        }
+        if matches!(link, LinkState::Refused | LinkState::Closed) || started.elapsed() > limit {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// The reasons an admission refuses a worker for this host or this
+/// invocation (`projection_unavailable: <reason>`): no worker given or
+/// found, no or another digest, no or another ledger, a target, rootfs,
+/// ELF, process or launch environment the runtime class does not admit.
+/// A worker that was admitted and then failed is operational.
+pub fn missing_prerequisite(reason: &str) -> bool {
+    matches!(reason, "worker.path" | "worker.digest" | "worker.ledger")
+        || [
+            "ledger.",
+            "platform.",
+            "macos.",
+            "elf.",
+            "rootfs.",
+            "process.",
+            "launch.",
+        ]
+        .iter()
+        .any(|class| reason.starts_with(class))
+}
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::write::{Caller, GraphWrite, Writer};
+    use keeper_ports::{CommandResult, ReplicaError};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// A connected server whose every answer about the request is
+    /// `outcome_unresolved`; it counts the commands sent.
+    struct Unresolved(AtomicU32);
+
+    fn unresolved() -> ReplicaError {
+        ReplicaError::Remote {
+            code: "operation.forbidden".into(),
+            message: "outcome_unresolved".into(),
+            retryable: false,
+        }
+    }
+
+    impl GraphWrite for Unresolved {
+        fn command(&self, _: &str, _: &str, _: Value) -> Result<CommandResult, ReplicaError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(unresolved())
+        }
+        fn receipt(&self, _: &str) -> Result<Vec<serde_json::Map<String, Value>>, ReplicaError> {
+            Ok(vec![])
+        }
+        fn remote_query(
+            &self,
+            _: &str,
+            _: Value,
+        ) -> Result<Vec<serde_json::Map<String, Value>>, ReplicaError> {
+            Err(unresolved())
+        }
+        fn link(&self) -> LinkState {
+            LinkState::Connected
+        }
+    }
+
+    /// An entry the server cannot resolve is looked up, never sent
+    /// again, whether it was submitting or already unresolved
+    /// (112.1 r1 BLOCKING-3).
+    #[test]
+    fn resume_never_sends_what_the_server_cannot_resolve() {
+        for (n, from) in [State::Submitting, State::Unresolved]
+            .into_iter()
+            .enumerate()
+        {
+            let port = Arc::new(Unresolved(AtomicU32::new(0)));
+            let client = GraphClient::over(
+                port.clone(),
+                &Writer {
+                    domain: "work".into(),
+                    actor: "ana".into(),
+                    client: "dev1".into(),
+                },
+                Caller::Person,
+            );
+            let change = client
+                .change(
+                    vec![change::ChangeOp::CreateNode {
+                        id: "01JF0000000000000000000001".into(),
+                        kind: "Concept".into(),
+                        title: "resume".into(),
+                        description: None,
+                        properties: serde_json::Map::new(),
+                    }],
+                    None,
+                )
+                .expect("change");
+            let prepared = client.mint(&change).expect("prepared");
+            let dir =
+                std::env::temp_dir().join(format!("kg1-driver-resume-{}-{n}", std::process::id()));
+            let mut queue = GraphQueue::open(
+                &dir.join("queue"),
+                Binding {
+                    server: "https://hq.example".into(),
+                    domain: "work".into(),
+                    actor: "ana".into(),
+                    client: "dev1".into(),
+                },
+            )
+            .expect("queue");
+            let id = prepared.request().request_id.clone();
+            queue.enqueue(&prepared, 1).expect("enqueue");
+            queue
+                .mark(&id, State::Queued, State::Submitting, None, 2)
+                .expect("sent");
+            if from == State::Unresolved {
+                queue
+                    .mark(&id, State::Submitting, State::Unresolved, None, 3)
+                    .expect("unresolved");
+            }
+            let lifecycle = Lifecycle::open(queue).expect("lifecycle");
+            let result = resume_one(&lifecycle, &client, &prepared, from);
+            let sends = port.0.load(Ordering::SeqCst);
+            drop(lifecycle);
+            std::fs::remove_dir_all(&dir).expect("cleanup");
+            assert_eq!(sends, 0, "{from:?}: {result}");
+            assert_eq!(result["state"], json!("unresolved"), "{from:?}");
+        }
+    }
+
+    /// A lifecycle over a fresh queue file in `dir`.
+    fn fresh_lifecycle(dir: &std::path::Path) -> Lifecycle {
+        let queue = GraphQueue::open(
+            &dir.join("queue"),
+            Binding {
+                server: "https://hq.example".into(),
+                domain: "work".into(),
+                actor: "ana".into(),
+                client: "dev1".into(),
+            },
+        )
+        .expect("queue");
+        Lifecycle::open(queue).expect("lifecycle")
+    }
+
+    /// H3 (owner decision 2026-11-12): the driver's signals set the
+    /// fence the owner asked for, persisted. A refused link alone (a
+    /// `401` after an attestation lapsed) is a credential fence; a
+    /// revoke frame (a revoked subscription) a revocation fence; both
+    /// at once a revocation; a revoke frame after a credential fence
+    /// escalates it; a live link with nothing revoked sets none.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_signals_fence_from_their_cause() {
+        for (n, (link, revoked, cause)) in [
+            (LinkState::Refused, false, Some(FenceCause::Credential)),
+            (LinkState::Connected, true, Some(FenceCause::Revocation)),
+            (LinkState::Refused, true, Some(FenceCause::Revocation)),
+            (LinkState::Connected, false, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = scratch(&format!("case-{n}"));
+            let lifecycle = fresh_lifecycle(&dir);
+            assert_eq!(signal_cause(link, revoked), cause, "case {n}");
+            assert!(fence_on(&lifecycle, link, revoked, None).await.is_none());
+            assert_eq!(lifecycle.fence_cause(), Ok(cause), "case {n}");
+            assert_eq!(lifecycle.is_locked(), cause.is_some(), "case {n}");
+            // The cause survives a restart.
+            drop(lifecycle);
+            let reopened = fresh_lifecycle(&dir);
+            assert_eq!(reopened.fence_cause(), Ok(cause), "case {n} reopened");
+            drop(reopened);
+            std::fs::remove_dir_all(&dir).expect("cleanup");
+        }
+        // A credential fence, then a revoke frame: escalated, never back.
+        let dir = scratch("escalation");
+        let lifecycle = fresh_lifecycle(&dir);
+        assert!(fence_on(&lifecycle, LinkState::Refused, false, None)
+            .await
+            .is_none());
+        assert_eq!(lifecycle.fence_cause(), Ok(Some(FenceCause::Credential)));
+        assert!(fence_on(&lifecycle, LinkState::Connected, true, None)
+            .await
+            .is_none());
+        assert_eq!(lifecycle.fence_cause(), Ok(Some(FenceCause::Revocation)));
+        assert!(fence_on(&lifecycle, LinkState::Refused, false, None)
+            .await
+            .is_none());
+        assert_eq!(lifecycle.fence_cause(), Ok(Some(FenceCause::Revocation)));
+        drop(lifecycle);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// A new, empty directory for one test case.
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("kg1-driver-signals-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        dir
+    }
+
+    /// A server's typed reads: one fixture row per id, an archived one
+    /// answered only when the read includes archived entities.
+    struct Reads {
+        link: LinkState,
+        rows: Vec<(&'static str, Value, bool)>,
+        /// What every query fails with, when set.
+        fail: Option<fn() -> ReplicaError>,
+    }
+
+    impl GraphWrite for Reads {
+        fn command(&self, _: &str, _: &str, _: Value) -> Result<CommandResult, ReplicaError> {
+            Err(unresolved())
+        }
+        fn receipt(&self, _: &str) -> Result<Vec<serde_json::Map<String, Value>>, ReplicaError> {
+            Ok(vec![])
+        }
+        fn remote_query(
+            &self,
+            descriptor: &str,
+            params: Value,
+        ) -> Result<Vec<serde_json::Map<String, Value>>, ReplicaError> {
+            if let Some(fail) = self.fail {
+                return Err(fail());
+            }
+            let archived = params["include_archived"] == json!(true);
+            Ok(self
+                .rows
+                .iter()
+                .filter(|(d, row, is_archived)| {
+                    *d == descriptor && row["id"] == params["id"] && (archived || !is_archived)
+                })
+                .filter_map(|(_, row, _)| row.as_object().cloned())
+                .collect())
+        }
+        fn link(&self) -> LinkState {
+            self.link
+        }
+    }
+
+    const NODE: &str = "01JF0000000000000000000001";
+    const OTHER: &str = "01JF0000000000000000000002";
+    const EDGE: &str = "01JF0000000000000000000010";
+    const CONTENT: &str = "01JF0000000000000000000020";
+    const ARCHIVED: &str = "01JF0000000000000000000003";
+
+    fn node(id: &str, lifecycle: &str) -> Value {
+        json!({"id": id, "kind": "Concept", "title": "N", "description": null,
+               "description_source_id": null, "properties": {}, "lifecycle": lifecycle,
+               "merged_into_id": null, "revision": "1", "lifecycle_revision": "1",
+               "tags": ["alpha"]})
+    }
+
+    fn reads_client(link: LinkState) -> GraphClient {
+        reads_client_failing(link, None)
+    }
+
+    fn reads_client_failing(link: LinkState, fail: Option<fn() -> ReplicaError>) -> GraphClient {
+        use crate::protocol::wire::{GET_CONTENT, GET_EDGE, GET_NODE};
+        let port = Arc::new(Reads {
+            link,
+            fail,
+            rows: vec![
+                (GET_NODE, node(NODE, "active"), false),
+                (GET_NODE, node(ARCHIVED, "archived"), true),
+                (
+                    GET_EDGE,
+                    json!({"id": EDGE, "from_id": NODE, "to_id": OTHER, "type": "test:rel",
+                           "properties": {}, "lifecycle": "active", "revision": "1"}),
+                    false,
+                ),
+                (
+                    GET_CONTENT,
+                    json!({"id": CONTENT, "owner_node_id": NODE, "revision": "1",
+                           "body": {"inline_text": "hello"}}),
+                    false,
+                ),
+            ],
+        });
+        GraphClient::over(
+            port,
+            &Writer {
+                domain: "work".into(),
+                actor: "ana".into(),
+                client: "dev1".into(),
+            },
+            Caller::Person,
+        )
+    }
+
+    async fn typed(
+        entity: InspectEntity,
+        id: &str,
+        archived: bool,
+        stale: bool,
+        link: LinkState,
+    ) -> Reply {
+        inspect_typed(
+            reads_client(link),
+            entity,
+            id.into(),
+            archived,
+            stale,
+            "work".into(),
+        )
+        .await
+    }
+
+    /// A-20 (AC10): without the worker, `graph.inspect` of a node, an edge
+    /// and a content answers through the typed reads, rows shaped as the
+    /// projection gives them; an archived one only with `include_archived`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn inspect_without_the_worker_reads_the_typed_reads() {
+        let up = LinkState::Connected;
+        let answer = typed(InspectEntity::Node, NODE, false, false, up)
+            .await
+            .expect("node");
+        let mut image = node(NODE, "active");
+        let tags = image
+            .as_object_mut()
+            .and_then(|m| m.remove("tags"))
+            .expect("tags");
+        assert_eq!(
+            answer,
+            json!({
+                "ok": true,
+                "rows": {"image": image, "tags": tags},
+                "generated": serde_json::to_value(crate::marks::Reading::default()).expect("reading"),
+                "domain": "work",
+                "source": "typed_reads"
+            })
+        );
+        let edge = typed(InspectEntity::Edge, EDGE, false, false, up)
+            .await
+            .expect("edge");
+        assert_eq!(edge["rows"]["type"], json!("test:rel"));
+        assert_eq!(edge["generated"], Value::Null);
+        let content = typed(InspectEntity::Content, CONTENT, false, false, up)
+            .await
+            .expect("content");
+        assert_eq!(content["rows"]["body"], json!({"inline_text": "hello"}));
+        assert_eq!(content["generated"], Value::Null);
+        let hidden = typed(InspectEntity::Node, ARCHIVED, false, false, up)
+            .await
+            .expect("hidden");
+        assert_eq!(hidden["rows"], Value::Null);
+        assert_eq!(hidden["generated"], Value::Null);
+        let shown = typed(InspectEntity::Node, ARCHIVED, true, false, up)
+            .await
+            .expect("shown");
+        assert_eq!(shown["rows"]["image"]["lifecycle"], json!("archived"));
+    }
+
+    /// AC10: with the link down the typed read is `UNAVAILABLE`, retryable;
+    /// a stale read is `INVALID_ARGUMENT` (it needs the projection).
+    #[tokio::test(flavor = "current_thread")]
+    async fn inspect_without_the_worker_refuses_offline_and_stale() {
+        let down = typed(InspectEntity::Node, NODE, false, false, LinkState::Offline)
+            .await
+            .expect_err("offline");
+        assert_eq!(down.code, ErrorCode::Unavailable);
+        assert!(down.retryable);
+        let stale = typed(InspectEntity::Node, NODE, false, true, LinkState::Connected)
+            .await
+            .expect_err("stale");
+        assert_eq!(stale.code, ErrorCode::InvalidArgument);
+        assert_eq!(stale.reason, "allow_stale");
+    }
+
+    /// AC10/A-20: a freshly opened replica is `Connecting`, which `online`
+    /// admits; when its query is unheard (the server was not reached), or the
+    /// replica does not sync or is closed, the typed read is `UNAVAILABLE`
+    /// `offline`, never `REFUSED`; retryable unless the client says otherwise.
+    #[tokio::test(flavor = "current_thread")]
+    async fn inspect_without_the_worker_is_unavailable_while_the_server_is_unreachable() {
+        fn unheard() -> ReplicaError {
+            ReplicaError::Unheard {
+                code: "transport.failed".into(),
+                message: "connection refused".into(),
+                retryable: true,
+            }
+        }
+        fn unreadable() -> ReplicaError {
+            ReplicaError::Unheard {
+                code: "transport.failed".into(),
+                message: "unreadable".into(),
+                retryable: false,
+            }
+        }
+        let cases: [(fn() -> ReplicaError, bool); 4] = [
+            (unheard, true),
+            (|| ReplicaError::NotSyncing, true),
+            (|| ReplicaError::Closed, true),
+            (unreadable, false),
+        ];
+        for (fail, retryable) in cases {
+            let client = reads_client_failing(LinkState::Connecting, Some(fail));
+            let error = inspect_typed(
+                client,
+                InspectEntity::Node,
+                NODE.into(),
+                false,
+                false,
+                "work".into(),
+            )
+            .await
+            .expect_err("unreachable");
+            assert_eq!(error.code, ErrorCode::Unavailable, "{}", fail());
+            assert_eq!(error.reason, "offline", "{}", fail());
+            assert_eq!(error.retryable, retryable, "{}", fail());
+        }
+    }
+
+    fn module_over(state: &std::path::Path, source: Result<Source, OpError>) -> GraphModule {
+        GraphModule::new(
+            GraphConfig {
+                state: state.to_path_buf(),
+                worker: None,
+                macos_evidence: false,
+                worker_sha256: None,
+                ledger: None,
+            },
+            vec![DomainBinding {
+                server: "https://hq.example".into(),
+                database: "work".into(),
+                actor: "ana".into(),
+                client: "dev1".into(),
+                source,
+            }],
+        )
+    }
+
+    fn work() -> Value {
+        json!({"server": "https://hq.example", "domain": "work"})
+    }
+
+    /// The graph module behind the real runtime's dispatcher.
+    fn dispatcher(module: GraphModule) -> keeper_runtime::LocalDispatcher {
+        let info = keeper_runtime::AppInfo {
+            version: "test".into(),
+            build: "test".into(),
+            snapshot_digest: String::new(),
+            domains: Vec::new(),
+            reserved_actions: Vec::new(),
+        };
+        let (_, dispatcher) =
+            keeper_runtime::Runtime::build(info, vec![Arc::new(module)]).expect("starts");
+        dispatcher
+    }
+
+    /// AC10: on a build where no worker is admitted, `graph.query` answers
+    /// `UNAVAILABLE` with `projection_unavailable`, and says so in
+    /// `unavailable`; `render` gives the command line's old line back.
+    #[tokio::test(flavor = "current_thread")]
+    async fn query_without_the_worker_is_unavailable() {
+        let dir = scratch("query-unavailable");
+        let replica = keeper_replica::SyncularReplica::open(keeper_ports::ReplicaSpec {
+            database: "work".to_owned(),
+            path: dir.join("work.sqlite"),
+            client_id: Some("dev1".to_owned()),
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        })
+        .expect("opens");
+        let source = Source {
+            database: "work".into(),
+            replica: Arc::new(replica),
+            actor: "ana".into(),
+            client: "dev1".into(),
+        };
+        let module = module_over(&dir, Ok(source));
+        assert!(module.unavailable("graph.query").is_some());
+        assert!(module.unavailable("graph.inspect").is_none());
+        let dispatcher = dispatcher(module);
+        let answer = dispatcher
+            .call(
+                "graph.query",
+                json!({"target": work(), "source": "MATCH (n) RETURN n"}),
+            )
+            .await;
+        let error = answer.clone().expect_err("unavailable");
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        assert_eq!(error.reason, "projection_unavailable");
+        assert_eq!(
+            render(&answer).to_string(),
+            fail("projection_unavailable", &error.detail).to_string()
+        );
+        drop(dispatcher);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// The replica the root could not open answers first, as the command
+    /// line always answered it; an unknown domain is `NOT_FOUND`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_roots_refusal_answers_first() {
+        let dir = scratch("root-refusal");
+        let refusal = OpError::new(
+            ErrorCode::Refused,
+            "unauthorised",
+            "KEEPER_GRAPH_TOKEN is required",
+        );
+        let dispatcher = dispatcher(module_over(&dir, Err(refusal.clone())));
+        let answer = dispatcher
+            .call("graph.status", json!({"target": work()}))
+            .await;
+        assert_eq!(answer, Err(refusal));
+        let other = dispatcher
+            .call(
+                "graph.status",
+                json!({"target": {"server": "https://hq.example", "domain": "home"}}),
+            )
+            .await
+            .expect_err("unknown domain");
+        assert_eq!(other.code, ErrorCode::NotFound);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    fn proposal_row(change: Value) -> ProposalRow {
+        ProposalRow {
+            id: "01JP0000000000000000000001/1".into(),
+            proposal_id: "01JP0000000000000000000001".into(),
+            revision: "1".into(),
+            status: "pending".into(),
+            reason: None,
+            digest: "0000000000000000000000000000000000000000000000000000000000000001".into(),
+            change,
+            reviewers: vec!["ana".into()],
+            expires_at_ms: None,
+            proposer_actor: "okf.describe".into(),
+            created_at_ms: 1,
+            decided_at_ms: None,
+            decided_by: None,
+            decided_event_id: None,
+        }
+    }
+
+    #[test]
+    fn describe_sources_picks_only_describe_update_node_entry_ids() {
+        let rows = vec![
+            proposal_row(json!({
+                "ops": [
+                    {
+                        "op": "create_node",
+                        "properties": {
+                            "okf:generator": "okf.describe",
+                            "okf:source_content_id": {"entry_id": "01JE_CREATE", "revision": "1"}
+                        }
+                    },
+                    {
+                        "op": "update_node",
+                        "set_properties": {
+                            "okf:generator": "other.gen",
+                            "okf:source_content_id": {"entry_id": "01JE_OTHER", "revision": "1"}
+                        }
+                    },
+                    {
+                        "op": "update_node",
+                        "set": {"description": "d", "description_source": CONTENT},
+                        "set_properties": {
+                            "okf:generator": "okf.describe",
+                            "okf:source_content_id": {"entry_id": "01JE_B", "revision": "2"}
+                        }
+                    }
+                ]
+            })),
+            proposal_row(json!({
+                "ops": [
+                    {
+                        "op": "update_node",
+                        "set_properties": {
+                            "okf:generator": "okf.describe",
+                            "okf:source_content_id": {"entry_id": "01JE_A", "revision": "1"}
+                        }
+                    },
+                    {
+                        "op": "update_node",
+                        "set_properties": {
+                            "okf:generator": "okf.describe",
+                            "okf:source_content_id": {"entry_id": "01JE_B", "revision": "3"}
+                        }
+                    }
+                ]
+            })),
+        ];
+        assert_eq!(
+            describe_sources(&rows),
+            vec!["01JE_A".to_owned(), "01JE_B".to_owned()]
+        );
+    }
+
+    #[test]
+    fn content_mark_classifies_notes_and_in_use_references() {
+        let note_absent = json!({
+            "id": CONTENT, "owner_node_id": NODE, "revision": "1",
+            "body": {"inline_text": "note"}
+        })
+        .as_object()
+        .expect("object")
+        .clone();
+        let note_null = json!({
+            "id": CONTENT, "owner_node_id": NODE, "revision": "1",
+            "generated_by": null, "body": {"inline_text": "note"}
+        })
+        .as_object()
+        .expect("object")
+        .clone();
+        let generated = json!({
+            "id": CONTENT, "owner_node_id": NODE, "revision": "1",
+            "generated_by": "okf.describe", "body": {"inline_text": "summary"}
+        })
+        .as_object()
+        .expect("object")
+        .clone();
+        let owner_plain = node(NODE, "active").as_object().expect("object").clone();
+        let mut owner_desc = owner_plain.clone();
+        owner_desc.insert("description_source_id".into(), json!(CONTENT));
+        let mut owner_ref = owner_plain.clone();
+        owner_ref.insert(
+            "properties".into(),
+            json!({
+                "okf:summary": {
+                    "$ref": {"entity_type": "content", "id": CONTENT, "revision": "1"}
+                }
+            }),
+        );
+
+        assert_eq!(content_mark(&note_absent, Some(&owner_desc)), Value::Null);
+        assert_eq!(content_mark(&note_null, Some(&owner_desc)), Value::Null);
+        assert_eq!(
+            content_mark(&generated, Some(&owner_desc)),
+            json!({"in_use": true, "summary": false})
+        );
+        assert_eq!(
+            content_mark(&generated, Some(&owner_ref)),
+            json!({"in_use": true, "summary": false})
+        );
+        assert_eq!(
+            content_mark(&generated, Some(&owner_plain)),
+            json!({"in_use": false, "summary": false})
+        );
+        assert_eq!(
+            content_mark(&generated, None),
+            json!({"in_use": false, "summary": false})
+        );
+    }
+
+    /// Closing review K-M1: `okf:summary` records revision 1; the content is
+    /// at revision 2 (a person edited it). It is model-written and in use,
+    /// and not the owner's generated summary; at revision 1 it is.
+    #[test]
+    fn a_person_edited_summary_is_not_marked_a_generated_summary() {
+        let owner = json!({
+            "id": NODE, "kind": "Resource", "title": "t", "description": null,
+            "description_source_id": null, "lifecycle": "active", "revision": "3",
+            "properties": {
+                "okf:generator": "okf.describe",
+                "okf:summary": {"$ref": {"entity_type": "content", "id": CONTENT, "revision": "1"}}
+            }
+        });
+        let owner = owner.as_object().expect("object");
+        let content = |revision: &str| {
+            json!({
+                "id": CONTENT, "owner_node_id": NODE, "revision": revision,
+                "generated_by": "okf.describe", "body": {"inline_text": "summary"}
+            })
+            .as_object()
+            .expect("object")
+            .clone()
+        };
+        assert_eq!(
+            content_mark(&content("2"), Some(owner)),
+            json!({"in_use": true, "summary": false})
+        );
+        assert_eq!(
+            content_mark(&content("1"), Some(owner)),
+            json!({"in_use": true, "summary": true})
+        );
+    }
+
+    /// A server's reads, scripted per descriptor and params: the only state
+    /// a graph-only device has (no replica, no file unit).
+    pub(crate) type Answer = Box<dyn Fn(&str, &Value) -> Option<Value> + Send + Sync>;
+
+    struct Scripted(Answer);
+
+    impl GraphWrite for Scripted {
+        fn command(&self, _: &str, _: &str, _: Value) -> Result<CommandResult, ReplicaError> {
+            Err(unresolved())
+        }
+        fn receipt(&self, _: &str) -> Result<Vec<serde_json::Map<String, Value>>, ReplicaError> {
+            Ok(vec![])
+        }
+        fn remote_query(
+            &self,
+            descriptor: &str,
+            params: Value,
+        ) -> Result<Vec<serde_json::Map<String, Value>>, ReplicaError> {
+            scripted_answer(&self.0, descriptor, &params)
+        }
+        fn link(&self) -> LinkState {
+            LinkState::Connected
+        }
+    }
+
+    /// The script's answer as the server's: rows, a refusal named by its
+    /// code, or (no answer) a transport failure.
+    fn scripted_answer(
+        answer: &Answer,
+        descriptor: &str,
+        params: &Value,
+    ) -> Result<Vec<serde_json::Map<String, Value>>, ReplicaError> {
+        match answer(descriptor, params) {
+            Some(Value::Array(rows)) => Ok(rows
+                .into_iter()
+                .filter_map(|row| row.as_object().cloned())
+                .collect()),
+            Some(Value::String(code)) => Err(ReplicaError::Remote {
+                code,
+                message: "refused".into(),
+                retryable: false,
+            }),
+            _ => Err(ReplicaError::Unheard {
+                code: "transport.failed".into(),
+                message: "connection refused".into(),
+                retryable: true,
+            }),
+        }
+    }
+
+    pub(crate) fn scripted(answer: Answer) -> GraphClient {
+        GraphClient::over(
+            Arc::new(Scripted(answer)),
+            &Writer {
+                domain: "work".into(),
+                actor: "ana".into(),
+                client: "dev1".into(),
+            },
+            Caller::Person,
+        )
+    }
+
+    const ENTRY: &str = "01JE0000000000000000000030";
+
+    /// `files.resolve` of [`ENTRY`] at `revision`, as the server answers
+    /// a person who reads it.
+    fn resolved(revision: &str) -> Value {
+        json!([{"status": "resolved", "entry_id": ENTRY, "drive_key": "work/notes",
+                "path": "specs/spec.md", "kind": "file", "size": 3, "content_id": null,
+                "lifecycle": "active", "revision": revision, "current": true}])
+    }
+
+    fn resolves(params: &Value) -> bool {
+        params["locator"] == json!(format!("files:work/{ENTRY}"))
+    }
+
+    /// AC16 (review M1): a describe revision as the contract writes it
+    /// (`update_node` with `set_properties`), read by a device that holds
+    /// no file unit, names its document's path from the server's files
+    /// read rule; the CLI prints it with the revision the op records.
+    #[test]
+    fn a_describe_proposal_names_its_document_in_a_graph_only_state() {
+        use crate::protocol::wire::PROPOSAL;
+        let change = json!({"ops": [{
+            "op": "update_node", "id": NODE, "expected_revision": "1",
+            "set": {"description": "A spec.", "description_source": CONTENT},
+            "set_properties": {
+                "okf:generator": "okf.describe", "okf:model": "test-model",
+                "okf:source_content_id": {"entry_id": ENTRY, "revision": "4"}
+            }
+        }]});
+        let open = |change: Value| {
+            let mut row = proposal_row(change);
+            "open".clone_into(&mut row.status);
+            serde_json::to_value(row).expect("row")
+        };
+        let row = open(change.clone());
+        let client = scripted(Box::new(move |descriptor, params| match descriptor {
+            PROPOSAL => Some(json!([row.clone()])),
+            crate::annotation::RESOLVE if resolves(params) => Some(resolved("4")),
+            _ => None,
+        }));
+        let answer = proposal_answer(&client, "01JP0000000000000000000001");
+        assert_eq!(answer["ok"], json!(true), "{answer}");
+        assert_eq!(
+            answer["sources"],
+            json!({ENTRY: "notes/specs/spec.md"}),
+            "{answer}"
+        );
+        let op = &answer["revisions"][0]["change"]["ops"][0]["set_properties"];
+        assert_eq!(op["okf:source_content_id"]["revision"], json!("4"));
+        // A document the person may not see, while they still read the
+        // graph, names no path: the entry id is what the reader prints.
+        let hidden = scripted(Box::new({
+            let change = change.clone();
+            move |descriptor, _| match descriptor {
+                PROPOSAL => Some(json!([open(change.clone())])),
+                crate::protocol::wire::READ_STATUS => Some(status_row()),
+                _ => Some(json!("forbidden")),
+            }
+        }));
+        let answer = proposal_answer(&hidden, "01JP0000000000000000000001");
+        assert_eq!(answer["ok"], json!(true), "{answer}");
+        assert_eq!(answer["sources"], json!({}), "{answer}");
+        // Review R1: the same refusal from a person whose graph authority is
+        // gone refuses the whole answer, revisions included.
+        let revoked = scripted(Box::new(move |descriptor, _| match descriptor {
+            PROPOSAL => Some(json!([open(change.clone())])),
+            _ => Some(json!("forbidden")),
+        }));
+        let answer = proposal_answer(&revoked, "01JP0000000000000000000001");
+        assert_eq!(answer["ok"], json!(false), "{answer}");
+        assert!(answer.get("revisions").is_none(), "{answer}");
+    }
+
+    /// `graph.read_status`'s answer to a person who reads the domain.
+    fn status_row() -> Value {
+        json!([{"domain": "work", "authority": {"epoch": "1", "digest": "a".repeat(64)}}])
+    }
+
+    /// A node a describe approval wrote, as the server holds it: its
+    /// description from summary [`CONTENT`] at revision 1, made from
+    /// [`ENTRY`] at revision 4.
+    fn described() -> Value {
+        json!({"id": NODE, "kind": "Resource", "title": "spec.md",
+               "description": "A spec.", "description_source_id": CONTENT,
+               "properties": {
+                   "okf:generator": "okf.describe", "okf:model": "test-model",
+                   "okf:summary": {"$ref": {"entity_type": "content", "id": CONTENT, "revision": "1"}},
+                   "okf:source_content_id": {"entry_id": ENTRY, "revision": "4"}
+               },
+               "lifecycle": "active", "merged_into_id": null, "revision": "2",
+               "lifecycle_revision": "1", "tags": []})
+    }
+
+    fn summary(revision: &str) -> Value {
+        json!({"id": CONTENT, "owner_node_id": NODE, "revision": revision,
+               "generated_by": "okf.describe", "body": {"inline_text": "A spec."}})
+    }
+
+    /// The server: [`described`], its summary at `summary_revision`, the
+    /// document's `files.resolve` answer, and a `graph.read_status` that
+    /// answers.
+    fn server(summary_revision: &'static str, document: Option<Value>) -> GraphClient {
+        server_with(summary_revision, document, status_row())
+    }
+
+    /// [`server`] whose `graph.read_status` answers `status`.
+    fn server_with(
+        summary_revision: &'static str,
+        document: Option<Value>,
+        status: Value,
+    ) -> GraphClient {
+        use crate::protocol::wire::{GET_CONTENT, GET_NODE, READ_STATUS};
+        scripted(Box::new(move |descriptor, params| match descriptor {
+            GET_NODE if params["id"] == json!(NODE) => Some(json!([described()])),
+            GET_CONTENT if params["id"] == json!(CONTENT) => {
+                Some(json!([summary(summary_revision)]))
+            }
+            crate::annotation::RESOLVE if resolves(params) => document.clone(),
+            READ_STATUS => Some(status.clone()),
+            _ => Some(json!([])),
+        }))
+    }
+
+    async fn inspect_node(client: GraphClient) -> Reply {
+        inspect_typed(
+            client,
+            InspectEntity::Node,
+            NODE.into(),
+            false,
+            false,
+            "work".into(),
+        )
+        .await
+    }
+
+    /// AC3/AC14/AC16 (review M2): the mark's inputs are the server's, read
+    /// with the node, in a state with no replica row of anything. The
+    /// summary at the revision the node records is generated with the
+    /// description; the document at that revision is not stale.
+    #[tokio::test(flavor = "current_thread")]
+    async fn inspect_marks_a_described_node_from_the_servers_reads() {
+        let answer = inspect_node(server("1", Some(resolved("4"))))
+            .await
+            .expect("node");
+        assert_eq!(
+            answer["generated"]["fields"],
+            json!(["description", "summary"])
+        );
+        assert_eq!(answer["generated"]["stale"], json!(false));
+        assert_eq!(answer["generated"]["model"], json!("test-model"));
+    }
+
+    /// A summary a person edited on the server (revision 2) is theirs, even
+    /// while this device's copy would still be revision 1; the description
+    /// stays generated.
+    #[tokio::test(flavor = "current_thread")]
+    async fn inspect_reads_an_edited_summary_as_not_generated() {
+        let answer = inspect_node(server("2", Some(resolved("4"))))
+            .await
+            .expect("node");
+        assert_eq!(answer["generated"]["fields"], json!(["description"]));
+    }
+
+    /// A document that moved on (revision 5) makes the node stale without
+    /// any file unit here; one the person may not see leaves it unknown;
+    /// a server not reached for it refuses the read, never guesses.
+    #[tokio::test(flavor = "current_thread")]
+    async fn inspect_reads_a_moved_document_as_stale_in_a_graph_only_state() {
+        let moved = inspect_node(server("1", Some(resolved("5"))))
+            .await
+            .expect("node");
+        assert_eq!(moved["generated"]["stale"], json!(true));
+        let hidden = inspect_node(server("1", Some(json!("forbidden"))))
+            .await
+            .expect("node");
+        assert_eq!(hidden["generated"]["stale"], Value::Null);
+        assert_eq!(
+            hidden["generated"]["fields"],
+            json!(["description", "summary"])
+        );
+        let unreached = inspect_node(server("1", None))
+            .await
+            .expect_err("unreached");
+        assert_eq!(unreached.code, ErrorCode::Unavailable);
+    }
+
+    /// Review R1 on the typed path: a document read the server refuses
+    /// while the person's graph authority is gone (a revocation between
+    /// the node's read and the document's), or a refused credential, is
+    /// the inspect's refusal, never the node read before it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn inspect_refuses_when_the_document_read_finds_the_caller_refused() {
+        let revoked = inspect_node(server_with(
+            "1",
+            Some(json!("forbidden")),
+            json!("forbidden"),
+        ))
+        .await
+        .expect_err("revoked");
+        assert_eq!(revoked.code, ErrorCode::Refused);
+        let credential = inspect_node(server("1", Some(json!(keeper_ports::CREDENTIAL_REFUSED))))
+            .await
+            .expect_err("credential");
+        assert_eq!(credential.code, ErrorCode::Refused);
+        // Fix round 3: the document read is refused and the authority
+        // probe asked to tell a hidden document apart is not answered. The
+        // refusal stands: never an unreached server, never `stale: null`.
+        let unprobed = inspect_node(server_with("1", Some(json!("forbidden")), Value::Null))
+            .await
+            .expect_err("unprobed");
+        assert_eq!(unprobed.code, ErrorCode::Refused);
+    }
+
+    /// A replica whose server is scripted: everything local is `inner`'s,
+    /// `remote_query` is the script's, and the link is up.
+    struct Served {
+        inner: Arc<dyn keeper_ports::Replica>,
+        answer: Answer,
+    }
+
+    mod served {
+        use super::Served;
+        use keeper_ports::{
+            BlobBody, CommandResult, Covered, Delivery, LinkState, Peer, RefusedCommit, Replica,
+            ReplicaError, ReplicaState, RowOp, RowWrites, Unit, UploadRefusal, WindowBase,
+            WindowState,
+        };
+        use serde_json::{Map, Value};
+
+        impl Replica for Served {
+            fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+                self.inner.mutate(ops)
+            }
+            fn query(
+                &self,
+                sql: &str,
+                params: &[Value],
+            ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+                self.inner.query(sql, params)
+            }
+            fn query_covered(
+                &self,
+                sql: &str,
+                params: &[Value],
+                base: &WindowBase,
+                units: &[String],
+            ) -> Result<Covered, ReplicaError> {
+                self.inner.query_covered(sql, params, base, units)
+            }
+            fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+                self.inner.subscribe(unit)
+            }
+            fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError> {
+                self.inner.set_window(base, units)
+            }
+            fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
+                self.inner.window_state(base)
+            }
+            fn set_presence(&self, _: &str, _: Option<Value>) -> Result<(), ReplicaError> {
+                Err(ReplicaError::NotSyncing)
+            }
+            fn presence(&self, scope_key: &str) -> Result<Vec<Peer>, ReplicaError> {
+                self.inner.presence(scope_key)
+            }
+            fn commit_with_blobs(
+                &self,
+                blobs: Vec<BlobBody>,
+                ops: Vec<RowOp>,
+            ) -> Result<String, ReplicaError> {
+                self.inner.commit_with_blobs(blobs, ops)
+            }
+            fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+                self.inner.fetch_blob(blob)
+            }
+            fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+                self.inner.cached_blob(blob)
+            }
+            fn delivery(&self, commit_id: &str) -> Result<Delivery, ReplicaError> {
+                self.inner.delivery(commit_id)
+            }
+            fn row_writes(
+                &self,
+                table: &str,
+                row_id: &str,
+                field: Option<&str>,
+            ) -> Result<RowWrites, ReplicaError> {
+                self.inner.row_writes(table, row_id, field)
+            }
+            fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
+                self.inner.refused_commits(table)
+            }
+            fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+                self.inner.granted(table, variable)
+            }
+            fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
+                self.inner.revoked_units(base)
+            }
+            fn upload_refusals(&self) -> Vec<UploadRefusal> {
+                self.inner.upload_refusals()
+            }
+            fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+                self.inner.blob_cache_bytes()
+            }
+            fn mutate_superseding(
+                &self,
+                ops: Vec<RowOp>,
+                earlier: Vec<String>,
+            ) -> Result<String, ReplicaError> {
+                self.inner.mutate_superseding(ops, earlier)
+            }
+            fn remote_query(
+                &self,
+                descriptor: &str,
+                params: Value,
+            ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+                super::scripted_answer(&self.answer, descriptor, &params)
+            }
+            fn remote_command(
+                &self,
+                _: &str,
+                _: &str,
+                _: Value,
+            ) -> Result<CommandResult, ReplicaError> {
+                Err(ReplicaError::NotSyncing)
+            }
+            fn sync_now(&self) {}
+            fn state(&self) -> ReplicaState {
+                ReplicaState {
+                    link: LinkState::Connected,
+                    ..self.inner.state()
+                }
+            }
+            fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+                self.inner.watch()
+            }
+            fn close(&self) {
+                self.inner.close();
+            }
+            fn join(&self) -> bool {
+                self.inner.join()
+            }
+        }
+    }
+
+    /// Review M1 closure, AC16 through the real path: a describe change
+    /// built and read back by the contract's change parser, proposed, then
+    /// read as `graph.proposal` through the runtime's dispatcher and the
+    /// graph facade of a device that holds no file unit; the answer names
+    /// the document's path. A revocation the path lookup meets refuses it,
+    /// and so does a refused lookup whose authority probe is not answered
+    /// (review R1, fix round 3).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_proposal_read_through_the_dispatcher_names_its_document() {
+        use crate::protocol::change::{ChangeOp, NodeFields};
+        use crate::protocol::wire::{PROPOSAL, READ_STATUS};
+        let change = Change::new(
+            vec![ChangeOp::UpdateNode {
+                id: NODE.into(),
+                expected_revision: "1".into(),
+                set: NodeFields {
+                    title: None,
+                    description: Some(Some("A spec.".into())),
+                    description_source: Some(Some(CONTENT.into())),
+                },
+                set_properties: json!({
+                    "okf:generator": "okf.describe", "okf:model": "test-model",
+                    "okf:source_content_id": {"entry_id": ENTRY, "revision": "4"}
+                })
+                .as_object()
+                .expect("props")
+                .clone(),
+                remove_properties: Vec::new(),
+            }],
+            None,
+            None,
+            normalise,
+        )
+        .expect("a contract change");
+        let payload = change.payload();
+        assert_eq!(
+            change::parse(&payload, normalise).expect("parses"),
+            change,
+            "the contract parser reads it back"
+        );
+        for case in ["path", "revoked", "unprobed"] {
+            let dir = scratch(&format!("proposal-{case}"));
+            let local = keeper_replica::SyncularReplica::open(keeper_ports::ReplicaSpec {
+                database: "work".to_owned(),
+                path: dir.join("work.sqlite"),
+                client_id: Some("dev1".to_owned()),
+                link: None,
+                units: Vec::new(),
+                watch_presence: None,
+            })
+            .expect("opens");
+            let mut row = proposal_row(payload.clone());
+            "open".clone_into(&mut row.status);
+            let row = serde_json::to_value(row).expect("row");
+            let answer: Answer = Box::new(move |descriptor, params| match descriptor {
+                PROPOSAL => Some(json!([row.clone()])),
+                crate::annotation::RESOLVE if resolves(params) && case == "path" => {
+                    Some(resolved("4"))
+                }
+                READ_STATUS if case == "path" => Some(status_row()),
+                // The probe after the refused lookup: nothing comes back.
+                READ_STATUS if case == "unprobed" => None,
+                _ => Some(json!("forbidden")),
+            });
+            let source = Source {
+                database: "work".into(),
+                replica: Arc::new(Served {
+                    inner: Arc::new(local),
+                    answer,
+                }),
+                actor: "ana".into(),
+                client: "dev1".into(),
+            };
+            let dispatcher = dispatcher(module_over(&dir, Ok(source)));
+            let answer = dispatcher
+                .call(
+                    "graph.proposal",
+                    json!({"target": work(), "proposal_id": "01JP0000000000000000000001"}),
+                )
+                .await;
+            if case == "path" {
+                let answer = answer.expect("answered");
+                assert_eq!(
+                    answer["sources"],
+                    json!({ENTRY: "notes/specs/spec.md"}),
+                    "{answer}"
+                );
+                let props = &answer["revisions"][0]["change"]["ops"][0]["set_properties"];
+                assert_eq!(props["okf:source_content_id"]["revision"], json!("4"));
+            } else {
+                assert!(answer.is_err(), "{case}: {answer:?}");
+            }
+            drop(dispatcher);
+            std::fs::remove_dir_all(&dir).expect("cleanup");
+        }
+    }
+}

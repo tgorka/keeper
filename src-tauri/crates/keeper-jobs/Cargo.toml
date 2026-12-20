@@ -1,0 +1,39 @@
+[package]
+name = "keeper-jobs"
+description = "The jobs module's client half: a domain's jobs read from its replica, the view model a person reads, and jobs.submit/jobs.cancel through a durable queue"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+# An implementation (story 122.4, DF/AD-2): the jobs contract, the accounts
+# contract and the replica port only (`bun run check:module-edges`). No kind
+# name is written here: a kind reaches it only as data (122.1-AC4).
+[dependencies]
+keeper-jobs-api = { path = "../keeper-jobs-api" }
+keeper-accounts-api = { path = "../keeper-accounts-api" }
+keeper-ports = { path = "../keeper-ports" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+ulid = { workspace = true }
+# The view model reaches the webview as generated types (`src/lib/ipc/gen/`).
+ts-rs = { workspace = true }
+tokio = { workspace = true }
+# The module's handlers (story 123.7): only the `module` feature, which turns
+# the contract's catalogue on, links keeper's runtime contract.
+keeper-runtime-api = { path = "../keeper-runtime-api", optional = true }
+
+[features]
+# The jobs module of keeper's runtime: the four `jobs.*` operations bound to
+# the domains a composition root opened. Off by default; keeper-cli and the
+# shell turn it on.
+module = ["keeper-jobs-api/catalogue", "dep:keeper-runtime-api"]
+
+[dev-dependencies]
+keeper-testkit = { path = "../keeper-testkit" }
+tempfile = { workspace = true }

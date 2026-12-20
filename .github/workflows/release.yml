@@ -1,0 +1,346 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Signed, notarized macOS release (aarch64)
+    if: ${{ github.event_name == 'push' }}
+    runs-on: macos-latest
+    steps:
+      # fetch-depth: 0 pulls full history + tags so the "Egress diff note" step can
+      # diff docs/egress.md against the previous tag (Story 11.2, NFR-11, AD-23).
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Tag must name the app version (scripts/check-release-tag-version.sh
+      # says why). Fail here, in seconds, rather than 16 minutes into a build
+      # that can only ship a lie. The companion jobs below run the same script.
+      - name: Tag must match the app version
+        env:
+          REF: ${{ github.ref_name }}
+        run: bash scripts/check-release-tag-version.sh "$REF"
+
+      # An unsigned macOS build is not a lesser release, it is a broken one. Gatekeeper
+      # rejects it, and because an ad-hoc signature's identity is a cdhash that changes on
+      # every build, it cannot read keychain items an earlier build wrote — so each update
+      # would silently sign the user out. v0.4.0, v0.4.1 and v0.4.2 all shipped that way
+      # behind a green run, an "(unsigned build)" title on a draft nobody opens and a
+      # `::notice::` nobody reads, which is why the owner's Mac runs a locally-signed build
+      # instead of a release artifact. So signing is required, and missing material is named
+      # here, in seconds, for the same reason the tag check above does it here: a build that
+      # can only ship a lie should not take 16 minutes to say so. Every notarization secret
+      # counts, not just the certificate — tauri-action skips notarization silently when the
+      # API-key trio is incomplete, which is the same defect wearing a different hat.
+      # This job's failure no longer withholds the companion jobs below: they
+      # attach to the hand-created draft by themselves (docs/release.md).
+      - name: Apple signing material must be present
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+        run: |
+          set -euo pipefail
+          # Named one per line rather than looped over indirect expansion: the runner's
+          # bash is 3.2, where `${#arr[@]}` on an empty array trips `set -u`, and a gate
+          # this load-bearing has to be correct by reading. Only the NAME is ever echoed.
+          missing=""
+          [ -n "${APPLE_CERTIFICATE:-}" ] || missing="$missing APPLE_CERTIFICATE"
+          [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ] || missing="$missing APPLE_CERTIFICATE_PASSWORD"
+          [ -n "${APPLE_SIGNING_IDENTITY:-}" ] || missing="$missing APPLE_SIGNING_IDENTITY"
+          [ -n "${KEYCHAIN_PASSWORD:-}" ] || missing="$missing KEYCHAIN_PASSWORD"
+          [ -n "${APPLE_API_ISSUER:-}" ] || missing="$missing APPLE_API_ISSUER"
+          [ -n "${APPLE_API_KEY_ID:-}" ] || missing="$missing APPLE_API_KEY_ID"
+          [ -n "${APPLE_API_KEY_P8_BASE64:-}" ] || missing="$missing APPLE_API_KEY_P8_BASE64"
+          if [ -n "$missing" ]; then
+            echo "::error::this release cannot be signed or notarized — missing secrets:$missing. Add them per docs/release.md and re-run this workflow. Nothing is published unsigned."
+            exit 1
+          fi
+          echo "every Apple signing and notarization secret is present"
+
+      # The vendored tools/fluidaudio-rs bridge (keeper's macOS dependency) is
+      # swift-tools-version 6.2, so pick the newest Xcode 26 on the runner.
+      - name: Select Xcode 26
+        run: |
+          # Newest Xcode 26+ on the runner if present, else the runner default; fail only if Swift < 6.2.
+          x="$(ls -d /Applications/Xcode_2[6-9]*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$x" ]; then sudo xcode-select -s "$x"; fi
+          swift --version
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm
+          key: swiftpm-${{ runner.os }}-${{ hashFiles('tools/fluidaudio-rs/Package.resolved') }}
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: bun install --frozen-lockfile
+
+      # App Store Connect notarization needs the API key on disk. The secret holds
+      # the base64-encoded .p8; decode it to a file that tauri-action can read. Note
+      # the secret is named APPLE_API_KEY_P8_BASE64 (not APPLE_API_KEY) so it never
+      # collides with the APPLE_API_KEY env var below, which is the Key ID string.
+      # It is present unconditionally: the gate above already failed the job otherwise.
+      - name: Decode the notarization API key
+        env:
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+        run: |
+          set -euo pipefail
+          echo "$APPLE_API_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/api_key.p8"
+
+      # Build + codesign the keeper-rec capture sidecar BEFORE tauri-action bundles
+      # and notarizes the app (the externalBin notarization rough edge, tauri#11992):
+      # externalBin is copied into the bundle as-is, so it must already carry a valid
+      # hardened-runtime Developer ID signature or notarization staples fail. We import
+      # the Developer ID cert into a temp keychain (reusing the existing signing
+      # secrets), build the sidecar, then sign it in place. tauri-action reuses the same
+      # login keychain for its own signing, so the identity remains available to it.
+      - name: Import Developer ID certificate
+        uses: apple-actions/import-codesign-certs@v3
+        with:
+          p12-file-base64: ${{ secrets.APPLE_CERTIFICATE }}
+          p12-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          keychain-password: ${{ secrets.KEYCHAIN_PASSWORD }}
+
+      - name: Build & codesign keeper-rec sidecar
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          bun run rec:build
+          BIN="src-tauri/crates/keeper/binaries/keeper-rec-aarch64-apple-darwin"
+          codesign --force --options runtime \
+            --entitlements src-tauri/crates/keeper/keeper-rec.entitlements \
+            --sign "$APPLE_SIGNING_IDENTITY" "$BIN"
+          codesign -dv --verbose=2 "$BIN"
+
+      # keeper-cli and keeper-web-host, the shell's second and third
+      # externalBin (story 123.5, SR-11; story E04 S1, KD/AD-6): built by the
+      # one staging script and signed here, before tauri-action bundles them as
+      # keeper.app/Contents/MacOS/keeper-cli and keeper-web-host.
+      - name: Build & codesign keeper-cli and keeper-web-host
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          KEEPER_CLI_TARGET: aarch64-apple-darwin
+        run: |
+          set -euo pipefail
+          bun run cli:build
+          for name in keeper-cli keeper-web-host; do
+            BIN="src-tauri/crates/keeper/binaries/$name-aarch64-apple-darwin"
+            codesign --force --options runtime --sign "$APPLE_SIGNING_IDENTITY" "$BIN"
+            codesign -dv --verbose=2 "$BIN"
+          done
+
+      - name: Build, sign, notarize, scan, and upload draft release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Public ingestion configuration only; never pass a personal API key to a build.
+          KEEPER_POSTHOG_HOST: ${{ vars.KEEPER_POSTHOG_HOST }}
+          KEEPER_POSTHOG_PROJECT_TOKEN: ${{ vars.KEEPER_POSTHOG_PROJECT_TOKEN }}
+          # Developer ID signing (base64 .p12 + password + identity + keychain password).
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          # App Store Connect API-key notarization.
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_KEY_PATH: ${{ runner.temp }}/api_key.p8
+          # Signed auto-updates (Story 11.2, NFR-12). Tauri signs the updater artifacts
+          # with this minisign private key; the app verifies each download against the
+          # committed `plugins.updater.pubkey` before installing. Both come only from
+          # GitHub secrets — the private key is never in the repo. If either secret is
+          # empty (e.g. before a maintainer provisions their keypair per docs/release.md)
+          # the updater artifacts are simply not signed.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          # This runner returns success only after scanning the built .app and sidecar.
+          # tauri-action creates/uploads the draft only after its build runner succeeds.
+          tauriScript: bun scripts/posthog/release-build.mjs
+          retryAttempts: 0
+          tagName: ${{ github.ref_name }}
+          releaseName: "keeper ${{ github.ref_name }}"
+          releaseDraft: true
+          prerelease: false
+          args: --config src-tauri/crates/keeper/tauri.conf.json --target aarch64-apple-darwin
+
+      # Per-release egress diff note (Story 11.2, NFR-11, AD-23): docs/egress.md is the
+      # canonical, diffable egress surface. Diff it against the previous tag into the job
+      # summary so any change to where keeper sends traffic is visible per release. On the
+      # first tag (no previous tag) publish the file itself as the baseline. Requires the
+      # full-history checkout (fetch-depth: 0) above.
+      - name: Egress diff note
+        if: always()
+        # REF comes in as an env var, never interpolated into the script body, so a
+        # crafted ref can't inject shell (GitHub-Actions script-injection guard).
+        env:
+          REF: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Egress diff (docs/egress.md)"
+            echo
+            if [ ! -f docs/egress.md ]; then
+              echo "> docs/egress.md is missing at \`$REF\` — the egress surface is undocumented for this release."
+            elif prev="$(git describe --tags --abbrev=0 "$REF^" 2>/dev/null)" && [ -n "$prev" ]; then
+              # Capture the diff so we can distinguish "no change" from a diff failure
+              # instead of blindly swallowing both with `|| true`.
+              if diff="$(git diff "$prev" "$REF" -- docs/egress.md)"; then
+                if [ -z "$diff" ]; then
+                  echo "No change to docs/egress.md since \`$prev\`."
+                else
+                  echo "Changes since \`$prev\`:"
+                  echo
+                  echo '```diff'
+                  echo "$diff"
+                  echo '```'
+                fi
+              else
+                echo "> Could not diff docs/egress.md against \`$prev\` (history incomplete) — review the file manually."
+              fi
+            else
+              echo "No previous tag — publishing the current egress surface as the baseline:"
+              echo
+              echo '```markdown'
+              cat docs/egress.md
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # -------------------------------------------------------------------------
+  # keeper-cli on Linux (story 123.5, SR-11). The release builds the app for
+  # macOS only, where keeper-cli ships inside the bundle; on Linux it is a
+  # companion asset with a .sha256; it runs independently of the macOS app
+  # job and attaches to the hand-created draft.
+  # -------------------------------------------------------------------------
+  cli:
+    name: keeper-cli (x86_64-unknown-linux-gnu)
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # No longer behind the macOS app job, so its tag/version guard runs here.
+      - name: Tag must match the app version
+        env:
+          REF: ${{ github.ref_name }}
+        run: bash scripts/check-release-tag-version.sh "$REF"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-x86_64-unknown-linux-gnu
+          workspaces: src-tauri
+
+      - name: Build
+        working-directory: src-tauri
+        run: cargo build --release -p keeper-cli --target x86_64-unknown-linux-gnu
+
+      - name: Package with a checksum
+        working-directory: src-tauri
+        run: |
+          set -euo pipefail
+          TARGET=x86_64-unknown-linux-gnu
+          BIN="target/$TARGET/release/keeper-cli"
+          test -x "$BIN" || { echo "::error::$BIN was not produced"; exit 1; }
+          OUT="keeper-cli-$TARGET"
+          cp "$BIN" "$OUT"
+          sha256sum "$OUT" > "$OUT.sha256"
+          sha256sum -c "$OUT.sha256"
+          echo "packaged $(cat "$OUT.sha256")"
+
+      - name: Check packaged keeper-cli executable for privileged credentials
+        run: bun scripts/check-client-secrets.ts "src-tauri/keeper-cli-x86_64-unknown-linux-gnu"
+
+      - name: Attach to the draft release
+        working-directory: src-tauri
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF: ${{ github.ref_name }}
+        run: |
+          bash ../scripts/attach-release-companion.sh "$REF" \
+            "keeper-cli-x86_64-unknown-linux-gnu" "keeper-cli-x86_64-unknown-linux-gnu.sha256"
+
+  # -------------------------------------------------------------------------
+  # The Linux app (Lane L): the x86_64 tarball the Nix package installs
+  # (scripts/build-linux.sh, flake.nix), with a .sha256, attached to the
+  # hand-created draft like the two companions above. nix/release.json pins
+  # the tarball's hash; it is written after the upload by
+  # `scripts/pin-linux-release.sh <tag>`, because a tag cannot hold its own
+  # artifact's hash (docs/linux.md § Releasing).
+  # -------------------------------------------------------------------------
+  linux-app:
+    name: keeper app (x86_64 Linux tarball)
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    steps:
+      # Nothing here pushes: the attach step passes GH_TOKEN itself, so the
+      # token is not left in .git/config while bun and the build scripts run.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Tag must match the app version
+        env:
+          REF: ${{ github.ref_name }}
+        run: bash scripts/check-release-tag-version.sh "$REF"
+      - name: System libraries for Tauri on Linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev \
+            libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev pkg-config
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-app
+          workspaces: src-tauri
+      - run: bash scripts/build-linux.sh dist-linux
+      - name: Check the packaged executables for privileged credentials
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d)"
+          tar -xzf dist-linux/keeper-*-x86_64-linux.tar.gz -C "$dir"
+          for bin in "$dir"/keeper-*/bin/*; do bun scripts/check-client-secrets.ts "$bin"; done
+      - name: Attach to the draft release
+        working-directory: dist-linux
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF: ${{ github.ref_name }}
+        run: |
+          tarball="$(ls keeper-*-x86_64-linux.tar.gz)"
+          bash ../scripts/attach-release-companion.sh "$REF" "$tarball" "$tarball.sha256"

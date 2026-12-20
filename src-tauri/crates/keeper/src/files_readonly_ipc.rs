@@ -1,0 +1,487 @@
+//! Shell call sites of `keeper_files::readonly` (story 118.4): the root of
+//! each drive of every held domain — a read-only copy while its domain is
+//! fenced (`files_writes: shadow`), writable once it is open — its listings,
+//! and a file brought into the device cache. Every decision — which domains
+//! have a root, the label, the write verdict and its reason, the freshness
+//! state and its sentence, what a listing holds — is `keeper-files`'; this
+//! opens the domain through [`Hq::domain_link`] and answers what it says.
+//!
+//! A domain this device does not hold has no link, so it has no root, no
+//! listing and no file here (DF/OQ-16): nothing is asked of its server.
+
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use keeper_core::hq::{DomainLink, Hq};
+use keeper_core::vm::{IpcError, IpcErrorCode};
+use keeper_files::readonly::{ReadOnlyListingVm, ReadOnlyRootVm, Writes};
+use keeper_files::{Files, Layout, Target};
+use keeper_ports::transfer::ScopedFileTransfer;
+use keeper_replica::transfer::{HttpGrants, StoreTransfer, TransferConfig};
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn refusal(message: String) -> IpcError {
+    IpcError {
+        code: IpcErrorCode::Internal,
+        message,
+        account_id: None,
+        retriable: true,
+    }
+}
+
+fn hq() -> Result<Arc<Hq>, IpcError> {
+    crate::hq_ipc::service()
+        .ok_or_else(|| refusal("the agents server is not started yet".to_owned()))
+}
+
+/// The domain's `files_writes` as discovery last said it, mapped for
+/// `keeper-files`; `None` when this device does not open the domain or it
+/// has no manifest.
+pub(crate) fn writes(hq: &Hq, domain: &str) -> Option<Writes> {
+    hq.domains()
+        .borrow()
+        .domains
+        .iter()
+        .find(|entry| entry.name == domain)
+        .and_then(|entry| entry.files_writes)
+        .map(Writes::from)
+}
+
+/// `domain` opened as `keeper-files` reads it, its head and drives
+/// subscribed. `transfer` brings bytes from the store; without it a read
+/// answers from the replica and the cache alone.
+pub(crate) fn open(hq: &Hq, domain: &str, transfer: bool) -> Result<Files, String> {
+    let (link, files) = build(hq, domain, transfer)?;
+    let source = &link.source;
+    for unit in keeper_files::units(&source.database, &source.actor, &source.client) {
+        source
+            .replica
+            .subscribe(unit)
+            .map_err(|error| error.to_string())?;
+    }
+    files
+        .subscribe_drives()
+        .map_err(|error| error.to_string())?;
+    Ok(files)
+}
+
+/// How a drive-write approval's card opens the drive's domain (120.2): as
+/// [`open`] does, with the transfer, so the file's body comes under the
+/// download grant into the device cache.
+pub(crate) struct CardFiles;
+
+impl keeper_core::hq::approvals::card::DriveFiles for CardFiles {
+    fn open(&self, domain: &str) -> Result<Files, String> {
+        let hq = crate::hq_ipc::service()
+            .ok_or_else(|| "the agents server is not started yet".to_owned())?;
+        open(&hq, domain, true)
+    }
+}
+
+/// `domain` as a reader of what this device holds: the replica as it is and
+/// the cache, with no transfer and no subscription. It hands out no body
+/// (`Files::cached_file` refuses without a transfer to ask the server).
+pub(crate) fn open_cached(hq: &Hq, domain: &str) -> Result<Files, String> {
+    build(hq, domain, false).map(|(_, files)| files)
+}
+
+/// `domain` as `keeper-hq-file://` reads it (119.6): the replica as it is
+/// and the cache, no subscription, with the transfer, so each request asks
+/// the entry's download grant (no byte read) before its cached body is
+/// served; only a server that cannot be reached lets the cache answer. A
+/// media element sends one request per seek; the entry it names was read,
+/// and its body cached, by `files_readonly_get` through [`open`].
+pub(crate) fn open_served(hq: &Hq, domain: &str) -> Result<Files, String> {
+    build(hq, domain, true).map(|(_, files)| files)
+}
+
+fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), String> {
+    let Some(link) = hq.domain_link(domain) else {
+        // A domain the person left says so rather than "no copy" (119.1).
+        let left = hq.files_state(domain).is_some_and(|(server, state_dir)| {
+            keeper_files::local::has_left(&Layout::under(&state_dir), &server, domain)
+        });
+        return Err(if left {
+            keeper_files_api::local::LEFT_SENTENCE.to_owned()
+        } else {
+            format!("This device holds no copy of {domain}.")
+        });
+    };
+    let transfer: Option<Arc<dyn ScopedFileTransfer>> = if transfer {
+        let grants = HttpGrants::new(&link.base_url, &link.token, REQUEST_TIMEOUT)
+            .map_err(|error| error.to_string())?;
+        let store = StoreTransfer::new(
+            Arc::new(grants),
+            &link.base_url,
+            link.store.clone(),
+            TransferConfig::contract(link.state_dir.join("plans")),
+        )
+        .map_err(|error| error.to_string())?;
+        Some(Arc::new(store))
+    } else {
+        None
+    };
+    let files = Files::new(
+        &link.server,
+        link.source.clone(),
+        transfer,
+        &Layout::under(&link.state_dir),
+    )
+    .map_err(|error| error.to_string())?
+    // A scheduled release slot is this device's local time (119.1).
+    .with_probes(keeper_files::local::Probes {
+        #[cfg(target_os = "macos")]
+        open: Arc::new(crate::macos_open_probe::probe_open_file_state),
+        #[cfg(target_os = "macos")]
+        open_pass: Some(Arc::new(crate::macos_open_probe::snapshot_open_probe)),
+        utc_offset_minutes: chrono::Local::now().offset().local_minus_utc() / 60,
+        ..keeper_files::local::Probes::default()
+    });
+    #[cfg(not(desktop))]
+    let files = files.with_fetch_budget(keeper_files::PHONE_FETCH_BUDGET_BYTES);
+    Ok((link, files))
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or_default()
+}
+
+/// The roots of every domain this device holds, on every target: a fenced
+/// domain's drives as read-only copies, an open domain's by their names and
+/// writable (`Files::drive_root_vms` decides both). Offline, the replica's
+/// drives still answer. A domain whose roots cannot be read now is left out
+/// and logged; the others still answer.
+#[tauri::command]
+pub async fn files_readonly_roots() -> Result<Vec<ReadOnlyRootVm>, IpcError> {
+    let hq = hq()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let domains: Vec<(String, Option<Writes>)> = hq
+            .domains()
+            .borrow()
+            .domains
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.files_writes.map(Writes::from)))
+            .collect();
+        let mut roots = Vec::new();
+        for (domain, domain_writes) in domains {
+            let answered = open(&hq, &domain, false).and_then(|files| {
+                files
+                    .drive_root_vms(domain_writes, now_ms())
+                    .map_err(|error| error.to_string())
+            });
+            match answered {
+                Ok(found) => roots.extend(found),
+                Err(error) => {
+                    tracing::info!(%domain, %error, "files: a drive root is not shown");
+                }
+            }
+        }
+        roots
+    })
+    .await
+    .map_err(|error| refusal(error.to_string()))
+}
+
+/// One folder of a read-only root (`path` is drive-relative, `""` the root).
+#[tauri::command]
+pub async fn files_readonly_list(
+    domain: String,
+    drive: String,
+    path: String,
+) -> Result<ReadOnlyListingVm, IpcError> {
+    let hq = hq()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let files = open(&hq, &domain, false)?;
+        let mut listing = files
+            .read_only_listing(writes(&hq, &domain), &drive, &path)
+            .map_err(|error| error.to_string())?;
+        // What write-back is doing in the drive's folder (119.2).
+        listing.card.write_back = crate::files_ipc::write_back_card(&domain, &listing.card.drive);
+        Ok::<_, String>(listing)
+    })
+    .await
+    .map_err(|error| refusal(error.to_string()))?
+    .map_err(refusal)
+}
+
+/// Bring one file of a read-only root into the device cache: the cached
+/// body when it is valid, else fetched, continuing from the bytes already
+/// on disk. `keeper-hq-file://` then serves it.
+#[tauri::command]
+pub async fn files_readonly_get(domain: String, entry_id: String) -> Result<(), IpcError> {
+    let hq = hq()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let files = open(&hq, &domain, true)?;
+        files
+            .get(&Target::Entry(entry_id), &mut |_| {})
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| refusal(error.to_string()))?
+    .map_err(refusal)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    use keeper_core::error::CoreError;
+    use keeper_core::hq::pairing::PairingCode;
+    use keeper_core::hq::push::{PushTarget, PushedItem};
+    use keeper_core::hq::routes::{
+        Answer, Attested, AuthConfig, Discovery, Enrolled, Enrolment, Issued, Redeemed, RouteError,
+        Routes,
+    };
+    use keeper_core::hq::signin::NoAccount;
+    use keeper_core::hq::{DeviceHosts, Hq};
+    use keeper_core::platform::Platform;
+    use keeper_core::vm::NotifyTarget;
+    use keeper_files::Layout;
+    use keeper_ports::server::ServerUrl;
+    use keeper_testkit::FakeOpener;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    struct TestPlatform {
+        data_dir: PathBuf,
+        keychain: Mutex<HashMap<String, String>>,
+    }
+
+    impl TestPlatform {
+        fn new(data_dir: PathBuf) -> Self {
+            Self {
+                data_dir,
+                keychain: Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
+    impl Platform for TestPlatform {
+        fn data_dir(&self) -> Result<PathBuf, CoreError> {
+            Ok(self.data_dir.clone())
+        }
+        fn keychain_set(&self, key: &str, value: &str) -> Result<(), CoreError> {
+            self.keychain
+                .lock()
+                .expect("keychain")
+                .insert(key.to_owned(), value.to_owned());
+            Ok(())
+        }
+        fn keychain_get(&self, key: &str) -> Result<Option<String>, CoreError> {
+            Ok(self.keychain.lock().expect("keychain").get(key).cloned())
+        }
+        fn keychain_delete(&self, key: &str) -> Result<(), CoreError> {
+            self.keychain.lock().expect("keychain").remove(key);
+            Ok(())
+        }
+        fn open_url(&self, _: &str) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn notify(&self, _: &str, _: &str, _: &NotifyTarget) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn sidecar_path(&self, _: &str) -> Result<PathBuf, CoreError> {
+            Err(CoreError::Unsupported("unused".to_owned()))
+        }
+        fn exclude_from_backup(&self, _: &Path) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn set_badge_count(&self, _: Option<u32>) -> Result<(), CoreError> {
+            Ok(())
+        }
+    }
+
+    struct TestRoutes {
+        discovery: Mutex<Result<Discovery, RouteError>>,
+    }
+
+    impl TestRoutes {
+        fn new(databases: &[&str]) -> Self {
+            Self {
+                discovery: Mutex::new(Ok(Self::make(databases))),
+            }
+        }
+
+        fn make(databases: &[&str]) -> Discovery {
+            Discovery {
+                actor_id: "ana".to_owned(),
+                client_id: "ana.1".to_owned(),
+                databases: databases.iter().map(|d| (*d).to_owned()).collect(),
+                entries: Vec::new(),
+            }
+        }
+
+        fn set(&self, databases: &[&str]) {
+            *self.discovery.lock().expect("discovery") = Ok(Self::make(databases));
+        }
+    }
+
+    impl Routes for TestRoutes {
+        fn discover<'a>(&'a self, _: &'a ServerUrl, _: &'a str) -> Answer<'a, Discovery> {
+            let answer = self.discovery.lock().expect("discovery").clone();
+            Box::pin(async move { answer })
+        }
+        fn redeem<'a>(
+            &'a self,
+            _: &'a ServerUrl,
+            _: &'a PairingCode,
+            _: &'a str,
+            _: &'a str,
+        ) -> Answer<'a, Redeemed> {
+            let discovery = self
+                .discovery
+                .lock()
+                .expect("discovery")
+                .clone()
+                .expect("discovery");
+            Box::pin(async move {
+                Ok(Redeemed {
+                    token: "0123456789abcdef".to_owned(),
+                    discovery,
+                })
+            })
+        }
+        fn start<'a>(&'a self, _: &'a ServerUrl, _: &'a str) -> Answer<'a, Issued> {
+            Box::pin(async { Err(RouteError::Unreachable("unused".to_owned())) })
+        }
+        fn revoke<'a>(&'a self, _: &'a ServerUrl, _: &'a str, _: &'a str) -> Answer<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn set_push_target<'a>(
+            &'a self,
+            _: &'a ServerUrl,
+            _: &'a str,
+            _: Option<&'a PushTarget>,
+        ) -> Answer<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn push_item<'a>(
+            &'a self,
+            _: &'a ServerUrl,
+            _: &'a str,
+            _: &'a PushedItem,
+        ) -> Answer<'a, Vec<u8>> {
+            Box::pin(async { Err(RouteError::Unreachable("unused".to_owned())) })
+        }
+        fn auth_config<'a>(&'a self, _: &'a ServerUrl) -> Answer<'a, AuthConfig> {
+            Box::pin(async { Err(RouteError::Unreachable("unused".to_owned())) })
+        }
+        fn enroll<'a>(
+            &'a self,
+            _: &'a ServerUrl,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+            _: Option<&'a str>,
+        ) -> Answer<'a, Enrolled> {
+            Box::pin(async { Err(RouteError::Unreachable("unused".to_owned())) })
+        }
+        fn attest<'a>(&'a self, _: &'a ServerUrl, _: &'a str, _: &'a str) -> Answer<'a, Attested> {
+            Box::pin(async { Err(RouteError::Unreachable("unused".to_owned())) })
+        }
+        fn enrolments<'a>(&'a self, _: &'a ServerUrl, _: &'a str) -> Answer<'a, Vec<Enrolment>> {
+            Box::pin(async { Err(RouteError::Unreachable("unused".to_owned())) })
+        }
+    }
+
+    async fn until(what: &str, mut ok: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !ok() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shell_refuses_a_left_domain_with_left_sentence_and_reopens_on_rejoin() {
+        let data_dir = TempDir::new().expect("data_dir");
+        let platform = Arc::new(TestPlatform::new(data_dir.path().to_path_buf()));
+        let opener = Arc::new(FakeOpener::default());
+        let routes = Arc::new(TestRoutes::new(&["makidrive", "crew"]));
+        let hq = Hq::new(
+            platform,
+            opener,
+            Arc::clone(&routes) as Arc<dyn Routes>,
+            Arc::new(NoAccount),
+            "keeper on test".to_owned(),
+            || DeviceHosts::same("test"),
+        );
+
+        hq.set_server("https://hq.example.org")
+            .await
+            .expect("set server");
+        hq.pair_redeem("0000-0000-0000-0000-0000-0000")
+            .await
+            .expect("pair");
+        until("crew linked", || hq.domain_link("crew").is_some()).await;
+
+        assert!(open_cached(&hq, "crew").is_ok(), "crew opens while held");
+        let (server_name, state_dir) = hq.files_state("crew").expect("crew files state");
+        let layout = Layout::under(&state_dir);
+        std::fs::create_dir_all(&layout.cache_dir).expect("cache dir");
+        let cached = layout.cache_dir.join("body");
+        std::fs::write(&cached, b"cached").expect("cached body");
+
+        // Drop crew from discovery and restart to apply the departure.
+        // FakeOpener does not create on-disk sqlite files; seed them so reopen() sees held domains.
+        let server = ServerUrl::parse("https://hq.example.org")
+            .expect("parse server")
+            .expect("server url");
+        for db in ["makidrive", "crew"] {
+            let replica = keeper_core::hq::databases::replica(data_dir.path(), &server, db, "ana");
+            std::fs::create_dir_all(replica.parent().expect("replica parent"))
+                .expect("replica dir");
+            std::fs::write(&replica, b"").expect("seed replica");
+        }
+
+        routes.set(&["makidrive"]);
+        hq.start().await.expect("restart after leave");
+        until("crew left", || {
+            hq.domain_link("crew").is_none()
+                && keeper_files::local::has_left(&layout, &server_name, "crew")
+        })
+        .await;
+
+        assert!(!cached.exists(), "cached body removed on leave");
+
+        let left_err = match open_cached(&hq, "crew") {
+            Ok(_) => panic!("left domain must not open"),
+            Err(err) => err,
+        };
+        assert_eq!(left_err, keeper_files_api::local::LEFT_SENTENCE);
+
+        let missing_err = match open_cached(&hq, "never-held") {
+            Ok(_) => panic!("unknown domain must not open"),
+            Err(err) => err,
+        };
+        assert_eq!(missing_err, "This device holds no copy of never-held.");
+
+        // Rejoin crew: left marker clears and shell opens it again.
+        routes.set(&["makidrive", "crew"]);
+        hq.start().await.expect("restart after rejoin");
+        until("crew rejoined", || hq.domain_link("crew").is_some()).await;
+        assert!(!keeper_files::local::has_left(
+            &layout,
+            &server_name,
+            "crew"
+        ));
+        assert!(
+            open_cached(&hq, "crew").is_ok(),
+            "crew reopens after rejoin"
+        );
+
+        hq.shutdown().await;
+    }
+}

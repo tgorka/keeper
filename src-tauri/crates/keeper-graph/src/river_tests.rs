@@ -1,0 +1,1687 @@
+//! The river journey's reads (story 1.1 of the journey graph view
+//! operations, RJ/AD-3) over a real on-disk replica seeded as a sync leaves
+//! it on a device, through the real dispatcher. The fixture is fictional
+//! and shaped like the brief: `tgdrive` with 15 collections, Notes with 11
+//! collections and 47 entries, Journal with 5 years and 12 entries, 2026
+//! with 32 entries, and a Harbor walk three documents link to.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use keeper_graph_api::{
+    GraphLock, GraphRiverFrameVm, GraphRiverLayout, GraphRiverPriority, GraphRiverRole,
+    GraphStoneMode, GraphViewNodeVm,
+};
+use keeper_ports::{Replica, ReplicaSpec, RowOp, Source};
+use keeper_replica::SyncularReplica;
+use keeper_runtime_api::{ErrorCode, OpError, Reply};
+use serde_json::{json, Map, Value};
+use tempfile::tempdir;
+
+use crate::module::{DomainBinding, GraphConfig, GraphModule};
+use crate::protocol::assertion;
+use crate::protocol::generated::MODEL_NAME;
+
+pub(crate) const DB: &str = "tgdrive";
+pub(crate) const SERVER: &str = "https://hq.example";
+
+// ── fixture ────────────────────────────────────────────────────────────
+
+pub(crate) fn id(n: u32) -> String {
+    format!("01JF{n:022}")
+}
+
+pub(crate) fn obj(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        other => panic!("expected JSON object, got {other}"),
+    }
+}
+
+pub(crate) fn upsert(table: &str, values: Value) -> RowOp {
+    RowOp::Upsert {
+        table: table.to_owned(),
+        values: obj(values),
+        base_version: None,
+    }
+}
+
+pub(crate) fn node(n: u32, kind: &str, title: &str, properties: Value) -> RowOp {
+    upsert(
+        "kg_nodes",
+        json!({
+            "graph": DB, "author_actor": "server", "author_client": "server",
+            "id": id(n), "kind": kind, "title": title, "description": null,
+            "description_source_id": null, "properties": properties.to_string(),
+            "lifecycle": "active", "merged_into_id": null, "revision": "1",
+            "lifecycle_revision": "1", "created_event_id": "e", "updated_event_id": "e",
+        }),
+    )
+}
+
+pub(crate) fn edge(n: u32, relation: &str, from: u32, to: u32, properties: Value) -> RowOp {
+    upsert(
+        "kg_edges",
+        json!({
+            "graph": DB, "author_actor": "server", "author_client": "server",
+            "id": id(n), "from_id": id(from), "to_id": id(to), "type": relation,
+            "properties": properties.to_string(), "lifecycle": "active", "revision": "1",
+            "created_event_id": "e", "updated_event_id": "e",
+        }),
+    )
+}
+
+/// Builds the fixture's rows: nodes, and edges numbered from 100 000.
+pub(crate) struct Seed {
+    pub(crate) ops: Vec<RowOp>,
+    next_edge: u32,
+}
+
+impl Seed {
+    pub(crate) fn new() -> Self {
+        Self {
+            ops: Vec::new(),
+            next_edge: 100_000,
+        }
+    }
+
+    pub(crate) fn node(&mut self, n: u32, kind: &str, title: &str, properties: Value) {
+        self.ops.push(node(n, kind, title, properties));
+    }
+
+    pub(crate) fn edge(&mut self, relation: &str, from: u32, to: u32, properties: Value) {
+        self.next_edge += 1;
+        self.ops
+            .push(edge(self.next_edge, relation, from, to, properties));
+    }
+
+    /// A member `n` of `owner` at order key `key` (none when `None`).
+    pub(crate) fn member(
+        &mut self,
+        owner: u32,
+        n: u32,
+        kind: &str,
+        title: &str,
+        props: Value,
+        key: Option<&str>,
+    ) {
+        self.node(n, kind, title, props);
+        let properties = key.map_or_else(|| json!({}), |key| json!({"order_key": key}));
+        self.edge("contains", owner, n, properties);
+    }
+}
+
+const ROOT: u32 = 1;
+const NOTES: u32 = 2;
+const AGENTS: u32 = 3;
+const JOURNAL: u32 = 4;
+const WORK: u32 = 5;
+const STUDY: u32 = 6;
+const EVENTS: u32 = 7;
+const Y2026: u32 = 8;
+const SESSIONS: u32 = 9;
+const RECIPES: u32 = 30;
+const TRAVEL: u32 = 31;
+const INBOX: u32 = 32;
+const HARBOR: u32 = 300;
+const WINTER: u32 = 301;
+const PILOT: u32 = 302;
+const JETTY: u32 = 303;
+const SESSION_LOG: u32 = 600;
+const CLIENT_CALL: u32 = 601;
+const FESTIVAL: u32 = 602;
+const BIG: u32 = 700;
+
+fn importance(i: u8) -> Value {
+    json!({"okf:importance": i})
+}
+
+/// The brief-shaped graph.
+fn seeded(replica: &SyncularReplica) {
+    let mut s = Seed::new();
+    s.node(
+        ROOT,
+        "Collection",
+        "tgdrive",
+        json!({"okf:profile_version": 2}),
+    );
+    // 15 root collections: Notes and Agents high, four low, nine normal.
+    s.member(
+        ROOT,
+        NOTES,
+        "Collection",
+        "Notes",
+        importance(90),
+        Some("a0"),
+    );
+    s.member(
+        ROOT,
+        AGENTS,
+        "Collection",
+        "Agents",
+        importance(80),
+        Some("a1"),
+    );
+    for i in 0..13u32 {
+        let props = if i < 4 { importance(10) } else { json!({}) };
+        let key = format!("b{i:02}");
+        s.member(
+            ROOT,
+            10 + i,
+            "Collection",
+            &format!("Root {i:02}"),
+            props,
+            Some(&key),
+        );
+    }
+    // Notes: 11 collections (2 high, 5 normal, 4 low) and 47 entries.
+    // Journal's stored view is not valid: it reads as the defaults.
+    s.member(
+        NOTES,
+        JOURNAL,
+        "Collection",
+        "Journal",
+        json!({"okf:importance": 90,
+               "okf:extra": {"keeper": {"view": {"mode": "fancy", "rows": "x", "sort": 7}}}}),
+        Some("a1"),
+    );
+    s.member(
+        NOTES,
+        WORK,
+        "Collection",
+        "Work",
+        importance(75),
+        Some("a0"),
+    );
+    s.member(NOTES, STUDY, "Collection", "Study", json!({}), Some("b0"));
+    s.member(
+        NOTES,
+        EVENTS,
+        "Collection",
+        "Events",
+        importance(50),
+        Some("b1"),
+    );
+    s.member(
+        NOTES,
+        RECIPES,
+        "Collection",
+        "Recipes",
+        json!({}),
+        Some("c0"),
+    );
+    s.member(NOTES, TRAVEL, "Collection", "Travel", json!({}), Some("c1"));
+    // No order key: last among the normal ones.
+    s.member(NOTES, INBOX, "Collection", "Inbox", json!({}), None);
+    for i in 0..4u32 {
+        // Low, though first in the drive's order.
+        s.member(
+            NOTES,
+            33 + i,
+            "Collection",
+            &format!("Old {i}"),
+            importance(5),
+            Some("0"),
+        );
+    }
+    for i in 0..47u32 {
+        s.member(
+            NOTES,
+            1000 + i,
+            "Resource",
+            &format!("Note {i:02}"),
+            json!({}),
+            Some("z"),
+        );
+    }
+    // Journal: 5 years (2026 first in the order) and 12 entries.
+    s.member(
+        JOURNAL,
+        Y2026,
+        "Collection",
+        "2026",
+        json!({"okf:extra": {"keeper": {"view": {"mode": "records", "rows": 4, "sort": "date"}}}}),
+        Some("a0"),
+    );
+    for (i, year) in ["2025", "2024", "2023", "2022"].iter().enumerate() {
+        let key = format!("a{}", i + 1);
+        s.member(
+            JOURNAL,
+            40 + i as u32,
+            "Collection",
+            year,
+            json!({}),
+            Some(&key),
+        );
+    }
+    for i in 0..12u32 {
+        s.member(
+            JOURNAL,
+            1100 + i,
+            "Resource",
+            &format!("Day {i:02}"),
+            json!({}),
+            Some("z"),
+        );
+    }
+    // 2026: 32 entries, the four newest named as in the brief.
+    let named = [
+        (HARBOR, "Harbor walk", "2026-12-18"),
+        (WINTER, "Winter light", "2026-12-16"),
+        (PILOT, "Pilot station", "2026-12-13"),
+        (JETTY, "Jetty repairs", "2026-12-11"),
+    ];
+    for (n, title, date) in named {
+        let mut props = obj(json!({"okf:extra": {"date": date}, "okf:status": "draft"}));
+        if n == HARBOR {
+            props.insert("okf:importance".into(), json!(50));
+            props.insert(MODEL_NAME.into(), json!("m1"));
+            props.insert(assertion::MEMBER.into(), json!({"status": "unverified"}));
+            props.insert(
+                "$locator".into(),
+                json!({"kind": "internal", "management": "managed",
+                       "locator": format!("files:{DB}/{}", id(5000)),
+                       "selector": null, "version": null, "format": "markdown"}),
+            );
+        }
+        s.member(Y2026, n, "Resource", title, Value::Object(props), Some("m"));
+    }
+    for i in 0..28u32 {
+        let date = format!("2026-{:02}-{:02}", 1 + i % 11, 1 + i % 27);
+        s.member(
+            Y2026,
+            400 + i,
+            "Resource",
+            &format!("Entry {i:02}"),
+            json!({"okf:extra": {"date": date}}),
+            Some("m"),
+        );
+    }
+    // Sources of the Harbor walk's links, in three collections.
+    s.member(
+        AGENTS,
+        SESSIONS,
+        "Collection",
+        "Session records",
+        json!({}),
+        Some("a0"),
+    );
+    for i in 0..5u32 {
+        let key = format!("b{i}");
+        s.member(
+            AGENTS,
+            50 + i,
+            "Collection",
+            &format!("Agent {i}"),
+            json!({}),
+            Some(&key),
+        );
+    }
+    s.member(
+        SESSIONS,
+        SESSION_LOG,
+        "Resource",
+        "Session log 3",
+        json!({}),
+        Some("a"),
+    );
+    s.member(
+        WORK,
+        CLIENT_CALL,
+        "Resource",
+        "Client call",
+        json!({}),
+        Some("a"),
+    );
+    s.member(
+        EVENTS,
+        FESTIVAL,
+        "Resource",
+        "Festival notes",
+        json!({}),
+        Some("a"),
+    );
+    for from in [SESSION_LOG, CLIENT_CALL, FESTIVAL] {
+        s.edge("okf:links_to", from, HARBOR, json!({}));
+    }
+    // A 97-entry collection under Study (E01-REQ-17).
+    s.member(
+        STUDY,
+        BIG,
+        "Collection",
+        "Reading list",
+        json!({"okf:extra": {"keeper": {"view": {"mode": "records", "rows": 8, "sort": "title"}}}}),
+        Some("a"),
+    );
+    for i in 0..97u32 {
+        s.member(
+            BIG,
+            2000 + i,
+            "Resource",
+            &format!("Book {i:02}"),
+            json!({}),
+            Some("m"),
+        );
+    }
+    replica.mutate(s.ops).expect("seeded");
+}
+
+pub(crate) fn open(dir: &Path) -> Arc<SyncularReplica> {
+    Arc::new(
+        SyncularReplica::open(ReplicaSpec {
+            database: DB.to_owned(),
+            path: dir.join("graph.sqlite"),
+            client_id: Some("dev1".to_owned()),
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        })
+        .expect("opens"),
+    )
+}
+
+pub(crate) fn dispatcher(
+    state: &Path,
+    replica: &Arc<SyncularReplica>,
+) -> keeper_runtime::LocalDispatcher {
+    let module = GraphModule::new(
+        GraphConfig {
+            state: state.to_path_buf(),
+            worker: None,
+            macos_evidence: false,
+            worker_sha256: None,
+            ledger: None,
+        },
+        vec![DomainBinding {
+            server: SERVER.to_owned(),
+            database: DB.to_owned(),
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+            source: Ok(Source {
+                database: DB.to_owned(),
+                replica: Arc::clone(replica) as Arc<dyn Replica>,
+                actor: "ana".to_owned(),
+                client: "dev1".to_owned(),
+            }),
+        }],
+    );
+    let info = keeper_runtime::AppInfo {
+        version: "test".into(),
+        build: "test".into(),
+        snapshot_digest: String::new(),
+        domains: Vec::new(),
+        reserved_actions: Vec::new(),
+    };
+    let (_, dispatcher) =
+        keeper_runtime::Runtime::build(info, vec![Arc::new(module)]).expect("starts");
+    dispatcher
+}
+
+struct World {
+    dir: tempfile::TempDir,
+    _replica: Arc<SyncularReplica>,
+    d: keeper_runtime::LocalDispatcher,
+}
+
+fn world() -> World {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    seeded(&replica);
+    let d = dispatcher(dir.path(), &replica);
+    World {
+        dir,
+        _replica: replica,
+        d,
+    }
+}
+
+pub(crate) fn target() -> Value {
+    json!({"server": SERVER, "domain": DB})
+}
+
+impl World {
+    async fn river(&self, mut input: Value) -> Reply {
+        input["target"] = target();
+        self.d.call("graph.river", input).await
+    }
+
+    async fn frame(&self, input: Value) -> GraphRiverFrameVm {
+        let answer = self.river(input).await.expect("a frame");
+        serde_json::from_value(answer).expect("a frame's shape")
+    }
+
+    async fn view(&self, node: &str) -> Reply {
+        self.d
+            .call("graph.view_node", json!({"target": target(), "node": node}))
+            .await
+    }
+}
+
+fn titles(nodes: impl IntoIterator<Item = String>, frame: &GraphRiverFrameVm) -> Vec<String> {
+    nodes
+        .into_iter()
+        .map(|id| {
+            frame
+                .stones
+                .iter()
+                .find(|s| s.node.id == id)
+                .map(|s| s.node.title.clone())
+                .unwrap_or(id)
+        })
+        .collect()
+}
+
+fn stone(frame: &GraphRiverFrameVm, n: u32) -> &keeper_graph_api::GraphRiverStoneVm {
+    frame
+        .stones
+        .iter()
+        .find(|s| s.node.id == id(n))
+        .unwrap_or_else(|| panic!("stone {n} drawn"))
+}
+
+pub(crate) fn unknown() -> OpError {
+    OpError::new(ErrorCode::NotFound, "unknown_domain", "unknown_domain")
+}
+
+// ── E01-REQ-01 ─────────────────────────────────────────────────────────
+
+/// E01-REQ-01: a focus's path from the root, and its parent.
+#[tokio::test(flavor = "current_thread")]
+async fn a_focus_frames_its_path_from_the_root() {
+    let w = world();
+    let frame = w.frame(json!({"focus": id(Y2026)})).await;
+    let path: Vec<&str> = frame.path.iter().map(|n| n.title.as_str()).collect();
+    assert_eq!(path, ["tgdrive", "Notes", "Journal", "2026"]);
+    assert_eq!(frame.focus, id(Y2026));
+    assert_eq!(frame.parent, Some(id(JOURNAL)));
+    assert_eq!(stone(&frame, JOURNAL).role, GraphRiverRole::Parent);
+    assert_eq!(stone(&frame, Y2026).role, GraphRiverRole::Current);
+    assert_eq!(frame.domain, DB);
+    assert_eq!(
+        frame.path[3].link,
+        format!("keeper://d/{DB}/node/{}", id(Y2026))
+    );
+    // The parent's `contains` edge to the current stone is drawn.
+    assert!(frame
+        .edges
+        .iter()
+        .any(|e| e.relation == "contains" && e.from == id(JOURNAL) && e.to == id(Y2026)));
+}
+
+/// E01-REQ-01: no focus is the root's frame, with no parent stone.
+#[tokio::test(flavor = "current_thread")]
+async fn no_focus_is_the_roots_frame_without_a_parent() {
+    let w = world();
+    let frame = w.frame(json!({})).await;
+    assert_eq!(frame.focus, id(ROOT));
+    assert_eq!(frame.parent, None);
+    assert_eq!(frame.path.len(), 1);
+    assert!(frame
+        .stones
+        .iter()
+        .all(|s| s.role != GraphRiverRole::Parent));
+    // "1–4 of 15 collections · 11 hidden by priority": Notes first.
+    let bank = &frame.banks[0];
+    assert_eq!(
+        (bank.total, bank.stones.len(), bank.hidden_nodes),
+        (15, 4, 11)
+    );
+    assert_eq!(bank.stones[0], id(NOTES));
+    assert_eq!(bank.below_priority, 4);
+}
+
+// ── E01-REQ-02, E01-REQ-03 ─────────────────────────────────────────────
+
+/// E01-REQ-02, E01-REQ-03: four child stones by band, then the owner's
+/// sort, title and id; the other seven counted, the low four by priority.
+#[tokio::test(flavor = "current_thread")]
+async fn a_bank_orders_by_priority_then_sort_and_counts_the_hidden() {
+    let w = world();
+    let frame = w
+        .frame(json!({"focus": id(NOTES), "budget": 9, "layout": "journey"}))
+        .await;
+    let bank = &frame.banks[0];
+    assert_eq!(bank.owner, id(NOTES));
+    assert_eq!(
+        titles(bank.stones.clone(), &frame),
+        ["Work", "Journal", "Study", "Events"]
+    );
+    assert_eq!(bank.hidden_nodes, 7);
+    assert_eq!(bank.below_priority, 4);
+    assert_eq!((bank.total, bank.first), (11, 0));
+    assert_eq!(stone(&frame, WORK).node.priority, GraphRiverPriority::High);
+    assert_eq!(
+        stone(&frame, STUDY).node.priority,
+        GraphRiverPriority::Normal
+    );
+    assert_eq!(stone(&frame, STUDY).bank, Some(id(NOTES)));
+    assert!(frame.stones.len() <= 9);
+    // The next page: the normal ones, the one without an order key last.
+    let next = w.frame(json!({"focus": id(NOTES), "page": 1})).await;
+    assert_eq!(
+        titles(next.banks[0].stones.clone(), &next),
+        ["Recipes", "Travel", "Inbox"]
+    );
+    assert_eq!(next.banks[0].first, 4);
+    // Low shown too: they come after every normal one.
+    let all = w
+        .frame(json!({"focus": id(NOTES), "page": 1, "min_priority": "low"}))
+        .await;
+    assert_eq!(
+        titles(all.banks[0].stones.clone(), &all),
+        ["Recipes", "Travel", "Inbox", "Old 0"]
+    );
+    assert_eq!(all.banks[0].below_priority, 0);
+    assert_eq!(
+        all.stones
+            .iter()
+            .find(|s| s.node.title == "Old 0")
+            .map(|s| s.node.priority),
+        Some(GraphRiverPriority::Low)
+    );
+}
+
+// ── E01-REQ-04 ─────────────────────────────────────────────────────────
+
+/// E01-REQ-04: a `records` stone of 4 rows sorted by date lists the four
+/// newest entries of 32; a stored view that is not valid reads as the
+/// defaults.
+#[tokio::test(flavor = "current_thread")]
+async fn a_records_stone_lists_its_newest_rows() {
+    let w = world();
+    let frame = w.frame(json!({"focus": id(Y2026)})).await;
+    let current = stone(&frame, Y2026);
+    assert_eq!(current.view.mode, GraphStoneMode::Records);
+    assert_eq!((current.view.rows, current.view.sort.as_str()), (4, "date"));
+    assert!(current.view.stored);
+    let rows: Vec<&str> = current.rows.iter().map(|r| r.node.title.as_str()).collect();
+    assert_eq!(
+        rows,
+        [
+            "Harbor walk",
+            "Winter light",
+            "Pilot station",
+            "Jetty repairs"
+        ]
+    );
+    assert_eq!(current.rows[0].node.date.as_deref(), Some("2026-12-18"));
+    assert_eq!(current.rows[0].incoming, 3);
+    assert_eq!((current.entries, current.collections), (32, 0));
+    assert_eq!(current.hidden_nodes, 28);
+    // Journal's stored view is not valid: Journey's defaults.
+    let journal = stone(&frame, JOURNAL);
+    assert_eq!(journal.view.mode, GraphStoneMode::Names);
+    assert_eq!(
+        (journal.view.rows, journal.view.sort.as_str()),
+        (2, "order")
+    );
+    assert!(journal.view.stored);
+    assert_eq!(journal.rows.len(), 2);
+    assert_eq!((journal.collections, journal.entries), (5, 12));
+    // An override for every stone, clamped by the contract's bound.
+    let wide = w
+        .frame(json!({"focus": id(Y2026), "rows_per_stone": 6}))
+        .await;
+    assert_eq!(stone(&wide, Y2026).rows.len(), 6);
+    let refused = w
+        .river(json!({"focus": id(Y2026), "rows_per_stone": 99}))
+        .await
+        .expect_err("past graphRiverMaxRows");
+    assert_eq!(refused.code, ErrorCode::InvalidArgument);
+    let refused = w
+        .river(json!({"budget": 17}))
+        .await
+        .expect_err("past graphRiverMaxStones");
+    assert_eq!(refused.code, ErrorCode::InvalidArgument);
+}
+
+// ── E02-REQ-47 ─────────────────────────────────────────────────────────
+
+/// E02-REQ-47: a Journey page holds the landscape's right-bank slots: five
+/// at the bridge (Journal's five years), four without a `page_size`, and a
+/// size past `JOURNEY_MAX_PAGE` (or zero) is refused.
+#[tokio::test(flavor = "current_thread")]
+async fn a_journey_page_holds_the_page_size_it_asks_for() {
+    let w = world();
+    let bridge = w.frame(json!({"focus": id(JOURNAL), "page_size": 5})).await;
+    let bank = &bridge.banks[0];
+    assert_eq!(bank.owner, id(JOURNAL));
+    assert_eq!((bank.total, bank.stones.len()), (5, 5));
+    assert_eq!(bank.hidden_nodes, 0);
+    let default = w.frame(json!({"focus": id(JOURNAL)})).await;
+    assert_eq!(default.banks[0].stones.len(), 4);
+    assert_eq!(default.banks[0].hidden_nodes, 1);
+    // The budget still bounds the page.
+    let tight = w
+        .frame(json!({"focus": id(JOURNAL), "page_size": 5, "budget": 4}))
+        .await;
+    assert_eq!(tight.banks[0].stones.len(), 2);
+    for size in [0, 6] {
+        let refused = w
+            .river(json!({"focus": id(JOURNAL), "page_size": size}))
+            .await
+            .expect_err("outside 1 to 5");
+        assert_eq!(refused.code, ErrorCode::InvalidArgument, "{size}");
+        assert_eq!(refused.reason, "/page_size", "{refused:?}");
+    }
+}
+
+/// LOW 8 (review): `compute` clamps `page_size` like the budget, so a frame
+/// computed without the module's refusal (any other caller of
+/// `river::frame`) never pages past the bridge's five slots.
+#[tokio::test(flavor = "current_thread")]
+async fn a_frame_clamps_a_page_size_past_five() {
+    let w = world();
+    let source = Source {
+        database: DB.to_owned(),
+        replica: Arc::clone(&w._replica) as Arc<dyn Replica>,
+        actor: "ana".to_owned(),
+        client: "dev1".to_owned(),
+    };
+    let input: keeper_graph_api::River =
+        serde_json::from_value(json!({"target": target(), "focus": id(NOTES), "page_size": 9}))
+            .expect("an input");
+    let frame = crate::river::frame(&source, &input).expect("a frame");
+    // Notes has eleven child collections and room for seven: five, never nine or seven.
+    assert_eq!(frame.banks[0].stones.len(), 5);
+}
+
+/// E02-REQ-19: Chart's zoom stops set every stone's mode through the
+/// frame's `mode`: at the root, `names` reads rows on stones whose default
+/// is `title`, and `records` reads entry rows only.
+#[tokio::test(flavor = "current_thread")]
+async fn a_frame_mode_overrides_every_stones_view() {
+    let w = world();
+    let drive = w.frame(json!({"layout": "chart", "budget": 16})).await;
+    assert!(drive
+        .stones
+        .iter()
+        .all(|s| s.view.mode == GraphStoneMode::Title && s.rows.is_empty()));
+    let names = w
+        .frame(json!({"layout": "chart", "budget": 16, "mode": "names", "rows_per_stone": 2}))
+        .await;
+    assert!(names
+        .stones
+        .iter()
+        .all(|s| s.view.mode == GraphStoneMode::Names));
+    assert_eq!(row_titles(&names, NOTES), ["Work", "Journal"]);
+    assert!(!stone(&names, ROOT).rows.is_empty());
+    let records = w
+        .frame(json!({"layout": "chart", "budget": 16, "mode": "records", "rows_per_stone": 4}))
+        .await;
+    assert!(records
+        .stones
+        .iter()
+        .all(|s| s.view.mode == GraphStoneMode::Records));
+    let notes = row_titles(&records, NOTES);
+    assert_eq!(notes.len(), 4, "{notes:?}");
+    assert!(records
+        .stones
+        .iter()
+        .flat_map(|s| &s.rows)
+        .all(|r| r.node.kind != "Collection"));
+    // The root holds collections only: no entry rows.
+    assert!(stone(&records, ROOT).rows.is_empty());
+    // A Journey frame takes the override too.
+    let journey = w.frame(json!({"focus": id(NOTES), "mode": "title"})).await;
+    assert!(journey
+        .stones
+        .iter()
+        .all(|s| s.view.mode == GraphStoneMode::Title));
+}
+
+// ── E01-REQ-05 ─────────────────────────────────────────────────────────
+
+/// E01-REQ-05: Chart at 16 from the root, Notes and Agents unfolded: their
+/// member collections are banks they own, within 16 stones.
+#[tokio::test(flavor = "current_thread")]
+async fn unfolding_in_chart_adds_banks_owned_by_the_unfolded() {
+    let w = world();
+    let frame = w
+        .frame(json!({"layout": "chart", "budget": 16, "unfold": [id(NOTES), id(AGENTS)]}))
+        .await;
+    assert_eq!(frame.layout, GraphRiverLayout::Chart);
+    assert!(frame.stones.len() <= 16, "{}", frame.stones.len());
+    assert_eq!(frame.stones.len(), 16);
+    let owners: Vec<&str> = frame.banks.iter().map(|b| b.owner.as_str()).collect();
+    assert_eq!(owners, [id(ROOT), id(NOTES), id(AGENTS)]);
+    assert!(stone(&frame, NOTES).unfolded && stone(&frame, AGENTS).unfolded);
+    for bank in &frame.banks[1..] {
+        assert!(!bank.stones.is_empty(), "{}", bank.owner);
+        for member in &bank.stones {
+            let s = frame
+                .stones
+                .iter()
+                .find(|s| &s.node.id == member)
+                .expect("drawn");
+            assert_eq!(s.bank.as_deref(), Some(bank.owner.as_str()));
+        }
+    }
+    // Round-robin: 13 stones after the current one and the two unfolded.
+    let sizes: Vec<usize> = frame.banks.iter().map(|b| b.stones.len()).collect();
+    assert_eq!(sizes, [2 + 5, 4, 4]);
+    // Chart's default view is the title.
+    assert!(frame
+        .stones
+        .iter()
+        .all(|s| s.view.mode == GraphStoneMode::Title));
+    // The unfolded stones stay shown at any budget.
+    let tight = w
+        .frame(json!({"layout": "chart", "budget": 3, "unfold": [id(NOTES), id(AGENTS)]}))
+        .await;
+    let drawn: Vec<&str> = tight.stones.iter().map(|s| s.node.title.as_str()).collect();
+    assert_eq!(drawn, ["tgdrive", "Notes", "Agents"]);
+    // Unfolding a stone that is not a member collection is ignored; Journey
+    // never unfolds.
+    let other = w
+        .frame(json!({"layout": "chart", "budget": 16, "unfold": [id(JOURNAL)]}))
+        .await;
+    assert_eq!(other.banks.len(), 1);
+    let journey = w.frame(json!({"unfold": [id(NOTES)]})).await;
+    assert_eq!(journey.banks.len(), 1);
+    assert!(journey.stones.iter().all(|s| !s.unfolded));
+}
+
+// ── E01-REQ-06 ─────────────────────────────────────────────────────────
+
+/// E01-REQ-06: the selected Harbor walk (a leaf: framed in 2026, a row)
+/// with three `okf:links_to`: three edges, three source stones with one row
+/// each.
+#[tokio::test(flavor = "current_thread")]
+async fn a_selected_rows_incoming_links_bring_their_sources() {
+    let w = world();
+    let frame = w.frame(json!({"focus": id(HARBOR)})).await;
+    assert_eq!(frame.focus, id(Y2026));
+    assert_eq!(
+        frame.selected.as_ref().map(|s| s.id.clone()),
+        Some(id(HARBOR))
+    );
+    assert!(
+        frame.stones.iter().all(|s| s.node.id != id(HARBOR)),
+        "a leaf is never a stone"
+    );
+    assert!(stone(&frame, Y2026)
+        .rows
+        .iter()
+        .any(|r| r.selected && r.node.id == id(HARBOR)));
+    let links: Vec<_> = frame
+        .edges
+        .iter()
+        .filter(|e| e.relation == "okf:links_to")
+        .collect();
+    assert_eq!(links.len(), 3);
+    assert!(links
+        .iter()
+        .all(|e| e.to == id(HARBOR) && e.to_stone == id(Y2026)));
+    let sources: Vec<_> = frame
+        .stones
+        .iter()
+        .filter(|s| s.role == GraphRiverRole::Source)
+        .collect();
+    assert_eq!(sources.len(), 3);
+    for source in &sources {
+        assert_eq!(source.rows.len(), 1, "{}", source.node.title);
+        assert!(links
+            .iter()
+            .any(|e| e.from == source.rows[0].node.id && e.from_stone == source.node.id));
+    }
+    let mut collections: Vec<&str> = sources.iter().map(|s| s.node.title.as_str()).collect();
+    collections.sort_unstable();
+    assert_eq!(collections, ["Events", "Session records", "Work"]);
+    assert!(frame.stones.len() <= 9);
+    assert_eq!(frame.hidden_nodes, 0);
+    // Every link on a drawn node is drawn: none hidden.
+    assert_eq!(stone(&frame, Y2026).hidden_edges, 0);
+    assert_eq!(frame.hidden_edges, 0);
+}
+
+/// More than three source collections: the others are counted, with their
+/// links.
+#[tokio::test(flavor = "current_thread")]
+async fn sources_past_three_are_counted_hidden() {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    seeded(&replica);
+    let mut s = Seed::new();
+    s.next_edge = 200_000;
+    s.member(RECIPES, 610, "Resource", "Soup", json!({}), Some("a"));
+    s.edge("okf:links_to", 610, HARBOR, json!({}));
+    replica.mutate(s.ops).expect("more");
+    let w = World {
+        d: dispatcher(dir.path(), &replica),
+        dir,
+        _replica: replica,
+    };
+    let frame = w
+        .frame(json!({"focus": id(Y2026), "selected": id(HARBOR)}))
+        .await;
+    let sources = frame
+        .stones
+        .iter()
+        .filter(|s| s.role == GraphRiverRole::Source)
+        .count();
+    assert_eq!(sources, 3);
+    assert_eq!(frame.hidden_nodes, 1);
+    // The Soup's link to the Harbor walk is the one not drawn.
+    assert_eq!(stone(&frame, Y2026).hidden_edges, 1);
+    assert_eq!(frame.hidden_edges, 1);
+    assert_eq!(
+        frame
+            .edges
+            .iter()
+            .filter(|e| e.relation == "okf:links_to")
+            .count(),
+        3
+    );
+}
+
+// ── E01-REQ-07 ─────────────────────────────────────────────────────────
+
+/// E01-REQ-07: the inspector's model of a leaf: values, kinds and locks
+/// with their reasons, the `$locator`, and its incoming links with their
+/// sources' collections.
+#[tokio::test(flavor = "current_thread")]
+async fn the_inspector_reads_locks_locator_and_incoming_links() {
+    let w = world();
+    let answer = w.view(&id(HARBOR)).await.expect("a node");
+    let vm: GraphViewNodeVm = serde_json::from_value(answer).expect("shape");
+    assert_eq!(vm.node.title, "Harbor walk");
+    assert_eq!(vm.node.importance, Some(50));
+    assert_eq!(vm.node.date.as_deref(), Some("2026-12-18"));
+    assert_eq!(vm.parent.as_ref().map(|p| p.title.as_str()), Some("2026"));
+    let property = |key: &str| {
+        vm.properties
+            .iter()
+            .find(|p| p.key == key)
+            .unwrap_or_else(|| panic!("{key} listed"))
+    };
+    let status = property("okf:status");
+    assert_eq!((status.lock, status.editable), (GraphLock::None, true));
+    assert_eq!(status.value, json!("draft"));
+    let locator = property("$locator");
+    assert_eq!(locator.lock, GraphLock::Source);
+    assert!(locator.reason.is_some() && !locator.editable);
+    assert_eq!(property(MODEL_NAME).lock, GraphLock::Derived);
+    assert_eq!(property(assertion::MEMBER).lock, GraphLock::Server);
+    assert_eq!(property("okf:importance").value, json!(50));
+    let located = vm.locator.as_ref().expect("a locator");
+    assert_eq!(located.entry_id, Some(id(5000)));
+    assert_eq!(located.kind.as_deref(), Some("internal"));
+    assert_eq!(located.format.as_deref(), Some("markdown"));
+    assert_eq!(vm.incoming.len(), 3);
+    assert_eq!(vm.incoming_total, 3);
+    let mut seen: Vec<(String, String, String)> = vm
+        .incoming
+        .iter()
+        .map(|l| {
+            (
+                l.relation.clone(),
+                l.source.title.clone(),
+                l.collection
+                    .as_ref()
+                    .map(|c| c.title.clone())
+                    .unwrap_or_default(),
+            )
+        })
+        .collect();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            ("okf:links_to".into(), "Client call".into(), "Work".into()),
+            (
+                "okf:links_to".into(),
+                "Festival notes".into(),
+                "Events".into()
+            ),
+            (
+                "okf:links_to".into(),
+                "Session log 3".into(),
+                "Session records".into()
+            ),
+        ]
+    );
+    // A collection carries its view as its stone reads it.
+    let year: GraphViewNodeVm =
+        serde_json::from_value(w.view(&id(Y2026)).await.expect("a node")).expect("shape");
+    let view = year.view.expect("a collection's view");
+    assert_eq!(view.mode, GraphStoneMode::Records);
+    assert!(vm.view.is_none());
+    // A read never makes the domain's queue.
+    assert!(!crate::ui::queue_file(w.dir.path(), DB).exists());
+}
+
+// ── E01-REQ-13 ─────────────────────────────────────────────────────────
+
+/// E01-REQ-13: an unknown focus, selected or inspected node, and a domain
+/// not bound here, answer the same `NOT_FOUND` the wire gives a domain out
+/// of reach.
+#[tokio::test(flavor = "current_thread")]
+async fn unknown_nodes_and_domains_are_one_not_found() {
+    let w = world();
+    let nobody = id(99_999);
+    let answers = [
+        w.river(json!({"focus": nobody})).await,
+        w.river(json!({"selected": nobody})).await,
+        w.view(&nobody).await,
+        w.d.call(
+            "graph.river",
+            json!({"target": {"server": SERVER, "domain": "elsewhere"}}),
+        )
+        .await,
+        w.d.call(
+            "graph.view_node",
+            json!({"target": {"server": "https://other.example", "domain": DB}, "node": id(HARBOR)}),
+        )
+        .await,
+    ];
+    for answer in answers {
+        assert_eq!(answer.expect_err("not found"), unknown());
+    }
+}
+
+/// A domain whose graph is not on this device yet: its frame says so; a
+/// named node there is unknown.
+#[tokio::test(flavor = "current_thread")]
+async fn a_graph_not_here_is_unavailable_and_its_nodes_unknown() {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    let w = World {
+        d: dispatcher(dir.path(), &replica),
+        dir,
+        _replica: replica,
+    };
+    let err = w.river(json!({})).await.expect_err("no graph here");
+    assert_eq!(
+        (err.code, err.reason.as_str()),
+        (ErrorCode::Unavailable, "graph_unavailable")
+    );
+    assert_eq!(
+        w.river(json!({"focus": id(1)})).await.expect_err("unknown"),
+        unknown()
+    );
+    assert_eq!(w.view(&id(1)).await.expect_err("unknown"), unknown());
+}
+
+// ── E01-REQ-17 ─────────────────────────────────────────────────────────
+
+/// The `graph.river` spans closed in this process, each as its recorded
+/// fields.
+/// The fields of each closed span.
+type Closed = Arc<Mutex<Vec<BTreeMap<String, u64>>>>;
+
+fn spans() -> &'static Closed {
+    static SPANS: OnceLock<Closed> = OnceLock::new();
+    SPANS.get_or_init(|| {
+        use tracing_subscriber::layer::SubscriberExt;
+        let spans = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(RiverSpans(Arc::clone(&spans)));
+        // nextest runs each test in its own process: this one sets it.
+        let _ = tracing::subscriber::set_global_default(subscriber);
+        spans
+    })
+}
+
+#[derive(Default)]
+struct Fields(BTreeMap<String, u64>);
+
+impl tracing::field::Visit for Fields {
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.0.insert(field.name().to_owned(), value);
+    }
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        if let Ok(value) = u64::try_from(value) {
+            self.0.insert(field.name().to_owned(), value);
+        }
+    }
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+}
+
+struct RiverSpans(Closed);
+
+impl<S> tracing_subscriber::Layer<S> for RiverSpans
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if attrs.metadata().name() != "graph.river" {
+            return;
+        }
+        let mut fields = Fields::default();
+        attrs.record(&mut fields);
+        if let Some(span) = ctx.span(id) {
+            span.extensions_mut().insert(fields);
+        }
+    }
+
+    fn on_record(
+        &self,
+        id: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if let Some(span) = ctx.span(id) {
+            if let Some(fields) = span.extensions_mut().get_mut::<Fields>() {
+                values.record(fields);
+            }
+        }
+    }
+
+    fn on_close(&self, id: tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        if let Some(span) = ctx.span(&id) {
+            if let Some(fields) = span.extensions_mut().remove::<Fields>() {
+                self.0.lock().expect("spans").push(fields.0);
+            }
+        }
+    }
+}
+
+/// E01-REQ-17 (OKR-5): a 97-entry collection framed 1 000 times; each call
+/// closes a `graph.river` span with its stones, rows, hidden counts and
+/// elapsed microseconds, and the p95 stays within 40 ms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_frame_span_records_its_counts_within_the_budget() {
+    let spans = spans();
+    let w = world();
+    let calls = 1000;
+    for _ in 0..calls {
+        let frame = w.frame(json!({"focus": id(BIG)})).await;
+        assert_eq!(stone(&frame, BIG).rows.len(), 8);
+        assert_eq!(stone(&frame, BIG).entries, 97);
+    }
+    let recorded = spans.lock().expect("spans").clone();
+    assert_eq!(recorded.len(), calls);
+    let last = recorded.last().expect("a span");
+    for field in [
+        "stones",
+        "rows",
+        "hidden_nodes",
+        "hidden_edges",
+        "elapsed_us",
+    ] {
+        assert!(last.contains_key(field), "{field}: {last:?}");
+    }
+    // Current (Reading list) and parent (Study, names: 1 row).
+    assert_eq!(last["stones"], 2);
+    assert_eq!(last["rows"], 8 + 1);
+    let mut elapsed: Vec<u64> = recorded.iter().map(|f| f["elapsed_us"]).collect();
+    elapsed.sort_unstable();
+    let p95 = elapsed[elapsed.len() * 95 / 100];
+    let p50 = elapsed[elapsed.len() / 2];
+    println!("graph.river over a 97-entry collection, {calls} calls: p50 {p50} µs, p95 {p95} µs");
+    assert!(p95 <= 40_000, "p95 {p95} µs");
+}
+
+/// RJ/AD-4 as amended: the integer bands in their Rust form, absent read
+/// as normal (the SQL form: `the_bands_order_and_filter_at_their_edges`).
+#[test]
+fn importance_bands_are_67_and_33() {
+    use crate::river::{priority, HIGH_AT, LOW_AT};
+    use keeper_graph_api::GraphRiverPriority::{High, Low, Normal};
+    assert_eq!((HIGH_AT, LOW_AT), (67, 33));
+    for (importance, band) in [
+        (None, Normal),
+        (Some(0), Low),
+        (Some(20), Low),
+        (Some(33), Low),
+        (Some(34), Normal),
+        (Some(50), Normal),
+        (Some(66), Normal),
+        (Some(67), High),
+        (Some(80), High),
+        (Some(100), High),
+        // Not an importance: normal, as the SQL form reads it.
+        (Some(101), Normal),
+        (Some(255), Normal),
+    ] {
+        assert_eq!(priority(importance), band, "{importance:?}");
+    }
+}
+
+// ── review: more of E01-REQ-02 … E01-REQ-07 ───────────────────────────
+
+/// The brief's world with `extra` rows beside it (edges from 300 000).
+fn world_with(extra: impl FnOnce(&mut Seed)) -> World {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    seeded(&replica);
+    let mut s = Seed::new();
+    s.next_edge = 300_000;
+    extra(&mut s);
+    replica.mutate(s.ops).expect("more");
+    World {
+        d: dispatcher(dir.path(), &replica),
+        dir,
+        _replica: replica,
+    }
+}
+
+fn stone_titles(frame: &GraphRiverFrameVm, bank: usize) -> Vec<String> {
+    titles(frame.banks[bank].stones.clone(), frame)
+}
+
+fn row_titles(frame: &GraphRiverFrameVm, n: u32) -> Vec<String> {
+    stone(frame, n)
+        .rows
+        .iter()
+        .map(|r| r.node.title.clone())
+        .collect()
+}
+
+/// RJ/AD-4 at its edges, in SQL: 67 high, 34 and 66 normal, 33 low — ordered
+/// and filtered as the node's own `priority` names it.
+#[tokio::test(flavor = "current_thread")]
+async fn the_bands_order_and_filter_at_their_edges() {
+    let w = world_with(|s| {
+        for (n, i) in [(650, 33u8), (651, 34), (652, 66), (653, 67)] {
+            s.member(
+                RECIPES,
+                n,
+                "Collection",
+                &format!("I{i}"),
+                importance(i),
+                Some("k"),
+            );
+        }
+    });
+    let all = w
+        .frame(json!({"focus": id(RECIPES), "min_priority": "low"}))
+        .await;
+    assert_eq!(stone_titles(&all, 0), ["I67", "I34", "I66", "I33"]);
+    for (n, band) in [
+        (650, GraphRiverPriority::Low),
+        (651, GraphRiverPriority::Normal),
+        (652, GraphRiverPriority::Normal),
+        (653, GraphRiverPriority::High),
+    ] {
+        assert_eq!(stone(&all, n).node.priority, band, "{n}");
+    }
+    let normal = w.frame(json!({"focus": id(RECIPES)})).await;
+    assert_eq!(stone_titles(&normal, 0), ["I67", "I34", "I66"]);
+    assert_eq!(normal.banks[0].below_priority, 1);
+}
+
+/// E01-REQ-02: within a band and a sort key, title before id.
+#[tokio::test(flavor = "current_thread")]
+async fn equal_keys_order_by_title_then_id() {
+    let w = world_with(|s| {
+        s.member(TRAVEL, 620, "Collection", "Zeta", json!({}), Some("k"));
+        s.member(TRAVEL, 621, "Collection", "Alpha", json!({}), Some("k"));
+        s.member(TRAVEL, 622, "Collection", "Alpha", json!({}), Some("k"));
+    });
+    let frame = w.frame(json!({"focus": id(TRAVEL)})).await;
+    assert_eq!(frame.banks[0].stones, [id(621), id(622), id(620)]);
+}
+
+/// E01-REQ-04: a stored `title` or property sort orders the rows; the
+/// frame's `sort` overrides it, and a sort it cannot read is refused.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stones_title_and_property_sorts_order_its_rows() {
+    let w = world_with(|s| {
+        s.member(
+            INBOX,
+            630,
+            "Collection",
+            "Tasks",
+            json!({"okf:extra": {"keeper": {"view": {"mode": "records", "rows": 3, "sort": "okf:status"}}}}),
+            Some("a"),
+        );
+        for (n, title, status, key) in [
+            (631, "T1", "c", "a"),
+            (632, "T2", "a", "b"),
+            (633, "T3", "d", "c"),
+            (634, "T4", "b", "d"),
+        ] {
+            s.member(
+                630,
+                n,
+                "Resource",
+                title,
+                json!({"okf:status": status}),
+                Some(key),
+            );
+        }
+        s.member(
+            INBOX,
+            640,
+            "Collection",
+            "Shelf",
+            json!({"okf:extra": {"keeper": {"view": {"mode": "records", "rows": 3, "sort": "title"}}}}),
+            Some("b"),
+        );
+        for (n, title, key) in [(641, "Gamma", "a"), (642, "Alpha", "b"), (643, "Beta", "c")] {
+            s.member(640, n, "Resource", title, json!({}), Some(key));
+        }
+    });
+    let tasks = w.frame(json!({"focus": id(630)})).await;
+    assert_eq!(stone(&tasks, 630).view.sort, "okf:status");
+    assert_eq!(row_titles(&tasks, 630), ["T2", "T4", "T1"]);
+    let shelf = w.frame(json!({"focus": id(640)})).await;
+    assert_eq!(row_titles(&shelf, 640), ["Alpha", "Beta", "Gamma"]);
+    let ordered = w.frame(json!({"focus": id(630), "sort": "order"})).await;
+    assert_eq!(row_titles(&ordered, 630), ["T1", "T2", "T3"]);
+    let refused = w
+        .river(json!({"focus": id(630), "sort": "$nope"}))
+        .await
+        .expect_err("a sort it cannot read");
+    assert_eq!(
+        (refused.code, refused.reason.as_str()),
+        (ErrorCode::InvalidArgument, "/sort")
+    );
+}
+
+/// E01-REQ-03: a link on a member collection the bank does not draw is a
+/// hidden edge of the bank, and not once the collection is drawn.
+#[tokio::test(flavor = "current_thread")]
+async fn a_bank_counts_the_links_of_its_hidden_members() {
+    let w = world_with(|s| s.edge("okf:links_to", 1000, 33, json!({})));
+    let first = w.frame(json!({"focus": id(NOTES)})).await;
+    assert_eq!(first.banks[0].hidden_edges, 1);
+    let drawn = w
+        .frame(json!({"focus": id(NOTES), "page": 1, "min_priority": "low"}))
+        .await;
+    assert!(drawn.banks[0].stones.contains(&id(33)));
+    assert_eq!(drawn.banks[0].hidden_edges, 0);
+}
+
+/// E01-REQ-06: a selected entry past the stone's rows stays a row with its
+/// links; a selected node outside the current stone brings no sources; a
+/// selected collection is never a row.
+#[tokio::test(flavor = "current_thread")]
+async fn a_selected_row_anywhere_in_the_stone_keeps_its_links() {
+    let w = world_with(|s| s.edge("okf:links_to", SESSION_LOG, 400, json!({})));
+    let frame = w
+        .frame(json!({"focus": id(Y2026), "selected": id(400)}))
+        .await;
+    let current = stone(&frame, Y2026);
+    assert_eq!(current.rows.len(), 4);
+    assert!(current
+        .rows
+        .iter()
+        .any(|r| r.selected && r.node.id == id(400)));
+    assert!(frame
+        .edges
+        .iter()
+        .any(|e| e.relation == "okf:links_to" && e.from == id(SESSION_LOG) && e.to == id(400)));
+    assert_eq!(stone(&frame, SESSIONS).role, GraphRiverRole::Source);
+
+    let outside = w
+        .frame(json!({"focus": id(Y2026), "selected": id(CLIENT_CALL)}))
+        .await;
+    assert!(outside
+        .stones
+        .iter()
+        .all(|s| s.role != GraphRiverRole::Source));
+    assert!(outside.edges.iter().all(|e| e.relation != "okf:links_to"));
+
+    let collection = w
+        .frame(json!({"focus": id(NOTES), "selected": id(INBOX)}))
+        .await;
+    assert!(stone(&collection, NOTES)
+        .rows
+        .iter()
+        .all(|r| r.node.id != id(INBOX)));
+}
+
+/// The budget holds whatever it is: the current stone first, then the
+/// parent, then sources.
+#[tokio::test(flavor = "current_thread")]
+async fn a_small_budget_is_never_exceeded() {
+    let w = world();
+    let one = w.frame(json!({"focus": id(Y2026), "budget": 1})).await;
+    assert_eq!(one.stones.len(), 1);
+    assert_eq!(one.parent, Some(id(JOURNAL)));
+    let two = w
+        .frame(json!({"focus": id(Y2026), "selected": id(HARBOR), "budget": 2}))
+        .await;
+    assert_eq!(two.stones.len(), 2);
+    let three = w
+        .frame(json!({"focus": id(Y2026), "selected": id(HARBOR), "budget": 3}))
+        .await;
+    assert_eq!(three.stones.len(), 3);
+    assert_eq!(three.hidden_nodes, 2);
+}
+
+/// Sources sharing one collection list at most `graphRiverMaxRows` rows;
+/// links from archived nodes count nowhere.
+#[tokio::test(flavor = "current_thread")]
+async fn source_rows_are_bounded_and_archived_links_uncounted() {
+    let w = world_with(|s| {
+        for i in 0..10u32 {
+            s.member(
+                RECIPES,
+                660 + i,
+                "Resource",
+                &format!("Dish {i}"),
+                json!({}),
+                Some("a"),
+            );
+            s.edge("okf:links_to", 660 + i, HARBOR, json!({}));
+        }
+        s.member(TRAVEL, 680, "Resource", "Old trip", json!({}), Some("a"));
+        s.edge("okf:links_to", 680, HARBOR, json!({}));
+    });
+    w._replica
+        .mutate(vec![upsert(
+            "kg_nodes",
+            json!({
+                "graph": DB, "author_actor": "server", "author_client": "server",
+                "id": id(680), "kind": "Resource", "title": "Old trip", "description": null,
+                "description_source_id": null, "properties": "{}",
+                "lifecycle": "archived", "merged_into_id": null, "revision": "2",
+                "lifecycle_revision": "2", "created_event_id": "e", "updated_event_id": "e",
+            }),
+        )])
+        .expect("archived");
+    let frame = w
+        .frame(json!({"focus": id(Y2026), "selected": id(HARBOR)}))
+        .await;
+    assert!(frame
+        .stones
+        .iter()
+        .all(|s| s.rows.len() <= keeper_graph_api::RIVER_LIMITS.max_rows as usize));
+    let harbor = stone(&frame, Y2026)
+        .rows
+        .iter()
+        .find(|r| r.node.id == id(HARBOR))
+        .expect("a row");
+    // 3 + 10 active sources; the archived one is not counted.
+    assert_eq!(harbor.incoming, 13);
+    let vm: GraphViewNodeVm =
+        serde_json::from_value(w.view(&id(HARBOR)).await.expect("a node")).expect("shape");
+    assert_eq!(vm.incoming_total, harbor.incoming);
+}
+
+/// E01-REQ-07: an edit of this device waiting in the domain's queue shows
+/// as pending in the inspector.
+#[tokio::test(flavor = "current_thread")]
+async fn the_inspector_shows_an_edit_waiting_to_sync() {
+    use crate::protocol::file_ref::EntryKind;
+    use crate::ui::{keep, plan, Graph, Overlay};
+    use keeper_graph_api::{GraphEditVm, GraphValueInput};
+    let w = world();
+    let planned = {
+        let graph = Graph::new(w._replica.as_ref(), DB);
+        let mut next = 800;
+        let mut mint = move || {
+            next += 1;
+            id(next)
+        };
+        plan(
+            &graph,
+            &Overlay::empty(),
+            &GraphEditVm::SetProperty {
+                node_id: id(HARBOR),
+                key: "okf:status".to_owned(),
+                value: GraphValueInput::Text("reviewed".to_owned()),
+            },
+            &|_| Some(EntryKind::File),
+            &mut mint,
+        )
+        .expect("planned")
+    };
+    let kept = keep(
+        &planned,
+        keeper_ports::LinkState::Offline,
+        &target(),
+        |op, input| w.d.call(op, input),
+    )
+    .await;
+    assert!(kept.kept, "{}", kept.sentence);
+    let vm: GraphViewNodeVm =
+        serde_json::from_value(w.view(&id(HARBOR)).await.expect("a node")).expect("shape");
+    let status = vm
+        .properties
+        .iter()
+        .find(|p| p.key == "okf:status")
+        .expect("listed");
+    assert_eq!(status.pending.as_deref(), Some("setting"));
+    assert_eq!(vm.queue_sentence, None);
+}
+
+// ── second review: links, locks, parallel edges, bands, lifecycles ─────
+
+/// A node row of any graph, lifecycle and survivor, as a sync leaves it.
+fn raw_node(n: u32, graph: &str, kind: &str, title: &str, properties: Value) -> Map<String, Value> {
+    obj(json!({
+        "graph": graph, "author_actor": "server", "author_client": "server",
+        "id": id(n), "kind": kind, "title": title, "description": null,
+        "description_source_id": null, "properties": properties.to_string(),
+        "lifecycle": "active", "merged_into_id": null, "revision": "1",
+        "lifecycle_revision": "1", "created_event_id": "e", "updated_event_id": "e",
+    }))
+}
+
+fn row(table: &str, values: Map<String, Value>) -> RowOp {
+    RowOp::Upsert {
+        table: table.to_owned(),
+        values,
+        base_version: None,
+    }
+}
+
+/// MED 2: model text (the profile's `modelText`: summary, generated title
+/// and all five provenance keys) is derived; the profile tool's markers are
+/// the server's; both lists are the protocol's, checked against the profile.
+#[tokio::test(flavor = "current_thread")]
+async fn model_text_and_profile_markers_are_locked_from_the_profile() {
+    use crate::protocol::okf::Profile;
+    use crate::ui::{generated_key, PROFILE_MARKERS};
+    let profile = Profile::pinned().expect("profile");
+    let mut model_text = vec![
+        profile.model_text.summary.clone(),
+        profile.model_text.title.clone(),
+    ];
+    model_text.extend(profile.model_text.provenance.iter().cloned());
+    for entry in &profile.names {
+        assert_eq!(
+            generated_key(&entry.name),
+            model_text.contains(&entry.name),
+            "{}",
+            entry.name
+        );
+        assert_eq!(
+            PROFILE_MARKERS.contains(&entry.name.as_str()),
+            entry.meaning.contains("written only by the profile tool"),
+            "{}",
+            entry.name
+        );
+    }
+    let w = world_with(|s| {
+        s.member(
+            RECIPES,
+            690,
+            "Concept",
+            "Described",
+            json!({"okf:plan": "job/1", "okf:prompt": "v1", "okf:profile_nodes": {"okf:about": id(1)}}),
+            Some("a"),
+        );
+    });
+    let vm: GraphViewNodeVm =
+        serde_json::from_value(w.view(&id(690)).await.expect("a node")).expect("shape");
+    let property = |key: &str| {
+        vm.properties
+            .iter()
+            .find(|p| p.key == key)
+            .unwrap_or_else(|| panic!("{key} listed"))
+            .clone()
+    };
+    for key in ["okf:plan", "okf:prompt"] {
+        let p = property(key);
+        assert_eq!((p.lock, p.editable), (GraphLock::Derived, false), "{key}");
+        assert!(p.reason.is_some(), "{key}");
+    }
+    let nodes = property("okf:profile_nodes");
+    assert_eq!((nodes.lock, nodes.editable), (GraphLock::Server, false));
+    let root: GraphViewNodeVm =
+        serde_json::from_value(w.view(&id(ROOT)).await.expect("the root")).expect("shape");
+    let version = root
+        .properties
+        .iter()
+        .find(|p| p.key == "okf:profile_version")
+        .expect("listed");
+    assert_eq!((version.lock, version.editable), (GraphLock::Server, false));
+    assert_eq!(
+        version.reason.as_deref(),
+        Some("Set by the domain's profile tool.")
+    );
+}
+
+/// MED 3: parallel active `contains` edges never draw a node twice or
+/// count it twice.
+#[tokio::test(flavor = "current_thread")]
+async fn parallel_contains_edges_draw_and_count_each_node_once() {
+    let w = world_with(|s| {
+        s.edge("contains", NOTES, WORK, json!({"order_key": "a0"}));
+        s.edge("contains", NOTES, JOURNAL, json!({"order_key": "zz"}));
+        s.edge("contains", Y2026, HARBOR, json!({"order_key": "m"}));
+        s.edge("contains", ROOT, NOTES, json!({"order_key": "a0"}));
+    });
+    let journey = w.frame(json!({"focus": id(NOTES)})).await;
+    assert_eq!(
+        titles(journey.banks[0].stones.clone(), &journey),
+        ["Work", "Journal", "Study", "Events"]
+    );
+    assert_eq!(
+        (journey.banks[0].total, journey.banks[0].hidden_nodes),
+        (11, 7)
+    );
+    assert_eq!(stone(&journey, NOTES).collections, 11);
+    let chart = w
+        .frame(json!({"layout": "chart", "budget": 16, "unfold": [id(NOTES)]}))
+        .await;
+    let mut ids: Vec<&str> = chart.stones.iter().map(|s| s.node.id.as_str()).collect();
+    let drawn = ids.len();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), drawn, "a stone drawn twice");
+    assert!(drawn <= 16);
+    let year = w.frame(json!({"focus": id(Y2026)})).await;
+    let current = stone(&year, Y2026);
+    assert_eq!(current.entries, 32);
+    let rows: Vec<&str> = current.rows.iter().map(|r| r.node.id.as_str()).collect();
+    assert_eq!(rows.iter().filter(|r| **r == id(HARBOR)).count(), 1);
+}
+
+/// LOW 7: the SQL band reads only an integer 0..=100: absent, -1, 101, 1.5,
+/// "80", true and null are normal, beside a high 67 and a low 33.
+#[tokio::test(flavor = "current_thread")]
+async fn only_an_importance_from_0_to_100_moves_a_band() {
+    let w = world_with(|s| {
+        for (n, title, props) in [
+            (7001u32, "abs", json!({})),
+            (7002, "neg", json!({"okf:importance": -1})),
+            (7003, "big", json!({"okf:importance": 101})),
+            (7004, "frac", json!({"okf:importance": 1.5})),
+            (7005, "text", json!({"okf:importance": "80"})),
+            (7006, "yes", json!({"okf:importance": true})),
+            (7007, "nil", json!({"okf:importance": null})),
+            (7008, "hi", json!({"okf:importance": 67})),
+            (7009, "lo", json!({"okf:importance": 33})),
+        ] {
+            s.member(RECIPES, n, "Collection", title, props, Some("k"));
+        }
+    });
+    let frame = w
+        .frame(json!({"focus": id(RECIPES), "layout": "chart", "budget": 16}))
+        .await;
+    assert_eq!(
+        titles(frame.banks[0].stones.clone(), &frame),
+        ["hi", "abs", "big", "frac", "neg", "nil", "text", "yes"]
+    );
+    for s in &frame.stones {
+        if s.bank.as_deref() == Some(id(RECIPES).as_str()) && s.node.title != "hi" {
+            assert_eq!(
+                s.node.priority,
+                GraphRiverPriority::Normal,
+                "{}",
+                s.node.title
+            );
+            assert_eq!(s.node.importance, None, "{}", s.node.title);
+        }
+    }
+    assert_eq!(frame.banks[0].below_priority, 1);
+}
+
+/// LOW 6, LOW 7: an archived or merged node is never a focus, a selected
+/// row or a bank member, and is counted nowhere; its inspector edits
+/// nothing; another domain's rows never appear.
+#[tokio::test(flavor = "current_thread")]
+async fn archived_merged_and_foreign_nodes_stay_out_of_the_frame() {
+    let w = world_with(|s| {
+        s.member(TRAVEL, 710, "Collection", "Gone", json!({}), Some("a"));
+        s.member(TRAVEL, 711, "Collection", "Folded", json!({}), Some("b"));
+        s.member(
+            TRAVEL,
+            712,
+            "Concept",
+            "Retired",
+            json!({"okf:status": "old"}),
+            Some("c"),
+        );
+    });
+    let mut archived = raw_node(710, DB, "Collection", "Gone", json!({}));
+    archived.insert("lifecycle".into(), json!("archived"));
+    let mut merged = raw_node(711, DB, "Collection", "Folded", json!({}));
+    merged.insert("merged_into_id".into(), json!(id(WORK)));
+    let mut retired = raw_node(712, DB, "Concept", "Retired", json!({"okf:status": "old"}));
+    retired.insert("lifecycle".into(), json!("archived"));
+    let foreign = raw_node(713, "neuradrive", "Collection", "Elsewhere", json!({}));
+    let mut foreign_edge = obj(json!({
+        "graph": "neuradrive", "author_actor": "server", "author_client": "server",
+        "id": id(399_999), "from_id": id(TRAVEL), "to_id": id(713), "type": "contains",
+        "properties": "{}", "lifecycle": "active", "revision": "1",
+        "created_event_id": "e", "updated_event_id": "e",
+    }));
+    foreign_edge.insert("graph".into(), json!("neuradrive"));
+    w._replica
+        .mutate(vec![
+            row("kg_nodes", archived),
+            row("kg_nodes", merged),
+            row("kg_nodes", retired),
+            row("kg_nodes", foreign),
+            row("kg_edges", foreign_edge),
+        ])
+        .expect("lifecycles");
+    let travel = w
+        .frame(json!({"focus": id(TRAVEL), "min_priority": "low"}))
+        .await;
+    assert!(travel.banks[0].stones.is_empty());
+    assert_eq!(
+        (travel.banks[0].total, travel.banks[0].hidden_nodes),
+        (0, 0)
+    );
+    let current = stone(&travel, TRAVEL);
+    assert_eq!((current.collections, current.entries), (0, 0));
+    assert!(current.rows.is_empty());
+    for gone in [710, 711, 713] {
+        assert_eq!(
+            w.river(json!({"focus": id(gone)}))
+                .await
+                .expect_err("not here"),
+            unknown(),
+            "{gone}"
+        );
+        assert_eq!(
+            w.river(json!({"selected": id(gone)}))
+                .await
+                .expect_err("not here"),
+            unknown(),
+            "{gone}"
+        );
+    }
+    let vm: GraphViewNodeVm =
+        serde_json::from_value(w.view(&id(712)).await.expect("an archived node")).expect("shape");
+    assert!(!vm.editable);
+    let reason = vm.read_only_reason.clone().expect("why");
+    for p in &vm.properties {
+        assert!(!p.editable, "{}", p.key);
+        assert_eq!(p.reason.as_deref(), Some(reason.as_str()), "{}", p.key);
+    }
+}

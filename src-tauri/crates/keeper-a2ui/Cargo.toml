@@ -1,0 +1,64 @@
+[package]
+name = "keeper-a2ui"
+description = "The A2UI surfaces store: the Loro state codec, the local a2ui.db backend, the one validator of keeper:a2ui/v1 payloads, owner tokens, the action log and state_watch"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+# An implementation (A2UI/AD-1, INV-8): the a2ui contract, the replica port
+# and third-party crates only (`bun run check:module-edges`). No
+# keeper-core, keeper-agent, keeper-replica, other implementation crate,
+# Tauri or socket. The runtime contract only with the `module` feature. No
+# component name or bound is written here: both are read from the contract's
+# catalog and LIMITS.
+[dependencies]
+keeper-a2ui-api = { path = "../keeper-a2ui-api" }
+# The replica port E04's SyncularBackend writes through (a `port`); the
+# composition root injects keeper-replica's handle.
+keeper-ports = { path = "../keeper-ports" }
+# The CRDT of a surface's /state (A2UI/AD-4): pinned exactly; a move is its
+# own commit and re-runs the merge fuzz and `cargo deny check`. MIT.
+loro = "=1.21.1"
+rusqlite = { workspace = true }
+# The catalog's JSON Schema, as keeper-cli and keeper-graph-api take it.
+jsonschema = { version = "0.33", default-features = false }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+# Owner-token digests compared in constant time. BSD-3-Clause; already in
+# the lock.
+subtle = "2"
+thiserror = { workspace = true }
+tracing = { workspace = true }
+# `sync::mpsc`: state_watch's receivers (the store is synchronous); `time`,
+# `rt` and `macros`: SyncularBackend::run, which the composition root spawns.
+tokio = { workspace = true }
+# UAX #31 component ids. Already in the lock.
+unicode-ident = "1"
+# The peer id, owner tokens and system action ids. Already in the lock.
+getrandom = "0.2"
+# The module's handlers (A2UI/AD-8, AD-9): only the `module` feature, which
+# turns the contract's catalogue on, links keeper's runtime contract and the
+# stream trait state_watch answers with.
+keeper-runtime-api = { path = "../keeper-runtime-api", optional = true }
+futures-core = { workspace = true, optional = true }
+
+[features]
+# The a2ui module of keeper's runtime: the eight `a2ui.*` operations bound to
+# one store. Off by default; only the shell turns it on (keeper-cli links no
+# A2UI crate but as a dev-dependency, A2UI/AD-1).
+module = ["keeper-a2ui-api/catalogue", "dep:keeper-runtime-api", "dep:futures-core"]
+
+[dev-dependencies]
+# The in-memory replicas of one domain the sync tests run two devices over.
+keeper-testkit = { path = "../keeper-testkit" }
+tempfile = { workspace = true }
+tracing-subscriber = { workspace = true }
+# The module's tests start it in a real runtime and call it as the person.
+keeper-runtime = { path = "../keeper-runtime" }

@@ -1,0 +1,340 @@
+[package]
+name = "keeper"
+description = "Keeper — an open-source, Beeper-style Matrix messenger client (Tauri shell)"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+name = "keeper_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { workspace = true }
+url = { workspace = true }
+
+[dependencies]
+keeper-paths = { path = "../keeper-paths" }
+keeper-logfile = { path = "../keeper-logfile" }
+keeper-core = { path = "../keeper-core" }
+# The domains view model `hq_domains_subscribe` streams (story 114.5).
+keeper-accounts = { path = "../keeper-accounts", features = ["module"] }
+keeper-replica = { path = "../keeper-replica" }
+# A fenced drive's read-only root (118.4): listings, the cache, the
+# `keeper-hq-file://` scheme — on every target, the phone's pane included;
+# since story 123.7 also the files module (the interface's list on every
+# target, Files' header slot; the socket's list on the desktop).
+keeper-files = { path = "../keeper-files", features = ["module"] }
+# The jobs view (story 122.4): its view model and the domains' queues; since
+# story 123.7 also the jobs module on the socket's list.
+keeper-jobs = { path = "../keeper-jobs", features = ["module"] }
+# The device-local state vocabulary of a drive's files (119.1).
+keeper-files-api = { path = "../keeper-files-api" }
+keeper-ports = { path = "../keeper-ports" }
+# The app's runtime, composed on every webview target (story 124.1): its
+# start check over what each module adds to the interface, and the
+# `shell_registry` command's view model. The shell is one of the two
+# composition roots that turn the contributions on (DR-14).
+keeper-runtime = { path = "../keeper-runtime" }
+keeper-runtime-api = { path = "../keeper-runtime-api" }
+# The keeper:// grammar's classification of a deep link and `link.resolve`'s
+# target (KD/AD-8, story D1.3): the shell never parses a new-form link itself.
+keeper-link-api = { path = "../keeper-link-api" }
+# The one module list and the one live runtime per data directory (KD/AD-1,
+# story E01 S1): the shell's commands and, on macOS and Linux, the socket
+# dispatch to what its `Core` holds. On every target: a phone embeds it with
+# no wire and no A2UI crate.
+keeper-daemon = { path = "../keeper-daemon" }
+keeper-app-api = { path = "../keeper-app-api", features = ["catalogue"] }
+# What keeper already holds, by name (story 123.8): the adapter over the
+# frozen keeper-core. Its modules are composed only on macOS and Linux,
+# beside the socket (`src/wire.rs`, `src/module_ports.rs`); every target links it for
+# the one notes scan the notes view and `notes.search` share.
+keeper-core-adapter = { path = "../keeper-core-adapter" }
+keeper-notes-api = { path = "../keeper-notes-api" }
+# The organisation's model set, hydrated from the general domain (story 121.3).
+keeper-settings = { path = "../keeper-settings" }
+# Story 121.2's move: the personal domain's kind and the offer record kinds.
+keeper-accounts-api = { path = "../keeper-accounts-api" }
+keeper-settings-api = { path = "../keeper-settings-api" }
+# The folder machinery a `keeper-files` drive's folder uses (119.1): the
+# excludes, a note's export, the volume marker and the disk listing. Git
+# folder sync (`keeper-sync`) ended with 121.4.
+keeper-folder = { path = "../keeper-folder" }
+# A note's unified diff between two revisions of a `keeper-files` drive.
+similar = { workspace = true }
+# The turn loop, the drive tool host and the task runner (AD-367). On every
+# target: ⌘9 runs on the phone too, armed with no drive.
+keeper-agent = { path = "../keeper-agent" }
+tauri = { workspace = true }
+tauri-plugin-opener = { workspace = true }
+tauri-plugin-deep-link = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# This device's drive tables in the account's `device.<slug>.toml` (Epic 85,
+# AD-328): core takes a drive's full profile as an opaque `toml::Table` the
+# shell renders. Already in the workspace catalog; no new crate in the lock.
+toml = { workspace = true }
+# This device's fingerprint in the account's device records (Epic 85): a
+# sha256 of the OS machine id and the sign-in's `sub`, so it names this
+# machine to this person only. Already in the lock via keeper-sync.
+sha2 = { workspace = true }
+# Generates the `LifecyclePhase` frontend binding (Epic 14-1) into
+# `src/lib/ipc/gen/` via the `#[ts(export)]` export test, matching keeper-core's
+# VM export step. Bindings dir is set by the workspace `TS_RS_EXPORT_DIR` env.
+ts-rs = { workspace = true }
+tokio = { workspace = true }
+# The one shared HTTP client the notes search uses to ask a provider for
+# embeddings (Epic 76, AD-264): a `LazyLock<reqwest::Client>` names the type
+# directly, so the crate needs the dependency by name; the version is the
+# workspace's and no new package enters the lock.
+reqwest = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+thiserror = { workspace = true }
+dirs = { workspace = true }
+chrono = { workspace = true }
+# One ULID per recording session (Story 40.3, AD-73): the session id's second
+# half, minted here because a ULID reads the clock and `keeper-core::recording`
+# is clock-free by contract. Already in the workspace catalog (keeper-core and
+# keeper-sync mint account, device, profile and volume ids from it), so this
+# resolves no new crate.
+ulid = { workspace = true }
+# Destination free-space probe for the recording validate-on-Start pre-flight
+# (Story 19.5, AD-33). Shell-only: keeper-core holds the pure decision fn
+# (`evaluate_destination`) and never a filesystem-probe dependency.
+# Apache-2.0/MIT — passes `cargo deny check`.
+fs4 = { workspace = true }
+# Native file-picker dialog for the composer attach button (Story 3.7). Yields OS
+# file paths (never bytes over IPC). MIT/Apache — passes `cargo deny check`.
+tauri-plugin-dialog = { workspace = true }
+# Native OS notifications from the sync loop (Story 10.1, FR-51). Wires the
+# `Platform::notify` port to the OS notifier; the plugin is registered in `lib.rs`.
+tauri-plugin-notification = { workspace = true }
+# Percent-decoding raw-body IPC headers (filename/caption) for the pasted-image
+# send path (Story 3.7). Already in the tree via url/matrix-sdk.
+percent-encoding = { workspace = true }
+# The account's setup links and callback URLs (Epic 82): `keeper://setup`
+# routing and the descriptor's source URL are `url::Url`s from keeper-core
+# and the deep-link plugin. Already in the tree; only the edge is new.
+url = { workspace = true }
+
+[dev-dependencies]
+# `core_ipc`'s tests feed `forward` a stream of their own (KD/AD-2). Already
+# in the tree through keeper-runtime-api; only the edge is new.
+futures-core = { workspace = true }
+# Paused-clock (`tokio::time::pause`) tests for the quit finalize bound (Story
+# 18.2, `finalize_within`). Test-only feature -- the shipped binary is unchanged.
+tokio = { workspace = true, features = ["test-util"] }
+
+# `file_protocol`'s Range tests build a real vault tree on disk: the protocol
+# handler answers with bytes read through `keeper_paths::resolve`, so a fixture that
+# is not a real directory would test the wrong half (Story 45.7).
+tempfile = { workspace = true }
+
+# The keeper-files readers' tests (119.4) run over a stand-in server and
+# object store with real drive folders on disk.
+keeper-testkit = { path = "../keeper-testkit" }
+
+# The drive tests read the report of each `/proc` walk keeper-files' default
+# open probe made on Linux, to tell a host that cannot answer (AD-125) from a
+# defect. Already in the tree through keeper-files; only the edge is new.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+keeper-folder = { path = "../keeper-folder" }
+
+# Desktop-only surfaces (Story 12.2, compile seam): these crates are
+# `#![cfg(not(target_os = "ios"))]`-style desktop plugins, so iOS must never link
+# them. Cargo target tables only understand real target cfgs (never tauri-build's
+# injected `desktop`/`mobile`), hence the explicit target_os list.
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+# Settings › Local socket's view models (123.4, `src/wire_ipc.rs`): its
+# commands are registered on every desktop and answer `unsupported` off macOS
+# and Linux.
+keeper-graph-api = { path = "../keeper-graph-api" }
+# The desktop-only `tray-icon` tauri feature backing the opt-in menu-bar presence
+# (Story 10.3, FR-53) plus `image-png`, which unlocks `Image::from_bytes` for the
+# bundled record-dot tray icon (Story 18.1). Merges into the base `tauri` dep on
+# desktop targets only.
+tauri = { workspace = true, features = ["tray-icon", "image-png"] }
+# OS-level global summon/hide hotkey (Story 9.4, FR-50). Registration/toggle live in
+# `hotkey.rs`; the accelerator string persists via `keeper-core::registry`.
+tauri-plugin-global-shortcut = { workspace = true }
+# Opt-in launch-at-login (Story 10.3, FR-53, AD-25). Registered in `lib.rs`; toggled
+# through the `launch_at_login_set` command via `ManagerExt::autolaunch()`.
+tauri-plugin-autostart = { workspace = true }
+# Signed auto-updates (Story 11.2, NFR-12). Registered in `lib.rs`; the in-app
+# "check for updates" flow drives it from the frontend via `@tauri-apps/plugin-updater`.
+# `tauri-plugin-process` supplies `relaunch()` after applying an update.
+tauri-plugin-updater = { workspace = true }
+tauri-plugin-process = { workspace = true }
+# The desktop keychain for `DesktopPlatform`'s keychain_* ports (shell-only
+# glue). Desktop-only since Epic 98 (story 98.3): iOS reaches its Keychain
+# through `security-framework`, and on Android keyring would resolve to its
+# MOCK store, which forgets every secret at exit — Android's secrets are
+# `keeper_core::secret_file`'s. `check:android-graph` fails if it comes back.
+keyring = { workspace = true }
+
+# Linux credential store (`src/linux_secrets.rs`). The workspace catalog entry
+# turns on `apple-native` only, so on a Linux target keyring would resolve to
+# its MOCK store — an in-memory map that accepts every write and loses it
+# (observed on the agent-desktop XFCE container, 2026-08-02). Two backends:
+# the freedesktop Secret Service over D-Bus (gnome-keyring or KWallet, so a
+# login survives a reboot) through `dbus-secret-service` directly, whose
+# unlock prompts keeper can bound, used whenever a Secret Service answers; and
+# keyring's `linux-native` (the kernel keyutils session keyring, pure Rust) as
+# the fallback where none does (containers, CI, a bare compositor without a
+# keyring daemon) and for the secrets a locked Secret Service would not take.
+# keyutils keys end with the login session.
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { workspace = true, features = ["linux-native"] }
+dbus-secret-service = { workspace = true }
+# One keeper per session; see the workspace entry. `zbus` is the address
+# check in front of it (`lib.rs`).
+tauri-plugin-single-instance = { workspace = true }
+zbus = { workspace = true }
+
+# Agent surfaces (A2UI/AD-1, AD-12; E02, E03): the store and its module,
+# opened once per process by the holder of the data directory's lock and
+# listed by keeper-daemon's one runtime over the store's slot (the `a2ui`
+# panel kind, the webview's `core_*` calls, the socket's `a2ui.*`). The
+# desktop only: iOS and Android link no A2UI crate (`check:ios-graph`,
+# `check:android-graph`). `keeper-a2ui-api` names the batch and panel kind.
+#
+# keeper's local socket (story 123.3, SR-20, XR-7; Linux since E02.2): the
+# data directory's lock (`src/wire.rs`) and the Graph view's `graph` module,
+# worker-free, on macOS and Linux alike; keeper-daemon composes the socket's
+# runtime and follows its switch (so the shell links `keeper-wire` only
+# through it). The runtime crates themselves are on every target (story
+# 124.1); a phone links neither of these two.
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+keeper-a2ui = { path = "../keeper-a2ui", features = ["module"] }
+keeper-a2ui-api = { path = "../keeper-a2ui-api" }
+keeper-wire-api = { path = "../keeper-wire-api" }
+keeper-graph = { path = "../keeper-graph", features = ["module"] }
+
+# iOS-only keychain fallback (Story 12.3, AD-29). Spike verdict: keyring's `apple-native`
+# iOS backend calls `set_generic_password` with no options and exposes no accessibility
+# API, so it cannot pin `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`. iOS therefore
+# switches to a contained `security-framework` fallback behind the same `Platform` port
+# (call sites unchanged); desktop keeps `keyring`. 3.7.0 is already resolved via keyring, so
+# no new crate version is pulled — the only Cargo.lock change is this dependency edge, and
+# the desktop tree / build stay byte-identical.
+# macOS PDF export (the HTML viewer's "Save as PDF"). `createPDF` on the webview
+# that is already drawing the page is the only renderer on this machine whose
+# output a person comparing the two files would accept — see `pdf_export.rs`.
+# Both crates are already in the tree through wry; only the edge is new.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { workspace = true }
+objc2-foundation = { workspace = true }
+objc2-web-kit = { workspace = true }
+block2 = { workspace = true }
+# The macOS voice port (Epic 63, Story 63.4, AD-175): the same two crates the
+# iOS port uses, at the same versions — `SFSpeechRecognizer` (objc2-speech)
+# and `AVAudioEngine`, `AVAudioApplication`, `AVSpeechSynthesizer`
+# (objc2-avf-audio) — reached only from `voice_macos.rs`, whose audited
+# function-level `#[allow(unsafe_code)]` entries are listed in
+# docs/constraints-and-limitations.md. No `AVAudioSession` is touched: it does
+# not exist on macOS. Every request sets `requiresOnDeviceRecognition`, so
+# voice adds no network destination here either (NFR-53).
+objc2-speech = { workspace = true }
+objc2-avf-audio = { workspace = true }
+# On-device language detection for the answer about to be read aloud (Epic 64,
+# Story 64.2, AD-182, AD-188): `NLLanguageRecognizer`, reached only from
+# `voice_macos.rs`'s audited `detect_language`. No network path.
+objc2-natural-language = { workspace = true }
+# The on-device speech engine (Epic 87, AD-339): keeper's vendored fork of
+# fluidaudio-rs (MIT, FluidInference; LICENSE + NOTICE in the directory)
+# linking FluidAudio 0.17.4 (Apache-2.0) as a static Swift library — Parakeet
+# recognition, community-1 diarization and AVAssetReader decoding, reached
+# only from `transcribe_macos.rs`. It lives outside `src-tauri/` so it is
+# never a workspace member; its FFI `unsafe` stays inside it. Models load
+# only from `<data_dir>/models`; the fork has no download path. Building it
+# needs Xcode (Swift 6.2+) and fetches FluidAudio through SwiftPM.
+fluidaudio-rs = { path = "../../../tools/fluidaudio-rs" }
+# macOS open-file probe for `keeper-files` release (story 119.1, decision 2
+# (R2), D-42): `libproc` (`proc_listpids`, `proc_pidinfo`, `proc_pidfdinfo`),
+# reached only from `macos_open_probe.rs` with audited function-level
+# `#[allow(unsafe_code)]` entries in `docs/constraints-and-limitations.md`.
+libc = "0.2"
+
+# The turn models (Epic 97, D-36): ONNX Runtime, statically linked, reached
+# only from `voice_turn_models.rs`. Apple silicon only — pyke publishes no
+# Intel macOS library, and keeper ships for aarch64 alone; an Intel build keeps
+# voice's pause rule. See the workspace entry for what the build downloads.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+ort = { workspace = true }
+
+# The same on the iPhone itself, the one iOS target `NOTICE` records a runtime
+# for: the simulator (arm64 or Intel) keeps voice's pause rule and shows no
+# turn-models line (`voice_turn_models::supported`). Xcode links `libapp.a`,
+# so the CoreML framework and libc++ the library needs are named in
+# `gen/apple/project.yml`.
+[target.'cfg(all(target_os = "ios", target_arch = "aarch64", not(target_env = "sim")))'.dependencies]
+ort = { workspace = true }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+security-framework = { workspace = true }
+# Push (Epic 98, story 98.1): the APNs device token reaches keeper through the
+# app delegate's two remote-notification selectors, which keeper's patched tao
+# adds (`tools/tao/NOTICE`, change 3) and `push_ios.rs` hooks with
+# `tao::platform::ios::set_remote_notification_hooks`. The same tao Tauri
+# runs on (`[patch.crates-io]`); only the edge is new.
+tao = { version = "0.35.3", default-features = false }
+# iOS backup exclusion (Story 14.7, FR-65). The single audited `#[allow(unsafe_code)]`
+# FFI in `IosPlatform::exclude_from_backup` sets `NSURLIsExcludedFromBackupKey` via
+# objc2-foundation (features NSURL/NSError/NSString/NSValue, set on the workspace
+# catalog entry). Both crates are already in the tree transitively (tao/wry), so no
+# new crate version is pulled — only the dependency edge changes.
+objc2 = { workspace = true }
+objc2-foundation = { workspace = true }
+# iOS app-icon badge (Story 14.3 fix, FR-62). `UNUserNotificationCenter::setBadgeCount`
+# replaces the desktop-only `WebviewWindow::set_badge_count` call that broke the
+# aarch64-apple-ios compile (found by Story 15.4). The objc2 0.3 binding is a SAFE API —
+# no unsafe block needed. Crate already in the tree transitively; only the edge changes.
+objc2-user-notifications = { workspace = true }
+# The share sheet (Story 66.3, AD-200): `UIActivityViewController` from the
+# window's view controller, reached only from `share_ios.rs`'s one audited
+# `#[allow(unsafe_code)]` function. Already in the tree through wry/tao; only
+# the edge (and the classes the feature list names) is new.
+# The window is the account sign-in sheet's presentation anchor (Epic 82,
+# `web_auth_apple.rs`), and `UIDevice`'s idiom and model name this device's
+# class and default name in the account's config repository (AD-314) — both
+# safe bindings, read on the main thread.
+objc2-ui-kit = { workspace = true, features = ["UIWindow", "UIDevice"] }
+# The voice port (Epic 62, Story 62.4, AD-165–AD-167): `SFSpeechRecognizer` +
+# `SFSpeechAudioBufferRecognitionRequest` (objc2-speech) and `AVAudioSession`,
+# `AVAudioEngine`, `AVSpeechSynthesizer` (objc2-avf-audio), reached only from
+# `voice_ios.rs` — the audited function-level `#[allow(unsafe_code)]` entries
+# listed in docs/constraints-and-limitations.md. System frameworks, so keeper
+# ships no model weights; every request sets `requiresOnDeviceRecognition`, so
+# voice adds no network destination (NFR-50). Apple-only by the two target
+# tables (this one and macOS's above): Linux never sees either crate, and
+# `verify:ios-ipa`'s tree stays free of anything it forbids. Both
+# `Zlib OR Apache-2.0 OR MIT` (0.3.2) — pass the cargo-deny license firewall.
+# Feature lists on the workspace entries name exactly the classes the two
+# ports touch. `block2` carries the recogniser's result handler and the audio
+# tap; 0.6.2 is already in the tree for macOS.
+objc2-speech = { workspace = true }
+objc2-avf-audio = { workspace = true }
+# On-device language detection for the answer about to be read aloud (Epic 64,
+# Story 64.2, AD-182, AD-188): `NLLanguageRecognizer`, reached only from
+# `voice_ios.rs`'s audited `detect_language`. No network path.
+objc2-natural-language = { workspace = true }
+block2 = { workspace = true }
+# The account sign-in sheet (Epic 82, AD-311): `ASWebAuthenticationSession`
+# with the main window's `UIWindow` as its anchor, reached only from
+# `web_auth_apple.rs`'s audited functions (docs/constraints-and-limitations.md).
+# The sheet shares Safari's cookies (non-ephemeral), so the identity provider's
+# session and a passkey manager's prompt both carry over. macOS signs in in
+# the default browser instead.
+objc2-authentication-services = { workspace = true }
+# The sheet's retention runs on the main dispatch queue (R608-03).
+dispatch2 = { workspace = true }

@@ -1,0 +1,60 @@
+{
+  "about": "CR-5: committed vectors of keeper-files-api's move_to_proposal for files.move (story 123.7, files.move and files.delete); the snapshot carries this file's digest, so a changed case fails scripts/check-catalogue.py until its classification line is written.",
+  "cases": [
+    {
+      "id": "move-by-path",
+      "input": {
+        "target": { "server": "https://hq.example", "domain": "work" },
+        "drive": "notes",
+        "path": "A/hello.txt",
+        "to_drive": "notes",
+        "to": "B/hello.txt"
+      },
+      "expect": {
+        "target": { "server": "https://hq.example", "domain": "work" },
+        "drive": "notes",
+        "path": "A/hello.txt",
+        "to_drive": "notes",
+        "to": "B/hello.txt",
+        "reviewers_role": false
+      }
+    },
+    {
+      "id": "move-an-entry-in-a-change-set",
+      "input": {
+        "target": { "server": "https://hq.example", "domain": "work" },
+        "entry": "01JF0000000000000000000007",
+        "to_drive": "notes",
+        "to": "renamed.txt",
+        "change_set": "01JF0000000000000000000008"
+      },
+      "expect": {
+        "target": { "server": "https://hq.example", "domain": "work" },
+        "entry": "01JF0000000000000000000007",
+        "to_drive": "notes",
+        "to": "renamed.txt",
+        "reviewers_role": false,
+        "change_set": "01JF0000000000000000000008"
+      }
+    },
+    {
+      "id": "propose-flag-is-dropped",
+      "input": {
+        "target": { "server": "https://hq.example", "domain": "work" },
+        "drive": "notes",
+        "path": "a.txt",
+        "to_drive": "notes",
+        "to": "b.txt",
+        "propose": true
+      },
+      "expect": {
+        "target": { "server": "https://hq.example", "domain": "work" },
+        "drive": "notes",
+        "path": "a.txt",
+        "to_drive": "notes",
+        "to": "b.txt",
+        "reviewers_role": false
+      }
+    }
+  ]
+}

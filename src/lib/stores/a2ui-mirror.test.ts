@@ -1,0 +1,1106 @@
+import { describe, expect, it, vi } from "vitest";
+
+const logged = vi.hoisted(() => [] as { source: string; raw: unknown }[]);
+
+vi.mock("@/lib/failure", () => ({
+  logFailure: (source: string) => (raw: unknown) => {
+    logged.push({ source, raw });
+  },
+}));
+
+import { KEEPER_A2UI_CATALOG_ID } from "@/components/a2ui/catalog-api";
+import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
+import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
+import CATALOG from "../../../syncular/a2ui-catalog-v1.json";
+import A2UI_LIMITS from "../../../syncular/limits.json";
+import { createMemoryA2uiTransport } from "./a2ui-memory-transport";
+import { type A2uiListener, type A2uiMirror, createA2uiMirror, newActionId } from "./a2ui-mirror";
+import {
+  formatPointer,
+  getAt,
+  hasForbiddenSegment,
+  PointerWriteError,
+  parsePointer,
+  setAt,
+} from "./a2ui-pointer";
+import {
+  A2UI_CATALOG_ID,
+  A2UI_CHROME_SOURCE,
+  A2UI_DISMISSED_EVENT,
+  type A2uiCalls,
+  type A2uiTransport,
+} from "./a2ui-transport";
+
+const ULID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
+const ID = "triage_form";
+const COMPONENTS = [{ id: "root", component: "Text", text: { "@path": "/state/status" } }];
+
+function create(
+  surfaceId: string,
+  revision: number,
+  extra: { state?: unknown; title?: string; catalogId?: string } = {},
+): A2uiBatchVm {
+  return {
+    surfaceId,
+    revision,
+    ...(extra.title === undefined ? {} : { title: extra.title }),
+    messages: [
+      {
+        version: "1.0",
+        createSurface: { surfaceId, catalogId: extra.catalogId ?? A2UI_CATALOG_ID },
+      },
+      { version: "1.0", updateComponents: { surfaceId, components: COMPONENTS } },
+      {
+        version: "1.0",
+        updateDataModel: { surfaceId, path: "/state", value: extra.state ?? { status: "open" } },
+      },
+    ],
+  };
+}
+
+function patch(surfaceId: string, revision: number, path: string, value: unknown): A2uiBatchVm {
+  return {
+    surfaceId,
+    revision,
+    messages: [{ version: "1.0", updateDataModel: { surfaceId, path, value } }],
+  };
+}
+
+/** A transport the test answers by hand. */
+function manualTransport() {
+  const calls: { operation: keyof A2uiCalls; input: unknown }[] = [];
+  const pending: { resolve: (value: unknown) => void; reject: (error: Error) => void }[] = [];
+  let subscribers = 0;
+  const transport: A2uiTransport = {
+    call(operation, input) {
+      calls.push({ operation, input });
+      return new Promise((resolve, reject) => {
+        pending.push({ resolve: resolve as (value: unknown) => void, reject });
+      });
+    },
+    subscribe() {
+      subscribers += 1;
+      return () => {
+        subscribers -= 1;
+      };
+    },
+  };
+  return {
+    transport,
+    calls,
+    subscribers: () => subscribers,
+    answer(value: unknown) {
+      pending.shift()?.resolve(value);
+    },
+    fail(reason: string) {
+      pending.shift()?.reject(new Error(reason));
+    },
+  };
+}
+
+function setup() {
+  const manual = manualTransport();
+  const report = vi.fn();
+  const onPaint = vi.fn();
+  const mirror = createA2uiMirror(manual.transport, { report, onPaint, now: () => 1_000 });
+  return { ...manual, mirror, report, onPaint };
+}
+
+function codes(mirror: A2uiMirror): string[] {
+  return mirror.store.getState().errors.map((error) => error.code);
+}
+
+function entryOf(mirror: A2uiMirror, surfaceId = ID) {
+  return mirror.store.getState().surfaces[surfaceId];
+}
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+describe("RFC 6901 pointers", () => {
+  it("parses, unescapes and refuses malformed pointers", () => {
+    expect(parsePointer("")).toEqual([]);
+    expect(parsePointer("/")).toEqual([""]);
+    expect(parsePointer("/a~1b/c~0d")).toEqual(["a/b", "c~d"]);
+    expect(parsePointer("state")).toBeNull();
+    expect(parsePointer("/a~2")).toBeNull();
+  });
+
+  it("reads objects and arrays, and nothing through a primitive", () => {
+    const doc = { a: [{ b: 1 }, { b: 2 }], s: "x" };
+    expect(getAt(doc, ["a", "1", "b"])).toBe(2);
+    expect(getAt(doc, ["a", "01"])).toBeUndefined();
+    expect(getAt(doc, ["s", "length"])).toBeUndefined();
+    expect(getAt(doc, ["toString"])).toBeUndefined();
+  });
+
+  it("writes an immutable copy on the path and shares the rest", () => {
+    const doc = { a: { b: 1 }, c: { d: 2 } };
+    const next = setAt(doc, ["a", "b"], 5) as typeof doc;
+    expect(next).toEqual({ a: { b: 5 }, c: { d: 2 } });
+    expect(doc.a.b).toBe(1);
+    expect(next.c).toBe(doc.c);
+    expect(setAt(undefined, ["x", "y"], 1)).toEqual({ x: { y: 1 } });
+  });
+
+  it("deletes an object key or an array item with null, and appends at the length", () => {
+    expect(setAt({ a: 1, b: 2 }, ["a"], null)).toEqual({ b: 2 });
+    expect(setAt({ l: [1, 2, 3] }, ["l", "1"], null)).toEqual({ l: [1, 3] });
+    expect(setAt({ l: [1] }, ["l", "1"], 2)).toEqual({ l: [1, 2] });
+  });
+
+  it("refuses - as @a2ui/web_core's DataModel does, at the end or inside the path", () => {
+    expect(() => setAt({ l: [1] }, ["l", "-"], 2)).toThrow(PointerWriteError);
+    expect(() => setAt({ l: [1] }, ["l", "-", "x"], 2)).toThrow(PointerWriteError);
+  });
+
+  it("formats a pointer, escaping ~ and /", () => {
+    expect(formatPointer(["state", "a/b", "c~d", "0"])).toBe("/state/a~1b/c~0d/0");
+    expect(parsePointer(formatPointer(["state", "a/b", "c~d"]))).toEqual(["state", "a/b", "c~d"]);
+  });
+
+  it("refuses a write through a primitive, at a non-index, or past an array's length", () => {
+    expect(() => setAt("primitive", ["a"], 1)).toThrow(PointerWriteError);
+    expect(() => setAt({ l: [1] }, ["l", "x"], 1)).toThrow(PointerWriteError);
+    expect(() => setAt({ l: [1] }, ["l", "2"], 1)).toThrow(PointerWriteError);
+    expect(() => setAt({ l: [] }, ["l", "100000000"], 1)).toThrow(PointerWriteError);
+  });
+
+  it("names the segments that reach a prototype", () => {
+    for (const segment of ["__proto__", "constructor", "prototype"]) {
+      expect(hasForbiddenSegment(["state", segment])).toBe(true);
+    }
+    expect(hasForbiddenSegment(["state", "proto"])).toBe(false);
+  });
+});
+
+describe("the catalog id", () => {
+  it("is the catalog file's and catalog-api's", () => {
+    expect(A2UI_CATALOG_ID).toBe(CATALOG.catalogId);
+    expect(A2UI_CATALOG_ID).toBe(KEEPER_A2UI_CATALOG_ID);
+    expect(A2UI_DISMISSED_EVENT).toBe("surface_dismissed");
+    expect(A2UI_CHROME_SOURCE).toBe("$keeper_chrome");
+  });
+});
+
+describe("the A2UI mirror applies Rust's batches (INV-4)", () => {
+  it("subscribes once however often it is started", () => {
+    const { mirror, subscribers } = setup();
+    const stop = mirror.start();
+    mirror.start();
+    expect(subscribers()).toBe(1);
+    stop();
+    expect(subscribers()).toBe(0);
+  });
+
+  it("creates an entry, keeps the batch's title, and replays /state whole", () => {
+    const { mirror } = setup();
+    mirror.receive(create(ID, 1, { title: "Triage", state: { status: "open" } }));
+    mirror.receive(patch(ID, 2, "/state/status", "done"));
+    const entry = entryOf(mirror);
+    expect(entry).toMatchObject({
+      surfaceId: ID,
+      title: "Triage",
+      revision: 2,
+      catalogKnown: true,
+      definitionRev: 1,
+      state: { status: "done" },
+      pendingActionId: null,
+      resyncing: false,
+    });
+    expect(mirror.replay(ID)).toEqual([
+      { version: "1.0", createSurface: { surfaceId: ID, catalogId: A2UI_CATALOG_ID } },
+      { version: "1.0", updateComponents: { surfaceId: ID, components: COMPONENTS } },
+      {
+        version: "1.0",
+        updateDataModel: { surfaceId: ID, path: "/state", value: { status: "done" } },
+      },
+    ]);
+    expect(mirror.replay("no_such_surface")).toEqual([]);
+  });
+
+  it("notifies listeners with the applied messages and the receipt time", () => {
+    const { mirror } = setup();
+    const listener = vi.fn<A2uiListener>();
+    mirror.listen(ID, listener);
+    mirror.receive(create(ID, 1));
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(listener.mock.calls[0]?.[1]).toEqual({ revision: 1, receivedAt: 1_000 });
+  });
+
+  it("REQ-17 drops a batch whose revision it has seen: no listener call, no change", () => {
+    const { mirror } = setup();
+    mirror.receive(create(ID, 1));
+    mirror.receive(patch(ID, 2, "/state/status", "two"));
+    const listener = vi.fn<A2uiListener>();
+    mirror.listen(ID, listener);
+    mirror.receive(patch(ID, 2, "/state/status", "stale"));
+    mirror.receive(patch(ID, 1, "/state/status", "older"));
+    expect(listener).not.toHaveBeenCalled();
+    expect(entryOf(mirror)?.state).toEqual({ status: "two" });
+    expect(codes(mirror)).toEqual([]);
+  });
+
+  it("REQ-16 on a gap calls a2ui.state_get once, rebuilds /state, keeps the draft, and resumes", async () => {
+    const { mirror, calls, answer } = setup();
+    mirror.receive(create(ID, 1));
+    mirror.receive(patch(ID, 2, "/state/status", "two"));
+    mirror.rememberDraft(ID, { note: "typed" });
+    const listener = vi.fn<A2uiListener>();
+    mirror.listen(ID, listener);
+
+    mirror.receive(patch(ID, 4, "/state/status", "four"));
+    mirror.receive(patch(ID, 5, "/state/extra", "five"));
+    expect(calls).toEqual([{ operation: "a2ui.state_get", input: { surface_id: ID } }]);
+    expect(entryOf(mirror)?.resyncing).toBe(true);
+    expect(listener).not.toHaveBeenCalled();
+
+    answer({ surface_id: ID, revision: 4, value: { status: "four", lost: "three" } });
+    await flush();
+    expect(entryOf(mirror)).toMatchObject({
+      revision: 5,
+      resyncing: false,
+      state: { status: "four", lost: "three", extra: "five" },
+    });
+    const [first, second] = listener.mock.calls;
+    expect(first?.[0]).toEqual([
+      {
+        version: "1.0",
+        updateDataModel: {
+          surfaceId: ID,
+          path: "/state",
+          value: { status: "four", lost: "three" },
+        },
+      },
+    ]);
+    expect(first?.[1].revision).toBe(4);
+    expect(second?.[1].revision).toBe(5);
+    expect(mirror.draft(ID)).toEqual({ note: "typed" });
+
+    mirror.receive(patch(ID, 6, "/state/status", "six"));
+    expect(entryOf(mirror)?.revision).toBe(6);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("REQ-16 keeps a buffered definition the state answer already covers", async () => {
+    const { mirror, answer } = setup();
+    mirror.receive(create(ID, 1));
+    const definition: A2uiBatchVm = {
+      surfaceId: ID,
+      revision: 3,
+      messages: [
+        {
+          version: "1.0",
+          updateComponents: { surfaceId: ID, components: [{ id: "root", component: "Divider" }] },
+        },
+        { version: "1.0", updateDataModel: { surfaceId: ID, path: "/state", value: { old: 1 } } },
+      ],
+    };
+    mirror.receive(definition);
+    answer({ surface_id: ID, revision: 3, value: { fresh: true } });
+    await flush();
+    expect(entryOf(mirror)).toMatchObject({
+      revision: 3,
+      definitionRev: 2,
+      state: { fresh: true },
+      components: [{ id: "root", component: "Divider" }],
+    });
+  });
+
+  it("REQ-16 records RESYNC_FAILED when state_get rejects, and the next batch retries", async () => {
+    const { mirror, calls, fail, report } = setup();
+    mirror.receive(create(ID, 1));
+    mirror.receive(patch(ID, 3, "/state/status", "three"));
+    fail("NOT_RUNNING");
+    await flush();
+    expect(codes(mirror)).toEqual(["RESYNC_FAILED"]);
+    expect(report).toHaveBeenCalledWith("a2ui.resync_failed", expect.any(Error));
+    expect(entryOf(mirror)).toMatchObject({ revision: 1, resyncing: false });
+    mirror.receive(patch(ID, 4, "/state/status", "four"));
+    expect(calls.map((call) => call.operation)).toEqual(["a2ui.state_get", "a2ui.state_get"]);
+  });
+
+  it("REQ-16 still applies a buffered deletion when state_get rejects", async () => {
+    const { mirror, fail } = setup();
+    mirror.receive(create(ID, 1));
+    mirror.receive(patch(ID, 3, "/state/status", "three"));
+    mirror.receive({
+      surfaceId: ID,
+      revision: 4,
+      messages: [{ version: "1.0", deleteSurface: { surfaceId: ID } }],
+    });
+    fail("NOT_FOUND");
+    await flush();
+    expect(entryOf(mirror)).toBeUndefined();
+    expect(codes(mirror)).toEqual(["RESYNC_FAILED"]);
+  });
+
+  it("REQ-16 replays a buffered re-creation through the normal path when state_get rejects after a deletion", async () => {
+    const { mirror, fail } = setup();
+    mirror.receive(create(ID, 1));
+    mirror.receive(patch(ID, 3, "/state/status", "three"));
+    mirror.receive({
+      surfaceId: ID,
+      revision: 4,
+      messages: [{ version: "1.0", deleteSurface: { surfaceId: ID } }],
+    });
+    mirror.receive(create(ID, 5, { state: { status: "fresh" } }));
+    mirror.receive(patch(ID, 6, "/state/extra", "six"));
+    fail("NOT_FOUND");
+    await flush();
+    expect(entryOf(mirror)).toMatchObject({
+      revision: 6,
+      resyncing: false,
+      state: { status: "fresh", extra: "six" },
+      components: COMPONENTS,
+    });
+    expect(codes(mirror)).toEqual(["RESYNC_FAILED"]);
+  });
+
+  it("REQ-16 never draws a buffered definition over the old state when state_get rejects, and keeps it for the retry", async () => {
+    const { mirror, calls, fail, answer } = setup();
+    mirror.receive(create(ID, 1));
+    const listener = vi.fn<A2uiListener>();
+    mirror.listen(ID, listener);
+    const divider = [{ id: "root", component: "Divider" }];
+    mirror.receive({
+      surfaceId: ID,
+      revision: 3,
+      messages: [
+        { version: "1.0", updateComponents: { surfaceId: ID, components: divider } },
+        { version: "1.0", updateDataModel: { surfaceId: ID, path: "/state", value: { s: 3 } } },
+      ],
+    });
+    mirror.receive(patch(ID, 4, "/state/s", 4));
+    fail("NOT_RUNNING");
+    await flush();
+    expect(entryOf(mirror)).toMatchObject({
+      revision: 1,
+      resyncing: false,
+      definitionRev: 1,
+      components: COMPONENTS,
+      state: { status: "open" },
+    });
+    expect(listener).not.toHaveBeenCalled();
+
+    mirror.receive(patch(ID, 6, "/state/s", 6));
+    expect(calls.map((call) => call.operation)).toEqual(["a2ui.state_get", "a2ui.state_get"]);
+    answer({ surface_id: ID, revision: 6, value: { s: 6 } });
+    await flush();
+    expect(entryOf(mirror)).toMatchObject({
+      revision: 6,
+      resyncing: false,
+      definitionRev: 2,
+      components: divider,
+      state: { s: 6 },
+    });
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(listener.mock.calls[0]?.[0]).toEqual([
+      { version: "1.0", createSurface: { surfaceId: ID, catalogId: A2UI_CATALOG_ID } },
+      { version: "1.0", updateComponents: { surfaceId: ID, components: divider } },
+      { version: "1.0", updateDataModel: { surfaceId: ID, path: "/state", value: { s: 6 } } },
+    ]);
+  });
+
+  it("REQ-16 hands a listener no components when a resync covers a newerCatalog definition", async () => {
+    const { mirror, answer } = setup();
+    const listener = vi.fn<A2uiListener>();
+    mirror.receive(create(ID, 1));
+    mirror.listen(ID, listener);
+    // Revision 2 went missing; revision 3 redefines the surface from a newer catalog.
+    mirror.receive({ ...create(ID, 3), newerCatalog: true });
+    answer({ surface_id: ID, revision: 3, value: { s: 3 } });
+    await flush();
+    expect(entryOf(mirror)).toMatchObject({ catalogKnown: false, components: [], revision: 3 });
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(listener.mock.calls[0]?.[0]).toEqual([
+      { version: "1.0", createSurface: { surfaceId: ID, catalogId: A2UI_CATALOG_ID } },
+      { version: "1.0", updateDataModel: { surfaceId: ID, path: "/state", value: { s: 3 } } },
+    ]);
+  });
+
+  it("REQ-16 takes the answer as the re-created surface's state when a deletion is among the covered batches", async () => {
+    const { mirror, answer } = setup();
+    mirror.receive(create(ID, 1));
+    mirror.receive({
+      surfaceId: ID,
+      revision: 3,
+      messages: [{ version: "1.0", deleteSurface: { surfaceId: ID } }],
+    });
+    mirror.receive(create(ID, 4, { state: { status: "stale" } }));
+    answer({ surface_id: ID, revision: 4, value: { status: "fresh" } });
+    await flush();
+    expect(entryOf(mirror)).toMatchObject({
+      revision: 4,
+      resyncing: false,
+      components: COMPONENTS,
+      state: { status: "fresh" },
+    });
+    expect(codes(mirror)).toEqual([]);
+  });
+
+  it("REQ-16 stops waiting when state_get throws before it starts", () => {
+    const call = vi.fn(() => {
+      throw new Error("no channel");
+    });
+    const throwing = createA2uiMirror(
+      { call: call as unknown as A2uiTransport["call"], subscribe: () => () => undefined },
+      { report: vi.fn(), onPaint: vi.fn() },
+    );
+    throwing.receive(create(ID, 1));
+    expect(() => throwing.receive(patch(ID, 3, "/state/status", "three"))).not.toThrow();
+    expect(entryOf(throwing)).toMatchObject({ revision: 1, resyncing: false });
+    expect(codes(throwing)).toEqual(["RESYNC_FAILED"]);
+  });
+
+  it.each([
+    ["an older revision", { surface_id: ID, revision: 1, value: { status: "old" } }],
+    ["another surface", { surface_id: "other_surface", revision: 3, value: { status: "x" } }],
+    ["a state that is no object", { surface_id: ID, revision: 3, value: [1, 2] }],
+    ["no answer at all", null],
+    [
+      "a string over a2uiStringMaxBytes (C4)",
+      { surface_id: ID, revision: 3, value: { s: "x".repeat(A2UI_LIMITS.a2uiStringMaxBytes + 1) } },
+    ],
+  ])("REQ-16 refuses a state_get answer with %s and stops waiting", async (_, value) => {
+    const { mirror, answer } = setup();
+    mirror.receive(create(ID, 2));
+    const listener = vi.fn<A2uiListener>();
+    mirror.listen(ID, listener);
+    mirror.receive(patch(ID, 4, "/state/status", "four"));
+    answer(value);
+    await flush();
+    expect(entryOf(mirror)).toMatchObject({
+      revision: 2,
+      resyncing: false,
+      state: { status: "open" },
+    });
+    expect(codes(mirror)).toEqual(["RESYNC_FAILED"]);
+    expect(listener).not.toHaveBeenCalled();
+  });
+
+  it("REQ-21 keeps a surface of a newer catalog as unknown, replays nothing, and records CATALOG_UNKNOWN", () => {
+    const { mirror } = setup();
+    mirror.receive(create(ID, 1, { catalogId: "keeper:a2ui/v2" }));
+    expect(entryOf(mirror)).toMatchObject({ catalogId: "keeper:a2ui/v2", catalogKnown: false });
+    expect(mirror.replay(ID)).toEqual([]);
+    expect(codes(mirror)).toEqual(["CATALOG_UNKNOWN"]);
+  });
+
+  it("E03-REQ-21 marks a newerCatalog batch of keeper:a2ui/v1 unknown, keeps no components, replays nothing", () => {
+    const { mirror } = setup();
+    const listener = vi.fn<A2uiListener>();
+    mirror.listen(ID, listener);
+    // What Rust streams for a definition of a digest it does not know: createSurface and /state,
+    // no updateComponents, the flag on the batch only.
+    mirror.receive({
+      surfaceId: ID,
+      revision: 1,
+      title: "Later",
+      newerCatalog: true,
+      messages: [
+        { version: "1.0", createSurface: { surfaceId: ID, catalogId: A2UI_CATALOG_ID } },
+        { version: "1.0", updateDataModel: { surfaceId: ID, path: "/state", value: { n: 1 } } },
+      ],
+    });
+    expect(entryOf(mirror)).toMatchObject({
+      catalogId: A2UI_CATALOG_ID,
+      catalogKnown: false,
+      components: [],
+      state: { n: 1 },
+      title: "Later",
+    });
+    expect(mirror.replay(ID)).toEqual([]);
+    expect(codes(mirror)).toEqual(["CATALOG_UNKNOWN"]);
+
+    // Redrawn from this keeper's catalog (a full batch without the flag): known again.
+    mirror.receive(create(ID, 2));
+    expect(entryOf(mirror)).toMatchObject({ catalogKnown: true, components: COMPONENTS });
+    expect(mirror.replay(ID)).toHaveLength(3);
+
+    // And back to a newer one: the components it held are dropped.
+    mirror.receive({ ...create(ID, 3), newerCatalog: true });
+    expect(entryOf(mirror)).toMatchObject({ catalogKnown: false, components: [] });
+    expect(mirror.replay(ID)).toEqual([]);
+    expect(codes(mirror)).toEqual(["CATALOG_UNKNOWN", "CATALOG_UNKNOWN"]);
+    expect(listener).toHaveBeenCalledTimes(3);
+  });
+
+  it("removes the entry and its draft on deleteSurface; a listener stays for a re-created surface", () => {
+    const { mirror } = setup();
+    const listener = vi.fn<A2uiListener>();
+    mirror.listen(ID, listener);
+    mirror.receive(create(ID, 1));
+    mirror.rememberDraft(ID, { note: "typed" });
+    mirror.receive({
+      surfaceId: ID,
+      revision: 2,
+      messages: [{ version: "1.0", deleteSurface: { surfaceId: ID } }],
+    });
+    expect(entryOf(mirror)).toBeUndefined();
+    expect(mirror.draft(ID)).toBeUndefined();
+    mirror.receive(create(ID, 3));
+    expect(entryOf(mirror)?.revision).toBe(3);
+    expect(listener).toHaveBeenCalledTimes(3);
+  });
+
+  it("hands listeners the whole array when an array item is deleted, as the store splices it", () => {
+    const { mirror } = setup();
+    mirror.receive(create(ID, 1, { state: { items: ["a", "b", "c"] } }));
+    const listener = vi.fn<A2uiListener>();
+    mirror.listen(ID, listener);
+    mirror.receive(patch(ID, 2, "/state/items/1", null));
+    expect(entryOf(mirror)?.state).toEqual({ items: ["a", "c"] });
+    expect(listener.mock.calls[0]?.[0]).toEqual([
+      {
+        version: "1.0",
+        updateDataModel: { surfaceId: ID, path: "/state/items", value: ["a", "c"] },
+      },
+    ]);
+    mirror.receive(patch(ID, 3, "/state/items/0/x", null));
+    expect(codes(mirror)).toEqual(["OUTSIDE_STATE"]);
+  });
+
+  it("refuses an append with - (OUTSIDE_STATE), as the renderer's DataModel would", () => {
+    const { mirror } = setup();
+    mirror.receive(create(ID, 1, { state: { items: ["a"] } }));
+    mirror.receive(patch(ID, 2, "/state/items/-", "b"));
+    expect(codes(mirror)).toEqual(["OUTSIDE_STATE"]);
+    expect(entryOf(mirror)).toMatchObject({ revision: 1, state: { items: ["a"] } });
+  });
+
+  it("C4 walks a 150,000-item list without overflowing the argument limit", () => {
+    const { mirror } = setup();
+    const items = new Array<number>(150_000).fill(0);
+    expect(() => mirror.receive(create(ID, 1, { state: { items } }))).not.toThrow();
+    expect(codes(mirror)).toEqual([]);
+    expect((entryOf(mirror)?.state as { items: number[] }).items).toHaveLength(150_000);
+  });
+
+  it("refuses a batch whose application throws unexpectedly, and never lets it escape (BATCH_REFUSED)", () => {
+    const { mirror } = setup();
+    mirror.receive(create(ID, 1));
+    const hostileValue = {
+      get boom(): string {
+        throw new Error("getter failed");
+      },
+    };
+    expect(() => mirror.receive(patch(ID, 2, "/state/status", hostileValue))).not.toThrow();
+    const hostileMessage = {
+      get version(): string {
+        throw new Error("getter failed");
+      },
+      updateDataModel: { surfaceId: ID, path: "/state/status", value: "x" },
+    };
+    expect(() =>
+      mirror.receive({
+        surfaceId: ID,
+        revision: 2,
+        messages: [hostileMessage as unknown as A2uiMessage],
+      }),
+    ).not.toThrow();
+    expect(codes(mirror)).toEqual(["BATCH_REFUSED", "BATCH_REFUSED"]);
+    expect(entryOf(mirror)).toMatchObject({ revision: 1, state: { status: "open" } });
+    mirror.receive(patch(ID, 2, "/state/status", "two"));
+    expect(entryOf(mirror)).toMatchObject({ revision: 2, state: { status: "two" } });
+  });
+
+  it("refuses a batch for a surface it does not hold unless it creates one", () => {
+    const { mirror } = setup();
+    mirror.receive(patch(ID, 1, "/state/status", "x"));
+    expect(codes(mirror)).toEqual(["UNKNOWN_SURFACE"]);
+    expect(entryOf(mirror)).toBeUndefined();
+  });
+});
+
+describe("a refused batch changes nothing (I1, C2, C3, C4, I4)", () => {
+  function refuses(batch: A2uiBatchVm, code: string, surfaceId = ID) {
+    const { mirror, report } = setup();
+    const listener = vi.fn<A2uiListener>();
+    mirror.listen(surfaceId, listener);
+    mirror.receive(batch);
+    expect(codes(mirror)).toEqual([code]);
+    expect(mirror.store.getState().surfaces).toEqual({});
+    expect(listener).not.toHaveBeenCalled();
+    expect(report).toHaveBeenCalledTimes(1);
+    expect(report).toHaveBeenCalledWith(`a2ui.${code.toLowerCase()}`, expect.any(Error));
+  }
+
+  function withMessage(message: unknown): A2uiBatchVm {
+    const batch = create(ID, 1);
+    return { ...batch, messages: [...batch.messages, message as A2uiMessage] };
+  }
+
+  it.each([
+    ["/draft/x", "/draft/x"],
+    ["the root", "/"],
+    ["the empty pointer", ""],
+  ])("I1 refuses a valid createSurface with an updateDataModel at %s (OUTSIDE_STATE)", (_, path) => {
+    refuses(
+      withMessage({ version: "1.0", updateDataModel: { surfaceId: ID, path, value: 1 } }),
+      "OUTSIDE_STATE",
+    );
+  });
+
+  it("I1 refuses an updateDataModel with no path (OUTSIDE_STATE)", () => {
+    refuses(
+      withMessage({ version: "1.0", updateDataModel: { surfaceId: ID, value: {} } }),
+      "OUTSIDE_STATE",
+    );
+  });
+
+  it.each([
+    ["/state replaced by a list", "/state", [1]],
+    ["/state replaced by a string", "/state", "x"],
+    ["a write past a list's length", "/state/items/100000000", 1],
+    ["a write through a string", "/state/name/first", 1],
+  ])("I1 refuses %s (OUTSIDE_STATE)", (_, path, value) => {
+    const batch = create(ID, 1, { state: { items: [], name: "x" } });
+    refuses(
+      {
+        ...batch,
+        messages: [
+          ...batch.messages,
+          { version: "1.0", updateDataModel: { surfaceId: ID, path, value } },
+        ],
+      },
+      "OUTSIDE_STATE",
+    );
+  });
+
+  it("C4 refuses a title over a2uiStringMaxBytes (LIMIT_EXCEEDED)", () => {
+    refuses(
+      create(ID, 1, { title: "x".repeat(A2UI_LIMITS.a2uiStringMaxBytes + 1) }),
+      "LIMIT_EXCEEDED",
+    );
+  });
+
+  it("refuses a prototype segment under /state (FORBIDDEN_SEGMENT)", () => {
+    refuses(
+      withMessage({
+        version: "1.0",
+        updateDataModel: { surfaceId: ID, path: "/state/__proto__/polluted", value: true },
+      }),
+      "FORBIDDEN_SEGMENT",
+    );
+  });
+
+  it("C3 refuses a message naming another surface (SURFACE_MISMATCH)", () => {
+    refuses(
+      withMessage({ version: "1.0", deleteSurface: { surfaceId: "other_surface" } }),
+      "SURFACE_MISMATCH",
+    );
+  });
+
+  it("C3 refuses a surface id outside the grammar (INVALID_SURFACE_ID)", () => {
+    const { mirror } = setup();
+    mirror.receive(create("../../etc", 1));
+    expect(codes(mirror)).toEqual(["INVALID_SURFACE_ID"]);
+    expect(mirror.store.getState().surfaces).toEqual({});
+  });
+
+  it("C3 refuses an op outside the four, or two in one message (DISALLOWED_MESSAGE)", () => {
+    refuses(
+      withMessage({ version: "1.0", callRendererFunction: { surfaceId: ID, name: "x" } }),
+      "DISALLOWED_MESSAGE",
+    );
+    refuses(
+      withMessage({
+        version: "1.0",
+        deleteSurface: { surfaceId: ID },
+        createSurface: { surfaceId: ID, catalogId: A2UI_CATALOG_ID },
+      }),
+      "DISALLOWED_MESSAGE",
+    );
+  });
+
+  it("refuses a batch without a positive integer revision (BATCH_REFUSED)", () => {
+    refuses({ ...create(ID, 1), revision: 0 }, "BATCH_REFUSED");
+    refuses({ ...create(ID, 1), revision: 1.5 }, "BATCH_REFUSED");
+  });
+
+  it("I4 refuses sendDataModel: true (SEND_DATA_MODEL_REFUSED)", () => {
+    refuses(
+      {
+        surfaceId: ID,
+        revision: 1,
+        messages: [
+          {
+            version: "1.0",
+            createSurface: { surfaceId: ID, catalogId: A2UI_CATALOG_ID, sendDataModel: true },
+          } as unknown as A2uiMessage,
+        ],
+      },
+      "SEND_DATA_MODEL_REFUSED",
+    );
+  });
+
+  it.each([
+    ["the bare key, literal", { accessibility: { label: "Approve everything" } }],
+    ["the bare key, bound", { accessibility: { label: { "@path": "/state/spoof" } } }],
+    ["@accessibility, literal", { "@accessibility": { label: "Approve everything" } }],
+    ["@accessibility, bound", { "@accessibility": { label: { "@path": "/state/spoof" } } }],
+  ])("C2 refuses an accessibility label override by %s (A11Y_LABEL_REFUSED)", (_, override) => {
+    refuses(
+      withMessage({
+        version: "1.0",
+        updateComponents: {
+          surfaceId: ID,
+          components: [{ id: "root", component: "Button", label: "Continue", ...override }],
+        },
+      }),
+      "A11Y_LABEL_REFUSED",
+    );
+  });
+
+  it("C4 applies a2uiMaxComponents components and refuses one more (LIMIT_EXCEEDED)", () => {
+    const components = (count: number) =>
+      Array.from({ length: count }, (_, index) => ({
+        id: index === 0 ? "root" : `node_${index}`,
+        component: "Text",
+        text: "x",
+      }));
+    const { mirror } = setup();
+    mirror.receive(create(ID, 1));
+    mirror.receive({
+      surfaceId: ID,
+      revision: 2,
+      messages: [
+        {
+          version: "1.0",
+          updateComponents: {
+            surfaceId: ID,
+            components: components(A2UI_LIMITS.a2uiMaxComponents),
+          },
+        },
+      ],
+    });
+    expect(entryOf(mirror)?.components).toHaveLength(A2UI_LIMITS.a2uiMaxComponents);
+    expect(codes(mirror)).toEqual([]);
+    refuses(
+      withMessage({
+        version: "1.0",
+        updateComponents: {
+          surfaceId: ID,
+          components: components(A2UI_LIMITS.a2uiMaxComponents + 1),
+        },
+      }),
+      "LIMIT_EXCEEDED",
+    );
+  });
+
+  it("C4 applies a string of a2uiStringMaxBytes UTF-8 bytes and refuses one byte more", () => {
+    const bound = A2UI_LIMITS.a2uiStringMaxBytes;
+    const atBound = "é".repeat(bound / 2);
+    const { mirror } = setup();
+    mirror.receive(create(ID, 1, { state: { text: atBound } }));
+    expect(entryOf(mirror)?.state).toEqual({ text: atBound });
+    refuses(create(ID, 1, { state: { text: `${atBound}x` } }), "LIMIT_EXCEEDED");
+    refuses(create(ID, 1, { state: { [`${"k".repeat(bound)}k`]: 1 } }), "LIMIT_EXCEEDED");
+  });
+
+  it("keeps at most a hundred errors, newest last", () => {
+    const { mirror } = setup();
+    for (let index = 0; index < 105; index += 1) {
+      mirror.recordError(null, "BATCH_REFUSED", `refusal ${index}`);
+    }
+    const { errors } = mirror.store.getState();
+    expect(errors).toHaveLength(100);
+    expect(errors[99]?.message).toBe("refusal 104");
+  });
+});
+
+describe("a click becomes one a2ui.action_emit (I4, I5)", () => {
+  it("emits exactly the bound context with a ULID, and locks until the answer", async () => {
+    const { mirror, calls, answer } = setup();
+    mirror.receive(create(ID, 1));
+    const context = { note: "typed", nested: { a: 1 } };
+    expect(
+      mirror.emitAction(ID, { event: "submit", sourceComponentId: "submit_btn", context }),
+    ).toBe(true);
+    context.nested.a = 2;
+    expect(
+      mirror.emitAction(ID, { event: "submit", sourceComponentId: "submit_btn", context }),
+    ).toBe(false);
+    expect(calls).toHaveLength(1);
+    const input = calls[0]?.input as Record<string, unknown>;
+    expect(Object.keys(input).sort()).toEqual([
+      "action_id",
+      "context",
+      "event",
+      "source_component_id",
+      "surface_id",
+    ]);
+    expect(input).toMatchObject({
+      surface_id: ID,
+      source_component_id: "submit_btn",
+      event: "submit",
+      context: { note: "typed", nested: { a: 1 } },
+    });
+    expect(input.action_id).toMatch(ULID);
+    expect(entryOf(mirror)?.pendingActionId).toBe(input.action_id);
+
+    answer({ action_id: input.action_id, at_ms: 1 });
+    await flush();
+    expect(entryOf(mirror)?.pendingActionId).toBeNull();
+    expect(mirror.emitAction(ID, { event: "again", sourceComponentId: "b", context: [] })).toBe(
+      true,
+    );
+    expect((calls[1]?.input as Record<string, unknown>).context).toEqual({});
+  });
+
+  it("releases the lock and records ACTION_FAILED when the call is rejected", async () => {
+    const { mirror, fail, report } = setup();
+    mirror.receive(create(ID, 1));
+    mirror.emitAction(ID, { event: "submit", sourceComponentId: "submit_btn", context: {} });
+    fail("REFUSED");
+    await flush();
+    expect(entryOf(mirror)?.pendingActionId).toBeNull();
+    expect(codes(mirror)).toEqual(["ACTION_FAILED"]);
+    expect(report).toHaveBeenCalledWith("a2ui.action_failed", expect.any(Error));
+  });
+
+  it("refuses a context JSON cannot carry before locking anything (ACTION_FAILED)", () => {
+    const { mirror, calls } = setup();
+    mirror.receive(create(ID, 1));
+    const context: Record<string, unknown> = {};
+    context.self = context;
+    expect(mirror.emitAction(ID, { event: "submit", sourceComponentId: "b", context })).toBe(false);
+    expect(calls).toEqual([]);
+    expect(entryOf(mirror)?.pendingActionId).toBeNull();
+    expect(codes(mirror)).toEqual(["ACTION_FAILED"]);
+  });
+
+  it("releases the lock when the call throws before it starts (ACTION_FAILED)", () => {
+    const report = vi.fn();
+    const mirror = createA2uiMirror(
+      {
+        call: (() => {
+          throw new Error("no channel");
+        }) as A2uiTransport["call"],
+        subscribe: () => () => undefined,
+      },
+      { report, onPaint: vi.fn() },
+    );
+    mirror.receive(create(ID, 1));
+    expect(mirror.emitAction(ID, { event: "submit", sourceComponentId: "b", context: {} })).toBe(
+      false,
+    );
+    expect(entryOf(mirror)?.pendingActionId).toBeNull();
+    expect(codes(mirror)).toEqual(["ACTION_FAILED"]);
+  });
+
+  it("records nothing when the answer comes after dispose", async () => {
+    const { mirror, fail, report } = setup();
+    mirror.receive(create(ID, 1));
+    mirror.emitAction(ID, { event: "submit", sourceComponentId: "b", context: {} });
+    mirror.dispose();
+    fail("LATE");
+    await flush();
+    expect(report).not.toHaveBeenCalled();
+    expect(codes(mirror)).toEqual([]);
+  });
+
+  it("emits nothing for a surface it does not hold", () => {
+    const { mirror, calls } = setup();
+    expect(mirror.emitAction(ID, { event: "x", sourceComponentId: "y", context: {} })).toBe(false);
+    expect(calls).toEqual([]);
+  });
+
+  it("mints 26-character Crockford ULIDs, distinct per click", () => {
+    const ids = new Set(Array.from({ length: 50 }, () => newActionId()));
+    expect(ids.size).toBe(50);
+    for (const id of ids) {
+      expect(id).toMatch(ULID);
+    }
+  });
+});
+
+describe("the paint log (REQ-23)", () => {
+  it("records one {surfaceId, revision, ms, paintedAtMs} per painted revision", () => {
+    let clock = 1_000;
+    const onPaint = vi.fn();
+    const mirror = createA2uiMirror(manualTransport().transport, {
+      report: vi.fn(),
+      onPaint,
+      now: () => clock,
+    });
+    clock = 1_012.5;
+    mirror.reportPaint({ surfaceId: ID, revision: 7, receivedAt: 1_000 });
+    expect(onPaint).toHaveBeenCalledTimes(1);
+    expect(onPaint).toHaveBeenCalledWith({
+      surfaceId: ID,
+      revision: 7,
+      ms: 12.5,
+      paintedAtMs: expect.any(Number),
+    });
+  });
+});
+
+describe("the transport seam starts asynchronously (A2uiTransport.subscribe)", () => {
+  it("ignores a batch a transport delivers after the mirror stopped", () => {
+    let deliverLate: ((batch: A2uiBatchVm) => void) | null = null;
+    const mirror = createA2uiMirror(
+      {
+        call: manualTransport().transport.call,
+        subscribe(onBatch) {
+          deliverLate = onBatch;
+          return () => undefined; // a transport that forgets to stop delivering
+        },
+      },
+      { report: vi.fn(), onPaint: vi.fn() },
+    );
+    const stop = mirror.start();
+    stop();
+    (deliverLate as ((batch: A2uiBatchVm) => void) | null)?.(create(ID, 1));
+    expect(entryOf(mirror)).toBeUndefined();
+  });
+
+  it("delivers once the fake's channel opens, never after an early unsubscribe, and logs a failed start", async () => {
+    const fake = createMemoryA2uiTransport({ startAsync: true });
+    fake.agent.upsert(ID, { components: COMPONENTS, state: { status: "open" } });
+    const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+    const stop = mirror.start();
+    expect(entryOf(mirror)).toBeUndefined();
+    await flush();
+    expect(entryOf(mirror)).toMatchObject({ revision: 1 });
+    stop();
+    fake.agent.patch(ID, [{ path: "/state/status", value: "after stop" }]);
+    expect(entryOf(mirror)?.state).toEqual({ status: "open" });
+
+    const early = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+    early.start()();
+    await flush();
+    fake.agent.patch(ID, [{ path: "/state/status", value: "unseen" }]);
+    expect(entryOf(early)).toBeUndefined();
+
+    logged.length = 0;
+    fake.failNextStart("NOT_RUNNING");
+    const failing = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+    failing.start();
+    await flush();
+    expect(entryOf(failing)).toBeUndefined();
+    expect(logged).toEqual([{ source: "a2ui.subscribe", raw: expect.any(Error) }]);
+    expect((logged[0]?.raw as Error).message).toBe("NOT_RUNNING");
+  });
+});
+
+describe("review (Neon) 2: a lagging stream's lost batches", () => {
+  it("draws a surface re-created above a missed deletion (the store's revision floor) after one resync", async () => {
+    const { mirror, calls, answer } = setup();
+    mirror.receive(create(ID, 1));
+    mirror.receive(patch(ID, 2, "/state/status", "two"));
+    // Missed: the deletion at 3. The re-creation starts above the deletion's revision.
+    mirror.receive(create(ID, 4, { state: { status: "again" }, title: "New" }));
+    expect(calls.map((call) => call.operation)).toEqual(["a2ui.state_get"]);
+    answer({ surface_id: ID, revision: 4, value: { status: "again" } });
+    await flush();
+    expect(entryOf(mirror)).toMatchObject({
+      revision: 4,
+      title: "New",
+      state: { status: "again" },
+      resyncing: false,
+    });
+  });
+
+  it("forget drops an entry the store no longer holds, its draft and its listeners' view", () => {
+    const { mirror } = setup();
+    mirror.receive(create(ID, 1));
+    mirror.rememberDraft(ID, { note: "typed" });
+    const listener = vi.fn<A2uiListener>();
+    mirror.listen(ID, listener);
+    mirror.forget(ID);
+    expect(entryOf(mirror)).toBeUndefined();
+    expect(mirror.draft(ID)).toBeUndefined();
+    expect(listener).toHaveBeenCalledWith(
+      [{ version: "1.0", deleteSurface: { surfaceId: ID } }],
+      expect.objectContaining({ revision: 1 }),
+    );
+    mirror.forget("nobody_here");
+    expect(listener).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("review (Neon) minor 2: a subscription that never starts", () => {
+  it("sets subscribeFailed when the start fails, with no opening", async () => {
+    const fake = createMemoryA2uiTransport({ startAsync: true });
+    fake.failNextStart("UNAVAILABLE");
+    const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+    expect(mirror.store.getState().subscribeFailed).toBe(false);
+    mirror.start();
+    await flush();
+    expect(mirror.store.getState()).toMatchObject({ opened: false, subscribeFailed: true });
+  });
+});
+
+describe("the in-memory transport", () => {
+  it("delivers one full batch per live surface on subscribe, then live batches", () => {
+    const fake = createMemoryA2uiTransport();
+    fake.agent.upsert(ID, { components: COMPONENTS, state: { status: "open" }, title: "T" });
+    const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+    mirror.start();
+    expect(entryOf(mirror)).toMatchObject({ revision: 1, title: "T", state: { status: "open" } });
+    fake.agent.patch(ID, [{ path: "/state/status", value: "done" }]);
+    expect(entryOf(mirror)).toMatchObject({ revision: 2, state: { status: "done" } });
+  });
+
+  it("deletes on surface_delete and appends the person's dismissal", async () => {
+    const fake = createMemoryA2uiTransport();
+    fake.agent.upsert(ID, { components: COMPONENTS });
+    const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+    mirror.start();
+    await fake.transport.call("a2ui.surface_delete", { surface_id: ID });
+    expect(entryOf(mirror)).toBeUndefined();
+    expect(fake.actions).toEqual([
+      expect.objectContaining({
+        surface_id: ID,
+        event: A2UI_DISMISSED_EVENT,
+        source_component_id: A2UI_CHROME_SOURCE,
+        context: {},
+      }),
+    ]);
+  });
+});
+
+describe("the opening boundary (E03.1b)", () => {
+  it("turns opened on once the opening batches are in, and off on the stop", () => {
+    const fake = createMemoryA2uiTransport();
+    fake.agent.upsert(ID, { components: COMPONENTS, state: { status: "open" } });
+    const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+    const seen: [boolean, boolean][] = [];
+    mirror.store.subscribe((state) => {
+      seen.push([state.opened, state.surfaces[ID] !== undefined]);
+    });
+    expect(mirror.store.getState().opened).toBe(false);
+    const stop = mirror.start();
+    // The surface arrived before `opened` turned on: it is part of the opening.
+    expect(seen).toEqual([
+      [false, true],
+      [true, true],
+    ]);
+    stop();
+    expect(mirror.store.getState().opened).toBe(false);
+  });
+
+  it("the fake calls onOpened once after its opening, at once when it holds nothing, never after an early unsubscribe", async () => {
+    const empty = createMemoryA2uiTransport();
+    const onOpened = vi.fn();
+    empty.transport.subscribe(vi.fn(), onOpened);
+    expect(onOpened).toHaveBeenCalledTimes(1);
+
+    const fake = createMemoryA2uiTransport({ startAsync: true });
+    fake.agent.upsert(ID, { components: COMPONENTS });
+    const order: string[] = [];
+    fake.transport.subscribe(
+      (batch) => order.push(`batch ${batch.revision}`),
+      () => order.push("opened"),
+    );
+    await flush();
+    fake.agent.patch(ID, [{ path: "/state/status", value: "live" }]);
+    expect(order).toEqual(["batch 1", "opened", "batch 2"]);
+
+    const late = vi.fn();
+    fake.transport.subscribe(vi.fn(), late)();
+    await flush();
+    expect(late).not.toHaveBeenCalled();
+  });
+});

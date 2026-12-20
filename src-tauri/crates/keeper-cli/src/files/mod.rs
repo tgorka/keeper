@@ -1,0 +1,1309 @@
+//! `keeper-cli files`: a domain's drives from a shell.
+//! `drives`, `ls`, `get`, `put`, `mkdir`, `move`, `delete`, `propose`, `proposals`,
+//! `proposal`, `decide`, `unreviewed`, `acknowledge`, `preview-reversal`,
+//! `reverse` and `history` act on one `(server, domain)` through
+//! `keeper-files`: a listing reads the replica alone, offline as online;
+//! `get` fetches into the device's cache only what is not cached already;
+//! `put` uploads, then commits, and waits in the queue when the server
+//! cannot be reached; `mkdir` makes one empty folder (a folder already
+//! there is the answer, `already_exists`, exit 0); `--propose` and the
+//! review verbs drive proposals,
+//! decisions, acknowledgements, reversals and history. Every verb first
+//! commits what waits in the queue; a queued put whose source is gone or
+//! changed is dropped and named in `flushed`, and a flush that fails is
+//! reported as `flush_error` without failing the verb.
+//!
+//! Since story 123.7 the verbs on the files module's catalogue (`drives`,
+//! `ls`, `get`, `put`, `mkdir`, `move`, `delete`, `propose`, `history`, `proposals`,
+//! `proposal`, `unreviewed`, `preview-reversal`, `decide`, `acknowledge`,
+//! `reverse`) are generated from it ([`crate::grammar`]) with 116.4's and
+//! 116.6's names and arguments: `--state --url --database --actor --client
+//! [--token-env] [--wait-ms]` before or after the verb (`--actor` before
+//! it: `history`'s author filter is `--author`, and `--actor` after the verb
+//! as 116.6 spelt it). This file is the composition root's part in-process
+//! (SR-5): it opens the domain, settles it, hands it to the module and
+//! prints its answer as the hand-written verbs did. The verbs not on the
+//! catalogue yet ([`Command`]: 119.1's folder verbs) are parsed under the
+//! same `files` word, with the same arguments, and answered here.
+//!
+//! The replica, the cache (`cache/`), the upload plans (`plans/`) and the
+//! queue (`files-queue.json`) live under `--state`; the bearer token is read
+//! from the environment variable `--token-env` names and never printed.
+//! When a successful discovery answer no longer lists a held domain, its files
+//! state is left locally and every verb refuses with `left`.
+//!
+//! Exit codes: `0` done · `1` failed, may succeed later (server, store,
+//! storage, offline, unanswered) · `2` the invocation is wrong or the server
+//! refused the change for good · `4` the put waits in the queue.
+
+mod keep;
+#[cfg(test)]
+mod tests;
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use clap::{ArgMatches, FromArgMatches as _};
+use keeper_files::module::{failure_answer as files_failure, put_answer, FilesBinding, Opener};
+use keeper_files::{Files, FilesError, Layout, Target};
+use keeper_files_api::catalogue::MODULE;
+use keeper_files_api::local::{ReleaseMode, Trigger};
+use keeper_ports::transfer::ScopedFileTransfer;
+use keeper_ports::{
+    Link, LinkState, Replica as _, ReplicaError, ReplicaSpec, Source, StoreOrigin, StoreSlot,
+};
+use keeper_replica::transfer::{
+    announced_store, discovery_body, HttpGrants, StoreTransfer, TransferConfig,
+};
+use keeper_replica::SyncularReplica;
+use keeper_runtime_api::{ErrorCode, OpError};
+use serde_json::{json, Map, Value};
+
+use crate::grammar::{
+    Parsed, Verb, ACTOR, CACHE_BYTES, CLIENT, DATABASE, PART_BYTES, STATE, THRESHOLD, TOKEN_ENV,
+    TOKEN_FILE, URL, WAIT_MS,
+};
+use crate::graph::Local;
+use crate::output::Printer;
+use crate::{EXIT_CONFIG, EXIT_DEFERRED, EXIT_FAILURE, EXIT_OK};
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// `--token-env`'s default.
+const TOKEN_ENV_DEFAULT: &str = "KEEPER_FILES_TOKEN";
+/// `--wait-ms`' default.
+const WAIT_MS_DEFAULT: u64 = 5000;
+
+/// How the domain is opened: 116.4's `--token-env`, `--wait-ms`, and the
+/// hidden `--threshold` and `--part-bytes` (tests); 119.6's `--token-file`
+/// and `--cache-bytes`.
+pub(crate) struct Opening {
+    token_env: String,
+    /// A `0600` file holding the token, read in place of `token_env`.
+    token_file: Option<PathBuf>,
+    wait: Duration,
+    threshold: Option<u64>,
+    part_bytes: Option<u64>,
+    /// The cache's ceiling in bytes: past it the least recently used bodies go.
+    cache_bytes: Option<u64>,
+}
+
+fn whole(matches: &ArgMatches, flag: &str) -> Result<Option<u64>, String> {
+    matches
+        .get_one::<String>(flag)
+        .map(|text| {
+            text.parse::<u64>()
+                .map_err(|_| format!("--{flag}: `{text}` is not a whole number"))
+        })
+        .transpose()
+}
+
+impl Opening {
+    /// Read from the module's arguments; the error is a usage error's sentence.
+    pub(crate) fn of(matches: &ArgMatches) -> Result<Self, String> {
+        Ok(Self {
+            token_env: matches
+                .get_one::<String>(TOKEN_ENV)
+                .cloned()
+                .unwrap_or_else(|| TOKEN_ENV_DEFAULT.to_owned()),
+            token_file: matches.get_one::<String>(TOKEN_FILE).map(PathBuf::from),
+            wait: Duration::from_millis(whole(matches, WAIT_MS)?.unwrap_or(WAIT_MS_DEFAULT)),
+            threshold: whole(matches, THRESHOLD)?,
+            part_bytes: whole(matches, PART_BYTES)?,
+            cache_bytes: whole(matches, CACHE_BYTES)?,
+        })
+    }
+}
+
+/// The domain a run opens, as whom, and how.
+pub(crate) struct Args {
+    pub(crate) state: PathBuf,
+    pub(crate) url: String,
+    pub(crate) database: String,
+    pub(crate) actor: String,
+    pub(crate) client: String,
+    pub(crate) opening: Opening,
+}
+
+impl Args {
+    /// Read from the module's arguments; the error is a usage error's sentence.
+    fn of(matches: &ArgMatches) -> Result<Self, String> {
+        let first = |name: &str| {
+            matches
+                .get_many::<String>(name)
+                .and_then(|mut values| values.next().cloned())
+        };
+        let (Some(state), Some(url), Some(database), Some(actor), Some(client)) = (
+            matches.get_one::<String>(STATE).cloned(),
+            matches.get_one::<String>(URL).cloned(),
+            first(DATABASE),
+            first(ACTOR),
+            first(CLIENT),
+        ) else {
+            return Err(
+                "files runs in-process with --state, --url, --database, --actor and \
+                        --client"
+                    .to_owned(),
+            );
+        };
+        Ok(Self {
+            state: PathBuf::from(state),
+            url,
+            database,
+            actor,
+            client,
+            opening: Opening::of(matches)?,
+        })
+    }
+}
+
+/// A drive and a path in it, or an entry by id.
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct Where {
+    /// The drive's name.
+    #[arg(long, conflicts_with = "entry")]
+    pub(crate) drive: Option<String>,
+    /// An entry's id, in place of a drive and path.
+    #[arg(long)]
+    pub(crate) entry: Option<String>,
+    /// The drive-relative path (`""` is the drive's root).
+    pub(crate) path: Option<String>,
+}
+
+// The `files` verbs not on the module's catalogue yet, written by hand. (A
+// plain comment: a doc comment would become the `files` command's about.)
+#[derive(clap::Subcommand)]
+pub(crate) enum Command {
+    /// Choose a folder on this device for a drive (119.1): its pinned and
+    /// materialized files live there; nothing else is written in it.
+    Folder {
+        #[arg(long)]
+        drive: String,
+        /// An absolute path.
+        folder: PathBuf,
+    },
+    /// Pin a file or folder: kept on this device and fetched as it arrives.
+    /// With `--rule`, replace the drive's pin rules instead.
+    Pin {
+        #[command(flatten)]
+        at: Where,
+        /// A pin rule (gitignore dialect over drive-relative paths); repeatable.
+        #[arg(long)]
+        rule: Vec<String>,
+    },
+    /// Remove a pin.
+    Unpin {
+        #[command(flatten)]
+        at: Where,
+    },
+    /// Fetch a file into its drive's folder.
+    Materialize {
+        #[command(flatten)]
+        at: Where,
+    },
+    /// Let one file go from this device now.
+    Dehydrate {
+        #[command(flatten)]
+        at: Where,
+    },
+    /// A release pass now, as *Release now* runs it (every drive with a
+    /// folder, under its mode).
+    Release,
+    /// Set a drive's release mode (`--drive ""` for every drive of the
+    /// domain) and its window.
+    ReleaseMode {
+        #[arg(long)]
+        drive: String,
+        /// `none` removes the setting.
+        #[arg(long, value_enum)]
+        mode: Option<ModeArg>,
+        /// The daily slot of `scheduled`, `HH:MM`.
+        #[arg(long)]
+        slot: Option<String>,
+        /// The release window in milliseconds (`0` releases nothing).
+        #[arg(long)]
+        ttl_ms: Option<u64>,
+    },
+    /// One page of the domain's releases (120.2): files a person released
+    /// into it from other domains, by sequence. Where you cannot open every
+    /// source, a release says only who released it.
+    Releases {
+        /// The sequence to page after (`0`: from the first).
+        #[arg(long, default_value = "0")]
+        after: String,
+        /// The most releases on the page, 1 to 100.
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+    },
+    /// Keep one drive's pinned files as real files under a folder, read-only
+    /// (119.6): pass after pass, it fetches what the rules select, never
+    /// uploads, and names a local edit. The token comes from --token-file.
+    Keep(keep::KeepArgs),
+}
+
+/// A release mode as typed.
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+pub(crate) enum ModeArg {
+    None,
+    Off,
+    Manual,
+    Scheduled,
+}
+
+impl Where {
+    pub(crate) fn target(&self) -> Result<Target, Value> {
+        match (&self.entry, &self.drive) {
+            (Some(entry), None) if self.path.is_none() => Ok(Target::Entry(entry.clone())),
+            (None, Some(drive)) => Ok(Target::Path {
+                drive: drive.clone(),
+                path: self.path.clone().unwrap_or_default(),
+            }),
+            _ => Err(failure(
+                "usage",
+                "name --drive <drive> [path], or --entry <id> alone",
+            )),
+        }
+    }
+}
+
+pub(crate) fn failure(code: &str, message: &str) -> Value {
+    json!({"ok": false, "code": code, "error": message})
+}
+
+/// A test build's facts overlay (122.6-AC13): the data file at the path in
+/// `KEEPER_FACTS_OVERLAY` is added to the shipped one, so a listing shows a
+/// fixture extractor's facts. Built only with `test-facts-overlay`.
+#[cfg(feature = "test-facts-overlay")]
+fn with_facts_overlay(files: Files) -> Result<Files, Value> {
+    let Some(path) = std::env::var_os("KEEPER_FACTS_OVERLAY") else {
+        return Ok(files);
+    };
+    let text = std::fs::read_to_string(&path)
+        .map_err(|error| failure("facts_overlay", &error.to_string()))?;
+    let catalogue = keeper_files_api::facts::Catalogue::contract()
+        .map_err(|error| failure("facts_overlay", &error.to_string()))?
+        .with_overlay(&text)
+        .map_err(|error| failure("facts_overlay", &error.to_string()))?;
+    Ok(files.with_facts_catalogue(catalogue))
+}
+
+fn replica_code(error: &ReplicaError) -> String {
+    match error {
+        ReplicaError::Remote { code, .. }
+        | ReplicaError::Rejected { code, .. }
+        | ReplicaError::Unheard { code, .. } => code.clone(),
+        ReplicaError::Client(_) => "client.error".to_owned(),
+        ReplicaError::NotSyncing => "client.not_syncing".to_owned(),
+        ReplicaError::Closed => "client.closed".to_owned(),
+    }
+}
+
+/// The exit code an answer earns.
+pub(crate) fn exit_code(answer: &Value) -> u8 {
+    if answer["ok"] == true {
+        return match answer["outcome"].as_str() {
+            Some("queued" | "sent") => EXIT_DEFERRED,
+            Some("dropped") => EXIT_FAILURE,
+            _ => EXIT_OK,
+        };
+    }
+    match answer["code"].as_str().unwrap_or_default() {
+        "unanswered" => EXIT_FAILURE,
+        "usage"
+        | "config"
+        | "path_refused"
+        | "name_refused"
+        | "not_found"
+        | "not_a_folder"
+        | "not_a_file"
+        | "left"
+        | "left_out"
+        | "sync.credential_refused" => EXIT_CONFIG,
+        code if keeper_files_api::refusal::Code::ALL.iter().any(|known| {
+            serde_json::to_value(known)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                == Some(code.to_owned())
+        }) =>
+        {
+            EXIT_CONFIG
+        }
+        _ => EXIT_FAILURE,
+    }
+}
+
+/// The bearer token: from `--token-file` when it is given, else from the
+/// environment variable `--token-env` names.
+fn token(args: &Args) -> Result<String, Value> {
+    if let Some(path) = &args.opening.token_file {
+        return token_from_file(path);
+    }
+    match std::env::var(&args.opening.token_env) {
+        Ok(token) if !token.is_empty() => Ok(token),
+        _ => Err(failure(
+            "config",
+            &format!(
+                "environment variable {} is not set or empty",
+                args.opening.token_env
+            ),
+        )),
+    }
+}
+
+/// The bearer token in the file at `path` (119.6): refused when its group
+/// or anyone else may read it, as keeper-syncd refuses a credential file.
+/// The file is opened once, never through a symlink (and never waiting on
+/// a pipe), and its type and mode are read from that open file, the one
+/// whose bytes are read: a path swapped between a check and a read cannot
+/// hand over another file. The token is never printed; a refusal names the
+/// file and its mode.
+pub(crate) fn token_from_file(path: &Path) -> Result<String, Value> {
+    use std::io::Read as _;
+
+    let refused = |why: String| failure("config", &format!("token file {}: {why}", path.display()));
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        let flags = i32::try_from(flags.bits()).map_err(|e| refused(e.to_string()))?;
+        options.custom_flags(flags);
+    }
+    let mut file = options.open(path).map_err(|e| refused(e.to_string()))?;
+    let meta = file.metadata().map_err(|e| refused(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(refused("not a file".to_owned()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(refused(format!(
+                "mode {mode:04o} lets its group or others read it; it must be 0600"
+            )));
+        }
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|e| refused(e.to_string()))?;
+    let token = text.trim();
+    if token.is_empty() {
+        return Err(refused("empty".to_owned()));
+    }
+    Ok(token.to_owned())
+}
+
+enum Membership {
+    Listed(Option<StoreOrigin>),
+    NotListed,
+    Unknown(ReplicaError),
+}
+
+fn membership(url: &str, database: &str, token: &str) -> Membership {
+    let body = match discovery_body(url.trim_end_matches('/'), token, REQUEST_TIMEOUT) {
+        Ok(body) => body,
+        Err(error) => return Membership::Unknown(error),
+    };
+    let Some(databases) = body.get("databases").and_then(Value::as_array) else {
+        return Membership::Unknown(ReplicaError::Client(
+            "databases response missing databases array".to_owned(),
+        ));
+    };
+    if let Some(entry) = databases
+        .iter()
+        .find(|entry| entry.get("name").and_then(Value::as_str) == Some(database))
+    {
+        let store = entry
+            .get("store")
+            .and_then(Value::as_str)
+            .and_then(StoreOrigin::parse);
+        Membership::Listed(store)
+    } else {
+        Membership::NotListed
+    }
+}
+
+fn has_other_replica(state: &Path, database: &str) -> bool {
+    let own = format!("{database}.sqlite");
+    let Ok(entries) = std::fs::read_dir(state) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        name.ends_with(".sqlite")
+            && name != "files.sqlite"
+            && name != own
+            && !name.ends_with(".blob-access.sqlite")
+            && entry.path().is_file()
+    })
+}
+
+fn replica_path(args: &Args) -> PathBuf {
+    args.state.join(format!("{}.sqlite", args.database))
+}
+
+fn left_answer() -> Value {
+    failure("left", keeper_files_api::local::LEFT_SENTENCE)
+}
+
+fn remove_replica_files(path: &Path) {
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let mut shm = path.as_os_str().to_os_string();
+    shm.push("-shm");
+    for candidate in [path, Path::new(&wal), Path::new(&shm)] {
+        if let Err(error) = std::fs::remove_file(candidate) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    path = %candidate.display(),
+                    %error,
+                    "failed to remove left domain replica file"
+                );
+            }
+        }
+    }
+}
+
+fn leave_domain(args: &Args) -> Result<(), Value> {
+    let server = args.url.trim_end_matches('/');
+    let layout = Layout::under(&args.state);
+    let leave_result = if has_other_replica(&args.state, &args.database) {
+        keeper_files::local::fence_left(&layout, server, &args.database)
+    } else {
+        keeper_files::local::leave(&layout, server, &args.database)
+    };
+    leave_result.map_err(|e| failure("storage", &e.to_string()))?;
+    let path = replica_path(args);
+    if path.exists() {
+        match SyncularReplica::open(ReplicaSpec {
+            database: args.database.clone(),
+            path: path.clone(),
+            client_id: Some(args.client.clone()),
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        }) {
+            Ok(replica) => {
+                let outbox = replica.state().outbox;
+                replica.close();
+                replica.join();
+                if outbox == 0 {
+                    remove_replica_files(&path);
+                } else {
+                    tracing::info!(
+                        database = %args.database,
+                        outbox,
+                        "keeping left domain replica because it holds unsent writes"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    database = %args.database,
+                    %error,
+                    "keeping left domain replica because it could not be opened"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn admit(args: &Args, token: &str) -> Result<Result<Option<StoreOrigin>, ReplicaError>, Value> {
+    let server = args.url.trim_end_matches('/');
+    let layout = Layout::under(&args.state);
+    let replica_file = replica_path(args);
+    match membership(server, &args.database, token) {
+        Membership::Listed(store) => {
+            if keeper_files::local::has_left(&layout, server, &args.database) {
+                keeper_files::local::clear_left(&layout, server, &args.database)
+                    .map_err(|e| failure("storage", &e.to_string()))?;
+            }
+            Ok(Ok(store))
+        }
+        Membership::NotListed => {
+            let held = replica_file.exists()
+                || keeper_files::local::has_left(&layout, server, &args.database);
+            if held {
+                leave_domain(args)?;
+                Err(left_answer())
+            } else {
+                Err(failure(
+                    "not_found",
+                    &format!(
+                        "the server does not open domain {} to this credential",
+                        args.database
+                    ),
+                ))
+            }
+        }
+        Membership::Unknown(error) => {
+            if keeper_files::local::has_left(&layout, server, &args.database) {
+                Err(left_answer())
+            } else {
+                Ok(Err(error))
+            }
+        }
+    }
+}
+
+/// The replica, linked to the server: reads answer from its file whether
+/// or not the server answers.
+fn open(args: &Args, token: &str, extra: &[keeper_ports::Unit]) -> Result<Source, Value> {
+    open_as(args, token, extra, SyncularReplica::open)
+}
+
+/// The replica opened to pull only (`files keep`): refused, with the
+/// `config` code, when it holds a commit to send or another `files keep`
+/// holds it; it never sends anything.
+pub(crate) fn open_pull_only(
+    args: &Args,
+    token: &str,
+    extra: &[keeper_ports::Unit],
+) -> Result<Source, Value> {
+    open_as(args, token, extra, SyncularReplica::open_pull_only).map_err(|refused| {
+        let said = refused["error"].as_str().unwrap_or_default();
+        if said.starts_with(keeper_replica::PULL_ONLY) {
+            failure("config", said)
+        } else {
+            refused
+        }
+    })
+}
+
+fn open_as(
+    args: &Args,
+    token: &str,
+    extra: &[keeper_ports::Unit],
+    opener: fn(ReplicaSpec) -> Result<SyncularReplica, ReplicaError>,
+) -> Result<Source, Value> {
+    std::fs::create_dir_all(&args.state).map_err(|e| failure("storage", &e.to_string()))?;
+    let url = args.url.trim_end_matches('/');
+    let replica = opener(ReplicaSpec {
+        database: args.database.clone(),
+        path: args.state.join(format!("{}.sqlite", args.database)),
+        client_id: Some(args.client.clone()),
+        link: Some(Link {
+            base_url: format!("{url}/{}", args.database),
+            token: token.to_owned(),
+            store: StoreSlot::default(),
+        }),
+        units: keeper_files::units(&args.database, &args.actor, &args.client)
+            .into_iter()
+            .chain(extra.iter().cloned())
+            .collect(),
+        watch_presence: None,
+    })
+    .map_err(|e| failure("storage", &e.to_string()))?;
+    Ok(Source {
+        database: args.database.clone(),
+        replica: Arc::new(replica),
+        actor: args.actor.clone(),
+        client: args.client.clone(),
+    })
+}
+
+/// `database`'s transfer on `url` (trimmed), its plans under `plans`, once
+/// the server has announced its store; `None` when it cannot be reached
+/// (offline: reads and the cache still answer).
+fn transfer(
+    url: &str,
+    database: &str,
+    token: &str,
+    plans: PathBuf,
+    opening: Option<&Opening>,
+) -> Result<Option<Arc<dyn ScopedFileTransfer>>, Value> {
+    let announced = announced_store(url, database, token, REQUEST_TIMEOUT);
+    transfer_from(url, database, token, plans, opening, announced)
+}
+
+fn transfer_from(
+    url: &str,
+    database: &str,
+    token: &str,
+    plans: PathBuf,
+    opening: Option<&Opening>,
+    announced: Result<Option<StoreOrigin>, ReplicaError>,
+) -> Result<Option<Arc<dyn ScopedFileTransfer>>, Value> {
+    let store = match announced {
+        Ok(store) => store,
+        Err(ReplicaError::Unheard { .. } | ReplicaError::NotSyncing) => return Ok(None),
+        Err(error) => return Err(failure(&replica_code(&error), &error.to_string())),
+    };
+    let slot = StoreSlot::default();
+    slot.set(store);
+    let base = format!("{url}/{database}");
+    let grants = Arc::new(
+        HttpGrants::new(&base, token, REQUEST_TIMEOUT)
+            .map_err(|e| failure(&replica_code(&e), &e.to_string()))?,
+    );
+    let mut config = TransferConfig::contract(plans);
+    if let Some(threshold) = opening.and_then(|o| o.threshold) {
+        config.threshold = threshold;
+    }
+    if let Some(part_bytes) = opening
+        .and_then(|o| o.part_bytes)
+        .filter(|bytes| *bytes > 0)
+    {
+        config.part_bytes = part_bytes;
+    }
+    let transfer = StoreTransfer::new(grants, &base, slot, config)
+        .map_err(|e| failure(&replica_code(&e), &e.to_string()))?;
+    Ok(Some(Arc::new(transfer)))
+}
+
+/// The domain's [`Files`] over `source` (`url` trimmed), with a test
+/// build's facts overlay.
+fn files_over(
+    url: &str,
+    source: &Source,
+    transfer: Option<&Arc<dyn ScopedFileTransfer>>,
+    layout: &Layout,
+    cache_bytes: Option<u64>,
+) -> Result<Files, Value> {
+    let files = Files::new(url, source.clone(), transfer.cloned(), layout)
+        .map_err(|e| files_failure(&e))?;
+    let files = match cache_bytes {
+        Some(bytes) => files.with_cache_ceiling(bytes),
+        None => files,
+    };
+    #[cfg(feature = "test-facts-overlay")]
+    let files = with_facts_overlay(files)?;
+    Ok(files)
+}
+
+/// The module's opener of the domain over `source`: a [`Files`] per call,
+/// its drives subscribed, as the app opens one.
+fn opener(
+    url: String,
+    source: Source,
+    transfer: Option<Arc<dyn ScopedFileTransfer>>,
+    layout: Layout,
+    cache_bytes: Option<u64>,
+) -> Opener {
+    Arc::new(move || {
+        let files = files_over(&url, &source, transfer.as_ref(), &layout, cache_bytes)
+            .map_err(|answer| answer["error"].as_str().unwrap_or_default().to_owned())?;
+        if let Err(error) = files.subscribe_drives() {
+            tracing::info!(domain = %source.database, %error, "files: the drives are not subscribed");
+        }
+        Ok(files)
+    })
+}
+
+/// How often `settle` looks at the replica while it waits.
+const SETTLE_POLL: Duration = Duration::from_millis(20);
+
+/// Wait at most `limit` for the replica's first round, then for every drive
+/// the head names: each subscribed, then waited for until its rows have
+/// arrived or the server revoked it ([`Files::drives_pending`]) — not for
+/// the next round alone, which may pull one drive while another waits (the
+/// reserved `.keeper-logs` sorts, and is pulled, before `main`).
+fn settle(source: &Source, files: &Files, limit: Duration) {
+    settle_on(source, files, limit, &Files::subscribe_drives);
+}
+
+/// [`settle`], waiting for the drives `held` subscribes and answers.
+pub(crate) fn settle_on(
+    source: &Source,
+    files: &Files,
+    limit: Duration,
+    held: &dyn Fn(&Files) -> Result<Vec<keeper_files_api::view::DriveVm>, FilesError>,
+) {
+    let started = Instant::now();
+    // Until `done`, the link ends, or `limit` passes.
+    let wait = |done: &dyn Fn(u64) -> bool| {
+        source.replica.sync_now();
+        loop {
+            let state = source.replica.state();
+            if matches!(
+                state.link,
+                LinkState::Refused | LinkState::Closed | LinkState::Offline
+            ) || (matches!(state.link, LinkState::Connected) && done(state.rows))
+            {
+                return;
+            }
+            let Some(left) = limit.checked_sub(started.elapsed()) else {
+                return;
+            };
+            std::thread::sleep(left.min(SETTLE_POLL));
+        }
+    };
+    let before = source.replica.state().rows;
+    wait(&|rows| rows != before);
+    if !matches!(source.replica.state().link, LinkState::Connected) {
+        return;
+    }
+    let Ok(drives) = held(files) else {
+        return;
+    };
+    // A drive list that cannot be read is not waited for.
+    wait(&|_| {
+        files
+            .drives_pending(&drives)
+            .map_or(true, |pending| pending.is_empty())
+    });
+}
+
+/// Run one verb against an already-opened [`Files`] handle.
+pub(crate) fn answer(files: &Files, command: &Command) -> Result<Value, Value> {
+    match command {
+        Command::Folder { drive, folder } => {
+            files
+                .set_folder(drive, folder)
+                .map_err(|e| files_failure(&e))?;
+            Ok(json!({ "drive": drive, "folder": folder }))
+        }
+        Command::Pin { at, rule } if !rule.is_empty() => {
+            let drive = at
+                .drive
+                .clone()
+                .ok_or_else(|| failure("usage", "--rule needs --drive"))?;
+            files
+                .set_pin_rules(&drive, rule)
+                .map_err(|e| files_failure(&e))?;
+            Ok(json!({ "drive": drive, "rules": rule }))
+        }
+        Command::Pin { at, .. } => {
+            let pinned = files
+                .pin(&at.target()?, &mut |_| {})
+                .map_err(|e| files_failure(&e))?;
+            Ok(json!({ "pinned": pinned }))
+        }
+        Command::Unpin { at } => {
+            let was = files.unpin(&at.target()?).map_err(|e| files_failure(&e))?;
+            Ok(json!({ "unpinned": was }))
+        }
+        Command::Materialize { at } => {
+            let done = files
+                .materialize(&at.target()?, &mut |_| {})
+                .map_err(|e| files_failure(&e))?;
+            Ok(json!({ "materialized": done }))
+        }
+        Command::Dehydrate { at } => match files.dehydrate(&at.target()?) {
+            Ok(entry) => Ok(json!({ "released": true, "entry": entry })),
+            // Already not here: nothing to do, and done (keeper-syncd's
+            // `AlreadyPointer`).
+            Err(FilesError::Local(refusal)) if refusal.is_noop() => Ok(json!({
+                "released": false,
+                "refusal": refusal,
+                "sentence": refusal.sentence(),
+            })),
+            Err(e) => Err(files_failure(&e)),
+        },
+        Command::Release => {
+            let passes = files
+                .release(Trigger::Request)
+                .map_err(|e| files_failure(&e))?;
+            Ok(json!({ "release": passes }))
+        }
+        Command::ReleaseMode {
+            drive,
+            mode,
+            slot,
+            ttl_ms,
+        } => {
+            if let Some(mode) = mode {
+                let mode = match (mode, slot) {
+                    (ModeArg::None, _) => None,
+                    (ModeArg::Off, _) => Some(ReleaseMode::Off),
+                    (ModeArg::Manual, _) => Some(ReleaseMode::Manual),
+                    (ModeArg::Scheduled, Some(slot)) => {
+                        Some(ReleaseMode::Scheduled { slot: slot.clone() })
+                    }
+                    (ModeArg::Scheduled, None) => {
+                        return Err(failure("usage", "scheduled needs --slot HH:MM"))
+                    }
+                };
+                files
+                    .set_release_mode(drive, mode.as_ref())
+                    .map_err(|e| files_failure(&e))?;
+            }
+            if let Some(ttl_ms) = ttl_ms {
+                files
+                    .set_release_ttl(drive, *ttl_ms)
+                    .map_err(|e| files_failure(&e))?;
+            }
+            Ok(
+                json!({ "drive": drive, "card": files.drive_card(drive).map_err(|e| files_failure(&e))? }),
+            )
+        }
+        Command::Releases { after, limit } => {
+            let page = files
+                .releases(after, *limit)
+                .map_err(|e| files_failure(&e))?;
+            Ok(releases_answer(&page, &|actor| files.actor_name(actor)))
+        }
+        Command::Keep(keep) => {
+            let report = files.keep(&keep.rule()).map_err(|e| files_failure(&e))?;
+            Ok(json!({ "keep": report }))
+        }
+    }
+}
+
+/// A page of `files.releases` as the verb prints it: each release with the
+/// sentence a caller outside its sources reads in place of its origin.
+fn releases_answer(
+    page: &keeper_files_api::agent_write::ReleasesPage,
+    name: &dyn Fn(&str) -> String,
+) -> Value {
+    let releases: Vec<Value> = page
+        .releases
+        .iter()
+        .map(|release| {
+            let mut shown = json!(release);
+            if release.origin.is_none() {
+                shown["sentence"] = json!(format!(
+                    "released by {} from a domain you cannot open",
+                    name(&release.released_by_actor)
+                ));
+            }
+            shown
+        })
+        .collect();
+    json!({ "releases": releases, "scanned_through": page.scanned_through })
+}
+
+/// A verb not on the catalogue yet, on its own opened domain, as 116.4's
+/// and 119.1's verbs ran it.
+fn run(args: &Args, command: &Command) -> Value {
+    let token = match token(args) {
+        Ok(token) => token,
+        Err(answer) => return answer,
+    };
+    let announced = match admit(args, &token) {
+        Ok(announced) => announced,
+        Err(answer) => return answer,
+    };
+    let source = match open(args, &token, &[]) {
+        Ok(source) => source,
+        Err(answer) => return answer,
+    };
+    let answer = (|| {
+        let url = args.url.trim_end_matches('/');
+        let transfer = transfer_from(
+            url,
+            &args.database,
+            &token,
+            args.state.join("plans"),
+            Some(&args.opening),
+            announced,
+        )?;
+        let files = files_over(
+            url,
+            &source,
+            transfer.as_ref(),
+            &Layout::under(&args.state),
+            args.opening.cache_bytes,
+        )?;
+        settle(&source, &files, args.opening.wait);
+        let (flushed, flush_error) = match files.flush() {
+            Ok(reports) => (reports.iter().map(put_answer).collect::<Vec<_>>(), None),
+            Err(e) => (Vec::new(), Some(files_failure(&e))),
+        };
+        let at = json!(files.at());
+        // The success edge (119.1): the round `settle` waited for completed.
+        // Pinned files arrive, and what is due is released under each
+        // drive's mode; never on the verbs that set what governs it.
+        let round = match command {
+            Command::Folder { .. }
+            | Command::ReleaseMode { .. }
+            | Command::Release
+            | Command::Releases { .. } => None,
+            _ => Some(files.on_round().map_err(|e| files_failure(&e))),
+        };
+        let mut answer = answer(&files, command)?;
+        answer["ok"] = json!(true);
+        answer["at"] = at;
+        answer["flushed"] = json!(flushed);
+        if let Some(flush_error) = flush_error {
+            answer["flush_error"] = flush_error;
+        }
+        match round {
+            Some(Ok(round)) => answer["round"] = json!(round),
+            Some(Err(round_error)) => answer["round_error"] = round_error,
+            None => {}
+        }
+        Ok::<Value, Value>(answer)
+    })()
+    .unwrap_or_else(|answer| answer);
+    source.replica.close();
+    source.replica.join();
+    answer
+}
+
+pub(crate) fn sentence(answer: &Value) -> String {
+    if answer["ok"] != true {
+        return format!(
+            "{}: {}",
+            answer["code"].as_str().unwrap_or("error"),
+            answer["error"].as_str().unwrap_or_default()
+        );
+    }
+    if let Some(drives) = answer["drives"].as_array() {
+        return drives
+            .iter()
+            .map(|d| {
+                format!(
+                    "{}\t{}",
+                    d["name"].as_str().unwrap_or_default(),
+                    d["root_id"].as_str().unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    if let Some(entries) = answer["entries"].as_array() {
+        return entries
+            .iter()
+            .map(|e| {
+                format!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    e["id"].as_str().unwrap_or_default(),
+                    e["kind"].as_str().unwrap_or_default(),
+                    e["size"]
+                        .as_u64()
+                        .map_or_else(|| "-".to_owned(), |s| s.to_string()),
+                    e["revision"].as_str().unwrap_or_default(),
+                    e["name"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    if let Some(proposals) = answer["proposals"].as_array() {
+        return proposals
+            .iter()
+            .map(proposal_line)
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    if let Some(revisions) = answer["revisions"].as_array() {
+        if revisions.is_empty() {
+            return format!(
+                "{}: no revisions",
+                answer["proposal_id"].as_str().unwrap_or_default()
+            );
+        }
+        return revisions
+            .iter()
+            .map(proposal_line)
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    if let Some(events) = answer["events"].as_array() {
+        return events.iter().map(event_line).collect::<Vec<_>>().join("\n");
+    }
+    if let (Some(target), Some(status)) = (
+        answer["target_event_id"].as_str(),
+        answer["status"].as_str(),
+    ) {
+        let ops = answer["plan"].as_array().map_or(0, Vec::len);
+        return format!("{target} ({status}, {ops} ops)");
+    }
+    if let Some(outcome) = answer["outcome"].as_str() {
+        if let Some(proposal_id) = answer["proposal_id"].as_str() {
+            return format!(
+                "{outcome} {proposal_id}/{}",
+                answer["proposal_revision"].as_str().unwrap_or_default()
+            );
+        }
+        if let Some(items) = answer["items"].as_array() {
+            return format!("{outcome}: {} items", items.len());
+        }
+        if let Some(targets) = answer["targets"].as_array() {
+            return format!(
+                "{outcome}: {} targets ({})",
+                targets.len(),
+                answer["event_id"].as_str().unwrap_or_default()
+            );
+        }
+        if let Some(entry_id) = answer["entry_id"].as_str() {
+            return format!("{outcome}: {entry_id} ({} bytes)", answer["size"]);
+        }
+        return format!(
+            "{outcome}: {} (seq {})",
+            answer["event_id"].as_str().unwrap_or_default(),
+            answer["seq"].as_str().unwrap_or("-")
+        );
+    }
+    // `get`: the cached file's path alone, so a shell reads it as `lfs-object`
+    // printed the store's (119.6); `fetched` says whether it travelled.
+    answer["file"].as_str().unwrap_or_default().to_owned()
+}
+
+fn proposal_line(proposal: &Value) -> String {
+    format!(
+        "{}/{}\t{}\t{}",
+        proposal["proposal_id"].as_str().unwrap_or_default(),
+        proposal["revision"].as_str().unwrap_or_default(),
+        proposal["status"].as_str().unwrap_or_default(),
+        proposal["proposer_actor"].as_str().unwrap_or_default(),
+    )
+}
+
+fn event_line(item: &Value) -> String {
+    let event = &item["event"];
+    format!(
+        "{}\t{}\t{}\t{}\t{}",
+        event["seq"].as_str().unwrap_or_default(),
+        event["id"].as_str().unwrap_or_default(),
+        event["descriptor"].as_str().unwrap_or_default(),
+        event["actor_id"].as_str().unwrap_or_default(),
+        event["origin_class"].as_str().unwrap_or_default(),
+    )
+}
+
+/// A `files` verb not on the module's catalogue yet: parsed under the same
+/// `files` word as the generated verbs (over the linked list), run here,
+/// printed, and its exit code. `None` when `args` are not one: the
+/// generated path parses them and answers.
+pub(crate) fn fixed(args: &[OsString], printer: &Printer) -> Option<u8> {
+    let verbs: Vec<Verb> = crate::compose::linked()
+        .into_iter()
+        .map(Verb::linked)
+        .collect();
+    let matches = crate::root(&verbs).try_get_matches_from(args).ok()?;
+    let Some((MODULE, module)) = matches.subcommand() else {
+        return None;
+    };
+    let (word, _) = module.subcommand()?;
+    if verbs.iter().any(|v| v.module == MODULE && v.word == word) {
+        return None;
+    }
+    let command = Command::from_arg_matches(module).ok()?;
+    let args = match Args::of(module) {
+        Ok(args) => args,
+        Err(sentence) => return Some(crate::usage_text(printer, &sentence)),
+    };
+    if let Command::Keep(keep) = &command {
+        return Some(keep::run(&args, keep, printer));
+    }
+    let answer = run(&args, &command);
+    printer.answer(&answer, sentence);
+    Some(exit_code(&answer))
+}
+
+/// The module's answer as 116.4's verbs printed it: `ok`, and an error as
+/// its code and sentence beside its structured fields (`detail`, …), as the
+/// hand-written verbs printed them.
+pub(crate) fn shaped(reply: Result<Value, OpError>) -> Value {
+    match reply {
+        Ok(Value::Object(mut map)) => {
+            map.insert("ok".to_owned(), Value::Bool(true));
+            Value::Object(map)
+        }
+        Ok(other) => json!({"ok": true, "answer": other}),
+        Err(error) => {
+            let mut answer = failure(&error.reason, &error.detail);
+            if let (Some(Value::Object(data)), Some(map)) = (error.data, answer.as_object_mut()) {
+                for (key, value) in data {
+                    map.entry(key).or_insert(value);
+                }
+            }
+            answer
+        }
+    }
+}
+
+/// Run one generated `files` verb in-process on `local`'s state (claimed and
+/// locked by the caller), print its answer and return its exit code.
+pub(crate) async fn run_verb(
+    local: &Local,
+    opening: Opening,
+    verb: &Verb,
+    parsed: Parsed,
+    deadline_ms: Option<u64>,
+    printer: &Printer,
+) -> u8 {
+    let answer = generated(local, opening, verb, parsed, deadline_ms).await;
+    printer.answer(&answer, sentence);
+    exit_code(&answer)
+}
+
+async fn generated(
+    local: &Local,
+    opening: Opening,
+    verb: &Verb,
+    parsed: Parsed,
+    deadline_ms: Option<u64>,
+) -> Value {
+    let (Some(url), Some(database), Some(actor), Some(client)) = (
+        local.url.as_ref(),
+        local.database.first(),
+        local.actor.first(),
+        local.client.first(),
+    ) else {
+        return failure(
+            "usage",
+            &format!(
+                "files {} runs in-process with --url, --database, --actor and --client",
+                verb.word
+            ),
+        );
+    };
+    let args = Args {
+        state: local.state.clone(),
+        url: url.clone(),
+        database: database.clone(),
+        actor: actor.clone(),
+        client: client.clone(),
+        opening,
+    };
+    let token = match token(&args) {
+        Ok(token) => token,
+        Err(answer) => return answer,
+    };
+    let announced = match admit(&args, &token) {
+        Ok(announced) => announced,
+        Err(answer) => return answer,
+    };
+    let source = match open(&args, &token, &[]) {
+        Ok(source) => source,
+        Err(answer) => return answer,
+    };
+    let answer = dispatch(&args, &token, &source, verb, parsed, deadline_ms, announced)
+        .await
+        .unwrap_or_else(|answer| answer);
+    source.replica.close();
+    source.replica.join();
+    answer
+}
+
+/// Settle the opened domain, hand it to the module, and call the verb's
+/// operation through the dispatcher as `Caller::Local`.
+async fn dispatch(
+    args: &Args,
+    token: &str,
+    source: &Source,
+    verb: &Verb,
+    parsed: Parsed,
+    deadline_ms: Option<u64>,
+    announced: Result<Option<StoreOrigin>, ReplicaError>,
+) -> Result<Value, Value> {
+    let url = args.url.trim_end_matches('/');
+    let transfer = transfer_from(
+        url,
+        &args.database,
+        token,
+        args.state.join("plans"),
+        Some(&args.opening),
+        announced,
+    )?;
+    let layout = Layout::under(&args.state);
+    let first = files_over(
+        url,
+        source,
+        transfer.as_ref(),
+        &layout,
+        args.opening.cache_bytes,
+    )?;
+    settle(source, &first, args.opening.wait);
+    drop(first);
+    let binding = FilesBinding {
+        server: args.url.clone(),
+        domain: args.database.clone(),
+        open: opener(
+            url.to_owned(),
+            source.clone(),
+            transfer,
+            layout,
+            args.opening.cache_bytes,
+        ),
+    };
+    let mut input: Map<String, Value> = parsed.input;
+    if let Some(pointer) = &verb.domain {
+        input.insert(
+            pointer.trim_start_matches('/').to_owned(),
+            json!({"server": args.url, "domain": args.database}),
+        );
+    }
+    let config = crate::graph::serve_config(&args.state);
+    let (_, dispatcher) = crate::compose::build(
+        config,
+        Some(&args.url),
+        Vec::new(),
+        Vec::new(),
+        vec![binding],
+    )
+    .map_err(|error| failure("start_refused", &error.to_string()))?;
+    let call = dispatcher.call(&verb.id, Value::Object(input));
+    let reply = match deadline_ms {
+        Some(ms) => tokio::time::timeout(Duration::from_millis(ms), call)
+            .await
+            .unwrap_or_else(|_| {
+                Err(OpError::new(
+                    ErrorCode::DeadlineExceeded,
+                    "deadline_exceeded",
+                    "the deadline passed",
+                ))
+            }),
+        None => call.await,
+    };
+    Ok(shaped(reply))
+}
+
+/// The files module of every domain the person serves over `sources` (the
+/// replicas `serve` keeps linked): each subscribed to the files' units, its
+/// cache, plans and queue beside the state (`<state>/<domain>.files`), and
+/// its transfer once the server announces its store under `token`.
+///
+/// The transfer is asked for at each open until the server has announced
+/// it (M-714-4): a server that cannot be reached leaves the cache to answer
+/// (`docs/sync.md` §23), and asks again at the next open, so a revocation
+/// made while it was down is heard; a credential the server refuses fails
+/// the open, and no cached body is handed out under it. Once announced, the
+/// transfer asks the server for every hand-out itself.
+pub(crate) fn bindings_over(
+    state: &Path,
+    url: &str,
+    sources: &[Source],
+    token: Option<&str>,
+) -> Vec<FilesBinding> {
+    let base = url.trim_end_matches('/');
+    sources
+        .iter()
+        .map(|source| {
+            for unit in keeper_files::units(&source.database, &source.actor, &source.client) {
+                if let Err(error) = source.replica.subscribe(unit) {
+                    tracing::info!(domain = %source.database, %error, "files: a domain's files are not subscribed");
+                }
+            }
+            let dir = state.join(format!("{}.files", source.database));
+            let found: std::sync::Mutex<Option<Arc<dyn ScopedFileTransfer>>> =
+                std::sync::Mutex::new(None);
+            let (url, base) = (url.to_owned(), base.to_owned());
+            let (token, source, plans) = (token.map(str::to_owned), source.clone(), dir.join("plans"));
+            let layout = Layout::under(&dir);
+            let domain = source.database.clone();
+            let open: Opener = Arc::new(move || {
+                let held = {
+                    let mut found = found
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if found.is_none() {
+                        if let Some(token) = token.as_deref() {
+                            *found = transfer(&base, &source.database, token, plans.clone(), None)
+                                .map_err(|answer| {
+                                    answer["error"].as_str().unwrap_or_default().to_owned()
+                                })?;
+                        }
+                    }
+                    found.clone()
+                };
+                opener(base.clone(), source.clone(), held, layout.clone(), None)()
+            });
+            FilesBinding {
+                server: url,
+                domain,
+                open,
+            }
+        })
+        .collect()
+}

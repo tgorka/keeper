@@ -1,0 +1,161 @@
+/**
+ * The configured default agent, as Settings shows it. Rust supplies the
+ * choices (the agents of the agents' databases this device holds) and the
+ * setting's provenance. The launch asks agentSessionDefault directly.
+ *
+ * Ordered (R397, R409): every read and save takes a sequence number. An old
+ * response never replaces a saved choice or a newer failure. A read requested
+ * while a save is out waits for it, because Rust may still hold the old value.
+ *
+ * `navRestore` is the phone's half of the launch rule: the phone applies it
+ * only when its restored navigation (Story 14.4) had nothing to restore, so
+ * the boot effect waits for `use-nav-state-persistence` to say which.
+ *
+ * `chooserOpen` controls the earlier non-blocking default-agent picker. A
+ * dismissal is recorded by Rust so it is not offered again until an update.
+ */
+import { useStore } from "zustand";
+import { createStore } from "zustand/vanilla";
+import { reportFrontendError } from "@/lib/crash-report";
+import {
+  agentsDefaultChooserDismiss,
+  agentsDefaultGet,
+  agentsDefaultSet,
+  type DefaultAgentVm,
+} from "@/lib/ipc/client";
+
+/** Whether the phone's restored navigation put something on screen. */
+export type NavRestore = "pending" | "restored" | "nothing";
+
+export interface DefaultAgentState {
+  /** Rust's latest answer; `null` before the first one. */
+  vm: DefaultAgentVm | null;
+  /** The last failed read's sentence; `null` once a read succeeds. */
+  readError: string | null;
+  /** The last failed save's sentence; `null` once a save succeeds. */
+  saveError: string | null;
+  /** A save is in flight. */
+  saving: boolean;
+  navRestore: NavRestore;
+  /** Read the answer again. */
+  load: () => Promise<void>;
+  /** Make `agent` the default (`null`: none); the new answer, or `null` when not saved. */
+  choose: (agent: string | null) => Promise<DefaultAgentVm | null>;
+  setNavRestore: (navRestore: NavRestore) => void;
+  /** The launch's chooser is on screen in the Agents window. */
+  chooserOpen: boolean;
+  /** Show the launch's chooser (the launch, when Rust says so). */
+  openChooser: () => void;
+  /** Take the chooser off screen for this session (a choice was made). */
+  closeChooser: () => void;
+  /**
+   * Put the chooser away until keeper is updated; `null` when Rust stored
+   * it, else the failure's sentence (also reported to `keeper.log`) — the
+   * chooser then leaves the screen for this session all the same.
+   */
+  dismissChooser: () => Promise<string | null>;
+}
+
+/** Rust's sentence from a rejected command, else a generic one. */
+export function sentenceOf(error: unknown): string {
+  if (typeof error === "object" && error !== null && "message" in error) {
+    const { message } = error as { message: unknown };
+    if (typeof message === "string" && message.trim() !== "") {
+      return message;
+    }
+  }
+  return "keeper could not read or save the default agent. Try again.";
+}
+
+/** The sentence when the default agent could not be read. */
+export function readFailedSentence(error: unknown): string {
+  return `keeper could not read the default agent: ${sentenceOf(error)}`;
+}
+
+export const defaultAgentStore = createStore<DefaultAgentState>()((set) => {
+  // The newest request issued, and the newest whose answer was applied.
+  let issued = 0;
+  let applied = 0;
+  // Saves out, and a promise settled once every save issued so far has.
+  let saving = 0;
+  let saved: Promise<void> = Promise.resolve();
+  /** Apply `patch` unless a newer answer already was. */
+  const apply = (seq: number, patch: Partial<DefaultAgentState>) => {
+    if (seq >= applied) {
+      applied = seq;
+      set(patch);
+    }
+  };
+  /**
+   * The next sequence number — at once when no save is out (an async
+   * function runs synchronously up to its first `await`), else once every
+   * save has settled.
+   */
+  const issue = async (): Promise<number> => {
+    while (saving > 0) {
+      await saved;
+    }
+    return ++issued;
+  };
+  return {
+    vm: null,
+    readError: null,
+    saveError: null,
+    saving: false,
+    navRestore: "pending",
+    load: async () => {
+      const seq = await issue();
+      try {
+        apply(seq, { vm: await agentsDefaultGet(), readError: null });
+      } catch (error) {
+        // Rust logs nothing for a failed read; the log line is this one —
+        // written even when a newer answer keeps the failure off screen.
+        reportFrontendError("agents.default.read", error, null);
+        apply(seq, { readError: readFailedSentence(error) });
+      }
+    },
+    choose: async (agent) => {
+      const seq = ++issued;
+      const request = agentsDefaultSet(agent);
+      saving += 1;
+      // A barrier, not a handler: the rejection is reported below.
+      saved = Promise.allSettled([saved, request]).then(() => {});
+      set({ saving: true });
+      try {
+        const vm = await request;
+        apply(seq, { vm, saveError: null });
+        return vm;
+      } catch (error) {
+        // Rust wrote a WARN line for every failure it saw; a rejection it
+        // never saw (the bridge itself) reaches `keeper.log` only from here.
+        reportFrontendError("agents.default.save", error, null);
+        apply(seq, { saveError: sentenceOf(error) });
+        return null;
+      } finally {
+        saving -= 1;
+        set({ saving: saving > 0 });
+      }
+    },
+    setNavRestore: (navRestore) => set({ navRestore }),
+    chooserOpen: false,
+    openChooser: () => set({ chooserOpen: true }),
+    closeChooser: () => set({ chooserOpen: false }),
+    dismissChooser: async () => {
+      set({ chooserOpen: false });
+      try {
+        await agentsDefaultChooserDismiss();
+        return null;
+      } catch (error) {
+        // Rust wrote a WARN line for a failed write; a rejection it never
+        // saw (the bridge itself) reaches `keeper.log` only from here.
+        reportFrontendError("agents.default.chooser", error, null);
+        return `keeper could not remember that you put this away, so it may ask again next time: ${sentenceOf(error)}`;
+      }
+    },
+  };
+});
+
+/** React selector hook over {@link defaultAgentStore}. */
+export function useDefaultAgentStore<T>(selector: (state: DefaultAgentState) => T): T {
+  return useStore(defaultAgentStore, selector);
+}

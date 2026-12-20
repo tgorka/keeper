@@ -1,0 +1,116 @@
+/**
+ * The seam between the webview's A2UI mirror and the store that owns every surface (A2UI/AD-12).
+ *
+ * Rust's `keeper-a2ui` owns surfaces, state and actions (INV-4). The webview reaches it through two
+ * things only: a call to one `a2ui.*` operation, and a stream of {@link A2uiBatchVm}es. The app
+ * implements this over keeper's Core API (`a2ui-core-transport.ts`, KD/AD-2); tests and the dev
+ * probe use the in-memory fake (`a2ui-memory-transport.ts`).
+ *
+ * The operation inputs and outputs mirror `keeper-a2ui-api`'s `op.rs` in its `snake_case`.
+ *
+ * This module imports no `@a2ui/*`: only `src/components/a2ui/**` may (A2UI/AD-13).
+ */
+import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
+import type { A2uiPanelKind } from "@/lib/ipc/gen/A2uiPanelKind";
+
+/** The catalog id this renderer draws; a surface naming another shows that keeper needs an update. */
+export const A2UI_CATALOG_ID = "keeper:a2ui/v1";
+
+/** The event of the system action a person's dismissal appends (`keeper-a2ui-api`'s `DISMISSED_EVENT`). */
+export const A2UI_DISMISSED_EVENT = "surface_dismissed";
+
+/** The source of that action: keeper's own chrome (`keeper-a2ui-api`'s `CHROME_SOURCE`). */
+export const A2UI_CHROME_SOURCE = "$keeper_chrome";
+
+/** The panel kind the `a2ui` module contributes: one panel shows one surface (A2UI/AD-13). */
+export const A2UI_PANEL_KIND: A2uiPanelKind = "a2ui";
+
+export {
+  A2UI_UNKNOWN_SURFACE_REASON,
+  type A2uiCallError,
+  isA2uiCallError,
+} from "@/lib/ipc/a2ui-call-error";
+
+/** `a2ui.action_emit`'s input: the person used a component. */
+export interface A2uiActionEmitInput {
+  surface_id: string;
+  /** The ULID the webview minted; a second emit with it answers the first outcome. */
+  action_id: string;
+  source_component_id: string;
+  event: string;
+  /** The action's explicitly bound context, and nothing else. */
+  context: Record<string, unknown>;
+}
+
+/** `a2ui.action_emit`'s answer, identical on a replay. */
+export interface A2uiActionEmitOutput {
+  action_id: string;
+  at_ms: number;
+}
+
+/** `a2ui.state_get`'s input. */
+export interface A2uiStateGetInput {
+  surface_id: string;
+  owner_token?: string;
+  /** A pointer under `/state`; absent for the whole `/state`. */
+  path?: string;
+}
+
+/** `a2ui.state_get`'s answer. */
+export interface A2uiStateGetOutput {
+  surface_id: string;
+  revision: number;
+  /** The value at the path; `null` where there is none. */
+  value: unknown;
+}
+
+/** The input of an operation on one surface (`a2ui.surface_delete`). */
+export interface A2uiSurfaceInput {
+  surface_id: string;
+  owner_token?: string;
+}
+
+/** `a2ui.surface_delete`'s answer. */
+export interface A2uiSurfaceDeleteOutput {
+  surface_id: string;
+}
+
+/** The operations the webview calls, with their inputs and outputs. */
+export interface A2uiCalls {
+  "a2ui.action_emit": { input: A2uiActionEmitInput; output: A2uiActionEmitOutput };
+  "a2ui.state_get": { input: A2uiStateGetInput; output: A2uiStateGetOutput };
+  "a2ui.surface_delete": { input: A2uiSurfaceInput; output: A2uiSurfaceDeleteOutput };
+}
+
+/** What the mirror needs from the store: one call, and one stream of batches. */
+export interface A2uiTransport {
+  call<K extends keyof A2uiCalls>(
+    operation: K,
+    input: A2uiCalls[K]["input"],
+  ): Promise<A2uiCalls[K]["output"]>;
+  /**
+   * Delivers one full batch per live surface first, then every later batch; returns the
+   * unsubscribe.
+   *
+   * The signature is synchronous while the shell's `invoke` is not, so an implementation may start
+   * asynchronously: it returns the unsubscribe at once and delivers once its channel is open. It
+   * then owes three things the caller cannot see: a start that fails is reported by the
+   * implementation itself through `logFailure("a2ui.subscribe")` (nobody awaits it); an
+   * unsubscribe before the start completes closes the channel once it opens; and no batch reaches
+   * `onBatch` after the unsubscribe, however late it arrives. The mirror ignores such a batch too
+   * (`createA2uiMirror`'s `start`), and the in-memory fake's `startAsync` mode behaves this way.
+   *
+   * `onOpened` marks the opening boundary: it is called once, right after the last of the opening
+   * batches (one per surface live when the subscription opened) has reached `onBatch`, and at once
+   * when there were none. Every batch after it is a live change. Never called after the unsubscribe
+   * or when the start fails.
+   *
+   * `onFailed` is called once when the start fails (after the implementation logged it): no
+   * opening will come. Never called after the unsubscribe.
+   */
+  subscribe(
+    onBatch: (batch: A2uiBatchVm) => void,
+    onOpened?: () => void,
+    onFailed?: (error: unknown) => void,
+  ): () => void;
+}

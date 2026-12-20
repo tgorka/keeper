@@ -1,0 +1,77 @@
+[package]
+name = "keeper-daemon"
+description = "keeper's composition root as a library (KD/AD-1): the one module list, the one live runtime per data directory, and the socket's switch"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+# Role `composition-root` (KD/AD-1): it links no `tauri*`, no webview and no
+# `rmcp` (`bun run check:daemon-lean`). The shell hands it its ports (the
+# agents server, Files' opener, the notes vaults) and the A2UI store's slot.
+#
+# Every target: the runtime and the modules a phone composes too (`app`,
+# `files` with no domain bound). iOS and Android embed it with no wire and
+# no A2UI crate (KD/AD-14; `check:ios-graph`, `check:android-graph`).
+[dependencies]
+keeper-runtime = { path = "../keeper-runtime" }
+keeper-runtime-api = { path = "../keeper-runtime-api" }
+keeper-app-api = { path = "../keeper-app-api", features = ["catalogue"] }
+keeper-files = { path = "../keeper-files", features = ["module"] }
+# `link` (KD/AD-8): listed by `keeperd`'s manifest as shell-hosted, its
+# catalogue proxied (`headless::catalogue`).
+keeper-link-api = { path = "../keeper-link-api" }
+sha2 = { workspace = true }
+
+# The desktop half (`src/desktop.rs`): the modules bound to this device's
+# domains at a switch-on, the one A2UI store's module, and the socket's
+# switch, on macOS and Linux, where the shell serves `wire.sock`.
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+keeper-core = { path = "../keeper-core" }
+keeper-core-adapter = { path = "../keeper-core-adapter" }
+keeper-a2ui = { path = "../keeper-a2ui", features = ["module"] }
+keeper-accounts = { path = "../keeper-accounts", features = ["module"] }
+keeper-graph = { path = "../keeper-graph", features = ["module"] }
+keeper-jobs = { path = "../keeper-jobs", features = ["module"] }
+keeper-ports = { path = "../keeper-ports" }
+keeper-wire = { path = "../keeper-wire" }
+keeper-wire-api = { path = "../keeper-wire-api" }
+tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "rt"] }
+tracing = { workspace = true }
+# Where `wire.web`'s browser host manifests go (`settings::Manifests`,
+# story E04 S1).
+dirs = { workspace = true }
+# `keeperd`'s half (story E02 S2): the `wire` module's contract, its
+# session-state store (`wire/state.db`, KD/AD-18), and the catalogues of the
+# modules it proxies to keeper's window (KD/AD-5), so the proxies and the
+# snapshot cannot drift.
+keeper-daemon-api = { path = "../keeper-daemon-api" }
+keeper-graph-api = { path = "../keeper-graph-api" }
+keeper-files-api = { path = "../keeper-files-api", features = ["catalogue"] }
+keeper-accounts-api = { path = "../keeper-accounts-api", features = ["catalogue"] }
+keeper-jobs-api = { path = "../keeper-jobs-api", features = ["catalogue"] }
+keeper-notes-api = { path = "../keeper-notes-api", features = ["catalogue"] }
+keeper-sessions-api = { path = "../keeper-sessions-api", features = ["catalogue"] }
+keeper-a2ui-api = { path = "../keeper-a2ui-api", features = ["catalogue"] }
+futures-core = { workspace = true }
+rusqlite = { workspace = true }
+# `wire/state.db` is opened `O_NOFOLLOW`, as the data directory's lock is.
+rustix = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ulid = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+
+# A real `Hq`, built as keeper-core-adapter's tests build one, never started:
+# its modules join the list whenever the shell hands one.
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
+keeper-replica = { path = "../keeper-replica" }
+keeper-notes-api = { path = "../keeper-notes-api" }
