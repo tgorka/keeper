@@ -45,15 +45,21 @@ pub(crate) const NOT_ANSWERING: &str = "keeper's background service is not answe
 pub(crate) const WITHOUT_SERVICE: &str = "keeper is running without its background service";
 
 /// What the launcher decided.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum Launch {
-    /// The app hosts keeper's core.
-    Embed(HostState),
+    /// The app hosts keeper's core, holding the data directory's lock the
+    /// launcher decided under when it held one (handed on, never dropped
+    /// and asked for again: keeperd cannot take it in between).
+    Embed(HostState, Option<DataLock>),
     /// `keeperd` took the frame, or refused it: exit with this code.
     Exit(i32),
     /// `keeperd` holds the lock and does not answer: offer to restart it.
     NotAnswering,
 }
+
+/// How long a launcher waits while another launcher holds the lock (it is
+/// deciding: its own wait for keeperd is five seconds).
+const LAUNCHER_WAIT: Duration = Duration::from_secs(6);
 
 /// Run `f` with a stderr subscriber as this thread's default: the launcher's
 /// lines, before the app's log exists.
@@ -76,7 +82,7 @@ pub(crate) fn decide(data_dir: &Path) -> Launch {
             Ok(runtime) => runtime,
             Err(error) => {
                 tracing::warn!(%error, "the launcher's runtime did not start; keeper embeds");
-                return Launch::Embed(HostState::Embedded);
+                return Launch::Embed(HostState::Embedded, None);
             }
         };
         runtime.block_on(decide_in(data_dir))
@@ -84,21 +90,47 @@ pub(crate) fn decide(data_dir: &Path) -> Launch {
 }
 
 async fn decide_in(data_dir: &Path) -> Launch {
-    let holder = format!("keeper (the launcher), pid {}", std::process::id());
-    match DataLock::acquire(data_dir, &holder) {
-        Ok(lock) => {
-            let mode = mode_under(&lock);
-            drop(lock);
-            if mode == DaemonMode::Embedded {
-                return Launch::Embed(HostState::Embedded);
-            }
-            start_service(data_dir).await
-        }
+    let lock = match acquire_past_launchers(data_dir).await {
+        Ok(lock) => lock,
         Err(LockError::Held { holder, .. }) if held_by_daemon(&holder) => {
-            held_by_keeperd(data_dir).await
+            return held_by_keeperd(data_dir).await;
         }
-        Err(_) => Launch::Embed(HostState::Embedded),
+        Err(_) => return Launch::Embed(HostState::Embedded, None),
+    };
+    if mode_under(&lock) == DaemonMode::Embedded {
+        return Launch::Embed(HostState::Embedded, Some(lock));
     }
+    // Daemon mode: keeperd takes this lock itself; the launcher waits for it
+    // without holding it.
+    drop(lock);
+    start_service(data_dir).await
+}
+
+/// The launcher's holder line.
+fn launcher_holder() -> String {
+    format!("keeper (the launcher), pid {}", std::process::id())
+}
+
+/// Ask for the data directory's lock as the launcher; while another
+/// launcher holds it (it is deciding), ask again for up to
+/// [`LAUNCHER_WAIT`] before answering who holds it.
+async fn acquire_past_launchers(data_dir: &Path) -> Result<DataLock, LockError> {
+    let until = Instant::now() + LAUNCHER_WAIT;
+    loop {
+        match DataLock::acquire(data_dir, &launcher_holder()) {
+            Err(LockError::Held { holder, .. })
+                if held_by_launcher(&holder) && Instant::now() < until =>
+            {
+                tokio::time::sleep(RETRY).await;
+            }
+            answer => return answer,
+        }
+    }
+}
+
+/// `keeper (the launcher), pid N`: another launcher deciding.
+fn held_by_launcher(holder: &str) -> bool {
+    holder.starts_with("keeper (the launcher)")
 }
 
 /// `keeperd, pid N` is `keeperd`'s holder line; anything else is the app's
@@ -168,21 +200,19 @@ async fn start_service(data_dir: &Path) -> Launch {
         }
         tokio::time::sleep(RETRY).await;
     }
-    let holder = format!("keeper (the launcher), pid {}", std::process::id());
-    match DataLock::acquire(data_dir, &holder) {
+    match acquire_past_launchers(data_dir).await {
         Ok(lock) => {
-            drop(lock);
             tracing::warn!(
                 host = "embedded_fallback",
                 "{WITHOUT_SERVICE}: it did not answer within {} s",
                 START_WAIT.as_secs()
             );
-            Launch::Embed(HostState::EmbeddedFallback)
+            Launch::Embed(HostState::EmbeddedFallback, Some(lock))
         }
         Err(LockError::Held { holder, .. }) if held_by_daemon(&holder) => {
             held_by_keeperd(data_dir).await
         }
-        Err(_) => Launch::Embed(HostState::Embedded),
+        Err(_) => Launch::Embed(HostState::Embedded, None),
     }
 }
 
@@ -253,16 +283,20 @@ mod tests {
         assert!(!held_by_daemon(""));
     }
 
-    /// E02-REQ-19 (no daemon mode): a free lock with `daemon.mode` absent
-    /// embeds at once, and the lock is free again after.
+    /// E02-REQ-19 (no daemon mode), security review HIGH 2: a free lock
+    /// with `daemon.mode` absent embeds at once, and the launcher keeps the
+    /// lock it decided under for the app: no other process gets it in
+    /// between.
     #[tokio::test]
-    async fn embedded_mode_embeds() {
+    async fn embedded_mode_embeds_holding_the_lock() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(
-            decide_in(dir.path()).await,
-            Launch::Embed(HostState::Embedded)
-        );
-        DataLock::acquire(dir.path(), "after").expect("released");
+        let Launch::Embed(HostState::Embedded, Some(lock)) = decide_in(dir.path()).await else {
+            panic!("an embed holding the lock");
+        };
+        let refused = DataLock::acquire(dir.path(), "keeperd, pid 9").unwrap_err();
+        assert!(matches!(refused, LockError::Held { .. }), "{refused}");
+        drop(lock);
+        DataLock::acquire(dir.path(), "after").expect("released with the app");
     }
 
     /// E02-REQ-27: `keeperd` holds the lock and nothing answers on the
@@ -271,17 +305,40 @@ mod tests {
     async fn a_silent_daemon_is_never_embedded_beside() {
         let dir = tempfile::tempdir().unwrap();
         let _held = DataLock::acquire(dir.path(), "keeperd, pid 7").unwrap();
-        assert_eq!(decide_in(dir.path()).await, Launch::NotAnswering);
+        assert!(matches!(decide_in(dir.path()).await, Launch::NotAnswering));
     }
 
-    /// The app holding the lock: the app's own path.
+    /// The app holding the lock: the app's own path, at once.
     #[tokio::test]
     async fn the_apps_lock_is_the_apps_path() {
         let dir = tempfile::tempdir().unwrap();
         let _held = DataLock::acquire(dir.path(), "keeper (the app), pid 7").unwrap();
-        assert_eq!(
+        let asked = Instant::now();
+        assert!(matches!(
             decide_in(dir.path()).await,
-            Launch::Embed(HostState::Embedded)
+            Launch::Embed(HostState::Embedded, None)
+        ));
+        assert!(asked.elapsed() < Duration::from_secs(2));
+    }
+
+    /// Security review HIGH 2, the double launch: a second launcher meeting
+    /// a first one still deciding waits for it instead of embedding beside
+    /// it, then decides with the lock itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_launch_waits_for_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = DataLock::acquire(dir.path(), "keeper (the launcher), pid 7").unwrap();
+        let released = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(800));
+            drop(first);
+        });
+        let asked = Instant::now();
+        let decided = decide_in(dir.path()).await;
+        released.join().unwrap();
+        assert!(asked.elapsed() >= Duration::from_millis(700));
+        assert!(
+            matches!(decided, Launch::Embed(HostState::Embedded, Some(_))),
+            "{decided:?}"
         );
     }
 }

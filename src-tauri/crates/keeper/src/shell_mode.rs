@@ -87,29 +87,50 @@ pub(crate) fn is_shell() -> bool {
 const SHELL_LOCK_WAIT: Duration = Duration::from_secs(5);
 
 /// The embedded app's hosting (`embedded` or `embedded_fallback`), set once
-/// before the core starts, holding `shell.lock` for the process's life
-/// (INV-1): a window keeperd started, still closing after keeperd died,
-/// keeps `keeper.db` open until it releases it. Waits up to five seconds for
-/// such a window; `Err` (exit 3) when it still holds it. A second app (its
-/// holder line says so) goes on to the app's own path (the single-instance
-/// plugin or the data lock answers it), and a lock that cannot be asked for
-/// at all leaves the app to its data lock's own answer.
-pub(crate) fn embed(data_dir: &Path, host: HostState) -> Result<(), String> {
+/// before the core starts.
+pub(crate) fn embed(host: HostState) {
     let _ = HOSTING.set(Hosting::Embedded(host));
+}
+
+/// The embedded app holds `shell.lock` for the process's life (INV-1), once
+/// it holds `keeper.lock` (security review HIGH 2): a window keeperd
+/// started, still closing after keeperd died, keeps `keeper.db` open until
+/// it releases it. Waits up to five seconds for such a window; `Err` (exit
+/// 3) when it still holds it. See [`shell_lock_for_app`].
+pub(crate) fn hold_shell_lock(data_dir: &Path) -> Result<(), String> {
+    if SHELL_LOCK.get().is_some() {
+        return Ok(());
+    }
     let holder = format!("keeper (the app), pid {}", std::process::id());
-    let until = std::time::Instant::now() + SHELL_LOCK_WAIT;
+    if let Some(lock) = shell_lock_for_app(data_dir, &holder, SHELL_LOCK_WAIT)? {
+        let _ = SHELL_LOCK.set(lock);
+    }
+    Ok(())
+}
+
+/// `shell.lock` for the embedded app: `Ok(Some)` held; `Ok(None)` another
+/// app holds it (a second app goes on the app's own path, which the
+/// single-instance plugin or the data lock answers), or the lock cannot be
+/// asked for on this file system (logged, as the data lock's own policy);
+/// `Err` a window still holding it after `wait`, or anything else
+/// (security review MED 3: never skipped in silence). A data directory that
+/// does not exist yet (a fresh install) is made, private, once, and asked
+/// again.
+pub(crate) fn shell_lock_for_app(
+    data_dir: &Path,
+    holder: &str,
+    wait: Duration,
+) -> Result<Option<DataLock>, String> {
+    use keeper_wire_api::LockError;
+    let until = std::time::Instant::now() + wait;
+    let mut made = false;
     loop {
-        match DataLock::acquire_shell(data_dir, &holder) {
-            Ok(lock) => {
-                let _ = SHELL_LOCK.set(lock);
-                return Ok(());
+        match DataLock::acquire_shell(data_dir, holder) {
+            Ok(lock) => return Ok(Some(lock)),
+            Err(LockError::Held { holder, .. }) if holder.starts_with("keeper (the app)") => {
+                return Ok(None);
             }
-            Err(keeper_wire_api::LockError::Held { holder, .. })
-                if holder.starts_with("keeper (the app)") =>
-            {
-                return Ok(());
-            }
-            Err(error @ keeper_wire_api::LockError::Held { .. }) => {
+            Err(error @ LockError::Held { .. }) => {
                 if std::time::Instant::now() >= until {
                     return Err(format!(
                         "keeper's window is still closing and holds this data directory: {error}"
@@ -117,7 +138,20 @@ pub(crate) fn embed(data_dir: &Path, host: HostState) -> Result<(), String> {
                 }
                 std::thread::sleep(keeper_wire_api::lock::RETRY_EVERY);
             }
-            Err(_) => return Ok(()),
+            Err(error @ LockError::Unsupported { .. }) => {
+                tracing::warn!(%error, "shell.lock cannot be asked for here; the data lock's policy holds");
+                return Ok(None);
+            }
+            Err(error) if !made && !data_dir.exists() => {
+                made = true;
+                tracing::info!(%error, "the data directory does not exist yet; it is made private");
+                if let Some(done) = crate::wire::prepare_data_dir_at(data_dir) {
+                    return Err(format!("keeper's data directory: {done}"));
+                }
+            }
+            Err(error) => {
+                return Err(format!("keeper cannot hold its window's lock: {error}"));
+            }
         }
     }
 }
@@ -134,15 +168,21 @@ pub(crate) enum EnterError {
 /// Become `keeperd`'s window: take `shell.lock` before anything opens the
 /// data directory, and keep the pair end for the attach.
 pub(crate) fn enter(data_dir: &Path, pair: OwnedFd) -> Result<(), EnterError> {
-    let holder = format!("keeper (the shell), pid {}", std::process::id());
-    let lock = DataLock::acquire_shell(data_dir, &holder).map_err(|error| match error {
-        keeper_wire_api::LockError::Held { .. } => EnterError::Held(error.to_string()),
-        other => EnterError::Other(other.to_string()),
-    })?;
+    let lock = shell_lock_for_window(data_dir)?;
     let _ = SHELL_LOCK.set(lock);
     *PAIR.lock().unwrap_or_else(PoisonError::into_inner) = Some(pair);
     let _ = HOSTING.set(Hosting::Shell);
     Ok(())
+}
+
+/// `shell.lock` for keeperd's window: held, or why not (another window
+/// holds it: exit 3).
+pub(crate) fn shell_lock_for_window(data_dir: &Path) -> Result<DataLock, EnterError> {
+    let holder = format!("keeper (the shell), pid {}", std::process::id());
+    DataLock::acquire_shell(data_dir, &holder).map_err(|error| match error {
+        keeper_wire_api::LockError::Held { .. } => EnterError::Held(error.to_string()),
+        other => EnterError::Other(other.to_string()),
+    })
 }
 
 /// The channel to `keeperd`, once attached.
@@ -465,4 +505,110 @@ fn databases() -> Vec<String> {
     crate::hq_ipc::service()
         .map(|hq| hq.sources().into_iter().map(|s| s.database).collect())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    //! The locks the two hosts of keeper's window take (security review
+    //! HIGH 2, MED 3, MED 6), so the `EMBEDDED_ONLY` allowances do not rest
+    //! on the opt-in end-to-end run alone.
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::{Duration, Instant};
+
+    use keeper_wire_api::DataLock;
+
+    use super::{shell_lock_for_app, shell_lock_for_window, EnterError};
+
+    fn private() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    /// A fresh install: the data directory does not exist; it is made
+    /// private, and `shell.lock` is held, never skipped.
+    #[test]
+    fn a_fresh_install_makes_the_directory_and_holds_the_lock() {
+        let parent = private();
+        let data = parent.path().join("dev.tgorka.keeper");
+        let lock = shell_lock_for_app(&data, "keeper (the app), pid 1", Duration::ZERO)
+            .expect("held")
+            .expect("a lock");
+        let mode = std::fs::metadata(&data).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let refused = DataLock::acquire_shell(&data, "another").unwrap_err();
+        assert!(refused.to_string().contains("keeper (the app), pid 1"));
+        drop(lock);
+    }
+
+    /// A window of keeperd's still holding `shell.lock`: the app waits, then
+    /// refuses (exit 3); released within the wait, the app holds it.
+    #[test]
+    fn a_closing_window_is_waited_for_then_refused() {
+        let dir = private();
+        let window = DataLock::acquire_shell(dir.path(), "keeper (the shell), pid 2").unwrap();
+        let asked = Instant::now();
+        let refused = shell_lock_for_app(
+            dir.path(),
+            "keeper (the app), pid 1",
+            Duration::from_millis(400),
+        )
+        .unwrap_err();
+        assert!(asked.elapsed() >= Duration::from_millis(400));
+        assert!(refused.contains("still closing"), "{refused}");
+        let released = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(window);
+        });
+        let held = shell_lock_for_app(
+            dir.path(),
+            "keeper (the app), pid 1",
+            Duration::from_secs(3),
+        )
+        .expect("held once released");
+        released.join().unwrap();
+        assert!(held.is_some());
+    }
+
+    /// A second app meets the first's `shell.lock` and goes on the app's own
+    /// path at once.
+    #[test]
+    fn a_second_app_goes_on_the_apps_path() {
+        let dir = private();
+        let _first = DataLock::acquire_shell(dir.path(), "keeper (the app), pid 2").unwrap();
+        let asked = Instant::now();
+        assert!(shell_lock_for_app(
+            dir.path(),
+            "keeper (the app), pid 3",
+            Duration::from_secs(5)
+        )
+        .expect("the app's path")
+        .is_none());
+        assert!(asked.elapsed() < Duration::from_secs(1));
+    }
+
+    /// An unsafe data directory fails closed with a sentence.
+    #[test]
+    fn an_unsafe_directory_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(shell_lock_for_app(dir.path(), "keeper (the app), pid 1", Duration::ZERO).is_err());
+    }
+
+    /// keeperd's window holds `shell.lock`, never `keeper.lock`; a second
+    /// window is refused (exit 3) and so is an app embedding beside it.
+    #[test]
+    fn the_window_holds_shell_lock_only() {
+        let dir = private();
+        let window = shell_lock_for_window(dir.path()).expect("the window's lock");
+        let data = DataLock::acquire(dir.path(), "keeperd, pid 9").expect("keeper.lock is free");
+        assert!(matches!(
+            shell_lock_for_window(dir.path()),
+            Err(EnterError::Held(_))
+        ));
+        assert!(shell_lock_for_app(dir.path(), "keeper (the app), pid 1", Duration::ZERO).is_err());
+        drop((window, data));
+    }
 }

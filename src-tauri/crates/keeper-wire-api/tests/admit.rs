@@ -121,3 +121,20 @@ fn the_shell_lock_is_held_apart_from_the_data_lock() {
     let again = DataLock::acquire_shell(data, "keeper (the shell), pid 10");
     assert!(again.is_ok(), "{again:?}");
 }
+
+/// Story E02 S3 (security review HIGH 2): a lock handed on keeps being held
+/// while its holder line changes to the one who holds it now.
+#[test]
+fn a_lock_handed_on_is_renamed_and_still_held() {
+    let tmp = tempdir().unwrap();
+    let data = tmp.path();
+    fs::set_permissions(data, fs::Permissions::from_mode(0o700)).unwrap();
+    let lock = DataLock::acquire(data, "keeper (the launcher), pid 1").unwrap();
+    lock.set_holder("keeper (the app), pid 1").unwrap();
+    let refused = DataLock::acquire(data, "another").unwrap_err();
+    assert!(
+        refused.to_string().contains("keeper (the app), pid 1"),
+        "{refused}"
+    );
+    assert!(!refused.to_string().contains("launcher"), "{refused}");
+}

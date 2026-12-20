@@ -124,18 +124,17 @@ static HELD: OnceLock<String> = OnceLock::new();
 pub(crate) const LOCK_PENDING: &str =
     "lock_pending: keeper is still asking for this data directory's lock";
 
-/// Linux: what [`prepare_data_dir`] did, logged once logging is up.
-#[cfg(target_os = "linux")]
+/// What [`prepare_data_dir`] did, logged once logging is up.
 static PREPARED: OnceLock<String> = OnceLock::new();
 
-/// Linux, first thing in `run()`, before anything creates or opens the data
-/// directory: create it `0700` when it is missing, and take the group and
-/// other write bits off one of this user's that has them (an earlier build
-/// created it under the process's umask, `0775` under `0002`). The lock and
-/// the socket refuse a data directory others may write (`data_dir_unsafe`),
-/// which would keep the socket and the A2UI store off for good. macOS's
-/// `take_lock` creates it the same way through `admit`, in `run()`.
-#[cfg(target_os = "linux")]
+/// First thing in `run()`, before anything creates or opens the data
+/// directory (Linux, and macOS since story E02 S3, where a fresh install's
+/// directory must exist before the launcher asks for its locks): create it
+/// `0700` when it is missing, and take the group and other write bits off
+/// one of this user's that has them (an earlier build created it under the
+/// process's umask, `0775` under `0002`). The lock and the socket refuse a
+/// data directory others may write (`data_dir_unsafe`), which would keep the
+/// socket and the A2UI store off for good.
 pub(crate) fn prepare_data_dir() {
     let Ok(data_dir) = crate::ipc::DesktopPlatform.data_dir() else {
         return;
@@ -146,8 +145,7 @@ pub(crate) fn prepare_data_dir() {
 }
 
 /// [`prepare_data_dir`] on `data_dir`: what it changed, if anything.
-#[cfg(target_os = "linux")]
-fn prepare_data_dir_at(data_dir: &Path) -> Option<String> {
+pub(crate) fn prepare_data_dir_at(data_dir: &Path) -> Option<String> {
     use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 
     if !data_dir.exists() {
@@ -190,7 +188,12 @@ fn prepare_data_dir_at(data_dir: &Path) -> Option<String> {
 /// ([`LOCK`]), or it cannot be asked for here ([`UNSUPPORTED`]), so a broken
 /// lock file never keeps a person out of keeper.
 fn take_lock_at(data_dir: &Path, wait: Duration) -> Option<String> {
-    let holder = format!("keeper (the app), pid {}", std::process::id());
+    // The launcher handed the app the lock it decided under (story E02 S3,
+    // security review HIGH 2): it is this process's already.
+    if LOCK.get().is_some() {
+        return None;
+    }
+    let holder = app_holder();
     match keeper_wire_api::admit(data_dir, &holder, wait) {
         Admission::Held(lock) => {
             let _ = LOCK.set(Arc::new(lock));
@@ -202,6 +205,23 @@ fn take_lock_at(data_dir: &Path, wait: Duration) -> Option<String> {
         }
         Admission::Refused(sentence) => Some(sentence),
     }
+}
+
+/// The app's holder line.
+fn app_holder() -> String {
+    format!("keeper (the app), pid {}", std::process::id())
+}
+
+/// Keep `lock`, the data directory's lock the launcher decided under, as
+/// this app's for the whole run (story E02 S3, security review HIGH 2): it
+/// is never dropped and asked for again, so `keeperd` cannot take it in
+/// between. Its holder line names the app from now on.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn hand_lock(lock: DataLock) {
+    if let Err(error) = lock.set_holder(&app_holder()) {
+        tracing::debug!(%error, "the lock's holder line was not rewritten");
+    }
+    let _ = LOCK.set(Arc::new(lock));
 }
 
 /// Take the data directory's lock before anything opens the data or builds a
@@ -219,7 +239,6 @@ pub(crate) fn take_lock() -> Option<String> {
 
 /// Log what the lock answered, after `debug_log::init`.
 pub(crate) fn announce() {
-    #[cfg(target_os = "linux")]
     if let Some(done) = PREPARED.get() {
         tracing::warn!("{done}");
     }

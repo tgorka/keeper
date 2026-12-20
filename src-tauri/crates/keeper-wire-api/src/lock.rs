@@ -151,6 +151,17 @@ impl DataLock {
         })
     }
 
+    /// Write `holder` as this lock's holder line, keeping the lock: a
+    /// launcher that hands the lock it decided under to the app it becomes
+    /// names the app from then on (the line is read only to choose a
+    /// sentence).
+    pub fn set_holder(&self, holder: &str) -> io::Result<()> {
+        let mut file = &self.file;
+        file.set_len(0)?;
+        file.rewind()?;
+        writeln!(file, "{holder}")
+    }
+
     /// The directory this lock is for.
     #[must_use]
     pub fn data_dir(&self) -> &Path {

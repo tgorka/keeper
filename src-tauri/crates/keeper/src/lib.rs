@@ -384,11 +384,24 @@ fn hosting(mode: Mode) -> Hosted {
             }
         },
         Mode::Launch => match launch::decide(&data_dir) {
-            launch::Launch::Embed(host) => {
-                // INV-1: never beside a window of keeperd's still closing.
-                if let Err(sentence) = shell_mode::embed(&data_dir, host) {
-                    launch::say(|| tracing::error!("{sentence}"));
-                    return Hosted::Exit(3);
+            launch::Launch::Embed(host, lock) => {
+                shell_mode::embed(host);
+                // Security review HIGH 2: the lock the launcher decided
+                // under is the app's from here, never dropped and asked for
+                // again. `shell.lock` comes only after `keeper.lock`: now,
+                // when the launcher held it; on macOS after `take_lock`
+                // otherwise (`run_with`); on Linux now, on the app's own
+                // path (its data lock is asked for in `setup`).
+                let held = lock.is_some();
+                if let Some(lock) = lock {
+                    wire::hand_lock(lock);
+                }
+                if held || cfg!(target_os = "linux") {
+                    // INV-1: never beside a window of keeperd's still closing.
+                    if let Err(sentence) = shell_mode::hold_shell_lock(&data_dir) {
+                        launch::say(|| tracing::error!("{sentence}"));
+                        return Hosted::Exit(3);
+                    }
                 }
                 Hosted::Build
             }
@@ -413,7 +426,10 @@ pub fn run_with(mode: Mode) {
     // Linux asks for the lock later, in `setup` (`wire::start`), but its data
     // directory is made private here, before anything creates it under the
     // process's umask: the lock refuses one others may write (E02.2).
-    #[cfg(target_os = "linux")]
+    // macOS too since story E02 S3 (security review MED 3): a fresh
+    // install's directory exists, private, before the launcher asks for its
+    // locks.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     wire::prepare_data_dir();
     // Daemon mode (story E02 S3): keeperd's window, or a launch keeperd
     // answers, never takes `keeper.lock`.
@@ -430,9 +446,17 @@ pub fn run_with(mode: Mode) {
     let Mode::Launch = mode;
     #[cfg(target_os = "macos")]
     if !shell_mode::is_shell() {
+        // Already this process's when the launcher handed it on.
         if let Some(sentence) = wire::take_lock() {
             wire::run_refused(context, sentence);
             return;
+        }
+        // `shell.lock` after `keeper.lock` (security review HIGH 2).
+        if let Ok(data_dir) = keeper_core::platform::Platform::data_dir(&ipc::DesktopPlatform) {
+            if let Err(sentence) = shell_mode::hold_shell_lock(&data_dir) {
+                launch::say(|| tracing::error!("{sentence}"));
+                std::process::exit(3);
+            }
         }
     }
     // The app's runtime, on every target that has a webview (story 124.1):
