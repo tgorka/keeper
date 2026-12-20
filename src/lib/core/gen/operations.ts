@@ -4,7 +4,7 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "a4553f34685f1b29136db659f049b8cda175f344df702d2ab4eaa8289c3afb21";
+export const CATALOGUE_DIGEST = "af7ffc5fd2f20c21c6676a8dfb3e7de0c9f3930f9a6f760e185e0f064009b6da";
 
 export type { A2uiBatchVm };
 
@@ -1820,7 +1820,7 @@ export type LedgerEntry = {
   digest: string;
   domain: string;
   /**
-   * The door the caller declared (`cli` or `mcp`); verified by nothing.
+   * The door the caller declared (`cli`, `mcp` or `web`); verified by nothing.
    */
   door: string;
   expires_at_ms?: number | null;
