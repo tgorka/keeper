@@ -86,6 +86,16 @@ export const DEFAULT_OPTIONS: A2uiChunkOptions = {
 /** A module of the renderer's packages. */
 export const A2UI_MODULE = /node_modules\/(@a2ui\/|lit\/|lit-html\/|lit-element\/|@lit\/|zod\/)/;
 
+/**
+ * A module of the `keeper:graph/v1` catalog (RJ/AD-6, E03-REQ-14): its APIs and its React
+ * implementations, which belong to the renderer's lazy chunk like the packages they import.
+ */
+export const GRAPH_CATALOG_MODULE =
+  /src\/components\/a2ui\/(graph-catalog|graph-catalog-api)\.tsx?$/;
+
+/** What no initial chunk may hold statically: the renderer's packages and the graph catalog. */
+export const INITIAL_FORBIDDEN = new RegExp(`${A2UI_MODULE.source}|${GRAPH_CATALOG_MODULE.source}`);
+
 const kb = (bytes: number) => (bytes / 1024).toFixed(1);
 
 /** The entry that must reach the lazy wrapper statically, and the wrapper. */
@@ -132,7 +142,7 @@ export function analyseA2uiChunks(
       missing.push(entry);
       continue;
     }
-    const found = staticMatches(chunk, byFile, graph, A2UI_MODULE);
+    const found = staticMatches(chunk, byFile, graph, INITIAL_FORBIDDEN);
     for (const [id, fileName] of found) {
       violations.push(`${entry} › ${fileName} › ${id}`);
     }
@@ -204,7 +214,7 @@ async function main(): Promise<number> {
   const report = analyseA2uiChunks(chunks, { ...DEFAULT_OPTIONS, entries }, graph);
   for (const [entry, count] of Object.entries(report.perEntry)) {
     console.log(
-      `${entry}: ${count === 0 ? "free of" : `${count} module(s) of`} @a2ui/, lit, lit-html, lit-element, @lit/, zod`,
+      `${entry}: ${count === 0 ? "free of" : `${count} module(s) of`} @a2ui/, lit, lit-html, lit-element, @lit/, zod, the graph catalog`,
     );
   }
   for (const violation of report.violations) {

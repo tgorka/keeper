@@ -338,7 +338,7 @@ describe("check:journey-chunks' art budgets (OKR-6, E02-REQ-08)", () => {
     expect(report.avif).toBeLessThanOrEqual(BUDGETS.sceneAvif.good);
     expect(report.webp).toBeLessThanOrEqual(BUDGETS.sceneWebp.passable);
     expect(report.derived).toBeLessThanOrEqual(BUDGETS.derived.passable);
-    expect(report.lines[0]).toMatch(/^first scene AVIF \(bend 1672 \+ 13 cut-outs\): .* \(Good\)$/);
+    expect(report.lines[0]).toMatch(/^first scene AVIF \(bend 1672 \+ 15 cut-outs\): .* \(Good\)$/);
   });
 
   it("fails over a Passable line", () => {

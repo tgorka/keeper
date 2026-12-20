@@ -47,8 +47,10 @@ interface Module {
   exports: Map<string, string>;
   /** Modules re-exported whole (`export * from`). */
   stars: string[];
-  /** Client functions bound from a dynamic import (`const { f } = await import(client)`). */
+  /** Functions bound from a dynamic import (`const { f } = await import(…)`). */
   bound: { from: string; name: string }[];
+  /** Local modules imported dynamically as a whole (`const m = await import(…)`). */
+  wholeDynamic: string[];
   /** Ways this module reaches the client or Tauri's core that the walk cannot follow. */
   blind: string[];
 }
@@ -95,6 +97,7 @@ function load(file: string): Module {
     exports: new Map(),
     stars: [],
     bound: [],
+    wholeDynamic: [],
     blind: [],
   };
   /** Whether `from` is the IPC client or Tauri's core: a module the walk reads call by call. */
@@ -140,6 +143,7 @@ function load(file: string): Module {
           // `export * as ns from`: followed as a whole module when local; the client or Tauri's
           // core behind a namespace the walk does not track is a blind spot.
           if (opaque(from)) module.blind.push(where(statement));
+          else if (isLocal(from)) module.wholeDynamic.push(from);
         } else if (ts.isNamedExports(clause)) {
           for (const element of clause.elements) {
             if (element.isTypeOnly) continue;
@@ -182,22 +186,23 @@ function load(file: string): Module {
       } else {
         const from = resolveSpecifier(file, first.text);
         if (isLocal(from) && from !== CLIENT) module.edges.push(from);
-        if (opaque(from)) bindDynamic(node, from);
+        if (opaque(from) || isLocal(from)) bindDynamic(node, from);
       }
     }
     ts.forEachChild(node, dynamic);
   };
   /**
-   * A dynamic import of the client or Tauri's core: followed only as `const { a, b } = await
-   * import(…)` of the client, whose names count as called; any other shape — and any binding of
-   * Tauri's own `invoke` — is a blind spot, reported.
+   * A dynamic import, bound: `const { a, b } = await import(…)` of a local module (the client
+   * included) binds its names, followed as called; Tauri's core so bound, or the client or core
+   * imported any other way, is a blind spot, reported; any other local module imported whole is
+   * read for every function it exports, re-exports included.
    */
   const bindDynamic = (call: ts.CallExpression, from: string): void => {
     const awaited = call.parent;
     const declaration =
       awaited !== undefined && ts.isAwaitExpression(awaited) ? awaited.parent : null;
     if (
-      from === CLIENT &&
+      from !== TAURI_CORE &&
       declaration !== null &&
       ts.isVariableDeclaration(declaration) &&
       ts.isObjectBindingPattern(declaration.name)
@@ -212,7 +217,8 @@ function load(file: string): Module {
       }
       return;
     }
-    module.blind.push(where(call));
+    if (opaque(from)) module.blind.push(where(call));
+    else module.wholeDynamic.push(from);
   };
   dynamic(source);
   cache.set(file, module);
@@ -277,6 +283,29 @@ function exportedFn(
   if (imported.from === TAURI_CORE) return imported.name === "invoke" ? { kind: "tauri" } : null;
   if (!isLocal(imported.from)) return null;
   return exportedFn(imported.from, imported.name, seen);
+}
+
+/**
+ * Every function module `file` exports, its `export * from` re-exports included: what a page
+ * holding the module whole (a namespace passed on, a whole dynamic import) can call.
+ */
+function allExported(
+  file: string,
+  seen = new Set<string>(),
+): ({ kind: "tauri" } | { kind: "fn"; key: FnKey })[] {
+  if (seen.has(file)) return [];
+  seen.add(file);
+  const module = load(file);
+  const out: ({ kind: "tauri" } | { kind: "fn"; key: FnKey })[] = [];
+  for (const name of module.exports.keys()) {
+    const fn = exportedFn(file, name);
+    if (fn !== null) out.push(fn);
+  }
+  for (const star of module.stars) {
+    if (star === TAURI_CORE) out.push({ kind: "tauri" });
+    else if (isLocal(star)) out.push(...allExported(star, seen));
+  }
+  return out;
 }
 
 /** The string literals an expression names: a literal, or a conditional of two. */
@@ -366,9 +395,14 @@ function scan(module: Module, scope: ts.Node, firstParam: string | null): FnFact
           const line = module.source.getLineAndCharacterOfPosition(node.getStart()).line + 1;
           out.unresolved.push(`${relative(ROOT, module.file)}:${line}`);
         } else if (ns !== undefined && isLocal(ns)) {
-          for (const name of load(ns).exports.keys()) {
-            const fn = exportedFn(ns, name);
-            if (fn?.kind === "fn") out.calls.add(fn.key);
+          // A module handed on whole: every function it exports may be called; a dispatcher among
+          // them (Tauri's `invoke`, the client's `invoke`) cannot be followed to a command.
+          for (const fn of allExported(ns)) {
+            if (fn.kind === "fn" && !dispatchers.has(fn.key)) out.calls.add(fn.key);
+            else {
+              const line = module.source.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+              out.unresolved.push(`${relative(ROOT, module.file)}:${line}`);
+            }
           }
         }
       }
@@ -505,10 +539,19 @@ export function windowCommands(entry: string): WindowCommands {
     for (const where of top.unresolved) unresolved.add(where);
     for (const where of module.blind) unresolved.add(where);
     queue.push(...top.calls);
+    const here = relative(ROOT, module.file);
     for (const { from, name } of module.bound) {
       const fn = exportedFn(from, name);
-      if (fn?.kind === "fn") queue.push(fn.key);
-      else unresolved.add(`${relative(ROOT, module.file)}: ${name}`);
+      // A wrapper is followed; a dispatcher bound by name (`const { invoke } = await import(…)`)
+      // cannot be followed to a command, and a client name that is no function is unknown.
+      if (fn?.kind === "fn" && !dispatchers.has(fn.key)) queue.push(fn.key);
+      else if (fn !== null || from === CLIENT) unresolved.add(`${here}: ${name}`);
+    }
+    for (const from of module.wholeDynamic) {
+      for (const fn of allExported(from)) {
+        if (fn.kind === "fn" && !dispatchers.has(fn.key)) queue.push(fn.key);
+        else unresolved.add(`${here}: ${relative(ROOT, from)} imported whole`);
+      }
     }
   }
   while (queue.length > 0) {

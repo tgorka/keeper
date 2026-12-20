@@ -6,7 +6,7 @@ import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "f1abb6272c5f0660821898332b6d9aa46d3f5b55d9e177f290ca2b1dbcba5745";
+export const CATALOGUE_DIGEST = "44e374e44d62193cc763b81b145c385e9d2993f73a670ee40914326a6c8a2ead";
 
 export type { A2uiBatchVm };
 export type { LinkResolveInput };
@@ -3222,12 +3222,12 @@ export type SurfaceInput = {
  */
 export type SurfaceUpsertInput = {
   /**
-   * `keeper:a2ui/v1`.
+   * `keeper:a2ui/v1` or `keeper:graph/v1`.
    */
   catalog_id: string;
   /**
    * A2UI v1.0 component objects (`{"id", "component", …}`), one of them
-   * `root`; components of `keeper:a2ui/v1` only.
+   * `root`; components of the named catalog only.
    */
   components: Array<Record<string, unknown>>;
   /**
@@ -3238,6 +3238,12 @@ export type SurfaceUpsertInput = {
    * Always `false` or absent: `true` is refused (A2UI/AD-5).
    */
   send_data_model?: boolean | null;
+  /**
+   * The slot the surface asks for, `<host module>/<place>/v<n>`, one a
+   * module of this composition declares (`a2ui_slot` otherwise). Absent:
+   * the surface opens in the Panel Strip (RJ/AD-7).
+   */
+  slot?: string | null;
   /**
    * The initial `/state`: an object, its keys the data model's under
    * `/state`.

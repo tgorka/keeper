@@ -512,7 +512,9 @@ export type KeyAction =
   | { type: "deselect" }
   | { type: "unfold" }
   | { type: "inspector" }
-  | { type: "new-window" };
+  | { type: "new-window" }
+  | { type: "light" }
+  | { type: "motion" };
 
 /** Whether a key event's target is a field the person types in: the map ignores it there. */
 export function isTyping(target: EventTarget | null): boolean {
@@ -524,9 +526,9 @@ export function isTyping(target: EventTarget | null): boolean {
 
 /**
  * E02-REQ-20: ← parent, → first child, ↑/↓ within a bank or a stone's rows, Enter open, Esc
- * deselect (the view closes an open panel first), U unfold (Chart only), I the inspector;
- * E02-REQ-32: `Ctrl Enter` (`⌘ Enter`) opens a new window. Every other modified key is the shell's,
- * never the map's — except {@link isSearchChord}.
+ * deselect (the view closes an open panel first), U unfold (Chart only), I the inspector, L the
+ * light and M motion (E02-REQ-36, E02-REQ-43); E02-REQ-32: `Ctrl Enter` (`⌘ Enter`) opens a new
+ * window. Every other modified key is the shell's, never the map's — except {@link isSearchChord}.
  */
 export function keyAction(
   key: string,
@@ -556,6 +558,12 @@ export function keyAction(
     case "i":
     case "I":
       return { type: "inspector" };
+    case "l":
+    case "L":
+      return { type: "light" };
+    case "m":
+    case "M":
+      return { type: "motion" };
     default:
       return null;
   }

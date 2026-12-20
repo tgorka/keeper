@@ -96,9 +96,10 @@ pub fn catalogue(module: &str) -> Option<&'static [OperationSpec]> {
     })
 }
 
-/// A shell-hosted module's contributions to the interface, as its own
-/// module declares them: `files` declares the slot `app` fills; the other
-/// modules add nothing.
+/// A proxied module's contributions to the interface, as its own module
+/// declares them: `files` declares the slot `app` fills, `graph` its views
+/// and the journey's agent slots (`keeper_graph_api::AGENT_SLOTS`, story
+/// J3.1); the other modules add nothing.
 fn contributions(module: &str) -> &'static Contributions {
     match module {
         "files" => {

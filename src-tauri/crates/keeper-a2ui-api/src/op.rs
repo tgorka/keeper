@@ -25,10 +25,10 @@ pub struct SurfaceUpsertInput {
     /// What keeper's panel calls the surface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// `keeper:a2ui/v1`.
+    /// `keeper:a2ui/v1` or `keeper:graph/v1`.
     pub catalog_id: String,
     /// A2UI v1.0 component objects (`{"id", "component", …}`), one of them
-    /// `root`; components of `keeper:a2ui/v1` only.
+    /// `root`; components of the named catalog only.
     pub components: Vec<Map<String, Value>>,
     /// The initial `/state`: an object, its keys the data model's under
     /// `/state`.
@@ -37,6 +37,11 @@ pub struct SurfaceUpsertInput {
     /// Always `false` or absent: `true` is refused (A2UI/AD-5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_data_model: Option<bool>,
+    /// The slot the surface asks for, `<host module>/<place>/v<n>`, one a
+    /// module of this composition declares (`a2ui_slot` otherwise). Absent:
+    /// the surface opens in the Panel Strip (RJ/AD-7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
 }
 
 /// `a2ui.surface_upsert`'s answer.

@@ -1085,6 +1085,19 @@ describe("the leaf viewer and the map it leaves (E02-REQ-33, E02-REQ-34)", () =>
     expect(stoneOf(RIVER_IDS.y2026)?.dataset.place).toBe("river");
     await waitFor(() => expect(document.activeElement).toBe(after[1]));
 
+    // While a leaf is open, L and M are the viewer's: neither the light nor Motion behind it moves.
+    fireEvent.click(screen.getByRole("button", { name: "Open" }));
+    const reading = await screen.findByRole("dialog", { name: "Winter light" });
+    const river = screen.getByRole("region", { name: "River" });
+    const lightBefore = river.dataset.light;
+    const motionBefore = river.dataset.motion;
+    fireEvent.keyDown(reading, { key: "l" });
+    fireEvent.keyDown(reading, { key: "M" });
+    expect(river.dataset.light).toBe(lightBefore);
+    expect(river.dataset.motion).toBe(motionBefore);
+    fireEvent.keyDown(reading, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
     // Back to river does the same.
     fireEvent.click(screen.getByRole("button", { name: "Open" }));
     fireEvent.click(await screen.findByRole("button", { name: /Back to river/ }));

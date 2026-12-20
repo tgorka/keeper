@@ -10,7 +10,8 @@
  *   an open store), so no build calls a command it lacks.
  * - {@link watchA2uiOpenings}: the opener. A surface an agent creates, or whose definition changes,
  *   is shown in an `a2ui` panel without moving focus; a `/state` change never opens anything, and
- *   closing a panel only hides its surface (REQ-05, REQ-08).
+ *   closing a panel only hides its surface (REQ-05, REQ-08). A surface that asks for a slot a view
+ *   of keeper's hosts (the journey's agent slots, RJ/AD-7) is drawn there and opens no panel.
  * - {@link dismissA2uiSurface}: the person's Dismiss, a dismissal through `a2ui.surface_delete`
  *   (REQ-07); only it deletes a surface.
  *
@@ -28,6 +29,7 @@ import {
   createA2uiMirror,
   logA2uiPaint,
 } from "@/lib/stores/a2ui-mirror";
+import { isHostedSlot } from "@/lib/stores/a2ui-slots";
 import { A2UI_PANEL_KIND, type A2uiTransport } from "@/lib/stores/a2ui-transport";
 import { panelsStore } from "@/lib/stores/panels";
 import A2UI_LIMITS from "../../../syncular/limits.json";
@@ -84,13 +86,17 @@ export function startA2uiSurfaces(): void {
   }
   started = true;
   const app = a2uiApp();
-  watchA2uiOpenings(app, (target) => panelsStore.getState().presentPanel(target));
+  watchA2uiOpenings(
+    app,
+    (target) => panelsStore.getState().presentPanel(target),
+    (target) => panelsStore.getState().closeTarget(target),
+  );
   app.start();
 }
 
 /** What a definition is, for the opener: a change to any of these is a new definition. */
 function fingerprint(entry: A2uiSurfaceEntry): string {
-  return JSON.stringify([entry.catalogId, entry.title, entry.components]);
+  return JSON.stringify([entry.catalogId, entry.title, entry.components, entry.slot]);
 }
 
 /**
@@ -98,10 +104,13 @@ function fingerprint(entry: A2uiSurfaceEntry): string {
  * after the mirror's opening (D4). Surfaces present at the opening are the baseline and open
  * nothing (a restored panel shows them). A `/state` batch never changes a fingerprint, so it never
  * opens a panel; a surface that leaves the mirror leaves the baseline, so a re-created one opens.
+ * A surface in a slot a view of keeper's hosts is drawn there, so its panel is closed (`close`):
+ * a restored one at the baseline, and one open when the surface moves into the slot.
  */
 export function watchA2uiOpenings(
   app: A2uiMirror,
   present: (target: PanelTargetVm) => void,
+  close: (target: PanelTargetVm) => void = () => undefined,
 ): () => void {
   let baselined = false;
   const seen = new Map<string, string>();
@@ -116,6 +125,9 @@ export function watchA2uiOpenings(
       baselined = true;
       for (const entry of entries) {
         seen.set(entry.surfaceId, fingerprint(entry));
+        if (isHostedSlot(entry.slot)) {
+          close({ kind: A2UI_PANEL_KIND, surfaceId: entry.surfaceId });
+        }
       }
       return;
     }
@@ -128,7 +140,13 @@ export function watchA2uiOpenings(
       const next = fingerprint(entry);
       if (seen.get(entry.surfaceId) !== next) {
         seen.set(entry.surfaceId, next);
-        present({ kind: A2UI_PANEL_KIND, surfaceId: entry.surfaceId });
+        // A hosted slot's surface is drawn by the view that hosts it, never in the Panel Strip.
+        const target: PanelTargetVm = { kind: A2UI_PANEL_KIND, surfaceId: entry.surfaceId };
+        if (isHostedSlot(entry.slot)) {
+          close(target);
+        } else {
+          present(target);
+        }
       }
     }
   };

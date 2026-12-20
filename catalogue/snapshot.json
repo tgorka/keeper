@@ -790,11 +790,11 @@
         "description": "`a2ui.surface_upsert`'s input: create the surface, or replace its\ndefinition.",
         "properties": {
           "catalog_id": {
-            "description": "`keeper:a2ui/v1`.",
+            "description": "`keeper:a2ui/v1` or `keeper:graph/v1`.",
             "type": "string"
           },
           "components": {
-            "description": "A2UI v1.0 component objects (`{\"id\", \"component\", …}`), one of them\n`root`; components of `keeper:a2ui/v1` only.",
+            "description": "A2UI v1.0 component objects (`{\"id\", \"component\", …}`), one of them\n`root`; components of the named catalog only.",
             "items": {
               "additionalProperties": true,
               "type": "object"
@@ -812,6 +812,13 @@
             "description": "Always `false` or absent: `true` is refused (A2UI/AD-5).",
             "type": [
               "boolean",
+              "null"
+            ]
+          },
+          "slot": {
+            "description": "The slot the surface asks for, `<host module>/<place>/v<n>`, one a\nmodule of this composition declares (`a2ui_slot` otherwise). Absent:\nthe surface opens in the Panel Strip (RJ/AD-7).",
+            "type": [
+              "string",
               "null"
             ]
           },

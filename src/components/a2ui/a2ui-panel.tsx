@@ -7,19 +7,27 @@
  * content below is the renderer, reached only through `A2uiLazySurface`'s `React.lazy`, so nothing
  * here pulls `@a2ui/*` or `lit` into keeper's first chunks (REQ-09, `check:a2ui-chunks`).
  *
+ * A `keeper:graph/v1` surface here (no slot, or one no view of keeper's hosts) draws its references
+ * under keeper's resolver without a focus: text with the node's own title, kind and path, read under
+ * the wire's reach (E03-REQ-03); nothing here moves a journey.
+ *
  * Close (×) only closes the panel; the mirror keeps the surface. Dismiss is the person's dismissal
  * through `a2ui.surface_delete`, and only it deletes the surface (REQ-07, REQ-08).
  */
-import { type ReactNode, useRef, useState } from "react";
+import { type ReactNode, useMemo, useRef, useState } from "react";
 import { useStore } from "zustand";
 import { A2uiLazySurface } from "@/components/a2ui/lazy-surface";
+import { NodeRefContext } from "@/components/a2ui/node-ref-context";
+import { nodeRefResolver } from "@/components/a2ui/node-ref-resolver";
 import { FOLD_STRIP } from "@/components/layout/fold-strip";
 import { PaneHeader } from "@/components/layout/pane-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { type CoreClient, coreClient } from "@/lib/core";
 import type { PanelTargetVm } from "@/lib/ipc/client";
 import { PANEL_RESOLVING_SENTENCE, type PanelKindBinding, PanelReason } from "@/lib/panel-kinds";
 import { a2uiApp, dismissA2uiSurface } from "@/lib/stores/a2ui-app";
+import { readWireReach, wireReachStore } from "@/lib/stores/wire-reach";
 import { cn } from "@/lib/utils";
 
 /** The source badge every agent surface's row carries. */
@@ -66,6 +74,18 @@ function A2uiPanelBody({
       : state.subscribeFailed
         ? A2UI_UNAVAILABLE_SENTENCE
         : PANEL_RESOLVING_SENTENCE,
+  );
+  // References resolve under the wire's reach as it stands, on any server; a change of the wire's
+  // settings rebuilds the resolver, dropping what it read. The core client is made on first use.
+  const reachGeneration = useStore(wireReachStore, (state) => state.generation);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the generation keys the resolver's reads
+  const resolver = useMemo(
+    () =>
+      nodeRefResolver({
+        client: { call: ((...args) => coreClient().call(...args)) as CoreClient["call"] },
+        reach: readWireReach,
+      }),
+    [reachGeneration],
   );
   const [dismissing, setDismissing] = useState(false);
   // A second press before the first re-render must not send a second delete.
@@ -115,7 +135,9 @@ function A2uiPanelBody({
         {waiting !== null ? (
           <PanelReason reason={waiting} />
         ) : (
-          <A2uiLazySurface mirror={mirror} surfaceId={surfaceId} />
+          <NodeRefContext.Provider value={resolver}>
+            <A2uiLazySurface mirror={mirror} surfaceId={surfaceId} />
+          </NodeRefContext.Provider>
         )}
       </div>
     </div>

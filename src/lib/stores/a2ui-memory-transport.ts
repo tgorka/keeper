@@ -24,6 +24,8 @@ interface MemorySurface {
   revision: number;
   catalogId: string;
   title?: string;
+  /** The declared slot it asks for, as Rust's definition records it (RJ/AD-7). */
+  slot?: string;
   components: Record<string, unknown>[];
   state: unknown;
 }
@@ -47,6 +49,8 @@ export interface MemoryA2uiAgent {
       state?: unknown;
       catalogId?: string;
       title?: string;
+      /** The slot it asks for; absent: none. A definition says its slot whole, as Rust's does. */
+      slot?: string;
     },
   ): void;
   /** Writes each `{path, value}` under `/state`, in one batch. */
@@ -136,6 +140,7 @@ export function createMemoryA2uiTransport(
     surfaceId,
     revision: surface.revision,
     ...(surface.title === undefined ? {} : { title: surface.title }),
+    ...(surface.slot === undefined ? {} : { slot: surface.slot }),
     messages: [
       { version: "1.0", createSurface: { surfaceId, catalogId: surface.catalogId } },
       { version: "1.0", updateComponents: { surfaceId, components: surface.components } },
@@ -158,6 +163,7 @@ export function createMemoryA2uiTransport(
         revision: (existing?.revision ?? 0) + 1,
         catalogId: definition.catalogId ?? existing?.catalogId ?? A2UI_CATALOG_ID,
         title: definition.title ?? existing?.title,
+        slot: definition.slot,
         components: definition.components,
         state: definition.state ?? existing?.state ?? {},
       };
@@ -177,6 +183,7 @@ export function createMemoryA2uiTransport(
         surfaceId,
         revision: surface.revision,
         ...(definition.title === undefined ? {} : { title: definition.title }),
+        ...(definition.slot === undefined ? {} : { slot: definition.slot }),
         messages,
       });
     },
