@@ -503,15 +503,9 @@ export default function RiverView() {
     }
   };
 
-  /** The view's own keys outside the map: Ctrl K anywhere, and I / Esc from a panel. */
+  /** The view's own keys outside the map: the search chord anywhere, and I / Esc from a panel. */
   const onViewKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    const modifiers = {
-      ctrl: event.ctrlKey,
-      meta: event.metaKey,
-      alt: event.altKey,
-      shift: event.shiftKey,
-    };
-    if (isSearchChord(event.key, modifiers)) {
+    if (isSearchChord(event)) {
       // The River view's own search, not the shell's palette (Flow C step 1).
       event.preventDefault();
       event.stopPropagation();

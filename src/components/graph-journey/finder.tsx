@@ -10,7 +10,7 @@ import { Database, FileText, FolderOpen, PanelRightClose, Search, X } from "luci
 import { forwardRef, type ReactNode, useId, useState } from "react";
 import type { GraphRiverPriority } from "@/lib/core/gen/operations";
 import { cn } from "@/lib/utils";
-import { PRIORITY_LABEL, shortDate } from "./layout";
+import { PRIORITY_LABEL, searchChordLabel, shortDate } from "./layout";
 import { type Finder, type FinderHit, filtered, type SearchScope } from "./use-finder";
 import { VirtualList } from "./virtual-list";
 
@@ -40,7 +40,7 @@ export interface SearchFieldProps {
   onLeave(): void;
 }
 
-/** The header's large search field (Flow C step 1): Ctrl K focuses it. */
+/** The header's large search field (Flow C step 1): the search chord focuses it. */
 export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(function SearchField(
   { finder, domain, onLeave },
   ref,
@@ -78,7 +78,7 @@ export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(functi
           <X className="size-3.5" aria-hidden />
         </button>
       ) : (
-        <kbd className="journey-kbd">Ctrl K</kbd>
+        <kbd className="journey-kbd">{searchChordLabel()}</kbd>
       )}
       <span className="journey-domain-chip">
         <Database className="size-3.5" aria-hidden />

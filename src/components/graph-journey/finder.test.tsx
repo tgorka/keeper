@@ -8,6 +8,8 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { GraphFindInput, GraphRiverInput } from "@/lib/core/gen/operations";
+import type { DesktopVm } from "@/lib/ipc/client";
+import { platformStore } from "@/lib/stores/platform";
 import { findNodes, RIVER_DOMAIN, RIVER_IDS } from "../../../dev/river-fixture";
 import {
   type RiverTransport,
@@ -228,6 +230,68 @@ describe("search (E02-REQ-27)", () => {
     act(() => t.emit(["f-harbor-log"]));
     await waitFor(() => expect(rivers(t).length).toBeGreaterThan(1));
     expect(finds(t)).toHaveLength(before);
+  });
+});
+
+describe("review fixes", () => {
+  it("narrows the next search to the new focus after a travel, and reads the drive at the root", async () => {
+    const t = rig();
+    await opened();
+    await travel(RIVER_IDS.notes);
+    await search("harbor");
+    fireEvent.change(within(searchPanel()).getByRole("combobox", { name: "Search in" }), {
+      target: { value: "collection" },
+    });
+    await waitFor(() =>
+      expect(finds(t)[finds(t).length - 1]).toMatchObject({ collection: RIVER_IDS.notes }),
+    );
+    await travel(RIVER_IDS.journal);
+    await waitFor(() =>
+      expect(finds(t)[finds(t).length - 1]).toMatchObject({
+        text: "harbor",
+        collection: RIVER_IDS.journal,
+      }),
+    );
+    // Back at the root there is no collection to narrow to: the drive.
+    fireEvent.click(
+      within(screen.getByRole("navigation", { name: "Breadcrumb" })).getByRole("button", {
+        name: "tgdrive",
+      }),
+    );
+    await waitFor(() => expect(stoneOf(RIVER_IDS.root)?.dataset.place).toBe("river"));
+    await waitFor(() => expect(finds(t)[finds(t).length - 1].collection).toBeUndefined());
+    expect(within(searchPanel()).getByRole("combobox", { name: "Search in" })).toHaveValue("drive");
+  });
+
+  describe("the search chord follows keeper's chord rules", () => {
+    const desktop = (vm: DesktopVm | undefined) =>
+      platformStore
+        .getState()
+        .applySnapshot({ urlForm: "scheme", tablet: false, disclosure: null, desktop: vm });
+    afterEach(() => desktop(undefined));
+
+    it("is Ctrl K on a Mac-chord build", async () => {
+      rig();
+      await opened();
+      expect(document.querySelector(".journey-kbd")).toHaveTextContent("Ctrl K");
+      expect(document.querySelector(".journey-bottom")).toHaveTextContent("Ctrl KSearch");
+      fireEvent.keyDown(button(RIVER_IDS.root), { key: "k", altKey: true });
+      expect(document.activeElement).not.toBe(field());
+      fireEvent.keyDown(button(RIVER_IDS.root), { key: "k", ctrlKey: true });
+      expect(document.activeElement).toBe(field());
+    });
+
+    it("is Alt K on a Linux-chord build, and Ctrl K is not it", async () => {
+      desktop({ chord: "linux" } as DesktopVm);
+      rig();
+      await opened();
+      expect(document.querySelector(".journey-kbd")).toHaveTextContent("Alt K");
+      expect(document.querySelector(".journey-bottom")).toHaveTextContent("Alt KSearch");
+      fireEvent.keyDown(button(RIVER_IDS.root), { key: "k", ctrlKey: true });
+      expect(document.activeElement).not.toBe(field());
+      fireEvent.keyDown(button(RIVER_IDS.root), { key: "k", altKey: true });
+      expect(document.activeElement).toBe(field());
+    });
   });
 });
 

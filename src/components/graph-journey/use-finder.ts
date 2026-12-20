@@ -143,10 +143,9 @@ export function useFinder(
   const [results, setResults] = useState<Results>(EMPTY);
   const [retries, setRetries] = useState(0);
   const latestKey = useRef("");
-  const focusRef = useRef(focus);
-  focusRef.current = focus;
-  const rootRef = useRef(root);
-  rootRef.current = root;
+  // At the root there is no collection to narrow to: "Search in" reads the drive.
+  const searchIn: SearchScope = root || focus === null ? "drive" : scope;
+  const focusId = focus?.id ?? null;
 
   const trimmed = text.trim();
 
@@ -159,16 +158,17 @@ export function useFinder(
       return { target, collection: entriesOf.id, limit: FIND_PAGE, sort: entriesSort };
     }
     if (trimmed === "") return null;
-    const within = scope === "collection" && !rootRef.current ? focusRef.current : null;
+    // The focus as it is now: a travel narrows the next search to the new collection.
+    const within = searchIn === "collection" ? focusId : null;
     const input: GraphFindInput = { target, text: trimmed, limit: FIND_PAGE, sort: searchSort };
-    if (within !== null) input.collection = within.id;
+    if (within !== null) input.collection = within;
     if (filters.incoming) input.incoming = [LINKS_TO];
     if (filters.priorities.length > 0) input.priorities = filters.priorities;
     if (filters.tags.length > 0) input.tags = filters.tags;
     if (filters.kind !== null) input.kind = filters.kind;
     if (filters.properties.length > 0) input.properties = filters.properties;
     return input;
-  }, [domain, open, mode, entriesOf, entriesSort, trimmed, scope, filters, searchSort]);
+  }, [domain, open, mode, entriesOf, entriesSort, trimmed, searchIn, focusId, filters, searchSort]);
   const key = question === null ? "" : JSON.stringify(question);
 
   const ask = useCallback(
@@ -247,7 +247,7 @@ export function useFinder(
     open,
     mode,
     text,
-    scope,
+    scope: searchIn,
     filters,
     sort: mode === "entries" ? entriesSort : searchSort,
     entriesOf,

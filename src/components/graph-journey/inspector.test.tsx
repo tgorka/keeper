@@ -504,6 +504,112 @@ describe("incoming links on the map (E02-REQ-26)", () => {
   });
 });
 
+describe("review fixes", () => {
+  it("marks a queued edit from the model itself after the panel remounts", async () => {
+    const t = rig();
+    await inspectHarborWalk();
+    fireEvent.click(within(panel()).getByRole("button", { name: "Edit" }));
+    fireEvent.change(within(panel()).getByRole("textbox", { name: "Status" }), {
+      target: { value: "Reviewed" },
+    });
+    fireEvent.click(within(panel()).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(called(t, "graph.edit")).toHaveLength(1));
+    // Fold and unfold: the panel forgets what it saved; the model still says pending.
+    fireEvent.click(within(panel()).getByRole("button", { name: "Fold inspector" }));
+    fireEvent.click(screen.getByRole("button", { name: "Unfold inspector" }));
+    await waitFor(() => expect(within(field("status")).getByText("Syncing")).toBeInTheDocument());
+    expect(within(panel()).getByText("Saved on this device · syncing")).toBeInTheDocument();
+    // The accepted value, never the queued one as if accepted.
+    expect(within(field("status")).getByText("Draft")).toBeInTheDocument();
+    act(() => {
+      t.accept();
+    });
+    await waitFor(() => expect(within(field("status")).queryByText("Syncing")).toBeNull());
+    expect(within(panel()).queryByText("Saved on this device · syncing")).toBeNull();
+    expect(within(field("status")).getByText("Reviewed")).toBeInTheDocument();
+  });
+
+  for (const [name, emitArgs] of [
+    ["a tick naming the node", [[RIVER_IDS.harborWalk], false]],
+    ["a tick with `more` and nothing named", [[], true]],
+  ] as const) {
+    it(`keeps a saved tag over another node's tick, and drops it on ${name}`, async () => {
+      // A model that never lists the queued tag: only the panel's saved value shows it.
+      const t = rig({
+        answer: (operation, input) => {
+          if (operation !== "graph.view_node") return undefined;
+          const model = viewNode(input as ViewNode);
+          return { ...model, tags: model.tags.filter((tag) => tag !== "field") };
+        },
+      });
+      await inspectHarborWalk();
+      fireEvent.click(within(panel()).getByRole("button", { name: "Edit" }));
+      const tag = within(panel()).getByRole("textbox", { name: "Add tag" });
+      fireEvent.change(tag, { target: { value: "field" } });
+      fireEvent.keyDown(tag, { key: "Enter" });
+      fireEvent.click(within(panel()).getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(within(field("tags")).getByText("#field")).toBeInTheDocument());
+      const reads = called(t, "graph.view_node").length;
+      act(() => t.emit(["n-elsewhere"]));
+      await waitFor(() => expect(called(t, "graph.view_node").length).toBe(reads + 1));
+      expect(within(field("tags")).getByText("#field")).toBeInTheDocument();
+      act(() => t.emit([...emitArgs[0]], emitArgs[1]));
+      await waitFor(() => expect(within(field("tags")).queryByText("#field")).toBeNull());
+    });
+  }
+
+  it("writes a property reading `high` or `constructor` as it is (INV-12)", async () => {
+    rig({
+      answer: (operation, input) => {
+        if (operation !== "graph.view_node") return undefined;
+        const model = viewNode(input as ViewNode);
+        const text = (key: string, value: string) => ({
+          key,
+          value,
+          display: value,
+          kind: "text" as const,
+          lock: "none" as const,
+          reason: null,
+          editable: true,
+          pending: null,
+        });
+        return {
+          ...model,
+          properties: [
+            ...model.properties,
+            text("okf:tide", "high"),
+            text("okf:mood", "constructor"),
+          ],
+        };
+      },
+    });
+    await inspectHarborWalk();
+    expect(within(field("property:okf:tide")).getByText("high")).toBeInTheDocument();
+    expect(within(field("property:okf:tide")).queryByText("High")).toBeNull();
+    expect(within(field("property:okf:mood")).getByText("constructor")).toBeInTheDocument();
+  });
+
+  it("treats an operation not served yet as a failure with Retry, never as gone", async () => {
+    rig({
+      answer: (operation) => {
+        if (operation !== "graph.view_node") return undefined;
+        throw {
+          code: "NOT_FOUND",
+          reason: "unknown_operation",
+          message: "no such operation, domain or entity",
+          retryable: false,
+        };
+      },
+    });
+    await at2026();
+    fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    const alert = await within(panel()).findByRole("alert");
+    expect(alert).toHaveTextContent("no such operation, domain or entity");
+    expect(within(alert).getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(within(panel()).queryByText("This node is no longer in this drive.")).toBeNull();
+  });
+});
+
 describe("axe (E02-REQ-44)", () => {
   it("finds no serious or critical violation with both panels open, editing and results shown", async () => {
     rig();

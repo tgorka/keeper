@@ -4,6 +4,8 @@
  * `graph.river` frame sits in (Journey and Chart), the Chart's zoom stops, the pager's copy and the
  * keyboard map. Nothing here reads the replica or the DOM; the view hands it frames and keys.
  */
+
+import { linuxChords, type ModifierKeys, readChord } from "@/lib/chord";
 import type {
   GraphRiverBankVm,
   GraphRiverNodeVm,
@@ -441,17 +443,16 @@ export function keyAction(
 }
 
 /**
- * `Ctrl K` (⌘K on a Mac) while the River view holds focus: its own search field (Flow C), not the
- * shell's palette. Alt and Shift chords are never it.
+ * keeper's app chord + K (`@/lib/chord`: ⌘K or Ctrl K on a Mac build, Alt K on a Linux chord
+ * build) while the River view holds focus: its own search field (Flow C), not the shell's palette.
+ * The second modifier and Shift are never it.
  */
-export function isSearchChord(
-  key: string,
-  modifiers: { ctrl: boolean; meta: boolean; alt: boolean; shift?: boolean },
-): boolean {
-  return (
-    (modifiers.ctrl || modifiers.meta) &&
-    !modifiers.alt &&
-    modifiers.shift !== true &&
-    key.toLowerCase() === "k"
-  );
+export function isSearchChord(event: ModifierKeys & { key: string; shiftKey: boolean }): boolean {
+  const { mod, option } = readChord(event);
+  return mod && !option && !event.shiftKey && event.key.toLowerCase() === "k";
+}
+
+/** The search chord as the legend and the field write it on this build. */
+export function searchChordLabel(): string {
+  return linuxChords() ? "Alt K" : "Ctrl K";
 }

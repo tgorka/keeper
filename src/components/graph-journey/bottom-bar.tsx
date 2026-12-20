@@ -7,7 +7,7 @@
 import { ChevronLeft, ChevronRight, Info, Link2, List } from "lucide-react";
 import type { GraphRiverBankVm } from "@/lib/core/gen/operations";
 import { cn } from "@/lib/utils";
-import { levelTitle, pagerCopy, ZOOM_STOPS, type ZoomId } from "./layout";
+import { levelTitle, pagerCopy, searchChordLabel, ZOOM_STOPS, type ZoomId } from "./layout";
 import type { RiverLayout } from "./use-river";
 
 const BAR_BUTTON =
@@ -168,7 +168,7 @@ export function Legend({ layout }: { layout: RiverLayout }) {
     ["↑ ↓", "Move"],
     ["Enter", "Open"],
     ["I", "Inspector"],
-    ["Ctrl K", "Search"],
+    [searchChordLabel(), "Search"],
     ["Esc", "Close · deselect"],
   ];
   if (layout === "chart") keys.push(["U", "Unfold"]);

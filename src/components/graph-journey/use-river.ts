@@ -420,7 +420,8 @@ export function useRiver(): River {
     setZoom: useCallback((zoom) => step((shown) => ({ ...shown, zoom })), [step]),
     showIncoming: useCallback(
       (selected) => {
-        if (latest.current.shown.selected === selected) return;
+        // Against what was last asked: Hide while Show's frame loads is not a no-op.
+        if (latest.current.asked.selected === selected) return;
         step((shown) => ({ ...shown, selected }));
       },
       [step],
@@ -430,9 +431,16 @@ export function useRiver(): River {
         if (panels.current === open) return;
         panels.current = open;
         const now = latest.current;
+        // A step in flight is asked again with the new budget, never dropped for the frame on
+        // screen, and keeps its own step mark (this is no step of its own).
+        const flight = pending.current;
+        const base = flight?.request ?? now.shown;
+        if (flight !== null) {
+          pending.current = { ...flight, request: { ...flight.request, panelsOpen: open } };
+        }
         // Only Chart's budget reads it: Journey's frame is the same either way.
-        if (now.frame !== null && now.shown.layout === "chart") {
-          step((shown) => shown);
+        if (now.domain !== null && now.frame !== null && base.layout === "chart") {
+          void load(now.domain, { ...base, panelsOpen: open }, false);
           return;
         }
         setState((s) => ({
@@ -441,7 +449,7 @@ export function useRiver(): River {
           asked: { ...s.asked, panelsOpen: open },
         }));
       },
-      [step],
+      [load],
     ),
     retry: useCallback(() => {
       const now = latest.current;

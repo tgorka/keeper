@@ -52,8 +52,8 @@ export interface RiverTransport extends CoreTransport {
   calls: { operation: string; input: unknown }[];
   /** The server accepts every queued edit; every watch ticks with the nodes changed. */
   accept(): string[];
-  /** Tick every watch with `changed` (the next answers read the moved revision). */
-  emit(changed?: string[]): void;
+  /** Tick every watch with `changed` and `more` (the next answers read the moved revision). */
+  emit(changed?: string[], more?: boolean): void;
   /** How many watches are open. */
   watching(): number;
 }
@@ -74,13 +74,13 @@ export function riverTransport(options: RiverTransportOptions = {}): RiverTransp
   let timer: ReturnType<typeof setTimeout> | null = null;
   const calls: RiverTransport["calls"] = [];
 
-  const emit = (changed: string[] = []) => {
+  const emit = (changed: string[] = [], more = false) => {
     for (const watch of watches.values()) {
       watch.seq += 1;
       watch.onFrame({
         type: "event",
         seq: watch.seq,
-        output: { domain: RIVER_DOMAIN.domain, revision: riverRevision(), changed, more: false },
+        output: { domain: RIVER_DOMAIN.domain, revision: riverRevision(), changed, more },
       });
     }
   };

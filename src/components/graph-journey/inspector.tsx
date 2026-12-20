@@ -30,12 +30,14 @@ import { cn } from "@/lib/utils";
 import { longDate, PRIORITY_LABEL } from "./layout";
 import { LINKS_TO } from "./river-edges";
 import {
+  anyPending,
   type Draft,
   type FieldId,
   type Inspector as InspectorModel,
   LOCATOR_KEY,
   otherProperties,
   PROPOSED_SENTENCE,
+  pendingMark,
   propertyOf,
   SAVED_SENTENCE,
 } from "./use-inspector";
@@ -82,6 +84,15 @@ function ProposedChip() {
   return <span className="journey-proposed">Proposed</span>;
 }
 
+/** The model's own mark on a field a queued edit waits on (`ui.rs`: "setting", "removing"). */
+function PendingChip({ pending }: { pending: string }) {
+  return (
+    <span className="journey-proposed" data-pending={pending}>
+      {pending === "removing" ? "Removing · syncing" : "Syncing"}
+    </span>
+  );
+}
+
 interface FieldProps {
   label: string;
   field?: FieldId;
@@ -95,6 +106,7 @@ function Field({ label, field, inspector, lock, children }: FieldProps) {
   const error = field === undefined ? undefined : inspector.fieldErrors[field];
   const elsewhere = field === undefined ? null : inspector.changedElsewhere(field);
   const proposed = field !== undefined && inspector.proposed.includes(field);
+  const pending = field === undefined ? null : pendingMark(inspector.model, field);
   return (
     <div className="journey-field" data-field={field ?? label.toLowerCase()}>
       <dt>{label}</dt>
@@ -103,9 +115,12 @@ function Field({ label, field, inspector, lock, children }: FieldProps) {
           {children}
           {lock != null && <LockMark reason={lock} />}
           {proposed && <ProposedChip />}
+          {pending !== null && <PendingChip pending={pending} />}
         </span>
         {elsewhere !== null && (
-          <span className="journey-field-note">Changed elsewhere · now “{written(elsewhere)}”</span>
+          <span className="journey-field-note">
+            Changed elsewhere · now “{written(elsewhere, field)}”
+          </span>
         )}
         {error !== undefined && (
           <span className="journey-field-error" role="alert">
@@ -117,10 +132,17 @@ function Field({ label, field, inspector, lock, children }: FieldProps) {
   );
 }
 
-/** A field's value as words, for "Changed elsewhere · now “X”". */
-function written(value: unknown): string {
+/**
+ * A field's value as words, for "Changed elsewhere · now “X”" and a property's value: only the
+ * priority field reads a band's label; every other string is the node's own, literal (INV-12).
+ */
+function written(value: unknown, field?: FieldId): string {
   if (Array.isArray(value)) return value.map((tag) => `#${String(tag)}`).join(" ");
-  if (typeof value === "string") return PRIORITY_LABEL[value as GraphRiverPriority] ?? value;
+  if (typeof value === "string") {
+    return field === "priority" && (value === "high" || value === "normal" || value === "low")
+      ? PRIORITY_LABEL[value]
+      : value;
+  }
   if (typeof value === "boolean") return value ? "Yes" : "No";
   if (typeof value === "object" && value !== null) {
     const view = value as { mode?: string; rows?: number; sort?: string };
@@ -239,6 +261,9 @@ function ViewSection({ inspector, shown }: { inspector: InspectorModel; shown: D
       <h4 id={legend} className="journey-panel-heading">
         View
         {inspector.proposed.includes("view") && <ProposedChip />}
+        {pendingMark(inspector.model, "view") !== null && (
+          <PendingChip pending={pendingMark(inspector.model, "view") ?? ""} />
+        )}
       </h4>
       {inspector.editing ? (
         <>
@@ -305,7 +330,7 @@ function ViewSection({ inspector, shown }: { inspector: InspectorModel; shown: D
         </dl>
       )}
       {elsewhere !== null && (
-        <p className="journey-field-note">Changed elsewhere · now “{written(elsewhere)}”</p>
+        <p className="journey-field-note">Changed elsewhere · now “{written(elsewhere, "view")}”</p>
       )}
       {error !== undefined && (
         <p className="journey-field-error" role="alert">
@@ -393,6 +418,8 @@ export function Inspector(props: InspectorProps) {
   const { model, shown } = inspector;
   const heading = useId();
   const locator = model === null ? undefined : propertyOf(model, LOCATOR_KEY);
+  // Syncing while this panel shows a saved value, or the model marks any edit still queued.
+  const syncing = Object.keys(inspector.saved).length > 0 || anyPending(model);
   const subtitle =
     model === null
       ? ""
@@ -553,10 +580,10 @@ export function Inspector(props: InspectorProps) {
       </div>
       {(inspector.editing ||
         inspector.saveError !== null ||
-        Object.keys(inspector.saved).length > 0 ||
+        syncing ||
         inspector.proposed.length > 0) && (
         <footer className="journey-panel-foot">
-          {Object.keys(inspector.saved).length > 0 && (
+          {syncing && (
             <p className="journey-muted" role="status">
               {SAVED_SENTENCE}
             </p>

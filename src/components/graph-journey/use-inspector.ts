@@ -7,8 +7,10 @@
  * values with a `pending` mark beside a property an edit waits on; the inspector never merges the
  * two. A saved edit is shown over the accepted value ("Saved on this device · syncing") until a
  * re-read reports its property no longer pending — tags carry no such mark, so theirs lasts until
- * the next watch tick. A door that only proposes (the Web UI, KD/AD-10) answers `graph.propose`'s
- * `{ok, …}` without `kept`: nothing is shown over the accepted values, which keep a "Proposed" chip.
+ * a watch tick names this node. The model's own `pending` mark is shown on its field too, so a
+ * queued edit stays visible after the panel forgets what it saved. A door that only proposes (the
+ * Web UI, KD/AD-10) answers `graph.propose`'s `{ok, …}` without `kept`: nothing is shown over the
+ * accepted values, which keep a "Proposed" chip.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type CoreClient, coreClient, isCoreError } from "@/lib/core";
@@ -77,6 +79,25 @@ function waiting(model: GraphViewNodeOutput, key: string): boolean {
   return model.properties.some((p) => p.key === key && p.pending != null);
 }
 
+/**
+ * The model's own pending mark for `field` ("setting", "removing"), or `null`: a queued edit shows
+ * as one whatever this panel remembers, and a property only a queued edit holds is never shown as
+ * accepted.
+ */
+export function pendingMark(model: GraphViewNodeOutput | null, field: FieldId): string | null {
+  const key = pendingKey(field);
+  if (model === null || key === null) return null;
+  return model.properties.find((p) => p.key === key)?.pending ?? null;
+}
+
+/** Whether any of the model's properties waits in the queue. */
+export function anyPending(model: GraphViewNodeOutput | null): boolean {
+  return model?.properties.some((p) => p.pending != null) ?? false;
+}
+
+/** The reasons a node is no longer here (`river.rs` `Unknown`, the fixture's unknown node). */
+const GONE_REASONS = new Set(["unknown_domain", "unknown_node"]);
+
 /** The model's accepted values as a draft. */
 export function draftOf(model: GraphViewNodeOutput): Draft {
   const status = propertyOf(model, STATUS_KEY);
@@ -127,8 +148,8 @@ function fieldsOf(draft: Draft): FieldId[] {
   ];
 }
 
-/** The property whose `pending` mark says a saved field still waits; tags have none. */
-function pendingKey(field: FieldId): string | null {
+/** The property whose `pending` mark says a field's edit still waits; tags have none. */
+export function pendingKey(field: FieldId): string | null {
   switch (field) {
     case "priority":
       return IMPORTANCE_KEY;
@@ -270,8 +291,9 @@ export function useInspector(
   latest.current = state;
   const seq = useRef(0);
 
+  /** Read the model; `touched` says a watch tick named this node (tags' saved values end). */
   const read = useCallback(
-    async (fromTick: boolean) => {
+    async (touched: boolean) => {
       if (domain === null || node === null) return;
       seq.current += 1;
       const mine = seq.current;
@@ -287,13 +309,15 @@ export function useInspector(
           const saved: InspectorState["saved"] = {};
           for (const [field, entry] of Object.entries(s.saved) as [FieldId, Saved][]) {
             const key = pendingKey(field);
-            if (key === null ? !fromTick : waiting(model, key)) saved[field] = entry;
+            if (key === null ? !touched : waiting(model, key)) saved[field] = entry;
           }
           return { ...s, status: "ready", model, error: null, saved };
         });
       } catch (error) {
         if (mine !== seq.current) return;
-        const gone = isCoreError(error) && error.code === "NOT_FOUND";
+        // Only an unknown node is gone; any other refusal (an operation not served yet) is a
+        // failure with Retry.
+        const gone = isCoreError(error) && GONE_REASONS.has(error.reason);
         setState((s) =>
           s.node !== node
             ? s
@@ -317,13 +341,19 @@ export function useInspector(
     void read(false);
   }, [node, read]);
 
-  // Every watch tick re-reads in place; an edit in progress keeps its draft.
+  // Every watch tick re-reads in place; an edit in progress keeps its draft. A tick touches this
+  // node when it names it, or names nothing with `more` (everything is to be re-read).
   const lastTick = useRef(tick.seq);
   useEffect(() => {
     if (tick.seq === lastTick.current) return;
     lastTick.current = tick.seq;
-    void read(true);
-  }, [tick.seq, read]);
+    const event = tick.event;
+    const touched =
+      event !== null &&
+      node !== null &&
+      (event.changed.includes(node) || (event.more && event.changed.length === 0));
+    void read(touched);
+  }, [tick.seq, tick.event, node, read]);
 
   const shown = useMemo<Draft | null>(() => {
     if (state.editing && state.draft !== null) return state.draft;
