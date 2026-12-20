@@ -1,0 +1,440 @@
+/**
+ * The river map's data (journey E02 S2; INV-18, RJ/AD-3, KD/AD-9): the domain from `app.domains`,
+ * one `graph.river` frame per step and one `graph.watch` per domain, all through `CoreClient` —
+ * nothing else. A watch event re-reads the frame on screen in place (or the step in flight, never a
+ * failed one); a failed read keeps the last frame and says why (E02-REQ-22). With `window.__KEEPER_JOURNEY_MARKS__` set (by a test or an e2e
+ * driver) a step records `journey.step.start` at activation and `journey.step.paint` once its frame's DOM has
+ * committed (E02-REQ-21, OKR-5), both with `detail: { step }` so a measure pairs them by step id (a
+ * superseded or failed step has a start and no paint).
+ */
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type CoreClient, coreClient, isCoreError } from "@/lib/core";
+import type {
+  DomainVm,
+  GraphRiverInput,
+  GraphRiverOutput,
+  GraphRiverPriority,
+  GraphWatchOutput,
+} from "@/lib/core/gen/operations";
+import { logFailure } from "@/lib/failure";
+import { chartBudget, pageSizeFor, type ZoomId, zoomStop } from "./layout";
+
+declare global {
+  interface Window {
+    /** Set by a test or an e2e driver to record the journey's step marks. */
+    __KEEPER_JOURNEY_MARKS__?: boolean;
+  }
+}
+
+export type RiverLayout = "journey" | "chart";
+
+/** What the person asked the map to show. */
+export interface RiverRequest {
+  /** The collection in the river; `null` is the domain's root. */
+  focus: string | null;
+  /** The focus's depth as far as the view knows it (root = 1): it picks the page size. */
+  depth: number;
+  layout: RiverLayout;
+  page: number;
+  minPriority: GraphRiverPriority;
+  /** Chart: the stones drawn unfolded. */
+  unfold: string[];
+  /** Chart: the semantic zoom stop. */
+  zoom: ZoomId;
+}
+
+export const FIRST_REQUEST: RiverRequest = {
+  focus: null,
+  depth: 1,
+  layout: "journey",
+  page: 0,
+  minPriority: "normal",
+  unfold: [],
+  zoom: "groups",
+};
+
+/**
+ * Journey's frame budget (RJ/AD-2): never more than nine stones — the river, the parent, and the
+ * page's children and the selected row's source stones within the seven left (`graph.river`
+ * shrinks the child page to make room for sources).
+ */
+export const JOURNEY_BUDGET = 9;
+
+/** The `graph.river` input for `request` on `domain`. */
+export function riverInput(domain: DomainVm, request: RiverRequest): GraphRiverInput {
+  const base = {
+    target: { server: domain.server, domain: domain.domain },
+    focus: request.focus,
+    layout: request.layout,
+    min_priority: request.minPriority,
+  };
+  if (request.layout === "journey") {
+    return {
+      ...base,
+      budget: JOURNEY_BUDGET,
+      page: request.page,
+      page_size: pageSizeFor(request.depth),
+    };
+  }
+  return {
+    ...base,
+    // The panels are folded until the inspector and the search panel arrive (journey E02 S3).
+    budget: chartBudget(false),
+    unfold: request.unfold,
+    // The zoom stop sets every stone's mode and rows in Rust, so the frame reads the rows that
+    // stop shows (E02-REQ-19); the view draws `stone.view.mode` as answered.
+    mode: zoomStop(request.zoom).mode,
+    rows_per_stone: zoomStop(request.zoom).rows,
+  };
+}
+
+/**
+ * Whether step marks are recorded: when a test or an e2e driver sets
+ * `window.__KEEPER_JOURNEY_MARKS__` (keeper gates nothing on build flags). Never throws.
+ */
+function marksOn(): boolean {
+  try {
+    return typeof window !== "undefined" && window.__KEEPER_JOURNEY_MARKS__ === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Record `name` for step `step`, when marks are on; a mark is never thrown on. */
+export function stepMark(name: "journey.step.start" | "journey.step.paint", step: number): void {
+  if (!marksOn()) return;
+  try {
+    performance.mark(name, { detail: { step } });
+  } catch {
+    // A performance timeline that refuses a mark costs the measurement, never the step.
+  }
+}
+
+/** Whether two answers of `app.domains` name one domain. */
+export function sameDomain(a: DomainVm, b: DomainVm): boolean {
+  return a.domain === b.domain && a.server === b.server;
+}
+
+/** The sentence a failed read shows. */
+function sentence(error: unknown): string {
+  if (isCoreError(error) && error.message.trim() !== "") return error.message;
+  return "keeper could not read this part of the river.";
+}
+
+/** Why a domain is not on this device, as the Core API answers it. */
+function notHere(error: unknown): boolean {
+  return (
+    isCoreError(error) &&
+    (error.reason === "graph_unavailable" || error.reason === "unknown_domain")
+  );
+}
+
+export type RiverStatus = "loading" | "ready" | "no-domain" | "unavailable" | "failed";
+
+export interface RiverState {
+  status: RiverStatus;
+  /** The domains `app.domains` answered; empty until it has. */
+  domains: DomainVm[];
+  /** The domain walked: the first listed until the person picks another. */
+  domain: DomainVm | null;
+  /** The frame on screen: the last one read, kept through a failure. */
+  frame: GraphRiverOutput | null;
+  /** The request the frame on screen answers. */
+  shown: RiverRequest;
+  /** The last request asked: what Retry asks again. */
+  asked: RiverRequest;
+  /** The error bar's sentence, or `null`. */
+  error: string | null;
+}
+
+export interface River extends RiverState {
+  /** Walk another domain from its root. */
+  chooseDomain(domain: DomainVm): void;
+  travel(focus: string, depth: number): void;
+  turnPage(delta: 1 | -1): void;
+  reveal(): void;
+  setLayout(layout: RiverLayout): void;
+  toggleUnfold(id: string): void;
+  setZoom(zoom: ZoomId): void;
+  retry(): void;
+}
+
+const INITIAL: RiverState = {
+  status: "loading",
+  domains: [],
+  domain: null,
+  frame: null,
+  shown: FIRST_REQUEST,
+  asked: FIRST_REQUEST,
+  error: null,
+};
+
+export function useRiver(): River {
+  const client = useMemo<CoreClient>(() => coreClient(), []);
+  const [state, setState] = useState<RiverState>(INITIAL);
+  /** Bumped when a step settles: its id waits in `toPaint` for the paint mark. */
+  const [settled, setSettled] = useState(0);
+  const toPaint = useRef<number[]>([]);
+  const paintFrames = useRef(new Set<number>());
+  const stepIds = useRef(0);
+  const latest = useRef(state);
+  latest.current = state;
+  const seq = useRef(0);
+  /** The step in flight: what a watch event re-reads until it settles. */
+  const pending = useRef<{ request: RiverRequest; step: number } | null>(null);
+
+  const load = useCallback(
+    async (domain: DomainVm, request: RiverRequest, step: boolean) => {
+      seq.current += 1;
+      const mine = seq.current;
+      if (step) {
+        stepIds.current += 1;
+        stepMark("journey.step.start", stepIds.current);
+        pending.current = { request, step: stepIds.current };
+      }
+      // A watch re-read that overtakes a step reads the step's input and paints for it.
+      const stepId = pending.current?.step ?? null;
+      // A re-read of what is asked already changes nothing: no render for it.
+      setState((s) => (s.asked === request ? s : { ...s, asked: request }));
+      try {
+        let settled = request;
+        let frame = await client.call("graph.river", riverInput(domain, settled));
+        // Every frame says its own depth: keep it, so a later page size is right (Chart too). A
+        // Journey frame whose landscape holds another page size than the one asked is asked once
+        // more (E02-REQ-47) — a cold open below the root.
+        const depth = Math.max(frame.path.length, 1);
+        if (depth !== settled.depth) {
+          const resized =
+            settled.layout === "journey" && pageSizeFor(depth) !== pageSizeFor(settled.depth);
+          settled = { ...settled, depth };
+          if (resized && mine === seq.current) {
+            frame = await client.call("graph.river", riverInput(domain, settled));
+          }
+        }
+        if (mine !== seq.current) return;
+        pending.current = null;
+        setState((s) => ({
+          ...s,
+          status: "ready",
+          frame,
+          shown: settled,
+          asked: settled,
+          error: null,
+        }));
+        if (stepId !== null) {
+          toPaint.current.push(stepId);
+          setSettled((n) => n + 1);
+        }
+      } catch (error) {
+        if (mine !== seq.current) return;
+        pending.current = null;
+        setState((s) => {
+          if (s.frame === null && notHere(error)) {
+            return { ...s, status: "unavailable", error: null };
+          }
+          return { ...s, status: s.frame === null ? "failed" : "ready", error: sentence(error) };
+        });
+      }
+    },
+    [client],
+  );
+
+  // The domains, then the first one's root frame. A failed `app.domains` is asked again by Retry.
+  const live = useRef(true);
+  const loadDomains = useCallback(() => {
+    setState((s) => ({ ...s, status: "loading", error: null }));
+    client.call("app.domains", {}).then(
+      (answer) => {
+        if (!live.current) return;
+        const domain = answer.domains[0] ?? null;
+        if (domain === null) {
+          setState((s) => ({ ...s, status: "no-domain", domains: [], domain: null }));
+          return;
+        }
+        setState((s) => ({ ...s, domains: answer.domains, domain }));
+        void load(domain, FIRST_REQUEST, false);
+      },
+      (error: unknown) => {
+        if (!live.current) return;
+        setState((s) => ({ ...s, status: "failed", error: sentence(error) }));
+      },
+    );
+  }, [client, load]);
+
+  useEffect(() => {
+    live.current = true;
+    loadDomains();
+    return () => {
+      live.current = false;
+      seq.current += 1;
+    };
+  }, [loadDomains]);
+
+  // One watch per domain (and per Retry, which reopens it: a watch refused while the graph was not
+  // here stays closed otherwise): an event re-reads the current frame in place; an end reopens it
+  // once.
+  const domain = state.domain;
+  const [watchEpoch, setWatchEpoch] = useState(0);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `watchEpoch` reopens the watch.
+  useEffect(() => {
+    if (domain === null) return;
+    let stopped = false;
+    let reopened = false;
+    let watch: ReturnType<CoreClient["watch"]> | null = null;
+    // Single flight: one re-read at a time, and at most one more after it for every event that
+    // arrived meanwhile (a burst of ticks is two reads, never one per tick).
+    let reading = false;
+    let trailing = false;
+    // The frame on screen, or the step in flight — never a failed step's input.
+    const reread = async () => {
+      reading = true;
+      do {
+        trailing = false;
+        const now = latest.current;
+        if (stopped || now.status !== "ready") break;
+        await load(domain, pending.current?.request ?? now.shown, false);
+      } while (trailing && !stopped);
+      reading = false;
+    };
+    const onEvent = (event: GraphWatchOutput) => {
+      const now = latest.current;
+      if (stopped || now.status !== "ready") return;
+      // The frame on screen was read at this revision already, unless the tick says more changed
+      // than it names, or a step is in flight.
+      if (
+        !event.more &&
+        pending.current === null &&
+        now.frame !== null &&
+        event.revision === now.frame.revision
+      ) {
+        return;
+      }
+      if (reading) {
+        trailing = true;
+        return;
+      }
+      void reread();
+    };
+    const open = () => {
+      watch = client.watch(
+        "graph.watch",
+        { target: { server: domain.server, domain: domain.domain } },
+        {
+          onEvent,
+          onEnd: (error) => {
+            if (error !== null) logFailure("journey.watch")(error);
+            if (stopped || reopened) return;
+            reopened = true;
+            open();
+          },
+        },
+      );
+      watch.started.catch((error: unknown) => {
+        if (!stopped) logFailure("journey.watch")(error);
+      });
+    };
+    open();
+    return () => {
+      stopped = true;
+      watch?.stop();
+    };
+  }, [client, domain, load, watchEpoch]);
+
+  // The paint mark of each settled step, once its frame is in the DOM and the browser has had a
+  // frame to draw it. A later step never cancels an earlier one's pending mark; unmount does.
+  useEffect(() => {
+    if (settled === 0) return;
+    for (const step of toPaint.current.splice(0)) {
+      if (typeof requestAnimationFrame !== "function") {
+        setTimeout(() => stepMark("journey.step.paint", step), 0);
+        continue;
+      }
+      const frame = requestAnimationFrame(() => {
+        paintFrames.current.delete(frame);
+        stepMark("journey.step.paint", step);
+      });
+      paintFrames.current.add(frame);
+    }
+  }, [settled]);
+  useEffect(() => {
+    const frames = paintFrames.current;
+    return () => {
+      for (const frame of frames) cancelAnimationFrame(frame);
+      frames.clear();
+    };
+  }, []);
+
+  const step = useCallback(
+    (next: (shown: RiverRequest) => RiverRequest) => {
+      const now = latest.current;
+      if (now.domain === null) return;
+      void load(now.domain, next(now.shown), true);
+    },
+    [load],
+  );
+
+  return {
+    ...state,
+    chooseDomain: useCallback(
+      (domain) => {
+        const now = latest.current;
+        if (now.domain !== null && sameDomain(now.domain, domain)) return;
+        seq.current += 1;
+        pending.current = null;
+        setState((s) => ({
+          ...s,
+          status: "loading",
+          domain,
+          frame: null,
+          shown: FIRST_REQUEST,
+          asked: FIRST_REQUEST,
+          error: null,
+        }));
+        void load(domain, FIRST_REQUEST, false);
+      },
+      [load],
+    ),
+    travel: useCallback(
+      (focus, depth) =>
+        step((shown) => ({
+          ...shown,
+          focus,
+          depth,
+          page: 0,
+          minPriority: "normal",
+          unfold: [],
+        })),
+      [step],
+    ),
+    turnPage: useCallback(
+      (delta) => step((shown) => ({ ...shown, page: Math.max(0, shown.page + delta) })),
+      [step],
+    ),
+    reveal: useCallback(() => step((shown) => ({ ...shown, minPriority: "low" })), [step]),
+    setLayout: useCallback(
+      (layout) => step((shown) => ({ ...shown, layout, page: 0, unfold: [] })),
+      [step],
+    ),
+    toggleUnfold: useCallback(
+      (id) =>
+        step((shown) => ({
+          ...shown,
+          unfold: shown.unfold.includes(id)
+            ? shown.unfold.filter((other) => other !== id)
+            : [...shown.unfold, id],
+        })),
+      [step],
+    ),
+    setZoom: useCallback((zoom) => step((shown) => ({ ...shown, zoom })), [step]),
+    retry: useCallback(() => {
+      const now = latest.current;
+      if (now.domain === null) {
+        loadDomains();
+        return;
+      }
+      // A watch that failed or was refused (the graph not here yet) is open again after Retry.
+      setWatchEpoch((n) => n + 1);
+      void load(now.domain, now.asked, true);
+    }, [load, loadDomains]),
+  };
+}

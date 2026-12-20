@@ -28,11 +28,11 @@ describe("openLinkTarget", () => {
 
   it("only logs a view the registry does not present", () => {
     const info = vi.spyOn(console, "info").mockImplementation(() => {});
-    expect(openLinkTarget({ kind: "view", view: "journey" })).toBe(false);
+    expect(openLinkTarget({ kind: "view", view: "nowhere" })).toBe(false);
     expect(primaryViewStore.getState().view).toBe("inbox");
     expect(info).toHaveBeenCalledTimes(1);
-    expect(String(info.mock.calls[0]?.[0])).not.toContain("journey");
-    expect(openedLinkStore.getState().latest).toEqual({ kind: "view", view: "journey" });
+    expect(String(info.mock.calls[0]?.[0])).not.toContain("nowhere");
+    expect(openedLinkStore.getState().latest).toEqual({ kind: "view", view: "nowhere" });
     info.mockRestore();
   });
 

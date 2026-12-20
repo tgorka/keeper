@@ -1068,6 +1068,19 @@ export async function shellRegistry(): Promise<ShellRegistryVm> {
 }
 
 /**
+ * Be told each time the live registry may have changed (E02-REQ-48): a binding of keeper's modules
+ * to this device's domains made live — the first, or a rebind when a domain is paired — adds what
+ * the bound modules contribute (the graph module's River view). The shell sends on a channel only
+ * it holds, to the `main` window alone, once at registration and then once per burst of rebinds;
+ * `onChange` gets the registry's generation.
+ */
+export async function shellRegistryFollow(onChange: (generation: number) => void): Promise<void> {
+  const channel = new Channel<number>();
+  channel.onmessage = onChange;
+  await invoke<void>("shell_registry_follow", { onChange: channel });
+}
+
+/**
  * Call one operation of the Core API as the person (KD/AD-2): the shell dispatches it to the live
  * runtime and decides nothing. Rejects with a `CoreError` (`{code, reason, message, retryable}`,
  * `code` one of the runtime's: `NOT_FOUND` `unknown_operation` for an id the catalogue does not list).

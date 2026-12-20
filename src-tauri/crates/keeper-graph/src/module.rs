@@ -215,6 +215,23 @@ impl GraphModule {
     }
 }
 
+/// What the graph adds to the interface: the River view (E02-REQ-48,
+/// RJ/AD-2, RJ/AD-14), its own view beside the app's Graph view, which runs
+/// in the Web UI too and reads only through the Core API. The app module
+/// places it in its `view_order`.
+static CONTRIBUTIONS: keeper_runtime_api::Contributions = keeper_runtime_api::Contributions {
+    views: &[keeper_runtime_api::ViewContribution {
+        id: api::JOURNEY_VIEW,
+        title: "River",
+        icon: "waves-horizontal",
+        component: Some(api::JOURNEY_VIEW),
+        document_area: keeper_runtime_api::DocumentArea::None,
+        condition: keeper_runtime_api::Condition::ALWAYS,
+        web: true,
+    }],
+    ..keeper_runtime_api::Contributions::NONE
+};
+
 macro_rules! bind {
     ($bindings:expr, $facade:expr, $class:ident, $id:literal, $verb:ident) => {{
         let facade = Arc::clone($facade);
@@ -231,8 +248,7 @@ impl Module for GraphModule {
             id: api::MODULE,
             requires: &[],
             operations: api::OPERATIONS,
-            // The graph adds nothing to the interface (F15).
-            contributions: &keeper_runtime_api::Contributions::NONE,
+            contributions: &CONTRIBUTIONS,
         }
     }
 
@@ -936,6 +952,15 @@ impl GraphFacade {
             return Err(OpError::invalid_argument(
                 "/rows_per_stone",
                 format!("1 to {}", limits.max_rows),
+            ));
+        }
+        if input
+            .page_size
+            .is_some_and(|size| !(1..=crate::river::JOURNEY_MAX_PAGE).contains(&size))
+        {
+            return Err(OpError::invalid_argument(
+                "/page_size",
+                format!("1 to {}", crate::river::JOURNEY_MAX_PAGE),
             ));
         }
         let frame = tokio::task::spawn_blocking(move || crate::river::frame(&source, &input))

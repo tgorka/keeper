@@ -616,7 +616,8 @@ describe("SidebarPane fold (Story 45.20, FR-198, UX-DR81)", () => {
     const list = document.getElementById("sidebar-views");
     expect(list).toBeInTheDocument();
     const buttons = [...(list?.querySelectorAll("button") ?? [])];
-    expect(buttons.length).toBe(12);
+    // The app's eleven rows here, Settings, and the graph module's River view (E02-REQ-48).
+    expect(buttons.length).toBe(13);
     for (const button of buttons) {
       expect(button).toHaveAccessibleName();
     }
@@ -631,6 +632,7 @@ describe("SidebarPane fold (Story 45.20, FR-198, UX-DR81)", () => {
       "Files",
       "Notes",
       "Graph",
+      "River",
       "Settings",
     ]) {
       expect(screen.getByRole("button", { name }), name).toBeInTheDocument();

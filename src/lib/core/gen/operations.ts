@@ -6,7 +6,7 @@ import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "bac1d53ede9f263bf2dec0510c2e10143a4f197b71fcc216bc77b3828756d9f4";
+export const CATALOGUE_DIGEST = "f13d2722f323bad6c2b93a3a7315182a86426d11b4033f2a07c7617587819ef4";
 
 export type { A2uiBatchVm };
 export type { LinkResolveInput };
@@ -1481,9 +1481,19 @@ export type GraphRiverInput = {
    */
   min_priority?: GraphRiverPriority;
   /**
+   * A display mode for every stone, over its stored view (Chart's zoom
+   * stops, E02-REQ-19).
+   */
+  mode?: GraphStoneMode | null;
+  /**
    * Journey's page, from 0.
    */
   page?: number;
+  /**
+   * Journey's child stones per page: 1 to 5, the landscape's right-bank
+   * slots (E02-REQ-47); 4 when absent.
+   */
+  page_size?: number | null;
   /**
    * Rows per stone: 1 to `graphRiverMaxRows`.
    */

@@ -30,7 +30,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { type ReactNode, useEffect } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppShell } from "@/components/layout/app-shell";
 import { PANEL_STRIP_LABEL } from "@/components/layout/panel-strip";
 import { SidebarPane } from "@/components/layout/sidebar-pane";
@@ -42,6 +42,7 @@ import { detailStore } from "@/lib/stores/detail-ui";
 import { notesVaultsStore, resetNotesVaultsStoreForTest } from "@/lib/stores/notes-vaults";
 import { panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
 import { type PrimaryView, primaryViewStore } from "@/lib/stores/primary-view";
+import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import { resetSidebarFoldForTest } from "@/lib/stores/sidebar-fold";
 
 // The one mock `app-shell.test.tsx` uses: the window layer under the band.
@@ -60,6 +61,18 @@ vi.mock(import("@/components/notes/note-editor"), async (importOriginal) => ({
     return <div data-testid="note-editor-stub">{frame}</div>;
   },
 }));
+
+// The golden is the app module's hand-written shell (124.2): a view another module contributes —
+// the graph module's River view (E02-REQ-48) — was never part of it, so the shell is drawn here
+// from the committed registry's `app` views.
+beforeEach(() => {
+  const registry = shellRegistryStore.getState().registry;
+  if (registry !== null) {
+    shellRegistryStore.setState({
+      registry: { ...registry, views: registry.views.filter((view) => view.module === "app") },
+    });
+  }
+});
 
 const GOLDEN_PATH = resolve(
   dirname(fileURLToPath(import.meta.url)),
