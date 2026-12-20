@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/keeper-core", "crates/keeper-paths", "crates/keeper-logfile", "crates/keeper-folder", "crates/keeper", "crates/keeper-ported", "crates/keeper-llm", "crates/keeper-agent", "crates/keeper-nse", "crates/keeper-graph-protocol", "crates/keeper-graph-query", "crates/keeper-cli", "crates/keeper-ports", "crates/keeper-replica", "crates/keeper-testkit", "crates/keeper-graph", "crates/keeper-accounts-api", "crates/keeper-settings-api", "crates/keeper-settings", "crates/keeper-files-api", "crates/keeper-accounts", "crates/keeper-files", "crates/keeper-runtime-api", "crates/keeper-app-api", "crates/keeper-graph-api", "crates/keeper-runtime", "crates/keeper-wire-api", "crates/keeper-wire", "crates/keeper-jobs-api", "crates/keeper-jobs", "crates/keeper-sessions-api", "crates/keeper-notes-api", "crates/keeper-core-adapter", "crates/keeper-a2ui-api", "crates/keeper-a2ui", "crates/keeper-daemon", "crates/keeper-daemon-api", "crates/keeperd"]
+members = ["crates/keeper-core", "crates/keeper-paths", "crates/keeper-logfile", "crates/keeper-folder", "crates/keeper", "crates/keeper-ported", "crates/keeper-llm", "crates/keeper-agent", "crates/keeper-nse", "crates/keeper-graph-protocol", "crates/keeper-graph-query", "crates/keeper-cli", "crates/keeper-ports", "crates/keeper-replica", "crates/keeper-testkit", "crates/keeper-graph", "crates/keeper-accounts-api", "crates/keeper-settings-api", "crates/keeper-settings", "crates/keeper-files-api", "crates/keeper-accounts", "crates/keeper-files", "crates/keeper-runtime-api", "crates/keeper-app-api", "crates/keeper-graph-api", "crates/keeper-runtime", "crates/keeper-wire-api", "crates/keeper-wire", "crates/keeper-jobs-api", "crates/keeper-jobs", "crates/keeper-sessions-api", "crates/keeper-notes-api", "crates/keeper-core-adapter", "crates/keeper-a2ui-api", "crates/keeper-a2ui", "crates/keeper-daemon", "crates/keeper-link-api", "crates/keeper-daemon-api", "crates/keeperd"]
 
 [workspace.package]
 version = "0.13.1"
@@ -55,7 +55,10 @@ tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 # One keeper per Linux session (Lane L): a second launch or a `keeper://` link
 # (a new process's argument on Linux) reaches the running app. MIT/Apache.
-tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
+# Without its `deep-link` feature: keeper's callback keeps the raw argument
+# (`link_ipc::keep_raw`, story D1.3) and only then hands the arguments to the
+# deep-link plugin, which the feature would do before the callback runs.
+tauri-plugin-single-instance = { version = "2" }
 # The session-bus address parser the single-instance plugin `unwrap()`s at
 # setup: keeper asks it first and skips the plugin where it would panic. The
 # version the plugin already resolves (5.x, MIT); only the edge is new.

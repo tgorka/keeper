@@ -196,7 +196,7 @@ fn not_started() -> CoreError {
 }
 
 /// The live runtime's dispatcher.
-fn live() -> Result<LocalDispatcher, CoreError> {
+pub(crate) fn live() -> Result<LocalDispatcher, CoreError> {
     crate::shell_registry::local().ok_or_else(not_started)
 }
 
@@ -224,7 +224,7 @@ const OPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// holder binds as `setup` ends, so only a binding that never comes runs
 /// into it.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-const BIND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const BIND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Whether `operation` answers the same before and after keeper binds to
 /// this device's domains: the A2UI store's operations (their own wait is

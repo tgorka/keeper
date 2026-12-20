@@ -109,6 +109,9 @@ pub static MODULES: &[(&str, Hosting)] = &[
     ("agents", Hosting::Shell),
     ("hq", Hosting::Shell),
     ("a2ui", Hosting::Shell),
+    // KD/AD-8: `link.resolve` reads the bound domains, which only the
+    // shell's runtime holds in daemon mode (`keeperd` binds none).
+    (keeper_link_api::MODULE, Hosting::Shell),
 ];
 
 /// A shell file allowed a `daemon` store while the embedded core is its
