@@ -230,6 +230,33 @@ mod desktop_tests {
         assert_eq!(module_ids(&core.local()).await, ["a2ui", "app", "files"]);
     }
 
+    /// E02-REQ-48: the registry a page read at the start lacks the bound
+    /// `graph`'s River view, so each binding moves the registry's
+    /// generation, and the first settle does too (once); a binding to the
+    /// same domains composes nothing and moves nothing.
+    #[tokio::test]
+    async fn a_binding_and_the_first_settle_move_the_registry_generation() {
+        let slot = slot!();
+        let dir = tempfile::tempdir().expect("dir");
+        let core = start(slot);
+        let mut changes = core.registry_changes();
+        assert!(!changes.has_changed().expect("open"));
+        let shell: Arc<dyn Shell> = Arc::new(Ports(Some(hq(dir.path()))));
+        assert!(core.bind_if_changed(dir.path(), &shell).expect("binds"));
+        assert!(changes.has_changed().expect("open"));
+        let bound = *changes.borrow_and_update();
+        assert!(bound >= 1);
+        assert_eq!(core.runtime().shell_registry(), committed());
+        assert!(!core.bind_if_changed(dir.path(), &shell).expect("unchanged"));
+        assert!(!changes.has_changed().expect("open"));
+        core.no_binding();
+        let settled = *changes.borrow_and_update();
+        // The binding settled already, or this is the first settle: never two moves.
+        assert!(settled <= bound + 1);
+        core.no_binding();
+        assert!(!changes.has_changed().expect("open"));
+    }
+
     /// E01-REQ-01, E01-REQ-02: a binding composes the one list with the
     /// domains' modules (with an `Hq`: sessions, agents and hq join) and
     /// makes it live; the shell's `local()` and the socket's dispatcher

@@ -109,6 +109,94 @@ pub fn shell_registry() -> Result<ShellRegistryVm, IpcError> {
         })
 }
 
+/// How long a move of the registry's generation waits for the next before the
+/// page is told: a burst of rebinds (domains paired one after another) is one
+/// re-read.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const REGISTRY_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The main page's channel for registry moves; a reload's registration
+/// replaces the old one.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+static REGISTRY_FOLLOWER: std::sync::Mutex<Option<tauri::ipc::Channel<u64>>> =
+    std::sync::Mutex::new(None);
+
+/// Tell the main page, through `on_change`, each time the live registry may
+/// have changed (a binding made live, the first settle; `keeper_daemon::Core::
+/// registry_changes`), so it reads `shell_registry` again without a reload: the
+/// bound `graph`'s River view (E02-REQ-48) joins a registry read before the
+/// first binding. A channel only Rust sends on, held for the `main` webview
+/// alone — no named event another window could emit. On registration it is
+/// told once at once: whatever moved before it was registered is read too.
+#[tauri::command]
+pub fn shell_registry_follow(
+    webview: tauri::Webview,
+    on_change: tauri::ipc::Channel<u64>,
+) -> Result<(), IpcError> {
+    if !crate::core_ipc::is_core_window(webview.label()) {
+        return Err(IpcError {
+            code: IpcErrorCode::Unsupported,
+            message: "this window does not follow keeper's registry".to_owned(),
+            account_id: None,
+            retriable: false,
+        });
+    }
+    follow_registry_into(on_change);
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn follow_registry_into(on_change: tauri::ipc::Channel<u64>) {
+    static FOLLOWING: OnceLock<()> = OnceLock::new();
+    let Some(core) = CORE.get() else {
+        return;
+    };
+    let changes = core.registry_changes();
+    let now = *changes.borrow();
+    if on_change.send(now).is_err() {
+        return;
+    }
+    *REGISTRY_FOLLOWER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(on_change);
+    FOLLOWING.get_or_init(|| {
+        tauri::async_runtime::spawn(follow_registry(changes, REGISTRY_SETTLE, |generation| {
+            let mut follower = REGISTRY_FOLLOWER
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(channel) = follower.as_ref() {
+                if channel.send(generation).is_err() {
+                    // The page went away; a reload registers again.
+                    *follower = None;
+                }
+            }
+        }));
+    });
+}
+
+/// Phones bind no domains: their registry never moves after the start.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn follow_registry_into(_on_change: tauri::ipc::Channel<u64>) {}
+
+/// Hand `deliver` the registry's generation after each move of `changes`,
+/// once `settle` has passed with no further move folded in: a burst is one
+/// delivery of its last value. Ends when the core does.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn follow_registry(
+    mut changes: tokio::sync::watch::Receiver<u64>,
+    settle: std::time::Duration,
+    deliver: impl Fn(u64),
+) {
+    loop {
+        if changes.changed().await.is_err() {
+            return;
+        }
+        tokio::time::sleep(settle).await;
+        let generation = *changes.borrow_and_update();
+        deliver(generation);
+    }
+}
+
 /// The contributed actions whose condition holds against `capabilities`
 /// (the facts the `capabilities` command answers with) and this build's
 /// tier, as the palette registry's rows. Evaluated per call: the palette per
@@ -201,6 +289,40 @@ mod tests {
             core.runtime().shell_registry(),
             restricted(committed, listed)
         );
+    }
+
+    /// E02-REQ-48: a burst of registry moves (rebinds one after another)
+    /// reaches the page as one delivery of the last generation, after the
+    /// settle; a later move is delivered again.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_burst_of_registry_moves_is_one_delivery() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            let (sender, changes) = tokio::sync::watch::channel(0_u64);
+            let (tx, mut delivered) = tokio::sync::mpsc::unbounded_channel();
+            let follower = tokio::spawn(follow_registry(
+                changes,
+                std::time::Duration::from_millis(50),
+                move |generation| {
+                    let _ = tx.send(generation);
+                },
+            ));
+            for _ in 0..5 {
+                sender.send_modify(|generation| *generation += 1);
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(delivered.recv().await, Some(5));
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            assert!(delivered.try_recv().is_err(), "one delivery for the burst");
+            sender.send_modify(|generation| *generation += 1);
+            assert_eq!(delivered.recv().await, Some(6));
+            drop(sender);
+            follower.await.expect("the follower ends with the core");
+        });
     }
 
     /// The committed snapshot as a composition of only `modules` answers it.
