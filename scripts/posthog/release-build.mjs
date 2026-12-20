@@ -30,6 +30,7 @@ try {
     `${app}/Contents/MacOS/keeper`,
     `${app}/Contents/MacOS/keeper-rec`,
     `${app}/Contents/MacOS/keeper-cli`,
+    `${app}/Contents/MacOS/keeper-web-host`,
   ];
   for (const executable of executables) {
     const entry = await lstat(executable);
@@ -39,7 +40,7 @@ try {
   }
   execute("bun", ["scripts/check-client-secrets.ts", "dist", app, ...executables]);
   console.info(
-    "Pre-upload gate passed for frontend assets and uncompressed .app contents, including keeper-rec and keeper-cli. Compressed DMG/tar archives are not scanned.",
+    "Pre-upload gate passed for frontend assets and uncompressed .app contents, including keeper-rec, keeper-cli and keeper-web-host. Compressed DMG/tar archives are not scanned.",
   );
 } catch {
   console.error(

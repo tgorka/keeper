@@ -195,7 +195,9 @@ mcp`: it binds nothing, holds no rule, store or credential, and keeper's dispatc
   `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/` on a Mac, each pointing at the
   `keeper-web-host` beside the running keeper (files `0644`), and writes them again at each start while `wire.web` is
   on, so a moved or updated install points at its own host. A manifest path that is a symbolic link (home-manager's)
-  is left as it is, both ways. When the host is missing the switch is set all the same
+  is left as it is, both ways; a directory on the way that is a symbolic link is refused, and nothing is written or
+  removed. A manifest is written whole: a new `0644` file beside it, created without following a link, then renamed
+  over it, so the browser never reads an empty or partial one. When the host is missing the switch is set all the same
   and Settings says why no manifest was written. Firefox is not served.
 
 ### keeper's extension, "keeper web" (story E04 S2)

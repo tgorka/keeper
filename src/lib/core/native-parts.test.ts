@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { createReassembler, type NativeMessage, type NativePart } from "@/lib/core/native-parts";
+import {
+  createReassembler,
+  MAX_LINE_BYTES,
+  MAX_PARTS,
+  type NativeMessage,
+  type NativePart,
+} from "@/lib/core/native-parts";
 
 /** keeper-web-host's limit for one message, and the room a part's fields take. */
 const PART_LIMIT = 1024 * 1024;
@@ -28,9 +34,15 @@ function split(line: string, id: number): NativePart[] {
   return slices.map((data, index) => ({ type: "part", id, index, count: slices.length, data }));
 }
 
+/** A line of about 3 MiB of UTF-8 (each repeat is 23 bytes once JSON-escaped), under the 4 MiB limit. */
 function threeMegabyteLine(): string {
-  const text = 'keeper "web" ż\\😀'.repeat((3 * 1024 * 1024) / 16);
-  return JSON.stringify({ type: "reply", call_id: "01J", output: { text } });
+  const text = 'keeper "web" ż\\😀'.repeat(Math.floor((3 * 1024 * 1024) / 23));
+  const line = JSON.stringify({ type: "reply", call_id: "01J", output: { text } });
+  const bytes = new TextEncoder().encode(line).length;
+  if (bytes < 3_000_000 || bytes > MAX_LINE_BYTES) {
+    throw new Error(`the fixture is ${bytes} bytes`);
+  }
+  return line;
 }
 
 describe("createReassembler", () => {
@@ -94,9 +106,48 @@ describe("createReassembler", () => {
   });
 
   it("refuses a part that is not well formed", () => {
+    for (const part of [
+      { type: "part", id: 1, index: 1, count: 1, data: "x" },
+      { type: "part", id: 1, index: 0, count: 0, data: "x" },
+      { type: "part", id: 1, index: -1, count: 2, data: "x" },
+      { type: "part", id: 1, index: 0, count: MAX_PARTS + 1, data: "x" },
+    ]) {
+      expect(() => createReassembler()(part)).toThrow();
+    }
+  });
+
+  it("refuses a message that is no object before reading its type", () => {
+    for (const message of [null, undefined, "part", 7, ["part"]]) {
+      expect(() => createReassembler()(message)).toThrow(/not an object/);
+    }
+  });
+
+  it("refuses a line longer than the wire's line limit, before it is all held", () => {
     const reassemble = createReassembler();
-    expect(() => reassemble({ type: "part", id: 1, index: 1, count: 1, data: "x" })).toThrow();
-    expect(() => reassemble({ type: "part", id: 1, index: 0, count: 0, data: "x" })).toThrow();
-    expect(() => reassemble({ type: "part", id: 1, index: -1, count: 2, data: "x" })).toThrow();
+    const slice = "x".repeat(1024 * 1024);
+    const count = MAX_LINE_BYTES / slice.length + 1;
+    for (let index = 0; index < count - 1; index += 1) {
+      expect(reassemble({ type: "part", id: 1, index, count, data: slice })).toBeNull();
+    }
+    expect(() => reassemble({ type: "part", id: 1, index: count - 1, count, data: slice })).toThrow(
+      /longer than/,
+    );
+  });
+
+  it("refuses a slice longer than the limit before encoding it", () => {
+    const reassemble = createReassembler();
+    const data = "x".repeat(MAX_LINE_BYTES + 1);
+    expect(() => reassemble({ type: "part", id: 1, index: 0, count: 2, data })).toThrow(
+      /longer than/,
+    );
+  });
+
+  it("stays broken after a refusal: a later line is not delivered", () => {
+    const reassemble = createReassembler();
+    expect(() => reassemble({ type: "part", id: 1, index: 1, count: 2, data: "x" })).toThrow();
+    expect(() => reassemble({ type: "reply", call_id: "X" })).toThrow(/broken/);
+    expect(() => reassemble({ type: "part", id: 2, index: 0, count: 1, data: "{}" })).toThrow(
+      /broken/,
+    );
   });
 });

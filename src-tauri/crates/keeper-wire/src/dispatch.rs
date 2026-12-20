@@ -54,6 +54,14 @@ pub trait Dispatch: Send + Sync + 'static {
     fn door_open(&self, _door: Door) -> Result<(), OpError> {
         Ok(())
     }
+    /// Whether `door` reaches `operation`, an id [`Self::kind`] knows
+    /// (KD/AD-6): asked before the frame's kind is checked against the
+    /// operation's, so a refused operation answers its refusal whatever
+    /// frame asked for it. Every door reaches everything unless the
+    /// dispatcher says otherwise.
+    fn door_reach(&self, _door: Door, _operation: &str) -> Result<(), OpError> {
+        Ok(())
+    }
 }
 
 impl Dispatch for WireDispatcher {
@@ -88,6 +96,10 @@ impl Dispatch for WireDispatcher {
 
     fn door_open(&self, door: Door) -> Result<(), OpError> {
         WireDispatcher::door_open(self, door)
+    }
+
+    fn door_reach(&self, door: Door, operation: &str) -> Result<(), OpError> {
+        WireDispatcher::door_reach(door, operation)
     }
 
     fn describe(&self, door: Door, detail: Detail) -> Vec<OperationEntry> {
