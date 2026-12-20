@@ -49,6 +49,17 @@ pub const A2UI_DB: &str = "a2ui/a2ui.db";
 /// then exits).
 pub const START_WITHIN: Duration = Duration::from_secs(30);
 
+/// How long [`Headless::stop`] waits, after ending the pair, for the windows
+/// it started to exit on their own (story E03 S1): under a service manager
+/// they live in keeperd's unit, and what is left when keeperd exits is
+/// killed (`KillMode=mixed`), so keeperd outlives them when it can. Well
+/// inside the unit's `TimeoutStopSec=45`.
+pub const WINDOW_EXIT_WITHIN: Duration = Duration::from_secs(10);
+
+/// The reapers of the windows keeperd started: each ends when its window
+/// has exited.
+type Windows = Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>;
+
 /// How often `keeperd` reads its switch when nothing signalled a change.
 pub const SWITCH_FALLBACK: Duration = Duration::from_secs(5);
 
@@ -321,6 +332,8 @@ struct Starts {
     limits: Limits,
     shutdown: watch::Receiver<bool>,
     starting: Arc<Mutex<Starting>>,
+    /// The windows started, for [`Headless::stop`] to wait for.
+    windows: Windows,
 }
 
 /// `open_window` on `keeperd`'s listener (KD/AD-17): the attached shell
@@ -391,7 +404,7 @@ fn start_window(
         starting: Arc::clone(&starts.starting),
         finished: false,
     };
-    let started = match spawn(&starter) {
+    let started = match spawn(&starter, &starts.windows) {
         Ok(started) => started,
         Err(error) => {
             guard.finish(false);
@@ -439,10 +452,13 @@ fn installed_starter() -> Option<ShellStarter> {
 }
 
 /// Start the shell and hand back `keeperd`'s end of its pair; its process is
-/// reaped in a task.
-fn spawn(starter: &ShellStarter) -> std::io::Result<UnixStream> {
+/// reaped in a task, kept in `windows`.
+fn spawn(starter: &ShellStarter, windows: &Windows) -> std::io::Result<UnixStream> {
     let started = starter.start()?;
-    crate::start::reap(started.child);
+    let reaper = crate::start::reap(started.child);
+    let mut windows = windows.lock().unwrap_or_else(PoisonError::into_inner);
+    windows.retain(|reaper| !reaper.is_finished());
+    windows.push(reaper);
     Ok(started.stream)
 }
 
@@ -496,6 +512,8 @@ pub struct Headless {
     /// Ends the shell's pair, after the socket has drained.
     pair_quit: watch::Sender<bool>,
     follow: tokio::task::JoinHandle<()>,
+    /// The windows keeperd started, waited for at [`Self::stop`].
+    windows: Windows,
 }
 
 impl Headless {
@@ -576,11 +594,22 @@ impl Headless {
     /// [`Self::start_installed`]'s (the installed window starts on
     /// `open_window`): the lock is the caller's, held before this runs.
     pub fn start_service(lock: Arc<DataLock>, build: String) -> Result<Self, HeadlessError> {
+        Self::start_service_with(lock, build, Limits::default(), installed_starter())
+    }
+
+    /// [`Self::start_service`] with the envelope's `limits` and the
+    /// `starter` (tests pass none).
+    pub fn start_service_with(
+        lock: Arc<DataLock>,
+        build: String,
+        limits: Limits,
+        starter: Option<ShellStarter>,
+    ) -> Result<Self, HeadlessError> {
         Self::start_inner(
             lock,
             build,
-            Limits::default(),
-            installed_starter(),
+            limits,
+            starter,
             START_WITHIN,
             Manifests::this_install(),
             false,
@@ -648,6 +677,7 @@ impl Headless {
         let wire = runtime.wire_dispatcher(host);
         let (quit, watching) = watch::channel(false);
         let pair_quit = watch::channel(false).0;
+        let windows: Windows = Arc::default();
         let launcher = Arc::new(DaemonLauncher {
             link: link.clone(),
             version,
@@ -658,6 +688,7 @@ impl Headless {
                 limits: limits.clone(),
                 shutdown: pair_quit.subscribe(),
                 starting: Arc::new(Mutex::new(Starting::default())),
+                windows: Arc::clone(&windows),
             }),
         });
         // The first read of the switch before the socket is bound: its first
@@ -713,6 +744,7 @@ impl Headless {
             quit,
             pair_quit,
             follow,
+            windows,
         })
     }
 
@@ -797,6 +829,7 @@ impl Headless {
             quit,
             pair_quit,
             follow,
+            windows,
             ..
         } = self;
         quit.send_replace(true);
@@ -804,8 +837,27 @@ impl Headless {
         server.drain().await;
         tracing::info!(target: "keeper::daemon", "keeper's socket drained");
         // Relayed calls have been answered: the shell's pair ends now, and
-        // keeper's window exits with it.
+        // keeper's window exits with it. keeperd waits for the windows it
+        // started (story E03 S1): under the service manager they share its
+        // unit, and whatever outlives keeperd there is killed, not closed.
         pair_quit.send_replace(true);
+        let started: Vec<_> =
+            std::mem::take(&mut *windows.lock().unwrap_or_else(PoisonError::into_inner));
+        if !started.is_empty() {
+            let exited = tokio::time::timeout(WINDOW_EXIT_WITHIN, async {
+                for reaper in started {
+                    let _ = reaper.await;
+                }
+            })
+            .await;
+            if exited.is_err() {
+                tracing::warn!(
+                    target: "keeper::daemon",
+                    within_s = WINDOW_EXIT_WITHIN.as_secs(),
+                    "keeper's window did not exit after its channel closed; keeperd stops without it"
+                );
+            }
+        }
         lock
     }
 }
@@ -916,6 +968,52 @@ mod cooldown_tests {
         assert!(
             !after.active && !after.cooling(Instant::now()),
             "an attach clears the cooldown"
+        );
+    }
+}
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod stop_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::{Arc, PoisonError};
+    use std::time::{Duration, Instant};
+
+    use keeper_wire::Limits;
+    use keeper_wire_api::DataLock;
+
+    use super::Headless;
+
+    /// Story E03 S1 (found in the VM e2e): `stop` ends the pair, then waits
+    /// for the windows keeperd started to exit before it hands the lock back,
+    /// so a service manager stopping keeperd finds no window left to kill.
+    #[tokio::test]
+    async fn stop_waits_for_the_windows_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let lock = Arc::new(DataLock::acquire(dir.path(), "keeperd test").unwrap());
+        let headless =
+            Headless::start_service_with(lock, "test".into(), Limits::default(), None).unwrap();
+        // A window that takes a moment to close once its channel ends.
+        let window = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 1")
+            .spawn()
+            .unwrap();
+        let reaper = crate::start::reap(window);
+        headless
+            .windows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(reaper);
+        let started = Instant::now();
+        drop(headless.stop().await);
+        assert!(
+            started.elapsed() >= Duration::from_millis(800),
+            "stop returned before the window exited: {:?}",
+            started.elapsed()
         );
     }
 }

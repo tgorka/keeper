@@ -155,7 +155,10 @@ a systemd user unit, `keeperd.service` (the tarball's
 - It is wanted by, ordered after and part of `graphical-session.target`, so it
   starts with the session and takes the environment the session manager (uwsm
   on nixarchy) imports into the user manager, and stops with it. On a stop it
-  drains for up to 45 seconds (`TimeoutStopSec`); only what is left is killed.
+  drains for up to 45 seconds (`TimeoutStopSec`), closes the channel of the
+  window it started and waits up to 10 seconds for that window to exit on its
+  own (it shares the unit's cgroup); only what is left — WebKit's helper
+  processes of a window already gone — is killed.
   A session that never reaches `graphical-session.target` (Hyprland started
   without uwsm or another session manager) never starts the enabled unit:
   start it from the compositor's autostart instead, e.g. Hyprland's

@@ -212,6 +212,21 @@ replica sync timers": flagged, not a gate. The fix belongs to the switch, not th
 from the settings operation that writes it instead of a poll. The 1 vCPU guest gives one tokio worker; a
 host with more cores runs more idle workers but polls no more often.
 
+**Re-measured after D2.3 (#777)**, which wakes keeperd's switch from the store's own writes and keeps only a
+slow fallback read (`SWITCH_FALLBACK`, 5 s), on the same template and method, 2026-12-20 18:50:20–19:00:35 UTC
+(615 s), with the release `keeperd` of `daemon/d3-1-linux-login` at `d0c4c0f0` from the tarball install
+(`~/keeper-0.13.1`, the unit Settings writes):
+
+| Figure | At start | After 615 s idle |
+| --- | --- | --- |
+| RSS | 15 320 kB | 15 364 kB (peak 15 444 kB) |
+| Threads | 2 | 2 |
+| Context switches (all threads) | 1 195 | 1 566 |
+
+RSS stays flat at about 15 MiB. Wakeups fall to **about 0.6 per second** (371 switches in 615 s), from
+about 10: the 200 ms poll is gone, and what is left is the fallback read and the runtime's timers. The
+earlier flag is closed; a zero-wakeup idle would need the fallback removed, which is the switch's to decide.
+
 ## What CI does NOT measure
 
 CI never measures the **full** cold-start-to-interactive figure or idle memory —
