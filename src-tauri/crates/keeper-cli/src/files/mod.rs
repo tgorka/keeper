@@ -946,6 +946,13 @@ pub(crate) fn sentence(answer: &Value) -> String {
             answer["error"].as_str().unwrap_or_default()
         );
     }
+    if let Some(excerpt) = answer["excerpt"].as_str() {
+        // Quote and escape terminal controls, including embedded line breaks.
+        return format!("Untrusted excerpt: {excerpt:?}");
+    }
+    if answer["allowed"] == true {
+        return "Context access allowed.".to_owned();
+    }
     if let Some(drives) = answer["drives"].as_array() {
         return drives
             .iter()
@@ -1127,6 +1134,19 @@ pub(crate) async fn run_verb(
     exit_code(&answer)
 }
 
+pub(crate) fn is_context_query(id: &str) -> bool {
+    matches!(id, "files.context_read" | "files.context_check")
+}
+
+fn open_generated(args: &Args, token: &str, id: &str) -> Result<Source, Value> {
+    // A normal replica can push its outbox as soon as it opens.
+    if is_context_query(id) {
+        open_pull_only(args, token, &[])
+    } else {
+        open(args, token, &[])
+    }
+}
+
 async fn generated(
     local: &Local,
     opening: Opening,
@@ -1164,7 +1184,7 @@ async fn generated(
         Ok(announced) => announced,
         Err(answer) => return answer,
     };
-    let source = match open(&args, &token, &[]) {
+    let source = match open_generated(&args, &token, &verb.id) {
         Ok(source) => source,
         Err(answer) => return answer,
     };
@@ -1188,24 +1208,28 @@ async fn dispatch(
     announced: Result<Option<StoreOrigin>, ReplicaError>,
 ) -> Result<Value, Value> {
     let url = args.url.trim_end_matches('/');
-    let transfer = transfer_from(
-        url,
-        &args.database,
-        token,
-        args.state.join("plans"),
-        Some(&args.opening),
-        announced,
-    )?;
     let layout = Layout::under(&args.state);
-    let first = files_over(
-        url,
-        source,
-        transfer.as_ref(),
-        &layout,
-        args.opening.cache_bytes,
-    )?;
-    settle(source, &first, args.opening.wait);
-    drop(first);
+    let transfer = if is_context_query(&verb.id) {
+        None
+    } else {
+        let transfer = transfer_from(
+            url,
+            &args.database,
+            token,
+            args.state.join("plans"),
+            Some(&args.opening),
+            announced,
+        )?;
+        let first = files_over(
+            url,
+            source,
+            transfer.as_ref(),
+            &layout,
+            args.opening.cache_bytes,
+        )?;
+        settle(source, &first, args.opening.wait);
+        transfer
+    };
     let binding = FilesBinding {
         server: args.url.clone(),
         domain: args.database.clone(),

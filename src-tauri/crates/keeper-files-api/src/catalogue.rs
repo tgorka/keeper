@@ -55,6 +55,72 @@ pub struct DomainTarget {
     pub domain: String,
 }
 
+/// One online read, with execution identity supplied by the launcher.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContextReadInput {
+    pub target: DomainTarget,
+    pub execution_id: String,
+    pub entry_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContextCheckInput {
+    pub target: DomainTarget,
+    pub execution_id: String,
+    pub entry_id: String,
+    pub revision: String,
+    pub content_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContextCheckAnswer {
+    pub allowed: bool,
+}
+
+impl ContextCheckAnswer {
+    /// Accept only the exact positive object, including at the wire boundary.
+    pub fn positive(value: &Value) -> bool {
+        value == &serde_json::json!({"allowed": true})
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContextCitation {
+    pub domain: String,
+    pub entry_id: String,
+    pub revision: String,
+    pub content_id: String,
+    pub byte_start: u32,
+    pub byte_end: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContextReadAnswer {
+    pub excerpt: String,
+    pub citation: ContextCitation,
+}
+
+impl ContextReadAnswer {
+    /// Only complete, byte-exact results for the requested source may leave the reader.
+    pub fn matches(&self, input: &ContextReadInput) -> bool {
+        use sha2::{Digest as _, Sha256};
+        let c = &self.citation;
+        c.domain == input.target.domain
+            && c.entry_id == input.entry_id
+            && !c.revision.is_empty()
+            && c.revision.bytes().all(|b| b.is_ascii_digit())
+            && c.byte_start == 0
+            && c.byte_end <= 4096
+            && c.byte_end as usize == self.excerpt.len()
+            && c.content_id == format!("sha256:{:x}", Sha256::digest(self.excerpt.as_bytes()))
+    }
+}
+
 /// `files.drives`' input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -830,6 +896,28 @@ const fn op(
 
 /// The files module's operations.
 pub static OPERATIONS: &[OperationSpec] = &[
+    op(
+        "files.context_check",
+        (Kind::Query, Effect::Read),
+        "confirm current access to one exact committed revision online",
+        (schema::<ContextCheckInput>, schema::<ContextCheckAnswer>),
+        CliHint {
+            words: &["files", "context-check"],
+            positional: &[],
+        },
+        &[],
+    ),
+    op(
+        "files.context_read",
+        (Kind::Query, Effect::Read),
+        "read one authorized committed text and its citation online",
+        (schema::<ContextReadInput>, schema::<ContextReadAnswer>),
+        CliHint {
+            words: &["files", "context-read"],
+            positional: &[],
+        },
+        &[],
+    ),
     op(
         "files.drives",
         (Kind::Query, Effect::Read),

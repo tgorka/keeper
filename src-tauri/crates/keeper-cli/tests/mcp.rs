@@ -37,6 +37,8 @@ use reaped::Reaped;
 mod adapter;
 
 const URL: &str = "http://127.0.0.1:9/";
+const BINDING_URL: &str = "https://MiXeD.example.test/";
+const PAIRED_URL: &str = "https://mixed.example.test";
 const NOT_RUNNING: &str = "keeper is not running with its wire on";
 const SERVE_SENTENCE: &str =
     "keeper-cli serve makes no proposals: they are made where keeper itself listens.";
@@ -444,6 +446,9 @@ struct Fixture {
     extra: AtomicBool,
     /// The capabilities changed after the program started (AC2).
     changed: AtomicBool,
+    // Change launcher evidence while a specified wire response is pending.
+    change_binding: Mutex<Option<(&'static str, PathBuf)>>,
+    decision: Mutex<Option<Value>>,
     /// The doors calls came through.
     doors: Mutex<Vec<RtDoor>>,
     barrier: Option<tokio::sync::Barrier>,
@@ -547,6 +552,9 @@ impl Dispatch for FixtureDispatch {
         "fixture-digest".into()
     }
     fn kind(&self, _door: RtDoor, operation: &str) -> Option<Kind> {
+        if matches!(operation, "files.context_read" | "files.context_check") {
+            return Some(Kind::Query);
+        }
         self.ops()
             .into_iter()
             .find(|(id, ..)| id == operation)
@@ -568,7 +576,45 @@ impl Dispatch for FixtureDispatch {
             .collect();
         let operation = operation.to_owned();
         Box::pin(async move {
+            if let Some((stage, path)) = fx.change_binding.lock().unwrap().as_ref() {
+                if *stage == operation {
+                    fs::write(
+                        path,
+                        json!({"server":BINDING_URL,"domain":"private","execution_id":"other"})
+                            .to_string(),
+                    )
+                    .unwrap();
+                }
+            }
             match operation.as_str() {
+                "files.context_check"
+                    if input
+                        == json!({
+                            "target":{"server":PAIRED_URL,"domain":"private"},"execution_id":"bound",
+                            "entry_id":"source","revision":"7","content_id":context_answer()["citation"]["content_id"]
+                        }) =>
+                {
+                    let decision = fx
+                        .decision
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(|| json!({"allowed":true}));
+                    if decision.is_null() {
+                        return Err(OpError::new(
+                            ErrorCode::Unavailable,
+                            "offline",
+                            "internal detail",
+                        ));
+                    }
+                    Ok(decision)
+                }
+                "files.context_read"
+                    if input
+                        == json!({"target":{"server":PAIRED_URL,"domain":"private"},"execution_id":"bound","entry_id":"source"}) =>
+                {
+                    Ok(context_answer())
+                }
                 "app.capabilities" => Ok(json!({"platform": "linux", "operations": available})),
                 "app.domains" => Ok(json!({"domains": [{"server": "local", "domain": "a"}]})),
                 "graph.history" => match input.pointer("/target/domain").and_then(Value::as_str) {
@@ -1053,6 +1099,32 @@ async fn search_finds_the_files_module() {
         .iter()
         .map(|op| (op["id"].as_str().unwrap(), op["effect"].as_str().unwrap()))
         .collect();
+    for id in ["files.context_read", "files.context_check"] {
+        assert!(!found.iter().any(|(found, _)| *found == id));
+        for tool in ["describe_operation", "call_operation"] {
+            let result = door.call(tool, json!({"operation":id})).await;
+            assert!(is_error(&result));
+            assert!(text(&result).contains("NOT_FOUND"));
+        }
+    }
+    for detail in ["full", "concise"] {
+        let mut args = json!({"operation":"app.capabilities","detail":detail,"arguments":{}});
+        let mut saw_public = false;
+        loop {
+            let result = door.call("call_operation", args.clone()).await;
+            assert!(!is_error(&result));
+            assert!(!door.last_call_line().contains("files.context_"));
+            saw_public |= text(&result).contains("files.get");
+            let Some(cursor) = structured(&result)["next_cursor"]
+                .as_str()
+                .map(str::to_owned)
+            else {
+                break;
+            };
+            args["cursor"] = json!(cursor);
+        }
+        assert!(saw_public);
+    }
     for expected in [
         ("files.drives", "read"),
         ("files.ls", "read"),
@@ -1916,4 +1988,178 @@ async fn futures_join<T>(handles: Vec<tokio::task::JoinHandle<T>>) -> Vec<T> {
         out.push(handle.await.unwrap());
     }
     out
+}
+
+fn context_answer() -> Value {
+    use sha2::{Digest as _, Sha256};
+    let excerpt = "źródło";
+    json!({"excerpt":excerpt,"citation":{"domain":"private","entry_id":"source",
+        "revision":"7","content_id":format!("sha256:{:x}",Sha256::digest(excerpt.as_bytes())),
+        "byte_start":0,"byte_end":excerpt.len()}})
+}
+
+fn write_binding(path: &Path) {
+    fs::write(
+        path,
+        json!({"server":BINDING_URL,"domain":"private","execution_id":"bound"}).to_string(),
+    )
+    .unwrap();
+}
+
+async fn scoped_door(listener: &FixtureListener, path: &Path, mode: Mode) -> McpDoor {
+    write_binding(path);
+    let mut cmd = door_command(listener.path(), None);
+    cmd.arg("--context-binding").arg(path);
+    McpDoor::start_with(cmd, mode).await
+}
+
+async fn refused_source(door: &McpDoor) {
+    let result = door
+        .call("context_read", json!({"entry_id":"source"}))
+        .await;
+    assert!(is_error(&result));
+    assert_eq!(text(&result), "Context unavailable");
+    assert!(result.structured_content.is_none());
+    let line = door.last_call_line();
+    for hidden in ["źródło", "bound", "sha256:", "internal detail"] {
+        assert!(!line.contains(hidden));
+    }
+}
+
+#[tokio::test]
+async fn context_release_requires_a_fresh_exact_positive_check() {
+    let mut listener = FixtureListener::start(Fixture::default());
+    let path = listener.path().join("binding.json");
+    let door = scoped_door(&listener, &path, Mode::Discover).await;
+    // A prior success must never substitute for a fresh decision.
+    assert_eq!(
+        structured(
+            &door
+                .call("context_read", json!({"entry_id":"source"}))
+                .await
+        ),
+        context_answer()
+    );
+    for decision in [
+        json!({"allowed":false}),
+        json!({}),
+        json!({"allowed":1}),
+        json!([true]),
+        json!({"allowed":true,"extra":1}),
+        Value::Null,
+    ] {
+        listener.fixture.doors.lock().unwrap().clear();
+        *listener.fixture.decision.lock().unwrap() = Some(decision);
+        refused_source(&door).await;
+        assert_eq!(listener.fixture.doors.lock().unwrap().len(), 2);
+    }
+    door.close().await;
+    listener.stop().await;
+}
+
+#[tokio::test]
+async fn context_binding_loss_latches_before_read_after_read_and_at_handoff() {
+    let mut listener = FixtureListener::start(Fixture::default());
+    let path = listener.path().join("binding.json");
+    for (stage, calls) in [
+        ("missing", 0),
+        ("replaced", 0),
+        ("files.context_read", 1),
+        ("files.context_check", 2),
+    ] {
+        listener.fixture.doors.lock().unwrap().clear();
+        let door = scoped_door(&listener, &path, Mode::Discover).await;
+        match stage {
+            "missing" => fs::remove_file(&path).unwrap(),
+            "replaced" => {
+                let new = path.with_extension("new");
+                write_binding(&new);
+                fs::rename(new, &path).unwrap();
+            }
+            _ => *listener.fixture.change_binding.lock().unwrap() = Some((stage, path.clone())),
+        }
+        refused_source(&door).await;
+        *listener.fixture.change_binding.lock().unwrap() = None;
+        write_binding(&path);
+        refused_source(&door).await;
+        assert_eq!(listener.fixture.doors.lock().unwrap().len(), calls);
+        door.close().await;
+    }
+    listener.stop().await;
+}
+
+#[tokio::test]
+async fn context_binding_normalizes_the_server_and_never_forwards_overrides() {
+    let mut listener = FixtureListener::start(Fixture::default());
+    let path = listener.path().join("binding.json");
+    for mode in [Mode::Discover, Mode::Initialize] {
+        listener.fixture.doors.lock().unwrap().clear();
+        let door = scoped_door(&listener, &path, mode).await;
+        let list = door.tools().await;
+        assert_eq!(names(&list), ["context_read"]);
+        assert_eq!(
+            tool(&list, "context_read")["inputSchema"]["additionalProperties"],
+            false
+        );
+        for (name, args) in [
+            ("search_operations", json!({})),
+            ("describe_operation", json!({"operation":"files.get"})),
+            (
+                "call_operation",
+                json!({"operation":"files.get","arguments":{}}),
+            ),
+            ("context_read", json!({})),
+            ("context_read", json!({"entry_id":7})),
+            (
+                "context_read",
+                json!({"entry_id":"source","execution_id":"override"}),
+            ),
+            ("context_read", json!({"entry_id":"source","target":{}})),
+            ("context_read", json!({"entry_id":"missing"})),
+        ] {
+            let result = door.call(name, args).await;
+            assert!(is_error(&result));
+            assert_eq!(text(&result), "Context unavailable");
+            assert!(result.structured_content.is_none());
+        }
+        let result = door
+            .call("context_read", json!({"entry_id":"source"}))
+            .await;
+        assert_eq!(structured(&result), context_answer());
+        assert_eq!(
+            serde_json::from_str::<Value>(&text(&result)).unwrap(),
+            context_answer()
+        );
+        assert_eq!(
+            *listener.fixture.doors.lock().unwrap(),
+            [RtDoor::Mcp, RtDoor::Mcp, RtDoor::Mcp]
+        );
+        door.close().await;
+    }
+    listener.stop().await;
+}
+
+#[tokio::test]
+async fn malformed_context_binding_exits_without_serving() {
+    let state = private_dir();
+    let path = state.path().join("binding.json");
+    for value in [
+        json!({}),
+        json!([URL, "private", "run"]),
+        json!({"server":URL,"domain":"../other","execution_id":"x"}),
+        json!({"server":URL,"domain":"private","execution_id":""}),
+        json!({"server":"bad","domain":"private","execution_id":"x"}),
+        json!({"server":" https://example.test/","domain":"private","execution_id":"x"}),
+        json!({"server":URL,"domain":"private","execution_id":"x","entry_id":"override"}),
+    ] {
+        fs::write(&path, value.to_string()).unwrap();
+        let output = door_command(state.path(), None)
+            .arg("--context-binding")
+            .arg(&path)
+            .output()
+            .await
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+    }
 }

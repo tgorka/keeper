@@ -118,7 +118,7 @@ impl Door {
             detail: Some(detail),
             ..CallOptions::default()
         };
-        client
+        let mut answer = client
             .call(operation, input, options)
             .await
             .map_err(|error| {
@@ -129,7 +129,16 @@ impl Door {
                 } else {
                     ToolError::from(error)
                 }
-            })
+            })?;
+        // Generic app discovery also carries operation IDs. Filter before MCP pagination.
+        if operation == "app.capabilities" {
+            let operations = answer
+                .get_mut("operations")
+                .and_then(Value::as_array_mut)
+                .ok_or_else(|| ToolError::fixed(Code::Unavailable))?;
+            operations.retain(|op| op["id"].as_str().is_some_and(|id| !super::context_only(id)));
+        }
+        Ok(answer)
     }
 
     /// The catalogue this door may reach, one line each (no schemas).

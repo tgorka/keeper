@@ -287,6 +287,9 @@ async fn call(
 }
 
 fn human(verb: &Verb, answer: &Value) -> String {
+    if crate::files::is_context_query(&verb.id) {
+        return crate::files::sentence(&crate::files::shaped(Ok(answer.clone())));
+    }
     crate::graph::answer_sentence(verb, answer)
 }
 
@@ -324,6 +327,25 @@ async fn follow(client: Box<Client>, verb: &Verb, input: Value, printer: &Printe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_verbs_use_the_files_renderer_over_the_wire() {
+        for (id, answer) in [
+            ("files.context_read", json!({"excerpt":"line\nbreak"})),
+            ("files.context_check", json!({"allowed":true})),
+        ] {
+            let spec = crate::compose::linked()
+                .into_iter()
+                .find(|op| op.id == id)
+                .expect("context verb");
+            let line = human(&Verb::linked(spec), &answer);
+            assert_eq!(
+                line,
+                crate::files::sentence(&crate::files::shaped(Ok(answer)))
+            );
+            assert!(!line.is_empty() && !line.contains('\n'));
+        }
+    }
 
     /// Exit 4 follows keeper's `reason`, not its sentence: a reworded
     /// sentence keeps 4, and a call cancelled once started stays 1 even if

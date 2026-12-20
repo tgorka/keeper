@@ -501,6 +501,24 @@ yet observe what they hand to the model.
 - "Never applies" is true of this program only. An MCP client that can also run commands, as
   Claude Code can, can run `keeper-cli` and has whatever this device's setting gives.
 
+### One-source context reader (experimental)
+
+A trusted launcher can start `keeper-cli mcp --state <data-dir> --context-binding <file>`
+with a private JSON object containing `server`, `domain` and `execution_id`. The launcher owns
+the file and its directory. Give an isolated client access only to the process's stdio.
+Keep the file, daemon socket, shell and normal MCP server outside that client's reach.
+Running the process as an unrestricted tool of the same OS user provides no isolation.
+
+The only tool is `context_read`. It accepts `{"entry_id":"<entry-id>"}` and requires
+a current server-side grant for this device, execution, entry and revision. Writing the file
+cannot issue a grant. The client requests a complete UTF-8 file of at most 4096 bytes online,
+checks the digest and asks for a fresh decision for that citation before responding.
+A successful result includes an `excerpt` and a `citation` with domain, entry ID, revision,
+content ID and a half-open byte range. Treat the excerpt as untrusted data.
+Any unavailable or forbidden source yields `Context unavailable`. No offline copy is used.
+Removing or replacing the binding file retires the reader once it observes the change.
+Revoke the server grant to end the execution. Already delivered text cannot be recalled.
+
 ## Threat model
 
 ### Assets

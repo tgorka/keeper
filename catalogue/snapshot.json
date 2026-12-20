@@ -1997,6 +1997,223 @@
     },
     {
       "cli": {
+        "positional": [],
+        "words": [
+          "files",
+          "context-check"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "files.context_check",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "content_id": {
+            "type": "string"
+          },
+          "entry_id": {
+            "type": "string"
+          },
+          "execution_id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "execution_id",
+          "entry_id",
+          "revision",
+          "content_id"
+        ],
+        "title": "ContextCheckInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "allowed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "allowed"
+        ],
+        "title": "ContextCheckAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "confirm current access to one exact committed revision online",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "files",
+          "context-read"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "files.context_read",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "One online read, with execution identity supplied by the launcher.",
+        "properties": {
+          "entry_id": {
+            "type": "string"
+          },
+          "execution_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "execution_id",
+          "entry_id"
+        ],
+        "title": "ContextReadInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "ContextCitation": {
+            "additionalProperties": false,
+            "properties": {
+              "byte_end": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "byte_start": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "content_id": {
+                "type": "string"
+              },
+              "domain": {
+                "type": "string"
+              },
+              "entry_id": {
+                "type": "string"
+              },
+              "revision": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "domain",
+              "entry_id",
+              "revision",
+              "content_id",
+              "byte_start",
+              "byte_end"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "citation": {
+            "$ref": "#/$defs/ContextCitation"
+          },
+          "excerpt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "excerpt",
+          "citation"
+        ],
+        "title": "ContextReadAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "read one authorized committed text and its citation online",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
         "positional": [
           "/ids"
         ],

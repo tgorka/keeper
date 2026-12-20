@@ -6,7 +6,7 @@
 //! its store and hands this module a [`FilesBinding`] whose opener gives a
 //! [`Files`] at every call. A domain with no binding here is not held:
 //! asking for it is `NOT_FOUND`, and the answer does not name it
-//! (DF/OQ-16, DF/OQ-18). Every call first commits what waits in the queue
+//! (DF/OQ-16, DF/OQ-18). Except for the two context queries, each call flushes the queue
 //! and runs the device's round, as 116.4's verbs did; the answers are the
 //! JSON those verbs printed, without `ok`.
 
@@ -17,9 +17,10 @@ use std::sync::Arc;
 
 use keeper_app_api::{ATTACH_TO_NOTE_FILL, FILES_SELECTION_ACTIONS_SLOT};
 use keeper_files_api::catalogue::{
-    drive_root_refused, AcknowledgeInput, DecideInput, DeleteInput, DomainTarget, DrivesInput,
-    EventInput, FilesWritesInput, GetInput, HistoryInput, LsInput, MkdirInput, MoveInput,
-    ProposalInput, ProposalsInput, ProposeInput, PutInput, UnreviewedInput, MODULE, OPERATIONS,
+    drive_root_refused, AcknowledgeInput, ContextCheckAnswer, ContextCheckInput, ContextReadAnswer,
+    ContextReadInput, DecideInput, DeleteInput, DomainTarget, DrivesInput, EventInput,
+    FilesWritesInput, GetInput, HistoryInput, LsInput, MkdirInput, MoveInput, ProposalInput,
+    ProposalsInput, ProposeInput, PutInput, UnreviewedInput, MODULE, OPERATIONS,
     PUT_INLINE_MAX_BYTES, WIRE_PROPOSAL_INLINE_MAX_BYTES,
 };
 use keeper_files_api::wire::{ReviewerRole, Reviewers, RoleReviewers};
@@ -517,6 +518,10 @@ pub fn answer(files: &Files, id: &str, input: Value) -> Result<Value, OpError> {
         serde_json::from_value(input).map_err(|e| usage(&e.to_string()))
     }
     match id {
+        "files.context_read" => context_read(files, &read(input)?).ok_or_else(context_unavailable),
+        "files.context_check" => {
+            context_check(files, &read(input)?).ok_or_else(context_unavailable)
+        }
         "files.drives" => read::<DrivesInput>(input).and_then(|_| drives(files)),
         "files.ls" => ls(files, &read(input)?),
         "files.get" => get(files, &read(input)?),
@@ -602,6 +607,45 @@ where
     .map_err(|e| OpError::new(ErrorCode::Internal, "client.error", e.to_string()))?
 }
 
+fn context_unavailable() -> OpError {
+    OpError::new(ErrorCode::Unavailable, "unavailable", "Context unavailable")
+}
+
+// Both context queries require exactly one live row, without a flush, round or cache lookup.
+fn context_row(files: &Files, operation: &str, params: Value) -> Option<Value> {
+    let rows = files.source.replica.remote_query(operation, params).ok()?;
+    let [row]: [_; 1] = rows.try_into().ok()?;
+    Some(Value::Object(row))
+}
+
+fn context_read(files: &Files, input: &ContextReadInput) -> Option<Value> {
+    let row = context_row(
+        files,
+        "files.context_read",
+        json!({
+            "version": 1, "execution_id": input.execution_id, "entry_id": input.entry_id
+        }),
+    )?;
+    let answer: ContextReadAnswer = serde_json::from_value(row).ok()?;
+    if !answer.matches(input) {
+        return None;
+    }
+    serde_json::to_value(answer).ok()
+}
+
+// The second decision is metadata only.
+fn context_check(files: &Files, input: &ContextCheckInput) -> Option<Value> {
+    let row = context_row(
+        files,
+        "files.context_check",
+        json!({
+            "version": 1, "execution_id": input.execution_id, "entry_id": input.entry_id,
+            "revision": input.revision, "content_id": input.content_id
+        }),
+    )?;
+    ContextCheckAnswer::positive(&row).then_some(row)
+}
+
 impl Module for FilesModule {
     fn manifest(&self) -> Manifest {
         Manifest {
@@ -627,6 +671,28 @@ impl Module for FilesModule {
                 });
             }};
         }
+        // Neither online decision may pass through the flush/round wrapper.
+        macro_rules! bind_context {
+            ($id:literal, $input:ty, $query:ident) => {{
+                let held = Arc::clone(&self.bindings);
+                bindings.read($id, move |_: CallContext<Read>, input: $input| {
+                    let held = Arc::clone(&held);
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let binding = chosen(&held, &input.target).ok()?;
+                            let files = (binding.open)().ok()?;
+                            $query(&files, &input)
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                        .ok_or_else(context_unavailable)
+                    }
+                });
+            }};
+        }
+        bind_context!("files.context_read", ContextReadInput, context_read);
+        bind_context!("files.context_check", ContextCheckInput, context_check);
         let held = Arc::clone(&self.bindings);
         bindings.read(
             "files.drives",
@@ -753,6 +819,124 @@ impl Module for FilesModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn context_fixture() -> (
+        tempfile::TempDir,
+        Files,
+        Arc<keeper_testkit::scripted::Scripted>,
+        ContextReadInput,
+    ) {
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use keeper_testkit::scripted::Scripted;
+        let replica = FilesReplica::new(
+            FilesServer::new("private"),
+            "owner",
+            "device",
+            keeper_accounts_api::Role::Owner,
+        );
+        let mut source = replica.source("private");
+        let remote = Arc::new(Scripted::new(replica));
+        source.replica = remote.clone();
+        let state = tempfile::tempdir().expect("state");
+        let server = "https://example.test";
+        let files =
+            Files::new(server, source, None, &crate::Layout::under(state.path())).expect("files");
+        let input = ContextReadInput {
+            target: DomainTarget {
+                server: server.into(),
+                domain: "private".into(),
+            },
+            execution_id: "run".into(),
+            entry_id: "entry".into(),
+        };
+        (state, files, remote, input)
+    }
+
+    #[test]
+    fn context_check_requires_exactly_one_positive_row_and_sends_only_identifiers() {
+        let (_state, files, remote, read) = context_fixture();
+        let check = ContextCheckInput {
+            target: read.target,
+            execution_id: read.execution_id,
+            entry_id: read.entry_id,
+            revision: "7".into(),
+            content_id: format!("sha256:{:x}", Sha256::digest(b"text")),
+        };
+        let yes = json!({"allowed":true});
+        let row = |value: Value| value.as_object().expect("object").clone();
+        remote.set_answer("files.context_check:", vec![row(yes.clone())]);
+        assert_eq!(
+            answer(&files, "files.context_check", json!(check)).expect("check"),
+            yes
+        );
+        assert_eq!(
+            remote.remote_calls(),
+            vec![(
+                "files.context_check".into(),
+                json!({
+                    "version":1,"execution_id":"run","entry_id":"entry","revision":"7","content_id":check.content_id
+                })
+            )]
+        );
+        for rows in [
+            vec![],
+            vec![row(yes.clone()), row(yes)],
+            vec![row(json!({"allowed":false}))],
+            vec![row(json!({"allowed":"true"}))],
+            vec![row(json!({"allowed":true,"excerpt":"unexpected"}))],
+            vec![row(json!({}))],
+        ] {
+            remote.set_answer("files.context_check:", rows);
+            assert!(context_check(&files, &check).is_none());
+        }
+    }
+
+    #[test]
+    fn context_read_requires_a_fresh_remote_answer_even_with_cached_content() {
+        let (_state, files, remote, input) = context_fixture();
+        let content_id = format!("sha256:{:x}", Sha256::digest(b"text"));
+        let row = json!({"excerpt":"text","citation":{"domain":"private","entry_id":"entry",
+            "revision":"1","content_id":content_id,"byte_start":0,"byte_end":4}});
+        let cache = files.cache().path(&content_id).expect("path");
+        remote.set_answer(
+            "files.context_read:",
+            vec![row.as_object().expect("row").clone()],
+        );
+        assert_eq!(
+            answer(&files, "files.context_read", json!(input)).expect("read"),
+            row
+        );
+        assert!(!cache.exists());
+        assert_eq!(
+            remote.remote_calls(),
+            vec![(
+                "files.context_read".into(),
+                json!({"version":1,"execution_id":"run","entry_id":"entry"})
+            )]
+        );
+        std::fs::write(cache, b"text").expect("cached");
+        remote.set_answer(
+            "files.context_read:",
+            vec![row.as_object().expect("row").clone(); 2],
+        );
+        assert!(context_read(&files, &input).is_none());
+        remote.set_answer("files.context_read:", vec![]);
+        assert!(context_read(&files, &input).is_none());
+        for (pointer, value) in [
+            ("/citation/domain", json!("other")),
+            ("/citation/entry_id", json!("other")),
+            ("/citation/byte_end", json!(3)),
+            ("/excerpt", json!("fake")),
+        ] {
+            let mut bad = row.clone();
+            *bad.pointer_mut(pointer).expect("field") = value;
+            remote.set_answer(
+                "files.context_read:",
+                vec![bad.as_object().expect("row").clone()],
+            );
+            assert!(context_read(&files, &input).is_none());
+        }
+    }
 
     fn binding(domain: &str) -> FilesBinding {
         FilesBinding {

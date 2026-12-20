@@ -30,7 +30,7 @@ pub const SEARCH: &str = "search_operations";
 pub const DESCRIBE: &str = "describe_operation";
 pub const CALL: &str = "call_operation";
 
-fn object(value: Value) -> Arc<JsonObject> {
+pub(super) fn object(value: Value) -> Arc<JsonObject> {
     match value {
         Value::Object(map) => Arc::new(map),
         _ => Arc::new(JsonObject::new()),

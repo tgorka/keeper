@@ -6,7 +6,7 @@ import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "e955d5301301aa4e43babd76d8fb2aa63b1d04d9ebd85f67bb21ee6eae804ce5";
+export const CATALOGUE_DIGEST = "befc2c2dfdc2f7c674ae4dda5b18807a529398a7d32796ac7eef78c4671a8615";
 
 export type { A2uiBatchVm };
 export type { LinkResolveInput };
@@ -305,6 +305,41 @@ export type CommandStateAnswer = "pending" | "accepted" | "refused";
  * proposal it became.
  */
 export type CommittedOrProposedAnswer = FilesDeleteCommittedAnswer | FilesDeleteProposedAnswer;
+
+export type ContextCheckAnswer = {
+  allowed: boolean;
+};
+
+export type ContextCheckInput = {
+  content_id: string;
+  entry_id: string;
+  execution_id: string;
+  revision: string;
+  target: FilesDomainTarget;
+};
+
+export type ContextCitation = {
+  byte_end: number;
+  byte_start: number;
+  content_id: string;
+  domain: string;
+  entry_id: string;
+  revision: string;
+};
+
+export type ContextReadAnswer = {
+  citation: ContextCitation;
+  excerpt: string;
+};
+
+/**
+ * One online read, with execution identity supplied by the launcher.
+ */
+export type ContextReadInput = {
+  entry_id: string;
+  execution_id: string;
+  target: FilesDomainTarget;
+};
 
 /**
  * `notes.create`'s answer: the note, and what keeper could not do as asked.
@@ -3721,6 +3756,18 @@ export interface CoreOperations {
     effect: "decide";
     input: AcknowledgeInput;
     output: AcknowledgeAnswer;
+  };
+  "files.context_check": {
+    kind: "query";
+    effect: "read";
+    input: ContextCheckInput;
+    output: ContextCheckAnswer;
+  };
+  "files.context_read": {
+    kind: "query";
+    effect: "read";
+    input: ContextReadInput;
+    output: ContextReadAnswer;
   };
   "files.decide": {
     kind: "command";

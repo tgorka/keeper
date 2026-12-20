@@ -230,6 +230,54 @@ fn run_err(files: &Files, verb: &[&str]) -> Value {
 }
 
 #[test]
+fn context_verbs_refuse_to_open_an_outbox_with_unsent_writes() {
+    let state = TempDir::new().expect("state");
+    seed_replica_with_outbox(state.path(), DOMAIN, "a.c");
+    let args = test_args(state.path(), SERVER_URL, DOMAIN, PathBuf::new());
+    for id in ["files.context_read", "files.context_check"] {
+        let refusal = open_generated(&args, "fixture", id)
+            .err()
+            .expect("pull-only refusal");
+        assert_eq!(refusal["code"], "config");
+        assert!(refusal["error"]
+            .as_str()
+            .expect("message")
+            .contains("unsent commits"));
+    }
+}
+
+#[test]
+fn context_verbs_parse_and_render_untrusted_text_on_one_line() {
+    for (word, id, extra) in [
+        ("context-read", "files.context_read", &[][..]),
+        (
+            "context-check",
+            "files.context_check",
+            &["--revision", "7", "--content-id", "digest"][..],
+        ),
+    ] {
+        let mut args = vec![word, "--execution-id", "run", "--entry-id", "entry"];
+        args.extend_from_slice(extra);
+        let Call::Op(operation, input) = command(&args) else {
+            panic!("expected generated verb")
+        };
+        assert_eq!(operation, id);
+        assert_eq!(input["execution_id"], "run");
+        assert_eq!(input["entry_id"], "entry");
+        if !extra.is_empty() {
+            assert_eq!(input["revision"], "7");
+            assert_eq!(input["content_id"], "digest");
+        }
+    }
+    let text = sentence(&json!({"ok":true,"excerpt":"x\n\u{1b}[31m\"test\""}));
+    assert_eq!(text, r#"Untrusted excerpt: "x\n\u{1b}[31m\"test\"""#);
+    assert_eq!(
+        sentence(&json!({"ok":true,"allowed":true})),
+        "Context access allowed."
+    );
+}
+
+#[test]
 fn editor_puts_twice_and_history_records_two_human_events() {
     let world = World::new();
     let ed = person(&world, "ed", "ed.1", Role::Editor);
