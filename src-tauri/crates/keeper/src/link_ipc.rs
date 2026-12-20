@@ -12,9 +12,10 @@
 //! logs the link.
 //!
 //! - **One listener.** The webview's `main` window, and no other
-//!   (`core_ipc::admit`), registers one channel with [`link_listen`]; a later
-//!   call (a reload) replaces it. Targets travel on that channel only, never
-//!   as a global event another window could forge or read.
+//!   (`core_ipc::admit_main`, not even a journey window), registers one
+//!   channel with [`link_listen`]; a later call (a reload) replaces it.
+//!   Targets travel on that channel only, never as a global event another
+//!   window could forge or read.
 //! - **Pending until listening.** A link that launched keeper arrives before
 //!   the webview listens (Linux reads it with `get_current()` in `setup`), and
 //!   a send can fail: the latest target then waits, and the next
@@ -73,13 +74,14 @@ pub(crate) struct Delivery {
 impl Delivery {
     /// Webview `label` listens on `sink`, replacing any earlier listener:
     /// answers the target kept for it, once. Any window but keeper's own is
-    /// refused (`core_ipc::admit`) and changes nothing.
+    /// refused (`core_ipc::admit_main`: a journey window reaches the Core API
+    /// but never drains a link) and changes nothing.
     pub(crate) fn listen(
         &mut self,
         label: &str,
         sink: Sink,
     ) -> Result<Option<LinkTargetVm>, CoreError> {
-        crate::core_ipc::admit(label)?;
+        crate::core_ipc::admit_main(label)?;
         self.sink = Some(sink);
         Ok(self.pending.take())
     }

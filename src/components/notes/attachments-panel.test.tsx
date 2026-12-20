@@ -64,6 +64,13 @@ vi.mock("@/lib/ipc/client", () => ({
   notesClose: vi.fn(async () => {}),
   notesSave: (id: string, text: string, rev: string) => notesSave(id, text, rev),
   notesAttachSources: (v: string, s: string[]) => notesAttachSources(v, s),
+  // `notes_attach_pick` (journey E02 S4 security review): Rust opens the dialog and attaches what
+  // the person chose — standing in for it, the dialog (`pickFiles`) then that attach.
+  notesAttachPick: async (v: string) => {
+    const picked = await pickFiles();
+    if (picked === null) return null;
+    return await notesAttachSources(v, Array.isArray(picked) ? picked : [picked]);
+  },
   notesEmbedPaths: (v: string, targets: string[]) => notesEmbedPaths(v, targets),
   notesBufferReport: vi.fn(async () => {}),
   notesTagTree: vi.fn(async () => ({ nodes: [] })),

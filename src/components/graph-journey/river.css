@@ -1256,3 +1256,133 @@
     animation: none;
   }
 }
+
+/* ── The leaf viewer (journey E02 S4; riverlight 06) ─────────────────────────────────────── */
+
+/* Over the map and its bars, never replacing them: closing it shows the map as it was. */
+.journey-view {
+  position: relative;
+}
+
+.journey-viewer-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2rem 1rem;
+  background: color-mix(in oklab, var(--river-jade-deep) 45%, transparent);
+}
+
+.journey-viewer {
+  display: flex;
+  flex-direction: column;
+  width: min(100%, 52rem);
+  max-height: 100%;
+  min-height: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--card);
+  color: var(--foreground);
+  box-shadow: 0 24px 64px color-mix(in oklab, var(--river-jade-deep) 70%, transparent);
+  overflow: hidden;
+}
+
+.journey-viewer:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 3px;
+}
+
+.journey-viewer-head,
+.journey-viewer-foot {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.5rem 0.75rem;
+  font-size: 13px;
+}
+
+.journey-viewer-head {
+  border-bottom: 1px solid var(--border);
+}
+
+.journey-viewer-brand {
+  padding-right: 0.75rem;
+  border-right: 1px solid var(--border);
+  font-weight: 600;
+}
+
+.journey-viewer-name {
+  display: flex;
+  flex: 1 1 0%;
+  min-width: 0;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.journey-viewer-crumbs {
+  padding: 0.375rem 0.75rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.journey-viewer-body {
+  display: flex;
+  flex: 1 1 0%;
+  flex-direction: column;
+  min-height: 12rem;
+  overflow: auto;
+  /* The file's own CSS stays inside this box (security review M5): layout and paint containment
+     make it the containing block of anything `position: fixed`, so nothing a file styles can cover
+     the breadcrumb, the close button or Back to river. */
+  contain: layout paint;
+  isolation: isolate;
+}
+
+.journey-viewer-link {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+
+.journey-viewer-url {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  overflow-wrap: anywhere;
+}
+
+.journey-viewer-note {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.5rem;
+  padding: 1.5rem;
+  color: var(--muted-foreground);
+  font-size: 14px;
+}
+
+.journey-viewer-foot {
+  justify-content: flex-end;
+  border-top: 1px solid var(--border);
+}
+
+.journey-viewer-close,
+.journey-viewer-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 0.25rem 0.5rem;
+  background: var(--secondary);
+  color: var(--foreground);
+}
+
+.journey-viewer-close:focus-visible,
+.journey-viewer-button:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}

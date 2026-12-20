@@ -2,7 +2,8 @@
 /**
  * The journey chunk guard (RJ/AD-13, INV-15, OKR-6; journey E02-REQ-07, E02-REQ-08).
  *
- * keeper's initial chunks — `main`, `capture`, `voice` — carry no journey module and no art byte:
+ * keeper's initial chunks — `main`, `capture`, `voice`, and the detached journey window's own entry
+ * `journey` (journey E02 S4: it loads the same lazy chunk) — carry no journey module and no art byte:
  * nothing under `src/components/graph-journey/` or `src/assets/graph-journey/` may sit in their
  * static graph, read as `check:a2ui-chunks` reads it (the chunks an entry loads statically, then
  * the module graph from its facade, so a tree-shaken import is still seen). And only
@@ -70,7 +71,7 @@ export interface JourneyChunkOptions {
 }
 
 export const DEFAULT_OPTIONS: JourneyChunkOptions = {
-  entries: ["main", "capture", "voice"],
+  entries: ["main", "capture", "voice", "journey"],
   journeyFolder: false,
 };
 
@@ -341,7 +342,7 @@ async function main(): Promise<number> {
     console.error(`journey art referenced by an initial entry's output: ${leak}`);
   }
   if (built.length === 0) {
-    console.log("main, capture, voice: their emitted JS, CSS and HTML reference no journey art");
+    console.log(`${entries.join(", ")}: their emitted JS, CSS and HTML reference no journey art`);
   }
   failed ||= built.length > 0;
   if (report.lazyChunks.length > 0) {
