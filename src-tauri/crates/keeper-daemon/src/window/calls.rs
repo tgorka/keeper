@@ -1367,7 +1367,7 @@ async fn attach_bytes_file(host: &WindowHost, file: BytesFile) -> Answer {
     }
     let dir = host.data_dir.join(ATTACH_DIR);
     blocking_with(host, move |hq| {
-        let (bytes, folder) = read_staged(&dir, &file).map_err(|error| {
+        let (bytes, folder) = read_staged(&dir, &file, &name).map_err(|error| {
             tracing::debug!(target: "keeper::daemon", %error, "a pasted attachment was refused");
             not_ours()
         })?;
@@ -1383,12 +1383,13 @@ async fn attach_bytes_file(host: &WindowHost, file: BytesFile) -> Answer {
 
 /// The staged file `name` in folder `dir`, both opened `O_NOFOLLOW` (the
 /// file from the folder's descriptor), measured and read through its own
-/// descriptor: its bytes (or why they are over the bound), and the folder
-/// it is removed from. `Err` (nothing to remove) for a link, a missing file
+/// descriptor no further than the bound: its bytes (or why they are over
+/// the bound, naming it `shown`), and the folder it is removed from. `Err` (nothing to remove) for a link, a missing file
 /// or anything but a regular file.
 fn read_staged(
     dir: &Path,
     name: &str,
+    shown: &str,
 ) -> std::io::Result<(Result<Vec<u8>, String>, rustix::fd::OwnedFd)> {
     use std::io::Read as _;
 
@@ -1409,11 +1410,21 @@ fn read_staged(
     if !meta.file_type().is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
-    if let Err(refused) = keeper_core::hq::attachments::within_bound(name, meta.len()) {
+    // The bound's sentence names the file as the person pasted it.
+    if let Err(refused) = keeper_core::hq::attachments::within_bound(shown, meta.len()) {
         return Ok((Err(refused.to_string()), folder));
     }
+    // Read no further than the bound (and one byte past it): a file grown
+    // since it was measured is refused, never read whole.
+    let bound = keeper_core::hq::attachments::ATTACHMENT_MAX_BYTES;
     let mut bytes = Vec::new();
-    opened.read_to_end(&mut bytes)?;
+    (&mut opened)
+        .take(bound.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if let Err(refused) = keeper_core::hq::attachments::within_bound(shown, read) {
+        return Ok((Err(refused.to_string()), folder));
+    }
     Ok((Ok(bytes), folder))
 }
 

@@ -187,15 +187,34 @@ mod desktop {
             }
         };
         let (code, held) = runtime.block_on(serve(lock, service, notifier.as_ref()));
-        // A command answered `DEADLINE_EXCEEDED` runs on in its task and may
-        // still write the ledger: the lock is released only once the
-        // runtime, and every task on it, is gone (INV-1).
-        drop(runtime);
-        if let Some(lock) = held {
-            drop(lock);
-            tracing::info!(target: "keeper::daemon", "keeperd stopped");
+        let lock_kept = held.as_ref().is_some_and(|stopped| stopped.lock_kept);
+        finish(runtime, lock_kept);
+        if let Some(stopped) = held {
+            drop(stopped.lock);
+            tracing::info!(target: "keeper::daemon", lock_kept, "keeperd stopped");
         }
         code
+    }
+
+    /// How long keeperd waits for its runtime's blocking threads once its
+    /// stop kept the lock (the re-check of story E05 S2): they cannot be
+    /// stopped, and the process exits past it.
+    pub(super) const RUNTIME_LET_GO: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// Let the runtime go. A command answered `DEADLINE_EXCEEDED` runs on in
+    /// its task and may still write the ledger: with the lock to hand back,
+    /// it is released only once the runtime, and every task on it, is gone
+    /// (INV-1). With the lock kept (a pass still running over the replicas
+    /// on a blocking thread past the stop's bound), waiting for that thread
+    /// could hold `keeper.lock` for ever: the runtime is shut down within
+    /// [`RUNTIME_LET_GO`] and keeperd exits, and the kernel releases the
+    /// lock with the process.
+    pub(super) fn finish(runtime: tokio::runtime::Runtime, lock_kept: bool) {
+        if lock_kept {
+            runtime.shutdown_timeout(RUNTIME_LET_GO);
+        } else {
+            drop(runtime);
+        }
     }
 
     /// Serve until a signal: the exit code, and the lock once the socket
@@ -204,7 +223,7 @@ mod desktop {
         lock: Arc<DataLock>,
         service: bool,
         notifier: Option<&crate::notify::Notifier>,
-    ) -> (u8, Option<Arc<DataLock>>) {
+    ) -> (u8, Option<keeper_daemon::Stopped>) {
         use tokio::signal::unix::{signal, SignalKind};
         // The handlers exist before the socket does: a signal never finds
         // keeperd serving without them.
@@ -262,7 +281,53 @@ mod desktop {
             notifier.notify("STOPPING=1");
         }
         tracing::info!(target: "keeper::daemon", "keeperd is stopping");
-        let lock = headless.stop().await;
-        (EXIT_OK, Some(lock))
+        let stopped = headless.stop_reporting().await;
+        (EXIT_OK, Some(stopped))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::time::{Duration, Instant};
+
+        use super::{finish, RUNTIME_LET_GO};
+
+        fn runtime_with_a_stuck_job() -> tokio::runtime::Runtime {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            // A pass that does not end with the stop (a stuck upload).
+            drop(runtime.spawn_blocking(|| std::thread::sleep(Duration::from_secs(30))));
+            runtime
+        }
+
+        /// The re-check of story E05 S2: with the lock kept, a blocking job
+        /// still running does not hold keeperd (and its lock) past the
+        /// let-go bound.
+        #[test]
+        fn a_stuck_blocking_job_does_not_hold_keeperd_once_the_lock_is_kept() {
+            let runtime = runtime_with_a_stuck_job();
+            let began = Instant::now();
+            finish(runtime, true);
+            assert!(began.elapsed() < RUNTIME_LET_GO + Duration::from_secs(2));
+        }
+
+        /// The stop's one deadline fits the shipped unit's `TimeoutStopSec`,
+        /// with room for the runtime to be let go and keeperd to exit.
+        #[test]
+        fn the_stop_fits_the_units_stop_timeout() {
+            let unit = include_str!("../../../../deploy/linux/keeperd.service");
+            let timeout: u64 = unit
+                .lines()
+                .find_map(|line| line.strip_prefix("TimeoutStopSec="))
+                .and_then(|value| value.trim().parse().ok())
+                .expect("the unit sets TimeoutStopSec");
+            assert!(
+                keeper_daemon::STOP_WITHIN + RUNTIME_LET_GO < Duration::from_secs(timeout),
+                "{:?} + {:?} within {timeout} s",
+                keeper_daemon::STOP_WITHIN,
+                RUNTIME_LET_GO
+            );
+        }
     }
 }

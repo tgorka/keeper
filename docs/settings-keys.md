@@ -270,9 +270,11 @@ The agents server's own settings — `agents.server_url`, `agents.default`,
 `agents.view_mode`, `device.name` and `ui.default_agent_chooser_dismissed` —
 live in `state.db` too (since E05 S2). While keeper's window hosts the core
 (daemon mode off) it mirrors them there as its `keeper.db` stores them — the
-rows, never a settings file's value — when the store opens and whenever one
-changes, so a pairing or any other change made then is what `keeperd` reads
-next. The first host to open `state.db` copies them once from `keeper.db`,
+rows, never a settings file's value — when the store opens (only the keys it
+holds a row for: a key `keeper.db` lacks, as after a `keeperd` that ran on
+`state.db` alone, is never cleared) and, for that key alone, whenever one
+changes (a row removed is a clear), so a pairing or any other change made then
+is what `keeperd` reads next. The first host to open `state.db` copies them once from `keeper.db`,
 read-only and under a marker of their own (none when `keeper.db` does not
 exist). In daemon mode `keeperd` reads them in `state.db` alone, and a
 settings file that sets one keeps deciding it. Changed in keeper's window in daemon

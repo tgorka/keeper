@@ -564,17 +564,13 @@ pub fn subscribe(
         }
         "files_upload" => {
             let upload: UploadArgs = read_args(args)?;
-            let host = Arc::clone(host);
-            // The security review: the subscription's end (unsubscribed, the
-            // window detached, keeperd stopping) stops the run before its
-            // next file; the blocking job is not aborted by its task's.
-            let (stopper, run_id) = (Arc::clone(&host), upload.run_id.clone());
-            let on_end: Box<dyn FnOnce() + Send> =
-                Box::new(move || stopper.uploads.cancel(&run_id));
             hq.and_then(|hq| {
-                subscriptions.start(Mode::Queue, Some(on_end), move |sink| {
-                    tokio::spawn(files_upload(host, hq, upload, sink))
-                })
+                start_upload(
+                    subscriptions,
+                    host.uploads(),
+                    &upload.run_id.clone(),
+                    move |ticket, progress| run_upload(&hq, upload, ticket, progress),
+                )
             })
         }
         _ => return Err(unknown()),
@@ -904,62 +900,88 @@ async fn spoken_answer(hq: Arc<Hq>, agent: String, text: String, sink: Sink) {
     sink.end(None);
 }
 
+/// Start an upload: registered first, before its subscription and task
+/// exist (the security review), so a cancel, an unsubscribe, a detach or
+/// keeperd's stop that comes before the task first runs still stops it;
+/// refused once keeperd is stopping. `job` runs on a blocking thread with
+/// the run's ticket, which it holds until it ends (an abort of the task
+/// before the job starts drops it with the task); each progress step is an
+/// item, then the run's answer.
+pub(crate) fn start_upload<J>(
+    subscriptions: &Subscriptions,
+    uploads: &super::Uploads,
+    run_id: &str,
+    job: J,
+) -> Result<String, WindowError>
+where
+    J: FnOnce(&super::UploadTicket, &mut dyn FnMut(Value)) -> Result<Value, String>
+        + Send
+        + 'static,
+{
+    let ticket = uploads
+        .register(run_id)
+        .ok_or_else(|| refusal("stopping", "keeper's background service is stopping", true))?;
+    let on_end: Box<dyn FnOnce() + Send> = Box::new(ticket.stopper());
+    subscriptions.start(Mode::Queue, Some(on_end), move |sink| {
+        tokio::spawn(async move {
+            let progress = sink.clone();
+            let ran = tokio::task::spawn_blocking(move || {
+                if ticket.cancelled() {
+                    return Err("the upload was stopped".to_owned());
+                }
+                let mut step = |step: Value| {
+                    progress.send(&UploadItem::Progress { step });
+                };
+                job(&ticket, &mut step)
+            })
+            .await;
+            match ran {
+                Ok(Ok(run)) => {
+                    if sink.send(&UploadItem::Done { run }) {
+                        sink.end(None);
+                    }
+                }
+                Ok(Err(error)) => sink.end(Some(refusal("files", error, false))),
+                Err(error) => sink.end(Some(refusal("join", error.to_string(), true))),
+            }
+        })
+    })
+}
+
 /// An upload (`files_organise_ipc::files_upload_run`): planned again here,
-/// then run, each file's progress an item, then the run's answer; stopped
-/// before its next file once `files_upload_cancel` names its run.
-async fn files_upload(host: Arc<WindowHost>, hq: Arc<Hq>, upload: UploadArgs, sink: Sink) {
+/// then run; stopped before its next file once its ticket is cancelled.
+fn run_upload(
+    hq: &Arc<Hq>,
+    upload: UploadArgs,
+    ticket: &super::UploadTicket,
+    progress: &mut dyn FnMut(Value),
+) -> Result<Value, String> {
     let UploadArgs {
         domain,
         drive,
         folder,
         sources,
         collide,
-        run_id,
+        ..
     } = upload;
-    let (progress, cancel, id) = (sink.clone(), Arc::clone(&host), run_id.clone());
-    // Marked running in the same poll that spawns the job, so an end of the
-    // subscription from here on asks it to stop; the job forgets it at its
-    // end, whichever way it returns.
-    host.uploads.started(&run_id);
-    let ran = tokio::task::spawn_blocking(move || {
-        let _running = super::UploadGuard {
-            uploads: &cancel.uploads,
-            id: &id,
-        };
-        if cancel.uploads.cancelled(&id) {
-            return Err("the upload was stopped".to_owned());
-        }
-        let writes = writes(&hq, &domain);
-        let files = crate::ports::open_files(&hq, &domain)?;
-        let plan = files
-            .upload_plan(writes, &drive, &folder, &sources)
-            .map_err(|error| error.to_string())?;
-        files
-            .upload_run(
-                plan,
-                collide,
-                &mut |step| {
-                    if let Ok(step) = serde_json::to_value(step) {
-                        progress.send(&UploadItem::Progress { step });
-                    }
-                },
-                &|| cancel.uploads.cancelled(&id),
-            )
-            .map_err(|error| error.to_string())
-    })
-    .await;
-    match ran {
-        Ok(Ok(run)) => match serde_json::to_value(run) {
-            Ok(run) => {
-                if sink.send(&UploadItem::Done { run }) {
-                    sink.end(None);
+    let writes = writes(hq, &domain);
+    let files = crate::ports::open_files(hq, &domain)?;
+    let plan = files
+        .upload_plan(writes, &drive, &folder, &sources)
+        .map_err(|error| error.to_string())?;
+    let run = files
+        .upload_run(
+            plan,
+            collide,
+            &mut |step| {
+                if let Ok(step) = serde_json::to_value(step) {
+                    progress(step);
                 }
-            }
-            Err(error) => sink.end(Some(refusal("output", error.to_string(), false))),
-        },
-        Ok(Err(error)) => sink.end(Some(refusal("files", error, false))),
-        Err(error) => sink.end(Some(refusal("join", error.to_string(), true))),
-    }
+            },
+            &|| ticket.cancelled(),
+        )
+        .map_err(|error| error.to_string())?;
+    serde_json::to_value(run).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -971,7 +993,7 @@ mod tests {
     use serde_json::json;
 
     use super::{Bounds, Mode, Subscriptions, OVERRUN};
-    use crate::window::{UploadGuard, Uploads};
+    use crate::window::Uploads;
 
     fn bounds() -> Bounds {
         Bounds {
@@ -1009,59 +1031,139 @@ mod tests {
         );
     }
 
-    /// The security review: an upload's blocking job, which its task's
-    /// abort does not stop, is asked to stop by its subscription's end (the
-    /// window detached) before its next file, and is waited for; a cancel of
-    /// a run that is not running is remembered nowhere.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_detach_stops_an_upload_before_its_next_file_and_it_is_waited_for() {
-        let uploads = std::sync::Arc::new(Uploads::default());
-        uploads.cancel("never-ran");
-        assert!(!uploads.cancelled("never-ran"));
+    /// A fake upload's blocking job: one "file" every 20 ms, its ticket's
+    /// cancel checked before each, `count` counting the files done.
+    fn job(
+        count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        files: usize,
+    ) -> impl FnOnce(
+        &crate::window::UploadTicket,
+        &mut dyn FnMut(serde_json::Value),
+    ) -> Result<serde_json::Value, String>
+           + Send
+           + 'static {
+        move |ticket, progress| {
+            for n in 0..files {
+                if ticket.cancelled() {
+                    return Err("stopped".to_owned());
+                }
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                progress(json!(n));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(json!({"files": files}))
+        }
+    }
 
-        let subscriptions = Subscriptions::new(bounds());
-        let files = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let stopper = std::sync::Arc::clone(&uploads);
-        let on_end: Box<dyn FnOnce() + Send> = Box::new(move || stopper.cancel("run-1"));
-        let (job_uploads, job_files) = (
-            std::sync::Arc::clone(&uploads),
-            std::sync::Arc::clone(&files),
-        );
-        subscriptions
-            .start(Mode::Queue, Some(on_end), move |_sink| {
-                job_uploads.started("run-1");
-                tokio::spawn(async move {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _running = UploadGuard {
-                            uploads: &job_uploads,
-                            id: "run-1",
-                        };
-                        // One "file" every 20 ms, the cancel checked before each.
-                        for _ in 0..500 {
-                            if job_uploads.cancelled("run-1") {
-                                return;
-                            }
-                            job_files.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            std::thread::sleep(Duration::from_millis(20));
-                        }
-                    })
-                    .await;
-                })
-            })
+    fn counter() -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0))
+    }
+
+    fn done(count: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> usize {
+        count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The re-check: an upload is registered before its task first runs, so
+    /// a cancel, an unsubscribe or a detach that comes first stops it before
+    /// any file, and it is forgotten once its job ends.
+    #[tokio::test]
+    async fn an_upload_stopped_before_its_task_runs_uploads_nothing() {
+        for how in ["cancel", "unsubscribe", "detach"] {
+            let subscriptions = Subscriptions::new(bounds());
+            let uploads = Uploads::default();
+            let files = counter();
+            let id = super::start_upload(
+                &subscriptions,
+                &uploads,
+                "run",
+                job(std::sync::Arc::clone(&files), 50),
+            )
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(uploads.running(), 1);
+            assert_eq!(uploads.running(), 1, "{how}: registered at once");
+            match how {
+                "cancel" => uploads.cancel("run"),
+                "unsubscribe" => subscriptions.unsubscribe(&id),
+                _ => subscriptions.end_all(),
+            }
+            assert!(uploads.wait(Duration::from_secs(5)).await, "{how}");
+            assert_eq!(done(&files), 0, "{how}: no file");
+        }
+    }
+
+    /// The re-check: keeperd's stop asks every registered run to stop, also
+    /// one whose task has not run yet, waits for it, and refuses every later
+    /// upload.
+    #[tokio::test]
+    async fn a_stop_before_the_task_runs_uploads_nothing_and_refuses_new_uploads() {
+        let subscriptions = Subscriptions::new(bounds());
+        let uploads = Uploads::default();
+        let files = counter();
+        super::start_upload(
+            &subscriptions,
+            &uploads,
+            "run",
+            job(std::sync::Arc::clone(&files), 50),
+        )
+        .unwrap();
         subscriptions.end_all();
-        assert!(uploads.wait(Duration::from_secs(5)).await, "the job ended");
-        let after = files.load(std::sync::atomic::Ordering::SeqCst);
+        uploads.cancel_all();
+        assert!(uploads.wait(Duration::from_secs(5)).await);
+        assert_eq!(done(&files), 0);
+        let refused = super::start_upload(&subscriptions, &uploads, "later", job(counter(), 1))
+            .expect_err("refused while stopping");
+        assert_eq!(refused.reason, "stopping");
+        assert_eq!(uploads.running(), 0);
+    }
+
+    /// The re-check: two uploads sharing the window's run id are two runs:
+    /// the first's end does not forget the second, and a cancel of the run id
+    /// stops the one still running; a detach mid-run stops it before its next
+    /// file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_uploads_of_one_run_id_are_two_runs() {
+        let subscriptions = Subscriptions::new(bounds());
+        let uploads = Uploads::default();
+        let (short, long) = (counter(), counter());
+        super::start_upload(
+            &subscriptions,
+            &uploads,
+            "same",
+            job(std::sync::Arc::clone(&short), 1),
+        )
+        .unwrap();
+        super::start_upload(
+            &subscriptions,
+            &uploads,
+            "same",
+            job(std::sync::Arc::clone(&long), 500),
+        )
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(done(&short), 1);
+        assert_eq!(uploads.running(), 1, "the long run is still registered");
+        assert!(done(&long) > 0);
+        uploads.cancel("same");
+        assert!(uploads.wait(Duration::from_secs(5)).await);
+        let after = done(&long);
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(
-            files.load(std::sync::atomic::Ordering::SeqCst),
-            after,
-            "no file after the detach"
-        );
-        assert!(after < 500, "stopped early");
-        assert!(!uploads.cancelled("run-1"), "forgotten at its end");
+        assert_eq!(done(&long), after, "no file after the cancel");
+        assert!(after < 500);
+
+        let mid = counter();
+        super::start_upload(
+            &subscriptions,
+            &uploads,
+            "mid",
+            job(std::sync::Arc::clone(&mid), 500),
+        )
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        subscriptions.end_all();
+        assert!(uploads.wait(Duration::from_secs(5)).await);
+        let after = done(&mid);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(done(&mid), after, "no file after the detach");
+        assert!(after > 0 && after < 500);
     }
 
     /// A queue stream holding more unread items than its bound ends

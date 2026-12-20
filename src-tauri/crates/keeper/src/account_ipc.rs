@@ -2290,13 +2290,16 @@ async fn rename_in_daemon_mode(
     }
     .map_err(device_name_error)?;
     rename_account_device(state, &after).await?;
+    // keeperd first (the re-check of story E05 S2), as for the other agents
+    // keys: its `wire/state.db` is the copy that counts in daemon mode, so a
+    // relay that fails fails the rename and the window's copy is not
+    // written; then the window's own `keeper.db`.
+    let name = match after.source {
+        device_name::DeviceNameSource::You => Some(after.name.clone()),
+        device_name::DeviceNameSource::System => None,
+    };
+    crate::relay::call("device_renamed", serde_json::json!({"name": name})).await?;
     device_name::store(data_dir, &after).map_err(to_ipc_error)?;
-    let stored = registry::get_device_name(data_dir).map_err(to_ipc_error)?;
-    if let Err(error) =
-        crate::relay::call("device_renamed", serde_json::json!({"name": stored})).await
-    {
-        tracing::warn!(message = %error.message, "keeper's background service could not be told this device's new name");
-    }
     Ok(after)
 }
 

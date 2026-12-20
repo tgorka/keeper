@@ -23,7 +23,6 @@
 pub mod calls;
 pub mod streams;
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -61,17 +60,58 @@ pub struct WindowHost {
 }
 
 /// The window's uploads in keeperd (the security review): each runs on a
-/// blocking thread that checks, before its next file, whether it was asked
-/// to stop. A run is asked to stop by `files_upload_cancel`, by the end of
-/// its subscription (unsubscribed, the window detached, keeperd stopping),
-/// and by keeperd's stop, which then waits for it ([`Uploads::wait`]).
-#[derive(Default)]
-pub struct Uploads(Mutex<UploadSets>);
+/// blocking thread that checks its own cancel token before its next file.
+///
+/// - A run is registered ([`Uploads::register`]) before its subscription and
+///   task exist, under an id of its own (two runs may share the window's run
+///   id), and is forgotten when its [`UploadTicket`] drops: in the blocking
+///   job once it ends, or with the task when it is aborted before the job
+///   starts.
+/// - It is asked to stop by `files_upload_cancel` (every run of that run
+///   id), by its subscription's end (unsubscribed, the window detached), and
+///   by keeperd's stop ([`Uploads::cancel_all`]), which also refuses every
+///   later registration and then waits for the runs ([`Uploads::wait`]).
+#[derive(Clone, Default)]
+pub struct Uploads(Arc<Mutex<UploadSets>>);
 
 #[derive(Default)]
 struct UploadSets {
-    running: HashSet<String>,
-    cancelled: HashSet<String>,
+    next: u64,
+    stopping: bool,
+    runs: std::collections::HashMap<u64, UploadRun>,
+}
+
+struct UploadRun {
+    run_id: String,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// One registered upload: its cancel token, and its registration, which
+/// ends when this drops.
+pub struct UploadTicket {
+    uploads: Uploads,
+    id: u64,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl UploadTicket {
+    /// Whether this run was asked to stop.
+    #[must_use]
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// A handle that asks this run to stop (its subscription's end).
+    pub fn stopper(&self) -> impl FnOnce() + Send + 'static {
+        let cancel = Arc::clone(&self.cancel);
+        move || cancel.store(true, std::sync::atomic::Ordering::Release)
+    }
+}
+
+impl Drop for UploadTicket {
+    fn drop(&mut self) {
+        self.uploads.lock().runs.remove(&self.id);
+    }
 }
 
 impl Uploads {
@@ -79,44 +119,52 @@ impl Uploads {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Run `id` started.
-    pub fn started(&self, id: &str) {
-        self.lock().running.insert(id.to_owned());
+    /// Register a run of the window's `run_id`; `None` once keeperd is
+    /// stopping (no upload starts then).
+    #[must_use]
+    pub fn register(&self, run_id: &str) -> Option<UploadTicket> {
+        let mut sets = self.lock();
+        if sets.stopping {
+            return None;
+        }
+        sets.next += 1;
+        let id = sets.next;
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        sets.runs.insert(
+            id,
+            UploadRun {
+                run_id: run_id.to_owned(),
+                cancel: Arc::clone(&cancel),
+            },
+        );
+        Some(UploadTicket {
+            uploads: self.clone(),
+            id,
+            cancel,
+        })
     }
 
-    /// Ask run `id` to stop before its next file: a run not running is
-    /// remembered nowhere.
-    pub fn cancel(&self, id: &str) {
-        let mut sets = self.lock();
-        if sets.running.contains(id) {
-            sets.cancelled.insert(id.to_owned());
+    /// Ask every run of the window's `run_id` to stop before its next file.
+    pub fn cancel(&self, run_id: &str) {
+        for run in self.lock().runs.values().filter(|run| run.run_id == run_id) {
+            run.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
-    /// Ask every running run to stop.
+    /// keeperd is stopping: every run is asked to stop, and no other is
+    /// registered from now on.
     pub fn cancel_all(&self) {
         let mut sets = self.lock();
-        let running: Vec<String> = sets.running.iter().cloned().collect();
-        sets.cancelled.extend(running);
+        sets.stopping = true;
+        for run in sets.runs.values() {
+            run.cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 
-    /// Whether run `id` was asked to stop.
-    #[must_use]
-    pub fn cancelled(&self, id: &str) -> bool {
-        self.lock().cancelled.contains(id)
-    }
-
-    /// Run `id` ended, however: it is forgotten.
-    pub fn finished(&self, id: &str) {
-        let mut sets = self.lock();
-        sets.running.remove(id);
-        sets.cancelled.remove(id);
-    }
-
-    /// How many runs are running.
+    /// How many runs are registered.
     #[must_use]
     pub fn running(&self) -> usize {
-        self.lock().running.len()
+        self.lock().runs.len()
     }
 
     /// Wait up to `within` for every run to end: `false` when one still runs.
@@ -129,19 +177,6 @@ impl Uploads {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         true
-    }
-}
-
-/// Forgets its run when dropped: the blocking job's end, whichever way it
-/// returns.
-pub(crate) struct UploadGuard<'a> {
-    pub(crate) uploads: &'a Uploads,
-    pub(crate) id: &'a str,
-}
-
-impl Drop for UploadGuard<'_> {
-    fn drop(&mut self) {
-        self.uploads.finished(self.id);
     }
 }
 

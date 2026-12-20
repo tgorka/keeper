@@ -600,13 +600,18 @@ struct A2uiOwned {
     stopping: watch::Sender<bool>,
 }
 
+/// The whole stop's bound (the re-check of story E05 S2): the socket's
+/// drain, the window's wait ([`WINDOW_EXIT_WITHIN`]), the inner core and
+/// the A2UI opening ([`A2UI_STOP_WAIT`]), [`A2UI_FLUSH`], the window's
+/// uploads with the drives' drivers ([`UPLOAD_STOP_WAIT`]) and
+/// [`HQ_STOP_WITHIN`] each wait for their own bound or what is left of
+/// this one, first come. Inside the unit's `TimeoutStopSec=45` (story E03
+/// S1), with room to exit: a stage cut short only keeps the lock.
+pub const STOP_WITHIN: Duration = Duration::from_secs(40);
+
 /// How long the stop waits, in all, for the inner core's tasks and the A2UI
 /// opening to see the stop (a compose already under way finishes inside
-/// it). With the window's wait ([`WINDOW_EXIT_WITHIN`]), [`A2UI_FLUSH`] and
-/// [`HQ_STOP_WITHIN`], and the window's uploads and the drives' drivers
-/// waited for together ([`UPLOAD_STOP_WAIT`], story E05 S2), the stop's part
-/// after the socket's drain stays within 42 s (10 + 10 + 2 + 10 + 10), inside
-/// the unit's `TimeoutStopSec=45` (story E03 S1).
+/// it), within [`STOP_WITHIN`].
 const A2UI_STOP_WAIT: Duration = Duration::from_secs(10);
 
 /// How long the stop waits for the agents server to close its replicas
@@ -1256,6 +1261,18 @@ impl Headless {
     /// ledger, so the caller releases the lock only once its runtime has
     /// shut down (INV-1).
     pub async fn stop(self) -> Arc<DataLock> {
+        self.stop_reporting().await.lock
+    }
+
+    /// [`Self::stop`], saying whether the lock was kept (the re-check):
+    /// with `lock_kept`, something may still run over the replicas on a
+    /// thread the runtime cannot stop, so the caller lets the runtime go in
+    /// the background and exits, and the kernel releases the lock with the
+    /// process. The whole stop runs under one deadline, [`STOP_WITHIN`]:
+    /// each stage waits for its own bound or what is left of it.
+    pub async fn stop_reporting(self) -> Stopped {
+        let deadline = tokio::time::Instant::now() + STOP_WITHIN;
+        let within = |bound: Duration| deadline.min(tokio::time::Instant::now() + bound);
         let Self {
             server,
             lock,
@@ -1274,9 +1291,15 @@ impl Headless {
             ..
         } = self;
         quit.send_replace(true);
-        let _ = follow.await;
-        server.drain().await;
-        tracing::info!(target: "keeper::daemon", "keeper's socket drained");
+        let _ = tokio::time::timeout_at(deadline, follow).await;
+        if tokio::time::timeout_at(deadline, server.drain())
+            .await
+            .is_ok()
+        {
+            tracing::info!(target: "keeper::daemon", "keeper's socket drained");
+        } else {
+            tracing::warn!(target: "keeper::daemon", "keeper's socket did not drain within the stop's bound");
+        }
         // Relayed calls have been answered; a stream still relayed from the
         // window (one keeperd's own code opened, not a socket's) ends
         // `stopping`, and the window is told `cancel` for it. The shell's
@@ -1289,7 +1312,7 @@ impl Headless {
         let started: Vec<_> =
             std::mem::take(&mut *windows.lock().unwrap_or_else(PoisonError::into_inner));
         if !started.is_empty() {
-            let exited = tokio::time::timeout(WINDOW_EXIT_WITHIN, async {
+            let exited = tokio::time::timeout_at(within(WINDOW_EXIT_WITHIN), async {
                 for reaper in started {
                     let _ = reaper.await;
                 }
@@ -1313,7 +1336,7 @@ impl Headless {
             .take();
         a2ui.stopping.send_replace(true);
         // One bound for the inner tasks and the A2UI opening together.
-        let until = tokio::time::Instant::now() + A2UI_STOP_WAIT;
+        let until = within(A2UI_STOP_WAIT);
         for mut task in inner_tasks {
             if tokio::time::timeout_at(until, &mut task).await.is_err() {
                 task.abort();
@@ -1333,8 +1356,8 @@ impl Headless {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(backend) = backend {
-            let flushed = tokio::time::timeout(
-                A2UI_FLUSH,
+            let flushed = tokio::time::timeout_at(
+                within(A2UI_FLUSH),
                 tokio::task::spawn_blocking(move || backend.flush_all()),
             )
             .await;
@@ -1351,7 +1374,11 @@ impl Headless {
         window_host.uploads().cancel_all();
         let mut keep_lock = false;
         let (uploads_stopped, drives_stopped) =
-            tokio::join!(window_host.uploads().wait(UPLOAD_STOP_WAIT), drives.stop());
+            tokio::time::timeout_at(within(UPLOAD_STOP_WAIT), async {
+                tokio::join!(window_host.uploads().wait(UPLOAD_STOP_WAIT), drives.stop())
+            })
+            .await
+            .unwrap_or((false, false));
         if !uploads_stopped {
             tracing::warn!(target: "keeper::daemon", within_s = UPLOAD_STOP_WAIT.as_secs(), running = window_host.uploads().running(), "an upload did not stop within the stop's bound; keeperd keeps the data directory's lock until it exits");
         }
@@ -1360,7 +1387,7 @@ impl Headless {
         }
         keep_lock |= !uploads_stopped || !drives_stopped;
         if let Some(hq) = hq {
-            if tokio::time::timeout(HQ_STOP_WITHIN, hq.shutdown())
+            if tokio::time::timeout_at(within(HQ_STOP_WITHIN), hq.shutdown())
                 .await
                 .is_ok()
             {
@@ -1378,8 +1405,20 @@ impl Headless {
         if keep_lock {
             std::mem::forget(Arc::clone(&lock));
         }
-        lock
+        Stopped {
+            lock,
+            lock_kept: keep_lock,
+        }
     }
+}
+
+/// What [`Headless::stop_reporting`] hands back.
+pub struct Stopped {
+    /// The data directory's lock.
+    pub lock: Arc<DataLock>,
+    /// Whether the lock is kept until the process exits: something may still
+    /// run over the replicas on a thread the runtime cannot stop.
+    pub lock_kept: bool,
 }
 
 /// Start keeperd's `Hq` (once the start is allowed) and bind the inner core

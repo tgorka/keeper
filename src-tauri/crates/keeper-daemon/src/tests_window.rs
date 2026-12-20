@@ -606,37 +606,57 @@ async fn the_stop_waits_for_an_upload_to_stop() {
     let host = Arc::clone(headless.window_host());
     let files = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let ended = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
-    host.uploads().started("run-stop");
-    let (job_host, job_files, job_ended) =
-        (Arc::clone(&host), Arc::clone(&files), Arc::clone(&ended));
-    let job = std::thread::spawn(move || {
-        let _running = crate::window::UploadGuard {
-            uploads: job_host.uploads(),
-            id: "run-stop",
-        };
-        for _ in 0..1000 {
-            if job_host.uploads().cancelled("run-stop") {
-                break;
+    let (job_files, job_ended) = (Arc::clone(&files), Arc::clone(&ended));
+    crate::window::streams::start_upload(
+        headless.subscriptions(),
+        host.uploads(),
+        "run-stop",
+        move |ticket, _progress| {
+            for _ in 0..1000 {
+                if ticket.cancelled() {
+                    break;
+                }
+                job_files.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(20));
             }
-            job_files.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        *job_ended.lock().unwrap() = Some(std::time::Instant::now());
-    });
+            *job_ended.lock().unwrap() = Some(std::time::Instant::now());
+            Ok(serde_json::Value::Null)
+        },
+    )
+    .unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
+    // One more, registered with its task not yet run when the stop comes.
+    let late = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let late_files = Arc::clone(&late);
+    crate::window::streams::start_upload(
+        headless.subscriptions(),
+        host.uploads(),
+        "run-late",
+        move |ticket, _| {
+            if !ticket.cancelled() {
+                late_files.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(serde_json::Value::Null)
+        },
+    )
+    .unwrap();
     drop(headless.stop().await);
     let returned = std::time::Instant::now();
     let after = files.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(
         host.uploads().running(),
         0,
-        "the run ended before the stop returned"
+        "the runs ended before the stop returned"
     );
     let ended_at = ended.lock().unwrap().expect("the job saw the stop");
     assert!(ended_at <= returned);
-    job.join().unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(files.load(std::sync::atomic::Ordering::SeqCst), after);
     assert!(after < 1000, "stopped early");
+    assert!(
+        host.uploads().register("after-stop").is_none(),
+        "refused once stopping"
+    );
 }
 
 /// The security review: a pasted attachment is staged only from the file

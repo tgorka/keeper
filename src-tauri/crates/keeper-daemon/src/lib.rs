@@ -87,7 +87,7 @@ pub use desktop::{
     graph_parts, server_and_state, A2uiSlot, Composed, LiveDispatch, Shell, StateSlot,
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use headless::{Headless, HeadlessError, ShellStarter};
+pub use headless::{Headless, HeadlessError, ShellStarter, Stopped, STOP_WITHIN};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use keeper_daemon_api::HostState;
 
