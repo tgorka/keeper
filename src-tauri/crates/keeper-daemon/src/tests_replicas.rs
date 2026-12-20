@@ -409,6 +409,8 @@ fn a_silent_secret_store_warns_once_naming_the_server_and_domains() {
 struct Scripted {
     answers: Vec<Result<Option<String>, SecretError>>,
     reads: AtomicUsize,
+    /// Reads that might have raised the desktop's unlock prompt.
+    prompts: AtomicUsize,
 }
 
 impl Scripted {
@@ -416,15 +418,26 @@ impl Scripted {
         Arc::new(Self {
             answers,
             reads: AtomicUsize::new(0),
+            prompts: AtomicUsize::new(0),
         })
     }
 
     fn reads(&self) -> usize {
         self.reads.load(Ordering::SeqCst)
     }
+
+    fn prompts(&self) -> usize {
+        self.prompts.load(Ordering::SeqCst)
+    }
 }
 
 impl Secrets for Scripted {
+    fn get_prompting(&self, key: &str) -> Result<Option<String>, SecretError> {
+        if key.starts_with("agents-server/") {
+            self.prompts.fetch_add(1, Ordering::SeqCst);
+        }
+        self.get(key)
+    }
     fn get(&self, key: &str) -> Result<Option<String>, SecretError> {
         if !key.starts_with("agents-server/") {
             return Ok(None);
@@ -472,7 +485,7 @@ fn capture() -> impl Fn() -> usize {
 
 /// A data directory naming an agents server nothing answers at, and keeperd's
 /// `Hq` over it with `secrets`, retried from 20 ms.
-fn daemon_hq(secrets: Arc<Scripted>) -> (tempfile::TempDir, DaemonHq) {
+fn daemon_hq(secrets: Arc<dyn Secrets>) -> (tempfile::TempDir, DaemonHq) {
     let dir = private_dir();
     let server = keeper_ports::server::ServerUrl::parse("http://127.0.0.1:9")
         .unwrap()
@@ -505,7 +518,7 @@ fn started(hq: &DaemonHq) -> bool {
 async fn an_absent_credential_warns_once_and_starts_unpaired() {
     let warnings = capture();
     let secrets = Scripted::new(vec![Ok(None)]);
-    let (_dir, hq) = daemon_hq(Arc::clone(&secrets));
+    let (_dir, hq) = daemon_hq(Arc::clone(&secrets) as Arc<dyn Secrets>);
     hq.start(|| {});
     assert!(eventually(Duration::from_secs(10), || started(&hq)).await);
     assert!(hq.is_ready());
@@ -521,7 +534,7 @@ async fn an_absent_credential_warns_once_and_starts_unpaired() {
 async fn a_silent_store_is_asked_again_and_the_hq_starts_once_it_answers() {
     let warnings = capture();
     let secrets = Scripted::new(vec![silent(), silent(), silent(), paired()]);
-    let (_dir, hq) = daemon_hq(Arc::clone(&secrets));
+    let (_dir, hq) = daemon_hq(Arc::clone(&secrets) as Arc<dyn Secrets>);
     let ended = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&ended);
     hq.start(move || {
@@ -532,6 +545,11 @@ async fn a_silent_store_is_asked_again_and_the_hq_starts_once_it_answers() {
     assert!(eventually(Duration::from_secs(10), || started(&hq)).await);
     assert!(secrets.reads() >= 4, "{}", secrets.reads());
     assert_eq!(warnings(), 1, "the retries say nothing");
+    assert_eq!(
+        secrets.prompts(),
+        1,
+        "only the start's first check may prompt; every retry reads quietly"
+    );
     assert!(eventually(Duration::from_secs(5), || ended.load(Ordering::SeqCst) == 2).await);
     hq.shutdown().await;
 }
@@ -542,7 +560,7 @@ async fn a_silent_store_is_asked_again_and_the_hq_starts_once_it_answers() {
 async fn a_stop_ends_the_retries() {
     let _warnings = capture();
     let secrets = Scripted::new(vec![silent()]);
-    let (_dir, hq) = daemon_hq(Arc::clone(&secrets));
+    let (_dir, hq) = daemon_hq(Arc::clone(&secrets) as Arc<dyn Secrets>);
     hq.start(|| {});
     assert!(eventually(Duration::from_secs(5), || secrets.reads() >= 3).await);
     hq.shutdown().await;
@@ -554,9 +572,77 @@ async fn a_stop_ends_the_retries() {
     assert!(!started(&hq));
 }
 
+/// A secret store whose prompting read waits (a desktop unlock dialog
+/// nobody answers) until released.
+struct Prompting {
+    entered: AtomicUsize,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Secrets for Prompting {
+    fn get_prompting(&self, key: &str) -> Result<Option<String>, SecretError> {
+        if key.starts_with("agents-server/") {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            let _ = self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(20));
+        }
+        self.get(key)
+    }
+    fn get(&self, key: &str) -> Result<Option<String>, SecretError> {
+        if key.starts_with("agents-server/") {
+            paired()
+        } else {
+            Ok(None)
+        }
+    }
+    fn set(&self, _: &str, _: &str) -> Result<(), SecretError> {
+        Ok(())
+    }
+    fn delete(&self, _: &str) -> Result<(), SecretError> {
+        Ok(())
+    }
+}
+
+/// Security review, finding 1: a stop while the start's credential check
+/// waits on an unlock prompt returns at once, and once the prompt is
+/// answered nothing starts: no replica, no file under `hq/`, after the stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_during_a_slow_prompt_returns_at_once_and_opens_nothing() {
+    let (release, waiting) = std::sync::mpsc::channel();
+    let secrets = Arc::new(Prompting {
+        entered: AtomicUsize::new(0),
+        release: std::sync::Mutex::new(waiting),
+    });
+    let (dir, hq) = daemon_hq(Arc::clone(&secrets) as Arc<dyn Secrets>);
+    hq.start(|| {});
+    assert!(
+        eventually(Duration::from_secs(5), || secrets
+            .entered
+            .load(Ordering::SeqCst)
+            == 1)
+        .await,
+        "the check waits on its prompt"
+    );
+    let began = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(2), hq.shutdown())
+        .await
+        .expect("the stop does not wait on the prompt");
+    assert!(began.elapsed() < Duration::from_secs(2));
+    release.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!started(&hq), "no start after the stop");
+    assert!(hq.hq().sources().is_empty(), "no replica");
+    assert!(!dir.path().join("hq").exists(), "nothing under hq/");
+}
+
 /// The app's `keeper.db` holding `values` in its settings table.
 fn keeper_db(dir: &Path, values: &[(&str, &str)]) {
     let conn = rusqlite::Connection::open(dir.join("keeper.db")).unwrap();
+    // As keeper-core's registry opens it (`registry.rs` `open`).
+    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
     conn.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);")
         .unwrap();
     for (key, value) in values {
@@ -628,6 +714,35 @@ fn the_layers_read_keeper_db_read_only_and_create_none() {
     assert!(!empty.path().join("keeper.db").exists(), "none is created");
 }
 
+/// The security review: the window holds its WAL-mode `keeper.db` open with
+/// a write still in the log (not checkpointed); keeperd's read-only reader
+/// sees the committed value and writes nothing.
+#[test]
+fn the_layers_read_a_wal_keeper_db_the_window_holds_open() {
+    let dir = private_dir();
+    keeper_db(dir.path(), &[("agents.server_url", "https://old.example")]);
+    let app = rusqlite::Connection::open(dir.path().join("keeper.db")).unwrap();
+    app.pragma_update(None, "journal_mode", "WAL").unwrap();
+    app.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+    app.execute(
+        "UPDATE settings SET value = ?1 WHERE key = 'agents.server_url'",
+        ["https://hq.example"],
+    )
+    .unwrap();
+    assert!(
+        dir.path().join("keeper.db-wal").exists(),
+        "the write is in the log"
+    );
+    let read = layers(dir.path(), None, "test-host").expect("read");
+    assert_eq!(
+        read.overrides
+            .get("agents.server_url")
+            .map(|o| o.value.as_str()),
+        Some("https://hq.example")
+    );
+    drop(app);
+}
+
 /// Exactly the keys the `Hq` reads, by their registry names.
 #[test]
 fn the_overridden_keys_are_the_ones_the_hq_reads() {
@@ -641,4 +756,48 @@ fn the_overridden_keys_are_the_ones_the_hq_reads() {
             "ui.default_agent_chooser_dismissed"
         ]
     );
+}
+
+/// Security review, finding 5: a stream (`graph.watch`) and `link.resolve`
+/// run on keeperd's own binding through `DaemonBound` once it is bound, over
+/// the real `wire.sock` with no window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_and_a_link_run_on_keeperds_binding() {
+    let (dir, headless, server) = keeperd_holding(&[]).await;
+    let wire = Client::connect(dir.path(), "keeperd-replicas-test")
+        .await
+        .expect("connects");
+    let target = json!({"target": {"server": server, "domain": "tgdrive"}});
+    // `graph.watch` ticks only after a commit: on keeperd's bound replica
+    // it stays open with nothing to say, while a domain not bound here is
+    // the stream's one answer at once (an error), as an unbound operation
+    // or `domains_opening` would be.
+    let mut watching = wire.watch("graph.watch", target, door(Door::Cli)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), watching.next())
+            .await
+            .is_err(),
+        "graph.watch is open on keeperd's replica, with no error"
+    );
+    drop(watching);
+    let elsewhere = json!({"target": {"server": server, "domain": "elsewhere"}});
+    let mut refused = wire.watch("graph.watch", elsewhere, door(Door::Cli)).await;
+    let answer = tokio::time::timeout(Duration::from_secs(10), refused.next())
+        .await
+        .expect("the stream answers")
+        .expect("one item");
+    let error = answer.expect_err("a domain not bound here");
+    assert_eq!(error.code, Code::NotFound, "{error:?}");
+    drop(refused);
+
+    let link = keeper_link_api::node_link("tgdrive", "01JF0000000000000000000001");
+    let resolved = wire
+        .call("link.resolve", json!({"link": link}), door(Door::Cli))
+        .await
+        .expect("link.resolve answers from keeperd's binding");
+    assert_eq!(resolved["server"], json!(server), "{resolved}");
+    assert_eq!(resolved["domain"], "tgdrive", "{resolved}");
+    assert_eq!(resolved["node"], "01JF0000000000000000000001", "{resolved}");
+    assert!(!headless.link().attached());
+    drop(headless.stop().await);
 }

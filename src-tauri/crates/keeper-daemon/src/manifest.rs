@@ -98,7 +98,16 @@ pub static STORES: &[Store] = &[
         path: "hq",
         owner: Owner::Daemon,
         module: Some("hq"),
-        openers: &["SyncularOpener", "Hq::new"],
+        // The `Hq`, its opener, and a replica opened or named directly
+        // (security review, finding 4).
+        openers: &[
+            "SyncularOpener",
+            "Hq::new",
+            "SyncularReplica::open",
+            "open_pull_only",
+            "databases::replica",
+            "local_replica",
+        ],
         directory: true,
     },
 ];

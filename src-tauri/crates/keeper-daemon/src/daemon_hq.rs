@@ -6,7 +6,8 @@
 //!
 //! - [`DaemonPlatform`] is keeper-core's platform port with no window: the
 //!   locked data directory, the keychain through [`crate::secrets`] (the
-//!   Secret Service only on Linux, D-2), and honest no-ops for the rest.
+//!   window's own rule on Linux, quiet but for the start check), and honest
+//!   no-ops for the rest.
 //! - [`install_layers`] installs keeper-core's settings layers once per
 //!   process, with the keys the `Hq` reads from `keeper.db`
 //!   (`agents.server_url`, `agents.default`, `agents.view_mode`,
@@ -19,7 +20,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, PoisonError, Weak};
 use std::time::Duration;
 
 use keeper_core::config::{AppLayers, LayerSource, LayerTier, SettingOverride};
@@ -215,8 +216,15 @@ pub enum Preflight {
 
 /// The check alone, saying nothing: with an agents server set (`server`,
 /// as `agents.server_url` reads), whether its keychain item
-/// (`agents-server/<server>`) reads, and the server it names.
-fn check(server: Option<&str>, secrets: &dyn Secrets) -> (Preflight, Option<ServerUrl>) {
+/// (`agents-server/<server>`) reads, and the server it names. Only the
+/// start's first check may `prompt` (the desktop's unlock dialog); a retry
+/// reads quietly, so a locked keyring is asked again with no dialog
+/// (security review, finding 2).
+fn check(
+    server: Option<&str>,
+    secrets: &dyn Secrets,
+    prompt: bool,
+) -> (Preflight, Option<ServerUrl>) {
     let Some(raw) = server else {
         return (Preflight::Ready, None);
     };
@@ -224,7 +232,12 @@ fn check(server: Option<&str>, secrets: &dyn Secrets) -> (Preflight, Option<Serv
         return (Preflight::Ready, None);
     };
     let key = format!("agents-server/{}", server.as_str());
-    let found = match secrets.get(&key) {
+    let read = if prompt {
+        secrets.get_prompting(&key)
+    } else {
+        secrets.get(&key)
+    };
+    let found = match read {
         Ok(Some(_)) => Preflight::Ready,
         Ok(None) => Preflight::NoCredential,
         Err(error) => Preflight::Silent(error.to_string()),
@@ -235,10 +248,10 @@ fn check(server: Option<&str>, secrets: &dyn Secrets) -> (Preflight, Option<Serv
 /// The credential check before the `Hq` starts ([`check`]). A store that
 /// errs, or answers no item, logs exactly one warning naming the server and
 /// the domains kept for it (`hq/servers/<server>/domains.json`), which stay
-/// closed until a credential reads. A credential kept only in the session's
-/// keyutils keyring is not read (D-2).
+/// closed until a credential reads. The start's one check that may raise
+/// the desktop's unlock prompt ([`Secrets::get_prompting`]).
 pub fn preflight(data_dir: &Path, server: Option<&str>, secrets: &dyn Secrets) -> Preflight {
-    let (found, server) = check(server, secrets);
+    let (found, server) = check(server, secrets, true);
     let why = match &found {
         Preflight::Ready => return found,
         Preflight::NoCredential => "it holds no credential for this server".to_owned(),
@@ -290,6 +303,12 @@ impl keeper_core::hq::approvals::card::DriveFiles for CardFiles {
 pub struct DaemonHq {
     hq: Arc<Hq>,
     ready: Arc<AtomicBool>,
+    /// `true` once [`Self::shutdown`] has run: held across `Hq::start`, so a
+    /// start and the shutdown never interleave, and no start runs after it
+    /// (security review, finding 1).
+    gate: Arc<tokio::sync::Mutex<bool>>,
+    /// The start's task, aborted and awaited by [`Self::shutdown`].
+    task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     data_dir: PathBuf,
     secrets: Arc<dyn Secrets>,
     /// Set by [`Self::shutdown`]: the credential check's retries end.
@@ -338,6 +357,8 @@ impl DaemonHq {
         Self {
             hq,
             ready: Arc::new(AtomicBool::new(ready)),
+            gate: Arc::new(tokio::sync::Mutex::new(false)),
+            task: Arc::new(std::sync::Mutex::new(None)),
             data_dir: data_dir.to_path_buf(),
             secrets,
             stopping: Arc::new(watch::channel(false).0),
@@ -384,7 +405,7 @@ impl DaemonHq {
             return;
         }
         let this = self.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let first = this.checked(true).await;
             if let Some(Preflight::Silent(_)) = first {
                 this.ready.store(true, Ordering::Release);
@@ -394,8 +415,15 @@ impl DaemonHq {
                 }
                 tracing::info!(target: "keeper::daemon", "the secret store answered; keeper's background service opens this device's domains");
             } else if first.is_none() {
+                // Stopped, or the check did not finish.
                 this.ready.store(true, Ordering::Release);
                 ended();
+                return;
+            }
+            // Under the gate: a shutdown that came first is honoured, and one
+            // that comes now waits for this start, then closes what it opened.
+            let gate = this.gate.lock().await;
+            if *gate {
                 return;
             }
             match this.hq.start().await {
@@ -406,40 +434,61 @@ impl DaemonHq {
                     tracing::warn!(target: "keeper::daemon", %error, "keeper's background service could not start its agents server");
                 }
             }
+            drop(gate);
             this.ready.store(true, Ordering::Release);
             ended();
         });
+        *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
     }
 
-    /// The credential check, off the async workers (warning when `warn`):
-    /// `None` when it did not finish.
-    async fn checked(&self, warn: bool) -> Option<Preflight> {
+    /// The credential check (warning, and the start's one prompt, when
+    /// `first`) on a thread of its own, raced against the stop: `None` when
+    /// stopped or when it did not finish. A secret store's unlock prompt (up
+    /// to its bound) blocks only that thread, never the runtime: a stop
+    /// returns at once, and the runtime's drop never waits on the prompt
+    /// (security review, finding 1). The thread touches no store.
+    async fn checked(&self, first: bool) -> Option<Preflight> {
+        let mut stopping = self.stopping.subscribe();
+        if *stopping.borrow() {
+            return None;
+        }
         let dir = self.data_dir.clone();
         let secrets = Arc::clone(&self.secrets);
-        let checked = tokio::task::spawn_blocking(move || {
-            // Through the overrides `install_layers` holds: never a read of
-            // `keeper.db` here.
-            let server = keeper_core::registry::get_agents_server_url(&dir)
-                .ok()
-                .flatten();
-            if warn {
-                preflight(&dir, server.as_deref(), secrets.as_ref())
-            } else {
-                check(server.as_deref(), secrets.as_ref()).0
-            }
-        })
-        .await;
-        match checked {
-            Ok(found) => Some(found),
-            Err(error) => {
-                tracing::error!(target: "keeper::daemon", %error, "the credential check did not finish");
-                None
-            }
+        let (sent, answer) = tokio::sync::oneshot::channel();
+        let spawned = std::thread::Builder::new()
+            .name("keeperd-credential".to_owned())
+            .spawn(move || {
+                // Through the overrides `install_layers` holds: never a read
+                // of `keeper.db` here.
+                let server = keeper_core::registry::get_agents_server_url(&dir)
+                    .ok()
+                    .flatten();
+                let found = if first {
+                    preflight(&dir, server.as_deref(), secrets.as_ref())
+                } else {
+                    check(server.as_deref(), secrets.as_ref(), false).0
+                };
+                let _ = sent.send(found);
+            });
+        if let Err(error) = spawned {
+            tracing::error!(target: "keeper::daemon", %error, "the credential check did not start");
+            return None;
+        }
+        tokio::select! {
+            found = answer => match found {
+                Ok(found) if !*self.stopping.borrow() => Some(found),
+                Ok(_) => None,
+                Err(_) => {
+                    tracing::error!(target: "keeper::daemon", "the credential check did not finish");
+                    None
+                }
+            },
+            _ = stopping.wait_for(|stopped| *stopped) => None,
         }
     }
 
-    /// Ask the check again, quietly, with the backoff, until the store
-    /// answers (`true`) or the stop (`false`).
+    /// Ask the check again, quietly (never a prompt), with the backoff,
+    /// until the store answers (`true`) or the stop (`false`).
     async fn retried(&self) -> bool {
         let (mut wait, max) = self.retry;
         let mut stopping = self.stopping.subscribe();
@@ -453,16 +502,28 @@ impl DaemonHq {
             }
             match self.checked(false).await {
                 Some(Preflight::Silent(_)) => wait = (wait * 2).min(max),
-                Some(_) => return !*stopping.borrow(),
+                Some(_) => return true,
                 None => return false,
             }
         }
     }
 
-    /// Stop the `Hq`: the credential check's retries end, no request after
-    /// this returns, every replica closed.
+    /// Stop the `Hq`: the credential check and its retries end at once, a
+    /// start in progress finishes and no start runs after this, the start's
+    /// task is ended, and every replica the `Hq` opened is closed before
+    /// this returns (INV-1, security review finding 1).
     pub async fn shutdown(&self) {
         self.stopping.send_replace(true);
+        *self.gate.lock().await = true;
+        let task = self
+            .task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
         self.hq.shutdown().await;
     }
 }
