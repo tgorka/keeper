@@ -626,9 +626,8 @@ impl Core {
             .unwrap_or_else(PoisonError::into_inner) = ticked;
     }
 
-    /// Subscribe `listed` (another host's reach list: `keeperd`'s, which
-    /// keeper's window attached to it reads over its pair, story E02 S3) to
-    /// the graph's units on this process's replicas.
+    /// Subscribe `listed` (`keeperd`'s reach list, as its switch or list
+    /// changes, story E05 S1) to the graph's units on `shell`'s replicas.
     pub fn follow_graph(&self, data_dir: &Path, shell: &Arc<dyn Shell>, listed: &[DomainRef]) {
         follow_listed(data_dir, shell, listed);
     }

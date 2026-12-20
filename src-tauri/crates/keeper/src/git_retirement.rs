@@ -145,7 +145,7 @@ pub(crate) async fn git_retirement_dismiss() -> Result<(), IpcError> {
 
     let result = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
         let hq = crate::hq_ipc::service()
-            .ok_or_else(|| "the account service is not available".to_owned())?;
+            .ok_or_else(|| crate::hq_ipc::unavailable_sentence().to_owned())?;
         let settings = crate::account_move::settings(&hq, &domain, &device_id)
             .ok_or_else(|| "the personal domain settings are not available".to_owned())?;
         retire::acknowledge(&settings, &device_id, now_ms()).map_err(|error| error.to_string())?;

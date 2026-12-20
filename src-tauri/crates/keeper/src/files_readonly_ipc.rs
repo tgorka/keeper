@@ -38,8 +38,7 @@ fn refusal(message: String) -> IpcError {
 }
 
 fn hq() -> Result<Arc<Hq>, IpcError> {
-    crate::hq_ipc::service()
-        .ok_or_else(|| refusal("the agents server is not started yet".to_owned()))
+    crate::hq_ipc::require()
 }
 
 /// The domain's `files_writes` as discovery last said it, mapped for
@@ -81,7 +80,7 @@ pub(crate) struct CardFiles;
 impl keeper_core::hq::approvals::card::DriveFiles for CardFiles {
     fn open(&self, domain: &str) -> Result<Files, String> {
         let hq = crate::hq_ipc::service()
-            .ok_or_else(|| "the agents server is not started yet".to_owned())?;
+            .ok_or_else(|| crate::hq_ipc::unavailable_sentence().to_owned())?;
         open(&hq, domain, true)
     }
 }

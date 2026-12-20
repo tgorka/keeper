@@ -281,8 +281,8 @@ pub(crate) fn held() -> Vec<HeldDrive> {
 
 /// `domain` opened with a transfer (a fetch may follow).
 pub(crate) fn open(domain: &str) -> Result<Files, String> {
-    let hq = crate::hq_ipc::service()
-        .ok_or_else(|| "the agents server is not started yet".to_owned())?;
+    let hq =
+        crate::hq_ipc::service().ok_or_else(|| crate::hq_ipc::unavailable_sentence().to_owned())?;
     crate::files_readonly_ipc::open(&hq, domain, true)
 }
 
@@ -507,8 +507,8 @@ pub(crate) fn inline_names(
     held: &HeldDrive,
     matches: &dyn Fn(&str) -> bool,
 ) -> Result<(Vec<String>, bool), String> {
-    let hq = crate::hq_ipc::service()
-        .ok_or_else(|| "the agents server is not started yet".to_owned())?;
+    let hq =
+        crate::hq_ipc::service().ok_or_else(|| crate::hq_ipc::unavailable_sentence().to_owned())?;
     let files = crate::files_readonly_ipc::open_cached(&hq, &held.domain)?;
     inline_names_in(&files, held, matches).map_err(|error| error.to_string())
 }

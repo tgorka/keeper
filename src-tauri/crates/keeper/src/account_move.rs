@@ -663,7 +663,7 @@ pub(crate) fn send_log(data_dir: &Path, account_id: &str, bundle: &[u8]) -> LogU
         ))
     };
     let Some(hq) = crate::hq_ipc::service() else {
-        return failed("the agents server is not started yet".to_owned());
+        return failed(crate::hq_ipc::unavailable_sentence().to_owned());
     };
     let Some((domain, writes)) = personal(&hq) else {
         return LogUploadVm::waits_for_cutover();

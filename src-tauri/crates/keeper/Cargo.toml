@@ -182,7 +182,8 @@ tauri-plugin-process = { workspace = true }
 # `keeper_core::secret_file`'s. `check:android-graph` fails if it comes back.
 keyring = { workspace = true }
 
-# Linux credential store (`src/linux_secrets.rs`). The workspace catalog entry
+# Linux credential store (`keeper-daemon/src/linux_secrets.rs`, shared with
+# keeperd). The workspace catalog entry
 # turns on `apple-native` only, so on a Linux target keyring would resolve to
 # its MOCK store — an in-memory map that accepts every write and loses it
 # (observed on the agent-desktop XFCE container, 2026-08-02). Two backends:

@@ -164,13 +164,17 @@ async fn describe_lists_the_live_catalogue() {
     assert!(wire["operations"][0]["inputSchema"].is_object());
 }
 
-/// E01-REQ-09: the module map until E02's manifest (KD/AD-5).
+/// E01-REQ-09: the module map, as the manifest names it (story E05 S1:
+/// `notes` alone is the window's).
 #[test]
 fn hosted_names_the_shell_hosted_modules() {
-    for shell in ["sessions.follow", "notes.read", "agents.list", "hq.status"] {
+    for shell in ["notes.read", "notes.list"] {
         assert_eq!(hosted(shell), "shell", "{shell}");
     }
     for daemon in [
+        "sessions.follow",
+        "agents.list",
+        "hq.status",
         "app.version",
         "a2ui.state_watch",
         "graph.river",

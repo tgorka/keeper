@@ -71,14 +71,31 @@ ulid = { workspace = true }
 # Apache-2.0; its boundary and the fork-safety invariant are in
 # `docs/constraints-and-limitations.md`.
 command-fds = { version = "0.3.4", features = ["tokio"] }
+# Story E05 S1 (D-1): keeperd builds keeper-core's one `Hq` over Syncular
+# replicas, and opens a domain's files with their transfer.
+keeper-replica = { path = "../keeper-replica" }
+# A scheduled release slot is this device's local time (keeper-files' probes).
+chrono = { workspace = true }
+
+# keeperd's keychain port and keeper's window's (story E05 S1, D-2 as the
+# security review amended it): one rule over the Secret Service and keyutils.
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus-secret-service = { workspace = true }
+# The one keychain rule of keeper's window and keeperd (`src/linux_secrets.rs`,
+# E05 S1 security review): the Secret Service, and keyutils beside it.
+keyring = { workspace = true, features = ["linux-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
+# The credential check's one warning, read by its test.
+tracing-subscriber = { workspace = true }
 
-# A real `Hq`, built as keeper-core-adapter's tests build one, never started:
-# its modules join the list whenever the shell hands one.
+# The modules' tests hand the composition a real `Hq` (keeper-replica is a
+# desktop dependency since E05 S1).
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
-keeper-replica = { path = "../keeper-replica" }
 keeper-notes-api = { path = "../keeper-notes-api" }

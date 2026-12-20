@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use keeper_core::hq::Hq;
-use keeper_core::vm::{IpcError, IpcErrorCode};
+use keeper_core::vm::IpcError;
 use keeper_jobs::vm::JobsVm;
 use keeper_jobs::Jobs;
 use keeper_ports::ReplicaState;
@@ -86,12 +86,7 @@ impl Drop for AbortOnDrop {
 /// of it; this is a call site.
 #[tauri::command]
 pub fn jobs_subscribe(channel: Channel<JobsVm>) -> Result<String, IpcError> {
-    let hq: Arc<Hq> = crate::hq_ipc::service().ok_or_else(|| IpcError {
-        code: IpcErrorCode::Internal,
-        message: "the agents server is not started yet".to_owned(),
-        account_id: None,
-        retriable: true,
-    })?;
+    let hq: Arc<Hq> = crate::hq_ipc::require()?;
     let start = move |_: String| {
         tauri::async_runtime::spawn(async move {
             let mut domains = hq.domains();

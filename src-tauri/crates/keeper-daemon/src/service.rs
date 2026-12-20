@@ -413,6 +413,7 @@ mod tests {
             "StartLimitIntervalSec=60s",
             "StartLimitBurst=5",
             "KillMode=mixed",
+            "KeyringMode=inherit",
             "PartOf=graphical-session.target",
             "After=graphical-session.target dbus.socket",
             "WantedBy=graphical-session.target",

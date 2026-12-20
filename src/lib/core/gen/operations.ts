@@ -6,7 +6,7 @@ import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "ad505dc24c82ba8c22b183b6dcbb48104dc02459ed6dcfebac0db097097d7ee6";
+export const CATALOGUE_DIGEST = "44e374e44d62193cc763b81b145c385e9d2993f73a670ee40914326a6c8a2ead";
 
 export type { A2uiBatchVm };
 export type { LinkResolveInput };
@@ -1659,6 +1659,18 @@ export type HealthVm = {
    */
   sentence?: string | null;
   state: HealthState;
+};
+
+/**
+ * One domain the core's host holds (`SettingsAnswer::held`).
+ */
+export type HeldDomain = {
+  domain: string;
+  /**
+   * Why it may not join the reach list now; `None` when it may.
+   */
+  eligible?: string | null;
+  server: string;
 };
 
 /**
@@ -3448,6 +3460,12 @@ export type WireSettingsAnswer = {
    * The local socket serves the catalogue.
    */
   enabled: boolean;
+  /**
+   * The domains the core's host holds now, each with why it may not be
+   * listed (`None`: it may), as keeperd's own replicas answer (E05 S1).
+   * Empty from the embedded host, whose window reads its own.
+   */
+  held?: Array<HeldDomain>;
   /**
    * Which process hosts it now.
    */

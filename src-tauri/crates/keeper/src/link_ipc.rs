@@ -135,6 +135,31 @@ pub(crate) async fn arrive(
     Ok(deliver(target))
 }
 
+/// Whether this process is keeper's window attached to `keeperd`, whose
+/// `link.resolve` answers over the pair.
+fn over_the_pair() -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        crate::shell_mode::is_shell()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// `link`'s target, asked of `keeperd`'s `link.resolve` as the person over
+/// the window's pair (`core_ipc::person_call`, which waits for the attach).
+async fn resolve_over_the_pair(link: &str) -> Result<LinkTargetVm, CoreError> {
+    let answer = crate::core_ipc::person_call(RESOLVE, serde_json::json!({ "link": link })).await?;
+    serde_json::from_value(answer).map_err(|_| CoreError {
+        code: "INTERNAL".to_owned(),
+        reason: "output".to_owned(),
+        message: "link.resolve answered no target".to_owned(),
+        retryable: false,
+    })
+}
+
 /// The core's first binding to this device's domains, or `true` where there
 /// is none to wait for.
 async fn first_binding() -> bool {
@@ -152,10 +177,18 @@ pub fn link_arrived(app: &AppHandle, link: &str) {
     let app = app.clone();
     let link = link.to_owned();
     tauri::async_runtime::spawn(async move {
-        let answer = arrive(first_binding(), crate::core_ipc::live, &link, |target| {
-            with_delivery(|delivery| delivery.arrive(target))
-        })
-        .await;
+        let answer = if over_the_pair() {
+            // keeperd's window (story E05 S1): `link` is keeperd's, over
+            // the domains its own agents server holds; asked over the pair.
+            resolve_over_the_pair(&link)
+                .await
+                .map(|target| with_delivery(|delivery| delivery.arrive(target)))
+        } else {
+            arrive(first_binding(), crate::core_ipc::live, &link, |target| {
+                with_delivery(|delivery| delivery.arrive(target))
+            })
+            .await
+        };
         match answer {
             Ok(_) => {
                 #[cfg(desktop)]

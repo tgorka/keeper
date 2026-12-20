@@ -467,6 +467,29 @@ impl ShellLink {
         tracing::info!(target: "keeper::daemon", generation, "the shell detached");
     }
 
+    /// keeperd stops: every stream still relayed from the shell ends with
+    /// `error`, and the shell is told `cancel` for each (calls in flight
+    /// keep their answers).
+    pub fn end_streams(&self, error: OpError) {
+        let mut state = self.lock();
+        let Some(attached) = state.attached.as_mut() else {
+            return;
+        };
+        let streams: Vec<String> = attached
+            .waiters
+            .iter()
+            .filter(|(_, waiter)| matches!(waiter, Waiter::Watch(_)))
+            .map(|(call_id, _)| call_id.clone())
+            .collect();
+        for call_id in streams {
+            if let Some(Waiter::Watch(tx)) = attached.waiters.remove(&call_id) {
+                let cancel = json!({"type": "cancel", "call_id": call_id});
+                let _ = attached.writer.send(line(&cancel));
+                let _ = tx.send(Err(error.clone()));
+            }
+        }
+    }
+
     /// Enter `call_id`'s waiter and send `frame`, when a shell hosting
     /// `module` (any shell, for `None`) is attached.
     fn send(

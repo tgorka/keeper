@@ -107,6 +107,22 @@ pub struct SettingsAnswer {
     /// target set, until keeper's background service opens the domains
     /// (KD/AD-11, E02-REQ-32).
     pub panels_local: bool,
+    /// The domains the core's host holds now, each with why it may not be
+    /// listed (`None`: it may), as keeperd's own replicas answer (E05 S1).
+    /// Empty from the embedded host, whose window reads its own.
+    #[serde(default)]
+    pub held: Vec<HeldDomain>,
+}
+
+/// One domain the core's host holds (`SettingsAnswer::held`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HeldDomain {
+    pub server: String,
+    pub domain: String,
+    /// Why it may not join the reach list now; `None` when it may.
+    #[serde(default)]
+    pub eligible: Option<String>,
 }
 
 /// `wire.settings_set`'s input: a field left out stays as it is.

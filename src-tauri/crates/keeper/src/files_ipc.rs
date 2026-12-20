@@ -59,8 +59,7 @@ fn refusal(message: String) -> IpcError {
 }
 
 fn hq() -> Result<Arc<Hq>, IpcError> {
-    crate::hq_ipc::service()
-        .ok_or_else(|| refusal("the agents server is not started yet".to_owned()))
+    crate::hq_ipc::require()
 }
 
 fn at(drive: String, path: String) -> Target {
