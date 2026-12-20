@@ -5555,6 +5555,11 @@ pub(crate) async fn attach_picked(
 /// handing: a window that may not name host paths (quick capture) can still
 /// attach a file, and cannot make keeper copy one nobody picked. `None` is a
 /// cancelled dialog.
+///
+/// One dialog per window at a time ([`begin_pick`]: a second call while one
+/// is open is refused, and no second dialog opens), and only over a window
+/// the person can see ([`require_shown`]: the hidden, prewarmed quick-capture
+/// window cannot pop one).
 #[tauri::command]
 pub async fn notes_attach_pick(
     app: AppHandle,
@@ -5567,14 +5572,63 @@ pub async fn notes_attach_pick(
         use tauri::Manager as _;
         app.get_webview_window(webview.label())
     };
-    #[cfg(not(desktop))]
-    let _ = &webview;
+    #[cfg(desktop)]
+    require_shown(parent.as_ref().and_then(|window| window.is_visible().ok()))?;
+    let _open = begin_pick(webview.label())?;
     let picker = NativePicker {
         app,
         #[cfg(desktop)]
         parent,
     };
     attach_picked(&picker, vault).await
+}
+
+/// The windows a `notes_attach_pick` dialog is open over.
+static PICKING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+/// One window's open attach dialog; the window may open another once it drops.
+#[derive(Debug)]
+pub(crate) struct PickOpen(String);
+
+impl Drop for PickOpen {
+    fn drop(&mut self) {
+        PICKING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+/// Hold window `label`'s one attach dialog, or refuse while it has one open:
+/// a page cannot stack dialogs, nor queue picks behind the one on screen.
+pub(crate) fn begin_pick(label: &str) -> Result<PickOpen, IpcError> {
+    let mut open = PICKING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !open.insert(label.to_owned()) {
+        return Err(IpcError {
+            code: IpcErrorCode::Unsupported,
+            message: "A file dialog is already open in this window.".to_owned(),
+            account_id: None,
+            retriable: true,
+        });
+    }
+    Ok(PickOpen(label.to_owned()))
+}
+
+/// Refuse a dialog over a window the person cannot see: `visible` is the
+/// window's own answer, `None` when there is no window or it cannot say.
+pub(crate) fn require_shown(visible: Option<bool>) -> Result<(), IpcError> {
+    if visible == Some(true) {
+        Ok(())
+    } else {
+        Err(IpcError {
+            code: IpcErrorCode::Unsupported,
+            message: "keeper opens a file dialog only over a window that is on screen.".to_owned(),
+            account_id: None,
+            retriable: false,
+        })
+    }
 }
 
 /// One source, resolved or refused. Never panics and never propagates: a
@@ -7443,6 +7497,33 @@ mod tests {
             self.1.lock().expect("titles").push(title.to_owned());
             let chosen = self.0.clone();
             Box::pin(async move { chosen })
+        }
+    }
+
+    /// Journey E02 S4 follow-up: one attach dialog per window at a time — a
+    /// second pick in the same window is refused while the first is open,
+    /// another window is not held up, and the slot frees when the first
+    /// ends.
+    #[test]
+    fn one_attach_dialog_at_a_time_per_window() {
+        let first = begin_pick("quick-capture-follow-1").expect("the first dialog");
+        let refused = begin_pick("quick-capture-follow-1").expect_err("a second one");
+        assert!(refused.retriable);
+        assert!(refused.message.contains("already open"));
+        let other = begin_pick("main-follow-1").expect("another window");
+        drop(first);
+        let again = begin_pick("quick-capture-follow-1").expect("free again");
+        drop((other, again));
+    }
+
+    /// Journey E02 S4 follow-up: no dialog over a hidden window (the
+    /// prewarmed quick-capture window) or one that cannot say.
+    #[test]
+    fn no_attach_dialog_over_a_window_off_screen() {
+        assert!(require_shown(Some(true)).is_ok());
+        for visible in [Some(false), None] {
+            let refused = require_shown(visible).expect_err("refused");
+            assert!(!refused.retriable);
         }
     }
 

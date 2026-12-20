@@ -50,11 +50,17 @@ function mainOnly(command: string): boolean {
 
 describe("the walk", () => {
   it("names every command client.ts dispatches, nested generics and subscriptions included", () => {
-    // A throwaway entry that uses the whole client, as a page that called every wrapper would.
+    // A throwaway entry that holds every wrapper the client exports, as a page that called each
+    // would. Not the client whole: that hands on its `invoke` and `subscribe`, whose commands no
+    // walk can name (and which the walk reports, below).
+    const wrappers = [...CLIENT.matchAll(/^export (?:async )?function ([A-Za-z0-9_]+)/gm)]
+      .map((m) => m[1])
+      .filter((name) => name !== "invoke" && name !== "subscribe");
+    expect(wrappers.length).toBeGreaterThan(400);
     const probe = resolve(ROOT, "src/__window_commands_probe.ts");
     writeFileSync(
       probe,
-      'import * as client from "@/lib/ipc/client";\nexport const all = Object.values(client);\n',
+      `import { ${wrappers.join(", ")} } from "@/lib/ipc/client";\nexport const all = [${wrappers.join(", ")}];\n`,
     );
     try {
       const found = windowCommands("src/__window_commands_probe.ts");
@@ -212,10 +218,87 @@ describe("what the walk cannot see, it says", () => {
       "a dispatcher called with a computed command",
       'import { invoke } from "@/lib/ipc/client";\nexport const go = (name: string) => invoke("x_" + name);\nexport const run = () => go("y");\n',
     ],
-  ])("names %s as unresolved", (_name, text) => {
-    withFixture({ "entry.ts": text }, () => {
+    [
+      "the client's invoke bound from a dynamic import",
+      'export async function go() {\n  const { invoke } = await import("@/lib/ipc/client");\n  return invoke("notes_vaults");\n}\n',
+    ],
+    [
+      "the client handed on whole",
+      'import * as client from "@/lib/ipc/client";\nexport const all = Object.values(client);\n',
+    ],
+    [
+      "`export * as` of the client, called through its namespace",
+      {
+        "barrel.ts": 'export * as client from "@/lib/ipc/client";\n',
+        "entry.ts":
+          'import { client } from "./barrel";\nexport const go = () => client.notesVaults();\n',
+      },
+    ],
+    [
+      "a local namespace handed on whole that re-exports the client by `export * from`",
+      {
+        "barrel.ts": 'export * from "@/lib/ipc/client";\n',
+        "entry.ts": 'import * as barrel from "./barrel";\nexport const all = barrel;\n',
+      },
+    ],
+    [
+      "a local barrel of the client imported dynamically as a whole module",
+      {
+        "barrel.ts": 'export * from "@/lib/ipc/client";\n',
+        "entry.ts":
+          'export async function go() {\n  const barrel = await import("./barrel");\n  return barrel.notesVaults();\n}\n',
+      },
+    ],
+  ])("names %s as unresolved", (_name, fixture) => {
+    withFixture(typeof fixture === "string" ? { "entry.ts": fixture } : fixture, () => {
       expect(windowCommands(`${DIR}/entry.ts`).unresolved.length).toBeGreaterThan(0);
     });
+  });
+
+  it("follows the wrappers of a local namespace handed on whole, `export * from` included", () => {
+    withFixture(
+      {
+        "barrel.ts": 'export { notesVaults } from "@/lib/ipc/client";\nexport * from "./more";\n',
+        "more.ts": 'export { notesSpaces } from "@/lib/ipc/client";\n',
+        "entry.ts": 'import * as barrel from "./barrel";\nexport const all = barrel;\n',
+      },
+      () => {
+        const found = windowCommands(`${DIR}/entry.ts`);
+        expect(found.unresolved).toEqual([]);
+        expect(found.commands.has("notes_vaults")).toBe(true);
+        expect(found.commands.has("notes_spaces")).toBe(true);
+      },
+    );
+  });
+
+  it("follows a destructured dynamic import of a local barrel that re-exports the client", () => {
+    withFixture(
+      {
+        "barrel.ts": 'export * from "@/lib/ipc/client";\n',
+        "entry.ts":
+          'export async function go() {\n  const { notesVaults } = await import("./barrel");\n  return notesVaults();\n}\n',
+      },
+      () => {
+        const found = windowCommands(`${DIR}/entry.ts`);
+        expect(found.unresolved).toEqual([]);
+        expect(found.commands.has("notes_vaults")).toBe(true);
+      },
+    );
+  });
+
+  it("follows a local module of wrappers imported dynamically as a whole", () => {
+    withFixture(
+      {
+        "wrappers.ts": 'export { notesVaults } from "@/lib/ipc/client";\n',
+        "entry.ts":
+          'export async function go() {\n  const wrappers = await import("./wrappers");\n  return wrappers.notesVaults();\n}\n',
+      },
+      () => {
+        const found = windowCommands(`${DIR}/entry.ts`);
+        expect(found.unresolved).toEqual([]);
+        expect(found.commands.has("notes_vaults")).toBe(true);
+      },
+    );
   });
 
   it("follows a name re-exported by `export * from`", () => {
