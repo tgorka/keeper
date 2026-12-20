@@ -207,6 +207,27 @@ mod tests {
         assert!(ShellStarter::command(path, &[]).start().is_err());
     }
 
+    /// Security review MED 6: keeperd's `NOTIFY_SOCKET` (its unit's
+    /// readiness channel) never reaches the window it starts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_window_never_gets_keeperds_notify_socket() {
+        std::env::set_var("NOTIFY_SOCKET", "/run/user/notify-test");
+        let script = r#"echo "notify=${NOTIFY_SOCKET-unset}" >&"$KEEPER_SHELL_FD""#;
+        let started = ShellStarter::command("/bin/sh", &["-c", script])
+            .start()
+            .expect("the shell starts");
+        std::env::remove_var("NOTIFY_SOCKET");
+        let mut lines = BufReader::new(started.stream).lines();
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("the child writes")
+            .unwrap()
+            .expect("a line");
+        assert_eq!(line, "notify=unset");
+        let mut child = started.child;
+        let _ = child.wait().await;
+    }
+
     /// The child finds an open socket at the number `KEEPER_SHELL_FD` names
     /// and talks to `keeperd` over it; the parent's copy stayed close-on-
     /// exec; a sibling `keeperd` spawns afterwards holds neither end.

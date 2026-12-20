@@ -218,7 +218,15 @@ fn holds(pid: u32, data: &Path, name: &str) -> bool {
 }
 
 fn keeperd(home: &Home) -> Running {
+    keeperd_with(home, true)
+}
+
+/// keeperd, its windows left dumpable by the debug seam when `seam`.
+fn keeperd_with(home: &Home, seam: bool) -> Running {
     let mut command = home.command(Path::new(env!("CARGO_BIN_EXE_keeperd")));
+    if !seam {
+        command.env_remove("KEEPER_TEST_DUMPABLE");
+    }
     command.arg("--data-dir").arg(home.data());
     let keeperd = Running::spawn(command);
     assert!(
@@ -333,6 +341,54 @@ async fn the_shell_attaches_and_opens_no_daemon_store() {
                 .is_ok_and(|stat| stat.contains(") Z "))),
         "the window exits with keeperd's pair"
     );
+}
+
+/// Security review MED 6: without the debug seam, the window keeperd
+/// starts is not dumpable: a same-uid process cannot read its descriptors
+/// (`/proc/<pid>/fd`), while keeperd's own stay readable.
+#[test]
+fn the_window_is_not_dumpable() {
+    let Some(keeper) = keeper() else { return };
+    let home = Home::new();
+    home.settings(&[("daemon.mode", "daemon")]);
+    let mut daemon = keeperd_with(&home, false);
+    let mut launcher = home.command(&keeper);
+    launcher.env_remove("KEEPER_TEST_DUMPABLE");
+    let mut launcher = Running::spawn(launcher);
+    assert_eq!(
+        launcher.exit(Duration::from_secs(30)),
+        Some(0),
+        "{:?}",
+        launcher.lines()
+    );
+    assert!(
+        until(Duration::from_secs(60), || daemon.said("a shell attached")),
+        "no shell attached: {:?}",
+        daemon.lines()
+    );
+    let shells = children(daemon.pid());
+    assert_eq!(shells.len(), 1, "{shells:?}");
+    let refused = std::fs::read_dir(format!("/proc/{}/fd", shells[0])).map(|_| ());
+    assert_eq!(
+        refused.map_err(|error| error.kind()),
+        Err(std::io::ErrorKind::PermissionDenied),
+        "the window's descriptors are unreadable"
+    );
+    assert!(
+        holds(daemon.pid(), &home.data(), "keeper.lock"),
+        "keeperd's descriptors stay readable"
+    );
+
+    // The window ends with keeperd, before the home is removed.
+    daemon.signal("TERM");
+    assert_eq!(daemon.exit(Duration::from_secs(30)), Some(0));
+    let shell = shells[0];
+    assert!(until(Duration::from_secs(20), || !Path::new(&format!(
+        "/proc/{shell}"
+    ))
+    .exists()
+        || std::fs::read_to_string(format!("/proc/{shell}/stat"))
+            .is_ok_and(|stat| stat.contains(") Z "))));
 }
 
 /// E02-REQ-27: keeperd holds the lock and answers nothing (stopped): the
