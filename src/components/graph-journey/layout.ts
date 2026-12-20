@@ -74,6 +74,35 @@ export function bankOf(frame: GraphRiverOutput, owner: string): GraphRiverBankVm
   return frame.banks.find((bank) => bank.owner === owner);
 }
 
+/** The stone of the frame whose rows hold row `id`. */
+export function stoneOfRow(frame: GraphRiverOutput, id: string): GraphRiverStoneVm | undefined {
+  return frame.stones.find((stone) => stone.rows.some((row) => row.node.id === id));
+}
+
+/**
+ * The path from the domain's root to stone `id` of `frame`: the frame's path up to it when it is on
+ * the path, else its bank owner's path and the stone (an unfolded Chart grandchild: the focus, its
+ * child, the stone), walked as {@link stoneDepth} walks it. A stone no owner chain brings to the
+ * path (a source stone) is the frame's path and the stone, as far as this frame knows.
+ */
+export function pathTo(frame: GraphRiverOutput, id: string): GraphRiverNodeVm[] {
+  const byId = new Map(frame.stones.map((stone) => [stone.node.id, stone.node]));
+  const of = (node: string, seen: ReadonlySet<string>): GraphRiverNodeVm[] | null => {
+    const at = frame.path.findIndex((p) => p.id === node);
+    if (at >= 0) return frame.path.slice(0, at + 1);
+    const self = byId.get(node);
+    if (seen.has(node) || self === undefined) return null;
+    const bank = frame.banks.find((b) => b.stones.includes(node));
+    if (bank === undefined) return null;
+    const owner = of(bank.owner, new Set([...seen, node]));
+    return owner === null ? null : [...owner, self];
+  };
+  const walked = of(id, new Set());
+  if (walked !== null) return walked;
+  const stone = byId.get(id);
+  return stone === undefined ? [...frame.path] : [...frame.path, stone];
+}
+
 /** The row `id` on any stone of the frame: the selected row's node. */
 export function rowOf(frame: GraphRiverOutput, id: string): GraphRiverNodeVm | undefined {
   for (const stone of frame.stones) {
@@ -391,7 +420,8 @@ export type KeyAction =
   | { type: "move"; delta: 1 | -1 }
   | { type: "open" }
   | { type: "deselect" }
-  | { type: "unfold" };
+  | { type: "unfold" }
+  | { type: "new-window" };
 
 /** Whether a key event's target is a field the person types in: the map ignores it there. */
 export function isTyping(target: EventTarget | null): boolean {
@@ -403,13 +433,17 @@ export function isTyping(target: EventTarget | null): boolean {
 
 /**
  * E02-REQ-20: ← parent, → first child, ↑/↓ within a bank or a stone's rows, Enter open, Esc
- * deselect, U unfold (Chart only). Modified keys are the shell's, never the map's.
+ * deselect, U unfold (Chart only); E02-REQ-32: `Ctrl Enter` (`⌘ Enter`) opens a new window. Every
+ * other modified key is the shell's, never the map's.
  */
 export function keyAction(
   key: string,
   modifiers: { ctrl: boolean; meta: boolean; alt: boolean },
   layout: "journey" | "chart",
 ): KeyAction | null {
+  if (key === "Enter" && (modifiers.ctrl || modifiers.meta) && !modifiers.alt) {
+    return { type: "new-window" };
+  }
   if (modifiers.ctrl || modifiers.meta || modifiers.alt) return null;
   switch (key) {
     case "ArrowLeft":

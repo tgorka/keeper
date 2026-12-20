@@ -9,7 +9,10 @@ use keeper_runtime::{AppInfo, LocalDispatcher, Runtime};
 use keeper_runtime_api::{ErrorCode, Module, OpError};
 use serde_json::json;
 
-use super::{admit, call, describe, forward, hosted, named, open, CoreError, CoreFrame, Watches};
+use super::{
+    admit, admit_main, call, describe, forward, hosted, is_core_window, is_main_window, named,
+    open, CoreError, CoreFrame, Watches,
+};
 
 fn info() -> AppInfo {
     keeper_daemon::info("test".to_owned(), Vec::new(), Vec::new())
@@ -418,6 +421,38 @@ fn only_the_app_window_reaches_the_core_api() {
         assert_eq!(refused.code, "REFUSED", "{label}");
         assert_eq!(refused.reason, "core_window_refused", "{label}");
         assert!(!refused.retryable);
+    }
+}
+
+/// Journey E02 S4: a node's own window reaches the Core API as the person,
+/// by its label's predicate; a label that only looks like one does not, and
+/// only `main` passes the main-only check (`link_listen`, the registry
+/// follower).
+#[test]
+fn a_journey_window_reaches_the_core_api_but_is_not_main() {
+    let journey =
+        crate::journey_window::journey_label(&keeper_link_api::node_link("tgdrive", "n-journal"));
+    assert!(admit(&journey).is_ok());
+    assert!(is_core_window(&journey));
+    assert!(!is_main_window(&journey));
+    let refused = admit_main(&journey).expect_err("main only");
+    assert_eq!(refused.code, "REFUSED");
+    assert_eq!(refused.reason, "core_window_refused");
+    assert!(admit_main("main").is_ok());
+    for label in [
+        "journey-",
+        "journey-XYZ",
+        "journey-0123456789ABCDEF",
+        "print-journey-0123456789abcdef",
+        "quick-capture-0123456789abcdef",
+        "voice",
+    ] {
+        assert_eq!(
+            admit(label).expect_err(label).reason,
+            "core_window_refused",
+            "{label}"
+        );
+        assert!(admit_main(label).is_err(), "{label}");
     }
 }
 

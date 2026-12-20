@@ -6,10 +6,17 @@
  * word on the map is DOM over a scrim (RJ/AD-10), and everything shown comes from `graph.river`
  * frames read through `CoreClient` (INV-12, INV-18).
  *
+ * Journey E02 S4: a node opens in its own keeper window (`Ctrl Enter`, New window; `new-window.ts`)
+ * and a leaf in a trusted viewer over the map (Open, or Enter on the selected row; `leaf-viewer.tsx`)
+ * that changes nothing on the map when it closes. The view starts at a given focus in a detached
+ * window, and in keeper's window travels to the focus of a `keeper://view/journey?focus=…` link
+ * opened there (`openedLinkStore`, once per opened link).
+ *
  * The default export of the lazy `graph-journey` chunk: only `src/lib/contributions/journey-view.tsx`
  * imports it, through `React.lazy` (INV-15).
  */
 import "./river.css";
+import { AppWindow, BookOpen } from "lucide-react";
 import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useReducedMotion } from "@/hooks/use-reduced-motion";
 import type {
@@ -18,6 +25,8 @@ import type {
   GraphRiverOutput,
   GraphRiverStoneVm,
 } from "@/lib/core/gen/operations";
+import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
+import { openedLinkStore } from "@/lib/links/open-link";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { cn } from "@/lib/utils";
@@ -37,12 +46,16 @@ import {
   LANDSCAPES,
   type LandscapeId,
   landscapeFor,
+  pathTo,
   rowOf,
   stoneDepth,
+  stoneOfRow,
 } from "./layout";
+import { LeafViewer } from "./leaf-viewer";
+import { openNodeWindow } from "./new-window";
 import { drawnEdges, RiverEdges, type StoneBox } from "./river-edges";
 import { Stone, type StonePlace } from "./stone";
-import { type RiverLayout, sameDomain, useRiver } from "./use-river";
+import { type RiverFocus, type RiverLayout, sameDomain, useRiver } from "./use-river";
 
 /** A label is narrower than its boulder: the edges end on the label's near side. */
 const LABEL_SHARE = 0.8;
@@ -67,14 +80,27 @@ function openDriveSettings() {
   primaryViewStore.getState().setView("settings");
 }
 
-/** A drive that is not here: Settings › Drives, and Retry (re-asks the root frame) when given. */
-function Absent({ sentence, onRetry }: { sentence: string; onRetry?: () => void }) {
+/**
+ * A drive that is not here: Settings › Drives (keeper's window only: a detached window has no
+ * Settings), and Retry (re-asks the root frame) when given.
+ */
+function Absent({
+  sentence,
+  onRetry,
+  settings = true,
+}: {
+  sentence: string;
+  onRetry?: () => void;
+  settings?: boolean;
+}) {
   return (
     <div className="journey-absent">
       <p>{sentence}</p>
-      <button type="button" className="journey-absent-link" onClick={openDriveSettings}>
-        Settings › Drives
-      </button>
+      {settings && (
+        <button type="button" className="journey-absent-link" onClick={openDriveSettings}>
+          Settings › Drives
+        </button>
+      )}
       {onRetry !== undefined && (
         <button type="button" className="journey-absent-link" onClick={onRetry}>
           Retry
@@ -278,10 +304,58 @@ interface ChartMemo {
 }
 const NO_CHART: ChartMemo = { frame: null, focus: null, slots: new Map() };
 
-export default function RiverView() {
-  const river = useRiver();
+/** The journey node a resolved link focuses: the journey view with a node focus, else `null`. */
+export function journeyFocusOf(target: LinkTargetVm | null): RiverFocus | null {
+  if (target === null || target.kind !== "view" || target.view !== "journey") return null;
+  const focus = target.focus;
+  if (focus === undefined || focus.kind !== "node") return null;
+  if (focus.domain === undefined || focus.node === undefined) return null;
+  return { domain: focus.domain, server: focus.server ?? null, node: focus.node };
+}
+
+/**
+ * How many opened links (`openedLinkStore.count`) the River view has followed: each is followed
+ * once, whether it arrived while the view was mounted or opened the view (D1.3's hand-off).
+ */
+let followedLinks = 0;
+
+/** Test-only: forget which opened links were followed. */
+export function resetFollowedLinksForTest(): void {
+  followedLinks = 0;
+}
+
+/** A leaf open in the viewer, with the path to its stone. */
+interface Viewing {
+  node: GraphRiverNodeVm;
+  path: GraphRiverNodeVm[];
+}
+
+export interface RiverViewProps {
+  /** Start at this node (a detached window's), not at the first domain's root. */
+  focus?: RiverFocus;
+  /**
+   * A detached window (journey E02 S4): no Settings or primary-view links, and opened links are
+   * keeper's window's to follow.
+   */
+  detached?: boolean;
+  /** The focus's title, each time a frame lands: a detached window's document title. */
+  onFocusTitle?(title: string): void;
+}
+
+export default function RiverView({ focus, detached = false, onFocusTitle }: RiverViewProps) {
+  // The first frame's focus: the window's, else a journey link opened in keeper's window before the
+  // view mounted (it switched to this view), once.
+  const [initial] = useState(() => {
+    const { latest, count } = openedLinkStore.getState();
+    const opened = !detached && count > followedLinks ? journeyFocusOf(latest) : null;
+    return { focus: focus ?? opened ?? undefined, count };
+  });
+  const river = useRiver(initial.focus);
   const { frame, shown, status, domain, error } = river;
   const [selectedRow, setSelectedRow] = useState<string | null>(null);
+  const [viewing, setViewing] = useState<Viewing | null>(null);
+  /** The row the viewer was opened from: focus returns to it when the viewer closes. */
+  const returnFocus = useRef<string | null>(null);
   const mapRef = useRef<HTMLElement>(null);
   // Reduced motion: K0 → K2 at once (EXPERIENCE.md › Keyframes); the CSS reads `data-motion`.
   const reducedMotion = useReducedMotion();
@@ -330,6 +404,67 @@ export default function RiverView() {
     [frame, river],
   );
 
+  // Keeper's window follows each journey link opened in it (D1.3's hand-off), once: to that node on
+  // that domain. A detached window never does.
+  const goTo = river.goTo;
+  useEffect(() => {
+    if (detached) return;
+    followedLinks = Math.max(followedLinks, initial.count);
+    const follow = (state: { latest: LinkTargetVm | null; count: number }) => {
+      if (state.count <= followedLinks) return;
+      followedLinks = state.count;
+      const next = journeyFocusOf(state.latest);
+      if (next === null) return;
+      setSelectedRow(null);
+      setViewing(null);
+      setChart(NO_CHART);
+      goTo(next);
+    };
+    // A link opened between the first render and this effect.
+    follow(openedLinkStore.getState());
+    return openedLinkStore.subscribe(follow);
+  }, [detached, goTo, initial.count]);
+
+  // The focus's title, for a detached window's document title.
+  const focusNodeTitle = frame?.path[frame.path.length - 1]?.title ?? null;
+  useEffect(() => {
+    if (focusNodeTitle !== null) onFocusTitle?.(focusNodeTitle);
+  }, [focusNodeTitle, onFocusTitle]);
+
+  /** Open the selected row in the viewer (E02-REQ-33). */
+  const openViewer = useCallback(() => {
+    if (frame === null || selectedRow === null) return;
+    const node = rowOf(frame, selectedRow);
+    const stone = stoneOfRow(frame, selectedRow);
+    if (node === undefined || stone === undefined) return;
+    returnFocus.current = node.id;
+    setViewing({ node, path: pathTo(frame, stone.node.id) });
+  }, [frame, selectedRow]);
+
+  /** Close the viewer: the map is as it was (E02-REQ-34), focus back on the row. */
+  const closeViewer = useCallback(() => setViewing(null), []);
+  useEffect(() => {
+    if (viewing !== null || returnFocus.current === null) return;
+    const id = returnFocus.current;
+    returnFocus.current = null;
+    mapRef.current?.querySelector<HTMLElement>(`[data-row="${CSS.escape(id)}"]`)?.focus();
+  }, [viewing]);
+
+  /**
+   * New window (E02-REQ-32) on stone `id`: the stone a key or button is on (a row's own stone — a
+   * leaf is never a river focus, INV-13), else the selected row's stone, else the current stone.
+   */
+  const newWindow = useCallback(
+    (id?: string) => {
+      if (frame === null) return;
+      const selectedStone = selectedRow === null ? undefined : stoneOfRow(frame, selectedRow);
+      const stoneId = id ?? selectedStone?.node.id ?? frame.focus;
+      const stone = frame.stones.find((s) => s.node.id === stoneId);
+      if (stone !== undefined) void openNodeWindow(stone.node);
+    },
+    [frame, selectedRow],
+  );
+
   // The map's own travel landed (or its crumb deselected the row): if the focused stone, row or
   // crumb went with the old frame, the current stone takes focus. Focus anywhere else (the pager,
   // the zoom, the sidebar) is the person's: kept.
@@ -357,8 +492,8 @@ export default function RiverView() {
     const map = mapRef.current;
     if (map === null) return;
     const target = event.target instanceof HTMLElement ? event.target : null;
-    // Enter opens the stone or selects the row it is on; on any other control it is that
-    // control's own (Unfold, Retry…).
+    // Enter opens the stone, selects the row it is on, or opens the selected row in the viewer; on
+    // any other control it is that control's own (Unfold, Retry…).
     if (action.type === "open") {
       const stone = target?.dataset.stoneButton;
       const row = target?.dataset.row;
@@ -367,8 +502,15 @@ export default function RiverView() {
         activate(stone, placeOf(target));
       } else if (row !== undefined) {
         event.preventDefault();
-        setSelectedRow(row);
+        if (row === selectedRow) openViewer();
+        else setSelectedRow(row);
       }
+      return;
+    }
+    // Ctrl Enter: the stone or row it is on, else the selection, opens in its own window.
+    if (action.type === "new-window") {
+      event.preventDefault();
+      newWindow(target?.dataset.stoneButton ?? target?.dataset.rowOf);
       return;
     }
     event.preventDefault();
@@ -419,8 +561,11 @@ export default function RiverView() {
   const layout = frame?.layout ?? shown.layout;
   const focusTitle = path[path.length - 1]?.title ?? domain?.domain ?? "";
   const ownBank = frame === null ? undefined : bankOf(frame, frame.focus);
-  const crumbs = pathLabel(path, domain?.domain ?? null);
+  // The domain named in every state: the walked one, or the one a focus named that is not here.
+  const crumbDomain = river.absent ?? domain?.domain ?? null;
+  const crumbs = pathLabel(path, crumbDomain);
   const row = frame === null || selectedRow === null ? null : (rowOf(frame, selectedRow) ?? null);
+  const absentDomain = crumbDomain;
 
   return (
     <section
@@ -428,11 +573,12 @@ export default function RiverView() {
       aria-label="River"
       data-motion={reducedMotion ? "reduce" : "full"}
     >
-      <header className="journey-header">
+      {/* While a leaf is open, the viewer is the only thing reachable: the map is inert behind it. */}
+      <header className="journey-header" inert={viewing !== null}>
         <Breadcrumb
           path={path}
           row={row}
-          domain={domain?.domain ?? null}
+          domain={crumbDomain}
           noDrive={status === "no-domain"}
           onJump={jump}
         />
@@ -469,9 +615,32 @@ export default function RiverView() {
             </button>
           ))}
         </div>
+        {/* biome-ignore lint/a11y/useSemanticElements: a toolbar's group of buttons, not a form's
+          fieldset. */}
+        <div role="group" aria-label="Open" className="flex items-center gap-1">
+          <button
+            type="button"
+            className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs hover:bg-secondary focus-visible:outline-2 focus-visible:outline-ring disabled:text-muted-foreground"
+            disabled={row === null}
+            onClick={openViewer}
+          >
+            <BookOpen className="size-3.5" aria-hidden />
+            Open
+          </button>
+          <button
+            type="button"
+            className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs hover:bg-secondary focus-visible:outline-2 focus-visible:outline-ring disabled:text-muted-foreground"
+            disabled={frame === null}
+            aria-keyshortcuts="Control+Enter"
+            onClick={() => newWindow()}
+          >
+            <AppWindow className="size-3.5" aria-hidden />
+            New window
+          </button>
+        </div>
       </header>
       {error !== null && (
-        <div role="alert" className="journey-error">
+        <div role="alert" className="journey-error" inert={viewing !== null}>
           <p>{error}</p>
           <button type="button" className="journey-error-retry" onClick={river.retry}>
             Retry
@@ -480,6 +649,7 @@ export default function RiverView() {
       )}
       <nav
         ref={mapRef}
+        inert={viewing !== null}
         className="journey-map"
         aria-label={`River map, ${crumbs}`}
         aria-busy={status === "loading"}
@@ -487,11 +657,14 @@ export default function RiverView() {
       >
         {/* The stones' headings sit under this one (heading order, E02-REQ-44). */}
         <h2 className="sr-only">River map</h2>
-        {status === "no-domain" && <Absent sentence="No drive is on this device." />}
+        {status === "no-domain" && (
+          <Absent sentence="No drive is on this device." settings={!detached} />
+        )}
         {status === "unavailable" && (
           <Absent
-            sentence={`${domain?.domain ?? "This drive"} is not on this device.`}
-            onRetry={domain === null ? undefined : river.retry}
+            sentence={`${absentDomain ?? "This drive"} is not on this device.`}
+            onRetry={absentDomain === null ? undefined : river.retry}
+            settings={!detached}
           />
         )}
         {frame === null && (status === "loading" || status === "failed") && (
@@ -526,7 +699,7 @@ export default function RiverView() {
           />
         )}
       </nav>
-      <footer className="journey-bottom">
+      <footer className="journey-bottom" inert={viewing !== null}>
         <LevelInset depth={depth} focus={focusTitle} />
         {/* No pager on a focus without child collections (2026 at the falls). */}
         {frame !== null &&
@@ -551,6 +724,15 @@ export default function RiverView() {
         )}
         <Legend layout={layout} />
       </footer>
+      {viewing !== null && domain !== null && (
+        <LeafViewer
+          domain={domain}
+          node={viewing.node}
+          path={viewing.path}
+          onClose={closeViewer}
+          onJump={jump}
+        />
+      )}
     </section>
   );
 }

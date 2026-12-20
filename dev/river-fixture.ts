@@ -9,6 +9,7 @@
  * it through a fake `CoreClient`. It is a fixture: the contract is `keeper-graph`'s `river.rs`.
  */
 import type {
+  GraphLocatorVm,
   GraphRiverBankVm,
   GraphRiverEdgeVm,
   GraphRiverInput,
@@ -17,6 +18,8 @@ import type {
   GraphRiverPriority,
   GraphRiverStoneVm,
   GraphStoneMode,
+  GraphViewNodeOutput,
+  ViewNode,
 } from "@/lib/core/gen/operations";
 
 export const RIVER_DOMAIN = { domain: "tgdrive", server: "https://hq.example" };
@@ -327,4 +330,69 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
     hidden_edges: 0,
     below_priority: banks.reduce((sum, bank) => sum + bank.below_priority, 0),
   };
+}
+
+/**
+ * The leaves the viewer opens (journey E02 S4): each 2026 record a drive file of one format — the
+ * Markdown, HTML (with a script and an iframe the inert allowlist drops), PDF and TOML of the
+ * matrix. Every other leaf has a Markdown body; a collection has no file.
+ */
+const LEAF_FORMATS: Record<string, { format: string; text: string | null }> = {
+  "f-2026-0": {
+    format: "markdown",
+    text: "# Harbor walk\n\nAt first light, we followed the old seawall to the north pier.\n",
+  },
+  "f-2026-1": {
+    format: "html",
+    text: '<h1>Winter light</h1><p>The low sun.</p><script>fetch("https://x.example/")</script><iframe src="https://x.example/"></iframe>',
+  },
+  "f-2026-2": { format: "pdf", text: null },
+  "f-2026-3": { format: "toml", text: '[jetty]\nrepairs = "11 Dec"\n' },
+};
+
+/** The drive entry id of leaf `id`: the fixture's locator. */
+export const leafEntryId = (id: string) => `e-${id}`;
+
+/** A leaf's locator, or `null` for a collection. */
+function locatorOf(node: FixtureNode): GraphLocatorVm | null {
+  if (node.collection) return null;
+  const format = LEAF_FORMATS[node.id]?.format ?? "markdown";
+  const entry = leafEntryId(node.id);
+  return {
+    kind: "file",
+    management: "drive",
+    locator: `files:${RIVER_DOMAIN.domain}/${entry}`,
+    entry_id: entry,
+    format,
+  };
+}
+
+/** `graph.view_node` over the fixture drive: the inspector's model, enough for the viewer. */
+export function riverViewNode(input: ViewNode): GraphViewNodeOutput {
+  const node = get(input.node);
+  const parentId = PARENT.get(node.id);
+  return {
+    ok: true,
+    domain: RIVER_DOMAIN.domain,
+    revision: String(revision),
+    node: nodeVm(node),
+    parent: parentId === undefined ? null : nodeVm(get(parentId)),
+    lifecycle: "active",
+    editable: false,
+    properties: [],
+    tags: [],
+    incoming: [],
+    incoming_total: 0,
+    locator: locatorOf(node),
+  };
+}
+
+/** The text of the fixture file with entry id `entryId`, as `files_readonly_text` answers it. */
+export function riverLeafText(entryId: string): string | null {
+  const id = entryId.replace(/^e-/, "");
+  const node = NODES.get(id);
+  if (node === undefined || node.collection) return null;
+  const leaf = LEAF_FORMATS[id];
+  if (leaf !== undefined) return leaf.text;
+  return `# ${node.title}\n\nA note of ${node.date ?? "this year"}.\n`;
 }

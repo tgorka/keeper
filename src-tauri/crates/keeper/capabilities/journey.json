@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "journey",
+  "description": "Least-privilege capability for a node of the river map in its own keeper window (journey E02 S4, RJ/AD-8). Every capability file in this app is window-scoped and a window with no file of its own can invoke NOTHING, so this file exists the moment the window does. The plugin grant is `core:default` and nothing else: it lets the window reach the app's own invoke path, which this file does not scope (the app's commands have no ACL manifest). What acts as the person there is decided per command, by label: `core_*`, `files_readonly_text` and `journey_open_window` admit this window through `core_ipc::admit`, whose `is_core_window` names it by `journey_window::is_journey_label`, as they admit keeper's app window; `link_listen` and the registry follower admit `main` only. It needs no dialog, no opener, no deep link, no global shortcut and no window permission: Rust builds, titles, sizes and focuses it, and closing it is the compositor's. The label is `journey-<16 hex of sha256(node link)>`, built by `journey_window::journey_label`, whose tests pin it to this glob; a window whose label matches nothing here fails silently.",
+  "windows": ["journey-*"],
+  "platforms": ["macOS", "windows", "linux"],
+  "permissions": ["core:default"]
+}

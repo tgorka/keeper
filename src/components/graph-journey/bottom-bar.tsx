@@ -134,6 +134,7 @@ export function Legend({ layout }: { layout: RiverLayout }) {
     ["↑ ↓", "Move"],
     ["Enter", "Open"],
     ["Esc", "Deselect"],
+    ["Ctrl Enter", "New window"],
   ];
   if (layout === "chart") keys.push(["U", "Unfold"]);
   return (

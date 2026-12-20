@@ -218,6 +218,9 @@ mod core_ipc;
 // D1.3): resolved through `link.resolve` as the person, then only navigated
 // to; on every target, as the deep link is.
 mod link_ipc;
+// A node of the river map in its own keeper window (journey E02 S4, RJ/AD-8):
+// its label, its admission to the Core API and `journey_open_window`.
+mod journey_window;
 // The ports keeper-core's adapter reads through (story 123.8): beside the
 // socket that serves it.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1014,6 +1017,9 @@ pub fn run() {
                 // On every target (KD/AD-8): the webview listens for opened
                 // `keeper://` links; answers one that arrived before it did.
                 link_ipc::link_listen,
+                // A node of the river map in its own keeper window (journey
+                // E02 S4, RJ/AD-8): every target, `UNSUPPORTED` on a phone.
+                journey_window::journey_open_window,
                 // Registered on every platform, unlike the rest of the sync
                 // surface: the report is what tells a desktop user their `git`
                 // is unusable, and a phone gets `unsupported` rather than an
@@ -1036,6 +1042,9 @@ pub fn run() {
                 files_readonly_ipc::files_readonly_roots,
                 files_readonly_ipc::files_readonly_list,
                 files_readonly_ipc::files_readonly_get,
+                // The river's leaf viewer (journey E02 S4): a cached file's
+                // text, for keeper's app window and a journey window only.
+                files_readonly_ipc::files_readonly_text,
                 files_ipc::files_set_folder,
                 files_ipc::files_roles,
                 files_ipc::files_set_roles,
