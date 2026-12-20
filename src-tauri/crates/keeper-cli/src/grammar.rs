@@ -1081,7 +1081,9 @@ mod tests {
                 "apply",
                 "decide",
                 "discard",
+                "edit",
                 "enqueue",
+                "find",
                 "history",
                 "inspect",
                 "neighbours",
@@ -1098,7 +1100,8 @@ mod tests {
                 "status",
                 "sync",
                 "unreviewed",
-                "view-node"
+                "view-node",
+                "watch"
             ]
         );
         let cases: Vec<(Vec<&str>, Value)> = vec![
@@ -1168,6 +1171,46 @@ mod tests {
                        "min_priority": "low", "rows_per_stone": 3}),
             ),
             (vec!["view-node", "n1"], json!({"node": "n1"})),
+            // Journey story 1.2: `find`'s repeated filters, `edit`'s JSON.
+            (
+                vec![
+                    "find",
+                    "--text",
+                    "harbor",
+                    "--tag",
+                    "harbor",
+                    "--priority",
+                    "high",
+                    "--priority",
+                    "low",
+                    "--incoming",
+                    "okf:links_to",
+                    "--outgoing",
+                    "okf:links_to",
+                    "--property",
+                    "okf:status=draft",
+                    "--collection",
+                    "c1",
+                    "--sort",
+                    "date",
+                    "--limit",
+                    "40",
+                    "--after",
+                    "40",
+                ],
+                json!({"text": "harbor", "tags": ["harbor"], "priorities": ["high", "low"],
+                       "incoming": ["okf:links_to"], "outgoing": ["okf:links_to"],
+                       "properties": ["okf:status=draft"], "collection": "c1", "sort": "date",
+                       "limit": 40, "after": "40"}),
+            ),
+            (
+                vec![
+                    "edit",
+                    "--edit",
+                    r#"{"kind": "set_priority", "node_id": "n1", "priority": "high"}"#,
+                ],
+                json!({"edit": {"kind": "set_priority", "node_id": "n1", "priority": "high"}}),
+            ),
         ];
         for (args, expected) in cases {
             let mut argv = vec!["keeper-cli", "graph"];

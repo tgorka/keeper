@@ -6,7 +6,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use crate::{GraphRiverLayout, GraphRiverPriority};
+use crate::{GraphEditVm, GraphRiverLayout, GraphRiverPriority, RIVER_LIMITS};
 
 /// The domain an operation addresses: the agents server's address and the
 /// database.
@@ -215,45 +215,37 @@ fn nine() -> u32 {
     9
 }
 
-/// `graph.river` (RJ/AD-3): one frame of the river map, from the domain's
-/// local replica only.
+/// One frame of the river map (RJ/AD-3), from the replica.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct River {
     pub target: Target,
-    /// The collection to frame; a member that is no collection frames its
-    /// collection with it selected. The domain's root when none is named.
+    /// The collection to frame (a member: its collection); else the root.
     #[serde(default)]
     pub focus: Option<String>,
-    /// A row whose incoming `okf:links_to` edges the frame draws, with
-    /// their sources' collections as stones.
+    /// The row whose incoming links are drawn.
     #[serde(default)]
     pub selected: Option<String>,
+    /// `journey` (one level) or `chart` (unfolded banks).
     #[serde(default)]
     pub layout: GraphRiverLayout,
-    /// The most stones to draw: 1 to `graphRiverMaxStones` (9 with both
-    /// panels open, 16 with both folded).
+    /// The most stones: 1 to `graphRiverMaxStones`.
     #[serde(default = "nine")]
     pub budget: u32,
-    /// Journey's page of the current stone's member collections, from 0.
+    /// Journey's page, from 0.
     #[serde(default)]
     pub page: u32,
-    /// Chart: member collections of the current stone whose own members
-    /// are drawn as the next bank. One `--unfold` per stone on the command
-    /// line (`x-cli-flag`).
+    /// Chart: collections drawn unfolded.
     #[serde(default)]
     #[schemars(extend("x-cli-flag" = "unfold"))]
     pub unfold: Vec<String>,
-    /// The lowest priority shown; lower stones and rows are counted, not
-    /// drawn.
+    /// The lowest priority drawn.
     #[serde(default)]
     pub min_priority: GraphRiverPriority,
-    /// Rows per stone for every stone, over each stone's own view: 1 to
-    /// `graphRiverMaxRows`.
+    /// Rows per stone: 1 to `graphRiverMaxRows`.
     #[serde(default)]
     pub rows_per_stone: Option<u32>,
-    /// A sort for every stone, over each stone's own view (`order`,
-    /// `title`, `date` or a property key).
+    /// A sort for every stone: `order`, `title`, `date` or a property key.
     #[serde(default)]
     pub sort: Option<String>,
 }
@@ -265,6 +257,91 @@ pub struct River {
 pub struct ViewNode {
     pub target: Target,
     pub node: String,
+}
+
+fn find_page() -> u32 {
+    RIVER_LIMITS.find_page
+}
+
+/// `graph.find` (RJ/AD-3): a search over the domain's local replica, or a
+/// collection's members in order, one page of hits grouped by collection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Find {
+    pub target: Target,
+    /// Words to find in a node's title, description or text properties
+    /// (case-insensitive for ASCII letters), 1 to 200 characters once
+    /// trimmed. Without it, `collection`'s members are listed.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Search under this collection only (its members, theirs and so on);
+    /// without `text`, its own members in its order.
+    #[serde(default)]
+    pub collection: Option<String>,
+    /// Only nodes of this kind.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// Only nodes holding every one of these tags. One `--tag` per tag on
+    /// the command line (`x-cli-flag`).
+    #[serde(default)]
+    #[schemars(extend("x-cli-flag" = "tag"))]
+    pub tags: Vec<String>,
+    /// Only nodes in one of these priority bands. One `--priority` per band.
+    #[serde(default)]
+    #[schemars(extend("x-cli-flag" = "priority"))]
+    pub priorities: Vec<GraphRiverPriority>,
+    /// Only nodes an active edge of each of these types ends on. One
+    /// `--incoming` per type.
+    #[serde(default)]
+    #[schemars(extend("x-cli-flag" = "incoming"))]
+    pub incoming: Vec<String>,
+    /// Only nodes an active edge of each of these types starts from. One
+    /// `--outgoing` per type.
+    #[serde(default)]
+    #[schemars(extend("x-cli-flag" = "outgoing"))]
+    pub outgoing: Vec<String>,
+    /// Only nodes whose property `key` reads `value` as text, each written
+    /// `key=value`. One `--property` per pair.
+    #[serde(default)]
+    #[schemars(extend("x-cli-flag" = "property"))]
+    pub properties: Vec<String>,
+    /// `order` (the drive's own order; the default when listing), `title`
+    /// (the default when searching), `date` (newest first) or a property
+    /// key (ascending), within each priority band.
+    #[serde(default)]
+    pub sort: Option<String>,
+    /// 1 to `graphFindPage`.
+    #[serde(default = "find_page")]
+    pub limit: u32,
+    /// The page cursor the previous page answered (`next`).
+    #[serde(default)]
+    pub after: Option<String>,
+}
+
+/// `graph.watch` (RJ/AD-3, KD/AD-9): a tick after each replica commit that
+/// changes the domain's graph rows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Watch {
+    pub target: Target,
+}
+
+/// `graph.edit` (RJ/AD-3): one edit a person asks for, planned over the
+/// domain's replica; kept in this device's queue, or proposed from a door
+/// that writes only proposals.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Edit {
+    pub target: Target,
+    /// The edit, as JSON on the command line (`--edit`); decoded strictly
+    /// ([`GraphEditVm::strict`]).
+    #[serde(deserialize_with = "strict_edit")]
+    #[schemars(extend("x-cli-flag" = "edit"))]
+    pub edit: GraphEditVm,
+}
+
+fn strict_edit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<GraphEditVm, D::Error> {
+    GraphEditVm::strict(&Value::deserialize(deserializer)?).map_err(D::Error::custom)
 }
 
 /// `graph.proposal`.

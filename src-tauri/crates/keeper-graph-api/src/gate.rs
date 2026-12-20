@@ -1,12 +1,17 @@
 //! The two pure functions of the graph's write operations (DR-6, DR-8,
 //! CR-4, SR-19): `to_proposal` turns a `graph.apply` input into
 //! `graph.propose`'s, and the wire gate decides what a caller on the wire
-//! may write directly, only as a proposal, or not at all.
+//! may write directly, only as a proposal, or not at all. `graph.edit`
+//! (RJ/AD-3) has its own pair: [`edit_to_proposal`] forwards the edit,
+//! which `graph.propose` plans over the replica, and [`edit_gate`] is the
+//! same gate over what the edit names.
 
 use std::collections::BTreeSet;
 
 use keeper_runtime_api::{Facts, Gate, OpError};
 use serde_json::{json, Value};
+
+use crate::{GraphEditVm, GraphTargetVm};
 
 /// The node kinds a wire caller changes only through a proposal.
 const GATED_KINDS: [&str; 2] = ["Guidance", "Vocabulary"];
@@ -200,7 +205,115 @@ fn edge(id: &str, created: &BTreeSet<&str>, facts: &dyn Facts, propose: &mut dyn
     }
 }
 
-/// `graph.propose`'s gate: the same gate over its `/change`.
+/// `graph.propose`'s gate: the same gate over its `/change`, and over its
+/// `/edit` ([`edit_gate`]) when it carries one (the handler refuses a
+/// proposal carrying both).
 pub fn propose_gate(input: &Value, facts: &dyn Facts) -> Gate {
-    wire_gate(input.get("change").unwrap_or(&Value::Null), facts)
+    match (input.get("change"), input.get("edit")) {
+        (change, None) => wire_gate(change.unwrap_or(&Value::Null), facts),
+        (None, Some(_)) => edit_gate(input, facts),
+        (Some(change), Some(_)) => match wire_gate(change, facts) {
+            Gate::Pass => edit_gate(input, facts),
+            gate => gate,
+        },
+    }
+}
+
+/// `graph.edit`'s input → `graph.propose`'s, before the dispatcher's fixed
+/// fields: `{"target", "edit"}`, the edit decoded strictly. It cannot read
+/// the replica, so the edit goes on as it is and `graph.propose` plans it
+/// into the change it proposes. Any other member is refused.
+pub fn edit_to_proposal(input: &Value) -> Result<Value, OpError> {
+    let Some(fields) = input.as_object() else {
+        return Err(OpError::invalid_argument("", "the input is not an object"));
+    };
+    if let Some(other) = fields
+        .keys()
+        .find(|key| !matches!(key.as_str(), "target" | "edit"))
+    {
+        return Err(OpError::invalid_argument(
+            format!("/{other}"),
+            "not a member of graph.edit's input",
+        ));
+    }
+    let Some(target) = fields.get("target") else {
+        return Err(OpError::invalid_argument(
+            "/target",
+            "missing field `target`",
+        ));
+    };
+    let Some(edit) = fields.get("edit") else {
+        return Err(OpError::invalid_argument("/edit", "missing field `edit`"));
+    };
+    if let Err(error) = GraphEditVm::strict(edit) {
+        return Err(OpError::invalid_argument("/edit", error));
+    }
+    Ok(json!({"target": target, "edit": edit}))
+}
+
+/// The gate over an edit (`{edit, ...}`), CR-4's parity with [`wire_gate`]:
+/// `ProposeOnly` an edit that names a node the replica knows as a
+/// `Guidance` or `Vocabulary` node or does not know, creates such a node,
+/// connects by `guidance_scope`, or names an edge of that type, with such
+/// an end, or unknown; otherwise `Pass`. An edit never verifies an
+/// assertion, so it is never refused here; one that does not decode passes
+/// to `to_proposal` and the handler, which refuse it.
+pub fn edit_gate(input: &Value, facts: &dyn Facts) -> Gate {
+    let Some(edit) = input
+        .get("edit")
+        .and_then(|edit| GraphEditVm::strict(edit).ok())
+    else {
+        return Gate::Pass;
+    };
+    let mut verdict: Option<String> = None;
+    let mut propose = |reason: String| {
+        verdict.get_or_insert(reason);
+    };
+    let node = |id: &str, propose: &mut dyn FnMut(String)| match facts.node_kind(id) {
+        Some(kind) if gated_kind(&kind) => propose(format!("gated_kind:{kind}")),
+        Some(_) => {}
+        None => propose("unknown_node".into()),
+    };
+    let created = |kind: &str, propose: &mut dyn FnMut(String)| {
+        if gated_kind(kind) {
+            propose(format!("gated_kind:{kind}"));
+        }
+    };
+    match &edit {
+        GraphEditVm::SetTitle { node_id, .. }
+        | GraphEditVm::SetDescription { node_id, .. }
+        | GraphEditVm::SetProperty { node_id, .. }
+        | GraphEditVm::RemoveProperty { node_id, .. }
+        | GraphEditVm::AddTag { node_id, .. }
+        | GraphEditVm::RemoveTag { node_id, .. }
+        | GraphEditVm::ArchiveNode { node_id }
+        | GraphEditVm::RestoreNode { node_id }
+        | GraphEditVm::SetPriority { node_id, .. }
+        | GraphEditVm::SetView { node_id, .. } => node(node_id, &mut propose),
+        GraphEditVm::Connect {
+            node_id,
+            relation,
+            target,
+            ..
+        } => {
+            if relation.trim() == GATED_EDGE {
+                propose(format!("gated_edge:{GATED_EDGE}"));
+            }
+            node(node_id, &mut propose);
+            match target {
+                GraphTargetVm::Existing { id } => node(id, &mut propose),
+                GraphTargetVm::New { node_kind, .. } => created(node_kind, &mut propose),
+            }
+        }
+        GraphEditVm::ArchiveConnection { edge_id } | GraphEditVm::RestoreConnection { edge_id } => {
+            edge(edge_id, &BTreeSet::new(), facts, &mut propose);
+        }
+        GraphEditVm::CreateNode { node_kind, .. } => created(node_kind, &mut propose),
+        // A file's `Resource` or a folder's `Collection`, never gated.
+        GraphEditVm::CreateEntryNode { .. } => {}
+    }
+    match verdict {
+        Some(reason) => Gate::ProposeOnly(reason),
+        None => Gate::Pass,
+    }
 }

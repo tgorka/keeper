@@ -4,7 +4,9 @@
 
 use std::path::{Path, PathBuf};
 
-use keeper_graph_api::{propose_gate, to_proposal, wire_gate, OPERATIONS};
+use keeper_graph_api::{
+    edit_gate, edit_to_proposal, propose_gate, to_proposal, wire_gate, OPERATIONS,
+};
 use keeper_graph_protocol::tag::normalise;
 use keeper_graph_protocol::{change, proposal, value};
 use keeper_runtime_api::{
@@ -167,7 +169,7 @@ fn the_propose_schema_accepts_what_the_parser_accepts() {
 /// four decide operations of class decide.
 #[test]
 fn every_operation_is_well_formed() {
-    assert_eq!(OPERATIONS.len(), 23);
+    assert_eq!(OPERATIONS.len(), 26);
     for spec in OPERATIONS {
         assert!(spec.id.starts_with("graph."), "{}", spec.id);
         let input = (spec.input)();
@@ -222,6 +224,110 @@ fn the_river_reads_are_plain_reads() {
             "{id}"
         );
         assert!(spec.page.is_none(), "{id}");
+    }
+}
+
+/// INV-3, E01-REQ-20: the journey's search and freshness are reads (a
+/// query and a stream, never `decide` or `secret`); its edit is a write
+/// whose proposal form is `graph.propose`, through `edit_to_proposal`, gated
+/// by `edit_gate`.
+#[test]
+fn the_journey_operations_are_classed() {
+    let find = op("graph.find");
+    assert_eq!((find.kind, find.effect), (Kind::Query, Effect::Read));
+    assert_eq!(find.proposal, ProposalForm::None);
+    let page = find.page.expect("graph.find pages");
+    assert_eq!(
+        (page.cursor, page.limit, page.next),
+        ("/after", "/limit", "/next")
+    );
+    let watch = op("graph.watch");
+    assert_eq!((watch.kind, watch.effect), (Kind::Stream, Effect::Read));
+    assert_eq!(watch.proposal, ProposalForm::None);
+    for spec in [find, watch] {
+        assert!(
+            spec.wire_gate.is_none() && spec.to_proposal.is_none(),
+            "{}",
+            spec.id
+        );
+        assert!(
+            spec.wire_forbid.is_empty() && spec.wire_fix.is_empty(),
+            "{}",
+            spec.id
+        );
+    }
+    let edit = op("graph.edit");
+    assert_eq!((edit.kind, edit.effect), (Kind::Command, Effect::Write));
+    assert_eq!(edit.proposal, ProposalForm::Via("graph.propose"));
+    let to = edit_to_proposal as fn(&Value) -> Result<Value, keeper_runtime_api::OpError>;
+    assert_eq!(edit.to_proposal.map(|f| f as usize), Some(to as usize));
+    let gate = edit_gate as fn(&Value, &dyn Facts) -> Gate;
+    assert_eq!(edit.wire_gate.map(|g| g as usize), Some(gate as usize));
+    // The enqueue stays the raw queue path, with no proposal form.
+    assert_eq!(op("graph.enqueue").proposal, ProposalForm::None);
+    let privileged: Vec<&str> = OPERATIONS
+        .iter()
+        .filter(|s| matches!(s.effect, Effect::Decide | Effect::Secret))
+        .map(|s| s.id)
+        .filter(|id| ["graph.find", "graph.watch", "graph.edit"].contains(id))
+        .collect();
+    assert!(privileged.is_empty());
+}
+
+/// E01-REQ-15: `edit_to_proposal` over its vectors: the edit forwarded as
+/// it is beside the target, every case's refusal at its member; each
+/// accepted output is `graph.propose`'s input once the dispatcher's fixed
+/// fields are set.
+#[test]
+fn edit_to_proposal_over_its_vectors() {
+    let spec = op("graph.edit");
+    let propose = validator("graph.propose");
+    let cases = cases(spec.vectors[0]);
+    assert!(cases.len() >= 8);
+    for case in cases {
+        match edit_to_proposal(&case["input"]) {
+            Ok(output) => {
+                assert_eq!(output, case["expect"], "{}", case["id"]);
+                let mut input = output.as_object().cloned().expect("object");
+                input.insert("proposal_id".into(), json!("01JF0000000000000000000099"));
+                input.insert("base_revision".into(), Value::Null);
+                input.insert("reviewers".into(), json!(["ana"]));
+                input.insert("expires_at_ms".into(), json!(1_700_000_000_000_u64));
+                let errors: Vec<String> = propose
+                    .iter_errors(&Value::Object(input))
+                    .map(|e| e.to_string())
+                    .collect();
+                assert!(errors.is_empty(), "{}: {errors:?}", case["id"]);
+            }
+            Err(error) => {
+                assert_eq!(error.code, keeper_runtime_api::ErrorCode::InvalidArgument);
+                assert_eq!(
+                    json!({"invalid_argument": error.reason}),
+                    case["expect"],
+                    "{}",
+                    case["id"]
+                );
+            }
+        }
+    }
+}
+
+/// E01-REQ-20, CR-4: `edit_gate` over its vectors: wire_gate's parity over
+/// what an edit names, never a refusal.
+#[test]
+fn the_edit_gate_over_its_vectors() {
+    let spec = op("graph.edit");
+    let file = spec
+        .vectors
+        .iter()
+        .find(|p| p.ends_with(".wire_gate.json"))
+        .expect("a wire_gate vectors file");
+    let cases = cases(file);
+    assert!(cases.len() >= 20);
+    for case in cases {
+        let answer = edit_gate(&case["input"], &CaseFacts(case["facts"].clone()));
+        assert!(!matches!(answer, Gate::Refuse(_)), "{}", case["id"]);
+        assert_eq!(expected(&answer), case["expect"], "{file} {}", case["id"]);
     }
 }
 

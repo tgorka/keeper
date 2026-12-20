@@ -368,9 +368,21 @@ async fn ac6_serve_follows_the_wire_rule() {
         .chain(keeper_jobs_api::catalogue::OPERATIONS)
         .chain(keeper_files_api::catalogue::OPERATIONS)
     {
-        let answer = client
-            .call(spec.id, target.clone(), Default::default())
-            .await;
+        // A stream is followed, never called: its one item is the answer
+        // (journey story 1.2's `graph.watch`).
+        let answer = if spec.kind == keeper_runtime_api::Kind::Stream {
+            let mut watching = client
+                .watch(spec.id, target.clone(), Default::default())
+                .await;
+            tokio::time::timeout(Duration::from_secs(10), watching.next())
+                .await
+                .expect("the stream answers")
+                .expect("one item")
+        } else {
+            client
+                .call(spec.id, target.clone(), Default::default())
+                .await
+        };
         match spec.effect {
             // None of these modules declares a `present` operation (only
             // `a2ui` may, and `serve` composes no `a2ui` module): the arm
@@ -427,6 +439,15 @@ async fn ac6_serve_follows_the_wire_rule() {
                 "graph.view_node",
                 json!({"target": {"server": URL, "domain": "d1"}, "node": "01JF0000000000000000000001"}),
             ),
+            // Journey story 1.2: the search, with or without a collection.
+            (
+                "graph.find",
+                json!({"target": {"server": URL, "domain": "d1"}, "text": "harbor"}),
+            ),
+            (
+                "graph.find",
+                json!({"target": {"server": URL, "domain": "d1"}, "collection": "01JF0000000000000000000001"}),
+            ),
         ] {
             let err = client
                 .call(id, input, options.clone())
@@ -434,6 +455,19 @@ async fn ac6_serve_follows_the_wire_rule() {
                 .expect_err("an unlisted domain is not found");
             assert_eq!(err, unknown_err, "{id} over {door:?}");
         }
+        // And the freshness stream: its one item is the same bytes.
+        let mut watching = client
+            .watch("graph.watch", target.clone(), options.clone())
+            .await;
+        let first = tokio::time::timeout(Duration::from_secs(10), watching.next())
+            .await
+            .expect("the stream answers")
+            .expect("one item");
+        assert_eq!(
+            first.expect_err("an unlisted domain is not found"),
+            unknown_err,
+            "graph.watch over {door:?}"
+        );
     }
     reachable.sort();
 

@@ -1000,3 +1000,102 @@ fn a_person_s_intents_carry_their_change_until_resolved() {
     assert_eq!(intents[0].graph_seq.as_deref(), Some("42"));
     assert!(intents[0].payload.is_none());
 }
+
+/// Journey story 1.2: a change that joins waiting edits is kept and they
+/// are withdrawn in one step.
+#[test]
+fn enqueue_replacing_withdraws_the_joined_and_inserts_in_one_step() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (client, first) = queued(dir.path());
+    let second = minted(&client);
+    let mut queue = reopen(dir.path());
+    queue.enqueue(&second, 11).expect("queued");
+    let joining = minted(&client);
+    let (a, b) = (
+        first.request().request_id.clone(),
+        second.request().request_id.clone(),
+    );
+    queue
+        .enqueue_replacing(&joining, &[a.as_str(), b.as_str()], 12)
+        .expect("kept");
+    let joining_id = joining.request().request_id.clone();
+    assert_eq!(queue.state_of(&a).expect("a"), State::Withdrawn);
+    assert_eq!(queue.state_of(&b).expect("b"), State::Withdrawn);
+    assert_eq!(queue.state_of(&joining_id).expect("new"), State::Queued);
+    assert_eq!(
+        payload(dir.path(), &a),
+        None,
+        "a withdrawn payload is deleted"
+    );
+    assert!(payload(dir.path(), &joining_id).is_some());
+}
+
+/// A joined edit the send driver took meanwhile refuses it all: nothing is
+/// inserted and nothing withdrawn.
+#[test]
+fn enqueue_replacing_refuses_whole_when_a_joined_edit_was_taken() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (client, first) = queued(dir.path());
+    let second = minted(&client);
+    let mut queue = reopen(dir.path());
+    queue.enqueue(&second, 11).expect("queued");
+    let (a, b) = (
+        first.request().request_id.clone(),
+        second.request().request_id.clone(),
+    );
+    queue
+        .mark(&b, State::Queued, State::Submitting, Some("sent"), 12)
+        .expect("taken");
+    let joining = minted(&client);
+    let error = queue
+        .enqueue_replacing(&joining, &[a.as_str(), b.as_str()], 13)
+        .expect_err("refused");
+    assert!(
+        matches!(&error, QueueError::Moved { request_id, actual: State::Submitting, .. } if *request_id == b),
+        "{error:?}"
+    );
+    assert_eq!(
+        queue.state_of(&a).expect("a"),
+        State::Queued,
+        "not withdrawn"
+    );
+    assert_eq!(queue.state_of(&b).expect("b"), State::Submitting);
+    assert!(matches!(
+        queue.state_of(&joining.request().request_id),
+        Err(QueueError::Unknown(_))
+    ));
+}
+
+/// A replaced entry awaiting its approval (an agent's) is never withdrawn
+/// here: it refuses it all, nothing inserted, nothing withdrawn.
+#[test]
+fn enqueue_replacing_never_withdraws_an_entry_awaiting_approval() {
+    let dir = tempfile::tempdir().expect("dir");
+    let client = agent_client(dir.path());
+    let mut queue = agent_queue(dir.path());
+    let waiting = agent_minted(&client, APPROVAL);
+    queue
+        .enqueue_for_approval(&waiting, APPROVAL, "row-1", 1)
+        .expect("bound");
+    let waiting_id = waiting.request().request_id.clone();
+    let person = GraphClient::new(source(dir.path(), "agent-1", "inst-1"));
+    let joining = minted(&person);
+    let error = queue
+        .enqueue_replacing(&joining, &[waiting_id.as_str()], 2)
+        .expect_err("refused");
+    assert!(
+        matches!(
+            &error,
+            QueueError::Moved {
+                actual: State::AwaitingApproval,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(state_of(dir.path(), &waiting_id), "awaiting_approval");
+    assert!(matches!(
+        queue.state_of(&joining.request().request_id),
+        Err(QueueError::Unknown(_))
+    ));
+}
