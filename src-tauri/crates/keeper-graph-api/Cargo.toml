@@ -14,6 +14,8 @@ workspace = true
 # features and the worker's digest never move. keeper-hq does not take it.
 [dependencies]
 keeper-graph-protocol = { path = "../keeper-graph-protocol" }
+# The one keeper:// grammar: `node_link` is its builder (KD/AD-8).
+keeper-link-api = { path = "../keeper-link-api" }
 keeper-runtime-api = { path = "../keeper-runtime-api" }
 schemars = { workspace = true }
 serde = { workspace = true }

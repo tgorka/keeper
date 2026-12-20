@@ -170,6 +170,11 @@ pub mod reason {
 /// `app.domains`: the one operation whose answer lists domains.
 const APP_DOMAINS: &str = "app.domains";
 
+/// `link.resolve`: the one operation whose answer names domains it was not
+/// asked with as a `{server, domain}` pair (`Scope::App`), so its reach is
+/// applied to the answer (KD/AD-8).
+const LINK_RESOLVE: &str = keeper_link_api::RESOLVE;
+
 /// Parse the settings strings into a policy (step 1): the one parser the
 /// shell and the test composition share. A value that does not parse is the
 /// closed default — nothing listed, writes refused, no surface drawn, the
@@ -1062,6 +1067,9 @@ impl WireDispatcher {
         if spec.id == APP_DOMAINS {
             return answer.map(|_| self.domains_answer(policy));
         }
+        if spec.id == LINK_RESOLVE {
+            return self.link_answer(policy, answer);
+        }
         if !made.proposal {
             return answer;
         }
@@ -1102,6 +1110,32 @@ impl WireDispatcher {
             })
             .collect();
         serde_json::to_value(DomainsVm { domains }).unwrap_or(Value::Null)
+    }
+
+    /// `link.resolve` for a wire caller (KD/AD-8, E01-REQ-12): the target's
+    /// and its focus's domain must name a pair of the visible set, whose
+    /// server the answer carries; anything else, and a domain the handler
+    /// did not find, is `NOT_FOUND`, the bytes of an unknown id.
+    fn link_answer(&self, policy: &WirePolicy, answer: Reply) -> Reply {
+        let value = match answer {
+            Ok(value) => value,
+            Err(error) if error.code == ErrorCode::NotFound => {
+                return Err(not_found(reason::UNKNOWN_DOMAIN));
+            }
+            Err(error) => return Err(error),
+        };
+        let mut target: keeper_link_api::LinkTargetVm = serde_json::from_value(value)
+            .map_err(|_| OpError::new(ErrorCode::Internal, "output", "not a link target"))?;
+        let visible = self.visible_set(policy);
+        crate::link::bind(&mut target, &|domain| {
+            visible
+                .iter()
+                .find(|d| d.domain == domain)
+                .map(|d| d.server.clone())
+        })
+        .map_err(|_| not_found(reason::UNKNOWN_DOMAIN))?;
+        serde_json::to_value(target)
+            .map_err(|_| OpError::new(ErrorCode::Internal, "output", "not a link target"))
     }
 
     /// Step 6: the domain an operation names, after its reach is checked

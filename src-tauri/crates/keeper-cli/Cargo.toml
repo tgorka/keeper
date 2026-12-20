@@ -77,6 +77,8 @@ nix = { version = "=0.31.3", default-features = false, features = ["resource", "
 rusqlite = { workspace = true }
 sha2 = { workspace = true }
 keeper-testkit = { path = "../keeper-testkit" }
+# The keeper:// grammar's builders and the `link` module's id (KD/AD-8).
+keeper-link-api = { path = "../keeper-link-api" }
 tempfile = { workspace = true }
 # `mcp`'s tests (story 123.6): the official SDK's client over the child
 # process's own pipes (tapped, so every line is recorded), a JSON Schema
