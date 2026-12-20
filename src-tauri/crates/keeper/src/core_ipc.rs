@@ -29,7 +29,7 @@
 //!   every listed operation with its schemas.
 //!
 //! The person's authority (`Caller::Local`: `write`, `decide`, `secret`)
-//! reaches the Core API only from keeper's app window ([`CORE_WINDOWS`]):
+//! reaches the Core API only from keeper's app window ([`is_core_window`]):
 //! `core_call`, `core_watch` and `core_describe` from any other webview
 //! (print, voice, quick capture) answer `REFUSED` `core_window_refused`
 //! before anything is dispatched. A destroyed webview's watches end with
@@ -250,15 +250,19 @@ async fn ready(operation: &str) -> Result<LocalDispatcher, CoreError> {
     live()
 }
 
-/// The windows whose page is keeper's app, the one `CoreClient` runs in:
-/// the person's authority (`Caller::Local`: `decide`, `secret`, `write`)
-/// reaches the Core API from these and from no other window (print,
-/// voice, quick capture). A detached view window joins by its label here.
-const CORE_WINDOWS: [&str; 1] = ["main"];
+/// Whether webview `label`'s page is keeper's app, the one `CoreClient`
+/// runs in: the person's authority (`Caller::Local`: `decide`, `secret`,
+/// `write`) reaches the Core API from it and from no other window (print,
+/// voice, quick capture). Today that is `main`; a detached view window
+/// joins here by its label's own predicate, as
+/// `keeper_core::capture::is_capture_label` names capture windows.
+pub(crate) fn is_core_window(label: &str) -> bool {
+    label == "main"
+}
 
-/// Whether webview `label` may reach the Core API.
+/// Whether webview `label` may reach the Core API ([`is_core_window`]).
 pub(crate) fn admit(label: &str) -> Result<(), CoreError> {
-    if CORE_WINDOWS.contains(&label) {
+    if is_core_window(label) {
         Ok(())
     } else {
         Err(CoreError::from(&OpError::new(
@@ -357,6 +361,12 @@ pub fn core_cancel(webview: tauri::Webview, watch: u64) {
 #[tauri::command]
 pub async fn core_describe(webview: tauri::Webview) -> Result<CoreDescriptionVm, CoreError> {
     admit(webview.label())?;
+    // The domains' operations join the live list at the first binding: a
+    // description asked for at the start waits for it, as a call does.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Ok(core) = crate::shell_registry::core() {
+        let _ = core.bound(BIND_WAIT).await;
+    }
     describe(&live()?).await
 }
 

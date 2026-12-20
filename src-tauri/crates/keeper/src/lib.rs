@@ -622,6 +622,10 @@ pub fn run() {
             if let Ok(data_dir) = app.state::<ipc::AppState>().platform.data_dir() {
                 module_ports::set_app(app.handle().clone());
                 wire::start(data_dir);
+            } else {
+                // No data directory: no socket, no store and no binding, and
+                // a Core API call waiting for them answers at once.
+                wire::serves_nothing(None);
             }
 
             // Forward every incoming `keeper://` deep link: `keeper://voice/talk`

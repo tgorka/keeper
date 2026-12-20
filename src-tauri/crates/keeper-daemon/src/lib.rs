@@ -34,7 +34,9 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use keeper_app_api::DomainVm;
 use keeper_runtime::{AppInfo, ClosedHost, LocalDispatcher, Runtime, StartError, WireDispatcher};
-use keeper_runtime_api::{Listener, Module};
+use keeper_runtime_api::{
+    DomainRef, Facts, Listener, Module, OpError, OpenProposals, ProposalMade, WireHost, WirePolicy,
+};
 use sha2::{Digest as _, Sha256};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -117,28 +119,85 @@ fn bound(domains: Domains) -> Vec<Arc<dyn Module>> {
 }
 
 /// The live runtime, its local dispatcher, and the dispatcher the socket
-/// serves over it (its idempotency and rate tables shared by every clone).
+/// serves over it.
 struct Live {
     runtime: Runtime,
     local: LocalDispatcher,
     wire: WireDispatcher,
 }
 
-impl Live {
-    /// `runtime` with no domain host: the start's, which the socket never
-    /// serves (a switch-on binds first).
-    fn unbound(runtime: Runtime, local: LocalDispatcher) -> Self {
-        let wire = runtime.wire_dispatcher(Arc::new(ClosedHost(Listener::App)));
+/// The wire's host for the life of a [`Core`]: it answers from the host of
+/// the binding that is live now, so a stream the socket opened under an
+/// earlier binding is checked against this one's reach (step 10) and ends
+/// once its domain is no longer held. Before any binding it holds nothing.
+pub struct LiveHost {
+    current: RwLock<Arc<dyn WireHost>>,
+}
+
+impl LiveHost {
+    fn closed() -> Self {
         Self {
-            runtime,
-            local,
-            wire,
+            current: RwLock::new(Arc::new(ClosedHost(Listener::App))),
         }
+    }
+
+    fn now(&self) -> Arc<dyn WireHost> {
+        Arc::clone(&self.current.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Make `host` the one every call and stream asks from now on.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn replace(&self, host: Arc<dyn WireHost>) {
+        *self.current.write().unwrap_or_else(PoisonError::into_inner) = host;
     }
 }
 
-/// The one live runtime of a data directory: what the shell's commands
-/// ([`Core::local`]) and the socket's dispatcher reach.
+/// A domain's facts, read from the live host at each question (the host's
+/// own facts borrow it).
+struct LiveFacts {
+    host: Arc<dyn WireHost>,
+    domain: DomainRef,
+}
+
+impl Facts for LiveFacts {
+    fn node_kind(&self, id: &str) -> Option<String> {
+        self.host.facts(&self.domain).node_kind(id)
+    }
+    fn edge(&self, id: &str) -> Option<keeper_runtime_api::EdgeFacts> {
+        self.host.facts(&self.domain).edge(id)
+    }
+}
+
+impl WireHost for LiveHost {
+    fn policy(&self) -> WirePolicy {
+        self.now().policy()
+    }
+    fn held(&self) -> Vec<DomainRef> {
+        self.now().held()
+    }
+    fn eligible(&self, domain: &DomainRef) -> Result<(), String> {
+        self.now().eligible(domain)
+    }
+    fn facts(&self, domain: &DomainRef) -> Box<dyn Facts + Send + '_> {
+        Box::new(LiveFacts {
+            host: self.now(),
+            domain: domain.clone(),
+        })
+    }
+    fn actor(&self, domain: &DomainRef) -> Option<String> {
+        self.now().actor(domain)
+    }
+    fn now_ms(&self) -> u64 {
+        self.now().now_ms()
+    }
+    fn open_proposals(&self, now_ms: u64) -> OpenProposals {
+        self.now().open_proposals(now_ms)
+    }
+    fn proposed(&self, made: &ProposalMade<'_>) -> Result<(), OpError> {
+        self.now().proposed(made)
+    }
+}
+
 pub struct Core {
     build: String,
     reserved_actions: Vec<String>,
@@ -146,6 +205,8 @@ pub struct Core {
     a2ui: Option<A2uiSlot>,
     live: RwLock<Live>,
     compositions: AtomicU64,
+    /// The wire's host, the same for every binding ([`LiveHost`]).
+    host: Arc<LiveHost>,
     /// What the live runtime is bound to (`None`: the start's, unbound).
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     bound_to: std::sync::Mutex<Option<desktop::DomainsKey>>,
@@ -154,6 +215,13 @@ pub struct Core {
     /// operation waits for at the start (`Core::bound`).
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     settled: tokio::sync::watch::Sender<bool>,
+    /// One binding composes at a time (on a blocking thread).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    binding: std::sync::Mutex<()>,
+    /// Wakes `Core::follow_domains` (the shell's agents server finished its
+    /// start).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    nudged: tokio::sync::Notify,
 }
 
 impl Core {
@@ -170,17 +238,27 @@ impl Core {
             ),
             modules(None, a2ui_module(&start)),
         )?;
+        let host = Arc::new(LiveHost::closed());
         Ok(Self {
             build: start.build,
             reserved_actions: start.reserved_actions,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             a2ui: start.a2ui,
-            live: RwLock::new(Live::unbound(runtime, local)),
+            live: RwLock::new(Live {
+                wire: runtime.wire_dispatcher(Arc::clone(&host) as Arc<dyn WireHost>),
+                runtime,
+                local,
+            }),
+            host,
             compositions: AtomicU64::new(1),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             bound_to: std::sync::Mutex::new(None),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             settled: tokio::sync::watch::channel(false).0,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            binding: std::sync::Mutex::new(()),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            nudged: tokio::sync::Notify::new(),
         })
     }
 
@@ -226,14 +304,22 @@ impl Core {
         self.read(|live| live.wire.clone())
     }
 
-    /// Make `runtime` the live one, for the shell and the socket alike.
+    /// Make `runtime` the live one, for the shell and the socket alike, and
+    /// `host` the wire's: the socket's dispatcher keeps its idempotency
+    /// table and limits (`WireDispatcher::with_runtime`) and its host
+    /// ([`LiveHost`]), so a replayed `call_id` answers from the table and a
+    /// stream opened before is checked against `host`.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn replace(&self, runtime: Runtime, local: LocalDispatcher, wire: WireDispatcher) {
-        *self.live.write().unwrap_or_else(PoisonError::into_inner) = Live {
+    fn replace(&self, runtime: Runtime, local: LocalDispatcher, host: Arc<dyn WireHost>) {
+        self.host.replace(host);
+        let mut live = self.live.write().unwrap_or_else(PoisonError::into_inner);
+        let wire = live.wire.with_runtime(runtime.clone());
+        *live = Live {
             runtime,
             local,
             wire,
         };
+        drop(live);
         self.compositions.fetch_add(1, Ordering::Relaxed);
     }
 }
