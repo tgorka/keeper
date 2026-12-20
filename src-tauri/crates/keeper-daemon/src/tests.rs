@@ -919,6 +919,104 @@ mod desktop_tests {
         assert!(Arc::ptr_eq(before.host(), after.host()), "one live host");
     }
 
+    /// A shell holding the notes vaults it names, whose `Hq` arrives later.
+    struct Holding(Mutex<Option<Arc<Hq>>>, Vec<String>);
+
+    impl Shell for Holding {
+        fn hq(&self) -> Option<Arc<Hq>> {
+            self.0.lock().expect("hq").clone()
+        }
+        fn open_files(&self, _: &Hq, domain: &str) -> Result<Files, String> {
+            Err(format!("{domain} is not held here"))
+        }
+        fn vaults(&self) -> Arc<dyn NotesVaults> {
+            Arc::new(HeldVaults(self.1.clone()))
+        }
+    }
+
+    /// Review (Neon, 01712b30) HIGH: the socket's host answers every
+    /// question of the live binding's, its defaulted `vaults` included: a
+    /// ticked vault this device holds is reached over the socket after a
+    /// binding (the vault's own answer, not `unknown_domain`), through the
+    /// streams' dispatcher and a call's alike; an unticked one is not.
+    #[tokio::test]
+    async fn a_ticked_vault_is_reached_over_the_socket_after_a_binding() {
+        let slot = slot!();
+        let dir = tempfile::tempdir().expect("dir");
+        keeper_core::registry::set_setting(dir.path(), "wire.vaults", r#"["v1"]"#).expect("tick");
+        let core = start(slot);
+        let shell: Arc<dyn Shell> = Arc::new(Holding(
+            Mutex::new(None),
+            vec!["v1".to_owned(), "v2".to_owned()],
+        ));
+        assert!(core.bind_if_changed(dir.path(), &shell).expect("binds"));
+        assert_eq!(core.wire().host().vaults(), ["v1"]);
+        // The handler is reached only past the dispatcher's reach step (the
+        // fake vault then answers its own `NOT_FOUND`): count the reaches.
+        let runtime = core.runtime();
+        for (n, wire) in [core.wire(), core.call_dispatcher()]
+            .into_iter()
+            .enumerate()
+        {
+            let before = runtime.wire_handler_calls();
+            let _ = wire
+                .call(
+                    Door::Cli,
+                    &format!("r{n}"),
+                    "notes.list",
+                    json!({"vault": "v1"}),
+                )
+                .await;
+            assert_eq!(
+                runtime.wire_handler_calls(),
+                before + 1,
+                "v1 reaches the handler"
+            );
+            let unticked = wire
+                .call(
+                    Door::Cli,
+                    &format!("u{n}"),
+                    "notes.list",
+                    json!({"vault": "v2"}),
+                )
+                .await
+                .expect_err("not ticked");
+            assert_eq!(unticked.code, ErrorCode::NotFound);
+            assert_eq!(unticked.reason, "unknown_domain");
+            assert_eq!(runtime.wire_handler_calls(), before + 1, "v2 never does");
+        }
+    }
+
+    /// Review (Neon, 01712b30) MED: a call reads one binding's runtime and
+    /// host together. A call dispatcher taken before a binding keeps the
+    /// host of its own binding; one taken after, and the streams'
+    /// dispatcher, ask the new binding's.
+    #[tokio::test]
+    async fn a_call_runs_on_one_binding() {
+        let slot = slot!();
+        let dir = tempfile::tempdir().expect("dir");
+        keeper_core::registry::set_setting(dir.path(), "wire.vaults", r#"["v1"]"#).expect("tick");
+        let core = start(slot);
+        let none: Arc<dyn Shell> = Arc::new(Holding(Mutex::new(None), Vec::new()));
+        assert!(core.bind_if_changed(dir.path(), &none).expect("binds"));
+        let before = core.call_dispatcher();
+        let holding = Arc::new(Holding(
+            Mutex::new(Some(hq(dir.path()))),
+            vec!["v1".to_owned()],
+        ));
+        let shell: Arc<dyn Shell> = Arc::clone(&holding) as Arc<dyn Shell>;
+        assert!(core
+            .bind_if_changed(dir.path(), &shell)
+            .expect("binds again"));
+        assert!(
+            before.host().vaults().is_empty(),
+            "the first binding's host"
+        );
+        assert_eq!(core.call_dispatcher().host().vaults(), ["v1"]);
+        assert_eq!(core.wire().host().vaults(), ["v1"]);
+        assert_eq!(module_ids(&core.local()).await, BOUND);
+    }
+
     /// A process that will bind nothing (it does not hold the data
     /// directory) settles the wait at once.
     #[tokio::test]

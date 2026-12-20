@@ -461,6 +461,20 @@ impl WireDispatcher {
         }
     }
 
+    /// The same dispatcher asking `host`: the runtime, the idempotency table
+    /// and the limits are this one's, shared. A composition root hands one
+    /// call the host of the binding it dispatches on, so every step of that
+    /// call reads one binding.
+    #[must_use]
+    pub fn with_host(&self, host: Arc<dyn WireHost>) -> Self {
+        Self {
+            runtime: self.runtime.clone(),
+            host,
+            table: Arc::clone(&self.table),
+            limits: Arc::clone(&self.limits),
+        }
+    }
+
     /// The running binary's version and catalogue digest.
     #[must_use]
     pub fn info(&self) -> &AppInfo {

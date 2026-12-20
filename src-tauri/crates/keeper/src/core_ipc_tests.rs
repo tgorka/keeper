@@ -333,6 +333,54 @@ fn a_page_replaced_while_waiting_is_not_current() {
     assert!(!watches.is_current("print-1", "doc-new"), "another webview");
 }
 
+/// Review (Neon, 01712b30) MED: an operation that reads a binding waits for
+/// the first one even when the start's list already holds it (`app.domains`
+/// answers an empty list there); the A2UI store's operations and the
+/// binary's own facts never wait; once the wait settles nothing does.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn an_operation_reading_a_binding_waits_for_the_first_one() {
+    let core = Arc::new(
+        keeper_daemon::Core::start(keeper_daemon::Start {
+            build: "test".to_owned(),
+            reserved_actions: Vec::new(),
+            a2ui: None,
+        })
+        .expect("the start's list"),
+    );
+    assert!(
+        super::spec(&core.local(), "app.domains").is_some(),
+        "present at the start"
+    );
+    let waiting = tokio::spawn({
+        let core = Arc::clone(&core);
+        async move {
+            super::wait_for_binding(&core, "app.domains", Duration::from_secs(10)).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished(), "app.domains waits for the binding");
+    for free in ["a2ui.state_get", "a2ui.state_watch", "app.version"] {
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            super::wait_for_binding(&core, free, Duration::from_secs(10)),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{free} does not wait"));
+    }
+    core.no_binding();
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the settled wait ends")
+        .expect("no panic");
+    tokio::time::timeout(
+        Duration::from_millis(100),
+        super::wait_for_binding(&core, "graph.river", Duration::from_secs(10)),
+    )
+    .await
+    .expect("after the wait settled, nothing waits");
+}
+
 /// Review (Neon, c2199e03) MED 3: a watch with no page named is refused.
 #[test]
 fn a_watch_names_its_page() {

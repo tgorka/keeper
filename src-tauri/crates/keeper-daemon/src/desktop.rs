@@ -569,7 +569,8 @@ impl Core {
         self.nudged.notify_one();
     }
 
-    /// directory): [`Core::bound`] stops waiting.
+    /// No binding will be made in this process (it does not hold the data
+    /// directory, or has none): [`Core::bound`] stops waiting.
     pub fn no_binding(&self) {
         self.settle();
     }
@@ -620,20 +621,23 @@ impl Core {
 
 /// What `wire.sock` dispatches through: the core's live runtime at each
 /// frame, so a binding made while the socket serves is what it serves next
-/// (one runtime, KD/AD-1).
+/// (one runtime, KD/AD-1). A call runs on one binding's runtime and host,
+/// read together ([`Core::call_dispatcher`]); a stream asks the live
+/// binding's host at each recheck ([`Core::wire`]), so it ends once its
+/// domain is no longer held.
 pub struct LiveDispatch(pub Arc<Core>);
 
 impl Dispatch for LiveDispatch {
     fn app_version(&self) -> String {
-        Dispatch::app_version(&self.0.wire())
+        Dispatch::app_version(&self.0.call_dispatcher())
     }
 
     fn catalogue_digest(&self) -> String {
-        Dispatch::catalogue_digest(&self.0.wire())
+        Dispatch::catalogue_digest(&self.0.call_dispatcher())
     }
 
     fn kind(&self, door: Door, operation: &str) -> Option<Kind> {
-        Dispatch::kind(&self.0.wire(), door, operation)
+        Dispatch::kind(&self.0.call_dispatcher(), door, operation)
     }
 
     fn call(
@@ -643,7 +647,7 @@ impl Dispatch for LiveDispatch {
         operation: &str,
         input: serde_json::Value,
     ) -> BoxFuture<'static, Reply> {
-        let wire: WireDispatcher = self.0.wire();
+        let wire: WireDispatcher = self.0.call_dispatcher();
         Dispatch::call(&wire, door, call_id, operation, input)
     }
 
@@ -652,7 +656,7 @@ impl Dispatch for LiveDispatch {
     }
 
     fn describe(&self, door: Door, detail: Detail) -> Vec<OperationEntry> {
-        Dispatch::describe(&self.0.wire(), door, detail)
+        Dispatch::describe(&self.0.call_dispatcher(), door, detail)
     }
 }
 

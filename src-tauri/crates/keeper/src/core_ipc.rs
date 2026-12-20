@@ -225,11 +225,44 @@ const OPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const BIND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Whether `operation` answers the same before and after keeper binds to
+/// this device's domains: the A2UI store's operations (their own wait is
+/// the store's opening) and the binary's own facts. Every other operation
+/// reads a binding — a domain's or a vault's (`Scope::Domain`,
+/// `Scope::Vault`), the held domains (`app.domains`, `files.drives`,
+/// `notes.vaults`), or the list itself (`app.modules`, and an id the start's
+/// list lacks) — so it waits for the first one.
+pub(crate) fn binding_free(operation: &str) -> bool {
+    let module = operation
+        .split_once('.')
+        .map_or(operation, |(module, _)| module);
+    module == "a2ui" || BINDING_FREE.contains(&operation)
+}
+
+/// The `app` operations no binding changes.
+const BINDING_FREE: [&str; 3] = ["app.version", "app.health", "app.capabilities"];
+
+/// Wait, bounded by `wait`, for `core`'s first binding to this device's
+/// domains when `operation` reads one ([`binding_free`]); at once
+/// otherwise, and at once after the first binding settled.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) async fn wait_for_binding(
+    core: &keeper_daemon::Core,
+    operation: &str,
+    wait: std::time::Duration,
+) {
+    if !binding_free(operation) {
+        let _ = core.bound(wait).await;
+    }
+}
+
 /// The live dispatcher for `operation`, once what it needs is open: an
 /// `a2ui.*` operation in a process that opens the A2UI store waits for the
 /// opening to settle first (the module answers for itself after it), and
-/// an operation the live list does not hold yet (a domain's, called before
-/// the first binding) waits for that binding.
+/// any operation that reads a binding waits for the first one
+/// ([`wait_for_binding`]): a present operation dispatched against the
+/// start's list, or a binding made before the agents server's start, would
+/// answer an empty domain list.
 async fn ready(operation: &str) -> Result<LocalDispatcher, CoreError> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -239,10 +272,8 @@ async fn ready(operation: &str) -> Result<LocalDispatcher, CoreError> {
         if module == A2UI_MODULE && crate::a2ui_store::will_open() {
             let _ = crate::a2ui_store::opened(OPEN_WAIT).await;
         }
-        if spec(&live()?, operation).is_none() {
-            if let Ok(core) = crate::shell_registry::core() {
-                let _ = core.bound(BIND_WAIT).await;
-            }
+        if let Ok(core) = crate::shell_registry::core() {
+            wait_for_binding(&core, operation, BIND_WAIT).await;
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]

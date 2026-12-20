@@ -118,12 +118,14 @@ fn bound(domains: Domains) -> Vec<Arc<dyn Module>> {
     match domains {}
 }
 
-/// The live runtime, its local dispatcher, and the dispatcher the socket
-/// serves over it.
+/// The live runtime, its local dispatcher, the dispatcher the socket
+/// serves over it (asking [`LiveHost`]), and the host of the binding it was
+/// made with, which one call snapshots ([`Core::call_dispatcher`]).
 struct Live {
     runtime: Runtime,
     local: LocalDispatcher,
     wire: WireDispatcher,
+    host: Arc<dyn WireHost>,
 }
 
 /// The wire's host for the life of a [`Core`]: it answers from the host of
@@ -196,6 +198,11 @@ impl WireHost for LiveHost {
     fn proposed(&self, made: &ProposalMade<'_>) -> Result<(), OpError> {
         self.now().proposed(made)
     }
+    // Every method of the trait, its defaulted ones included: a default here
+    // would answer for the live binding's host (Review (Neon, 01712b30)).
+    fn vaults(&self) -> Vec<String> {
+        self.now().vaults()
+    }
 }
 
 pub struct Core {
@@ -248,6 +255,7 @@ impl Core {
                 wire: runtime.wire_dispatcher(Arc::clone(&host) as Arc<dyn WireHost>),
                 runtime,
                 local,
+                host: Arc::new(ClosedHost(Listener::App)),
             }),
             host,
             compositions: AtomicU64::new(1),
@@ -298,10 +306,22 @@ impl Core {
         f(&self.live.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// The dispatcher the socket serves over the live runtime.
+    /// The dispatcher the socket serves over the live runtime, asking the
+    /// live binding's host at each question ([`LiveHost`]): what a stream
+    /// is followed with, so its reach is checked against the binding live
+    /// now.
     #[must_use]
     pub fn wire(&self) -> WireDispatcher {
         self.read(|live| live.wire.clone())
+    }
+
+    /// The dispatcher one call runs on: the live runtime with the host of
+    /// the binding that made it, read together, so every step of the call
+    /// (reach, gates, the handler) sees one binding even when another one
+    /// becomes live meanwhile. The tables are the socket's.
+    #[must_use]
+    pub fn call_dispatcher(&self) -> WireDispatcher {
+        self.read(|live| live.wire.with_host(Arc::clone(&live.host)))
     }
 
     /// Make `runtime` the live one, for the shell and the socket alike, and
@@ -309,15 +329,20 @@ impl Core {
     /// table and limits (`WireDispatcher::with_runtime`) and its host
     /// ([`LiveHost`]), so a replayed `call_id` answers from the table and a
     /// stream opened before is checked against `host`.
+    ///
+    /// The host and the runtime change under one write guard, so a call
+    /// that snapshots them ([`Core::call_dispatcher`]) sees both of one
+    /// binding.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn replace(&self, runtime: Runtime, local: LocalDispatcher, host: Arc<dyn WireHost>) {
-        self.host.replace(host);
         let mut live = self.live.write().unwrap_or_else(PoisonError::into_inner);
+        self.host.replace(Arc::clone(&host));
         let wire = live.wire.with_runtime(runtime.clone());
         *live = Live {
             runtime,
             local,
             wire,
+            host,
         };
         drop(live);
         self.compositions.fetch_add(1, Ordering::Relaxed);
