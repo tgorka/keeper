@@ -14,6 +14,8 @@ workspace = true
 # enables keeper-runtime-api's `runtime` feature (MA-G9, MA-G14).
 [dependencies]
 keeper-app-api = { path = "../keeper-app-api" }
+# The `link` module beside `app` (KD/AD-8): its contract and grammar.
+keeper-link-api = { path = "../keeper-link-api" }
 keeper-runtime-api = { path = "../keeper-runtime-api", features = ["runtime"] }
 # A wire stream under the dispatcher's step 10 (story 123.8).
 futures-core = { workspace = true }

@@ -214,6 +214,10 @@ mod a2ui_store;
 // `core_watch`, `core_cancel` and `core_describe` over the live runtime's
 // local dispatcher, on every target.
 mod core_ipc;
+// A `keeper://` resource or view link the OS hands keeper (KD/AD-8, story
+// D1.3): resolved through `link.resolve` as the person, then only navigated
+// to; on every target, as the deep link is.
+mod link_ipc;
 // The ports keeper-core's adapter reads through (story 123.8): beside the
 // socket that serves it.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -466,6 +470,10 @@ pub fn run_with(mode: Mode) {
     if let Err(error) = shell_registry::start() {
         panic!("keeper's modules failed their start check: {error}");
     }
+    // A `keeper://` link that launched keeper is a launch argument on Linux:
+    // its raw string, before `url::Url` normalises it (story D1.3).
+    #[cfg(target_os = "linux")]
+    link_ipc::keep_raw(std::env::args_os().filter_map(|arg| arg.into_string().ok()));
     let builder = tauri::Builder::default();
     // One keeper per Linux session (Lane L). Linux has no Dock, and takes the
     // data directory's lock only in `setup` (`wire::start`'s task, E02.2), so
@@ -487,7 +495,14 @@ pub fn run_with(mode: Mode) {
     #[cfg(target_os = "linux")]
     let builder = match zbus::Address::session() {
         _ if shell_mode::is_shell() => builder,
-        Ok(_) => builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        Ok(_) => builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            // The raw link string first (`url::Url` normalises it), then
+            // the deep-link plugin, which routes the parsed URL (story D1.3).
+            link_ipc::keep_raw(argv.iter().cloned());
+            if let Some(deep_link) = app.try_state::<tauri_plugin_deep_link::DeepLink<tauri::Wry>>()
+            {
+                deep_link.handle_cli_arguments(argv.iter());
+            }
             tray::show_main_window(app);
         })),
         Err(error) => {
@@ -1124,6 +1139,9 @@ pub fn run_with(mode: Mode) {
                 core_ipc::core_watch,
                 core_ipc::core_cancel,
                 core_ipc::core_describe,
+                // On every target (KD/AD-8): the webview listens for opened
+                // `keeper://` links; answers one that arrived before it did.
+                link_ipc::link_listen,
                 // Registered on every platform, unlike the rest of the sync
                 // surface: the report is what tells a desktop user their `git`
                 // is unusable, and a phone gets `unsupported` rather than an
