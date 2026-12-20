@@ -9,7 +9,8 @@
 //! answered, the shell sends, within the attach bound,
 //! `{"type":"attach","wire":"keeper.wire.v1","modules":[…],"domains":[{"server",
 //! "domain","actor","eligible":null|"<reason>"}],"vaults":[…],"server_url":<string|null>}`
-//! and may later send `{"type":"domains",…}` to replace that report and
+//! and may later send `{"type":"domains",…}` (`domains`, `vaults` and
+//! `modules`, each optional) to replace that report and
 //! `{"type":"server_url","value":<string|null>}` when `agents.server_url`
 //! changes (KD/AD-18: `keeperd` keeps a mirror). `keeperd` sends
 //! `{"type":"call"|"watch","call_id","operation","input","caller":"wire",
@@ -384,6 +385,15 @@ impl ShellLink {
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                 {
                     attached.report.vaults = vaults;
+                }
+                // The modules the window hosts can change after its attach
+                // (a binding made once it paired adds `sessions`, `agents`,
+                // `hq`): a report that names them replaces the list.
+                if let Some(modules) = frame
+                    .get("modules")
+                    .and_then(|m| serde_json::from_value(m.clone()).ok())
+                {
+                    attached.report.modules = modules;
                 }
             }
             Some("reply") => {

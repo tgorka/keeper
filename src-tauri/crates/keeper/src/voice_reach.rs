@@ -94,16 +94,6 @@ pub fn open_voice_link<'a>(urls: impl IntoIterator<Item = &'a str>) -> bool {
     true
 }
 
-/// Install the deep-link handler: voice links are performed here, a
-/// `keeper://setup` link goes to the account's confirmation sheet (Epic 82),
-/// and every other `keeper://` or `dev.tgorka.keeper:` URL goes to `oauth` —
-/// the OIDC callback routing that owned the whole handler before Story 63.5.
-/// One handler, because the plugin keeps one, and a second `on_open_url`
-/// would replace the first.
-///
-/// A link that launched keeper is routed the same way, once, from
-/// `get_current()` — on Linux and Windows it arrives as a launch argument,
-/// never as an event; on Apple platforms it arrives as the event, after this.
 /// The sign-in resolver the deep-link handler was installed with, for a
 /// link that reaches keeper some other way than the deep-link plugin.
 type OauthResolver = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -131,6 +121,16 @@ pub(crate) fn deliver_link(app: &AppHandle, link: &str) {
     }
 }
 
+/// Install the deep-link handler: voice links are performed here, a
+/// `keeper://setup` link goes to the account's confirmation sheet (Epic 82),
+/// and every other `keeper://` or `dev.tgorka.keeper:` URL goes to `oauth` —
+/// the OIDC callback routing that owned the whole handler before Story 63.5.
+/// One handler, because the plugin keeps one, and a second `on_open_url`
+/// would replace the first.
+///
+/// A link that launched keeper is routed the same way, once, from
+/// `get_current()` — on Linux and Windows it arrives as a launch argument,
+/// never as an event; on Apple platforms it arrives as the event, after this.
 pub fn install_deep_link(app: &AppHandle, oauth: impl Fn(&str) -> bool + Send + Sync + 'static) {
     let oauth = std::sync::Arc::new(oauth);
     let _ = RESOLVER.set(oauth.clone() as OauthResolver);

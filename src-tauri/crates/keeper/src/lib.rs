@@ -364,6 +364,11 @@ enum Hosted {
 fn hosting(mode: Mode) -> Hosted {
     use keeper_core::platform::Platform as _;
     let Ok(data_dir) = ipc::DesktopPlatform.data_dir() else {
+        // A window keeperd started never becomes the core's host.
+        if matches!(mode, Mode::Shell(_)) {
+            launch::say(|| tracing::error!("keeper's window cannot name its data directory"));
+            return Hosted::Exit(1);
+        }
         return Hosted::Build;
     };
     match mode {
@@ -380,7 +385,11 @@ fn hosting(mode: Mode) -> Hosted {
         },
         Mode::Launch => match launch::decide(&data_dir) {
             launch::Launch::Embed(host) => {
-                shell_mode::embed(host);
+                // INV-1: never beside a window of keeperd's still closing.
+                if let Err(sentence) = shell_mode::embed(&data_dir, host) {
+                    launch::say(|| tracing::error!("{sentence}"));
+                    return Hosted::Exit(3);
+                }
                 Hosted::Build
             }
             launch::Launch::Exit(code) => Hosted::Exit(code),

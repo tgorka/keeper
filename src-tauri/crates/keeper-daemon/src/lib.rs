@@ -263,6 +263,10 @@ pub struct Core {
     /// start).
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     nudged: tokio::sync::Notify,
+    /// Another host's ticked vaults, for a process with no state slot
+    /// (`Core::set_ticked_vaults`).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    ticked_vaults: Arc<RwLock<Vec<String>>>,
 }
 
 impl Core {
@@ -305,6 +309,8 @@ impl Core {
             binding: std::sync::Mutex::new(()),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             nudged: tokio::sync::Notify::new(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            ticked_vaults: Arc::new(RwLock::new(Vec::new())),
         })
     }
 

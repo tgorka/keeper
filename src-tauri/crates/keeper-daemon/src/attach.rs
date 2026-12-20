@@ -418,11 +418,11 @@ impl ShellChannel {
             .map_err(|e| OpError::new(ErrorCode::Internal, "describe", e.to_string()))
     }
 
-    /// Replace the report's domains and vaults.
+    /// Replace the report's domains, vaults and hosted modules.
     pub fn domains(&self, report: &AttachReport) {
         self.inner
             .send(&json!({"type": "domains", "domains": report.domains,
-                                "vaults": report.vaults}));
+                                "vaults": report.vaults, "modules": report.modules}));
     }
 
     /// `agents.server_url` changed: `keeperd`'s mirror follows.

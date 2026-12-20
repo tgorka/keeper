@@ -148,9 +148,9 @@ pub static EMBEDDED_ONLY: &[Allowance] = &[
     Allowance {
         file: "wire.rs",
         store: "a2ui/a2ui.db",
-        why: "the embedded app's wire tests check the store opens under keeper.lock; in daemon \
-              mode the shell never runs them: keeperd/tests/shell_e2e.rs \
-              `the_shell_attaches_and_opens_no_daemon_store`",
+        why: "`wire::serve` opens the one A2UI store (`a2ui_store::open`) as the embedded \
+              core's host, under keeper.lock; keeper's window attached to keeperd never runs \
+              it: keeperd/tests/shell_e2e.rs `the_shell_attaches_and_opens_no_daemon_store`",
     },
     Allowance {
         file: "a2ui_store.rs",

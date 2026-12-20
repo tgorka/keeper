@@ -82,10 +82,44 @@ pub(crate) fn is_shell() -> bool {
     hosting() == Hosting::Shell
 }
 
+/// How long the embedded app waits for a window of keeperd's that is still
+/// closing to release `shell.lock`.
+const SHELL_LOCK_WAIT: Duration = Duration::from_secs(5);
+
 /// The embedded app's hosting (`embedded` or `embedded_fallback`), set once
-/// before the core starts.
-pub(crate) fn embed(host: HostState) {
+/// before the core starts, holding `shell.lock` for the process's life
+/// (INV-1): a window keeperd started, still closing after keeperd died,
+/// keeps `keeper.db` open until it releases it. Waits up to five seconds for
+/// such a window; `Err` (exit 3) when it still holds it. A second app (its
+/// holder line says so) goes on to the app's own path (the single-instance
+/// plugin or the data lock answers it), and a lock that cannot be asked for
+/// at all leaves the app to its data lock's own answer.
+pub(crate) fn embed(data_dir: &Path, host: HostState) -> Result<(), String> {
     let _ = HOSTING.set(Hosting::Embedded(host));
+    let holder = format!("keeper (the app), pid {}", std::process::id());
+    let until = std::time::Instant::now() + SHELL_LOCK_WAIT;
+    loop {
+        match DataLock::acquire_shell(data_dir, &holder) {
+            Ok(lock) => {
+                let _ = SHELL_LOCK.set(lock);
+                return Ok(());
+            }
+            Err(keeper_wire_api::LockError::Held { holder, .. })
+                if holder.starts_with("keeper (the app)") =>
+            {
+                return Ok(());
+            }
+            Err(error @ keeper_wire_api::LockError::Held { .. }) => {
+                if std::time::Instant::now() >= until {
+                    return Err(format!(
+                        "keeper's window is still closing and holds this data directory: {error}"
+                    ));
+                }
+                std::thread::sleep(keeper_wire_api::lock::RETRY_EVERY);
+            }
+            Err(_) => return Ok(()),
+        }
+    }
 }
 
 /// Why the shell did not start.
@@ -134,8 +168,11 @@ pub(crate) fn service_manager(restart: bool) {
     #[cfg(target_os = "linux")]
     let (program, args): (&str, Vec<String>) = (
         "systemctl",
+        // `--no-block`: queue the job and return, so the launcher's own
+        // five-second wait bounds the start (E02-REQ-19).
         vec![
             "--user".to_owned(),
+            "--no-block".to_owned(),
             if restart { "restart" } else { "start" }.to_owned(),
             "keeperd.service".to_owned(),
         ],
@@ -348,9 +385,11 @@ async fn attach_now(app: &AppHandle, data_dir: &Path) -> Result<Arc<ShellChannel
         Arc::new(ShellChannel::connect(stream, &own_digest(), first.clone(), window).await?);
     let _ = CHANNEL.set(Arc::clone(&channel));
     tracing::info!(target: "keeper::shell", modules = ?first.modules, "keeper's window attached to keeper's background service");
-    // The reach list is keeperd's: its listed domains are followed here, where
-    // the replicas are.
-    let listed = listed(&channel).await;
+    // The reach list and the ticked vaults are keeperd's: its listed domains
+    // are followed here, where the replicas are, and the notes keeperd relays
+    // reach its ticked vaults this window holds.
+    let (listed, ticked) = keeperds_reach(&channel).await;
+    core.set_ticked_vaults(ticked);
     if !listed.is_empty() {
         core.follow_graph(data_dir, &crate::daemon_shell::ports(), &listed);
     }
@@ -358,26 +397,35 @@ async fn attach_now(app: &AppHandle, data_dir: &Path) -> Result<Arc<ShellChannel
     Ok(channel)
 }
 
-/// `keeperd`'s reach list, as `wire.settings` answers it over the pair.
-async fn listed(channel: &ShellChannel) -> Vec<keeper_runtime_api::DomainRef> {
+/// `keeperd`'s reach list and ticked vaults, as `wire.settings` answers them
+/// over the pair (none when it does not answer).
+async fn keeperds_reach(
+    channel: &ShellChannel,
+) -> (Vec<keeper_runtime_api::DomainRef>, Vec<String>) {
     match channel
         .call("wire.settings", serde_json::json!({}))
         .await
         .ok()
         .and_then(|value| serde_json::from_value::<keeper_daemon_api::SettingsAnswer>(value).ok())
     {
-        Some(answer) => answer
-            .domains
-            .into_iter()
-            .map(|pair| keeper_runtime_api::DomainRef::new(pair.server, pair.domain))
-            .collect(),
-        None => Vec::new(),
+        Some(answer) => (
+            answer
+                .domains
+                .into_iter()
+                .map(|pair| keeper_runtime_api::DomainRef::new(pair.server, pair.domain))
+                .collect(),
+            answer.vaults,
+        ),
+        None => (Vec::new(), Vec::new()),
     }
 }
 
-/// While attached: send `keeperd` a new report when the domains, their
-/// eligibility or the vaults change (the live binding follows the agents
-/// server itself), and follow the reach list's graph when the domains do.
+/// While attached, at every tick: follow keeperd's ticked vaults (the notes
+/// reach) and `agents.server_url` (keeperd's mirror, deduplicated; a settings
+/// layer may move it with no command), send `keeperd` a new report when the
+/// domains, their eligibility, the vaults or the hosted modules change (the
+/// live binding follows the agents server itself), and follow the reach
+/// list's graph when the domains do.
 fn follow_report(channel: Arc<ShellChannel>, data_dir: PathBuf, first: AttachReport) {
     tauri::async_runtime::spawn(async move {
         let mut last = first;
@@ -390,16 +438,21 @@ fn follow_report(channel: Arc<ShellChannel>, data_dir: PathBuf, first: AttachRep
             let Ok(core) = crate::shell_registry::core() else {
                 return;
             };
+            mirror_server_url();
+            let (listed, ticked) = keeperds_reach(&channel).await;
+            core.set_ticked_vaults(ticked);
             let now = databases();
             if now != sources {
                 sources = now;
-                let listed = listed(&channel).await;
                 if !listed.is_empty() {
                     core.follow_graph(&data_dir, &crate::daemon_shell::ports(), &listed);
                 }
             }
             let current = report(&data_dir, &core.runtime(), core.live_host().as_ref());
-            if current.domains != last.domains || current.vaults != last.vaults {
+            if current.domains != last.domains
+                || current.vaults != last.vaults
+                || current.modules != last.modules
+            {
                 channel.domains(&current);
                 last = current;
             }

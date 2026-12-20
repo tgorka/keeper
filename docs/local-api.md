@@ -448,13 +448,17 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   send `open_window`, which only focuses keeper's window or starts the installed one — what running `keeper` does
   anyway. It reaches no operation, and the launcher's `hello` names no catalogue digest and no module.
 - **Shell channel.** keeper's window holds the person's authority only through the socket-pair end keeperd handed the
-  process it started (an inherited descriptor, inheritable only in that child): nothing a process can name or read —
-  no path, no pid, no token — yields `Caller::Local`, a frame on `wire.sock` never reaches the window as `local`, and
+  process it started (an inherited descriptor, inheritable only in that child): no door of `wire.sock` yields
+  `Caller::Local`, no path, pid or token on disk does, a frame on `wire.sock` never reaches the window as `local`, and
   the window's children inherit neither the descriptor nor its number. A same-uid process cannot open
   `/proc/<pid>/fd/<n>` of the window (`ENXIO`) or take it with `pidfd_getfd` (`EPERM` under Yama); the window sets
-  `PR_SET_DUMPABLE 0` so that holds where Yama's `ptrace_scope` is `0`. Not defended: code injected into the window
-  process (a library preloaded by whoever starts keeperd, a debugger with the privilege to attach), which acts as
-  the window does.
+  `PR_SET_DUMPABLE 0` so that holds where Yama's `ptrace_scope` is `0`. Not defended:
+  - code injected into the window process (a library preloaded by whoever starts keeperd, a debugger with the
+    privilege to attach), which acts as the window does;
+  - a same-uid process that starts keeper's own binary itself, with one end of a `socketpair()` of its own in
+    `KEEPER_SHELL_FD`: it plays keeperd for that window, and its `"caller":"local"` relays run there as `Local`. It
+    needs arbitrary code running as the person — the same power as the `LD_PRELOAD`/injection case — and no door of
+    the socket reaches it.
 - **Settings and decisions.** The `wire.*` settings and proposal operations are `secret` and `decide`: no door reaches
   them, and a socket caller is never `Caller::Local`.
 

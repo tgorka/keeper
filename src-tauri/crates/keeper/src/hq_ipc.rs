@@ -381,7 +381,9 @@ pub async fn hq_pair_redeem(code: String) -> Result<HqStatusVm, IpcError> {
 /// Pair with the server of the link a scanned QR opened.
 #[tauri::command]
 pub async fn hq_pair_offer_accept() -> Result<HqStatusVm, IpcError> {
-    hq()?.accept_offer().await.map_err(error)
+    let status = hq()?.accept_offer().await.map_err(error)?;
+    mirror_server_url();
+    Ok(status)
 }
 
 /// Forget the link a scanned QR opened.

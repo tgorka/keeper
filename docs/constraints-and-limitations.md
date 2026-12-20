@@ -589,8 +589,10 @@ decision.
   and on Linux `PR_SET_DUMPABLE 0` (rustix). Precondition: it is the first statement of `main`
   (`crates/keeper/src/main.rs`), before any thread exists — `remove_var` is not thread-safe — and
   before the process opens a descriptor of its own, so the number names nothing else in the
-  process. Linux and macOS compile and test it; only Linux has a `keeperd` that starts a window
-  with one.
+  process. A debug build's seam, `KEEPER_TEST_DUMPABLE=1` (`#[cfg(debug_assertions)]`, as
+  `KEEPER_TEST_LOCK_UNSUPPORTED`), skips `PR_SET_DUMPABLE 0` so the end-to-end test can read the
+  window's descriptor table; a release build has no such seam. Linux and macOS compile and test
+  it; only Linux has a `keeperd` that starts a window with one.
 - iOS backup exclusion (`NSURL.setResourceValue(NSURLIsExcludedFromBackupKey)`) via
   objc2-foundation, behind `Platform::exclude_from_backup` — the single function-level
   `#[allow(unsafe_code)]` in `IosPlatform::exclude_from_backup`,

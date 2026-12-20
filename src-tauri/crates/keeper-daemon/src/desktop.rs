@@ -22,7 +22,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use keeper_core::hq::Hq;
@@ -140,13 +140,26 @@ pub(crate) fn policy(state: Option<StateSlot>) -> WirePolicy {
 }
 
 /// The vaults a wire caller reaches now: the ticked ones (`wire.vaults`)
-/// `vaults` holds, in the tick's order.
+/// `vaults` holds, in the tick's order. The ticks are `wire/state.db`'s when
+/// this process hosts the core (none while the slot is empty), or, in keeper's
+/// window attached to `keeperd` (no slot), `keeperd`'s as the window last
+/// read them over its pair (`relayed`, [`Core::set_ticked_vaults`]).
 #[must_use]
-pub(crate) fn reached_vaults(state: Option<StateSlot>, vaults: &dyn NotesVaults) -> Vec<String> {
-    let ticked = state
-        .and_then(StateSlot::get)
-        .map(|store| store.ticked_vaults())
-        .unwrap_or_default();
+pub(crate) fn reached_vaults(
+    state: Option<StateSlot>,
+    relayed: &RwLock<Vec<String>>,
+    vaults: &dyn NotesVaults,
+) -> Vec<String> {
+    let ticked = match state {
+        Some(slot) => slot
+            .get()
+            .map(|store| store.ticked_vaults())
+            .unwrap_or_default(),
+        None => relayed
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone(),
+    };
     let held = vaults.vaults();
     ticked.into_iter().filter(|id| held.contains(id)).collect()
 }
@@ -268,6 +281,7 @@ fn bind(
     data_dir: &Path,
     shell: &Arc<dyn Shell>,
     slot: Option<StateSlot>,
+    relayed: &Arc<RwLock<Vec<String>>>,
 ) -> (AppInfo, Domains, Arc<GraphWireHost>) {
     let hq = shell.hq();
     let sources = hq.as_ref().map(|hq| hq.sources()).unwrap_or_default();
@@ -335,7 +349,10 @@ fn bind(
             data_dir.to_path_buf(),
             Arc::new(system_now_ms),
         )
-        .with_vaults(move || reached_vaults(slot, host_vaults.as_ref())),
+        .with_vaults({
+            let relayed = Arc::clone(relayed);
+            move || reached_vaults(slot, &relayed, host_vaults.as_ref())
+        }),
     );
     let (info, graph) = graph_parts(&server, state, sources);
     // Story 123.7: the accounts module reads the view keeper-core keeps under
@@ -345,8 +362,10 @@ fn bind(
         server: Some(server.clone()),
     };
     let reach_vaults = Arc::clone(&vaults);
-    let reach: keeper_core_adapter::notes::Reach =
-        Arc::new(move || reached_vaults(slot, reach_vaults.as_ref()));
+    let reach: keeper_core_adapter::notes::Reach = Arc::new({
+        let relayed = Arc::clone(relayed);
+        move || reached_vaults(slot, &relayed, reach_vaults.as_ref())
+    });
     let notes = keeper_core_adapter::notes::NotesModule::new(vaults, reach);
     let domains = Domains {
         graph,
@@ -470,7 +489,7 @@ impl Core {
     /// host answers the section's reach list, its dispatcher decides the
     /// socket's proposals), and each binding's.
     pub fn compose(&self, data_dir: &Path, shell: &Arc<dyn Shell>) -> Result<Composed, String> {
-        let (mut info, domains, host) = bind(data_dir, shell, self.state);
+        let (mut info, domains, host) = bind(data_dir, shell, self.state, &self.ticked_vaults);
         info.build.clone_from(&self.build);
         info.reserved_actions.clone_from(&self.reserved_actions);
         let (extra, wired) = extra_modules(self.a2ui, self.state);
@@ -591,6 +610,17 @@ impl Core {
                 }
             }
         }
+    }
+
+    /// The notes vaults another host ticked (`keeperd`'s `wire.vaults`,
+    /// which keeper's window attached to it reads over its pair): what a
+    /// relayed call reaches, with the vaults this window holds, while this
+    /// process holds no `wire/state.db` of its own.
+    pub fn set_ticked_vaults(&self, ticked: Vec<String>) {
+        *self
+            .ticked_vaults
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = ticked;
     }
 
     /// Subscribe `listed` (another host's reach list: `keeperd`'s, which

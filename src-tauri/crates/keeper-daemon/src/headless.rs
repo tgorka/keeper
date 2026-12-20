@@ -235,6 +235,8 @@ struct Starting {
 /// What `open_window` needs to start keeper's window and serve its pair.
 struct Starts {
     starter: Option<ShellStarter>,
+    /// How long a started window has to attach ([`START_WITHIN`]).
+    within: Duration,
     local: Arc<dyn Dispatch>,
     limits: Limits,
     shutdown: watch::Receiver<bool>,
@@ -321,7 +323,7 @@ fn start_window(
             Arc::clone(&starts.local),
             shell.clone(),
             starts.limits.clone(),
-            START_WITHIN,
+            starts.within,
             starts.shutdown.clone(),
         )
         .await;
@@ -448,6 +450,33 @@ impl Headless {
         limits: Limits,
         starter: Option<ShellStarter>,
     ) -> Result<Self, HeadlessError> {
+        Self::start_inner(lock, build, limits, starter, START_WITHIN)
+    }
+
+    /// [`Self::start_with`] whose started windows have `within` to attach:
+    /// tests only.
+    #[cfg(test)]
+    pub(crate) fn start_testing(
+        lock: Arc<DataLock>,
+        starter: Option<ShellStarter>,
+        within: Duration,
+    ) -> Result<Self, HeadlessError> {
+        Self::start_inner(
+            lock,
+            "test-build".into(),
+            Limits::default(),
+            starter,
+            within,
+        )
+    }
+
+    fn start_inner(
+        lock: Arc<DataLock>,
+        build: String,
+        limits: Limits,
+        starter: Option<ShellStarter>,
+        start_within: Duration,
+    ) -> Result<Self, HeadlessError> {
         let data_dir = lock.data_dir().to_path_buf();
         // A refused start creates nothing and leaves the one-time migration
         // to the first start in daemon mode.
@@ -494,6 +523,7 @@ impl Headless {
             version,
             starts: Arc::new(Starts {
                 starter,
+                within: start_within,
                 local: Arc::clone(&channel),
                 limits: limits.clone(),
                 shutdown: pair_quit.subscribe(),

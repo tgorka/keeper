@@ -91,6 +91,9 @@ impl Home {
             .env("DBUS_SESSION_BUS_ADDRESS", "disabled:")
             .env("NO_AT_BRIDGE", "1")
             .env("RUST_LOG", "info")
+            // A debug build's seam: the window stays dumpable, so this test
+            // can read which stores it holds (`/proc/<pid>/fd`).
+            .env("KEEPER_TEST_DUMPABLE", "1")
             .env_remove("KEEPER_SHELL_BIN")
             .env_remove("KEEPER_SHELL_FD")
             .env_remove("KEEPER_WIRE_DEBUG_ON")
@@ -228,9 +231,10 @@ fn keeperd(home: &Home) -> Running {
 /// E02-REQ-13, E02-REQ-14, E02-REQ-15, E02-REQ-16, INV-1, INV-3: a launch
 /// in daemon mode sends `open_window` and exits 0; keeperd starts one
 /// `keeper` (its child), which attaches; a second launch starts none. The
-/// daemon's stores are open in keeperd, the window holds `shell.lock`
-/// (keeperd `keeper.lock`) and its descriptors are closed to the same uid
-/// (`PR_SET_DUMPABLE 0`), and a decide operation on `wire.sock` answers
+/// daemon's stores are open in keeperd and not in the window, the window
+/// holds `shell.lock` (keeperd `keeper.lock`; the debug build's
+/// `KEEPER_TEST_DUMPABLE` seam lets the test read its descriptors), and a
+/// decide operation on `wire.sock` answers
 /// `NOT_FOUND` while the window is attached. keeperd's stop ends the window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_shell_attaches_and_opens_no_daemon_store() {
@@ -272,15 +276,17 @@ async fn the_shell_attaches_and_opens_no_daemon_store() {
         !holds(daemon.pid(), &data, "keeper.db"),
         "keeperd never opens keeper.db"
     );
-    // The window set `PR_SET_DUMPABLE 0`: the same uid cannot read its
-    // descriptor table (nor `pidfd_getfd` its pair), so its side is shown by
-    // the locks it holds — `shell.lock` is the window's, `keeper.lock`
-    // keeperd's — and by the stores keeperd holds.
-    assert!(
-        std::fs::read_dir(format!("/proc/{shell}/fd")).is_err(),
-        "the window's descriptors are closed to the same uid: {:?}",
-        open_files(shell)
-    );
+    // The window's side (left dumpable by the debug seam): `shell.lock`
+    // open, and none of the data lock or the daemon's stores.
+    let window = open_files(shell);
+    assert!(!window.is_empty(), "the window's descriptors are readable");
+    assert!(holds(shell, &data, "shell.lock"), "{window:?}");
+    for store in ["keeper.lock", "a2ui/a2ui.db", "wire/state.db"] {
+        assert!(
+            !holds(shell, &data, store),
+            "the window holds {store}: {window:?}"
+        );
+    }
     let shell_lock = keeper_wire_api::DataLock::acquire_shell(&data, "shell-e2e").unwrap_err();
     assert!(
         shell_lock

@@ -1100,17 +1100,41 @@ pub(crate) mod desktop_tests {
         let dir = tempfile::tempdir().expect("dir");
         let held = HeldVaults(vec!["a".to_owned(), "c".to_owned()]);
         let slot = state_slot();
-        assert!(crate::desktop::reached_vaults(Some(slot), &held).is_empty());
+        let relayed = std::sync::RwLock::new(vec!["a".to_owned()]);
+        let reached = |slot| crate::desktop::reached_vaults(slot, &relayed, &held);
+        assert!(reached(Some(slot)).is_empty(), "an empty slot ticks none");
         let store = fill(slot, dir.path());
-        assert!(
-            crate::desktop::reached_vaults(Some(slot), &held).is_empty(),
-            "none ticked"
-        );
+        assert!(reached(Some(slot)).is_empty(), "none ticked");
         store.set("wire.vaults", r#"["c","b","a"]"#).expect("tick");
-        assert_eq!(
-            crate::desktop::reached_vaults(Some(slot), &held),
-            ["c", "a"]
-        );
+        assert_eq!(reached(Some(slot)), ["c", "a"]);
+    }
+
+    /// Story E02 S3: keeper's window attached to keeperd holds no state
+    /// slot; the notes it relays reach keeperd's ticked vaults (read over its
+    /// pair) that this window holds, in the tick's order, through the live
+    /// binding's host and the notes module alike.
+    #[tokio::test]
+    async fn a_window_reaches_keeperds_ticked_vaults_it_holds() {
+        let slot = slot!();
+        let dir = tempfile::tempdir().expect("dir");
+        let core = Core::start(Start {
+            build: "test-build".to_owned(),
+            reserved_actions: Vec::new(),
+            a2ui: Some(slot),
+            state: None,
+        })
+        .expect("the window's list starts");
+        let shell: Arc<dyn Shell> = Arc::new(Holding(
+            Mutex::new(None),
+            vec!["v1".to_owned(), "v2".to_owned()],
+        ));
+        assert!(core.bind_if_changed(dir.path(), &shell).expect("binds"));
+        assert!(core.live_host().vaults().is_empty(), "nothing ticked yet");
+        core.set_ticked_vaults(vec!["v3".to_owned(), "v2".to_owned()]);
+        assert_eq!(core.live_host().vaults(), ["v2"]);
+        assert_eq!(core.wire().host().vaults(), ["v2"]);
+        core.set_ticked_vaults(Vec::new());
+        assert!(core.live_host().vaults().is_empty());
     }
 
     /// E02-REQ-03, E02-REQ-13: the policy reads `wire.surfaces` as the

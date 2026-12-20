@@ -524,3 +524,112 @@ async fn bench_pair_read_round_trip_p95_within_okr_1() {
     drop(channel);
     drop(headless.stop().await);
 }
+
+/// Review: the hosted modules can change after the attach (a binding made
+/// once the window paired adds `sessions`): a `domains` report naming
+/// `modules` replaces the list, and keeperd relays the new module's calls
+/// instead of answering `window_closed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_after_the_attach_registers_new_modules() {
+    let listed = json!([{"server": SERVER, "domain": DOMAIN}]).to_string();
+    let (dir, headless) = start(&[("wire.enabled", "1"), ("wire.domains", &listed)]);
+    let window = Arc::new(Window::default());
+    let mut first = report(None);
+    first.modules = vec!["graph".to_owned()];
+    let (attached, channel) = attach_with(&headless, &digest(), first.clone(), window).await;
+    attached.unwrap();
+    let channel = channel.unwrap();
+    let wire = client(dir.path()).await;
+    let input = json!({"target": {"server": SERVER, "domain": DOMAIN}});
+    let closed = wire
+        .call("sessions.list", input.clone(), door(Door::Cli))
+        .await
+        .unwrap_err();
+    assert_eq!(closed.reason.as_deref(), Some("window_closed"));
+
+    let mut later = first;
+    later.modules = shell_modules();
+    channel.domains(&later);
+    let link = headless.link().clone();
+    assert!(eventually(Duration::from_secs(5), || link.hosts("sessions")).await);
+    let relayed = wire
+        .call("sessions.list", input, door(Door::Cli))
+        .await
+        .expect("relayed once registered");
+    assert_eq!(relayed["caller"], "cli");
+    drop(channel);
+    drop(headless.stop().await);
+}
+
+/// The test process's children running `sleep` (the test starter's
+/// windows).
+#[cfg(target_os = "linux")]
+fn sleeping_children() -> Vec<u32> {
+    let mut found = Vec::new();
+    for task in std::fs::read_dir("/proc/self/task")
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let listed = std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
+        for pid in listed
+            .split_whitespace()
+            .filter_map(|p| p.parse::<u32>().ok())
+        {
+            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            if String::from_utf8_lossy(&cmdline).contains("sleep") {
+                found.push(pid);
+            }
+        }
+    }
+    found
+}
+
+/// E02-REQ-14: `open_window` with no window starts one through the starter
+/// (`{"window":"started"}`); a second while it starts starts no second
+/// process; once the window time passes with no attach, the start clears
+/// (nothing is killed) and the next `open_window` starts again.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_window_starts_one_window_and_clears_a_start_that_never_attaches() {
+    let dir = private_dir();
+    let lock = Arc::new(DataLock::acquire(dir.path(), "keeperd test").expect("the lock"));
+    StateStore::open(&lock)
+        .expect("the store opens")
+        .set("daemon.mode", "daemon")
+        .expect("seeded");
+    let starter = crate::start::ShellStarter::command("/bin/sh", &["-c", "exec sleep 30"]);
+    let headless =
+        Headless::start_testing(lock, Some(starter), Duration::from_millis(700)).expect("starts");
+    let launcher = client(dir.path()).await;
+
+    let started = launcher.open_window(None).await.expect("started");
+    assert_eq!(started, json!({"window": "started"}));
+    let again = launcher
+        .open_window(Some("keeper://view/journey".into()))
+        .await
+        .expect("still starting");
+    assert_eq!(again, json!({"window": "started"}));
+    assert!(eventually(Duration::from_secs(5), || sleeping_children().len() == 1).await);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        sleeping_children().len(),
+        1,
+        "a second frame starts nothing"
+    );
+
+    // The window never attaches: past its time the start clears.
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert!(!headless.link().attached());
+    assert_eq!(sleeping_children().len(), 1, "nothing was killed");
+    let third = launcher.open_window(None).await.expect("starts again");
+    assert_eq!(third, json!({"window": "started"}));
+    assert!(eventually(Duration::from_secs(5), || sleeping_children().len() == 2).await);
+
+    for pid in sleeping_children() {
+        let _ = std::process::Command::new("kill")
+            .arg(pid.to_string())
+            .status();
+    }
+    drop(headless.stop().await);
+}

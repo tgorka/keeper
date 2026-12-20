@@ -111,9 +111,25 @@ pub fn adopt() -> Result<Option<OwnedFd>, AdoptError> {
     rustix::io::fcntl_setfd(&owned, rustix::io::FdFlags::CLOEXEC)
         .map_err(|error| AdoptError::Cloexec(error.to_string()))?;
     #[cfg(target_os = "linux")]
-    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
-        .map_err(|error| AdoptError::Dumpable(error.to_string()))?;
+    if !keep_dumpable() {
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+            .map_err(|error| AdoptError::Dumpable(error.to_string()))?;
+    }
     Ok(Some(owned))
+}
+
+/// A debug build's seam (`KEEPER_TEST_DUMPABLE=1`) that leaves the window
+/// dumpable, so an end-to-end test can read which stores it holds open
+/// (`/proc/<pid>/fd`); a release build has no such seam and is always
+/// non-dumpable.
+#[cfg(all(target_os = "linux", debug_assertions))]
+fn keep_dumpable() -> bool {
+    std::env::var_os("KEEPER_TEST_DUMPABLE").is_some_and(|value| value == "1")
+}
+
+#[cfg(all(target_os = "linux", not(debug_assertions)))]
+fn keep_dumpable() -> bool {
+    false
 }
 
 /// `fd` is a Unix stream socket.
