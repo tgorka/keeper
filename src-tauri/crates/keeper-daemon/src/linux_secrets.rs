@@ -67,10 +67,11 @@ trait Store {
         self.get(key)
     }
     /// Write `value` stamped `generation` (`None`: unstamped, as an older
-    /// keeper writes). The stamp lands with the value or before it, never
-    /// after: a value written must not be left unstamped beside a stamped
-    /// copy elsewhere, where it would lose a read and be cleared. A stamp
-    /// that cannot be written fails the write.
+    /// keeper writes), in [`stamped_set`]'s order, so an old value never
+    /// carries a new stamp: an existing entry takes its value, then its
+    /// stamp; a new keyutils entry takes its stamp first, cleared if the
+    /// value cannot be written; a new Secret Service item is created
+    /// stamped, in one call. A stamp that cannot be written fails the write.
     fn set(&self, key: &str, value: &str, generation: Option<u64>) -> Result<(), String>;
     fn delete(&self, key: &str) -> Result<(), String>;
     /// The generation `key`'s copy here was written at ([`next_generation`]),

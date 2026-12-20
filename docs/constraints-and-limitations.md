@@ -646,7 +646,11 @@ no framework outside its pinned allowlist, each entry naming its crate):
   value under its old stamp; a new keyutils entry is stamped first, and its stamp cleared if the
   value cannot be written. A write the Secret Service refused falls back to keyutils stamped past
   the attempt, never at a tie, and a keyutils copy that cannot be stamped beside a stamped Secret
-  Service copy fails the write rather than be kept unstamped. keyutils alone (no
+  Service copy fails the write rather than be kept unstamped. Accepted platform limit: the Secret Service
+  has no call that sets an existing item's secret and attributes together, so a crash between
+  `SetSecret` and `SetAttributes` leaves the new value under its old stamp, where a stamped keyutils
+  copy newer than that stamp would still win a read. It never revives an older value, and is strictly
+  narrower than before E05 S1, when no copy carried a stamp. keyutils alone (no
   Secret Service) is stamped too. Where it lands:
   an item attribute `keeper_generation` in the Secret Service, a `<key>#keeper_generation` key in
   keyutils. A keyutils copy wins a read only when it is newer than the Secret Service's; an older or
