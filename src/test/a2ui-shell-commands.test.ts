@@ -83,15 +83,19 @@ describe("the shell's commands for agent surfaces", () => {
     expect(code.length).toBeGreaterThan(4000);
     expect(code).toContain("#[tauri::command]");
     // `core_describe` reads the version through `app.version`; nothing else names an operation
-    // (`core.call` and `core.watch` name the log records).
-    const literals = [...code.matchAll(/"([a-z0-9]+\.[a-z0-9_]+)"/g)].map(([, id]) => id).sort();
+    // (`core.call` and `core.watch` name the span and the log records, more than once).
+    const literals = [
+      ...new Set([...code.matchAll(/"([a-z0-9]+\.[a-z0-9_]+)"/g)].map(([, id]) => id)),
+    ].sort();
     expect(literals).toEqual(["app.version", "core.call", "core.watch"]);
     const branches = code
       .split("\n")
       .filter((line) => /\b(if|match)\b/.test(line) && /\boperation\b/.test(line))
       .map((line) => line.trim());
-    // Whether the live catalogue lists the id is the only test of it.
+    // Whether the live catalogue lists the id is the only test of it (before the first binding,
+    // an id it does not list yet waits for that binding).
     expect(branches).toEqual([
+      "if spec(&live()?, operation).is_none() {",
       "let answer = match spec(local, operation) {",
       "let opened = match spec(local, operation) {",
     ]);

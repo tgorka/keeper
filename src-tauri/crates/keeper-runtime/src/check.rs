@@ -73,6 +73,16 @@ pub(crate) fn validate(
             }
             module_ops.insert(spec.id, spec);
 
+            // KD/AD-9: a stream's own events never take the key of its
+            // opening boundary (`keeper_runtime_api::OPENING_COMPLETE`), so
+            // every follower tells the boundary from an event.
+            if spec.kind == Kind::Stream && takes_the_boundary_key(&(spec.output)()) {
+                return Err(StartError::ReservedOutput {
+                    module: mod_id.to_string(),
+                    id: spec.id.to_string(),
+                });
+            }
+
             if !spec.wire_forbid.is_empty() || !spec.wire_fix.is_empty() {
                 let schema = (spec.input)();
                 for &pointer in spec.wire_forbid {
@@ -304,4 +314,14 @@ fn dfs(
     marks.insert(id, Mark::Visited);
     order.push(id);
     Ok(())
+}
+
+/// Whether `output` (a stream's event schema) names the opening boundary's
+/// reserved key among its top-level properties.
+fn takes_the_boundary_key(output: &keeper_runtime_api::Schema) -> bool {
+    output
+        .as_value()
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|properties| properties.contains_key(keeper_runtime_api::OPENING_COMPLETE))
 }

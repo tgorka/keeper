@@ -37,6 +37,7 @@ keeper-jobs = { path = "../keeper-jobs", features = ["module"] }
 keeper-ports = { path = "../keeper-ports" }
 keeper-wire = { path = "../keeper-wire" }
 keeper-wire-api = { path = "../keeper-wire-api" }
+serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 

@@ -135,6 +135,12 @@ export function twinKeys(source: string, name: string): TwinKeys | null {
  * Whether a root schema's ts-rs twin may stand for it: the twin holds every property the schema
  * names, requires every property the schema requires (a property the schema leaves optional may be
  * a required `T | null` there, as serde writes `None`), and any key of its own is optional.
+ *
+ * The limit: it compares the property names and their optionality, never their types. A twin is
+ * the same Rust type the schema was derived from (schemars and ts-rs both read its serde
+ * attributes), so a type differs only when a field's own `#[ts(type)]` or `#[schemars]` override
+ * says otherwise; a consumer that must hold a call's types to the catalogue asserts them at compile
+ * time, as `a2ui-core-transport.ts`'s `A2UI_CALLS_AGREE` does.
  */
 export function twinMatches(schema: Schema, keys: TwinKeys): boolean {
   if (!isObject(schema) || !isObject(schema.properties)) {

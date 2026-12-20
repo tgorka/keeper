@@ -1,7 +1,8 @@
 //! The one runtime (E01-REQ-01, E01-REQ-02): the start list answers the
-//! committed registry; a switch-on recomposes the same list with the
-//! domains' modules and makes it live for the shell and the socket alike;
-//! the `a2ui` module reaches the one store through its slot.
+//! committed registry; a binding composes the same list with the domains'
+//! modules, switch on or off, and makes it live for the shell and the
+//! socket alike; the switch only starts and stops the socket; the `a2ui`
+//! module reaches the one store through its slot.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -37,7 +38,7 @@ fn committed() -> ShellRegistryVm {
 mod desktop_tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     use keeper_core::error::CoreError;
@@ -203,12 +204,12 @@ mod desktop_tests {
         assert_eq!(module_ids(&core.local()).await, ["a2ui", "app", "files"]);
     }
 
-    /// E01-REQ-01, E01-REQ-02: a switch-on recomposes the one list with the
+    /// E01-REQ-01, E01-REQ-02: a binding composes the one list with the
     /// domains' modules (with an `Hq`: sessions, agents and hq join) and
     /// makes it live; the shell's `local()` and the socket's dispatcher
     /// answer the same list, and the registry is unchanged.
     #[tokio::test]
-    async fn a_switch_on_makes_the_bound_list_live_for_the_shell_and_the_socket() {
+    async fn a_binding_makes_the_bound_list_live_for_the_shell_and_the_socket() {
         let slot = slot!();
         let dir = tempfile::tempdir().expect("dir");
         let core = start(slot);
@@ -221,9 +222,13 @@ mod desktop_tests {
                 .collect()
         };
         let actions_at_start = actions(&core);
-        let wire = core.recompose(dir.path(), &shell).expect("recomposes");
+        assert!(core.bind_if_changed(dir.path(), &shell).expect("binds"));
+        let wire = core.wire();
         assert_eq!(core.compositions(), 2);
         assert_eq!(module_ids(&core.local()).await, BOUND);
+        // The same domains again: nothing is composed.
+        assert!(!core.bind_if_changed(dir.path(), &shell).expect("unchanged"));
+        assert_eq!(core.compositions(), 2);
         let answer = wire
             .call(Door::Cli, "c1", "app.modules", json!({}))
             .await
@@ -253,14 +258,16 @@ mod desktop_tests {
 
         // No `Hq` yet: the bound list without its modules.
         let none: Arc<dyn Shell> = Arc::new(Ports(None));
-        core.recompose(dir.path(), &none).expect("recomposes");
+        assert!(core
+            .bind_if_changed(dir.path(), &none)
+            .expect("binds again"));
         assert_eq!(core.compositions(), 3);
         assert_eq!(module_ids(&core.local()).await, BOUND_NO_HQ);
     }
 
     /// E01-REQ-01: the `a2ui` module reaches the one store through its slot:
     /// `UNAVAILABLE` before the store opens, served once it does, through
-    /// the start runtime and every recomposition alike.
+    /// the start runtime and every binding alike.
     #[tokio::test]
     async fn a2ui_answers_unavailable_until_the_store_opens_then_serves_it() {
         let slot = slot!();
@@ -285,7 +292,7 @@ mod desktop_tests {
         assert_eq!(missing.code, ErrorCode::NotFound);
 
         let shell: Arc<dyn Shell> = Arc::new(Ports(None));
-        core.recompose(dir.path(), &shell).expect("recomposes");
+        core.bind_if_changed(dir.path(), &shell).expect("binds");
         let again = core
             .local()
             .call("a2ui.state_get", json!({"surface_id": "s1_surface"}))
@@ -331,7 +338,8 @@ mod desktop_tests {
         keeper_core::registry::set_setting(dir.path(), "wire.surfaces", "on").expect("surfaces on");
         let core = start(slot);
         let shell: Arc<dyn Shell> = Arc::new(Ports(None));
-        let wire = core.recompose(dir.path(), &shell).expect("recomposes");
+        core.bind_if_changed(dir.path(), &shell).expect("binds");
+        let wire = core.wire();
         let input = json!({"surface_id": "s1_surface", "owner_token": "0".repeat(64)});
 
         let waiting = core
@@ -382,7 +390,8 @@ mod desktop_tests {
         assert!(slot.store.set(Arc::new(store)).is_ok());
         let core = start(slot);
         let shell: Arc<dyn Shell> = Arc::new(Ports(None));
-        let wire = core.recompose(dir.path(), &shell).expect("recomposes");
+        core.bind_if_changed(dir.path(), &shell).expect("binds");
+        let wire = core.wire();
         let local = core.local();
 
         let created = wire
@@ -459,12 +468,26 @@ mod desktop_tests {
         ids(&answer)
     }
 
-    /// Review (Neon) 3b: `Core::follow_switch` serves nothing until the
-    /// switch is on; a switch-on makes the bound list live for the shell
-    /// and the socket alike; a switch-off stops the socket and leaves the
-    /// shell its list; the next switch-on recomposes.
+    /// The socket answers at `data`, within `within`.
+    async fn serving(data: &Path, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        while Instant::now() < deadline {
+            if let Ok(client) = Client::connect(data, "keeper-daemon-test").await {
+                client.close().await;
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    /// Review (Neon, c2199e03) HIGH 1, Review (Neon) 3b: `Core::follow_switch`
+    /// serves nothing until the switch is on; a switch-on serves the live
+    /// runtime and swaps nothing the shell reaches; a binding made while the
+    /// socket serves is what it serves next; a switch-off stops the socket
+    /// and leaves the shell its list; the next switch-on composes nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn follow_switch_recomposes_at_each_switch_on() {
+    async fn the_switch_serves_the_live_runtime_and_swaps_nothing() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let slot = slot!();
@@ -478,28 +501,41 @@ mod desktop_tests {
             panic!("the test takes the lock");
         };
         let core = Arc::new(start(slot));
+        // One shell for the binding and the switch, as the app has; its `Hq`
+        // arrives later.
+        let later = Arc::new(Later(Mutex::new(None)));
+        let shell: Arc<dyn Shell> = Arc::clone(&later) as Arc<dyn Shell>;
+        // The lock holder binds at the start, switch off.
+        assert!(core.bind_if_changed(&data, &shell).expect("binds"));
+        assert_eq!(core.compositions(), 2);
         let (quit, watching) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(Arc::clone(&core).follow_switch(
             data.clone(),
             Arc::new(lock),
-            Arc::new(Ports(None)),
+            Arc::clone(&shell),
             watching,
         ));
         let socket = data.join("wire").join("wire.sock");
 
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(!socket.exists(), "off until switched on");
-        assert_eq!(core.compositions(), 1);
 
         keeper_core::registry::set_setting(&data, "wire.enabled", "1").expect("switch on");
         assert!(
-            until(Duration::from_secs(15), || socket.exists()
-                && core.compositions() == 2)
-            .await,
-            "the switch-on serves the recomposed runtime"
+            serving(&data, Duration::from_secs(15)).await,
+            "the switch-on serves"
         );
+        assert_eq!(core.compositions(), 2, "a switch-on composes nothing");
         assert_eq!(module_ids(&core.local()).await, BOUND_NO_HQ);
         assert_eq!(modules_over_the_socket(&data).await, BOUND_NO_HQ);
+
+        // The domains change while the socket serves: one binding, live for
+        // both, with no switch-off and on.
+        *later.0.lock().expect("hq") = Some(hq(&data));
+        assert!(core.bind_if_changed(&data, &shell).expect("binds again"));
+        assert_eq!(core.compositions(), 3);
+        assert_eq!(module_ids(&core.local()).await, BOUND);
+        assert_eq!(modules_over_the_socket(&data).await, BOUND);
 
         keeper_core::registry::set_setting(&data, "wire.enabled", "0").expect("switch off");
         let mut stopped = false;
@@ -512,32 +548,193 @@ mod desktop_tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(stopped, "the switch-off stops the socket");
-        assert_eq!(core.compositions(), 2, "a switch-off composes nothing");
-        assert_eq!(module_ids(&core.local()).await, BOUND_NO_HQ);
+        assert_eq!(core.compositions(), 3, "a switch-off composes nothing");
+        assert_eq!(
+            module_ids(&core.local()).await,
+            BOUND,
+            "the shell keeps its list"
+        );
 
         keeper_core::registry::set_setting(&data, "wire.enabled", "1").expect("switch on");
         assert!(
-            until(Duration::from_secs(15), || core.compositions() == 3).await,
-            "the next switch-on recomposes"
+            serving(&data, Duration::from_secs(15)).await,
+            "the next switch-on serves"
         );
-        let mut served = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < deadline {
-            if let Ok(client) = Client::connect(&data, "keeper-daemon-test").await {
-                client.close().await;
-                served = modules_over_the_socket(&data).await;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert_eq!(served, BOUND_NO_HQ);
-        assert_eq!(module_ids(&core.local()).await, BOUND_NO_HQ);
+        assert_eq!(modules_over_the_socket(&data).await, BOUND);
+        assert_eq!(
+            core.compositions(),
+            3,
+            "the next switch-on composes nothing"
+        );
+        assert_eq!(module_ids(&core.local()).await, BOUND);
 
         quit.send_replace(true);
         tokio::time::timeout(Duration::from_secs(10), task)
             .await
             .expect("the switch's task ends on quit")
             .expect("no panic");
+    }
+
+    /// A switch-on before any binding binds first, then serves that list.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_switch_on_before_any_binding_binds_first() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let slot = slot!();
+        let t = tempfile::tempdir().expect("dir");
+        std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("private");
+        let data = t.path().join("dev.tgorka.keeper");
+        let keeper_wire_api::Admission::Held(lock) =
+            keeper_wire_api::admit(&data, "keeper-daemon test", Duration::ZERO)
+        else {
+            panic!("the test takes the lock");
+        };
+        keeper_core::registry::set_setting(&data, "wire.enabled", "1").expect("switch on");
+        let core = Arc::new(start(slot));
+        let (quit, watching) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(Arc::clone(&core).follow_switch(
+            data.clone(),
+            Arc::new(lock),
+            Arc::new(Ports(None)),
+            watching,
+        ));
+        assert!(serving(&data, Duration::from_secs(15)).await);
+        assert_eq!(core.compositions(), 2);
+        assert_eq!(modules_over_the_socket(&data).await, BOUND_NO_HQ);
+        assert_eq!(module_ids(&core.local()).await, BOUND_NO_HQ);
+        quit.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the switch's task ends on quit")
+            .expect("no panic");
+    }
+
+    /// Review (Neon, c2199e03) HIGH 1: with the switch off (INV-6's default)
+    /// a binding lists the domains' operations for the person: `graph.river`
+    /// is in the live catalogue and answers for itself, not as an unknown
+    /// operation; `app.domains` and the catalogue come from the bound list.
+    #[tokio::test]
+    async fn with_the_switch_off_a_binding_reaches_the_domains_operations() {
+        let slot = slot!();
+        let dir = tempfile::tempdir().expect("dir");
+        assert!(!crate::switched_on(dir.path()), "off by default");
+        let core = start(slot);
+        let unknown = core
+            .local()
+            .call("graph.river", json!({}))
+            .await
+            .expect_err("not in the start's list");
+        assert_eq!(unknown.reason, "unknown_operation");
+
+        let shell: Arc<dyn Shell> = Arc::new(Ports(Some(hq(dir.path()))));
+        assert!(core.bind_if_changed(dir.path(), &shell).expect("binds"));
+        let catalogue: Vec<&str> = core.runtime().catalogue().iter().map(|s| s.id).collect();
+        for id in [
+            "graph.river",
+            "graph.view_node",
+            "sessions.list",
+            "notes.list",
+            "app.domains",
+        ] {
+            assert!(catalogue.contains(&id), "{id} in {catalogue:?}");
+        }
+        let answered = core
+            .local()
+            .call("graph.river", json!({}))
+            .await
+            .expect_err("no such domain here");
+        assert_ne!(answered.reason, "unknown_operation", "{answered:?}");
+        assert!(
+            core.bound(Duration::ZERO).await,
+            "the binding settled the wait"
+        );
+    }
+
+    /// A shell whose `Hq` the test hands over later.
+    struct Later(Mutex<Option<Arc<Hq>>>);
+
+    impl Shell for Later {
+        fn hq(&self) -> Option<Arc<Hq>> {
+            self.0.lock().expect("hq").clone()
+        }
+        fn open_files(&self, _: &Hq, domain: &str) -> Result<Files, String> {
+            Err(format!("{domain} is not held here"))
+        }
+        fn vaults(&self) -> Arc<dyn NotesVaults> {
+            Arc::new(HeldVaults(Vec::new()))
+        }
+    }
+
+    /// Review (Neon, c2199e03) HIGH 1: `Core::follow_domains` binds at once,
+    /// switch off, settling the start's wait; when what it is bound to
+    /// changes after the start (here the agents server arrives) it binds
+    /// again, and the new modules are reachable; unchanged, it composes
+    /// nothing more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn follow_domains_binds_at_once_and_again_when_the_domains_change() {
+        let slot = slot!();
+        let dir = tempfile::tempdir().expect("dir");
+        let core = Arc::new(start(slot));
+        assert!(
+            !core.bound(Duration::from_millis(100)).await,
+            "nothing bound yet"
+        );
+        let later = Arc::new(Later(Mutex::new(None)));
+        let shell: Arc<dyn Shell> = Arc::clone(&later) as Arc<dyn Shell>;
+        let (quit, watching) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(Arc::clone(&core).follow_domains(
+            dir.path().to_path_buf(),
+            shell,
+            watching,
+        ));
+        assert!(
+            core.bound(Duration::from_secs(10)).await,
+            "the first binding"
+        );
+        assert_eq!(core.compositions(), 2);
+        assert_eq!(module_ids(&core.local()).await, BOUND_NO_HQ);
+
+        *later.0.lock().expect("hq") = Some(hq(dir.path()));
+        assert!(
+            until(Duration::from_secs(10), || core.compositions() == 3).await,
+            "a change binds again"
+        );
+        assert_eq!(module_ids(&core.local()).await, BOUND);
+        core.local()
+            .call("sessions.list", json!({}))
+            .await
+            .map(|_| ())
+            .or_else(|error| {
+                (error.reason != "unknown_operation")
+                    .then_some(())
+                    .ok_or(error)
+            })
+            .expect("sessions.list is reachable");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(
+            core.compositions(),
+            3,
+            "unchanged, nothing more is composed"
+        );
+
+        quit.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the domains' task ends on quit")
+            .expect("no panic");
+    }
+
+    /// A process that will bind nothing (it does not hold the data
+    /// directory) settles the wait at once.
+    #[tokio::test]
+    async fn no_binding_settles_the_wait() {
+        let slot = slot!();
+        let core = start(slot);
+        assert!(!core.bound(Duration::from_millis(50)).await);
+        core.no_binding();
+        assert!(core.bound(Duration::ZERO).await);
+        assert_eq!(core.compositions(), 1);
     }
 
     /// DR-13 (story 123.8): a wire caller reaches the ticked vaults this
