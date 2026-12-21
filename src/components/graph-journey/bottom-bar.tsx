@@ -4,7 +4,7 @@
  * the panel toggles — "N incoming" / "Hide incoming", the inspector and the results (E02-REQ-26,
  * E02-REQ-30; riverlight 04/05) — and the legend with the keys the map answers (E02-REQ-20).
  */
-import { ChevronLeft, ChevronRight, Info, Link2, List } from "lucide-react";
+import { ChevronLeft, ChevronRight, Info, Link2, List, Mouse, Search } from "lucide-react";
 import type { GraphRiverBankVm } from "@/lib/core/gen/operations";
 import { cn } from "@/lib/utils";
 import { levelTitle, pagerCopy, useSearchChordLabel, ZOOM_STOPS, type ZoomId } from "./layout";
@@ -17,7 +17,7 @@ export const BAR_BUTTON =
 export function LevelInset({ depth, focus }: { depth: number; focus: string }) {
   const dot = Math.min(Math.max(depth, 1), 4);
   return (
-    <div className="flex items-center gap-2" data-testid="journey-level">
+    <div className="journey-level flex items-center gap-2" data-testid="journey-level">
       <svg viewBox="0 0 48 32" className="journey-inset" aria-hidden="true">
         <path className="journey-inset-water" d="M2 30 C 18 28, 10 16, 24 14 S 34 4, 46 2" />
         <circle className="journey-inset-dot" cx={2 + dot * 10} cy={30 - dot * 6.5} r="2.5" />
@@ -136,26 +136,44 @@ export interface PanelTogglesProps {
   inspectorOpen: boolean;
   onInspector(): void;
   resultsOpen: boolean;
+  layout: RiverLayout;
   onResults(): void;
 }
 
 /** "3 incoming" / "Hide incoming", "Close inspector" / "Inspector", "Close results" / "Entries". */
 export function PanelToggles(props: PanelTogglesProps) {
   return (
-    <div className="flex items-center gap-2">
+    <div className="journey-actions flex items-center gap-2">
       {(props.incomingShown || props.incoming > 0) && (
         <button type="button" className={BAR_BUTTON} onClick={props.onIncoming}>
           <Link2 className="size-3.5" aria-hidden />
           {props.incomingShown ? "Hide incoming" : `${props.incoming} incoming`}
         </button>
       )}
-      <button type="button" className={BAR_BUTTON} onClick={props.onInspector}>
+      <button
+        type="button"
+        className={BAR_BUTTON}
+        onClick={props.onInspector}
+        data-inspector-trigger={props.layout === "journey" ? "" : undefined}
+        aria-label={
+          props.layout === "journey" && !props.inspectorOpen ? "Unfold inspector" : undefined
+        }
+      >
         <Info className="size-3.5" aria-hidden />
         {props.inspectorOpen ? "Close inspector" : "Inspector"}
       </button>
       <button type="button" className={BAR_BUTTON} onClick={props.onResults}>
-        <List className="size-3.5" aria-hidden />
-        {props.resultsOpen ? "Close results" : "Entries"}
+        {props.layout === "journey" ? (
+          <>
+            <Search className="size-3.5" aria-hidden />
+            Filter
+          </>
+        ) : (
+          <>
+            <List className="size-3.5" aria-hidden />
+            {props.resultsOpen ? "Close results" : "Entries"}
+          </>
+        )}
       </button>
     </div>
   );
@@ -178,7 +196,13 @@ export function Legend({ layout }: { layout: RiverLayout }) {
   ];
   if (layout === "chart") keys.push(["U", "Unfold"]);
   return (
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+    <div className="journey-legend flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+      {layout === "journey" && (
+        <span className="journey-click-hint">
+          <Mouse className="size-3.5" aria-hidden />
+          Right-click for options
+        </span>
+      )}
       <span className="flex items-center gap-1.5">
         <svg viewBox="0 0 20 4" className="journey-legend-line" aria-hidden="true">
           <path className="journey-legend-contains" d="M0 2 H20" />
@@ -192,7 +216,7 @@ export function Legend({ layout }: { layout: RiverLayout }) {
         Links to
       </span>
       {keys.map(([key, action]) => (
-        <span key={action} className="flex items-center gap-1">
+        <span key={action} data-key={key} className="flex items-center gap-1">
           <kbd className="rounded border border-border px-1 font-mono text-meta">{key}</kbd>
           {action}
         </span>

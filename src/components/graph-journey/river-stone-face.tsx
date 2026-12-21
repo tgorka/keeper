@@ -14,13 +14,8 @@
 import {
   ArrowUpRight,
   ChevronDown,
-  Code2,
+  ChevronUp,
   Database,
-  FileAudio,
-  FileImage,
-  FileText,
-  FileType,
-  Film,
   FolderOpen,
   MapPin,
   Search,
@@ -28,35 +23,24 @@ import {
   X,
 } from "lucide-react";
 import {
-  type CSSProperties,
   type MouseEvent,
+  type RefObject,
   useCallback,
-  useEffect,
-  useMemo,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
-import { type CoreClient, coreClient } from "@/lib/core";
-import type {
-  DomainVm,
-  GraphRiverNodeVm,
-  GraphRiverPriority,
-  GraphRiverStoneVm,
-} from "@/lib/core/gen/operations";
+import type { DomainVm, GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import { cn } from "@/lib/utils";
-import { extensionOf } from "@/lib/viewers/registry";
+import { VIEWER_ICON } from "@/lib/viewers/icons";
+import { extensionOf, FILE_FORMATS, UNKNOWN_ENTRY } from "@/lib/viewers/registry";
 import { artSources } from "./art";
-import { Highlighted } from "./finder";
-import { shortDate } from "./layout";
-import {
-  FIND_PAGE,
-  type Finder,
-  type FinderHit,
-  filtered,
-  hitsOf,
-  type SearchScope,
-} from "./use-finder";
-import type { RiverTick } from "./use-river";
+import { MAX_TEXT } from "./find-rules";
+import { Filters, Highlighted } from "./finder";
+import { type Rect, shortDate } from "./layout";
+import { LocationFlag } from "./stone";
+import type { Finder, FinderHit, SearchScope } from "./use-finder";
+import { VirtualList } from "./virtual-list";
 
 const SORT_OPTIONS = [
   { id: "order", label: "Order" },
@@ -73,189 +57,171 @@ const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "avif", "bmp", 
 const VIDEO_EXTS = new Set(["mp4", "webm", "mov", "m4v", "mkv", "ogv"]);
 const AUDIO_EXTS = new Set(["mp3", "wav", "ogg", "m4a", "flac", "aac", "opus"]);
 
-type FileTone = "md" | "pdf" | "html" | "img" | "audio" | "video" | "collection" | "other";
-
-function fileToneOf(node: GraphRiverNodeVm): { tone: FileTone; badge: string | null } {
-  if (node.kind === "Collection") return { tone: "collection", badge: null };
-  const ext = extensionOf(node.title)?.toLowerCase() ?? null;
-  if (ext === "md" || ext === "markdown") return { tone: "md", badge: "MD" };
-  if (ext === "pdf") return { tone: "pdf", badge: "PDF" };
-  if (ext === "html" || ext === "htm") return { tone: "html", badge: "HTML" };
-  if (ext !== null && IMAGE_EXTS.has(ext)) return { tone: "img", badge: ext.toUpperCase() };
-  if (ext !== null && AUDIO_EXTS.has(ext)) return { tone: "audio", badge: ext.toUpperCase() };
-  if (ext !== null && VIDEO_EXTS.has(ext)) return { tone: "video", badge: ext.toUpperCase() };
-  if (ext !== null && ext.length <= 5) return { tone: "other", badge: ext.toUpperCase() };
-  return { tone: "md", badge: null };
+/** The index hint wins over the display title. A missing extension has no known format. */
+function fileType(hit: FinderHit) {
+  if (hit.node.kind === "Collection") return { Icon: FolderOpen, tone: "collection", badge: null };
+  const ext = hit.fileExtension?.replace(/^\./, "").toLowerCase() || extensionOf(hit.node.title);
+  const format = ext === null ? UNKNOWN_ENTRY : (FILE_FORMATS.get(ext) ?? UNKNOWN_ENTRY);
+  const media =
+    ext === null
+      ? null
+      : IMAGE_EXTS.has(ext)
+        ? "image"
+        : AUDIO_EXTS.has(ext)
+          ? "audio"
+          : VIDEO_EXTS.has(ext)
+            ? "video"
+            : null;
+  const Icon = media === null ? VIEWER_ICON[format.icon] : VIEWER_ICON[`file-${media}`];
+  const known = Boolean(hit.fileExtension) || format !== UNKNOWN_ENTRY || media !== null;
+  const badge = known && ext !== null && /^[a-z0-9]{1,8}$/.test(ext) ? ext.toUpperCase() : null;
+  return { Icon, tone: media ?? format.format, badge };
 }
 
-function RowIcon({ tone }: { tone: FileTone }) {
-  switch (tone) {
-    case "collection":
-      return <FolderOpen className="journey-face-row-icon" aria-hidden />;
-    case "pdf":
-      return <FileType className="journey-face-row-icon" aria-hidden />;
-    case "html":
-      return <Code2 className="journey-face-row-icon" aria-hidden />;
-    case "img":
-      return <FileImage className="journey-face-row-icon" aria-hidden />;
-    case "audio":
-      return <FileAudio className="journey-face-row-icon" aria-hidden />;
-    case "video":
-      return <Film className="journey-face-row-icon" aria-hidden />;
-    default:
-      return <FileText className="journey-face-row-icon" aria-hidden />;
-  }
+interface FaceListProps {
+  finder: Finder;
+  label: string;
+  filtering: boolean;
+  savedTop: RefObject<number>;
+  measure(): void;
+  renderRow(hit: FinderHit): React.ReactNode;
 }
 
-interface EntriesState {
-  status: "idle" | "loading" | "ready" | "failed";
-  items: FinderHit[];
-  total: number;
-  next: string | null;
-}
-
-const EMPTY_ENTRIES: EntriesState = { status: "idle", items: [], total: 0, next: null };
-
-/**
- * Fetches all direct leaf entries of the current stone via `graph.find` with cursor pagination,
- * independent of whether the right-hand side panel is open (0.14.2 E04-REQ-05).
- */
-function useStoneEntries(
-  domain: DomainVm | null,
-  stone: GraphRiverStoneVm,
-  sort: string,
-  active: boolean,
-  tick: RiverTick,
-) {
-  const client = useMemo<CoreClient>(() => coreClient(), []);
-  const [state, setState] = useState<EntriesState>(EMPTY_ENTRIES);
-  const seq = useRef(0);
-  const loadingMore = useRef(false);
-
-  const server = domain?.server ?? null;
-  const domainName = domain?.domain ?? null;
-  const stoneId = stone.node.id;
-
-  const fallbackHits = useMemo<FinderHit[]>(
-    () =>
-      stone.rows.map((row) => ({
-        node: row.node,
-        incoming: row.incoming,
-        collection: stone.node,
-        path: [stone.node],
-      })),
-    [stone],
-  );
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: watch tick re-reads the current stone's list.
-  useEffect(() => {
-    if (!active || server === null || domainName === null) {
-      setState(EMPTY_ENTRIES);
-      return;
-    }
-    const mine = ++seq.current;
-    loadingMore.current = false;
-    setState((prev) => ({
-      ...prev,
-      status: "loading",
-      items: prev.items.length > 0 ? prev.items : fallbackHits,
-      total: Math.max(prev.total, stone.entries, fallbackHits.length),
-    }));
-    client
-      .call("graph.find", {
-        target: { server, domain: domainName },
-        collection: stoneId,
-        direct: true,
-        limit: FIND_PAGE,
-        sort,
-      })
-      .then(
-        (output) => {
-          if (seq.current !== mine) return;
-          // Keep leaf rows (non-Collection) in Files mode when the stone also has child stones
-          // on the right bank; collections already appear as stones on the right bank.
-          // Never fall back to `stone.rows` while more pages remain (`output.next !== null`) so
-          // subsequent pages never collide or duplicate ids (0.14.2 review M5).
-          const all = hitsOf(output);
-          const leaves = all.filter((hit) => hit.node.kind !== "Collection");
-          const hasMore = output.next != null;
-          const shown = leaves.length > 0 || hasMore ? leaves : fallbackHits;
-          setState({
-            status: "ready",
-            items: shown,
-            // `stone.entries` is the frame's authoritative non-collection member count (M5).
-            total: Math.max(stone.entries, shown.length),
-            next: output.next ?? null,
-          });
-        },
-        () => {
-          if (seq.current !== mine) return;
-          setState({
-            status: "ready",
-            items: fallbackHits,
-            total: Math.max(stone.entries, fallbackHits.length),
-            next: null,
-          });
-        },
-      );
-  }, [active, client, server, domainName, stoneId, sort, tick.seq, stone.entries, fallbackHits]);
-
-  const loadMore = useCallback(() => {
-    if (
-      !active ||
-      server === null ||
-      domainName === null ||
-      state.next === null ||
-      loadingMore.current
-    ) {
-      return;
-    }
-    const mine = seq.current;
-    loadingMore.current = true;
-    client
-      .call("graph.find", {
-        target: { server, domain: domainName },
-        collection: stoneId,
-        direct: true,
-        limit: FIND_PAGE,
-        sort,
-        after: state.next,
-      })
-      .then(
-        (output) => {
-          if (seq.current !== mine) return;
-          const nextLeaves = hitsOf(output).filter((hit) => hit.node.kind !== "Collection");
-          setState((prev) => {
-            const seen = new Set(prev.items.map((item) => item.node.id));
-            const unique = nextLeaves.filter((item) => !seen.has(item.node.id));
-            return {
-              ...prev,
-              items: [...prev.items, ...unique],
-              next: output.next ?? null,
-            };
-          });
-        },
-        () => {},
-      )
-      .finally(() => {
-        loadingMore.current = false;
-      });
-  }, [active, client, server, domainName, stoneId, sort, state.next]);
-
-  return {
-    items: state.items.length > 0 ? state.items : fallbackHits,
-    total: Math.max(state.total, state.items.length, fallbackHits.length, stone.entries),
-    status: state.status,
-    hasMore: state.next !== null,
-    loadMore,
+/** Fit whole rows inside the two 10px insets. Fades and thumb track only the loaded range. */
+function FaceList({ finder, label, filtering, savedTop, measure, renderRow }: FaceListProps) {
+  const { results } = finder;
+  const scroller = useRef<HTMLDivElement>(null);
+  const [position, setPosition] = useState({ top: 0, height: 0, width: 0, extent: 0 });
+  const { top, height, width, extent } = position;
+  const ideal = filtering
+    ? Math.max(44, Math.min(58, width * 0.096))
+    : Math.max(34, Math.min(49, width * 0.077));
+  const usable = Math.max(0, height - 20);
+  const visible = Math.max(1, Math.round(usable / ideal));
+  const pitch = height === 0 ? ideal : Math.max(32, usable / visible);
+  const onPosition = useCallback(() => {
+    const el = scroller.current;
+    if (el === null) return;
+    const next = {
+      top: el.scrollTop,
+      height: el.clientHeight,
+      width: el.closest<HTMLElement>(".journey-stone")?.clientWidth ?? 0,
+      extent: el.scrollHeight,
+    };
+    setPosition((prev) =>
+      next.top === prev.top &&
+      next.height === prev.height &&
+      next.width === prev.width &&
+      next.extent === prev.extent
+        ? prev
+        : next,
+    );
+    if (!filtering) savedTop.current = el.scrollTop;
+    measure();
+  }, [measure, filtering, savedTop]);
+  useLayoutEffect(() => {
+    if (!scroller.current || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(onPosition);
+    observer.observe(scroller.current);
+    return () => observer.disconnect();
+  }, [onPosition]);
+  const max = Math.max(0, extent - height);
+  const below = top < max - 1;
+  const more = below || results.next !== null;
+  const thumb = Math.min(usable, Math.max(25, (usable * height) / Math.max(1, extent)));
+  const start = Math.min(results.hits.length, 1 + Math.round(top / pitch));
+  const end = Math.min(results.hits.length, start + visible - 1);
+  const grab = useRef(0);
+  const drag = (clientY: number, track: HTMLElement) => {
+    const el = scroller.current;
+    if (el)
+      el.scrollTop =
+        (max * (clientY - track.getBoundingClientRect().top - grab.current)) /
+        Math.max(1, usable - thumb);
   };
+  return (
+    <>
+      <div
+        className={cn(
+          "journey-face-list",
+          top > 1 && "journey-fade-above",
+          below && "journey-fade-below",
+        )}
+      >
+        <VirtualList
+          items={results.hits}
+          total={results.count}
+          label={label}
+          rowHeight={pitch}
+          keyOf={(hit) => hit.node.id}
+          onNearEnd={finder.loadMore}
+          hasMore={results.next !== null}
+          face={{ scroller, initialScrollTop: filtering ? 0 : savedTop.current, onPosition }}
+          renderRow={renderRow}
+        />
+        {max > 1 && (
+          <div
+            className="journey-face-track"
+            aria-hidden
+            onPointerDown={(event) => {
+              if (event.button !== 0) return;
+              event.preventDefault();
+              const track = event.currentTarget;
+              grab.current =
+                event.target === track
+                  ? thumb / 2
+                  : event.clientY - (event.target as HTMLElement).getBoundingClientRect().top;
+              track.setPointerCapture(event.pointerId);
+              drag(event.clientY, track);
+            }}
+            onPointerMove={(event) => {
+              if (event.currentTarget.hasPointerCapture(event.pointerId))
+                drag(event.clientY, event.currentTarget);
+            }}
+          >
+            <div
+              className="journey-face-thumb"
+              style={{
+                height: thumb,
+                transform: `translateY(${((usable - thumb) * top) / max}px)`,
+              }}
+            />
+          </div>
+        )}
+      </div>
+      {!filtering &&
+        results.hits.length > 0 &&
+        (height === 0 || max > 1 || results.next !== null) && (
+          <button
+            type="button"
+            className="journey-face-more"
+            title={more ? "Next files" : "Back to first file"}
+            onClick={() => {
+              const el = scroller.current;
+              if (!below && results.next !== null) {
+                if (results.status === "failed") finder.retry();
+                else finder.loadMore();
+              } else if (el) el.scrollTop = below ? top + visible * pitch : 0;
+            }}
+          >
+            {start}–{end} of {results.count}{" "}
+            {more ? (
+              <ChevronDown className="size-3.5" aria-hidden />
+            ) : (
+              <ChevronUp className="size-3.5" aria-hidden />
+            )}
+          </button>
+        )}
+    </>
+  );
 }
 
 export interface RiverStoneFaceProps {
   domain: DomainVm | null;
   stone: GraphRiverStoneVm;
-  x: number;
-  y: number;
+  bounds: Rect;
+  measure(): void;
+  filterRef: RefObject<HTMLInputElement | null>;
   cutout: string;
   root: boolean;
   hasChildren: boolean;
@@ -263,23 +229,21 @@ export interface RiverStoneFaceProps {
   finder: Finder;
   filterOpen: boolean;
   onToggleFilter(open: boolean): void;
-  tick: RiverTick;
-  windowsOpen: boolean;
+
+  windowsOpen: "desktop" | "mobile" | false;
   onInspectStone(stone: GraphRiverStoneVm): void;
-  onSelectRow(id: string, stoneId: string, node?: GraphRiverNodeVm): void;
-  onOpenRow(node: GraphRiverNodeVm): void;
+  onOpenRow(node: GraphRiverNodeVm, path?: readonly GraphRiverNodeVm[]): void;
   onPickHit(hit: FinderHit): void;
   onStoneContextMenu?(event: MouseEvent<HTMLElement>, stone: GraphRiverStoneVm): void;
   onRowContextMenu?(event: MouseEvent<HTMLElement>, hit: FinderHit): void;
 }
 
-const PRIORITY_CHIPS: GraphRiverPriority[] = ["high", "normal", "low"];
-
 export function RiverStoneFace({
   domain,
   stone,
-  x,
-  y,
+  bounds,
+  measure,
+  filterRef,
   cutout,
   root,
   hasChildren,
@@ -287,73 +251,20 @@ export function RiverStoneFace({
   finder,
   filterOpen,
   onToggleFilter,
-  tick,
+
   windowsOpen,
   onInspectStone,
-  onSelectRow,
   onOpenRow,
   onPickHit,
   onStoneContextMenu,
   onRowContextMenu,
 }: RiverStoneFaceProps) {
-  const sortKey = `${stone.node.id}:${stone.view.sort}`;
-  const [sortSource, setSortSource] = useState<string>(sortKey);
-  const [entrySort, setEntrySort] = useState<string>(stone.view.sort);
-  if (sortSource !== sortKey) {
-    setSortSource(sortKey);
-    setEntrySort(stone.view.sort);
-  }
-  const scrollerRef = useRef<HTMLDivElement>(null);
-  const filterInputRef = useRef<HTMLInputElement>(null);
-  const [fadeAbove, setFadeAbove] = useState(false);
-  const [fadeBelow, setFadeBelow] = useState(false);
-
-  const filtering = finder.searching;
+  const { results, searching: filtering } = finder;
   const showFilterBar = filterOpen || filtering;
-  const sharingFinderEntries =
-    !filtering &&
-    finder.open &&
-    finder.mode === "entries" &&
-    finder.entriesOf?.id === stone.node.id;
-
-  const entries = useStoneEntries(
-    domain,
-    stone,
-    entrySort,
-    !filtering && !sharingFinderEntries,
-    tick,
-  );
-  const items = filtering
-    ? finder.results.hits
-    : sharingFinderEntries
-      ? finder.results.hits.filter((hit) => hit.node.kind !== "Collection")
-      : entries.items;
-  const total = filtering
-    ? finder.results.count
-    : sharingFinderEntries
-      ? finder.results.count
-      : entries.total;
-  const loadMore = filtering || sharingFinderEntries ? finder.loadMore : entries.loadMore;
-
-  const syncScrollFades = useCallback(() => {
-    const el = scrollerRef.current;
-    if (el === null) return;
-    setFadeAbove(el.scrollTop > 4);
-    const remaining = el.scrollHeight - el.clientHeight - el.scrollTop;
-    setFadeBelow(remaining > 4);
-    if (remaining < 140) loadMore();
-  }, [loadMore]);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: recompute scroll masks whenever item count or mode changes.
-  useEffect(() => {
-    syncScrollFades();
-  }, [items.length, filtering, syncScrollFades]);
-
+  const total = filtering || results.status === "ready" ? results.count : stone.entries;
+  const savedTop = useRef(0);
   const sources = artSources(cutout);
-  const style = {
-    "--x": x,
-    "--y": y,
-  } as CSSProperties;
+  const clear = () => onToggleFilter(false);
 
   const scopeLabel =
     finder.scope === "drive"
@@ -363,23 +274,13 @@ export function RiverStoneFace({
         : `In ${stone.node.title}`;
 
   const cycleScope = () => {
-    if (root) return;
     const order: SearchScope[] = ["collection", "subtree", "drive"];
     const next = order[(order.indexOf(finder.scope) + 1) % order.length];
     finder.setScope(next);
   };
 
-  const togglePriority = (band: GraphRiverPriority) => {
-    const has = finder.filters.priorities.includes(band);
-    finder.setFilters({
-      ...finder.filters,
-      priorities: has
-        ? finder.filters.priorities.filter((b) => b !== band)
-        : [...finder.filters.priorities, band],
-    });
-  };
-
   return (
+    // biome-ignore lint/a11y/useKeyWithClickEvents: the full-cutout button handles keyboard activation.
     <li
       className={cn("journey-stone journey-stone-expanded", hasChildren && "journey-stone-mixed")}
       data-stone={stone.node.id}
@@ -388,7 +289,17 @@ export function RiverStoneFace({
       data-view-sort={stone.view.sort}
       data-view-rows={stone.view.rows}
       data-filtering={filtering ? "true" : undefined}
-      style={style}
+      style={bounds}
+      data-placed=""
+      onClick={(event) => {
+        if (
+          event.target instanceof Element &&
+          event.target.closest(
+            ".journey-face-location, .journey-expanded-boulder, .journey-expanded-flag",
+          )
+        )
+          onInspectStone(stone);
+      }}
       onContextMenu={(event) => {
         if (onStoneContextMenu === undefined) return;
         event.stopPropagation();
@@ -402,16 +313,15 @@ export function RiverStoneFace({
           <img src={sources.fallback} alt="" decoding="async" draggable={false} />
         </picture>
       )}
-      <svg className="journey-expanded-flag" viewBox="0 0 24 32" aria-hidden="true">
-        <path className="journey-flag-pole" d="M4 2 V31" />
-        <path className="journey-flag-cloth" d="M5 3 H21 L17 8.5 L21 14 H5 Z" />
-      </svg>
+      <LocationFlag expanded />
 
       {/* Clicking the exposed rock rim inspects the current stone (E04-REQ-04). */}
       <button
         type="button"
         className="journey-expanded-hit"
-        aria-label={`Inspect ${stone.node.title}`}
+        aria-label={stone.node.title}
+        data-stone-button={stone.node.id}
+        aria-current="location"
         onClick={() => onInspectStone(stone)}
       />
 
@@ -429,15 +339,9 @@ export function RiverStoneFace({
                 {root ? "Drive root" : "Current"}
               </p>
               <h3 className="journey-face-title-row">
-                <button
-                  type="button"
-                  className="journey-stone-button journey-face-title-button"
-                  data-stone-button={stone.node.id}
-                  aria-current="location"
-                  onClick={() => onInspectStone(stone)}
-                >
-                  <span className="truncate">{stone.node.title}</span>
-                </button>
+                <span className="journey-face-title-button truncate" title={stone.node.title}>
+                  {stone.node.title}
+                </span>
                 <span className="journey-face-total">
                   {filtering
                     ? `${total} ${total === 1 ? "match" : "matches"}`
@@ -451,17 +355,16 @@ export function RiverStoneFace({
             <label className="journey-face-sort">
               <span className="sr-only">Sort</span>
               <span>
-                {(filtering ? SEARCH_SORT_OPTIONS : SORT_OPTIONS).find(
-                  (o) => o.id === (filtering ? finder.sort : entrySort),
-                )?.label ?? "Order"}
+                {(filtering ? SEARCH_SORT_OPTIONS : SORT_OPTIONS).find((o) => o.id === finder.sort)
+                  ?.label ?? "Order"}
               </span>
               <ChevronDown className="size-3.5" aria-hidden />
               <select
                 aria-label="Sort files"
-                value={filtering ? finder.sort : entrySort}
+                value={finder.sort}
                 onChange={(event) => {
-                  if (filtering) finder.setSort(event.target.value);
-                  else setEntrySort(event.target.value);
+                  if (!filtering) savedTop.current = 0;
+                  finder.setSort(event.target.value);
                 }}
               >
                 {(filtering ? SEARCH_SORT_OPTIONS : SORT_OPTIONS).map((opt) => (
@@ -474,16 +377,9 @@ export function RiverStoneFace({
             <button
               type="button"
               className="journey-face-minor"
-              aria-pressed={showFilterBar}
-              aria-label={showFilterBar ? "Hide filter bar" : `Filter in ${stone.node.title}`}
-              onClick={() => {
-                if (showFilterBar && !filtering) {
-                  onToggleFilter(false);
-                } else {
-                  onToggleFilter(true);
-                  requestAnimationFrame(() => filterInputRef.current?.focus());
-                }
-              }}
+              aria-expanded={showFilterBar}
+              aria-label={showFilterBar ? "Close filters" : `Filter in ${stone.node.title}`}
+              onClick={() => (showFilterBar ? clear() : onToggleFilter(true))}
             >
               <Search className="size-4" aria-hidden />
             </button>
@@ -496,254 +392,151 @@ export function RiverStoneFace({
               <button
                 type="button"
                 className="journey-face-scope"
-                disabled={root}
-                title={
-                  root
-                    ? `Searching ${domain?.domain ?? "drive"}`
-                    : "Click to change filter scope (current stone / subfolders / drive)"
-                }
+                title="Change filter scope (current stone / subfolders / drive)"
                 onClick={cycleScope}
               >
                 {scopeLabel}
               </button>
               <input
-                ref={filterInputRef}
+                ref={filterRef}
                 type="search"
+                maxLength={MAX_TEXT}
                 aria-label={`Filter inside ${stone.node.title}`}
-                placeholder={`Filter in ${stone.node.title}…`}
+                placeholder="Filter here"
                 value={finder.text}
                 onChange={(event) => finder.setText(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key !== "Escape") return;
-                  event.preventDefault();
-                  event.stopPropagation();
-                  if (finder.text !== "" || filtered(finder.filters)) {
-                    finder.clearSearch();
-                  } else {
-                    onToggleFilter(false);
-                  }
-                }}
               />
-              {(finder.text !== "" || filtered(finder.filters)) && (
-                <button
-                  type="button"
-                  aria-label="Clear filter"
-                  onClick={() => finder.clearSearch()}
-                >
-                  <X className="size-3.5" aria-hidden />
-                </button>
-              )}
+              <button type="button" aria-label="Clear filter" onClick={clear}>
+                <X className="size-3.5" aria-hidden />
+              </button>
             </div>
-            {/* biome-ignore lint/a11y/useSemanticElements: a group of filter toggle chips, matching finder.tsx */}
-            <div className="journey-face-chips" role="group" aria-label="Quick filters">
-              <button
-                type="button"
-                aria-pressed={finder.filters.incoming}
-                onClick={() =>
-                  finder.setFilters({ ...finder.filters, incoming: !finder.filters.incoming })
-                }
-              >
-                Incoming
-              </button>
-              {PRIORITY_CHIPS.map((band) => (
-                <button
-                  key={band}
-                  type="button"
-                  aria-pressed={finder.filters.priorities.includes(band)}
-                  onClick={() => togglePriority(band)}
-                >
-                  {band[0].toUpperCase() + band.slice(1)}
-                </button>
-              ))}
-              <button
-                type="button"
-                aria-pressed={finder.filters.kind === "Resource"}
-                onClick={() =>
-                  finder.setFilters({
-                    ...finder.filters,
-                    kind: finder.filters.kind === "Resource" ? null : "Resource",
-                  })
-                }
-              >
-                Files
-              </button>
-              <button
-                type="button"
-                aria-pressed={finder.filters.kind === "Collection"}
-                onClick={() =>
-                  finder.setFilters({
-                    ...finder.filters,
-                    kind: finder.filters.kind === "Collection" ? null : "Collection",
-                  })
-                }
-              >
-                Folders
-              </button>
-              {finder.filters.tags.map((tag) => (
-                <button
-                  key={`#${tag}`}
-                  type="button"
-                  aria-pressed
-                  onClick={() =>
-                    finder.setFilters({
-                      ...finder.filters,
-                      tags: finder.filters.tags.filter((t) => t !== tag),
-                    })
-                  }
-                >
-                  #{tag} ×
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-
-        <div
-          ref={scrollerRef}
-          className={cn(
-            "journey-face-scroller",
-            fadeAbove && "journey-fade-above",
-            fadeBelow && "journey-fade-below",
-          )}
-          data-testid="journey-map-leaf-list"
-          onScroll={syncScrollFades}
-        >
-          {filtering && finder.results.status === "loading" && items.length === 0 ? (
-            <p className="journey-face-empty" role="status">
-              Filtering…
-            </p>
-          ) : items.length === 0 ? (
-            <div className="journey-face-empty">
-              <p>
-                {filtering
-                  ? `Nothing in ${stone.node.title} matches this filter.`
-                  : "Nothing here yet."}
+            <Filters finder={finder} inline />
+            {finder.notice !== null && (
+              <p className="journey-face-notice" role="status">
+                {finder.notice}
               </p>
-              {filtering && (
-                <button
-                  type="button"
-                  className="journey-face-clear"
-                  onClick={() => finder.clearSearch()}
-                >
-                  Clear filter
-                </button>
-              )}
-            </div>
-          ) : (
-            <ul
-              className="journey-face-rows"
-              aria-label={
-                filtering ? `${stone.node.title} filter results` : `${stone.node.title} entries`
-              }
-            >
-              {items.map((hit) => {
-                const { node } = hit;
-                const selected = node.id === selectedRow;
-                const isCollection = node.kind === "Collection";
-                const { tone, badge } = fileToneOf(node);
-                const date = shortDate(node.date);
-                const holderId = hit.collection?.id ?? stone.node.id;
-                const subpath =
-                  filtering && hit.collection !== null && hit.collection.id !== stone.node.id
-                    ? hit.path
-                        .slice(1)
-                        .map((p) => p.title)
-                        .join(" › ")
-                    : null;
-                return (
-                  <li
-                    key={node.id}
-                    className={cn("journey-face-row", selected && "journey-face-row-selected")}
-                    data-tone={tone}
-                    onContextMenu={(event) => {
-                      event.stopPropagation();
-                      onRowContextMenu?.(event, hit);
-                    }}
-                  >
-                    {/* biome-ignore lint/a11y/useSemanticElements: row link matches stone.tsx accessibility pattern */}
-                    <button
-                      type="button"
-                      role="link"
-                      className="journey-face-pick"
-                      data-row={node.id}
-                      data-row-of={holderId}
-                      aria-current={selected ? "true" : undefined}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        if (filtering) onPickHit(hit);
-                        else onSelectRow(node.id, holderId, node);
-                      }}
-                      onDoubleClick={(event) => {
-                        event.stopPropagation();
-                        if (isCollection) onPickHit(hit);
-                        else if (windowsOpen) onOpenRow(node);
-                      }}
-                    >
-                      <RowIcon tone={tone} />
-                      <span className="journey-face-item">
-                        <span className="journey-face-line">
-                          <span className="journey-face-name">
-                            {filtering && finder.text.trim() !== "" ? (
-                              <Highlighted title={node.title} text={finder.text} />
-                            ) : (
-                              node.title
-                            )}
-                          </span>
-                          {badge !== null && <span className="journey-face-ext">{badge}</span>}
-                          {node.priority === "high" && (
-                            <span className="journey-face-star" title="High priority">
-                              <Star className="size-3 fill-current" aria-hidden />
-                              <span className="sr-only">High priority</span>
-                            </span>
-                          )}
-                        </span>
-                        {subpath !== null && subpath !== "" && (
-                          <span className="journey-face-subpath">{subpath}</span>
-                        )}
-                      </span>
-                      {date !== null && (
-                        <>
-                          <span className="sr-only">, </span>
-                          <time className="journey-face-date" dateTime={node.date ?? undefined}>
-                            {date}
-                          </time>
-                        </>
-                      )}
-                    </button>
-                    {!isCollection && windowsOpen && (
-                      <button
-                        type="button"
-                        className="journey-face-detach"
-                        aria-label={`Open ${node.title} in window`}
-                        title={`Open ${node.title} in standalone window`}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          onOpenRow(node);
-                        }}
-                      >
-                        <ArrowUpRight className="size-4" aria-hidden />
-                      </button>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </div>
-
-        {!filtering && total > 0 && (
-          <div className="journey-face-more">
-            <span>
-              {items.length < total
-                ? `1–${items.length} of ${total}`
-                : `${total} ${total === 1 ? "file" : "files"}`}
-            </span>
-            {entries.hasMore && (
-              <button type="button" className="journey-face-more-btn" onClick={entries.loadMore}>
-                Load more <ChevronDown className="size-3.5" aria-hidden />
-              </button>
             )}
           </div>
+        )}
+        {results.status === "failed" && (
+          <div className="journey-face-notice" role="alert">
+            <span>{results.error}</span>
+            <button type="button" className="journey-face-clear" onClick={finder.retry}>
+              Retry
+            </button>
+          </div>
+        )}
+        {results.hits.length === 0 && results.next === null ? (
+          <p className="journey-face-empty" role="status">
+            {results.status === "loading"
+              ? filtering
+                ? "Filtering…"
+                : "Reading files…"
+              : results.status === "failed"
+                ? null
+                : filtering
+                  ? `Nothing matches this filter.`
+                  : "Nothing here yet."}
+          </p>
+        ) : (
+          <FaceList
+            key={results.key}
+            label={filtering ? `${stone.node.title} filter results` : `${stone.node.title} entries`}
+            finder={finder}
+            filtering={filtering}
+            savedTop={savedTop}
+            measure={measure}
+            renderRow={(hit) => {
+              const { node } = hit;
+              const selected = node.id === selectedRow;
+              const isCollection = node.kind === "Collection";
+              const { Icon, tone, badge } = fileType(hit);
+              const date = shortDate(node.date);
+              const holderId = hit.collection?.id ?? stone.node.id;
+              const subpath =
+                filtering && holderId !== stone.node.id
+                  ? hit.path
+                      .slice(1)
+                      .map((p) => p.title)
+                      .join(" › ")
+                  : null;
+              return (
+                // biome-ignore lint/a11y/noStaticElementInteractions: the row delegates context menus for both focusable controls.
+                <div
+                  className={cn("journey-face-row", selected && "journey-face-row-selected")}
+                  data-tone={tone}
+                  onContextMenu={(event) => {
+                    event.stopPropagation();
+                    onRowContextMenu?.(event, hit);
+                  }}
+                >
+                  {/* biome-ignore lint/a11y/useSemanticElements: row link matches stone.tsx accessibility pattern */}
+                  <button
+                    type="button"
+                    role="link"
+                    data-vrow
+                    className="journey-face-pick"
+                    data-row={node.id}
+                    data-row-of={stone.node.id}
+                    aria-current={selected ? "true" : undefined}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onPickHit(hit);
+                    }}
+                    onDoubleClick={(event) => {
+                      event.stopPropagation();
+                      if (!isCollection && windowsOpen) onOpenRow(node, hit.path);
+                    }}
+                  >
+                    <Icon className="journey-face-row-icon" aria-hidden />
+                    <span className="journey-face-item">
+                      <span className="journey-face-line">
+                        <span className="journey-face-name">
+                          {filtering && finder.text.trim() !== "" ? (
+                            <Highlighted title={node.title} text={finder.text} />
+                          ) : (
+                            node.title
+                          )}
+                        </span>
+                        {badge !== null && <span className="journey-face-ext">{badge}</span>}
+                        {node.priority === "high" && (
+                          <span className="journey-face-star" title="High priority">
+                            <Star className="size-3 fill-current" aria-hidden />
+                            <span className="sr-only">High priority</span>
+                          </span>
+                        )}
+                      </span>
+                      {subpath !== null && subpath !== "" && (
+                        <span className="journey-face-subpath">{subpath}</span>
+                      )}
+                    </span>
+                    {date !== null && (
+                      <>
+                        <span className="sr-only">, </span>
+                        <time className="journey-face-date" dateTime={node.date ?? undefined}>
+                          {date}
+                        </time>
+                      </>
+                    )}
+                  </button>
+                  {!isCollection && windowsOpen && (
+                    <button
+                      type="button"
+                      className="journey-face-detach"
+                      aria-label={`Open ${node.title}${windowsOpen === "desktop" ? " in window" : ""}`}
+                      title={`Open ${node.title}`}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onOpenRow(node, hit.path);
+                      }}
+                    >
+                      <ArrowUpRight className="size-4" aria-hidden />
+                    </button>
+                  )}
+                </div>
+              );
+            }}
+          />
         )}
       </div>
     </li>

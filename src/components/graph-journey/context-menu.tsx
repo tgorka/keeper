@@ -22,6 +22,8 @@ export type RiverMenuEntry =
     };
 
 export interface RiverMenuState {
+  /** The toggle button, if any, handles its own second click. */
+  trigger?: HTMLButtonElement;
   x: number;
   y: number;
   label: string;
@@ -112,6 +114,7 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
     };
 
     const onPointerDown = (event: MouseEvent) => {
+      if (menu.trigger?.contains(event.target as Node)) return;
       if (ref.current !== null && !ref.current.contains(event.target as Node)) {
         onCloseRef.current();
       }

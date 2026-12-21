@@ -81,6 +81,11 @@ async function opened() {
   await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
 }
 
+async function chart() {
+  fireEvent.click(screen.getByRole("button", { name: "River chart" }));
+  await screen.findByRole("button", { name: "Unfold search & filters" });
+}
+
 async function travel(id: string) {
   fireEvent.click(button(id));
   await waitFor(() => expect(stoneOf(id)?.dataset.place).toBe("river"));
@@ -91,11 +96,13 @@ async function at2026() {
   await travel(RIVER_IDS.notes);
   await travel(RIVER_IDS.journal);
   await travel(RIVER_IDS.y2026);
+  await screen.findByRole("list", { name: "2026 entries" });
 }
 
 async function inspectHarborWalk() {
   await at2026();
   fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+  fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
   await waitFor(() => expect(within(panel()).getByText("Draft")).toBeInTheDocument());
 }
 
@@ -441,6 +448,7 @@ describe("focus after fold, unfold, Edit, Save and Cancel (finding 8)", () => {
       expect(document.activeElement).toBe(screen.getByRole("button", { name: "Unfold inspector" })),
     );
 
+    await chart();
     const rightRail = screen.getByRole("button", { name: "Unfold search & filters" });
     rightRail.focus();
     fireEvent.click(rightRail);
@@ -501,10 +509,11 @@ describe("graph.find races (finding 4)", () => {
       },
     });
     await opened();
+    await chart();
     fireEvent.change(searchField(), { target: { value: "harbor" } });
-    await waitFor(() => expect(finds(t)).toHaveLength(1));
+    await waitFor(() => expect(finds(t).filter((f) => f.text)).toHaveLength(1));
     fireEvent.change(searchField(), { target: { value: "winter" } });
-    await waitFor(() => expect(finds(t)).toHaveLength(2));
+    await waitFor(() => expect(finds(t).filter((f) => f.text)).toHaveLength(2));
     const list = await within(searchPanel()).findByRole("list", { name: "Results" });
     await waitFor(() => expect(within(list).getAllByRole("listitem")).toHaveLength(2));
     await act(async () => slow.open());
@@ -531,15 +540,15 @@ describe("graph.find races (finding 4)", () => {
     await travel(RIVER_IDS.notes);
     await travel(RIVER_IDS.journal);
     await travel(RIVER_IDS.y2023);
-    fireEvent.click(screen.getByRole("button", { name: "Entries" }));
-    const list = await within(searchPanel()).findByRole("list", { name: "2023 entries" });
+    const list = await screen.findByRole("list", { name: "2023 entries" });
     await waitFor(() => expect(within(list).getAllByRole("listitem").length).toBeGreaterThan(0));
     const scroller = list.parentElement as HTMLElement;
-    scroller.scrollTop = 25 * 52;
+    const pitch = Number.parseFloat(within(list).getAllByRole("listitem")[0].style.height);
+    scroller.scrollTop = 25 * pitch;
     fireEvent.scroll(scroller);
     await waitFor(() => expect(finds(t).filter((f) => f.after === "30")).toHaveLength(1));
     // More scrolling while that page is in flight asks nothing more.
-    scroller.scrollTop = 28 * 52;
+    scroller.scrollTop = 28 * pitch;
     fireEvent.scroll(scroller);
     await act(async () => {});
     expect(finds(t).filter((f) => f.after != null)).toHaveLength(1);
@@ -563,6 +572,7 @@ describe("graph.find's limits (finding 5)", () => {
   async function searching() {
     const t = rig();
     await opened();
+    await chart();
     fireEvent.change(searchField(), { target: { value: "harbor" } });
     await within(searchPanel()).findByRole("group", { name: "Filters" });
     return t;
@@ -631,8 +641,7 @@ describe("a drive change (finding 10)", () => {
     await travel(RIVER_IDS.notes);
     await travel(RIVER_IDS.journal);
     await travel(RIVER_IDS.y2026);
-    fireEvent.click(screen.getByRole("button", { name: "Entries" }));
-    await within(searchPanel()).findByRole("list", { name: "2026 entries" });
+    await screen.findByRole("list", { name: "2026 entries" });
     fireEvent.change(screen.getByRole("combobox", { name: "Drive" }), {
       target: { value: `${other.server} ${other.domain}` },
     });
@@ -667,7 +676,9 @@ describe("the search chord and the debounce (findings 12, 14)", () => {
     fireEvent.keyDown(button(RIVER_IDS.root), { key: "k", altKey: true, isComposing: true });
     expect(document.activeElement).not.toBe(searchField());
     fireEvent.keyDown(button(RIVER_IDS.root), { key: "k", altKey: true });
-    expect(document.activeElement).toBe(searchField());
+    expect(document.activeElement).toBe(
+      screen.getByRole("searchbox", { name: "Filter inside tgdrive" }),
+    );
   });
 
   it("asks graph.find once for keystrokes inside 150 ms", async () => {
@@ -680,12 +691,12 @@ describe("the search chord and the debounce (findings 12, 14)", () => {
         vi.advanceTimersByTime(100);
       });
     }
-    expect(finds(t)).toHaveLength(0);
+    expect(finds(t).filter((f) => f.text)).toHaveLength(0);
     await act(async () => {
       vi.advanceTimersByTime(150);
     });
-    expect(finds(t)).toHaveLength(1);
-    expect(finds(t)[0].text).toBe("harb");
+    expect(finds(t).filter((f) => f.text)).toHaveLength(1);
+    expect(last(finds(t))?.text).toBe("harb");
   });
 });
 
@@ -745,6 +756,7 @@ describe("deselect hides incoming links (finding 13)", () => {
     expect(document.querySelectorAll('[data-place="source"]')).toHaveLength(0);
 
     fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
     fireEvent.click(await within(panel()).findByRole("button", { name: "Show" }));
     await waitFor(() => expect(last(rivers(t))?.selected).toBe(RIVER_IDS.harborWalk));
     fireEvent.click(screen.getByRole("button", { name: "River chart" }));
@@ -806,8 +818,10 @@ describe("the re-check (one high, two mediums, four lows)", () => {
       viewport(1280);
       const t = rig();
       await at2026();
-      // A row opens the inspector and Entries: the inspector, opened last, stays.
+      // The inspector stays open when switching to Chart.
       fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+      fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
+      await chart();
       await waitFor(() => expect(panel()).toBeInTheDocument());
       expect(screen.queryByRole("complementary", { name: "Search & filters" })).toBeNull();
       expect(screen.getByRole("button", { name: "Unfold search & filters" })).toBeInTheDocument();
@@ -815,7 +829,6 @@ describe("the re-check (one high, two mediums, four lows)", () => {
       fireEvent.click(screen.getByRole("button", { name: "Unfold search & filters" }));
       await waitFor(() => expect(searchPanel()).toBeInTheDocument());
       expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
-      fireEvent.click(screen.getByRole("button", { name: "River chart" }));
       await waitFor(() => expect(last(rivers(t))).toMatchObject({ layout: "chart", budget: 9 }));
       fireEvent.click(
         within(searchPanel()).getByRole("button", { name: "Fold search and filters" }),
@@ -828,6 +841,8 @@ describe("the re-check (one high, two mediums, four lows)", () => {
       rig();
       await at2026();
       fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+      fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
+      await chart();
       await waitFor(() => expect(panel()).toBeInTheDocument());
       fireEvent.click(screen.getByRole("button", { name: "Entries" }));
       await waitFor(() => expect(searchPanel()).toBeInTheDocument());
@@ -860,7 +875,7 @@ describe("the re-check (one high, two mediums, four lows)", () => {
       const t = rig();
       await shown(t);
       fireEvent.change(searchField(), { target: { value: "winter light" } });
-      fireEvent.click(await within(searchPanel()).findByRole("button", { name: /Winter light/ }));
+      fireEvent.click(await screen.findByRole("link", { name: /Winter light/ }));
       await waitFor(() => expect(last(rivers(t))?.selected).toBeUndefined());
     });
   });
@@ -956,6 +971,7 @@ describe("round 3", () => {
     rig();
     await at2026();
     fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
     await waitFor(() => expect(inspectorShown()).toBeInTheDocument());
     fireEvent.click(rowOf(RIVER_IDS.winterLight));
     await waitFor(() => expect(within(panel()).getByText("Winter light")).toBeInTheDocument());
@@ -980,7 +996,9 @@ describe("round 3", () => {
     rig();
     await at2026();
     fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
     await waitFor(() => expect(inspectorShown()).toBeInTheDocument());
+    await chart();
     fireEvent.click(screen.getByRole("button", { name: "Entries" }));
     await waitFor(() => expect(searchPanel()).toBeInTheDocument());
     expect(inspectorShown()).toBeNull();
@@ -998,7 +1016,7 @@ describe("round 3", () => {
     await travel(RIVER_IDS.notes);
     const title = (id: string) => button(id).querySelector(".journey-title-text");
     expect(title(RIVER_IDS.journal)).toHaveAttribute("title", "Journal");
-    expect(title(RIVER_IDS.notes)).not.toHaveAttribute("title");
+    expect(button(RIVER_IDS.notes)).not.toHaveAttribute("title");
   });
 
   it("draws only the first source row of a source stone, so none is focusable out of view", async () => {

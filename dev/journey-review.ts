@@ -34,6 +34,7 @@ const IDLE_MS = Number(process.env.IDLE_MS ?? 10_000);
 
 interface Target {
   type: string;
+  url: string;
   webSocketDebuggerUrl: string;
 }
 
@@ -250,37 +251,81 @@ async function scenes(session: Session, width: number, height: number): Promise<
   await dock();
   shots.push(await shoot(session, name("03")));
   await undock();
-  await session.evaluate(`${q('[data-row="f-2026-0"]')}.click()`);
+  const row = q('.journey-face [data-row="f-2026-0"]');
+  await waitFor(session, "unfiltered files on the current stone", row);
+  const scroller = q(".journey-face-scroller");
+  const more = q(".journey-face-more");
+  const pitch = await session.evaluate<number>(
+    `${row}.closest("[data-index]").getBoundingClientRect().height`,
+  );
+  const pageSize = await session.evaluate<number>(
+    `Math.round((${scroller}.clientHeight - 20) / ${pitch})`,
+  );
+  await session.evaluate(`${more}.click()`);
+  await sleep(SETTLE_MS);
+  const offset = await session.evaluate<number>(`${scroller}.scrollTop`);
+  if (Math.abs(offset - pageSize * pitch) > 1) {
+    throw new Error(`Expected one page of ${pageSize} files, got ${offset / pitch} rows`);
+  }
+  await session.evaluate(`${scroller}.scrollTop = 0`);
+  await waitFor(session, "first file after scroll", row);
+  await session.evaluate(`${row}.click()`);
+  await waitFor(session, "the selected file", `${row}.getAttribute("aria-current") === "true"`);
+  if (await session.evaluate(`${q(".journey-panel-left, .journey-panel-right")} !== null`)) {
+    throw new Error("Selecting a row opened a panel");
+  }
+  await clickButton(session, "Unfold inspector");
   await waitFor(session, "the inspector", q(".journey-panel-left"));
   shots.push(await shoot(session, name("04")));
   await clickButton(session, "3 incoming");
   await waitFor(session, "the sources", q('[data-place="source"]'));
   shots.push(await shoot(session, name("05")));
-  // Scene 06: Harbor walk read in the trusted viewer over the map (journey E02 S4), then Back to
-  // river, which changes nothing on the map.
-  const canOpen = await session.evaluate<boolean>(`(() => {
-    const open = [...document.querySelectorAll('[role="group"][aria-label="Open"] button')]
-      .find((b) => (b.textContent ?? '').trim() === 'Open');
-    if (!open || open.disabled) return false;
-    open.click();
-    return true;
-  })()`);
-  if (canOpen) {
-    await waitFor(session, "the reading window", q('.journey-viewer-backdrop [role="dialog"]'));
-    shots.push(await shoot(session, name("06")));
-    await clickButton(session, "Back to river");
-    await sleep(SETTLE_MS);
+  // In the desktop fixture, the app's standalone file window is a separate browser tab.
+  const open = q('[role="group"][aria-label="Open"] button[title="Open"]:not(:disabled)');
+  if (await session.evaluate<boolean>(`Boolean(${open})`)) {
+    await session.send("Runtime.evaluate", { expression: `${open}.click()`, userGesture: true });
+    let tab: Target | undefined;
+    for (let attempt = 0; attempt < 60 && !tab; attempt += 1) {
+      await sleep(150);
+      const targets = (await (await fetch(`${CDP_URL}/json/list`)).json()) as Target[];
+      tab = targets.find(
+        (t) =>
+          t.type === "page" &&
+          t.url.startsWith(new URL("/journey.html?", APP_URL).href) &&
+          new URL(t.url).searchParams.get("mode") === "file",
+      );
+    }
+    if (!tab) throw new Error("Open did not launch a file window");
+    const reader = await Session.open(tab.webSocketDebuggerUrl);
+    try {
+      await reader.send("Emulation.setDeviceMetricsOverride", {
+        width,
+        height,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      await waitFor(reader, "the reading window", q(".journey-viewer-standalone"));
+      shots.push(await shoot(reader, name("06")));
+      await reader.send("Page.close");
+    } finally {
+      reader.close();
+    }
   } else {
     console.log(`scene 06 at ${width}: not drawn (no Open: the shell's leaf viewer is not here)`);
   }
+  await clickButton(session, "Hide incoming");
+  await clickButton(session, "Close inspector");
   // Typed as React hears it: the native setter, then an input event.
   await session.evaluate(`(() => {
-    const field = ${q('input[type="search"]')};
+    const field = ${q(".journey-search-input")};
     field.focus();
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, 'harbor');
     field.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
-  await waitFor(session, "results", q(".journey-panel-right .journey-hit"));
+  await waitFor(session, "filtered results on the stone", q(".journey-face [data-row] mark"));
+  if (await session.evaluate(`Boolean(${q(".journey-panel-right")})`)) {
+    throw new Error("Journey duplicated its results in the side panel");
+  }
   shots.push(await shoot(session, name("08")));
   return shots;
 }

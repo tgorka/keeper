@@ -22,11 +22,38 @@ import type {
 } from "@/lib/core/gen/operations";
 import { cn } from "@/lib/utils";
 import { artSources } from "./art";
-import { countsLine, itemCount, itemsLine, shortDate } from "./layout";
+import { countsLine, itemCount, itemsLine, type Rect, shortDate } from "./layout";
 
 export type StonePlace = "river" | "parent" | "right" | "source" | "chart";
 
+/** The river motif marks the current location on compact and expanded stones. */
+export function LocationFlag({ expanded = false }: { expanded?: boolean }) {
+  return (
+    <svg
+      className={cn("journey-flag", expanded && "journey-expanded-flag")}
+      viewBox="0 0 46 64"
+      aria-hidden="true"
+    >
+      <path className="journey-flag-pole" d="M4 4V63" />
+      <circle cx="4" cy="4" r="3" fill="var(--river-lantern)" />
+      <path
+        className="journey-flag-cloth"
+        stroke="var(--journey-ink)"
+        d="M5 8Q14 4 24 8T45 8L36 21l8 14q-9 4-20 0T5 35Z"
+      />
+      <path
+        fill="none"
+        stroke="var(--journey-ink)"
+        strokeWidth="1.8"
+        strokeLinecap="round"
+        d="M11 15q5-3 10 0t10 0M11 21q5-3 10 0t10 0M11 27q5-3 10 0t10 0"
+      />
+    </svg>
+  );
+}
+
 interface StoneBodyProps {
+  compact: boolean;
   stone: GraphRiverStoneVm;
   mode: GraphStoneMode;
   selectedRow: string | null;
@@ -39,6 +66,7 @@ interface StoneBodyProps {
 
 /** The body by display mode (E02-REQ-13). Rows only from `stone.rows` (E02-REQ-12). */
 function StoneBody({
+  compact,
   stone,
   mode,
   selectedRow,
@@ -48,9 +76,9 @@ function StoneBody({
   onAllEntries,
 }: StoneBodyProps) {
   if (mode === "records" && stone.rows.length > 0) {
-    // A source stone's label holds one row (its height is bounded, river.css): the rows past it
-    // would be clipped out of view yet still take focus, so only the first is drawn.
-    const rows = stone.role === "source" ? stone.rows.slice(0, 1) : stone.rows;
+    // Bank and source labels have room for one row. Clipping extra buttons would leave
+    // them in the tab order. Opening the bank stone shows all its files.
+    const rows = compact ? stone.rows.slice(0, 1) : stone.rows;
     return (
       <>
         <ul className="journey-rows" aria-label={`${stone.node.title} entries`}>
@@ -97,7 +125,7 @@ function StoneBody({
             );
           })}
         </ul>
-        {stone.role !== "source" &&
+        {!compact &&
           stone.entries > stone.rows.length &&
           (onAllEntries === undefined ? (
             <p className="journey-all">All {stone.entries} entries →</p>
@@ -136,6 +164,7 @@ export interface StoneProps {
   x: number;
   y: number;
   scale: number;
+  bounds?: Rect;
   cutout: string | null;
   floor: string | null;
   scrim: "scrim" | "scrim-strong";
@@ -197,11 +226,11 @@ export function Stone(props: StoneProps) {
   const current = stone.role === "current";
   const parent = place === "parent";
   const eyebrow = current ? (root ? "Drive root" : "Current") : parent ? "Parent" : null;
-  const style = { "--x": x, "--y": y, "--w": scale } as CSSProperties;
+  const style = { "--x": x, "--y": y, "--w": scale, ...props.bounds } as CSSProperties;
   const sizes = `${Math.ceil(scale)}vw`;
   const count = itemCount(stone);
   const onStoneClick = (event: MouseEvent<HTMLLIElement>) => {
-    if (isNestedStoneControl(event.target, event.currentTarget)) return;
+    if (event.defaultPrevented || isNestedStoneControl(event.target, event.currentTarget)) return;
     props.onActivate(stone, place);
   };
   return (
@@ -211,6 +240,7 @@ export function Stone(props: StoneProps) {
       data-stone={stone.node.id}
       data-place={place}
       data-mode={mode}
+      data-placed={props.bounds ? "" : undefined}
       style={style}
       onClick={onStoneClick}
       onContextMenu={(event) => {
@@ -222,12 +252,7 @@ export function Stone(props: StoneProps) {
     >
       {cutout !== null && <Art name={cutout} className="journey-cutout" sizes={sizes} />}
       {floor !== null && <Art name={floor} className="journey-floor" sizes={sizes} />}
-      {current && place !== "chart" && (
-        <svg className="journey-flag" viewBox="0 0 24 32" aria-hidden="true">
-          <path className="journey-flag-pole" d="M4 2 V31" />
-          <path className="journey-flag-cloth" d="M5 3 H21 L17 8.5 L21 14 H5 Z" />
-        </svg>
-      )}
+      {current && place !== "chart" && <LocationFlag />}
       <div className={cn("journey-label", current && "journey-label-current")} data-scrim={scrim}>
         {eyebrow !== null && (
           <p className="journey-eyebrow">
@@ -289,6 +314,7 @@ export function Stone(props: StoneProps) {
           <p className="journey-counts">{itemsLine(stone)}</p>
         ) : (
           <StoneBody
+            compact={place === "right" || stone.role === "source"}
             stone={stone}
             // Journey's current stone says what it holds unless it lists records (riverlight 01,
             // 03); Chart's centre draws its mode as answered, like every Chart stone. A source

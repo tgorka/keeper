@@ -411,6 +411,69 @@ fn invalid(answer: Reply, pointer: &str) {
 
 // ── E01-REQ-08 ─────────────────────────────────────────────────────────
 
+#[tokio::test(flavor = "current_thread")]
+async fn file_icons_use_only_live_file_references_in_the_hits_domain() {
+    let w = world();
+    let input = json!({"collection": id(Y2026), "direct": true, "text": "Tide table"});
+    let hit = |page: GraphFindVm| {
+        assert_eq!(hits(&page), ids(&[FILE]));
+        page.groups[0].hits[0].file_extension.clone()
+    };
+    assert_eq!(hit(w.found(input.clone()).await), None);
+    let file = |number, name: &str, domain: &str, lifecycle: &str| {
+        upsert(
+            "files_entries",
+            json!({
+                "id": id(number), "domain": domain, "drive_key": format!("{domain}/notes"),
+                "parent_id": id(5001), "name": name, "name_fold": name.to_lowercase(),
+                "kind": "file", "content_id": "c1", "size": 42, "media_type": null,
+                "mtime_ms": 1, "mode": "normal", "revision": "1", "lifecycle": lifecycle,
+                "created_event_id": "e", "updated_event_id": "e", "updated_seq": "1",
+                "author_actor": "ana", "author_client": "dev1",
+            }),
+        )
+    };
+    let entry = |name: &str, domain: &str, lifecycle: &str| file(5000, name, domain, lifecycle);
+    let reference = |number| {
+        upsert(
+            "kg_file_refs",
+            json!({
+                "entry_id": id(number), "graph": DB, "node_id": id(FILE), "node_kind": "Resource"
+            }),
+        )
+    };
+    w.replica
+        .mutate(vec![reference(5000), entry("report.final.PDF", DB, "live")])
+        .expect("file metadata");
+    let result = w.find(input.clone()).await.expect("typed hit");
+    assert!(!result.to_string().contains("report.final"));
+    assert_eq!(
+        hit(serde_json::from_value(result).expect("page")),
+        Some("pdf".into())
+    );
+    for row in [
+        entry(".hidden", DB, "live"),
+        entry("report.bad suffix", DB, "live"),
+        entry("report.md", DB, "deleted"),
+        entry("report.png", "elsewhere", "live"),
+    ] {
+        w.replica.mutate(vec![row]).expect("update file");
+        assert_eq!(hit(w.found(input.clone()).await), None);
+    }
+    w.replica
+        .mutate(vec![
+            reference(5002),
+            file(5002, "other.md", DB, "live"),
+            entry("first.png", DB, "live"),
+        ])
+        .expect("multiple live references");
+    assert_eq!(hit(w.found(input.clone()).await), Some("png".into()));
+    w.replica
+        .mutate(vec![entry("README", DB, "live")])
+        .expect("no suffix");
+    assert_eq!(hit(w.found(input).await), None);
+}
+
 /// E01-REQ-08: text, an incoming relation, a band and a tag together: the
 /// fixture's one matching entry, grouped under its collection with the
 /// collection's path from the root.

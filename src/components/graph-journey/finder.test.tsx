@@ -1,5 +1,5 @@
 /**
- * Search & filters beside the river (journey E02 S3) through the real `createCoreClient` over the
+ * Chart search & filters beside the river (journey E02 S3) through the real `createCoreClient` over the
  * fixture transport: Ctrl K and the header field, `graph.find` with the filter chips, the empty
  * sentence with Reset, travelling to a result, a collection's virtualised Entries paged by
  * `after`, watch ticks, and the fold rails with Chart's budget (E02-REQ-27 … E02-REQ-30).
@@ -43,14 +43,18 @@ const crumbs = () =>
     .map((li) => li.textContent);
 const results = () => within(searchPanel()).getByRole("list", { name: "Results" });
 
-async function opened() {
+async function opened(chart = true) {
   render(<RiverView />);
   await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
+  if (chart) {
+    fireEvent.click(screen.getByRole("button", { name: "River chart" }));
+    await waitFor(() => expect(stoneOf(RIVER_IDS.root)?.dataset.place).toBe("chart"));
+  }
 }
 
 async function travel(id: string) {
   fireEvent.click(button(id));
-  await waitFor(() => expect(stoneOf(id)?.dataset.place).toBe("river"));
+  await waitFor(() => expect(button(id)).toHaveAttribute("aria-current", "location"));
 }
 
 async function search(text: string) {
@@ -145,8 +149,13 @@ describe("search (E02-REQ-27)", () => {
     await search("harbor lights");
     const hit = await within(searchPanel()).findByRole("button", { name: /Harbor lights/ });
     fireEvent.click(hit);
-    await waitFor(() => expect(stoneOf(RIVER_IDS.y2026)?.dataset.place).toBe("river"));
-    expect(rivers(t)[rivers(t).length - 1]).toMatchObject({ focus: RIVER_IDS.y2026, page_size: 4 });
+    await waitFor(() =>
+      expect(button(RIVER_IDS.y2026)).toHaveAttribute("aria-current", "location"),
+    );
+    expect(rivers(t)[rivers(t).length - 1]).toMatchObject({
+      focus: RIVER_IDS.y2026,
+      layout: "chart",
+    });
     // Not among 2026's four rows, yet selected: the breadcrumb ends with it and it is inspected.
     expect(crumbs()).toEqual(["tgdrive", "Notes", "Journal", "2026", "Harbor lights"]);
     const inspector = await screen.findByRole("complementary", { name: "Inspector" });
@@ -205,7 +214,9 @@ describe("search (E02-REQ-27)", () => {
     await opened();
     await search("journal");
     fireEvent.click(await within(searchPanel()).findByRole("button", { name: /^Journal/ }));
-    await waitFor(() => expect(stoneOf(RIVER_IDS.journal)?.dataset.place).toBe("river"));
+    await waitFor(() =>
+      expect(button(RIVER_IDS.journal)).toHaveAttribute("aria-current", "location"),
+    );
     expect(crumbs()).toEqual(["tgdrive", "Notes", "Journal"]);
   });
 
@@ -265,7 +276,7 @@ describe("review fixes", () => {
         name: "tgdrive",
       }),
     );
-    await waitFor(() => expect(stoneOf(RIVER_IDS.root)?.dataset.place).toBe("river"));
+    await waitFor(() => expect(button(RIVER_IDS.root)).toHaveAttribute("aria-current", "location"));
     await waitFor(() => expect(finds(t)[finds(t).length - 1].collection).toBeUndefined());
     expect(within(searchPanel()).getByRole("combobox", { name: "Search in" })).toHaveValue("drive");
   });
@@ -364,19 +375,19 @@ describe("Entries (E02-REQ-29)", () => {
     expect(within(list).getByText("Entry 97").closest("li")).toHaveAttribute("aria-posinset", "97");
   });
 
-  it("lists all 32 entries inside the map and opens Entries panel from the bottom bar", async () => {
+  it("selects, inspects and refreshes the on-map list without opening a second list", async () => {
     const t = rig();
-    await opened();
+    await opened(false);
     await travel(RIVER_IDS.notes);
     await travel(RIVER_IDS.journal);
     await travel(RIVER_IDS.y2026);
-    expect(screen.getByTestId("journey-map-leaf-list")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Entries" }));
-    const list = await within(searchPanel()).findByRole("list", { name: "2026 entries" });
+    const list = await screen.findByRole("list", { name: "2026 entries" });
+    expect(screen.queryByRole("complementary", { name: "Search & filters" })).toBeNull();
     await waitFor(() => expect(within(list).getAllByRole("listitem").length).toBeGreaterThan(0));
     expect(within(list).getAllByRole("listitem")[0]).toHaveAttribute("aria-setsize", "32");
     // Picking an entry selects it on the map and inspects it.
-    fireEvent.click(within(list).getByRole("button", { name: /Winter light/ }));
+    fireEvent.click(within(list).getByRole("link", { name: /Winter light/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Unfold inspector" }));
     const row = document.querySelector(`[data-row="${RIVER_IDS.winterLight}"]`);
     expect(row).toHaveAttribute("aria-current", "true");
     await screen.findByRole("complementary", { name: "Inspector" });
@@ -395,7 +406,6 @@ describe("fold (E02-REQ-30)", () => {
     expect(screen.getByRole("button", { name: "Unfold search & filters" })).toHaveTextContent(
       "Search & filters",
     );
-    fireEvent.click(screen.getByRole("button", { name: "River chart" }));
     await waitFor(() =>
       expect(rivers(t)[rivers(t).length - 1]).toMatchObject({ layout: "chart", budget: 16 }),
     );
@@ -420,7 +430,7 @@ describe("fold (E02-REQ-30)", () => {
 
   it("asks no new frame in Journey when a panel opens", async () => {
     const t = rig();
-    await opened();
+    await opened(false);
     const asked = rivers(t).length;
     fireEvent.click(screen.getByRole("button", { name: "Unfold inspector" }));
     await screen.findByRole("complementary", { name: "Inspector" });

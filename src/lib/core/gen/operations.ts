@@ -6,7 +6,7 @@ import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "3941f9b5977ab082f6fc2d57258dcfb1c5ed3230e2c322c8cf86c7566231dca4";
+export const CATALOGUE_DIGEST = "48ab5d9bc7610e26ac4074a9e621b1822a92eee93fb23ceb79b093c646f3bf23";
 
 export type { A2uiBatchVm };
 export type { LinkResolveInput };
@@ -1168,6 +1168,7 @@ export type GraphFindGroupVm = {
 };
 
 export type GraphFindHitVm = {
+  file_extension?: string | null;
   incoming: number;
   node: GraphRiverNodeVm;
 };

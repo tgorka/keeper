@@ -42,13 +42,15 @@ export interface SearchFieldProps {
   domain: string | null;
   /** Escape on an empty field: give focus back to the map. */
   onLeave(): void;
+  /** Journey closes its whole on-stone filter and returns focus to the current stone. */
+  onClear?(): void;
   /** Words typed: the person asks for the search panel. */
   onSearch(): void;
 }
 
 /** The header's large search field (Flow C step 1): the search chord focuses it. */
 export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(function SearchField(
-  { finder, domain, onLeave, onSearch },
+  { finder, domain, onLeave, onSearch, onClear },
   ref,
 ) {
   const chord = useSearchChordLabel();
@@ -71,6 +73,10 @@ export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(functi
           if (event.key !== "Escape") return;
           event.preventDefault();
           event.stopPropagation();
+          if (onClear) {
+            onClear();
+            return;
+          }
           if (finder.text !== "") {
             finder.setText("");
             return;
@@ -84,7 +90,7 @@ export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(functi
           type="button"
           className="journey-icon-button"
           aria-label="Clear search"
-          onClick={() => finder.setText("")}
+          onClick={onClear ?? (() => finder.setText(""))}
         >
           <X className="size-3.5" aria-hidden />
         </button>
@@ -155,7 +161,7 @@ function AddChip({
       value={value}
       onChange={(event) => setValue(event.target.value)}
       onKeyDown={(event) => {
-        if (event.key !== "Enter") return;
+        if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
         event.preventDefault();
         const next = value.trim();
         if (next !== "") onAdd(next);
@@ -165,12 +171,16 @@ function AddChip({
   );
 }
 
-function Filters({ finder }: { finder: Finder }) {
+export function Filters({ finder, inline = false }: { finder: Finder; inline?: boolean }) {
   const { filters } = finder;
   const set = (next: Partial<typeof filters>) => finder.setFilters({ ...filters, ...next });
   return (
     // biome-ignore lint/a11y/useSemanticElements: a group of filter toggles, not a form's fieldset.
-    <div role="group" aria-label="Filters" className="journey-chips">
+    <div
+      role="group"
+      aria-label="Filters"
+      className={inline ? "journey-face-chips" : "journey-chips"}
+    >
       <Chip pressed={filters.incoming} onClick={() => set({ incoming: !filters.incoming })}>
         Incoming
       </Chip>
@@ -189,6 +199,16 @@ function Filters({ finder }: { finder: Finder }) {
           {PRIORITY_LABEL[band]}
         </Chip>
       ))}
+      {inline &&
+        KINDS.slice(1).map(({ id, label }) => (
+          <Chip
+            key={id}
+            pressed={filters.kind === id}
+            onClick={() => set({ kind: filters.kind === id ? null : id })}
+          >
+            {id === "Collection" ? "Folders" : label}
+          </Chip>
+        ))}
       {filters.tags.map((tag) => (
         <Chip
           key={`#${tag}`}
@@ -211,18 +231,20 @@ function Filters({ finder }: { finder: Finder }) {
       ))}
       <AddChip label="Filter by tag" placeholder="#tag" onAdd={finder.addTag} />
       <AddChip label="Filter by property" placeholder="key=value" onAdd={finder.addProperty} />
-      <select
-        className="journey-input journey-chip-input"
-        aria-label="Kind"
-        value={filters.kind ?? ""}
-        onChange={(event) => set({ kind: event.target.value === "" ? null : event.target.value })}
-      >
-        {KINDS.map((kind) => (
-          <option key={kind.id} value={kind.id}>
-            {kind.label}
-          </option>
-        ))}
-      </select>
+      {!inline && (
+        <select
+          className="journey-input journey-chip-input"
+          aria-label="Kind"
+          value={filters.kind ?? ""}
+          onChange={(event) => set({ kind: event.target.value === "" ? null : event.target.value })}
+        >
+          {KINDS.map((kind) => (
+            <option key={kind.id} value={kind.id}>
+              {kind.label}
+            </option>
+          ))}
+        </select>
+      )}
     </div>
   );
 }
