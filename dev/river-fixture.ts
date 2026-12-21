@@ -840,13 +840,23 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
     if (node === undefined || !node.collection) unknownDomain();
     scope = node;
   }
-  if (text === null && scope === null) invalid("/text", "Search for words, or list a collection.");
-  const listing = scope !== null && text === null;
+  const hasFilters =
+    input.kind != null ||
+    tags.length > 0 ||
+    (input.priorities?.length ?? 0) > 0 ||
+    (input.incoming?.length ?? 0) > 0 ||
+    (input.outgoing?.length ?? 0) > 0 ||
+    properties.length > 0;
+  if (text === null && scope === null && !hasFilters) {
+    invalid("/text", "Search for words, or list a collection.");
+  }
+  const direct = scope !== null && (input.direct ?? text === null);
+  const listing = scope !== null && text === null && direct;
   const limit = Math.min(Math.max(input.limit ?? 100, 1), 100);
   const offset = input.after == null ? 0 : Number(input.after);
   if (!Number.isInteger(offset) || offset < 0) invalid("/after", "Not a page of this search.");
 
-  const pool = listing
+  const pool = direct
     ? (scope?.members ?? []).map(get)
     : scope !== null
       ? descendants(scope)
@@ -884,7 +894,7 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
   const page = sorted.slice(offset, offset + limit);
   const groups: GraphFindGroupVm[] = [];
   for (const hit of page) {
-    const at = listing ? (scope ?? undefined) : holder(hit.id);
+    const at = direct ? (scope ?? undefined) : holder(hit.id);
     let group = groups.find((g) => (g.collection?.id ?? null) === (at?.id ?? null));
     if (group === undefined) {
       group = {

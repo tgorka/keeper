@@ -21,7 +21,7 @@ use keeper_files::{Files, FilesError, Layout, Target};
 use keeper_ports::transfer::ScopedFileTransfer;
 use keeper_replica::transfer::{HttpGrants, StoreTransfer, TransferConfig};
 use keeper_runtime_api::{ErrorCode, OpError};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::core_ipc::CoreError;
@@ -229,6 +229,19 @@ pub async fn files_readonly_list(
     .map_err(refusal)
 }
 
+/// Metadata returned by [`files_readonly_get`] once the file's bytes are in
+/// the device cache (0.14.2 E04-REQ-02, E04-REQ-03): the drive entry's real
+/// name, media type, size and whether bytes were fetched from remote storage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ReadOnlyGetVm {
+    pub name: String,
+    pub media_type: Option<String>,
+    #[ts(type = "number | null")]
+    pub size_bytes: Option<u64>,
+    pub fetched: bool,
+}
+
 /// Bring one file of a read-only root into the device cache: the cached
 /// body when it is valid, else fetched, continuing from the bytes already
 /// on disk. `keeper-hq-file://` then serves it.
@@ -239,7 +252,7 @@ pub async fn files_readonly_get(
     webview: tauri::Webview,
     domain: String,
     entry_id: String,
-) -> Result<(), IpcError> {
+) -> Result<Relayed<ReadOnlyGetVm>, IpcError> {
     if !crate::core_ipc::is_core_window(webview.label()) {
         return Err(IpcError {
             code: IpcErrorCode::Unsupported,
@@ -248,26 +261,84 @@ pub async fn files_readonly_get(
             retriable: false,
         });
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if crate::hq_ipc::in_daemon_mode() {
-        return crate::relay::call(
-            "files_readonly_get",
-            serde_json::json!({"domain": domain, "entry_id": entry_id}),
-        )
-        .await
-        .map(|_| ());
-    }
+    relayed!(
+        "files_readonly_get",
+        serde_json::json!({"domain": domain, "entry_id": entry_id})
+    );
     let hq = hq()?;
     tauri::async_runtime::spawn_blocking(move || {
         let files = open(&hq, &domain, true)?;
-        files
+        let fetched = files
             .get(&Target::Entry(entry_id), &mut |_| {})
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        Ok::<_, String>(Relayed::Here(ReadOnlyGetVm {
+            name: fetched.entry.entry.name,
+            media_type: fetched.entry.entry.media_type,
+            size_bytes: fetched.entry.entry.size,
+            fetched: fetched.fetched,
+        }))
     })
     .await
     .map_err(|error| refusal(error.to_string()))?
     .map_err(refusal)
+}
+
+/// The most bytes [`files_readonly_bytes`] hands the webview: 50 MiB.
+pub(crate) const BINARY_MAX_BYTES: u64 = 50 * 1024 * 1024;
+
+/// The bytes of the file at `path`: at most `cap` bytes, whole.
+pub(crate) fn read_bytes(path: &Path, cap: u64) -> Result<Vec<u8>, TextRefusal> {
+    let size = std::fs::metadata(path)
+        .map_err(|_| TextRefusal::Unreadable)?
+        .len();
+    if size > cap {
+        return Err(TextRefusal::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(cap.saturating_add(1)).read_to_end(&mut bytes))
+        .map_err(|_| TextRefusal::Unreadable)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > cap {
+        return Err(TextRefusal::TooLarge);
+    }
+    Ok(bytes)
+}
+
+/// The raw bytes of one cached file of a read-only root, for the standalone
+/// PDF viewer on Linux WebKitGTK and macOS (0.14.2 E04-REQ-03). Admits only
+/// keeper's app window and journey windows (`core_ipc::admit`), capped at
+/// [`BINARY_MAX_BYTES`], and reads through `keeperd`'s cache in daemon mode.
+#[tauri::command]
+pub async fn files_readonly_bytes(
+    webview: tauri::Webview,
+    domain: String,
+    entry_id: String,
+) -> Result<tauri::ipc::Response, CoreError> {
+    crate::core_ipc::admit(webview.label())?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        let read = tauri::async_runtime::spawn_blocking(move || {
+            let cached =
+                keeperds_cached_file(&domain, &entry_id).map_err(|error| refusal_of(&error))?;
+            read_bytes(&cached.file, BINARY_MAX_BYTES)
+        })
+        .await
+        .unwrap_or(Err(TextRefusal::Unreadable));
+        return read.map(tauri::ipc::Response::new).map_err(Into::into);
+    }
+    let Some(hq) = crate::hq_ipc::service() else {
+        return Err(TextRefusal::Unreadable.into());
+    };
+    let read = tauri::async_runtime::spawn_blocking(move || {
+        let files = open_served(&hq, &domain).map_err(|_| TextRefusal::Unreadable)?;
+        let cached = files
+            .cached_file(&domain, &entry_id)
+            .map_err(|error| refusal_of(&error))?;
+        read_bytes(&cached.file, BINARY_MAX_BYTES)
+    })
+    .await
+    .unwrap_or(Err(TextRefusal::Unreadable));
+    read.map(tauri::ipc::Response::new).map_err(Into::into)
 }
 
 /// The most bytes [`files_readonly_text`] hands the webview: 2 MiB.

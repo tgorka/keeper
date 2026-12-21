@@ -471,6 +471,23 @@ async fn text_matches_titles_descriptions_and_text_properties() {
         .found(json!({"text": "harbor", "collection": id(NOTES)}))
         .await;
     assert_eq!(hits(&under), ids(&[HARBOR, LIGHTS, JETTY, PILOT]));
+    // `direct: true` restricts a text search to depth-1 children of the collection (0.14.2).
+    let direct_notes = w
+        .found(json!({"text": "harbor", "collection": id(NOTES), "direct": true}))
+        .await;
+    assert_eq!(direct_notes.count, 0);
+    assert!(direct_notes.groups.is_empty());
+    let direct_y2026 = w
+        .found(json!({"text": "harbor", "collection": id(Y2026), "direct": true}))
+        .await;
+    assert_eq!(hits(&direct_y2026), ids(&[HARBOR, LIGHTS, JETTY, PILOT]));
+    assert_eq!(direct_y2026.count, 4);
+    // `direct: false` searches descendants even for chip-only filters without `text` (0.14.2).
+    let subtree_tag = w
+        .found(json!({"collection": id(NOTES), "direct": false, "tags": ["harbor"]}))
+        .await;
+    assert_eq!(hits(&subtree_tag), ids(&[HARBOR, LIGHTS]));
+    assert_eq!(subtree_tag.count, 2);
     let none = w
         .found(json!({"text": "harbor", "collection": id(WORK)}))
         .await;

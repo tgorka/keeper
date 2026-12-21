@@ -1023,7 +1023,13 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
         "files_readonly_get" => {
             let EntryGet { domain, entry_id } = read_args(args)?;
             with_files(host, domain, move |files| {
-                files.get(&Target::Entry(entry_id), &mut |_| {}).map(|_| ())
+                let fetched = files.get(&Target::Entry(entry_id), &mut |_| {})?;
+                Ok(serde_json::json!({
+                    "name": fetched.entry.entry.name,
+                    "media_type": fetched.entry.entry.media_type,
+                    "size_bytes": fetched.entry.entry.size,
+                    "fetched": fetched.fetched,
+                }))
             })
             .await
         }

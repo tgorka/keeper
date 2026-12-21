@@ -19,7 +19,7 @@ import { Database } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import ReactDOM from "react-dom/client";
 import { SystemTheme } from "@/components/system-theme";
-import { DesktopJourneyView } from "@/lib/contributions/journey-shell";
+import { DesktopJourneyFileWindow, DesktopJourneyView } from "@/lib/contributions/journey-shell";
 import { coreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import "./index.css";
@@ -45,6 +45,11 @@ type Resolved =
 export function linkOf(search: string): string | null {
   const link = new URLSearchParams(search).get("link");
   return link === null || link === "" ? null : link;
+}
+
+/** Whether this window was opened in standalone file viewer mode (`?mode=file`, 0.14.2). */
+export function isFileWindowMode(search: string): boolean {
+  return new URLSearchParams(search).get("mode") === "file";
 }
 
 /** The most characters of a node's title a window's title keeps (Rust's `TITLE_MAX`). */
@@ -123,15 +128,25 @@ export function JourneyWindow({ search }: { search: string }) {
     document.title = journeyTitle(title);
   }, []);
 
+  const fileMode = isFileWindowMode(search);
+
   return (
     <main className="flex h-dvh min-h-0 flex-col bg-background text-foreground">
       {resolved.kind === "ready" ? (
-        <DesktopJourneyView
-          focus={resolved.focus}
-          detached
-          onFocusTitle={onFocusTitle}
-          crumb={<Crumb text={resolved.focus.domain} />}
-        />
+        fileMode ? (
+          <DesktopJourneyFileWindow
+            focus={resolved.focus}
+            onTitle={onFocusTitle}
+            crumb={<Crumb text={resolved.focus.domain} />}
+          />
+        ) : (
+          <DesktopJourneyView
+            focus={resolved.focus}
+            detached
+            onFocusTitle={onFocusTitle}
+            crumb={<Crumb text={resolved.focus.domain} />}
+          />
+        )
       ) : (
         <>
           <Crumb text={resolved.kind === "resolving" ? RESOLVING_CRUMB : "No node"} />

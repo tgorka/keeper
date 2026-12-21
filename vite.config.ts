@@ -4,6 +4,7 @@ import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 import { a2uiTrim } from "./scripts/vite-a2ui-trim";
 import { journeyCspPlugin } from "./scripts/vite-journey-csp";
+import { pdfjsAssetsPlugin } from "./scripts/vite-pdfjs-assets";
 
 const host = process.env.TAURI_DEV_HOST;
 
@@ -44,7 +45,14 @@ export default defineConfig(async () => ({
   // and `bun run check:a2ui-chunks` measures what it leaves (see `scripts/vite-a2ui-trim.ts`).
   // `journeyCspPlugin` writes the detached journey window's Content-Security-Policy into the built
   // `journey.html` only (`scripts/vite-journey-csp.ts`).
-  plugins: [react(), tailwindcss(), mockShell, a2uiTrim({ apply: "build" }), journeyCspPlugin()],
+  plugins: [
+    react(),
+    tailwindcss(),
+    mockShell,
+    a2uiTrim({ apply: "build" }),
+    journeyCspPlugin(),
+    pdfjsAssetsPlugin(),
+  ],
 
   resolve: {
     alias: {

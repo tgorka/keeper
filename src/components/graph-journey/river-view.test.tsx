@@ -376,13 +376,15 @@ describe("rows and display modes (E02-REQ-12, E02-REQ-13)", () => {
     await travel(RIVER_IDS.y2026);
     const year = stoneOf(RIVER_IDS.y2026) as HTMLElement;
     const rows = within(year).getAllByRole("link");
-    expect(rows.map((row) => row.textContent)).toEqual([
-      "Harbor walk, 18 Dec",
+    expect(rows.slice(0, 4).map((row) => row.textContent)).toEqual([
+      "Harbor walkHigh priority, 18 Dec",
       "Winter light, 16 Dec",
       "Pilot station, 13 Dec",
       "Jetty repairs, 11 Dec",
     ]);
-    expect(within(year).getByText("All 32 entries →")).toBeInTheDocument();
+    // 0.14.2 E04-REQ-05: 2026 renders all 32 entries in the blended scrollable rock face inside the map.
+    expect(within(year).getByTestId("journey-map-leaf-list")).toBeInTheDocument();
+    expect(within(year).getByText("32 files")).toBeInTheDocument();
     for (const row of rows) {
       expect(stoneOf(row.dataset.row ?? "")).toBeNull();
     }
@@ -1023,8 +1025,9 @@ describe("new window (E02-REQ-32)", () => {
   });
 });
 
-describe("the leaf viewer and the map it leaves (E02-REQ-33, E02-REQ-34)", () => {
+describe("opening leaves in standalone windows (0.14.2 E04-REQ-01, E02-REQ-34)", () => {
   beforeEach(() => {
+    vi.mocked(journeyOpenWindow).mockReset().mockResolvedValue("opened");
     vi.mocked(filesReadonlyGet).mockReset().mockResolvedValue(undefined);
     vi.mocked(filesReadonlyText)
       .mockReset()
@@ -1042,7 +1045,7 @@ describe("the leaf viewer and the map it leaves (E02-REQ-33, E02-REQ-34)", () =>
     return within(stoneOf(RIVER_IDS.y2026) as HTMLElement).getAllByRole("link");
   }
 
-  it("Open is offered for a selected row only, and Enter on the selected row opens it", async () => {
+  it("Open is offered for a selected row only, and Enter on the selected row opens a standalone file window", async () => {
     const rows = await atYear(fakeClient());
     const open = screen.getByRole("button", { name: "Open" });
     expect(open).toBeDisabled();
@@ -1051,16 +1054,19 @@ describe("the leaf viewer and the map it leaves (E02-REQ-33, E02-REQ-34)", () =>
     expect(rows[0]).toHaveAttribute("aria-current", "true");
     expect(open).toBeEnabled();
     expect(screen.queryByRole("dialog")).toBeNull();
+    expect(journeyOpenWindow).not.toHaveBeenCalled();
     fireEvent.keyDown(rows[0], { key: "Enter" });
-    const dialog = await screen.findByRole("dialog", { name: "Harbor walk" });
-    expect(
-      within(within(dialog).getByRole("navigation", { name: "Breadcrumb" }))
-        .getAllByRole("listitem")
-        .map((li) => li.textContent),
-    ).toEqual(["tgdrive", "Notes", "Journal", "2026", "Harbor walk"]);
+    await waitFor(() => expect(journeyOpenWindow).toHaveBeenCalledTimes(1));
+    expect(journeyOpenWindow).toHaveBeenCalledWith(
+      expect.stringContaining("keeper://view/journey?focus="),
+      "Harbor walk",
+      "file",
+    );
+    // Standalone OS window, never a floating modal over the map.
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("closing the viewer keeps the focus, selection, layout and page, and focus returns to the row", async () => {
+  it("opening a leaf keeps the map focus, selection, layout and page unchanged", async () => {
     const fake = fakeClient();
     const rows = await atYear(fake);
     fireEvent.click(rows[1]);
@@ -1072,9 +1078,13 @@ describe("the leaf viewer and the map it leaves (E02-REQ-33, E02-REQ-34)", () =>
       crumbs: crumbs(),
     };
     fireEvent.click(screen.getByRole("button", { name: "Open" }));
-    const dialog = await screen.findByRole("dialog", { name: "Winter light" });
-    fireEvent.keyDown(dialog, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(journeyOpenWindow).toHaveBeenCalledTimes(1));
+    expect(journeyOpenWindow).toHaveBeenCalledWith(
+      expect.stringContaining("keeper://view/journey?focus="),
+      "Winter light",
+      "file",
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(fake.rivers).toHaveLength(before.asked);
     expect(last(fake.rivers)?.focus).toBe(before.focus);
     expect(last(fake.rivers)?.layout).toBe(before.layout);
@@ -1083,27 +1093,6 @@ describe("the leaf viewer and the map it leaves (E02-REQ-33, E02-REQ-34)", () =>
     const after = within(stoneOf(RIVER_IDS.y2026) as HTMLElement).getAllByRole("link");
     expect(after[1]).toHaveAttribute("aria-current", "true");
     expect(stoneOf(RIVER_IDS.y2026)?.dataset.place).toBe("river");
-    await waitFor(() => expect(document.activeElement).toBe(after[1]));
-
-    // While a leaf is open, L and M are the viewer's: neither the light nor Motion behind it moves.
-    fireEvent.click(screen.getByRole("button", { name: "Open" }));
-    const reading = await screen.findByRole("dialog", { name: "Winter light" });
-    const river = screen.getByRole("region", { name: "River" });
-    const lightBefore = river.dataset.light;
-    const motionBefore = river.dataset.motion;
-    fireEvent.keyDown(reading, { key: "l" });
-    fireEvent.keyDown(reading, { key: "M" });
-    expect(river.dataset.light).toBe(lightBefore);
-    expect(river.dataset.motion).toBe(motionBefore);
-    fireEvent.keyDown(reading, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-
-    // Back to river does the same.
-    fireEvent.click(screen.getByRole("button", { name: "Open" }));
-    fireEvent.click(await screen.findByRole("button", { name: /Back to river/ }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(fake.rivers).toHaveLength(before.asked);
-    expect(after[1]).toHaveAttribute("aria-current", "true");
   });
 });
 

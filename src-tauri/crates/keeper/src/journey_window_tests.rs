@@ -290,3 +290,30 @@ fn the_app_origin_is_this_platforms() {
     #[cfg(not(any(windows, target_os = "android")))]
     assert_eq!(APP_ORIGIN, AppOrigin::TauriScheme);
 }
+
+/// 0.14.2 E04-REQ-01: a standalone file viewer window gets its own distinct
+/// `journey-<16 hex>` label and loads `journey.html?link=…&mode=file`,
+/// independent from any river window for the same node.
+#[test]
+fn a_file_window_has_its_own_journey_label_and_mode_query() {
+    let (river_label, river_url) = placement_for("tgdrive", "f-2026-0", WindowMode::River);
+    let (file_label, file_url) = placement_for("tgdrive", "f-2026-0", WindowMode::File);
+    assert!(is_journey_label(&river_label));
+    assert!(is_journey_label(&file_label));
+    assert_ne!(river_label, file_label);
+    assert!(!river_url.contains("mode=file"));
+    assert!(file_url.starts_with("journey.html?link="));
+    assert!(file_url.ends_with("&mode=file"));
+    assert_eq!(WindowMode::parse(None).expect("default"), WindowMode::River);
+    assert_eq!(
+        WindowMode::parse(Some("river")).expect("river"),
+        WindowMode::River
+    );
+    assert_eq!(
+        WindowMode::parse(Some("file")).expect("file"),
+        WindowMode::File
+    );
+    let bad = WindowMode::parse(Some("popup")).expect_err("unknown mode refused");
+    assert_eq!(bad.code, "INVALID_ARGUMENT");
+    assert_eq!(bad.reason, "invalid_window_mode");
+}

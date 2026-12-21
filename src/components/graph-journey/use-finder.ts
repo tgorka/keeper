@@ -103,7 +103,13 @@ const EMPTY: Results = {
   mode: null,
 };
 
-export type SearchScope = "drive" | "collection";
+/**
+ * Search / filter scope (0.14.2 E04-REQ-06):
+ * - `"collection"`: strict direct children whose parent is the current stone (`parent === focus`);
+ * - `"subtree"`: all descendants under the current stone;
+ * - `"drive"`: the whole drive.
+ */
+export type SearchScope = "drive" | "collection" | "subtree";
 
 export interface Finder {
   open: boolean;
@@ -112,6 +118,8 @@ export interface Finder {
   scope: SearchScope;
   filters: Filters;
   sort: string;
+  /** Whether a search query or any filter chip is active (shown directly on the map, 0.14.2). */
+  searching: boolean;
   /** The collection Entries lists. */
   entriesOf: GraphRiverNodeVm | null;
   results: Results;
@@ -128,6 +136,8 @@ export interface Finder {
   setSort(sort: string): void;
   /** Reset the filters (the words stay). */
   reset(): void;
+  /** Clear both search words and filters, returning to the normal map. */
+  clearSearch(): void;
   /** List `collection`'s entries. */
   openEntries(collection: GraphRiverNodeVm): void;
   /** Entries follows the map: a travel lists the new focus. */
@@ -148,7 +158,8 @@ export function useFinder(
   const [open, setOpen] = useState(false);
   const [mode, setMode] = useState<FinderMode>("entries");
   const [text, setTextState] = useState("");
-  const [scope, setScope] = useState<SearchScope>("drive");
+  // 0.14.2 E04-REQ-06: default filtering/search scope to the current stone as parent.
+  const [scope, setScope] = useState<SearchScope>("collection");
   const [filters, setFilters] = useState<Filters>(NO_FILTERS);
   const [searchSort, setSearchSort] = useState("title");
   const [entriesSort, setEntriesSort] = useState("order");
@@ -165,12 +176,14 @@ export function useFinder(
   /** The first page a next page is in flight for, or `null`. */
   const moreFor = useRef<number | null>(null);
   const entriesOf = entries !== null && entries.domain === domainKey ? entries.node : null;
-  // At the root there is no collection to narrow to: "Search in" reads the drive.
+  // At the root there is no sub-collection to narrow to unless the person stands inside one.
   const searchIn: SearchScope = root || focus === null ? "drive" : scope;
   const focusId = focus?.id ?? null;
 
   const trimmed = text.trim();
   const tooLong = characters(trimmed) > MAX_TEXT;
+  const hasActiveFilters = filtered(filters);
+  const searching = (trimmed !== "" && !tooLong) || hasActiveFilters;
 
   // Another drive: the old one's collection, scope and filters mean nothing there.
   const lastDomain = useRef(domainKey);
@@ -178,38 +191,49 @@ export function useFinder(
     if (lastDomain.current === domainKey) return;
     lastDomain.current = domainKey;
     setEntries(null);
-    setScope("drive");
+    setScope("collection");
     setFilters(NO_FILTERS);
     setNotice(null);
   }, [domainKey]);
 
   /** The question asked now, as `graph.find`'s first page input, or `null` when none is. */
   const question = useMemo<GraphFindInput | null>(() => {
-    if (domain === null || !open) return null;
+    if (domain === null) return null;
     const target = { server: domain.server, domain: domain.domain };
-    if (mode === "entries") {
-      if (entriesOf === null) return null;
-      return { target, collection: entriesOf.id, limit: FIND_PAGE, sort: entriesSort };
+    // Active search or filters run even when the right side panel is folded, because results
+    // render directly inside the river map (0.14.2 E04-REQ-07).
+    if (mode === "search" || searching) {
+      if ((trimmed === "" && !hasActiveFilters) || tooLong) return null;
+      // The focus as it is now: a travel narrows the next search to the new current stone.
+      // Server-side `direct` enforces depth-1 (`collection`) vs full subtree (`subtree`) in SQL
+      // so `count` and pagination stay exact (0.14.2 E04-REQ-06, review M4).
+      const within = searchIn === "drive" ? null : focusId;
+      const input: GraphFindInput = { target, limit: FIND_PAGE, sort: searchSort };
+      if (trimmed !== "") input.text = trimmed;
+      if (within !== null) {
+        input.collection = within;
+        input.direct = searchIn === "collection";
+      }
+      if (filters.incoming) input.incoming = [LINKS_TO];
+      if (filters.priorities.length > 0) input.priorities = filters.priorities;
+      if (filters.tags.length > 0) input.tags = filters.tags;
+      if (filters.kind !== null) input.kind = filters.kind;
+      if (filters.properties.length > 0) input.properties = filters.properties;
+      return input;
     }
-    if (trimmed === "" || tooLong) return null;
-    // The focus as it is now: a travel narrows the next search to the new collection.
-    const within = searchIn === "collection" ? focusId : null;
-    const input: GraphFindInput = { target, text: trimmed, limit: FIND_PAGE, sort: searchSort };
-    if (within !== null) input.collection = within;
-    if (filters.incoming) input.incoming = [LINKS_TO];
-    if (filters.priorities.length > 0) input.priorities = filters.priorities;
-    if (filters.tags.length > 0) input.tags = filters.tags;
-    if (filters.kind !== null) input.kind = filters.kind;
-    if (filters.properties.length > 0) input.properties = filters.properties;
-    return input;
+    if (!open) return null;
+    if (entriesOf === null) return null;
+    return { target, collection: entriesOf.id, limit: FIND_PAGE, sort: entriesSort };
   }, [
     domain,
     open,
     mode,
+    searching,
     entriesOf,
     entriesSort,
     trimmed,
     tooLong,
+    hasActiveFilters,
     searchIn,
     focusId,
     filters,
@@ -226,17 +250,26 @@ export function useFinder(
       try {
         const output = await client.call("graph.find", input);
         if (!current()) return;
+        const hits = hitsOf(output);
         setResults((r) => {
           // A next page lands only on the page it follows.
           if (append && (r.key !== asked || r.next !== input.after)) return r;
           return {
             status: "ready",
-            hits: append ? [...r.hits, ...hitsOf(output)] : hitsOf(output),
+            hits: append ? [...r.hits, ...hits] : hits,
             count: output.count,
             next: output.next ?? null,
             error: null,
             key: asked,
-            mode: input.text == null ? "entries" : "search",
+            mode:
+              input.text == null &&
+              input.kind == null &&
+              (input.tags?.length ?? 0) === 0 &&
+              (input.priorities?.length ?? 0) === 0 &&
+              (input.incoming?.length ?? 0) === 0 &&
+              (input.properties?.length ?? 0) === 0
+                ? "entries"
+                : "search",
           };
         });
       } catch (error) {
@@ -304,6 +337,7 @@ export function useFinder(
     scope: searchIn,
     filters,
     sort: mode === "entries" ? entriesSort : searchSort,
+    searching,
     entriesOf,
     results,
     notice: tooLong && mode === "search" ? `Search for at most ${MAX_TEXT} characters.` : notice,
@@ -319,6 +353,7 @@ export function useFinder(
     setFilters: (next) => {
       setNotice(null);
       setFilters(next);
+      if (filtered(next)) setMode("search");
     },
     addTag: (raw) => {
       const tag = normaliseTag(raw);
@@ -335,6 +370,7 @@ export function useFinder(
         return;
       }
       setNotice(null);
+      setMode("search");
       setFilters({ ...filters, tags: [...filters.tags, tag] });
     },
     addProperty: (raw) => {
@@ -353,11 +389,17 @@ export function useFinder(
         return;
       }
       setNotice(null);
+      setMode("search");
       setFilters({ ...filters, properties: [...filters.properties, pair] });
     },
     setSort: (sort) => (mode === "entries" ? setEntriesSort(sort) : setSearchSort(sort)),
     reset: () => {
       setNotice(null);
+      setFilters(NO_FILTERS);
+    },
+    clearSearch: () => {
+      setNotice(null);
+      setTextState("");
       setFilters(NO_FILTERS);
     },
     openEntries: (collection) => {
