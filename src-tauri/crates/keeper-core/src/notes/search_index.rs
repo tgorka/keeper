@@ -168,7 +168,7 @@ pub struct NoteDoc<'a> {
     pub stat: Option<&'a str>,
 }
 pub struct SearchIndex {
-    conn: Connection,
+    pub(super) conn: Connection,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingChunk {
@@ -361,16 +361,7 @@ impl SearchIndex {
         tx.execute("DELETE FROM chunks WHERE note_id=?1", [doc.id])?;
         for c in chunks {
             let text_hash = hash_parts(&[doc.title, &c.heading, &c.text]);
-            tx.execute("INSERT INTO chunks(note_id,ordinal,heading,byte_start,byte_end,text,text_hash) VALUES(?1,?2,?3,?4,?5,?6,?7)", params![doc.id,c.ordinal,c.heading,c.byte_start,c.byte_end,c.text,text_hash])?;
-            let rowid = tx.last_insert_rowid();
-            tx.execute(
-                "INSERT INTO chunks_fts(rowid,title,text) VALUES(?1,?2,?3)",
-                params![
-                    rowid,
-                    search::fold_str(&format!("{} {}", doc.title, c.heading)),
-                    search::fold_str(&c.text)
-                ],
-            )?;
+            let rowid = insert_chunk(&tx, doc.id, doc.title, &c, &text_hash)?;
             if let Some((model, dim, bytes)) = saved.get(&text_hash) {
                 tx.execute(
                     "INSERT INTO vectors(chunk_rowid,model,dim,vec) VALUES(?1,?2,?3,?4)",
@@ -646,6 +637,27 @@ impl SearchIndex {
     }
 }
 
+/// Keep folded lexical content and the source range on the same row identity.
+pub(super) fn insert_chunk(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    title: &str,
+    c: &Chunk,
+    text_hash: &str,
+) -> rusqlite::Result<i64> {
+    tx.execute("INSERT INTO chunks(note_id,ordinal,heading,byte_start,byte_end,text,text_hash) VALUES(?1,?2,?3,?4,?5,?6,?7)", params![id,c.ordinal,c.heading,c.byte_start,c.byte_end,c.text,text_hash])?;
+    let rowid = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO chunks_fts(rowid,title,text) VALUES(?1,?2,?3)",
+        params![
+            rowid,
+            search::fold_str(&format!("{} {}", title, c.heading)),
+            search::fold_str(&c.text)
+        ],
+    )?;
+    Ok(rowid)
+}
+
 fn disposable_error(error: &rusqlite::Error) -> bool {
     matches!(error, rusqlite::Error::InvalidQuery)
         || matches!(error, rusqlite::Error::SqliteFailure(e, message)
@@ -660,7 +672,7 @@ fn writer(path: &Path) -> rusqlite::Result<Connection> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
     Ok(conn)
 }
-fn hash_parts(parts: &[&str]) -> String {
+pub(super) fn hash_parts(parts: &[&str]) -> String {
     let mut hash = blake3::Hasher::new();
     for part in parts {
         hash.update(&(part.len() as u64).to_le_bytes());

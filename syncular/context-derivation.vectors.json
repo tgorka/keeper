@@ -1,0 +1,204 @@
+{
+  "version": 1,
+  "profiles": ["kce-test-16-v1", "kce-test-16-v2"],
+  "dimensions": 16,
+  "encoding": "f32-le",
+  "norm_tolerance": 0.0001,
+  "chunker": "notes-v1",
+  "encoder_cases": [
+    {
+      "text": "Łódź jest blisko\nŁódź",
+      "digests": [
+        "4174de2f0314cafd2c1c696711d0ae1c36c98dd43fa7c648c6be8eb32faa96bb",
+        "012cf8f2139ed0d1b8cdd4987be4296edb31178cc2eff02c49b0722227aec40e"
+      ]
+    },
+    {
+      "text": "Title › North\n\n# North\nBlue\u0085Amber",
+      "digests": [
+        "1f571de5567ccba5eb001a62dfe8fbda19c44e8b18737f650badfb759840851c",
+        "10afbe33e99861cc9c7b2369ee5022b8464a57e361e43b2e1f00f7a4d5245be9"
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "title": "title.md",
+      "body": "",
+      "bindings": []
+    },
+    {
+      "title": "note.md",
+      "body": "   \n   \r\n",
+      "bindings": []
+    },
+    {
+      "title": "City 🛰️.md",
+      "body": "Intro\r\n# Łódź ###\r\nŻółć 🚃\r\n### C\r\nLines\r\n## Delta\r\nB\n",
+      "bindings": [
+        {
+          "ordinal": 1,
+          "byte_start": 0,
+          "byte_end": 7,
+          "input_digest": "f3365a9f9576446de4001b09a1da28a0a4c527560a22033807af9115b1dd34c3"
+        },
+        {
+          "ordinal": 2,
+          "byte_start": 7,
+          "byte_end": 37,
+          "input_digest": "901cb30bbd8f910c6fb1b6b5a21196e21ff24c31b4a0c97f2bfabe5890c52828"
+        },
+        {
+          "ordinal": 3,
+          "byte_start": 37,
+          "byte_end": 51,
+          "input_digest": "b5777949ebef1242c35819c2e5f2e14b967cbaa454f6166efb68aee5ba242b64"
+        },
+        {
+          "ordinal": 4,
+          "byte_start": 51,
+          "byte_end": 63,
+          "input_digest": "eac87af15b756386496690a24e0c680b00c6d4a57d46a80551e7ed789b61f9fa"
+        }
+      ]
+    },
+    {
+      "title": "code.md",
+      "body": "~~~rs\n# Heading?\n~~~~\n# Example\n   ````js\n## Hidden\n```\n# Still hidden\n````  \n# Final\n",
+      "bindings": [
+        {
+          "ordinal": 1,
+          "byte_start": 0,
+          "byte_end": 22,
+          "input_digest": "5042b0dbddacaef3c1deb1e9aa1e5a3849ec28811b96d89f9b15423e8da2e4c3"
+        },
+        {
+          "ordinal": 2,
+          "byte_start": 22,
+          "byte_end": 78,
+          "input_digest": "915b4c02d2a81a97720a2fe7be8c1cfa934461a18a1fcb7ec4376a1ec598b54d"
+        },
+        {
+          "ordinal": 3,
+          "byte_start": 78,
+          "byte_end": 86,
+          "input_digest": "ff2cb0f5602d1cb15da873135fc2f57b8473bf16bbdac8646ab2f3c59d5fd5a7"
+        }
+      ]
+    },
+    {
+      "title": "same.md",
+      "body": "# A\nA\n# A\nA\n# B\nB\n# A\nA\n",
+      "bindings": [
+        {
+          "ordinal": 1,
+          "byte_start": 0,
+          "byte_end": 12,
+          "input_digest": "0367886873cba5cfa1fb386828449c0cd3367b15da526b513216ae1fca0c118c"
+        },
+        {
+          "ordinal": 2,
+          "byte_start": 12,
+          "byte_end": 18,
+          "input_digest": "85eeb0c3deac9cd02224225da5fdcf86352726f7b5905340aeb45c64c8eaaf34"
+        },
+        {
+          "ordinal": 3,
+          "byte_start": 18,
+          "byte_end": 24,
+          "input_digest": "f06ea0a19d760a0551066b67ab0bef197a9a4b72c11ec8dd677c5c9def718ad4"
+        }
+      ]
+    },
+    {
+      "title": "bom.md",
+      "body": "﻿hello\n#\n## \t\n### Tail\u0085\nend\r",
+      "bindings": [
+        {
+          "ordinal": 1,
+          "byte_start": 0,
+          "byte_end": 11,
+          "input_digest": "a27df7e5702a786ff3704af288fb41f3384c89380fe8222e1d4cb37c126e098b"
+        },
+        {
+          "ordinal": 2,
+          "byte_start": 11,
+          "byte_end": 16,
+          "input_digest": "820e510e7687554595a7ab29ab9677c27a747829169e70a14da09552b380a103"
+        },
+        {
+          "ordinal": 3,
+          "byte_start": 16,
+          "byte_end": 31,
+          "input_digest": "cb1dadb8e93447bdb64b22f2062c271070845765676e37e42f75108f93f65e5d"
+        }
+      ]
+    },
+    {
+      "title": "long.md",
+      "body": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\n",
+      "bindings": [
+        {
+          "ordinal": 1,
+          "byte_start": 0,
+          "byte_end": 1200,
+          "input_digest": "6cfd8ee58d827f3d40aeb9118114a3d6b5480f6c3576e0caa2fa8d1e68ad2bee"
+        },
+        {
+          "ordinal": 2,
+          "byte_start": 1200,
+          "byte_end": 1252,
+          "input_digest": "78594677f6d00d808673370913a5d86df541816e184b2d24d9238e2bd318784b"
+        }
+      ]
+    },
+    {
+      "title": "hard.md",
+      "body": "# Test\nqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+      "bindings": [
+        {
+          "ordinal": 1,
+          "byte_start": 0,
+          "byte_end": 7,
+          "input_digest": "19cbc9d8b6fbb417f233cb49c18027163a288e6c48507e1144768e831978e7fb"
+        },
+        {
+          "ordinal": 2,
+          "byte_start": 7,
+          "byte_end": 4007,
+          "input_digest": "7365a817d112851cab4db82016f2a8a34757b53adb19298949c4a0dbc1703eef"
+        },
+        {
+          "ordinal": 3,
+          "byte_start": 4007,
+          "byte_end": 4047,
+          "input_digest": "5dec74aaf02e237aa8c170e7c5673779649f0602689f969f59e977a901fa2bd8"
+        }
+      ]
+    },
+    {
+      "title": "anchor.md",
+      "body": "### C\ntext\n## D\nmore\n## E\nlast",
+      "bindings": [
+        {
+          "ordinal": 1,
+          "byte_start": 0,
+          "byte_end": 11,
+          "input_digest": "5e8a22586931eb8bfd8d01294d30275c902bc7f10cf90c0709a17585220eed2c"
+        },
+        {
+          "ordinal": 2,
+          "byte_start": 11,
+          "byte_end": 21,
+          "input_digest": "dea0b1109ff2afd1d9caaf39b27365d253eb79ad1a047c7f534a24b850ffc6fb"
+        },
+        {
+          "ordinal": 3,
+          "byte_start": 21,
+          "byte_end": 30,
+          "input_digest": "d0260fdf4973a98624e9bd4318720b7b687697b2fe9d77404a085966fc963763"
+        }
+      ]
+    }
+  ]
+}

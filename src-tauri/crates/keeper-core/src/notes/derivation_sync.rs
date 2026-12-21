@@ -1,0 +1,707 @@
+//! Online reconciliation of one accepted file. Only the trusted grant and the
+//! replica's exact source participate. Private drafts use a separate index and
+//! never enter this path. A headless worker resumes by scanning again with a
+//! fresh grant, without an outbox of text or pending vectors.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use keeper_ports::{Replica, ReplicaError};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
+
+use super::{
+    chunk,
+    derivation::{Index, V1, V2},
+};
+
+const MAX_CHUNKS: usize = 64;
+const DIM: usize = 16;
+const BYTES: usize = DIM * size_of::<f32>();
+type Vectors = BTreeMap<String, Vec<f32>>;
+
+/// The launcher supplies this entire binding, including the expected access
+/// partition. There is deliberately no device role or permission switch.
+#[derive(Clone)]
+pub struct Grant {
+    pub domain: String,
+    pub partition: String,
+    pub entry_id: String,
+    pub execution_id: String,
+    pub profile: String,
+}
+
+impl Grant {
+    /// Open the accepted replica beneath a root separate from the draft index.
+    pub fn open_accepted(&self, root: &Path) -> Result<Index, Error> {
+        self.validate()?;
+        Index::open_scoped(&root.join("accepted"), &self.domain, &self.partition, true)
+            .map_err(|_| Error::Index)
+    }
+
+    fn validate(&self) -> Result<(), Error> {
+        if [
+            &self.domain,
+            &self.partition,
+            &self.entry_id,
+            &self.execution_id,
+        ]
+        .into_iter()
+        .any(|s| s.len() > 512 || s.trim().is_empty() || s.contains(char::is_control))
+            || !matches!(self.profile.as_str(), V1 | V2)
+        {
+            return Err(Error::Grant);
+        }
+        Ok(())
+    }
+}
+
+/// Status counts are per final binding, work counts per distinct input.
+#[derive(Debug, Default)]
+pub struct Report {
+    /// Valid vectors generated during this pass.
+    pub encoded: usize,
+    /// Publications still canonical on the confirmation pull.
+    pub published: usize,
+    pub ready: usize,
+    pub missing: usize,
+    pub quarantined: usize,
+    /// Raw vector bytes received across all pulls, including repeated bindings.
+    pub downloaded_bytes: usize,
+    pub can_publish: bool,
+}
+
+// Avoid forwarding remote messages, wire payloads or paths to callers.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("invalid derivation grant")]
+    Grant,
+    #[error("derivation temporarily unavailable")]
+    Offline,
+    #[error("derivation refused or inconsistent")]
+    Refused,
+    #[error("accepted index unavailable")]
+    Index,
+}
+
+impl From<ReplicaError> for Error {
+    fn from(error: ReplicaError) -> Self {
+        match error {
+            // A locally rejected request (including an HTTP 503 without an
+            // operation envelope) or a retryable failure establishes no
+            // authority. Stop this scan and keep the last confirmed index.
+            ReplicaError::Remote {
+                retryable: true, ..
+            }
+            | ReplicaError::Client(_)
+            | ReplicaError::Unheard { .. }
+            | ReplicaError::Closed
+            | ReplicaError::NotSyncing => Self::Offline,
+            _ => Self::Refused,
+        }
+    }
+}
+
+fn query(replica: &dyn Replica, operation: &str, params: Value) -> Result<Value, Error> {
+    let [row]: [_; 1] = replica
+        .remote_query(operation, params)?
+        .try_into()
+        .map_err(|_| Error::Refused)?;
+    Ok(Value::Object(row))
+}
+
+fn digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+struct Source {
+    body: String,
+    revision: String,
+    content_id: String,
+    chunks: Vec<chunk::Chunk>,
+}
+
+impl Source {
+    fn read(replica: &dyn Replica, grant: &Grant) -> Result<Self, Error> {
+        let row = query(
+            replica,
+            "context.vector_source",
+            json!({
+                "version":1, "execution_id":grant.execution_id, "entry_id":grant.entry_id
+            }),
+        )?;
+        let body = row["excerpt"].as_str().ok_or(Error::Refused)?;
+        let revision = row["citation"]["revision"].as_str().ok_or(Error::Refused)?;
+        if body.len() > 4096
+            || revision.is_empty()
+            || revision.len() > 64
+            || !revision.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(Error::Refused);
+        }
+        let content_id = format!("sha256:{}", digest(body.as_bytes()));
+        if row
+            != json!({"partition":grant.partition,"profile":grant.profile,"excerpt":body,"citation":{
+                "domain":grant.domain,"entry_id":grant.entry_id,"revision":revision,
+                "content_id":content_id,"byte_start":0,"byte_end":body.len()
+            }})
+        {
+            return Err(Error::Refused);
+        }
+        let chunks = chunk::chunk_body(body);
+        if chunks.len() > MAX_CHUNKS {
+            return Err(Error::Refused);
+        }
+        Ok(Self {
+            body: body.to_owned(),
+            revision: revision.to_owned(),
+            content_id,
+            chunks,
+        })
+    }
+
+    fn check(&self, replica: &dyn Replica, grant: &Grant) -> Result<(), Error> {
+        let decision = query(
+            replica,
+            "files.context_check",
+            json!({
+                "version":1,"execution_id":grant.execution_id,"entry_id":grant.entry_id,
+                "revision":self.revision,"content_id":self.content_id
+            }),
+        )?;
+        if decision != json!({"allowed":true}) {
+            return Err(Error::Refused);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pull {
+    version: u8,
+    domain: String,
+    partition: String,
+    entry_id: String,
+    revision: String,
+    content_id: String,
+    title: String,
+    profile: String,
+    can_publish: bool,
+    bindings: Vec<Binding>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    ordinal: u32,
+    byte_start: usize,
+    byte_end: usize,
+    input_digest: String,
+    status: String,
+    // Required, including when null.
+    vector_digest: Value,
+    vector: Value,
+}
+
+fn raw(vector: &[f32]) -> Option<Vec<u8>> {
+    if vector.len() != DIM {
+        return None;
+    }
+    let norm = vector
+        .iter()
+        .map(|&x| f64::from(x).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    if !norm.is_finite() || (norm - 1.0).abs() > 0.0001 {
+        return None;
+    }
+    Some(vector.iter().flat_map(|v| v.to_le_bytes()).collect())
+}
+
+impl Binding {
+    fn ready(&self, known: &Vectors, downloaded: &mut usize) -> Result<Vec<f32>, Error> {
+        let id = self.vector_digest.as_str().ok_or(Error::Refused)?;
+        if let Some(local) = known.get(id) {
+            return self
+                .vector
+                .is_null()
+                .then(|| local.clone())
+                .ok_or(Error::Refused);
+        }
+        let encoded = self
+            .vector
+            .as_str()
+            .filter(|s| s.len() == BYTES.div_ceil(3) * 4)
+            .ok_or(Error::Refused)?;
+        let bytes = STANDARD.decode(encoded).map_err(|_| Error::Refused)?;
+        if bytes.len() != BYTES || STANDARD.encode(&bytes) != encoded || digest(&bytes) != id {
+            return Err(Error::Refused);
+        }
+        let vector: Vec<_> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
+            .collect();
+        raw(&vector).ok_or(Error::Refused)?;
+        *downloaded += bytes.len();
+        Ok(vector)
+    }
+}
+
+struct Snapshot {
+    title: String,
+    artifacts: Vectors,
+    work: Vec<(usize, String)>,
+    report: Report,
+}
+
+fn pull(
+    replica: &dyn Replica,
+    grant: &Grant,
+    source: &Source,
+    known: &Vectors,
+) -> Result<Snapshot, Error> {
+    let row = query(
+        replica,
+        "context.vector_pull",
+        json!({
+            "version":1, "execution_id":grant.execution_id, "entry_id":grant.entry_id,
+            "profile":grant.profile, "known":known.keys().collect::<Vec<_>>()
+        }),
+    )?;
+    // Serde also accepts positional arrays for structs.
+    let bindings = row["bindings"].as_array().ok_or(Error::Refused)?;
+    if bindings.len() != source.chunks.len() || !bindings.iter().all(Value::is_object) {
+        return Err(Error::Refused);
+    }
+    let answer: Pull = serde_json::from_value(row).map_err(|_| Error::Refused)?;
+    if answer.version != 1
+        || answer.domain != grant.domain
+        || answer.partition != grant.partition
+        || answer.entry_id != grant.entry_id
+        || answer.profile != grant.profile
+        || answer.revision != source.revision
+        || answer.content_id != source.content_id
+        || answer.title.is_empty()
+        || answer.title.len() > 4096
+    {
+        return Err(Error::Refused);
+    }
+    let mut report = Report {
+        can_publish: answer.can_publish,
+        ..Report::default()
+    };
+    let mut artifacts = Vectors::new();
+    let mut work = Vec::new();
+    let mut seen = BTreeMap::new();
+    for (i, (binding, section)) in answer.bindings.iter().zip(&source.chunks).enumerate() {
+        let input = chunk::embedding_text(&answer.title, section);
+        if binding.ordinal != section.ordinal
+            || binding.byte_start != section.byte_start
+            || binding.byte_end != section.byte_end
+            || binding.input_digest != digest(input.as_bytes())
+        {
+            return Err(Error::Refused);
+        }
+        let identity = (&binding.status, &binding.vector_digest);
+        let previous = seen.insert(&binding.input_digest, identity);
+        if previous.is_some_and(|prior| prior != identity) {
+            return Err(Error::Refused);
+        }
+        match binding.status.as_str() {
+            "ready" => {
+                let vector = binding.ready(known, &mut report.downloaded_bytes)?;
+                artifacts.insert(binding.input_digest.clone(), vector);
+                report.ready += 1;
+            }
+            "missing" | "quarantined"
+                if binding.vector.is_null() && binding.vector_digest.is_null() =>
+            {
+                if binding.status == "missing" {
+                    if previous.is_none() {
+                        work.push((i, binding.input_digest.clone()));
+                    }
+                    report.missing += 1;
+                } else {
+                    report.quarantined += 1;
+                }
+            }
+            _ => return Err(Error::Refused),
+        }
+    }
+    Ok(Snapshot {
+        title: answer.title,
+        artifacts,
+        work,
+        report,
+    })
+}
+
+fn known_vectors(artifacts: &Vectors) -> Vectors {
+    artifacts
+        .values()
+        .filter_map(|v| Some((digest(&raw(v)?), v.clone())))
+        .take(MAX_CHUNKS)
+        .collect()
+}
+
+fn scan(
+    replica: &dyn Replica,
+    index: &Index,
+    grant: &Grant,
+    budget: usize,
+    mut encode: impl FnMut(&str) -> Option<Vec<f32>>,
+) -> Result<(Source, Snapshot), Error> {
+    let source = Source::read(replica, grant)?;
+    let local = index
+        .accepted_cache(&grant.entry_id, &grant.profile)
+        .map_err(|_| Error::Index)?;
+    let mut snapshot = pull(replica, grant, &source, &known_vectors(&local))?;
+    if snapshot.report.can_publish {
+        let mut sent = Vectors::new();
+        for (i, input_digest) in snapshot.work.iter().take(budget) {
+            let section = &source.chunks[*i];
+            let input = chunk::embedding_text(&snapshot.title, section);
+            let Some(vector) = encode(&input) else {
+                continue;
+            };
+            let Some(bytes) = raw(&vector) else { continue };
+            let request_id = ulid::Ulid::new().to_string();
+            let params = json!({
+                "version":1, "execution_id":grant.execution_id, "entry_id":grant.entry_id,
+                "revision":source.revision, "content_id":source.content_id, "profile":grant.profile,
+                "ordinal":section.ordinal, "byte_start":section.byte_start, "byte_end":section.byte_end,
+                "input_digest":input_digest, "vector":STANDARD.encode(bytes)
+            });
+            let ack = replica.remote_command("context.vector_publish", &request_id, params)?;
+            if ack.request_id != request_id {
+                return Err(Error::Refused);
+            }
+            sent.insert(input_digest.clone(), vector);
+        }
+        if !sent.is_empty() {
+            // A cached or racing command may have been superseded or
+            // quarantined. Only the subsequent live snapshot is installed.
+            let mut known = known_vectors(&snapshot.artifacts);
+            known.extend(known_vectors(&sent));
+            let mut confirmed = pull(replica, grant, &source, &known)?;
+            if confirmed.title != snapshot.title {
+                return Err(Error::Refused);
+            }
+            confirmed.report.downloaded_bytes += snapshot.report.downloaded_bytes;
+            confirmed.report.encoded = sent.len();
+            confirmed.report.published = sent
+                .iter()
+                .filter(|(key, vector)| {
+                    confirmed
+                        .artifacts
+                        .get(*key)
+                        .is_some_and(|v| raw(v) == raw(vector))
+                })
+                .count();
+            snapshot = confirmed;
+        }
+    }
+    source.check(replica, grant)?;
+    Ok((source, snapshot))
+}
+
+/// Reconcile one file using the accepted-source index opened for this grant
+/// (see [Grant::open_accepted]). Never pass a draft index. A zero budget is
+/// pull-only. Each distinct missing input costs at most one encoder call, and
+/// returning None leaves that input available for a future scan. Acceptance
+/// selects the granted profile in the same transaction as the source revision.
+pub fn reconcile(
+    replica: &dyn Replica,
+    index: &mut Index,
+    grant: &Grant,
+    budget: usize,
+    encode: impl FnMut(&str) -> Option<Vec<f32>>,
+) -> Result<Report, Error> {
+    grant.validate()?;
+    if !index.is_accepted() || !index.matches_scope(&grant.domain, &grant.partition) {
+        return Err(Error::Grant);
+    }
+    let (source, snapshot) = match scan(replica, index, grant, budget, encode) {
+        Ok(result) => result,
+        Err(Error::Refused) => {
+            index.purge(&grant.entry_id).map_err(|_| Error::Index)?;
+            return Err(Error::Refused);
+        }
+        Err(error) => return Err(error),
+    };
+    index
+        .accept(
+            &grant.entry_id,
+            &source.revision,
+            &snapshot.title,
+            &source.body,
+            &grant.profile,
+            &snapshot.artifacts,
+        )
+        .map_err(|_| Error::Index)?;
+    Ok(snapshot.report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keeper_testkit::{
+        files::{FilesReplica, FilesServer},
+        scripted::Scripted,
+    };
+
+    fn answer(remote: &Scripted, operation: &str, row: &Value) {
+        remote.set_answer(
+            &format!("{operation}:"),
+            vec![row.as_object().expect("row").clone()],
+        );
+    }
+
+    fn fixture(body: &str) -> (Scripted, Grant, Value) {
+        let remote = Scripted::new(FilesReplica::new(
+            FilesServer::new("demo"),
+            "user",
+            "device",
+            keeper_accounts_api::Role::Owner,
+        ));
+        let grant = Grant {
+            domain: "demo".into(),
+            partition: "one".into(),
+            entry_id: "file".into(),
+            execution_id: "run".into(),
+            profile: V1.into(),
+        };
+        let id = format!("sha256:{}", digest(body.as_bytes()));
+        answer(
+            &remote,
+            "context.vector_source",
+            &json!({"partition":"one","profile":V1,"excerpt":body,"citation":{
+                "domain":"demo","entry_id":"file","revision":"7","content_id":id,
+                "byte_start":0,"byte_end":body.len()
+            }}),
+        );
+        answer(&remote, "files.context_check", &json!({"allowed":true}));
+        let bindings = chunk::chunk_body(body)
+            .iter()
+            .map(|c| {
+                json!({
+                    "ordinal":c.ordinal, "byte_start":c.byte_start, "byte_end":c.byte_end,
+                    "input_digest":digest(chunk::embedding_text("Title", c).as_bytes()),
+                    "status":"missing","vector_digest":null,"vector":null
+                })
+            })
+            .collect::<Vec<_>>();
+        let pull = json!({
+            "version":1,"domain":"demo","partition":"one","entry_id":"file","revision":"7",
+            "content_id":id,"title":"Title","profile":V1,"bindings":bindings,"can_publish":false
+        });
+        (remote, grant, pull)
+    }
+
+    fn unit() -> Vec<f32> {
+        vec![0.25; DIM]
+    }
+
+    fn ready(binding: &mut Value, bytes: &[u8]) {
+        binding["status"] = json!("ready");
+        binding["vector_digest"] = json!(digest(bytes));
+        binding["vector"] = json!(STANDARD.encode(bytes));
+    }
+
+    fn never(_: &str) -> Option<Vec<f32>> {
+        panic!("unexpected encoder call")
+    }
+
+    #[test]
+    fn transient_errors_are_not_authority_refusals() {
+        let server = |retryable| ReplicaError::Remote {
+            code: if retryable {
+                "sync.internal_error"
+            } else {
+                "operation.forbidden"
+            }
+            .into(),
+            message: String::new(),
+            retryable,
+        };
+        assert!(matches!(Error::from(server(true)), Error::Offline));
+        assert!(matches!(Error::from(server(false)), Error::Refused));
+        assert!(matches!(
+            Error::from(ReplicaError::Client(String::new())),
+            Error::Offline
+        ));
+    }
+
+    #[test]
+    fn consumer_resumes_with_only_scoped_vector_digests_and_purges_on_final_denial() {
+        let (remote, grant, mut pull) = fixture("# A\nŁódź\n# B\nmore");
+        let root = tempfile::tempdir().expect("root");
+        let mut draft = Index::open(root.path(), "demo", "one").expect("draft");
+        draft.apply("file", "8", "Draft", "unsynced").expect("edit");
+        assert!(matches!(
+            reconcile(&remote, &mut draft, &grant, 1, never),
+            Err(Error::Grant)
+        ));
+        assert!(remote.remote_calls().is_empty());
+        let mut index = grant.open_accepted(root.path()).expect("open");
+        let bytes = raw(&unit()).expect("unit");
+        ready(&mut pull["bindings"][0], &bytes);
+        answer(&remote, "context.vector_pull", &pull);
+        let first = reconcile(&remote, &mut index, &grant, 64, never).expect("first");
+        assert_eq!(
+            (first.ready, first.missing, first.downloaded_bytes),
+            (1, 1, BYTES)
+        );
+        assert_eq!(remote.remote_calls()[1].1["known"], json!([]));
+        drop(index);
+        let mut index = grant.open_accepted(root.path()).expect("reopen");
+        pull["bindings"][0]["vector"] = Value::Null;
+        answer(&remote, "context.vector_pull", &pull);
+        let next = reconcile(&remote, &mut index, &grant, 64, never).expect("resume");
+        assert_eq!((next.ready, next.downloaded_bytes), (1, 0));
+        assert_eq!(remote.remote_calls()[4].1["known"], json!([digest(&bytes)]));
+        answer(&remote, "files.context_check", &json!({"allowed":false}));
+        assert!(reconcile(&remote, &mut index, &grant, 64, never).is_err());
+        assert!(index.vectors("file", "7", V1).expect("vectors").is_empty());
+        assert!(index.search("more", None, 3).expect("search").is_empty());
+        assert!(!draft
+            .search("unsynced", None, 3)
+            .expect("search")
+            .is_empty());
+    }
+
+    #[test]
+    fn producer_bounds_unique_work_and_only_credits_confirmed_publications() {
+        let (remote, grant, mut pull) = fixture("# A\nx\n# B\ny\n# A\nx\n# C\nz\n");
+        let root = tempfile::tempdir().expect("root");
+        let mut index = grant.open_accepted(root.path()).expect("open");
+        pull["can_publish"] = json!(true);
+        answer(&remote, "context.vector_pull", &pull);
+        let mut calls = 0;
+        let scan = reconcile(&remote, &mut index, &grant, 2, |_| {
+            calls += 1;
+            // Simulate a concurrent conflict on B before the confirmation pull.
+            for i in [0, 2] {
+                ready(&mut pull["bindings"][i], &raw(&unit()).expect("unit"));
+                pull["bindings"][i]["vector"] = Value::Null;
+            }
+            pull["bindings"][1]["status"] = json!("quarantined");
+            answer(&remote, "context.vector_pull", &pull);
+            Some(unit())
+        })
+        .expect("scan");
+        assert_eq!((calls, scan.encoded, scan.published), (2, 2, 1));
+        assert_eq!((scan.ready, scan.missing, scan.quarantined), (2, 1, 1));
+        assert_eq!(index.vectors("file", "7", V1).expect("vectors").len(), 1);
+        let again = reconcile(&remote, &mut index, &grant, 0, never).expect("read only");
+        assert_eq!((again.ready, again.quarantined), (2, 1));
+    }
+
+    #[test]
+    fn repeated_inputs_and_invalid_encoder_results_do_not_create_pending_work() {
+        let (remote, grant, mut pull) = fixture("# A\nx\n# B\ny\n# A\nx\n");
+        let root = tempfile::tempdir().expect("root");
+        let mut index = grant.open_accepted(root.path()).expect("open");
+        pull["can_publish"] = json!(true);
+        answer(&remote, "context.vector_pull", &pull);
+        let mut calls = 0;
+        let report = reconcile(&remote, &mut index, &grant, usize::MAX, |_| {
+            calls += 1;
+            (calls == 1).then(|| vec![f32::NAN; DIM])
+        })
+        .expect("lexical only");
+        assert_eq!(
+            (calls, report.encoded, report.published, report.missing),
+            (2, 0, 0, 3)
+        );
+        assert_eq!(remote.remote_calls().len(), 3);
+        assert!(!index.search("Title", None, 3).expect("lexical").is_empty());
+    }
+
+    #[test]
+    fn partition_is_confirmed_before_disclosing_local_digests() {
+        let (remote, mut grant, _) = fixture("words");
+        grant.partition = "other".into();
+        let root = tempfile::tempdir().expect("root");
+        let mut index = grant.open_accepted(root.path()).expect("open");
+        assert!(matches!(
+            reconcile(&remote, &mut index, &grant, 1, never),
+            Err(Error::Refused)
+        ));
+        assert_eq!(remote.remote_calls().len(), 1);
+    }
+
+    #[test]
+    fn bad_source_or_excessive_work_stops_before_pull() {
+        let many = "# A\n# B\n".repeat(MAX_CHUNKS);
+        for body in ["x".repeat(4097), many, "mismatch".into()] {
+            let (remote, grant, _) = fixture(&body);
+            if body == "mismatch" {
+                answer(
+                    &remote,
+                    "context.vector_source",
+                    &json!({
+                        "excerpt": body, "citation": {
+                            "domain":"demo","entry_id":"file","revision":"7","content_id":"sha256:wrong",
+                            "byte_start":0,"byte_end":body.len()
+                        }
+                    }),
+                );
+            }
+            let root = tempfile::tempdir().expect("root");
+            let mut index = grant.open_accepted(root.path()).expect("open");
+            assert!(reconcile(&remote, &mut index, &grant, 1, never).is_err());
+            assert_eq!(remote.remote_calls().len(), 1);
+        }
+    }
+
+    #[test]
+    fn invalid_scope_stops_before_network_and_bad_bindings_stop_before_encoding() {
+        let (remote, grant, mut pull) = fixture("# A\nx\n# B\ny");
+        let root = tempfile::tempdir().expect("root");
+        let mut index = grant.open_accepted(root.path()).expect("open");
+        let mut wrong = grant.clone();
+        wrong.partition = "other".into();
+        assert!(reconcile(&remote, &mut index, &wrong, 1, never).is_err());
+        assert!(remote.remote_calls().is_empty());
+        pull["can_publish"] = json!(true);
+        for (path, bad) in [
+            ("/partition", json!("other")),
+            ("/profile", json!(V2)),
+            ("/revision", json!("8")),
+            ("/bindings/1/byte_end", json!(0)),
+            ("/bindings/1/input_digest", json!("invalid")),
+            ("/bindings/1/ordinal", json!(0)),
+            ("/bindings/1/vector", json!("invalid")),
+        ] {
+            let mut row = pull.clone();
+            *row.pointer_mut(path).expect("field") = bad;
+            answer(&remote, "context.vector_pull", &row);
+            assert!(reconcile(&remote, &mut index, &grant, 1, never).is_err());
+        }
+        assert!(index.search("Title", None, 3).expect("search").is_empty());
+    }
+
+    #[test]
+    fn invalid_vectors_never_install_even_with_matching_digest() {
+        let (remote, grant, mut pull) = fixture("section");
+        let root = tempfile::tempdir().expect("root");
+        let mut index = grant.open_accepted(root.path()).expect("open");
+        for bytes in [vec![0; BYTES], vec![0xff; BYTES], vec![0; BYTES - 1]] {
+            ready(&mut pull["bindings"][0], &bytes);
+            answer(&remote, "context.vector_pull", &pull);
+            assert!(reconcile(&remote, &mut index, &grant, 0, never).is_err());
+        }
+        ready(&mut pull["bindings"][0], &raw(&unit()).expect("unit"));
+        pull["bindings"][0]["vector_digest"] = json!("0".repeat(64));
+        answer(&remote, "context.vector_pull", &pull);
+        assert!(reconcile(&remote, &mut index, &grant, 0, never).is_err());
+        assert!(index.vectors("file", "7", V1).expect("vectors").is_empty());
+    }
+}
