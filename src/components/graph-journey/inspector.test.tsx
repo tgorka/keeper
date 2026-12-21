@@ -67,12 +67,14 @@ async function at2026() {
   await travel(RIVER_IDS.notes);
   await travel(RIVER_IDS.journal);
   await travel(RIVER_IDS.y2026);
+  await screen.findByRole("list", { name: "2026 entries" });
 }
 
 /** Flow A step 5: Harbor walk selected, the inspector read. */
 async function inspectHarborWalk() {
   await at2026();
   fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+  fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
   await waitFor(() => expect(within(panel()).getByText("Harbor walk")).toBeInTheDocument());
 }
 
@@ -182,6 +184,7 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
     });
     await at2026();
     fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
     const alert = await within(panel()).findByRole("alert");
     expect(alert).toHaveTextContent("The drive's replica could not be read.");
     expect(crumbs()).toEqual(["tgdrive", "Notes", "Journal", "2026", "Harbor walk"]);
@@ -220,6 +223,7 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
     });
     await at2026();
     fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
     await waitFor(() => expect(within(panel()).getByText(markup)).toBeInTheDocument());
     expect(within(panel()).getAllByText(link).length).toBeGreaterThanOrEqual(2);
     expect(panel().querySelector("img")).toBeNull();
@@ -605,6 +609,7 @@ describe("review fixes", () => {
     });
     await at2026();
     fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
     const alert = await within(panel()).findByRole("alert");
     expect(alert).toHaveTextContent("no such operation, domain or entity");
     expect(within(alert).getByRole("button", { name: "Retry" })).toBeInTheDocument();
@@ -613,18 +618,16 @@ describe("review fixes", () => {
 });
 
 describe("axe (E02-REQ-44)", () => {
-  it("finds no serious or critical violation with both panels open, editing and results shown", async () => {
+  it("finds no serious or critical violation with Inspector editing and results on the stone", async () => {
     rig();
     await inspectHarborWalk();
-    fireEvent.click(screen.getByRole("button", { name: "Entries" }));
-    await waitFor(() =>
-      expect(screen.getByRole("complementary", { name: "Search & filters" })).toBeInTheDocument(),
-    );
+
     const search = screen.getByRole("searchbox", { name: "Search tgdrive" });
     fireEvent.change(search, { target: { value: "harbor" } });
     await waitFor(() =>
       expect(
-        within(screen.getByRole("list", { name: "Results" })).getAllByRole("listitem").length,
+        within(screen.getByRole("list", { name: "2026 filter results" })).getAllByRole("listitem")
+          .length,
       ).toBeGreaterThan(0),
     );
     fireEvent.click(within(panel()).getByRole("button", { name: "Edit" }));

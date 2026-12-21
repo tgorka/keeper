@@ -10,7 +10,7 @@
  * {@link WaterLayer} (the backdrop, in the art's own coordinates) · {@link RiverRipples} · edges ·
  * stones · {@link Calico} (the stones' plane, following the stones).
  */
-import { CloudSun, Moon, Pause, Sun, Waves } from "lucide-react";
+import { CloudSun, Moon, Pause, Play, Sun } from "lucide-react";
 import { type AnimationEvent, type CSSProperties, useId, useMemo } from "react";
 import {
   LIGHT_LABEL,
@@ -286,7 +286,7 @@ const LIGHT_ICON: Record<Light, typeof Sun> = {
   dusk: Moon,
 };
 
-/** The bottom bar's Light cycle and Motion toggle (`L`, `M`; E02-REQ-36, E02-REQ-43). */
+/** The map's Light cycle and Motion toggle (`L`, `M`; E02-REQ-36, E02-REQ-43). */
 export function AmbienceControls(props: {
   light: Light;
   motion: boolean;
@@ -296,25 +296,37 @@ export function AmbienceControls(props: {
   const { light, motion, onLight, onMotion } = props;
   const LightIcon = LIGHT_ICON[light];
   return (
-    <div className="flex items-center gap-2">
-      <button type="button" className={BAR_BUTTON} data-testid="journey-light" onClick={onLight}>
+    <div className="journey-ambience flex items-center gap-2">
+      <button
+        type="button"
+        className={BAR_BUTTON}
+        title={`Light: ${LIGHT_LABEL[light]} (L)`}
+        data-testid="journey-light"
+        onClick={onLight}
+      >
         <LightIcon className="size-3.5" aria-hidden />
-        Light: {LIGHT_LABEL[light]}
+        <span>
+          <span className="journey-light-label">Light: </span>
+          {LIGHT_LABEL[light]}
+        </span>
       </button>
       <button
         type="button"
         className={BAR_BUTTON}
         data-testid="journey-motion"
+        title={motion ? "Pause motion (M)" : "Resume motion (M)"}
         aria-pressed={motion}
         onClick={onMotion}
       >
         {motion ? (
-          <Waves className="size-3.5" aria-hidden />
-        ) : (
           <Pause className="size-3.5" aria-hidden />
+        ) : (
+          <Play className="size-3.5" aria-hidden />
         )}
         {/* The name stays "Motion"; `aria-pressed` carries the state, the word is for the eye. */}
-        Motion<span aria-hidden="true">{motion ? " on" : " off"}</span>
+        <span>
+          Motion<span aria-hidden="true">{motion ? " on" : " off"}</span>
+        </span>
       </button>
     </div>
   );

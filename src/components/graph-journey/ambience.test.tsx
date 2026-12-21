@@ -294,6 +294,7 @@ describe("lanterns (E02-REQ-38)", () => {
     expect(lanterns()[0]).toHaveAttribute("data-lit");
     // A click on a lantern lights it; it starts no ripple.
     expect(all(".journey-tap-ripple")).toHaveLength(0);
+    await waitFor(() => expect(t.watching()).toBe(1));
     const reads = t.calls.filter((c) => c.operation === "graph.river").length;
     act(() => t.emit([RIVER_IDS.notes]));
     await waitFor(() =>
@@ -330,6 +331,7 @@ describe("ambient water (E02-REQ-39)", () => {
   it("keeps the same leaves through a watch tick", async () => {
     const { t } = await opened();
     const before = all(".journey-leaf");
+    await waitFor(() => expect(t.watching()).toBe(1));
     const reads = t.calls.filter((c) => c.operation === "graph.river").length;
     act(() => t.emit([RIVER_IDS.notes]));
     await waitFor(() =>

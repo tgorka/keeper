@@ -16,6 +16,10 @@ pub struct GraphFindHitVm {
     pub node: GraphRiverNodeVm,
     /// How many active `okf:links_to` edges from active nodes end on it.
     pub incoming: u32,
+    // Lowercase extension of a live file in this replica, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub file_extension: Option<String>,
 }
 
 /// The hits one collection holds, in the page's order.

@@ -8,4 +8,4 @@ export type GraphFindHitVm = { node: GraphRiverNodeVm,
 /**
  * How many active `okf:links_to` edges from active nodes end on it.
  */
-incoming: number, };
+incoming: number, file_extension?: string, };

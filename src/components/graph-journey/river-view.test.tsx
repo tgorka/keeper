@@ -19,6 +19,7 @@ import {
 } from "@/lib/core";
 import type {
   DomainVm,
+  GraphFindInput,
   GraphRiverInput,
   GraphRiverOutput,
   GraphWatchOutput,
@@ -27,6 +28,7 @@ import type {
 import { filesReadonlyGet, filesReadonlyText, journeyOpenWindow } from "@/lib/ipc/client";
 import { openedLinkStore } from "@/lib/links/open-link";
 import {
+  findNodes,
   RIVER_DOMAIN,
   RIVER_IDS,
   riverFrame,
@@ -80,6 +82,7 @@ function fakeClient(domains: DomainVm[] = [RIVER_DOMAIN]): Fake {
         if (fake.domainsFail !== null) throw fake.domainsFail;
         return { domains };
       }
+      if (operation === "graph.find") return findNodes(input as GraphFindInput);
       if (operation === "graph.view_node") {
         return riverViewNode(input as ViewNode);
       }
@@ -152,6 +155,7 @@ async function opened(fake: Fake, shell: JourneyShell | null = desktopJourneyShe
 async function travel(id: string) {
   fireEvent.click(button(id));
   await waitFor(() => expect(stoneOf(id)?.dataset.place).toBe("river"));
+  if (id === RIVER_IDS.y2026) await screen.findByRole("list", { name: "2026 entries" });
 }
 
 /** Moderate, serious and critical axe violations in `root`. */
@@ -365,7 +369,7 @@ describe("travel (E02-REQ-11, E02-REQ-16, E02-REQ-47)", () => {
 });
 
 describe("rows and display modes (E02-REQ-12, E02-REQ-13)", () => {
-  it("lists 2026's four records and 'All 32 entries →', never a leaf stone", async () => {
+  it("lists 2026’s files on its stone with formats, never a leaf stone", async () => {
     await opened(fakeClient());
     await travel(RIVER_IDS.notes);
     // Names: Work's children by name.
@@ -377,10 +381,10 @@ describe("rows and display modes (E02-REQ-12, E02-REQ-13)", () => {
     const year = stoneOf(RIVER_IDS.y2026) as HTMLElement;
     const rows = within(year).getAllByRole("link");
     expect(rows.slice(0, 4).map((row) => row.textContent)).toEqual([
-      "Harbor walkHigh priority, 18 Dec",
-      "Winter light, 16 Dec",
-      "Pilot station, 13 Dec",
-      "Jetty repairs, 11 Dec",
+      "Harbor walkMDHigh priority, 18 Dec",
+      "Winter lightHTML, 16 Dec",
+      "Pilot stationPDF, 13 Dec",
+      "Jetty repairsTOML, 11 Dec",
     ]);
     // 0.14.2 E04-REQ-05: 2026 renders all 32 entries in the blended scrollable rock face inside the map.
     expect(within(year).getByTestId("journey-map-leaf-list")).toBeInTheDocument();
@@ -401,11 +405,9 @@ describe("rows and display modes (E02-REQ-12, E02-REQ-13)", () => {
     expect(document.querySelectorAll("[data-row]")).toHaveLength(asked);
   });
 
-  it("writes the counts line on the current stone", async () => {
+  it("counts only direct files on the current stone", async () => {
     await opened(fakeClient());
-    expect(
-      within(stoneOf(RIVER_IDS.root) as HTMLElement).getByText("12 collections · 3 files"),
-    ).toBeInTheDocument();
+    expect(within(stoneOf(RIVER_IDS.root) as HTMLElement).getByText("3 files")).toBeInTheDocument();
   });
 });
 
@@ -639,8 +641,8 @@ describe("the keyboard (E02-REQ-20)", () => {
     expect(map).toHaveAccessibleName("River map, tgdrive › Notes");
     fireEvent.keyDown(document.activeElement as Element, { key: "ArrowLeft" });
     await waitFor(() => expect(stoneOf(RIVER_IDS.root)?.dataset.place).toBe("river"));
-    // The stone left behind keeps focus: it is now a child on the right bank.
-    expect(document.activeElement).toBe(button(RIVER_IDS.notes));
+    // The newly expanded folder takes focus when the old face unmounts.
+    await waitFor(() => expect(document.activeElement).toBe(button(RIVER_IDS.root)));
     expect(stoneOf(RIVER_IDS.notes)?.dataset.place).toBe("right");
 
     fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
@@ -666,7 +668,8 @@ describe("the keyboard (E02-REQ-20)", () => {
     expect(document.activeElement).toBe(rows[1]);
     fireEvent.keyDown(document.activeElement as Element, { key: "Enter" });
     expect(rows[1]).toHaveAttribute("aria-current", "true");
-    // Selecting a row opens the inspector (E02-REQ-23): the first Escape folds it, the row stays.
+    // Inspector stays optional. Once opened, the first Escape folds it, the row stays.
+    fireEvent.keyDown(rows[1], { key: "i" });
     expect(screen.getByRole("complementary", { name: "Inspector" })).toBeInTheDocument();
     fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
     expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
@@ -997,7 +1000,7 @@ describe("new window (E02-REQ-32)", () => {
     expect(stoneOf(RIVER_IDS.notes)?.dataset.place).toBe("river");
   });
 
-  it("on a row opens the row's own stone, never the leaf (INV-13)", async () => {
+  it("on a Journey row opens the leaf in a standalone file window", async () => {
     await opened(fakeClient());
     await travel(RIVER_IDS.notes);
     await travel(RIVER_IDS.journal);
@@ -1007,8 +1010,9 @@ describe("new window (E02-REQ-32)", () => {
     fireEvent.keyDown(rows[0], { key: "Enter", metaKey: true });
     await waitFor(() => expect(journeyOpenWindow).toHaveBeenCalledTimes(1));
     expect(journeyOpenWindow).toHaveBeenCalledWith(
-      `keeper://view/journey?focus=${encodeURIComponent(`keeper://d/tgdrive/node/${RIVER_IDS.y2026}`)}`,
-      "2026",
+      `keeper://view/journey?focus=${encodeURIComponent(`keeper://d/tgdrive/node/${RIVER_IDS.harborWalk}`)}`,
+      "Harbor walk",
+      "file",
     );
   });
 

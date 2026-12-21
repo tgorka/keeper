@@ -8,13 +8,18 @@
  * - right-click context menus everywhere (stones, leaf rows, breadcrumbs, map canvas, and
  *   standalone viewer), while preserving native menus on inputs.
  */
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
-import type { GraphFindInput } from "@/lib/core/gen/operations";
+import type { GraphFindInput, GraphFindOutput, GraphRiverInput } from "@/lib/core/gen/operations";
 import { journeyOpenWindow } from "@/lib/ipc/client";
-import { RIVER_IDS } from "../../../dev/river-fixture";
-import { type RiverTransport, riverTransport } from "../../../dev/river-transport";
+import { findNodes, RIVER_DOMAIN, RIVER_IDS, riverFrame } from "../../../dev/river-fixture";
+import {
+  type RiverTransport,
+  type RiverTransportOptions,
+  riverTransport,
+} from "../../../dev/river-transport";
+import { Breadcrumb } from "./breadcrumb";
 import { LeafViewer } from "./leaf-viewer";
 import RiverView from "./river-view";
 import type { JourneyShell } from "./shell-port";
@@ -31,8 +36,8 @@ const testShell = {
   LeafViewer,
 };
 
-function rig(): RiverTransport {
-  const transport = riverTransport();
+function rig(options?: RiverTransportOptions): RiverTransport {
+  const transport = riverTransport(options);
   resetCoreClientForTest(createCoreClient(transport));
   return transport;
 }
@@ -251,5 +256,276 @@ describe("0.14.2 right-click context menus everywhere (E04-REQ-08)", () => {
     expect(document.querySelector(".journey-header")?.hasAttribute("inert")).toBe(true);
     expect(document.querySelector(".journey-body")?.hasAttribute("inert")).toBe(true);
     expect(document.querySelector(".journey-bottom")?.hasAttribute("inert")).toBe(true);
+  });
+});
+
+const notesFocus = { ...RIVER_DOMAIN, node: RIVER_IDS.notes };
+const findCalls = (transport: RiverTransport) =>
+  transport.calls
+    .filter((call) => call.operation === "graph.find")
+    .map((call) => call.input as GraphFindInput);
+
+describe("one current-stone file browser (E04-REQ-04..08)", () => {
+  it("keeps the drive root and its identically named folder independently reachable", () => {
+    const { path } = riverFrame({ target: RIVER_DOMAIN, focus: RIVER_IDS.journal });
+    const [root, folder, journal] = path;
+    const alias = { ...folder, title: root.title };
+    const jump = vi.fn();
+    render(<Breadcrumb path={[root, alias, journal]} domain={RIVER_DOMAIN.domain} onJump={jump} />);
+    const drive = screen.getByRole("button", { name: "tgdrive drive root" });
+    expect(drive.querySelector("svg")).not.toBeNull();
+    expect(screen.getAllByText("tgdrive")).toHaveLength(1);
+    fireEvent.click(drive);
+    fireEvent.click(screen.getByRole("button", { name: "tgdrive" }));
+    expect(jump.mock.calls).toEqual([
+      [root, 1],
+      [alias, 2],
+    ]);
+  });
+
+  it("opens scoped filters from Map options and restores focus on Escape", async () => {
+    rig();
+    render(<RiverView focus={notesFocus} />);
+    const options = await screen.findByRole("button", { name: "Map options" });
+    fireEvent.click(options);
+    expect(options).toHaveAttribute("aria-expanded", "true");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(options).toHaveFocus();
+    fireEvent.click(options);
+    fireEvent.click(screen.getByRole("menuitem", { name: /Filter in Notes/ }));
+    expect(screen.getByRole("searchbox", { name: "Filter inside Notes" })).toHaveFocus();
+    expect(screen.queryByRole("complementary", { name: "Search & filters" })).toBeNull();
+  });
+
+  it.each([
+    "names",
+    "title",
+  ] as const)("lists direct files in %s mode beside the four child stones", async (mode) => {
+    const transport = rig({
+      answer(operation, input) {
+        if (operation === "graph.river") return riverFrame({ ...(input as GraphRiverInput), mode });
+      },
+    });
+    render(<RiverView focus={notesFocus} shell={testShell} />);
+    const list = await screen.findByRole("list", { name: "Notes entries" });
+    expect(stoneOf(RIVER_IDS.notes)).toContainElement(list);
+    expect(document.querySelectorAll('[data-place="right"]')).toHaveLength(4);
+    expect(within(list).getAllByRole("link")).toHaveLength(12);
+    expect(within(list).queryByText("Journal")).toBeNull();
+    expect(document.querySelector('.journey-panel-right, [data-side="right"]')).toBeNull();
+    expect(findCalls(transport)).toEqual([
+      expect.objectContaining({
+        collection: RIVER_IDS.notes,
+        direct: true,
+        limit: 100,
+      }),
+    ]);
+    expect(findCalls(transport)[0]).not.toHaveProperty("text");
+    const row = within(list).getByRole("link", { name: /Reading list/ });
+    expect(row.closest("[data-tone]")).toHaveAttribute("data-tone", "markdown");
+    expect(within(row).getByText("MD")).toBeInTheDocument();
+    expect(within(list).getByText("Coastal atlas").closest("[data-tone]")).toHaveAttribute(
+      "data-tone",
+      "pdf",
+    );
+    expect(within(list).getByText("Trail markers").closest("[data-tone]")).toHaveAttribute(
+      "data-tone",
+      "image",
+    );
+    fireEvent.click(row);
+    expect(row).toHaveAttribute("aria-current", "true");
+    expect(row).toBeInTheDocument();
+    expect(transport.calls.some((call) => call.operation === "graph.view_node")).toBe(false);
+    fireEvent.doubleClick(row);
+    expect(journeyOpenWindow).toHaveBeenCalledWith(
+      expect.stringContaining("f-notes-0"),
+      "Reading list",
+      "file",
+    );
+    fireEvent.keyDown(within(list).getByRole("button", { name: "Open Coastal atlas in window" }), {
+      key: "Enter",
+      ctrlKey: true,
+    });
+    expect(journeyOpenWindow).toHaveBeenLastCalledWith(
+      expect.stringContaining("f-notes-1"),
+      "Coastal atlas",
+      "file",
+    );
+    expect(journeyOpenWindow).toHaveBeenCalledTimes(2);
+    row.focus();
+    fireEvent.keyDown(row, { key: "F10", shiftKey: true });
+    expect(await screen.findByRole("menu", { name: "Reading list actions" })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(row).toHaveFocus();
+    fireEvent.click(screen.getByText("12 files"));
+    expect(await screen.findByRole("complementary", { name: "Inspector" })).toBeInTheDocument();
+  });
+
+  it("prefers a file reference, falls back to an explicit title extension, and leaves other files unknown", async () => {
+    rig({
+      answer(operation, input) {
+        if (operation !== "graph.find") return;
+        const page = findNodes(input as GraphFindInput);
+        const hits = page.groups
+          .flatMap((group) => group.hits)
+          .filter((hit) => hit.node.kind !== "Collection");
+        hits[0].node.title = "Misleading.pdf";
+        hits[0].file_extension = "MD";
+        hits[1].node.title = "Report.PDF";
+        hits[1].file_extension = null;
+        hits[2].node.title = "Untitled";
+        hits[2].file_extension = null;
+        return page;
+      },
+    });
+    render(<RiverView focus={notesFocus} />);
+    const list = await screen.findByRole("list", { name: "Notes entries" });
+    const rows = within(list).getAllByRole("link");
+    expect(
+      rows.slice(0, 3).map((row) => row.closest<HTMLElement>("[data-tone]")?.dataset.tone),
+    ).toEqual(["markdown", "pdf", "unknown"]);
+    expect(within(rows[0]).getByText("MD")).toBeInTheDocument();
+    expect(within(rows[1]).getByText("PDF")).toBeInTheDocument();
+    expect(rows[2].querySelector(".journey-face-ext")).toBeNull();
+    expect(within(list).queryByRole("button", { name: /Open/ })).toBeNull();
+  });
+
+  it("advances over folder-only pages and retries exactly the failed cursor without losing earlier files", async () => {
+    let fail = true;
+    const transport = rig({
+      answer(operation, input) {
+        if (operation !== "graph.find") return;
+        const question = input as GraphFindInput;
+        if (question.after === "9" && fail) {
+          fail = false;
+          throw {
+            code: "UNAVAILABLE",
+            reason: "storage_unavailable",
+            message: "Page interrupted",
+            retryable: true,
+          };
+        }
+        return findNodes({ ...question, limit: 3 });
+      },
+    });
+    render(<RiverView focus={notesFocus} />);
+    const error = await screen.findByRole("alert");
+    const list = screen.getByRole("list", { name: "Notes entries" });
+    expect(within(list).getAllByRole("link")).toHaveLength(2);
+    expect(findCalls(transport).map((call) => call.after)).toEqual([undefined, "3", "6", "9"]);
+    fireEvent.click(within(error).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(within(list).getAllByRole("link")).toHaveLength(12));
+    expect(findCalls(transport).map((call) => call.after)).toEqual([
+      undefined,
+      "3",
+      "6",
+      "9",
+      "9",
+      "12",
+      "15",
+      "18",
+      "21",
+    ]);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText("12 files")).toBeInTheDocument();
+  });
+
+  it("exposes validated tag and property filters from the shortcut and restores the same files on Clear", async () => {
+    const transport = rig();
+    render(<RiverView focus={notesFocus} />);
+    const list = await screen.findByRole("list", { name: "Notes entries" });
+    fireEvent.keyDown(within(list).getAllByRole("link")[0], { key: "k", ctrlKey: true });
+    const search = screen.getByRole("searchbox", { name: "Filter inside Notes" });
+    expect(search).toHaveFocus();
+    const add = (name: string, value: string) => {
+      const input = screen.getByRole("textbox", { name });
+      fireEvent.change(input, { target: { value } });
+      fireEvent.keyDown(input, { key: "Enter" });
+    };
+    add("Filter by property", "broken");
+    expect(screen.getByText("Write a property filter as key=value.")).toBeInTheDocument();
+    expect(findCalls(transport)).toHaveLength(1);
+    add("Filter by tag", "#WORK");
+    add("Filter by property", "okf:status=Draft");
+    const matches = await screen.findByRole("list", { name: "Notes filter results" });
+    expect(within(matches).getAllByRole("link")).toHaveLength(1);
+    expect(within(matches).getByText("Reading list")).toBeInTheDocument();
+    expect(findCalls(transport).pop()).toMatchObject({
+      collection: RIVER_IDS.notes,
+      direct: true,
+      tags: ["work"],
+      properties: ["okf:status=Draft"],
+    });
+    expect(findCalls(transport).pop()).not.toHaveProperty("text");
+    expect(screen.queryByRole("complementary", { name: "Search & filters" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "In Notes" }));
+    await waitFor(() => expect(findCalls(transport).pop()?.direct).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
+    expect(screen.getByRole("button", { name: "Filter in Notes" })).toHaveFocus();
+    expect(
+      within(screen.getByRole("list", { name: "Notes entries" })).getAllByRole("link"),
+    ).toHaveLength(12);
+    expect(findCalls(transport).filter((call) => !call.tags)).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Filter in Notes" }));
+    expect(screen.getByRole("button", { name: "In Notes" })).toBeInTheDocument();
+  });
+
+  it("retargets the query on keyboard travel and ignores the old folder’s late answer", async () => {
+    let release: (page: GraphFindOutput) => void = () => {};
+    const late = new Promise<GraphFindOutput>((resolve) => {
+      release = resolve;
+    });
+    const transport = rig({
+      answer(operation, input) {
+        const question = input as GraphFindInput;
+        if (
+          operation === "graph.find" &&
+          question.collection === RIVER_IDS.notes &&
+          question.text === "reading"
+        )
+          return late;
+      },
+    });
+    render(<RiverView focus={notesFocus} />);
+    await screen.findByRole("list", { name: "Notes entries" });
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search tgdrive" }), {
+      target: { value: "reading" },
+    });
+    await waitFor(() => expect(findCalls(transport).pop()?.text).toBe("reading"));
+    const stale = findCalls(transport).pop() as GraphFindInput;
+    const work = within(stoneOf(RIVER_IDS.work) as HTMLElement).getByRole("button");
+    work.focus();
+    fireEvent.keyDown(work, { key: "Enter" });
+    await screen.findByText("Nothing matches this filter.");
+    expect(findCalls(transport).pop()).toMatchObject({
+      text: "reading",
+      collection: RIVER_IDS.work,
+      direct: true,
+    });
+    expect(document.activeElement).toHaveAttribute("data-stone-button", RIVER_IDS.work);
+    await act(async () => release(findNodes(stale)));
+    expect(screen.queryByText("Reading list")).toBeNull();
+    expect(screen.getByText("Nothing matches this filter.")).toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole("searchbox", { name: "Filter inside Work" }), {
+      key: "Escape",
+    });
+    expect(screen.getByRole("list", { name: "Work entries" })).toBeInTheDocument();
+  });
+
+  it("keeps the loaded scroll offset across a text filter", async () => {
+    rig();
+    render(<RiverView focus={{ ...RIVER_DOMAIN, node: RIVER_IDS.y2023 }} />);
+    const before = await screen.findByTestId("journey-map-leaf-list");
+    before.scrollTop = 1700;
+    fireEvent.scroll(before);
+    const first = within(before).getAllByRole("link")[0].dataset.row;
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search tgdrive" }), {
+      target: { value: "absent" },
+    });
+    await screen.findByText("Nothing matches this filter.");
+    fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
+    const after = screen.getByTestId("journey-map-leaf-list");
+    expect(after.scrollTop).toBe(1700);
+    expect(within(after).getAllByRole("link")[0].dataset.row).toBe(first);
   });
 });

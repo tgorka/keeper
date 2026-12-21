@@ -336,6 +336,7 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
         .map_or(0, |row| river::count(row, "n"));
     let ids: Vec<String> = hits.iter().map(|hit| hit.node.id.clone()).collect();
     let incoming = reader.links_in(&ids)?;
+    let mut extensions = file_extensions(&reader, &ids)?;
     let holders = match &scope {
         // A collection's direct members: every hit is its member.
         Some(collection) if parsed.direct => ids
@@ -385,6 +386,7 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
         };
         groups[index].hits.push(GraphFindHitVm {
             incoming: incoming.get(hit.id()).copied().unwrap_or(0),
+            file_extension: extensions.remove(hit.id()),
             node: hit.node,
         });
     }
@@ -396,6 +398,47 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
         count,
         next: more.then(|| parsed.offset.saturating_add(parsed.limit).to_string()),
     })
+}
+
+/// A display title often drops the extension. Look up only this page's live
+/// files, in one local read. A graph-only replica still answers the search.
+/// Neither the path nor the original filename goes onto the wire.
+fn file_extensions(
+    reader: &Reader<'_>,
+    ids: &[String],
+) -> Result<HashMap<String, String>, RiverError> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let sql = format!(
+        "SELECT r.node_id, f.name FROM kg_file_refs r \
+         JOIN files_entries f ON f.domain = r.graph AND f.id = r.entry_id \
+         WHERE r.graph = ? AND r.node_kind = 'Resource' \
+         AND f.kind = 'file' AND f.lifecycle = 'live' AND r.node_id IN ({})",
+        river::placeholders(ids.len())
+    );
+    let mut params = vec![json!(reader.domain)];
+    params.extend(river::ids(ids));
+    let rows = match reader.query(&sql, &params) {
+        Ok(rows) => rows,
+        Err(ui::ReadError::NotHere) => return Ok(HashMap::new()),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(rows
+        .iter()
+        .filter_map(|row| {
+            let name = row.get("name")?.as_str()?;
+            let (stem, ext) = name.rsplit_once('.')?;
+            // A hidden basename or an arbitrary suffix is not a format hint.
+            if stem.is_empty()
+                || !(1..=12).contains(&ext.len())
+                || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                return None;
+            }
+            Some((river::text(row, "node_id")?, ext.to_ascii_lowercase()))
+        })
+        .collect())
 }
 
 /// Each of `ids`' holder inside the scope `with` defines (the collection

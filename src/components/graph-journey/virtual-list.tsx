@@ -8,6 +8,7 @@
 import {
   type KeyboardEvent,
   type ReactNode,
+  type RefObject,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -34,26 +35,38 @@ export interface VirtualListProps<T> {
   renderRow(item: T, index: number): ReactNode;
   /** Asked when the rows in view near the end of what is loaded and more exist. */
   onNearEnd?(): void;
+  hasMore?: boolean;
+  /** The rock face supplies a measured pitch, a padded viewport and an external thumb. */
+  face?: {
+    scroller: RefObject<HTMLDivElement | null>;
+    initialScrollTop: number;
+    onPosition(): void;
+  };
 }
 
 export function VirtualList<T>(props: VirtualListProps<T>) {
   const { items, total, rowHeight, label, keyOf, renderRow, onNearEnd } = props;
-  const scroller = useRef<HTMLDivElement>(null);
-  const [scrollTop, setScrollTop] = useState(0);
+  const local = useRef<HTMLDivElement>(null);
+  const scroller = props.face?.scroller ?? local;
+  const onPosition = props.face?.onPosition;
+  const initial = useRef(props.face?.initialScrollTop ?? 0);
+  const [scrollTop, setScrollTop] = useState(initial.current);
   const [height, setHeight] = useState(0);
   const [focusAt, setFocusAt] = useState<number | null>(null);
 
   useLayoutEffect(() => {
     const el = scroller.current;
     if (el === null) return;
+    el.scrollTop = initial.current;
+    setScrollTop(el.scrollTop);
     const measure = () => setHeight(el.clientHeight);
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(el);
     return () => observer.disconnect();
-  }, []);
+  }, [scroller]);
 
-  const viewport = height > 0 ? height : FALLBACK_HEIGHT;
+  const viewport = height > 0 ? height - (props.face ? 20 : 0) : FALLBACK_HEIGHT;
   const span = Math.min(Math.ceil(viewport / rowHeight) + OVERSCAN * 2, MAX_MOUNTED);
   // A scroll left over from a longer list never leaves a shorter one blank.
   const first = Math.min(
@@ -62,12 +75,20 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
   );
   const last = Math.min(items.length, first + span);
 
+  // Measure only after the rows at the new offset have mounted.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: position and contents both change the visible anchors.
+  useLayoutEffect(() => onPosition?.(), [onPosition, items, scrollTop, height, rowHeight]);
+
   // Asked again for new rows too (a first page read afresh while the list sits at its end).
   useEffect(() => {
-    if (onNearEnd !== undefined && items.length < total && last >= items.length - OVERSCAN) {
+    if (
+      onNearEnd !== undefined &&
+      (props.hasMore ?? items.length < total) &&
+      last >= items.length - OVERSCAN
+    ) {
       onNearEnd();
     }
-  }, [last, items, total, onNearEnd]);
+  }, [last, items, total, onNearEnd, props.hasMore]);
 
   // A row moved to by key is focused once it is mounted.
   useEffect(() => {
@@ -82,10 +103,16 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
   });
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
     const at = (event.target as HTMLElement).closest<HTMLElement>("[data-index]");
     if (at === null) return;
-    const next = Number(at.dataset.index) + (event.key === "ArrowDown" ? 1 : -1);
+    const next =
+      event.key === "Home"
+        ? 0
+        : event.key === "End"
+          ? items.length - 1
+          : Number(at.dataset.index) + (event.key === "ArrowDown" ? 1 : -1);
+    event.stopPropagation();
     if (next < 0 || next >= items.length) return;
     event.preventDefault();
     const el = scroller.current;
@@ -102,8 +129,17 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
     // biome-ignore lint/a11y/noStaticElementInteractions: the key handler moves focus between the rows' own controls; the list itself is not a control.
     <div
       ref={scroller}
-      className="journey-vlist"
+      className={props.face ? "journey-vlist journey-face-scroller" : "journey-vlist"}
+      data-testid={props.face ? "journey-map-leaf-list" : undefined}
       onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
+      onScrollEnd={(event) => {
+        if (!props.face) return;
+        // Native mandatory snapping re-snaps as virtual rows are recycled in WebKit.
+        // Align once at rest, independent of which snap targets are currently mounted.
+        const el = event.currentTarget;
+        const top = Math.round(el.scrollTop / rowHeight) * rowHeight;
+        if (Math.abs(top - el.scrollTop) > 1) el.scrollTop = top;
+      }}
       onKeyDown={onKeyDown}
     >
       <ul

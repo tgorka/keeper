@@ -6940,6 +6940,12 @@
           },
           "GraphFindHitVm": {
             "properties": {
+              "file_extension": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "incoming": {
                 "type": "integer"
               },

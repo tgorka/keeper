@@ -6,10 +6,8 @@
  * word on the map is DOM over a scrim (RJ/AD-10), and everything shown comes from `graph.river`
  * frames read through `CoreClient` (INV-12, INV-18).
  *
- * Beside the map fold two panels (journey E02 S3): the Inspector on the left (`I`, a row, the
- * current stone) and Search & filters on the right (the header field, `Ctrl K`, "All N entries",
- * Entries). Folded, each is a 40 px rail; with either open Chart asks 9 stones, else 16. `Esc`
- * closes an open panel first, then deselects.
+ * Journey lists and filters files on the current stone. The optional Inspector opens on the left.
+ * Chart keeps its two folding panels and asks for 9 stones with a panel open, otherwise 16.
  *
  * Journey E02 S4: a node opens in its own keeper window (`Ctrl Enter`, New window; `new-window.ts`)
  * and a leaf in a trusted viewer over the map (Open, or Enter on the selected row; the shell's
@@ -25,24 +23,32 @@
  * imports it, through `React.lazy` (INV-15).
  */
 import "./river.css";
+import "./river-controls.css";
 import {
   AppWindow,
   BookOpen,
+  ChevronDown,
   Copy,
+  Database,
   FolderOpen,
   Info,
   Link2,
   Map as MapIcon,
+  MoreHorizontal,
+  Network,
   Search,
   Sparkles,
   Sun,
+  Waves,
 } from "lucide-react";
 import {
   type KeyboardEvent,
   type MouseEvent,
+  type RefObject,
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -95,6 +101,7 @@ import {
   gridFor,
   isSearchChord,
   isTyping,
+  journeyBounds,
   journeyPlacement,
   keyAction,
   LANDSCAPES,
@@ -103,8 +110,10 @@ import {
   type PlaneFit,
   pathTo,
   rowOf,
+  STAGE,
   stoneDepth,
   stoneOfRow,
+  useSearchChordLabel,
 } from "./layout";
 import { canOpenWindow, openFileWindow, openNodeWindow } from "./new-window";
 import { drawnEdges, RiverEdges, type StoneBox, useRowBoxes } from "./river-edges";
@@ -114,13 +123,7 @@ import { Stone, type StonePlace } from "./stone";
 import { type Ambience, useAmbience } from "./use-ambience";
 import { type Finder, type FinderHit, useFinder } from "./use-finder";
 import { useInspector } from "./use-inspector";
-import {
-  type RiverFocus,
-  type RiverLayout,
-  type RiverTick,
-  sameDomain,
-  useRiver,
-} from "./use-river";
+import { type RiverFocus, type RiverLayout, sameDomain, useRiver } from "./use-river";
 
 /** A label is narrower than its boulder: the edges end on the label's near side. */
 const LABEL_SHARE = 0.8;
@@ -181,18 +184,21 @@ function Absent({
  * search-field domain chip reuses it.
  */
 function DrivePicker({
+  compact,
   domains,
   domain,
   onChoose,
 }: {
+  compact: boolean;
   domains: readonly DomainVm[];
   domain: DomainVm;
   onChoose(domain: DomainVm): void;
 }) {
   const key = (d: DomainVm) => `${d.server} ${d.domain}`;
   return (
-    <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
-      Drive
+    <label className="journey-drive flex items-center gap-1.5 text-xs text-muted-foreground">
+      <span className={compact ? "sr-only" : undefined}>Drive</span>
+      {compact && <Database className="size-4" aria-hidden />}
       <select
         className="rounded-md border border-border bg-card px-2 py-1 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-ring"
         value={key(domain)}
@@ -207,6 +213,7 @@ function DrivePicker({
           </option>
         ))}
       </select>
+      {compact && <ChevronDown className="size-3.5" aria-hidden />}
     </label>
   );
 }
@@ -221,14 +228,19 @@ interface MapProps {
   selectedRow: string | null;
   onActivate(id: string, place: StonePlace): void;
   onSelectRow(id: string, stone: string, node?: GraphRiverNodeVm): void;
-  onOpenRow(node: GraphRiverNodeVm): void;
+  onOpenRow(node: GraphRiverNodeVm, path?: readonly GraphRiverNodeVm[]): void;
   onAllEntries(stone: GraphRiverStoneVm): void;
   onStoneContextMenu(
     event: MouseEvent<HTMLElement>,
     stone: GraphRiverStoneVm,
     place: StonePlace,
   ): void;
-  onRowContextMenu(event: MouseEvent<HTMLElement>, node: GraphRiverNodeVm, stoneId: string): void;
+  onRowContextMenu(
+    event: MouseEvent<HTMLElement>,
+    node: GraphRiverNodeVm,
+    stoneId: string,
+    hit?: FinderHit,
+  ): void;
 }
 
 /**
@@ -244,8 +256,8 @@ function JourneyMap(
     finder: Finder;
     filterOpen: boolean;
     onToggleFilter(open: boolean): void;
-    tick: RiverTick;
-    windowsOpen: boolean;
+    filterRef: RefObject<HTMLInputElement | null>;
+    windowsOpen: "desktop" | "mobile" | false;
     onPickHit(hit: FinderHit): void;
   },
 ) {
@@ -264,7 +276,7 @@ function JourneyMap(
     finder,
     filterOpen,
     onToggleFilter,
-    tick,
+    filterRef,
     windowsOpen,
     onPickHit,
   } = props;
@@ -272,27 +284,49 @@ function JourneyMap(
   const id = landscapeFor(depth);
   const landscape = LANDSCAPES[id];
   const stage = useRef<HTMLDivElement>(null);
-  const [rows, measure] = useRowBoxes(stage, frame);
+  const rowLayout = useMemo(() => [frame, finder.results.hits], [frame, finder.results.hits]);
+  const [rows, measure] = useRowBoxes(stage, rowLayout);
   const placed = useMemo(() => journeyPlacement(frame, landscape), [frame, landscape]);
   const hasChildren = (bankOf(frame, frame.focus)?.stones.length ?? 0) > 0;
-  const expandedCurrent = useCallback(
-    (stone: GraphRiverStoneVm, place: StonePlace) =>
-      place === "river" && (finder.searching || filterOpen || stone.view.mode === "records"),
-    [finder.searching, filterOpen],
+  const expanded =
+    finder.searching ||
+    filterOpen ||
+    (placed.find((p) => p.place === "river")?.stone.entries ?? 0) > 0;
+  const [size, setSize] = useState({ width: STAGE.width, height: STAGE.height });
+  useLayoutEffect(() => {
+    const el = stage.current;
+    if (el === null) return;
+    const resize = () => {
+      const { clientWidth: width, clientHeight: height } = el;
+      if (width && height)
+        setSize((old) => (old.width === width && old.height === height ? old : { width, height }));
+    };
+    resize();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(resize);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  const bounds = useMemo(
+    () => journeyBounds(placed, size.width, size.height, expanded),
+    [placed, size, expanded],
   );
   const edges = useMemo(() => {
-    const boxes = new Map<string, StoneBox>(
-      placed.map(({ stone, place, slot }) => [
-        stone.node.id,
-        {
-          x: slot.x,
-          y: slot.y,
-          width: expandedCurrent(stone, place) ? (hasChildren ? 36 : 38) : slot.scale * LABEL_SHARE,
-        },
-      ]),
-    );
+    const boxes = new Map<string, StoneBox>();
+    for (const { stone, place } of placed) {
+      const rect = bounds.get(stone.node.id);
+      if (!rect) continue;
+      boxes.set(stone.node.id, {
+        x: (100 * (rect.left + rect.width / 2)) / size.width,
+        y: (100 * (rect.top + rect.height / 2)) / size.height,
+        width:
+          (100 * rect.width * (expanded && place === "river" ? 0.89 : LABEL_SHARE)) / size.width,
+        height: (100 * rect.height) / size.height,
+        stacked: size.width <= 630,
+      });
+    }
     return drawnEdges(frame.edges, boxes, rows);
-  }, [frame.edges, placed, rows, expandedCurrent, hasChildren]);
+  }, [frame.edges, bounds, placed, size, rows, expanded]);
   const next = landscapeFor(depth + 1);
   return (
     <>
@@ -311,7 +345,7 @@ function JourneyMap(
       </div>
       <div
         ref={stage}
-        className="journey-stage"
+        className="journey-stage journey-plane"
         data-landscape={id}
         data-fit={fit === "contain" ? "contain" : undefined}
         onTransitionEnd={measure}
@@ -320,13 +354,14 @@ function JourneyMap(
         <RiverEdges key={frame.focus} edges={edges} />
         <ul className="journey-stones" aria-label="Stones">
           {placed.map(({ stone, place, slot }) =>
-            expandedCurrent(stone, place) ? (
+            place === "river" && expanded ? (
               <RiverStoneFace
                 key={stone.node.id}
                 domain={domain}
                 stone={stone}
-                x={slot.x}
-                y={slot.y}
+                bounds={bounds.get(stone.node.id) ?? { left: 0, top: 0, width: 0, height: 0 }}
+                measure={measure}
+                filterRef={filterRef}
                 cutout={landscape.recordsCutout}
                 root={depth === 1}
                 hasChildren={hasChildren}
@@ -334,15 +369,13 @@ function JourneyMap(
                 finder={finder}
                 filterOpen={filterOpen}
                 onToggleFilter={onToggleFilter}
-                tick={tick}
                 windowsOpen={windowsOpen}
                 onInspectStone={(s) => onActivate(s.node.id, "river")}
-                onSelectRow={onSelectRow}
                 onOpenRow={onOpenRow}
                 onPickHit={onPickHit}
                 onStoneContextMenu={(event, s) => onStoneContextMenu(event, s, "river")}
                 onRowContextMenu={(event, hit) =>
-                  onRowContextMenu(event, hit.node, hit.collection?.id ?? stone.node.id)
+                  onRowContextMenu(event, hit.node, hit.collection?.id ?? stone.node.id, hit)
                 }
               />
             ) : (
@@ -353,6 +386,7 @@ function JourneyMap(
                 x={slot.x}
                 y={slot.y}
                 scale={slot.scale}
+                bounds={bounds.get(stone.node.id)}
                 cutout={slot.cutout}
                 floor={slot.floor}
                 scrim={slot.scrim}
@@ -497,12 +531,13 @@ interface Selection {
   id: string;
   holder: string | null;
   node: GraphRiverNodeVm | null;
+  path?: readonly GraphRiverNodeVm[];
 }
 
 /** The panels and their rails, as focus moves between them. */
 const LEFT_PANEL = ".journey-panel-left";
 const RIGHT_PANEL = ".journey-panel-right";
-const LEFT_RAIL = '.journey-rail[data-side="left"]';
+const LEFT_RAIL = '.journey-rail[data-side="left"], [data-inspector-trigger]';
 const RIGHT_RAIL = '.journey-rail[data-side="right"]';
 
 /** A folded panel: a 40 px rail with its icon and a vertical label (E02-REQ-30). */
@@ -601,6 +636,7 @@ export default function RiverView({
   const [contextMenu, setContextMenu] = useState<RiverMenuState | null>(null);
   const mapRef = useRef<HTMLElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const filterRef = useRef<HTMLInputElement>(null);
   const selectedRow = selection?.id ?? null;
   /**
    * A travel the map started while focus was inside it: its target. When that frame lands and the
@@ -632,7 +668,33 @@ export default function RiverView({
     frame?.focus ?? null,
   );
 
-  const finder = useFinder(domain, focusNode, path.length <= 1, river.tick);
+  const layout = frame?.layout ?? shown.layout;
+  const current =
+    frame?.layout === "journey"
+      ? (frame.stones.find((stone) => stone.node.id === frame.focus) ?? null)
+      : null;
+  const finder = useFinder(domain, focusNode, path.length <= 1, river.tick, current);
+  const pendingFilter = useRef<string | null>(null);
+  const startFilter = (id = frame?.focus) => {
+    if (current === null || id === undefined) {
+      searchRef.current?.focus();
+      searchRef.current?.select();
+      return;
+    }
+    setMapFilterOpen(true);
+    if (id === current.node.id && filterRef.current !== null) {
+      filterRef.current.focus();
+      filterRef.current.select();
+    } else pendingFilter.current = id;
+  };
+  useLayoutEffect(() => {
+    if (pendingFilter.current === current?.node.id && filterRef.current !== null) {
+      pendingFilter.current = null;
+      filterRef.current.focus();
+      filterRef.current.select();
+    }
+  });
+
   const panelsOpen = inspectorOpen || finder.open;
 
   // Both panels need a map at least MIN_MAP_WIDTH wide between them (1280 px windows do not
@@ -657,6 +719,10 @@ export default function RiverView({
   }, []);
   /** Entries of `stone`, as the person asked for them. */
   const askEntries = (stone: GraphRiverNodeVm) => {
+    if (current !== null) {
+      if (current.node.id !== stone.id) activate(stone.id, "right");
+      return;
+    }
     asked("results");
     finder.openEntries(stone);
   };
@@ -777,9 +843,10 @@ export default function RiverView({
         const holder =
           stoneOfRow(frame, node.id)?.node.id ??
           (selection?.id === node.id ? selection.holder : null);
+        const fromHit = leafPath ?? (selection?.id === node.id ? selection.path : undefined);
         const resolvedPath =
-          leafPath !== undefined && leafPath.length > 0
-            ? leafPath
+          fromHit !== undefined && fromHit.length > 0
+            ? fromHit
             : holder !== null
               ? pathTo(frame, holder)
               : frame.path;
@@ -814,12 +881,29 @@ export default function RiverView({
   };
 
   /** A row of a stone: select it and inspect it. */
-  const selectRow = (id: string, stoneId: string, node?: GraphRiverNodeVm) => {
+  const selectRow = (
+    id: string,
+    stoneId: string,
+    node?: GraphRiverNodeVm,
+    path?: readonly GraphRiverNodeVm[],
+  ) => {
     if (frame === null) return;
     keepIncomingOf(id);
-    setSelection({ id, holder: stoneId, node: node ?? rowOf(frame, id) ?? null });
+    setSelection({ id, holder: stoneId, node: node ?? rowOf(frame, id) ?? null, path });
     asked("inspector");
     setInspectorOpen(true);
+  };
+
+  /** A Journey click selects in place. Only an explicit Inspect changes the map width. */
+  const selectFile = (
+    id: string,
+    holder: string,
+    node?: GraphRiverNodeVm,
+    path?: readonly GraphRiverNodeVm[],
+  ) => {
+    if (frame === null) return;
+    keepIncomingOf(id);
+    setSelection({ id, holder, node: node ?? rowOf(frame, id) ?? null, path });
   };
 
   /** A search result or an entry: travel to its collection and select it (E02-REQ-28). */
@@ -828,13 +912,15 @@ export default function RiverView({
     if (hit.node.kind === "Collection") {
       setSelection(null);
       // A travel draws no incoming links; staying here, the ones shown go with the selection.
-      if (hit.node.id !== frame.focus) river.travel(hit.node.id, hit.path.length + 1);
-      else keepIncomingOf(null);
+      if (hit.node.id !== frame.focus) {
+        if (frame.layout === "journey") travelFocus.current = hit.node.id;
+        river.travel(hit.node.id, hit.path.length + 1);
+      } else keepIncomingOf(null);
       return;
     }
     const holder = hit.collection?.id ?? null;
     if (holder === null || holder === frame.focus) keepIncomingOf(hit.node.id);
-    setSelection({ id: hit.node.id, holder, node: hit.node });
+    setSelection({ id: hit.node.id, holder, node: hit.node, path: hit.path });
     // Picking a hit asks to inspect it.
     asked("inspector");
     setInspectorOpen(true);
@@ -934,7 +1020,15 @@ export default function RiverView({
   }, [frame, selectedRow]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (frame === null || isTyping(event.target)) return;
+    if (frame === null || event.defaultPrevented) return;
+    if (event.key === "Escape" && current && (mapFilterOpen || finder.searching)) {
+      event.preventDefault();
+      finder.clearSearch();
+      setMapFilterOpen(false);
+      focusAfter.current = `[data-stone-button="${CSS.escape(frame.focus)}"]`;
+      return;
+    }
+    if (isTyping(event.target)) return;
     const action = keyAction(
       event.key,
       { ctrl: event.ctrlKey, meta: event.metaKey, alt: event.altKey },
@@ -946,6 +1040,10 @@ export default function RiverView({
     const target = event.target instanceof HTMLElement ? event.target : null;
     // Enter opens the stone or selects the row it is on; on any other control it is that
     // control's own (Unfold, Retry…).
+    const hitId =
+      target?.dataset.row ??
+      target?.closest(".journey-face-row")?.querySelector<HTMLElement>("[data-row]")?.dataset.row;
+    const hit = current && hitId ? finder.results.hits.find((h) => h.node.id === hitId) : undefined;
     if (action.type === "open") {
       const stone = target?.dataset.stoneButton;
       const row = target?.dataset.row;
@@ -954,16 +1052,31 @@ export default function RiverView({
         activate(stone, placeOf(target));
       } else if (row !== undefined) {
         event.preventDefault();
-        if (row === selectedRow && windowsOpen) openViewer();
+        if (hit) {
+          if (hit.node.kind === "Collection") pick(hit);
+          else if (row === selectedRow && shell) openViewer(hit.node, hit.path);
+          else selectFile(row, hit.collection?.id ?? frame.focus, hit.node, hit.path);
+        } else if (row === selectedRow && shell) openViewer();
         else selectRow(row, target?.dataset.rowOf ?? frame.focus);
       }
       return;
     }
     // Ctrl Enter: the stone or row it is on, else the selection, opens in its own window.
     if (action.type === "new-window") {
+      const leaf =
+        hit ??
+        (current && target?.dataset.stoneButton === undefined
+          ? finder.results.hits.find((h) => h.node.id === selectedRow)
+          : undefined);
+      if (leaf && shell && leaf.node.kind !== "Collection") {
+        event.preventDefault();
+        openViewer(leaf.node, leaf.path);
+        return;
+      }
       if (!windowsOpen) return;
       event.preventDefault();
-      newWindow(target?.dataset.stoneButton ?? target?.dataset.rowOf);
+      if (hit?.node.kind === "Collection") void openNodeWindow(hit.node, shell?.openWindow ?? null);
+      else newWindow(target?.dataset.stoneButton ?? target?.dataset.rowOf);
       return;
     }
     event.preventDefault();
@@ -1025,12 +1138,22 @@ export default function RiverView({
   /** The view's own keys outside the map: the search chord anywhere, and I / Esc from a panel. */
   const onViewKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (openLeaf !== null) return;
+    if (
+      (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) &&
+      event.target instanceof HTMLElement &&
+      !wantsNativeContextMenu(event.target)
+    ) {
+      event.preventDefault();
+      event.target.dispatchEvent(
+        new MouseEvent("contextmenu", { bubbles: true, cancelable: true }),
+      );
+      return;
+    }
     if (isSearchChord(event.nativeEvent)) {
       // The River view's own search, not the shell's palette (Flow C step 1).
       event.preventDefault();
       event.stopPropagation();
-      searchRef.current?.focus();
-      searchRef.current?.select();
+      startFilter();
       return;
     }
     if (event.isDefaultPrevented() || isTyping(event.target)) return;
@@ -1052,7 +1175,6 @@ export default function RiverView({
     }
   };
 
-  const layout = frame?.layout ?? shown.layout;
   const focusTitle = path[path.length - 1]?.title ?? domain?.domain ?? "";
   const ownBank = frame === null ? undefined : bankOf(frame, frame.focus);
 
@@ -1096,11 +1218,9 @@ export default function RiverView({
       label: `Filter inside ${stone.node.title}`,
       icon: <Search className="size-3.5" />,
       onSelect: () => {
-        if (!isCurrent && frame !== null) {
-          river.travel(stone.node.id, stoneDepth(frame, stone.node.id, place === "source"));
-        }
+        if (!isCurrent) activate(stone.node.id, place);
         finder.setScope("collection");
-        setMapFilterOpen(true);
+        startFilter(stone.node.id);
       },
     });
     if (frame !== null && layout === "chart" && unfoldable(frame, stone)) {
@@ -1136,6 +1256,7 @@ export default function RiverView({
     event: MouseEvent<HTMLElement>,
     node: GraphRiverNodeVm,
     stoneId: string,
+    hit?: FinderHit,
   ) => {
     if (wantsNativeContextMenu(event.target)) return;
     event.preventDefault();
@@ -1148,7 +1269,8 @@ export default function RiverView({
         id: "open-file",
         label: fileWindowsOpen ? "Open in standalone window" : "Open",
         icon: <BookOpen className="size-3.5" />,
-        onSelect: () => openViewer(node, frame !== null ? pathTo(frame, stoneId) : undefined),
+        onSelect: () =>
+          openViewer(node, hit?.path ?? (frame !== null ? pathTo(frame, stoneId) : undefined)),
       });
     } else if (isCollection) {
       entries.push({
@@ -1157,7 +1279,8 @@ export default function RiverView({
         label: `Open ${node.title}`,
         icon: <FolderOpen className="size-3.5" />,
         onSelect: () => {
-          if (frame !== null) river.travel(node.id, stoneDepth(frame, node.id));
+          if (hit) pick(hit);
+          else activate(node.id, "right");
         },
       });
     }
@@ -1167,7 +1290,7 @@ export default function RiverView({
         id: "inspect-row",
         label: "Inspect",
         icon: <Info className="size-3.5" />,
-        onSelect: () => selectRow(node.id, stoneId, node),
+        onSelect: () => selectRow(node.id, stoneId, node, hit?.path),
       },
       {
         kind: "item",
@@ -1175,7 +1298,7 @@ export default function RiverView({
         label: river.asked.selected === node.id ? "Hide incoming links" : "Show incoming links",
         icon: <Link2 className="size-3.5" />,
         onSelect: () => {
-          selectRow(node.id, stoneId, node);
+          selectRow(node.id, stoneId, node, hit?.path);
           river.showIncoming(river.asked.selected === node.id ? null : node.id);
         },
       },
@@ -1237,6 +1360,7 @@ export default function RiverView({
     setContextMenu({ x, y, label: `${node.title} actions`, entries });
   };
 
+  const searchChord = useSearchChordLabel();
   const openMapContextMenu = (event: MouseEvent<HTMLElement>) => {
     if (wantsNativeContextMenu(event.target)) return;
     event.preventDefault();
@@ -1247,17 +1371,8 @@ export default function RiverView({
         id: "map-filter",
         label: focusTitle ? `Filter in ${focusTitle}` : "Search & filter",
         icon: <Search className="size-3.5" />,
-        shortcut: "Ctrl K",
-        onSelect: () => {
-          setMapFilterOpen(true);
-          requestAnimationFrame(() => {
-            const mapInput = document.querySelector<HTMLInputElement>(
-              '[data-testid="journey-map-filter-input"]',
-            );
-            if (mapInput !== null) mapInput.focus();
-            else searchRef.current?.focus();
-          });
-        },
+        shortcut: searchChord,
+        onSelect: () => startFilter(),
       },
       {
         kind: "item",
@@ -1294,14 +1409,15 @@ export default function RiverView({
         shortcut: "I",
         onSelect: () => setInspector(!inspectorOpen),
       },
-      {
+    ];
+    if (layout === "chart")
+      entries.push({
         kind: "item",
         id: "map-finder",
         label: finder.open ? "Fold Search & filters" : "Unfold Search & filters",
         icon: <Search className="size-3.5" />,
         onSelect: () => setResults(!finder.open),
-      },
-    ];
+      });
     if (windowsOpen && frame !== null) {
       entries.push(
         { kind: "separator", id: "sep-window" },
@@ -1315,7 +1431,15 @@ export default function RiverView({
         },
       );
     }
-    setContextMenu({ x, y, label: "River map actions", entries });
+    const trigger = event.currentTarget;
+    const anchor = trigger instanceof HTMLButtonElement ? trigger.getBoundingClientRect() : null;
+    if (anchor) trigger.focus();
+    setContextMenu({
+      x: anchor?.left ?? x,
+      y: anchor ? anchor.bottom + 6 : y,
+      label: "River map actions",
+      entries,
+    });
   };
   // A focus whose domain this device does not list names that domain, never "Reading drives…".
   const crumbDomain = river.absent ?? domain?.domain ?? null;
@@ -1326,14 +1450,36 @@ export default function RiverView({
       ? null
       : (rowOf(frame, selection.id) ?? selection.node);
   const selectedIncoming =
-    frame === null || selectedRow === null
+    finder.results.hits.find((hit) => hit.node.id === selectedRow)?.incoming ??
+    (frame === null || selectedRow === null
       ? 0
-      : (frame.stones.flatMap((s) => s.rows).find((r) => r.node.id === selectedRow)?.incoming ?? 0);
+      : (frame.stones.flatMap((s) => s.rows).find((r) => r.node.id === selectedRow)?.incoming ??
+        0));
+
+  const lighting = (
+    <AmbienceControls
+      light={ambience.light}
+      motion={ambience.motion}
+      onLight={ambience.cycleLight}
+      onMotion={ambience.toggleMotion}
+    />
+  );
+  const breadcrumb = (
+    <Breadcrumb
+      path={path}
+      row={row}
+      domain={crumbDomain}
+      noDrive={status === "no-domain"}
+      onJump={jump}
+      onCrumbContextMenu={openCrumbContextMenu}
+    />
+  );
 
   return (
     <section
       ref={viewRef}
       className="journey-view"
+      data-layout={layout}
       aria-label="River"
       data-motion={ambience.motion ? "full" : "reduce"}
       data-light={ambience.light}
@@ -1342,17 +1488,17 @@ export default function RiverView({
     >
       {/* While the mobile leaf dialog is open, the view behind it is inert (review H1-R). */}
       <header className="journey-header" inert={openLeaf !== null}>
-        <Breadcrumb
-          path={path}
-          row={row}
-          domain={crumbDomain}
-          noDrive={status === "no-domain"}
-          onJump={jump}
-          onCrumbContextMenu={openCrumbContextMenu}
-        />
+        {current === null && breadcrumb}
         <div className="journey-header-tools">
+          {layout === "journey" && (
+            <div className="journey-brand">
+              <Waves className="size-5" aria-hidden />
+              <strong>River Journey</strong>
+            </div>
+          )}
           {river.domains.length > 1 && domain !== null && (
             <DrivePicker
+              compact={layout === "journey"}
               domains={river.domains}
               domain={domain}
               onChoose={(next) => {
@@ -1380,6 +1526,12 @@ export default function RiverView({
                   river.setLayout(option.id);
                 }}
               >
+                {layout === "journey" &&
+                  (option.id === "journey" ? (
+                    <MapIcon className="size-4" aria-hidden />
+                  ) : (
+                    <Network className="size-4" aria-hidden />
+                  ))}
                 {option.label}
               </button>
             ))}
@@ -1389,20 +1541,24 @@ export default function RiverView({
             finder={finder}
             domain={domain?.domain ?? null}
             onLeave={() => focusStone(frame?.focus)}
-            onSearch={() => asked("results")}
+            onSearch={() => {
+              if (current) setMapFilterOpen(true);
+              else asked("results");
+            }}
           />
           {/* biome-ignore lint/a11y/useSemanticElements: a toolbar's group of buttons, not a form's
             fieldset. */}
           <div role="group" aria-label="Open" className="flex items-center gap-1">
-            {windowsOpen && (
+            {shell !== undefined && (
               <button
                 type="button"
                 className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs hover:bg-secondary focus-visible:outline-2 focus-visible:outline-ring disabled:text-muted-foreground"
-                disabled={row === null}
+                disabled={!selection?.node || selection.node.kind === "Collection"}
+                title="Open"
                 onClick={() => openViewer()}
               >
                 <BookOpen className="size-3.5" aria-hidden />
-                Open
+                <span>Open</span>
               </button>
             )}
             {windowsOpen && (
@@ -1411,13 +1567,15 @@ export default function RiverView({
                 className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs hover:bg-secondary focus-visible:outline-2 focus-visible:outline-ring disabled:text-muted-foreground"
                 disabled={frame === null}
                 aria-keyshortcuts="Control+Enter"
+                title="New window"
                 onClick={() => newWindow()}
               >
                 <AppWindow className="size-3.5" aria-hidden />
-                New window
+                <span>New window</span>
               </button>
             )}
           </div>
+          {layout === "journey" && lighting}
         </div>
       </header>
       {error !== null && (
@@ -1444,9 +1602,9 @@ export default function RiverView({
             onFold={() => setInspector(false)}
             agentResolver={agentResolver}
           />
-        ) : (
+        ) : layout === "chart" ? (
           <Rail side="left" label="Inspector" onOpen={() => setInspector(true)} />
-        )}
+        ) : null}
         <nav
           ref={mapRef}
           className="journey-map"
@@ -1459,6 +1617,21 @@ export default function RiverView({
         >
           {/* The stones' headings sit under this one (heading order, E02-REQ-44). */}
           <h2 className="sr-only">River map</h2>
+          {current !== null && (
+            <>
+              {breadcrumb}
+              <button
+                type="button"
+                className="journey-map-options"
+                aria-haspopup="menu"
+                aria-expanded={contextMenu?.label === "River map actions"}
+                onClick={openMapContextMenu}
+              >
+                <MoreHorizontal className="size-4" aria-hidden /> Map options
+              </button>
+              <LevelInset depth={depth} focus={focusTitle} />
+            </>
+          )}
           {status === "no-domain" && (
             <Absent sentence="No drive is on this device." settings={!detached} />
           )}
@@ -1488,18 +1661,22 @@ export default function RiverView({
               fit={panelsOpen ? "contain" : "cover"}
               selectedRow={selectedRow}
               onActivate={activate}
-              onSelectRow={selectRow}
-              onOpenRow={(node) => openViewer(node)}
+              onSelectRow={selectFile}
+              onOpenRow={openViewer}
               onStoneContextMenu={openStoneContextMenu}
               onRowContextMenu={openRowContextMenu}
               onAllEntries={(stone) => askEntries(stone.node)}
               ambience={ambience}
               finder={finder}
               filterOpen={mapFilterOpen}
-              onToggleFilter={setMapFilterOpen}
-              tick={river.tick}
-              windowsOpen={shell !== undefined}
-              onPickHit={pick}
+              onToggleFilter={(open) => (open ? startFilter() : setMapFilterOpen(false))}
+              filterRef={filterRef}
+              windowsOpen={shell === undefined ? false : fileWindowsOpen ? "desktop" : "mobile"}
+              onPickHit={(hit) =>
+                hit.node.kind === "Collection"
+                  ? pick(hit)
+                  : selectFile(hit.node.id, hit.collection?.id ?? frame.focus, hit.node, hit.path)
+              }
             />
           )}
           {frame !== null && frame.layout === "chart" && (
@@ -1519,40 +1696,41 @@ export default function RiverView({
             />
           )}
         </nav>
-        {finder.open ? (
-          <FinderPanel
-            finder={finder}
-            domain={domain?.domain ?? null}
-            focusTitle={path.length > 1 ? (focusNode?.title ?? null) : null}
-            selected={selectedRow}
-            onPick={pick}
-            onOpenRow={(hit) => {
-              if (hit.node.kind === "Collection") pick(hit);
-              else openViewer(hit.node, hit.path);
-            }}
-            onRowContextMenu={(event, hit) =>
-              openRowContextMenu(event, hit.node, hit.collection?.id ?? frame?.focus ?? "")
-            }
-            onFold={() => setResults(false)}
-            agentResolver={agentResolver}
-          />
-        ) : (
-          <Rail
-            side="right"
-            label="Search & filters"
-            onOpen={() =>
-              setResults(
-                true,
-                finder.mode === "entries" && finder.entriesOf === null && focusNode !== null
-                  ? () => finder.openEntries(focusNode)
-                  : undefined,
-              )
-            }
-          />
-        )}
+        {layout === "chart" &&
+          (finder.open ? (
+            <FinderPanel
+              finder={finder}
+              domain={domain?.domain ?? null}
+              focusTitle={path.length > 1 ? (focusNode?.title ?? null) : null}
+              selected={selectedRow}
+              onPick={pick}
+              onOpenRow={(hit) => {
+                if (hit.node.kind === "Collection") pick(hit);
+                else openViewer(hit.node, hit.path);
+              }}
+              onRowContextMenu={(event, hit) =>
+                openRowContextMenu(event, hit.node, hit.collection?.id ?? frame?.focus ?? "")
+              }
+              onFold={() => setResults(false)}
+              agentResolver={agentResolver}
+            />
+          ) : (
+            <Rail
+              side="right"
+              label="Search & filters"
+              onOpen={() =>
+                setResults(
+                  true,
+                  finder.mode === "entries" && finder.entriesOf === null && focusNode !== null
+                    ? () => finder.openEntries(focusNode)
+                    : undefined,
+                )
+              }
+            />
+          ))}
       </div>
       <footer className="journey-bottom" inert={openLeaf !== null}>
-        <LevelInset depth={depth} focus={focusTitle} />
+        {current === null && <LevelInset depth={depth} focus={focusTitle} />}
         {/* No pager on a focus without child collections (2026 at the falls). */}
         {frame !== null &&
           frame.layout === "journey" &&
@@ -1581,17 +1759,14 @@ export default function RiverView({
           inspectorOpen={inspectorOpen}
           onInspector={() => setInspector(!inspectorOpen)}
           resultsOpen={finder.open}
+          layout={layout}
           onResults={() => {
-            if (finder.open) finder.setOpen(false);
+            if (layout === "journey") startFilter();
+            else if (finder.open) finder.setOpen(false);
             else if (focusNode !== null) askEntries(focusNode);
           }}
         />
-        <AmbienceControls
-          light={ambience.light}
-          motion={ambience.motion}
-          onLight={ambience.cycleLight}
-          onMotion={ambience.toggleMotion}
-        />
+        {layout === "chart" && lighting}
         <Legend layout={layout} />
       </footer>
       <RiverContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />

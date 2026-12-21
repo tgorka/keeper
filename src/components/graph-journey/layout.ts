@@ -260,6 +260,121 @@ export function journeyPlacement(frame: GraphRiverOutput, landscape: Landscape):
   return placed;
 }
 
+/** Actual bounds on the visible Journey map in CSS pixels. The landscape can still crop
+ * behind this plane, but neither a cropped bank nor an open inspector can hide a control. */
+export function journeyBounds(
+  placed: readonly PlacedStone[],
+  width: number,
+  height: number,
+  expanded: boolean,
+): Map<string, Rect> {
+  const phone = width <= 630;
+  const tight = width <= 1020;
+  const children = placed.filter((p) => p.place === "right");
+  const sources = placed.filter((p) => p.place === "source");
+  const mixed = children.length > 0;
+  const boxes = new Map<string, Rect>();
+  const put = (p: PlacedStone, x: number, y: number, w: number, h: number) => {
+    boxes.set(p.stone.node.id, { left: x - w / 2, top: y - h / 2, width: w, height: h });
+  };
+  for (const p of placed) {
+    const { place, slot } = p;
+    const x = (width * slot.x) / 100;
+    const y = (height * slot.y) / 100;
+    const w = (width * slot.scale) / 100;
+    if (place === "parent") {
+      const size = phone ? Math.min(130, width * 0.3) : tight ? width * 0.205 : w;
+      put(
+        p,
+        phone ? width * 0.176 : tight ? width * 0.132 : x,
+        phone ? 139 : y,
+        size,
+        Math.min(size * 0.81, height * 0.27),
+      );
+    } else if (place === "right") {
+      const i = children.indexOf(p);
+      const size = phone ? Math.min(110, width * 0.222) : tight ? width * 0.193 : w;
+      if (phone) {
+        put(
+          p,
+          width * (i % 2 ? 0.61 : 0.855),
+          80 + Math.floor(i / 2) * 54 + (i % 2) * 21,
+          size,
+          Math.min(49, size * 0.5),
+        );
+      } else {
+        put(
+          p,
+          tight ? width * (i % 2 ? 0.879 : 0.85) : x,
+          y,
+          size,
+          Math.min(size * 0.48, height * (children.length === 5 ? 0.142 : 0.158)),
+        );
+      }
+    } else if (place === "source") {
+      const i = sources.indexOf(p);
+      if (phone) {
+        put(
+          p,
+          ((i + 0.5) * width) / sources.length,
+          250,
+          Math.min(160, width / sources.length - 6),
+          54,
+        );
+      } else {
+        // Keep the two left sources above/below the parent, and the third below the crumbs.
+        const size = Math.min(w, height * 0.29);
+        const h = Math.max(50, Math.min(size * 0.6, height * 0.14));
+        put(p, i < 2 && tight ? width * 0.132 : x, Math.max(y, 61 + h / 2), size, h);
+      }
+    }
+  }
+  const current = placed.find((p) => p.place === "river");
+  if (!current) return boxes;
+  if (phone) {
+    const room = height - (sources.length ? 348 : 277);
+    const h = expanded ? Math.min(455, room) : Math.min(220, room);
+    put(
+      current,
+      width / 2,
+      height - 58 - room / 2 + (expanded ? (room - h) / 2 : 0),
+      Math.min(width * (expanded ? 0.99 : 0.63), expanded ? 475 : 290),
+      h,
+    );
+    return boxes;
+  }
+  const { slot } = current;
+  if (!expanded) {
+    const w = Math.min((width * slot.scale) / 100, height * 0.6);
+    put(current, (width * slot.x) / 100, (height * slot.y) / 100, w, w * 0.8);
+    return boxes;
+  }
+  const w = Math.min(
+    width * (tight ? (mixed ? 0.48 : 0.512) : mixed ? 0.409 : 0.435),
+    height * 0.97,
+  );
+  const h = Math.min(height * (slot.y === LANDSCAPES.falls.river.y ? 0.668 : 0.7), width * 0.55);
+  const x = tight ? width * (mixed ? 0.493 : 0.523) : (width * slot.x) / 100;
+  const y = (height * slot.y) / 100;
+  let left = x - w / 2;
+  let top = y - h / 2;
+  for (const [i, source] of sources.entries()) {
+    const box = boxes.get(source.stone.node.id);
+    if (
+      !box ||
+      box.left >= x + w / 2 ||
+      box.top >= y + h / 2 ||
+      box.left + box.width <= left ||
+      box.top + box.height <= top
+    )
+      continue;
+    if (i < 2) left = box.left + box.width + 4;
+    else top = box.top + box.height + 4;
+  }
+  boxes.set(current.stone.node.id, { left, top, width: x + w / 2 - left, height: y + h / 2 - top });
+  return boxes;
+}
+
 // ── Chart ─────────────────────────────────────────────────────────────────────────────────────
 
 export interface GridSlot {
