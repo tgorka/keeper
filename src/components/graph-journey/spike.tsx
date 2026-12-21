@@ -31,6 +31,7 @@ import {
   swallowOffset,
   walkMetrics,
 } from "./spike";
+import PIGMENTS from "./spike-pigments.json";
 import type { AmbientState } from "./use-ambience";
 
 const rand = (min: number, max: number) => mix(min, max, Math.random());
@@ -87,7 +88,7 @@ function drawSwallow(
   ctx.lineJoin = "round";
   ctx.lineCap = "round";
   ctx.lineWidth = 0.8;
-  ctx.strokeStyle = "#172f32";
+  ctx.strokeStyle = PIGMENTS.swallow.outline;
   const fill = (ink: string) => {
     ctx.fillStyle = ink;
     ctx.fill();
@@ -104,13 +105,13 @@ function drawSwallow(
     ctx.lineTo(-15, -7 * a);
     ctx.quadraticCurveTo(-10, -3 * a, -4, 2);
     ctx.closePath();
-    fill(far ? "#42646b" : "#243d4b");
+    fill(far ? PIGMENTS.swallow.wingFar : PIGMENTS.swallow.wingNear);
     ctx.beginPath();
     ctx.moveTo(2, 0);
     ctx.quadraticCurveTo(-1, -12 * a, tipX, tipY);
-    ctx.strokeStyle = "#ddb77d";
+    ctx.strokeStyle = PIGMENTS.swallow.wingRim;
     ctx.stroke();
-    ctx.strokeStyle = "#172f32";
+    ctx.strokeStyle = PIGMENTS.swallow.outline;
   };
   wing(true);
   ctx.beginPath();
@@ -120,7 +121,7 @@ function drawSwallow(
   ctx.lineTo(-25, 6);
   ctx.lineTo(-5, 4);
   ctx.closePath();
-  fill("#162f3d");
+  fill(PIGMENTS.swallow.tail);
   ctx.beginPath();
   ctx.moveTo(-13, 2);
   ctx.quadraticCurveTo(-5, -5, 5, -5);
@@ -128,20 +129,20 @@ function drawSwallow(
   ctx.lineTo(20, 1);
   ctx.lineTo(14, 2);
   ctx.quadraticCurveTo(5, 10, -13, 2);
-  fill("#1b3941");
+  fill(PIGMENTS.swallow.back);
   ctx.beginPath();
   ctx.moveTo(-10, 2);
   ctx.quadraticCurveTo(2, 4, 13, 1);
   ctx.quadraticCurveTo(6, 11, -10, 2);
-  ctx.fillStyle = "#f9eaca";
+  ctx.fillStyle = PIGMENTS.swallow.belly;
   ctx.fill();
   ctx.beginPath();
   ctx.ellipse(11, 1, 3.6, 2.2, -0.2, 0, Math.PI * 2);
-  ctx.fillStyle = "#db7a50";
+  ctx.fillStyle = PIGMENTS.swallow.throat;
   ctx.fill();
   ctx.beginPath();
   ctx.arc(11, -3, 0.95, 0, Math.PI * 2);
-  ctx.fillStyle = "#fff6d4";
+  ctx.fillStyle = PIGMENTS.swallow.eye;
   ctx.fill();
   wing(false);
   ctx.restore();
@@ -456,28 +457,28 @@ export function Spike({
             ctx.ellipse(0, 0, 1.04, 1.03, 0, 0, Math.PI * 2);
             ctx.clip();
             const iris = ctx.createLinearGradient(0, -1, 0, 1);
-            iris.addColorStop(0, "#24454c");
-            iris.addColorStop(0.36, "#6cb5c7");
-            iris.addColorStop(0.8, "#9ad8bb");
-            iris.addColorStop(1, "#b4d891");
+            iris.addColorStop(0, PIGMENTS.eye.irisTop);
+            iris.addColorStop(0.36, PIGMENTS.eye.irisSea);
+            iris.addColorStop(0.8, PIGMENTS.eye.irisJade);
+            iris.addColorStop(1, PIGMENTS.eye.irisMoss);
             ctx.globalAlpha = 0.72;
             ctx.fillStyle = iris;
             ctx.fillRect(-1.2, -1.2, 2.4, 2.4);
             ctx.globalAlpha = 1;
-            ctx.fillStyle = "#112328";
+            ctx.fillStyle = PIGMENTS.eye.pupil;
             ctx.beginPath();
             ctx.ellipse(st.gazeX * 0.18, st.gazeY * 0.13, 0.46, 0.79, 0, 0, Math.PI * 2);
             ctx.fill();
-            ctx.fillStyle = "#fff7e2";
+            ctx.fillStyle = PIGMENTS.eye.catchlight;
             ctx.beginPath();
             ctx.arc(-0.31 + st.gazeX * 0.08, -0.42 + st.gazeY * 0.06, 0.2, 0, Math.PI * 2);
             ctx.fill();
             if (blink > 0.02) {
-              ctx.fillStyle = "#bc9e7d";
+              ctx.fillStyle = PIGMENTS.eye.lidUpper;
               ctx.fillRect(-1.1, -1.1, 2.2, blink * 1.46);
-              ctx.fillStyle = "#ddc2a2";
+              ctx.fillStyle = PIGMENTS.eye.lidLower;
               ctx.fillRect(-1.1, 1.1, 2.2, -blink * 0.85);
-              ctx.strokeStyle = "#4b392b";
+              ctx.strokeStyle = PIGMENTS.eye.lash;
               ctx.lineWidth = 0.2;
               ctx.beginPath();
               ctx.moveTo(-1.1, blink * 1.12 - 1);
@@ -781,8 +782,8 @@ export function Spike({
           >
             <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
               <path
-                fill="#db7153"
-                stroke="#ffe3ad"
+                fill="var(--river-edge-links-to)"
+                stroke="var(--journey-ink)"
                 strokeWidth="1.4"
                 d="M12 21C8 17 2 13 2 8Q2 2 8 3Q11 3 12 7Q14 3 17 3Q23 3 22 9C21 14 16 17 12 21Z"
               />
