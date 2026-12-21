@@ -222,8 +222,8 @@ mod tests {
 
     /// AC1: through the dispatcher, `app.modules` lists `app`, `link`,
     /// `graph`, `accounts`, `jobs` and `files` ready; the catalogue holds the
-    /// 1 `link`, 5 `app`, 26 `graph`, 1 `accounts`, 4 `jobs` and 18 `files`
-    /// operations (55) with every field; the four `decide` operations are `decide`; the snapshot carries
+    /// 1 `link`, 5 `app`, 29 `graph`, 1 `accounts`, 4 `jobs` and 18 `files`
+    /// operations (58) with every field; the four `decide` operations are `decide`; the snapshot carries
     /// the epic's wire rules.
     #[test]
     fn the_dispatcher_answers_the_catalogue() {
@@ -282,7 +282,7 @@ mod tests {
                 "app.version"
             ]
         );
-        assert_eq!(graph.len(), 26, "{graph:?}");
+        assert_eq!(graph.len(), 29, "{graph:?}");
         // 123.7-AC2 (accounts): one read, addressing a domain at `/target`,
         // with no proposal form and no wire rule of its own.
         let accounts: Vec<&OperationSpec> = catalogue
@@ -435,7 +435,7 @@ mod tests {
                 ("/expires_at_ms", Fixed::ExpiresIn(604_800_000)),
             ]
         );
-        assert_eq!(ids.len(), 55);
+        assert_eq!(ids.len(), 58);
         for spec in &catalogue {
             assert!(!spec.summary.is_empty(), "{}: summary", spec.id);
             assert!(

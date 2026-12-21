@@ -449,6 +449,7 @@ struct Fixture {
     // Change launcher evidence while a specified wire response is pending.
     change_binding: Mutex<Option<(&'static str, PathBuf)>>,
     decision: Mutex<Option<Value>>,
+    graph_reply: Mutex<Option<Value>>,
     /// The doors calls came through.
     doors: Mutex<Vec<RtDoor>>,
     barrier: Option<tokio::sync::Barrier>,
@@ -490,6 +491,15 @@ fn history(after: u64, limit: u64) -> Value {
 }
 
 const FX_OPS: &[(&str, Kind, &str, &str)] = &[
+    ("graph.context_map", Kind::Query, "read", "bound map"),
+    ("graph.context_query", Kind::Query, "read", "bound query"),
+    ("graph.context_check", Kind::Query, "read", "bound check"),
+    (
+        "graph.context_future",
+        Kind::Query,
+        "read",
+        "future bound read",
+    ),
     (
         "app.capabilities",
         Kind::Query,
@@ -587,13 +597,42 @@ impl Dispatch for FixtureDispatch {
                 }
             }
             match operation.as_str() {
-                "files.context_check"
-                    if input
-                        == json!({
+                "graph.context_map"
+                    if input == bound_graph(json!({}))
+                        || input == bound_graph(root_args())
+                        || input
+                            == bound_graph(json!({"revision":REVISION,"continuation":"next"})) =>
+                {
+                    Ok(fx
+                        .graph_reply
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(map_answer))
+                }
+                "graph.context_query"
+                    if input == bound_graph(query_args())
+                        || input == bound_graph(incoming_args()) =>
+                {
+                    Ok(fx
+                        .graph_reply
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(query_answer))
+                }
+                "files.context_check" | "graph.context_check" => {
+                    let expected = if operation == "files.context_check" {
+                        json!({
                             "target":{"server":PAIRED_URL,"domain":"private"},"execution_id":"bound",
                             "entry_id":"source","revision":"7","content_id":context_answer()["citation"]["content_id"]
-                        }) =>
-                {
+                        })
+                    } else {
+                        bound_graph(json!({"revision":REVISION}))
+                    };
+                    if input != expected {
+                        return Err(OpError::new(ErrorCode::Refused, "wrong_binding", ""));
+                    }
                     let decision = fx
                         .decision
                         .lock()
@@ -2109,6 +2148,8 @@ async fn context_binding_normalizes_the_server_and_never_forwards_overrides() {
                 json!({"operation":"files.get","arguments":{}}),
             ),
             ("context_read", json!({})),
+            ("context_map", json!({})),
+            ("context_query", query_args()),
             ("context_read", json!({"entry_id":7})),
             (
                 "context_read",
@@ -2151,6 +2192,9 @@ async fn malformed_context_binding_exits_without_serving() {
         json!({"server":"bad","domain":"private","execution_id":"x"}),
         json!({"server":" https://example.test/","domain":"private","execution_id":"x"}),
         json!({"server":URL,"domain":"private","execution_id":"x","entry_id":"override"}),
+        json!({"server":URL,"domain":"private","execution_id":"x","surface":null}),
+        json!({"server":URL,"domain":"private","execution_id":"x","surface":"all"}),
+        json!({"server":URL,"domain":"private","execution_id":"x","surface":{"graph":null}}),
     ] {
         fs::write(&path, value.to_string()).unwrap();
         let output = door_command(state.path(), None)
@@ -2162,4 +2206,348 @@ async fn malformed_context_binding_exits_without_serving() {
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
     }
+}
+
+const REVISION: &str = "aea421cd-dac9-4612-8411-e4f268aa79c1";
+const ROOT: &str = "01J00000000000000000000001";
+const CHILD: &str = "01J00000000000000000000002";
+
+fn root_args() -> Value {
+    json!({"root":ROOT,"depth":2,"revision":REVISION,"limit":2})
+}
+
+fn query_args() -> Value {
+    json!({"template":"related","root":ROOT,"revision":REVISION,"relation":"contains",
+        "direction":"out","kind":"Concept","tag":"blue","limit":1})
+}
+
+fn incoming_args() -> Value {
+    json!({"template":"related","root":ROOT,"revision":REVISION,"relation":"contains",
+        "direction":"in"})
+}
+
+fn bound_graph(mut args: Value) -> Value {
+    args["target"] = json!({"server":PAIRED_URL,"domain":"private"});
+    args["execution_id"] = json!("bound");
+    args
+}
+
+fn map_answer() -> Value {
+    json!({"domain":"private","revision":REVISION,"scope":"authorized",
+        "coverage":"complete","continuation":null,
+        "matched_nodes":1,"nodes":[{"id":ROOT,"kind":"Collection","title":"Example","description":null,
+            "revision":"1","tags":[]}],"edges":[],"vocabulary":[]})
+}
+
+fn query_answer() -> Value {
+    json!({"domain":"private","revision":REVISION,"scope":"authorized",
+        "coverage":"complete","continuation":null,
+        "rows":[{"edge_id":"01J00000000000000000000003","from_id":ROOT,"to_id":CHILD,
+            "relation":"contains","direction":"out","edge_revision":"1",
+            "node_id":CHILD,"node_revision":"2"}]})
+}
+
+fn write_graph_binding(path: &Path) {
+    fs::write(
+        path,
+        json!({"server":BINDING_URL,"domain":"private","execution_id":"bound",
+        "surface":"graph"})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+async fn graph_door(listener: &FixtureListener, path: &Path, mode: Mode) -> McpDoor {
+    write_graph_binding(path);
+    let mut cmd = door_command(listener.path(), None);
+    cmd.arg("--context-binding").arg(path);
+    McpDoor::start_with(cmd, mode).await
+}
+
+async fn refused_graph(door: &McpDoor, name: &str, args: Value) {
+    let result = door.call(name, args).await;
+    assert!(is_error(&result));
+    assert_eq!(text(&result), "Context unavailable");
+    assert!(result.structured_content.is_none());
+    let line = door.last_call_line();
+    for hidden in [
+        "execution_id",
+        "bound",
+        "internal detail",
+        ROOT,
+        CHILD,
+        REVISION,
+        "Example",
+    ] {
+        assert!(!line.contains(hidden), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn context_graph_tools_are_exclusive_and_only_forward_bound_requests() {
+    let mut listener = FixtureListener::start(Fixture::default());
+    let path = listener.path().join("binding.json");
+    for mode in [Mode::Discover, Mode::Initialize] {
+        listener.fixture.doors.lock().unwrap().clear();
+        let door = graph_door(&listener, &path, mode).await;
+        let list = door.tools().await;
+        assert_eq!(names(&list), ["context_map", "context_query"]);
+        assert!(!compact(&list).contains("execution_id"));
+        for (name, args) in [
+            ("context_read", json!({"entry_id":"source"})),
+            ("context_check", json!({"revision":REVISION})),
+            ("search_operations", json!({})),
+            (
+                "describe_operation",
+                json!({"operation":"graph.context_map"}),
+            ),
+            (
+                "call_operation",
+                json!({"operation":"graph.query","arguments":{}}),
+            ),
+            ("graph_history", json!({})),
+        ] {
+            refused_graph(&door, name, args).await;
+        }
+        for (name, valid) in [("context_map", json!({})), ("context_query", query_args())] {
+            let schema = &tool(&list, name)["inputSchema"];
+            assert_eq!(schema["additionalProperties"], false);
+            assert!(schema["properties"].get("target").is_none());
+            let validator = jsonschema::draft202012::new(schema).unwrap();
+            assert!(validator.is_valid(&valid));
+            for (key, value) in [
+                ("target", json!({"server":PAIRED_URL,"domain":"private"})),
+                ("execution_id", json!("bound")),
+                ("cypher", json!("ignored")),
+                ("limit", json!(33)),
+                ("limit", json!(0)),
+                ("limit", Value::Null),
+                ("root", json!(7)),
+                ("root", json!("bad")),
+                ("revision", json!("bad")),
+                ("continuation", json!({})),
+            ] {
+                let mut args = valid.clone();
+                args[key] = value;
+                assert!(!validator.is_valid(&args), "{args}");
+                refused_graph(&door, name, args).await;
+            }
+        }
+        for args in [
+            json!({"root":ROOT}),
+            json!({"depth":1}),
+            json!({"continuation":"token"}),
+            json!({"root":ROOT,"depth":0,"revision":REVISION}),
+            json!({"root":ROOT,"depth":3,"revision":REVISION}),
+        ] {
+            refused_graph(&door, "context_map", args).await;
+        }
+        refused_graph(&door, "context_query", json!({})).await;
+        for (key, value) in [
+            ("template", "raw"),
+            ("direction", "both"),
+            ("relation", " "),
+        ] {
+            let mut args = query_args();
+            args[key] = json!(value);
+            refused_graph(&door, "context_query", args).await;
+        }
+        assert!(listener.fixture.doors.lock().unwrap().is_empty());
+        for (name, args, expected) in [
+            ("context_map", json!({}), map_answer()),
+            ("context_map", root_args(), map_answer()),
+            ("context_query", query_args(), query_answer()),
+        ] {
+            let result = door.call(name, args).await;
+            assert_eq!(structured(&result), expected);
+            check_shape(&list, name, &result);
+            assert!(!door.last_call_line().contains("execution_id"));
+        }
+        assert_eq!(*listener.fixture.doors.lock().unwrap(), [RtDoor::Mcp; 6]);
+        door.close().await;
+    }
+    listener.stop().await;
+}
+
+#[tokio::test]
+async fn context_graph_withholds_mismatched_results_and_rechecks_each_page() {
+    let mut listener = FixtureListener::start(Fixture::default());
+    let path = listener.path().join("binding.json");
+    let door = graph_door(&listener, &path, Mode::Discover).await;
+    let mut partial = map_answer();
+    partial["coverage"] = json!("partial");
+    partial["continuation"] = json!("next");
+    *listener.fixture.graph_reply.lock().unwrap() = Some(partial.clone());
+    assert_eq!(
+        structured(&door.call("context_map", json!({})).await),
+        partial
+    );
+    *listener.fixture.graph_reply.lock().unwrap() = None;
+    *listener.fixture.decision.lock().unwrap() = Some(json!({"allowed":false}));
+    refused_graph(
+        &door,
+        "context_map",
+        json!({"revision":REVISION,"continuation":"next"}),
+    )
+    .await;
+    assert_eq!(listener.fixture.doors.lock().unwrap().len(), 4);
+    for (name, args, answer) in [
+        ("context_map", root_args(), map_answer()),
+        ("context_query", query_args(), query_answer()),
+    ] {
+        for (key, value) in [
+            ("domain", "other"),
+            ("scope", "all"),
+            ("coverage", "partial"),
+            ("execution_id", "bound"),
+            ("revision", "aea421cd-dac9-4612-8411-e4f268aa79c2"),
+        ] {
+            let mut bad = answer.clone();
+            bad[key] = json!(value);
+            *listener.fixture.graph_reply.lock().unwrap() = Some(bad);
+            listener.fixture.doors.lock().unwrap().clear();
+            refused_graph(&door, name, args.clone()).await;
+            assert_eq!(listener.fixture.doors.lock().unwrap().len(), 1);
+        }
+        *listener.fixture.graph_reply.lock().unwrap() = None;
+        *listener.fixture.decision.lock().unwrap() = None;
+        assert_eq!(structured(&door.call(name, args.clone()).await), answer);
+        for decision in [
+            json!({"allowed":false}),
+            json!([true]),
+            json!({"allowed":true,"extra":1}),
+            Value::Null,
+        ] {
+            *listener.fixture.decision.lock().unwrap() = Some(decision);
+            listener.fixture.doors.lock().unwrap().clear();
+            refused_graph(&door, name, args.clone()).await;
+            assert_eq!(listener.fixture.doors.lock().unwrap().len(), 2);
+        }
+    }
+    door.close().await;
+    listener.stop().await;
+}
+
+#[tokio::test]
+async fn context_graph_rejects_inconsistent_counts_and_endpoints_before_handoff() {
+    let mut listener = FixtureListener::start(Fixture::default());
+    let path = listener.path().join("binding.json");
+    let door = graph_door(&listener, &path, Mode::Discover).await;
+
+    for (args, matched, count) in [
+        (json!({}), 65, 1),
+        (json!({}), 0, 1),
+        (root_args(), 3, 3),
+        (json!({}), 17, 17),
+    ] {
+        let mut bad = map_answer();
+        bad["matched_nodes"] = json!(matched);
+        bad["nodes"] = Value::Array(vec![bad["nodes"][0].clone(); count]);
+        *listener.fixture.graph_reply.lock().unwrap() = Some(bad);
+        listener.fixture.doors.lock().unwrap().clear();
+        refused_graph(&door, "context_map", args).await;
+        assert_eq!(listener.fixture.doors.lock().unwrap().len(), 1);
+    }
+
+    let mut incoming = query_answer();
+    incoming["rows"][0]["direction"] = json!("in");
+    incoming["rows"][0]["from_id"] = json!(CHILD);
+    incoming["rows"][0]["to_id"] = json!(ROOT);
+    for (args, answer, limit, wrong_direction, root, neighbour) in [
+        (query_args(), query_answer(), 1, "in", "from_id", "to_id"),
+        (incoming_args(), incoming, 16, "out", "to_id", "from_id"),
+    ] {
+        *listener.fixture.graph_reply.lock().unwrap() = Some(answer.clone());
+        assert_eq!(
+            structured(&door.call("context_query", args.clone()).await),
+            answer
+        );
+        for (field, value) in [
+            ("direction", "both"),
+            ("direction", wrong_direction),
+            (root, CHILD),
+            (neighbour, ROOT),
+            ("node_id", ROOT),
+        ] {
+            let mut bad = answer.clone();
+            // Only the last row disagrees with the request.
+            bad["rows"] = Value::Array(vec![answer["rows"][0].clone(); limit]);
+            bad["rows"][limit - 1][field] = json!(value);
+            *listener.fixture.graph_reply.lock().unwrap() = Some(bad);
+            listener.fixture.doors.lock().unwrap().clear();
+            refused_graph(&door, "context_query", args.clone()).await;
+            assert_eq!(listener.fixture.doors.lock().unwrap().len(), 1);
+        }
+        let mut oversized = answer.clone();
+        oversized["rows"] = Value::Array(vec![answer["rows"][0].clone(); limit + 1]);
+        *listener.fixture.graph_reply.lock().unwrap() = Some(oversized);
+        listener.fixture.doors.lock().unwrap().clear();
+        refused_graph(&door, "context_query", args).await;
+        assert_eq!(listener.fixture.doors.lock().unwrap().len(), 1);
+    }
+    door.close().await;
+    listener.stop().await;
+}
+
+#[tokio::test]
+async fn context_graph_binding_loss_latches_before_and_after_each_call() {
+    let mut listener = FixtureListener::start(Fixture::default());
+    let path = listener.path().join("binding.json");
+    for (stage, calls) in [
+        ("surface", 0),
+        ("graph.context_map", 1),
+        ("graph.context_check", 2),
+    ] {
+        listener.fixture.doors.lock().unwrap().clear();
+        let door = graph_door(&listener, &path, Mode::Discover).await;
+        if stage == "surface" {
+            write_binding(&path);
+        } else {
+            *listener.fixture.change_binding.lock().unwrap() = Some((stage, path.clone()));
+        }
+        refused_graph(&door, "context_map", json!({})).await;
+        *listener.fixture.change_binding.lock().unwrap() = None;
+        write_graph_binding(&path);
+        refused_graph(&door, "context_query", query_args()).await;
+        assert_eq!(listener.fixture.doors.lock().unwrap().len(), calls);
+        door.close().await;
+    }
+    listener.stop().await;
+}
+
+#[tokio::test]
+async fn general_mcp_hides_graph_context_even_if_the_listener_advertises_it() {
+    let mut listener = FixtureListener::start(Fixture::default());
+    let door = McpDoor::start(listener.path(), Mode::Discover).await;
+    let catalogue = whole_catalogue(&door).await;
+    assert!(catalogue.iter().any(|op| op["id"] == "graph.history"));
+    assert!(!json!(catalogue).to_string().contains("graph.context_"));
+    listener.fixture.doors.lock().unwrap().clear();
+    for id in [
+        "graph.context_map",
+        "graph.context_query",
+        "graph.context_check",
+        "graph.context_future",
+    ] {
+        for name in ["describe_operation", "call_operation"] {
+            let result = door
+                .call(name, json!({"operation":id,"arguments":{}}))
+                .await;
+            assert!(is_error(&result));
+            assert!(text(&result).starts_with("NOT_FOUND: "));
+        }
+    }
+    assert!(listener.fixture.doors.lock().unwrap().is_empty());
+    for detail in ["full", "concise"] {
+        let result = door
+            .call(
+                "call_operation",
+                json!({"operation":"app.capabilities","detail":detail,"arguments":{}}),
+            )
+            .await;
+        assert!(text(&result).contains("graph.history"));
+        assert!(!door.last_call_line().contains("graph.context_"));
+    }
+    door.close().await;
+    listener.stop().await;
 }

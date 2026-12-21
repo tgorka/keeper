@@ -41,6 +41,8 @@
 //!   [--type t]… [--after <cursor>] [--limit n]` — one page of
 //!   `graph.neighbours`, online only; the next page is asked with the
 //!   answer's `after`;
+//! - `context-map`, `context-query`, `context-check` — execution-scoped
+//!   online reads, opened pull-only without graph subscriptions;
 //! - `preview-reversal <event_id>` — the inverse and what it requires now;
 //! - `reverse <event_id> [--approval-id <id>]` — preview, then reverse under
 //!   exactly the previewed revisions (refused without a send unless the
@@ -94,7 +96,7 @@ use keeper_graph::client::units;
 use keeper_graph::module::{missing_prerequisite, render, DomainBinding, GraphConfig};
 use keeper_graph_api::MODULE;
 use keeper_ports::server::ServerUrl;
-use keeper_ports::{Link, ReplicaSpec, Source, Unit};
+use keeper_ports::{Link, ReplicaSpec, Source};
 use keeper_replica::SyncularReplica;
 use keeper_runtime_api::{ErrorCode, OpError};
 use serde_json::{json, Map, Value};
@@ -165,6 +167,20 @@ fn domains(
         .collect()
 }
 
+#[derive(Clone, Copy)]
+enum Opening {
+    Graph,
+    Unsubscribed,
+    Context,
+}
+
+fn context_read(id: &str) -> bool {
+    matches!(
+        id,
+        "graph.context_map" | "graph.context_query" | "graph.context_check"
+    )
+}
+
 /// Open one database's replica (the composition root's part, SR-5).
 fn open(
     state: &Path,
@@ -173,7 +189,7 @@ fn open(
     actor: &str,
     client: &str,
     token: Option<&str>,
-    initial_units: Vec<Unit>,
+    opening: Opening,
 ) -> Result<Source, OpError> {
     let token = token.ok_or_else(|| {
         OpError::new(
@@ -186,7 +202,7 @@ fn open(
         OpError::new(ErrorCode::Unavailable, "storage_unavailable", e.to_string())
     };
     std::fs::create_dir_all(state).map_err(|e| unavailable(&e))?;
-    let replica = SyncularReplica::open(ReplicaSpec {
+    let spec = ReplicaSpec {
         database: database.to_owned(),
         path: state.join(format!("{database}.sqlite")),
         client_id: Some(client.to_owned()),
@@ -195,9 +211,17 @@ fn open(
             token: token.to_owned(),
             store: Default::default(),
         }),
-        units: initial_units,
+        units: match opening {
+            Opening::Graph => units(database, actor, client),
+            Opening::Unsubscribed | Opening::Context => Vec::new(),
+        },
         watch_presence: None,
-    })
+    };
+    // A normal linked replica may push the outbox as soon as it opens.
+    let replica = match opening {
+        Opening::Context => SyncularReplica::open_pull_only(spec),
+        _ => SyncularReplica::open(spec),
+    }
     .map_err(|e| unavailable(&e))?;
     Ok(Source {
         database: database.to_owned(),
@@ -227,48 +251,33 @@ fn open_domains_with(
     database: &[String],
     actor: &[String],
     client: &[String],
-    subscribe_graph: bool,
+    opening: Opening,
 ) -> Result<Opened, Value> {
-    let triples = domains(database, actor, client)?;
+    let mut triples = domains(database, actor, client)?;
+    if matches!(opening, Opening::Context) {
+        // A local context verb only addresses the first database.
+        triples.truncate(1);
+    }
     let token = std::env::var("KEEPER_GRAPH_TOKEN").ok();
     let bindings = triples
         .iter()
-        .map(|(database, actor, client)| {
-            let initial_units = if subscribe_graph {
-                units(database, actor, client)
-            } else {
-                Vec::new()
-            };
-            DomainBinding {
-                server: url.to_owned(),
-                database: database.clone(),
-                actor: actor.clone(),
-                client: client.clone(),
-                source: open(
-                    state,
-                    url,
-                    database,
-                    actor,
-                    client,
-                    token.as_deref(),
-                    initial_units,
-                ),
-            }
+        .map(|(database, actor, client)| DomainBinding {
+            server: url.to_owned(),
+            database: database.clone(),
+            actor: actor.clone(),
+            client: client.clone(),
+            source: open(
+                state,
+                url,
+                database,
+                actor,
+                client,
+                token.as_deref(),
+                opening,
+            ),
         })
         .collect();
     Ok((triples, bindings))
-}
-
-/// One replica per `--database`, kept linked with the graph's units (the
-/// composition root's part, SR-5), for the in-process graph verbs.
-pub(crate) fn open_domains(
-    state: &Path,
-    url: &str,
-    database: &[String],
-    actor: &[String],
-    client: &[String],
-) -> Result<Opened, Value> {
-    open_domains_with(state, url, database, actor, client, true)
 }
 
 /// One replica per `--database`, kept linked with no initial subscriptions
@@ -282,7 +291,7 @@ pub(crate) fn open_domains_unsubscribed(
     actor: &[String],
     client: &[String],
 ) -> Result<Opened, Value> {
-    open_domains_with(state, url, database, actor, client, false)
+    open_domains_with(state, url, database, actor, client, Opening::Unsubscribed)
 }
 
 /// 113.5's in-process arguments, as a module's flags gave them.
@@ -325,12 +334,17 @@ async fn run(
     let (triples, bindings) = if local.database.is_empty() || local.kept {
         (Vec::new(), Vec::new())
     } else {
-        match open_domains(
+        match open_domains_with(
             &local.state,
             &url,
             &local.database,
             &local.actor,
             &local.client,
+            if context_read(&verb.id) {
+                Opening::Context
+            } else {
+                Opening::Graph
+            },
         ) {
             Ok(opened) => opened,
             Err(error) => return (error, false, 0),
@@ -417,7 +431,7 @@ pub(crate) async fn run_verb(
             human::failure(answer)
         }
     });
-    if answered && !graph {
+    if answered && (!graph || context_read(&verb.id)) {
         return EXIT_OK;
     }
     exit_code(&answer, address_valid)
@@ -428,6 +442,7 @@ pub(crate) async fn run_verb(
 /// (113.5, 114.5, 122.4); another module's answer as its JSON.
 pub(crate) fn answer_sentence(verb: &Verb, answer: &Value) -> String {
     match verb.module.as_str() {
+        MODULE if context_read(&verb.id) && answer.get("ok").is_none() => human::text(answer),
         MODULE => human::sentence(&verb.word, answer),
         keeper_accounts_api::catalogue::MODULE => crate::accounts::sentence(answer),
         keeper_jobs_api::catalogue::MODULE => {

@@ -34,8 +34,11 @@ use serde_json::{json, Map, Value};
 
 use self::door::{Door, ToolError};
 use self::surface::{Surface, CALL, DESCRIBE, PINNED, SEARCH};
-use crate::files::is_context_query as context_only;
 use crate::{EXIT_CONFIG, EXIT_FAILURE, EXIT_OK};
+
+fn context_only(id: &str) -> bool {
+    crate::files::is_context_query(id) || id.starts_with("graph.context_")
+}
 
 /// The fixed sentence of a `present` operation (A2UI/AD-8): in
 /// [`INSTRUCTIONS`], and the `note` of a `present` entry `describe`

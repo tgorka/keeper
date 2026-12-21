@@ -5557,6 +5557,611 @@
     },
     {
       "cli": {
+        "positional": [],
+        "words": [
+          "graph",
+          "context-check"
+        ]
+      },
+      "concise": [
+        "/allowed"
+      ],
+      "effect": "read",
+      "id": "graph.context_check",
+      "input": {
+        "$defs": {
+          "Target": {
+            "additionalProperties": false,
+            "description": "The domain an operation addresses: the agents server's address and the\ndatabase.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "execution_id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/Target"
+          }
+        },
+        "required": [
+          "target",
+          "execution_id",
+          "revision"
+        ],
+        "title": "ContextCheckInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "allowed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "allowed"
+        ],
+        "title": "ContextCheckAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "confirm current access to an execution's exact graph revision online",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "graph",
+          "context-map"
+        ]
+      },
+      "concise": [
+        "/domain",
+        "/revision",
+        "/scope",
+        "/coverage",
+        "/matched_nodes",
+        "/continuation"
+      ],
+      "effect": "read",
+      "id": "graph.context_map",
+      "input": {
+        "$defs": {
+          "Target": {
+            "additionalProperties": false,
+            "description": "The domain an operation addresses: the agents server's address and the\ndatabase.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "continuation": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "depth": {
+            "description": "Zero without a root, one (default) or two with a root.",
+            "format": "uint32",
+            "maximum": 2,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "execution_id": {
+            "type": "string"
+          },
+          "limit": {
+            "format": "uint32",
+            "maximum": 32,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "root": {
+            "description": "Omit for collections. A root opens its neighbourhood at the given revision.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/Target"
+          }
+        },
+        "required": [
+          "target",
+          "execution_id"
+        ],
+        "title": "ContextMapInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "ContextCoverage": {
+            "enum": [
+              "complete",
+              "partial"
+            ],
+            "type": "string"
+          },
+          "ContextEdge": {
+            "additionalProperties": false,
+            "properties": {
+              "from_id": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "revision": {
+                "type": "string"
+              },
+              "to_id": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "from_id",
+              "to_id",
+              "type",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "ContextNode": {
+            "additionalProperties": false,
+            "properties": {
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "revision": {
+                "type": "string"
+              },
+              "tags": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "kind",
+              "title",
+              "description",
+              "revision",
+              "tags"
+            ],
+            "type": "object"
+          },
+          "ContextScope": {
+            "enum": [
+              "authorized"
+            ],
+            "type": "string"
+          },
+          "ContextVocabulary": {
+            "additionalProperties": false,
+            "properties": {
+              "alias": {
+                "type": "string"
+              },
+              "defines": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "of": {
+                "$ref": "#/$defs/ContextVocabularyOf"
+              },
+              "revision": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "of",
+              "defines",
+              "alias",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "ContextVocabularyOf": {
+            "enum": [
+              "kind",
+              "relation"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "continuation": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "coverage": {
+            "$ref": "#/$defs/ContextCoverage"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "edges": {
+            "items": {
+              "$ref": "#/$defs/ContextEdge"
+            },
+            "type": "array"
+          },
+          "matched_nodes": {
+            "description": "Unique permitted nodes within this traversal, including a supplied root.",
+            "format": "uint32",
+            "maximum": 64,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "nodes": {
+            "items": {
+              "$ref": "#/$defs/ContextNode"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "scope": {
+            "$ref": "#/$defs/ContextScope"
+          },
+          "vocabulary": {
+            "items": {
+              "$ref": "#/$defs/ContextVocabulary"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "domain",
+          "revision",
+          "scope",
+          "coverage",
+          "continuation",
+          "matched_nodes",
+          "nodes",
+          "edges",
+          "vocabulary"
+        ],
+        "title": "ContextMapAnswer",
+        "type": "object"
+      },
+      "page": {
+        "cursor": "/continuation",
+        "limit": "/limit",
+        "next": "/continuation"
+      },
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "map authorized collections or a bounded neighbourhood for one execution online",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "graph",
+          "context-query"
+        ]
+      },
+      "concise": [
+        "/domain",
+        "/revision",
+        "/scope",
+        "/coverage",
+        "/continuation"
+      ],
+      "effect": "read",
+      "id": "graph.context_query",
+      "input": {
+        "$defs": {
+          "Target": {
+            "additionalProperties": false,
+            "description": "The domain an operation addresses: the agents server's address and the\ndatabase.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "continuation": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "direction": {
+            "enum": [
+              "out",
+              "in"
+            ],
+            "type": "string"
+          },
+          "execution_id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "format": "uint32",
+            "maximum": 32,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "relation": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "root": {
+            "type": "string"
+          },
+          "tag": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/Target"
+          },
+          "template": {
+            "const": "related",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "execution_id",
+          "template",
+          "root",
+          "revision",
+          "relation",
+          "direction"
+        ],
+        "title": "ContextQueryInput",
+        "type": "object"
+      },
+      "input_enums": {
+        "/direction": [
+          "out",
+          "in"
+        ],
+        "/template": [
+          "related"
+        ]
+      },
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "ContextCoverage": {
+            "enum": [
+              "complete",
+              "partial"
+            ],
+            "type": "string"
+          },
+          "ContextQueryRow": {
+            "additionalProperties": false,
+            "properties": {
+              "direction": {
+                "enum": [
+                  "out",
+                  "in"
+                ],
+                "type": "string"
+              },
+              "edge_id": {
+                "type": "string"
+              },
+              "edge_revision": {
+                "type": "string"
+              },
+              "from_id": {
+                "type": "string"
+              },
+              "node_id": {
+                "type": "string"
+              },
+              "node_revision": {
+                "type": "string"
+              },
+              "relation": {
+                "type": "string"
+              },
+              "to_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "edge_id",
+              "from_id",
+              "to_id",
+              "relation",
+              "direction",
+              "edge_revision",
+              "node_id",
+              "node_revision"
+            ],
+            "type": "object"
+          },
+          "ContextScope": {
+            "enum": [
+              "authorized"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "continuation": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "coverage": {
+            "$ref": "#/$defs/ContextCoverage"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/$defs/ContextQueryRow"
+            },
+            "type": "array"
+          },
+          "scope": {
+            "$ref": "#/$defs/ContextScope"
+          }
+        },
+        "required": [
+          "domain",
+          "revision",
+          "scope",
+          "coverage",
+          "continuation",
+          "rows"
+        ],
+        "title": "ContextQueryAnswer",
+        "type": "object"
+      },
+      "page": {
+        "cursor": "/continuation",
+        "limit": "/limit",
+        "next": "/continuation"
+      },
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "follow one authorized relation at a pinned graph revision online",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
         "positional": [
           ""
         ],

@@ -38,6 +38,8 @@
 //! worker is admitted; `graph.query` answers `UNAVAILABLE`
 //! (`projection_unavailable`).
 
+mod context;
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -278,6 +280,9 @@ impl Module for GraphModule {
         bind!(b, f, read, "graph.preview_reversal", preview_reversal);
         bind!(b, f, decide, "graph.reverse", reverse);
         bind!(b, f, read, "graph.status", status);
+        bind!(b, f, read, "graph.context_map", context_map);
+        bind!(b, f, read, "graph.context_query", context_query);
+        bind!(b, f, read, "graph.context_check", context_check);
         bind!(b, f, read, "graph.river", river);
         bind!(b, f, read, "graph.view_node", view_node);
         bind!(b, f, read, "graph.find", find);
@@ -353,6 +358,43 @@ fn no_human_reads() -> Value {
         "projection_unavailable",
         "projection_unavailable: human_reads",
     )
+}
+
+fn context_unavailable() -> OpError {
+    OpError::new(ErrorCode::Unavailable, "unavailable", "Context unavailable")
+}
+
+fn context_row(source: &Source, operation: &str, params: Value) -> Option<Map<String, Value>> {
+    let rows = source.replica.remote_query(operation, params).ok()?;
+    let [row]: [_; 1] = rows.try_into().ok()?;
+    Some(row)
+}
+
+fn check_context(source: &Source, execution_id: &str, revision: &str) -> Option<Value> {
+    let row = context_row(
+        source,
+        "graph.context_check",
+        json!({"version": 1, "execution_id": execution_id, "revision": revision}),
+    )?;
+    let answer: api::ContextCheckAnswer = serde_json::from_value(Value::Object(row)).ok()?;
+    answer.allowed.then(|| json!(answer))
+}
+
+/// Only the execution goes to the snapshot endpoint. Recheck the exact
+/// revision after building the page, before handing any data to the caller.
+fn context_page(
+    source: &Source,
+    execution_id: &str,
+    build: impl FnOnce(Map<String, Value>) -> Option<Value>,
+) -> Option<Value> {
+    let row = context_row(
+        source,
+        "graph.context_snapshot",
+        json!({"version": 1, "execution_id": execution_id}),
+    )?;
+    let page = build(row)?;
+    check_context(source, execution_id, page["revision"].as_str()?)?;
+    Some(page)
 }
 
 impl GraphFacade {
@@ -925,6 +967,48 @@ impl GraphFacade {
             .ok_or_else(unknown_domain)?;
         let source = binding.source.clone()?;
         Ok((binding, source))
+    }
+
+    /// Use only the bound remote port. No queue, projection, flush or
+    /// local fallback. Keep all failures indistinguishable at this boundary.
+    async fn context_call(
+        &self,
+        target: api::Target,
+        call: impl FnOnce(&Source) -> Option<Value> + Send + 'static,
+    ) -> Reply {
+        let (_, source) = self.bound(&target).map_err(|_| context_unavailable())?;
+        if source.database != target.domain {
+            return Err(context_unavailable());
+        }
+        tokio::task::spawn_blocking(move || call(&source))
+            .await
+            .map_err(|_| context_unavailable())?
+            .ok_or_else(context_unavailable)
+    }
+
+    pub async fn context_map(&self, _: &Read, input: api::ContextMapInput) -> Reply {
+        self.context_call(input.target.clone(), move |source| {
+            context_page(source, &input.execution_id, |row| {
+                serde_json::to_value(context::map(&input, row)?).ok()
+            })
+        })
+        .await
+    }
+
+    pub async fn context_query(&self, _: &Read, input: api::ContextQueryInput) -> Reply {
+        self.context_call(input.target.clone(), move |source| {
+            context_page(source, &input.execution_id, |row| {
+                serde_json::to_value(context::query(&input, row)?).ok()
+            })
+        })
+        .await
+    }
+
+    pub async fn context_check(&self, _: &Read, input: api::ContextCheckInput) -> Reply {
+        self.context_call(input.target, move |source| {
+            check_context(source, &input.execution_id, &input.revision)
+        })
+        .await
     }
 
     /// `graph.river` (RJ/AD-3): one frame of the river map from the
@@ -3177,6 +3261,131 @@ pub(crate) mod tests {
             fn join(&self) -> bool {
                 self.inner.join()
             }
+        }
+    }
+
+    const CONTEXT_REVISION: &str = "6a8a2b98-8357-47ed-a7d8-de20c6a27a12";
+
+    fn context_snapshot() -> Value {
+        json!([{
+            "domain":"work", "revision":CONTEXT_REVISION, "edges":[], "vocabulary":[],
+            "nodes":[{"id":NODE,"kind":"Collection","title":"Notes","description":null,
+                      "revision":"1","tags":[]}]
+        }])
+    }
+
+    fn context_dispatcher(
+        state: &std::path::Path,
+        answer: Answer,
+    ) -> keeper_runtime::LocalDispatcher {
+        let (mut source, _) = keeper_testkit::hub::Hub::new().source("work", "ana", "dev1");
+        source.replica = Arc::new(Served {
+            inner: source.replica,
+            answer,
+        });
+        dispatcher(module_over(state, Ok(source)))
+    }
+
+    #[tokio::test]
+    async fn context_reads_use_only_the_execution_and_recheck_each_page() {
+        let state = tempfile::tempdir().expect("state");
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::clone(&calls);
+        let dispatcher = context_dispatcher(
+            state.path(),
+            Box::new(move |id, params| {
+                record
+                    .lock()
+                    .expect("calls")
+                    .push((id.to_owned(), params.clone()));
+                match id {
+                    "graph.context_snapshot" => Some(context_snapshot()),
+                    "graph.context_check" => Some(json!([{"allowed":true}])),
+                    _ => None,
+                }
+            }),
+        );
+
+        let input = json!({"target":work(),"execution_id":"run"});
+        let map = dispatcher
+            .call("graph.context_map", input)
+            .await
+            .expect("map");
+        assert_eq!(map["nodes"], context_snapshot()[0]["nodes"]);
+        let query = dispatcher
+            .call(
+                "graph.context_query",
+                json!({
+                    "target":work(),"execution_id":"run","revision":CONTEXT_REVISION,
+                    "template":"related","direction":"out","root":NODE,"relation":"contains"
+                }),
+            )
+            .await
+            .expect("query");
+        assert_eq!(query["rows"], json!([]));
+        for page in [map, query] {
+            assert_eq!(page["revision"], CONTEXT_REVISION);
+            assert!(page.get("execution_id").is_none());
+        }
+        let check = dispatcher
+            .call(
+                "graph.context_check",
+                json!({
+                    "target":work(),"execution_id":"run","revision":CONTEXT_REVISION
+                }),
+            )
+            .await
+            .expect("check");
+        assert_eq!(check, json!({"allowed":true}));
+
+        let snapshot = (
+            "graph.context_snapshot".to_owned(),
+            json!({"version":1,"execution_id":"run"}),
+        );
+        let verify = (
+            "graph.context_check".to_owned(),
+            json!({
+                "version":1,"execution_id":"run","revision":CONTEXT_REVISION
+            }),
+        );
+        assert_eq!(
+            *calls.lock().expect("calls"),
+            [
+                snapshot.clone(),
+                verify.clone(),
+                snapshot,
+                verify.clone(),
+                verify
+            ]
+        );
+        assert!(state.path().read_dir().expect("state").next().is_none());
+    }
+
+    #[tokio::test]
+    async fn context_reads_withhold_the_page_on_any_failed_or_malformed_decision() {
+        let state = tempfile::tempdir().expect("state");
+        for decision in [
+            None,
+            Some(json!("context_revoked")),
+            Some(json!([])),
+            Some(json!([{"allowed":false}])),
+            Some(json!([{"allowed":true, "detail":"extra"}])),
+            Some(json!([{"allowed":true},{"allowed":true}])),
+        ] {
+            let dispatcher = context_dispatcher(
+                state.path(),
+                Box::new(move |id, _| match id {
+                    "graph.context_snapshot" => Some(context_snapshot()),
+                    "graph.context_check" => decision.clone(),
+                    _ => None,
+                }),
+            );
+            let input = json!({"target":work(),"execution_id":"run"});
+            let denied = dispatcher
+                .call("graph.context_map", input)
+                .await
+                .expect_err("withheld");
+            assert_eq!(denied, context_unavailable());
         }
     }
 

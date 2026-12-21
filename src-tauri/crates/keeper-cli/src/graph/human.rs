@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 
 /// A scalar as a person reads it: strings bare, `null` as `none`, and
 /// [`shown`] either way.
-fn text(value: &Value) -> String {
+pub(super) fn text(value: &Value) -> String {
     match value {
         Value::Null => "none".to_owned(),
         Value::String(s) => shown(s),

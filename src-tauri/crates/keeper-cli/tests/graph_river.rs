@@ -160,6 +160,32 @@ fn run(state: &Path, verb: &[&str], wrap: Option<&[&str]>) -> (Value, Option<i32
     (answer, out.status.code())
 }
 
+/// The same state a river can read has a pending local commit. Context
+/// reads open it pull-only and must not serve any of those local rows.
+#[test]
+fn context_map_refuses_offline_and_leaves_the_outbox_pending() {
+    let state = seeded_state("context");
+    let (answer, code) = run(&state, &["context-map", "--execution-id", "run"], None);
+    assert_eq!(code, Some(1), "{answer}");
+    assert_eq!(
+        answer,
+        json!({"ok":false,"error":"unavailable","detail":"Context unavailable"})
+    );
+    assert!(state.join(format!("{DB}.sqlite.pull-only.lock")).is_file());
+    let error = SyncularReplica::open_pull_only(ReplicaSpec {
+        database: DB.to_owned(),
+        path: state.join(format!("{DB}.sqlite")),
+        client_id: Some("dev1".to_owned()),
+        link: None,
+        units: Vec::new(),
+        watch_presence: None,
+    })
+    .err()
+    .expect("the pending commit still prevents a pull-only opening");
+    assert!(error.to_string().contains("unsent commits"), "{error}");
+    std::fs::remove_dir_all(state.parent().expect("test directory")).expect("cleanup");
+}
+
 fn assert_frame(answer: &Value) {
     let path: Vec<&str> = answer["path"]
         .as_array()

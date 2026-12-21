@@ -220,6 +220,27 @@ reason = "graph write as the epic's table gives it (123.2); proposal {\"via\": \
 sha256 = "7b585e8c8590df0dfed0a27178252692ce2c59ed34af72c7bedd73ddab548c49"
 
 [[classified]]
+id = "graph.context_check"
+change = "added"
+reviewer = "Independent review by Neon, corrections verified by implementer"
+reason = "read: confirm current access to one exact execution-bound graph revision online, returning only a positive decision. No proposal or wire rule."
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "graph.context_map"
+change = "added"
+reviewer = "Independent review by Neon, corrections verified by implementer"
+reason = "read: one page of authorized collections or a bounded neighbourhood from an execution-scoped online snapshot, with a fresh revision check before release. No proposal or wire rule."
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "graph.context_query"
+change = "added"
+reviewer = "Independent review by Neon, corrections verified by implementer"
+reason = "read: one page of related nodes in a single direction (out or in) from the execution's authorized graph snapshot, with a fresh revision check before release. No proposal or wire rule."
+sha256 = "223052bfc374b32cde6eeef4426cd5bfa2fb9a3240280fc8f60883886a3a3277"
+
+[[classified]]
 id = "graph.edit"
 change = "added"
 reviewer = "journey E01 story 2 (graph.find, graph.watch and graph.edit), Opus 5.5 implementer; the review lane's check against the built code is owed (R-HQ-18)"

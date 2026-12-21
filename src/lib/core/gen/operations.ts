@@ -6,7 +6,7 @@ import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "befc2c2dfdc2f7c674ae4dda5b18807a529398a7d32796ac7eef78c4671a8615";
+export const CATALOGUE_DIGEST = "e93f06763d64b7b33d369fe21124b6efdf5975862a3e677ed87869890b987532";
 
 export type { A2uiBatchVm };
 export type { LinkResolveInput };
@@ -310,14 +310,6 @@ export type ContextCheckAnswer = {
   allowed: boolean;
 };
 
-export type ContextCheckInput = {
-  content_id: string;
-  entry_id: string;
-  execution_id: string;
-  revision: string;
-  target: FilesDomainTarget;
-};
-
 export type ContextCitation = {
   byte_end: number;
   byte_start: number;
@@ -325,6 +317,90 @@ export type ContextCitation = {
   domain: string;
   entry_id: string;
   revision: string;
+};
+
+export type ContextCoverage = "complete" | "partial";
+
+export type ContextEdge = {
+  from_id: string;
+  id: string;
+  revision: string;
+  to_id: string;
+  type: string;
+};
+
+export type ContextMapAnswer = {
+  continuation: string | null;
+  coverage: ContextCoverage;
+  domain: string;
+  edges: Array<ContextEdge>;
+  /**
+   * Unique permitted nodes within this traversal, including a supplied root.
+   */
+  matched_nodes: number;
+  nodes: Array<ContextNode>;
+  revision: string;
+  scope: ContextScope;
+  vocabulary: Array<ContextVocabulary>;
+};
+
+export type ContextMapInput = {
+  continuation?: string | null;
+  /**
+   * Zero without a root, one (default) or two with a root.
+   */
+  depth?: number | null;
+  execution_id: string;
+  limit?: number | null;
+  revision?: string | null;
+  /**
+   * Omit for collections. A root opens its neighbourhood at the given revision.
+   */
+  root?: string | null;
+  target: GraphAcknowledgeTarget;
+};
+
+export type ContextNode = {
+  description: string | null;
+  id: string;
+  kind: string;
+  revision: string;
+  tags: Array<string>;
+  title: string;
+};
+
+export type ContextQueryAnswer = {
+  continuation: string | null;
+  coverage: ContextCoverage;
+  domain: string;
+  revision: string;
+  rows: Array<ContextQueryRow>;
+  scope: ContextScope;
+};
+
+export type ContextQueryInput = {
+  continuation?: string | null;
+  direction: "out" | "in";
+  execution_id: string;
+  kind?: string | null;
+  limit?: number | null;
+  relation: string;
+  revision: string;
+  root: string;
+  tag?: string | null;
+  target: GraphAcknowledgeTarget;
+  template: "related";
+};
+
+export type ContextQueryRow = {
+  direction: "out" | "in";
+  edge_id: string;
+  edge_revision: string;
+  from_id: string;
+  node_id: string;
+  node_revision: string;
+  relation: string;
+  to_id: string;
 };
 
 export type ContextReadAnswer = {
@@ -340,6 +416,18 @@ export type ContextReadInput = {
   execution_id: string;
   target: FilesDomainTarget;
 };
+
+export type ContextScope = "authorized";
+
+export type ContextVocabulary = {
+  alias: string;
+  defines: string;
+  id: string;
+  of: ContextVocabularyOf;
+  revision: string;
+};
+
+export type ContextVocabularyOf = "kind" | "relation";
 
 /**
  * `notes.create`'s answer: the note, and what keeper could not do as asked.
@@ -656,6 +744,14 @@ export type EventsAnswer = {
 export type FailureAnswer = {
   code: string;
   sentence?: string | null;
+};
+
+export type FilesContextCheckInput = {
+  content_id: string;
+  entry_id: string;
+  execution_id: string;
+  revision: string;
+  target: FilesDomainTarget;
 };
 
 /**
@@ -1087,6 +1183,12 @@ export type GraphApplyInput = {
     domain: string;
     server: string;
   };
+};
+
+export type GraphContextCheckInput = {
+  execution_id: string;
+  revision: string;
+  target: GraphAcknowledgeTarget;
 };
 
 export type GraphDecideInput = {
@@ -3760,7 +3862,7 @@ export interface CoreOperations {
   "files.context_check": {
     kind: "query";
     effect: "read";
-    input: ContextCheckInput;
+    input: FilesContextCheckInput;
     output: ContextCheckAnswer;
   };
   "files.context_read": {
@@ -3876,6 +3978,24 @@ export interface CoreOperations {
     effect: "write";
     input: GraphApplyInput;
     output: GraphAcknowledgeOutput;
+  };
+  "graph.context_check": {
+    kind: "query";
+    effect: "read";
+    input: GraphContextCheckInput;
+    output: ContextCheckAnswer;
+  };
+  "graph.context_map": {
+    kind: "query";
+    effect: "read";
+    input: ContextMapInput;
+    output: ContextMapAnswer;
+  };
+  "graph.context_query": {
+    kind: "query";
+    effect: "read";
+    input: ContextQueryInput;
+    output: ContextQueryAnswer;
   };
   "graph.decide": {
     kind: "command";

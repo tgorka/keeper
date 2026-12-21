@@ -169,7 +169,7 @@ fn the_propose_schema_accepts_what_the_parser_accepts() {
 /// four decide operations of class decide.
 #[test]
 fn every_operation_is_well_formed() {
-    assert_eq!(OPERATIONS.len(), 26);
+    assert_eq!(OPERATIONS.len(), 29);
     for spec in OPERATIONS {
         assert!(spec.id.starts_with("graph."), "{}", spec.id);
         let input = (spec.input)();
@@ -200,6 +200,34 @@ fn every_operation_is_well_formed() {
             "graph.reverse"
         ]
     );
+}
+
+#[test]
+fn context_operations_are_reads_and_keep_execution_ids_out_of_responses() {
+    for id in [
+        "graph.context_map",
+        "graph.context_query",
+        "graph.context_check",
+    ] {
+        let spec = op(id);
+        assert_eq!((spec.kind, spec.effect), (Kind::Query, Effect::Read));
+        assert_eq!(spec.proposal, ProposalForm::None);
+        assert!(has_pointer(&(spec.input)(), "/execution_id"));
+        let output = (spec.output)();
+        assert!(!has_pointer(&output, "/execution_id"));
+        for pointer in spec.concise {
+            assert!(has_pointer(&output, pointer), "{id} {pointer}");
+        }
+        if id == "graph.context_check" {
+            assert!(spec.page.is_none());
+        } else {
+            let page = spec.page.expect("context page");
+            assert_eq!(
+                (page.cursor, page.limit, page.next),
+                ("/continuation", "/limit", "/continuation")
+            );
+        }
+    }
 }
 
 /// INV-3, E01-REQ-12: the river journey's two reads are queries of effect
