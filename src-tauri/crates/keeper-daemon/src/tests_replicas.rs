@@ -99,6 +99,7 @@ pub(crate) async fn keeperd_holding_seeded(
 ) -> (tempfile::TempDir, Headless, String) {
     let dir = private_dir();
     let hq = holding_tgdrive_seeded(dir.path(), seed).await;
+    keep_tgdrive(dir.path(), &server(dir.path()));
     keeperd_over(dir, hq, extra).await
 }
 
@@ -109,6 +110,7 @@ pub(crate) async fn keeperd_holding_routed(
     routes: Arc<dyn keeper_core::hq::routes::Routes>,
 ) -> (tempfile::TempDir, Headless, String) {
     let dir = private_dir();
+    // Its discovery answers: the `Hq` keeps the domains itself.
     let hq = crate::tests::desktop_tests::holding_tgdrive_routed(dir.path(), seed, routes).await;
     keeperd_over(dir, hq, &[]).await
 }
@@ -119,7 +121,6 @@ async fn keeperd_over(
     extra: &[(&str, &str)],
 ) -> (tempfile::TempDir, Headless, String) {
     let server = server(dir.path());
-    keep_tgdrive(dir.path(), &server);
     let lock = Arc::new(DataLock::acquire(dir.path(), "keeperd test").expect("the lock"));
     let listed = json!([{"server": server, "domain": "tgdrive"}]).to_string();
     let store = StateStore::open(&lock).expect("the store");

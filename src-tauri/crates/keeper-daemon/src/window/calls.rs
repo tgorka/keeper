@@ -117,6 +117,15 @@ pub const COMMANDS: &[&str] = &[
     "files_upload_cancel",
     "files_write_back_card",
     "files_held",
+    "files_in_drive",
+    "files_fetch",
+    "files_fetch_target",
+    "files_entry_marks",
+    "files_durability",
+    "files_inline_names",
+    "files_cached_file",
+    "hq_blob",
+    "hq_blob_thumbnail",
 ];
 
 /// A command's answer: its output, or its refusal (in words).
@@ -383,6 +392,26 @@ args!(UploadPlan {
     sources: Vec<String>,
 });
 args!(RunId { run_id: String });
+args!(DrivePaths {
+    domain: String,
+    drive: String,
+    paths: Vec<String>,
+});
+args!(EntryMarks {
+    domain: String,
+    drive: String,
+    entries: Vec<(String, bool)>,
+});
+args!(InlineQuery {
+    domain: String,
+    drive: String,
+    query: String,
+});
+args!(Blob {
+    database: String,
+    blob_id: String,
+});
+args!(Thumbnail { uri: String });
 
 fn key(database: String, session_id: String) -> AgentSessionRef {
     AgentSessionRef {
@@ -1071,8 +1100,184 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
             read_args::<NoArgs>(args)?;
             blocking_with(host, |hq| Ok(super::drives::held_drives(&hq))).await
         }
+        _ => return drive_reads(host, command, args).await,
+    })
+}
+
+/// The reads keeper's window relays for its path readers (0.14.1 S1): what
+/// the embedded window asks of the domain's replica, asked of keeperd's,
+/// each opened as the window's own caller opens it.
+#[allow(clippy::too_many_lines)]
+async fn drive_reads(
+    host: &Arc<WindowHost>,
+    command: &str,
+    args: Value,
+) -> Result<Answer, OpError> {
+    Ok(match command {
+        // `files_drives::in_drive_at`: the replica as it is.
+        "files_in_drive" => {
+            let DrivePath {
+                domain,
+                drive,
+                path,
+            } = read_args(args)?;
+            with_cached(host, domain, move |files| files.in_drive(&drive, &path)).await
+        }
+        // `files_drives::fetch_absolute`, `keeper-file://`, an export, an
+        // open: the drive-relative paths fetched first, in order.
+        "files_fetch" => {
+            let DrivePaths {
+                domain,
+                drive,
+                paths,
+            } = read_args(args)?;
+            within_batch(paths.len())?;
+            with_files(host, domain, move |files| {
+                files.fetch_for_job(&drive, &paths)
+            })
+            .await
+        }
+        // `files_drives::fetch_target`: a job's file or folder.
+        "files_fetch_target" => {
+            let DrivePath {
+                domain,
+                drive,
+                path,
+            } = read_args(args)?;
+            with_files(host, domain, move |files| {
+                files.fetch_job_target(&drive, &path)
+            })
+            .await
+        }
+        // The Files pane's marks, one per listed entry.
+        "files_entry_marks" => {
+            let EntryMarks {
+                domain,
+                drive,
+                entries,
+            } = read_args(args)?;
+            within_batch(entries.len())?;
+            with_files(host, domain, move |files| {
+                Ok(entries
+                    .iter()
+                    .map(|(path, is_dir)| files.entry_status(&drive, path, *is_dir))
+                    .collect::<Vec<_>>())
+            })
+            .await
+        }
+        // A recording segment's durability (`None`: no file there).
+        "files_durability" => {
+            let DrivePath {
+                domain,
+                drive,
+                path,
+            } = read_args(args)?;
+            with_cached(host, domain, move |files| {
+                files.path_durability(&drive, &path)
+            })
+            .await
+        }
+        // The chat's file query over a drive.
+        "files_inline_names" => {
+            let InlineQuery {
+                domain,
+                drive,
+                query,
+            } = read_args(args)?;
+            with_cached(host, domain, move |files| {
+                super::drives::inline_names(files, &drive, &query)
+            })
+            .await
+        }
+        // A read-only root's cached body (`keeper-hq-file://`,
+        // `files_readonly_text`): the path keeperd's cache holds it at,
+        // after the entry's download grant (`open_served`).
+        "files_cached_file" => {
+            let EntryGet { domain, entry_id } = read_args(args)?;
+            blocking_with(host, move |hq| {
+                let files = ports::open_files_with(&hq, &domain, true, false)
+                    .map_err(|error| refusal("unreadable", error, false))?;
+                files
+                    .cached_file(&domain, &entry_id)
+                    .map(|cached| keeper_daemon_api::window::VouchedFileVm {
+                        file: cached.file,
+                        media_type: cached.media_type,
+                    })
+                    .map_err(|error| {
+                        refusal(
+                            super::drives::cached_refusal(&error),
+                            error.to_string(),
+                            false,
+                        )
+                    })
+            })
+            .await
+        }
+        // A session attachment (`keeper-hq-blob://`): authorized and read
+        // by keeperd's `Hq`, staged for the window under `shell/blobs/`.
+        "hq_blob" => {
+            let Blob { database, blob_id } = read_args(args)?;
+            let data_dir = host.data_dir.clone();
+            blocking_with(host, move |hq| {
+                let opened = hq
+                    .open_blob(&database, &blob_id)
+                    .map_err(|error| hq_refusal(&error))?;
+                let name = super::drives::staged_name(&format!("blob:{database}/{blob_id}"));
+                super::drives::stage_blob(&data_dir, &name, &opened.bytes)
+                    .map_err(|error| refusal("stage", error.to_string(), false))?;
+                Ok(keeper_daemon_api::window::VouchedFileVm {
+                    file: PathBuf::from(name),
+                    media_type: Some(opened.mime.to_owned()),
+                })
+            })
+            .await
+        }
+        // An attachment's thumbnail: device-only, never downloaded.
+        "hq_blob_thumbnail" => {
+            let Thumbnail { uri } = read_args(args)?;
+            let data_dir = host.data_dir.clone();
+            blocking_with(host, move |hq| {
+                let bytes = hq
+                    .attachment_thumbnail(&uri)
+                    .map_err(|error| hq_refusal(&error))?;
+                let name = super::drives::staged_name(&format!("thumbnail:{uri}"));
+                super::drives::stage_blob(&data_dir, &name, &bytes)
+                    .map_err(|error| refusal("stage", error.to_string(), false))?;
+                Ok(keeper_daemon_api::window::VouchedFileVm {
+                    file: PathBuf::from(name),
+                    media_type: Some("image/png".to_owned()),
+                })
+            })
+            .await
+        }
         _ => return Err(unknown()),
     })
+}
+
+/// More than [`super::drives::BATCH_MAX`] paths or entries in one call is
+/// `INVALID_ARGUMENT`; nothing is read.
+fn within_batch(count: usize) -> Result<(), OpError> {
+    if count > super::drives::BATCH_MAX {
+        return Err(OpError::invalid_argument(
+            "args",
+            format!("at most {} paths in one call", super::drives::BATCH_MAX),
+        ));
+    }
+    Ok(())
+}
+
+/// Run `call` on `domain` as its replica and cache hold it (no transfer, no
+/// subscription: the window's `open_cached`), off the async workers.
+async fn with_cached<T, F>(host: &WindowHost, domain: String, call: F) -> Answer
+where
+    T: Serialize + Send + 'static,
+    F: FnOnce(&Files) -> Result<T, keeper_files::FilesError> + Send + 'static,
+{
+    blocking_with(host, move |hq| {
+        let files = ports::open_files_with(&hq, &domain, false, false).map_err(retry)?;
+        call(&files).map_err(|error| retry(error.to_string()))
+    })
+    .await
 }
 
 /// A files refusal in words, retryable (the Files view asks again).

@@ -966,3 +966,143 @@ async fn the_files_held_stream_follows_a_roles_change() {
     drop(channel);
     drop(headless.stop().await);
 }
+
+/// E05-REQ-06 (0.14.1 S1): every read the window relays answers what the
+/// embedded window's own call answers on the same replica — "in this
+/// drive", the Files pane's marks, a file's durability, the chat's file
+/// names, a job target, a fetch's refusal — and a batch over the bound is
+/// refused before anything is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_relayed_reads_answer_as_the_replica_does() {
+    let (_dir, headless, channel, folder) = attached_with_a_drive().await;
+    std::fs::write(folder.join("b.md"), b"here only").expect("a file only here");
+    let hq = keeperds_hq(&headless);
+    let cached = crate::ports::open_files_with(&hq, "tgdrive", false, false).expect("cached");
+    let opened = crate::ports::open_files(&hq, "tgdrive").expect("opened");
+    let at = |path: &str| json!({"domain": "tgdrive", "drive": "tg", "path": path});
+
+    for path in ["notes/a.md", "notes", "b.md", "nope.md"] {
+        let relayed = call(&channel, "files_in_drive", at(path))
+            .await
+            .expect("in drive");
+        let embedded = cached.in_drive("tg", path).expect("asked");
+        assert_eq!(relayed, json!(embedded), "{path}");
+    }
+    assert_eq!(
+        call(&channel, "files_in_drive", at("notes/a.md")).await,
+        Ok(json!(true))
+    );
+
+    let entries = [("notes", true), ("notes/a.md", false), ("b.md", false)];
+    let marks = call(
+        &channel,
+        "files_entry_marks",
+        json!({"domain": "tgdrive", "drive": "tg", "entries": entries}),
+    )
+    .await
+    .expect("marks");
+    let embedded: Vec<_> = entries
+        .iter()
+        .map(|(path, dir)| opened.entry_status("tg", path, *dir))
+        .collect();
+    assert_eq!(marks, json!(embedded));
+    assert_eq!(marks, json!(["synced", "virtual", "waiting"]));
+
+    for path in ["notes/a.md", "b.md"] {
+        let relayed = call(&channel, "files_durability", at(path))
+            .await
+            .expect("durability");
+        let embedded = cached.path_durability("tg", path).expect("asked");
+        assert_eq!(relayed, json!(embedded), "{path}");
+    }
+    assert_eq!(
+        call(&channel, "files_durability", at("b.md")).await,
+        Ok(json!("local"))
+    );
+
+    let names = call(
+        &channel,
+        "files_inline_names",
+        json!({"domain": "tgdrive", "drive": "tg", "query": "a.m"}),
+    )
+    .await
+    .expect("names");
+    let embedded = crate::window::drives::inline_names(&cached, "tg", "a.m").expect("found");
+    assert_eq!(names, json!(embedded));
+    assert_eq!(names["paths"], json!(["notes/a.md"]));
+
+    assert_eq!(
+        call(&channel, "files_fetch_target", at("nope")).await,
+        Ok(json!(opened.fetch_job_target("tg", "nope").expect("asked")))
+    );
+    let refused = call(
+        &channel,
+        "files_fetch",
+        json!({"domain": "tgdrive", "drive": "tg", "paths": ["notes/a.md"]}),
+    )
+    .await
+    .expect_err("nothing serves the bytes");
+    let embedded = opened
+        .fetch_for_job("tg", &["notes/a.md".to_owned()])
+        .expect_err("nothing serves the bytes");
+    assert_eq!(refused["detail"], json!(embedded.to_string()));
+
+    let over: Vec<String> = (0..=crate::window::drives::BATCH_MAX)
+        .map(|n| format!("f{n}"))
+        .collect();
+    let refused = channel
+        .call(
+            "window.call",
+            json!({"command": "files_fetch",
+                   "args": {"domain": "tgdrive", "drive": "tg", "paths": over}}),
+        )
+        .await
+        .expect_err("over the bound");
+    assert_eq!(refused.code, ErrorCode::InvalidArgument);
+
+    let gone = call(
+        &channel,
+        "files_cached_file",
+        json!({"domain": "tgdrive", "entry_id": "no-such-entry"}),
+    )
+    .await
+    .expect_err("nothing cached");
+    assert!(
+        gone["reason"] == "not_found" || gone["reason"] == "unreadable",
+        "{gone}"
+    );
+    let blob = call(
+        &channel,
+        "hq_blob",
+        json!({"database": "tgdrive", "blob_id": "no-such-blob"}),
+    )
+    .await
+    .expect_err("no attachment names it");
+    assert_eq!(blob["reason"], "hq", "{blob}");
+    drop(channel);
+    drop(headless.stop().await);
+}
+
+/// 0.14.1 S1: a staged attachment is read back whole, owner-only; a name
+/// that is no staged name, or a link in its place, is refused.
+#[test]
+fn a_staged_blob_reads_back_and_a_link_is_refused() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use crate::window::drives::{read_staged_blob, stage_blob, staged_name, BLOB_DIR};
+    let dir = tempfile::tempdir().expect("dir");
+    let name = staged_name("blob:tgdrive/b1");
+    stage_blob(dir.path(), &name, b"bytes").expect("staged");
+    assert_eq!(read_staged_blob(dir.path(), &name).expect("read"), b"bytes");
+    let mode = std::fs::metadata(dir.path().join(BLOB_DIR).join(&name))
+        .expect("staged")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(read_staged_blob(dir.path(), "../keeper.db").is_err());
+    let secret = dir.path().join("secret");
+    std::fs::write(&secret, b"no").expect("written");
+    let link = staged_name("link");
+    std::os::unix::fs::symlink(&secret, dir.path().join(BLOB_DIR).join(&link)).expect("link");
+    assert!(read_staged_blob(dir.path(), &link).is_err());
+}

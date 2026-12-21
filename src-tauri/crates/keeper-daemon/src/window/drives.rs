@@ -68,3 +68,146 @@ pub(crate) async fn held_now(hq: Arc<Hq>) -> Vec<HeldDriveVm> {
             Vec::new()
         })
 }
+
+// ── the reads the window relays (0.14.1 S1) ───────────────────────────────
+
+/// Where keeperd stages an attachment's bytes (or its thumbnail) for the
+/// window's `keeper-hq-blob://`, under the data directory.
+pub const BLOB_DIR: &str = "shell/blobs";
+
+/// The most paths or entries one relayed call names (a job folder's walk,
+/// a listing's entries).
+pub const BATCH_MAX: usize = keeper_files::readers::JOB_WALK_MAX;
+
+/// The window's refusal of a read-only root's file: gone for good
+/// (`not_found`), or worth asking again (`unreadable`).
+#[must_use]
+pub fn cached_refusal(error: &keeper_files::FilesError) -> &'static str {
+    use keeper_files::FilesError;
+    match error {
+        FilesError::NotFound(_)
+        | FilesError::NotAFile(_)
+        | FilesError::PathRefused(_)
+        | FilesError::NameRefused(_)
+        | FilesError::Refused { .. } => "not_found",
+        _ => "unreadable",
+    }
+}
+
+/// The chat's file query over `drive`, from the manifest's rows (no fetch,
+/// no disk walk), inside the inline menu's bounds: the window's
+/// `files_drives::inline_names_in`.
+pub fn inline_names(
+    files: &keeper_files::Files,
+    drive: &str,
+    query: &str,
+) -> Result<keeper_daemon_api::window::InlineNamesVm, keeper_files::FilesError> {
+    use keeper_core::chat::inline;
+    let found = files.find_names(
+        drive,
+        "",
+        inline::INLINE_WALK_ENTRIES,
+        inline::INLINE_WALK_KEEP,
+        &inline::walk_enters,
+        &|name| inline::walk_finds(query, name),
+    )?;
+    Ok(keeper_daemon_api::window::InlineNamesVm {
+        paths: found.paths,
+        capped: found.walk_capped,
+    })
+}
+
+/// The name a staged blob has: the hex SHA-256 of what names it.
+#[must_use]
+pub fn staged_name(named: &str) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(named.as_bytes()).iter().fold(
+        String::with_capacity(64),
+        |mut out, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{byte:02x}");
+            out
+        },
+    )
+}
+
+/// Whether `name` is one [`staged_name`] gives: 64 lowercase hex digits,
+/// so it never names a path outside [`BLOB_DIR`].
+#[must_use]
+pub fn is_staged_name(name: &str) -> bool {
+    name.len() == 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Stage `bytes` (at most `ATTACHMENT_MAX_BYTES`) as `name` in
+/// `<data_dir>/shell/blobs/`, owner-only, written whole then renamed in.
+pub(crate) fn stage_blob(
+    data_dir: &std::path::Path,
+    name: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    let bound = keeper_core::hq::attachments::ATTACHMENT_MAX_BYTES;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > bound {
+        return Err(std::io::Error::other("over the attachment bound"));
+    }
+    let dir = data_dir.join(BLOB_DIR);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let partial = dir.join(format!(".{}.part", ulid::Ulid::new()));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&partial)
+        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()));
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&partial);
+        return Err(error);
+    }
+    std::fs::rename(&partial, dir.join(name)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&partial);
+    })
+}
+
+/// The bytes of the blob keeperd staged as `name` under `data_dir`, read
+/// as keeper's window reads them: the folder and the file opened
+/// `O_NOFOLLOW` (the file from the folder's descriptor), a regular file,
+/// no more than `ATTACHMENT_MAX_BYTES`.
+pub fn read_staged_blob(data_dir: &std::path::Path, name: &str) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    use rustix::fs::{Mode, OFlags};
+    if !is_staged_name(name) {
+        return Err(std::io::Error::other("not a staged blob's name"));
+    }
+    let folder = rustix::fs::open(
+        data_dir.join(BLOB_DIR),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let opened = rustix::fs::openat(
+        &folder,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?;
+    let mut opened = std::fs::File::from(opened);
+    if !opened.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let bound = keeper_core::hq::attachments::ATTACHMENT_MAX_BYTES;
+    let mut bytes = Vec::new();
+    (&mut opened)
+        .take(bound.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > bound {
+        return Err(std::io::Error::other("over the attachment bound"));
+    }
+    Ok(bytes)
+}
