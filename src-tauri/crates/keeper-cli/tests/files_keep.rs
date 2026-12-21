@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -592,11 +592,23 @@ fn a_readable_token_file_is_refused_and_no_token_is_shown() {
             .spawn()
             .expect("spawn keep"),
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !f.folder.join("Docs/a.md").exists() {
-        assert!(Instant::now() < deadline, "keep never kept a.md");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // The file becomes visible before keep prints the completed pass. Wait
+    // for that report before stopping the child and retain its entire output.
+    let mut out = BufReader::new(child.stdout.take().expect("piped stdout"));
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut said = String::new();
+        while out.read_line(&mut said).expect("read report") != 0 {
+            if said.contains("\"ok\":true") {
+                break;
+            }
+        }
+        let _ = send.send((out, said));
+    });
+    let (mut out, mut said) = receive
+        .recv_timeout(Duration::from_secs(30))
+        .expect("keep never reported a completed pass");
+    assert!(f.folder.join("Docs/a.md").exists(), "keep never kept a.md");
     let ps = Command::new("ps")
         .args(["-ww", "-o", "args=", "-p", &child.id().to_string()])
         .output()
@@ -609,10 +621,8 @@ fn a_readable_token_file_is_refused_and_no_token_is_shown() {
     );
     child.kill().expect("stop keep");
     let _ = child.wait();
-    let mut said = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        out.read_to_string(&mut said).expect("read stdout");
-    }
+    out.read_to_string(&mut said)
+        .expect("read remaining stdout");
     if let Some(mut err) = child.stderr.take() {
         err.read_to_string(&mut said).expect("read stderr");
     }
