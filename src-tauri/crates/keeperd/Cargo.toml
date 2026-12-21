@@ -38,3 +38,5 @@ keeper-core = { path = "../keeper-core" }
 keeper-ports = { path = "../keeper-ports" }
 keeper-replica = { path = "../keeper-replica" }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "macros", "time"] }
+# epic-daemon-pure-client S5: the real-server run's host, parsed before a token is sent.
+url = { workspace = true }
