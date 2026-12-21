@@ -3,16 +3,28 @@
 
 In daemon mode keeper's window builds no Hq and holds no drive, notes vault, session zone
 or organisation account runtime: keeperd owns them, and the window only asks. This gate
-reads `src-tauri/crates/keeper/src` and follows, from every root the window runs —
+reads every `.rs` under `src-tauri/crates/keeper/src` and follows, from every root the
+window runs —
 
 - each command `lib.rs` registers (its one handler macro and the desktop list spliced in),
-- `setup`'s body and the tasks it starts,
+- `setup`'s body and the tasks it starts, the window and run event handlers,
 - each `keeper-*://` protocol handler,
 
-— the path daemon mode takes: a `relayed!`/`relayed_stream!` returns there, an
-`if in_daemon_mode() { … }` (or `is_shell()`, `!builds_here(…)`) keeps only its block when
-it returns, and an `if !in_daemon_mode() { … }` drops its block. A root reaches a sink when a
-function on that path, transitively, is one of:
+— the path daemon mode takes. A function's daemon path is its body minus what only embedded
+mode runs: after a `relayed!`/`relayed_stream!` among the body's own statements, nothing;
+of an `if in_daemon_mode() { … } else { … }` (or `is_shell()`, `!builds_here(<mode>)`),
+the `then` side, and what follows it unless that side ends in a `return`; of an
+`if !in_daemon_mode()`, the `else` side and what follows unless it ends in a `return`. Only
+those shapes (and a flat `&&`/`||` chain of them with mode-free terms) are read; any other
+condition naming the mode keeps both sides and what follows. A marked `if` inside a closure
+or another block keeps its daemon side and cuts nothing after it.
+
+Calls followed: `module::f`, a bare `f` of the file or one it imports, `Type::f` and
+`Self::f`, `.f(` on the function's own type, `.f(` to the crate's only method of that name,
+and — for every crate type a body names (passed by value or reference, constructed, used as
+a trait object) — every method of that type, its trait impls included. A `static`'s
+initializer (`LazyLock`, `OnceLock`) is followed where the static is named. A root reaches a
+sink when a function on its path, transitively, is one of:
 
 - `hq`: `hq_ipc::service()` or `HQ.get()` (the window's Hq),
 - `drives`: `files_drives::held`, `::open`, `::sessions_drive`,
@@ -23,20 +35,24 @@ function on that path, transitively, is one of:
 - `owed`: a daemon branch whose comment says its answer is owed (`owed (D-5)`),
 
 unless that function has a daemon branch of its own, whose daemon path is then followed
-instead. Each reach is `root:class`. It passes when the reaches are exactly the ones
-`check-pure-client.toml` lists: under `[stays]` with the reason it stays in the window, or
-under a story (`S1`…`S4`) that removes it. A listed reach that no longer happens fails too,
-so each story deletes its lines as it lands. `--strict` ignores the story lists: it fails on
-every reach not under `[stays]` (the epic's end state). `--list` prints each reach and its
-shortest chain.
+instead. Each reach is `root:class`. A function no root reaches in any mode (a callback the
+reading cannot resolve) whose daemon path reaches a sink is a root of its own,
+`fn:<function>:class`, so nothing escapes by being unresolved.
 
-Line-level Rust reading, not a compiler: method calls (`.x(`) and associated functions
-(`Type::f(`) are not followed, a function is named by its file and name, only a branch among
-a body's own statements decides its daemon path, and items under a `cfg` false for the
-target read are dropped. A daemon branch that answers empty without saying it is owed
-passes here; the e2e (`shell_e2e.rs`) is what compares answers.
+It passes when the reaches are exactly the ones `check-pure-client.toml` lists: under
+`[stays]` with the reason it stays in the window, or under a story (`S1`…`S4`) that removes
+it. A listed reach that no longer happens fails too, so each story deletes its lines as it
+lands. `--strict` fails on every reach a story still lists and on any `[e2e]` row (the
+epic's end state). `--list` prints each reach and its shortest chain.
+
+The crate is read for Linux and macOS, x86_64 and aarch64, debug and release; a `cfg`
+predicate this reading does not know fails the gate. Line-level Rust reading, not a
+compiler: a method call on a value whose type the body never names is followed only when
+the crate has one method of that name. A daemon branch that answers empty without saying it
+is owed passes here; the e2e (`shell_e2e.rs`) is what compares answers.
 """
 import argparse
+import itertools
 import pathlib
 import re
 import sys
@@ -129,19 +145,37 @@ def match_close(text, i):
     return len(text)
 
 
+
 # ------------------------------------------------------------------ cfg
 
-# Daemon mode runs where keeperd does: Linux and macOS. Each is read on its own and the
+# Daemon mode runs where keeperd does: Linux and macOS. Each reading is its own and the
 # reaches are joined (the Graph view, for one, is linked on macOS only).
 TARGETS = {
-    "linux": {"target_os": "linux", "target_family": "unix", "unix": True, "desktop": True,
-              "debug_assertions": True, "target_vendor": "unknown"},
-    "macos": {"target_os": "macos", "target_family": "unix", "unix": True, "desktop": True,
-              "debug_assertions": True, "target_vendor": "apple"},
+    f"{os}-{arch}-{profile}": {
+        "target_os": os,
+        "target_family": "unix",
+        "target_arch": arch,
+        "target_vendor": "apple" if os == "macos" else "unknown",
+        "target_env": "" if os == "macos" else "gnu",
+        "target_pointer_width": "64",
+        "unix": True,
+        "windows": False,
+        "desktop": True,
+        "mobile": False,
+        "test": False,
+        "debug_assertions": profile == "debug",
+        # Tauri's `dev`: a debug build without the custom protocol.
+        "dev": profile == "debug",
+        "feature": set(),  # keeper declares no features
+    }
+    for os, arch, profile in itertools.product(
+        ("linux", "macos"), ("x86_64", "aarch64"), ("debug", "release")
+    )
 }
 
 
 def cfg_true(expr, env):
+    """`expr` under `env`; a predicate this reading does not know is a `ValueError`."""
     expr = expr.strip()
     m = re.fullmatch(r"(any|all|not)\s*\((.*)\)", expr, re.S)
     if m:
@@ -157,14 +191,19 @@ def cfg_true(expr, env):
         if cur.strip():
             parts.append(cur)
         values = [cfg_true(p, env) for p in parts]
+        if m.group(1) == "not" and len(values) != 1:
+            raise ValueError(f"cfg not() takes one predicate: {expr}")
         return {"any": any, "all": all}.get(m.group(1), lambda v: not v[0])(values)
     m = re.fullmatch(r'(\w+)\s*=\s*"([^"]*)"', expr)
     if m:
         key, value = m.groups()
-        if key == "feature":
-            return True
-        return env.get(key) == value
-    return bool(env.get(expr, False))
+        if key not in env:
+            raise ValueError(f"unknown cfg predicate: {expr}")
+        known = env[key]
+        return value in known if isinstance(known, set) else known == value
+    if expr not in env or isinstance(env[expr], (set, str)):
+        raise ValueError(f"unknown cfg predicate: {expr}")
+    return bool(env[expr])
 
 
 def drop_cfg_false(code, raw, env):
@@ -206,18 +245,61 @@ def drop_cfg_false(code, raw, env):
 
 OWED_NOTE = re.compile(r"//[^\n]*?\bowed \(D-\d+\)")
 FN = re.compile(r"\bfn\s+([A-Za-z_]\w*)\s*(?:<[^{;()]*>)?\s*\(")
+IMPL = re.compile(r"\bimpl\b")
+TYPE_DEF = re.compile(r"\b(?:struct|enum|trait|union|type)\s+([A-Z]\w*)")
+STATIC = re.compile(r"\bstatic\s+(?:mut\s+)?([A-Z][A-Z0-9_]*)\s*:")
+
+
+def last_type(path):
+    """The type a path names: its last segment, generics and references stripped."""
+    path = re.sub(r"<.*", "", path.strip())
+    path = path.lstrip("&").replace("mut ", "").replace("dyn ", "").strip()
+    return path.split("::")[-1].strip(), path.split("::")[:-1]
 
 
 class Fn:
-    def __init__(self, module, name, line, body):
-        self.module, self.name, self.line, self.body = module, name, line, body
+    def __init__(self, module, owner, name, line, body, owner_module=None, trait=None):
+        self.module, self.owner, self.name, self.line, self.body = module, owner, name, line, body
+        self.owner_module = owner_module  # where `owner` is defined, when the reading knows
+        self.trait = trait  # the trait this method implements, if any
 
     @property
     def key(self):
-        return f"{self.module}::{self.name}"
+        return f"{self.module}::{self.owner}::{self.name}" if self.owner else f"{self.module}::{self.name}"
 
 
-def functions(module, code):
+def impl_blocks(code):
+    """Each `impl … {`: (start of `{`, end, implemented type's path, trait path or None)."""
+    blocks = []
+    for m in IMPL.finditer(code):
+        j = m.end()
+        # Skip `impl<…>` generics.
+        rest = code[j:]
+        if rest.lstrip().startswith("<"):
+            k = j + rest.index("<")
+            depth = 0
+            while k < len(code):
+                depth += code[k] == "<"
+                depth -= code[k] == ">"
+                k += 1
+                if depth == 0:
+                    break
+            j = k
+        brace = j
+        while brace < len(code) and code[brace] not in "{;(":
+            brace += 1
+        if brace >= len(code) or code[brace] != "{":
+            continue  # `impl Trait` in a signature, not a block
+        head = re.sub(r"\bwhere\b.*", "", code[j:brace], flags=re.S).strip()
+        if " for " in f" {head} ":
+            trait, ty = re.split(r"\s+for\s+", head, maxsplit=1)
+        else:
+            trait, ty = None, head
+        blocks.append((brace, match_close(code, brace), ty, trait))
+    return blocks
+
+
+def functions(module, code, blocks):
     found = []
     for m in FN.finditer(code):
         j = match_close(code, m.end() - 1)
@@ -226,36 +308,54 @@ def functions(module, code):
         if j >= len(code) or code[j] == ";":
             continue
         end = match_close(code, j)
-        found.append(Fn(module, m.group(1), code.count("\n", 0, m.start()) + 1, code[j + 1:end - 1]))
-    return found
+        owner, trait = None, None
+        inner = [b for b in blocks if b[0] < m.start() < b[1]]
+        if inner:
+            brace, _, ty, tr = max(inner, key=lambda b: b[0])
+            # A fn inside another fn's body inside the impl is that body's, not a method.
+            outer_fn = [f for f in found if f[3] < m.start() < f[4] and f[3] > brace]
+            if not outer_fn:
+                owner, trait = ty, tr
+        found.append((m.group(1), owner, code.count("\n", 0, m.start()) + 1, j, end, trait))
+    out = []
+    for name, owner, line, j, end, trait in found:
+        name_ty, path = last_type(owner) if owner else (None, [])
+        out.append(Fn(module, name_ty, name, line, code[j + 1:end - 1],
+                      owner_module=path[-1] if path and path[-1] not in ("crate", "self", "super") else None,
+                      trait=last_type(trait)[0] if trait else None))
+    return out
 
 
 def imports(code):
-    """Bare names a file takes from another of the crate's modules: name → module."""
+    """Names a file takes from another of the crate's modules: name → (module, name)."""
     names = {}
-    for m in re.finditer(r"\buse\s+crate::(\w+)::([^;]+);", code):
+    for m in re.finditer(r"\buse\s+crate::([\w:]+?)::(\{[^;]*\}|\w+(?:\s+as\s+\w+)?)\s*;", code):
         module, rest = m.groups()
-        rest = rest.strip()
-        if rest.startswith("{"):
-            items = rest.strip("{}").split(",")
-        else:
-            items = [rest]
+        module = module.split("::")[-1]
+        items = rest.strip("{}").split(",") if rest.startswith("{") else [rest]
         for item in items:
             item = item.strip()
-            if re.fullmatch(r"[a-z_]\w*", item):
-                names[item] = module
-            elif m2 := re.fullmatch(r"([a-z_]\w*)\s+as\s+(\w+)", item):
+            if m2 := re.fullmatch(r"(\w+)\s+as\s+(\w+)", item):
                 names[m2.group(2)] = (module, m2.group(1))
+            elif re.fullmatch(r"\w+", item):
+                names[item] = (module, item)
+    for m in re.finditer(r"\buse\s+crate::(\w+)\s*;", code):
+        names.setdefault(m.group(1), (m.group(1), None))
     return names
 
 
 class Crate:
-    def __init__(self, target="linux", src=SRC):
-        self.target, self.src = target, src
-        self.fns, self.imports, self.code, self.nested = {}, {}, {}, {}
-        for path in sorted(src.glob("*.rs")):
-            module = path.stem
-            if module.endswith("_tests"):
+    def __init__(self, target="linux-x86_64-debug", src=None):
+        self.target, self.src = target, src or SRC
+        self.fns, self.imports, self.code, self.nested, self.external = {}, {}, {}, {}, {}
+        self.types = {}  # type name → modules defining it
+        self.methods = {}  # (defining module or None, type) → method keys
+        self.statics = {}  # (module, NAME) → key
+        for path in sorted(self.src.rglob("*.rs")):
+            rel = path.relative_to(self.src).with_suffix("")
+            parts = [p for p in rel.parts if p != "mod"]
+            module = parts[-1] if parts else "lib"
+            if module.endswith("_tests") or module == "tests":
                 continue
             raw = path.read_text()
             code = strip(raw)
@@ -263,95 +363,221 @@ class Crate:
             # placed before the cfg pass so a comment in code false for this target goes too.
             for m in OWED_NOTE.finditer(raw):
                 code = code[:m.start()] + "OWED" + code[m.start() + 4:]
+            inner = re.search(r"#!\[cfg\((.*?)\)\]", raw)
+            if inner and not cfg_true(inner.group(1), TARGETS[target]):
+                continue
             code = drop_cfg_false(code, raw, TARGETS[target])
+            if module in self.code:
+                raise ValueError(f"two files read as module {module}: {path}")
             self.code[module] = code
             self.imports[module] = imports(code)
+            self.external[module] = external_names(code)
             self.nested[module] = set(re.findall(r"\bmod\s+([a-z_]\w*)\s*\{", code))
-            for f in functions(module, code):
-                # Same name twice in one file (a free fn and an impl's): one node.
-                if f.key in self.fns:
+            for m in TYPE_DEF.finditer(code):
+                self.types.setdefault(m.group(1), set()).add(module)
+            blocks = impl_blocks(code)
+            for f in functions(module, code, blocks):
+                if f.key in self.fns:  # the same name twice in one scope (cfg twins): one node
                     self.fns[f.key].body += "\n" + f.body
                 else:
                     self.fns[f.key] = f
+            for m in STATIC.finditer(code):
+                eq = code.find("=", m.end())
+                semi = eq
+                depth = 0
+                while semi < len(code):
+                    ch = code[semi]
+                    if ch in "([{":
+                        depth += 1
+                    elif ch in ")]}":
+                        depth -= 1
+                    elif ch == ";" and depth == 0:
+                        break
+                    semi += 1
+                key = f"{module}::{m.group(1)}"
+                self.statics[(module, m.group(1))] = key
+                self.fns[key] = Fn(module, None, m.group(1), code.count("\n", 0, m.start()) + 1,
+                                   code[eq + 1:semi])
+        # A file is compiled only where a `mod` line that survives this reading declares it.
+        declared = {"lib"}
+        for code in self.code.values():
+            declared.update(re.findall(r"\bmod\s+([a-z_]\w*)\s*;", code))
+        for module in set(self.code) - declared:
+            del self.code[module]
+            for key in [k for k, f in self.fns.items() if f.module == module]:
+                del self.fns[key]
+            self.statics = {k: v for k, v in self.statics.items() if k[0] != module}
+        for name in list(self.types):
+            self.types[name] &= set(self.code)
         self.modules = set(self.code)
+        for f in self.fns.values():
+            if f.owner:
+                home = self.type_home(f.module, f.owner, f.owner_module)
+                self.methods.setdefault((home, f.owner), []).append(f.key)
+        self.by_name = {}
+        for f in self.fns.values():
+            if f.owner:
+                self.by_name.setdefault(f.name, []).append(f.key)
 
-    def resolve(self, module, path, name):
-        segments = [s for s in path.split("::") if s] if path else []
-        segments = [s for s in segments if s not in ("crate", "self", "super")]
-        if segments:
-            target = segments[-1]
-            if target in ("Self",):
-                target = module
-            if target in self.modules:
-                key = f"{target}::{name}"
-                return key if key in self.fns else None
-            # A module nested in this file (`mod linked { … }`): its functions are the file's.
-            if target[:1].islower() and target in self.nested[module]:
-                key = f"{module}::{name}"
-                return key if key in self.fns else None
-            return None
+    def type_home(self, module, ty, qualified=None):
+        """The module that defines `ty` as `module` names it, or None when the reading
+        cannot tell (then every crate type of that name is meant)."""
+        if qualified in self.modules:
+            return qualified
+        homes = self.types.get(ty, set())
+        if module not in homes and ty in self.external.get(module, set()) \
+                and ty not in self.imports.get(module, {}):
+            return "<external>"
+        if module in homes:
+            return module
+        imported = self.imports.get(module, {}).get(ty)
+        if imported and imported[0] in homes:
+            return imported[0]
+        return next(iter(homes)) if len(homes) == 1 else None
+
+    def methods_of(self, module, ty, qualified=None):
+        home = self.type_home(module, ty, qualified)
+        if home == "<external>":
+            return []
+        keys = list(self.methods.get((home, ty), []))
+        if home is None or (None, ty) in self.methods:
+            for (h, t), ms in self.methods.items():
+                if t == ty and (home is None or h is None):
+                    keys.extend(ms)
+        return keys
+
+    def free(self, module, name):
         key = f"{module}::{name}"
-        if key in self.fns:
-            return key
-        imported = self.imports[module].get(name)
-        if isinstance(imported, tuple):
-            key = f"{imported[0]}::{imported[1]}"
-        elif imported:
-            key = f"{imported}::{name}"
-        else:
-            return None
-        return key if key in self.fns else None
+        return key if key in self.fns and not self.fns[key].owner else None
 
-    def calls(self, module, text):
-        found = []
-        for m in re.finditer(r"(?<![\w.:])((?:(?:crate|self|super|Self|[a-z_]\w*)::)*)([a-z_]\w*)\b(\s*(?:::<[^()]*?>)?\s*\()?", text):
+    def calls(self, f, text):
+        """Every crate function `text` of `f` may run."""
+        module, found = f.module, []
+
+        def add(keys):
+            for key in keys:
+                if key and key not in found and key != f.key:
+                    found.append(key)
+
+        # `a::b::f(`, `f(`, and paths to functions used as values.
+        for m in re.finditer(r"(?<![\w.:])((?:(?:crate|self|super|[a-z_]\w*)::)*)([a-z_]\w*)\b(\s*(?:::<[^()]*?>)?\s*\()?", text):
             path, name, paren = m.group(1), m.group(2), m.group(3)
-            if (not path and not paren) or text[m.end():m.end() + 1] == "!":
+            if text[m.end():m.end() + 1] == "!":
                 continue
-            key = self.resolve(module, path, name)
-            if key and key not in found:
-                found.append(key)
+            raw_segments = [s for s in path.split("::") if s]
+            if raw_segments and raw_segments[0] not in ("crate", "self", "super") \
+                    and raw_segments[0] not in self.modules and raw_segments[0] not in self.nested[module]:
+                continue  # another crate's path
+            segments = [s for s in raw_segments if s not in ("crate", "self", "super")]
+            if segments:
+                target = segments[-1]
+                if target in self.modules:
+                    add([self.free(target, name)])
+                elif target in self.nested[module]:
+                    add([self.free(module, name)])
+                continue
+            if not paren:
+                continue
+            if local := self.free(module, name):
+                add([local])
+            elif imported := self.imports[module].get(name):
+                if imported[1]:
+                    add([self.free(imported[0], imported[1])])
+        # `Type::f` and `Self::f`.
+        for m in re.finditer(r"(?<![\w.])((?:[a-z_]\w*::)*)([A-Z]\w*)\s*(?:::<[^()]*?>)?::([a-z_]\w*)", text):
+            path, ty, name = m.groups()
+            first = path.split("::")[0] if path else ""
+            if first and first not in ("crate", "self", "super") and first not in self.modules:
+                continue  # another crate's type
+            if ty == "Self" and f.owner:
+                ty, qualified = f.owner, f.owner_module
+            else:
+                qualified = [s for s in path.split("::") if s][-1] if path else None
+            add(k for k in self.methods_of(module, ty, qualified) if k.endswith(f"::{name}"))
+        # The crate types the text names (and the function's own): their trait methods run
+        # where the reading cannot see the call (a trait object, a generic, `Drop`); their
+        # other methods where the text calls one by name.
+        named = [(module, f.owner, f.owner_module)] if f.owner else []
+        for m in re.finditer(r"(?<![\w])((?:[a-z_]\w*::)*)([A-Z][A-Za-z0-9]*[a-z][A-Za-z0-9]*)\b", text):
+            path, ty = m.groups()
+            first = path.split("::")[0] if path else ""
+            if first and first not in ("crate", "self", "super") and first not in self.modules:
+                continue
+            if ty in self.types:
+                named.append((module, ty, [s for s in path.split("::") if s][-1] if path else None))
+        dotted = set(re.findall(r"\.\s*([a-z_]\w*)\s*(?:::<[^()]*?>)?\s*\(", text))
+        for mod, ty, qualified in named:
+            for key in self.methods_of(mod, ty, qualified):
+                g = self.fns[key]
+                if g.trait or g.name in dotted:
+                    add([key])
+        # A function passed as a value (`.map(helper)`): the file's own.
+        for m in re.finditer(r"[(,]\s*([a-z_]\w*)\s*(?=[),])", text):
+            add([self.free(module, m.group(1))])
+        # Statics named here: their initializer.
+        for m in re.finditer(r"(?<![\w.])((?:[a-z_]\w*::)*)([A-Z][A-Z0-9_]+)\b", text):
+            path, name = m.groups()
+            segments = [s for s in path.split("::") if s]
+            home = segments[-1] if segments and segments[-1] in self.modules else None
+            if home is None:
+                home = module if (module, name) in self.statics else None
+            if home is None and (imp := self.imports[module].get(name)):
+                home = imp[0]
+            add([self.statics.get((home, name))])
         return found
+
+
+def external_names(code):
+    """Names a file imports from another crate (`use tauri::Window;`): never a crate type."""
+    names = set()
+    for m in re.finditer(r"\buse\s+(?!crate\b|self\b|super\b)([\w:]+?)::(\{[^;]*\}|\w+(?:\s+as\s+\w+)?)\s*;", code):
+        rest = m.group(2)
+        for item in (rest.strip("{}").split(",") if rest.startswith("{") else [rest]):
+            item = item.strip()
+            if m2 := re.fullmatch(r"\w+\s+as\s+(\w+)", item):
+                names.add(m2.group(1))
+            elif re.fullmatch(r"\w+", item):
+                names.add(item)
+    return names
 
 
 # ---------------------------------------------------------- daemon path
 
-POSITIVE = re.compile(r"(?<![\w!])(?:(?:crate::)?(?:hq_ipc::)?in_daemon_mode|(?:crate::)?(?:shell_mode::)?is_shell)\s*\(\s*\)")
-NEGATED = re.compile(r"!\s*(?:(?:crate::)?(?:hq_ipc::)?in_daemon_mode|(?:crate::)?(?:shell_mode::)?is_shell)\s*\(\s*\)")
-BUILDS = re.compile(r"(!\s*)?(?:(?:crate::)?hq_ipc::)?builds_here\s*\(")
+MARK = r"(?:(?:crate::)?(?:hq_ipc::)?in_daemon_mode|(?:crate::)?(?:shell_mode::)?is_shell)\s*\(\s*\)"
+MARKED = re.compile(MARK)
+TERM_POS = re.compile(rf"\(?\s*{MARK}\s*\)?|!\s*\(?\s*(?:crate::)?(?:hq_ipc::)?builds_here\s*\(\s*{MARK}\s*\)\s*\)?")
+TERM_NEG = re.compile(rf"!\s*\(?\s*{MARK}\s*\)?|\(?\s*(?:crate::)?(?:hq_ipc::)?builds_here\s*\(\s*{MARK}\s*\)\s*\)?")
 RELAYED = re.compile(r"\brelayed(?:_stream)?!\s*\(")
 IF = re.compile(r"\bif\s+")
 
 
 def polarity(cond):
-    """+1: the block runs in daemon mode, -1: it never does, 0: cannot tell, None: no marker."""
-    terms = []
-    for part in re.split(r"&&|\|\|", cond):
-        # `builds_here(<mode>)` first: it is true embedded, whatever predicate it is given.
-        if b := BUILDS.search(part):
-            terms.append(+1 if b.group(1) else -1)
-        elif NEGATED.search(part):
-            terms.append(-1)
-        elif POSITIVE.search(part):
-            terms.append(+1)
-        else:
-            terms.append(None)
-    marked = [t for t in terms if t is not None]
-    if not marked:
+    """+1: the block runs in daemon mode, -1: it never does, 0: a shape this reading does not
+    know (both sides kept), None: the condition does not name the mode."""
+    cond = " ".join(cond.split())
+    if not MARKED.search(cond) and "builds_here" not in cond:
         return None
-    if len(terms) == 1:
-        return marked[0]
-    if "&&" in cond and "||" not in cond:
-        return -1 if -1 in marked else 0
-    if "||" in cond and "&&" not in cond:
-        return +1 if +1 in marked else 0
+    if TERM_POS.fullmatch(cond):
+        return +1
+    if TERM_NEG.fullmatch(cond):
+        return -1
+    for op, decides in (("&&", -1), ("||", +1)):
+        other = "||" if op == "&&" else "&&"
+        if op not in cond or other in cond:
+            continue
+        terms = []
+        for part in cond.split(op):
+            part = part.strip()
+            if not MARKED.search(part) and "builds_here" not in part:
+                terms.append(None)
+            elif TERM_POS.fullmatch(part):
+                terms.append(+1)
+            elif TERM_NEG.fullmatch(part):
+                terms.append(-1)
+            else:
+                return 0
+        return decides if decides in terms else 0
     return 0
-
-
-def branched(text):
-    return bool(RELAYED.search(text)) or any(
-        polarity(cond) is not None for _, cond, _ in ifs(text)
-    )
 
 
 def depth_at(text, i):
@@ -361,8 +587,7 @@ def depth_at(text, i):
 
 def ifs(text, nested=False):
     """Each `if COND {` (not `if let`) among the body's own statements — or, `nested`, inside
-    a block: (start, cond, index of `{`). An `if` in a closure, loop or another block does not
-    decide whether the body's later statements run."""
+    a block: (start, cond, index of `{`)."""
     for m in IF.finditer(text):
         if re.match(r"let\b", text[m.end():]) or (depth_at(text, m.start()) != 0) != nested:
             continue
@@ -385,13 +610,52 @@ def ifs(text, nested=False):
 
 
 def returns(block):
-    return bool(re.search(r"\breturn\b", block))
+    """Whether the block's last statement among its own is an unconditional `return`."""
+    stmts, depth, cur = [], 0, ""
+    for i, ch in enumerate(block):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if ch == ";" and depth == 0:
+            stmts.append(cur)
+            cur = ""
+            continue
+        cur += ch
+        # A block statement (`if … { }`, `for … { }`) ends at its brace unless it goes on.
+        if ch == "}" and depth == 0 and not re.match(r"\s*(else\b|[.?),;]|$)", block[i + 1:]):
+            stmts.append(cur)
+            cur = ""
+    stmts.append(cur)
+    last = [s.strip() for s in stmts if s.strip()]
+    return bool(last) and re.match(r"return\b", last[-1]) is not None
+
+
+def else_of(text, then_end):
+    """The `else` after a `then` block: (inner text, end) or (None, then_end)."""
+    e = re.match(r"\s*else\s*", text[then_end:])
+    if not e:
+        return None, then_end
+    k = then_end + e.end()
+    if text[k:k + 1] == "{":
+        close = match_close(text, k)
+        return text[k + 1:close - 1], close
+    # `else if …`: the chain, to the end of its last block.
+    end = k
+    while True:
+        brace = text.find("{", end)
+        end = match_close(text, brace)
+        if not re.match(r"\s*else\b", text[end:]):
+            return text[k:end], end
+        end += re.match(r"\s*else\s*", text[end:]).end()
+        if text[end:end + 1] == "{":
+            close = match_close(text, end)
+            return text[k:close], close
 
 
 def prune_nested(text):
-    """`text` with the embedded-only block of each marked `if` inside a block blanked: an
-    `if in_daemon_mode() {…} else {…}` there keeps its `then`, an `if !…` its `else`. Its
-    `return`, if any, leaves only that closure or block's caller, so nothing after is cut."""
+    """`text` with the embedded-only side of each marked `if` inside a block blanked. Its
+    `return`, if any, leaves only that closure or block, so nothing after is cut."""
     for start, cond, brace in sorted(ifs(text, nested=True), reverse=True):
         pol = polarity(cond)
         if pol not in (-1, 1):
@@ -399,9 +663,10 @@ def prune_nested(text):
         then_end = match_close(text, brace)
         if pol < 0:
             text = blank(text, brace + 1, then_end - 1)
-        elif e := re.match(r"\s*else\s*\{", text[then_end:]):
-            k = then_end + e.end() - 1
-            text = blank(text, k + 1, match_close(text, k) - 1)
+        else:
+            inner, end = else_of(text, then_end)
+            if inner is not None:
+                text = blank(text, end - len(inner) - 1, end - 1)
     return text
 
 
@@ -420,7 +685,7 @@ def top_path(text):
         if first and start > first[1]:
             break
         pol = polarity(cond)
-        if pol is None or pol == 0:
+        if pol in (None, 0):
             continue
         first = ("if", start, pol, brace)
         break
@@ -431,25 +696,11 @@ def top_path(text):
         return text[:start]
     then_end = match_close(text, brace)
     then_inner = text[brace + 1:then_end - 1]
-    rest, else_inner = text[then_end:], ""
-    if e := re.match(r"\s*else\s*", rest):
-        k = e.end()
-        if rest[k:k + 1] == "{":
-            close = match_close(rest, k)
-            else_inner, rest = rest[k + 1:close - 1], rest[close:]
-        else:  # `else if …`: the chain stays with the else side
-            close = k
-            while close < len(rest) and rest[close] != "{":
-                close += 1
-            end = match_close(rest, close)
-            while (e2 := re.match(r"\s*else\s*", rest[end:])):
-                close = rest.find("{", end + e2.end())
-                end = match_close(rest, close)
-            else_inner, rest = rest[k:end], rest[end:]
-    before = text[:start]
-    if pol > 0:
-        return before + "\n" + then_inner + ("" if returns(then_inner) else "\n" + top_path(rest))
-    return before + "\n" + else_inner + "\n" + top_path(rest)
+    else_inner, end = else_of(text, then_end)
+    rest = text[end:]
+    taken = then_inner if pol > 0 else (else_inner or "")
+    tail = "" if returns(taken) else "\n" + top_path(rest)
+    return text[:start] + "\n" + top_path(taken) + tail
 
 
 # ----------------------------------------------------------------- sinks
@@ -471,52 +722,57 @@ TEXT_SINKS = [
 ]
 
 
+def is_sink(f):
+    return f.key in SINK_FNS or f.module in SINK_MODULES
+
+
 class Reach:
+    """Every function's reach in daemon mode, at once: each function's own sinks (a sink
+    function with no daemon branch, a text sink on its daemon path) joined over the calls on
+    its daemon path until nothing changes, keeping the shortest chain per class."""
+
     def __init__(self, crate, inert=()):
         self.crate = crate
-        self.memo, self.active, self.cut = {}, set(), False
-        # Functions `[stays]` names: their reach is harmless in daemon mode, not followed.
-        for key in inert:
-            self.memo[key] = {}
+        inert = set(inert)
+        self.edges, reach = {}, {}
+        for key, f in crate.fns.items():
+            if key in inert:
+                self.edges[key], reach[key] = [], {}
+                continue
+            cls = SINK_FNS.get(key) or SINK_MODULES.get(f.module)
+            path = daemon_path(f.body)
+            if cls and path == f.body:
+                self.edges[key], reach[key] = [], {cls: [key]}
+                continue
+            reach[key] = self.text_sinks(f, path, key)
+            self.edges[key] = crate.calls(f, path)
+        changed = True
+        while changed:
+            changed = False
+            for key, callees in self.edges.items():
+                mine = reach[key]
+                for callee in callees:
+                    for cls, chain in reach[callee].items():
+                        if cls not in mine or len(chain) + 1 < len(mine[cls]):
+                            mine[cls] = [key] + chain
+                            changed = True
+        self.reach = reach
 
-    def intrinsic(self, f):
-        if f.key in SINK_FNS:
-            return SINK_FNS[f.key]
-        return SINK_MODULES.get(f.module)
-
-    def of_text(self, module, text, here):
-        """class → shortest chain, for code of `module` run in daemon mode."""
-        found = {}
-        for mod, pattern, cls in TEXT_SINKS:
-            if (mod is None or mod == module) and pattern.search(text):
-                found.setdefault(cls, [here or f"{module} ({pattern.pattern})"])
-        for callee in self.crate.calls(module, text):
-            for cls, chain in self.of(callee).items():
-                link = ([here] if here else []) + chain
-                if cls not in found or len(link) < len(found[cls]):
-                    found[cls] = link
-        return found
+    @staticmethod
+    def text_sinks(f, text, here):
+        return {cls: [here] for mod, pattern, cls in TEXT_SINKS
+                if (mod is None or mod == f.module) and pattern.search(text)}
 
     def of(self, key):
-        if key in self.memo:
-            return self.memo[key]
-        if key in self.active:
-            self.cut = True  # this answer is partial: whoever asked must not keep theirs
-            return {}
-        f = self.crate.fns[key]
-        cls = self.intrinsic(f)
-        if cls and not branched(f.body):
-            self.memo[key] = {cls: [key]}
-            return self.memo[key]
-        self.active.add(key)
-        outer, self.cut = self.cut, False
-        found = self.of_text(f.module, daemon_path(f.body), key)
-        self.active.discard(key)
-        # A result computed while a cycle was cut is kept only by the cycle's head, which
-        # saw every member; anything inside is computed again for its own callers.
-        if not self.cut or not self.active:
-            self.memo[key] = found
-        self.cut = self.cut or outer
+        return self.reach[key]
+
+    def of_text(self, f, text, here):
+        """class → shortest chain, for code of `f` run in daemon mode."""
+        found = self.text_sinks(f, text, here)
+        for callee in self.crate.calls(f, text):
+            for cls, chain in self.reach[callee].items():
+                if cls not in found or len(chain) + 1 < len(found[cls]):
+                    found[cls] = [here] + chain
         return found
 
 
@@ -526,24 +782,33 @@ class Reach:
 def registered(crate):
     """Every desktop command: `module::name`, from the handler macro and the desktop list."""
     lib = crate.code["lib"]
-    names = []
+    names, missing = [], []
     start = lib.find("macro_rules! keeper_with_commands")
+    if start < 0:
+        raise ValueError("lib.rs has no keeper_with_commands handler macro")
     for m in re.finditer(r"^\s*([a-z_][a-z0-9_]*)::([a-z_][a-z0-9_]*),\s*$", lib[start:], re.M):
         key = f"{m.group(1)}::{m.group(2)}"
-        if key in crate.fns and key not in names:
+        if key in names:
+            continue
+        if key in crate.fns:
             names.append(key)
+        else:
+            missing.append(key)
+    if missing:
+        raise ValueError(f"{crate.target}: registered handlers this reading cannot find: {', '.join(missing)}")
     return names
 
 
-def setup_roots(crate):
-    """`setup`'s body as one root, and each `keeper-*://` protocol handler."""
+def closure_roots(crate):
+    """`setup`'s body, the window and run event handlers, and each protocol handler."""
     lib = crate.code["lib"]
-    roots = {}
-    m = re.search(r"\.setup\(\s*\|", lib)
-    if m:
-        brace = lib.find("{", m.end())
-        roots["setup"] = lib[brace + 1:match_close(lib, brace) - 1]
     raw = (crate.src / "lib.rs").read_text()
+    roots = {}
+    for name, pattern in (("setup", r"\.setup\(\s*\|"), ("event:window", r"\.on_window_event\(\s*\|"),
+                          ("event:run", r"\.run\(\s*(?:move\s*)?\|")):
+        for m in re.finditer(pattern, lib):
+            brace = lib.find("{", m.end())
+            roots[name] = roots.get(name, "") + "\n" + lib[brace + 1:match_close(lib, brace) - 1]
     for m in re.finditer(r"register_asynchronous_uri_scheme_protocol\(", lib):
         end = match_close(lib, m.end() - 1)
         handler = re.search(r"\b(\w+_protocol)::handle\b", lib[m.end():end])
@@ -555,42 +820,90 @@ def setup_roots(crate):
 
 def reaches(inert=(), src=None):
     """`root:class` → chain, for every root that reaches a sink in daemon mode on any target."""
-    src = src or SRC
     out, commands = {}, 0
-    crates = [Crate(target, src) for target in TARGETS]
+    crates, seen = [], set()
+    for target in TARGETS:
+        crate = Crate(target, src)
+        fingerprint = hash(tuple(sorted(crate.code.items())))
+        if fingerprint not in seen:  # a reading identical to another adds nothing
+            seen.add(fingerprint)
+            crates.append(crate)
     unknown = [key for key in inert if all(key not in crate.fns for crate in crates)]
     if unknown:
         raise ValueError(f"[stays] names no such function: {', '.join(unknown)}")
+    orphans, reached = {}, set()
     for crate in crates:
-        found, count = reaches_on(crate, inert)
+        found, lost, seen_here, count = reaches_on(crate, inert)
         commands = max(commands, count)
-        for key, chain in found.items():
-            if key not in out or len(chain) < len(out[key]):
-                out[key] = chain
+        reached |= seen_here
+        for key, chain in list(found.items()) + list(lost.items()):
+            bucket = out if key in found else orphans
+            if key not in bucket or len(chain) < len(bucket[key]):
+                bucket[key] = chain
+    # An orphan is one no root reaches in any reading.
+    for key, chain in orphans.items():
+        if key[len("fn:"):].rsplit(":", 1)[0] not in reached:
+            out[key] = chain
     return out, commands
 
 
 def reaches_on(crate, inert):
     reach = Reach(crate, inert)
+    lib = Fn("lib", None, "<root>", 0, "")
     out = {}
-    for key in registered(crate):
+    commands = registered(crate)
+    for key in commands:
         name = key.split("::")[1]
         for cls, chain in reach.of(key).items():
             out[f"{name}:{cls}"] = chain
-    for root, text in setup_roots(crate).items():
+    roots = closure_roots(crate)
+    # The process's own start (`run_with`): what it runs outside the closures above.
+    run = crate.fns.get("lib::run_with")
+    if run:
+        text = run.body
+        # Not the closures (roots of their own), nor the handler list (each command is one).
+        for m in re.finditer(r"\.(?:setup|on_window_event|run|register_asynchronous_uri_scheme_protocol)\(|\bkeeper_with_commands!\s*\(", text):
+            text = blank(text, m.end(), match_close(text, m.end() - 1) - 1)
+        for m in re.finditer(r"\bmacro_rules!\s*\w+\s*\{", text):
+            text = blank(text, m.end(), match_close(text, m.end() - 1) - 1)
+        for callee in crate.calls(run, daemon_path(text)):
+            for cls, chain in reach.of(callee).items():
+                out[f"run:{callee}:{cls}"] = chain
+        roots["run"] = text
+    for root, text in roots.items():
+        if root == "run":
+            continue
         if root == "setup":
             # One root per task setup starts, so each is listed (and fixed) on its own.
-            for callee in crate.calls("lib", daemon_path(text)):
+            for callee in crate.calls(lib, daemon_path(text)):
                 for cls, chain in reach.of(callee).items():
                     out[f"setup:{callee}:{cls}"] = chain
         else:
-            for cls, chain in reach.of_text("lib", daemon_path(text), root).items():
+            for cls, chain in reach.of_text(lib, daemon_path(text), root).items():
                 out[f"{root}:{cls}"] = chain
-    return out, len(registered(crate))
+    # What no root reaches in any mode is a callback this reading did not resolve: a root of
+    # its own when its daemon path reaches a sink.
+    seen, todo = set(), list(commands)
+    for text in roots.values():
+        todo.extend(crate.calls(lib, text))
+    while todo:
+        key = todo.pop()
+        if key in seen:
+            continue
+        seen.add(key)
+        todo.extend(crate.calls(crate.fns[key], crate.fns[key].body))
+    orphans = {}
+    for key, f in sorted(crate.fns.items()):
+        if key in seen or key in inert or is_sink(f) or key in ("lib::run", "lib::run_with"):
+            continue
+        if f.name == "main" or not f.body.strip():
+            continue
+        for cls, chain in reach.of(key).items():
+            orphans[f"fn:{key}:{cls}"] = chain
+    return out, orphans, seen, len(commands)
 
 
 # ------------------------------------------------------------------ main
-
 
 E2E_KEYS = ("notes", "capture", "files", "sessions", "graph", "agents", "jobs", "settings", "log")
 
@@ -617,12 +930,10 @@ def main(argv=None):
 
     try:
         stays, stories, e2e = load()
-    except ValueError as error:
-        print(f"check:pure-client: {error}", file=sys.stderr)
-        return 1
-    inert = [key for key in stays if "::" in key and key.count(":") == 2]
-    stays = {key: why for key, why in stays.items() if key not in inert}
-    try:
+        # A `[stays]` key that is a function is not followed; any other is a reach.
+        probe = Crate(next(iter(TARGETS)), SRC)
+        inert = [key for key in stays if key in probe.fns or re.fullmatch(r"[\w]+(::[\w]+)+", key)]
+        stays = {key: why for key, why in stays.items() if key not in inert}
         found, commands = reaches(inert=inert)
     except ValueError as error:
         print(f"check:pure-client: {error}", file=sys.stderr)

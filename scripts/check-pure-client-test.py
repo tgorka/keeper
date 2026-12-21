@@ -15,6 +15,21 @@ gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 
 LIB = '''
+mod cmds;
+mod more;
+mod hq_ipc;
+mod files_drives;
+mod notes_vault;
+mod sessions_root;
+mod shell_mode;
+mod relay;
+mod account_ipc;
+mod x_protocol;
+mod window;
+mod deep;
+#[cfg(target_os = "android")]
+mod droid;
+
 fn run() {
     macro_rules! keeper_with_commands {
         ($builder:expr) => {
@@ -33,6 +48,21 @@ fn run() {
                 cmds::builds_positive,
                 cmds::nested_if,
                 cmds::nested_else,
+                more::assoc,
+                more::trait_by_mention,
+                more::own_method,
+                more::lazy,
+                more::card_only,
+                more::inner_return,
+                more::closure_return,
+                more::paren_negated,
+                more::negated_group,
+                more::equals_false,
+                more::else_returns,
+                more::nested_in_then,
+                more::release_only,
+                more::external_window,
+                deep::cmd,
             ])
         };
     }
@@ -178,6 +208,129 @@ pub fn open(domain: &str) -> R {
 '''
 
 
+MORE = '''
+use std::sync::LazyLock;
+use tauri::Window;
+
+pub struct Lookup;
+impl Lookup {
+    pub fn new() -> Self { crate::files_drives::held(); Lookup }
+}
+
+pub trait Resolve { fn join(&self); }
+pub struct Writer;
+impl Resolve for Writer {
+    fn join(&self) { crate::notes_vault::vault(); }
+}
+fn resolve(r: &dyn Resolve) { r.join(); }
+
+pub struct Card;
+impl Card {
+    pub fn open(&self) {}
+    fn helper(&self) { crate::sessions_root::zone_of("r"); }
+    pub fn run(&self) { self.helper(); }
+}
+pub fn open() { crate::hq_ipc::service(); }
+
+static JOBS: LazyLock<u8> = LazyLock::new(|| { worker(); 0 });
+fn worker() { crate::files_drives::held(); }
+
+#[tauri::command] pub async fn assoc() { let _ = Lookup::new(); }
+#[tauri::command] pub async fn trait_by_mention() { resolve(&Writer); }
+#[tauri::command] pub async fn own_method() { Card.run(); }
+#[tauri::command] pub async fn lazy() { let _ = *JOBS; }
+#[tauri::command] pub async fn card_only() { Card.open(); }
+
+#[tauri::command]
+pub async fn inner_return() {
+    if in_daemon_mode() {
+        if let Some(x) = y {
+            return x;
+        }
+    }
+    crate::hq_ipc::service();
+}
+
+#[tauri::command]
+pub async fn closure_return() {
+    if crate::hq_ipc::in_daemon_mode() {
+        spawn(async move { return; });
+    }
+    crate::sessions_root::zone_of("r");
+}
+
+#[tauri::command]
+pub async fn paren_negated() {
+    if !(crate::hq_ipc::in_daemon_mode()) {
+        crate::hq_ipc::service();
+    }
+}
+
+#[tauri::command]
+pub async fn negated_group() {
+    if !(crate::hq_ipc::in_daemon_mode() || x) {
+        crate::files_drives::held();
+    }
+}
+
+#[tauri::command]
+pub async fn equals_false() {
+    if crate::hq_ipc::in_daemon_mode() == false {
+        crate::notes_vault::vault();
+    }
+}
+
+#[tauri::command]
+pub async fn else_returns() {
+    if !crate::hq_ipc::in_daemon_mode() {
+        x();
+    } else {
+        return crate::relay::call();
+    }
+    crate::hq_ipc::service();
+}
+
+#[tauri::command]
+pub async fn nested_in_then() {
+    if crate::hq_ipc::in_daemon_mode() {
+        if crate::shell_mode::is_shell() {
+            crate::relay::call();
+        } else {
+            crate::hq_ipc::service();
+        }
+        return;
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn release_helper() { crate::files_drives::held(); }
+#[cfg(debug_assertions)]
+fn release_helper() {}
+
+#[tauri::command] pub async fn release_only() { release_helper(); }
+
+#[tauri::command] pub async fn external_window(w: Window) { w.show(); }
+
+fn orphan() { crate::notes_vault::vault(); }
+'''
+
+WINDOW = '''
+pub struct Window;
+impl Drop for Window {
+    fn drop(&mut self) { crate::hq_ipc::service(); }
+}
+'''
+
+DEEP = '''
+#[tauri::command]
+pub async fn cmd() { crate::files_drives::held(); }
+'''
+
+DROID = '''
+fn only_on_android() { crate::hq_ipc::service(); }
+'''
+
+
 def crate_dir():
     root = pathlib.Path(tempfile.mkdtemp(prefix="pure-client-"))
     for name, text in {
@@ -192,7 +345,12 @@ def crate_dir():
         "account_ipc.rs": "static RUNTIME: R = R;\npub fn tick() { RUNTIME.go(); }\n",
         "x_protocol.rs": "pub fn handle(r: R) { crate::files_drives::held(); }\n",
         "cmds_tests.rs": "fn t() { crate::hq_ipc::service(); }\n",
+        "more.rs": MORE,
+        "window.rs": WINDOW,
+        "sub/deep.rs": DEEP,
+        "droid.rs": DROID,
     }.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text(text)
     return root
 
@@ -218,11 +376,24 @@ def check(src):
         "protocol:x_protocol:drives",
         "builds_positive:drives",  # `builds_here(daemon)` is the embedded branch
         "nested_if:notes",  # an `if` inside a closure decides nothing for the body
+        "assoc:drives",  # `Type::f`
+        "trait_by_mention:notes",  # a type passed as a trait object: its trait methods
+        "own_method:zones",  # `self.helper()` on the function's own type
+        "lazy:drives",  # a `LazyLock` initializer where the static is named
+        "inner_return:hq",  # a `return` inside an inner `if let` does not end the branch
+        "closure_return:zones",  # nor one inside a closure
+        "negated_group:drives",  # `!(daemon || x)`: a shape not read, both sides kept
+        "equals_false:notes",  # `daemon == false`: likewise
+        "release_only:drives",  # the release reading
+        "cmd:drives",  # a module in a subdirectory
+        "fn:more::orphan:notes",  # reached by no root: a root of its own
+        "fn:more::open:hq",  # `Card.open()` is `Card::open`, not the free `open`
+        "fn:window::Window::drop:hq",  # `use tauri::Window` is not the crate's `Window`
     }
     failures = []
     if got != want:
         failures.append(f"reaches: missing {sorted(want - got)}, extra {sorted(got - want)}")
-    if commands != 14:
+    if commands != 29:
         failures.append(f"commands read: {commands}")
     if found.get("imported:notes") != ["cmds::imported", "notes_vault::other"]:
         failures.append(f"chain through a renamed import: {found.get('imported:notes')}")
@@ -249,6 +420,23 @@ def check(src):
         failures.append("a stale line: the gate should fail")
     if run(body.replace('"hq_ipc::end"', '"hq_ipc::gone"')) != 1:
         failures.append("[stays] naming no function: the gate should fail")
+
+    # Fail closed: a cfg predicate the reading does not know, a handler it cannot find.
+    for name, text, what in (
+        ("more.rs", MORE + "\n#[cfg(foo)]\nfn x() {}\n", "unknown cfg predicate"),
+        ("lib.rs", LIB.replace("deep::cmd,", "deep::cmd,\n                cmds::nowhere,"), "cannot find"),
+    ):
+        broken = crate_dir()
+        try:
+            (broken / name).write_text(text)
+            try:
+                gate.reaches(inert=["hq_ipc::end"], src=broken)
+                failures.append(f"{what}: the reading should refuse")
+            except ValueError as error:
+                if what not in str(error):
+                    failures.append(f"{what}: refused for another reason: {error}")
+        finally:
+            shutil.rmtree(broken, ignore_errors=True)
 
     if failures:
         print("check-pure-client-test:\n  " + "\n  ".join(failures), file=sys.stderr)
