@@ -157,7 +157,9 @@ fn code(code: ErrorCode) -> Code {
 
 /// A module's error as a wire caller sees it: keeper's fixed sentence for the
 /// code and the error kind. The module's own text is logged, never sent (m1).
-fn wire_error(operation: &str, error: &OpError) -> WireError {
+/// On the person's own channel (`person`, keeper's window's pair) the kind
+/// and the module's sentence are kept, as the embedded runtime answers them.
+fn wire_error(person: bool, operation: &str, error: &OpError) -> WireError {
     tracing::info!(
         operation,
         code = error.code.as_str(),
@@ -169,6 +171,17 @@ fn wire_error(operation: &str, error: &OpError) -> WireError {
     let mut answer = WireError::fixed(wire_code, &error.reason).retryable(error.retryable);
     if wire_code == Code::InvalidArgument {
         answer = answer.with_field(pointer(&error.reason));
+    }
+    if person {
+        // keeper's own named kinds, and an unknown id, keep keeper's
+        // sentence; any other kind is the module's, worded by it.
+        let named = answer.reason.is_some() || error.reason == "unknown_operation";
+        if !named && !error.detail.is_empty() {
+            answer.message.clone_from(&error.detail);
+        }
+        if !error.reason.is_empty() {
+            answer.reason = Some(error.reason.clone());
+        }
     }
     answer
 }
@@ -832,7 +845,7 @@ impl Reader {
                 reason = %error.reason,
                 "wire call"
             );
-            let error = wire_error(named, &error);
+            let error = wire_error(self.conn.shared.person, named, &error);
             self.answer_now(frame_kind, &call_id, place, error);
             return Next::Read;
         }
@@ -859,6 +872,7 @@ impl Reader {
         let operation = operation.unwrap_or_default();
         let Some(op_kind) = dispatch.kind(rt_door, &operation) else {
             let error = wire_error(
+                self.conn.shared.person,
                 &operation,
                 &OpError::new(ErrorCode::NotFound, "unknown_operation", &operation),
             );
@@ -877,7 +891,7 @@ impl Reader {
                 reason = %error.reason,
                 "wire call"
             );
-            let error = wire_error(&operation, &error);
+            let error = wire_error(self.conn.shared.person, &operation, &error);
             self.answer_now(frame_kind, &call_id, place, error);
             return Next::Read;
         }
@@ -1088,7 +1102,7 @@ impl Reader {
         let task = tokio::spawn(async move {
             let answer = match tokio::time::timeout(deadline, work).await {
                 Ok(Ok(output)) => Ok(output),
-                Ok(Err(error)) => Err(wire_error(&operation, &error)),
+                Ok(Err(error)) => Err(wire_error(conn.shared.person, &operation, &error)),
                 Err(_) => Err(WireError::fixed(Code::DeadlineExceeded, "query")),
             };
             conn.decide(&id, generation, &reply_frame(&id, answer));
@@ -1137,7 +1151,7 @@ impl Reader {
                 }
             }
             let answer = dispatch.call(door, &id, &operation, input).await;
-            let answer = answer.map_err(|error| wire_error(&operation, &error));
+            let answer = answer.map_err(|error| wire_error(conn.shared.person, &operation, &error));
             conn.decide(&id, generation, &reply_frame(&id, answer));
         });
         self.attach(&call_id, generation, Kind::Command, task.abort_handle());
@@ -1176,7 +1190,7 @@ impl Reader {
                         }
                     }
                     Some(Err(error)) => {
-                        let error = wire_error(&operation, &error);
+                        let error = wire_error(conn.shared.person, &operation, &error);
                         conn.decide(&id, generation, &terminal(Kind::Stream, &id, error));
                         return;
                     }

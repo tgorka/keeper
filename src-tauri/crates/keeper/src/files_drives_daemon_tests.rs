@@ -68,6 +68,25 @@ async fn the_window_reads_keeperds_drives_in_daemon_mode() {
         "the window's own opener has no replica to open"
     );
     assert!(held().is_empty(), "nothing before keeperd answers");
+    // keeperd runs the drives' rounds and write-back: the window starts none.
+    assert!(!crate::files_ipc::spawn_round_driver());
+    assert!(!crate::files_ipc::spawn_write_back_driver());
+    // A Core API call for a domain this device does not hold keeps its kind
+    // and sentence across the pair (F1), as embedded mode answers it.
+    let server = keeper_core::registry::get_agents_server_url(dir.path())
+        .expect("reads")
+        .expect("a server");
+    let refused = crate::core_ipc::person_call(
+        "files.drives",
+        json!({"target": {"server": server.as_str(), "domain": "nope"}}),
+    )
+    .await
+    .expect_err("no such domain here");
+    assert_eq!(
+        (refused.code.as_str(), refused.reason.as_str()),
+        ("NOT_FOUND", "not_held")
+    );
+    assert_eq!(refused.message, keeper_files::module::NOT_HELD);
 
     let folder = dir.path().join("tg");
     crate::relay::call(
@@ -235,4 +254,10 @@ async fn the_window_reads_keeperds_drives_in_daemon_mode() {
     .await;
     assert_eq!(blob.status().as_u16(), 404);
     drop(headless.stop().await);
+}
+
+/// Embedded mode drives its own drives (the window holds its `Hq`).
+#[test]
+fn embedded_mode_drives_its_drives() {
+    assert!(crate::files_ipc::drivers_run_here());
 }

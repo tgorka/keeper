@@ -1026,3 +1026,34 @@ fn a_staged_blob_reads_back_and_a_link_is_refused() {
     std::os::unix::fs::symlink(&secret, dir.path().join(BLOB_DIR).join(&link)).expect("link");
     assert!(read_staged_blob(dir.path(), &link).is_err());
 }
+
+/// Story 0.14.1 S1 (F1): a Core API call keeper's window relays for a
+/// domain this device does not hold answers over the pair what the
+/// embedded runtime answers — its code, its kind (`not_held`,
+/// `unknown_domain`) and its sentence — never the generic "no such
+/// operation, domain or entity".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_domain_not_held_keeps_its_kind_over_the_pair() {
+    let (_dir, headless, server, channel) = attached(report()).await;
+    let nope = json!({"target": {"server": server, "domain": "nope"}});
+    for operation in ["files.drives", "graph.status"] {
+        let embedded = headless
+            .local()
+            .call(operation, nope.clone())
+            .await
+            .expect_err("no such domain here");
+        let relayed = channel
+            .call(operation, nope.clone())
+            .await
+            .expect_err("no such domain here");
+        assert_eq!(relayed.code, embedded.code, "{operation}");
+        assert_eq!(relayed.reason, embedded.reason, "{operation}");
+        assert_eq!(relayed.detail, embedded.detail, "{operation}");
+        assert_ne!(
+            relayed.reason, "unknown_operation",
+            "{operation}: {relayed:?}"
+        );
+    }
+    drop(channel);
+    drop(headless.stop().await);
+}
