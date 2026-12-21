@@ -513,3 +513,456 @@ async fn the_agents_window_answers_from_keeperd_over_the_pair() {
     daemon.signal("TERM");
     assert_eq!(daemon.exit(Duration::from_secs(30)), Some(0));
 }
+
+// ---------------------------------------------------------------------------
+// epic-daemon-pure-client S5: the window is a pure client of keeperd.
+// ---------------------------------------------------------------------------
+
+/// The expectations the static gate and this e2e share
+/// (`scripts/check-pure-client.toml`): its `[e2e]` table, tab → the story that
+/// makes that tab answer as embedded mode does.
+fn expected_failures() -> std::collections::BTreeMap<String, String> {
+    let toml = include_str!("../../../../scripts/check-pure-client.toml");
+    let mut table = std::collections::BTreeMap::new();
+    let mut inside = false;
+    for line in toml.lines().map(str::trim) {
+        if line.starts_with('[') {
+            inside = line == "[e2e]";
+            continue;
+        }
+        if !inside || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, value) = line.split_once('=').expect("a `tab = \"story\"` line");
+        table.insert(
+            key.trim().to_owned(),
+            value.trim().trim_matches('"').to_owned(),
+        );
+    }
+    table
+}
+
+/// The page script a debug window evaluates (`KEEPER_TEST_WEBVIEW_SCRIPT`):
+/// `config` as `E2E`, the helpers, then `body`.
+fn page_script(home: &Home, name: &str, body: &str, config: &serde_json::Value) -> PathBuf {
+    let path = home.home.path().join(format!("{name}.js"));
+    std::fs::write(
+        &path,
+        format!(
+            "const E2E = {config};\n{}\n{body}",
+            include_str!("shell_e2e/page.js")
+        ),
+    )
+    .unwrap();
+    path
+}
+
+/// What the page said (`frontend_error_report`, source `e2e.probe`), oldest
+/// first: the report's text, which the log line carries after its source and
+/// before its `stack=` field.
+fn page_said(lines: &[String]) -> Vec<String> {
+    const SOURCE: &str = "source=e2e.probe ";
+    lines
+        .iter()
+        .filter_map(|line| {
+            let rest = &line[line.find(SOURCE)? + SOURCE.len()..];
+            Some(
+                rest.split(" stack=")
+                    .next()
+                    .unwrap_or(rest)
+                    .trim()
+                    .to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// `tab=<name> sha=<digest> json=<excerpt>` lines as tab → (digest, excerpt).
+fn tab_answers(said: &[String]) -> std::collections::BTreeMap<String, (String, String)> {
+    let mut tabs = std::collections::BTreeMap::new();
+    for line in said {
+        let Some(rest) = line.strip_prefix("tab=") else {
+            continue;
+        };
+        let (tab, rest) = rest.split_once(" sha=").unwrap();
+        let (sha, json) = rest.split_once(" json=").unwrap_or((rest, ""));
+        tabs.insert(tab.to_owned(), (sha.to_owned(), json.to_owned()));
+    }
+    tabs
+}
+
+/// What the window logged that says it refused or could not answer: the
+/// daemon-mode refusal sentence, or `unsupported`, outside the page's own
+/// report lines and voice's own availability (voice stays in the window, and
+/// says `Unsupported` where the platform has no engine, in either mode).
+fn refusals(lines: &[String]) -> Vec<String> {
+    lines
+        .iter()
+        .filter(|line| !line.contains("e2e.probe") && !line.contains("keeper_lib::voice_ipc"))
+        .filter(|line| {
+            line.contains("Not available while keeper runs as a background service")
+                || line.to_ascii_lowercase().contains("unsupported")
+        })
+        .cloned()
+        .collect()
+}
+
+/// The window keeperd started (its one child), once it attached.
+fn attached_window(daemon: &Running, attaches: usize) -> u32 {
+    assert!(
+        until(Duration::from_secs(90), || daemon
+            .lines()
+            .iter()
+            .filter(|l| l.contains("a shell attached"))
+            .count()
+            >= attaches),
+        "no shell attached: {:?}",
+        daemon.lines()
+    );
+    let shells = children(daemon.pid());
+    assert_eq!(shells.len(), 1, "{shells:?}");
+    shells[0]
+}
+
+/// The agents server a real-server run pairs with (`KEEPER_SHELL_E2E_HQ_*`;
+/// never electra, never a deployed agents container): its URL, a pairing
+/// code the operator's token starts for the actor, and the domain and drive
+/// whose folder and roles the embedded window sets.
+struct Server {
+    url: String,
+    code: String,
+    domain: String,
+    drive: String,
+}
+
+fn server() -> Option<Server> {
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let url = var("KEEPER_SHELL_E2E_HQ_URL")?;
+    let token = var("KEEPER_SHELL_E2E_HQ_OPERATOR_TOKEN").expect("the operator's token");
+    let actor = var("KEEPER_SHELL_E2E_HQ_ACTOR").expect("the person's actor id");
+    let domain = var("KEEPER_SHELL_E2E_HQ_DOMAIN").expect("the domain");
+    let drive = var("KEEPER_SHELL_E2E_HQ_DRIVE").expect("the domain's drive");
+    // The token never reaches argv: curl reads its header from stdin.
+    let mut curl = Command::new("curl")
+        .args([
+            "-sSf",
+            "-X",
+            "POST",
+            "-H",
+            "@-",
+            "-H",
+            "content-type: application/json",
+        ])
+        .arg("--data")
+        .arg(json!({ "actorId": actor }).to_string())
+        .arg(format!("{url}/pair/start"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("curl");
+    {
+        use std::io::Write as _;
+        let mut stdin = curl.stdin.take().unwrap();
+        writeln!(stdin, "authorization: Bearer {token}").unwrap();
+    }
+    let out = curl.wait_with_output().unwrap();
+    assert!(out.status.success(), "POST /pair/start");
+    let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let code = answer["code"].as_str().expect("a pairing code").to_owned();
+    Some(Server {
+        url,
+        code,
+        domain,
+        drive,
+    })
+}
+
+/// Story S5 (E05-REQ-06, E05-REQ-08, INV-1, INV-4): on one data directory,
+/// keeper's window answers every tab — Notes, capture, Files, Sessions,
+/// Graph/River, Agents, Jobs, Settings — in daemon mode as it does embedded;
+/// in daemon mode it holds no file under `hq/` and no `.jobs` queue, and logs
+/// no refusal. With `KEEPER_SHELL_E2E_HQ_*` the embedded window first pairs
+/// with that server and gives the domain's drive a folder holding a note and
+/// a session zone (the domain's job, graph nodes and agent chat are the
+/// server's, seeded there); without it the run is unpaired, and every tab
+/// must answer the same.
+///
+/// A tab `[e2e]` lists (`scripts/check-pure-client.toml`) is expected to
+/// differ until its story lands; on a paired run a listed tab that answers
+/// the same fails the test, so its story deletes the line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_window_answers_every_tab_as_embedded_mode() {
+    let Some(keeper) = keeper() else { return };
+    let home = Home::new();
+    let secrets = home.home.path().join("secrets.json");
+    std::fs::write(&secrets, "{}").unwrap();
+    let server = server();
+    let mut config = json!({});
+    if let Some(server) = &server {
+        let folder = home.home.path().join("drive");
+        std::fs::create_dir_all(folder.join("notes")).unwrap();
+        std::fs::create_dir_all(folder.join("sessions/2026-12-20-e2e")).unwrap();
+        std::fs::write(
+            folder.join("notes/pure-client.md"),
+            "# The window is a pure client\n\nseeded by shell_e2e.rs\n",
+        )
+        .unwrap();
+        std::fs::write(
+            folder.join("sessions/2026-12-20-e2e/SESSION.md"),
+            "# e2e session\n",
+        )
+        .unwrap();
+        home.settings(&[("agents.server_url", server.url.as_str())]);
+        config = json!({
+            "server": server.url,
+            "pair": server.code,
+            "domain": server.domain,
+            "seed": {
+                "domain": server.domain,
+                "drive": server.drive,
+                "folder": folder.display().to_string(),
+                "roles": {"notes": "notes", "sessions": "sessions"},
+            },
+            "settleMs": 15000,
+        });
+    }
+
+    // Embedded: the reference answers (and, paired, the seeding).
+    let script = page_script(
+        &home,
+        "tabs-embedded",
+        include_str!("shell_e2e/tabs.js"),
+        &config,
+    );
+    let mut command = home.command(&keeper);
+    command
+        .env("KEEPER_TEST_WEBVIEW_SCRIPT", &script)
+        .env("KEEPER_TEST_SECRETS", &secrets);
+    let mut app = Running::spawn(command);
+    assert!(
+        until(Duration::from_secs(240), || page_said(&app.lines())
+            .iter()
+            .any(|l| l == "tabs done")),
+        "the embedded page did not answer: {:?}",
+        app.lines()
+    );
+    let embedded_said = page_said(&app.lines());
+    let embedded = tab_answers(&embedded_said);
+    if server.is_some() {
+        for line in &embedded_said {
+            assert!(!line.contains("refused"), "embedded seeding: {line}");
+        }
+    }
+    app.signal("TERM");
+    let _ = app.exit(Duration::from_secs(30));
+
+    // Daemon mode on the same data directory: the mode is keeper-daemon's
+    // state once the embedded app made it (`wire/state.db`), and the app's
+    // `keeper.db` keeps the same answer.
+    for store in ["keeper.db", "wire/state.db"] {
+        let path = home.data().join(store);
+        if !path.exists() {
+            continue;
+        }
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES ('daemon.mode', 'daemon') \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )
+        .unwrap();
+    }
+    let config = json!({
+        "server": server.as_ref().map(|s| s.url.clone()),
+        "domain": server.as_ref().map(|s| s.domain.clone()),
+    });
+    let script = page_script(
+        &home,
+        "tabs-daemon",
+        include_str!("shell_e2e/tabs.js"),
+        &config,
+    );
+    let mut command = home.command(Path::new(env!("CARGO_BIN_EXE_keeperd")));
+    command
+        .env("KEEPER_TEST_WEBVIEW_SCRIPT", &script)
+        .env("KEEPER_TEST_SECRETS", &secrets)
+        .arg("--data-dir")
+        .arg(home.data());
+    let mut daemon = Running::spawn(command);
+    assert!(
+        until(Duration::from_secs(30), || daemon.said("daemon.ready")),
+        "keeperd is not ready: {:?}",
+        daemon.lines()
+    );
+    let mut launcher = Running::spawn(home.command(&keeper));
+    assert_eq!(launcher.exit(Duration::from_secs(30)), Some(0));
+    let window = attached_window(&daemon, 1);
+    assert!(
+        until(Duration::from_secs(240), || page_said(&daemon.lines())
+            .iter()
+            .any(|l| l == "tabs done")),
+        "the daemon-mode page did not answer: {:?}",
+        daemon.lines()
+    );
+    let daemon_said = page_said(&daemon.lines());
+    let shell = tab_answers(&daemon_said);
+
+    let mut failures = Vec::new();
+    let mut owed = Vec::new();
+
+    // INV-1: no replica of keeperd's, and no graph queue, in the window.
+    let hq = home.data().join("hq").display().to_string();
+    let held = open_files(window);
+    assert!(!held.is_empty(), "the window's descriptors are readable");
+    for target in &held {
+        if target.starts_with(&hq) || target.contains("/.jobs") || target.ends_with(".jobs") {
+            failures.push(format!("the window holds {target}"));
+        }
+    }
+
+    // Every tab, as embedded mode answered it.
+    let expected = expected_failures();
+    for tab in [
+        "notes", "capture", "files", "sessions", "graph", "agents", "jobs", "settings",
+    ] {
+        let (Some(here), Some(there)) = (embedded.get(tab), shell.get(tab)) else {
+            failures.push(format!(
+                "{tab}: no answer (embedded {embedded:?}, daemon {shell:?})"
+            ));
+            continue;
+        };
+        let same = here.0 == there.0;
+        match (same, expected.get(tab)) {
+            (true, Some(story)) if server.is_some() => failures.push(format!(
+                "{tab} answers as embedded mode: delete `{tab} = \"{story}\"` from [e2e]"
+            )),
+            (true, _) => {}
+            (false, Some(story)) => owed.push(format!(
+                "{tab} (until {story}): embedded {} / daemon {}",
+                here.1, there.1
+            )),
+            (false, None) => failures.push(format!(
+                "{tab} differs: embedded {} / daemon {}",
+                here.1, there.1
+            )),
+        }
+    }
+
+    // Nothing refused: the window's log (keeperd's stderr carries it).
+    let refused = refusals(&daemon.lines());
+    match (refused.is_empty(), expected.get("log")) {
+        (true, Some(story)) if server.is_some() => failures.push(format!(
+            "the window logs no refusal: delete `log = \"{story}\"` from [e2e]"
+        )),
+        (false, Some(story)) => owed.push(format!("log (until {story}): {refused:?}")),
+        (false, None) => failures.push(format!("the window logged refusals: {refused:?}")),
+        _ => {}
+    }
+
+    for line in &owed {
+        println!("expected to fail: {line}");
+    }
+    daemon.signal("TERM");
+    assert_eq!(daemon.exit(Duration::from_secs(30)), Some(0));
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The asteria report (follow-ups 2026-12-20): in daemon mode, first-run
+/// "Skip setup" did not leave the wizard. Skip setup lands on the shell in
+/// daemon mode; ticked, "don't open setup when keeper starts" is stored and a
+/// restarted window opens on the shell. Unticked, nothing is stored, and a
+/// new window process opens on the wizard again — as embedded mode's does,
+/// but a daemon-mode window is a new process more often (each time keeperd's
+/// pair closes, and on close with no tray icon on Linux).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skip_setup_lands_on_the_shell_after_a_window_restart() {
+    skip_setup_then_restart(true).await;
+}
+
+/// [`skip_setup_lands_on_the_shell_after_a_window_restart`], the box left
+/// unticked: the restarted window opens on the wizard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skip_setup_unticked_opens_the_wizard_after_a_window_restart() {
+    skip_setup_then_restart(false).await;
+}
+
+async fn skip_setup_then_restart(tick: bool) {
+    let Some(keeper) = keeper() else { return };
+    let home = Home::new();
+    home.settings(&[("daemon.mode", "daemon")]);
+    let script = page_script(
+        &home,
+        "skip",
+        include_str!("shell_e2e/skip.js"),
+        &json!({"skip": true, "tick": tick}),
+    );
+    let mut command = home.command(Path::new(env!("CARGO_BIN_EXE_keeperd")));
+    command
+        .env("KEEPER_TEST_WEBVIEW_SCRIPT", &script)
+        .arg("--data-dir")
+        .arg(home.data());
+    let mut daemon = Running::spawn(command);
+    assert!(
+        until(Duration::from_secs(30), || daemon.said("daemon.ready")),
+        "keeperd is not ready: {:?}",
+        daemon.lines()
+    );
+    let mut launcher = Running::spawn(home.command(&keeper));
+    assert_eq!(launcher.exit(Duration::from_secs(30)), Some(0));
+    let window = attached_window(&daemon, 1);
+    assert!(
+        until(Duration::from_secs(120), || page_said(&daemon.lines())
+            .iter()
+            .any(|l| l.starts_with("skip stored="))),
+        "the page did not skip: {:?}",
+        page_said(&daemon.lines())
+    );
+    let said = page_said(&daemon.lines());
+    println!("first window: {said:#?}");
+    assert!(
+        said.iter().any(|l| l.starts_with("screen=wizard phase=")),
+        "a first run opens on the wizard: {said:?}"
+    );
+    assert!(
+        said.iter()
+            .any(|l| l.starts_with("screen=shell phase=after-2000")),
+        "Skip setup lands on the shell: {said:?}"
+    );
+    assert!(
+        said.iter().any(|l| l == &format!("skip stored={tick}")),
+        "{said:?}"
+    );
+
+    // The window restarts: keeperd starts a new one on the next launch.
+    let before = said.len();
+    Command::new("kill")
+        .arg(window.to_string())
+        .status()
+        .unwrap();
+    assert!(until(Duration::from_secs(30), || children(daemon.pid())
+        .is_empty()
+        || !children(daemon.pid()).contains(&window)));
+    let mut launcher = Running::spawn(home.command(&keeper));
+    assert_eq!(launcher.exit(Duration::from_secs(30)), Some(0));
+    let _ = attached_window(&daemon, 2);
+    assert!(
+        until(Duration::from_secs(120), || page_said(&daemon.lines())
+            .len()
+            > before),
+        "the restarted window's page said nothing: {:?}",
+        daemon.lines()
+    );
+    let again: Vec<String> = page_said(&daemon.lines()).split_off(before);
+    println!("restarted window: {again:#?}");
+    let reopened = if tick {
+        "screen=shell phase=load"
+    } else {
+        "screen=wizard phase=load"
+    };
+    assert!(
+        again.iter().any(|l| l.starts_with(reopened)),
+        "after a restart the window opens with {reopened}: {again:?}"
+    );
+    daemon.signal("TERM");
+    assert_eq!(daemon.exit(Duration::from_secs(30)), Some(0));
+}

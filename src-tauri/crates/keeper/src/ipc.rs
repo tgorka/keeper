@@ -566,7 +566,46 @@ mod os_secrets {
 }
 // One rule with keeperd's (story E05 S1): `keeper-daemon`'s.
 #[cfg(target_os = "linux")]
-use keeper_daemon::linux_secrets as os_secrets;
+mod os_secrets {
+    //! `keeper_daemon::linux_secrets`, and keeperd's debug seam beside it: a
+    //! debug build with `KEEPER_TEST_SECRETS` reads and writes that file as
+    //! keeperd does, so an embedded window in an end-to-end test holds the
+    //! same credential with no desktop keyring (epic-daemon-pure-client S5).
+    //! A release build has no such seam.
+    use keeper_daemon::linux_secrets;
+
+    #[cfg(debug_assertions)]
+    fn test_store() -> Option<std::sync::Arc<dyn keeper_daemon::secrets::Secrets>> {
+        std::env::var_os(keeper_daemon::secrets::TEST_SECRETS_VAR)
+            .map(|_| keeper_daemon::secrets::this_install())
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn test_store() -> Option<std::sync::Arc<dyn keeper_daemon::secrets::Secrets>> {
+        None
+    }
+
+    pub fn get(key: &str) -> Result<Option<String>, String> {
+        match test_store() {
+            Some(store) => store.get(key).map_err(|error| error.to_string()),
+            None => linux_secrets::get(key),
+        }
+    }
+
+    pub fn set(key: &str, value: &str) -> Result<(), String> {
+        match test_store() {
+            Some(store) => store.set(key, value).map_err(|error| error.to_string()),
+            None => linux_secrets::set(key, value),
+        }
+    }
+
+    pub fn delete(key: &str) -> Result<(), String> {
+        match test_store() {
+            Some(store) => store.delete(key).map_err(|error| error.to_string()),
+            None => linux_secrets::delete(key),
+        }
+    }
+}
 
 /// The Tauri app handle used by the desktop `Platform::notify` port to post native
 /// notifications (Story 10.1). Set exactly once in `lib.rs` `setup()` via

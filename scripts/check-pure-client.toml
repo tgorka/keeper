@@ -422,9 +422,16 @@ S4 = [
 
 
 [e2e]
+# F1 (found by S5, no story owns it yet): a Core API call the window relays to keeperd
+# answers a domain it does not hold with the wire's `NOT_FOUND unknown_operation` ("no such
+# operation, domain or entity"), where embedded mode names the reason (`not_held`,
+# `unknown_domain`); `keeper_daemon::attach::op_error` maps a reason-less wire error.
 notes = "S2"
 capture = "S2"
 files = "S1"
 sessions = "S3"
 graph = "S3"
+agents = "F1"
+jobs = "F1"
 settings = "S4"
+log = "S1-S4"

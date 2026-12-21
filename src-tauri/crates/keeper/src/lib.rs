@@ -685,6 +685,31 @@ pub fn run_with(mode: Mode) {
             hq_file_protocol::handle(ctx.app_handle().clone(), &request, responder);
         },
     );
+    // A debug build's seam (epic-daemon-pure-client S5, `shell_e2e.rs`): with
+    // `KEEPER_TEST_WEBVIEW_SCRIPT=<file>`, the main window evaluates that file
+    // each time a page of it finishes loading, so the end-to-end test drives
+    // and reads the real page in either mode. A release build has no such seam
+    // (as `KEEPER_TEST_DUMPABLE`).
+    #[cfg(debug_assertions)]
+    let builder = builder.on_page_load(|webview, payload| {
+        if webview.label() != "main" || payload.event() != tauri::webview::PageLoadEvent::Finished {
+            return;
+        }
+        let Some(path) = std::env::var_os("KEEPER_TEST_WEBVIEW_SCRIPT") else {
+            return;
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(script) => {
+                tracing::warn!(
+                    "a debug build evaluates KEEPER_TEST_WEBVIEW_SCRIPT in the main window"
+                );
+                if let Err(error) = webview.eval(script) {
+                    tracing::warn!(%error, "KEEPER_TEST_WEBVIEW_SCRIPT was not evaluated");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "KEEPER_TEST_WEBVIEW_SCRIPT could not be read"),
+        }
+    });
     let builder = builder
         .setup(|app| {
             telemetry_ipc::init(app);
