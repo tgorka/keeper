@@ -17,6 +17,9 @@
 import { Loader2, Maximize2, ZoomIn, ZoomOut } from "lucide-react";
 import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from "pdfjs-dist";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { logFailure } from "@/lib/failure";
+
+const logPdfFailure = logFailure("viewers.pdf");
 
 export const PDF_CANVAS_VIEWER_TESTID = "pdf-canvas-viewer";
 
@@ -121,8 +124,10 @@ function PdfPageCanvas({
 
         task = page.render({ canvas, canvasContext: context, viewport: renderViewport });
         await task.promise;
-      } catch {
-        // Cancellation or partial render on resize/scroll-out is expected.
+      } catch (err: unknown) {
+        if (!cancelled && !(err instanceof Error && err.name === "RenderingCancelledException")) {
+          logPdfFailure(err);
+        }
       }
     })();
 

@@ -48,6 +48,7 @@ import {
   type ReadOnlyGetVm,
 } from "@/lib/ipc/client";
 import { readOnlyFileUrl } from "@/lib/viewers/file-asset-url";
+import { loadPdfCanvasViewer, type PdfCanvasViewerComponent } from "@/lib/viewers/pdf-canvas";
 import { extensionOf, resolveViewer } from "@/lib/viewers/registry";
 import type { ViewerComponent, ViewerEntry, ViewerFile } from "@/lib/viewers/types";
 import { UnknownViewer } from "@/lib/viewers/unknown-viewer";
@@ -269,16 +270,13 @@ function sentenceOf(error: unknown): string {
   return UNREADABLE_SENTENCE;
 }
 
-type PdfCanvasViewerComponent =
-  typeof import("@/components/viewers/pdf-canvas-viewer").PdfCanvasViewer;
-
 let cachedPdfCanvasViewer: PdfCanvasViewerComponent | null = null;
+const logLeafFailure = logFailure("journey.leafViewer");
 
-async function loadPdfCanvasViewer(): Promise<PdfCanvasViewerComponent> {
+async function ensurePdfCanvasViewer(): Promise<PdfCanvasViewerComponent> {
   if (cachedPdfCanvasViewer !== null) return cachedPdfCanvasViewer;
-  const mod = await import("@/components/viewers/pdf-canvas-viewer");
-  cachedPdfCanvasViewer = mod.PdfCanvasViewer;
-  return mod.PdfCanvasViewer;
+  cachedPdfCanvasViewer = await loadPdfCanvasViewer();
+  return cachedPdfCanvasViewer;
 }
 
 /**
@@ -348,7 +346,7 @@ async function read(
     try {
       const buffer = await filesReadonlyBytes(domain.domain, entryId);
       if (buffer instanceof ArrayBuffer && buffer.byteLength > 0) {
-        await loadPdfCanvasViewer();
+        await ensurePdfCanvasViewer();
         return { kind: "pdf", file, entry, bytes: new Uint8Array(buffer) };
       }
     } catch (error: unknown) {
@@ -651,14 +649,14 @@ export function LeafViewer({
         id: "copy-name",
         label: "Copy file name",
         icon: <Copy className="size-3.5" />,
-        onSelect: () => void navigator.clipboard?.writeText(name).catch(() => {}),
+        onSelect: () => void navigator.clipboard?.writeText(name).catch(logLeafFailure),
       },
       {
         kind: "item",
         id: "copy-link",
         label: "Copy keeper link",
         icon: <Copy className="size-3.5" />,
-        onSelect: () => void navigator.clipboard?.writeText(node.link).catch(() => {}),
+        onSelect: () => void navigator.clipboard?.writeText(node.link).catch(logLeafFailure),
       },
     );
     setMenu({ x, y, label: `${name} actions`, entries });

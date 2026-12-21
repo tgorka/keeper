@@ -57,6 +57,7 @@ import type {
   GraphRiverOutput,
   GraphRiverStoneVm,
 } from "@/lib/core/gen/operations";
+import { logFailure } from "@/lib/failure";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 import { openedLinkStore } from "@/lib/links/open-link";
 import { primaryViewStore } from "@/lib/stores/primary-view";
@@ -1056,8 +1057,9 @@ export default function RiverView({
   const ownBank = frame === null ? undefined : bankOf(frame, frame.focus);
 
   // 0.14.2 E04-REQ-08: right-click context menus on every surface of River Journey.
+  const logRiverFailure = useMemo(() => logFailure("journey.river"), []);
   const copyText = (value: string) => {
-    void navigator.clipboard?.writeText(value).catch(() => {});
+    void navigator.clipboard?.writeText(value).catch(logRiverFailure);
   };
 
   const openStoneContextMenu = (
@@ -1624,7 +1626,7 @@ export default function RiverView({
                       : journeyFocusOf(resolved);
                   if (target !== null) goTo(target);
                 })
-                .catch(() => {});
+                .catch(logRiverFailure);
             }}
           />
         </Suspense>
