@@ -63,6 +63,10 @@ async fn the_window_reads_keeperds_drives_in_daemon_mode() {
     // INV-1: the window holds no agents server, so it can open no replica:
     // every answer below is keeperd's.
     assert!(crate::hq_ipc::service().is_none());
+    assert!(
+        super::open("tgdrive").is_err(),
+        "the window's own opener has no replica to open"
+    );
     assert!(held().is_empty(), "nothing before keeperd answers");
 
     let folder = dir.path().join("tg");
@@ -174,7 +178,7 @@ async fn the_window_reads_keeperds_drives_in_daemon_mode() {
     assert_eq!(asked.5, Ok(false));
     assert_eq!(
         asked.6,
-        vec![DriveEntryStatus::Virtual, DriveEntryStatus::Waiting]
+        Ok(vec![DriveEntryStatus::Virtual, DriveEntryStatus::Waiting])
     );
 
     // The list follows keeperd: a roles change reaches `held()` through the
@@ -201,10 +205,22 @@ async fn the_window_reads_keeperds_drives_in_daemon_mode() {
     assert!(rescans.load(std::sync::atomic::Ordering::SeqCst) >= 1);
 
     // A read-only root's body keeperd does not hold: refused, gone for good.
-    let cached =
-        blocking(|| crate::files_readonly_ipc::keeperds_cached_file("tgdrive", "no-such-entry"))
-            .await;
-    assert!(cached.is_err(), "{cached:?}");
+    let (gone, uncached) = blocking(|| {
+        (
+            crate::files_readonly_ipc::keeperds_cached_file("tgdrive", "no-such-entry"),
+            crate::files_readonly_ipc::keeperds_cached_file("tgdrive", "file1"),
+        )
+    })
+    .await;
+    use crate::files_readonly_ipc::{refusal_of, TextRefusal};
+    assert_eq!(
+        refusal_of(&gone.expect_err("no such entry")),
+        TextRefusal::Gone
+    );
+    assert_eq!(
+        refusal_of(&uncached.expect_err("not cached here")),
+        TextRefusal::Unreadable
+    );
     // An attachment no row names: one 404.
     let blob = blocking(|| {
         crate::hq_blob_protocol::staged_response(

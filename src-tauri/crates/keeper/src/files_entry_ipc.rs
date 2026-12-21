@@ -149,10 +149,13 @@ fn files_listing_vm(
                 .iter()
                 .map(|entry| (entry.relative_path.clone(), entry.is_dir))
                 .collect();
-            let statuses = match files {
-                Some(files) => files.entry_statuses(&held.drive, &asked),
-                None => Vec::new(),
-            };
+            let (statuses, marks_failure) =
+                match files.map(|f| f.entry_statuses(&held.drive, &asked)) {
+                    Some(Ok(statuses)) => (statuses, None),
+                    Some(Err(error)) => (Vec::new(), Some(error)),
+                    None => (Vec::new(), None),
+                };
+            let files_failure = files_failure.or(marks_failure.as_deref());
             let entries = dir
                 .entries
                 .into_iter()

@@ -1222,7 +1222,7 @@ async fn drive_reads(
                 let opened = hq
                     .open_blob(&database, &blob_id)
                     .map_err(|error| hq_refusal(&error))?;
-                let name = super::drives::staged_name(&format!("blob:{database}/{blob_id}"));
+                let name = super::drives::staged_name(&ulid::Ulid::new().to_string());
                 super::drives::stage_blob(&data_dir, &name, &opened.bytes)
                     .map_err(|error| refusal("stage", error.to_string(), false))?;
                 Ok(keeper_daemon_api::window::VouchedFileVm {
@@ -1240,7 +1240,7 @@ async fn drive_reads(
                 let bytes = hq
                     .attachment_thumbnail(&uri)
                     .map_err(|error| hq_refusal(&error))?;
-                let name = super::drives::staged_name(&format!("thumbnail:{uri}"));
+                let name = super::drives::staged_name(&ulid::Ulid::new().to_string());
                 super::drives::stage_blob(&data_dir, &name, &bytes)
                     .map_err(|error| refusal("stage", error.to_string(), false))?;
                 Ok(keeper_daemon_api::window::VouchedFileVm {

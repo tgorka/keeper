@@ -565,8 +565,13 @@ pub(crate) trait DriveReplica {
     fn in_drive(&self, drive: &str, path: &str) -> Result<bool, String>;
     /// `paths` of `drive` fetched first when they are not here.
     fn fetch(&self, drive: &str, paths: &[String]) -> Result<(), String>;
-    /// Each of `entries` (drive-relative path, is a folder)'s mark.
-    fn entry_statuses(&self, drive: &str, entries: &[(String, bool)]) -> Vec<DriveEntryStatus>;
+    /// Each of `entries` (drive-relative path, is a folder)'s mark, or why
+    /// the drive could not mark them.
+    fn entry_statuses(
+        &self,
+        drive: &str,
+        entries: &[(String, bool)],
+    ) -> Result<Vec<DriveEntryStatus>, String>;
 }
 
 impl DriveReplica for Files {
@@ -578,11 +583,15 @@ impl DriveReplica for Files {
             .map(drop)
             .map_err(|error| error.to_string())
     }
-    fn entry_statuses(&self, drive: &str, entries: &[(String, bool)]) -> Vec<DriveEntryStatus> {
-        entries
+    fn entry_statuses(
+        &self,
+        drive: &str,
+        entries: &[(String, bool)],
+    ) -> Result<Vec<DriveEntryStatus>, String> {
+        Ok(entries
             .iter()
             .map(|(path, is_dir)| self.entry_status(drive, path, *is_dir))
-            .collect()
+            .collect())
     }
 }
 
@@ -593,7 +602,11 @@ impl<T: DriveReplica + ?Sized> DriveReplica for Box<T> {
     fn fetch(&self, drive: &str, paths: &[String]) -> Result<(), String> {
         (**self).fetch(drive, paths)
     }
-    fn entry_statuses(&self, drive: &str, entries: &[(String, bool)]) -> Vec<DriveEntryStatus> {
+    fn entry_statuses(
+        &self,
+        drive: &str,
+        entries: &[(String, bool)],
+    ) -> Result<Vec<DriveEntryStatus>, String> {
         (**self).entry_statuses(drive, entries)
     }
 }
@@ -615,7 +628,11 @@ impl<T: DriveReplica + ?Sized> DriveReplica for &T {
     fn fetch(&self, drive: &str, paths: &[String]) -> Result<(), String> {
         (**self).fetch(drive, paths)
     }
-    fn entry_statuses(&self, drive: &str, entries: &[(String, bool)]) -> Vec<DriveEntryStatus> {
+    fn entry_statuses(
+        &self,
+        drive: &str,
+        entries: &[(String, bool)],
+    ) -> Result<Vec<DriveEntryStatus>, String> {
         (**self).entry_statuses(drive, entries)
     }
 }

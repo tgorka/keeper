@@ -194,6 +194,7 @@ impl WindowHost {
         file_set: Vec<&'static str>,
     ) -> Self {
         let data_dir = store.data_dir().to_path_buf();
+        drives::clear_staged(&data_dir);
         Self {
             hq,
             store,

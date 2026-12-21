@@ -45,21 +45,28 @@ impl DriveReplica for Keeperd {
         .map_err(|error| error.message)
     }
     fn fetch(&self, drive: &str, paths: &[String]) -> Result<(), String> {
-        crate::relay::call_blocking(
-            "files_fetch",
-            serde_json::json!({"domain": self.domain, "drive": drive, "paths": paths}),
-        )
-        .map(drop)
-        .map_err(|error| error.message)
+        // keeperd takes at most `BATCH_MAX` paths a call.
+        for some in paths.chunks(keeper_daemon::window::drives::BATCH_MAX) {
+            crate::relay::call_blocking(
+                "files_fetch",
+                serde_json::json!({"domain": self.domain, "drive": drive, "paths": some}),
+            )
+            .map_err(|error| error.message)?;
+        }
+        Ok(())
     }
-    fn entry_statuses(&self, drive: &str, entries: &[(String, bool)]) -> Vec<DriveEntryStatus> {
+    fn entry_statuses(
+        &self,
+        drive: &str,
+        entries: &[(String, bool)],
+    ) -> Result<Vec<DriveEntryStatus>, String> {
         crate::relay::call_blocking_as(
             "files_entry_marks",
             serde_json::json!({"domain": self.domain, "drive": drive, "entries": entries}),
         )
-        .unwrap_or_else(|error| {
+        .map_err(|error| {
             tracing::warn!(domain = %self.domain, %drive, message = %error.message, "files: keeperd did not mark the entries");
-            vec![DriveEntryStatus::Unknown; entries.len()]
+            error.message
         })
     }
 }

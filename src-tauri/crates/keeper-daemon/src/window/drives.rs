@@ -117,7 +117,9 @@ pub fn inline_names(
     })
 }
 
-/// The name a staged blob has: the hex SHA-256 of what names it.
+/// The name a staged blob has: the hex SHA-256 of what names it (keeperd
+/// names each request's copy by a fresh ULID, so two requests never share
+/// one, and the window removes its copy once read).
 #[must_use]
 pub fn staged_name(named: &str) -> String {
     use sha2::Digest as _;
@@ -175,10 +177,24 @@ pub(crate) fn stage_blob(
     })
 }
 
+/// Remove every blob staged for the window (at keeperd's start: a window
+/// that ended between keeperd's answer and its read left one behind).
+pub(crate) fn clear_staged(data_dir: &std::path::Path) {
+    let dir = data_dir.join(BLOB_DIR);
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(target: "keeper::daemon", %error, "files: staged attachments were not removed");
+        }
+    }
+}
+
 /// The bytes of the blob keeperd staged as `name` under `data_dir`, read
 /// as keeper's window reads them: the folder and the file opened
 /// `O_NOFOLLOW` (the file from the folder's descriptor), a regular file,
-/// no more than `ATTACHMENT_MAX_BYTES`.
+/// no more than `ATTACHMENT_MAX_BYTES`; the staged copy is removed once
+/// opened, whatever the read answers.
 pub fn read_staged_blob(data_dir: &std::path::Path, name: &str) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
 
@@ -200,6 +216,9 @@ pub fn read_staged_blob(data_dir: &std::path::Path, name: &str) -> std::io::Resu
     let mut opened = std::fs::File::from(opened);
     if !opened.metadata()?.file_type().is_file() {
         return Err(std::io::Error::other("not a regular file"));
+    }
+    if let Err(error) = rustix::fs::unlinkat(&folder, name, rustix::fs::AtFlags::empty()) {
+        tracing::debug!(target: "keeper::daemon", %error, "files: a staged attachment was not removed");
     }
     let bound = keeper_core::hq::attachments::ATTACHMENT_MAX_BYTES;
     let mut bytes = Vec::new();

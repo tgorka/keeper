@@ -958,11 +958,25 @@ async fn the_relayed_reads_answer_as_the_replica_does() {
         json!({"domain": "tgdrive", "entry_id": "no-such-entry"}),
     )
     .await
-    .expect_err("nothing cached");
-    assert!(
-        gone["reason"] == "not_found" || gone["reason"] == "unreadable",
-        "{gone}"
-    );
+    .expect_err("no such entry");
+    assert_eq!(gone["reason"], "not_found", "{gone}");
+    let uncached = call(
+        &channel,
+        "files_cached_file",
+        json!({"domain": "tgdrive", "entry_id": "file1"}),
+    )
+    .await
+    .expect_err("its body is not cached here");
+    assert_eq!(uncached["reason"], "unreadable", "{uncached}");
+    let elsewhere = call(
+        &channel,
+        "files_in_drive",
+        json!({"domain": "nope", "drive": "tg", "path": "a.md"}),
+    )
+    .await
+    .expect_err("no such domain here");
+    assert_eq!(elsewhere["detail"], "This device holds no copy of nope.");
+    assert_eq!(elsewhere["retryable"], true);
     let blob = call(
         &channel,
         "hq_blob",
@@ -985,12 +999,26 @@ fn a_staged_blob_reads_back_and_a_link_is_refused() {
     let dir = tempfile::tempdir().expect("dir");
     let name = staged_name("blob:tgdrive/b1");
     stage_blob(dir.path(), &name, b"bytes").expect("staged");
-    assert_eq!(read_staged_blob(dir.path(), &name).expect("read"), b"bytes");
     let mode = std::fs::metadata(dir.path().join(BLOB_DIR).join(&name))
         .expect("staged")
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(read_staged_blob(dir.path(), &name).expect("read"), b"bytes");
+    assert!(
+        !dir.path().join(BLOB_DIR).join(&name).exists(),
+        "the window's read removes the staged copy"
+    );
+    let over = usize::try_from(keeper_core::hq::attachments::ATTACHMENT_MAX_BYTES + 1).unwrap();
+    let big = staged_name("big");
+    assert!(stage_blob(dir.path(), &big, &vec![0u8; over]).is_err());
+    assert_eq!(
+        std::fs::read_dir(dir.path().join(BLOB_DIR))
+            .unwrap()
+            .count(),
+        0,
+        "nothing staged over the bound"
+    );
     assert!(read_staged_blob(dir.path(), "../keeper.db").is_err());
     let secret = dir.path().join("secret");
     std::fs::write(&secret, b"no").expect("written");

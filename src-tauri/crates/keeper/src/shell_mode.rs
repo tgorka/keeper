@@ -458,8 +458,17 @@ async fn attach_now(app: &AppHandle, data_dir: &Path) -> Result<Arc<ShellChannel
     // keeperd's held drives (0.14.1 S1): every path reader of the window
     // (`files_drives::held`) reads them, kept current while attached; a
     // change rescans the notes vaults and session zones.
-    if let Err(error) = crate::files_drives::daemon::refresh_held().await {
-        tracing::warn!(target: "keeper::shell", message = %error.message, "keeper's background service did not list its drives");
+    // `notes_vault::start` and `sessions_root::start` ran before this list
+    // arrived: they scan again once it is here.
+    match crate::files_drives::daemon::refresh_held().await {
+        Ok(true) => {
+            crate::notes_vault::refresh(app);
+            crate::sessions_root::refresh(app);
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(target: "keeper::shell", message = %error.message, "keeper's background service did not list its drives");
+        }
     }
     let rescan = app.clone();
     crate::files_drives::daemon::follow_held(move || {
