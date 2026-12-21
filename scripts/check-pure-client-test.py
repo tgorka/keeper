@@ -8,6 +8,7 @@ import sys
 import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
+sys.dont_write_bytecode = True  # no scripts/__pycache__ from loading the gate
 spec = importlib.util.spec_from_file_location("gate", HERE / "check-pure-client.py")
 gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
