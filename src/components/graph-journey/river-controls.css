@@ -11,10 +11,6 @@
   --journey-panel-left: 0px;
 }
 
-.journey-view[data-layout="journey"] .journey-map {
-  grid-column: 2;
-}
-
 .journey-view[data-layout="journey"] :is(.journey-header, .journey-bottom) {
   flex: none;
   background: linear-gradient(var(--journey-bar), var(--journey-bar)), var(--river-pill);

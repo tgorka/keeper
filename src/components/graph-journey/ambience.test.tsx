@@ -42,9 +42,14 @@ const all = (selector: string) => [...document.querySelectorAll<HTMLElement>(sel
 const at = (x: number, y: number) => ({ clientX: (1024 * x) / 100, clientY: (768 * y) / 100 });
 const lightButton = () => screen.getByTestId("journey-light");
 const motionButton = () => screen.getByTestId("journey-motion");
-const calico = () => {
-  const el = document.querySelector<HTMLElement>(".journey-calico");
-  if (el === null) throw new Error("no calico");
+const spike = () => {
+  const el = document.querySelector<HTMLElement>(".journey-spike");
+  if (el === null) throw new Error("no spike");
+  return el;
+};
+const spikeLayer = () => {
+  const el = document.querySelector<HTMLElement>(".journey-spike-layer");
+  if (el === null) throw new Error("no spike layer");
   return el;
 };
 
@@ -345,72 +350,50 @@ describe("ambient water (E02-REQ-39)", () => {
     });
   });
 
-  it("draws no leaves and no calico in Chart", async () => {
+  it("draws no leaves and no Spike in Chart", async () => {
     await opened();
     fireEvent.click(screen.getByRole("button", { name: "River chart" }));
     await waitFor(() => expect(document.querySelector('[data-place="chart"]')).toBeInTheDocument());
     expect(all(".journey-leaf")).toHaveLength(0);
-    expect(all(".journey-calico")).toHaveLength(0);
+    expect(all(".journey-spike")).toHaveLength(0);
     expect(all(".journey-water")).toHaveLength(0);
   });
 });
 
-describe("the calico (E02-REQ-40)", () => {
-  it("cycles back → look → loaf → back on click, hidden from assistive technology", async () => {
+describe("Spike easter egg (0.14.4)", () => {
+  it("renders Spike hidden from assistive technology and lets the user pet him without rippling water", async () => {
     await opened();
-    const cat = calico();
-    expect(cat).toHaveAttribute("aria-hidden", "true");
+    const layer = spikeLayer();
+    const cat = spike();
+    expect(layer).toHaveAttribute("aria-hidden", "true");
     expect(cat.hasAttribute("tabindex")).toBe(false);
     expect(cat.tabIndex).toBe(-1);
-    expect(cat.querySelectorAll("button, a, [tabindex]")).toHaveLength(0);
-    expect(cat).toHaveAttribute("data-pose", "1");
-    const poses: (string | null)[] = [];
-    for (let i = 0; i < 3; i += 1) {
-      fireEvent.click(cat);
-      poses.push(calico().getAttribute("data-pose"));
-    }
-    expect(poses).toEqual(["2", "3", "1"]);
-    // A click on the cat is never a tap on the water behind it.
+    expect(layer.querySelectorAll("button, a, [tabindex]")).toHaveLength(0);
+    fireEvent.pointerDown(cat, { button: 0, pointerId: 1 });
+    fireEvent.pointerUp(cat, { button: 0, pointerId: 1 });
+    // Petting Spike never starts a tap ripple on the water behind him.
     expect(all(".journey-tap-ripple")).toHaveLength(0);
   });
 
-  it("shows every pose under a mouse resting on it: look, loaf, back, look", async () => {
+  it("keeps Spike visible on dry land even when the bottom inspector expands", async () => {
     await opened();
-    fireEvent.pointerMove(calico(), { pointerType: "mouse" });
-    await waitFor(() => expect(calico()).toHaveAttribute("data-pose", "2"));
-    const poses: (string | null)[] = [calico().getAttribute("data-pose")];
-    for (let i = 0; i < 3; i += 1) {
-      fireEvent.click(calico());
-      // The mouse stays on the cat: a move that is no fresh enter turns no head.
-      fireEvent.pointerMove(calico(), { pointerType: "mouse" });
-      await nextFrame();
-      poses.push(calico().getAttribute("data-pose"));
-    }
-    expect(poses).toEqual(["2", "3", "1", "2"]);
-  });
-
-  it("stands beside the parent only while the stones cover the art, never with a panel open", async () => {
-    await opened();
-    expect(all(".journey-calico")).toHaveLength(1);
+    expect(all(".journey-spike")).toHaveLength(1);
     key(button(RIVER_IDS.root), "i");
     await waitFor(() =>
-      expect(screen.getByRole("complementary", { name: "Inspector" })).toBeInTheDocument(),
+      expect(screen.getByRole("complementary", { name: "Inspector" })).toHaveAttribute(
+        "data-expanded",
+        "true",
+      ),
     );
-    expect(document.querySelector('.journey-stage[data-fit="contain"]')).not.toBeNull();
-    expect(all(".journey-calico")).toHaveLength(0);
+    expect(all(".journey-spike")).toHaveLength(1);
     key(button(RIVER_IDS.root), "i");
-    await waitFor(() => expect(all(".journey-calico")).toHaveLength(1));
-  });
-
-  it("turns its head under a mouse, not under a touch", async () => {
-    await opened();
-    fireEvent.pointerMove(calico(), { pointerType: "touch" });
-    await nextFrame();
-    expect(calico()).toHaveAttribute("data-pose", "1");
-    fireEvent.pointerMove(calico(), { pointerType: "mouse" });
-    await waitFor(() => expect(calico()).toHaveAttribute("data-pose", "2"));
-    fireEvent.pointerLeave(screen.getByRole("navigation", { name: /^River map/ }));
-    await waitFor(() => expect(calico()).toHaveAttribute("data-pose", "1"));
+    await waitFor(() =>
+      expect(screen.getByRole("complementary", { name: "Inspector" })).toHaveAttribute(
+        "data-expanded",
+        "false",
+      ),
+    );
+    expect(all(".journey-spike")).toHaveLength(1);
   });
 });
 
@@ -513,9 +496,9 @@ describe("the Motion toggle (E02-REQ-43)", () => {
 });
 
 describe("layering (INV-5)", () => {
-  it("keeps every ambient element and the calico inside the map, none in a panel", async () => {
+  it("keeps every ambient element and Spike inside the map, none in a panel", async () => {
     await opened();
-    expect(calico().closest(".journey-map")).not.toBeNull();
+    expect(spike().closest(".journey-map")).not.toBeNull();
     key(button(RIVER_IDS.root), "i");
     await waitFor(() =>
       expect(screen.getByRole("complementary", { name: "Inspector" })).toBeInTheDocument(),

@@ -94,15 +94,17 @@ function checkCutoutPng(row: ManifestRow, bytes: Uint8Array, problems: string[])
       `${asset(row.file)}: ${halos.length} halo pixel${halos.length === 1 ? "" : "s"} past the bound, first at ${first.x},${first.y} (rgba ${first.rgba.join(",")})`,
     );
   }
-  const bounds = alphaBounds(png);
-  if (
-    bounds === null ||
-    bounds.x0 !== 0 ||
-    bounds.y0 !== 0 ||
-    bounds.x1 !== png.width - 1 ||
-    bounds.y1 !== png.height - 1
-  ) {
-    problems.push(`${asset(row.file)}: not trimmed to its alpha bounds`);
+  if (row.kind !== "sprite") {
+    const bounds = alphaBounds(png);
+    if (
+      bounds === null ||
+      bounds.x0 !== 0 ||
+      bounds.y0 !== 0 ||
+      bounds.x1 !== png.width - 1 ||
+      bounds.y1 !== png.height - 1
+    ) {
+      problems.push(`${asset(row.file)}: not trimmed to its alpha bounds`);
+    }
   }
 }
 

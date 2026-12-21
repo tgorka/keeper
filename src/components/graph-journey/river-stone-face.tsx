@@ -12,11 +12,14 @@
  *   highlighting, inline filter chips, scope pill, sort selector, count and one-click Clear.
  */
 import {
+  ArrowRight,
   ArrowUpRight,
   ChevronDown,
   ChevronUp,
   Database,
+  FilePlus,
   FolderOpen,
+  FolderPlus,
   MapPin,
   Search,
   Star,
@@ -234,6 +237,8 @@ export interface RiverStoneFaceProps {
   onInspectStone(stone: GraphRiverStoneVm): void;
   onOpenRow(node: GraphRiverNodeVm, path?: readonly GraphRiverNodeVm[]): void;
   onPickHit(hit: FinderHit): void;
+  onNewFile?(stone: GraphRiverStoneVm): void;
+  onNewFolder?(stone: GraphRiverStoneVm): void;
   onStoneContextMenu?(event: MouseEvent<HTMLElement>, stone: GraphRiverStoneVm): void;
   onRowContextMenu?(event: MouseEvent<HTMLElement>, hit: FinderHit): void;
 }
@@ -256,12 +261,22 @@ export function RiverStoneFace({
   onInspectStone,
   onOpenRow,
   onPickHit,
+  onNewFile,
+  onNewFolder,
   onStoneContextMenu,
   onRowContextMenu,
 }: RiverStoneFaceProps) {
   const { results, searching: filtering } = finder;
   const showFilterBar = filterOpen || filtering;
-  const total = filtering || results.status === "ready" ? results.count : stone.entries;
+  const stoneTotal = stone.entries + stone.collections;
+  const total = filtering || results.status === "ready" ? results.count : stoneTotal;
+  const countLabel = filtering
+    ? `${total} ${total === 1 ? "match" : "matches"}`
+    : stone.collections > 0 && stone.entries > 0
+      ? `${total} ${total === 1 ? "item" : "items"}`
+      : stone.collections > 0 && stone.entries === 0
+        ? `${total} ${total === 1 ? "collection" : "collections"}`
+        : `${total} ${total === 1 ? "file" : "files"}`;
   const savedTop = useRef(0);
   const sources = artSources(cutout);
   const clear = () => onToggleFilter(false);
@@ -327,62 +342,82 @@ export function RiverStoneFace({
 
       <div className="journey-face" data-stone-no-activate>
         <div className="journey-face-summary">
+          <div className="journey-face-topbar">
+            <p className="journey-face-kicker">
+              <MapPin className="size-3" aria-hidden />
+              <span>{root ? "Drive root" : "Current"}</span>
+              <span aria-hidden>·</span>
+              <span className="journey-face-total">{countLabel}</span>
+            </p>
+            <div className="journey-face-controls">
+              <label className="journey-face-sort">
+                <span className="sr-only">Sort</span>
+                <span>
+                  {(filtering ? SEARCH_SORT_OPTIONS : SORT_OPTIONS).find(
+                    (o) => o.id === finder.sort,
+                  )?.label ?? "Order"}
+                </span>
+                <ChevronDown className="size-3.5" aria-hidden />
+                <select
+                  aria-label="Sort files"
+                  value={finder.sort}
+                  onChange={(event) => {
+                    if (!filtering) savedTop.current = 0;
+                    finder.setSort(event.target.value);
+                  }}
+                >
+                  {(filtering ? SEARCH_SORT_OPTIONS : SORT_OPTIONS).map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {onNewFile !== undefined && (
+                <button
+                  type="button"
+                  className="journey-face-minor"
+                  aria-label={`New file in ${stone.node.title}`}
+                  title="New file (.md)"
+                  onClick={() => onNewFile(stone)}
+                >
+                  <FilePlus className="size-4" aria-hidden />
+                </button>
+              )}
+              {onNewFolder !== undefined && (
+                <button
+                  type="button"
+                  className="journey-face-minor"
+                  aria-label={`New folder in ${stone.node.title}`}
+                  title="New folder (stone)"
+                  onClick={() => onNewFolder(stone)}
+                >
+                  <FolderPlus className="size-4" aria-hidden />
+                </button>
+              )}
+              <button
+                type="button"
+                className="journey-face-minor"
+                data-filter-toggle=""
+                aria-expanded={showFilterBar}
+                aria-label={showFilterBar ? "Close filters" : `Filter in ${stone.node.title}`}
+                onClick={() => (showFilterBar ? clear() : onToggleFilter(true))}
+              >
+                <Search className="size-4" aria-hidden />
+              </button>
+            </div>
+          </div>
           <div className="journey-face-location">
             {root ? (
               <Database className="journey-face-type-icon" aria-hidden />
             ) : (
               <FolderOpen className="journey-face-type-icon" aria-hidden />
             )}
-            <div className="min-w-0">
-              <p className="journey-face-kicker">
-                <MapPin className="size-3" aria-hidden />
-                {root ? "Drive root" : "Current"}
-              </p>
-              <h3 className="journey-face-title-row">
-                <span className="journey-face-title-button truncate" title={stone.node.title}>
-                  {stone.node.title}
-                </span>
-                <span className="journey-face-total">
-                  {filtering
-                    ? `${total} ${total === 1 ? "match" : "matches"}`
-                    : `${total} ${total === 1 ? "file" : "files"}`}
-                </span>
-              </h3>
-            </div>
-          </div>
-
-          <div className="journey-face-controls">
-            <label className="journey-face-sort">
-              <span className="sr-only">Sort</span>
-              <span>
-                {(filtering ? SEARCH_SORT_OPTIONS : SORT_OPTIONS).find((o) => o.id === finder.sort)
-                  ?.label ?? "Order"}
+            <h3 className="journey-face-title-row">
+              <span className="journey-face-title-button truncate" title={stone.node.title}>
+                {stone.node.title}
               </span>
-              <ChevronDown className="size-3.5" aria-hidden />
-              <select
-                aria-label="Sort files"
-                value={finder.sort}
-                onChange={(event) => {
-                  if (!filtering) savedTop.current = 0;
-                  finder.setSort(event.target.value);
-                }}
-              >
-                {(filtering ? SEARCH_SORT_OPTIONS : SORT_OPTIONS).map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <button
-              type="button"
-              className="journey-face-minor"
-              aria-expanded={showFilterBar}
-              aria-label={showFilterBar ? "Close filters" : `Filter in ${stone.node.title}`}
-              onClick={() => (showFilterBar ? clear() : onToggleFilter(true))}
-            >
-              <Search className="size-4" aria-hidden />
-            </button>
+            </h3>
           </div>
         </div>
 
@@ -519,19 +554,34 @@ export function RiverStoneFace({
                       </>
                     )}
                   </button>
-                  {!isCollection && windowsOpen && (
+                  {isCollection ? (
                     <button
                       type="button"
                       className="journey-face-detach"
-                      aria-label={`Open ${node.title}${windowsOpen === "desktop" ? " in window" : ""}`}
-                      title={`Open ${node.title}`}
+                      aria-label={`Enter ${node.title}`}
+                      title={`Enter ${node.title}`}
                       onClick={(event) => {
                         event.stopPropagation();
-                        onOpenRow(node, hit.path);
+                        onPickHit(hit);
                       }}
                     >
-                      <ArrowUpRight className="size-4" aria-hidden />
+                      <ArrowRight className="size-4" aria-hidden />
                     </button>
+                  ) : (
+                    windowsOpen && (
+                      <button
+                        type="button"
+                        className="journey-face-detach"
+                        aria-label={`Open ${node.title}${windowsOpen === "desktop" ? " in window" : ""}`}
+                        title={`Open ${node.title}`}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onOpenRow(node, hit.path);
+                        }}
+                      >
+                        <ArrowUpRight className="size-4" aria-hidden />
+                      </button>
+                    )
                   )}
                 </div>
               );

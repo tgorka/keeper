@@ -93,7 +93,9 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
   it("reads Harbor walk once and shows its properties, locks, source and incoming links", async () => {
     const t = rig();
     await inspectHarborWalk();
-    const asked = called(t, "graph.view_node") as ViewNode[];
+    const asked = (called(t, "graph.view_node") as ViewNode[]).filter(
+      (v) => v.node === RIVER_IDS.harborWalk,
+    );
     expect(asked).toEqual([{ node: RIVER_IDS.harborWalk, target: TARGET }]);
     expect(within(panel()).getByText("Resource · Markdown")).toBeInTheDocument();
 
@@ -145,16 +147,19 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
     await at2026();
     fireEvent.click(button(RIVER_IDS.y2026));
     await waitFor(() => expect(within(field("type")).getByText("Collection")).toBeInTheDocument());
-    expect(called(t, "graph.view_node")).toEqual([{ node: RIVER_IDS.y2026, target: TARGET }]);
+    expect(
+      (called(t, "graph.view_node") as ViewNode[]).filter((v) => v.node === RIVER_IDS.y2026),
+    ).toEqual([{ node: RIVER_IDS.y2026, target: TARGET }]);
     const view = within(panel()).getByRole("region", { name: "View" });
     expect(within(view).getByText("Ordered records")).toBeInTheDocument();
     expect(within(view).getByText("4")).toBeInTheDocument();
     expect(within(field("parent")).getByText("Journal")).toBeInTheDocument();
 
-    // I folds it, and I again opens it on the focus.
+    // In Journey mode, the bottom waterline inspector stays visible; I collapses and expands it.
     fireEvent.keyDown(button(RIVER_IDS.y2026), { key: "i" });
-    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
+    expect(panel()).toHaveAttribute("data-expanded", "false");
     fireEvent.keyDown(button(RIVER_IDS.y2026), { key: "I" });
+    await waitFor(() => expect(panel()).toHaveAttribute("data-expanded", "true"));
     await waitFor(() => expect(within(panel()).getByText("2026")).toBeInTheDocument());
   });
 
@@ -191,7 +196,9 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
     failing = false;
     fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(within(panel()).getByText("Draft")).toBeInTheDocument());
-    expect(called(t, "graph.view_node")).toHaveLength(2);
+    expect(
+      (called(t, "graph.view_node") as ViewNode[]).filter((v) => v.node === RIVER_IDS.harborWalk),
+    ).toHaveLength(2);
 
     gone = true;
     act(() => t.emit([RIVER_IDS.harborWalk]));
@@ -270,7 +277,11 @@ describe("edit (E02-REQ-25, E02-REQ-31)", () => {
     // The map keeps its selection.
     expect(rowOf(RIVER_IDS.harborWalk)).toHaveAttribute("aria-current", "true");
     // Read back after the save: still pending, still syncing.
-    await waitFor(() => expect(called(t, "graph.view_node")).toHaveLength(2));
+    await waitFor(() =>
+      expect(
+        (called(t, "graph.view_node") as ViewNode[]).filter((v) => v.node === RIVER_IDS.harborWalk),
+      ).toHaveLength(2),
+    );
     expect(within(panel()).getByText("Saved on this device · syncing")).toBeInTheDocument();
 
     act(() => {
@@ -520,9 +531,11 @@ describe("review fixes", () => {
     });
     fireEvent.click(within(panel()).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(called(t, "graph.edit")).toHaveLength(1));
-    // Fold and unfold: the panel forgets what it saved; the model still says pending.
-    fireEvent.click(within(panel()).getByRole("button", { name: "Fold inspector" }));
-    fireEvent.click(screen.getByRole("button", { name: "Unfold inspector" }));
+    // Switch away to another node and back: the inspector forgets its local saved map; the model
+    // still says pending.
+    fireEvent.click(rowOf(RIVER_IDS.winterLight));
+    await waitFor(() => expect(within(panel()).getByText("Winter light")).toBeInTheDocument());
+    fireEvent.click(rowOf(RIVER_IDS.harborWalk));
     await waitFor(() => expect(within(field("status")).getByText("Syncing")).toBeInTheDocument());
     expect(within(panel()).getByText("Saved on this device · syncing")).toBeInTheDocument();
     // The accepted value, never the queued one as if accepted.

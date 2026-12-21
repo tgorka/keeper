@@ -40,6 +40,7 @@ import {
   type AssetKind,
   type AssetVariant,
   assetFile,
+  defringe,
   deriveCutouts,
   half,
   haloPixels,
@@ -54,6 +55,7 @@ import {
   SHEETS,
   SOURCE_DIR,
   SOURCES,
+  SPRITES,
   scaledHeight,
 } from "./lib/journey-art";
 import { decodePng, encodeRgbaPng, encodeRgbPng, type Png } from "./lib/png-alpha";
@@ -176,6 +178,19 @@ function plan(sources: ReadonlyMap<string, Uint8Array>): Job[] {
         jobs.push({ ...base, format, variant: "half", png: small });
       }
       jobs.push({ ...base, format: "png", variant: "natural", png: cutout.png });
+    }
+  }
+  for (const { name, source } of SPRITES) {
+    const clean = defringe(decodePng(bytesOf(source)));
+    const halos = haloPixels(clean);
+    if (halos.length > 0) {
+      throw new Error(
+        `${name} (natural, ${clean.width}×${clean.height}): ${halos.length} halo pixels after defringe, first at ${halos[0].x},${halos[0].y}`,
+      );
+    }
+    const base = { name, kind: "sprite" as const, source, alpha: true };
+    for (const format of ["avif", "webp", "png"] as const) {
+      jobs.push({ ...base, format, variant: "natural", png: clean });
     }
   }
   return jobs;

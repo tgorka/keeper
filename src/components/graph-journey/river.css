@@ -1475,7 +1475,8 @@
   .journey-streak,
   .journey-glint,
   .journey-river-ring,
-  .journey-tap-ripple
+  .journey-tap-ripple,
+  .journey-spike-heart
 ) {
   animation-play-state: paused;
 }
@@ -1625,7 +1626,8 @@
   .journey-light-dusk,
   .journey-lantern,
   .journey-lantern-glow,
-  .journey-calico-pose
+  .journey-calico-pose,
+  .journey-spike-heart
 ) {
   transition: none;
   animation: none;
@@ -1643,7 +1645,8 @@
       .journey-light-dusk,
       .journey-lantern,
       .journey-lantern-glow,
-      .journey-calico-pose
+      .journey-calico-pose,
+      .journey-spike-heart
     ) {
     transition: none;
     animation: none;
@@ -1896,14 +1899,8 @@
 }
 
 .journey-view[data-layout="journey"] .journey-body {
-  grid-template-columns: var(--journey-panel-left) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   min-height: 490px;
-}
-
-@container river (max-width: 1000px) {
-  .journey-view[data-layout="journey"] .journey-body[data-left="open"] {
-    min-height: 630px;
-  }
 }
 
 @container river (max-width: 800px) {
@@ -1923,7 +1920,7 @@
     width: min(330px, 90%);
   }
 
-  .journey-map {
+  .journey-view[data-layout="chart"] .journey-map-shell {
     grid-column: 2;
   }
 }
@@ -1949,6 +1946,11 @@
   object-fit: fill;
 }
 
+/* Match the main stone's natural boulder shadow on parent, right-bank and source stones. */
+.journey-plane .journey-cutout img {
+  filter: drop-shadow(0 7px 10px color-mix(in srgb, var(--river-pill) 46%, transparent));
+}
+
 .journey-plane .journey-floor {
   pointer-events: auto;
 }
@@ -1964,9 +1966,34 @@
     brightness(1.075);
 }
 
-.journey-plane .journey-label {
+/* Feathered translucent scrim on every stone — blends into the rock instead of a hard box stamp. */
+.journey-plane .journey-stone .journey-label {
+  position: relative;
+  isolation: isolate;
+  background: transparent;
+  border-radius: 0;
+  padding: 0.3em 0.55em 0.35em;
+  overflow: visible;
+  text-shadow: 0 1px 3px color-mix(in srgb, var(--river-pill) 70%, transparent);
+}
+
+.journey-plane .journey-stone .journey-label::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: -24% -22%;
+  border-radius: 30%;
   background: var(--river-scrim-strong);
-  padding: 0.35em 0.55em;
+  mask-image:
+    linear-gradient(90deg, transparent, black 22% 78%, transparent),
+    linear-gradient(0deg, transparent, black 26% 74%, transparent);
+  mask-composite: intersect;
+  -webkit-mask-composite: source-in;
+  pointer-events: none;
+}
+
+.journey-plane .journey-stone:hover .journey-label {
+  box-shadow: none;
 }
 
 .journey-plane .journey-stone-button,
@@ -2219,11 +2246,18 @@
 .journey-face-summary {
   position: relative;
   display: flex;
-  align-items: flex-end;
+  flex-direction: column;
+  gap: clamp(2px, 0.7cqw, 6px);
+  padding: 0 var(--face-side) clamp(6px, 1.6cqw, 11px);
+  margin-bottom: 2px;
+}
+
+.journey-face-topbar {
+  display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 0.45rem;
-  padding: 0 var(--face-side) clamp(6px, 1.8cqw, 12px);
-  margin-bottom: 2px;
+  min-width: 0;
 }
 
 .journey-face-summary::after {
@@ -2245,12 +2279,13 @@
   align-items: center;
   gap: clamp(5px, 1.5cqw, 10px);
   min-width: 0;
+  width: 100%;
 }
 
 .journey-face-type-icon {
   flex-shrink: 0;
-  width: clamp(18px, 4.6cqw, 28px);
-  height: clamp(18px, 4.6cqw, 28px);
+  width: clamp(18px, 4.4cqw, 26px);
+  height: clamp(18px, 4.4cqw, 26px);
   color: color-mix(in srgb, var(--river-edge-contains) 78%, var(--river-jade));
 }
 
@@ -2258,12 +2293,16 @@
   display: flex;
   align-items: center;
   gap: 0.35em;
-  margin: 0 0 2px;
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--face-mist);
   font-family: var(--font-mono);
   font-size: clamp(9px, 1.8cqw, 11px);
-  letter-spacing: 0.12em;
+  letter-spacing: 0.1em;
   text-transform: uppercase;
+  white-space: nowrap;
 }
 
 .journey-face-title-row {
@@ -2272,14 +2311,15 @@
   gap: 0.45em;
   margin: 0;
   min-width: 0;
+  flex: 1 1 0%;
 }
 
 .journey-face-title-button {
   min-width: 0;
   padding: 0;
-  font-size: clamp(22px, 5.8cqw, 36px);
+  font-size: clamp(20px, 5.4cqw, 34px);
   font-weight: 650;
-  line-height: 1.05;
+  line-height: 1.08;
   letter-spacing: -0.03em;
   color: var(--river-edge-contains);
 }
@@ -2287,8 +2327,11 @@
 .journey-face-total {
   flex-shrink: 0;
   color: var(--face-mist);
-  font-size: clamp(11px, 2.2cqw, 14px);
+  font-family: var(--font-sans);
+  font-size: clamp(10.5px, 2cqw, 12.5px);
   font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
   white-space: nowrap;
 }
 
@@ -2861,4 +2904,926 @@
   margin: 4px 6px;
   border: 0;
   background: color-mix(in srgb, var(--river-edge-contains) 16%, transparent);
+}
+
+/* ── Right-bank sub-stone scroll track & in-map pager (0.14.4) ───────────────────────────── */
+
+.journey-bank-track {
+  position: absolute;
+  right: 10px;
+  z-index: 4;
+  width: 16px;
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+}
+
+.journey-bank-track::before,
+.journey-bank-thumb {
+  position: absolute;
+  left: 50%;
+  margin-left: -1.5px;
+  width: 3px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--river-edge-contains) 62%, transparent);
+}
+
+.journey-bank-track::before {
+  content: "";
+  inset-block: 0;
+  opacity: 0.22;
+}
+
+.journey-bank-track:hover .journey-bank-thumb {
+  background: var(--river-lantern);
+}
+
+.journey-bank-pager {
+  position: absolute;
+  z-index: 5;
+  transform: translateX(-50%);
+  border-radius: 9px;
+  padding: 3px 6px;
+  background: color-mix(in srgb, var(--river-pill) 92%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--river-edge-contains) 20%, transparent);
+  color: var(--journey-ink);
+}
+
+.journey-bank-pager-inner {
+  gap: 6px;
+}
+
+.journey-bank-pager button {
+  border-color: color-mix(in srgb, var(--river-edge-contains) 22%, transparent);
+  background: transparent;
+  color: var(--journey-ink);
+  padding: 2px 5px;
+}
+
+.journey-bank-pager button:enabled:hover {
+  background: var(--river-row-selected);
+}
+
+.journey-map .journey-bank-pager p span {
+  color: var(--journey-ink);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.journey-bank-pager p .text-muted-foreground {
+  color: color-mix(in srgb, var(--journey-ink) 74%, var(--river-jade));
+}
+
+.journey-bank-empty {
+  position: absolute;
+  right: 6%;
+  top: 42%;
+  z-index: 4;
+  border-radius: 9px;
+  padding: 6px 12px;
+  background: color-mix(in srgb, var(--river-pill) 86%, transparent);
+  color: color-mix(in srgb, var(--journey-ink) 80%, var(--river-jade));
+  font-size: 12.5px;
+}
+
+/* ── Spike easter egg (0.14.4) ───────────────────────────────────────────────────────────── */
+
+.journey-spike-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  isolation: isolate;
+  pointer-events: none;
+}
+
+.journey-spike-pine {
+  position: absolute;
+  pointer-events: none;
+  transform-origin: 0 0;
+  filter: drop-shadow(1px 5px 5px color-mix(in srgb, var(--river-pill) 45%, transparent))
+    brightness(0.95);
+  mask-image: linear-gradient(black 0% 84%, transparent 100%);
+}
+
+.journey-spike-pine img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.journey-spike-shadow {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 10px;
+  border-radius: 50%;
+  background: radial-gradient(
+    ellipse,
+    color-mix(in srgb, var(--river-pill) 78%, black),
+    transparent 72%
+  );
+  pointer-events: none;
+}
+
+.journey-spike-birds {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.journey-spike {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: auto;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.journey-spike:active {
+  cursor: grabbing;
+}
+
+.journey-spike-fur {
+  position: absolute;
+  pointer-events: none;
+  filter: drop-shadow(0 2px 2px color-mix(in srgb, var(--river-pill) 48%, transparent));
+}
+
+.journey-view[data-light="dusk"] .journey-spike-layer {
+  filter: brightness(0.86);
+}
+
+.journey-spike-hearts {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.journey-spike-heart {
+  position: absolute;
+  display: block;
+  pointer-events: none;
+  filter: drop-shadow(0 1px 1px color-mix(in srgb, var(--river-pill) 50%, transparent));
+  animation: journey-spike-heart 1.45s ease-out forwards;
+}
+
+@keyframes journey-spike-heart {
+  0% {
+    opacity: 0;
+    transform: translate(0, 6px) scale(0.45);
+  }
+  24% {
+    opacity: 1;
+    transform: translate(3px, -4px) scale(0.95);
+  }
+  70% {
+    opacity: 0.9;
+    transform: translate(1px, -20px) scale(0.85);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(4px, -34px) scale(0.62);
+  }
+}
+
+/* ── Bottom waterline inspector (0.14.4) ─────────────────────────────────────────────────── */
+
+.journey-map-shell {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  container-type: size;
+}
+
+.journey-water-inspector {
+  position: absolute;
+  inset: auto 0 0;
+  z-index: 6;
+  isolation: isolate;
+  color: var(--journey-ink);
+  --water-mist: color-mix(in srgb, var(--journey-ink) 78%, var(--river-jade));
+  --water-rule: color-mix(in srgb, var(--journey-ink) 18%, transparent);
+  /* Dark-surface token bindings so nested inspector chips, errors, locks and inputs keep >=4.5:1
+     contrast even when the app shell is in light mode. */
+  --foreground: var(--journey-ink);
+  --muted-foreground: var(--water-mist);
+  --border: var(--water-rule);
+  --destructive: color-mix(in srgb, var(--river-flag) 58%, var(--journey-ink));
+  --background: var(--river-pill);
+  --secondary: color-mix(in srgb, var(--journey-ink) 12%, var(--river-pill));
+}
+
+.journey-water-inspector::before {
+  content: "";
+  position: absolute;
+  inset: -64px 0 0;
+  z-index: -1;
+  pointer-events: none;
+  background: linear-gradient(
+    0deg,
+    color-mix(in srgb, var(--river-pill) 97%, black) 0%,
+    color-mix(in srgb, var(--river-pill) 92%, black) 50%,
+    color-mix(in srgb, var(--river-pill) 74%, transparent) 72%,
+    color-mix(in srgb, var(--river-pill) 35%, transparent) 86%,
+    transparent 100%
+  );
+}
+
+.journey-water-inspector[data-expanded="true"]::before {
+  inset: -44px 0 0;
+  background: linear-gradient(
+    0deg,
+    color-mix(in srgb, var(--river-pill) 98%, black) 0%,
+    color-mix(in srgb, var(--river-pill) 96%, black) 68%,
+    color-mix(in srgb, var(--river-pill) 82%, transparent) 85%,
+    transparent 100%
+  );
+}
+
+.journey-water-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 6px clamp(16px, 3.2cqw, 48px) 12px;
+  max-height: 54cqh;
+  overflow-y: auto;
+}
+
+.journey-water-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 24px;
+}
+
+.journey-water-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--river-lantern);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 550;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.journey-water-dot-sep {
+  opacity: 0.65;
+}
+
+.journey-water-rule {
+  flex: 1 1 0%;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--river-lantern) 45%, transparent),
+    var(--water-rule)
+  );
+}
+
+.journey-water-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.journey-water-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 6px;
+  padding: 3px 8px;
+  color: var(--journey-ink);
+  font-size: 12px;
+  font-weight: 520;
+  white-space: nowrap;
+}
+
+.journey-water-btn:hover {
+  background: color-mix(in srgb, var(--journey-ink) 11%, transparent);
+}
+
+.journey-water-summary {
+  display: grid;
+  grid-template-columns: minmax(190px, 1.05fr) minmax(210px, 1.05fr) minmax(210px, 1.25fr);
+  gap: 20px;
+  align-items: start;
+}
+
+.journey-water-identity {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.journey-water-subject {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.journey-water-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--river-lantern);
+}
+
+.journey-water-title {
+  margin: 0;
+  font-size: clamp(15px, 1.55cqw, 20px);
+  font-weight: 630;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.journey-water-sub {
+  margin: 2px 0 0;
+  color: var(--water-mist);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.journey-water-parent {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0 0 0 30px;
+  color: var(--water-mist);
+  font-size: 12px;
+  min-width: 0;
+}
+
+.journey-water-inspector .journey-water-parent span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.journey-water-facts {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px 14px;
+  padding-left: 20px;
+  border-left: 1px solid var(--water-rule);
+  min-width: 0;
+}
+
+.journey-water-fact {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.journey-water-label {
+  display: block;
+  color: var(--water-mist);
+  font-size: 11.5px;
+  line-height: 1.25;
+}
+
+.journey-water-fact-val {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 560;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.journey-water-warn {
+  color: var(--river-lantern);
+}
+
+.journey-water-link-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 5px;
+  padding: 1px 5px;
+  margin-left: -5px;
+  color: var(--journey-ink);
+  font-size: 13px;
+  font-weight: 560;
+}
+
+.journey-water-link-toggle:hover {
+  background: color-mix(in srgb, var(--journey-ink) 12%, transparent);
+}
+
+.journey-water-end {
+  padding-left: 20px;
+  border-left: 1px solid var(--water-rule);
+  min-width: 0;
+}
+
+.journey-water-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.journey-water-prose {
+  margin: 0;
+  color: var(--journey-ink);
+  font-size: 12.5px;
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.journey-water-prose-compact {
+  -webkit-line-clamp: 1;
+  color: var(--water-mist);
+}
+
+.journey-water-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.journey-water-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 1px solid color-mix(in srgb, var(--river-jade) 45%, transparent);
+  border-radius: 5px;
+  padding: 1px 7px;
+  background: color-mix(in srgb, var(--river-jade) 18%, transparent);
+  color: var(--journey-ink);
+  font-size: 12px;
+  font-weight: 520;
+}
+
+.journey-water-related {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  margin-top: 2px;
+  border-radius: 5px;
+  padding: 1px 5px;
+  margin-left: -5px;
+  color: var(--water-mist);
+  font-size: 12px;
+}
+
+.journey-water-related:hover {
+  background: color-mix(in srgb, var(--journey-ink) 10%, transparent);
+  color: var(--journey-ink);
+}
+
+.journey-water-related strong {
+  color: var(--journey-ink);
+  font-weight: 560;
+}
+
+.journey-water-source-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--water-mist);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  min-width: 0;
+}
+
+.journey-water-inspector .journey-water-source-line span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.journey-water-quiet {
+  margin: 0;
+  color: var(--water-mist);
+  font-size: 12px;
+}
+
+.journey-water-error {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--destructive);
+}
+
+/* Expanded "All properties" & inline edit section */
+.journey-water-expanded {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--water-rule);
+}
+
+.journey-water-props-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  gap: 10px 16px;
+  margin: 0;
+}
+
+.journey-water-prop {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.journey-water-prop-wide {
+  grid-column: span 2;
+}
+
+.journey-water-prop dt {
+  color: var(--water-mist);
+  font-size: 11.5px;
+}
+
+.journey-water-prop dd {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  margin: 0;
+  min-width: 0;
+}
+
+.journey-water-prop-val {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 540;
+  max-width: 100%;
+}
+
+.journey-water-subsec {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 8px;
+  border-top: 1px solid var(--water-rule);
+}
+
+.journey-water-subsec h4 {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--water-mist);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.journey-water-subsec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.journey-water-source-path {
+  margin: 0;
+  color: var(--journey-ink);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.journey-water-view-edit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  font-size: 12.5px;
+}
+
+.journey-water-modes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 0;
+  border: 0;
+  padding: 0;
+}
+
+.journey-water-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.journey-water-link-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--water-rule);
+  border-radius: 6px;
+  padding: 3px 8px;
+  color: var(--journey-ink);
+  font-size: 12px;
+}
+
+.journey-water-link-item:hover {
+  background: color-mix(in srgb, var(--journey-ink) 10%, transparent);
+}
+
+.journey-water-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--water-rule);
+}
+
+@container (max-width: 960px) {
+  .journey-water-summary {
+    grid-template-columns: minmax(170px, 1fr) minmax(190px, 1fr);
+    gap: 12px 16px;
+  }
+  .journey-water-end {
+    grid-column: 1 / -1;
+    padding-left: 0;
+    padding-top: 8px;
+    border-left: 0;
+    border-top: 1px solid var(--water-rule);
+  }
+}
+
+@container (max-width: 630px) {
+  .journey-map-shell {
+    grid-template-rows: minmax(420px, 1fr) auto;
+    overflow: visible;
+  }
+  .journey-water-inspector {
+    position: relative;
+  }
+  .journey-water-summary {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+  .journey-water-facts {
+    padding-left: 0;
+    border-left: 0;
+  }
+  .journey-bank-pager {
+    position: static;
+    transform: none;
+    margin: 4px auto;
+    width: fit-content;
+  }
+}
+
+/* ── LeafViewer editing toolbar & River Journey action modal (create / rename / delete) ──── */
+
+.journey-viewer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.journey-viewer-dirty {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 11px;
+  font-weight: 500;
+  border: 1px solid color-mix(in srgb, var(--held) 34%, transparent);
+  background: color-mix(in srgb, var(--held) 14%, transparent);
+  color: var(--held);
+}
+
+.journey-viewer-save:enabled {
+  border-color: color-mix(in srgb, var(--river-lantern) 55%, var(--border));
+}
+
+.journey-viewer-banner,
+.journey-viewer-banner-error {
+  display: flex;
+  align-items: center;
+  padding: 5px 14px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.journey-viewer-banner {
+  background: var(--secondary);
+  color: var(--foreground);
+}
+
+.journey-viewer-banner-error {
+  background: color-mix(in srgb, var(--destructive) 12%, var(--background));
+  color: var(--destructive);
+}
+
+.journey-water-btn-danger:hover {
+  color: var(--destructive);
+  border-color: color-mix(in srgb, var(--destructive) 48%, transparent);
+}
+
+.journey-action-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: color-mix(in srgb, var(--river-pill) 72%, transparent);
+}
+
+.journey-action-dialog {
+  --journey-ink: var(--river-edge-contains);
+  width: min(440px, 100%);
+  border: 1px solid color-mix(in srgb, var(--river-edge-contains) 24%, transparent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--river-pill) 98%, black);
+  color: var(--journey-ink);
+  box-shadow: 0 18px 46px color-mix(in srgb, var(--river-pill) 75%, transparent);
+  overflow: hidden;
+  --foreground: var(--journey-ink);
+  --muted-foreground: color-mix(in srgb, var(--journey-ink) 78%, var(--river-jade));
+  --border: color-mix(in srgb, var(--journey-ink) 20%, transparent);
+  --destructive: color-mix(in srgb, var(--river-flag) 58%, var(--journey-ink));
+}
+
+.journey-action-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 16px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.journey-action-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--journey-ink);
+}
+
+.journey-action-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  color: var(--muted-foreground);
+  cursor: pointer;
+}
+
+.journey-action-close:hover {
+  background: var(--river-row-selected);
+  color: var(--journey-ink);
+}
+
+.journey-action-close:focus-visible,
+.journey-action-btn:focus-visible {
+  outline: 2px solid var(--river-lantern);
+  outline-offset: 2px;
+}
+
+.journey-action-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px 16px;
+}
+
+.journey-action-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.journey-action-label {
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.journey-action-input {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: color-mix(in srgb, var(--river-pill) 80%, black);
+  color: var(--journey-ink);
+  font-size: 13.5px;
+}
+
+.journey-action-input:focus-visible {
+  outline: 2px solid var(--river-lantern);
+  outline-offset: 1px;
+}
+
+.journey-action-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--muted-foreground);
+}
+
+.journey-action-error {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--destructive);
+}
+
+.journey-action-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.journey-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 12px;
+  background: transparent;
+  color: var(--journey-ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.journey-action-btn:enabled:hover {
+  background: var(--river-row-selected);
+}
+
+.journey-action-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.journey-action-btn-primary {
+  border-color: color-mix(in srgb, var(--river-lantern) 55%, transparent);
+  background: color-mix(in srgb, var(--river-lantern) 18%, transparent);
+}
+
+.journey-action-btn-primary:enabled:hover {
+  background: color-mix(in srgb, var(--river-lantern) 28%, transparent);
+}
+
+.journey-action-btn-danger {
+  border-color: color-mix(in srgb, var(--river-flag) 55%, transparent);
+  background: color-mix(in srgb, var(--river-flag) 18%, transparent);
+  color: var(--destructive);
+}
+
+.journey-action-btn-danger:enabled:hover {
+  background: color-mix(in srgb, var(--river-flag) 28%, transparent);
 }

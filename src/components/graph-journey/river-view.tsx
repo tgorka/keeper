@@ -30,15 +30,19 @@ import {
   ChevronDown,
   Copy,
   Database,
+  FilePlus,
   FolderOpen,
+  FolderPlus,
   Info,
   Link2,
   Map as MapIcon,
   MoreHorizontal,
   Network,
+  Pencil,
   Search,
   Sparkles,
   Sun,
+  Trash2,
   Waves,
 } from "lucide-react";
 import {
@@ -58,6 +62,8 @@ import { nodeRefResolver, type ResolvedNode } from "@/components/a2ui/node-ref-r
 import { coreClient } from "@/lib/core";
 import type {
   DomainVm,
+  GraphRiverBankVm,
+  GraphRiverEdgeVm,
   GraphRiverLinkVm,
   GraphRiverNodeVm,
   GraphRiverOutput,
@@ -70,15 +76,8 @@ import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { readWireReach, wireReachStore } from "@/lib/stores/wire-reach";
 import { cn } from "@/lib/utils";
-import { type Light, SCENES } from "./ambience.ts";
-import {
-  AmbienceControls,
-  Calico,
-  Lanterns,
-  LightOverlay,
-  RiverRipples,
-  WaterLayer,
-} from "./ambience.tsx";
+import type { Light } from "./ambience.ts";
+import { AmbienceControls, Lanterns, LightOverlay, RiverRipples, WaterLayer } from "./ambience.tsx";
 import { artSources, preloadArt } from "./art";
 import { ChartControls, Legend, LevelInset, Pager, PanelToggles } from "./bottom-bar";
 import { Breadcrumb, pathLabel } from "./breadcrumb";
@@ -91,6 +90,7 @@ import {
 } from "./context-menu";
 import { FinderPanel, SearchField } from "./finder";
 import { Inspector } from "./inspector";
+import { JourneyActionDialog, type JourneyActionRequest } from "./journey-action-dialog";
 import {
   bankOf,
   bothPanelsFit,
@@ -107,6 +107,7 @@ import {
   LANDSCAPES,
   type LandscapeId,
   landscapeFor,
+  type PlacedStone,
   type PlaneFit,
   pathTo,
   rowOf,
@@ -119,11 +120,13 @@ import { canOpenWindow, openFileWindow, openNodeWindow } from "./new-window";
 import { drawnEdges, RiverEdges, type StoneBox, useRowBoxes } from "./river-edges";
 import { RiverStoneFace } from "./river-stone-face";
 import type { JourneyShell } from "./shell-port";
+import { Spike } from "./spike.tsx";
 import { Stone, type StonePlace } from "./stone";
 import { type Ambience, useAmbience } from "./use-ambience";
 import { type Finder, type FinderHit, useFinder } from "./use-finder";
 import { useInspector } from "./use-inspector";
 import { type RiverFocus, type RiverLayout, sameDomain, useRiver } from "./use-river";
+import { WaterInspector } from "./water-inspector";
 
 /** A label is narrower than its boulder: the edges end on the label's near side. */
 const LABEL_SHARE = 0.8;
@@ -243,10 +246,33 @@ interface MapProps {
   ): void;
 }
 
+function syntheticChildStone(
+  hit: FinderHit,
+  focusId: string,
+  cached: GraphRiverStoneVm | undefined,
+): GraphRiverStoneVm {
+  if (cached !== undefined) return cached;
+  return {
+    node: hit.node,
+    role: "child",
+    bank: focusId,
+    view: { mode: "title", rows: 1, sort: "order", stored: false },
+    collections: -1,
+    entries: -1,
+    rows: [],
+    hidden_nodes: 0,
+    below_priority: 0,
+    hidden_edges: 0,
+    unfolded: false,
+  };
+}
+
 /**
- * Journey (E02-REQ-09, E02-REQ-16; 0.14.2 E04-REQ-05/07): one landscape per depth, stones in its
- * slots. When the current stone lists leaf files or a search/filter is active, the current stone
- * expands into the Astra 6.3 riverlight scrollable rock face directly inside the map.
+ * Journey (E02-REQ-09, E02-REQ-16; 0.14.2 E04-REQ-05/07; 0.14.4 Spike & bottom waterline
+ * inspector): one landscape per depth, stones in its slots. The current stone expands into the
+ * riverlight scrollable rock face listing all direct items (both sub-collections and files).
+ * Right-bank sub-stones scroll smoothly in place with a vertical scroll rail & indicator, and
+ * mirror the active filter when searching.
  */
 function JourneyMap(
   props: MapProps & {
@@ -259,6 +285,16 @@ function JourneyMap(
     filterRef: RefObject<HTMLInputElement | null>;
     windowsOpen: "desktop" | "mobile" | false;
     onPickHit(hit: FinderHit): void;
+    onNewFile(stone: GraphRiverStoneVm): void;
+    onNewFolder(stone: GraphRiverStoneVm): void;
+    bankOffset: number;
+    bankCache: ReadonlyMap<number, GraphRiverStoneVm>;
+    revealed: boolean;
+    onTurnPage(delta: 1 | -1): void;
+    onScrollBank(delta: number): void;
+    onSetBankOffset(offset: number): void;
+    onReveal(): void;
+    inspectorExpanded: boolean;
   },
 ) {
   const {
@@ -279,19 +315,232 @@ function JourneyMap(
     filterRef,
     windowsOpen,
     onPickHit,
+    onNewFile,
+    onNewFolder,
+    bankOffset,
+    bankCache,
+    revealed,
+    onTurnPage,
+    onScrollBank,
+    onSetBankOffset,
+    onReveal,
+    inspectorExpanded,
   } = props;
   const depth = Math.max(frame.path.length, 1);
   const id = landscapeFor(depth);
   const landscape = LANDSCAPES[id];
+  const slotCount = landscape.right.length;
   const stage = useRef<HTMLDivElement>(null);
-  const rowLayout = useMemo(() => [frame, finder.results.hits], [frame, finder.results.hits]);
+  const wheelAccum = useRef(0);
+  const [filterOffset, setFilterOffset] = useState(0);
+  const filterKey = finder.results.key;
+  const [lastFilterKey, setLastFilterKey] = useState(filterKey);
+  if (lastFilterKey !== filterKey) {
+    setLastFilterKey(filterKey);
+    setFilterOffset(0);
+  }
+
+  const ownBank = bankOf(frame, frame.focus);
+
+  // Known child stones by id (from current frame + cached scrolled pages).
+  const knownChildren = useMemo(() => {
+    const map = new Map<string, GraphRiverStoneVm>();
+    for (const s of frame.stones) {
+      if (s.role === "child") map.set(s.node.id, s);
+    }
+    for (const s of bankCache.values()) map.set(s.node.id, s);
+    return map;
+  }, [frame.stones, bankCache]);
+
+  // Matching collections when filtering/searching: filter right-bank sub-stones too!
+  // Hold the previous settled matches while typing (loading) so sub-stones never flash empty.
+  const [settledFilter, setSettledFilter] = useState<{
+    focus: string;
+    stones: GraphRiverStoneVm[];
+    directIds: ReadonlySet<string>;
+  } | null>(null);
+
+  const liveFilter = useMemo(() => {
+    if (!finder.searching) return null;
+    if (finder.results.status !== "ready") return undefined;
+    const seen = new Set<string>();
+    const out: GraphRiverStoneVm[] = [];
+    const directIds = new Set<string>();
+    for (const hit of finder.results.hits) {
+      if (hit.node.kind !== "Collection" || hit.node.id === frame.focus) continue;
+      if (seen.has(hit.node.id)) continue;
+      seen.add(hit.node.id);
+      if (
+        finder.scope === "collection" ||
+        hit.collection?.id === frame.focus ||
+        knownChildren.has(hit.node.id)
+      ) {
+        directIds.add(hit.node.id);
+      }
+      out.push(syntheticChildStone(hit, frame.focus, knownChildren.get(hit.node.id)));
+    }
+    return { focus: frame.focus, stones: out, directIds };
+  }, [
+    finder.searching,
+    finder.results.status,
+    finder.results.hits,
+    finder.scope,
+    frame.focus,
+    knownChildren,
+  ]);
+
+  useEffect(() => {
+    if (!finder.searching) {
+      setSettledFilter(null);
+    } else if (liveFilter !== undefined && liveFilter !== null) {
+      setSettledFilter(liveFilter);
+    }
+  }, [finder.searching, liveFilter]);
+
+  const activeFilter = !finder.searching
+    ? null
+    : liveFilter !== undefined
+      ? liveFilter
+      : settledFilter?.focus === frame.focus
+        ? settledFilter
+        : null;
+  const filteredCollections = activeFilter?.stones ?? null;
+  const filteredDirectIds = activeFilter?.directIds ?? null;
+
+  // Effective placement & right-bank window (supports both smooth 1-by-1 scrolling and filtering).
+  const { placed, effectiveBank, effectiveEdges, maxScrollOffset, currentScrollOffset } =
+    useMemo(() => {
+      const basePlaced = journeyPlacement(frame, landscape);
+      const nonRight = basePlaced.filter((p) => p.place !== "right");
+      const nonChildEdges = frame.edges.filter(
+        (e) => !(e.relation === "contains" && e.from_stone === frame.focus),
+      );
+
+      if (filteredCollections !== null) {
+        const total = filteredCollections.length;
+        const maxOff = Math.max(0, total - slotCount);
+        const clamped = Math.max(0, Math.min(maxOff, filterOffset));
+        const visible = filteredCollections.slice(clamped, clamped + slotCount);
+        const rightPlaced: PlacedStone[] = visible.flatMap((stone, i) => {
+          const slot = landscape.right[i];
+          return slot === undefined ? [] : [{ stone, place: "right" as const, slot }];
+        });
+        const childEdges: GraphRiverEdgeVm[] = visible
+          .filter((stone) => filteredDirectIds === null || filteredDirectIds.has(stone.node.id))
+          .map((stone) => ({
+            id: `contains:${frame.focus}:${stone.node.id}`,
+            relation: "contains",
+            from: frame.focus,
+            to: stone.node.id,
+            from_stone: frame.focus,
+            to_stone: stone.node.id,
+          }));
+        const bank: GraphRiverBankVm = {
+          owner: frame.focus,
+          stones: visible.map((s) => s.node.id),
+          total,
+          first: clamped,
+          hidden_nodes: Math.max(0, total - visible.length),
+          below_priority: 0,
+          hidden_edges: 0,
+        };
+        return {
+          placed: [...nonRight, ...rightPlaced],
+          effectiveBank: bank,
+          effectiveEdges: [...nonChildEdges, ...childEdges],
+          maxScrollOffset: maxOff,
+          currentScrollOffset: clamped,
+        };
+      }
+
+      if (ownBank === undefined || ownBank.total === 0) {
+        return {
+          placed: basePlaced,
+          effectiveBank: ownBank,
+          effectiveEdges: frame.edges,
+          maxScrollOffset: 0,
+          currentScrollOffset: 0,
+        };
+      }
+
+      const reachable = Math.max(0, ownBank.total - ownBank.below_priority);
+      const maxOff = Math.max(0, reachable - slotCount);
+      if (bankOffset === ownBank.first) {
+        return {
+          placed: basePlaced,
+          effectiveBank: ownBank,
+          effectiveEdges: frame.edges,
+          maxScrollOffset: maxOff,
+          currentScrollOffset: ownBank.first,
+        };
+      }
+      const clamped = Math.max(0, Math.min(maxOff, bankOffset));
+
+      // Build sliding window from `bankCache` (falling back to current frame if a slot is still loading).
+      const windowStones: GraphRiverStoneVm[] = [];
+      for (let i = 0; i < slotCount && clamped + i < reachable; i += 1) {
+        const stone = bankCache.get(clamped + i);
+        if (stone !== undefined) windowStones.push(stone);
+      }
+      if (windowStones.length === 0) {
+        return {
+          placed: basePlaced,
+          effectiveBank: ownBank,
+          effectiveEdges: frame.edges,
+          maxScrollOffset: maxOff,
+          currentScrollOffset: ownBank.first,
+        };
+      }
+      const rightPlaced: PlacedStone[] = windowStones.flatMap((stone, i) => {
+        const slot = landscape.right[i];
+        return slot === undefined ? [] : [{ stone, place: "right" as const, slot }];
+      });
+      const childEdges: GraphRiverEdgeVm[] = windowStones.map((stone) => ({
+        id: `contains:${frame.focus}:${stone.node.id}`,
+        relation: "contains",
+        from: frame.focus,
+        to: stone.node.id,
+        from_stone: frame.focus,
+        to_stone: stone.node.id,
+      }));
+      const bank: GraphRiverBankVm = {
+        ...ownBank,
+        stones: windowStones.map((s) => s.node.id),
+        first: clamped,
+      };
+      return {
+        placed: [...nonRight, ...rightPlaced],
+        effectiveBank: bank,
+        effectiveEdges: [...nonChildEdges, ...childEdges],
+        maxScrollOffset: maxOff,
+        currentScrollOffset: clamped,
+      };
+    }, [
+      frame,
+      landscape,
+      filteredCollections,
+      filteredDirectIds,
+      filterOffset,
+      ownBank,
+      bankOffset,
+      bankCache,
+      slotCount,
+    ]);
+
+  const rowLayout = useMemo(
+    () => [frame, finder.results.hits, currentScrollOffset],
+    [frame, finder.results.hits, currentScrollOffset],
+  );
   const [rows, measure] = useRowBoxes(stage, rowLayout);
-  const placed = useMemo(() => journeyPlacement(frame, landscape), [frame, landscape]);
-  const hasChildren = (bankOf(frame, frame.focus)?.stones.length ?? 0) > 0;
+  const rightPlaced = placed.filter((p) => p.place === "right");
+  const hasChildren = rightPlaced.length > 0;
+  const currentRiverStone = placed.find((p) => p.place === "river")?.stone;
   const expanded =
     finder.searching ||
     filterOpen ||
-    (placed.find((p) => p.place === "river")?.stone.entries ?? 0) > 0;
+    (currentRiverStone !== undefined &&
+      currentRiverStone.entries + currentRiverStone.collections > 0);
+
   const [size, setSize] = useState({ width: STAGE.width, height: STAGE.height });
   useLayoutEffect(() => {
     const el = stage.current;
@@ -307,11 +556,22 @@ function JourneyMap(
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
+
+  // Reserve vertical space for the always-visible bottom waterline inspector.
+  const bottomReserve =
+    size.width <= 630
+      ? 0
+      : inspectorExpanded
+        ? Math.min(310, Math.round(size.height * 0.42))
+        : Math.min(168, Math.round(size.height * 0.24));
+
   const bounds = useMemo(
-    () => journeyBounds(placed, size.width, size.height, expanded),
-    [placed, size, expanded],
+    () => journeyBounds(placed, size.width, size.height, expanded, bottomReserve),
+    [placed, size, expanded, bottomReserve],
   );
   const riverBounds = bounds.get(frame.focus);
+  const parentBox = frame.parent == null ? undefined : bounds.get(frame.parent);
+
   const edges = useMemo(() => {
     const boxes = new Map<string, StoneBox>();
     for (const { stone, place } of placed) {
@@ -326,9 +586,103 @@ function JourneyMap(
         stacked: size.width <= 630,
       });
     }
-    return drawnEdges(frame.edges, boxes, rows);
-  }, [frame.edges, bounds, placed, size, rows, expanded]);
+    return drawnEdges(effectiveEdges, boxes, rows);
+  }, [effectiveEdges, bounds, placed, size, rows, expanded]);
+
+  // Right-bank scroll track & pager anchor coordinates.
+  const bankMetrics = useMemo(() => {
+    if (rightPlaced.length === 0) return null;
+    let top = Number.POSITIVE_INFINITY;
+    let bottom = Number.NEGATIVE_INFINITY;
+    let right = 0;
+    let left = Number.POSITIVE_INFINITY;
+    for (const p of rightPlaced) {
+      const r = bounds.get(p.stone.node.id);
+      if (!r) continue;
+      top = Math.min(top, r.top);
+      bottom = Math.max(bottom, r.top + r.height);
+      left = Math.min(left, r.left);
+      right = Math.max(right, r.left + r.width);
+    }
+    if (!Number.isFinite(top)) return null;
+    return { top, bottom, left, right, height: Math.max(60, bottom - top) };
+  }, [rightPlaced, bounds]);
+
+  const scrollBankBy = useCallback(
+    (delta: number) => {
+      if (maxScrollOffset <= 0) return;
+      if (filteredCollections !== null) {
+        setFilterOffset((prev) => Math.max(0, Math.min(maxScrollOffset, prev + delta)));
+      } else {
+        onScrollBank(delta);
+      }
+    },
+    [maxScrollOffset, filteredCollections, onScrollBank],
+  );
+
+  const jumpBankTo = useCallback(
+    (offset: number) => {
+      const clamped = Math.max(0, Math.min(maxScrollOffset, Math.round(offset)));
+      if (filteredCollections !== null) setFilterOffset(clamped);
+      else onSetBankOffset(clamped);
+    },
+    [maxScrollOffset, filteredCollections, onSetBankOffset],
+  );
+
+  // Attach a non-passive wheel listener on the stage so smooth right-bank scrolling prevents page
+  // scrolling cleanly without browser passive-listener warnings.
+  const wheelRef = useRef({ maxScrollOffset, width: size.width, scrollBankBy });
+  wheelRef.current = { maxScrollOffset, width: size.width, scrollBankBy };
+  useEffect(() => {
+    void frame.focus;
+    wheelAccum.current = 0;
+  }, [frame.focus]);
+  useEffect(() => {
+    const el = stage.current;
+    if (el === null) return;
+    const onWheel = (event: globalThis.WheelEvent) => {
+      const { maxScrollOffset: maxOff, width: w, scrollBankBy: scroll } = wheelRef.current;
+      if (maxOff <= 0 || w <= 630) return;
+      const target = event.target instanceof Element ? event.target : null;
+      const overRight =
+        target?.closest('[data-place="right"], .journey-bank-track, .journey-bank-pager') !== null;
+      if (!overRight) {
+        const stageRect = el.getBoundingClientRect();
+        if (event.clientX < stageRect.left + stageRect.width * 0.68) return;
+        if (target?.closest(".journey-stone-expanded, .journey-water-inspector") !== null) return;
+      }
+      event.preventDefault();
+      wheelAccum.current += event.deltaY;
+      const threshold = 34;
+      if (Math.abs(wheelAccum.current) >= threshold) {
+        const steps = Math.trunc(wheelAccum.current / threshold);
+        wheelAccum.current -= steps * threshold;
+        scroll(Math.sign(steps) * Math.min(2, Math.abs(steps)));
+      }
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
+
+  const trackGrab = useRef(0);
   const next = landscapeFor(depth + 1);
+  const showBankTrack =
+    maxScrollOffset > 0 && bankMetrics !== null && size.width > 630 && effectiveBank !== undefined;
+  const trackThumbRatio =
+    effectiveBank !== undefined && effectiveBank.total > 0
+      ? Math.max(
+          0.18,
+          Math.min(1, slotCount / Math.max(1, effectiveBank.total - effectiveBank.below_priority)),
+        )
+      : 1;
+  const trackThumbHeight =
+    bankMetrics !== null ? Math.max(26, bankMetrics.height * trackThumbRatio) : 26;
+  const clampedThumbOffset = Math.max(0, Math.min(maxScrollOffset, currentScrollOffset));
+  const trackThumbY =
+    bankMetrics !== null && maxScrollOffset > 0
+      ? ((bankMetrics.height - trackThumbHeight) * clampedThumbOffset) / maxScrollOffset
+      : 0;
+
   return (
     <>
       <div
@@ -374,6 +728,8 @@ function JourneyMap(
                 onInspectStone={(s) => onActivate(s.node.id, "river")}
                 onOpenRow={onOpenRow}
                 onPickHit={onPickHit}
+                onNewFile={onNewFile}
+                onNewFolder={onNewFolder}
                 onStoneContextMenu={(event, s) => onStoneContextMenu(event, s, "river")}
                 onRowContextMenu={(event, hit) =>
                   onRowContextMenu(event, hit.node, hit.collection?.id ?? stone.node.id, hit)
@@ -404,9 +760,98 @@ function JourneyMap(
             ),
           )}
         </ul>
-        {/* Beside the parent on the art: while the plane is `contain` (a panel open) the stones
-            leave the art's places, and the cat would stand on water. */}
-        {fit === "cover" && <Calico at={SCENES[id].calico} pose={ambience.pose} />}
+        {showBankTrack && bankMetrics !== null && (
+          <div
+            className="journey-bank-track"
+            aria-hidden
+            title="Scroll sub-collections"
+            style={{
+              top: bankMetrics.top,
+              height: bankMetrics.height,
+            }}
+            onPointerDown={(event) => {
+              if (event.button !== 0) return;
+              event.preventDefault();
+              event.stopPropagation();
+              const track = event.currentTarget;
+              trackGrab.current =
+                event.target === track
+                  ? trackThumbHeight / 2
+                  : event.clientY - (event.target as HTMLElement).getBoundingClientRect().top;
+              track.setPointerCapture?.(event.pointerId);
+              const ratio =
+                (event.clientY - track.getBoundingClientRect().top - trackGrab.current) /
+                Math.max(1, bankMetrics.height - trackThumbHeight);
+              jumpBankTo(ratio * maxScrollOffset);
+            }}
+            onPointerMove={(event) => {
+              if (!event.currentTarget.hasPointerCapture?.(event.pointerId)) return;
+              const ratio =
+                (event.clientY -
+                  event.currentTarget.getBoundingClientRect().top -
+                  trackGrab.current) /
+                Math.max(1, bankMetrics.height - trackThumbHeight);
+              jumpBankTo(ratio * maxScrollOffset);
+            }}
+          >
+            <div
+              className="journey-bank-thumb"
+              style={{
+                height: trackThumbHeight,
+                transform: `translateY(${trackThumbY}px)`,
+              }}
+            />
+          </div>
+        )}
+        {effectiveBank !== undefined &&
+          effectiveBank.total > 0 &&
+          (effectiveBank.total > slotCount || effectiveBank.below_priority > 0) && (
+            <div
+              className="journey-bank-pager"
+              style={
+                bankMetrics !== null && size.width > 630
+                  ? {
+                      top: Math.min(size.height - bottomReserve - 36, bankMetrics.bottom + 8),
+                      left: (bankMetrics.left + bankMetrics.right) / 2,
+                    }
+                  : undefined
+              }
+            >
+              <Pager
+                bank={effectiveBank}
+                revealed={revealed}
+                vertical
+                onTurn={(delta) => {
+                  if (filteredCollections !== null) {
+                    scrollBankBy(delta * slotCount);
+                  } else {
+                    onTurnPage(delta);
+                  }
+                }}
+                onReveal={onReveal}
+              />
+            </div>
+          )}
+        {filteredCollections !== null &&
+          filteredCollections.length === 0 &&
+          ownBank !== undefined &&
+          ownBank.total > 0 && (
+            <div className="journey-bank-empty" role="status">
+              No matching collections
+            </div>
+          )}
+        {size.width > 630 && (
+          <Spike
+            scene={id}
+            focus={frame.focus}
+            width={size.width}
+            height={size.height}
+            parentBox={parentBox}
+            bottomReserve={bottomReserve}
+            ambient={ambience.ambient}
+            motion={ambience.motion}
+          />
+        )}
       </div>
     </>
   );
@@ -519,6 +964,13 @@ function siblings(map: HTMLElement, target: HTMLElement, frame: GraphRiverOutput
   }
   const id = target.dataset.stoneButton;
   if (id === undefined) return [];
+  // In Journey mode, the right bank can be smoothly scrolled or filtered independently of
+  // `frame.banks`; navigate the rendered right-bank stones directly when focused on one.
+  if (frame.layout === "journey" && target.closest('[data-place="right"]') !== null) {
+    return Array.from(
+      map.querySelectorAll<HTMLElement>('[data-place="right"] [data-stone-button]'),
+    );
+  }
   const bank = frame.banks.find((b) => b.stones.includes(id));
   if (bank === undefined) return [];
   return bank.stones.flatMap((stone) => {
@@ -536,7 +988,7 @@ interface Selection {
 }
 
 /** The panels and their rails, as focus moves between them. */
-const LEFT_PANEL = ".journey-panel-left";
+const LEFT_PANEL = ":is(.journey-panel-left, .journey-water-inspector)";
 const RIGHT_PANEL = ".journey-panel-right";
 const LEFT_RAIL = '.journey-rail[data-side="left"], [data-inspector-trigger]';
 const RIGHT_RAIL = '.journey-rail[data-side="right"]';
@@ -634,6 +1086,8 @@ export default function RiverView({
     path: readonly GraphRiverNodeVm[];
     returnTo: HTMLElement | null;
   } | null>(null);
+  const [actionDialog, setActionDialog] = useState<JourneyActionRequest | null>(null);
+  const modalOpen = openLeaf !== null || actionDialog !== null;
   const [contextMenu, setContextMenu] = useState<RiverMenuState | null>(null);
   const mapRef = useRef<HTMLElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -741,8 +1195,14 @@ export default function RiverView({
   }, [inspectorOpen, finder.open, bodyWidth]);
   useEffect(() => setPanelsOpen(panelsOpen), [panelsOpen, setPanelsOpen]);
 
-  // The inspected node: the selected row, else (inspector open) the focus collection.
-  const inspected = inspectorOpen ? (selectedRow ?? frame?.focus ?? null) : null;
+  // The inspected node: in Journey mode the bottom waterline inspector is always live for the
+  // selected file or the current collection; in Chart mode it loads when the left panel is open.
+  const inspected =
+    layout === "journey"
+      ? (selectedRow ?? frame?.focus ?? null)
+      : inspectorOpen
+        ? (selectedRow ?? frame?.focus ?? null)
+        : null;
   const inspector = useInspector(domain, inspected, river.tick);
   const incomingShown = river.asked.selected !== null && river.asked.selected === inspected;
 
@@ -765,6 +1225,11 @@ export default function RiverView({
       if (frame === null) return;
       if (id === frame.focus) {
         // The current stone: inspect the collection itself (Flow E); no row's links stay drawn.
+        if (layout === "journey" && selectedRow !== null) {
+          setSelection(null);
+          river.showIncoming(null);
+          return;
+        }
         setSelection(null);
         river.showIncoming(null);
         asked("inspector");
@@ -775,7 +1240,7 @@ export default function RiverView({
       travelFocus.current = mapRef.current?.contains(document.activeElement) ? id : null;
       river.travel(id, stoneDepth(frame, id, place === "source"));
     },
-    [frame, river, asked],
+    [frame, layout, selectedRow, river, asked],
   );
 
   // A crumb is the map's own travel too: the crumb activated becomes the current crumb (a span,
@@ -973,8 +1438,8 @@ export default function RiverView({
   };
 
   const closePanels = () => {
-    setInspectorOpen(false);
-    finder.setOpen(false);
+    setInspector(false);
+    setResults(false);
   };
 
   // Folding or unfolding a panel unmounts the control pressed: focus moves to the one that takes
@@ -995,6 +1460,7 @@ export default function RiverView({
   };
   const setInspector = (open: boolean) => {
     if (open) asked("inspector");
+    if (!open && inspector.editing) inspector.cancel();
     if (open === inspectorOpen) return;
     if (!open && focusIn(LEFT_PANEL)) focusAfter.current = LEFT_RAIL;
     if (open && focusIn(LEFT_RAIL)) focusAfter.current = `${LEFT_PANEL} [data-fold]`;
@@ -1096,6 +1562,15 @@ export default function RiverView({
         if (frame.parent != null) activate(frame.parent, "parent");
         return;
       case "first-child": {
+        if (frame.layout === "journey") {
+          const firstRight = map.querySelector<HTMLElement>(
+            '[data-place="right"] [data-stone-button]',
+          );
+          if (firstRight !== null) {
+            firstRight.focus();
+            return;
+          }
+        }
         const at = target?.dataset.stoneButton;
         const own = at === undefined ? undefined : bankOf(frame, at)?.stones[0];
         focusStone(own ?? bankOf(frame, frame.focus)?.stones[0]);
@@ -1148,7 +1623,7 @@ export default function RiverView({
 
   /** The view's own keys outside the map: the search chord anywhere, and I / Esc from a panel. */
   const onViewKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (openLeaf !== null) return;
+    if (modalOpen) return;
     if (
       (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) &&
       event.target instanceof HTMLElement &&
@@ -1187,7 +1662,6 @@ export default function RiverView({
   };
 
   const focusTitle = path[path.length - 1]?.title ?? domain?.domain ?? "";
-  const ownBank = frame === null ? undefined : bankOf(frame, frame.focus);
 
   // 0.14.2 E04-REQ-08: right-click context menus on every surface of River Journey.
   const logRiverFailure = useMemo(() => logFailure("journey.river"), []);
@@ -1242,6 +1716,53 @@ export default function RiverView({
         label: unfolded ? "Fold children" : "Unfold children",
         onSelect: () => river.toggleUnfold(stone.node.id),
       });
+    }
+    const isRootStone = frame !== null && frame.path[0]?.id === stone.node.id;
+    entries.push(
+      { kind: "separator", id: "sep-manage" },
+      {
+        kind: "item",
+        id: "new-file",
+        label: `New file in ${stone.node.title}…`,
+        icon: <FilePlus className="size-3.5" />,
+        onSelect: () =>
+          setActionDialog({
+            kind: "create-file",
+            parentId: stone.node.id,
+            parentTitle: stone.node.title,
+          }),
+      },
+      {
+        kind: "item",
+        id: "new-folder",
+        label: `New folder in ${stone.node.title}…`,
+        icon: <FolderPlus className="size-3.5" />,
+        onSelect: () =>
+          setActionDialog({
+            kind: "create-folder",
+            parentId: stone.node.id,
+            parentTitle: stone.node.title,
+          }),
+      },
+    );
+    if (!isRootStone) {
+      entries.push(
+        {
+          kind: "item",
+          id: "rename-stone",
+          label: "Rename…",
+          icon: <Pencil className="size-3.5" />,
+          onSelect: () =>
+            setActionDialog({ kind: "rename", node: stone.node, currentName: stone.node.title }),
+        },
+        {
+          kind: "item",
+          id: "delete-stone",
+          label: "Delete…",
+          icon: <Trash2 className="size-3.5" />,
+          onSelect: () => setActionDialog({ kind: "delete", node: stone.node }),
+        },
+      );
     }
     entries.push(
       { kind: "separator", id: "sep-copy" },
@@ -1313,6 +1834,53 @@ export default function RiverView({
           river.showIncoming(river.asked.selected === node.id ? null : node.id);
         },
       },
+      { kind: "separator", id: "sep-manage" },
+      ...(isCollection
+        ? [
+            {
+              kind: "item" as const,
+              id: "row-new-file",
+              label: `New file in ${node.title}…`,
+              icon: <FilePlus className="size-3.5" />,
+              onSelect: () =>
+                setActionDialog({
+                  kind: "create-file",
+                  parentId: node.id,
+                  parentTitle: node.title,
+                }),
+            },
+            {
+              kind: "item" as const,
+              id: "row-new-folder",
+              label: `New folder in ${node.title}…`,
+              icon: <FolderPlus className="size-3.5" />,
+              onSelect: () =>
+                setActionDialog({
+                  kind: "create-folder",
+                  parentId: node.id,
+                  parentTitle: node.title,
+                }),
+            },
+          ]
+        : []),
+      ...(frame?.path[0]?.id !== node.id
+        ? [
+            {
+              kind: "item" as const,
+              id: "rename-row",
+              label: "Rename…",
+              icon: <Pencil className="size-3.5" />,
+              onSelect: () => setActionDialog({ kind: "rename", node, currentName: node.title }),
+            },
+            {
+              kind: "item" as const,
+              id: "delete-row",
+              label: "Delete…",
+              icon: <Trash2 className="size-3.5" />,
+              onSelect: () => setActionDialog({ kind: "delete", node }),
+            },
+          ]
+        : []),
       { kind: "separator", id: "sep-copy" },
       {
         kind: "item",
@@ -1384,6 +1952,35 @@ export default function RiverView({
     event.preventDefault();
     const { x, y } = menuPoint(event);
     const entries: RiverMenuEntry[] = [
+      ...(current !== null
+        ? [
+            {
+              kind: "item" as const,
+              id: "map-new-file",
+              label: `New file in ${current.node.title}…`,
+              icon: <FilePlus className="size-3.5" />,
+              onSelect: () =>
+                setActionDialog({
+                  kind: "create-file",
+                  parentId: current.node.id,
+                  parentTitle: current.node.title,
+                }),
+            },
+            {
+              kind: "item" as const,
+              id: "map-new-folder",
+              label: `New folder in ${current.node.title}…`,
+              icon: <FolderPlus className="size-3.5" />,
+              onSelect: () =>
+                setActionDialog({
+                  kind: "create-folder",
+                  parentId: current.node.id,
+                  parentTitle: current.node.title,
+                }),
+            },
+            { kind: "separator" as const, id: "sep-map-create" },
+          ]
+        : []),
       {
         kind: "item",
         id: "map-filter",
@@ -1505,7 +2102,7 @@ export default function RiverView({
       onKeyDown={onViewKeyDown}
     >
       {/* While the mobile leaf dialog is open, the view behind it is inert (review H1-R). */}
-      <header className="journey-header" inert={openLeaf !== null}>
+      <header className="journey-header" inert={modalOpen}>
         {current === null && breadcrumb}
         <div className="journey-header-tools">
           {layout === "journey" && (
@@ -1598,7 +2195,7 @@ export default function RiverView({
         </div>
       </header>
       {error !== null && (
-        <div role="alert" className="journey-error" inert={openLeaf !== null}>
+        <div role="alert" className="journey-error" inert={modalOpen}>
           <p>{error}</p>
           <button type="button" className="journey-error-retry" onClick={river.retry}>
             Retry
@@ -1608,119 +2205,195 @@ export default function RiverView({
       <div
         ref={bodyRef}
         className="journey-body"
-        inert={openLeaf !== null}
-        data-left={inspectorOpen ? "open" : "folded"}
+        inert={modalOpen}
+        data-left={layout === "chart" && inspectorOpen ? "open" : "folded"}
         data-right={finder.open ? "open" : "folded"}
       >
-        {inspectorOpen ? (
-          <Inspector
-            inspector={inspector}
-            incomingShown={incomingShown}
-            onToggleIncoming={() => river.showIncoming(incomingShown ? null : inspected)}
-            onOpenLink={openLink}
-            onFold={() => setInspector(false)}
-            agentResolver={agentResolver}
-          />
-        ) : layout === "chart" ? (
-          <Rail side="left" label="Inspector" onOpen={() => setInspector(true)} />
-        ) : null}
-        <nav
-          ref={mapRef}
-          className="journey-map"
-          aria-label={`River map, ${crumbs}`}
-          aria-busy={status === "loading"}
-          data-lantern={ambience.hot >= 0 ? "" : undefined}
-          onKeyDown={onKeyDown}
-          onContextMenu={openMapContextMenu}
-          {...ambience.handlers}
-        >
-          {/* The stones' headings sit under this one (heading order, E02-REQ-44). */}
-          <h2 className="sr-only">River map</h2>
-          {current !== null && (
-            <>
-              {breadcrumb}
-              <button
-                type="button"
-                className="journey-map-options"
-                aria-haspopup="menu"
-                aria-expanded={contextMenu?.label === "River map actions"}
-                onClick={openMapContextMenu}
-              >
-                <MoreHorizontal className="size-4" aria-hidden /> Map options
-              </button>
-              <LevelInset depth={depth} focus={focusTitle} />
-            </>
-          )}
-          {status === "no-domain" && (
-            <Absent sentence="No drive is on this device." settings={!detached} />
-          )}
-          {status === "unavailable" && (
-            <Absent
-              sentence={`${crumbDomain ?? "This drive"} is not on this device.`}
-              onRetry={crumbDomain === null ? undefined : river.retry}
-              settings={!detached}
+        {layout === "chart" &&
+          (inspectorOpen ? (
+            <Inspector
+              inspector={inspector}
+              incomingShown={incomingShown}
+              onToggleIncoming={() => river.showIncoming(incomingShown ? null : inspected)}
+              onOpenLink={openLink}
+              onFold={() => setInspector(false)}
+              agentResolver={agentResolver}
             />
-          )}
-          {frame === null && (status === "loading" || status === "failed") && (
-            <div className="journey-stage" data-landscape="bend">
-              <Landscape id="bend" />
-              {status === "loading" && (
-                <div className="journey-skeleton">
-                  <span className="sr-only">Reading the river map…</span>
-                  <span className="journey-skeleton-line" aria-hidden />
-                  <span className="journey-skeleton-line journey-skeleton-short" aria-hidden />
-                </div>
-              )}
-            </div>
-          )}
-          {frame !== null && frame.layout === "journey" && (
-            <JourneyMap
-              frame={frame}
-              domain={domain}
-              fit={panelsOpen ? "contain" : "cover"}
-              selectedRow={selectedRow}
-              onActivate={activate}
-              onSelectRow={selectFile}
-              onOpenRow={openViewer}
-              onStoneContextMenu={openStoneContextMenu}
-              onRowContextMenu={openRowContextMenu}
-              onAllEntries={(stone) => askEntries(stone.node)}
-              ambience={ambience}
-              finder={finder}
-              filterOpen={mapFilterOpen}
-              onToggleFilter={(open) => {
-                if (open) startFilter();
-                else {
-                  closeFilter();
-                  if (current && current.entries > 0) focusAfter.current = ".journey-face-minor";
-                }
-              }}
-              filterRef={filterRef}
-              windowsOpen={shell === undefined ? false : fileWindowsOpen ? "desktop" : "mobile"}
-              onPickHit={(hit) =>
-                hit.node.kind === "Collection"
-                  ? pick(hit)
-                  : selectFile(hit.node.id, hit.collection?.id ?? frame.focus, hit.node, hit.path)
+          ) : (
+            <Rail side="left" label="Inspector" onOpen={() => setInspector(true)} />
+          ))}
+        <div className="journey-map-shell">
+          <nav
+            ref={mapRef}
+            className="journey-map"
+            aria-label={`River map, ${crumbs}`}
+            aria-busy={status === "loading"}
+            data-lantern={ambience.hot >= 0 ? "" : undefined}
+            data-inspector-expanded={
+              layout === "journey" && (inspectorOpen || inspector.editing) ? "true" : undefined
+            }
+            onKeyDown={onKeyDown}
+            onContextMenu={openMapContextMenu}
+            onPointerEnter={ambience.handlers.onPointerEnter}
+            onPointerMove={ambience.handlers.onPointerMove}
+            onPointerLeave={ambience.handlers.onPointerLeave}
+            onClick={(event) => {
+              ambience.handlers.onClick(event);
+              if (
+                layout === "journey" &&
+                selectedRow !== null &&
+                event.target instanceof Element &&
+                event.target.closest(
+                  ".journey-stone, .journey-label, .journey-water-inspector, .journey-bank-pager, .journey-bank-track, .journey-spike-layer, button, a, input, select, textarea, [role='link']",
+                ) === null
+              ) {
+                setSelection(null);
+                river.showIncoming(null);
               }
+            }}
+          >
+            {/* The stones' headings sit under this one (heading order, E02-REQ-44). */}
+            <h2 className="sr-only">River map</h2>
+            {current !== null && (
+              <>
+                {breadcrumb}
+                <button
+                  type="button"
+                  className="journey-map-options"
+                  aria-haspopup="menu"
+                  aria-expanded={contextMenu?.label === "River map actions"}
+                  onClick={openMapContextMenu}
+                >
+                  <MoreHorizontal className="size-4" aria-hidden /> Map options
+                </button>
+              </>
+            )}
+            {status === "no-domain" && (
+              <Absent sentence="No drive is on this device." settings={!detached} />
+            )}
+            {status === "unavailable" && (
+              <Absent
+                sentence={`${crumbDomain ?? "This drive"} is not on this device.`}
+                onRetry={crumbDomain === null ? undefined : river.retry}
+                settings={!detached}
+              />
+            )}
+            {frame === null && (status === "loading" || status === "failed") && (
+              <div className="journey-stage" data-landscape="bend">
+                <Landscape id="bend" />
+                {status === "loading" && (
+                  <div className="journey-skeleton">
+                    <span className="sr-only">Reading the river map…</span>
+                    <span className="journey-skeleton-line" aria-hidden />
+                    <span className="journey-skeleton-line journey-skeleton-short" aria-hidden />
+                  </div>
+                )}
+              </div>
+            )}
+            {frame !== null && frame.layout === "journey" && (
+              <JourneyMap
+                frame={frame}
+                domain={domain}
+                fit="cover"
+                selectedRow={selectedRow}
+                onActivate={activate}
+                onSelectRow={selectFile}
+                onOpenRow={openViewer}
+                onStoneContextMenu={openStoneContextMenu}
+                onRowContextMenu={openRowContextMenu}
+                onAllEntries={(stone) => askEntries(stone.node)}
+                ambience={ambience}
+                finder={finder}
+                filterOpen={mapFilterOpen}
+                onToggleFilter={(open) => {
+                  if (open) startFilter();
+                  else {
+                    closeFilter();
+                    if (current && current.entries + current.collections > 0)
+                      focusAfter.current = "[data-filter-toggle]";
+                  }
+                }}
+                filterRef={filterRef}
+                windowsOpen={shell === undefined ? false : fileWindowsOpen ? "desktop" : "mobile"}
+                onPickHit={(hit) =>
+                  hit.node.kind === "Collection"
+                    ? pick(hit)
+                    : selectFile(hit.node.id, hit.collection?.id ?? frame.focus, hit.node, hit.path)
+                }
+                onNewFile={(stone) =>
+                  setActionDialog({
+                    kind: "create-file",
+                    parentId: stone.node.id,
+                    parentTitle: stone.node.title,
+                  })
+                }
+                onNewFolder={(stone) =>
+                  setActionDialog({
+                    kind: "create-folder",
+                    parentId: stone.node.id,
+                    parentTitle: stone.node.title,
+                  })
+                }
+                bankOffset={river.bankOffset}
+                bankCache={river.bankCache}
+                revealed={shown.minPriority === "low"}
+                onTurnPage={river.turnPage}
+                onScrollBank={river.scrollBank}
+                onSetBankOffset={river.setBankOffset}
+                onReveal={river.reveal}
+                inspectorExpanded={inspectorOpen || inspector.editing}
+              />
+            )}
+            {frame !== null && frame.layout === "chart" && (
+              <ChartMap
+                frame={frame}
+                slots={slots}
+                unfold={shown.unfold}
+                selectedRow={selectedRow}
+                onActivate={activate}
+                onSelectRow={selectRow}
+                onOpenRow={(node) => openViewer(node)}
+                onStoneContextMenu={openStoneContextMenu}
+                onRowContextMenu={openRowContextMenu}
+                onAllEntries={(stone) => askEntries(stone.node)}
+                onToggleUnfold={river.toggleUnfold}
+                light={ambience.light}
+              />
+            )}
+          </nav>
+          {frame !== null && frame.layout === "journey" && (
+            <WaterInspector
+              inspector={inspector}
+              currentStone={current}
+              isSelectedFile={selectedRow !== null}
+              root={depth === 1}
+              expanded={inspectorOpen}
+              onSetExpanded={setInspector}
+              incomingShown={incomingShown}
+              onToggleIncoming={() => river.showIncoming(incomingShown ? null : inspected)}
+              onOpenLink={openLink}
+              onNewFile={(node) =>
+                setActionDialog({
+                  kind: "create-file",
+                  parentId: node.id,
+                  parentTitle: node.title,
+                })
+              }
+              onNewFolder={(node) =>
+                setActionDialog({
+                  kind: "create-folder",
+                  parentId: node.id,
+                  parentTitle: node.title,
+                })
+              }
+              onRenameNode={(node, currentName) =>
+                setActionDialog({ kind: "rename", node, currentName })
+              }
+              onDeleteNode={(node) => setActionDialog({ kind: "delete", node })}
+              agentResolver={agentResolver}
             />
           )}
-          {frame !== null && frame.layout === "chart" && (
-            <ChartMap
-              frame={frame}
-              slots={slots}
-              unfold={shown.unfold}
-              selectedRow={selectedRow}
-              onActivate={activate}
-              onSelectRow={selectRow}
-              onOpenRow={(node) => openViewer(node)}
-              onStoneContextMenu={openStoneContextMenu}
-              onRowContextMenu={openRowContextMenu}
-              onAllEntries={(stone) => askEntries(stone.node)}
-              onToggleUnfold={river.toggleUnfold}
-              light={ambience.light}
-            />
-          )}
-        </nav>
+        </div>
         {layout === "chart" &&
           (finder.open ? (
             <FinderPanel
@@ -1754,20 +2427,8 @@ export default function RiverView({
             />
           ))}
       </div>
-      <footer className="journey-bottom" inert={openLeaf !== null}>
-        {current === null && <LevelInset depth={depth} focus={focusTitle} />}
-        {/* No pager on a focus without child collections (2026 at the falls). */}
-        {frame !== null &&
-          frame.layout === "journey" &&
-          ownBank !== undefined &&
-          ownBank.total > 0 && (
-            <Pager
-              bank={ownBank}
-              revealed={shown.minPriority === "low"}
-              onTurn={river.turnPage}
-              onReveal={river.reveal}
-            />
-          )}
+      <footer className="journey-bottom" inert={modalOpen}>
+        <LevelInset depth={depth} focus={focusTitle} />
         {frame !== null && frame.layout === "chart" && (
           <ChartControls
             zoom={shown.zoom}
@@ -1795,12 +2456,74 @@ export default function RiverView({
         <Legend layout={layout} />
       </footer>
       <RiverContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
+      {domain !== null && (
+        <JourneyActionDialog
+          request={actionDialog}
+          client={coreClient()}
+          domain={domain}
+          filesShell={shell?.files}
+          onClose={() => setActionDialog(null)}
+          onComplete={(outcome) => {
+            if (outcome.kind === "renamed" && !outcome.proposed) {
+              setSelection((prev) =>
+                prev !== null && prev.id === outcome.nodeId && prev.node != null
+                  ? { ...prev, node: { ...prev.node, title: outcome.name } }
+                  : prev,
+              );
+            }
+            if (outcome.kind === "deleted" && !outcome.proposed) {
+              if (outcome.nodeId === selectedRow) {
+                setSelection(null);
+                river.showIncoming(null);
+              }
+              if (frame !== null) {
+                // If the deleted stone is the focus OR any ancestor in `frame.path` (e.g. parent stone),
+                // navigate up to the nearest surviving ancestor above it.
+                const pathIdx = frame.path.findIndex((crumb) => crumb.id === outcome.nodeId);
+                if (pathIdx > 0) {
+                  setSelection(null);
+                  river.travel(frame.path[pathIdx - 1].id, pathIdx);
+                  return;
+                }
+                if (outcome.nodeId === frame.focus && frame.parent != null) {
+                  setSelection(null);
+                  river.travel(frame.parent, Math.max(1, depth - 1));
+                  return;
+                }
+              }
+            }
+            river.retry();
+            finder.refresh();
+            inspector.retry();
+          }}
+        />
+      )}
       {openLeaf !== null && domain !== null && shell !== undefined && (
         <Suspense fallback={null}>
           <shell.LeafViewer
             domain={domain}
             node={openLeaf.node}
             path={openLeaf.path}
+            onMutated={(outcome) => {
+              if (outcome.kind === "renamed" && !outcome.proposed) {
+                setSelection((prev) =>
+                  prev !== null && prev.id === outcome.nodeId && prev.node != null
+                    ? { ...prev, node: { ...prev.node, title: outcome.name } }
+                    : prev,
+                );
+              }
+              if (
+                outcome.kind === "deleted" &&
+                !outcome.proposed &&
+                outcome.nodeId === selectedRow
+              ) {
+                setSelection(null);
+                river.showIncoming(null);
+              }
+              river.retry();
+              finder.refresh();
+              inspector.retry();
+            }}
             onClose={() => {
               const target = openLeaf.returnTo;
               setOpenLeaf(null);

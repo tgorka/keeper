@@ -261,15 +261,17 @@ export function journeyPlacement(frame: GraphRiverOutput, landscape: Landscape):
 }
 
 /** Actual bounds on the visible Journey map in CSS pixels. The landscape can still crop
- * behind this plane, but neither a cropped bank nor an open inspector can hide a control. */
+ * behind this plane, but neither a cropped bank nor the waterline inspector can hide a control. */
 export function journeyBounds(
   placed: readonly PlacedStone[],
   width: number,
   height: number,
   expanded: boolean,
+  bottomReserve = 0,
 ): Map<string, Rect> {
   const phone = width <= 630;
   const tight = width <= 1020;
+  const usableHeight = phone ? height : Math.max(280, height - bottomReserve);
   const children = placed.filter((p) => p.place === "right");
   const sources = placed.filter((p) => p.place === "source");
   const mixed = children.length > 0;
@@ -280,7 +282,7 @@ export function journeyBounds(
   for (const p of placed) {
     const { place, slot } = p;
     const x = (width * slot.x) / 100;
-    const y = (height * slot.y) / 100;
+    const y = (usableHeight * slot.y) / 100;
     const w = (width * slot.scale) / 100;
     if (place === "parent") {
       const size = phone ? Math.min(130, width * 0.3) : tight ? width * 0.205 : w;
@@ -289,7 +291,7 @@ export function journeyBounds(
         phone ? width * 0.176 : tight ? width * 0.132 : x,
         phone ? 139 : y,
         size,
-        Math.min(size * 0.81, height * 0.27),
+        Math.min(size * 0.81, usableHeight * 0.3),
       );
     } else if (place === "right") {
       const i = children.indexOf(p);
@@ -301,6 +303,16 @@ export function journeyBounds(
           80 + Math.floor(i / 2) * 54 + (i % 2) * 21,
           size,
           Math.min(49, size * 0.5),
+        );
+      } else if (bottomReserve > 0) {
+        // Leave vertical room at the bottom of the right column for the scroll indicator pill.
+        const slotY = Math.min(usableHeight - 44, (usableHeight * (slot.y * 0.94)) / 100);
+        put(
+          p,
+          tight ? width * (i % 2 ? 0.862 : 0.835) : x - width * 0.012,
+          slotY,
+          size,
+          Math.min(size * 0.48, usableHeight * (children.length === 5 ? 0.15 : 0.17)),
         );
       } else {
         put(
@@ -323,8 +335,8 @@ export function journeyBounds(
         );
       } else {
         // Keep the two left sources above/below the parent, and the third below the crumbs.
-        const size = Math.min(w, height * 0.29);
-        const h = Math.max(50, Math.min(size * 0.6, height * 0.14));
+        const size = Math.min(w, usableHeight * 0.29);
+        const h = Math.max(50, Math.min(size * 0.6, usableHeight * 0.15));
         put(p, i < 2 && tight ? width * 0.132 : x, Math.max(y, 61 + h / 2), size, h);
       }
     }
@@ -345,25 +357,38 @@ export function journeyBounds(
   }
   const { slot } = current;
   if (!expanded) {
-    const w = Math.min((width * slot.scale) / 100, height * 0.6);
-    put(current, (width * slot.x) / 100, (height * slot.y) / 100, w, w * 0.8);
+    const w = Math.min((width * slot.scale) / 100, usableHeight * 0.65);
+    put(current, (width * slot.x) / 100, (usableHeight * slot.y) / 100, w, w * 0.8);
     return boxes;
   }
   const w = Math.min(
     width * (tight ? (mixed ? 0.48 : 0.512) : mixed ? 0.409 : 0.435),
-    height * 0.97,
+    bottomReserve > 0 ? usableHeight * 1.05 : height * 0.97,
   );
-  const h = Math.min(height * (slot.y === LANDSCAPES.falls.river.y ? 0.668 : 0.7), width * 0.55);
+  const h = Math.min(
+    usableHeight *
+      (bottomReserve > 0
+        ? slot.y === LANDSCAPES.falls.river.y
+          ? 0.74
+          : 0.78
+        : slot.y === LANDSCAPES.falls.river.y
+          ? 0.668
+          : 0.7),
+    width * (bottomReserve > 0 ? 0.52 : 0.55),
+  );
   const x = tight ? width * (mixed ? 0.493 : 0.523) : (width * slot.x) / 100;
-  const y = (height * slot.y) / 100;
+  const y =
+    bottomReserve > 0
+      ? Math.min(usableHeight - h / 2 - 8, (usableHeight * Math.min(slot.y, 58)) / 100)
+      : (height * slot.y) / 100;
   let left = x - w / 2;
-  let top = y - h / 2;
+  let top = bottomReserve > 0 ? Math.max(46, y - h / 2) : y - h / 2;
   for (const [i, source] of sources.entries()) {
     const box = boxes.get(source.stone.node.id);
     if (
       !box ||
       box.left >= x + w / 2 ||
-      box.top >= y + h / 2 ||
+      box.top >= top + h ||
       box.left + box.width <= left ||
       box.top + box.height <= top
     )
@@ -371,7 +396,15 @@ export function journeyBounds(
     if (i < 2) left = box.left + box.width + 4;
     else top = box.top + box.height + 4;
   }
-  boxes.set(current.stone.node.id, { left, top, width: x + w / 2 - left, height: y + h / 2 - top });
+  boxes.set(current.stone.node.id, {
+    left,
+    top,
+    width: x + w / 2 - left,
+    height:
+      bottomReserve > 0
+        ? Math.max(180, top + h > usableHeight - 4 ? usableHeight - 4 - top : h)
+        : y + h / 2 - top,
+  });
   return boxes;
 }
 

@@ -154,6 +154,7 @@ function StoneBody({
       </p>
     );
   }
+  if (stone.collections < 0) return null;
   return <p className="journey-counts">{countsLine(stone)}</p>;
 }
 

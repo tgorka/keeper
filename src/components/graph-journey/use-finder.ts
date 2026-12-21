@@ -144,6 +144,8 @@ export interface Finder {
   follow(collection: GraphRiverNodeVm): void;
   loadMore(): void;
   retry(): void;
+  /** Reload the first page from scratch (e.g. after creating, renaming or deleting an item). */
+  refresh(): void;
 }
 
 /**
@@ -251,9 +253,16 @@ function usePages(question: GraphFindInput | null, refresh: number, leaves: numb
       generation.current,
     );
   };
+  const reloadFromStart = () => {
+    if (question === null) return;
+    generation.current++;
+    pending.current = false;
+    setResults({ ...EMPTY, key, status: "loading" });
+    void ask(question, generation.current);
+  };
   // Never paint a previous folder or query while waiting for the effect to run.
   const current: Results = results.key === key ? results : { ...EMPTY, key, status: "loading" };
-  return { results: current, loadMore, retry };
+  return { results: current, loadMore, retry, refresh: reloadFromStart };
 }
 
 /** Journey owns one on-map list. Chart retains its independent, foldable panel. */
@@ -299,10 +308,12 @@ export function useFinder(
 
   const target = domain === null ? null : { server: domain.server, domain: domain.domain };
   // Keep the loaded entries while filtering. Clear can restore the exact page and offset.
+  // In Journey mode, the current stone lists all direct members (both sub-collections and files),
+  // so browsing and filtering cover the whole collection uniformly.
   const list =
     target !== null &&
     entriesOf !== null &&
-    (journey !== null ? journey.entries > 0 : open && mode === "entries")
+    (journey !== null ? journey.entries + journey.collections > 0 : open && mode === "entries")
       ? {
           target,
           collection: entriesOf.id,
@@ -327,7 +338,7 @@ export function useFinder(
     if (filters.kind !== null) question.kind = filters.kind;
     if (filters.properties.length > 0) question.properties = filters.properties;
   }
-  const files = usePages(list, tick.seq, journey?.entries ?? null);
+  const files = usePages(list, tick.seq, null);
   const matches = usePages(question, 0, null);
   return {
     open,

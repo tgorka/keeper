@@ -405,9 +405,11 @@ describe("rows and display modes (E02-REQ-12, E02-REQ-13)", () => {
     expect(document.querySelectorAll("[data-row]")).toHaveLength(asked);
   });
 
-  it("counts only direct files on the current stone", async () => {
+  it("counts all direct items (collections and files) on the current stone", async () => {
     await opened(fakeClient());
-    expect(within(stoneOf(RIVER_IDS.root) as HTMLElement).getByText("3 files")).toBeInTheDocument();
+    expect(
+      within(stoneOf(RIVER_IDS.root) as HTMLElement).getByText("15 items"),
+    ).toBeInTheDocument();
   });
 });
 
@@ -668,11 +670,18 @@ describe("the keyboard (E02-REQ-20)", () => {
     expect(document.activeElement).toBe(rows[1]);
     fireEvent.keyDown(document.activeElement as Element, { key: "Enter" });
     expect(rows[1]).toHaveAttribute("aria-current", "true");
-    // Inspector stays optional. Once opened, the first Escape folds it, the row stays.
+    // Waterline inspector is always visible in summary mode; I expands it, first Escape collapses
+    // it back to summary while keeping the row selected, second Escape deselects the row.
     fireEvent.keyDown(rows[1], { key: "i" });
-    expect(screen.getByRole("complementary", { name: "Inspector" })).toBeInTheDocument();
+    expect(screen.getByRole("complementary", { name: "Inspector" })).toHaveAttribute(
+      "data-expanded",
+      "true",
+    );
     fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
-    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
+    expect(screen.getByRole("complementary", { name: "Inspector" })).toHaveAttribute(
+      "data-expanded",
+      "false",
+    );
     expect(rows[1]).toHaveAttribute("aria-current", "true");
     fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
     expect(rows[1]).not.toHaveAttribute("aria-current");

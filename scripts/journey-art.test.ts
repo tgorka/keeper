@@ -48,6 +48,10 @@ const STORY_HASHES: Record<string, string> = {
   "outcrops.png": "b162444bcfd56d0dbdac5dc250a16300379635851db39a4dcb8a2786329d5446",
   "forest-floor.png": "3543f846a6f229841cb383c6e2b9b3a93640effbf3a9f454faeb78058dc7270a",
   "calico.png": "71c3eee020f5a541b86cbbcad46c9117876c01fed3d4ffc71bcbcf21b6eb1c26",
+  "spike-poses.png": "c7f7af7a48406d2228f4b23624177586480334768bf4e0ac6fd7a0f6c4e2dff7",
+  "spike-walk.png": "d143994224edc5b73ebdc15ad9ec0ec6379b61a0197e0f10d8a9fa64209b68d1",
+  "spike-leap.png": "760afb110dec1673220abcb130f163c4d3e6e71633aa3d274de66ff02496d18f",
+  "spike-pine.png": "97c40ea1991165961e9ce1c2d38dd854c28534a304b4ec4f6d44b6260cb951e0",
 };
 
 const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");

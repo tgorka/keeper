@@ -84,8 +84,9 @@ describe("0.14.2 in-map scrollable leaves and standalone file windows (E04-REQ-0
     fireEvent.click(stoneOf(RIVER_IDS.journal) as HTMLElement);
     await waitFor(() => expect(stoneOf(RIVER_IDS.y2026)).not.toBeNull());
     fireEvent.click(stoneOf(RIVER_IDS.y2026) as HTMLElement);
+    await waitFor(() => expect(stoneOf(RIVER_IDS.y2026)?.dataset.place).toBe("river"));
 
-    const scroller = await screen.findByTestId("journey-map-leaf-list");
+    const scroller = await screen.findByRole("list", { name: "2026 entries" });
     await waitFor(() => expect(within(scroller).getAllByRole("link").length).toBeGreaterThan(4));
 
     const firstRow = within(scroller).getAllByRole("link")[0];
@@ -193,7 +194,8 @@ describe("0.14.2 right-click context menus everywhere (E04-REQ-08)", () => {
     fireEvent.click(stoneOf(RIVER_IDS.journal) as HTMLElement);
     await waitFor(() => expect(stoneOf(RIVER_IDS.y2026)).not.toBeNull());
     fireEvent.click(stoneOf(RIVER_IDS.y2026) as HTMLElement);
-    const scroller = await screen.findByTestId("journey-map-leaf-list");
+    await waitFor(() => expect(stoneOf(RIVER_IDS.y2026)?.dataset.place).toBe("river"));
+    const scroller = await screen.findByRole("list", { name: "2026 entries" });
     fireEvent.contextMenu(stoneOf(RIVER_IDS.y2026) as HTMLElement, { clientX: 250, clientY: 220 });
     menu = await screen.findByTestId("journey-context-menu");
     expect(within(menu).getByRole("menuitem", { name: "Inspect 2026" })).toBeInTheDocument();
@@ -239,8 +241,9 @@ describe("0.14.2 right-click context menus everywhere (E04-REQ-08)", () => {
     fireEvent.click(stoneOf(RIVER_IDS.journal) as HTMLElement);
     await waitFor(() => expect(stoneOf(RIVER_IDS.y2026)).not.toBeNull());
     fireEvent.click(stoneOf(RIVER_IDS.y2026) as HTMLElement);
+    await waitFor(() => expect(stoneOf(RIVER_IDS.y2026)?.dataset.place).toBe("river"));
 
-    const scroller = await screen.findByTestId("journey-map-leaf-list");
+    const scroller = await screen.findByRole("list", { name: "2026 entries" });
     const firstRow = within(scroller).getAllByRole("link")[0];
     fireEvent.doubleClick(firstRow);
     const dialog = await screen.findByTestId("mobile-leaf-dialog");
@@ -250,9 +253,10 @@ describe("0.14.2 right-click context menus everywhere (E04-REQ-08)", () => {
 
     // Modal guard (review H1-R): keys inside the dialog never toggle panels behind it, and
     // header/body/footer are inert while the dialog is open.
-    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
+    const inspector = screen.getByRole("complementary", { name: "Inspector" });
+    expect(inspector).toHaveAttribute("data-expanded", "false");
     fireEvent.keyDown(dialog, { key: "i" });
-    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
+    expect(inspector).toHaveAttribute("data-expanded", "false");
     expect(document.querySelector(".journey-header")?.hasAttribute("inert")).toBe(true);
     expect(document.querySelector(".journey-body")?.hasAttribute("inert")).toBe(true);
     expect(document.querySelector(".journey-bottom")?.hasAttribute("inert")).toBe(true);
@@ -317,8 +321,8 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
     const list = await screen.findByRole("list", { name: "Notes entries" });
     expect(stoneOf(RIVER_IDS.notes)).toContainElement(list);
     expect(document.querySelectorAll('[data-place="right"]')).toHaveLength(4);
-    expect(within(list).getAllByRole("link")).toHaveLength(12);
-    expect(within(list).queryByText("Journal")).toBeNull();
+    expect(within(list).getAllByRole("link")).toHaveLength(23);
+    expect(within(list).getByText("Journal")).toBeInTheDocument();
     expect(document.querySelector('.journey-panel-right, [data-side="right"]')).toBeNull();
     expect(findCalls(transport)).toEqual([
       expect.objectContaining({
@@ -339,10 +343,20 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
       "data-tone",
       "image",
     );
+    // Clicking the row selects it and updates the always-visible bottom inspector without opening
+    // the side panel; double-click opens a standalone window.
     fireEvent.click(row);
     expect(row).toHaveAttribute("aria-current", "true");
     expect(row).toBeInTheDocument();
-    expect(transport.calls.some((call) => call.operation === "graph.view_node")).toBe(false);
+    await waitFor(() =>
+      expect(
+        transport.calls.some(
+          (call) =>
+            call.operation === "graph.view_node" &&
+            (call.input as { node?: string }).node === "f-notes-0",
+        ),
+      ).toBe(true),
+    );
     fireEvent.doubleClick(row);
     expect(journeyOpenWindow).toHaveBeenCalledWith(
       expect.stringContaining("f-notes-0"),
@@ -364,7 +378,7 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
     expect(await screen.findByRole("menu", { name: "Reading list actions" })).toBeInTheDocument();
     fireEvent.keyDown(window, { key: "Escape" });
     expect(row).toHaveFocus();
-    fireEvent.click(screen.getByText("12 files"));
+    fireEvent.click(screen.getByText("23 items"));
     expect(await screen.findByRole("complementary", { name: "Inspector" })).toBeInTheDocument();
   });
 
@@ -387,17 +401,19 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
     });
     render(<RiverView focus={notesFocus} />);
     const list = await screen.findByRole("list", { name: "Notes entries" });
-    const rows = within(list).getAllByRole("link");
+    const fileRows = within(list)
+      .getAllByRole("link")
+      .filter((row) => row.closest<HTMLElement>("[data-tone]")?.dataset.tone !== "collection");
     expect(
-      rows.slice(0, 3).map((row) => row.closest<HTMLElement>("[data-tone]")?.dataset.tone),
+      fileRows.slice(0, 3).map((row) => row.closest<HTMLElement>("[data-tone]")?.dataset.tone),
     ).toEqual(["markdown", "pdf", "unknown"]);
-    expect(within(rows[0]).getByText("MD")).toBeInTheDocument();
-    expect(within(rows[1]).getByText("PDF")).toBeInTheDocument();
-    expect(rows[2].querySelector(".journey-face-ext")).toBeNull();
+    expect(within(fileRows[0]).getByText("MD")).toBeInTheDocument();
+    expect(within(fileRows[1]).getByText("PDF")).toBeInTheDocument();
+    expect(fileRows[2].querySelector(".journey-face-ext")).toBeNull();
     expect(within(list).queryByRole("button", { name: /Open/ })).toBeNull();
   });
 
-  it("advances over folder-only pages and retries exactly the failed cursor without losing earlier files", async () => {
+  it("retries exactly the failed cursor without losing earlier items", async () => {
     let fail = true;
     const transport = rig({
       answer(operation, input) {
@@ -418,11 +434,11 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
     render(<RiverView focus={notesFocus} />);
     const error = await screen.findByRole("alert");
     const list = screen.getByRole("list", { name: "Notes entries" });
-    expect(within(list).getAllByRole("link")).toHaveLength(2);
+    expect(within(list).getAllByRole("link")).toHaveLength(9);
     expect(findCalls(transport).map((call) => call.after)).toEqual([undefined, "3", "6", "9"]);
     expect(screen.getByTitle("Next files")).toBeInTheDocument();
     fireEvent.click(within(error).getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(within(list).getAllByRole("link")).toHaveLength(12));
+    await waitFor(() => expect(within(list).getAllByRole("link")).toHaveLength(23));
     expect(findCalls(transport).map((call) => call.after)).toEqual([
       undefined,
       "3",
@@ -435,10 +451,10 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
       "21",
     ]);
     expect(screen.queryByRole("alert")).toBeNull();
-    expect(screen.getByText("12 files")).toBeInTheDocument();
+    expect(screen.getByText("23 items")).toBeInTheDocument();
   });
 
-  it("exposes validated tag and property filters from the shortcut and restores the same files on Clear", async () => {
+  it("exposes validated tag and property filters from the shortcut and restores all items on Clear", async () => {
     const transport = rig();
     render(<RiverView focus={notesFocus} />);
     const list = await screen.findByRole("list", { name: "Notes entries" });
@@ -472,7 +488,7 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
     expect(screen.getByRole("button", { name: "Filter in Notes" })).toHaveFocus();
     expect(
       within(screen.getByRole("list", { name: "Notes entries" })).getAllByRole("link"),
-    ).toHaveLength(12);
+    ).toHaveLength(23);
     expect(findCalls(transport).filter((call) => !call.tags)).toHaveLength(1);
     fireEvent.click(screen.getByRole("button", { name: "Filter in Notes" }));
     expect(screen.getByRole("button", { name: "In Notes" })).toBeInTheDocument();
@@ -501,23 +517,24 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
     });
     await waitFor(() => expect(findCalls(transport).pop()?.text).toBe("reading"));
     const stale = findCalls(transport).pop() as GraphFindInput;
-    const work = within(stoneOf(RIVER_IDS.work) as HTMLElement).getByRole("button");
-    work.focus();
-    fireEvent.keyDown(work, { key: "Enter" });
+    // Parent stone (tgdrive) remains navigable while right-bank sub-stones filter.
+    const rootStone = within(stoneOf(RIVER_IDS.root) as HTMLElement).getByRole("button");
+    rootStone.focus();
+    fireEvent.keyDown(rootStone, { key: "Enter" });
     await screen.findByText("Nothing matches this filter.");
     expect(findCalls(transport).pop()).toMatchObject({
       text: "reading",
-      collection: RIVER_IDS.work,
+      collection: RIVER_IDS.root,
       direct: true,
     });
-    expect(document.activeElement).toHaveAttribute("data-stone-button", RIVER_IDS.work);
+    expect(document.activeElement).toHaveAttribute("data-stone-button", RIVER_IDS.root);
     await act(async () => release(findNodes(stale)));
     expect(screen.queryByText("Reading list")).toBeNull();
     expect(screen.getByText("Nothing matches this filter.")).toBeInTheDocument();
-    fireEvent.keyDown(screen.getByRole("searchbox", { name: "Filter inside Work" }), {
+    fireEvent.keyDown(screen.getByRole("searchbox", { name: "Filter inside tgdrive" }), {
       key: "Escape",
     });
-    expect(screen.getByRole("list", { name: "Work entries" })).toBeInTheDocument();
+    expect(screen.getByRole("list", { name: "tgdrive entries" })).toBeInTheDocument();
   });
 
   it.each([
@@ -525,7 +542,7 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
     "Close filters",
     "Clear search",
     "Escape",
-  ])("returns to the compact stone after %s in a folder with no files", async (action) => {
+  ])("closes the filter bar after %s in a folder with sub-collections", async (action) => {
     rig();
     render(<RiverView focus={{ ...RIVER_DOMAIN, node: RIVER_IDS.journal }} />);
     await screen.findByRole("button", { name: "Map options" });
@@ -537,7 +554,7 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
     else fireEvent.click(screen.getByRole("button", { name: action }));
     expect(header).toHaveValue("");
     expect(screen.queryByTestId("journey-map-filter")).toBeNull();
-    expect(document.activeElement).toHaveAttribute("data-stone-button", RIVER_IDS.journal);
+    expect(screen.getByRole("list", { name: "Journal entries" })).toBeInTheDocument();
   });
 
   it("reaches a nested search result from the current stone and opens its own collection on web", async () => {

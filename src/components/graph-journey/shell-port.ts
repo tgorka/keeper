@@ -5,7 +5,16 @@
  * imports no shell command and the extension page bundles none (`check:web-extension`).
  */
 import type { ComponentType } from "react";
+import type { DeletePlanVm } from "@/lib/ipc/gen/DeletePlanVm";
 import type { LeafViewerProps } from "./leaf-viewer";
+
+/** Optional desktop shell bridges for drive file/folder organisation (`keeper_files::organise`). */
+export interface JourneyFilesShell {
+  makeFolder(domain: string, drive: string, parent: string, name: string): Promise<string>;
+  rename(domain: string, drive: string, path: string, name: string): Promise<string>;
+  deletePlan(domain: string, drive: string, path: string): Promise<DeletePlanVm>;
+  delete(domain: string, drive: string, path: string): Promise<void>;
+}
 
 export interface JourneyShell {
   /**
@@ -19,6 +28,8 @@ export interface JourneyShell {
    * Defaults to `true` when omitted so test shells exercise desktop standalone windows.
    */
   canOpenFileWindow?(): boolean;
+  /** Desktop drive-organise bridges (subtree delete, Rust delete plans, validated rename/mkdir). */
+  files?: JourneyFilesShell;
   /** The leaf viewer component (used by standalone file windows, mobile fallback and tests). */
   LeafViewer: ComponentType<LeafViewerProps>;
 }

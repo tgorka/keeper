@@ -1,0 +1,24 @@
+{
+  "swallow": {
+    "outline": "#172f32",
+    "wingFar": "#42646b",
+    "wingNear": "#243d4b",
+    "wingRim": "#ddb77d",
+    "tail": "#162f3d",
+    "back": "#1b3941",
+    "belly": "#f9eaca",
+    "throat": "#db7a50",
+    "eye": "#fff6d4"
+  },
+  "eye": {
+    "irisTop": "#24454c",
+    "irisSea": "#6cb5c7",
+    "irisJade": "#9ad8bb",
+    "irisMoss": "#b4d891",
+    "pupil": "#112328",
+    "catchlight": "#fff7e2",
+    "lidUpper": "#bc9e7d",
+    "lidLower": "#ddc2a2",
+    "lash": "#4b392b"
+  }
+}

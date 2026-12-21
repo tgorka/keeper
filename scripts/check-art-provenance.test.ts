@@ -35,7 +35,7 @@ describe("check:art-provenance", () => {
     expect(report.problems).toEqual([]);
     expect(report.ok).toBe(true);
     expect(report.summary).toBe(
-      "check:art-provenance — 7 sources match PROVENANCE.md; 90 derived files match assets.json; 15 cut-out PNGs trimmed and free of halos",
+      "check:art-provenance — 11 sources match PROVENANCE.md; 102 derived files match assets.json; 19 cut-out PNGs trimmed and free of halos",
     );
   });
 
