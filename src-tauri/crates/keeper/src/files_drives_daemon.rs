@@ -150,6 +150,14 @@ pub(crate) mod keeperds {
     }
 }
 
+/// [`refresh_held`] from synchronous code (a save, before it writes): `Err`
+/// when keeperd did not answer, and the caller refuses.
+pub(crate) fn refresh_held_blocking() -> Result<bool, keeper_core::vm::IpcError> {
+    let list: Vec<keeper_daemon_api::window::HeldDriveVm> =
+        crate::relay::call_blocking_as("files_held", serde_json::json!({}))?;
+    Ok(keeperds::keep(&list))
+}
+
 /// Ask keeperd for its held drives now and keep them: whether they changed.
 /// `Err`: keeperd did not answer (the list kept stays).
 pub(crate) async fn refresh_held() -> Result<bool, keeper_core::vm::IpcError> {

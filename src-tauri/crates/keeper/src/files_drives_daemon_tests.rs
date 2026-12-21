@@ -45,9 +45,11 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 async fn the_window_reads_keeperds_drives_in_daemon_mode() {
     let dir = tempfile::tempdir().expect("dir");
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let discovers = keeper_daemon::test_support::Discovers::open();
     let headless = keeper_daemon::test_support::keeperd_holding_linked(
         dir.path(),
         keeper_daemon::test_support::seed_a_drive,
+        Arc::clone(&discovers),
     )
     .await;
     let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
@@ -253,7 +255,87 @@ async fn the_window_reads_keeperds_drives_in_daemon_mode() {
     })
     .await;
     assert_eq!(blob.status().as_u16(), 404);
+
+    saves_ask_keeperd_first(&discovers, dir.path(), &tg.id()).await;
     drop(headless.stop().await);
+}
+
+/// A save in daemon mode (Neon review, S1): the window's list of keeperd's
+/// drives may lag, so `writable_drive` asks keeperd again before anything
+/// is written. Each case keeps a stale list in the window first: a drive's
+/// folder moved, its domain turned read-only (`shadow`), the server
+/// forgotten — the save goes to the new folder, or is refused.
+async fn saves_ask_keeperd_first(
+    discovers: &keeper_daemon::test_support::Discovers,
+    dir: &std::path::Path,
+    id: &str,
+) {
+    use keeper_daemon_api::window::HeldDriveVm;
+
+    use super::daemon::keeperds;
+    let stale: Vec<HeldDriveVm> = crate::relay::call_as("files_held", json!({}))
+        .await
+        .expect("keeperd's drives");
+    let old_folder = stale[0].folder.clone();
+
+    // The folder moved (keeperd's state, not through this window's command).
+    let moved = dir.join("tg-moved");
+    crate::relay::call(
+        "files_set_folder",
+        json!({"domain": "tgdrive", "drive": "tg", "folder": moved}),
+    )
+    .await
+    .expect("moved on keeperd");
+    keeperds::keep(&stale);
+    assert_eq!(held()[0].folder, old_folder, "the window's list is stale");
+    let target = {
+        let id = id.to_owned();
+        blocking(move || crate::files_entry_ipc::writable_drive(&id))
+            .await
+            .expect("still writable")
+    };
+    assert_eq!(target.folder, moved.canonicalize().expect("canonical"));
+    assert_ne!(target.folder, old_folder, "never the old folder");
+
+    // The domain turned read-only: discovery says `shadow` (asked again
+    // every 30 s); a stale `open` list never lets a save through.
+    discovers.set_writes("shadow");
+    let open: Vec<HeldDriveVm> = crate::relay::call_as("files_held", json!({}))
+        .await
+        .expect("keeperd's drives");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let refused = loop {
+        keeperds::keep(&open);
+        let id = id.to_owned();
+        match blocking(move || crate::files_entry_ipc::writable_drive(&id)).await {
+            Err(refused) => break refused,
+            Ok(_) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "shadow reached keeperd"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
+    };
+    let shadow =
+        keeper_files::readonly::write_verdict(Some(keeper_files::readonly::Writes::Shadow))
+            .reason
+            .unwrap_or_else(|| keeper_files::readonly::SHADOW_REASON.to_owned());
+    assert_eq!(refused.message, shadow);
+
+    // The server forgotten: keeperd holds no drive; a stale list writes
+    // nowhere.
+    crate::relay::call("hq_server_forget", json!({}))
+        .await
+        .expect("forgotten on keeperd");
+    keeperds::keep(&open);
+    let gone = {
+        let id = id.to_owned();
+        blocking(move || crate::files_entry_ipc::writable_drive(&id)).await
+    };
+    let gone = gone.expect_err("no drive after the server is forgotten");
+    assert!(gone.message.contains("holds no drive"), "{}", gone.message);
 }
 
 /// Embedded mode drives its own drives (the window holds its `Hq`).

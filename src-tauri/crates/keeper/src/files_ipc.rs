@@ -102,7 +102,7 @@ pub async fn files_set_folder(
             serde_json::json!({"domain": domain, "drive": drive, "folder": folder}),
         )
         .await?;
-        held_moved().await;
+        held_moved().await?;
         roles_changed(&app);
         return Ok(());
     }
@@ -150,7 +150,7 @@ pub async fn files_set_roles(
             serde_json::json!({"domain": domain, "drive": drive, "roles": roles}),
         )
         .await?;
-        held_moved().await;
+        held_moved().await?;
         roles_changed(&app);
         return Ok(());
     }
@@ -170,11 +170,24 @@ pub async fn files_set_roles(
 /// Daemon mode: keeperd's held drives read again now, so the rescans that
 /// follow see the folder or roles just set (the `files_held` stream would
 /// bring them a moment later).
+/// `Err` when keeperd did not answer: the change was made there, and the
+/// window says it could not read it back.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-async fn held_moved() {
-    if let Err(error) = crate::files_drives::daemon::refresh_held().await {
-        tracing::debug!(message = %error.message, "files: keeperd's held drives not read again");
-    }
+async fn held_moved() -> Result<(), IpcError> {
+    crate::files_drives::daemon::refresh_held()
+        .await
+        .map(drop)
+        .map_err(|error| {
+            tracing::warn!(message = %error.message, "files: keeperd's held drives not read again");
+            IpcError {
+                message: format!(
+                    "keeper's background service made the change, but the window could not read \
+                     its drives back: {}",
+                    error.message
+                ),
+                ..error
+            }
+        })
 }
 
 fn roles_changed(app: &tauri::AppHandle) {

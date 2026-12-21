@@ -142,8 +142,12 @@ pub async fn keeperd_over(dir: &Path, hq: Arc<Hq>, extra: &[(&str, &str)]) -> He
 /// keeperd in daemon mode in `dir` (owner-only), holding `tgdrive` linked
 /// by [`Discovers`], its replica seeded by `seed`; answers once keeper-files
 /// can open `tgdrive`.
-pub async fn keeperd_holding_linked(dir: &Path, seed: impl FnOnce(&Path)) -> Headless {
-    let hq = holding_tgdrive_routed(dir, seed, Arc::new(Discovers)).await;
+pub async fn keeperd_holding_linked(
+    dir: &Path,
+    seed: impl FnOnce(&Path),
+    discovers: Arc<Discovers>,
+) -> Headless {
+    let hq = holding_tgdrive_routed(dir, seed, discovers).await;
     let deadline = Instant::now() + Duration::from_secs(10);
     while hq.domain_link("tgdrive").is_none() {
         assert!(Instant::now() < deadline, "keeperd did not link tgdrive");
@@ -185,8 +189,30 @@ pub fn seed_a_drive(path: &Path) {
 }
 
 /// An agents server whose discovery opens `tgdrive` (so keeperd links it
-/// and `keeper-files` opens it); every other route is unreachable.
-pub struct Discovers;
+/// and `keeper-files` opens it) with the `files_writes` it is set to
+/// (`open` at first; keeper asks again every 30 s); every other route is
+/// unreachable.
+pub struct Discovers {
+    writes: std::sync::Mutex<&'static str>,
+}
+
+impl Discovers {
+    /// Discovery saying `files_writes: open`.
+    #[must_use]
+    pub fn open() -> Arc<Self> {
+        Arc::new(Self {
+            writes: std::sync::Mutex::new("open"),
+        })
+    }
+
+    /// From the next discovery on, `files_writes` is `writes`.
+    pub fn set_writes(&self, writes: &'static str) {
+        *self
+            .writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = writes;
+    }
+}
 
 mod discovers {
     use keeper_core::hq::pairing::PairingCode;
@@ -203,9 +229,13 @@ mod discovers {
 
     impl Routes for super::Discovers {
         fn discover<'a>(&'a self, _: &'a ServerUrl, _: &'a str) -> Answer<'a, Discovery> {
+            let writes = *self
+                .writes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let entry = serde_json::from_value(serde_json::json!({
                 "name": "tgdrive", "mount": "/tgdrive", "kind": "personal",
-                "display_name": "tgdrive", "files_writes": "open"
+                "display_name": "tgdrive", "files_writes": writes
             }))
             .expect("an entry");
             Box::pin(async move {

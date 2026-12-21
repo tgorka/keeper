@@ -742,7 +742,7 @@ pub(crate) async fn attached_with_a_drive() -> (
 ) {
     let (dir, headless, _server) = crate::tests_replicas::keeperd_holding_routed(
         with_a_drive,
-        Arc::new(crate::test_support::Discovers),
+        crate::test_support::Discovers::open(),
     )
     .await;
     let channel = attach(&headless, report()).await;

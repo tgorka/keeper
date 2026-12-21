@@ -1132,8 +1132,9 @@ async fn drive_reads(
                 paths,
             } = read_args(args)?;
             within_batch(paths.len())?;
+            // Nothing comes back: the paths alone could outgrow a frame.
             with_files(host, domain, move |files| {
-                files.fetch_for_job(&drive, &paths)
+                files.fetch_for_job(&drive, &paths).map(drop)
             })
             .await
         }

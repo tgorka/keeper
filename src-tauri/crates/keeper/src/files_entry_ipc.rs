@@ -76,7 +76,22 @@ fn held_drive(id: &str) -> Result<HeldDrive, IpcError> {
 /// `held` for a save: refused, with the shadow reason, unless its domain's
 /// discovery entry says `files_writes: open` now. The Files pane hands no
 /// fenced drive an edit id; this holds even if one reaches here another way.
-fn writable_drive(id: &str) -> Result<HeldDrive, IpcError> {
+///
+/// In daemon mode keeperd's held drives are read again first, over the pair
+/// (the window's list follows them a moment late): a drive moved, forgotten
+/// or fenced since is never written to, and when keeperd does not answer
+/// nothing is written.
+pub(crate) fn writable_drive(id: &str) -> Result<HeldDrive, IpcError> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        crate::files_drives::daemon::refresh_held_blocking().map_err(|error| {
+            tracing::warn!(message = %error.message, "files: a save was refused; keeperd did not confirm its drives");
+            open_failure(format!(
+                "keeper could not confirm this drive with its background service, so nothing was saved: {}",
+                error.message
+            ))
+        })?;
+    }
     let held = held_drive(id)?;
     let writes = domain_writes(&held.domain);
     let verdict = keeper_files::readonly::write_verdict(writes);
