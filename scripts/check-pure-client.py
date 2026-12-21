@@ -30,8 +30,11 @@ so each story deletes its lines as it lands. `--strict` ignores the story lists:
 every reach not under `[stays]` (the epic's end state). `--list` prints each reach and its
 shortest chain.
 
-Line-level Rust reading, not a compiler: method calls (`.x(`) are not followed, a function
-is named by its file and name, and items under a `cfg` false on Linux are dropped.
+Line-level Rust reading, not a compiler: method calls (`.x(`) and associated functions
+(`Type::f(`) are not followed, a function is named by its file and name, only a branch among
+a body's own statements decides its daemon path, and items under a `cfg` false for the
+target read are dropped. A daemon branch that answers empty without saying it is owed
+passes here; the e2e (`shell_e2e.rs`) is what compares answers.
 """
 import argparse
 import pathlib
@@ -255,10 +258,12 @@ class Crate:
             if module.endswith("_tests"):
                 continue
             raw = path.read_text()
-            code = drop_cfg_false(strip(raw), raw, TARGETS[target])
-            # A daemon branch that says its answer is owed (`owed (D-5)`) keeps a token.
+            code = strip(raw)
+            # A daemon branch that says its answer is owed (`owed (D-5)`) keeps a token,
+            # placed before the cfg pass so a comment in code false for this target goes too.
             for m in OWED_NOTE.finditer(raw):
                 code = code[:m.start()] + "OWED" + code[m.start() + 4:]
+            code = drop_cfg_false(code, raw, TARGETS[target])
             self.code[module] = code
             self.imports[module] = imports(code)
             self.nested[module] = set(re.findall(r"\bmod\s+([a-z_]\w*)\s*\{", code))
@@ -322,12 +327,13 @@ def polarity(cond):
     """+1: the block runs in daemon mode, -1: it never does, 0: cannot tell, None: no marker."""
     terms = []
     for part in re.split(r"&&|\|\|", cond):
-        if NEGATED.search(part):
+        # `builds_here(<mode>)` first: it is true embedded, whatever predicate it is given.
+        if b := BUILDS.search(part):
+            terms.append(+1 if b.group(1) else -1)
+        elif NEGATED.search(part):
             terms.append(-1)
         elif POSITIVE.search(part):
             terms.append(+1)
-        elif b := BUILDS.search(part):
-            terms.append(+1 if b.group(1) else -1)
         else:
             terms.append(None)
     marked = [t for t in terms if t is not None]
@@ -348,10 +354,17 @@ def branched(text):
     )
 
 
-def ifs(text):
-    """Each `if COND {` (not `if let`): (start, cond, index of `{`)."""
+def depth_at(text, i):
+    """How many blocks are open at `i` (0: the function body's own statements)."""
+    return text.count("{", 0, i) - text.count("}", 0, i)
+
+
+def ifs(text, nested=False):
+    """Each `if COND {` (not `if let`) among the body's own statements — or, `nested`, inside
+    a block: (start, cond, index of `{`). An `if` in a closure, loop or another block does not
+    decide whether the body's later statements run."""
     for m in IF.finditer(text):
-        if re.match(r"let\b", text[m.end():]):
+        if re.match(r"let\b", text[m.end():]) or (depth_at(text, m.start()) != 0) != nested:
             continue
         j, depth = m.end(), 0
         while j < len(text):
@@ -375,11 +388,34 @@ def returns(block):
     return bool(re.search(r"\breturn\b", block))
 
 
+def prune_nested(text):
+    """`text` with the embedded-only block of each marked `if` inside a block blanked: an
+    `if in_daemon_mode() {…} else {…}` there keeps its `then`, an `if !…` its `else`. Its
+    `return`, if any, leaves only that closure or block's caller, so nothing after is cut."""
+    for start, cond, brace in sorted(ifs(text, nested=True), reverse=True):
+        pol = polarity(cond)
+        if pol not in (-1, 1):
+            continue
+        then_end = match_close(text, brace)
+        if pol < 0:
+            text = blank(text, brace + 1, then_end - 1)
+        elif e := re.match(r"\s*else\s*\{", text[then_end:]):
+            k = then_end + e.end() - 1
+            text = blank(text, k + 1, match_close(text, k) - 1)
+    return text
+
+
 def daemon_path(text):
     """The part of a function body daemon mode runs."""
+    return prune_nested(top_path(text))
+
+
+def top_path(text):
     first = None
-    if r := RELAYED.search(text):
-        first = ("relayed", r.start(), None, None)
+    for r in RELAYED.finditer(text):
+        if depth_at(text, r.start()) == 0:
+            first = ("relayed", r.start(), None, None)
+            break
     for start, cond, brace in ifs(text):
         if first and start > first[1]:
             break
@@ -412,8 +448,8 @@ def daemon_path(text):
             else_inner, rest = rest[k:end], rest[end:]
     before = text[:start]
     if pol > 0:
-        return before + "\n" + then_inner + ("" if returns(then_inner) else "\n" + daemon_path(rest))
-    return before + "\n" + else_inner + "\n" + daemon_path(rest)
+        return before + "\n" + then_inner + ("" if returns(then_inner) else "\n" + top_path(rest))
+    return before + "\n" + else_inner + "\n" + top_path(rest)
 
 
 # ----------------------------------------------------------------- sinks
@@ -438,7 +474,7 @@ TEXT_SINKS = [
 class Reach:
     def __init__(self, crate, inert=()):
         self.crate = crate
-        self.memo, self.active = {}, set()
+        self.memo, self.active, self.cut = {}, set(), False
         # Functions `[stays]` names: their reach is harmless in daemon mode, not followed.
         for key in inert:
             self.memo[key] = {}
@@ -465,6 +501,7 @@ class Reach:
         if key in self.memo:
             return self.memo[key]
         if key in self.active:
+            self.cut = True  # this answer is partial: whoever asked must not keep theirs
             return {}
         f = self.crate.fns[key]
         cls = self.intrinsic(f)
@@ -472,9 +509,14 @@ class Reach:
             self.memo[key] = {cls: [key]}
             return self.memo[key]
         self.active.add(key)
+        outer, self.cut = self.cut, False
         found = self.of_text(f.module, daemon_path(f.body), key)
         self.active.discard(key)
-        self.memo[key] = found
+        # A result computed while a cycle was cut is kept only by the cycle's head, which
+        # saw every member; anything inside is computed again for its own callers.
+        if not self.cut or not self.active:
+            self.memo[key] = found
+        self.cut = self.cut or outer
         return found
 
 
@@ -505,7 +547,8 @@ def setup_roots(crate):
     for m in re.finditer(r"register_asynchronous_uri_scheme_protocol\(", lib):
         end = match_close(lib, m.end() - 1)
         handler = re.search(r"\b(\w+_protocol)::handle\b", lib[m.end():end])
-        name = handler.group(1) if handler else re.search(r'"([^"]+)"', raw[m.end():end]).group(1)
+        literal = re.search(r'"([^"]+)"', raw[m.end():end])
+        name = handler.group(1) if handler else literal.group(1) if literal else f"offset{m.start()}"
         roots[f"protocol:{name}"] = lib[m.end():end - 1]
     return roots
 
@@ -549,11 +592,21 @@ def reaches_on(crate, inert):
 # ------------------------------------------------------------------ main
 
 
+E2E_KEYS = ("notes", "capture", "files", "sessions", "graph", "agents", "jobs", "settings", "log")
+
+
 def load(path=None):
     data = tomllib.loads((path or EXPECTED).read_text())
     stays = data.get("stays", {})
     stories = {s: list(data.get(s, [])) for s in STORIES}
-    return stays, stories
+    e2e = data.get("e2e", {})
+    unknown = sorted(set(data) - {"stays", "e2e", *STORIES})
+    if unknown:
+        raise ValueError(f"unknown tables or keys: {', '.join(unknown)}")
+    bad = sorted(k for k in e2e if k not in E2E_KEYS)
+    if bad:
+        raise ValueError(f"[e2e] names no tab shell_e2e.rs reads: {', '.join(bad)}")
+    return stays, stories, e2e
 
 
 def main(argv=None):
@@ -562,7 +615,11 @@ def main(argv=None):
     parser.add_argument("--list", action="store_true", help="print every reach and its chain")
     args = parser.parse_args(argv)
 
-    stays, stories = load()
+    try:
+        stays, stories, e2e = load()
+    except ValueError as error:
+        print(f"check:pure-client: {error}", file=sys.stderr)
+        return 1
     inert = [key for key in stays if "::" in key and key.count(":") == 2]
     stays = {key: why for key, why in stays.items() if key not in inert}
     try:
@@ -606,6 +663,10 @@ def main(argv=None):
             "(delete the line):\n" + "\n".join(f"  {k}" for k in stale),
             file=sys.stderr,
         )
+    if args.strict and e2e:
+        problems.append("  [e2e] still lists " + ", ".join(f"{k} ({v})" for k, v in sorted(e2e.items())))
+        print("check:pure-client: shell_e2e.rs still expects tabs to differ:\n" + problems[-1],
+              file=sys.stderr)
     if problems or stale:
         return 1
     left = sum(1 for k in owner if k in found)

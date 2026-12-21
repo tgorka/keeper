@@ -4,6 +4,7 @@ import contextlib
 import importlib.util
 import io
 import pathlib
+import shutil
 import sys
 import tempfile
 
@@ -29,6 +30,9 @@ fn run() {
                 cmds::conjunct,
                 cmds::imported,
                 cmds::inert,
+                cmds::builds_positive,
+                cmds::nested_if,
+                cmds::nested_else,
             ])
         };
     }
@@ -118,6 +122,35 @@ pub async fn imported() { renamed(); }
 #[tauri::command]
 pub async fn inert() { crate::hq_ipc::end("s"); }
 
+#[tauri::command]
+pub async fn builds_positive() {
+    if crate::hq_ipc::builds_here(crate::hq_ipc::in_daemon_mode()) {
+        return;
+    }
+    crate::files_drives::held();
+}
+
+#[tauri::command]
+pub async fn nested_if() {
+    tauri::async_runtime::spawn(async move {
+        if in_daemon_mode() {
+            return;
+        }
+    });
+    notes_vault::vault();
+}
+
+#[tauri::command]
+pub async fn nested_else() {
+    if let Ok(dir) = data_dir() {
+        if crate::shell_mode::is_shell() {
+            crate::relay::call();
+        } else {
+            crate::hq_ipc::service();
+        }
+    }
+}
+
 pub fn task() { let _ = "notes_vault::vault()"; account_ipc::tick(); }
 
 #[cfg(test)]
@@ -166,6 +199,13 @@ def crate_dir():
 
 def main():
     src = crate_dir()
+    try:
+        return check(src)
+    finally:
+        shutil.rmtree(src, ignore_errors=True)
+
+
+def check(src):
     found, commands = gate.reaches(inert=["hq_ipc::end"], src=src)
     got = set(found)
     want = {
@@ -176,11 +216,13 @@ def main():
         "imported:notes",
         "setup:cmds::task:account",
         "protocol:x_protocol:drives",
+        "builds_positive:drives",  # `builds_here(daemon)` is the embedded branch
+        "nested_if:notes",  # an `if` inside a closure decides nothing for the body
     }
     failures = []
     if got != want:
         failures.append(f"reaches: missing {sorted(want - got)}, extra {sorted(got - want)}")
-    if commands != 11:
+    if commands != 14:
         failures.append(f"commands read: {commands}")
     if found.get("imported:notes") != ["cmds::imported", "notes_vault::other"]:
         failures.append(f"chain through a renamed import: {found.get('imported:notes')}")

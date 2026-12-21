@@ -518,6 +518,11 @@ async fn the_agents_window_answers_from_keeperd_over_the_pair() {
 // epic-daemon-pure-client S5: the window is a pure client of keeperd.
 // ---------------------------------------------------------------------------
 
+/// The tabs [`the_window_answers_every_tab_as_embedded_mode`] reads.
+const TABS: [&str; 8] = [
+    "notes", "capture", "files", "sessions", "graph", "agents", "jobs", "settings",
+];
+
 /// The expectations the static gate and this e2e share
 /// (`scripts/check-pure-client.toml`): its `[e2e]` table, tab → the story that
 /// makes that tab answer as embedded mode does.
@@ -534,6 +539,10 @@ fn expected_failures() -> std::collections::BTreeMap<String, String> {
             continue;
         }
         let (key, value) = line.split_once('=').expect("a `tab = \"story\"` line");
+        assert!(
+            TABS.contains(&key.trim()) || key.trim() == "log",
+            "[e2e] names no tab this test reads: {key}"
+        );
         table.insert(
             key.trim().to_owned(),
             value.trim().trim_matches('"').to_owned(),
@@ -638,6 +647,20 @@ struct Server {
 fn server() -> Option<Server> {
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let url = var("KEEPER_SHELL_E2E_HQ_URL")?;
+    // A throwaway server only: production (electra) and the deployed agents
+    // containers (`df-hqr-agents-*`) are never paired with or seeded.
+    let host = url
+        .split("://")
+        .nth(1)
+        .unwrap_or(&url)
+        .split(['/', ':'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    assert!(
+        host != "electra" && !host.starts_with("electra.") && !host.starts_with("df-hqr-agents-"),
+        "KEEPER_SHELL_E2E_HQ_URL names a production host: {host}"
+    );
     let token = var("KEEPER_SHELL_E2E_HQ_OPERATOR_TOKEN").expect("the operator's token");
     let actor = var("KEEPER_SHELL_E2E_HQ_ACTOR").expect("the person's actor id");
     let domain = var("KEEPER_SHELL_E2E_HQ_DOMAIN").expect("the domain");
@@ -775,6 +798,7 @@ async fn the_window_answers_every_tab_as_embedded_mode() {
     let config = json!({
         "server": server.as_ref().map(|s| s.url.clone()),
         "domain": server.as_ref().map(|s| s.domain.clone()),
+        "settleMs": if server.is_some() { 15000 } else { 0 },
     });
     let script = page_script(
         &home,
@@ -819,12 +843,16 @@ async fn the_window_answers_every_tab_as_embedded_mode() {
             failures.push(format!("the window holds {target}"));
         }
     }
+    // INV-4: keeperd's stores stay keeperd's; the window has its pair.
+    for store in ["keeper.lock", "a2ui/a2ui.db", "wire/state.db"] {
+        if holds(window, &home.data(), store) {
+            failures.push(format!("the window holds {store}"));
+        }
+    }
 
     // Every tab, as embedded mode answered it.
     let expected = expected_failures();
-    for tab in [
-        "notes", "capture", "files", "sessions", "graph", "agents", "jobs", "settings",
-    ] {
+    for tab in TABS {
         let (Some(here), Some(there)) = (embedded.get(tab), shell.get(tab)) else {
             failures.push(format!(
                 "{tab}: no answer (embedded {embedded:?}, daemon {shell:?})"

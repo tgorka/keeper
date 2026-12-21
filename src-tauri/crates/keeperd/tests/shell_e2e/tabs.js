@@ -26,15 +26,18 @@
   }
   if (E2E.seed) {
     const { domain, drive, folder, roles } = E2E.seed;
-    for (let attempt = 0; attempt < 60; attempt += 1) {
-      const set = await answer("files_set_folder", { domain, drive, folder });
-      if (!set.error) break;
-      await wait(1000);
+    // The paired domain arrives after the pairing: ask until its drive takes the folder.
+    let set = { error: "not tried" };
+    for (let attempt = 0; attempt < 60 && set.error; attempt += 1) {
+      set = await answer("files_set_folder", { domain, drive, folder });
+      if (set.error) await wait(1000);
     }
+    await say(`seed folder ${set.error ? `refused ${JSON.stringify(set.error)}` : "set"}`);
     const seeded = await answer("files_set_roles", { domain, drive, roles });
-    await say(`seed ${seeded.error ? `refused ${JSON.stringify(seeded.error)}` : "roles set"}`);
-    await wait(E2E.settleMs ?? 5000);
+    await say(`seed roles ${seeded.error ? `refused ${JSON.stringify(seeded.error)}` : "set"}`);
   }
+  // What the window reads from keeperd (or its own Hq) settles after the page loads.
+  await wait(E2E.settleMs ?? 0);
 
   // Volatile fields (clocks, ages) are not the tab's data.
   const volatile = /(AtMs|At|Ms|Ago|elapsed|updated|checked|since)$/;

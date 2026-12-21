@@ -576,8 +576,15 @@ mod os_secrets {
 
     #[cfg(debug_assertions)]
     fn test_store() -> Option<std::sync::Arc<dyn keeper_daemon::secrets::Secrets>> {
-        std::env::var_os(keeper_daemon::secrets::TEST_SECRETS_VAR)
-            .map(|_| keeper_daemon::secrets::this_install())
+        static STORE: std::sync::OnceLock<
+            Option<std::sync::Arc<dyn keeper_daemon::secrets::Secrets>>,
+        > = std::sync::OnceLock::new();
+        STORE
+            .get_or_init(|| {
+                std::env::var_os(keeper_daemon::secrets::TEST_SECRETS_VAR)
+                    .map(|_| keeper_daemon::secrets::this_install())
+            })
+            .clone()
     }
 
     #[cfg(not(debug_assertions))]
