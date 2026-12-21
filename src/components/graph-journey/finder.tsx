@@ -42,13 +42,15 @@ export interface SearchFieldProps {
   domain: string | null;
   /** Escape on an empty field: give focus back to the map. */
   onLeave(): void;
+  /** Journey closes its whole on-stone filter and returns focus to the current stone. */
+  onClear?(): void;
   /** Words typed: the person asks for the search panel. */
   onSearch(): void;
 }
 
 /** The header's large search field (Flow C step 1): the search chord focuses it. */
 export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(function SearchField(
-  { finder, domain, onLeave, onSearch },
+  { finder, domain, onLeave, onSearch, onClear },
   ref,
 ) {
   const chord = useSearchChordLabel();
@@ -71,6 +73,10 @@ export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(functi
           if (event.key !== "Escape") return;
           event.preventDefault();
           event.stopPropagation();
+          if (onClear) {
+            onClear();
+            return;
+          }
           if (finder.text !== "") {
             finder.setText("");
             return;
@@ -84,7 +90,7 @@ export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(functi
           type="button"
           className="journey-icon-button"
           aria-label="Clear search"
-          onClick={() => finder.setText("")}
+          onClick={onClear ?? (() => finder.setText(""))}
         >
           <X className="size-3.5" aria-hidden />
         </button>

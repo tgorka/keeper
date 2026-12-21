@@ -25,6 +25,14 @@
   font-size: 13px;
 }
 
+.journey-view[data-layout="journey"]
+  :is(.journey-header, .journey-bottom)
+  :is(.journey-breadcrumb, .journey-level) {
+  --foreground: var(--journey-ink);
+  --muted-foreground: var(--journey-soft);
+  --ring: var(--river-lantern);
+}
+
 .journey-view[data-layout="journey"] .journey-header {
   min-height: 56px;
 }

@@ -641,7 +641,8 @@
   outline: none;
 }
 
-.journey-search-input::-webkit-search-cancel-button {
+.journey-search-input::-webkit-search-cancel-button,
+.journey-face-query input::-webkit-search-cancel-button {
   display: none;
 }
 
@@ -1396,13 +1397,9 @@
 /* Rings at the river stone's waterline, in the stones' plane, behind the stone. */
 .journey-river-ripples {
   position: absolute;
-  left: 0;
-  top: 0;
-  width: calc(var(--w) * 1.25cqw);
   aspect-ratio: 5;
   pointer-events: none;
-  transform: translate(calc(var(--x) * 1cqw), calc(var(--y) * 1cqw * 941 / 1672))
-    translate(-50%, calc(var(--w) * 0.12cqw));
+  transform: translate(-50%, -50%);
 }
 
 .journey-river-ring {
@@ -2111,6 +2108,9 @@
   .journey-plane .journey-label {
     padding: 3px;
   }
+  .journey-plane .journey-stone:is([data-place="parent"], [data-place="right"]) .journey-label {
+    max-height: 100%;
+  }
   .journey-plane .journey-stone[data-place="source"] .journey-label {
     max-height: 54px;
   }
@@ -2330,7 +2330,7 @@
   color: var(--river-edge-contains);
 }
 
-.journey-face-minor[aria-pressed="true"] {
+.journey-face-minor[aria-expanded="true"] {
   border-color: color-mix(in srgb, var(--river-lantern) 72%, transparent);
   background: color-mix(in srgb, var(--river-lantern) 22%, var(--river-pill));
   color: var(--river-lantern);
@@ -2364,7 +2364,7 @@
 }
 
 .journey-face-query:focus-within {
-  outline: 2px solid var(--ring);
+  outline: 2px solid var(--river-lantern);
   outline-offset: 1px;
 }
 
@@ -2397,9 +2397,10 @@
   outline: none;
 }
 
-.journey-face-query input::placeholder {
+.journey-face-query input::placeholder,
+.journey-face-chips .journey-chip-input::placeholder {
   color: var(--face-mist);
-  opacity: 0.85;
+  opacity: 1;
 }
 
 .journey-face-chips {

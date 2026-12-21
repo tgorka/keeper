@@ -287,8 +287,15 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
     rig();
     render(<RiverView focus={notesFocus} />);
     const options = await screen.findByRole("button", { name: "Map options" });
+    const selection = window.getSelection();
+    selection?.selectAllChildren(options);
     fireEvent.click(options);
     expect(options).toHaveAttribute("aria-expanded", "true");
+    selection?.removeAllRanges();
+    fireEvent.mouseDown(options);
+    fireEvent.click(options);
+    expect(options).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(options);
     fireEvent.keyDown(window, { key: "Escape" });
     expect(options).toHaveFocus();
     fireEvent.click(options);
@@ -373,7 +380,7 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
         hits[0].file_extension = "MD";
         hits[1].node.title = "Report.PDF";
         hits[1].file_extension = null;
-        hits[2].node.title = "Untitled";
+        hits[2].node.title = "Release 0.14.2";
         hits[2].file_extension = null;
         return page;
       },
@@ -413,6 +420,7 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
     const list = screen.getByRole("list", { name: "Notes entries" });
     expect(within(list).getAllByRole("link")).toHaveLength(2);
     expect(findCalls(transport).map((call) => call.after)).toEqual([undefined, "3", "6", "9"]);
+    expect(screen.getByTitle("Next files")).toBeInTheDocument();
     fireEvent.click(within(error).getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(within(list).getAllByRole("link")).toHaveLength(12));
     expect(findCalls(transport).map((call) => call.after)).toEqual([
@@ -512,6 +520,54 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
     expect(screen.getByRole("list", { name: "Work entries" })).toBeInTheDocument();
   });
 
+  it.each([
+    "Clear filter",
+    "Close filters",
+    "Clear search",
+    "Escape",
+  ])("returns to the compact stone after %s in a folder with no files", async (action) => {
+    rig();
+    render(<RiverView focus={{ ...RIVER_DOMAIN, node: RIVER_IDS.journal }} />);
+    await screen.findByRole("button", { name: "Map options" });
+    const header = screen.getByRole("searchbox", { name: "Search tgdrive" });
+    fireEvent.change(header, { target: { value: "harbor" } });
+    fireEvent.click(screen.getByRole("button", { name: "In Journal" }));
+    fireEvent.click(screen.getByRole("button", { name: "High" }));
+    if (action === "Escape") fireEvent.keyDown(header, { key: "Escape" });
+    else fireEvent.click(screen.getByRole("button", { name: action }));
+    expect(header).toHaveValue("");
+    expect(screen.queryByTestId("journey-map-filter")).toBeNull();
+    expect(document.activeElement).toHaveAttribute("data-stone-button", RIVER_IDS.journal);
+  });
+
+  it("reaches a nested search result from the current stone and opens its own collection on web", async () => {
+    const create = vi.fn();
+    vi.stubGlobal("chrome", {
+      tabs: { create },
+      runtime: { getURL: (path: string) => `chrome-extension://test/${path}` },
+    });
+    try {
+      rig();
+      render(<RiverView focus={notesFocus} />);
+      await screen.findByRole("list", { name: "Notes entries" });
+      fireEvent.change(screen.getByRole("searchbox", { name: "Search tgdrive" }), {
+        target: { value: "Harbor walk" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "In Notes" }));
+      const matches = await screen.findByRole("list", { name: "Notes filter results" });
+      const [match] = within(matches).getAllByRole("link");
+      const button = within(stoneOf(RIVER_IDS.notes) as HTMLElement).getByRole("button", {
+        name: "Notes",
+      });
+      fireEvent.keyDown(button, { key: "ArrowDown" });
+      expect(match).toHaveFocus();
+      fireEvent.keyDown(match, { key: "Enter", ctrlKey: true });
+      expect(create).toHaveBeenCalledWith({ url: expect.stringContaining(RIVER_IDS.y2026) });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("keeps the loaded scroll offset across a text filter", async () => {
     rig();
     render(<RiverView focus={{ ...RIVER_DOMAIN, node: RIVER_IDS.y2023 }} />);
@@ -527,5 +583,9 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
     const after = screen.getByTestId("journey-map-leaf-list");
     expect(after.scrollTop).toBe(1700);
     expect(within(after).getAllByRole("link")[0].dataset.row).toBe(first);
+    fireEvent.change(screen.getByRole("combobox", { name: "Sort files" }), {
+      target: { value: "title" },
+    });
+    expect((await screen.findByTestId("journey-map-leaf-list")).scrollTop).toBe(0);
   });
 });

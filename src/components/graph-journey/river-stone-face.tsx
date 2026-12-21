@@ -73,7 +73,8 @@ function fileType(hit: FinderHit) {
             ? "video"
             : null;
   const Icon = media === null ? VIEWER_ICON[format.icon] : VIEWER_ICON[`file-${media}`];
-  const badge = ext !== null && /^[a-z0-9]{1,8}$/.test(ext) ? ext.toUpperCase() : null;
+  const known = Boolean(hit.fileExtension) || format !== UNKNOWN_ENTRY || media !== null;
+  const badge = known && ext !== null && /^[a-z0-9]{1,8}$/.test(ext) ? ext.toUpperCase() : null;
   return { Icon, tone: media ?? format.format, badge };
 }
 
@@ -126,6 +127,7 @@ function FaceList({ finder, label, filtering, savedTop, measure, renderRow }: Fa
   }, [onPosition]);
   const max = Math.max(0, extent - height);
   const below = top < max - 1;
+  const more = below || results.next !== null;
   const thumb = Math.min(usable, Math.max(25, (usable * height) / Math.max(1, extent)));
   const start = Math.min(results.hits.length, 1 + Math.round(top / pitch));
   const end = Math.min(results.hits.length, start + visible - 1);
@@ -193,14 +195,17 @@ function FaceList({ finder, label, filtering, savedTop, measure, renderRow }: Fa
           <button
             type="button"
             className="journey-face-more"
-            title={below ? "Next files" : "Back to first file"}
+            title={more ? "Next files" : "Back to first file"}
             onClick={() => {
               const el = scroller.current;
-              if (el) el.scrollTop = below ? top + visible * pitch : 0;
+              if (!below && results.next !== null) {
+                if (results.status === "failed") finder.retry();
+                else finder.loadMore();
+              } else if (el) el.scrollTop = below ? top + visible * pitch : 0;
             }}
           >
             {start}–{end} of {results.count}{" "}
-            {below ? (
+            {more ? (
               <ChevronDown className="size-3.5" aria-hidden />
             ) : (
               <ChevronUp className="size-3.5" aria-hidden />
@@ -258,13 +263,8 @@ export function RiverStoneFace({
   const showFilterBar = filterOpen || filtering;
   const total = filtering || results.status === "ready" ? results.count : stone.entries;
   const savedTop = useRef(0);
-  const trigger = useRef<HTMLButtonElement>(null);
   const sources = artSources(cutout);
-  const clear = () => {
-    finder.clearSearch();
-    onToggleFilter(false);
-    trigger.current?.focus();
-  };
+  const clear = () => onToggleFilter(false);
 
   const scopeLabel =
     finder.scope === "drive"
@@ -363,6 +363,7 @@ export function RiverStoneFace({
                 aria-label="Sort files"
                 value={finder.sort}
                 onChange={(event) => {
+                  if (!filtering) savedTop.current = 0;
                   finder.setSort(event.target.value);
                 }}
               >
@@ -376,7 +377,6 @@ export function RiverStoneFace({
             <button
               type="button"
               className="journey-face-minor"
-              ref={trigger}
               aria-expanded={showFilterBar}
               aria-label={showFilterBar ? "Close filters" : `Filter in ${stone.node.title}`}
               onClick={() => (showFilterBar ? clear() : onToggleFilter(true))}
@@ -477,7 +477,7 @@ export function RiverStoneFace({
                     data-vrow
                     className="journey-face-pick"
                     data-row={node.id}
-                    data-row-of={holderId}
+                    data-row-of={stone.node.id}
                     aria-current={selected ? "true" : undefined}
                     onClick={(event) => {
                       event.stopPropagation();

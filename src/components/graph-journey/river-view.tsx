@@ -311,6 +311,7 @@ function JourneyMap(
     () => journeyBounds(placed, size.width, size.height, expanded),
     [placed, size, expanded],
   );
+  const riverBounds = bounds.get(frame.focus);
   const edges = useMemo(() => {
     const boxes = new Map<string, StoneBox>();
     for (const { stone, place } of placed) {
@@ -350,7 +351,7 @@ function JourneyMap(
         data-fit={fit === "contain" ? "contain" : undefined}
         onTransitionEnd={measure}
       >
-        {ambience.motion && <RiverRipples slot={landscape.river} />}
+        {ambience.motion && riverBounds && <RiverRipples bounds={riverBounds} />}
         <RiverEdges key={frame.focus} edges={edges} />
         <ul className="journey-stones" aria-label="Stones">
           {placed.map(({ stone, place, slot }) =>
@@ -675,6 +676,11 @@ export default function RiverView({
       : null;
   const finder = useFinder(domain, focusNode, path.length <= 1, river.tick, current);
   const pendingFilter = useRef<string | null>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a drive change retires pending focus and any empty filter bar.
+  useLayoutEffect(() => {
+    pendingFilter.current = null;
+    setMapFilterOpen(false);
+  }, [domain?.server, domain?.domain]);
   const startFilter = (id = frame?.focus) => {
     if (current === null || id === undefined) {
       searchRef.current?.focus();
@@ -1019,13 +1025,17 @@ export default function RiverView({
       ?.focus();
   }, [frame, selectedRow]);
 
+  const closeFilter = () => {
+    pendingFilter.current = null;
+    finder.clearSearch();
+    setMapFilterOpen(false);
+    if (current) focusAfter.current = `[data-stone-button="${CSS.escape(current.node.id)}"]`;
+  };
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (frame === null || event.defaultPrevented) return;
     if (event.key === "Escape" && current && (mapFilterOpen || finder.searching)) {
       event.preventDefault();
-      finder.clearSearch();
-      setMapFilterOpen(false);
-      focusAfter.current = `[data-stone-button="${CSS.escape(frame.focus)}"]`;
+      closeFilter();
       return;
     }
     if (isTyping(event.target)) return;
@@ -1040,9 +1050,8 @@ export default function RiverView({
     const target = event.target instanceof HTMLElement ? event.target : null;
     // Enter opens the stone or selects the row it is on; on any other control it is that
     // control's own (Unfold, Retry…).
-    const hitId =
-      target?.dataset.row ??
-      target?.closest(".journey-face-row")?.querySelector<HTMLElement>("[data-row]")?.dataset.row;
+    const hitId = target?.closest(".journey-face-row")?.querySelector<HTMLElement>("[data-row]")
+      ?.dataset.row;
     const hit = current && hitId ? finder.results.hits.find((h) => h.node.id === hitId) : undefined;
     if (action.type === "open") {
       const stone = target?.dataset.stoneButton;
@@ -1057,7 +1066,7 @@ export default function RiverView({
           else if (row === selectedRow && shell) openViewer(hit.node, hit.path);
           else selectFile(row, hit.collection?.id ?? frame.focus, hit.node, hit.path);
         } else if (row === selectedRow && shell) openViewer();
-        else selectRow(row, target?.dataset.rowOf ?? frame.focus);
+        else (current ? selectFile : selectRow)(row, target?.dataset.rowOf ?? frame.focus);
       }
       return;
     }
@@ -1065,7 +1074,7 @@ export default function RiverView({
     if (action.type === "new-window") {
       const leaf =
         hit ??
-        (current && target?.dataset.stoneButton === undefined
+        (current && target?.dataset.stoneButton === undefined && target?.dataset.row === undefined
           ? finder.results.hits.find((h) => h.node.id === selectedRow)
           : undefined);
       if (leaf && shell && leaf.node.kind !== "Collection") {
@@ -1075,7 +1084,9 @@ export default function RiverView({
       }
       if (!windowsOpen) return;
       event.preventDefault();
-      if (hit?.node.kind === "Collection") void openNodeWindow(hit.node, shell?.openWindow ?? null);
+      if (leaf?.node.kind === "Collection")
+        void openNodeWindow(leaf.node, shell?.openWindow ?? null);
+      else if (leaf?.collection) void openNodeWindow(leaf.collection, shell?.openWindow ?? null);
       else newWindow(target?.dataset.stoneButton ?? target?.dataset.rowOf);
       return;
     }
@@ -1362,7 +1373,14 @@ export default function RiverView({
 
   const searchChord = useSearchChordLabel();
   const openMapContextMenu = (event: MouseEvent<HTMLElement>) => {
-    if (wantsNativeContextMenu(event.target)) return;
+    const button =
+      event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : undefined;
+    if (!button && wantsNativeContextMenu(event.target)) return;
+    if (button && contextMenu?.label === "River map actions") {
+      setContextMenu(null);
+      button.focus();
+      return;
+    }
     event.preventDefault();
     const { x, y } = menuPoint(event);
     const entries: RiverMenuEntry[] = [
@@ -1431,10 +1449,10 @@ export default function RiverView({
         },
       );
     }
-    const trigger = event.currentTarget;
-    const anchor = trigger instanceof HTMLButtonElement ? trigger.getBoundingClientRect() : null;
-    if (anchor) trigger.focus();
+    const anchor = button?.getBoundingClientRect();
+    button?.focus();
     setContextMenu({
+      trigger: button,
       x: anchor?.left ?? x,
       y: anchor ? anchor.bottom + 6 : y,
       label: "River map actions",
@@ -1541,6 +1559,7 @@ export default function RiverView({
             finder={finder}
             domain={domain?.domain ?? null}
             onLeave={() => focusStone(frame?.focus)}
+            onClear={current && (mapFilterOpen || finder.searching) ? closeFilter : undefined}
             onSearch={() => {
               if (current) setMapFilterOpen(true);
               else asked("results");
@@ -1669,7 +1688,13 @@ export default function RiverView({
               ambience={ambience}
               finder={finder}
               filterOpen={mapFilterOpen}
-              onToggleFilter={(open) => (open ? startFilter() : setMapFilterOpen(false))}
+              onToggleFilter={(open) => {
+                if (open) startFilter();
+                else {
+                  closeFilter();
+                  if (current && current.entries > 0) focusAfter.current = ".journey-face-minor";
+                }
+              }}
               filterRef={filterRef}
               windowsOpen={shell === undefined ? false : fileWindowsOpen ? "desktop" : "mobile"}
               onPickHit={(hit) =>

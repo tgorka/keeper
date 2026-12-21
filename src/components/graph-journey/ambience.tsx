@@ -23,7 +23,7 @@ import {
 } from "./ambience.ts";
 import { artSources } from "./art";
 import { BAR_BUTTON } from "./bottom-bar";
-import type { Slot } from "./layout";
+import type { Rect } from "./layout";
 import SLOTS from "./slots.json";
 import type { TapRipple } from "./use-ambience";
 
@@ -234,12 +234,16 @@ export function WaterLayer(props: {
 }
 
 /** Rings at the river stone's waterline (E02-REQ-39), in the stones' plane, behind the stone. */
-export function RiverRipples({ slot }: { slot: Slot }) {
+export function RiverRipples({ bounds }: { bounds: Rect }) {
   return (
     <div
       className="journey-river-ripples"
       aria-hidden="true"
-      style={{ "--x": slot.x, "--y": slot.y, "--w": slot.scale } as CSSProperties}
+      style={{
+        left: bounds.left + bounds.width / 2,
+        top: bounds.top + bounds.height * 0.91,
+        width: bounds.width * 1.25,
+      }}
     >
       {[0, 1, 2, 3].map((ring) => (
         <span

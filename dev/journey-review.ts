@@ -281,7 +281,7 @@ async function scenes(session: Session, width: number, height: number): Promise<
   await waitFor(session, "the sources", q('[data-place="source"]'));
   shots.push(await shoot(session, name("05")));
   // In the desktop fixture, the app's standalone file window is a separate browser tab.
-  const open = q('[role="group"][aria-label="Open"] button:not(:disabled)');
+  const open = q('[role="group"][aria-label="Open"] button[title="Open"]:not(:disabled)');
   if (await session.evaluate<boolean>(`Boolean(${open})`)) {
     await session.send("Runtime.evaluate", { expression: `${open}.click()`, userGesture: true });
     let tab: Target | undefined;

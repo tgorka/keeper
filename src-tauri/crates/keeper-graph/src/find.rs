@@ -414,16 +414,19 @@ fn file_extensions(
         "SELECT r.node_id, f.name FROM kg_file_refs r \
          JOIN files_entries f ON f.domain = r.graph AND f.id = r.entry_id \
          WHERE r.graph = ? AND r.node_kind = 'Resource' \
-         AND f.kind = 'file' AND f.lifecycle = 'live' AND r.node_id IN ({})",
+         AND f.kind = 'file' AND f.lifecycle = 'live' AND r.node_id IN ({}) \
+         ORDER BY r.node_id, r.entry_id",
         river::placeholders(ids.len())
     );
     let mut params = vec![json!(reader.domain)];
     params.extend(river::ids(ids));
-    let rows = match reader.query(&sql, &params) {
+    let mut rows = match reader.query(&sql, &params) {
         Ok(rows) => rows,
         Err(ui::ReadError::NotHere) => return Ok(HashMap::new()),
         Err(error) => return Err(error.into()),
     };
+    // Match the inspector's entry order, even if the first live file has no suffix.
+    rows.dedup_by(|a, b| a.get("node_id") == b.get("node_id"));
     Ok(rows
         .iter()
         .filter_map(|row| {

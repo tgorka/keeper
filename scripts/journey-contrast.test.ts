@@ -181,39 +181,49 @@ describe("label contrast over the art (E02-REQ-45)", () => {
       const alpha = 0.28 + 0.72 * pill.alpha;
       const match = { rgb: over(pill.rgb, { rgb: LANTERN, alpha: 0.28 / alpha }), alpha };
       for (const [light, layer] of lights(SCENES[id])) {
-        const box = centred(
-          x,
-          y,
-          STAGE.width * (id === "falls" ? 0.435 : 0.409),
-          STAGE.height * (id === "falls" ? 0.668 : 0.7),
-        );
-        const { brightest } = sampleLabel(
-          {
-            landscape: art(landscape.art),
-            light: layer,
-            glows: glowsOf(SCENES[id]),
-            cutout: { png: art(landscape.recordsCutout), box },
-            scrim: SCRIMS["scrim-strong"],
-            label: {
-              left: box.left + box.width * 0.14,
-              top: box.top + box.height * 0.15,
-              width: box.width * 0.765,
-              height: box.height * 0.72,
+        // Mixed, files only, and both narrower face insets, measured on each landscape.
+        for (const [width, left, top, innerWidth, innerHeight] of [
+          [STAGE.width * 0.409, 0.14, 0.15, 0.765, 0.72],
+          [STAGE.width * 0.435, 0.14, 0.15, 0.765, 0.72],
+          [406, 0.12, 0.145, 0.8, 0.73],
+          [310, 0.1, 0.145, 0.83, 0.73],
+        ]) {
+          const box = centred(
+            x,
+            y,
+            width,
+            Math.min(width <= 406 ? 455 : Infinity, STAGE.height * (id === "falls" ? 0.668 : 0.7)),
+          );
+          const { brightest } = sampleLabel(
+            {
+              landscape: art(landscape.art),
+              light: layer,
+              glows: glowsOf(SCENES[id]),
+              cutout: { png: art(landscape.recordsCutout), box },
+              scrim: SCRIMS["scrim-strong"],
+              label: {
+                left: box.left + box.width * left,
+                top: box.top + box.height * top,
+                width: box.width * innerWidth,
+                height: box.height * innerHeight,
+              },
             },
-          },
-          INK,
-        );
-        // Omit the additional dark gradient, measuring the lighter bound under the ink.
-        const selected = over(over(brightest, { ...pill, alpha: 0.45 * pill.alpha }), {
-          rgb: LANTERN,
-          alpha: 0.14,
-        });
-        const hover = over(brightest, { rgb: INK, alpha: 0.0392 });
-        for (const background of [brightest, hover, selected]) {
-          for (const ink of [INK, secondary, LANTERN]) {
-            expect(contrast(ink, background), light).toBeGreaterThanOrEqual(FLOOR);
+            INK,
+          );
+          // Omit the additional dark gradient, measuring the lighter bound under the ink.
+          const selected = over(over(brightest, { ...pill, alpha: 0.45 * pill.alpha }), {
+            rgb: LANTERN,
+            alpha: 0.14,
+          });
+          const hover = over(brightest, { rgb: INK, alpha: 0.0392 });
+          for (const background of [brightest, hover, selected]) {
+            for (const ink of [INK, secondary, LANTERN]) {
+              expect(contrast(ink, background), light).toBeGreaterThanOrEqual(FLOOR);
+            }
+            expect(contrast(matchInk, over(background, match)), light).toBeGreaterThanOrEqual(
+              FLOOR,
+            );
           }
-          expect(contrast(matchInk, over(background, match)), light).toBeGreaterThanOrEqual(FLOOR);
         }
       }
     });
