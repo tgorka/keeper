@@ -456,25 +456,20 @@ async fn attach_now(app: &AppHandle, data_dir: &Path) -> Result<Arc<ShellChannel
     // keeperd's own (story E05 S1).
     core.set_ticked_vaults(keeperds_vaults(&channel).await);
     // keeperd's held drives (0.14.1 S1): every path reader of the window
-    // (`files_drives::held`) reads them, kept current while attached; a
-    // change rescans the notes vaults and session zones.
-    // `notes_vault::start` and `sessions_root::start` ran before this list
-    // arrived: they scan again once it is here.
-    match crate::files_drives::daemon::refresh_held().await {
-        Ok(true) => {
-            crate::notes_vault::refresh(app);
-            crate::sessions_root::refresh(app);
-        }
-        Ok(false) => {}
-        Err(error) => {
-            tracing::warn!(target: "keeper::shell", message = %error.message, "keeper's background service did not list its drives");
-        }
-    }
+    // (`files_drives::held`) reads them, kept current while attached. Any
+    // change to the list kept, whoever reads it (this first read, the
+    // stream, a save's confirmation, a forget), rescans the notes vaults
+    // and session zones: `notes_vault::start` and `sessions_root::start` ran
+    // before the first list arrived.
     let rescan = app.clone();
-    crate::files_drives::daemon::follow_held(move || {
+    crate::files_drives::daemon::keeperds::on_change(move || {
         crate::notes_vault::refresh(&rescan);
         crate::sessions_root::refresh(&rescan);
     });
+    if let Err(error) = crate::files_drives::daemon::refresh_held().await {
+        tracing::warn!(target: "keeper::shell", message = %error.message, "keeper's background service did not list its drives");
+    }
+    crate::files_drives::daemon::follow_held();
     follow_report(Arc::clone(&channel), data_dir.to_path_buf(), first);
     if agents_probe() {
         tauri::async_runtime::spawn(probe_agents());

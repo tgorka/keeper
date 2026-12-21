@@ -76,24 +76,18 @@ fn held_drive(id: &str) -> Result<HeldDrive, IpcError> {
 /// `held` for a save: refused, with the shadow reason, unless its domain's
 /// discovery entry says `files_writes: open` now. The Files pane hands no
 /// fenced drive an edit id; this holds even if one reaches here another way.
-///
-/// In daemon mode keeperd's held drives are read again first, over the pair
-/// (the window's list follows them a moment late): a drive moved, forgotten
-/// or fenced since is never written to, and when keeperd does not answer
-/// nothing is written.
+/// Embedded mode; daemon mode asks keeperd ([`writable`]).
 pub(crate) fn writable_drive(id: &str) -> Result<HeldDrive, IpcError> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if crate::hq_ipc::in_daemon_mode() {
-        crate::files_drives::daemon::refresh_held_blocking().map_err(|error| {
-            tracing::warn!(message = %error.message, "files: a save was refused; keeperd did not confirm its drives");
-            open_failure(format!(
-                "keeper could not confirm this drive with its background service, so nothing was saved: {}",
-                error.message
-            ))
-        })?;
-    }
     let held = held_drive(id)?;
     let writes = domain_writes(&held.domain);
+    writes_allow(held, writes)
+}
+
+/// `held` if its domain's `writes` let a save in, else the refusal.
+fn writes_allow(
+    held: HeldDrive,
+    writes: Option<keeper_files::readonly::Writes>,
+) -> Result<HeldDrive, IpcError> {
     let verdict = keeper_files::readonly::write_verdict(writes);
     if verdict.writable {
         return Ok(held);
@@ -102,6 +96,89 @@ pub(crate) fn writable_drive(id: &str) -> Result<HeldDrive, IpcError> {
     Err(open_failure(verdict.reason.unwrap_or_else(|| {
         keeper_files::readonly::SHADOW_REASON.to_owned()
     })))
+}
+
+/// How long a save waits for keeperd to confirm its drives.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) const CONFIRM_WITHIN: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// The drive `id` a save may write into now ([`writable_drive`]'s rule).
+/// In daemon mode keeperd's held drives are asked for first, over the pair,
+/// within [`CONFIRM_WITHIN`] (the window's own list follows them a moment
+/// late): the drive and its writes come from that answer, so a drive moved,
+/// forgotten or fenced since is never written to, and when keeperd does
+/// not answer in time nothing is written.
+pub(crate) async fn writable(id: &str) -> Result<HeldDrive, IpcError> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        return confirm_writable(
+            id,
+            CONFIRM_WITHIN,
+            crate::relay::call_as("files_held", serde_json::json!({})),
+        )
+        .await;
+    }
+    let id = id.to_owned();
+    tokio::task::spawn_blocking(move || writable_drive(&id))
+        .await
+        .map_err(|err| open_failure(format!("could not check the drive: {err}")))?
+}
+
+/// [`writable`] in daemon mode over `asked` (keeperd's `files_held`),
+/// bounded by `within`: the list answered is kept (rescanning what reads
+/// it, when it changed) and the drive is resolved from it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) async fn confirm_writable(
+    id: &str,
+    within: std::time::Duration,
+    asked: impl std::future::Future<
+        Output = Result<Vec<keeper_daemon_api::window::HeldDriveVm>, IpcError>,
+    >,
+) -> Result<HeldDrive, IpcError> {
+    let refused = |why: String| {
+        tracing::warn!(%why, "files: a save was refused; keeperd did not confirm its drives");
+        open_failure(format!(
+            "keeper could not confirm this drive with its background service, so nothing was \
+             saved: {why}"
+        ))
+    };
+    let list = match tokio::time::timeout(within, asked).await {
+        Ok(Ok(list)) => list,
+        Ok(Err(error)) => return Err(refused(error.message)),
+        Err(_) => {
+            return Err(refused(format!(
+                "it did not answer within {} s",
+                within.as_secs()
+            )))
+        }
+    };
+    let found = crate::files_drives::daemon::keeperds::find(&list, id);
+    crate::files_drives::daemon::keeperds::keep(&list);
+    let (held, writes) =
+        found.ok_or_else(|| open_failure(format!("This device holds no drive {id}.")))?;
+    writes_allow(held, writes)
+}
+
+/// `vault` for a save into `held`: refused (retriable) when its folder is
+/// not the drive's folder now (the drive moved and the vault registry has
+/// not followed yet), so a note is never written into the old folder.
+pub(crate) fn vault_at(
+    held: &HeldDrive,
+    vault: Option<crate::notes_vault::Vault>,
+) -> Result<Option<crate::notes_vault::Vault>, IpcError> {
+    match vault {
+        Some(vault) if vault.local_path != held.folder => {
+            tracing::info!(drive = %held.drive, "files: a save waits for the notes vault to follow its drive's move");
+            Err(IpcError {
+                retriable: true,
+                ..open_failure(
+                    "This drive's notes are moving to its new folder; save again in a moment."
+                        .to_owned(),
+                )
+            })
+        }
+        vault => Ok(vault),
+    }
 }
 
 /// `domain`'s `files_writes` as discovery last said it: this window's
@@ -468,8 +545,18 @@ pub async fn sync_export_pdf(
         let lookup_id = id.clone();
         let lookup_subpath = subpath.clone();
         let named = subpath.clone();
+        // Daemon mode: the PDF is written into the drive's folder, so the
+        // drive is confirmed with keeperd first, as a save's is.
+        let confirmed = if crate::hq_ipc::in_daemon_mode() {
+            Some(writable(&id).await?)
+        } else {
+            None
+        };
         let source = tokio::task::spawn_blocking(move || {
-            let held = held_drive(&lookup_id)?;
+            let held = match confirmed {
+                Some(held) => held,
+                None => held_drive(&lookup_id)?,
+            };
             resolve_drive_file(&held, &lookup_subpath)
         })
         .await
@@ -553,6 +640,18 @@ pub async fn sync_export_pdf(
                 return Err(open_failure(said));
             }
         };
+        // Daemon mode: confirmed again after the render, before the write.
+        if crate::hq_ipc::in_daemon_mode() {
+            let held = writable(&id).await?;
+            if !out.starts_with(&held.folder) {
+                tracing::info!(drive = %held.drive, "pdf export: the drive moved while rendering; nothing written");
+                return Err(open_failure(
+                    "This drive moved while the PDF was made, so nothing was written; export \
+                     it again."
+                        .to_owned(),
+                ));
+            }
+        }
         std::fs::write(&out, &bytes)
             .map_err(|err| open_failure(format!("could not write {}: {err}", out.display())))?;
         Ok(out
@@ -627,7 +726,7 @@ pub async fn sync_export_entry(
     ))
 }
 
-fn write_entry_in(
+pub(crate) fn write_entry_in(
     held: &HeldDrive,
     vault: Option<crate::notes_vault::Vault>,
     subpath: &str,
@@ -660,9 +759,9 @@ pub async fn sync_write_entry(
 ) -> Result<(), IpcError> {
     let _ = &state;
     let named = subpath.clone();
+    let held = writable(&id).await?;
     let route = tokio::task::spawn_blocking(move || {
-        let held = writable_drive(&id)?;
-        let vault = crate::notes_vault::vault(&held.id());
+        let vault = vault_at(&held, crate::notes_vault::vault(&held.id()))?;
         write_entry_in(&held, vault, &subpath, &content)
     })
     .await
@@ -778,11 +877,10 @@ pub async fn sync_write_frontmatter(
     let _ = &state;
     let named = subpath.clone();
     let (route, has_sessions, landed) = {
-        let id = id.clone();
+        let held = writable(&id).await?;
         let subpath = subpath.clone();
         tokio::task::spawn_blocking(move || {
-            let held = writable_drive(&id)?;
-            let vault = crate::notes_vault::vault(&held.id());
+            let vault = vault_at(&held, crate::notes_vault::vault(&held.id()))?;
             write_frontmatter_in(
                 || crate::files_drives::replica(&held),
                 &held,

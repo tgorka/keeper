@@ -3,8 +3,6 @@
 //! [`follow_held`]) and a drive's replica asked of keeperd over the pair
 //! ([`Keeperd`]). macOS and Linux only, as the pair is.
 
-use std::sync::Arc;
-
 use super::{DriveEntryStatus, DriveReplica, HeldDrive};
 
 /// A held domain's replica as keeperd holds it, asked over the window's
@@ -74,11 +72,14 @@ impl DriveReplica for Keeperd {
 // ── keeperd's held drives, kept for the window (0.14.1 S1) ───────────────
 
 /// keeperd's held drives as `files_held` last answered them, and each
-/// domain's writes; `None` until the first answer.
+/// domain's writes; `None` until the first answer. Every list kept that
+/// differs from the one before runs the change hook ([`on_change`]: the
+/// notes vaults and session zones scan again), whoever kept it — the
+/// stream, an attach, a save's confirmation, a forget.
 pub(crate) mod keeperds {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
-    use std::sync::{Mutex, PoisonError};
+    use std::sync::{Arc, Mutex, PoisonError};
 
     use keeper_daemon_api::window::HeldDriveVm;
     use keeper_files::readonly::Writes;
@@ -92,10 +93,18 @@ pub(crate) mod keeperds {
         writes: BTreeMap<String, Option<Writes>>,
     }
 
+    type OnChange = Arc<dyn Fn() + Send + Sync>;
+
     static HELD: Mutex<Option<Held>> = Mutex::new(None);
+    static ON_CHANGE: Mutex<Option<OnChange>> = Mutex::new(None);
 
     fn lock() -> std::sync::MutexGuard<'static, Option<Held>> {
         HELD.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Run `changed` whenever the list kept changes (set once, at attach).
+    pub(crate) fn on_change(changed: impl Fn() + Send + Sync + 'static) {
+        *ON_CHANGE.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(changed));
     }
 
     /// The drives keeperd last said it holds (none before its first answer).
@@ -129,33 +138,47 @@ pub(crate) mod keeperds {
         })
     }
 
+    fn writes_of(vm: &HeldDriveVm) -> Option<Writes> {
+        vm.writes
+            .as_deref()
+            .and_then(|word| serde_json::from_value(serde_json::json!(word)).ok())
+    }
+
+    /// The drive whose id is `id` in `list` (as keeperd just answered it),
+    /// with its domain's writes: never read back from the list kept, which
+    /// the stream may replace in between.
+    pub(crate) fn find(list: &[HeldDriveVm], id: &str) -> Option<(HeldDrive, Option<Writes>)> {
+        list.iter()
+            .filter(|vm| vm.id == id)
+            .find_map(|vm| drive_of(vm).map(|held| (held, writes_of(vm))))
+    }
+
     /// Keep `list` as keeperd's held drives: whether it differs from what
-    /// was kept.
+    /// was kept. When it does, the change hook runs (after the list is
+    /// kept, outside its lock).
     pub(crate) fn keep(list: &[HeldDriveVm]) -> bool {
         let drives: Vec<HeldDrive> = list.iter().filter_map(drive_of).collect();
         let writes = list
             .iter()
-            .map(|vm| {
-                let writes = vm
-                    .writes
-                    .as_deref()
-                    .and_then(|word| serde_json::from_value(serde_json::json!(word)).ok());
-                (vm.domain.clone(), writes)
-            })
+            .map(|vm| (vm.domain.clone(), writes_of(vm)))
             .collect();
-        let mut kept = lock();
-        let changed = kept.as_ref().is_none_or(|held| held.drives != drives);
-        *kept = Some(Held { drives, writes });
+        let changed = {
+            let mut kept = lock();
+            let changed = kept.as_ref().is_none_or(|held| held.drives != drives);
+            *kept = Some(Held { drives, writes });
+            changed
+        };
+        if changed {
+            let hook = ON_CHANGE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         changed
     }
-}
-
-/// [`refresh_held`] from synchronous code (a save, before it writes): `Err`
-/// when keeperd did not answer, and the caller refuses.
-pub(crate) fn refresh_held_blocking() -> Result<bool, keeper_core::vm::IpcError> {
-    let list: Vec<keeper_daemon_api::window::HeldDriveVm> =
-        crate::relay::call_blocking_as("files_held", serde_json::json!({}))?;
-    Ok(keeperds::keep(&list))
 }
 
 /// Ask keeperd for its held drives now and keep them: whether they changed.
@@ -167,19 +190,15 @@ pub(crate) async fn refresh_held() -> Result<bool, keeper_core::vm::IpcError> {
 }
 
 /// Follow keeperd's held drives for as long as the window is attached:
-/// keep each list `files_held` streams and, when it changed, run
-/// `changed` (the notes vaults and session zones read it again).
-pub(crate) fn follow_held(changed: impl Fn() + Send + Sync + 'static) {
-    let changed = Arc::new(changed);
+/// keep each list `files_held` streams ([`keeperds::keep`] runs the change
+/// hook when it differs).
+pub(crate) fn follow_held() {
     tauri::async_runtime::spawn(async move {
         loop {
-            let changed = Arc::clone(&changed);
             let followed = crate::relay::run("files_held", serde_json::json!({}), move |item| {
                 match serde_json::from_value::<Vec<keeper_daemon_api::window::HeldDriveVm>>(item) {
                     Ok(list) => {
-                        if keeperds::keep(&list) {
-                            changed();
-                        }
+                        keeperds::keep(&list);
                     }
                     Err(error) => {
                         tracing::warn!(%error, "files: keeperd's held drives did not read");

@@ -203,12 +203,15 @@ async fn the_window_reads_keeperds_drives_in_daemon_mode() {
     );
 
     // The list follows keeperd: a roles change reaches `held()` through the
-    // `files_held` stream, and the window rescans once more.
+    // `files_held` stream, and the window rescans once more (the change
+    // hook, as the attach sets it to rescan the notes vaults and session
+    // zones).
     let rescans = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = Arc::clone(&rescans);
-    super::daemon::follow_held(move || {
+    super::daemon::keeperds::on_change(move || {
         counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     });
+    super::daemon::follow_held();
     crate::relay::call(
         "files_set_roles",
         json!({"domain": "tgdrive", "drive": "tg", "roles": {"notes": "notes"}}),
@@ -256,8 +259,58 @@ async fn the_window_reads_keeperds_drives_in_daemon_mode() {
     .await;
     assert_eq!(blob.status().as_u16(), 404);
 
-    saves_ask_keeperd_first(&discovers, dir.path(), &tg.id()).await;
+    saves_ask_keeperd_first(&discovers, dir.path(), &tg.id(), &rescans).await;
     drop(headless.stop().await);
+
+    // keeperd gone: a save is refused, whatever the window's list says.
+    let channel = crate::shell_mode::channel().expect("attached");
+    tokio::time::timeout(std::time::Duration::from_secs(10), channel.closed())
+        .await
+        .expect("the pair closed");
+    keeperds_plant(&tg);
+    let refused = crate::files_entry_ipc::writable(&tg.id())
+        .await
+        .expect_err("nobody confirms the drive");
+    assert!(
+        refused
+            .message
+            .starts_with("keeper could not confirm this drive with its background service"),
+        "{}",
+        refused.message
+    );
+}
+
+/// Plant a stale `open` list naming `tg` in the window's copy.
+fn keeperds_plant(tg: &super::HeldDrive) {
+    super::daemon::keeperds::keep(&[keeper_daemon_api::window::HeldDriveVm {
+        domain: tg.domain.clone(),
+        drive: tg.drive.clone(),
+        id: tg.id(),
+        folder: tg.folder.clone(),
+        roles: tg.roles.0.clone(),
+        reference: tg.reference.to_string(),
+        writes: Some("open".to_owned()),
+    }]);
+}
+
+/// A keeperd that never answers holds no save hostage: the confirmation
+/// gives up within its bound and refuses.
+#[tokio::test]
+async fn a_save_keeperd_never_confirms_is_refused_in_time() {
+    let started = std::time::Instant::now();
+    let refused = crate::files_entry_ipc::confirm_writable(
+        "files-0000",
+        std::time::Duration::from_millis(100),
+        std::future::pending(),
+    )
+    .await
+    .expect_err("no answer");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(
+        refused.message.contains("did not answer within"),
+        "{}",
+        refused.message
+    );
 }
 
 /// A save in daemon mode (Neon review, S1): the window's list of keeperd's
@@ -269,7 +322,10 @@ async fn saves_ask_keeperd_first(
     discovers: &keeper_daemon::test_support::Discovers,
     dir: &std::path::Path,
     id: &str,
+    rescans: &std::sync::atomic::AtomicUsize,
 ) {
+    use std::sync::atomic::Ordering;
+
     use keeper_daemon_api::window::HeldDriveVm;
 
     use super::daemon::keeperds;
@@ -287,15 +343,44 @@ async fn saves_ask_keeperd_first(
     .await
     .expect("moved on keeperd");
     keeperds::keep(&stale);
-    assert_eq!(held()[0].folder, old_folder, "the window's list is stale");
-    let target = {
-        let id = id.to_owned();
-        blocking(move || crate::files_entry_ipc::writable_drive(&id))
-            .await
-            .expect("still writable")
-    };
+    let old = held()[0].clone();
+    assert_eq!(old.folder, old_folder, "the window's list is stale");
+    let before = rescans.load(Ordering::SeqCst);
+    let target = crate::files_entry_ipc::writable(id)
+        .await
+        .expect("still writable");
     assert_eq!(target.folder, moved.canonicalize().expect("canonical"));
     assert_ne!(target.folder, old_folder, "never the old folder");
+    assert!(
+        rescans.load(Ordering::SeqCst) > before,
+        "the confirmed list rescans the notes vaults and session zones"
+    );
+    // A note saved now: a vault still on the old folder is refused (the
+    // registry has not followed yet); the vault on the new folder takes it,
+    // into the new folder.
+    let stale_vault = crate::notes_files::register_drive(&old).expect("the old vault");
+    let waits = crate::files_entry_ipc::vault_at(&target, Some(stale_vault))
+        .expect_err("never the old folder's vault");
+    assert!(waits.retriable);
+    let vault = crate::notes_files::register_drive(&target).expect("the new vault");
+    let vault = crate::files_entry_ipc::vault_at(&target, Some(vault)).expect("the moved vault");
+    std::fs::write(target.folder.join("notes/n.md"), "before\n").expect("a note");
+    let saved = {
+        let target = target.clone();
+        blocking(move || {
+            crate::files_entry_ipc::write_entry_in(&target, vault, "notes/n.md", "after\n")
+        })
+        .await
+    };
+    assert!(saved.is_ok(), "{:?}", saved.err());
+    assert_eq!(
+        std::fs::read_to_string(target.folder.join("notes/n.md")).expect("saved"),
+        "after\n"
+    );
+    assert!(
+        !old_folder.join("notes/n.md").exists(),
+        "nothing in the old folder"
+    );
 
     // The domain turned read-only: discovery says `shadow` (asked again
     // every 30 s); a stale `open` list never lets a save through.
@@ -307,7 +392,7 @@ async fn saves_ask_keeperd_first(
     let refused = loop {
         keeperds::keep(&open);
         let id = id.to_owned();
-        match blocking(move || crate::files_entry_ipc::writable_drive(&id)).await {
+        match crate::files_entry_ipc::writable(&id).await {
             Err(refused) => break refused,
             Ok(_) => {
                 assert!(
@@ -330,12 +415,16 @@ async fn saves_ask_keeperd_first(
         .await
         .expect("forgotten on keeperd");
     keeperds::keep(&open);
-    let gone = {
-        let id = id.to_owned();
-        blocking(move || crate::files_entry_ipc::writable_drive(&id)).await
-    };
-    let gone = gone.expect_err("no drive after the server is forgotten");
+    let before = rescans.load(Ordering::SeqCst);
+    let gone = crate::files_entry_ipc::writable(id)
+        .await
+        .expect_err("no drive after the server is forgotten");
     assert!(gone.message.contains("holds no drive"), "{}", gone.message);
+    assert!(held().is_empty(), "the window's list follows keeperd's");
+    assert!(
+        rescans.load(Ordering::SeqCst) > before,
+        "the emptied list rescans: no vault or zone stays on the forgotten drive"
+    );
 }
 
 /// Embedded mode drives its own drives (the window holds its `Hq`).
