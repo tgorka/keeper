@@ -1133,7 +1133,7 @@ impl Headless {
                 let link = backend.domain_link(&scope.domain)?;
                 (link.server == scope.server).then_some((link.server, link.source))
             };
-            if let Some(context) = keeper_core::kce::Context::configured(source) {
+            if let Some(context) = keeper_core::hq::kce::Context::configured(source) {
                 keeper_wire::with_context(catalogue, move || {
                     let mut session = context.session();
                     Box::new(move |op, input| session.call(op, input))
