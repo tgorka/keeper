@@ -124,6 +124,7 @@ pub async fn share_out(
 ) -> Result<(), IpcError> {
     let _ = &state;
     // Daemon mode is a desktop's: no share sheet, and nothing fetched first.
+    #[cfg(not(target_os = "ios"))]
     if crate::hq_ipc::in_daemon_mode() {
         let _ = (window, id, subpath);
         return Err(IpcError {

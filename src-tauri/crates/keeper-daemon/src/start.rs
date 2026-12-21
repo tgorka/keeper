@@ -208,13 +208,15 @@ mod tests {
         assert!(ShellStarter::command(path, &[]).start().is_err());
     }
 
+    // Both socket probes use Bash. Ubuntu's /bin/sh (dash) rejects a
+    // redirection to a descriptor above 9, even when it is open.
     /// Security review MED 6: keeperd's `NOTIFY_SOCKET` (its unit's
     /// readiness channel) never reaches the window it starts.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_window_never_gets_keeperds_notify_socket() {
         std::env::set_var("NOTIFY_SOCKET", "/run/user/notify-test");
         let script = r#"echo "notify=${NOTIFY_SOCKET-unset}" >&"$KEEPER_SHELL_FD""#;
-        let started = ShellStarter::command("/bin/sh", &["-c", script])
+        let started = ShellStarter::command("bash", &["-c", script])
             .start()
             .expect("the shell starts");
         std::env::remove_var("NOTIFY_SOCKET");
@@ -234,8 +236,12 @@ mod tests {
     /// exec; a sibling `keeperd` spawns afterwards holds neither end.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_child_holds_its_end_at_the_number_it_is_told() {
+        // Exercise a multi-digit descriptor even on a quiet test runner.
+        let _held = (0..10)
+            .map(|_| std::fs::File::open("/dev/null").unwrap())
+            .collect::<Vec<_>>();
         let script = r#"test -S "/dev/fd/$KEEPER_SHELL_FD" || exit 9; echo "ok $KEEPER_SHELL_FD" >&"$KEEPER_SHELL_FD"; exec sleep 5"#;
-        let starter = ShellStarter::command("/bin/sh", &["-c", script]);
+        let starter = ShellStarter::command("bash", &["-c", script]);
         let started = starter.start().expect("the shell starts");
         #[cfg(target_os = "linux")]
         assert_eq!(started.parent_cloexec, Some(true));
@@ -247,7 +253,7 @@ mod tests {
             .unwrap()
             .expect("a line");
         let number: i32 = line.strip_prefix("ok ").unwrap().parse().unwrap();
-        assert!(number > 2, "{line}");
+        assert!(number >= 10, "{line}");
 
         // A sibling spawned now inherits neither end of the pair (Linux:
         // `/proc` names a socket's inode).
