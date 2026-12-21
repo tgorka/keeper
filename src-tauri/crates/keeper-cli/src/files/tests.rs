@@ -233,14 +233,15 @@ fn run_err(files: &Files, verb: &[&str]) -> Value {
 fn context_verbs_refuse_to_open_an_outbox_with_unsent_writes() {
     let state = TempDir::new().expect("state");
     seed_replica_with_outbox(state.path(), DOMAIN, "a.c");
-    let args = test_args(state.path(), SERVER_URL, DOMAIN, PathBuf::new());
+    let mut args = test_args(state.path(), SERVER_URL, DOMAIN, PathBuf::new());
     for id in [
         "files.context_read",
         "files.context_check",
         "files.context_evidence",
         "files.context_release",
+        "files.memory_inspect",
     ] {
-        let refusal = open_generated(&args, "fixture", id)
+        let refusal = open_generated(&mut args, "fixture", id)
             .err()
             .expect("pull-only refusal");
         assert_eq!(refusal["code"], "config");
@@ -249,6 +250,45 @@ fn context_verbs_refuse_to_open_an_outbox_with_unsent_writes() {
             .expect("message")
             .contains("unsent commits"));
     }
+}
+
+#[test]
+fn memory_review_uses_a_fresh_replica_and_leaves_pending_changes_alone() {
+    let state = TempDir::new().expect("state");
+    seed_replica_with_outbox(state.path(), DOMAIN, "a.c");
+    let store = StandIn::start(DOMAIN);
+    let mut args = test_args(state.path(), &store.server_url(), DOMAIN, PathBuf::new());
+    let (source, scratch) = open_generated(&mut args, store.token(), "files.memory_review")
+        .expect("independent review replica");
+    assert_eq!(args.state, scratch.as_ref().expect("private state").path());
+    assert_ne!(args.state, state.path());
+    assert_eq!(source.replica.state().outbox, 0);
+    source.replica.close();
+    source.replica.join();
+    drop(scratch);
+    assert!(!args.state.exists());
+    args.state = state.path().to_owned();
+    assert!(open_pull_only(&args, store.token(), &[])
+        .err()
+        .expect("unsent")["error"]
+        .as_str()
+        .expect("message")
+        .contains("unsent commits"));
+}
+
+#[test]
+fn memory_review_has_a_receipt_and_quotes_untrusted_origin() {
+    let id = "00000000-0000-4000-8000-000000000005";
+    assert_eq!(
+        sentence(&json!({"ok":true,"id":id})),
+        format!("Memory request {id} acknowledged.")
+    );
+    let text = sentence(
+        &json!({"ok":true,"candidate":{"kind":"preference","topic":"theme","id":id,"statement":"blue","citation":{}},
+        "origin":{"actor":"owner","client":"x\u{9b}0m","model":"model","prompt":"prompt","audience":"owner"}}),
+    );
+    assert!(!text.contains('\u{9b}'));
+    assert!(text.contains("owner"));
 }
 
 #[test]

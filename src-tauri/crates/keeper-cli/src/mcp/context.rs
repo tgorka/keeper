@@ -1,6 +1,7 @@
 //! A launcher-bound stdio server. No discovery or arbitrary operation dispatch.
 mod evidence;
 mod graph;
+mod memory;
 
 use std::fs::File;
 use std::os::unix::fs::MetadataExt as _;
@@ -40,12 +41,14 @@ enum Surface {
     File,
     Graph,
     Evidence,
+    Memory,
 }
 
 fn surface<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Surface, D::Error> {
     match String::deserialize(de)?.as_str() {
         "graph" => Ok(Surface::Graph),
         "evidence" => Ok(Surface::Evidence),
+        "memory" => Ok(Surface::Memory),
         _ => Err(serde::de::Error::custom("unknown context surface")),
     }
 }
@@ -126,7 +129,10 @@ impl ContextDoor {
         self.current()?;
         match self.binding.surface {
             Surface::Graph => return self.graph(request).await,
-            Surface::Evidence => return self.evidence(request).await,
+            Surface::Memory if request.name == memory::PROPOSE => {
+                return self.propose(request).await
+            }
+            Surface::Evidence | Surface::Memory => return self.evidence(request).await,
             Surface::File => {}
         }
         let args = request.arguments?;
@@ -186,6 +192,7 @@ impl ServerHandler for ContextDoor {
         let tools = match self.binding.surface {
             Surface::Graph => graph::tools(),
             Surface::Evidence => evidence::tools(),
+            Surface::Memory => memory::tools(),
             Surface::File => vec![Tool::new(
                 "context_read",
                 "Read one permitted text with its citation.",

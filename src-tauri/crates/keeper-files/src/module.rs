@@ -6,10 +6,11 @@
 //! its store and hands this module a [`FilesBinding`] whose opener gives a
 //! [`Files`] at every call. A domain with no binding here is not held:
 //! asking for it is `NOT_FOUND`, and the answer does not name it
-//! (DF/OQ-16, DF/OQ-18). Except for the two context queries, each call flushes the queue
+//! (DF/OQ-16, DF/OQ-18). Except for context and memory, each call flushes the queue
 //! and runs the device's round, as 116.4's verbs did; the answers are the
 //! JSON those verbs printed, without `ok`.
 
+mod memory;
 mod review;
 
 use std::path::PathBuf;
@@ -25,6 +26,7 @@ use keeper_files_api::catalogue::{
 };
 use keeper_files_api::catalogue::{EvidenceInput, ReleaseInput};
 use keeper_files_api::evidence::{is_digest, Packet, Request};
+use keeper_files_api::memory::{InspectInput, ProposeInput as MemoryProposeInput, ReviewInput};
 use keeper_files_api::wire::{ReviewerRole, Reviewers, RoleReviewers};
 use keeper_ports::ReplicaError;
 use keeper_runtime_api::{
@@ -531,7 +533,19 @@ pub fn answer(files: &Files, id: &str, input: Value) -> Result<Value, OpError> {
     fn read<T: serde::de::DeserializeOwned>(input: Value) -> Result<T, OpError> {
         serde_json::from_value(input).map_err(|e| usage(&e.to_string()))
     }
+    // The local caller already opened the domain that dispatch would select.
+    let at = |target: &DomainTarget| {
+        target.server == files.at().server && target.domain == files.at().domain
+    };
     match id {
+        "files.memory_inspect" => memory::input::<InspectInput>(input)
+            .filter(|i| at(&i.target))
+            .and_then(|i| memory::inspect(files, &i))
+            .ok_or_else(context_unavailable),
+        "files.memory_review" => memory::input::<ReviewInput>(input)
+            .filter(|i| at(&i.target))
+            .and_then(|i| memory::review(files, &i))
+            .ok_or_else(context_unavailable),
         "files.context_read" => context_read(files, &read(input)?).ok_or_else(context_unavailable),
         "files.context_check" => {
             context_check(files, &read(input)?).ok_or_else(context_unavailable)
@@ -625,7 +639,7 @@ fn context_unavailable() -> OpError {
     OpError::new(ErrorCode::Unavailable, "unavailable", "Context unavailable")
 }
 
-// Both context queries require exactly one live row, without a flush, round or cache lookup.
+// Context queries require exactly one live row, without a flush, round or cache lookup.
 fn context_row(files: &Files, operation: &str, params: Value) -> Option<Value> {
     let rows = files.source.replica.remote_query(operation, params).ok()?;
     let [row]: [_; 1] = rows.try_into().ok()?;
@@ -734,12 +748,16 @@ impl Module for FilesModule {
         // No context decision may pass through the flush/round wrapper.
         macro_rules! bind_context {
             ($id:literal, $input:ty, $query:expr) => {{
+                bind_context!(read, $id, $input, $query, Some);
+            }};
+            ($method:ident, $id:literal, $input:ty, $query:expr, $decode:expr) => {{
                 let query = $query;
                 let held = Arc::clone(&self.bindings);
-                bindings.read($id, move |_: CallContext<Read>, input: $input| {
+                bindings.$method($id, move |_, raw| {
                     let held = Arc::clone(&held);
                     async move {
                         tokio::task::spawn_blocking(move || {
+                            let input: $input = $decode(raw)?;
                             let binding = chosen(&held, &input.target).ok()?;
                             let files = (binding.open)().ok()?;
                             query(&files, &input)
@@ -761,7 +779,28 @@ impl Module for FilesModule {
                 )
             );
             bind_context!("files.context_release", ReleaseInput, context_release);
+            bind_context!(
+                write,
+                "files.memory_propose",
+                MemoryProposeInput,
+                memory::propose,
+                memory::input
+            );
         }
+        bind_context!(
+            secret,
+            "files.memory_inspect",
+            InspectInput,
+            memory::inspect,
+            memory::input
+        );
+        bind_context!(
+            decide,
+            "files.memory_review",
+            ReviewInput,
+            memory::review,
+            memory::input
+        );
         bind_context!("files.context_read", ContextReadInput, context_read);
         bind_context!("files.context_check", ContextCheckInput, context_check);
         let held = Arc::clone(&self.bindings);
@@ -891,7 +930,7 @@ impl Module for FilesModule {
 mod tests {
     use super::*;
 
-    fn context_fixture() -> (
+    pub(super) fn context_fixture() -> (
         tempfile::TempDir,
         Files,
         Arc<keeper_testkit::scripted::Scripted>,

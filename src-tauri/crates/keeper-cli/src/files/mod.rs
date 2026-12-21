@@ -946,6 +946,27 @@ pub(crate) fn sentence(answer: &Value) -> String {
             answer["error"].as_str().unwrap_or_default()
         );
     }
+    if let Some(id) = answer["id"].as_str().filter(|id| {
+        answer.as_object().is_some_and(|o| o.len() == 2)
+            && keeper_files_api::evidence::is_memory_id(id)
+    }) {
+        return format!("Memory request {id} acknowledged.");
+    }
+    if let Some(candidate) = answer["candidate"].as_object() {
+        let origin = &answer["origin"];
+        let citation = &candidate["citation"];
+        return format!(
+            "Untrusted {} / {} ({}), state {}\nProposed {}\nCurrent {}\nSource {} at {} bytes {}..{}\nFrom {actor:?} on {client:?} ({model:?} / {prompt:?}), audience {audience:?}\nReview revision {}. Use --json for full history.",
+            candidate["kind"], candidate["topic"], candidate["id"], answer["state"],
+            candidate["statement"], answer["current"]["statement"], citation["entry_id"],
+            citation["revision"], citation["byte_start"], citation["byte_end"], answer["revision"],
+            actor=origin["actor"].as_str().unwrap_or_default(),
+            client=origin["client"].as_str().unwrap_or_default(),
+            model=origin["model"].as_str().unwrap_or_default(),
+            prompt=origin["prompt"].as_str().unwrap_or_default(),
+            audience=origin["audience"].as_str().unwrap_or_default()
+        );
+    }
     if let Some(excerpt) = answer["excerpt"].as_str() {
         // Quote and escape terminal controls, including embedded line breaks.
         return format!("Untrusted excerpt: {excerpt:?}");
@@ -1157,16 +1178,32 @@ pub(crate) fn is_context_query(id: &str) -> bool {
             | "files.context_check"
             | "files.context_evidence"
             | "files.context_release"
+            | "files.memory_inspect"
     )
 }
 
-fn open_generated(args: &Args, token: &str, id: &str) -> Result<Source, Value> {
-    // A normal replica can push its outbox as soon as it opens.
+fn open_generated(
+    args: &mut Args,
+    token: &str,
+    id: &str,
+) -> Result<(Source, Option<tempfile::TempDir>), Value> {
     if is_context_query(id) {
-        open_pull_only(args, token, &[])
-    } else {
-        open(args, token, &[])
+        return open_pull_only(args, token, &[]).map(|source| (source, None));
     }
+    // A decision needs a remote command. Pull-only refuses commands, while
+    // opening the normal replica could immediately push unrelated edits.
+    // Start with a private empty state and keep it until the owner has joined.
+    let scratch = if id == "files.memory_review" {
+        let dir = tempfile::Builder::new()
+            .prefix("review-")
+            .tempdir_in(&args.state)
+            .map_err(|e| failure("storage", &e.to_string()))?;
+        args.state = dir.path().to_owned();
+        Some(dir)
+    } else {
+        None
+    };
+    open(args, token, &[]).map(|source| (source, scratch))
 }
 
 async fn generated(
@@ -1190,7 +1227,7 @@ async fn generated(
             ),
         );
     };
-    let args = Args {
+    let mut args = Args {
         state: local.state.clone(),
         url: url.clone(),
         database: database.clone(),
@@ -1206,7 +1243,7 @@ async fn generated(
         Ok(announced) => announced,
         Err(answer) => return answer,
     };
-    let source = match open_generated(&args, &token, &verb.id) {
+    let (source, _scratch) = match open_generated(&mut args, &token, &verb.id) {
         Ok(source) => source,
         Err(answer) => return answer,
     };
@@ -1231,7 +1268,7 @@ async fn dispatch(
 ) -> Result<Value, Value> {
     let url = args.url.trim_end_matches('/');
     let layout = Layout::under(&args.state);
-    let transfer = if is_context_query(&verb.id) {
+    let transfer = if is_context_query(&verb.id) || verb.id == "files.memory_review" {
         None
     } else {
         let transfer = transfer_from(

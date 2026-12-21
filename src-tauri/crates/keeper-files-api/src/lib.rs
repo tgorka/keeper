@@ -37,6 +37,8 @@ pub mod facts;
 pub mod history;
 pub mod ids;
 pub mod local;
+#[cfg(feature = "catalogue")]
+pub mod memory;
 pub mod names;
 pub mod refusal;
 pub mod reversal;

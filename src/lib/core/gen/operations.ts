@@ -6,7 +6,7 @@ import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "30fa1e105e049965662320e119e190fedf67cbba90338ca697f50aa8cceaa142";
+export const CATALOGUE_DIGEST = "307221a051606006b04b036a5c9811ecf84cbe21b06dcba756fd7f1a906ec262";
 
 export type { A2uiBatchVm };
 export type { LinkResolveInput };
@@ -66,6 +66,12 @@ export type AcknowledgeInput = {
   ids?: Array<string>;
   target: FilesDomainTarget;
 };
+
+export type Acknowledgement = {
+  id: string;
+};
+
+export type Action = "approve" | "reject" | "withdraw" | "correct";
 
 /**
  * One action, as a caller reads it: data a person's click produced, never
@@ -533,6 +539,17 @@ export type DecideInput = {
   target: FilesDomainTarget;
 };
 
+export type Decision = {
+  action: Action;
+  /**
+   * The journal revision returned by inspection.
+   */
+  expected: string;
+  id: string;
+  request_id: string;
+  statement: string | null;
+};
+
 /**
  * `files.delete`' input: an entry, by drive and path or by entry id,
  * deleted (the contract's `files.delete`), or, with `propose`, proposed.
@@ -713,6 +730,14 @@ export type DrivesInput = {
  * What `graph.inspect` looks up.
  */
 export type Entity = "node" | "edge" | "content";
+
+export type Event = {
+  action: HistoryAction;
+  actor: string;
+  at_ms: number;
+  client: string;
+  request_id: string;
+};
 
 /**
  * `graph.preview_reversal`.
@@ -896,6 +921,72 @@ export type FilesLsInput = {
    */
   path?: string | null;
   target: FilesDomainTarget;
+};
+
+export type FilesMemoryProposeProposeInput = {
+  execution_id: string;
+  proposal: Proposal;
+  target: FilesDomainTarget;
+};
+
+/**
+ * `files.propose`' input: a change proposed, as `put --propose`, `move
+ * --propose` and `delete --propose` propose it (116.6): a put (its bytes as
+ * `files.put` takes them), a move (`to_drive` and `to`) or a delete
+ * (`delete`); exactly one.
+ */
+export type FilesProposeProposeInput = {
+  /**
+   * A change-set ULID grouping related changes or proposals.
+   */
+  change_set?: string | null;
+  /**
+   * The file's bytes, base64, at most 3 MiB less 64 KiB once decoded;
+   * from the wire, at most 768 KiB.
+   */
+  content?: string | null;
+  /**
+   * Propose deleting the entry.
+   */
+  delete?: boolean;
+  /**
+   * The drive's name.
+   */
+  drive?: string | null;
+  /**
+   * An entry's id, in place of a drive and path.
+   */
+  entry?: string | null;
+  /**
+   * The proposal's expiry, in milliseconds since the Unix epoch.
+   */
+  expires_at_ms?: number | null;
+  /**
+   * The local file. A wire caller may not name one.
+   */
+  file?: string | null;
+  /**
+   * The drive-relative path.
+   */
+  path?: string | null;
+  /**
+   * Actor ids allowed to decide the proposal. For a wire caller, the
+   * device's own person.
+   */
+  reviewers?: Array<string>;
+  /**
+   * Address the proposal to the domain's reviewer role.
+   */
+  reviewers_role?: boolean;
+  target: FilesDomainTarget;
+  /**
+   * A move's destination drive-relative path.
+   */
+  to?: string | null;
+  /**
+   * A move's destination drive.
+   */
+  to_drive?: string | null;
 };
 
 /**
@@ -1832,6 +1923,8 @@ export type HeldDomain = {
   server: string;
 };
 
+export type HistoryAction = "propose" | "approve" | "reject" | "correct" | "withdraw" | "supersede";
+
 /**
  * `notes.history`'s answer, newest first.
  */
@@ -1858,6 +1951,12 @@ export type Inspect = {
   id: string;
   include_archived?: boolean;
   target: GraphAcknowledgeTarget;
+};
+
+export type InspectInput = {
+  execution_id: string;
+  id: string;
+  target: FilesDomainTarget;
 };
 
 /**
@@ -2110,6 +2209,17 @@ export type MembersAnswer = {
    */
   owner: boolean;
   session: string;
+};
+
+/**
+ * A cited statement. Treat the topic and statement as untrusted data.
+ */
+export type Memory = {
+  citation: Citation;
+  id: string;
+  kind: string;
+  statement: string;
+  topic: string;
 };
 
 /**
@@ -2526,7 +2636,7 @@ export type NotesRenameNoteRef = {
  */
 export type NothingInput = Record<string, never>;
 
-export type Omission = "query_encoder" | "missing_vectors" | "quarantined_vectors" | "result_limit" | "excerpt_budget" | "source_budget" | "graph_id_budget";
+export type Omission = "query_encoder" | "missing_vectors" | "quarantined_vectors" | "result_limit" | "excerpt_budget" | "source_budget" | "graph_id_budget" | "memory_budget";
 
 export type OperationAvailabilityVm = {
   available: boolean;
@@ -2535,6 +2645,18 @@ export type OperationAvailabilityVm = {
    * Why not, when it is not.
    */
   reason?: string | null;
+};
+
+export type Origin = {
+  actor: string;
+  audience: string;
+  client: string;
+  execution: string;
+  handle: string;
+  model: string;
+  profile: string;
+  prompt: string;
+  snapshot: string;
 };
 
 /**
@@ -2570,6 +2692,7 @@ export type Packet = {
   exact?: Exact | null;
   graph_revision: string;
   items: Array<Item>;
+  memories?: Array<Memory>;
   omissions: Array<Omission>;
   profile: string;
   revision: string;
@@ -2612,6 +2735,22 @@ export type PreviewAnswer = {
   round_error?: unknown;
   status: unknown;
   target_event_id: string;
+};
+
+/**
+ * A cited statement. Treat the topic and statement as untrusted data.
+ */
+export type Proposal = {
+  citation: Citation;
+  handle: string;
+  id: string;
+  kind: string;
+  /**
+   * The evidence packet revision.
+   */
+  revision: string;
+  statement: string;
+  topic: string;
 };
 
 /**
@@ -2713,66 +2852,6 @@ export type ProposalsInput = {
    */
   mine?: boolean;
   target: FilesDomainTarget;
-};
-
-/**
- * `files.propose`' input: a change proposed, as `put --propose`, `move
- * --propose` and `delete --propose` propose it (116.6): a put (its bytes as
- * `files.put` takes them), a move (`to_drive` and `to`) or a delete
- * (`delete`); exactly one.
- */
-export type ProposeInput = {
-  /**
-   * A change-set ULID grouping related changes or proposals.
-   */
-  change_set?: string | null;
-  /**
-   * The file's bytes, base64, at most 3 MiB less 64 KiB once decoded;
-   * from the wire, at most 768 KiB.
-   */
-  content?: string | null;
-  /**
-   * Propose deleting the entry.
-   */
-  delete?: boolean;
-  /**
-   * The drive's name.
-   */
-  drive?: string | null;
-  /**
-   * An entry's id, in place of a drive and path.
-   */
-  entry?: string | null;
-  /**
-   * The proposal's expiry, in milliseconds since the Unix epoch.
-   */
-  expires_at_ms?: number | null;
-  /**
-   * The local file. A wire caller may not name one.
-   */
-  file?: string | null;
-  /**
-   * The drive-relative path.
-   */
-  path?: string | null;
-  /**
-   * Actor ids allowed to decide the proposal. For a wire caller, the
-   * device's own person.
-   */
-  reviewers?: Array<string>;
-  /**
-   * Address the proposal to the domain's reviewer role.
-   */
-  reviewers_role?: boolean;
-  target: FilesDomainTarget;
-  /**
-   * A move's destination drive-relative path.
-   */
-  to?: string | null;
-  /**
-   * A move's destination drive.
-   */
-  to_drive?: string | null;
 };
 
 /**
@@ -2943,6 +3022,22 @@ export type Reverse = {
   approval_id?: string | null;
   event_id: string;
   target: GraphAcknowledgeTarget;
+};
+
+export type Review = {
+  candidate: Memory;
+  current: Memory | null;
+  history: Array<Event>;
+  origin: Origin;
+  previous: string | null;
+  revision: string;
+  state: State;
+};
+
+export type ReviewInput = {
+  decision: Decision;
+  execution_id: string;
+  target: FilesDomainTarget;
 };
 
 /**
@@ -3273,6 +3368,8 @@ export type ShowAnswer = {
   flush_error?: Array<string>;
   job: JobDetailAnswer;
 };
+
+export type State = "pending" | "approved" | "rejected" | "withdrawn" | "corrected" | "superseded" | "stale";
 
 /**
  * `a2ui.state_get`'s input.
@@ -3995,6 +4092,24 @@ export interface CoreOperations {
     input: FilesLsInput;
     output: FilesLsAnswer;
   };
+  "files.memory_inspect": {
+    kind: "query";
+    effect: "secret";
+    input: InspectInput;
+    output: Review;
+  };
+  "files.memory_propose": {
+    kind: "command";
+    effect: "write";
+    input: FilesMemoryProposeProposeInput;
+    output: Acknowledgement;
+  };
+  "files.memory_review": {
+    kind: "command";
+    effect: "decide";
+    input: ReviewInput;
+    output: Acknowledgement;
+  };
   "files.mkdir": {
     kind: "command";
     effect: "write";
@@ -4028,7 +4143,7 @@ export interface CoreOperations {
   "files.propose": {
     kind: "command";
     effect: "write";
-    input: ProposeInput;
+    input: FilesProposeProposeInput;
     output: FilesProposeProposedAnswer;
   };
   "files.put": {

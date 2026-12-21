@@ -31,7 +31,8 @@ use super::{
     ranking::{self, Graph, GraphEdge, GraphNode, Link},
 };
 use keeper_files_api::evidence::{
-    is_digest, Citation, Exact, Item, Omission, Packet, Request, MAX_BUDGET, MAX_HITS,
+    is_digest, valid_memories, Citation, Exact, Item, Memory, Omission, Packet, Request,
+    MAX_BUDGET, MAX_HITS,
 };
 use keeper_graph_protocol::{
     is_decimal, is_ulid,
@@ -53,6 +54,8 @@ struct Snapshot {
     max_tokens: u32,
     graph: Projection,
     files: Vec<File>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    memories: Vec<Memory>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -236,6 +239,7 @@ fn omit(packet: &mut Packet, why: Omission) {
 }
 
 // Re-serialize after every cut, including the new reason for omission.
+// Keep source handles ahead of memories, and memories ahead of excerpts.
 // Counts and authority metadata are never trimmed to fit.
 fn fit(mut packet: Packet) -> Option<Packet> {
     while !packet.fits() {
@@ -249,6 +253,8 @@ fn fit(mut packet: Packet) -> Option<Packet> {
         } else if let Some(item) = packet.items.iter_mut().rev().find(|i| i.excerpt.is_some()) {
             item.excerpt = None;
             omit(&mut packet, Omission::ExcerptBudget);
+        } else if packet.memories.pop().is_some() {
+            omit(&mut packet, Omission::MemoryBudget);
         } else {
             packet.items.pop()?;
             omit(&mut packet, Omission::SourceBudget);
@@ -272,6 +278,7 @@ pub fn assemble(domain: &str, execution: &str, request: &Request, row: Value) ->
         || !matches!(snapshot.profile.as_str(), V1 | V2)
         || !(128..=MAX_BUDGET).contains(&snapshot.max_tokens)
         || snapshot.files.len() > 16
+        || !valid_memories(&snapshot.memories)
         || snapshot.partition.is_empty()
         || snapshot.partition.len() > 128
         || !snapshot
@@ -303,6 +310,7 @@ pub fn assemble(domain: &str, execution: &str, request: &Request, row: Value) ->
         complete: true,
         omissions: vec![],
         items: vec![],
+        memories: vec![],
         exact: None,
     };
     let mut index = Index::memory(domain, &snapshot.partition).ok()?;
@@ -361,6 +369,24 @@ pub fn assemble(domain: &str, execution: &str, request: &Request, row: Value) ->
             },
         );
     }
+    // Verify the whole snapshot, even statements unrelated to this request.
+    // A matching source need not be among the ranked hits.
+    for memory in snapshot.memories {
+        let c = &memory.citation;
+        let doc = docs.get(&c.entry_id)?;
+        if c.revision != doc.revision || c.content_id != doc.content_id {
+            return None;
+        }
+        doc.body.get(c.byte_start as usize..c.byte_end as usize)?;
+        if let Request::Assemble { query, .. } = request {
+            if memory.matches(query) {
+                packet.memories.push(memory);
+            }
+        }
+    }
+    packet
+        .memories
+        .sort_by(|a, b| (&a.kind, &a.topic).cmp(&(&b.kind, &b.topic)));
     match request {
         Request::Related { predicate: p, .. } => {
             let relation = resolve_relation(&vocabulary, &p.relation)?;
@@ -438,4 +464,155 @@ pub fn assemble(domain: &str, execution: &str, request: &Request, row: Value) ->
         }
     }
     fit(packet)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notes::chunk::embedding_text;
+    use keeper_files_api::evidence::Relation;
+    use serde_json::json;
+
+    const ROOT: &str = "00000000000000000000000001";
+
+    fn snapshot() -> Value {
+        let entry = "00000000000000000000000002";
+        let title = "Timetable";
+        let body = "Rail λ";
+        let content = format!("sha256:{:x}", Sha256::digest(body));
+        let input = embedding_text(title, &chunk_body(body)[0]);
+        json!({
+            "version":1,"domain":"demo","revision":"1".repeat(64),"partition":"demo",
+            "profile":V1,"query_enabled":false,"max_tokens":MAX_BUDGET,
+            "graph":{"domain":"demo","revision":"00000000-0000-4000-8000-000000000001",
+                "nodes":[{"id":ROOT,"revision":"1","kind":"Collection","title":title,
+                          "description":null,"tags":[]}],"edges":[],"vocabulary":[]},
+            "files":[{"entry_id":entry,"node_id":ROOT,
+                "source":{"partition":"demo","profile":V1,"excerpt":body,"citation":{
+                    "domain":"demo","entry_id":entry,"revision":"1","content_id":content,
+                    "byte_start":0,"byte_end":body.len()}},
+                "manifest":{"version":1,"domain":"demo","partition":"demo","entry_id":entry,
+                    "revision":"1","content_id":content,"title":title,"profile":V1,
+                    "can_publish":false,"bindings":[{"ordinal":1,"byte_start":0,"byte_end":body.len(),
+                    "input_digest":format!("{:x}",Sha256::digest(input)),
+                    "status":"missing","vector_digest":null,"vector":null}]}}],
+            "memories":[{"id":"00000000-0000-4000-8000-000000000003","kind":"preference",
+                "topic":"rail.travel","statement":"Choose the \"café\" car.",
+                "citation":{"entry_id":entry,"revision":"1","content_id":content,
+                            "byte_start":5,"byte_end":7}}]
+        })
+    }
+
+    fn recall(query: &str, budget: u32, row: Value) -> Option<Packet> {
+        assemble(
+            "demo",
+            "run",
+            &Request::Assemble {
+                query: query.into(),
+                limit: 1,
+                budget,
+            },
+            row,
+        )
+    }
+
+    #[test]
+    fn memory_only_enters_matching_assembly_independently_of_source_hits() {
+        let row = snapshot();
+        let packet = recall("CAFÉ?", MAX_BUDGET, row.clone()).expect("statement");
+        assert_eq!(json!(packet.memories), row["memories"]);
+        assert!(packet.items.is_empty());
+        let packet = recall("rail", MAX_BUDGET, row.clone()).expect("topic");
+        assert_eq!(packet.items.len(), 1);
+        assert_eq!(packet.memories.len(), 1);
+        let mut legacy = row.clone();
+        legacy.as_object_mut().expect("object").remove("memories");
+        assert_eq!(
+            json!(packet.items),
+            json!(recall("rail", MAX_BUDGET, legacy).expect("legacy").items)
+        );
+        for request in [
+            Request::Assemble {
+                query: "rails".into(),
+                limit: 1,
+                budget: MAX_BUDGET,
+            },
+            Request::Search {
+                query: "rail".into(),
+                limit: 1,
+                budget: MAX_BUDGET,
+            },
+            Request::Expand {
+                handle: packet.items[0].handle.clone(),
+                budget: MAX_BUDGET,
+            },
+            Request::Related {
+                predicate: Relation {
+                    root: ROOT.into(),
+                    relation: "contains".into(),
+                    direction: "out".into(),
+                },
+                budget: MAX_BUDGET,
+            },
+        ] {
+            let answer = assemble("demo", "run", &request, row.clone()).expect("valid request");
+            assert!(json!(answer).get("memories").is_none());
+            assert!(!answer.omissions.contains(&Omission::MemoryBudget));
+        }
+    }
+
+    #[test]
+    fn memory_must_cite_the_current_source_and_valid_utf8_even_when_unmatched() {
+        for (field, value) in [
+            ("entry_id", json!(ROOT)),
+            ("revision", json!("2")),
+            ("content_id", json!(format!("sha256:{}", "0".repeat(64)))),
+            ("byte_start", json!(6)),
+            ("byte_end", json!(8)),
+            ("byte_end", json!(5)),
+            ("domain", json!("demo")),
+        ] {
+            let mut row = snapshot();
+            row["memories"][0]["citation"][field] = value;
+            assert!(recall("unrelated", MAX_BUDGET, row).is_none(), "{field}");
+        }
+        for memories in [
+            json!([]),
+            Value::Null,
+            json!([snapshot()["memories"][0], snapshot()["memories"][0]]),
+        ] {
+            let mut row = snapshot();
+            row["memories"] = memories;
+            assert!(recall("rail", MAX_BUDGET, row).is_none());
+        }
+    }
+
+    #[test]
+    fn memory_budget_trims_deterministically_and_preserves_source_handles() {
+        let mut row = snapshot();
+        let mut second = row["memories"][0].clone();
+        second["id"] = json!("00000000-0000-4000-8000-000000000004");
+        second["topic"] = json!("rail.early");
+        row["memories"] = json!([snapshot()["memories"][0], second]);
+        let full = recall("rail", MAX_BUDGET, row.clone()).expect("full");
+        assert_eq!(full.memories.len(), 2);
+        let budget = full.serialized_cost().expect("whole envelope") as u32 - 1;
+        let cut = recall("rail", budget, row.clone()).expect("truncated");
+        assert!(cut.fits() && !cut.complete);
+        assert_eq!(cut.items[0].handle, full.items[0].handle);
+        assert!(cut.items[0].excerpt.is_none());
+        assert_eq!(json!(cut.memories), json!([second]));
+        assert!(cut
+            .omissions
+            .ends_with(&[Omission::ExcerptBudget, Omission::MemoryBudget]));
+        row["memories"].as_array_mut().expect("array").reverse();
+        assert_eq!(
+            json!(cut),
+            json!(recall("rail", budget, row.clone()).expect("reordered"))
+        );
+        let small = recall("café", 1024, row.clone()).expect("no memory fits");
+        assert!(small.memories.is_empty() && small.omissions.contains(&Omission::MemoryBudget));
+        assert!(small.fits() && !small.complete);
+        assert!(recall("rail", 128, row).is_none());
+    }
 }

@@ -224,8 +224,8 @@ mod tests {
 
     /// AC1: through the dispatcher, `app.modules` lists `app`, `link`,
     /// `graph`, `accounts`, `jobs` and `files` ready; the catalogue holds the
-    /// 1 `link`, 5 `app`, 29 `graph`, 1 `accounts`, 4 `jobs` and 18 `files`
-    /// operations (58) with every field; the four `decide` operations are `decide`; the snapshot carries
+    /// 1 `link`, 5 `app`, 29 `graph`, 1 `accounts`, 4 `jobs` and 20 `files`
+    /// operations (60) with every field; the eight `decide` operations are `decide`; the snapshot carries
     /// the epic's wire rules.
     #[test]
     fn the_dispatcher_answers_the_catalogue() {
@@ -328,7 +328,7 @@ mod tests {
                 ("jobs.submit", Effect::Write),
             ]
         );
-        // 123.7-AC2 (files): ten reads, five writes and three decisions,
+        // 123.7-AC2 (files): ten reads, five writes, one secret and four decisions,
         // each addressing a domain at `/target`. `files.put`, `files.move`
         // and `files.delete` are proposed through `files.propose` (`Itself`,
         // addressed to the device's person for a week); a wire caller may
@@ -395,6 +395,18 @@ mod tests {
                 ("files.get", Effect::Read, ProposalForm::None, &["/out"][..]),
                 ("files.history", Effect::Read, ProposalForm::None, none),
                 ("files.ls", Effect::Read, ProposalForm::None, none),
+                (
+                    "files.memory_inspect",
+                    Effect::Secret,
+                    ProposalForm::None,
+                    none
+                ),
+                (
+                    "files.memory_review",
+                    Effect::Decide,
+                    ProposalForm::None,
+                    none
+                ),
                 ("files.mkdir", Effect::Write, ProposalForm::None, none),
                 (
                     "files.move",
@@ -437,7 +449,7 @@ mod tests {
                 ("/expires_at_ms", Fixed::ExpiresIn(604_800_000)),
             ]
         );
-        assert_eq!(ids.len(), 58);
+        assert_eq!(ids.len(), 60);
         for spec in &catalogue {
             assert!(!spec.summary.is_empty(), "{}: summary", spec.id);
             assert!(
@@ -467,6 +479,7 @@ mod tests {
             [
                 "files.acknowledge",
                 "files.decide",
+                "files.memory_review",
                 "files.reverse",
                 "graph.acknowledge",
                 "graph.decide",

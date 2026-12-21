@@ -30,6 +30,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::memory;
+
 /// The module's id.
 pub const MODULE: &str = "files";
 
@@ -910,7 +912,7 @@ const fn op(
     }
 }
 
-/// Only hosts with a local evidence assembler can serve these reads.
+/// Only hosts with a local evidence assembler serve these operations.
 pub static EVIDENCE_OPERATIONS: &[OperationSpec] = &[
     op(
         "files.context_evidence",
@@ -934,9 +936,26 @@ pub static EVIDENCE_OPERATIONS: &[OperationSpec] = &[
         },
         &[],
     ),
+    OperationSpec {
+        proposal: ProposalForm::Itself,
+        ..op(
+            "files.memory_propose",
+            (Kind::Command, Effect::Write),
+            "submit a cited private memory for human review",
+            (
+                schema::<memory::ProposeInput>,
+                schema::<memory::Acknowledgement>,
+            ),
+            CliHint {
+                words: &["files", "memory-propose"],
+                positional: &[],
+            },
+            &[],
+        )
+    },
 ];
 
-/// The daemon's inner dispatcher and its outer listener must agree on these reads.
+/// The daemon's inner dispatcher and its outer listener must agree on these operations.
 #[must_use]
 pub fn with_evidence() -> &'static [OperationSpec] {
     static ALL: std::sync::LazyLock<Vec<OperationSpec>> =
@@ -946,6 +965,32 @@ pub fn with_evidence() -> &'static [OperationSpec] {
 
 /// The files module's operations shared by all hosts.
 pub static OPERATIONS: &[OperationSpec] = &[
+    // The private journal and its decisions require local witnesses.
+    op(
+        "files.memory_inspect",
+        (Kind::Query, Effect::Secret),
+        "inspect a private memory and its history as a reviewer",
+        (schema::<memory::InspectInput>, schema::<memory::Review>),
+        CliHint {
+            words: &["files", "memory-inspect"],
+            positional: &[],
+        },
+        &[],
+    ),
+    op(
+        "files.memory_review",
+        (Kind::Command, Effect::Decide),
+        "submit a reviewer decision at the inspected journal revision",
+        (
+            schema::<memory::ReviewInput>,
+            schema::<memory::Acknowledgement>,
+        ),
+        CliHint {
+            words: &["files", "memory-review"],
+            positional: &[],
+        },
+        &[],
+    ),
     op(
         "files.context_check",
         (Kind::Query, Effect::Read),
