@@ -194,17 +194,6 @@ pub(crate) fn not_found() -> Response<Vec<u8>> {
         .unwrap_or_else(|_| Response::new(Vec::new()))
 }
 
-/// A 503 Service Unavailable carrying `sentence` as plain text: what a byte
-/// scheme answers for a feature this process does not serve (keeper's
-/// window in daemon mode, story E05 S1).
-pub(crate) fn unavailable(sentence: &str) -> Response<Vec<u8>> {
-    Response::builder()
-        .status(StatusCode::SERVICE_UNAVAILABLE)
-        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(sentence.as_bytes().to_vec())
-        .unwrap_or_else(|_| Response::new(Vec::new()))
-}
-
 /// The outcome of parsing a single-range `Range` header against a known total.
 #[derive(Debug, PartialEq, Eq)]
 enum RangeParse {

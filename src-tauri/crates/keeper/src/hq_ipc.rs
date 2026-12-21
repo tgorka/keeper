@@ -151,15 +151,11 @@ pub(crate) fn unavailable_sentence_shown() -> &'static str {
     }
 }
 
-/// What a byte scheme over the agents server answers with none here:
-/// `503` with [`DAEMON_REFUSAL`] in daemon mode, else `404` (the webview's
-/// retry affordance, as before).
+/// What a byte scheme over the agents server answers with none here: `404`
+/// (the webview's retry affordance). Daemon mode never comes here: its
+/// `keeper-hq-blob://` and `keeper-hq-file://` ask keeperd (0.14.1 S1).
 pub(crate) fn protocol_refusal() -> tauri::http::Response<Vec<u8>> {
-    if in_daemon_mode() {
-        crate::media_protocol::unavailable(DAEMON_REFUSAL)
-    } else {
-        crate::media_protocol::not_found()
-    }
+    crate::media_protocol::not_found()
 }
 
 /// Whether the service's start has finished (its replicas opened, or the
@@ -513,6 +509,16 @@ fn mirror_server_url() {
     crate::shell_mode::mirror_server_url();
 }
 
+/// Daemon mode: keeperd's held drives read again after it forgot or
+/// revoked (a save also asks keeperd first; this keeps the window's lists
+/// current at once).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn held_left() {
+    if let Err(error) = crate::files_drives::daemon::refresh_held().await {
+        tracing::warn!(message = %error.message, "files: keeperd's held drives not read again");
+    }
+}
+
 /// Forget the server: this device's copies of it, then its pairing.
 #[tauri::command]
 pub async fn hq_server_forget() -> Result<Relayed<HqStatusVm>, IpcError> {
@@ -522,6 +528,7 @@ pub async fn hq_server_forget() -> Result<Relayed<HqStatusVm>, IpcError> {
     if in_daemon_mode() {
         // Forgetting keeps the address; keeperd's own store already holds it.
         let status = crate::relay::call("hq_server_forget", serde_json::json!({})).await?;
+        held_left().await;
         return Ok(Relayed::Pair(status));
     }
     let status = hq()?.forget().await.map_err(error)?;
@@ -569,10 +576,16 @@ pub async fn hq_pair_offer_dismiss() -> Result<Relayed<()>, IpcError> {
 /// Remove one of the person's devices from the server; the status after.
 #[tauri::command]
 pub async fn hq_device_revoke(client_id: String) -> Result<Relayed<HqStatusVm>, IpcError> {
-    relayed!(
-        "hq_device_revoke",
-        serde_json::json!({"client_id": client_id})
-    );
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if in_daemon_mode() {
+        let status = crate::relay::call(
+            "hq_device_revoke",
+            serde_json::json!({"client_id": client_id}),
+        )
+        .await?;
+        held_left().await;
+        return Ok(Relayed::Pair(status));
+    }
     hq()?
         .revoke(&client_id)
         .await

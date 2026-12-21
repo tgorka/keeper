@@ -14,6 +14,11 @@ pub(crate) struct ShellPorts;
 
 impl keeper_daemon::Shell for ShellPorts {
     fn hq(&self) -> Option<Arc<Hq>> {
+        // Daemon mode: the window builds no agents server; keeperd's is
+        // keeperd's own (0.14.1 S1).
+        if crate::hq_ipc::in_daemon_mode() {
+            return None;
+        }
         crate::hq_ipc::service()
     }
 
@@ -22,6 +27,10 @@ impl keeper_daemon::Shell for ShellPorts {
     }
 
     fn open_files(&self, hq: &Hq, domain: &str) -> Result<Files, String> {
+        // Daemon mode: the window opens no replica (keeperd's ports do).
+        if crate::hq_ipc::in_daemon_mode() {
+            return Err("keeper's background service holds this domain".to_owned());
+        }
         crate::files_readonly_ipc::open(hq, domain, true)
     }
 

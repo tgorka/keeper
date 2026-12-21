@@ -89,6 +89,15 @@ pub(crate) fn act_as_shell_for_test() {
     let _ = HOSTING.set(Hosting::Shell);
 }
 
+/// Make this test process keeperd's window attached over `channel` (a
+/// real pair to a real keeperd), as [`act_as_shell_for_test`] does.
+#[cfg(test)]
+pub(crate) fn attached_for_test(channel: Arc<ShellChannel>) {
+    let _ = HOSTING.set(Hosting::Shell);
+    let _ = CHANNEL.set(channel);
+    SETTLED.send_replace(true);
+}
+
 /// How long the embedded app waits for a window of keeperd's that is still
 /// closing to release `shell.lock`.
 const SHELL_LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -446,6 +455,21 @@ async fn attach_now(app: &AppHandle, data_dir: &Path) -> Result<Arc<ShellChannel
     // ticked vaults this window holds. The domains, and their graph, are
     // keeperd's own (story E05 S1).
     core.set_ticked_vaults(keeperds_vaults(&channel).await);
+    // keeperd's held drives (0.14.1 S1): every path reader of the window
+    // (`files_drives::held`) reads them, kept current while attached. Any
+    // change to the list kept, whoever reads it (this first read, the
+    // stream, a save's confirmation, a forget), rescans the notes vaults
+    // and session zones: `notes_vault::start` and `sessions_root::start` ran
+    // before the first list arrived.
+    let rescan = app.clone();
+    crate::files_drives::daemon::keeperds::on_change(move || {
+        crate::notes_vault::refresh(&rescan);
+        crate::sessions_root::refresh(&rescan);
+    });
+    if let Err(error) = crate::files_drives::daemon::refresh_held().await {
+        tracing::warn!(target: "keeper::shell", message = %error.message, "keeper's background service did not list its drives");
+    }
+    crate::files_drives::daemon::follow_held();
     follow_report(Arc::clone(&channel), data_dir.to_path_buf(), first);
     if agents_probe() {
         tauri::async_runtime::spawn(probe_agents());

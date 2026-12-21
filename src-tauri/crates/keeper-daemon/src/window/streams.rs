@@ -55,7 +55,13 @@ pub const STREAMS: &[&str] = &[
     "jobs",
     "spoken_answer",
     "files_upload",
+    "files_held",
 ];
+
+/// How often the `files_held` stream reads the held drives again with no
+/// change named (a drive's folder set over the wire, a domain's head
+/// listing a drive).
+pub const HELD_EVERY: Duration = Duration::from_secs(10);
 
 /// The reason a queue stream ends with when the window fell behind.
 pub const OVERRUN: &str = "overrun";
@@ -469,6 +475,34 @@ pub fn subscribe(
                             let current = domains.borrow_and_update().clone();
                             if !sink.send(&current) || domains.changed().await.is_err() {
                                 return;
+                            }
+                        }
+                    })
+                })
+            })
+        }
+        "files_held" => {
+            read_args::<NoArgs>(args)?;
+            hq.and_then(|hq| {
+                let mut domains = hq.domains();
+                let mut moved = host.held_moved.subscribe();
+                subscriptions.start(Mode::Latest, None, move |sink| {
+                    tokio::spawn(async move {
+                        let mut last = None;
+                        loop {
+                            domains.mark_unchanged();
+                            moved.mark_unchanged();
+                            let current = super::drives::held_now(Arc::clone(&hq)).await;
+                            if last.as_ref() != Some(&current) {
+                                if !sink.send(&current) {
+                                    return;
+                                }
+                                last = Some(current);
+                            }
+                            tokio::select! {
+                                changed = domains.changed() => if changed.is_err() { return },
+                                changed = moved.changed() => if changed.is_err() { return },
+                                () = tokio::time::sleep(HELD_EVERY) => {}
                             }
                         }
                     })

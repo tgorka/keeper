@@ -195,6 +195,11 @@ pub(crate) struct Shared {
     pub connections: Arc<Counter>,
     pub open_streams: AtomicUsize,
     pub longest_line_held: AtomicUsize,
+    /// Whether this is the person's own channel ([`serve_channel`]: the
+    /// window's pair, `Caller::Local`): a module's error keeps its kind and
+    /// sentence there, as the embedded runtime answers it. A door's
+    /// connection gets keeper's fixed sentence alone (m1).
+    pub person: bool,
 }
 
 impl Shared {
@@ -211,6 +216,7 @@ impl Shared {
             draining: watch::channel(false).0,
             open_streams: AtomicUsize::new(0),
             longest_line_held: AtomicUsize::new(0),
+            person: false,
         }
     }
 }
@@ -233,12 +239,11 @@ pub async fn serve_channel<R, W>(
     R: tokio::io::AsyncRead + Send + Unpin + 'static,
     W: tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
-    let shared = Arc::new(Shared::new(
-        Mode::Catalogue(dispatch),
-        None,
-        limits,
-        Hooks::default(),
-    ));
+    let mut shared = Shared::new(Mode::Catalogue(dispatch), None, limits, Hooks::default());
+    // The person's own channel: a module's refusal keeps its kind and
+    // sentence (`not_held`, `unknown_domain`), as embedded mode shows it.
+    shared.person = true;
+    let shared = Arc::new(shared);
     conn::serve_halves(Box::new(read), Box::new(write), shared, shutdown).await;
 }
 

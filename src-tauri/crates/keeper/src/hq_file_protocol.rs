@@ -48,6 +48,16 @@ pub fn handle<R: Runtime>(
         responder.respond(media_protocol::not_found());
         return;
     };
+    // Daemon mode (0.14.1 S1): keeperd answers where its cache holds the
+    // body, after the entry's download grant; the window serves it.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        tauri::async_runtime::spawn_blocking(move || {
+            let served = crate::files_readonly_ipc::keeperds_cached_file(&domain, &entry_id);
+            responder.respond(response(served, range));
+        });
+        return;
+    }
     let Some(hq) = crate::hq_ipc::service() else {
         tracing::debug!("keeper-hq-file: {}", crate::hq_ipc::unavailable_sentence());
         responder.respond(crate::hq_ipc::protocol_refusal());

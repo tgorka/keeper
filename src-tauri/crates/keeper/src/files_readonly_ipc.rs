@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use keeper_core::hq::{DomainLink, Hq};
 use keeper_core::vm::{IpcError, IpcErrorCode};
-use keeper_files::readonly::{ReadOnlyListingVm, ReadOnlyRootVm, Writes};
+use keeper_files::readonly::{CachedFile, ReadOnlyListingVm, ReadOnlyRootVm, Writes};
 use keeper_files::{Files, FilesError, Layout, Target};
 use keeper_ports::transfer::ScopedFileTransfer;
 use keeper_replica::transfer::{HttpGrants, StoreTransfer, TransferConfig};
@@ -100,7 +100,14 @@ pub(crate) fn open_cached(hq: &Hq, domain: &str) -> Result<Files, String> {
 /// served; only a server that cannot be reached lets the cache answer. A
 /// media element sends one request per seek; the entry it names was read,
 /// and its body cached, by `files_readonly_get` through [`open`].
+///
+/// Never in daemon mode: the window opens no replica there, and keeperd
+/// answers where its cache holds a body (`keeperds_cached_file`).
 pub(crate) fn open_served(hq: &Hq, domain: &str) -> Result<Files, String> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        return Err("keeper's background service serves this file".to_owned());
+    }
     build(hq, domain, true).map(|(_, files)| files)
 }
 
@@ -332,6 +339,30 @@ impl From<TextRefusal> for CoreError {
     }
 }
 
+/// A read-only root's cached body as keeperd's cache holds it (daemon
+/// mode, 0.14.1 S1): its path and media type, or keeperd's refusal as a
+/// files refusal of the same kind (gone for good, or worth asking again).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn keeperds_cached_file(domain: &str, entry_id: &str) -> Result<CachedFile, FilesError> {
+    let answer = crate::relay::answer_blocking(
+        "files_cached_file",
+        serde_json::json!({"domain": domain, "entry_id": entry_id}),
+    )
+    .map_err(|error| FilesError::Offline(error.message))?;
+    match answer {
+        Ok(output) => serde_json::from_value::<keeper_daemon_api::window::VouchedFileVm>(output)
+            .map(|vouched| CachedFile {
+                file: vouched.file,
+                media_type: vouched.media_type,
+            })
+            .map_err(|error| FilesError::Storage(error.to_string())),
+        // keeperd's `files_cached_file` names the kind: gone for good, or
+        // worth asking again.
+        Err(refused) if refused.reason == "not_found" => Err(FilesError::NotFound(refused.detail)),
+        Err(refused) => Err(FilesError::Offline(refused.detail)),
+    }
+}
+
 /// How a files refusal reads to the viewer: gone for good, or worth asking
 /// again.
 pub(crate) fn refusal_of(error: &FilesError) -> TextRefusal {
@@ -379,6 +410,19 @@ pub async fn files_readonly_text(
     entry_id: String,
 ) -> Result<ReadOnlyTextVm, CoreError> {
     crate::core_ipc::admit(webview.label())?;
+    // Daemon mode (0.14.1 S1): keeperd's cache holds the body; its path is
+    // asked over the pair, the text read here under the same bound.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        let read = tauri::async_runtime::spawn_blocking(move || {
+            let cached =
+                keeperds_cached_file(&domain, &entry_id).map_err(|error| refusal_of(&error))?;
+            read_text(&cached.file, TEXT_MAX_BYTES)
+        })
+        .await
+        .unwrap_or(Err(TextRefusal::Unreadable));
+        return text_answer(read);
+    }
     let Some(hq) = crate::hq_ipc::service() else {
         return Err(TextRefusal::Unreadable.into());
     };
@@ -391,6 +435,11 @@ pub async fn files_readonly_text(
     })
     .await
     .unwrap_or(Err(TextRefusal::Unreadable));
+    text_answer(read)
+}
+
+/// `files_readonly_text`'s answer to what was read.
+fn text_answer(read: Result<String, TextRefusal>) -> Result<ReadOnlyTextVm, CoreError> {
     match read {
         Ok(text) => Ok(ReadOnlyTextVm {
             text,
