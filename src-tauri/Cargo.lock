@@ -3988,7 +3988,7 @@ dependencies = [
 
 [[package]]
 name = "keeper"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "block2",
  "chrono",
@@ -4072,7 +4072,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-a2ui"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "futures-core",
  "getrandom 0.2.17",
@@ -4099,7 +4099,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-a2ui-api"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "jsonschema",
  "keeper-runtime-api",
@@ -4111,7 +4111,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-accounts"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "keeper-accounts-api",
  "keeper-ports",
@@ -4124,7 +4124,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-accounts-api"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "keeper-runtime-api",
  "schemars 1.2.1",
@@ -4134,7 +4134,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-agent"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "chrono",
  "fs4",
@@ -4156,7 +4156,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-app-api"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "keeper-runtime-api",
  "schemars 1.2.1",
@@ -4167,7 +4167,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-cli"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -4217,7 +4217,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-core"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -4282,7 +4282,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-core-adapter"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "futures-core",
  "futures-util",
@@ -4305,7 +4305,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-daemon"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "chrono",
  "command-fds",
@@ -4350,7 +4350,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-daemon-api"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "keeper-runtime-api",
  "schemars 1.2.1",
@@ -4360,7 +4360,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-files"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "base64 0.22.1",
  "fs4",
@@ -4391,7 +4391,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-files-api"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "globset",
  "keeper-accounts-api",
@@ -4408,7 +4408,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-folder"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "globset",
  "hex",
@@ -4429,7 +4429,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-graph"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "futures-core",
  "keeper-graph-api",
@@ -4456,7 +4456,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-graph-api"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "jsonschema",
  "keeper-graph-protocol",
@@ -4470,7 +4470,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-graph-protocol"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "serde",
  "serde_jcs",
@@ -4480,7 +4480,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-graph-query"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "cap",
  "cc",
@@ -4498,7 +4498,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-jobs"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "keeper-accounts-api",
  "keeper-jobs-api",
@@ -4516,7 +4516,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-jobs-api"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "keeper-runtime-api",
  "schemars 1.2.1",
@@ -4528,7 +4528,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-link-api"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "keeper-files-api",
  "keeper-paths",
@@ -4542,7 +4542,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-llm"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "httpdate",
  "reqwest",
@@ -4558,7 +4558,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-logfile"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "tempfile",
  "tracing",
@@ -4567,7 +4567,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-notes-api"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "keeper-runtime-api",
  "schemars 1.2.1",
@@ -4576,7 +4576,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-nse"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "keeper-core",
  "keeper-ports",
@@ -4589,7 +4589,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-paths"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -4600,7 +4600,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-ported"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "aes 0.8.4",
  "base64 0.22.1",
@@ -4616,7 +4616,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-ports"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -4630,7 +4630,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-replica"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4652,7 +4652,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-runtime"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "futures-core",
  "keeper-app-api",
@@ -4670,7 +4670,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-runtime-api"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "futures-core",
  "schemars 1.2.1",
@@ -4682,7 +4682,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-sessions-api"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "keeper-runtime-api",
  "schemars 1.2.1",
@@ -4692,7 +4692,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-settings"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "hex",
  "keeper-paths",
@@ -4713,7 +4713,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-settings-api"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "regex",
  "serde",
@@ -4724,7 +4724,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-testkit"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -4744,7 +4744,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-web-host"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "dirs 6.0.0",
  "keeper-wire-api",
@@ -4758,7 +4758,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-wire"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "futures-core",
  "keeper-app-api",
@@ -4776,7 +4776,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-wire-api"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "base64 0.22.1",
  "rustix",
@@ -4792,7 +4792,7 @@ dependencies = [
 
 [[package]]
 name = "keeperd"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "dirs 6.0.0",
  "keeper-core",
