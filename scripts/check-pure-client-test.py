@@ -30,6 +30,16 @@ mod deep;
 #[cfg(target_os = "android")]
 mod droid;
 
+fn run_with() {
+    cmds::boot();
+    builder.on_window_event(move |window, event| {
+        cmds::on_event();
+    });
+    app.run(app_event);
+}
+
+fn app_event() { crate::hq_ipc::service(); }
+
 fn run() {
     macro_rules! keeper_with_commands {
         ($builder:expr) => {
@@ -63,6 +73,16 @@ fn run() {
                 more::release_only,
                 more::external_window,
                 deep::cmd,
+                more::daemon_and_x,
+                more::x_or_daemon,
+                more::x_and_not_daemon,
+                more::group_eq_false,
+                more::nested_else_if,
+                more::via_return,
+                more::via_param,
+                more::via_field,
+                more::hidden_cmd,
+                more::as_value,
             ])
         };
     }
@@ -180,6 +200,9 @@ pub async fn nested_else() {
         }
     }
 }
+
+pub fn boot() { crate::sessions_root::zone_of("r"); }
+pub fn on_event() { crate::notes_vault::vault(); }
 
 pub fn task() { let _ = "notes_vault::vault()"; account_ipc::tick(); }
 
@@ -312,6 +335,78 @@ fn release_helper() {}
 #[tauri::command] pub async fn external_window(w: Window) { w.show(); }
 
 fn orphan() { crate::notes_vault::vault(); }
+
+#[tauri::command]
+pub async fn daemon_and_x() {
+    if !(crate::hq_ipc::in_daemon_mode() && x) {
+        crate::hq_ipc::service();
+    }
+}
+
+#[tauri::command]
+pub async fn x_or_daemon() {
+    if !(x || crate::hq_ipc::in_daemon_mode()) {
+        return crate::relay::call();
+    }
+    crate::notes_vault::vault();
+}
+
+#[tauri::command]
+pub async fn x_and_not_daemon() {
+    if !(x && !crate::hq_ipc::in_daemon_mode()) {
+        crate::sessions_root::zone_of("r");
+    }
+}
+
+#[tauri::command]
+pub async fn group_eq_false() {
+    if (crate::hq_ipc::in_daemon_mode() || x) == false {
+        crate::files_drives::held();
+    }
+}
+
+#[tauri::command]
+pub async fn nested_else_if() {
+    spawn(async move {
+        if crate::hq_ipc::in_daemon_mode() {
+            crate::relay::call();
+        } else if y {
+            crate::hq_ipc::service();
+        } else {
+            z();
+        }
+    });
+    crate::notes_vault::vault();
+}
+
+pub struct Store;
+impl Store {
+    pub fn write(&self) { crate::files_drives::held(); }
+}
+fn active_store() -> &'static Store { unimplemented!() }
+fn use_store(s: &Store) { s.write(); }
+pub struct Holder { store: Store }
+impl Holder {
+    pub fn make() -> Self { unimplemented!() }
+    pub fn go(&self) { self.store.write(); }
+}
+
+#[tauri::command] pub async fn via_return() { active_store().write(); }
+#[tauri::command] pub async fn via_param() { use_store(get()); }
+#[tauri::command] pub async fn via_field() { Holder::make().go(); }
+
+pub struct Hidden;
+impl Hidden {
+    pub fn act(&self) { crate::hq_ipc::service(); }
+}
+#[tauri::command]
+pub async fn hidden_cmd() {
+    relayed!("hidden", json!({}));
+    Hidden.act();
+}
+
+fn helper(x: u8) { crate::sessions_root::zone_of("r"); }
+#[tauri::command] pub async fn as_value() { xs.iter().map(helper); }
 '''
 
 WINDOW = '''
@@ -382,18 +477,30 @@ def check(src):
         "lazy:drives",  # a `LazyLock` initializer where the static is named
         "inner_return:hq",  # a `return` inside an inner `if let` does not end the branch
         "closure_return:zones",  # nor one inside a closure
-        "negated_group:drives",  # `!(daemon || x)`: a shape not read, both sides kept
         "equals_false:notes",  # `daemon == false`: likewise
         "release_only:drives",  # the release reading
         "cmd:drives",  # a module in a subdirectory
         "fn:more::orphan:notes",  # reached by no root: a root of its own
         "fn:more::open:hq",  # `Card.open()` is `Card::open`, not the free `open`
         "fn:window::Window::drop:hq",  # `use tauri::Window` is not the crate's `Window`
+        "daemon_and_x:hq",  # `!(daemon && x)`: unknown, both sides kept
+        "x_or_daemon:notes",  # `!(x || daemon)` is false: the `else` side and what follows run
+        "x_and_not_daemon:zones",  # `!(x && !daemon)` is true: the `then` side runs
+        "group_eq_false:drives",  # `(daemon || x) == false`: a shape not read, both kept
+        "nested_else_if:notes",  # an `else if` chain blanked whole keeps the braces balanced
+        "via_return:drives",  # the receiver's type is what the callee returns
+        "via_param:drives",  # the parameter's type
+        "via_field:drives",  # the owner's field's type
+        "fn:more::Hidden::act:hq",  # only an embedded caller: no daemon path reaches it
+        "as_value:zones",  # a function passed as a value
+        "run:cmds::boot:zones",  # `run_with`'s own start
+        "event:window:notes",  # a `move |…|` event closure
+        "event:run:hq",  # a handler passed by name
     }
     failures = []
     if got != want:
         failures.append(f"reaches: missing {sorted(want - got)}, extra {sorted(got - want)}")
-    if commands != 29:
+    if commands != 39:
         failures.append(f"commands read: {commands}")
     if found.get("imported:notes") != ["cmds::imported", "notes_vault::other"]:
         failures.append(f"chain through a renamed import: {found.get('imported:notes')}")

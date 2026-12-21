@@ -18,6 +18,12 @@
 # a listed tab answers the same (delete the line) or an unlisted one differs.
 #
 # The epic is done when S1-S4 and [e2e] are empty: `--strict` then passes.
+#
+# The gate is a regex heuristic over Rust source: it keeps this list honest as stories land,
+# it does not prove the window is a pure client. The proof is shell_e2e.rs's paired run
+# (KEEPER_SHELL_E2E_HQ_* against a throwaway keeper-hq), which compares every tab's answers.
+# A `fn:` reach under [stays] is a function only embedded mode calls, with the reason; it stays
+# followed, so a new daemon-mode call to it shows up under that caller.
 
 # S1: the window reads keeperd's drives
 S1 = [
@@ -120,7 +126,6 @@ S2 = [
   "chat_inline_preview:notes",
   "files_set_folder:notes",
   "files_set_roles:notes",
-  "fn:ipc::RecordingArchiveSession::finalized:notes",
   "media_block_for_embed:notes",
   "menu_bar_presence_set:notes",
   "notes_attach_pick:notes",
@@ -467,7 +472,45 @@ S4 = [
 "notes_vault::extension" = "Pure: a file name's extension, no vault state."
 "notes_vault::content_rev" = "Pure: a text's revision hash, no vault state."
 "notes_vault::asset_url" = "Pure: a `keeper-note://` URL from its arguments, no vault state."
-
+"fn:a2ui_store::open:hq" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
+"fn:a2ui_store::sync_link:hq" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
+"fn:account_ipc::rename_to:account" = "embedded side of `device_name_set`/`_reset`; daemon mode renames through keeperd first (their own reaches are listed for S4)"
+"fn:account_ipc::rename_to:drives" = "embedded side of `device_name_set`/`_reset`; daemon mode renames through keeperd first (their own reaches are listed for S4)"
+"fn:account_ipc::rename_to:hq" = "embedded side of `device_name_set`/`_reset`; daemon mode renames through keeperd first (their own reaches are listed for S4)"
+"fn:account_ipc::rename_to:refuses" = "embedded side of `device_name_set`/`_reset`; daemon mode renames through keeperd first (their own reaches are listed for S4)"
+"fn:account_ipc::rename_to:zones" = "embedded side of `device_name_set`/`_reset`; daemon mode renames through keeperd first (their own reaches are listed for S4)"
+"fn:files_drives::FilesHistory::new:drives" = "`files_drives` internals behind `held`/`open`/`sessions_drive`: sinks, listed with every caller (S1)"
+"fn:files_drives::drive_folder:drives" = "`files_drives` internals behind `held`/`open`/`sessions_drive`: sinks, listed with every caller (S1)"
+"fn:files_drives::opener:drives" = "`files_drives` internals behind `held`/`open`/`sessions_drive`: sinks, listed with every caller (S1)"
+"fn:files_ipc::with_files:refuses" = "embedded side of relayed commands: every caller relays first (`relayed!` / `if in_daemon_mode()`)"
+"fn:files_organise_ipc::hq:refuses" = "embedded side of relayed commands: every caller relays first (`relayed!` / `if in_daemon_mode()`)"
+"fn:files_organise_ipc::with_domain:refuses" = "embedded side of relayed commands: every caller relays first (`relayed!` / `if in_daemon_mode()`)"
+"fn:files_readonly_ipc::CardFiles::open:hq" = "embedded only: the card file reader `hq_ipc::ensure` gives the window's Hq"
+"fn:files_readonly_ipc::CardFiles::open:refuses" = "embedded only: the card file reader `hq_ipc::ensure` gives the window's Hq"
+"fn:files_sync_ipc::hq:refuses" = "embedded side of relayed commands: every caller relays first (`relayed!` / `if in_daemon_mode()`)"
+"fn:hq_ipc::blocking:refuses" = "embedded side of relayed commands: every caller relays first (`relayed!` / `if in_daemon_mode()`)"
+"fn:hq_ipc::ensure:account" = "embedded only: builds the window's Hq; `hq_ipc::init` returns before it in daemon mode"
+"fn:hq_ipc::ensure:hq" = "embedded only: builds the window's Hq; `hq_ipc::init` returns before it in daemon mode"
+"fn:hq_ipc::ensure:refuses" = "embedded only: builds the window's Hq; `hq_ipc::init` returns before it in daemon mode"
+"fn:hq_ipc::focus_of:drives" = "embedded side: `agent_note_drive`, `agent_session_for_note` and the `agent_send` family answer in daemon mode before calling it (their own reaches are listed for S2)"
+"fn:hq_ipc::focus_of:notes" = "embedded side: `agent_note_drive`, `agent_session_for_note` and the `agent_send` family answer in daemon mode before calling it (their own reaches are listed for S2)"
+"fn:hq_ipc::note_drive:drives" = "embedded side: `agent_note_drive`, `agent_session_for_note` and the `agent_send` family answer in daemon mode before calling it (their own reaches are listed for S2)"
+"fn:hq_ipc::note_drive:notes" = "embedded side: `agent_note_drive`, `agent_session_for_note` and the `agent_send` family answer in daemon mode before calling it (their own reaches are listed for S2)"
+"fn:notes_ipc::seed_default_spaces:notes" = "called only by `notes_vault`'s refresh: a sink, listed with every caller (S2)"
+"fn:notes_ipc::seed_default_templates:notes" = "called only by `notes_vault`'s refresh: a sink, listed with every caller (S2)"
+"fn:notes_ipc::sweep_pristine:notes" = "called only by `notes_vault`'s refresh: a sink, listed with every caller (S2)"
+"fn:wire::compose_runtime:hq" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
+"fn:wire::compose_runtime:notes" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
+"fn:wire::compose_runtime:refuses" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
+"fn:wire::hold_then_serve:hq" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
+"fn:wire::hold_then_serve:notes" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
+"fn:wire::hold_then_serve:refuses" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
+"fn:wire::serve:hq" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
+"fn:wire::serve:notes" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
+"fn:wire::serve:refuses" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
+"fn:wire::start:hq" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
+"fn:wire::start:notes" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
+"fn:wire::start:refuses" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
 
 [e2e]
 # F1 (found by S5, no story owns it yet): a Core API call the window relays to keeperd
