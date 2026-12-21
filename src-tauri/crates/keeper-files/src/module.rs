@@ -6,9 +6,9 @@
 //! its store and hands this module a [`FilesBinding`] whose opener gives a
 //! [`Files`] at every call. A domain with no binding here is not held:
 //! asking for it is `NOT_FOUND`, and the answer does not name it
-//! (DF/OQ-16, DF/OQ-18). Except for context and memory, each call flushes the queue
-//! and runs the device's round, as 116.4's verbs did; the answers are the
-//! JSON those verbs printed, without `ok`.
+//! (DF/OQ-16, DF/OQ-18). Except for context, memory and standalone nodes,
+//! each call flushes the queue and runs the device's round, as 116.4's verbs
+//! did. The answers are the JSON those verbs printed, without `ok`.
 
 mod live_view;
 mod memory;
@@ -70,9 +70,15 @@ pub struct FilesBinding {
 /// files module owns source admission and the final online release check.
 pub type Assemble = fn(&str, &str, &Request, Value) -> Option<Packet>;
 
+enum Evidence {
+    Off,
+    Node(Assemble),
+    Desktop(Assemble),
+}
+
 /// The files module.
 pub struct FilesModule {
-    assemble: Option<Assemble>,
+    evidence: Evidence,
     bindings: Arc<Vec<FilesBinding>>,
 }
 
@@ -82,13 +88,20 @@ impl FilesModule {
     pub fn new(bindings: Vec<FilesBinding>) -> Self {
         Self {
             bindings: Arc::new(bindings),
-            assemble: None,
+            evidence: Evidence::Off,
         }
     }
 
     #[must_use]
     pub fn with_evidence(mut self, assemble: Assemble) -> Self {
-        self.assemble = Some(assemble);
+        self.evidence = Evidence::Desktop(assemble);
+        self
+    }
+
+    /// Only scoped evidence and reviewed memory proposals, without live view.
+    #[must_use]
+    pub fn with_node_context(mut self, assemble: Assemble) -> Self {
+        self.evidence = Evidence::Node(assemble);
         self
     }
 }
@@ -621,6 +634,7 @@ fn chosen<'a>(
 async fn blocking<F>(
     bindings: &Arc<Vec<FilesBinding>>,
     target: DomainTarget,
+    run_round: bool,
     verb: F,
 ) -> Result<Value, OpError>
 where
@@ -631,6 +645,13 @@ where
         let binding = chosen(&bindings, &target)?;
         let files = (binding.open)()
             .map_err(|sentence| OpError::new(ErrorCode::Unavailable, "not_open", sentence))?;
+        if !run_round {
+            // A read on a node must not flush puts left by a previous writer.
+            let mut answer = verb(&files)?;
+            answer["at"] = json!(files.at());
+            answer["flushed"] = json!([]);
+            return Ok(answer);
+        }
         call(&files, verb)
     })
     .await
@@ -723,16 +744,17 @@ impl Module for FilesModule {
         Manifest {
             id: MODULE,
             requires: &[],
-            operations: if self.assemble.is_some() {
-                keeper_files_api::catalogue::with_evidence()
-            } else {
-                OPERATIONS
+            operations: match self.evidence {
+                Evidence::Off => OPERATIONS,
+                Evidence::Node(_) => keeper_files_api::catalogue::with_node_context(),
+                Evidence::Desktop(_) => keeper_files_api::catalogue::with_evidence(),
             },
             contributions: &CONTRIBUTIONS,
         }
     }
 
     fn bind(&self, bindings: &mut Bindings) {
+        let run_round = !matches!(self.evidence, Evidence::Node(_));
         /// Bind `$id` as `$method` (its class's facade): open the asked
         /// domain and run `$verb` on the decoded input through [`call`].
         macro_rules! bind {
@@ -742,7 +764,7 @@ impl Module for FilesModule {
                     let held = Arc::clone(&held);
                     async move {
                         let target = input.target.clone();
-                        blocking(&held, target, move |files| $verb(files, &input)).await
+                        blocking(&held, target, run_round, move |files| $verb(files, &input)).await
                     }
                 });
             }};
@@ -775,7 +797,7 @@ impl Module for FilesModule {
                 });
             }};
         }
-        if let Some(assemble) = self.assemble {
+        if let Evidence::Desktop(_) = self.evidence {
             // Keep the ephemeral highlight proposal on the restricted MCP
             // route. Neither a local call nor another door can submit it.
             use keeper_runtime_api::{Caller, Door};
@@ -795,6 +817,8 @@ impl Module for FilesModule {
                 live_view::input,
                 Caller::Wire { door: Door::Mcp }
             );
+        }
+        if let Evidence::Node(assemble) | Evidence::Desktop(assemble) = self.evidence {
             bind_context!(
                 "files.context_evidence",
                 EvidenceInput,
@@ -832,7 +856,7 @@ impl Module for FilesModule {
             "files.drives",
             move |_: CallContext<Read>, input: DrivesInput| {
                 let held = Arc::clone(&held);
-                async move { blocking(&held, input.target, drives).await }
+                async move { blocking(&held, input.target, run_round, drives).await }
             },
         );
         bind!(read, Read, "files.ls", LsInput, ls);
@@ -879,7 +903,7 @@ impl Module for FilesModule {
                 let wire = !ctx.caller().is_local();
                 async move {
                     let target = input.target.clone();
-                    blocking(&held, target, move |files| {
+                    blocking(&held, target, run_round, move |files| {
                         if wire {
                             let (drive, entry) = (input.drive.as_ref(), input.entry.as_ref());
                             not_a_root(files, drive, entry, input.path.as_ref())?;
@@ -898,7 +922,7 @@ impl Module for FilesModule {
                 let wire = !ctx.caller().is_local();
                 async move {
                     let target = input.target.clone();
-                    blocking(&held, target, move |files| {
+                    blocking(&held, target, run_round, move |files| {
                         if wire {
                             let (drive, entry) = (input.drive.as_ref(), input.entry.as_ref());
                             not_a_root(files, drive, entry, input.path.as_ref())?;
@@ -927,7 +951,7 @@ impl Module for FilesModule {
                 async move {
                     bound?;
                     let target = input.target.clone();
-                    blocking(&held, target, move |files| {
+                    blocking(&held, target, run_round, move |files| {
                         if wire && places {
                             let (drive, entry) = (input.drive.as_ref(), input.entry.as_ref());
                             not_a_root(files, drive, entry, input.path.as_ref())?;

@@ -72,6 +72,25 @@ fn run() -> u8 {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn run() -> u8 {
+    #[cfg(feature = "native-kce")]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--check-context-pairing"))
+    {
+        // Run as the installed, signed executable. Only the result leaves the
+        // credential store. Never open or lock any data store in this mode.
+        let Some(url) = std::env::args_os()
+            .nth(2)
+            .and_then(|v| v.into_string().ok())
+        else {
+            return EXIT_USAGE;
+        };
+        let secrets = keeper_daemon::secrets::this_install();
+        return match secrets.get_prompting(&format!("agents-server/{url}")) {
+            Ok(Some(value)) if !value.is_empty() => EXIT_OK,
+            Ok(_) => EXIT_PREREQUISITE,
+            Err(_) => EXIT_FAILURE,
+        };
+    }
     desktop::run()
 }
 

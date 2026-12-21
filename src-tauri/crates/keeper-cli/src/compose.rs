@@ -11,8 +11,8 @@ use keeper_app_api::DomainVm;
 use keeper_files::module::{FilesBinding, FilesModule};
 use keeper_graph::module::{DomainBinding, GraphConfig, GraphModule};
 use keeper_jobs::module::{JobsBinding, JobsModule};
-use keeper_runtime::{AppInfo, LocalDispatcher, Runtime, StartError};
-use keeper_runtime_api::Module;
+use keeper_runtime::{AppInfo, LocalDispatcher, Runtime, StartError, WireDispatcher};
+use keeper_runtime_api::{Module, WireHost};
 use sha2::{Digest as _, Sha256};
 
 /// The one committed catalogue snapshot, embedded at build (SR-20).
@@ -31,7 +31,7 @@ fn modules(
     server: Option<&str>,
     domains: Vec<DomainBinding>,
     jobs: Vec<JobsBinding>,
-    files: Vec<FilesBinding>,
+    files: FilesModule,
 ) -> Vec<Arc<dyn Module>> {
     let accounts = AccountsConfig {
         data_dir: config.state.clone(),
@@ -45,7 +45,7 @@ fn modules(
         Arc::new(GraphModule::new(config, domains)),
         Arc::new(AccountsModule::new(accounts)),
         Arc::new(JobsModule::new(jobs)),
-        Arc::new(FilesModule::new(files)),
+        Arc::new(files),
     ]
 }
 
@@ -82,8 +82,37 @@ pub fn build(
 ) -> Result<(Runtime, LocalDispatcher), StartError> {
     Runtime::build(
         info(&domains),
-        modules(config, server, domains, jobs, files),
+        modules(config, server, domains, jobs, FilesModule::new(files)),
     )
+}
+
+/// Only the standalone listener can opt in. Keep its local dispatcher private
+/// and the ordinary CLI grammar unchanged.
+pub fn serve(
+    config: GraphConfig,
+    server: &str,
+    domains: Vec<DomainBinding>,
+    jobs: Vec<JobsBinding>,
+    files: Vec<FilesBinding>,
+    host: Arc<dyn WireHost>,
+    node_context: bool,
+) -> Result<WireDispatcher, StartError> {
+    let files = FilesModule::new(files);
+    let files = if node_context {
+        files.with_node_context(keeper_core::notes::evidence::assemble)
+    } else {
+        files
+    };
+    let (runtime, _) = Runtime::build(
+        info(&domains),
+        modules(config, Some(server), domains, jobs, files),
+    )?;
+    let wire = runtime.wire_dispatcher(host);
+    Ok(if node_context {
+        wire.with_node_context()
+    } else {
+        wire
+    })
 }
 
 /// The digest of the snapshot this binary embeds: what a listener of the
@@ -103,10 +132,16 @@ pub fn linked() -> Vec<&'static keeper_runtime_api::OperationSpec> {
         worker_sha256: None,
         ledger: None,
     };
-    modules(config, None, Vec::new(), Vec::new(), Vec::new())
-        .iter()
-        .flat_map(|module| module.manifest().operations.iter())
-        .collect()
+    modules(
+        config,
+        None,
+        Vec::new(),
+        Vec::new(),
+        FilesModule::new(Vec::new()),
+    )
+    .iter()
+    .flat_map(|module| module.manifest().operations.iter())
+    .collect()
 }
 
 #[cfg(test)]
@@ -179,7 +214,7 @@ mod tests {
             sha256_hex(&bytes)
         };
         let mut specs = runtime.catalogue();
-        // The standalone listener has no Core assembler. The paired daemon does.
+        // The default CLI composition omits the daemon's evidence operations.
         specs.extend(keeper_files_api::catalogue::EVIDENCE_OPERATIONS);
         specs.extend(keeper_sessions_api::catalogue::OPERATIONS);
         specs.extend(keeper_sessions_api::catalogue::AGENTS_OPERATIONS);
@@ -601,7 +636,7 @@ mod tests {
             Some("https://hq.example"),
             domains,
             Vec::new(),
-            Vec::new(),
+            FilesModule::new(Vec::new()),
         );
         listed.push(Arc::new(keeper_a2ui::A2uiModule::new(Arc::new(store))));
         let runtime = Runtime::build(app, listed)
@@ -688,7 +723,13 @@ mod tests {
     fn a_fill_of_an_undeclared_slot_refuses_keeper_cli_s_start() {
         let (config, domains) = list_inputs();
         let info = info(&domains);
-        let mut list = modules(config, None, domains, Vec::new(), Vec::new());
+        let mut list = modules(
+            config,
+            None,
+            domains,
+            Vec::new(),
+            FilesModule::new(Vec::new()),
+        );
         list.push(Arc::new(Misfiller));
         let Err(error) = Runtime::build(info, list) else {
             panic!("a misdeclared fill must refuse the start");

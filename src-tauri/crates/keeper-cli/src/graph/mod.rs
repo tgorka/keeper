@@ -171,6 +171,7 @@ fn domains(
 enum Opening {
     Graph,
     Unsubscribed,
+    NodeContext,
     Context,
 }
 
@@ -213,13 +214,14 @@ fn open(
         }),
         units: match opening {
             Opening::Graph => units(database, actor, client),
-            Opening::Unsubscribed | Opening::Context => Vec::new(),
+            Opening::Unsubscribed | Opening::Context | Opening::NodeContext => Vec::new(),
         },
         watch_presence: None,
     };
     // A normal linked replica may push the outbox as soon as it opens.
     let replica = match opening {
         Opening::Context => SyncularReplica::open_pull_only(spec),
+        Opening::NodeContext => SyncularReplica::open_node_context(spec),
         _ => SyncularReplica::open(spec),
     }
     .map_err(|e| unavailable(&e))?;
@@ -290,8 +292,14 @@ pub(crate) fn open_domains_unsubscribed(
     database: &[String],
     actor: &[String],
     client: &[String],
+    node_context: bool,
 ) -> Result<Opened, Value> {
-    open_domains_with(state, url, database, actor, client, Opening::Unsubscribed)
+    let opening = if node_context {
+        Opening::NodeContext
+    } else {
+        Opening::Unsubscribed
+    };
+    open_domains_with(state, url, database, actor, client, opening)
 }
 
 /// 113.5's in-process arguments, as a module's flags gave them.

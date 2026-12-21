@@ -17,6 +17,8 @@ const MAX_BYTES: usize = 131_072;
 struct Snapshot {
     domain: String,
     revision: String,
+    #[serde(default)]
+    owner_projection: vocabulary::OwnerProjection,
     nodes: Vec<api::ContextNode>,
     edges: Vec<api::ContextEdge>,
     vocabulary: Vec<api::ContextVocabulary>,
@@ -121,10 +123,8 @@ impl Snapshot {
         // An incomplete vocabulary must not turn an unknown kind or relation
         // into a valid exact query just because a data row mentions its name.
         if graph.nodes.iter().any(|node| {
-            matches!(
-                node.kind.as_str(),
-                "Resource" | "Vocabulary" | "Tag" | "Guidance"
-            ) || (vocabulary::is_custom_name(&node.kind) && !kinds.contains(&node.kind))
+            !graph.owner_projection.permits_kind(&node.kind)
+                || (vocabulary::is_custom_name(&node.kind) && !kinds.contains(&node.kind))
         }) || graph.edges.iter().any(|edge| {
             vocabulary::is_custom_name(&edge.r#type) && !relations.contains(&edge.r#type)
         }) {
@@ -676,6 +676,53 @@ mod tests {
         let mut input = related();
         input.relation = "test:links".into();
         assert!(query(&input, row).is_some());
+    }
+
+    #[test]
+    fn only_the_hq_owner_projection_can_include_resources() {
+        let mut row = snapshot();
+        row["nodes"][2] = node(4, "Resource");
+        let input = api::ContextQueryInput {
+            kind: Some("Resource".into()),
+            ..related()
+        };
+        assert!(map(&rooted(), row.clone()).is_none());
+        assert!(query(&input, row.clone()).is_none());
+        for bad in [
+            json!(false),
+            json!(null),
+            json!(1),
+            json!("true"),
+            json!([]),
+        ] {
+            row.insert("owner_projection".into(), bad);
+            assert!(map(&rooted(), row.clone()).is_none());
+            assert!(query(&input, row.clone()).is_none());
+        }
+        row.insert("owner_projection".into(), json!(true));
+        let page = map(&rooted(), row.clone()).expect("owner map");
+        assert_eq!(page.nodes.last().expect("resource").kind, "Resource");
+        let exact = query(&input, row.clone()).expect("owner query");
+        assert_eq!(exact.rows.len(), 1);
+        assert_eq!(exact.rows[0].node_id, id(4));
+        assert!(!json!([page, exact])
+            .to_string()
+            .contains("owner_projection"));
+
+        for kind in ["Tag", "Vocabulary", "Guidance", "unknown:Kind"] {
+            row["nodes"][2] = node(4, kind);
+            assert!(map(&rooted(), row.clone()).is_none(), "{kind}");
+        }
+        row["nodes"][2] = node(4, "Resource");
+        row["nodes"][2]["locator"] = json!("private");
+        assert!(map(&rooted(), row.clone()).is_none());
+        row["nodes"][2] = node(4, "Resource");
+        let padding = MAX_BYTES - canonical_len(&row);
+        row["nodes"][2]["title"] = json!(format!("Node 4{}", "x".repeat(padding)));
+        assert_eq!(canonical_len(&row), MAX_BYTES);
+        assert!(map(&rooted(), row.clone()).is_some());
+        row["nodes"][2]["title"] = json!(format!("Node 4!{}", "x".repeat(padding)));
+        assert!(map(&rooted(), row).is_none());
     }
 
     #[test]

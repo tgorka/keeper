@@ -14,6 +14,7 @@
 
 mod context;
 mod door;
+mod kce;
 mod shape;
 mod surface;
 
@@ -38,6 +39,7 @@ use crate::{EXIT_CONFIG, EXIT_FAILURE, EXIT_OK};
 
 fn context_only(id: &str) -> bool {
     crate::files::is_context_query(id)
+        || id.starts_with("kce.")
         || id.starts_with("graph.context_")
         || id.starts_with("files.memory_")
         || id.starts_with("files.view_")
@@ -80,6 +82,9 @@ pub struct Args {
     /// directory). Default: the app's own.
     #[arg(long)]
     state: Option<PathBuf>,
+    /// Serve only the local context tools over a single Keeper wire session.
+    #[arg(long, conflicts_with = "context_binding")]
+    context: bool,
     /// Restrict this process to one execution from a trusted JSON binding.
     #[arg(long, value_name = "PATH")]
     context_binding: Option<PathBuf>,
@@ -175,6 +180,9 @@ pub fn main(args: Args) -> u8 {
     else {
         return EXIT_FAILURE;
     };
+    if args.context {
+        return kce::serve(&runtime, &data_dir);
+    }
     runtime.block_on(async move {
         let door = Door::new(data_dir);
         if let Some(path) = args.context_binding {

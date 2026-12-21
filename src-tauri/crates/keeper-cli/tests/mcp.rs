@@ -2657,6 +2657,8 @@ async fn context_evidence_schema_and_wire_enforce_exclusive_intent() {
         json!({"predicate":predicate,"budget":4096,"limit":5}),
         json!({"budget":4096}),
         json!({"query":"Harbor","budget":4096,"execution_id":"other"}),
+        json!({"query":"Harbor","budget":4096,"query_vector":"unquoted"}),
+        json!({"query":"Harbor","budget":4096,"query_digest":"a".repeat(64)}),
     ] {
         assert!(!validator.is_valid(&invalid));
         refused_evidence(&door, invalid).await;
@@ -2681,6 +2683,7 @@ async fn context_evidence_rejects_malformed_packets_and_failed_final_release() {
         ("/items/0/reasons", json!(["expanded"])),
         ("/budget", json!(6000)),
         ("/domain", json!("other")),
+        ("/profile", json!("kce-e5-small-384-v2")),
         ("/omissions", json!(["query_encoder"])),
         ("/complete", json!(false)),
     ] {
@@ -2694,6 +2697,13 @@ async fn context_evidence_rejects_malformed_packets_and_failed_final_release() {
             1,
             "{location}"
         );
+    }
+    for field in ["query_vector", "query_digest"] {
+        let mut malformed = evidence_answer();
+        malformed["profile"] = json!("kce-e5-small-384-v1");
+        malformed[field] = json!("unquoted");
+        *listener.fixture.evidence_reply.lock().unwrap() = Some(malformed);
+        refused_evidence(&door, evidence_args()).await;
     }
     *listener.fixture.evidence_reply.lock().unwrap() = None;
     for decision in [

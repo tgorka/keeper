@@ -199,7 +199,7 @@ pub fn rank(
         entry.vote(position);
     }
     if let Some((profile, vector)) = query {
-        if profile == index.active_profile()? && derivation::valid(vector) {
+        if profile == index.active_profile()? && derivation::valid(profile, vector) {
             // A chunk-level cutoff could let a repeated section consume the
             // entire pool. Collapse in score/ID/ordinal order first.
             let hits = index.db.cosine_notes(profile, vector, VECTOR_POOL)?;

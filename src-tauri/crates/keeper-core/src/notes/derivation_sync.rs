@@ -14,12 +14,10 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     chunk,
-    derivation::{Index, V1, V2},
+    derivation::{dimensions, from_bytes, raw, Index},
 };
 
 const MAX_CHUNKS: usize = 64;
-const DIM: usize = 16;
-const BYTES: usize = DIM * size_of::<f32>();
 type Vectors = BTreeMap<String, Vec<f32>>;
 
 /// The launcher supplies this entire binding, including the expected access
@@ -50,7 +48,7 @@ impl Grant {
         ]
         .into_iter()
         .any(|s| s.len() > 512 || s.trim().is_empty() || s.contains(char::is_control))
-            || !matches!(self.profile.as_str(), V1 | V2)
+            || dimensions(&self.profile).is_err()
         {
             return Err(Error::Grant);
         }
@@ -210,23 +208,24 @@ struct Binding {
     vector: Value,
 }
 
-fn raw(vector: &[f32]) -> Option<Vec<u8>> {
-    if vector.len() != DIM {
+/// Queries and artifacts have the same canonical representation but bind
+/// different digests. Check the encoded size before allocating a buffer.
+pub(super) fn wire_bytes(profile: &str, encoded: &str) -> Option<Vec<u8>> {
+    let len = dimensions(profile).ok()? * size_of::<f32>();
+    if encoded.len() != len.div_ceil(3) * 4 {
         return None;
     }
-    let norm = vector
-        .iter()
-        .map(|&x| f64::from(x).powi(2))
-        .sum::<f64>()
-        .sqrt();
-    if !norm.is_finite() || (norm - 1.0).abs() > 0.0001 {
-        return None;
-    }
-    Some(vector.iter().flat_map(|v| v.to_le_bytes()).collect())
+    let bytes = STANDARD.decode(encoded).ok()?;
+    (bytes.len() == len && STANDARD.encode(&bytes) == encoded).then_some(bytes)
 }
 
 impl Binding {
-    fn ready(&self, known: &Vectors, downloaded: &mut usize) -> Result<Vec<f32>, Error> {
+    fn ready(
+        &self,
+        profile: &str,
+        known: &Vectors,
+        downloaded: &mut usize,
+    ) -> Result<Vec<f32>, Error> {
         let id = self.vector_digest.as_str().ok_or(Error::Refused)?;
         if let Some(local) = known.get(id) {
             return self
@@ -235,23 +234,12 @@ impl Binding {
                 .then(|| local.clone())
                 .ok_or(Error::Refused);
         }
-        let encoded = self
-            .vector
-            .as_str()
-            .filter(|s| s.len() == BYTES.div_ceil(3) * 4)
-            .ok_or(Error::Refused)?;
-        let bytes = STANDARD.decode(encoded).map_err(|_| Error::Refused)?;
-        if bytes.len() != BYTES || STANDARD.encode(&bytes) != encoded || digest(&bytes) != id {
+        let encoded = self.vector.as_str().ok_or(Error::Refused)?;
+        let bytes = wire_bytes(profile, encoded).ok_or(Error::Refused)?;
+        if digest(&bytes) != id {
             return Err(Error::Refused);
         }
-        let vector: Vec<_> = bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(f32::from_le_bytes)
-            .collect();
-        raw(&vector).ok_or(Error::Refused)?;
+        let vector = from_bytes(profile, &bytes).ok_or(Error::Refused)?;
         *downloaded += bytes.len();
         Ok(vector)
     }
@@ -328,7 +316,7 @@ fn decode_pull(
         }
         match binding.status.as_str() {
             "ready" => {
-                let vector = binding.ready(known, &mut report.downloaded_bytes)?;
+                let vector = binding.ready(&grant.profile, known, &mut report.downloaded_bytes)?;
                 artifacts.insert(binding.input_digest.clone(), vector);
                 report.ready += 1;
             }
@@ -377,10 +365,10 @@ pub(super) fn verified_pair(
     ))
 }
 
-fn known_vectors(artifacts: &Vectors) -> Vectors {
+fn known_vectors(profile: &str, artifacts: &Vectors) -> Vectors {
     artifacts
         .values()
-        .filter_map(|v| Some((digest(&raw(v)?), v.clone())))
+        .filter_map(|v| Some((digest(&raw(profile, v)?), v.clone())))
         .take(MAX_CHUNKS)
         .collect()
 }
@@ -396,7 +384,8 @@ fn scan(
     let local = index
         .accepted_cache(&grant.entry_id, &grant.profile)
         .map_err(|_| Error::Index)?;
-    let mut snapshot = pull(replica, grant, &source, &known_vectors(&local))?;
+    let profile = grant.profile.as_str();
+    let mut snapshot = pull(replica, grant, &source, &known_vectors(profile, &local))?;
     if snapshot.report.can_publish {
         let mut sent = Vectors::new();
         for (i, input_digest) in snapshot.work.iter().take(budget) {
@@ -405,7 +394,9 @@ fn scan(
             let Some(vector) = encode(&input) else {
                 continue;
             };
-            let Some(bytes) = raw(&vector) else { continue };
+            let Some(bytes) = raw(profile, &vector) else {
+                continue;
+            };
             let request_id = ulid::Ulid::new().to_string();
             let params = json!({
                 "version":1, "execution_id":grant.execution_id, "entry_id":grant.entry_id,
@@ -422,8 +413,8 @@ fn scan(
         if !sent.is_empty() {
             // A cached or racing command may have been superseded or
             // quarantined. Only the subsequent live snapshot is installed.
-            let mut known = known_vectors(&snapshot.artifacts);
-            known.extend(known_vectors(&sent));
+            let mut known = known_vectors(profile, &snapshot.artifacts);
+            known.extend(known_vectors(profile, &sent));
             let mut confirmed = pull(replica, grant, &source, &known)?;
             if confirmed.title != snapshot.title {
                 return Err(Error::Refused);
@@ -436,7 +427,7 @@ fn scan(
                     confirmed
                         .artifacts
                         .get(*key)
-                        .is_some_and(|v| raw(v) == raw(vector))
+                        .is_some_and(|v| raw(profile, v) == raw(profile, vector))
                 })
                 .count();
             snapshot = confirmed;
@@ -486,10 +477,13 @@ pub fn reconcile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notes::derivation::{E5_SMALL, TEST_DIM, V1, V2};
     use keeper_testkit::{
         files::{FilesReplica, FilesServer},
         scripted::Scripted,
     };
+
+    const BYTES: usize = TEST_DIM * size_of::<f32>();
 
     fn answer(remote: &Scripted, operation: &str, row: &Value) {
         remote.set_answer(
@@ -499,6 +493,10 @@ mod tests {
     }
 
     fn fixture(body: &str) -> (Scripted, Grant, Value) {
+        fixture_for(body, V1)
+    }
+
+    fn fixture_for(body: &str, profile: &str) -> (Scripted, Grant, Value) {
         let remote = Scripted::new(FilesReplica::new(
             FilesServer::new("demo"),
             "user",
@@ -510,13 +508,13 @@ mod tests {
             partition: "one".into(),
             entry_id: "file".into(),
             execution_id: "run".into(),
-            profile: V1.into(),
+            profile: profile.into(),
         };
         let id = format!("sha256:{}", digest(body.as_bytes()));
         answer(
             &remote,
             "context.vector_source",
-            &json!({"partition":"one","profile":V1,"excerpt":body,"citation":{
+            &json!({"partition":"one","profile":profile,"excerpt":body,"citation":{
                 "domain":"demo","entry_id":"file","revision":"7","content_id":id,
                 "byte_start":0,"byte_end":body.len()
             }}),
@@ -534,13 +532,13 @@ mod tests {
             .collect::<Vec<_>>();
         let pull = json!({
             "version":1,"domain":"demo","partition":"one","entry_id":"file","revision":"7",
-            "content_id":id,"title":"Title","profile":V1,"bindings":bindings,"can_publish":false
+            "content_id":id,"title":"Title","profile":profile,"bindings":bindings,"can_publish":false
         });
         (remote, grant, pull)
     }
 
     fn unit() -> Vec<f32> {
-        vec![0.25; DIM]
+        vec![0.25; TEST_DIM]
     }
 
     fn ready(binding: &mut Value, bytes: &[u8]) {
@@ -585,7 +583,7 @@ mod tests {
         ));
         assert!(remote.remote_calls().is_empty());
         let mut index = grant.open_accepted(root.path()).expect("open");
-        let bytes = raw(&unit()).expect("unit");
+        let bytes = raw(V1, &unit()).expect("unit");
         ready(&mut pull["bindings"][0], &bytes);
         answer(&remote, "context.vector_pull", &pull);
         let first = reconcile(&remote, &mut index, &grant, 64, never).expect("first");
@@ -612,6 +610,39 @@ mod tests {
     }
 
     #[test]
+    fn e5_sync_keeps_exact_bytes_on_resume_and_refuses_wrong_width() {
+        let (remote, grant, mut pull) = fixture_for("words", E5_SMALL);
+        let root = tempfile::tempdir().expect("root");
+        let mut index = grant.open_accepted(root.path()).expect("open");
+        let mut bytes = [0_u8; 1536];
+        bytes[1532..].copy_from_slice(&(-0.99995_f32).to_le_bytes());
+        ready(&mut pull["bindings"][0], &bytes);
+        answer(&remote, "context.vector_pull", &pull);
+        let first = reconcile(&remote, &mut index, &grant, 0, never).expect("pull");
+        assert_eq!((first.ready, first.downloaded_bytes), (1, 1536));
+        drop(index);
+        let mut index = grant.open_accepted(root.path()).expect("reopen");
+        pull["bindings"][0]["vector"] = Value::Null;
+        answer(&remote, "context.vector_pull", &pull);
+        let next = reconcile(&remote, &mut index, &grant, 0, never).expect("resume");
+        assert_eq!((next.ready, next.downloaded_bytes), (1, 0));
+        assert_eq!(remote.remote_calls()[4].1["known"], json!([digest(&bytes)]));
+        ready(
+            &mut pull["bindings"][0],
+            &raw(V1, &unit()).expect("fixture"),
+        );
+        answer(&remote, "context.vector_pull", &pull);
+        assert!(matches!(
+            reconcile(&remote, &mut index, &grant, 0, never),
+            Err(Error::Refused)
+        ));
+        assert!(index
+            .vectors("file", "7", E5_SMALL)
+            .expect("purged")
+            .is_empty());
+    }
+
+    #[test]
     fn producer_bounds_unique_work_and_only_credits_confirmed_publications() {
         let (remote, grant, mut pull) = fixture("# A\nx\n# B\ny\n# A\nx\n# C\nz\n");
         let root = tempfile::tempdir().expect("root");
@@ -623,7 +654,7 @@ mod tests {
             calls += 1;
             // Simulate a concurrent conflict on B before the confirmation pull.
             for i in [0, 2] {
-                ready(&mut pull["bindings"][i], &raw(&unit()).expect("unit"));
+                ready(&mut pull["bindings"][i], &raw(V1, &unit()).expect("unit"));
                 pull["bindings"][i]["vector"] = Value::Null;
             }
             pull["bindings"][1]["status"] = json!("quarantined");
@@ -648,7 +679,7 @@ mod tests {
         let mut calls = 0;
         let report = reconcile(&remote, &mut index, &grant, usize::MAX, |_| {
             calls += 1;
-            (calls == 1).then(|| vec![f32::NAN; DIM])
+            (calls == 1).then(|| vec![f32::NAN; TEST_DIM])
         })
         .expect("lexical only");
         assert_eq!(
@@ -733,7 +764,7 @@ mod tests {
             answer(&remote, "context.vector_pull", &pull);
             assert!(reconcile(&remote, &mut index, &grant, 0, never).is_err());
         }
-        ready(&mut pull["bindings"][0], &raw(&unit()).expect("unit"));
+        ready(&mut pull["bindings"][0], &raw(V1, &unit()).expect("unit"));
         pull["bindings"][0]["vector_digest"] = json!("0".repeat(64));
         answer(&remote, "context.vector_pull", &pull);
         assert!(reconcile(&remote, &mut index, &grant, 0, never).is_err());

@@ -142,6 +142,40 @@ pub fn stored_node_kind(kind: &str) -> Result<(), Refusal> {
     }
 }
 
+/// The optional marker on an HQ context graph. Only literal true is valid
+/// when present. A missing marker retains the original projection rules.
+#[derive(Default, Serialize)]
+#[serde(transparent)]
+pub struct OwnerProjection(bool);
+
+impl<'de> Deserialize<'de> for OwnerProjection {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if bool::deserialize(deserializer)? {
+            Ok(Self(true))
+        } else {
+            Err(serde::de::Error::custom("expected owner_projection: true"))
+        }
+    }
+}
+
+impl OwnerProjection {
+    #[must_use]
+    pub fn absent(&self) -> bool {
+        !self.0
+    }
+
+    /// Additional exclusions for context maps and evidence. Callers still
+    /// validate stored kinds and the snapshot's vocabulary.
+    #[must_use]
+    pub fn permits_kind(&self, kind: &str) -> bool {
+        match kind {
+            "Resource" => self.0,
+            "Vocabulary" | "Tag" | "Guidance" => false,
+            _ => true,
+        }
+    }
+}
+
 /// A relationship type a `kg_edges` row may hold: a reserved type other than
 /// the projected `HAS_TAG`, or a custom name.
 pub fn stored_edge_type(kind: &str) -> Result<(), Refusal> {

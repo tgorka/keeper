@@ -15,6 +15,7 @@ edition.workspace = true
 workspace = true
 
 [features]
+native-kce = ["keeper-core/native-kce"]
 # A test build's facts overlay (story 122.6-AC13): `files` reads
 # `KEEPER_FACTS_OVERLAY`'s data-file overlay. Never in a release build.
 test-facts-overlay = []
@@ -44,6 +45,8 @@ keeper-replica = { path = "../keeper-replica" }
 # Since story 123.7 the module (`files.*` on the list; those verbs are generated).
 keeper-files = { path = "../keeper-files", features = ["module"] }
 keeper-files-api = { path = "../keeper-files-api" }
+# Only serve --node-context installs Core's in-process evidence assembler.
+keeper-core = { path = "../keeper-core" }
 # `jobs` (story 122.4): ls, show, submit, cancel through keeper-jobs.
 # Since story 123.7 the module (`jobs.*` on the list; the verbs are generated).
 keeper-jobs = { path = "../keeper-jobs", features = ["module"] }
@@ -107,7 +110,6 @@ keeper-daemon-api = { path = "../keeper-daemon-api" }
 # normal tree holds no A2UI crate (`bun run check:cli-a2ui-free`).
 keeper-a2ui = { path = "../keeper-a2ui", features = ["module"] }
 keeper-core-adapter = { path = "../keeper-core-adapter" }
-keeper-core = { path = "../keeper-core" }
 keeper-ports = { path = "../keeper-ports" }
 keeper-replica = { path = "../keeper-replica" }
 # Fresh-state `serve` process tests (A123-01 / F-123-4): local SSP2 stand-in server.

@@ -37,6 +37,8 @@ pub mod file_properties;
 pub mod forges;
 pub mod hq;
 pub mod inbox;
+#[cfg(all(feature = "native-kce", any(target_os = "linux", target_os = "macos")))]
+pub mod kce;
 pub mod media;
 pub mod notes;
 pub mod notify;

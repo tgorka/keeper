@@ -146,12 +146,15 @@ impl Memory {
                 .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
             && valid_text(&self.statement, 512)
             && self.statement.trim() == self.statement
-            && crate::ids::is_ulid(&c.entry_id)
+            && (1..=128).contains(&c.entry_id.len())
+            && c.entry_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
             && (1..=64).contains(&c.revision.len())
             && c.revision.bytes().all(|b| b.is_ascii_digit())
             && crate::ids::is_content_id(&c.content_id)
             && c.byte_start < c.byte_end
-            && c.byte_end <= 4096
+            && c.byte_end <= 16 * 1024 * 1024
     }
 
     pub fn matches(&self, query: &str) -> bool {
@@ -301,7 +304,7 @@ mod tests {
             ("/statement", " padded"),
             ("/statement", "a\u{0080}b"),
             ("/statement", &"λ".repeat(257)),
-            ("/citation/entry_id", "file"),
+            ("/citation/entry_id", "../file"),
             ("/citation/content_id", "sha256:abc"),
             ("/citation/revision", "7x"),
         ] {
@@ -317,6 +320,8 @@ mod tests {
         m.citation.byte_start = 4096;
         assert!(!m.valid());
         m.citation.byte_end = 4097;
+        assert!(m.valid());
+        m.citation.byte_end = 16 * 1024 * 1024 + 1;
         assert!(!m.valid());
     }
 

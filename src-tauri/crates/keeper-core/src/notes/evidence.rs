@@ -1,5 +1,5 @@
 //! Scoped, in-memory retrieval over a current authorized snapshot.
-use super::derivation::{V1, V2};
+use super::derivation::{E5_SMALL, TEST_DIM, V1, V2};
 use sha2::{Digest, Sha256};
 
 /// A symmetric, profile-specific feature hash for this fixture alone.
@@ -7,14 +7,14 @@ pub fn encode(profile: &str, input: &str) -> Option<Vec<f32>> {
     if !matches!(profile, V1 | V2) || input.len() > 65536 {
         return None;
     }
-    let mut features = vec![0.0_f32; 16];
+    let mut features = vec![0.0_f32; TEST_DIM];
     for word in input.split_whitespace() {
         let hash = Sha256::new()
             .chain_update(profile)
             .chain_update([0])
             .chain_update(word)
             .finalize();
-        features[usize::from(hash[0] % 16)] += 1.0;
+        features[usize::from(hash[0]) % TEST_DIM] += 1.0;
     }
     let norm = features.iter().map(|v| v * v).sum::<f32>().sqrt();
     if norm == 0.0 {
@@ -26,8 +26,8 @@ pub fn encode(profile: &str, input: &str) -> Option<Vec<f32>> {
 
 use super::{
     chunk::chunk_body,
-    derivation::Index,
-    derivation_sync::{verified_pair, Grant},
+    derivation::{from_bytes, Index},
+    derivation_sync::{verified_pair, wire_bytes, Error, Grant},
     ranking::{self, Graph, GraphEdge, GraphNode, Link},
 };
 use keeper_files_api::evidence::{
@@ -36,11 +36,15 @@ use keeper_files_api::evidence::{
 };
 use keeper_graph_protocol::{
     is_decimal, is_ulid,
-    vocabulary::{is_custom_name, stored_edge_type, RESERVED_KINDS, RESERVED_RELATIONS},
+    vocabulary::{
+        is_custom_name, stored_edge_type, OwnerProjection, RESERVED_KINDS, RESERVED_RELATIONS,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+
+const MAX_SNAPSHOT_BYTES: usize = 256 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,12 +55,53 @@ struct Snapshot {
     partition: String,
     profile: String,
     query_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    query_vector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    query_digest: Option<String>,
     max_tokens: u32,
     graph: Projection,
     files: Vec<File>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     memories: Vec<Memory>,
 }
+
+impl Snapshot {
+    // Absence permits lexical retrieval. A malformed or misbound pair refuses
+    // the snapshot, even if a lexical match would otherwise be available.
+    fn checked_query(&self, request: &Request) -> Result<Option<Vec<f32>>, Error> {
+        let query = match request {
+            Request::Search { query, .. } | Request::Assemble { query, .. } => Some(query),
+            Request::Related { .. } | Request::Expand { .. } => None,
+        };
+        match (
+            self.profile.as_str(),
+            &self.query_vector,
+            &self.query_digest,
+        ) {
+            (V1 | V2, None, None) => Ok(query
+                .filter(|_| self.query_enabled)
+                .and_then(|text| encode(&self.profile, text))),
+            (E5_SMALL, None, None) => Ok(None),
+            (E5_SMALL, Some(encoded), Some(digest)) if is_digest(digest) => {
+                // Expansion and exact relations can reuse the same snapshot.
+                // They have no query to compare and never rank by this vector.
+                if let Some(text) = query {
+                    if !self.query_enabled
+                        || hex::encode(Sha256::digest(text.as_bytes())) != *digest
+                    {
+                        return Err(Error::Refused);
+                    }
+                }
+                let bytes = wire_bytes(E5_SMALL, encoded).ok_or(Error::Refused)?;
+                let vector = from_bytes(E5_SMALL, &bytes).ok_or(Error::Refused)?;
+                Ok(query.map(|_| vector))
+            }
+            _ => Err(Error::Refused),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
@@ -70,6 +115,8 @@ struct File {
 struct Projection {
     domain: String,
     revision: String,
+    #[serde(default, skip_serializing_if = "OwnerProjection::absent")]
+    owner_projection: OwnerProjection,
     nodes: Vec<Node>,
     edges: Vec<Edge>,
     vocabulary: Vec<Definition>,
@@ -160,10 +207,7 @@ impl Projection {
                 || !nodes.insert(n.id.clone())
                 || n.title.is_empty()
                 || !kinds.contains(n.kind.as_str())
-                || matches!(
-                    n.kind.as_str(),
-                    "Resource" | "Vocabulary" | "Tag" | "Guidance"
-                )
+                || !self.owner_projection.permits_kind(&n.kind)
                 || n.tags.len() > 32
             {
                 return None;
@@ -266,7 +310,10 @@ fn fit(mut packet: Packet) -> Option<Packet> {
 /// The daemon supplies the launcher scope and an authorized compound response.
 /// No query leaves the local process. A caller still owes the final release check.
 pub fn assemble(domain: &str, execution: &str, request: &Request, row: Value) -> Option<Packet> {
-    if !request.valid() || !row.is_object() || serde_json::to_vec(&row).ok()?.len() > 262144 {
+    if !request.valid()
+        || !row.is_object()
+        || serde_json::to_vec(&row).ok()?.len() > MAX_SNAPSHOT_BYTES
+    {
         return None;
     }
     let snapshot: Snapshot = Snapshot::deserialize(&row).ok()?;
@@ -275,7 +322,6 @@ pub fn assemble(domain: &str, execution: &str, request: &Request, row: Value) ->
         || snapshot.domain != domain
         || snapshot.graph.domain != domain
         || !is_digest(&snapshot.revision)
-        || !matches!(snapshot.profile.as_str(), V1 | V2)
         || !(128..=MAX_BUDGET).contains(&snapshot.max_tokens)
         || snapshot.files.len() > 16
         || !valid_memories(&snapshot.memories)
@@ -288,6 +334,7 @@ pub fn assemble(domain: &str, execution: &str, request: &Request, row: Value) ->
     {
         return None;
     }
+    let encoded = snapshot.checked_query(request).ok()?;
     let graph_revision = snapshot.graph.revision.clone();
     if graph_revision.len() != 36
         || !graph_revision.bytes().enumerate().all(|(i, b)| {
@@ -418,10 +465,6 @@ pub fn assemble(domain: &str, execution: &str, request: &Request, row: Value) ->
             return None;
         }
         Request::Search { query, limit, .. } | Request::Assemble { query, limit, .. } => {
-            let encoded = snapshot
-                .query_enabled
-                .then(|| encode(&packet.profile, query))
-                .flatten();
             if encoded.is_none() {
                 omit(&mut packet, Omission::QueryEncoder);
             }
@@ -470,6 +513,7 @@ pub fn assemble(domain: &str, execution: &str, request: &Request, row: Value) ->
 mod tests {
     use super::*;
     use crate::notes::chunk::embedding_text;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
     use keeper_files_api::evidence::Relation;
     use serde_json::json;
 
@@ -514,6 +558,196 @@ mod tests {
             },
             row,
         )
+    }
+
+    #[test]
+    fn production_query_is_bound_to_exact_utf8_and_only_ranks_discovery() {
+        let query = "  Łódź 🚆 ";
+        let row = production(query);
+        let search = Request::Search {
+            query: query.into(),
+            limit: 1,
+            budget: MAX_BUDGET,
+        };
+        let found = assemble("demo", "run", &search, row.clone()).expect("search");
+        assert!(found.complete);
+        assert_eq!(found.items[0].reasons, ["semantic"]);
+        assert!(found.items[0].excerpt.is_none());
+        let packet = recall(query, MAX_BUDGET, row.clone()).expect("assemble");
+        assert_eq!(packet.items[0].excerpt.as_deref(), Some("Rail λ"));
+        assert_eq!(packet.items[0].handle, found.items[0].handle);
+        let wire = json!(packet).to_string();
+        for private in [
+            query,
+            "query_digest",
+            "query_vector",
+            row["query_digest"].as_str().expect("digest"),
+            row["query_vector"].as_str().expect("vector"),
+        ] {
+            assert!(!wire.contains(private));
+        }
+        assert!(recall(query.trim(), MAX_BUDGET, row.clone()).is_none());
+        for request in [
+            Request::Expand {
+                handle: found.items[0].handle.clone(),
+                budget: MAX_BUDGET,
+            },
+            Request::Related {
+                predicate: Relation {
+                    root: ROOT.into(),
+                    relation: "contains".into(),
+                    direction: "out".into(),
+                },
+                budget: MAX_BUDGET,
+            },
+        ] {
+            let result = assemble("demo", "run", &request, row.clone()).expect("query-free");
+            assert!(result.complete && result.omissions.is_empty());
+        }
+    }
+
+    fn production(query: &str) -> Value {
+        let mut row = snapshot();
+        row["profile"] = json!(E5_SMALL);
+        row["query_enabled"] = json!(true);
+        row["query_digest"] = json!(hex::encode(Sha256::digest(query)));
+        let mut bytes = [0_u8; 1536];
+        bytes[1532..].copy_from_slice(&1_f32.to_le_bytes());
+        row["query_vector"] = json!(STANDARD.encode(bytes));
+        let file = &mut row["files"][0];
+        file["source"]["profile"] = json!(E5_SMALL);
+        file["manifest"]["profile"] = json!(E5_SMALL);
+        let binding = &mut file["manifest"]["bindings"][0];
+        binding["status"] = json!("ready");
+        binding["vector_digest"] = json!(hex::encode(Sha256::digest(bytes)));
+        binding["vector"] = json!(STANDARD.encode(bytes));
+        row
+    }
+
+    #[test]
+    fn production_only_falls_back_for_absent_query_fields() {
+        let mut row = production("rail");
+        assert!(encode(E5_SMALL, "rail").is_none());
+        for field in ["query_digest", "query_vector"] {
+            let mut partial = row.clone();
+            partial.as_object_mut().expect("row").remove(field);
+            assert!(recall("rail", MAX_BUDGET, partial).is_none());
+        }
+        for (path, bad) in [
+            ("/query_enabled", json!(false)),
+            ("/query_digest", json!("A".repeat(64))),
+            ("/query_digest", Value::Null),
+            ("/query_vector", Value::Null),
+            ("/query_vector", json!("_".repeat(2048))),
+            ("/query_vector", json!(STANDARD.encode([0; 1535]))),
+            ("/query_vector", json!(STANDARD.encode([0; 1536]))),
+            ("/query_vector", json!(STANDARD.encode([255; 1536]))),
+            (
+                "/query_vector",
+                json!(STANDARD.encode(2_f32.to_le_bytes().repeat(384))),
+            ),
+            ("/files/0/manifest/partition", json!("other")),
+            ("/files/0/source/profile", json!(V1)),
+            (
+                "/files/0/manifest/bindings/0/vector_digest",
+                json!("0".repeat(64)),
+            ),
+        ] {
+            let mut invalid = row.clone();
+            *invalid.pointer_mut(path).expect("field") = bad;
+            assert!(recall("rail", MAX_BUDGET, invalid).is_none(), "{path}");
+        }
+        for profile in [V1, V2] {
+            let mut fixture = snapshot();
+            fixture["profile"] = json!(profile);
+            fixture["files"][0]["source"]["profile"] = json!(profile);
+            fixture["files"][0]["manifest"]["profile"] = json!(profile);
+            fixture["query_enabled"] = json!(true);
+            assert!(recall("rail", MAX_BUDGET, fixture.clone()).is_some());
+            fixture["query_digest"] = row["query_digest"].clone();
+            fixture["query_vector"] = row["query_vector"].clone();
+            assert!(recall("rail", MAX_BUDGET, fixture).is_none());
+        }
+        row.as_object_mut().expect("row").remove("query_digest");
+        row.as_object_mut().expect("row").remove("query_vector");
+        for enabled in [true, false] {
+            row["query_enabled"] = json!(enabled);
+            let lexical = recall("rail", MAX_BUDGET, row.clone()).expect("lexical");
+            assert_eq!(lexical.items[0].reasons, ["lexical"]);
+            assert_eq!(lexical.omissions, [Omission::QueryEncoder]);
+        }
+    }
+
+    #[test]
+    fn full_production_snapshot_is_bounded_at_256_kib_including_the_query() {
+        let mut row = production("destination");
+        row.as_object_mut().expect("row").remove("memories");
+        let body = "# Outbound\nRail λ\n# Return\nRail λ\n".repeat(32);
+        let file = &mut row["files"][0];
+        let content = format!("sha256:{:x}", Sha256::digest(&body));
+        file["source"]["excerpt"] = json!(body);
+        file["source"]["citation"]["byte_end"] = json!(body.len());
+        file["source"]["citation"]["content_id"] = json!(content);
+        file["manifest"]["content_id"] = json!(content);
+        let template = &file["manifest"]["bindings"][0];
+        let bindings = chunk_body(&body)
+            .iter()
+            .map(|c| {
+                let mut binding = template.clone();
+                binding["ordinal"] = json!(c.ordinal);
+                binding["byte_start"] = json!(c.byte_start);
+                binding["byte_end"] = json!(c.byte_end);
+                binding["input_digest"] =
+                    json!(hex::encode(Sha256::digest(embedding_text("Timetable", c))));
+                binding
+            })
+            .collect();
+        file["manifest"]["bindings"] = Value::Array(bindings);
+        assert_eq!(
+            file["manifest"]["bindings"]
+                .as_array()
+                .expect("bindings")
+                .len(),
+            64
+        );
+        row["graph"]["nodes"][0]["description"] = json!("");
+        let remaining = 256 * 1024 - row.to_string().len();
+        row["graph"]["nodes"][0]["description"] = json!("x".repeat(remaining));
+        assert!(recall("destination", MAX_BUDGET, row.clone()).is_some());
+        row["graph"]["nodes"][0]["description"] = json!("x".repeat(remaining + 1));
+        assert!(recall("destination", MAX_BUDGET, row).is_none());
+    }
+
+    #[test]
+    fn resource_evidence_requires_the_marker_on_the_bounded_graph_only() {
+        let mut row = snapshot();
+        row["graph"]["nodes"][0]["kind"] = json!("Resource");
+        assert!(recall("rail", MAX_BUDGET, row.clone()).is_none());
+        let mut misplaced = row.clone();
+        misplaced["owner_projection"] = json!(true);
+        assert!(recall("rail", MAX_BUDGET, misplaced).is_none());
+        for bad in [
+            json!(false),
+            json!(null),
+            json!(1),
+            json!("true"),
+            json!({}),
+        ] {
+            row["graph"]["owner_projection"] = bad;
+            assert!(recall("rail", MAX_BUDGET, row.clone()).is_none());
+        }
+        row["graph"]["owner_projection"] = json!(true);
+        let packet = recall("rail", MAX_BUDGET, row.clone()).expect("cited resource");
+        assert!(packet.fits());
+        assert_eq!(packet.items[0].excerpt.as_deref(), Some("Rail λ"));
+        assert!(!json!(packet).to_string().contains("owner_projection"));
+        for kind in ["Vocabulary", "Tag", "Guidance", "unknown:Kind"] {
+            row["graph"]["nodes"][0]["kind"] = json!(kind);
+            assert!(recall("rail", MAX_BUDGET, row.clone()).is_none(), "{kind}");
+        }
+        row["graph"]["nodes"][0]["kind"] = json!("Resource");
+        row["graph"]["nodes"][0]["title"] = json!("x".repeat(131072));
+        assert!(recall("rail", MAX_BUDGET, row).is_none());
     }
 
     #[test]

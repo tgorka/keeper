@@ -3,10 +3,12 @@
 //! (the marker), takes the state's lock (a second `serve` exits `3`), opens
 //! one replica per `--database` as the verbs do and keeps them linked, and
 //! serves `<state>/wire/wire.sock` until SIGINT or SIGTERM, under the wire's
-//! rule (123.4, MA/AD-5) with its policy from two flags read once at start:
+//! rule (123.4, MA/AD-5) with its policy from flags read once at start:
 //! `--domain` (the reach list, each a `(server, domain)` pair on the token's
 //! server, CR-8) and `--writes refuse|apply`. A `serve` holds no `propose`
-//! mode: nothing here can decide a proposal (DR-5, CR-7).
+//! mode: nothing here can decide a proposal (DR-5, CR-7). With writes
+//! refused, `--node-context` opts in to scoped evidence and one MCP command
+//! for private memory proposals that await human review at HQ.
 //! Before checking the reach list, `serve` keeps the person's domains from the
 //! server (refreshing them periodically while serving) and holds each listed
 //! domain's directory, as the app does.
@@ -56,6 +58,10 @@ pub struct Args {
     /// How a write through the socket is treated: `refuse` or `apply`.
     #[arg(long, default_value = "refuse")]
     writes: String,
+    /// Enable KCE evidence and MCP memory proposals for human review.
+    /// Requires --writes refuse. Grants no access and applies no changes.
+    #[arg(long)]
+    node_context: bool,
 }
 
 /// `--writes propose`'s sentence (CR-7).
@@ -68,9 +74,15 @@ fn refuse(printer: &Printer, code: &str, detail: &str) -> u8 {
 }
 
 /// Serve until a signal, and return the exit code.
-pub fn main(args: Args, printer: &Printer) -> u8 {
+pub fn main(mut args: Args, printer: &Printer) -> u8 {
     let writes = match args.writes.as_str() {
         "refuse" => WriteMode::Refuse,
+        "apply" if args.node_context => {
+            let detail = "--node-context requires --writes refuse";
+            let answer = json!({"ok": false, "error": "invalid_writes", "detail": detail});
+            printer.answer(&answer, |_| detail.to_owned());
+            return crate::EXIT_CONFIG;
+        }
         "apply" => WriteMode::Apply,
         "propose" => {
             let answer = json!({"ok": false, "error": "writes_propose", "detail": PROPOSE_REFUSED});
@@ -84,6 +96,16 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
             return crate::EXIT_CONFIG;
         }
     };
+    if args.node_context {
+        // Match the server identity sent by the launcher-bound MCP reader.
+        let Ok(Some(server)) = keeper_ports::server::ServerUrl::parse(&args.url) else {
+            let detail = "--node-context requires a valid HQ server URL";
+            let answer = json!({"ok": false, "error": "invalid_url", "detail": detail});
+            printer.answer(&answer, |_| detail.to_owned());
+            return crate::EXIT_CONFIG;
+        };
+        args.url = server.as_str().to_owned();
+    }
     if let Err(sentence) = crate::state::claim(&args.state) {
         return refuse(printer, "state_not_ours", &sentence);
     }
@@ -144,6 +166,7 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         &args.database,
         &args.actor,
         &args.client,
+        args.node_context,
     ) {
         Ok(opened) => opened,
         Err(answer) => {
@@ -227,8 +250,16 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         crate::files::bindings_over(&args.state, &args.url, &listed_sources, token.as_deref());
     let host = wire_host(&args.state, policy, held);
     let config = crate::graph::serve_config(&args.state);
-    let runtime = match crate::compose::build(config, Some(&args.url), bindings, jobs, files) {
-        Ok((runtime, _)) => runtime,
+    let dispatch = match crate::compose::serve(
+        config,
+        &args.url,
+        bindings,
+        jobs,
+        files,
+        Arc::new(host),
+        args.node_context,
+    ) {
+        Ok(dispatch) => Arc::new(dispatch),
         Err(error) => {
             let answer =
                 json!({"ok": false, "error": "start_refused", "detail": error.to_string()});
@@ -236,12 +267,30 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
             return EXIT_PREREQUISITE;
         }
     };
-    let dispatch = Arc::new(runtime.wire_dispatcher(Arc::new(host)));
     // Install the handlers before the socket exists and before the serving
     // line is printed: a supervisor that sends SIGTERM as soon as it reads
     // that line must get a clean stop (exit 0, socket unlinked), not the
     // default action.
     let stop = stop_signal();
+    #[cfg(feature = "native-kce")]
+    let dispatch = {
+        let wire: Arc<dyn keeper_wire::Dispatch> = dispatch;
+        let url = args.url.clone();
+        let context = if args.node_context && listed_sources.len() == 1 {
+            let source = listed_sources[0].clone();
+            keeper_core::kce::Context::configured(move || Some((url.clone(), source.clone())))
+        } else {
+            None
+        };
+        if let Some(context) = context {
+            keeper_wire::with_context(wire, move || {
+                let mut session = context.session();
+                Box::new(move |op, input| session.call(op, input))
+            })
+        } else {
+            wire
+        }
+    };
     let server = match Server::start(lock, dispatch, Limits::default(), Hooks::default()) {
         Ok(server) => server,
         Err(error) => return refuse(printer, error.code(), &error.to_string()),

@@ -13,7 +13,8 @@ use std::{collections::BTreeMap, path::Path};
 
 pub const V1: &str = "kce-test-16-v1";
 pub const V2: &str = "kce-test-16-v2";
-const DIM: usize = 16;
+pub const E5_SMALL: &str = "kce-e5-small-384-v1";
+pub(super) const TEST_DIM: usize = 16;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -53,15 +54,17 @@ fn scope_id(domain: &str, partition: &str) -> String {
     search_index::hash_parts(&["derivation/1", domain, partition])
 }
 
-fn check_profile(profile: &str) -> Result<(), Error> {
+/// The profile pins the width, independently of any bytes supplied by a peer.
+pub fn dimensions(profile: &str) -> Result<usize, Error> {
     match profile {
-        V1 | V2 => Ok(()),
+        V1 | V2 => Ok(TEST_DIM),
+        E5_SMALL => Ok(384),
         _ => Err(Error::Profile),
     }
 }
 
-pub(super) fn valid(vector: &[f32]) -> bool {
-    if vector.len() != DIM {
+pub(super) fn valid(profile: &str, vector: &[f32]) -> bool {
+    if dimensions(profile).ok() != Some(vector.len()) {
         return false;
     }
     let norm = vector
@@ -69,39 +72,61 @@ pub(super) fn valid(vector: &[f32]) -> bool {
         .map(|v| f64::from(*v).powi(2))
         .sum::<f64>()
         .sqrt();
-    (norm - 1.0).abs() <= 0.0001
+    norm.is_finite() && (norm - 1.0).abs() <= 0.0001
+}
+
+pub(super) fn raw(profile: &str, vector: &[f32]) -> Option<Vec<u8>> {
+    valid(profile, vector).then(|| vector.iter().flat_map(|v| v.to_le_bytes()).collect())
+}
+
+pub(super) fn from_bytes(profile: &str, bytes: &[u8]) -> Option<Vec<f32>> {
+    if bytes.len() != dimensions(profile).ok()? * size_of::<f32>() {
+        return None;
+    }
+    let vector: Vec<_> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
+        .collect();
+    valid(profile, &vector).then_some(vector)
 }
 
 fn active(conn: &Connection) -> Result<String, Error> {
     let profile: String = conn.query_row("SELECT profile FROM selection", [], |r| r.get(0))?;
-    check_profile(&profile)?;
+    dimensions(&profile)?;
     Ok(profile)
 }
 
 fn select(tx: &Transaction<'_>, profile: &str) -> Result<(), Error> {
     tx.execute("UPDATE selection SET profile=?1", [profile])?;
-    refresh(tx, None)
+    refresh(tx, profile, None)
 }
 
 // The ordinary Notes scorer consumes one vector per row. Project just the
 // selected profile onto every matching occurrence, including repeated chunks.
-fn refresh(tx: &Transaction<'_>, entry: Option<&str>) -> Result<(), Error> {
+fn refresh(tx: &Transaction<'_>, profile: &str, entry: Option<&str>) -> Result<(), Error> {
+    let dim = dimensions(profile)?;
     // A nullable OR filter lets SQLite scan all artifacts for every single
     // note edit. Keep the equality visible to the (note_id, ordinal) index.
     const PROJECT: &str = "INSERT INTO vectors(chunk_rowid,model,dim,vec)
          SELECT c.rowid,a.profile,?1,a.vec FROM chunks c
          JOIN artifacts a ON a.note_id=c.note_id AND a.digest=c.text_hash
-         WHERE c.ordinal>0 AND a.profile=(SELECT profile FROM selection)";
+         WHERE c.ordinal>0 AND a.profile=?2";
     if let Some(id) = entry {
         tx.execute(
             "DELETE FROM vectors WHERE chunk_rowid IN
              (SELECT rowid FROM chunks WHERE note_id=?1)",
             [id],
         )?;
-        tx.execute(&format!("{PROJECT} AND c.note_id=?2"), params![DIM, id])?;
+        tx.execute(
+            &format!("{PROJECT} AND c.note_id=?3"),
+            params![dim, profile, id],
+        )?;
     } else {
         tx.execute("DELETE FROM vectors", [])?;
-        tx.execute(PROJECT, [DIM])?;
+        tx.execute(PROJECT, params![dim, profile])?;
     }
     Ok(())
 }
@@ -194,7 +219,7 @@ impl Index {
     ) -> Result<(), Error> {
         let tx = self.db.conn.transaction()?;
         if Self::bind(&tx, entry_id, revision, title, body)? {
-            refresh(&tx, Some(entry_id))?;
+            refresh(&tx, &active(&tx)?, Some(entry_id))?;
         }
         tx.commit()?;
         Ok(())
@@ -215,7 +240,7 @@ impl Index {
         Self::bind(&tx, entry_id, revision, title, body)?;
         Self::replace(&tx, entry_id, revision, profile, artifacts)?;
         if active(&tx)? == profile {
-            refresh(&tx, Some(entry_id))?;
+            refresh(&tx, profile, Some(entry_id))?;
         } else {
             select(&tx, profile)?;
         }
@@ -293,7 +318,7 @@ impl Index {
         let tx = self.db.conn.transaction()?;
         Self::replace(&tx, entry_id, revision, profile, artifacts)?;
         if active(&tx)? == profile {
-            refresh(&tx, Some(entry_id))?;
+            refresh(&tx, profile, Some(entry_id))?;
         }
         tx.commit()?;
         Ok(())
@@ -306,7 +331,7 @@ impl Index {
         profile: &str,
         artifacts: &BTreeMap<String, Vec<f32>>,
     ) -> Result<(), Error> {
-        check_profile(profile)?;
+        dimensions(profile)?;
         if !tx
             .prepare("SELECT 1 FROM notes WHERE id=?1 AND stat=?2")?
             .exists(params![entry_id, revision])?
@@ -318,10 +343,7 @@ impl Index {
             params![entry_id, profile],
         )?;
         for (digest, vector) in artifacts {
-            if !valid(vector) {
-                return Err(Error::Artifact);
-            }
-            let bytes: Vec<u8> = vector.iter().flat_map(|n| n.to_le_bytes()).collect();
+            let bytes = raw(profile, vector).ok_or(Error::Artifact)?;
             let stored = tx.execute(
                 "INSERT INTO artifacts(note_id,profile,digest,vec)
                  SELECT ?1,?2,?3,?4 WHERE EXISTS
@@ -342,7 +364,7 @@ impl Index {
         revision: &str,
         profile: &str,
     ) -> Result<BTreeMap<String, Vec<f32>>, Error> {
-        check_profile(profile)?;
+        dimensions(profile)?;
         let mut stmt = self.db.conn.prepare(
             "SELECT digest,vec FROM artifacts a JOIN notes n ON a.note_id=n.id
              WHERE n.id=?1 AND n.stat=?2 AND a.profile=?3",
@@ -351,11 +373,7 @@ impl Index {
         let mut artifacts = BTreeMap::new();
         while let Some(row) = rows.next()? {
             let bytes: Vec<u8> = row.get(1)?;
-            let (parts, tail) = bytes.as_chunks::<4>();
-            let vector: Vec<_> = parts.iter().copied().map(f32::from_le_bytes).collect();
-            if !tail.is_empty() || !valid(&vector) {
-                return Err(Error::Artifact);
-            }
+            let vector = from_bytes(profile, &bytes).ok_or(Error::Artifact)?;
             artifacts.insert(row.get(0)?, vector);
         }
         Ok(artifacts)
@@ -413,7 +431,7 @@ impl Index {
 
     /// Stage via `install`, then switch (or roll back) in one transaction.
     pub fn activate(&mut self, profile: &str) -> Result<(), Error> {
-        check_profile(profile)?;
+        dimensions(profile)?;
         let tx = self.db.conn.transaction()?;
         select(&tx, profile)?;
         tx.commit()?;
@@ -431,7 +449,7 @@ impl Index {
         let tx = self.db.conn.unchecked_transaction()?;
         let lexical = self.db.query(text, search_index::LEXICAL_POOL)?;
         let semantic = match query {
-            Some((profile, vector)) if profile == active(&tx)? && valid(vector) => self
+            Some((profile, vector)) if profile == active(&tx)? && valid(profile, vector) => self
                 .db
                 .cosine_top_k(profile, vector, search_index::VECTOR_POOL)?,
             _ => Vec::new(),

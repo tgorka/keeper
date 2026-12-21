@@ -26,6 +26,10 @@ pub trait Launcher: Send + Sync + 'static {
 
 /// The dispatcher a wire caller reaches.
 pub trait Dispatch: Send + Sync + 'static {
+    /// Optional per-peer state, allocated only after the local peer check.
+    fn connection(&self) -> Option<std::sync::Arc<dyn Dispatch>> {
+        None
+    }
     /// `app_version` of the server's `hello` and of `describe`.
     fn app_version(&self) -> String;
     /// The catalogue digest of the server's `hello` and of `describe`.
@@ -128,5 +132,120 @@ impl Dispatch for WireDispatcher {
                 },
             })
             .collect()
+    }
+}
+
+/// The optional session has no access to the wire transport or device credentials.
+/// Its owner supplies a fresh closure for every admitted connection.
+pub type ContextCall = Box<dyn FnMut(&str, Value) -> Option<Value> + Send>;
+type Factory = std::sync::Arc<dyn Fn() -> ContextCall + Send + Sync>;
+struct ContextDispatch {
+    base: std::sync::Arc<dyn Dispatch>,
+    factory: Factory,
+    peer: Option<std::sync::Arc<std::sync::Mutex<ContextCall>>>,
+}
+
+pub fn with_context(
+    base: std::sync::Arc<dyn Dispatch>,
+    factory: impl Fn() -> ContextCall + Send + Sync + 'static,
+) -> std::sync::Arc<dyn Dispatch> {
+    std::sync::Arc::new(ContextDispatch {
+        base,
+        factory: std::sync::Arc::new(factory),
+        peer: None,
+    })
+}
+
+fn context_kind(door: Door, operation: &str) -> Option<Kind> {
+    match (door, operation) {
+        (Door::Mcp, "kce.read" | "kce.tools") => Some(Kind::Query),
+        (Door::Mcp, "kce.propose") => Some(Kind::Command),
+        (Door::Cli, "kce.pending" | "kce.inspect") => Some(Kind::Query),
+        (Door::Cli, "kce.decide") => Some(Kind::Command),
+        _ => None,
+    }
+}
+
+impl Dispatch for ContextDispatch {
+    fn connection(&self) -> Option<std::sync::Arc<dyn Dispatch>> {
+        Some(std::sync::Arc::new(Self {
+            base: self.base.clone(),
+            factory: self.factory.clone(),
+            peer: Some(std::sync::Arc::new(std::sync::Mutex::new((self.factory)()))),
+        }))
+    }
+    fn app_version(&self) -> String {
+        self.base.app_version()
+    }
+    fn catalogue_digest(&self) -> String {
+        self.base.catalogue_digest()
+    }
+    fn kind(&self, door: Door, operation: &str) -> Option<Kind> {
+        context_kind(door, operation).or_else(|| self.base.kind(door, operation))
+    }
+    fn door_open(&self, door: Door) -> Result<(), OpError> {
+        self.base.door_open(door)
+    }
+    fn door_reach(&self, door: Door, op: &str) -> Result<(), OpError> {
+        if context_kind(door, op).is_some() {
+            self.base.door_open(door)
+        } else {
+            self.base.door_reach(door, op)
+        }
+    }
+    fn watch(&self, door: Door, operation: &str, input: Value) -> Stream {
+        self.base.watch(door, operation, input)
+    }
+    fn describe(&self, door: Door, detail: Detail) -> Vec<OperationEntry> {
+        self.base.describe(door, detail)
+    }
+    fn call(
+        &self,
+        door: Door,
+        id: &str,
+        operation: &str,
+        input: Value,
+    ) -> BoxFuture<'static, Reply> {
+        if context_kind(door, operation).is_none() {
+            return self.base.call(door, id, operation, input);
+        }
+        let peer = self.peer.clone();
+        let op = operation.to_owned();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let session = peer?;
+                let mut call = session.lock().ok()?;
+                call(&op, input)
+            })
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
+                OpError::new(
+                    keeper_runtime_api::ErrorCode::Unavailable,
+                    "context_unavailable",
+                    "Context unavailable",
+                )
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    #[test]
+    fn context_doors_are_disjoint() {
+        for name in ["kce.pending", "kce.inspect", "kce.decide"] {
+            assert!(context_kind(Door::Cli, name).is_some());
+            assert!(context_kind(Door::Mcp, name).is_none());
+            assert!(context_kind(Door::Web, name).is_none());
+        }
+        for name in ["kce.read", "kce.tools", "kce.propose"] {
+            assert!(context_kind(Door::Mcp, name).is_some());
+            assert!(context_kind(Door::Cli, name).is_none());
+            assert!(context_kind(Door::Web, name).is_none());
+        }
     }
 }

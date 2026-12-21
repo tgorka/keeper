@@ -16,7 +16,8 @@
 //!    lists none;
 //! 3. (123.3's allow-list is replaced by this rule;)
 //! 4. a `write` follows the write mode, the MCP and Web doors capped at
-//!    `propose` (at `refuse` on a listener with no `propose` mode); a
+//!    `propose` (at `refuse` on serve, except its explicit opt-in to
+//!    MCP memory proposals reviewed by HQ); a
 //!    `present` call (A2UI/AD-8) is refused unless the person lets agents
 //!    draw surfaces (`wire.surfaces` on keeper's own listener), and otherwise
 //!    runs as sent, through the Cli or Mcp door, never as a proposal and
@@ -443,6 +444,7 @@ enum Plan {
 pub struct WireDispatcher {
     runtime: Runtime,
     host: Arc<dyn WireHost>,
+    node_context: bool,
     table: Arc<Mutex<Table>>,
     limits: Arc<Mutex<Limits>>,
 }
@@ -497,9 +499,18 @@ impl WireDispatcher {
         Self {
             runtime,
             host,
+            node_context: false,
             table: Arc::new(Mutex::new(Table::default())),
             limits: Arc::new(Mutex::new(Limits::default())),
         }
+    }
+
+    /// Opt in to HQ-reviewed memory proposals on a standalone node. This is
+    /// set at composition time, never by a wire request or a stored write mode.
+    #[must_use]
+    pub fn with_node_context(mut self) -> Self {
+        self.node_context = true;
+        self
     }
 
     /// The same dispatcher over `runtime`: the host, the idempotency table
@@ -512,6 +523,7 @@ impl WireDispatcher {
         Self {
             runtime,
             host: Arc::clone(&self.host),
+            node_context: self.node_context,
             table: Arc::clone(&self.table),
             limits: Arc::clone(&self.limits),
         }
@@ -526,6 +538,7 @@ impl WireDispatcher {
         Self {
             runtime: self.runtime.clone(),
             host,
+            node_context: self.node_context,
             table: Arc::clone(&self.table),
             limits: Arc::clone(&self.limits),
         }
@@ -608,6 +621,20 @@ impl WireDispatcher {
             .collect()
     }
 
+    // The one exception to serve's refusal. Pin the operation and its form
+    // so a write converted to a proposal can never enter through this path.
+    fn node_proposal(&self, policy: &WirePolicy, door: Door, spec: &OperationSpec) -> bool {
+        self.node_context
+            && policy.listener == Listener::Serve
+            && policy.writes == WriteMode::Refuse
+            && door == Door::Mcp
+            && spec.id == "files.memory_propose"
+            && spec.kind == Kind::Command
+            && spec.effect == Effect::Write
+            && spec.scope == Scope::Domain("/target")
+            && spec.proposal == ProposalForm::Itself
+    }
+
     /// The write mode a write through `door` gets under `policy` (step 4).
     fn mode(policy: &WirePolicy, door: Door) -> WriteMode {
         let cap = match (door, policy.listener) {
@@ -667,6 +694,7 @@ impl WireDispatcher {
         let policy = self.host.policy();
         let serve = policy.listener == Listener::Serve;
         Some(match Self::mode(&policy, door) {
+            WriteMode::Refuse if self.node_proposal(&policy, door, spec) => "proposal",
             WriteMode::Refuse => "refused",
             WriteMode::Propose if spec.proposal == ProposalForm::None => "refused",
             WriteMode::Propose => "proposal",
@@ -774,8 +802,10 @@ impl WireDispatcher {
         }
         // 4. The write mode.
         let mut plan = Plan::Run;
+        let node_proposal = self.node_proposal(&policy, door, spec);
         if spec.effect == Effect::Write {
             match Self::mode(&policy, door) {
+                WriteMode::Refuse if node_proposal => plan = Plan::Propose,
                 WriteMode::Refuse if policy.writes == WriteMode::Refuse => {
                     return Err(refused(reason::WRITES_REFUSED));
                 }
@@ -824,7 +854,7 @@ impl WireDispatcher {
             return Err(refused(reason::SERVE_NO_PROPOSALS));
         }
         let proposal = plan == Plan::Propose || spec.proposal == ProposalForm::Itself;
-        if proposal && policy.listener == Listener::Serve {
+        if proposal && policy.listener == Listener::Serve && !node_proposal {
             return Err(refused(reason::SERVE_NO_PROPOSALS));
         }
         let now_ms = self.host.now_ms();

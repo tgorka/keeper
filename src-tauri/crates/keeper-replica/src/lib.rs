@@ -2074,9 +2074,15 @@ pub struct SyncularReplica {
     remote: Option<Remote>,
     upload_refusals: Arc<Mutex<Vec<UploadRefusal>>>,
     superseded_waiting: Arc<Mutex<HashMap<String, String>>>,
-    /// Opened with [`SyncularReplica::open_pull_only`]: nothing is written
-    /// through it, nothing is ever sent, and this lock file is held.
-    pull_only: Option<std::fs::File>,
+    /// The sync owner never pushes commits or blobs while this lock is held.
+    pull_only: Option<PullOnly>,
+}
+
+struct PullOnly {
+    _lock: std::fs::File,
+    /// Only an explicit standalone node may send the separate, online
+    /// memory proposal command. Ordinary pull-only replicas send none.
+    node_context: bool,
 }
 
 /// The code a pull-only replica's refusals begin with
@@ -2104,6 +2110,19 @@ impl SyncularReplica {
     /// remote command is refused; nothing appended to the file afterwards
     /// reaches its outbox, and a round never runs with a commit waiting.
     pub fn open_pull_only(spec: ReplicaSpec) -> Result<SyncularReplica, ReplicaError> {
+        Self::open_restricted(spec, false)
+    }
+
+    /// Keep sync pull-only, refusing any pending commits or blob uploads.
+    /// The only remote command is a private memory proposal for review at HQ.
+    pub fn open_node_context(spec: ReplicaSpec) -> Result<SyncularReplica, ReplicaError> {
+        Self::open_restricted(spec, true)
+    }
+
+    fn open_restricted(
+        spec: ReplicaSpec,
+        node_context: bool,
+    ) -> Result<SyncularReplica, ReplicaError> {
         let mut lock = spec.path.as_os_str().to_owned();
         lock.push(".pull-only.lock");
         let lock = std::fs::OpenOptions::new()
@@ -2123,12 +2142,18 @@ impl SyncularReplica {
                 return Err(ReplicaError::Client(format!("the replica's lock: {error}")))
             }
         }
-        Self::open_with(spec, Some(lock))
+        Self::open_with(
+            spec,
+            Some(PullOnly {
+                _lock: lock,
+                node_context,
+            }),
+        )
     }
 
     fn open_with(
         spec: ReplicaSpec,
-        pull_only: Option<std::fs::File>,
+        pull_only: Option<PullOnly>,
     ) -> Result<SyncularReplica, ReplicaError> {
         let only_pull = pull_only.is_some();
         let path = spec
@@ -2619,8 +2644,15 @@ impl Replica for SyncularReplica {
         request_id: &str,
         params: Value,
     ) -> Result<keeper_ports::CommandResult, ReplicaError> {
-        if self.pull_only.is_some() {
-            return Err(pull_only_refusal("it sends no command"));
+        if let Some(restricted) = &self.pull_only {
+            if !restricted.node_context
+                || !matches!(
+                    operation_id,
+                    "context.memory_propose" | "context.replica_propose"
+                )
+            {
+                return Err(pull_only_refusal("it sends no command"));
+            }
         }
         let Some(remote) = &self.remote else {
             return Err(ReplicaError::NotSyncing);

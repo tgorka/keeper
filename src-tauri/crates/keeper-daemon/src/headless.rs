@@ -1118,6 +1118,32 @@ impl Headless {
         // connection meets the state the setting says, and so does the
         // ready line.
         let catalogue = Arc::new(wire.clone()) as Arc<dyn Dispatch>;
+        #[cfg(feature = "native-kce")]
+        let catalogue = if let Some(daemon) = hq.as_ref() {
+            let backend = daemon.hq();
+            let settings = Arc::clone(&store);
+            let source = move || {
+                if !settings.switched_on() {
+                    return None;
+                }
+                let policy = settings.policy();
+                let [scope] = policy.domains.as_slice() else {
+                    return None;
+                };
+                let link = backend.domain_link(&scope.domain)?;
+                (link.server == scope.server).then_some((link.server, link.source))
+            };
+            if let Some(context) = keeper_core::kce::Context::configured(source) {
+                keeper_wire::with_context(catalogue, move || {
+                    let mut session = context.session();
+                    Box::new(move |op, input| session.call(op, input))
+                })
+            } else {
+                catalogue
+            }
+        } else {
+            catalogue
+        };
         let initial = store.switched_on().then(|| Arc::clone(&catalogue));
         let server = Server::start_daemon(
             Arc::clone(&lock),

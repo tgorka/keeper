@@ -996,6 +996,25 @@ pub fn with_evidence() -> &'static [OperationSpec] {
     &ALL
 }
 
+/// A standalone node has no paired window. Keep its additional operations
+/// explicit so future desktop capabilities stay off by default.
+#[must_use]
+pub fn with_node_context() -> &'static [OperationSpec] {
+    static NODE: std::sync::LazyLock<Vec<OperationSpec>> = std::sync::LazyLock::new(|| {
+        OPERATIONS
+            .iter()
+            .chain(EVIDENCE_OPERATIONS.iter().filter(|op| {
+                matches!(
+                    op.id,
+                    "files.context_evidence" | "files.context_release" | "files.memory_propose"
+                )
+            }))
+            .copied()
+            .collect()
+    });
+    &NODE
+}
+
 /// The files module's operations shared by all hosts.
 pub static OPERATIONS: &[OperationSpec] = &[
     // The private journal and its decisions require local witnesses.

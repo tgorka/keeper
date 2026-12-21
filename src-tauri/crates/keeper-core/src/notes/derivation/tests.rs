@@ -6,7 +6,7 @@ fn open(root: &TempDir) -> Index {
 }
 
 fn axis(i: usize) -> Vec<f32> {
-    let mut vector = vec![0.0; DIM];
+    let mut vector = vec![0.0; TEST_DIM];
     vector[i] = 1.0;
     vector
 }
@@ -117,6 +117,52 @@ fn switch_and_rollback_only_score_the_active_pair() -> Result<(), Error> {
 }
 
 #[test]
+fn projection_switches_width_and_refuses_cross_profile_artifacts() -> Result<(), Error> {
+    let mut index = Index::memory("scope", "allowed")?;
+    let input = digest("Title\n\nwords");
+    let mut e5 = vec![0.0; 384];
+    e5[383] = -1.0;
+    let production = BTreeMap::from([(input.clone(), e5.clone())]);
+    let fixture = BTreeMap::from([(input, axis(0))]);
+    index.accept("a", "1", "Title", "words", E5_SMALL, &production)?;
+    let projection = |index: &Index| {
+        index
+            .db
+            .conn
+            .query_row("SELECT model,dim,length(vec) FROM vectors", [], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, usize>(1)?,
+                    r.get::<_, usize>(2)?,
+                ))
+            })
+    };
+    assert_eq!(projection(&index)?, (E5_SMALL.into(), 384, 1536));
+    assert!(index.install("a", "1", E5_SMALL, &fixture).is_err());
+    assert_eq!(index.vectors("a", "1", E5_SMALL)?, production);
+    assert_eq!(index.search("absent", Some((E5_SMALL, &e5)), 1)?.len(), 1);
+    assert!(index
+        .search("absent", Some((E5_SMALL, &axis(0))), 1)?
+        .is_empty());
+    for profile in [V1, V2] {
+        assert!(index.install("a", "1", profile, &production).is_err());
+        index.install("a", "1", profile, &fixture)?;
+        index.activate(profile)?;
+        assert_eq!(projection(&index)?, (profile.into(), 16, 64));
+        assert!(index.search("absent", Some((E5_SMALL, &e5)), 1)?.is_empty());
+        assert_eq!(
+            index.search("absent", Some((profile, &axis(0))), 1)?.len(),
+            1
+        );
+    }
+    index.activate(E5_SMALL)?;
+    index.apply("a", "2", "Title", "words")?;
+    assert_eq!(projection(&index)?, (E5_SMALL.into(), 384, 1536));
+    assert_eq!(index.vectors("a", "2", E5_SMALL)?, production);
+    Ok(())
+}
+
+#[test]
 fn failed_replacement_rolls_back_and_omission_removes() -> Result<(), Error> {
     let root = TempDir::new().expect("temporary index");
     let mut index = open(&root);
@@ -137,10 +183,10 @@ fn failed_replacement_rolls_back_and_omission_removes() -> Result<(), Error> {
     assert!(index.install("a", "1", V1, &partial).is_err());
     for vector in [
         vec![1.0],
-        vec![0.0; DIM],
-        vec![f32::NAN; DIM],
-        vec![f32::INFINITY; DIM],
-        vec![1.0; DIM],
+        vec![0.0; TEST_DIM],
+        vec![f32::NAN; TEST_DIM],
+        vec![f32::INFINITY; TEST_DIM],
+        vec![1.0; TEST_DIM],
     ] {
         let invalid = BTreeMap::from([(input.clone(), vector)]);
         assert!(index.install("a", "1", V1, &invalid).is_err());
