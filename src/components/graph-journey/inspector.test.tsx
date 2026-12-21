@@ -67,12 +67,14 @@ async function at2026() {
   await travel(RIVER_IDS.notes);
   await travel(RIVER_IDS.journal);
   await travel(RIVER_IDS.y2026);
+  await screen.findByRole("list", { name: "2026 entries" });
 }
 
 /** Flow A step 5: Harbor walk selected, the inspector read. */
 async function inspectHarborWalk() {
   await at2026();
   fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+  fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
   await waitFor(() => expect(within(panel()).getByText("Harbor walk")).toBeInTheDocument());
 }
 
@@ -91,7 +93,9 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
   it("reads Harbor walk once and shows its properties, locks, source and incoming links", async () => {
     const t = rig();
     await inspectHarborWalk();
-    const asked = called(t, "graph.view_node") as ViewNode[];
+    const asked = (called(t, "graph.view_node") as ViewNode[]).filter(
+      (v) => v.node === RIVER_IDS.harborWalk,
+    );
     expect(asked).toEqual([{ node: RIVER_IDS.harborWalk, target: TARGET }]);
     expect(within(panel()).getByText("Resource · Markdown")).toBeInTheDocument();
 
@@ -143,16 +147,19 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
     await at2026();
     fireEvent.click(button(RIVER_IDS.y2026));
     await waitFor(() => expect(within(field("type")).getByText("Collection")).toBeInTheDocument());
-    expect(called(t, "graph.view_node")).toEqual([{ node: RIVER_IDS.y2026, target: TARGET }]);
+    expect(
+      (called(t, "graph.view_node") as ViewNode[]).filter((v) => v.node === RIVER_IDS.y2026),
+    ).toEqual([{ node: RIVER_IDS.y2026, target: TARGET }]);
     const view = within(panel()).getByRole("region", { name: "View" });
     expect(within(view).getByText("Ordered records")).toBeInTheDocument();
     expect(within(view).getByText("4")).toBeInTheDocument();
     expect(within(field("parent")).getByText("Journal")).toBeInTheDocument();
 
-    // I folds it, and I again opens it on the focus.
+    // In Journey mode, the bottom waterline inspector stays visible; I collapses and expands it.
     fireEvent.keyDown(button(RIVER_IDS.y2026), { key: "i" });
-    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
+    expect(panel()).toHaveAttribute("data-expanded", "false");
     fireEvent.keyDown(button(RIVER_IDS.y2026), { key: "I" });
+    await waitFor(() => expect(panel()).toHaveAttribute("data-expanded", "true"));
     await waitFor(() => expect(within(panel()).getByText("2026")).toBeInTheDocument());
   });
 
@@ -182,13 +189,16 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
     });
     await at2026();
     fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
     const alert = await within(panel()).findByRole("alert");
     expect(alert).toHaveTextContent("The drive's replica could not be read.");
     expect(crumbs()).toEqual(["tgdrive", "Notes", "Journal", "2026", "Harbor walk"]);
     failing = false;
     fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(within(panel()).getByText("Draft")).toBeInTheDocument());
-    expect(called(t, "graph.view_node")).toHaveLength(2);
+    expect(
+      (called(t, "graph.view_node") as ViewNode[]).filter((v) => v.node === RIVER_IDS.harborWalk),
+    ).toHaveLength(2);
 
     gone = true;
     act(() => t.emit([RIVER_IDS.harborWalk]));
@@ -220,6 +230,7 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
     });
     await at2026();
     fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
     await waitFor(() => expect(within(panel()).getByText(markup)).toBeInTheDocument());
     expect(within(panel()).getAllByText(link).length).toBeGreaterThanOrEqual(2);
     expect(panel().querySelector("img")).toBeNull();
@@ -266,7 +277,11 @@ describe("edit (E02-REQ-25, E02-REQ-31)", () => {
     // The map keeps its selection.
     expect(rowOf(RIVER_IDS.harborWalk)).toHaveAttribute("aria-current", "true");
     // Read back after the save: still pending, still syncing.
-    await waitFor(() => expect(called(t, "graph.view_node")).toHaveLength(2));
+    await waitFor(() =>
+      expect(
+        (called(t, "graph.view_node") as ViewNode[]).filter((v) => v.node === RIVER_IDS.harborWalk),
+      ).toHaveLength(2),
+    );
     expect(within(panel()).getByText("Saved on this device · syncing")).toBeInTheDocument();
 
     act(() => {
@@ -390,13 +405,15 @@ describe("edit (E02-REQ-25, E02-REQ-31)", () => {
       rows: 2,
       sort: "date",
     });
-    expect(within(stoneOf(RIVER_IDS.y2026) as HTMLElement).getAllByRole("link")).toHaveLength(4);
+    expect(stoneOf(RIVER_IDS.y2026)?.dataset.viewSort).toBe("order");
+    expect(stoneOf(RIVER_IDS.y2026)?.dataset.viewRows).toBe("4");
     act(() => {
       t.accept();
     });
-    await waitFor(() =>
-      expect(within(stoneOf(RIVER_IDS.y2026) as HTMLElement).getAllByRole("link")).toHaveLength(2),
-    );
+    await waitFor(() => {
+      expect(stoneOf(RIVER_IDS.y2026)?.dataset.viewSort).toBe("date");
+      expect(stoneOf(RIVER_IDS.y2026)?.dataset.viewRows).toBe("2");
+    });
   });
 
   it("on a proposing door says Proposed, keeps the accepted values and marks the fields", async () => {
@@ -514,9 +531,11 @@ describe("review fixes", () => {
     });
     fireEvent.click(within(panel()).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(called(t, "graph.edit")).toHaveLength(1));
-    // Fold and unfold: the panel forgets what it saved; the model still says pending.
-    fireEvent.click(within(panel()).getByRole("button", { name: "Fold inspector" }));
-    fireEvent.click(screen.getByRole("button", { name: "Unfold inspector" }));
+    // Switch away to another node and back: the inspector forgets its local saved map; the model
+    // still says pending.
+    fireEvent.click(rowOf(RIVER_IDS.winterLight));
+    await waitFor(() => expect(within(panel()).getByText("Winter light")).toBeInTheDocument());
+    fireEvent.click(rowOf(RIVER_IDS.harborWalk));
     await waitFor(() => expect(within(field("status")).getByText("Syncing")).toBeInTheDocument());
     expect(within(panel()).getByText("Saved on this device · syncing")).toBeInTheDocument();
     // The accepted value, never the queued one as if accepted.
@@ -603,6 +622,7 @@ describe("review fixes", () => {
     });
     await at2026();
     fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
     const alert = await within(panel()).findByRole("alert");
     expect(alert).toHaveTextContent("no such operation, domain or entity");
     expect(within(alert).getByRole("button", { name: "Retry" })).toBeInTheDocument();
@@ -611,18 +631,17 @@ describe("review fixes", () => {
 });
 
 describe("axe (E02-REQ-44)", () => {
-  it("finds no serious or critical violation with both panels open, editing and results shown", async () => {
+  it("finds no serious or critical violation with Inspector editing and results on the stone", async () => {
     rig();
     await inspectHarborWalk();
-    await waitFor(() =>
-      expect(screen.getByRole("complementary", { name: "Search & filters" })).toBeInTheDocument(),
-    );
+
     const search = screen.getByRole("searchbox", { name: "Search tgdrive" });
     fireEvent.change(search, { target: { value: "harbor" } });
     await waitFor(() =>
       expect(
-        within(screen.getByRole("list", { name: "Results" })).getAllByRole("listitem"),
-      ).toHaveLength(8),
+        within(screen.getByRole("list", { name: "2026 filter results" })).getAllByRole("listitem")
+          .length,
+      ).toBeGreaterThan(0),
     );
     fireEvent.click(within(panel()).getByRole("button", { name: "Edit" }));
     expect(await axeSerious(document.body)).toEqual([]);

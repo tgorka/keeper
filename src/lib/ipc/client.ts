@@ -68,6 +68,7 @@ import type { OldAgentRoomsVm } from "./gen/OldAgentRoomsVm";
 import type { PersonVm } from "./gen/PersonVm";
 import type { PushGatewayVm } from "./gen/PushGatewayVm";
 import type { PushOpenVm } from "./gen/PushOpenVm";
+import type { ReadOnlyGetVm } from "./gen/ReadOnlyGetVm";
 import type { ReadOnlyListingVm } from "./gen/ReadOnlyListingVm";
 import type { ReadOnlyRootVm } from "./gen/ReadOnlyRootVm";
 import type { ReadOnlyTextVm } from "./gen/ReadOnlyTextVm";
@@ -709,6 +710,7 @@ export type { PushGatewayVm } from "./gen/PushGatewayVm";
 export type { PushOpenVm } from "./gen/PushOpenVm";
 export type { ReactionGroupVm } from "./gen/ReactionGroupVm";
 export type { ReadOnlyEntryVm } from "./gen/ReadOnlyEntryVm";
+export type { ReadOnlyGetVm } from "./gen/ReadOnlyGetVm";
 export type { ReadOnlyListingVm } from "./gen/ReadOnlyListingVm";
 export type { ReadOnlyRootVm } from "./gen/ReadOnlyRootVm";
 export type { ReadOnlyTextVm } from "./gen/ReadOnlyTextVm";
@@ -1140,14 +1142,23 @@ export async function linkListen(
 /** What {@link journeyOpenWindow} did: built the node's window, or showed the one already open. */
 export type JourneyWindowOpened = "opened" | "focused";
 
+/** What {@link journeyOpenWindow} opens: the river map or a standalone file viewer window. */
+export type JourneyWindowMode = "river" | "file";
+
 /**
  * Open the node a `keeper://view/journey?focus=<node link>` link focuses in its own keeper window
- * (journey E02 S4, RJ/AD-8), titled `keeper · <title>`, or show the window already open for it. Rust
+ * (journey E02 S4, 0.14.2 E04-REQ-01, RJ/AD-8), titled `keeper · <title>`, or show the window
+ * already open for it. When `mode` is `"file"`, opens a standalone file viewer window. Rust
  * resolves the link through `link.resolve` as the person. Rejects with the Core API's
  * {@link CoreError}: `not_a_journey_link`, `core_window_refused`, or `UNSUPPORTED` on a phone.
  */
-export async function journeyOpenWindow(link: string, title: string): Promise<JourneyWindowOpened> {
-  return await invoke<JourneyWindowOpened>("journey_open_window", { link, title });
+export async function journeyOpenWindow(
+  link: string,
+  title: string,
+  mode?: JourneyWindowMode,
+): Promise<JourneyWindowOpened> {
+  const args = mode === undefined ? { link, title } : { link, title, mode };
+  return await invoke<JourneyWindowOpened>("journey_open_window", args);
 }
 
 /**
@@ -4751,9 +4762,13 @@ export async function filesReadonlyList(
 /**
  * Bring one file of a read-only root into the device cache, continuing from
  * the bytes already on disk; `keeper-hq-file://` serves it afterwards.
+ * Answers entry metadata (name, media type, size, whether remote bytes were fetched).
  */
-export async function filesReadonlyGet(domain: string, entryId: string): Promise<void> {
-  await invoke<null>("files_readonly_get", { domain, entryId });
+export async function filesReadonlyGet(
+  domain: string,
+  entryId: string,
+): Promise<ReadOnlyGetVm | undefined> {
+  return await invoke<ReadOnlyGetVm | undefined>("files_readonly_get", { domain, entryId });
 }
 
 /**
@@ -4764,6 +4779,14 @@ export async function filesReadonlyGet(domain: string, entryId: string): Promise
  */
 export async function filesReadonlyText(domain: string, entryId: string): Promise<ReadOnlyTextVm> {
   return await invoke<ReadOnlyTextVm>("files_readonly_text", { domain, entryId });
+}
+
+/**
+ * The raw bytes of one cached file of a read-only root (0.14.2 E04-REQ-03: standalone PDF viewer
+ * on Linux WebKitGTK and macOS). Capped at 50 MiB, admitted to keeper's app and journey windows.
+ */
+export async function filesReadonlyBytes(domain: string, entryId: string): Promise<ArrayBuffer> {
+  return await invoke<ArrayBuffer>("files_readonly_bytes", { domain, entryId });
 }
 
 /** Choose an absolute folder on this device for a drive (119.1). */

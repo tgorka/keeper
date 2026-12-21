@@ -51,7 +51,7 @@ The server answers:
 - `end`: a stream's last frame, with `error` unless it simply finished;
 - `close`: the server's last line when it closes the connection for a reason of its own.
 
-An error carries a code (`NOT_FOUND`, `INVALID_ARGUMENT`, `REFUSED`, `UNAVAILABLE`, `CONFLICT`, `DEADLINE_EXCEEDED`, `CANCELLED`, `RESOURCE_EXHAUSTED`, `INTERNAL`) and keeper's fixed sentence for it; a module's own text is logged, never sent.
+An error carries a code (`NOT_FOUND`, `INVALID_ARGUMENT`, `REFUSED`, `UNAVAILABLE`, `CONFLICT`, `DEADLINE_EXCEEDED`, `CANCELLED`, `RESOURCE_EXHAUSTED`, `INTERNAL`) and keeper's fixed sentence for it; a module's own text is logged, never sent. The one exception is keeper's window's own pair to `keeperd` (the person, `Caller::Local`, never a door): there a module's error keeps its kind and its sentence (`not_held`, `unknown_domain`), as the embedded app answers them.
 
 ### A stream's opening
 

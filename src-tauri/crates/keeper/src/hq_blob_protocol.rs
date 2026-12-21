@@ -48,6 +48,28 @@ pub fn handle<R: Runtime>(
         responder.respond(media_protocol::not_found());
         return;
     }
+    // Daemon mode (0.14.1 S1): keeperd's agents server authorizes and
+    // reads the blob and stages it; the window serves the staged bytes.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        tauri::async_runtime::spawn_blocking(move || {
+            let asked = if thumbnail {
+                crate::relay::call_blocking_as::<keeper_daemon_api::window::VouchedFileVm>(
+                    "hq_blob_thumbnail",
+                    serde_json::json!({"uri": uri}),
+                )
+            } else if let Some((database, blob_id)) = &parsed {
+                crate::relay::call_blocking_as(
+                    "hq_blob",
+                    serde_json::json!({"database": database, "blob_id": blob_id}),
+                )
+            } else {
+                return;
+            };
+            responder.respond(staged_response(asked, range.as_deref(), thumbnail));
+        });
+        return;
+    }
     let Some(hq) = crate::hq_ipc::service() else {
         tracing::debug!("keeper-hq-blob: {}", crate::hq_ipc::unavailable_sentence());
         responder.respond(crate::hq_ipc::protocol_refusal());
@@ -78,6 +100,43 @@ pub fn handle<R: Runtime>(
         };
         responder.respond(response);
     });
+}
+
+/// The answer to one request in daemon mode, from what keeperd staged: its
+/// bytes read back (`keeper_daemon::window::drives::read_staged_blob`) and
+/// served as the type keeperd's agents server named (a thumbnail is a PNG,
+/// whole); every refusal is one 404.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn staged_response(
+    asked: Result<keeper_daemon_api::window::VouchedFileVm, keeper_core::vm::IpcError>,
+    range: Option<&str>,
+    thumbnail: bool,
+) -> Response<Vec<u8>> {
+    let staged = asked.map_err(|error| error.message).and_then(|vouched| {
+        let name = vouched.file.to_str().unwrap_or_default().to_owned();
+        let data_dir = keeper_core::platform::Platform::data_dir(&crate::ipc::DesktopPlatform)
+            .map_err(|error| error.to_string())?;
+        keeper_daemon::window::drives::read_staged_blob(&data_dir, &name)
+            .map(|bytes| (bytes, vouched.media_type))
+            .map_err(|error| error.to_string())
+    });
+    match staged {
+        Ok((bytes, _)) if thumbnail => nosniff(media_protocol::full_response(bytes, "image/png")),
+        Ok((bytes, media_type)) => {
+            // keeperd's answer is `served_mime`'s already; served again
+            // through it, so a type that could run never does.
+            let mime =
+                keeper_core::hq::attachments::served_mime(media_type.as_deref().unwrap_or(""));
+            nosniff(match range {
+                Some(range) => media_protocol::partial_or_full(bytes, mime, range),
+                None => media_protocol::full_response(bytes, mime),
+            })
+        }
+        Err(error) => {
+            tracing::info!(%error, "keeper-hq-blob: not served");
+            media_protocol::not_found()
+        }
+    }
 }
 
 /// The type served is the only type: the webview never sniffs another.

@@ -292,8 +292,8 @@ fn s1194_ac8_a_media_path_the_manifest_holds_is_in_the_drive_and_its_play_fetche
     let (_, rel) = locate_in(std::slice::from_ref(&dev.held), &file).expect("located");
     assert!(dev.files.in_drive(DRIVE, &rel).expect("asked"));
     assert!(!dev.files.in_drive(DRIVE, "media/none.m4a").expect("asked"));
-    let fetched = fetch_absolute(&dev.files, &dev.held, std::slice::from_ref(&file)).expect("play");
-    assert_eq!(fs::read(&fetched[0]).expect("bytes").len(), 3_000);
+    fetch_absolute(&dev.files, &dev.held, std::slice::from_ref(&file)).expect("play");
+    assert_eq!(fs::read(&file).expect("bytes").len(), 3_000);
 }
 
 #[test]

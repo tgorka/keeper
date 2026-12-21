@@ -18,6 +18,7 @@ import {
   countsLine,
   edgeAnchors,
   isTyping,
+  journeyBounds,
   journeyPlacement,
   journeyPlane,
   keyAction,
@@ -333,6 +334,73 @@ describe("every stone and label inside the map, none overlapping (review)", () =
     b.left >= 0 && b.top >= 0 && b.right <= map.width && b.bottom <= map.height;
   const overlap = (a: Box, b: Box) =>
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+
+  it("fits the expanded surface and all incoming sources on folded, inspected and stacked maps", () => {
+    const incoming = riverFrame({
+      target,
+      focus: RIVER_IDS.y2026,
+      selected: RIVER_IDS.harborWalk,
+      budget: 9,
+    });
+    for (const [landscape, focus] of [
+      [LANDSCAPES.bend, RIVER_IDS.notes],
+      [LANDSCAPES.bridge, RIVER_IDS.journal],
+      [LANDSCAPES.falls, RIVER_IDS.y2026],
+    ] as const) {
+      const placed = journeyPlacement(
+        riverFrame({ target, focus, page_size: landscape.right.length }),
+        landscape,
+      );
+      const sources = journeyPlacement(incoming, landscape)
+        .filter((p) => p.place === "source")
+        .map((p, i) => ({
+          ...p,
+          stone: { ...p.stone, node: { ...p.stone.node, id: `source-${i}` } },
+        }));
+      expect(sources).toHaveLength(3);
+      for (const width of [
+        1672,
+        1360,
+        1360 - panelWidths(1360).left,
+        1020,
+        850,
+        631,
+        630,
+        390,
+        320,
+      ]) {
+        const height = width <= 630 ? 630 : 800;
+        const normal = journeyBounds(placed, width, height, true).get(focus) as Rect;
+        const mixed = placed.some((p) => p.place === "right");
+        if (width <= 630) {
+          expect(normal.width).toBeCloseTo(Math.min(width * 0.99, 475));
+          expect(normal.height).toBe(height - 277);
+          expect(normal.top + normal.height).toBe(height - 58);
+        } else {
+          expect(normal.width).toBeCloseTo(
+            width * (width > 1020 ? (mixed ? 0.409 : 0.435) : mixed ? 0.48 : 0.512),
+          );
+          expect(normal.height).toBeCloseTo(
+            Math.min(height * (landscape === LANDSCAPES.falls ? 0.668 : 0.7), width * 0.55),
+          );
+          expect(normal.left + normal.width / 2).toBeCloseTo(
+            width * (width > 1020 ? landscape.river.x / 100 : mixed ? 0.493 : 0.523),
+          );
+        }
+        for (const all of [placed, [...placed, ...sources]]) {
+          const measured = journeyBounds(all, width, height, true);
+          const face = box(measured.get(focus) as Rect);
+          expect(measured.size).toBe(all.length);
+          for (const [id, bounds] of measured) {
+            const label = box(bounds);
+            const where = `${landscape.art} at ${width}px, ${id}`;
+            expect(inside(label, { width, height }), where).toBe(true);
+            if (id !== focus) expect(overlap(face, label), where).toBe(false);
+          }
+        }
+      }
+    }
+  });
 
   /**
    * Every drawn part of a stone in `slot`: its cut-out, its label at the most it may be (centred on

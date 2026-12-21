@@ -21,6 +21,7 @@ import type {
   GraphFindOutput,
   GraphRiverNodeVm,
   GraphRiverPriority,
+  GraphRiverStoneVm,
 } from "@/lib/core/gen/operations";
 import { characters, MAX_FILTERS, MAX_TEXT, normaliseTag, parsePropertyFilter } from "./find-rules";
 import { LINKS_TO } from "./river-edges";
@@ -66,6 +67,7 @@ export function filtered(filters: Filters): boolean {
 export interface FinderHit {
   node: GraphRiverNodeVm;
   incoming: number;
+  fileExtension?: string | null;
   collection: GraphRiverNodeVm | null;
   path: GraphRiverNodeVm[];
 }
@@ -75,6 +77,7 @@ export function hitsOf(output: GraphFindOutput): FinderHit[] {
     group.hits.map((hit) => ({
       node: hit.node,
       incoming: hit.incoming,
+      fileExtension: hit.file_extension,
       collection: group.collection ?? null,
       path: group.path,
     })),
@@ -89,8 +92,6 @@ interface Results {
   error: string | null;
   /** What these results answer: a later answer for another question is dropped. */
   key: string;
-  /** Which mode asked: a search keeps its hits while the next words load, nothing else does. */
-  mode: FinderMode | null;
 }
 
 const EMPTY: Results = {
@@ -100,10 +101,15 @@ const EMPTY: Results = {
   next: null,
   error: null,
   key: "",
-  mode: null,
 };
 
-export type SearchScope = "drive" | "collection";
+/**
+ * Search / filter scope (0.14.2 E04-REQ-06):
+ * - `"collection"`: strict direct children whose parent is the current stone (`parent === focus`);
+ * - `"subtree"`: all descendants under the current stone;
+ * - `"drive"`: the whole drive.
+ */
+export type SearchScope = "drive" | "collection" | "subtree";
 
 export interface Finder {
   open: boolean;
@@ -112,6 +118,8 @@ export interface Finder {
   scope: SearchScope;
   filters: Filters;
   sort: string;
+  /** Whether a search query or any filter chip is active (shown directly on the map, 0.14.2). */
+  searching: boolean;
   /** The collection Entries lists. */
   entriesOf: GraphRiverNodeVm | null;
   results: Results;
@@ -128,175 +136,210 @@ export interface Finder {
   setSort(sort: string): void;
   /** Reset the filters (the words stay). */
   reset(): void;
+  /** Clear both search words and filters, returning to the normal map. */
+  clearSearch(): void;
   /** List `collection`'s entries. */
   openEntries(collection: GraphRiverNodeVm): void;
   /** Entries follows the map: a travel lists the new focus. */
   follow(collection: GraphRiverNodeVm): void;
   loadMore(): void;
   retry(): void;
+  /** Reload the first page from scratch (e.g. after creating, renaming or deleting an item). */
+  refresh(): void;
 }
 
-/** The search panel over `domain`; `focus` is the collection "Search in" may narrow to. */
+/**
+ * A cursor belongs to a specific first page. Switching questions, clearing a filter, or
+ * refreshing the replica retires the entire chain, including an outstanding append.
+ */
+function usePages(question: GraphFindInput | null, refresh: number, leaves: number | null) {
+  const client = useMemo<CoreClient>(() => coreClient(), []);
+  const [results, setResults] = useState<Results>(EMPTY);
+  const generation = useRef(0);
+  const pending = useRef(false);
+  const key = question === null ? "" : JSON.stringify(question);
+  const ask = useCallback(
+    async (input: GraphFindInput, page: number) => {
+      pending.current = true;
+      try {
+        const output = await client.call("graph.find", input);
+        if (generation.current !== page) return;
+        const hits = hitsOf(output);
+        const batch = leaves === null ? hits : hits.filter((hit) => hit.node.kind !== "Collection");
+        setResults((previous) => {
+          if (input.after != null && (previous.key !== key || previous.next !== input.after))
+            return previous;
+          const items = input.after == null ? [] : previous.hits;
+          const seen = new Set(items.map((hit) => hit.node.id));
+          const merged = [...items];
+          for (const hit of batch) {
+            if (seen.has(hit.node.id)) continue;
+            merged.push(hit);
+            seen.add(hit.node.id);
+          }
+          return {
+            status: "ready",
+            hits: merged,
+            // graph.find counts folders too. The frame counts direct leaves independently.
+            count:
+              leaves === null
+                ? output.count
+                : output.next == null
+                  ? merged.length
+                  : Math.max(leaves, merged.length),
+            next: output.next ?? null,
+            error: null,
+            key,
+          };
+        });
+      } catch (error) {
+        if (generation.current !== page) return;
+        setResults((previous) => ({
+          ...(input.after == null ? EMPTY : previous),
+          status: "failed",
+          error: sentenceOf(error, "keeper could not search this drive."),
+          key,
+        }));
+      } finally {
+        if (generation.current === page) pending.current = false;
+      }
+    },
+    [client, key, leaves],
+  );
+
+  // A page of folders is legitimate. A cursor, including one after an empty page, is
+  // authoritative about whether more results can be read.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: key contains every field of question. An entries refresh invalidates its cursor.
+  useEffect(() => {
+    const page = ++generation.current;
+    pending.current = false;
+    if (question === null) {
+      setResults(EMPTY);
+      return;
+    }
+    setResults((previous) => ({
+      ...(previous.key === key ? previous : EMPTY),
+      key,
+      status: "loading",
+      error: null,
+      next: null,
+    }));
+    const timer =
+      question.text == null ? null : setTimeout(() => void ask(question, page), SEARCH_DEBOUNCE_MS);
+    if (timer === null) void ask(question, page);
+    return () => {
+      if (timer !== null) clearTimeout(timer);
+      generation.current++;
+    };
+  }, [key, refresh, ask]);
+
+  const loadMore = useCallback(() => {
+    if (
+      pending.current ||
+      question === null ||
+      results.key !== key ||
+      results.next === null ||
+      results.status !== "ready"
+    )
+      return;
+    void ask({ ...question, after: results.next }, generation.current);
+  }, [ask, key, question, results.key, results.next, results.status]);
+
+  const retry = () => {
+    if (pending.current || question === null || results.key !== key) return;
+    setResults({ ...results, status: "loading", error: null });
+    void ask(
+      results.next === null ? question : { ...question, after: results.next },
+      generation.current,
+    );
+  };
+  const reloadFromStart = () => {
+    if (question === null) return;
+    generation.current++;
+    pending.current = false;
+    setResults({ ...EMPTY, key, status: "loading" });
+    void ask(question, generation.current);
+  };
+  // Never paint a previous folder or query while waiting for the effect to run.
+  const current: Results = results.key === key ? results : { ...EMPTY, key, status: "loading" };
+  return { results: current, loadMore, retry, refresh: reloadFromStart };
+}
+
+/** Journey owns one on-map list. Chart retains its independent, foldable panel. */
 export function useFinder(
   domain: DomainVm | null,
   focus: GraphRiverNodeVm | null,
   root: boolean,
   tick: RiverTick,
+  journey: GraphRiverStoneVm | null,
 ): Finder {
-  const client = useMemo<CoreClient>(() => coreClient(), []);
   const domainKey = domain === null ? null : `${domain.server} ${domain.domain}`;
-  const [open, setOpen] = useState(false);
-  const [mode, setMode] = useState<FinderMode>("entries");
+  const [panelOpen, setOpen] = useState(false);
+  const [panelMode, setMode] = useState<FinderMode>("entries");
   const [text, setTextState] = useState("");
-  const [scope, setScope] = useState<SearchScope>("drive");
+  const [scope, setScope] = useState<SearchScope>("collection");
   const [filters, setFilters] = useState<Filters>(NO_FILTERS);
   const [searchSort, setSearchSort] = useState("title");
-  const [entriesSort, setEntriesSort] = useState("order");
-  // The collection Entries lists, with the drive it belongs to: never asked of another drive.
+  const [order, setOrder] = useState({ key: "", value: "order" });
   const [entries, setEntries] = useState<{ node: GraphRiverNodeVm; domain: string | null } | null>(
     null,
   );
-  const [results, setResults] = useState<Results>(EMPTY);
-  const [retries, setRetries] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
-  const latestKey = useRef("");
-  /** Bumped by every first page asked: an answer to an older one, or a next page of it, drops. */
-  const firstPage = useRef(0);
-  /** The first page a next page is in flight for, or `null`. */
-  const moreFor = useRef<number | null>(null);
-  const entriesOf = entries !== null && entries.domain === domainKey ? entries.node : null;
-  // At the root there is no collection to narrow to: "Search in" reads the drive.
-  const searchIn: SearchScope = root || focus === null ? "drive" : scope;
-  const focusId = focus?.id ?? null;
-
+  const open = journey === null && panelOpen;
+  const entriesOf = journey?.node ?? (entries?.domain === domainKey ? entries.node : null);
+  const orderKey =
+    journey === null ? "chart" : JSON.stringify([domainKey, journey.node.id, journey.view.sort]);
+  const entriesSort = order.key === orderKey ? order.value : (journey?.view.sort ?? "order");
+  const searchIn = focus === null || (journey === null && root) ? "drive" : scope;
   const trimmed = text.trim();
   const tooLong = characters(trimmed) > MAX_TEXT;
-
-  // Another drive: the old one's collection, scope and filters mean nothing there.
-  const lastDomain = useRef(domainKey);
-  useEffect(() => {
-    if (lastDomain.current === domainKey) return;
-    lastDomain.current = domainKey;
+  const searching = trimmed !== "" || filtered(filters);
+  const mode = journey === null ? panelMode : searching ? "search" : "entries";
+  const [lastDomain, setLastDomain] = useState(domainKey);
+  if (lastDomain !== domainKey) {
+    setLastDomain(domainKey);
     setEntries(null);
-    setScope("drive");
+    setScope("collection");
     setFilters(NO_FILTERS);
+    setTextState("");
     setNotice(null);
-  }, [domainKey]);
+    setMode("entries");
+  }
 
-  /** The question asked now, as `graph.find`'s first page input, or `null` when none is. */
-  const question = useMemo<GraphFindInput | null>(() => {
-    if (domain === null || !open) return null;
-    const target = { server: domain.server, domain: domain.domain };
-    if (mode === "entries") {
-      if (entriesOf === null) return null;
-      return { target, collection: entriesOf.id, limit: FIND_PAGE, sort: entriesSort };
+  const target = domain === null ? null : { server: domain.server, domain: domain.domain };
+  // Keep the loaded entries while filtering. Clear can restore the exact page and offset.
+  // In Journey mode, the current stone lists all direct members (both sub-collections and files),
+  // so browsing and filtering cover the whole collection uniformly.
+  const list =
+    target !== null &&
+    entriesOf !== null &&
+    (journey !== null ? journey.entries + journey.collections > 0 : open && mode === "entries")
+      ? {
+          target,
+          collection: entriesOf.id,
+          ...(journey !== null && { direct: true }),
+          limit: FIND_PAGE,
+          sort: entriesSort,
+        }
+      : null;
+  const question: GraphFindInput | null =
+    target !== null && focus !== null && searching && !tooLong && mode === "search"
+      ? { target, limit: FIND_PAGE, sort: searchSort }
+      : null;
+  if (question !== null) {
+    if (trimmed !== "") question.text = trimmed;
+    if (searchIn !== "drive" && focus !== null) {
+      question.collection = focus.id;
+      question.direct = searchIn === "collection";
     }
-    if (trimmed === "" || tooLong) return null;
-    // The focus as it is now: a travel narrows the next search to the new collection.
-    const within = searchIn === "collection" ? focusId : null;
-    const input: GraphFindInput = { target, text: trimmed, limit: FIND_PAGE, sort: searchSort };
-    if (within !== null) input.collection = within;
-    if (filters.incoming) input.incoming = [LINKS_TO];
-    if (filters.priorities.length > 0) input.priorities = filters.priorities;
-    if (filters.tags.length > 0) input.tags = filters.tags;
-    if (filters.kind !== null) input.kind = filters.kind;
-    if (filters.properties.length > 0) input.properties = filters.properties;
-    return input;
-  }, [
-    domain,
-    open,
-    mode,
-    entriesOf,
-    entriesSort,
-    trimmed,
-    tooLong,
-    searchIn,
-    focusId,
-    filters,
-    searchSort,
-  ]);
-  const key = question === null ? "" : JSON.stringify(question);
-
-  const ask = useCallback(
-    async (input: GraphFindInput, append: boolean) => {
-      const asked = JSON.stringify({ ...input, after: undefined });
-      if (!append) firstPage.current += 1;
-      const page = firstPage.current;
-      const current = () => latestKey.current === asked && page === firstPage.current;
-      try {
-        const output = await client.call("graph.find", input);
-        if (!current()) return;
-        setResults((r) => {
-          // A next page lands only on the page it follows.
-          if (append && (r.key !== asked || r.next !== input.after)) return r;
-          return {
-            status: "ready",
-            hits: append ? [...r.hits, ...hitsOf(output)] : hitsOf(output),
-            count: output.count,
-            next: output.next ?? null,
-            error: null,
-            key: asked,
-            mode: input.text == null ? "entries" : "search",
-          };
-        });
-      } catch (error) {
-        if (!current()) return;
-        setResults((r) => ({
-          ...r,
-          status: "failed",
-          next: append ? r.next : null,
-          error: sentenceOf(error, "keeper could not search this drive."),
-          key: asked,
-        }));
-      }
-    },
-    [client],
-  );
-
-  // A new question: Entries asks at once, a search after the debounce. `question` changes exactly
-  // when `key` does; `retries` asks the same question again.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: see above.
-  useEffect(() => {
-    latestKey.current = key;
-    if (question === null) {
-      setResults(EMPTY);
-      return;
-    }
-    // Words refined keep the last hits until the new ones land; another list starts empty, so
-    // entries never stand in for search results (or another collection's entries).
-    setResults((r) =>
-      question.text != null && r.mode === "search"
-        ? { ...r, status: "loading", error: null }
-        : { ...EMPTY, status: "loading" },
-    );
-    if (question.text == null) {
-      void ask(question, false);
-      return;
-    }
-    const timer = setTimeout(() => void ask(question, false), SEARCH_DEBOUNCE_MS);
-    return () => clearTimeout(timer);
-  }, [key, ask, retries]);
-
-  // A watch tick re-reads Entries' first page; a search waits for the next keystroke.
-  const lastTick = useRef(tick.seq);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: only a tick re-reads here.
-  useEffect(() => {
-    if (tick.seq === lastTick.current) return;
-    lastTick.current = tick.seq;
-    if (question !== null && mode === "entries") void ask(question, false);
-  }, [tick.seq]);
-
-  const loadMore = useCallback(() => {
-    if (question === null || results.next == null || results.key !== key) return;
-    // One next page at a time for each first page; a new first page frees the lock.
-    if (moreFor.current === firstPage.current) return;
-    const page = firstPage.current;
-    moreFor.current = page;
-    void ask({ ...question, after: results.next }, true).finally(() => {
-      if (moreFor.current === page) moreFor.current = null;
-    });
-  }, [ask, question, results.next, results.key, key]);
-
+    if (filters.incoming) question.incoming = [LINKS_TO];
+    if (filters.priorities.length > 0) question.priorities = filters.priorities;
+    if (filters.tags.length > 0) question.tags = filters.tags;
+    if (filters.kind !== null) question.kind = filters.kind;
+    if (filters.properties.length > 0) question.properties = filters.properties;
+  }
+  const files = usePages(list, tick.seq, null);
+  const matches = usePages(question, 0, null);
   return {
     open,
     mode,
@@ -304,21 +347,23 @@ export function useFinder(
     scope: searchIn,
     filters,
     sort: mode === "entries" ? entriesSort : searchSort,
+    searching,
     entriesOf,
-    results,
+    ...(mode === "entries" ? files : matches),
     notice: tooLong && mode === "search" ? `Search for at most ${MAX_TEXT} characters.` : notice,
     setOpen,
     setText: (next) => {
       setTextState(next);
       if (next.trim() !== "") {
         setMode("search");
-        setOpen(true);
+        if (journey === null) setOpen(true);
       }
     },
     setScope,
     setFilters: (next) => {
       setNotice(null);
       setFilters(next);
+      if (filtered(next)) setMode("search");
     },
     addTag: (raw) => {
       const tag = normaliseTag(raw);
@@ -335,6 +380,7 @@ export function useFinder(
         return;
       }
       setNotice(null);
+      setMode("search");
       setFilters({ ...filters, tags: [...filters.tags, tag] });
     },
     addProperty: (raw) => {
@@ -353,11 +399,22 @@ export function useFinder(
         return;
       }
       setNotice(null);
+      setMode("search");
       setFilters({ ...filters, properties: [...filters.properties, pair] });
     },
-    setSort: (sort) => (mode === "entries" ? setEntriesSort(sort) : setSearchSort(sort)),
+    setSort: (sort) =>
+      mode === "entries" ? setOrder({ key: orderKey, value: sort }) : setSearchSort(sort),
     reset: () => {
       setNotice(null);
+      setFilters(NO_FILTERS);
+    },
+    clearSearch: () => {
+      if (journey !== null) {
+        setScope("collection");
+        setMode("entries");
+      }
+      setNotice(null);
+      setTextState("");
       setFilters(NO_FILTERS);
     },
     openEntries: (collection) => {
@@ -366,7 +423,5 @@ export function useFinder(
       setOpen(true);
     },
     follow: (collection) => setEntries({ node: collection, domain: domainKey }),
-    loadMore,
-    retry: () => setRetries((n) => n + 1),
   };
 }

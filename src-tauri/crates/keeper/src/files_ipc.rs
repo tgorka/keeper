@@ -102,6 +102,7 @@ pub async fn files_set_folder(
             serde_json::json!({"domain": domain, "drive": drive, "folder": folder}),
         )
         .await?;
+        held_moved().await?;
         roles_changed(&app);
         return Ok(());
     }
@@ -149,6 +150,7 @@ pub async fn files_set_roles(
             serde_json::json!({"domain": domain, "drive": drive, "roles": roles}),
         )
         .await?;
+        held_moved().await?;
         roles_changed(&app);
         return Ok(());
     }
@@ -163,6 +165,29 @@ pub async fn files_set_roles(
     .await?;
     roles_changed(&app);
     Ok(())
+}
+
+/// Daemon mode: keeperd's held drives read again now, so the rescans that
+/// follow see the folder or roles just set (the `files_held` stream would
+/// bring them a moment later).
+/// `Err` when keeperd did not answer: the change was made there, and the
+/// window says it could not read it back.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn held_moved() -> Result<(), IpcError> {
+    crate::files_drives::daemon::refresh_held()
+        .await
+        .map(drop)
+        .map_err(|error| {
+            tracing::warn!(message = %error.message, "files: keeperd's held drives not read again");
+            IpcError {
+                message: format!(
+                    "keeper's background service made the change, but the window could not read \
+                     its drives back: {}",
+                    error.message
+                ),
+                ..error
+            }
+        })
 }
 
 fn roles_changed(app: &tauri::AppHandle) {
@@ -269,8 +294,17 @@ pub async fn files_set_release_mode(
 /// nothing waiting in its outbox has completed a round, and `keeper-files`
 /// runs what follows it ([`Files::on_round`]): pins, the release pass under
 /// each drive's mode, and a scheduled drive's slot.
+///
+/// In daemon mode keeperd runs every drive's rounds (`keeper-daemon`'s
+/// `drives`): the window starts none, and answers `false`.
 #[cfg_attr(not(desktop), allow(dead_code))]
-pub fn spawn_round_driver() {
+pub fn spawn_round_driver() -> bool {
+    if crate::hq_ipc::in_daemon_mode() {
+        tracing::info!(
+            "files: keeper's background service runs the drives' rounds; the window starts none"
+        );
+        return false;
+    }
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(ROUND_POLL).await;
@@ -307,14 +341,22 @@ pub fn spawn_round_driver() {
             }
         }
     });
+    true
 }
 
 /// Write-back (119.2): one [`WriteBack`] per held domain, kept for the
 /// app's life on its own thread (a pass blocks on uploads). A pass runs
 /// when the watcher names a change, when a settling path's window is over,
 /// and at least every [`WRITE_BACK_SWEEP`].
+///
+/// In daemon mode keeperd runs every drive's write-back (`keeper-daemon`'s
+/// `drives`): the window starts none, and answers `false`.
 #[cfg_attr(not(desktop), allow(dead_code))]
-pub fn spawn_write_back_driver() {
+pub fn spawn_write_back_driver() -> bool {
+    if crate::hq_ipc::in_daemon_mode() {
+        tracing::info!("files: keeper's background service runs the drives' write-back; the window starts none");
+        return false;
+    }
     let spawned = std::thread::Builder::new()
         .name("files-write-back".to_owned())
         .spawn(|| {
@@ -340,7 +382,9 @@ pub fn spawn_write_back_driver() {
         });
     if let Err(error) = spawned {
         tracing::warn!(%error, "files: write-back did not start");
+        return false;
     }
+    true
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]

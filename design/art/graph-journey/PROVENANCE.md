@@ -1,9 +1,9 @@
 # Provenance of the river journey's art
 
-The seven images in this folder are the river journey's art (journey spine RJ/AD-9, invariant
-INV-17). They are the outputs of the design thread of 2026-12-18/19, kept here byte for byte. What
-keeper ships is derived from them by `scripts/journey-art.sh` into `src/assets/graph-journey/`; the
-files here are not bundled.
+The eleven images in this folder are the river journey's art (journey spine RJ/AD-9, invariant
+INV-17): the seven original scene/cut-out sources from 2026-12-18/19 plus the four Spike sprite
+sheets from 2026-12-21, kept here byte for byte. What keeper ships is derived from them by
+`scripts/journey-art.sh` into `src/assets/graph-journey/`; the files here are not bundled.
 
 ## Sources
 
@@ -19,11 +19,14 @@ whose bytes differ from it fails the check and stops the derivation before it wr
 | `calico.png` | 2172×724 | `71c3eee020f5a541b86cbbcad46c9117876c01fed3d4ffc71bcbcf21b6eb1c26` | 2026-12-19T09:43:55Z | `urn:c2pa:f5c41bf8-095e-434f-8ba3-5033731760ed` |
 | `outcrops.png` | 1254×1254 | `b162444bcfd56d0dbdac5dc250a16300379635851db39a4dcb8a2786329d5446` | 2026-12-19T09:46:19Z | `urn:c2pa:e920c9db-7193-432a-8560-c7f381502868` |
 | `forest-floor.png` | 1672×941 | `3543f846a6f229841cb383c6e2b9b3a93640effbf3a9f454faeb78058dc7270a` | 2026-12-19T09:52:17Z | `urn:c2pa:3bd87d3b-ce70-449c-8b1e-a24c62ae6f2b` |
+| `spike-poses.png` | 1254×1254 | `c7f7af7a48406d2228f4b23624177586480334768bf4e0ac6fd7a0f6c4e2dff7` | 2026-12-21 | `urn:c2pa:fc854e44-f04e-4d26-a4bd-bba98f944151` |
+| `spike-walk.png` | 1254×1254 | `d143994224edc5b73ebdc15ad9ec0ec6379b61a0197e0f10d8a9fa64209b68d1` | 2026-12-21 | `urn:c2pa:b079a051-f775-4411-a28e-afae44e6058b` |
+| `spike-leap.png` | 1536×1024 | `760afb110dec1673220abcb130f163c4d3e6e71633aa3d274de66ff02496d18f` | 2026-12-21 | `urn:c2pa:12f34176-171e-448a-92e3-cea29c6d55c5` |
+| `spike-pine.png` | 2172×724 | `97c40ea1991165961e9ce1c2d38dd854c28534a304b4ec4f6d44b6260cb951e0` | 2026-12-21 | `urn:c2pa:496fe19d-1d6a-43a8-b727-9c064ff23318` |
 
-Each file equals, sha256 for sha256, an output in the generator's folder for the thread
-(`~/.codex/generated_images/01a28c1f-fcb6-7ff0-bd3a-0826781db1c1/`). The ten other files in that
-folder are the earlier graph-UI concept renders of 2026-12-18; they were references for the design,
-are not assets, and are not in this repository.
+The first seven files equal, sha256 for sha256, outputs in the generator's folder for the
+2026-12-18/19 design thread (`~/.codex/generated_images/01a28c1f-fcb6-7ff0-bd3a-0826781db1c1/`);
+the four Spike sheets equal, sha256 for sha256, outputs generated on 2026-12-21 for this project.
 
 ## Generator
 
@@ -41,13 +44,17 @@ are not assets, and are not in this repository.
 - [`prompts-riverlight.md`](prompts-riverlight.md) — the four sprite sheets (river rocks, outcrops,
   calico, forest floor) and, repeated, the three landscapes.
 - [`prompts-journey.md`](prompts-journey.md) — the three landscapes (bend, bridge, falls).
+- [`prompts-spike.md`](prompts-spike.md) — Spike's four sprite sheets (`spike-poses`, `spike-walk`,
+  `spike-leap`, `spike-pine`), generated 2026-12-21 with OpenAI ImageGen from owner-supplied pet
+  photographs (not included in the repository) and `bend.png` art direction.
 
-Both are the thread's prompts files, verbatim.
+All three are the threads' prompts files, verbatim.
 
 ## Reference inputs
 
-As the prompts files record them. Every image given to the generator as a reference was an earlier
-output of this same set. No third-party copyrighted image was an input.
+As the prompts files record them. Every image given to the generator as a reference was either an
+earlier output of this same set or the project owner's own pet photographs (never committed to the
+repository). No third-party copyrighted image was an input.
 
 | Output | Reference images given to the generator |
 | --- | --- |
@@ -58,6 +65,10 @@ output of this same set. No third-party copyrighted image was an input.
 | `calico.png` | `bend.png` |
 | `outcrops.png` | `bend.png` and `river-rocks.png` (the first rock sheet) |
 | `forest-floor.png` | "the reference": a landscape of this set |
+| `spike-poses.png` | owner's own photographs of Spike (not in repository) and `bend.png` art direction |
+| `spike-walk.png` | owner's own photographs of Spike (not in repository) and `bend.png` art direction |
+| `spike-leap.png` | owner's own photographs of Spike (not in repository) and `bend.png` art direction |
+| `spike-pine.png` | `bend.png` art direction and palette reference |
 
 Omarchy's Osaka Jade theme was a **textual** style reference only — the prompts ask for "the colors
 and calm of a dark Osaka Jade Linux wallpaper". No pixel of it, or of any other wallpaper, was an
@@ -75,9 +86,10 @@ reached the generator only as the prompt's words; no image of the theme was give
   Both say that, as between the user and OpenAI and to the extent permitted by law, the user owns
   the Output, and: "We hereby assign to you all our right, title, and interest, if any, in and to
   Output". The assignment does not extend to other users' output.
-- Licence: the seven sources, both prompts files and every file derived from them ship in keeper's
-  repository under the **Apache License, Version 2.0** (`LICENSE`), as part of keeper's own design
-  assets (decision of 2026-12-19, journey spine RJ/AD-9). keeper's `NOTICE` points here.
+- Licence: all eleven sources, all three prompts files and every file derived from them ship in
+  keeper's repository under the **Apache License, Version 2.0** (`LICENSE`), as part of keeper's
+  own design assets (decisions of 2026-12-19 and 2026-12-21, journey spine RJ/AD-9). keeper's
+  `NOTICE` points here.
 
 ## Derivation
 

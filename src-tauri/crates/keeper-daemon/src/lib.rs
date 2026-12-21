@@ -81,6 +81,11 @@ pub mod start;
 pub mod state;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod store;
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux"),
+    any(test, feature = "test-support")
+))]
+pub mod test_support;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod user_file;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -344,6 +349,7 @@ impl Core {
             nudged: tokio::sync::Notify::new(),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             ticked_vaults: Arc::new(RwLock::new(Vec::new())),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             registry: tokio::sync::watch::channel(0).0,
         })
     }

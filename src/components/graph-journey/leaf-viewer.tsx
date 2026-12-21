@@ -1,65 +1,206 @@
 /**
- * A leaf opened over the map (journey E02 S4; E02-REQ-33, E02-REQ-34, INV-14, RJ/AD-8): a floating
- * keeper viewer with its own breadcrumb from the domain's root to the row and "Back to river".
+ * A leaf file viewer (journey E02 S4, 0.14.2 E04-REQ-01..03; INV-14, RJ/AD-8): renders a drive
+ * leaf inside a standalone native OS window (`standalone: true`, loaded at
+ * `journey.html?link=…&mode=file`) or in dialog mode when mounted directly by tests.
  *
- * The bytes come the way the Files pane's read-only root brings them: `graph.view_node` names the
- * row's drive entry (`locator.entry_id`, through `CoreClient`), `files_readonly_get` brings its body
- * into the device cache, and then
- *
- * - a text format (Markdown, HTML, TOML, plain…) is read back whole by `files_readonly_text` and
- *   shown by keeper's raw/rendered viewer, read-only — Markdown rendered, HTML through
- *   `html-view.ts`'s inert allowlist (no script, iframe, object or request; RJ/AD-8), anything else
- *   as text in the raw editor;
- * - any other format (a PDF) is the registry's own viewer over `keeper-hq-file://`, as the Files
- *   pane mounts it.
- *
- * Which viewer is the registry's answer (`resolveViewer`) for the row's title when it has an
- * extension, else for its locator's format. Nothing here renders a byte as markup. Closing it (Esc,
- * the close button, Back to river) changes nothing on the map.
+ * The bytes come the way the Files pane's read-only root brings them:
+ * 1. `graph.view_node` names the row's drive entry (`locator.entry_id`, through `CoreClient`);
+ * 2. `files_readonly_get` brings its body into the device cache (showing an animated downloading
+ *    indicator when remote bytes must be fetched) and returns the entry's real filename, media
+ *    type and size;
+ * 3. the viewer resolves from the real filename, media type and locator format — classifying
+ *    images, video and audio with their true `ViewerFile["kind"]` so `MediaViewer` draws them,
+ *    Markdown notes in rendered Preview mode, HTML through `html-view.ts`'s inert allowlist (no
+ *    script, iframe, object or network request), PDFs through the lazily loaded high-DPI
+ *    `PdfCanvasViewer` over `files_readonly_bytes` (working cleanly on Linux WebKitGTK and macOS),
+ *    and any other text format in the raw editor.
  */
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { ArrowLeft, FileText, X } from "lucide-react";
-import { type KeyboardEvent, type MouseEvent, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowLeft,
+  Check,
+  Copy,
+  Download,
+  FileText,
+  FolderOpen,
+  Loader2,
+  Pencil,
+  RefreshCw,
+  Save,
+  Trash2,
+  X,
+} from "lucide-react";
+import {
+  type KeyboardEvent,
+  type MouseEvent,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { safeHref } from "@/components/viewers/html-view";
 import { RawRenderedView } from "@/components/viewers/raw-rendered-view";
-import { TextEditorSurface } from "@/components/viewers/text-viewer";
+import { isOversizeForEditing, TextEditorSurface } from "@/components/viewers/text-viewer";
 import { type CoreClient, coreClient, isCoreError } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
-import { filesReadonlyGet, filesReadonlyText } from "@/lib/ipc/client";
-// The registry's leaf modules by name; its components only through the index, loaded when a
-// format needs one (`read`): `components.tsx` and the index import each other through the viewers,
-// and a static edge from this lazy chunk to one of them would split the pair across chunks.
+import {
+  filesDelete,
+  filesDeletePlan,
+  filesMakeFolder,
+  filesReadonlyBytes,
+  filesReadonlyGet,
+  filesReadonlyText,
+  filesRename,
+  type ReadOnlyGetVm,
+} from "@/lib/ipc/client";
 import { readOnlyFileUrl } from "@/lib/viewers/file-asset-url";
+import { loadPdfCanvasViewer, type PdfCanvasViewerComponent } from "@/lib/viewers/pdf-canvas";
 import { extensionOf, resolveViewer } from "@/lib/viewers/registry";
 import type { ViewerComponent, ViewerEntry, ViewerFile } from "@/lib/viewers/types";
 import { UnknownViewer } from "@/lib/viewers/unknown-viewer";
 import { Breadcrumb } from "./breadcrumb";
+import {
+  menuPoint,
+  RiverContextMenu,
+  type RiverMenuEntry,
+  type RiverMenuState,
+  wantsNativeContextMenu,
+} from "./context-menu";
+import { actionErrorSentence, saveFileText } from "./drive-actions";
+import {
+  JourneyActionDialog,
+  type JourneyActionOutcome,
+  type JourneyActionRequest,
+} from "./journey-action-dialog";
+import type { JourneyFilesShell } from "./shell-port";
 
 /** A row with no drive file behind it. */
 export const NO_FILE_SENTENCE = "This entry has no file to show.";
 /** A failed read, when the failure carries no sentence of its own. */
 export const UNREADABLE_SENTENCE = "keeper could not bring this file to this device.";
+/** What the viewer says of a format it cannot draw here. */
+export const NOT_HERE_SENTENCE = "keeper cannot show this kind of file here.";
 
-/** The extension a locator's format reads as, when the row's title has none. */
+/** The extension a locator's format or MIME type reads as, when the name has none. */
 const FORMAT_EXTENSIONS: Record<string, string> = {
   markdown: "md",
+  md: "md",
+  note: "md",
+  "text/markdown": "md",
+  "text/x-markdown": "md",
   html: "html",
+  htm: "html",
+  "text/html": "html",
   pdf: "pdf",
+  "application/pdf": "pdf",
   toml: "toml",
+  "application/toml": "toml",
+  json: "json",
+  "application/json": "json",
+  yaml: "yaml",
+  yml: "yaml",
+  "application/yaml": "yaml",
+  "text/yaml": "yaml",
+  csv: "csv",
+  "text/csv": "csv",
+  png: "png",
+  "image/png": "png",
+  jpg: "jpg",
+  jpeg: "jpg",
+  "image/jpeg": "jpg",
+  webp: "webp",
+  "image/webp": "webp",
+  gif: "gif",
+  "image/gif": "gif",
+  avif: "avif",
+  "image/avif": "avif",
+  bmp: "bmp",
+  "image/bmp": "bmp",
+  heic: "heic",
+  "image/heic": "heic",
+  heif: "heif",
+  "image/heif": "heif",
+  mp4: "mp4",
+  "video/mp4": "mp4",
+  webm: "webm",
+  "video/webm": "webm",
+  mov: "mov",
+  "video/quicktime": "mov",
+  mp3: "mp3",
+  "audio/mpeg": "mp3",
+  wav: "wav",
+  "audio/wav": "wav",
+  "audio/x-wav": "wav",
+  ogg: "ogg",
+  "audio/ogg": "ogg",
+  m4a: "m4a",
+  "audio/mp4": "m4a",
+  "audio/x-m4a": "m4a",
 };
 
+const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "avif", "bmp", "heic", "heif"]);
+const VIDEO_EXTS = new Set(["mp4", "webm", "mov", "m4v", "mkv", "ogv"]);
+const AUDIO_EXTS = new Set(["mp3", "wav", "ogg", "m4a", "flac", "aac", "opus"]);
+
 /**
- * The file name the registry resolves a row on. The locator's format decides first (`markdown` →
- * `.md`, `html` → `.html`, `pdf` → `.pdf`, `toml` → `.toml`): it is the drive's word for what the
- * bytes are, where a title is only a person's name for them. Without a format keeper knows, the
- * title's own extension, else `.txt`.
+ * The viewer `kind` for a leaf file: images, videos and audio MUST carry their media kind so
+ * `resolveViewer` routes them to `MediaViewer` (registry.ts never matches media extensions under
+ * `kind: "file"`).
  */
-export function leafFileName(title: string, format: string | null | undefined): string {
-  const known = FORMAT_EXTENSIONS[(format ?? "").toLowerCase()];
+export function leafViewerKind(
+  name: string,
+  format: string | null | undefined,
+  mediaType?: string | null,
+): ViewerFile["kind"] {
+  const mime = (mediaType ?? "").trim().toLowerCase();
+  if (mime.startsWith("image/") && mime !== "image/svg+xml") return "image";
+  if (mime.startsWith("video/")) return "video";
+  if (mime.startsWith("audio/")) return "audio";
+
+  const fmt = (format ?? "").trim().toLowerCase();
+  if (fmt === "image" || (fmt.startsWith("image/") && fmt !== "image/svg+xml")) return "image";
+  if (fmt === "video" || fmt.startsWith("video/")) return "video";
+  if (fmt === "audio" || fmt.startsWith("audio/")) return "audio";
+
+  const ext = extensionOf(name);
+  if (ext !== null) {
+    if (IMAGE_EXTS.has(ext)) return "image";
+    if (VIDEO_EXTS.has(ext)) return "video";
+    if (AUDIO_EXTS.has(ext)) return "audio";
+  }
+  return "file";
+}
+
+/**
+ * The file name the registry resolves a row on. The locator's format (or Rust entry media_type /
+ * real filename) decides first (`markdown` → `.md`, `html` → `.html`, `pdf` → `.pdf`, `image/png`
+ * → `.png`, …): it is the drive's word for what the bytes are, where a title is only a person's
+ * name for them. Without a known format, the entry's real filename or title's own extension, else
+ * `.txt`.
+ */
+export function leafFileName(
+  title: string,
+  format: string | null | undefined,
+  meta?: Pick<ReadOnlyGetVm, "name" | "media_type"> | null,
+): string {
+  const knownFromFormat = FORMAT_EXTENSIONS[(format ?? "").trim().toLowerCase()];
+  const knownFromMime = FORMAT_EXTENSIONS[(meta?.media_type ?? "").trim().toLowerCase()];
+  const known = knownFromFormat ?? knownFromMime;
+  const preferredBase =
+    meta?.name !== undefined && meta.name.trim() !== "" ? meta.name.trim() : title;
   const own = extensionOf(title);
-  if (known !== undefined) return own === known ? title : `${title}.${known}`;
-  return own !== null ? title : `${title}.txt`;
+  const metaOwn = extensionOf(preferredBase);
+  if (known !== undefined) {
+    if (own === known) return title;
+    if (metaOwn === known) return preferredBase;
+    return `${title}.${known}`;
+  }
+  if (own !== null) return title;
+  if (metaOwn !== null) return preferredBase;
+  return `${title}.txt`;
 }
 
 /** The viewers that draw a read-only root's file from the cache: text, media, and a PDF. */
@@ -67,27 +208,40 @@ const FROM_CACHE: ReadonlySet<string> = new Set(["text", "image", "video", "audi
 
 /**
  * Whether the viewer for `entry` can draw a file of a read-only root at all: text (read whole),
- * an image, a video or a sound, or a PDF (over `keeper-hq-file://`). Any other — an unknown format,
- * a document keeper draws only from a synced folder, a transcript — shows a sentence from the name
- * alone, so nothing is brought to this device for it.
+ * an image, a video or a sound, or a PDF. Any other — an unknown format, a document keeper draws
+ * only from a synced folder, a transcript — shows a sentence from the name alone, so nothing is
+ * brought to this device for it.
  */
 export function readsBody(entry: ViewerEntry): boolean {
   if (entry.viewer === "document") return entry.format === "pdf";
   return FROM_CACHE.has(entry.viewer);
 }
 
-/** What the viewer says of a format it cannot draw here. */
-export const NOT_HERE_SENTENCE = "keeper cannot show this kind of file here.";
+/** Format a byte size compactly for display in the viewer header. */
+function formatBytes(bytes: bigint | number | null | undefined): string | null {
+  if (bytes == null) return null;
+  const n = typeof bytes === "bigint" ? Number(bytes) : bytes;
+  if (!Number.isFinite(n) || n < 0) return null;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 /** The viewer's file: a read-only root's entry, served from the cache by its domain and id. */
-export function leafViewerFile(domain: string, entryId: string, name: string): ViewerFile {
+export function leafViewerFile(
+  domain: string,
+  entryId: string,
+  name: string,
+  kind: ViewerFile["kind"] = "file",
+  sizeLabel: string | null = null,
+): ViewerFile {
   return {
     name,
-    kind: "file",
+    kind,
     relativePath: "",
     profileId: null,
     absolutePath: null,
-    sizeLabel: null,
+    sizeLabel,
     openWith: null,
     writeCaveat: null,
     writeCaveatShort: null,
@@ -99,18 +253,23 @@ export function leafViewerFile(domain: string, entryId: string, name: string): V
 /** The reasons `files_readonly_text` refuses a body that is here: the unknown viewer says so. */
 const NOT_SHOWN = new Set(["too_large", "not_text"]);
 
+type LoadingPhase = "resolving" | "downloading";
+
 type Shown =
-  | { kind: "loading" }
+  | { kind: "loading"; phase: LoadingPhase }
   | { kind: "no-file" }
   | { kind: "failed"; sentence: string; retryable: boolean }
-  | { kind: "text"; file: ViewerFile; entry: ViewerEntry; text: string }
-  | { kind: "refused"; file: ViewerFile; entry: ViewerEntry; sentence: string }
-  | { kind: "asset"; file: ViewerFile; entry: ViewerEntry; Component: ViewerComponent };
+  | { kind: "text"; entryId: string; file: ViewerFile; entry: ViewerEntry; text: string }
+  | { kind: "pdf"; entryId: string; file: ViewerFile; entry: ViewerEntry; bytes: Uint8Array }
+  | { kind: "refused"; entryId: string; file: ViewerFile; entry: ViewerEntry; sentence: string }
+  | {
+      kind: "asset";
+      entryId: string;
+      file: ViewerFile;
+      entry: ViewerEntry;
+      Component: ViewerComponent;
+    };
 
-/**
- * Whether asking again may succeed: the Core API's `retryable`, the shell's `retriable`; a failure
- * that says neither (a dropped connection, a thrown error) is worth a Retry.
- */
 function retryableOf(error: unknown): boolean {
   if (isCoreError(error)) return error.retryable;
   if (typeof error === "object" && error !== null && "retriable" in error) {
@@ -133,44 +292,113 @@ function sentenceOf(error: unknown): string {
   return UNREADABLE_SENTENCE;
 }
 
+let cachedPdfCanvasViewer: PdfCanvasViewerComponent | null = null;
+const logLeafFailure = logFailure("journey.leafViewer");
+
+async function ensurePdfCanvasViewer(): Promise<PdfCanvasViewerComponent> {
+  if (cachedPdfCanvasViewer !== null) return cachedPdfCanvasViewer;
+  cachedPdfCanvasViewer = await loadPdfCanvasViewer();
+  return cachedPdfCanvasViewer;
+}
+
 /**
- * Read what the viewer shows for `node`: its entry, the body brought into the cache, then its text
- * or its format's viewer. The caller drops an answer that arrives after it moved on.
+ * Read what the viewer shows for `node`: its entry, the body brought into the cache (reporting the
+ * downloading phase so uncached remote files animate cleanly while transferring), then its text,
+ * PDF bytes or media viewer.
  */
-async function read(client: CoreClient, domain: DomainVm, node: GraphRiverNodeVm): Promise<Shown> {
+async function read(
+  client: CoreClient,
+  domain: DomainVm,
+  node: GraphRiverNodeVm,
+  onPhase: (phase: LoadingPhase) => void,
+): Promise<Shown> {
+  onPhase("resolving");
   const answer = await client.call("graph.view_node", {
     target: { server: domain.server, domain: domain.domain },
     node: node.id,
   });
   const entryId = answer.locator?.entry_id ?? null;
   if (entryId === null || entryId === "") return { kind: "no-file" };
-  const name = leafFileName(node.title, answer.locator?.format);
-  const file = leafViewerFile(domain.domain, entryId, name);
+
+  const locatorFormat = answer.locator?.format ?? null;
+  const preliminaryName = leafFileName(node.title, locatorFormat);
+  const preliminaryKind = leafViewerKind(preliminaryName, locatorFormat);
+  const preliminaryFile = leafViewerFile(domain.domain, entryId, preliminaryName, preliminaryKind);
+  const preliminaryEntry = resolveViewer(preliminaryFile);
+
+  // When the node title already carries an explicit extension keeper does not render (e.g. `.zip`,
+  // `.docx`) and no renderable locator format overrides it, skip bringing bytes to this device.
+  const hasExplicitExtension = extensionOf(node.title) !== null;
+  if (!readsBody(preliminaryEntry) && (hasExplicitExtension || locatorFormat !== null)) {
+    return preliminaryEntry.viewer === "unknown"
+      ? {
+          kind: "asset",
+          entryId,
+          file: preliminaryFile,
+          entry: preliminaryEntry,
+          Component: (await import("@/lib/viewers")).viewerComponentFor(preliminaryFile).Component,
+        }
+      : {
+          kind: "refused",
+          entryId,
+          file: preliminaryFile,
+          entry: preliminaryEntry,
+          sentence: NOT_HERE_SENTENCE,
+        };
+  }
+
+  onPhase("downloading");
+  const meta = await filesReadonlyGet(domain.domain, entryId);
+  const name = leafFileName(node.title, locatorFormat, meta);
+  const kind = leafViewerKind(name, locatorFormat, meta?.media_type);
+  const sizeLabel = formatBytes(meta?.size_bytes);
+  const file = leafViewerFile(domain.domain, entryId, name, kind, sizeLabel);
   const entry = resolveViewer(file);
+
   if (!readsBody(entry)) {
-    // The registry's word for the format, from its name: nothing is brought to this device.
     return entry.viewer === "unknown"
       ? {
           kind: "asset",
+          entryId,
           file,
           entry,
           Component: (await import("@/lib/viewers")).viewerComponentFor(file).Component,
         }
-      : { kind: "refused", file, entry, sentence: NOT_HERE_SENTENCE };
+      : { kind: "refused", entryId, file, entry, sentence: NOT_HERE_SENTENCE };
   }
-  await filesReadonlyGet(domain.domain, entryId);
-  if (entry.viewer !== "text") {
-    // The registry's own component for the format (a PDF: the document viewer over the URL).
+
+  if (entry.viewer === "document" && entry.format === "pdf") {
+    try {
+      const buffer = await filesReadonlyBytes(domain.domain, entryId);
+      if (buffer instanceof ArrayBuffer && buffer.byteLength > 0) {
+        await ensurePdfCanvasViewer();
+        return { kind: "pdf", entryId, file, entry, bytes: new Uint8Array(buffer) };
+      }
+    } catch (error: unknown) {
+      // For PDFs over the 50 MiB binary IPC cap (`too_large`), fall back to `DocumentViewer`
+      // (`<embed>`) rather than refusing so large PDFs still open on macOS (0.14.2 review L2).
+      if (isCoreError(error) && error.reason !== "too_large" && NOT_SHOWN.has(error.reason)) {
+        return { kind: "refused", entryId, file, entry, sentence: error.message };
+      }
+      // If binary IPC is unavailable (e.g., stubbed unit test) or PDF exceeds cap, fall back.
+    }
     const { viewerComponentFor } = await import("@/lib/viewers");
     const resolved = viewerComponentFor(file);
-    return { kind: "asset", file, entry: resolved.entry, Component: resolved.Component };
+    return { kind: "asset", entryId, file, entry: resolved.entry, Component: resolved.Component };
   }
+
+  if (entry.viewer !== "text") {
+    const { viewerComponentFor } = await import("@/lib/viewers");
+    const resolved = viewerComponentFor(file);
+    return { kind: "asset", entryId, file, entry: resolved.entry, Component: resolved.Component };
+  }
+
   try {
     const { text } = await filesReadonlyText(domain.domain, entryId);
-    return { kind: "text", file, entry, text };
+    return { kind: "text", entryId, file, entry, text };
   } catch (error: unknown) {
     if (isCoreError(error) && NOT_SHOWN.has(error.reason)) {
-      return { kind: "refused", file, entry, sentence: error.message };
+      return { kind: "refused", entryId, file, entry, sentence: error.message };
     }
     throw error;
   }
@@ -182,17 +410,25 @@ export interface LeafViewerProps {
   node: GraphRiverNodeVm;
   /** The path from the domain's root to the row's stone: the breadcrumb ends with the row. */
   path: readonly GraphRiverNodeVm[];
-  /** Esc, the close button or Back to river. */
+  /** Esc, the close button or Back to river (ignored when `standalone` is true unless provided). */
   onClose(): void;
-  /** A crumb above the row: the map travels there (the viewer closes first). */
+  /** A crumb above the row: the map travels there (or opens that collection in standalone mode). */
   onJump(node: GraphRiverNodeVm, depth: number): void;
   /**
-   * A `keeper://` link the file holds was clicked: the River view resolves it through
-   * `link.resolve` and travels there when it names a node of the river.
+   * A `keeper://` link the file holds was clicked: resolved through `link.resolve`.
    */
   onKeeperLink?(link: string): void;
   /** Open an `http(s):` or `mailto:` address outside keeper (the system opener). */
   openExternal?(url: string): Promise<void>;
+  /**
+   * When true, fills the entire native standalone OS window (0.14.2 E04-REQ-01) with no floating
+   * modal backdrop or "Back to river" footer.
+   */
+  standalone?: boolean;
+  /** Optional callback fired whenever the resolved filename changes (updates standalone window title). */
+  onResolvedName?(name: string): void;
+  /** Optional callback fired after this file is renamed or deleted from inside the viewer. */
+  onMutated?(outcome: JourneyActionOutcome): void;
 }
 
 /** What a link the file holds does when clicked: the webview itself never navigates. */
@@ -201,14 +437,7 @@ export type LinkAction =
   | { kind: "keeper"; link: string }
   | { kind: "none" };
 
-/**
- * The action for a clicked link's `href` (security review H1): `http(s):` and `mailto:` open
- * outside keeper after the person confirms the address; `keeper:` goes through `link.resolve`;
- * anything else does nothing. The sanitizer already dropped every other scheme — this is the
- * second layer, read from the attribute as it is.
- */
 export function linkAction(raw: string | null): LinkAction {
-  // Read again as the sanitizer reads it: the address shown and opened is the parsed one.
   const href = raw === null ? null : safeHref(raw);
   if (href === null) return { kind: "none" };
   const scheme = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(href)?.[1]?.toLowerCase();
@@ -219,7 +448,6 @@ export function linkAction(raw: string | null): LinkAction {
   return { kind: "none" };
 }
 
-/** The anchor a click inside the viewer landed on, through open shadow roots. */
 function anchorOf(event: MouseEvent<HTMLElement>): HTMLAnchorElement | null {
   for (const target of event.nativeEvent.composedPath()) {
     if (target instanceof HTMLAnchorElement) return target;
@@ -228,7 +456,6 @@ function anchorOf(event: MouseEvent<HTMLElement>): HTMLAnchorElement | null {
   return null;
 }
 
-/** The address bar a clicked external link waits in: the person sees it before it opens. */
 function ExternalLink({
   url,
   onOpen,
@@ -253,14 +480,57 @@ function ExternalLink({
   );
 }
 
-function Body({ shown, onRetry }: { shown: Shown; onRetry(): void }) {
+function LoadingState({ phase, title }: { phase: LoadingPhase; title: string }) {
+  const downloading = phase === "downloading";
+  return (
+    <div
+      className="journey-viewer-loading"
+      data-testid="journey-viewer-loading"
+      data-phase={phase}
+      aria-busy="true"
+      role="status"
+    >
+      <div className="journey-viewer-spinner-wrap" aria-hidden>
+        {downloading ? (
+          <Download className="journey-viewer-spinner-icon" />
+        ) : (
+          <Loader2 className="journey-viewer-spinner-icon journey-spin" />
+        )}
+        <span className="journey-viewer-ring" />
+      </div>
+      <p className="journey-viewer-loading-title">
+        {downloading ? `Downloading “${title}”…` : `Opening “${title}”…`}
+      </p>
+      <p className="journey-viewer-loading-sub">
+        {downloading
+          ? "Bringing this file to your device so keeper can render it."
+          : "Checking file details…"}
+      </p>
+      <div className="journey-viewer-progress-track" aria-hidden>
+        <div className="journey-viewer-progress-bar" />
+      </div>
+    </div>
+  );
+}
+
+function Body({
+  shown,
+  title,
+  draft,
+  onChange,
+  onSave,
+  onRetry,
+}: {
+  shown: Shown;
+  title: string;
+  draft: string;
+  onChange(next: string): void;
+  onSave(next: string): Promise<void>;
+  onRetry(): void;
+}) {
   switch (shown.kind) {
     case "loading":
-      return (
-        <p className="journey-viewer-note" aria-busy="true">
-          Opening the file…
-        </p>
-      );
+      return <LoadingState phase={shown.phase} title={title} />;
     case "no-file":
       return <p className="journey-viewer-note">{NO_FILE_SENTENCE}</p>;
     case "failed":
@@ -276,26 +546,64 @@ function Body({ shown, onRetry }: { shown: Shown; onRetry(): void }) {
       );
     case "refused":
       return <UnknownViewer file={shown.file} entry={shown.entry} reason={shown.sentence} />;
-    case "text":
+    case "pdf": {
+      const PdfViewer = cachedPdfCanvasViewer;
+      if (PdfViewer === null) {
+        return <LoadingState phase="resolving" title={shown.file.name} />;
+      }
       return (
-        <RawRenderedView
-          fileName={shown.file.name}
-          loadedFrom={{ profileOrVaultId: null, relativePath: shown.file.assetUrl ?? "" }}
-          format={shown.entry.format}
-          rendered={shown.entry.rendered}
-          language={shown.entry.language}
-          content={shown.text}
-          readOnly
-          preview={{ vaultId: null }}
-          editor={TextEditorSurface}
-        />
+        <Suspense fallback={<LoadingState phase="resolving" title={shown.file.name} />}>
+          <PdfViewer bytes={shown.bytes} title={shown.file.name} />
+        </Suspense>
       );
+    }
+    case "text": {
+      const isMarkdown = shown.entry.format === "markdown";
+      const savable = shown.entry.writable && !isOversizeForEditing(shown.text);
+      return (
+        <div className="flex h-full min-h-0 flex-1 flex-col">
+          <RawRenderedView
+            fileName={shown.file.name}
+            loadedFrom={{ profileOrVaultId: null, relativePath: shown.file.assetUrl ?? "" }}
+            format={shown.entry.format}
+            rendered={shown.entry.rendered}
+            language={shown.entry.language}
+            content={draft}
+            sizeLabel={shown.file.sizeLabel ?? undefined}
+            readOnly={!savable}
+            writingTools={isMarkdown && savable}
+            noteMode={isMarkdown && savable}
+            onChange={savable ? onChange : undefined}
+            onSave={savable ? onSave : undefined}
+            preview={{ vaultId: null }}
+            editor={TextEditorSurface}
+          />
+        </div>
+      );
+    }
     case "asset": {
       const { Component } = shown;
-      return <Component file={shown.file} entry={shown.entry} />;
+      return (
+        <div className="flex h-full min-h-0 flex-1 flex-col">
+          <Component file={shown.file} entry={shown.entry} />
+        </div>
+      );
     }
   }
 }
+
+const LEAF_FILES_SHELL: JourneyFilesShell = {
+  makeFolder: filesMakeFolder,
+  rename: filesRename,
+  deletePlan: filesDeletePlan,
+  delete: filesDelete,
+};
+
+type PendingNav =
+  | { kind: "close" }
+  | { kind: "reload" }
+  | { kind: "jump"; node: GraphRiverNodeVm; depth: number }
+  | { kind: "link"; link: string };
 
 export function LeafViewer({
   domain,
@@ -305,20 +613,57 @@ export function LeafViewer({
   onJump,
   onKeeperLink,
   openExternal = openUrl,
+  standalone = false,
+  onResolvedName,
+  onMutated,
 }: LeafViewerProps) {
   const client = useMemo<CoreClient>(() => coreClient(), []);
-  const [shown, setShown] = useState<Shown>({ kind: "loading" });
+  const [shown, setShown] = useState<Shown>({ kind: "loading", phase: "resolving" });
+  const [draft, setDraft] = useState("");
+  const [savedText, setSavedText] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [saveMessage, setSaveMessage] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [pendingNav, setPendingNav] = useState<PendingNav | null>(null);
+  const [displayNameOverride, setDisplayNameOverride] = useState<string | null>(null);
+  const [actionDialog, setActionDialog] = useState<JourneyActionRequest | null>(null);
   const [external, setExternal] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const dialogRef = useRef<HTMLDivElement>(null);
+  const [menu, setMenu] = useState<RiverMenuState | null>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const discardBarRef = useRef<HTMLDivElement>(null);
+  const savingRef = useRef(false);
+  const loadGenRef = useRef(0);
+  const dirtyRef = useRef(false);
+  const nodeRef = useRef(node);
+  nodeRef.current = node;
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `attempt` is Retry.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset display name override when opening a different node.
+  useEffect(() => {
+    setDisplayNameOverride(null);
+  }, [node.id]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: keyed on scalar identity + `attempt` so parent re-renders never wipe an active draft.
   useEffect(() => {
     let live = true;
-    setShown({ kind: "loading" });
-    read(client, domain, node).then(
+    loadGenRef.current += 1;
+    setShown({ kind: "loading", phase: "resolving" });
+    setSaveMessage(null);
+    setSaveError(null);
+    setPendingNav(null);
+    read(client, { server: domain.server, domain: domain.domain }, nodeRef.current, (phase) => {
+      if (live) setShown({ kind: "loading", phase });
+    }).then(
       (next) => {
-        if (live) setShown(next);
+        if (!live) return;
+        setShown(next);
+        if (next.kind === "text") {
+          setDraft(next.text);
+          setSavedText(next.text);
+        } else {
+          setDraft("");
+          setSavedText("");
+        }
       },
       (error: unknown) => {
         if (!live) return;
@@ -329,15 +674,126 @@ export function LeafViewer({
     return () => {
       live = false;
     };
-  }, [client, domain, node, attempt]);
+  }, [client, domain.server, domain.domain, node.id, attempt]);
 
-  // The dialog takes focus as it opens; closing hands it back to the map (the River view).
   useEffect(() => {
-    dialogRef.current?.focus();
-  }, []);
+    if (!standalone) containerRef.current?.focus();
+  }, [standalone]);
 
-  // Every link click in the file is keeper's, never the webview's: a navigation would take this
-  // window (and the person's authority in it) to whatever the file named.
+  const savable =
+    shown.kind === "text" && shown.entry.writable && !isOversizeForEditing(shown.text);
+  const dirty = savable && draft !== savedText;
+  dirtyRef.current = dirty;
+
+  // In standalone OS windows, intercept the window close button / Cmd+W when edits are unsaved.
+  useEffect(() => {
+    if (!standalone || !("__TAURI_INTERNALS__" in window)) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/window")
+      .then(({ getCurrentWindow }) =>
+        getCurrentWindow().onCloseRequested((event) => {
+          if (dirtyRef.current) {
+            event.preventDefault();
+            setPendingNav({ kind: "close" });
+          }
+        }),
+      )
+      .then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      })
+      .catch(logLeafFailure);
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [standalone]);
+
+  useEffect(() => {
+    if (pendingNav !== null) {
+      discardBarRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+    }
+  }, [pendingNav]);
+
+  const baseName =
+    shown.kind === "text" ||
+    shown.kind === "pdf" ||
+    shown.kind === "asset" ||
+    shown.kind === "refused"
+      ? shown.file.name
+      : node.title;
+  const name = displayNameOverride ?? baseName;
+
+  useEffect(() => {
+    onResolvedName?.(name);
+  }, [name, onResolvedName]);
+
+  const save = useCallback(
+    async (nextText: string): Promise<boolean> => {
+      if (shown.kind !== "text" || !savable || savingRef.current) return false;
+      const gen = loadGenRef.current;
+      savingRef.current = true;
+      setSaving(true);
+      setSaveError(null);
+      setSaveMessage(null);
+      try {
+        const res = await saveFileText(client, domain, shown.entryId, nextText);
+        if (loadGenRef.current !== gen) return false;
+        if (res.recreated && res.entryId !== shown.entryId) {
+          setShown((prev) => (prev.kind === "text" ? { ...prev, entryId: res.entryId } : prev));
+        }
+        if (res.conflictCopy) {
+          // The open entry holds the other device's bytes; warn without marking original clean.
+          setSaveError(res.sentence);
+          return false;
+        }
+        // Advance `savedText` without overwriting `draft`, preserving any characters typed in flight.
+        setSavedText(nextText);
+        setSaveMessage(res.sentence);
+        return true;
+      } catch (error: unknown) {
+        if (loadGenRef.current !== gen) return false;
+        logLeafFailure(error);
+        setSaveError(actionErrorSentence(error, "keeper could not save this file."));
+        return false;
+      } finally {
+        savingRef.current = false;
+        setSaving(false);
+      }
+    },
+    [client, domain, shown, savable],
+  );
+
+  const runNav = useCallback(
+    (nav: PendingNav) => {
+      dirtyRef.current = false;
+      setPendingNav(null);
+      if (nav.kind === "close") {
+        onClose();
+      } else if (nav.kind === "reload") {
+        setAttempt((n) => n + 1);
+      } else if (nav.kind === "jump") {
+        if (!standalone) onClose();
+        onJump(nav.node, nav.depth);
+      } else if (nav.kind === "link") {
+        onKeeperLink?.(nav.link);
+      }
+    },
+    [onClose, onJump, onKeeperLink, standalone],
+  );
+
+  const guardNav = useCallback(
+    (nav: PendingNav) => {
+      if (dirty && !savingRef.current) {
+        setPendingNav(nav);
+        return;
+      }
+      if (!savingRef.current) runNav(nav);
+    },
+    [dirty, runNav],
+  );
+
   const onLinkClick = (event: MouseEvent<HTMLDivElement>) => {
     const anchor = anchorOf(event);
     if (anchor === null) return;
@@ -345,84 +801,345 @@ export function LeafViewer({
     event.stopPropagation();
     const action = linkAction(anchor.getAttribute("href"));
     if (action.kind === "external") setExternal(action.url);
-    if (action.kind === "keeper") onKeeperLink?.(action.link);
+    if (action.kind === "keeper" && onKeeperLink !== undefined) {
+      guardNav({ kind: "link", link: action.link });
+    }
   };
 
-  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+  const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.defaultPrevented) return;
+    if (
+      savable &&
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === "s"
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (dirty) void save(draft);
+      return;
+    }
     if (event.key !== "Escape") return;
+    if (pendingNav !== null) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!saving) setPendingNav(null);
+      return;
+    }
+    if (standalone) return;
     event.preventDefault();
     event.stopPropagation();
-    onClose();
+    guardNav({ kind: "close" });
   };
 
-  const name =
-    shown.kind === "text" || shown.kind === "asset" || shown.kind === "refused"
-      ? shown.file.name
-      : node.title;
+  const canManageFile =
+    shown.kind !== "loading" && shown.kind !== "no-file" && shown.kind !== "failed";
 
-  return (
-    <div className="journey-viewer-backdrop">
-      <div
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-label={node.title}
-        tabIndex={-1}
-        className="journey-viewer"
-        data-testid="journey-viewer"
-        onKeyDown={onKeyDown}
-      >
-        <header className="journey-viewer-head">
-          <span className="journey-viewer-brand">keeper</span>
-          <span className="journey-viewer-name">
-            <FileText className="size-4 shrink-0" aria-hidden />
-            <span className="truncate">{name}</span>
-          </span>
+  const onViewerContextMenu = (event: MouseEvent<HTMLElement>) => {
+    if (wantsNativeContextMenu(event.target)) return;
+    event.preventDefault();
+    const { x, y } = menuPoint(event);
+    const parent = path[path.length - 1] ?? null;
+    const entries: RiverMenuEntry[] = [];
+    if (savable) {
+      entries.push({
+        kind: "item",
+        id: "save",
+        label: "Save changes",
+        icon: <Save className="size-3.5" />,
+        shortcut: "Ctrl S",
+        disabled: !dirty || saving,
+        onSelect: () => void save(draft),
+      });
+    }
+    entries.push({
+      kind: "item",
+      id: "reload",
+      label: "Reload file",
+      icon: <RefreshCw className="size-3.5" />,
+      onSelect: () => guardNav({ kind: "reload" }),
+    });
+    if (parent !== null) {
+      entries.push({
+        kind: "item",
+        id: "parent",
+        label: `Open ${parent.title} in river`,
+        icon: <FolderOpen className="size-3.5" />,
+        onSelect: () => guardNav({ kind: "jump", node: parent, depth: path.length }),
+      });
+    }
+    entries.push(
+      { kind: "separator", id: "sep-manage" },
+      {
+        kind: "item",
+        id: "rename-file",
+        label: "Rename…",
+        icon: <Pencil className="size-3.5" />,
+        disabled: !canManageFile,
+        onSelect: () => setActionDialog({ kind: "rename", node, currentName: name }),
+      },
+      {
+        kind: "item",
+        id: "delete-file",
+        label: "Delete…",
+        icon: <Trash2 className="size-3.5" />,
+        disabled: !canManageFile,
+        onSelect: () => setActionDialog({ kind: "delete", node }),
+      },
+      { kind: "separator", id: "sep-copy" },
+      {
+        kind: "item",
+        id: "copy-name",
+        label: "Copy file name",
+        icon: <Copy className="size-3.5" />,
+        onSelect: () => void navigator.clipboard?.writeText(name).catch(logLeafFailure),
+      },
+      {
+        kind: "item",
+        id: "copy-link",
+        label: "Copy keeper link",
+        icon: <Copy className="size-3.5" />,
+        onSelect: () => void navigator.clipboard?.writeText(node.link).catch(logLeafFailure),
+      },
+    );
+    setMenu({ x, y, label: `${name} actions`, entries });
+  };
+
+  const modalLocked = actionDialog !== null;
+
+  const content = (
+    <>
+      <header className="journey-viewer-head" inert={modalLocked}>
+        <span className="journey-viewer-brand">keeper</span>
+        <span className="journey-viewer-name">
+          <FileText className="size-4 shrink-0" aria-hidden />
+          <span className="truncate">{name}</span>
+          {dirty && <span className="journey-viewer-dirty">Unsaved</span>}
+        </span>
+        <div className="journey-viewer-actions">
+          {savable && (
+            <button
+              type="button"
+              className="journey-viewer-button journey-viewer-save"
+              disabled={!dirty || saving}
+              onClick={() => void save(draft)}
+            >
+              {saving ? (
+                <Loader2 className="size-3.5 journey-spin" aria-hidden />
+              ) : !dirty && saveMessage !== null ? (
+                <Check className="size-3.5" aria-hidden />
+              ) : (
+                <Save className="size-3.5" aria-hidden />
+              )}
+              {saving ? "Saving…" : "Save"}
+            </button>
+          )}
           <button
             type="button"
-            className="journey-viewer-close"
-            aria-label="Close viewer"
-            onClick={onClose}
+            className="journey-viewer-button"
+            aria-label="Rename file"
+            disabled={!canManageFile}
+            onClick={() => setActionDialog({ kind: "rename", node, currentName: name })}
           >
-            <X className="size-4" aria-hidden />
+            <Pencil className="size-3.5" aria-hidden />
+            Rename
           </button>
-        </header>
-        <div className="journey-viewer-crumbs">
-          <Breadcrumb
-            path={path}
-            row={node}
-            domain={domain.domain}
-            onJump={(crumb, depth) => {
-              onClose();
-              onJump(crumb, depth);
-            }}
-          />
+          <button
+            type="button"
+            className="journey-viewer-button"
+            aria-label="Delete file"
+            disabled={!canManageFile}
+            onClick={() => setActionDialog({ kind: "delete", node })}
+          >
+            <Trash2 className="size-3.5" aria-hidden />
+            Delete
+          </button>
+          {standalone ? (
+            <button
+              type="button"
+              className="journey-viewer-button"
+              aria-label="Reload file"
+              onClick={() => guardNav({ kind: "reload" })}
+            >
+              <RefreshCw className="size-3.5" aria-hidden />
+              Reload
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="journey-viewer-close"
+              aria-label="Close viewer"
+              onClick={() => guardNav({ kind: "close" })}
+            >
+              <X className="size-4" aria-hidden />
+            </button>
+          )}
         </div>
-        {external !== null && (
-          <ExternalLink
-            url={external}
-            onOpen={() => {
-              const url = external;
-              setExternal(null);
-              openExternal(url).catch(logFailure("journey.viewer.link"));
-            }}
-            onCancel={() => setExternal(null)}
-          />
-        )}
+      </header>
+      <div className="journey-viewer-crumbs" inert={modalLocked}>
+        <Breadcrumb
+          path={path}
+          row={displayNameOverride === null ? node : { ...node, title: displayNameOverride }}
+          domain={domain.domain}
+          onJump={(crumb, depth) => guardNav({ kind: "jump", node: crumb, depth })}
+        />
+      </div>
+      {(saveMessage !== null || saveError !== null) && (
         <div
-          className="journey-viewer-body"
-          data-testid="journey-viewer-body"
-          onClickCapture={onLinkClick}
-          onAuxClickCapture={onLinkClick}
+          className={saveError !== null ? "journey-viewer-banner-error" : "journey-viewer-banner"}
+          role={saveError !== null ? "alert" : "status"}
+          inert={modalLocked}
         >
-          <Body shown={shown} onRetry={() => setAttempt((n) => n + 1)} />
+          <span>{saveError ?? saveMessage}</span>
         </div>
-        <footer className="journey-viewer-foot">
-          <button type="button" className="journey-viewer-button" onClick={onClose}>
+      )}
+      {pendingNav !== null && (
+        <div
+          ref={discardBarRef}
+          className="journey-viewer-link"
+          role="alertdialog"
+          aria-label="Unsaved changes"
+          inert={modalLocked}
+        >
+          <p>You have unsaved changes in “{name}”.</p>
+          <button
+            type="button"
+            className="journey-viewer-button"
+            disabled={saving}
+            onClick={async () => {
+              const target = pendingNav;
+              const ok = await save(draft);
+              if (ok) runNav(target);
+            }}
+          >
+            {pendingNav.kind === "reload" ? "Save & reload" : "Save & continue"}
+          </button>
+          <button
+            type="button"
+            className="journey-viewer-button"
+            disabled={saving}
+            onClick={() => runNav(pendingNav)}
+          >
+            Discard
+          </button>
+          <button
+            type="button"
+            className="journey-viewer-button"
+            disabled={saving}
+            onClick={() => setPendingNav(null)}
+          >
+            Keep editing
+          </button>
+        </div>
+      )}
+      {external !== null && (
+        <ExternalLink
+          url={external}
+          onOpen={() => {
+            const url = external;
+            setExternal(null);
+            openExternal(url).catch(logFailure("journey.viewer.link"));
+          }}
+          onCancel={() => setExternal(null)}
+        />
+      )}
+      <div
+        className="journey-viewer-body"
+        data-testid="journey-viewer-body"
+        inert={modalLocked}
+        onClickCapture={onLinkClick}
+        onAuxClickCapture={onLinkClick}
+      >
+        <Body
+          shown={shown}
+          title={name}
+          draft={draft}
+          onChange={(next) => {
+            setDraft(next);
+            setSaveMessage(null);
+            setSaveError(null);
+          }}
+          onSave={async (next) => {
+            await save(next);
+          }}
+          onRetry={() => setAttempt((n) => n + 1)}
+        />
+      </div>
+      {!standalone && (
+        <footer className="journey-viewer-foot" inert={modalLocked}>
+          <button
+            type="button"
+            className="journey-viewer-button"
+            onClick={() => guardNav({ kind: "close" })}
+          >
             <ArrowLeft className="size-3.5" aria-hidden />
             Back to river
           </button>
         </footer>
+      )}
+      <RiverContextMenu menu={menu} onClose={() => setMenu(null)} />
+      <JourneyActionDialog
+        request={actionDialog}
+        client={client}
+        domain={domain}
+        filesShell={LEAF_FILES_SHELL}
+        onClose={() => setActionDialog(null)}
+        onComplete={(outcome) => {
+          onMutated?.(outcome);
+          if (outcome.kind === "renamed") {
+            const prevExt = extensionOf(name);
+            const nextExt = extensionOf(outcome.name);
+            if (!outcome.proposed) {
+              setDisplayNameOverride(outcome.name);
+              setSaveMessage(`Renamed to “${outcome.name}”.`);
+              if (prevExt !== nextExt && !dirty) {
+                setAttempt((n) => n + 1);
+              }
+            } else {
+              setSaveMessage(`Rename to “${outcome.name}” saved as a proposal.`);
+            }
+          } else if (outcome.kind === "deleted") {
+            if (outcome.proposed) {
+              setSaveMessage("Delete saved as a proposal awaiting review.");
+            } else {
+              dirtyRef.current = false;
+              onClose();
+            }
+          }
+        }}
+      />
+    </>
+  );
+
+  if (standalone) {
+    return (
+      <section
+        aria-label={name}
+        className="journey-viewer journey-viewer-standalone"
+        data-testid="journey-viewer"
+        data-standalone="true"
+        onKeyDown={onKeyDown}
+        onContextMenu={onViewerContextMenu}
+      >
+        {content}
+      </section>
+    );
+  }
+  return (
+    <div className="journey-viewer-backdrop">
+      <div
+        ref={containerRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={name}
+        tabIndex={-1}
+        className="journey-viewer"
+        data-testid="journey-viewer"
+        onKeyDown={onKeyDown}
+        onContextMenu={onViewerContextMenu}
+      >
+        {content}
       </div>
     </div>
   );

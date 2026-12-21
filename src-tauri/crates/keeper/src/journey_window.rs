@@ -14,9 +14,11 @@
 //!   same target, so they share a window. A second call shows, unminimises and
 //!   focuses it and answers `focused`; the first builds it and answers
 //!   `opened`.
-//! - **What it loads.** `journey.html?link=<encoded view link>`, the canonical
-//!   view link of that node: the entry resolves it through `link.resolve`
-//!   again and mounts the same lazy river chunk at its focus.
+//! - **What it loads.** `journey.html?link=<encoded view link>` for a river
+//!   map window (`mode=river`, default), or
+//!   `journey.html?link=<encoded view link>&mode=file` for a standalone file
+//!   viewer window (`mode=file`, 0.14.2). File windows hash `file:<node link>`
+//!   so a file's standalone window never collides with a river map window.
 //! - **What it may reach.** Exactly what keeper's app window reaches through
 //!   `core_*` (`core_ipc::is_core_window` admits [`is_journey_label`]) and the
 //!   registry read; its capability file (`capabilities/journey.json`) grants
@@ -64,6 +66,35 @@ pub(crate) const TITLE_MAX: usize = 120;
 const WINDOW_SIZE: (f64, f64) = (1180.0, 780.0);
 #[cfg(desktop)]
 const WINDOW_MIN_SIZE: (f64, f64) = (720.0, 480.0);
+
+/// A standalone file viewer window's size, and the least it may be resized to
+/// (0.14.2 E04-REQ-01).
+#[cfg(desktop)]
+const FILE_WINDOW_SIZE: (f64, f64) = (960.0, 780.0);
+#[cfg(desktop)]
+const FILE_WINDOW_MIN_SIZE: (f64, f64) = (540.0, 420.0);
+
+/// Which kind of standalone journey window to open: the river map rooted at a
+/// collection, or a standalone file viewer for a leaf node (0.14.2 E04-REQ-01).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowMode {
+    River,
+    File,
+}
+
+impl WindowMode {
+    pub(crate) fn parse(raw: Option<&str>) -> Result<Self, CoreError> {
+        match raw.map(str::trim) {
+            None | Some("") | Some("river") => Ok(Self::River),
+            Some("file") => Ok(Self::File),
+            Some(_) => Err(CoreError::from(&OpError::new(
+                ErrorCode::InvalidArgument,
+                "invalid_window_mode",
+                "window mode must be river or file",
+            ))),
+        }
+    }
+}
 
 /// The hex digits of the label's hash: 8 bytes.
 const LABEL_HEX: usize = 16;
@@ -150,15 +181,31 @@ pub(crate) fn journey_focus(target: &LinkTargetVm) -> Result<(String, String), C
 }
 
 /// Where a journey window goes: its label and the document URL carrying the
-/// canonical view link of `(domain, node)`.
-pub(crate) fn placement(domain: &str, node: &str) -> (String, String) {
+/// canonical view link of `(domain, node)` for `mode`.
+///
+/// File windows hash `"file:{node_link}"` so a file's standalone viewer window
+/// gets its own `journey-<16 hex>` label (admitted by `is_journey_label` and
+/// `capabilities/journey.json`) distinct from any river window.
+pub(crate) fn placement_for(domain: &str, node: &str, mode: WindowMode) -> (String, String) {
     let node_link = keeper_link_api::node_link(domain, node);
     let view_link = keeper_link_api::view_link(JOURNEY_VIEW, Some(&node_link));
-    let url = format!(
-        "{JOURNEY_DOCUMENT}?link={}",
-        keeper_link_api::encode(&view_link)
-    );
-    (journey_label(&node_link), url)
+    let encoded = keeper_link_api::encode(&view_link);
+    match mode {
+        WindowMode::River => (
+            journey_label(&node_link),
+            format!("{JOURNEY_DOCUMENT}?link={encoded}"),
+        ),
+        WindowMode::File => (
+            journey_label(&format!("file:{node_link}")),
+            format!("{JOURNEY_DOCUMENT}?link={encoded}&mode=file"),
+        ),
+    }
+}
+
+/// Where a river journey window goes: its label and document URL.
+#[cfg(test)]
+pub(crate) fn placement(domain: &str, node: &str) -> (String, String) {
+    placement_for(domain, node, WindowMode::River)
 }
 
 /// Where keeper serves its own pages to a window it builds: `tauri://localhost`
@@ -259,7 +306,7 @@ pub(crate) fn get_or_build<W: Windows>(
 
 /// The app's own windows.
 #[cfg(desktop)]
-struct AppWindows<'a>(&'a tauri::AppHandle);
+struct AppWindows<'a>(&'a tauri::AppHandle, WindowMode);
 
 #[cfg(desktop)]
 impl Windows for AppWindows<'_> {
@@ -292,6 +339,10 @@ impl Windows for AppWindows<'_> {
         } else {
             None
         };
+        let (size, min_size) = match self.1 {
+            WindowMode::River => (WINDOW_SIZE, WINDOW_MIN_SIZE),
+            WindowMode::File => (FILE_WINDOW_SIZE, FILE_WINDOW_MIN_SIZE),
+        };
         tauri::WebviewWindowBuilder::new(self.0, label, tauri::WebviewUrl::App(url.into()))
             .on_navigation(move |to| {
                 let allowed = navigation_allowed(to, APP_ORIGIN, dev.as_ref());
@@ -304,8 +355,8 @@ impl Windows for AppWindows<'_> {
             // `http://tauri.localhost` on Windows and Android, as `APP_ORIGIN` and
             // the navigation guard expect.
             .use_https_scheme(false)
-            .inner_size(WINDOW_SIZE.0, WINDOW_SIZE.1)
-            .min_inner_size(WINDOW_MIN_SIZE.0, WINDOW_MIN_SIZE.1)
+            .inner_size(size.0, size.1)
+            .min_inner_size(min_size.0, min_size.1)
             .build()
             .map_err(|error| error.to_string())
     }
@@ -327,19 +378,21 @@ async fn focus_of(link: &str) -> Result<(String, String), CoreError> {
 
 /// Open the node `link` focuses (`keeper://view/journey?focus=<node link>`)
 /// in its own window, titled from `title`, or show the window already open
-/// for it: answers `opened` or `focused`.
+/// for it: answers `opened` or `focused`. When `mode` is `"file"`, opens a
+/// standalone file viewer window (`journey.html?link=…&mode=file`).
 #[tauri::command]
 pub async fn journey_open_window(
     app: tauri::AppHandle,
     webview: tauri::Webview,
     link: String,
     title: String,
+    mode: Option<String>,
 ) -> Result<&'static str, CoreError> {
     crate::core_ipc::admit(webview.label())?;
     // A phone opens no window: said before any link is resolved.
     #[cfg(not(desktop))]
     {
-        let _ = (&app, &link, &title);
+        let _ = (&app, &link, &title, &mode);
         return Err(CoreError {
             code: "UNSUPPORTED".to_owned(),
             reason: "desktop_only".to_owned(),
@@ -347,6 +400,8 @@ pub async fn journey_open_window(
             retryable: false,
         });
     }
+    #[cfg(desktop)]
+    let mode = WindowMode::parse(mode.as_deref())?;
     #[cfg(desktop)]
     let (domain, node) = match focus_of(&link).await {
         Ok(focus) => focus,
@@ -357,8 +412,8 @@ pub async fn journey_open_window(
     };
     #[cfg(desktop)]
     {
-        let (label, url) = placement(&domain, &node);
-        let opened = get_or_build(&AppWindows(&app), &label, &url, &window_title(&title))?;
+        let (label, url) = placement_for(&domain, &node, mode);
+        let opened = get_or_build(&AppWindows(&app, mode), &label, &url, &window_title(&title))?;
         tracing::debug!(outcome = opened.as_str(), "journey: window");
         Ok(opened.as_str())
     }

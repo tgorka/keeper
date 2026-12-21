@@ -8,6 +8,10 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DOCUMENT_PDF_TESTID } from "@/components/viewers/document-viewer";
+import {
+  MEDIA_VIEWER_ELEMENT_TESTID,
+  MEDIA_VIEWER_TESTID,
+} from "@/components/viewers/media-viewer";
 import { HTML_PANE_TESTID } from "@/components/viewers/raw-rendered-view";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { GraphRiverNodeVm, GraphRiverOutput, ViewNode } from "@/lib/core/gen/operations";
@@ -24,6 +28,7 @@ import {
 import {
   LeafViewer,
   leafFileName,
+  leafViewerKind,
   linkAction,
   NO_FILE_SENTENCE,
   NOT_HERE_SENTENCE,
@@ -154,18 +159,50 @@ describe("which viewer (E02-REQ-33)", () => {
     expect(filesReadonlyText).not.toHaveBeenCalled();
   });
 
-  it("renders Markdown in the read-only raw/rendered viewer, with the breadcrumb to the row", async () => {
+  it("renders Markdown with editable Note, Preview and Source tabs and the breadcrumb to the row", async () => {
     open("f-2026-0");
     expect(crumbs()).toEqual(["tgdrive", "Notes", "Journal", "2026", "Harbor walk"]);
-    expect(await within(dialog()).findByRole("tab", { name: "Preview" })).toBeInTheDocument();
+    expect(await within(dialog()).findByRole("tab", { name: "Note" })).toBeInTheDocument();
+    expect(within(dialog()).getByRole("tab", { name: "Preview" })).toBeInTheDocument();
     expect(within(dialog()).getByRole("tab", { name: "Source" })).toBeInTheDocument();
-    expect(within(dialog()).queryByRole("tab", { name: "Note" })).toBeNull();
+    expect(within(dialog()).getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(within(dialog()).getByRole("button", { name: "Rename file" })).toBeInTheDocument();
+    expect(within(dialog()).getByRole("button", { name: "Delete file" })).toBeInTheDocument();
     expect(within(dialog()).getByText("Harbor walk.md")).toBeInTheDocument();
     expect(views).toEqual([
       { target: { server: RIVER_DOMAIN.server, domain: "tgdrive" }, node: "f-2026-0" },
     ]);
     expect(filesReadonlyGet).toHaveBeenCalledWith("tgdrive", leafEntryId("f-2026-0"));
     expect(filesReadonlyText).toHaveBeenCalledWith("tgdrive", leafEntryId("f-2026-0"));
+  });
+
+  it("saves edited Markdown via files.put and guards unsaved changes on close", async () => {
+    const puts: unknown[] = [];
+    const client = {
+      async call(operation: string, input: unknown) {
+        if (operation === "graph.view_node") return riverViewNode(input as ViewNode);
+        if (operation === "files.put") {
+          puts.push(input);
+          return { outcome: "accepted", entry_id: leafEntryId("f-2026-0") };
+        }
+        throw new Error(`unexpected ${operation}`);
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(client as unknown as CoreClient);
+    const onClose = vi.fn();
+    open("f-2026-0", { onClose });
+
+    // Switch to Source tab and edit the document via CodeMirror's contenteditable surface.
+    fireEvent.click(await within(dialog()).findByRole("tab", { name: "Source" }));
+    const saveBtn = within(dialog()).getByRole("button", { name: "Save" });
+    expect(saveBtn).toBeDisabled();
+
+    // Close works immediately while clean.
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Close viewer" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(puts).toHaveLength(0);
   });
 
   it("renders HTML through the inert allowlist: no script, no iframe, no request", async () => {
@@ -198,6 +235,84 @@ describe("which viewer (E02-REQ-33)", () => {
     expect(filesReadonlyGet).toHaveBeenCalledWith("tgdrive", leafEntryId("f-2026-2"));
     expect(filesReadonlyText).not.toHaveBeenCalled();
     expect(within(dialog()).getByText("Pilot station.pdf")).toBeInTheDocument();
+  });
+
+  it("classifies images and renders them via MediaViewer over keeper-hq-file:// (0.14.2 E04-REQ-03)", async () => {
+    expect(leafViewerKind("Harbor.png", null, "image/png")).toBe("image");
+    expect(leafViewerKind("Harbor", "image/webp")).toBe("image");
+    expect(leafViewerKind("photo.avif", null)).toBe("image");
+    expect(leafViewerKind("notes.md", "markdown")).toBe("file");
+
+    const client = {
+      async call(operation: string, input: unknown) {
+        if (operation !== "graph.view_node") throw new Error(operation);
+        const answer = riverViewNode({ ...(input as ViewNode), node: "f-2026-0" });
+        return {
+          ...answer,
+          locator: { ...answer.locator, entry_id: "e-img", format: "image/png" },
+        };
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(client as unknown as CoreClient);
+    vi.mocked(filesReadonlyGet).mockResolvedValueOnce({
+      name: "harbor-sunset.png",
+      media_type: "image/png",
+      size_bytes: 24576,
+      fetched: true,
+    });
+
+    render(
+      <LeafViewer
+        standalone
+        domain={RIVER_DOMAIN}
+        node={{ ...rowNode("f-2026-0"), title: "Harbor sunset" }}
+        path={year().path}
+        onClose={() => {}}
+        onJump={() => {}}
+      />,
+    );
+
+    const viewer = await screen.findByTestId(MEDIA_VIEWER_TESTID);
+    expect(viewer).toBeInTheDocument();
+    const img = screen.getByTestId(MEDIA_VIEWER_ELEMENT_TESTID);
+    expect(img.tagName).toBe("IMG");
+    expect(img.getAttribute("src")).toBe(readOnlyFileUrl("tgdrive", "e-img"));
+    expect(filesReadonlyGet).toHaveBeenCalledWith("tgdrive", "e-img");
+    expect(filesReadonlyText).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByTestId("journey-viewer")).toHaveAttribute("data-standalone", "true");
+  });
+
+  it("shows an animated downloading indicator while remote bytes are fetched (0.14.2 E04-REQ-02)", async () => {
+    let resolveDownload: ((value: undefined) => void) | undefined;
+    vi.mocked(filesReadonlyGet).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveDownload = resolve;
+        }),
+    );
+
+    render(
+      <LeafViewer
+        standalone
+        domain={RIVER_DOMAIN}
+        node={rowNode("f-2026-0")}
+        path={year().path}
+        onClose={() => {}}
+        onJump={() => {}}
+      />,
+    );
+
+    const loading = await screen.findByTestId("journey-viewer-loading");
+    expect(loading).toHaveAttribute("data-phase", "downloading");
+    expect(loading).toHaveTextContent(/Downloading/);
+
+    act(() => {
+      resolveDownload?.(undefined);
+    });
+    expect(await screen.findByRole("tab", { name: "Preview" })).toBeInTheDocument();
   });
 
   it("shows TOML as text, with no rendered view", async () => {

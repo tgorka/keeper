@@ -10,7 +10,11 @@ const patterns = [
   // contains "phs_" (ONNX Runtime's `subgraphs_kernel_create_info_maps`) is not one.
   {
     name: "PostHog secure flag key",
-    value: /phs_(?=[A-Za-z0-9_-]{20})(?=[A-Za-z0-9_-]*[A-Z0-9])[A-Za-z0-9_-]+/,
+    // Rust v0 can join a module ending in "graph" to a disambiguator (s_)
+    // and a nested type backreference (NtB). Mach-O also stores this suffix
+    // without the crate name. Still check every other phs_ in the chunk.
+    value:
+      /phs_(?!(?<=graphs_)[0-9A-Za-z]+__NtB[0-9A-Za-z]+_\d+[A-Z])(?=[A-Za-z0-9_-]{20})(?=[A-Za-z0-9_-]*[A-Z0-9])[A-Za-z0-9_-]+/,
   },
   // Encoded JSON capsules distinguish service tokens from ordinary ops_ identifiers.
   { name: "1Password service credential", value: /ops_eyJ[A-Za-z0-9+/_-]{250,}={0,3}/ },

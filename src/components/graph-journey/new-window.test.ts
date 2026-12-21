@@ -7,7 +7,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { journeyOpenWindow } from "@/lib/ipc/client";
 import { viewLink } from "@/lib/links/keeper-link";
-import { canOpenWindow, extensionApi, journeyViewLink, openNodeWindow } from "./new-window";
+import {
+  canOpenWindow,
+  extensionApi,
+  journeyViewLink,
+  openFileWindow,
+  openNodeWindow,
+} from "./new-window";
 
 const logged = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/failure", () => ({ logFailure: () => logged }));
@@ -52,6 +58,17 @@ describe("native (E02-REQ-32)", () => {
     expect(invoke).toHaveBeenCalledWith("journey_open_window", {
       link: VIEW_LINK,
       title: "Journal",
+    });
+  });
+
+  it("asks the shell to open a standalone file window with mode=file (0.14.2 E04-REQ-01)", async () => {
+    vi.mocked(invoke).mockResolvedValue("opened");
+    await openFileWindow(JOURNAL, journeyOpenWindow);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenCalledWith("journey_open_window", {
+      link: VIEW_LINK,
+      title: "Journal",
+      mode: "file",
     });
   });
 

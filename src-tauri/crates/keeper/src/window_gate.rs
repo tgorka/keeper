@@ -12,7 +12,8 @@
 //!   added later is refused there until it is listed:
 //!   - a journey window (`journey_window::is_journey_label`):
 //!     [`JOURNEY_COMMANDS`], the Core API, its own window opener, the leaf
-//!     viewer's two reads of the files cache and the error report;
+//!     viewer's three reads of the files cache (`files_readonly_get`,
+//!     `files_readonly_text`, `files_readonly_bytes`) and the error report;
 //!   - the print window (`print-*`): [`PRINT_COMMANDS`];
 //!   - the voice pill (`voice`): [`VOICE_COMMANDS`], none;
 //!   - a quick-capture window (`keeper_core::capture::is_capture_label`):
@@ -49,6 +50,7 @@ pub(crate) const JOURNEY_COMMANDS: &[&str] = &[
     "journey_open_window",
     "files_readonly_get",
     "files_readonly_text",
+    "files_readonly_bytes",
     "frontend_error_report",
 ];
 

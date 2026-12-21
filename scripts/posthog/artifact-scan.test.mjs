@@ -71,3 +71,26 @@ test("identifiers that merely contain phs_ remain buildable but a secure flag ke
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("a Rust graph symbol does not hide a secure flag key in the same binary", () => {
+  const root = mkdtempSync(join(tmpdir(), "keeper-scan-"));
+  try {
+    const artifact = join(root, "client.bin");
+    const symbol = "5graphs_1__NtB7_8NodeMarkNtNtCsExample_10serde_core2de11Deserialize";
+    const credential = `phs_${"aB3".repeat(15)}`;
+    // Mach-O also stores a suffix of the symbol in the export trie.
+    writeFileSync(
+      artifact,
+      `\u0002${symbol.slice(1)}\0${"x".repeat(65536 - symbol.length - 8)}${symbol}`,
+    );
+    assert.equal(scan([artifact]).status, 0);
+    for (const prefix of ["", "gra", "5gra", symbol]) {
+      writeFileSync(artifact, `${symbol}\0${prefix}${credential}`);
+      const result = scan([artifact]);
+      assert.equal(result.status, 1);
+      assert.ok(!`${result.stdout}${result.stderr}`.includes(credential));
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -14,29 +14,71 @@ import {
   FolderOpen,
   MapPin,
 } from "lucide-react";
-import type { CSSProperties } from "react";
-import type { GraphRiverStoneVm, GraphStoneMode } from "@/lib/core/gen/operations";
+import type { CSSProperties, MouseEvent } from "react";
+import type {
+  GraphRiverNodeVm,
+  GraphRiverStoneVm,
+  GraphStoneMode,
+} from "@/lib/core/gen/operations";
 import { cn } from "@/lib/utils";
 import { artSources } from "./art";
-import { countsLine, itemCount, itemsLine, shortDate } from "./layout";
+import { countsLine, itemCount, itemsLine, type Rect, shortDate } from "./layout";
 
 export type StonePlace = "river" | "parent" | "right" | "source" | "chart";
 
+/** The river motif marks the current location on compact and expanded stones. */
+export function LocationFlag({ expanded = false }: { expanded?: boolean }) {
+  return (
+    <svg
+      className={cn("journey-flag", expanded && "journey-expanded-flag")}
+      viewBox="0 0 46 64"
+      aria-hidden="true"
+    >
+      <path className="journey-flag-pole" d="M4 4V63" />
+      <circle cx="4" cy="4" r="3" fill="var(--river-lantern)" />
+      <path
+        className="journey-flag-cloth"
+        stroke="var(--journey-ink)"
+        d="M5 8Q14 4 24 8T45 8L36 21l8 14q-9 4-20 0T5 35Z"
+      />
+      <path
+        fill="none"
+        stroke="var(--journey-ink)"
+        strokeWidth="1.8"
+        strokeLinecap="round"
+        d="M11 15q5-3 10 0t10 0M11 21q5-3 10 0t10 0M11 27q5-3 10 0t10 0"
+      />
+    </svg>
+  );
+}
+
 interface StoneBodyProps {
+  compact: boolean;
   stone: GraphRiverStoneVm;
   mode: GraphStoneMode;
   selectedRow: string | null;
   onSelectRow(id: string, stone: string): void;
+  onOpenRow?(node: GraphRiverNodeVm): void;
+  onRowContextMenu?(event: MouseEvent<HTMLElement>, node: GraphRiverNodeVm, stoneId: string): void;
   /** "All N entries →": the collection's full list in the search panel (E02-REQ-29). */
   onAllEntries?(stone: GraphRiverStoneVm): void;
 }
 
 /** The body by display mode (E02-REQ-13). Rows only from `stone.rows` (E02-REQ-12). */
-function StoneBody({ stone, mode, selectedRow, onSelectRow, onAllEntries }: StoneBodyProps) {
+function StoneBody({
+  compact,
+  stone,
+  mode,
+  selectedRow,
+  onSelectRow,
+  onOpenRow,
+  onRowContextMenu,
+  onAllEntries,
+}: StoneBodyProps) {
   if (mode === "records" && stone.rows.length > 0) {
-    // A source stone's label holds one row (its height is bounded, river.css): the rows past it
-    // would be clipped out of view yet still take focus, so only the first is drawn.
-    const rows = stone.role === "source" ? stone.rows.slice(0, 1) : stone.rows;
+    // Bank and source labels have room for one row. Clipping extra buttons would leave
+    // them in the tab order. Opening the bank stone shows all its files.
+    const rows = compact ? stone.rows.slice(0, 1) : stone.rows;
     return (
       <>
         <ul className="journey-rows" aria-label={`${stone.node.title} entries`}>
@@ -55,7 +97,19 @@ function StoneBody({ stone, mode, selectedRow, onSelectRow, onAllEntries }: Ston
                   data-row={row.node.id}
                   data-row-of={stone.node.id}
                   aria-current={selected ? "true" : undefined}
-                  onClick={() => onSelectRow(row.node.id, stone.node.id)}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onSelectRow(row.node.id, stone.node.id);
+                  }}
+                  onDoubleClick={(event) => {
+                    event.stopPropagation();
+                    onOpenRow?.(row.node);
+                  }}
+                  onContextMenu={(event) => {
+                    if (onRowContextMenu === undefined) return;
+                    event.stopPropagation();
+                    onRowContextMenu(event, row.node, stone.node.id);
+                  }}
                 >
                   <FileText className="journey-row-icon" aria-hidden />
                   <span className="journey-row-title">{row.node.title}</span>
@@ -71,7 +125,7 @@ function StoneBody({ stone, mode, selectedRow, onSelectRow, onAllEntries }: Ston
             );
           })}
         </ul>
-        {stone.role !== "source" &&
+        {!compact &&
           stone.entries > stone.rows.length &&
           (onAllEntries === undefined ? (
             <p className="journey-all">All {stone.entries} entries →</p>
@@ -79,7 +133,10 @@ function StoneBody({ stone, mode, selectedRow, onSelectRow, onAllEntries }: Ston
             <button
               type="button"
               className="journey-all journey-all-button"
-              onClick={() => onAllEntries(stone)}
+              onClick={(event) => {
+                event.stopPropagation();
+                onAllEntries(stone);
+              }}
             >
               All {stone.entries} entries →
             </button>
@@ -97,6 +154,7 @@ function StoneBody({ stone, mode, selectedRow, onSelectRow, onAllEntries }: Ston
       </p>
     );
   }
+  if (stone.collections < 0) return null;
   return <p className="journey-counts">{countsLine(stone)}</p>;
 }
 
@@ -107,6 +165,7 @@ export interface StoneProps {
   x: number;
   y: number;
   scale: number;
+  bounds?: Rect;
   cutout: string | null;
   floor: string | null;
   scrim: "scrim" | "scrim-strong";
@@ -115,10 +174,32 @@ export interface StoneProps {
   selectedRow: string | null;
   onActivate(stone: GraphRiverStoneVm, place: StonePlace): void;
   onSelectRow(id: string, stone: string): void;
+  onOpenRow?(node: GraphRiverNodeVm): void;
+  onStoneContextMenu?(
+    event: MouseEvent<HTMLElement>,
+    stone: GraphRiverStoneVm,
+    place: StonePlace,
+  ): void;
+  onRowContextMenu?(event: MouseEvent<HTMLElement>, node: GraphRiverNodeVm, stoneId: string): void;
   onPreview?(stone: GraphRiverStoneVm): void;
   onAllEntries?(stone: GraphRiverStoneVm): void;
   /** Chart: whether its children are drawn as a bank, and how to change that. */
   unfold?: { unfolded: boolean; onToggle(): void };
+}
+
+/**
+ * Whether a pointer click inside `.journey-stone` landed on a nested interactive control (a leaf
+ * row, the unfold toggle, an "All entries" button, or an explicit no-activate region) rather than
+ * on the stone itself (0.14.2 E04-REQ-04).
+ */
+function isNestedStoneControl(target: EventTarget | null, stoneEl: HTMLElement): boolean {
+  if (!(target instanceof Element)) return false;
+  const interactive = target.closest(
+    'button, a, input, select, textarea, [role="link"], [role="button"], [data-stone-no-activate]',
+  );
+  if (interactive === null || interactive === stoneEl) return false;
+  if (interactive.classList.contains("journey-stone-button")) return false;
+  return stoneEl.contains(interactive);
 }
 
 /** A cut-out or a floor strip: decorative, AVIF then WebP (RJ/AD-12: `alt=""`). */
@@ -146,25 +227,33 @@ export function Stone(props: StoneProps) {
   const current = stone.role === "current";
   const parent = place === "parent";
   const eyebrow = current ? (root ? "Drive root" : "Current") : parent ? "Parent" : null;
-  const style = { "--x": x, "--y": y, "--w": scale } as CSSProperties;
+  const style = { "--x": x, "--y": y, "--w": scale, ...props.bounds } as CSSProperties;
   const sizes = `${Math.ceil(scale)}vw`;
   const count = itemCount(stone);
+  const onStoneClick = (event: MouseEvent<HTMLLIElement>) => {
+    if (event.defaultPrevented || isNestedStoneControl(event.target, event.currentTarget)) return;
+    props.onActivate(stone, place);
+  };
   return (
+    // biome-ignore lint/a11y/useKeyWithClickEvents: keyboard focus and Enter activation live on the inner `<button className="journey-stone-button">` for screen-reader & roving-focus compliance; this handler widens pointer clicks to the entire stone boulder and scrim (E04-REQ-04).
     <li
       className="journey-stone"
       data-stone={stone.node.id}
       data-place={place}
       data-mode={mode}
+      data-placed={props.bounds ? "" : undefined}
       style={style}
+      onClick={onStoneClick}
+      onContextMenu={(event) => {
+        if (props.onStoneContextMenu === undefined) return;
+        event.stopPropagation();
+        props.onStoneContextMenu(event, stone, place);
+      }}
+      onMouseEnter={() => props.onPreview?.(stone)}
     >
       {cutout !== null && <Art name={cutout} className="journey-cutout" sizes={sizes} />}
       {floor !== null && <Art name={floor} className="journey-floor" sizes={sizes} />}
-      {current && place !== "chart" && (
-        <svg className="journey-flag" viewBox="0 0 24 32" aria-hidden="true">
-          <path className="journey-flag-pole" d="M4 2 V31" />
-          <path className="journey-flag-cloth" d="M5 3 H21 L17 8.5 L21 14 H5 Z" />
-        </svg>
-      )}
+      {current && place !== "chart" && <LocationFlag />}
       <div className={cn("journey-label", current && "journey-label-current")} data-scrim={scrim}>
         {eyebrow !== null && (
           <p className="journey-eyebrow">
@@ -182,9 +271,11 @@ export function Stone(props: StoneProps) {
             className="journey-stone-button"
             data-stone-button={stone.node.id}
             aria-current={current ? "location" : undefined}
-            onClick={() => props.onActivate(stone, place)}
+            onClick={(event) => {
+              event.stopPropagation();
+              props.onActivate(stone, place);
+            }}
             onFocus={() => props.onPreview?.(stone)}
-            onMouseEnter={() => props.onPreview?.(stone)}
           >
             <KindIcon root={current && root} />
             <span
@@ -207,7 +298,10 @@ export function Stone(props: StoneProps) {
               className="journey-unfold"
               aria-pressed={unfold.unfolded}
               aria-label={`${unfold.unfolded ? "Fold" : "Unfold"} ${stone.node.title}`}
-              onClick={unfold.onToggle}
+              onClick={(event) => {
+                event.stopPropagation();
+                unfold.onToggle();
+              }}
             >
               {unfold.unfolded ? (
                 <ChevronsLeft className="size-3.5" aria-hidden />
@@ -221,6 +315,7 @@ export function Stone(props: StoneProps) {
           <p className="journey-counts">{itemsLine(stone)}</p>
         ) : (
           <StoneBody
+            compact={place === "right" || stone.role === "source"}
             stone={stone}
             // Journey's current stone says what it holds unless it lists records (riverlight 01,
             // 03); Chart's centre draws its mode as answered, like every Chart stone. A source
@@ -234,6 +329,8 @@ export function Stone(props: StoneProps) {
             }
             selectedRow={props.selectedRow}
             onSelectRow={props.onSelectRow}
+            onOpenRow={props.onOpenRow}
+            onRowContextMenu={props.onRowContextMenu}
             onAllEntries={stone.role === "source" ? undefined : props.onAllEntries}
           />
         )}

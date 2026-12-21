@@ -5,7 +5,7 @@ import { NotesPane } from "@/components/notes/notes-pane";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Target } from "@/lib/context-view/paired-view";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
-import type { GraphRiverInput } from "@/lib/core/gen/operations";
+import type { GraphFindInput, GraphRiverInput } from "@/lib/core/gen/operations";
 import type { NoteRowVm } from "@/lib/ipc/client";
 import {
   documentKey,
@@ -13,7 +13,7 @@ import {
   openNoteDocument,
   resetNotesEditorStoreForTest,
 } from "@/lib/stores/notes-editor";
-import { RIVER_DOMAIN, RIVER_IDS, riverFrame } from "../../../dev/river-fixture";
+import { findNodes, RIVER_DOMAIN, RIVER_IDS, riverFrame } from "../../../dev/river-fixture";
 import type { ViewPairing, ViewPort } from "./share-selection";
 
 const refs = [1, 2, 3, 4].map((i) => ({
@@ -87,6 +87,7 @@ it("binds Journey only to visible entries in the addressed drive", async () => {
   resetCoreClientForTest({
     async call(operation: string, input: unknown) {
       if (operation === "app.domains") return { domains: [RIVER_DOMAIN] };
+      if (operation === "graph.find") return findNodes(input as GraphFindInput);
       if (operation === "graph.river") return riverFrame(input as GraphRiverInput);
       throw new Error(operation);
     },

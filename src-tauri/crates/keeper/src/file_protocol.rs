@@ -57,8 +57,9 @@ pub fn handle<R: Runtime>(
                     tracing::info!(profile = %profile_id, "keeper-file: no such drive here");
                     return note_protocol::not_found();
                 };
-                match crate::files_drives::open(&held.domain) {
-                    Ok(files) => serve_drive_file(&files, &held, &rel, range),
+                // Daemon mode: keeperd's replica, asked over the pair.
+                match crate::files_drives::replica(&held) {
+                    Ok(files) => serve_drive_file(&*files, &held, &rel, range),
                     Err(error) => {
                         tracing::info!(profile = %profile_id, %error, "keeper-file: drive not opened");
                         note_protocol::not_found()
@@ -80,8 +81,8 @@ pub fn handle<R: Runtime>(
 /// drive's folder through `keeper-paths`, fetched first when it is not here
 /// (once: every later range request reads the fetched file), then served
 /// with ranges. Every refusal is the one 404.
-pub(crate) fn serve_drive_file(
-    files: &keeper_files::Files,
+pub(crate) fn serve_drive_file<R: crate::files_drives::DriveReplica + ?Sized>(
+    files: &R,
     held: &crate::files_drives::HeldDrive,
     rel: &str,
     range: Option<String>,
@@ -97,7 +98,7 @@ pub(crate) fn serve_drive_file(
         }
     };
     if !joined.is_file() {
-        if let Err(error) = files.fetch_for_job(&held.drive, &[rel.to_owned()]) {
+        if let Err(error) = files.fetch(&held.drive, &[rel.to_owned()]) {
             tracing::info!(drive = %held.drive, %error, "keeper-file: not fetched, nothing served");
             return note_protocol::not_found();
         }

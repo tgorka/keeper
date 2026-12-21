@@ -14,6 +14,7 @@ import type {
   GraphRiverInput,
   GraphRiverOutput,
   GraphRiverPriority,
+  GraphRiverStoneVm,
   GraphWatchOutput,
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
@@ -174,6 +175,12 @@ export interface RiverState {
   error: string | null;
   /** The last `graph.watch` event and how many have arrived: the panels re-read on it. */
   tick: RiverTick;
+  /** Journey right-bank smooth scroll offset (0-based index of the first visible child stone). */
+  bankOffset: number;
+  /** Cache key for `bankCache` (`domain|focus|revision|minPriority`) stored in state for purity. */
+  bankKey: string;
+  /** Cached child stones for the current focus/revision/priority keyed by their bank index. */
+  bankCache: ReadonlyMap<number, GraphRiverStoneVm>;
 }
 
 /** The watch's last event, numbered: `seq` 0 before any. */
@@ -197,6 +204,9 @@ export interface River extends RiverState {
   goTo(focus: RiverFocus): void;
   travel(focus: string, depth: number): void;
   turnPage(delta: 1 | -1): void;
+  /** Scroll the Journey right-bank sub-stones smoothly by `delta` stones (or jump to an offset). */
+  scrollBank(delta: number): void;
+  setBankOffset(offset: number): void;
   reveal(): void;
   setLayout(layout: RiverLayout): void;
   toggleUnfold(id: string): void;
@@ -218,7 +228,29 @@ const INITIAL: RiverState = {
   asked: FIRST_REQUEST,
   error: null,
   tick: { seq: 0, event: null, recent: [] },
+  bankOffset: 0,
+  bankKey: "",
+  bankCache: new Map(),
 };
+
+function mergeBankFromFrame(
+  prevKey: string,
+  prevCache: ReadonlyMap<number, GraphRiverStoneVm>,
+  frame: GraphRiverOutput,
+  domainId: string,
+): { key: string; cache: Map<number, GraphRiverStoneVm> } {
+  const nextKey = `${domainId}|${frame.focus}|${frame.revision}|${frame.min_priority}`;
+  const cache = prevKey === nextKey ? new Map(prevCache) : new Map<number, GraphRiverStoneVm>();
+  const bank = frame.banks.find((b) => b.owner === frame.focus);
+  if (bank !== undefined) {
+    const byId = new Map(frame.stones.map((s) => [s.node.id, s]));
+    bank.stones.forEach((id, idx) => {
+      const stone = byId.get(id);
+      if (stone !== undefined) cache.set(bank.first + idx, stone);
+    });
+  }
+  return { key: nextKey, cache };
+}
 
 /** The map's data; with `start`, its first frame is that node's on that domain, not the root. */
 export function useRiver(start?: RiverFocus): River {
@@ -238,6 +270,10 @@ export function useRiver(start?: RiverFocus): River {
   const pending = useRef<{ request: RiverRequest; step: number } | null>(null);
   /** Whether a panel is open: every step asks with it (Chart's budget). */
   const panels = useRef(false);
+  /** Cache key for `bankCache`: invalidated when focus, revision, minPriority or domain changes. */
+  const bankKey = useRef("");
+  /** Pages currently being fetched for smooth scrolling so we never duplicate in-flight reads. */
+  const bankFetching = useRef(new Set<number>());
 
   const load = useCallback(
     async (domain: DomainVm, request: RiverRequest, step: boolean) => {
@@ -269,14 +305,45 @@ export function useRiver(start?: RiverFocus): River {
         }
         if (mine !== seq.current) return;
         pending.current = null;
-        setState((s) => ({
-          ...s,
-          status: "ready",
-          frame,
-          shown: settled,
-          asked: settled,
-          error: null,
-        }));
+        const domainId = `${domain.server}|${domain.domain}`;
+        const nextBankKey = `${domainId}|${frame.focus}|${frame.revision}|${frame.min_priority}`;
+        const prevBankKey = bankKey.current;
+        if (prevBankKey !== nextBankKey) {
+          bankKey.current = nextBankKey;
+          bankFetching.current.clear();
+        }
+        const ownBank = frame.banks.find((b) => b.owner === frame.focus);
+        setState((s) => {
+          const { key, cache } = mergeBankFromFrame(s.bankKey, s.bankCache, frame, domainId);
+          // Watch re-reads (`!step`) on the same focus/domain/priority preserve the person's
+          // right-bank scroll position instead of snapping back to the top.
+          const sameView =
+            !step &&
+            s.frame !== null &&
+            s.domain !== null &&
+            sameDomain(s.domain, domain) &&
+            s.frame.focus === frame.focus &&
+            s.frame.min_priority === frame.min_priority &&
+            settled.page === s.shown.page;
+          const reachable =
+            ownBank === undefined ? 0 : Math.max(0, ownBank.total - ownBank.below_priority);
+          const perPage = Math.max(1, pageSizeFor(settled.depth));
+          const maxOffset = Math.max(0, reachable - perPage);
+          const nextOffset = sameView
+            ? Math.max(0, Math.min(maxOffset, s.bankOffset))
+            : (ownBank?.first ?? 0);
+          return {
+            ...s,
+            status: "ready",
+            frame,
+            shown: settled,
+            asked: settled,
+            error: null,
+            bankOffset: nextOffset,
+            bankKey: key,
+            bankCache: cache,
+          };
+        });
         if (stepId !== null) {
           toPaint.current.push(stepId);
           setSettled((n) => n + 1);
@@ -463,6 +530,94 @@ export function useRiver(start?: RiverFocus): River {
     [load],
   );
 
+  const ensureBankRange = useCallback(
+    (offset: number) => {
+      const now = latest.current;
+      if (now.domain === null || now.frame === null || now.frame.layout !== "journey") return;
+      const bank = now.frame.banks.find((b) => b.owner === now.frame?.focus);
+      if (bank === undefined) return;
+      const reachable = Math.max(0, bank.total - bank.below_priority);
+      const isPartialLast = bank.first + bank.stones.length >= reachable && bank.first > 0;
+      const perPage = Math.max(
+        1,
+        !isPartialLast && bank.stones.length > 0 && bank.stones.length < reachable
+          ? bank.stones.length
+          : pageSizeFor(now.shown.depth),
+      );
+      const maxOffset = Math.max(0, reachable - perPage);
+      const clamped = Math.max(0, Math.min(maxOffset, Math.round(offset)));
+      const firstPage = Math.floor(clamped / perPage);
+      const lastPage = Math.floor(Math.min(reachable - 1, clamped + perPage - 1) / perPage);
+      const key = now.bankKey;
+      const targetDomain = now.domain;
+      const baseReq = now.shown;
+      setState((s) => (s.bankOffset === clamped ? s : { ...s, bankOffset: clamped }));
+      for (let p = firstPage; p <= lastPage; p += 1) {
+        if (p < 0) continue;
+        const startIdx = p * perPage;
+        const endIdx = Math.min(reachable, startIdx + perPage);
+        let missing = false;
+        for (let idx = startIdx; idx < endIdx; idx += 1) {
+          if (!now.bankCache.has(idx)) {
+            missing = true;
+            break;
+          }
+        }
+        if (!missing || bankFetching.current.has(p)) continue;
+        bankFetching.current.add(p);
+        void client
+          .call("graph.river", riverInput(targetDomain, { ...baseReq, page: p }))
+          .then((pageFrame) => {
+            bankFetching.current.delete(p);
+            if (bankKey.current !== key) return;
+            setState((s) => {
+              if (s.bankKey !== key) return s;
+              const domainId = `${targetDomain.server}|${targetDomain.domain}`;
+              const merged = mergeBankFromFrame(s.bankKey, s.bankCache, pageFrame, domainId);
+              return { ...s, bankCache: merged.cache };
+            });
+          })
+          .catch(() => {
+            bankFetching.current.delete(p);
+          });
+      }
+    },
+    [client],
+  );
+
+  // After a watch re-read refreshes `bankKey` while the right bank is wheel-scrolled away from the
+  // frame's own page, ensure any uncached slots in the visible window are fetched cleanly outside
+  // `setState`.
+  useEffect(() => {
+    if (
+      state.status !== "ready" ||
+      state.bankOffset <= 0 ||
+      state.bankKey === "" ||
+      state.frame === null
+    ) {
+      return;
+    }
+    const bank = state.frame.banks.find((b) => b.owner === state.frame?.focus);
+    if (bank === undefined || bank.first === state.bankOffset) return;
+    const perPage = Math.max(1, pageSizeFor(state.shown.depth));
+    const reachable = Math.max(0, bank.total - bank.below_priority);
+    const end = Math.min(reachable, state.bankOffset + perPage);
+    for (let idx = state.bankOffset; idx < end; idx += 1) {
+      if (!state.bankCache.has(idx)) {
+        ensureBankRange(state.bankOffset);
+        break;
+      }
+    }
+  }, [
+    state.status,
+    state.bankKey,
+    state.bankOffset,
+    state.bankCache,
+    state.frame,
+    state.shown.depth,
+    ensureBankRange,
+  ]);
+
   return {
     ...state,
     chooseDomain: useCallback(
@@ -471,6 +626,8 @@ export function useRiver(start?: RiverFocus): River {
         if (now.domain !== null && sameDomain(now.domain, domain)) return;
         seq.current += 1;
         pending.current = null;
+        bankKey.current = "";
+        bankFetching.current.clear();
         setState((s) => ({
           ...s,
           status: "loading",
@@ -480,6 +637,9 @@ export function useRiver(start?: RiverFocus): River {
           shown: FIRST_REQUEST,
           asked: FIRST_REQUEST,
           error: null,
+          bankOffset: 0,
+          bankKey: "",
+          bankCache: new Map(),
         }));
         void load(domain, { ...FIRST_REQUEST, panelsOpen: panels.current }, false);
       },
@@ -504,6 +664,8 @@ export function useRiver(start?: RiverFocus): River {
         pending.current = null;
         if (domain === undefined) {
           wanted.current = focus;
+          bankKey.current = "";
+          bankFetching.current.clear();
           setState((s) => ({
             ...s,
             status: "unavailable",
@@ -511,6 +673,9 @@ export function useRiver(start?: RiverFocus): River {
             absent: focus.domain,
             frame: null,
             error: null,
+            bankOffset: 0,
+            bankKey: "",
+            bankCache: new Map(),
           }));
           return;
         }
@@ -524,6 +689,8 @@ export function useRiver(start?: RiverFocus): River {
           );
           return;
         }
+        bankKey.current = "";
+        bankFetching.current.clear();
         setState((s) => ({
           ...s,
           status: "loading",
@@ -533,6 +700,9 @@ export function useRiver(start?: RiverFocus): River {
           shown: FIRST_REQUEST,
           asked: FIRST_REQUEST,
           error: null,
+          bankOffset: 0,
+          bankKey: "",
+          bankCache: new Map(),
         }));
         void load(
           domain,
@@ -556,9 +726,23 @@ export function useRiver(start?: RiverFocus): River {
       [step],
     ),
     turnPage: useCallback(
-      (delta) => step((shown) => ({ ...shown, page: Math.max(0, shown.page + delta) })),
+      (delta) =>
+        step((shown) => {
+          const now = latest.current;
+          if (now.frame?.layout === "journey") {
+            const perPage = Math.max(1, pageSizeFor(shown.depth));
+            const currentPage = Math.floor(now.bankOffset / perPage);
+            return { ...shown, page: Math.max(0, currentPage + delta) };
+          }
+          return { ...shown, page: Math.max(0, shown.page + delta) };
+        }),
       [step],
     ),
+    scrollBank: useCallback(
+      (delta) => ensureBankRange(latest.current.bankOffset + delta),
+      [ensureBankRange],
+    ),
+    setBankOffset: useCallback((offset) => ensureBankRange(offset), [ensureBankRange]),
     reveal: useCallback(() => step((shown) => ({ ...shown, minPriority: "low" })), [step]),
     setLayout: useCallback(
       // A layout switch deselects: no incoming links drawn for a row no longer selected.

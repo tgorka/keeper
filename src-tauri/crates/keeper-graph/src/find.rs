@@ -47,6 +47,7 @@ pub const MAX_FILTERS: usize = 16;
 pub struct Parsed {
     text: Option<String>,
     collection: Option<String>,
+    direct: bool,
     kind: Option<String>,
     tags: Vec<String>,
     bands: Vec<i64>,
@@ -56,13 +57,6 @@ pub struct Parsed {
     sort: Sort,
     limit: usize,
     offset: usize,
-}
-
-impl Parsed {
-    /// A collection's own members in order, not a search.
-    fn listing(&self) -> bool {
-        self.collection.is_some() && self.text.is_none()
-    }
 }
 
 /// `input` checked, or the member it is refused at (`InvalidArgument`).
@@ -100,7 +94,8 @@ pub fn parse(input: &Find) -> Result<Parsed, OpError> {
     if !(1..=page).contains(&input.limit) {
         return Err(OpError::invalid_argument("/limit", format!("1 to {page}")));
     }
-    let listing = input.collection.is_some() && text.is_none();
+    let direct = input.collection.is_some() && input.direct.unwrap_or(text.is_none());
+    let listing = input.collection.is_some() && text.is_none() && direct;
     let sort = match input.sort.as_deref() {
         None if listing => Sort::Order,
         None => Sort::Title,
@@ -149,6 +144,7 @@ pub fn parse(input: &Find) -> Result<Parsed, OpError> {
     Ok(Parsed {
         text,
         collection: input.collection.clone(),
+        direct,
         kind: input.kind.clone(),
         tags,
         bands,
@@ -182,7 +178,7 @@ impl Sql {
 fn body(parsed: &Parsed, domain: &str) -> (Sql, Sql) {
     let mut with = Sql::default();
     let mut from = Sql::default();
-    match (&parsed.collection, parsed.listing()) {
+    match (&parsed.collection, parsed.direct) {
         (Some(collection), true) => from.push(
             &format!(
                 " FROM kg_edges e JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
@@ -340,9 +336,10 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
         .map_or(0, |row| river::count(row, "n"));
     let ids: Vec<String> = hits.iter().map(|hit| hit.node.id.clone()).collect();
     let incoming = reader.links_in(&ids)?;
+    let mut extensions = file_extensions(&reader, &ids)?;
     let holders = match &scope {
-        // A collection's own list: every hit is its member.
-        Some(collection) if parsed.listing() => ids
+        // A collection's direct members: every hit is its member.
+        Some(collection) if parsed.direct => ids
             .iter()
             .map(|id| (id.clone(), collection.clone()))
             .collect(),
@@ -389,6 +386,7 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
         };
         groups[index].hits.push(GraphFindHitVm {
             incoming: incoming.get(hit.id()).copied().unwrap_or(0),
+            file_extension: extensions.remove(hit.id()),
             node: hit.node,
         });
     }
@@ -400,6 +398,50 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
         count,
         next: more.then(|| parsed.offset.saturating_add(parsed.limit).to_string()),
     })
+}
+
+/// A display title often drops the extension. Look up only this page's live
+/// files, in one local read. A graph-only replica still answers the search.
+/// Neither the path nor the original filename goes onto the wire.
+fn file_extensions(
+    reader: &Reader<'_>,
+    ids: &[String],
+) -> Result<HashMap<String, String>, RiverError> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let sql = format!(
+        "SELECT r.node_id, f.name FROM kg_file_refs r \
+         JOIN files_entries f ON f.domain = r.graph AND f.id = r.entry_id \
+         WHERE r.graph = ? AND r.node_kind = 'Resource' \
+         AND f.kind = 'file' AND f.lifecycle = 'live' AND r.node_id IN ({}) \
+         ORDER BY r.node_id, r.entry_id",
+        river::placeholders(ids.len())
+    );
+    let mut params = vec![json!(reader.domain)];
+    params.extend(river::ids(ids));
+    let mut rows = match reader.query(&sql, &params) {
+        Ok(rows) => rows,
+        Err(ui::ReadError::NotHere) => return Ok(HashMap::new()),
+        Err(error) => return Err(error.into()),
+    };
+    // Match the inspector's entry order, even if the first live file has no suffix.
+    rows.dedup_by(|a, b| a.get("node_id") == b.get("node_id"));
+    Ok(rows
+        .iter()
+        .filter_map(|row| {
+            let name = row.get("name")?.as_str()?;
+            let (stem, ext) = name.rsplit_once('.')?;
+            // A hidden basename or an arbitrary suffix is not a format hint.
+            if stem.is_empty()
+                || !(1..=12).contains(&ext.len())
+                || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                return None;
+            }
+            Some((river::text(row, "node_id")?, ext.to_ascii_lowercase()))
+        })
+        .collect())
 }
 
 /// Each of `ids`' holder inside the scope `with` defines (the collection

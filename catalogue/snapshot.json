@@ -9124,6 +9124,13 @@
               "null"
             ]
           },
+          "direct": {
+            "description": "When `collection` is set, restrict matches to its direct members\n(`true`, depth 1) or search its full `contains` subtree (`false`, up\nto 64 levels). Omitted keeps the default: direct members when `text`\nis absent, subtree when `text` is present.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "incoming": {
             "default": [],
             "description": "Only nodes an active edge of each of these types ends on. One\n`--incoming` per type.",
@@ -9247,6 +9254,12 @@
           },
           "GraphFindHitVm": {
             "properties": {
+              "file_extension": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "incoming": {
                 "type": "integer"
               },

@@ -120,3 +120,33 @@ async fn a_shutdown_closes_the_channel() {
         "the channel closes"
     );
 }
+
+/// Story 0.14.1 S1 (review F1): the person's own channel keeps a module's
+/// error kind and sentence (`not_held`, `unknown_domain` reach keeper's
+/// window as embedded mode words them); a door's socket still gets keeper's
+/// fixed sentence alone (`envelope.rs`, m1). An unknown id keeps keeper's.
+#[tokio::test]
+async fn a_modules_refusal_keeps_its_kind_and_sentence_on_the_channel() {
+    let (mut raw, _fixture, _stop) = channel(Limits::default());
+    raw.hello().await;
+    let call = id();
+    raw.call(&call, "fx.fail_path", json!({})).await;
+    let reply = raw.terminal(&call, &mut Vec::new()).await;
+    let error = &reply["error"];
+    assert_eq!(error["code"], "UNAVAILABLE", "{reply}");
+    assert_eq!(error["reason"], "storage_unavailable", "{reply}");
+    assert_eq!(
+        error["message"],
+        "cannot open /home/secret-person/.local/share/keeper.db"
+    );
+
+    let unknown = id();
+    raw.call(&unknown, "fx.no_such_operation", json!({})).await;
+    let reply = raw.terminal(&unknown, &mut Vec::new()).await;
+    assert_eq!(reply["error"]["code"], "NOT_FOUND", "{reply}");
+    assert_eq!(reply["error"]["reason"], "unknown_operation", "{reply}");
+    assert_eq!(
+        reply["error"]["message"],
+        keeper_wire_api::sentence(keeper_wire_api::Code::NotFound, "unknown_operation")
+    );
+}

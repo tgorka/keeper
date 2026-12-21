@@ -5,6 +5,7 @@
  * none; else a loading crumb (the drives are being read, or could not be). Each segment but the last jumps there.
  */
 import { ChevronRight, Database } from "lucide-react";
+import type { MouseEvent } from "react";
 import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
 
 export interface BreadcrumbProps {
@@ -16,6 +17,7 @@ export interface BreadcrumbProps {
   /** The drives answered none: the only state that says "No drive". */
   noDrive?: boolean;
   onJump(node: GraphRiverNodeVm, depth: number): void;
+  onCrumbContextMenu?(event: MouseEvent<HTMLElement>, node: GraphRiverNodeVm, depth: number): void;
 }
 
 /** The path as one line of text, "tgdrive › Notes", for the map's landmark label. */
@@ -27,11 +29,21 @@ export function pathLabel(path: readonly GraphRiverNodeVm[], domain: string | nu
 const SEGMENT_BUTTON =
   "truncate rounded-sm px-1 text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring";
 
-export function Breadcrumb({ path, row = null, domain, noDrive = false, onJump }: BreadcrumbProps) {
+export function Breadcrumb({
+  path,
+  row = null,
+  domain,
+  noDrive = false,
+  onJump,
+  onCrumbContextMenu,
+}: BreadcrumbProps) {
   const crumbs = row === null ? path : [...path, row];
   const last = crumbs.length - 1;
+  // A domain can contain a folder with its own name. Keep both targets and depths,
+  // using the drive icon alone for the first of the two adjacent labels.
+  const iconRoot = path.length > 1 && path[0]?.title === path[1]?.title;
   return (
-    <nav aria-label="Breadcrumb" className="min-w-0">
+    <nav aria-label="Breadcrumb" className="journey-breadcrumb min-w-0">
       <ol className="flex min-w-0 items-center gap-1 text-sm">
         {crumbs.length === 0 ? (
           <li className="flex items-center gap-1.5 text-muted-foreground">
@@ -41,12 +53,18 @@ export function Breadcrumb({ path, row = null, domain, noDrive = false, onJump }
         ) : (
           crumbs.map((node, index) => (
             <li key={node.id} className="flex min-w-0 items-center gap-1">
-              {index === 0 && <Database className="size-4 shrink-0" aria-hidden />}
+              {index === 0 && !iconRoot && <Database className="size-4 shrink-0" aria-hidden />}
               {index < last ? (
                 <button
                   type="button"
                   className={SEGMENT_BUTTON}
+                  title={node.title}
                   onClick={() => onJump(node, index + 1)}
+                  onContextMenu={(event) => {
+                    if (onCrumbContextMenu === undefined) return;
+                    event.stopPropagation();
+                    onCrumbContextMenu(event, node, index + 1);
+                  }}
                   onKeyDown={(event) => {
                     // Enter jumps here (and not again as the button's own click).
                     if (event.key !== "Enter" || event.repeat) return;
@@ -54,10 +72,26 @@ export function Breadcrumb({ path, row = null, domain, noDrive = false, onJump }
                     onJump(node, index + 1);
                   }}
                 >
-                  {node.title}
+                  {iconRoot && index === 0 ? (
+                    <>
+                      <Database className="size-4" aria-hidden />
+                      <span className="sr-only">{node.title} drive root</span>
+                    </>
+                  ) : (
+                    node.title
+                  )}
                 </button>
               ) : (
-                <span aria-current="page" className="truncate px-1 font-semibold">
+                // biome-ignore lint/a11y/noStaticElementInteractions: context menu on the current crumb complements the button crumbs beside it (E04-REQ-08).
+                <span
+                  aria-current="page"
+                  className="truncate px-1 font-semibold"
+                  onContextMenu={(event) => {
+                    if (onCrumbContextMenu === undefined) return;
+                    event.stopPropagation();
+                    onCrumbContextMenu(event, node, index + 1);
+                  }}
+                >
                   {node.title}
                 </span>
               )}

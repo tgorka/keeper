@@ -74,6 +74,8 @@ interface FixtureNode {
   members: string[];
   tags: string[];
   description?: string;
+  /** The indexed file may have an extension even when its graph title does not. */
+  extension?: string;
   /** Every other property, as the node's `properties` hold it. */
   properties: Record<string, unknown>;
 }
@@ -187,6 +189,28 @@ export function resetRiverFixture(): void {
   add("n-notes-inbox", "Inbox", RIVER_IDS.notes);
   for (let i = 0; i < 4; i += 1)
     add(`n-notes-old-${i}`, `Old ${i}`, RIVER_IDS.notes, { importance: LOW });
+  // Default names mode with more folders than preview rows. No preview is a leaf.
+  const notes = [
+    ["Reading list", "md"],
+    ["Coastal atlas", "pdf"],
+    ["Research index", "html"],
+    ["Trail markers", "jpg"],
+    ["Meeting notes", "md"],
+    ["Voice memo", "m4a"],
+    ["Field guide", "pdf"],
+    ["Letters home", "md"],
+    ["Ferry routes", "html"],
+    ["Fog on the lake", "jpg"],
+    ["Notebook index", "md"],
+    ["Site visit", "pdf"],
+  ];
+  notes.forEach(([title, extension], i) => {
+    file(RIVER_IDS.notes, `f-notes-${i}`, title, `2026-11-${28 - i}`, {
+      extension,
+      tags: i === 0 ? ["work"] : [],
+      properties: i === 0 ? { "okf:status": "Draft" } : {},
+    });
+  });
   file(RIVER_IDS.work, RIVER_IDS.pierSchedule, "Pier schedule", "2026-12-04", {
     importance: HIGH,
   });
@@ -840,13 +864,23 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
     if (node === undefined || !node.collection) unknownDomain();
     scope = node;
   }
-  if (text === null && scope === null) invalid("/text", "Search for words, or list a collection.");
-  const listing = scope !== null && text === null;
+  const hasFilters =
+    input.kind != null ||
+    tags.length > 0 ||
+    (input.priorities?.length ?? 0) > 0 ||
+    (input.incoming?.length ?? 0) > 0 ||
+    (input.outgoing?.length ?? 0) > 0 ||
+    properties.length > 0;
+  if (text === null && scope === null && !hasFilters) {
+    invalid("/text", "Search for words, or list a collection.");
+  }
+  const direct = scope !== null && (input.direct ?? text === null);
+  const listing = scope !== null && text === null && direct;
   const limit = Math.min(Math.max(input.limit ?? 100, 1), 100);
   const offset = input.after == null ? 0 : Number(input.after);
   if (!Number.isInteger(offset) || offset < 0) invalid("/after", "Not a page of this search.");
 
-  const pool = listing
+  const pool = direct
     ? (scope?.members ?? []).map(get)
     : scope !== null
       ? descendants(scope)
@@ -884,7 +918,7 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
   const page = sorted.slice(offset, offset + limit);
   const groups: GraphFindGroupVm[] = [];
   for (const hit of page) {
-    const at = listing ? (scope ?? undefined) : holder(hit.id);
+    const at = direct ? (scope ?? undefined) : holder(hit.id);
     let group = groups.find((g) => (g.collection?.id ?? null) === (at?.id ?? null));
     if (group === undefined) {
       group = {
@@ -894,7 +928,14 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
       };
       groups.push(group);
     }
-    group.hits.push({ node: nodeVm(hit), incoming: linksTo(hit.id).length });
+    const format = LEAF_FORMATS[hit.id]?.format;
+    group.hits.push({
+      node: nodeVm(hit),
+      incoming: linksTo(hit.id).length,
+      file_extension: hit.collection
+        ? null
+        : (hit.extension ?? (format === "markdown" ? "md" : (format ?? null))),
+    });
   }
   return {
     ok: true,

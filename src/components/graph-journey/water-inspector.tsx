@@ -1,0 +1,1154 @@
+/**
+ * The waterline bottom inspector for Journey mode: always visible over the lower water of the map,
+ * showing the currently selected file's metadata or the current collection's metadata when no file
+ * is selected. Prioritizes filled properties in its compact summary row and expands smoothly into
+ * "All properties" (and inline Edit / Save / Cancel, locks, Source, View, Incoming links and
+ * AgentSlot) without leaving the map.
+ */
+import {
+  ChevronDown,
+  ChevronUp,
+  CircleCheck,
+  CornerDownRight,
+  Database,
+  FilePlus,
+  FileText,
+  FolderOpen,
+  FolderPlus,
+  Info,
+  Link2,
+  Lock,
+  Pencil,
+  ShieldAlert,
+  TextCursorInput,
+  Trash2,
+  X,
+} from "lucide-react";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import type { NodeRefResolver } from "@/components/a2ui/node-ref-context";
+import type {
+  GraphInspectorPropertyVm,
+  GraphRiverLinkVm,
+  GraphRiverNodeVm,
+  GraphRiverPriority,
+  GraphRiverStoneVm,
+  GraphStoneMode,
+  GraphViewNodeOutput,
+} from "@/lib/core/gen/operations";
+import { JOURNEY_INSPECTOR_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
+import { cn } from "@/lib/utils";
+import { AgentSlot } from "./agent-slot";
+import { SERVER_LOCK } from "./inspector";
+import { countsLine, longDate, PRIORITY_LABEL } from "./layout";
+import { LINKS_TO } from "./river-edges";
+import {
+  anyPending,
+  type Draft,
+  type FieldId,
+  type Inspector as InspectorModel,
+  LOCATOR_KEY,
+  otherProperties,
+  PROPOSED_SENTENCE,
+  pendingMark,
+  propertyOf,
+  SAVED_SENTENCE,
+  statusLock,
+} from "./use-inspector";
+
+const PRIORITIES: GraphRiverPriority[] = ["high", "normal", "low"];
+const MODES: { id: GraphStoneMode; label: string }[] = [
+  { id: "title", label: "Title only" },
+  { id: "names", label: "A few names" },
+  { id: "records", label: "Ordered records" },
+];
+const SORTS = [
+  { id: "order", label: "Drive order" },
+  { id: "date", label: "Date" },
+  { id: "title", label: "Title" },
+];
+
+const INTEGRITY_KEY = "okf:integrity";
+
+function capital(text: string): string {
+  return text.length === 0 ? text : `${text[0].toUpperCase()}${text.slice(1)}`;
+}
+
+function LockMark({ reason }: { reason: string }) {
+  const id = useId();
+  return (
+    <span className="journey-lock-wrap">
+      <span
+        // biome-ignore lint/a11y/noNoninteractiveTabindex: lock reason is read on focus.
+        tabIndex={0}
+        role="img"
+        aria-label="Locked"
+        aria-describedby={id}
+        title={reason}
+        className="journey-lock"
+      >
+        <Lock className="size-3" aria-hidden />
+      </span>
+      <span id={id} role="tooltip" className="journey-lock-reason">
+        {reason}
+      </span>
+    </span>
+  );
+}
+
+function ProposedChip() {
+  return <span className="journey-proposed">Proposed</span>;
+}
+
+function PendingChip({ pending }: { pending: string }) {
+  return (
+    <span className="journey-proposed" data-pending={pending}>
+      {pending === "removing" ? "Removing · syncing" : "Syncing"}
+    </span>
+  );
+}
+
+function written(value: unknown, field?: FieldId): string {
+  if (Array.isArray(value)) return value.map((tag) => `#${String(tag)}`).join(" ");
+  if (typeof value === "string") {
+    return field === "priority" && (value === "high" || value === "normal" || value === "low")
+      ? PRIORITY_LABEL[value]
+      : value;
+  }
+  if (typeof value === "boolean") return value ? "Yes" : "No";
+  if (typeof value === "object" && value !== null) {
+    const view = value as { mode?: string; rows?: number; sort?: string };
+    return [view.mode, view.rows, view.sort].filter((v) => v !== undefined).join(" · ");
+  }
+  return String(value ?? "");
+}
+
+function WaterField({
+  label,
+  field,
+  inspector,
+  lock,
+  wide,
+  children,
+}: {
+  label: string;
+  field?: FieldId;
+  inspector: InspectorModel;
+  lock?: string | null;
+  wide?: boolean;
+  children: ReactNode;
+}) {
+  const error = field === undefined ? undefined : inspector.fieldErrors[field];
+  const elsewhere = field === undefined ? null : inspector.changedElsewhere(field);
+  const proposed = field !== undefined && inspector.proposed.includes(field);
+  const pending = field === undefined ? null : pendingMark(inspector.model, field);
+  return (
+    <div
+      className={cn("journey-water-prop", wide && "journey-water-prop-wide")}
+      data-field={field ?? label.toLowerCase()}
+    >
+      <dt>{label}</dt>
+      <dd>
+        <span className="journey-water-prop-val">
+          {children}
+          {lock != null && <LockMark reason={lock} />}
+          {proposed && <ProposedChip />}
+          {pending !== null && <PendingChip pending={pending} />}
+        </span>
+        {elsewhere !== null && (
+          <span className="journey-field-note">
+            Changed elsewhere · now “{written(elsewhere, field)}”
+          </span>
+        )}
+        {error !== undefined && (
+          <span className="journey-field-error" role="alert">
+            {error}
+          </span>
+        )}
+      </dd>
+    </div>
+  );
+}
+
+function WaterTagsEditor({
+  tags,
+  disabled,
+  onChange,
+}: {
+  tags: readonly string[];
+  disabled: boolean;
+  onChange(tags: string[]): void;
+}) {
+  const [text, setText] = useState("");
+  const add = () => {
+    const tag = text.trim().replace(/^#/, "");
+    if (tag !== "" && !tags.includes(tag)) onChange([...tags, tag]);
+    setText("");
+  };
+  return (
+    <span className="journey-water-tags">
+      {tags.map((tag) => (
+        <span key={tag} className="journey-water-tag">
+          #{tag}
+          <button
+            type="button"
+            className="journey-tag-remove"
+            aria-label={`Remove tag ${tag}`}
+            disabled={disabled}
+            onClick={() => onChange(tags.filter((t) => t !== tag))}
+          >
+            <X className="size-3" aria-hidden />
+          </button>
+        </span>
+      ))}
+      <input
+        className="journey-input journey-tag-input"
+        aria-label="Add tag"
+        placeholder="Add tag"
+        disabled={disabled}
+        value={text}
+        onChange={(event) => setText(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            add();
+          }
+        }}
+      />
+    </span>
+  );
+}
+
+function WaterOtherProperty({
+  property,
+  inspector,
+  shown,
+}: {
+  property: GraphInspectorPropertyVm;
+  inspector: InspectorModel;
+  shown: Draft;
+}) {
+  const field: FieldId = `property:${property.key}`;
+  const value = shown.properties.get(property.key);
+  const editing = inspector.editing && property.editable;
+  const lock = property.editable ? null : (property.reason ?? "Not editable here.");
+  const display = value === undefined ? property.display : written(value);
+  const wide = !editing && display.length > 48;
+  return (
+    <WaterField label={property.key} field={field} inspector={inspector} lock={lock} wide={wide}>
+      {editing && typeof value === "boolean" ? (
+        <input
+          type="checkbox"
+          aria-label={property.key}
+          disabled={inspector.saving}
+          checked={value}
+          onChange={(event) => inspector.change(field, event.target.checked)}
+        />
+      ) : editing ? (
+        <input
+          className="journey-input"
+          aria-label={property.key}
+          inputMode={property.kind === "number" ? "decimal" : undefined}
+          disabled={inspector.saving}
+          value={typeof value === "string" ? value : ""}
+          onChange={(event) => inspector.change(field, event.target.value)}
+        />
+      ) : (
+        <span className="journey-value">{display}</span>
+      )}
+    </WaterField>
+  );
+}
+
+/** Pick the richest summary detail for the right column of the waterline inspector. */
+function SummaryHighlight({
+  model,
+  shown,
+  onOpenLink,
+}: {
+  model: GraphViewNodeOutput;
+  shown: Draft;
+  onOpenLink(link: GraphRiverLinkVm): void;
+}) {
+  const others = otherProperties(model);
+  const listed = others.find((p) => p.key === "okf:listed" && p.display.trim() !== "");
+  const firstLink = model.incoming.find((link) => link.collection != null);
+
+  if (shown.tags.length > 0) {
+    return (
+      <div className="journey-water-detail">
+        <span className="journey-water-label">Tags</span>
+        <div className="journey-water-tags">
+          {shown.tags.slice(0, 6).map((tag) => (
+            <span key={tag} className="journey-water-tag">
+              #{tag}
+            </span>
+          ))}
+          {shown.tags.length > 6 && (
+            <span className="journey-water-quiet">+{shown.tags.length - 6}</span>
+          )}
+        </div>
+        {model.description != null && model.description.trim() !== "" ? (
+          <p className="journey-water-prose journey-water-prose-compact">{model.description}</p>
+        ) : model.locator?.locator != null ? (
+          <p className="journey-water-source-line">
+            <FileText className="size-3.5" aria-hidden />
+            <span>{model.locator.locator}</span>
+          </p>
+        ) : null}
+      </div>
+    );
+  }
+
+  if (model.description != null && model.description.trim() !== "") {
+    return (
+      <div className="journey-water-detail">
+        <span className="journey-water-label">Description</span>
+        <p className="journey-water-prose">{model.description}</p>
+        {firstLink !== undefined && (
+          <button
+            type="button"
+            className="journey-water-related"
+            onClick={() => onOpenLink(firstLink)}
+          >
+            <Link2 className="size-3.5" aria-hidden />
+            <span>Linked from</span>
+            <strong>{firstLink.source.title}</strong>
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  if (listed !== undefined) {
+    return (
+      <div className="journey-water-detail">
+        <span className="journey-water-label">{listed.key}</span>
+        <p className="journey-water-prose">{listed.display}</p>
+      </div>
+    );
+  }
+
+  const longest = others.find((p) => {
+    if (p.key === INTEGRITY_KEY) return false;
+    const live = shown.properties.get(p.key);
+    const val = live !== undefined ? String(live) : p.display;
+    return val.trim().length > 0;
+  });
+  if (longest !== undefined) {
+    const live = shown.properties.get(longest.key);
+    const val = live !== undefined ? String(live) : longest.display;
+    return (
+      <div className="journey-water-detail">
+        <span className="journey-water-label">{longest.key}</span>
+        <p className="journey-water-prose">{val}</p>
+        {firstLink !== undefined && (
+          <button
+            type="button"
+            className="journey-water-related"
+            onClick={() => onOpenLink(firstLink)}
+          >
+            <Link2 className="size-3.5" aria-hidden />
+            <span>Linked from</span>
+            <strong>{firstLink.source.title}</strong>
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  if (firstLink !== undefined) {
+    return (
+      <div className="journey-water-detail">
+        <span className="journey-water-label">Incoming links</span>
+        <button
+          type="button"
+          className="journey-water-related"
+          onClick={() => onOpenLink(firstLink)}
+        >
+          <Link2 className="size-3.5" aria-hidden />
+          <span>Linked from</span>
+          <strong>{firstLink.source.title}</strong>
+        </button>
+      </div>
+    );
+  }
+
+  if (model.locator?.locator != null) {
+    return (
+      <div className="journey-water-detail">
+        <span className="journey-water-label">Source</span>
+        <p className="journey-water-source-line">
+          <Lock className="size-3.5" aria-hidden />
+          <span>{model.locator.locator}</span>
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="journey-water-detail">
+      <span className="journey-water-label">Notes & tags</span>
+      <p className="journey-water-quiet">No description or tags yet.</p>
+    </div>
+  );
+}
+
+type FocusWanted = "save" | "edit" | "after-save" | "saving" | null;
+
+export interface WaterInspectorProps {
+  inspector: InspectorModel;
+  /** Current focus stone, used to show collection member counts in the identity subtitle. */
+  currentStone: GraphRiverStoneVm | null;
+  /** Whether a file row (rather than the current collection) is selected. */
+  isSelectedFile: boolean;
+  /** Whether the root collection is currently in focus. */
+  root: boolean;
+  expanded: boolean;
+  onSetExpanded(open: boolean): void;
+  incomingShown: boolean;
+  onToggleIncoming(): void;
+  onOpenLink(link: GraphRiverLinkVm): void;
+  onNewFile?(node: GraphRiverNodeVm): void;
+  onNewFolder?(node: GraphRiverNodeVm): void;
+  onRenameNode?(node: GraphRiverNodeVm, currentName: string): void;
+  onDeleteNode?(node: GraphRiverNodeVm): void;
+  agentResolver?: NodeRefResolver;
+}
+
+export function WaterInspector(props: WaterInspectorProps) {
+  const { inspector, currentStone, isSelectedFile, root, expanded, incomingShown } = props;
+  const { model, shown } = inspector;
+  const heading = useId();
+  const viewLegend = useId();
+  const incomingHeading = useId();
+  const panel = useRef<HTMLElement>(null);
+  const restoreFocus = useRef<FocusWanted>(null);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only a new node clears restore target.
+  useEffect(() => {
+    restoreFocus.current = null;
+  }, [inspector.node]);
+
+  useEffect(() => {
+    const wanted = restoreFocus.current;
+    if (wanted === null) return;
+    let target: string;
+    if (wanted === "after-save") {
+      if (inspector.saving) {
+        restoreFocus.current = "saving";
+        return;
+      }
+      if (inspector.editing) return;
+      target = "[data-edit]";
+    } else if (wanted === "saving") {
+      if (inspector.saving) return;
+      target = inspector.editing ? "[data-save]" : "[data-edit]";
+    } else if (wanted === "save") {
+      if (!inspector.editing) return;
+      target = "[data-save]";
+    } else {
+      if (inspector.editing) return;
+      target = "[data-edit]";
+    }
+    const element = panel.current?.querySelector<HTMLElement>(target);
+    if (element == null) return;
+    restoreFocus.current = null;
+    element.focus();
+  });
+
+  const isExpanded = expanded || inspector.editing;
+  const locator = model === null ? undefined : propertyOf(model, LOCATOR_KEY);
+  const syncing = Object.keys(inspector.saved).length > 0 || anyPending(model);
+  const integrity = model === null ? undefined : propertyOf(model, INTEGRITY_KEY);
+  const isUntrusted = integrity?.display.toLowerCase().includes("untrusted") ?? false;
+
+  const isCollection = model?.node.kind === "Collection";
+  const category = isSelectedFile
+    ? "Selected file"
+    : root && !isSelectedFile
+      ? "Drive root"
+      : "Current collection";
+
+  const subtitle =
+    model === null
+      ? ""
+      : isCollection && currentStone !== null && model.node.id === currentStone.node.id
+        ? `Collection · ${countsLine(currentStone)}`
+        : [model.node.kind, model.locator?.format == null ? null : capital(model.locator.format)]
+            .filter((part) => part !== null)
+            .join(" · ");
+
+  const drawableIncoming =
+    model?.incoming.some((link) => link.relation === LINKS_TO && link.collection != null) ?? false;
+  const elsewhereIncoming = model?.incoming.filter((link) => link.collection == null).length ?? 0;
+
+  const startEdit = () => {
+    restoreFocus.current = "save";
+    if (!expanded) props.onSetExpanded(true);
+    inspector.edit();
+  };
+
+  return (
+    <aside
+      ref={panel}
+      className="journey-water-inspector"
+      data-expanded={isExpanded ? "true" : "false"}
+      aria-labelledby={heading}
+      onKeyDown={(event) => {
+        if (event.defaultPrevented) return;
+        const target = event.target;
+        const typing =
+          target instanceof HTMLElement &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.tagName === "SELECT" ||
+            target.isContentEditable);
+        if (event.key === "Escape") {
+          if (inspector.editing) {
+            event.preventDefault();
+            restoreFocus.current = "edit";
+            inspector.cancel();
+            return;
+          }
+          if (isExpanded) {
+            event.preventDefault();
+            props.onSetExpanded(false);
+          }
+          return;
+        }
+        if (
+          !typing &&
+          (event.key === "i" || event.key === "I") &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          !event.altKey
+        ) {
+          event.preventDefault();
+          if (isExpanded) {
+            if (inspector.editing) inspector.cancel();
+            props.onSetExpanded(false);
+          } else {
+            props.onSetExpanded(true);
+          }
+        }
+      }}
+    >
+      <div className="journey-water-inner">
+        <header className="journey-water-head">
+          <h2 className="journey-water-eyebrow">
+            <Info className="size-3.5" aria-hidden />
+            <span id={heading}>Inspector</span>
+            <span className="journey-water-dot-sep" aria-hidden>
+              ·
+            </span>
+            <span className="journey-water-cat">{category}</span>
+          </h2>
+          <span className="journey-water-rule" aria-hidden />
+          <div className="journey-water-head-actions">
+            {!inspector.editing && model !== null && isCollection && (
+              <>
+                {props.onNewFile !== undefined && (
+                  <button
+                    type="button"
+                    className="journey-water-btn"
+                    onClick={() => props.onNewFile?.(model.node)}
+                  >
+                    <FilePlus className="size-3.5" aria-hidden />
+                    New file
+                  </button>
+                )}
+                {props.onNewFolder !== undefined && (
+                  <button
+                    type="button"
+                    className="journey-water-btn"
+                    onClick={() => props.onNewFolder?.(model.node)}
+                  >
+                    <FolderPlus className="size-3.5" aria-hidden />
+                    New folder
+                  </button>
+                )}
+              </>
+            )}
+            {!inspector.editing && model !== null && !(root && !isSelectedFile) && (
+              <>
+                {props.onRenameNode !== undefined && (
+                  <button
+                    type="button"
+                    className="journey-water-btn"
+                    onClick={() => props.onRenameNode?.(model.node, model.node.title)}
+                  >
+                    <TextCursorInput className="size-3.5" aria-hidden />
+                    Rename
+                  </button>
+                )}
+                {props.onDeleteNode !== undefined && (
+                  <button
+                    type="button"
+                    className="journey-water-btn journey-water-btn-danger"
+                    onClick={() => props.onDeleteNode?.(model.node)}
+                  >
+                    <Trash2 className="size-3.5" aria-hidden />
+                    Delete
+                  </button>
+                )}
+              </>
+            )}
+            {!inspector.editing && model?.editable && (
+              <button type="button" className="journey-water-btn" data-edit onClick={startEdit}>
+                <Pencil className="size-3.5" aria-hidden />
+                Edit
+              </button>
+            )}
+            <button
+              type="button"
+              className="journey-water-btn"
+              data-testid="journey-inspector-toggle"
+              data-fold={isExpanded ? "" : undefined}
+              aria-expanded={isExpanded}
+              onClick={() => {
+                if (isExpanded) {
+                  if (inspector.editing) inspector.cancel();
+                  props.onSetExpanded(false);
+                } else {
+                  props.onSetExpanded(true);
+                }
+              }}
+            >
+              {isExpanded ? (
+                <>
+                  Summary <ChevronDown className="size-3.5" aria-hidden />
+                </>
+              ) : (
+                <>
+                  All properties <ChevronUp className="size-3.5" aria-hidden />
+                </>
+              )}
+            </button>
+          </div>
+        </header>
+
+        {inspector.status === "loading" && model === null && (
+          <p className="journey-water-quiet">Reading metadata…</p>
+        )}
+        {inspector.error !== null && (
+          <div className="journey-water-error" role="alert">
+            <span>{inspector.error}</span>
+            {inspector.status !== "gone" && (
+              <button type="button" className="journey-water-btn" onClick={inspector.retry}>
+                Retry
+              </button>
+            )}
+          </div>
+        )}
+
+        {model !== null &&
+          shown !== null &&
+          (!isExpanded ? (
+            <>
+              {(syncing || inspector.proposed.length > 0) && (
+                <p className="journey-water-status" role="status">
+                  {inspector.proposed.length > 0 ? PROPOSED_SENTENCE : SAVED_SENTENCE}
+                </p>
+              )}
+              <div className="journey-water-summary">
+                <div className="journey-water-identity">
+                  <div className="journey-water-subject">
+                    <span className="journey-water-icon" aria-hidden>
+                      {isCollection ? (
+                        root && !isSelectedFile ? (
+                          <Database className="size-5" />
+                        ) : (
+                          <FolderOpen className="size-5" />
+                        )
+                      ) : (
+                        <FileText className="size-5" />
+                      )}
+                    </span>
+                    <div className="min-w-0">
+                      <h3 className="journey-water-title" title={model.node.title}>
+                        {model.node.title}
+                      </h3>
+                      <p className="journey-water-sub">{subtitle}</p>
+                    </div>
+                  </div>
+                  {model.parent != null && (
+                    <p className="journey-water-parent">
+                      <CornerDownRight className="size-3.5" aria-hidden />
+                      <span>{model.parent.title}</span>
+                    </p>
+                  )}
+                </div>
+
+                <div className="journey-water-facts">
+                  {isUntrusted ? (
+                    <div className="journey-water-fact">
+                      <span className="journey-water-label">Integrity</span>
+                      <span className="journey-water-fact-val journey-water-warn">
+                        <ShieldAlert className="size-3.5" aria-hidden />
+                        {integrity?.display}
+                      </span>
+                    </div>
+                  ) : shown.status !== "" ? (
+                    <div className="journey-water-fact">
+                      <span className="journey-water-label">Status</span>
+                      <span className="journey-water-fact-val">
+                        <span className="journey-chip-value">{shown.status}</span>
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="journey-water-fact">
+                      <span className="journey-water-label">Priority</span>
+                      <span className="journey-water-fact-val">
+                        <span className="journey-dot" data-band={shown.priority} aria-hidden />
+                        {PRIORITY_LABEL[shown.priority]}
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="journey-water-fact">
+                    <span className="journey-water-label">Incoming links</span>
+                    <span className="journey-water-fact-val">
+                      {drawableIncoming || incomingShown ? (
+                        <button
+                          type="button"
+                          className="journey-water-link-toggle"
+                          onClick={props.onToggleIncoming}
+                        >
+                          {incomingShown ? (
+                            <>
+                              <CircleCheck className="size-3.5" aria-hidden /> Hide (
+                              {model.incoming_total})
+                            </>
+                          ) : (
+                            <>
+                              <Link2 className="size-3.5" aria-hidden /> {model.incoming_total}
+                            </>
+                          )}
+                        </button>
+                      ) : (
+                        <>
+                          <Link2 className="size-3.5" aria-hidden />
+                          {model.incoming_total}
+                        </>
+                      )}
+                    </span>
+                  </div>
+
+                  {isCollection && shown.view !== null ? (
+                    <>
+                      <div className="journey-water-fact">
+                        <span className="journey-water-label">View</span>
+                        <span className="journey-water-fact-val">
+                          {MODES.find((m) => m.id === shown.view?.mode)?.label ?? shown.view.mode}
+                        </span>
+                      </div>
+                      <div className="journey-water-fact">
+                        <span className="journey-water-label">Sort</span>
+                        <span className="journey-water-fact-val">
+                          {SORTS.find((s) => s.id === shown.view?.sort)?.label ?? shown.view.sort}
+                        </span>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="journey-water-fact">
+                        <span className="journey-water-label">
+                          {model.node.date != null ? "Date" : "Type"}
+                        </span>
+                        <span className="journey-water-fact-val">
+                          {model.node.date != null ? longDate(model.node.date) : model.node.kind}
+                        </span>
+                      </div>
+                      <div className="journey-water-fact">
+                        <span className="journey-water-label">
+                          {isUntrusted || shown.status !== "" ? "Priority" : "Status"}
+                        </span>
+                        <span className="journey-water-fact-val">
+                          {isUntrusted || shown.status !== "" ? (
+                            <>
+                              <span
+                                className="journey-dot"
+                                data-band={shown.priority}
+                                aria-hidden
+                              />
+                              {PRIORITY_LABEL[shown.priority]}
+                            </>
+                          ) : (
+                            <span className="journey-water-quiet">None</span>
+                          )}
+                        </span>
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                <div className="journey-water-end">
+                  <SummaryHighlight model={model} shown={shown} onOpenLink={props.onOpenLink} />
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="journey-water-expanded" data-testid="journey-inspector-details">
+              <div className="journey-water-subject">
+                <span className="journey-water-icon" aria-hidden>
+                  {isCollection ? (
+                    root && !isSelectedFile ? (
+                      <Database className="size-5" />
+                    ) : (
+                      <FolderOpen className="size-5" />
+                    )
+                  ) : (
+                    <FileText className="size-5" />
+                  )}
+                </span>
+                <div className="min-w-0">
+                  <h3 className="journey-water-title" title={model.node.title}>
+                    {model.node.title}
+                  </h3>
+                  <p className="journey-water-sub">{subtitle}</p>
+                </div>
+              </div>
+              {model.read_only_reason != null && (
+                <p className="journey-water-quiet">{model.read_only_reason}</p>
+              )}
+              {model.queue_sentence != null && (
+                <p className="journey-water-quiet">{model.queue_sentence}</p>
+              )}
+
+              <section aria-label="Properties">
+                <dl className="journey-water-props-grid">
+                  {model.parent != null && (
+                    <WaterField label="Parent" inspector={inspector} lock={model.parent_lock}>
+                      <span className="journey-value">{model.parent.title}</span>
+                    </WaterField>
+                  )}
+                  <WaterField label="Type" inspector={inspector} lock={SERVER_LOCK}>
+                    <span className="journey-value">{model.node.kind}</span>
+                  </WaterField>
+                  {model.node.date != null && (
+                    <WaterField label="Date" inspector={inspector} lock={SERVER_LOCK}>
+                      <span className="journey-value">{longDate(model.node.date)}</span>
+                    </WaterField>
+                  )}
+                  <WaterField label="Priority" field="priority" inspector={inspector}>
+                    {inspector.editing ? (
+                      <select
+                        className="journey-input"
+                        aria-label="Priority"
+                        disabled={inspector.saving}
+                        value={shown.priority}
+                        onChange={(event) =>
+                          inspector.change("priority", event.target.value as GraphRiverPriority)
+                        }
+                      >
+                        {PRIORITIES.map((band) => (
+                          <option key={band} value={band}>
+                            {PRIORITY_LABEL[band]}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span className="journey-value">
+                        <span className="journey-dot" data-band={shown.priority} aria-hidden />
+                        {PRIORITY_LABEL[shown.priority]}
+                      </span>
+                    )}
+                  </WaterField>
+                  <WaterField
+                    label="Status"
+                    field="status"
+                    inspector={inspector}
+                    lock={statusLock(model)}
+                  >
+                    {inspector.editing && statusLock(model) === null ? (
+                      <input
+                        className="journey-input"
+                        aria-label="Status"
+                        disabled={inspector.saving}
+                        value={shown.status}
+                        onChange={(event) => inspector.change("status", event.target.value)}
+                      />
+                    ) : shown.status === "" ? (
+                      <span className="journey-water-quiet">None</span>
+                    ) : (
+                      <span className="journey-chip-value">{shown.status}</span>
+                    )}
+                  </WaterField>
+                  <WaterField
+                    label="Tags"
+                    field="tags"
+                    inspector={inspector}
+                    wide={shown.tags.length > 2 || inspector.editing}
+                  >
+                    {inspector.editing ? (
+                      <WaterTagsEditor
+                        tags={shown.tags}
+                        disabled={inspector.saving}
+                        onChange={(tags) => inspector.change("tags", tags)}
+                      />
+                    ) : shown.tags.length === 0 ? (
+                      <span className="journey-water-quiet">None</span>
+                    ) : (
+                      <span className="journey-water-tags">
+                        {shown.tags.map((tag) => (
+                          <span key={tag} className="journey-water-tag">
+                            #{tag}
+                          </span>
+                        ))}
+                      </span>
+                    )}
+                  </WaterField>
+                  {otherProperties(model).map((property) => (
+                    <WaterOtherProperty
+                      key={property.key}
+                      property={property}
+                      inspector={inspector}
+                      shown={shown}
+                    />
+                  ))}
+                </dl>
+              </section>
+
+              {model.description != null && model.description.trim() !== "" && (
+                <section className="journey-water-subsec" aria-label="Description">
+                  <h4>Description</h4>
+                  <p className="journey-water-prose">{model.description}</p>
+                </section>
+              )}
+
+              {model.locator?.locator != null && (
+                <section className="journey-water-subsec" aria-label="Source">
+                  <div className="journey-water-subsec-head">
+                    <h4>Source</h4>
+                    <LockMark reason={locator?.reason ?? "Names the file this node stands for."} />
+                  </div>
+                  <p className="journey-water-source-path">{model.locator.locator}</p>
+                </section>
+              )}
+
+              {shown.view !== null && (
+                <section className="journey-water-subsec" aria-labelledby={viewLegend}>
+                  <h4 id={viewLegend}>
+                    View
+                    {inspector.proposed.includes("view") && <ProposedChip />}
+                    {pendingMark(inspector.model, "view") !== null && (
+                      <PendingChip pending={pendingMark(inspector.model, "view") ?? ""} />
+                    )}
+                  </h4>
+                  {inspector.editing ? (
+                    <div className="journey-water-view-edit">
+                      <fieldset className="journey-water-modes">
+                        <legend className="sr-only">Display</legend>
+                        {MODES.map((mode) => (
+                          <label key={mode.id} className="journey-mode">
+                            <input
+                              type="radio"
+                              name={`${viewLegend}-mode`}
+                              checked={shown.view?.mode === mode.id}
+                              disabled={inspector.saving}
+                              onChange={() =>
+                                shown.view &&
+                                inspector.change("view", { ...shown.view, mode: mode.id })
+                              }
+                            />
+                            {mode.label}
+                          </label>
+                        ))}
+                      </fieldset>
+                      <label className="journey-select-row">
+                        Rows
+                        <select
+                          className="journey-input"
+                          value={shown.view.rows}
+                          disabled={inspector.saving}
+                          onChange={(event) =>
+                            shown.view &&
+                            inspector.change("view", {
+                              ...shown.view,
+                              rows: Number(event.target.value),
+                            })
+                          }
+                        >
+                          {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+                            <option key={n} value={n}>
+                              {n}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="journey-select-row">
+                        Sort
+                        <select
+                          className="journey-input"
+                          value={shown.view.sort}
+                          disabled={inspector.saving}
+                          onChange={(event) =>
+                            shown.view &&
+                            inspector.change("view", { ...shown.view, sort: event.target.value })
+                          }
+                        >
+                          {SORTS.map((sort) => (
+                            <option key={sort.id} value={sort.id}>
+                              {sort.id === "order"
+                                ? sort.label
+                                : `Priority, then ${sort.label.toLowerCase()}`}
+                            </option>
+                          ))}
+                          {!SORTS.some((sort) => sort.id === shown.view?.sort) && (
+                            <option value={shown.view.sort}>{shown.view.sort}</option>
+                          )}
+                        </select>
+                      </label>
+                    </div>
+                  ) : (
+                    <dl className="journey-water-props-grid">
+                      <div className="journey-water-prop">
+                        <dt>Display</dt>
+                        <dd>
+                          <span className="journey-water-prop-val">
+                            {MODES.find((m) => m.id === shown.view?.mode)?.label ?? shown.view.mode}
+                          </span>
+                        </dd>
+                      </div>
+                      <div className="journey-water-prop">
+                        <dt>Rows</dt>
+                        <dd>
+                          <span className="journey-water-prop-val">{shown.view.rows}</span>
+                        </dd>
+                      </div>
+                      <div className="journey-water-prop">
+                        <dt>Sort</dt>
+                        <dd>
+                          <span className="journey-water-prop-val">
+                            {SORTS.find((s) => s.id === shown.view?.sort)?.label ?? shown.view.sort}
+                          </span>
+                        </dd>
+                      </div>
+                    </dl>
+                  )}
+                  {inspector.changedElsewhere("view") !== null && (
+                    <p className="journey-field-note">
+                      Changed elsewhere · now “{written(inspector.changedElsewhere("view"), "view")}
+                      ”
+                    </p>
+                  )}
+                  {inspector.fieldErrors.view !== undefined && (
+                    <p className="journey-field-error" role="alert">
+                      {inspector.fieldErrors.view}
+                    </p>
+                  )}
+                </section>
+              )}
+
+              <section className="journey-water-subsec" aria-labelledby={incomingHeading}>
+                <div className="journey-water-subsec-head">
+                  <h4 id={incomingHeading}>
+                    Incoming links <span className="journey-count">{model.incoming_total}</span>
+                  </h4>
+                  {(drawableIncoming || incomingShown) && (
+                    <button
+                      type="button"
+                      className="journey-water-btn"
+                      onClick={props.onToggleIncoming}
+                    >
+                      {incomingShown ? (
+                        <>
+                          <CircleCheck className="size-3.5" aria-hidden /> Hide incoming
+                        </>
+                      ) : (
+                        <>
+                          <Link2 className="size-3.5" aria-hidden /> Show
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+                {model.incoming.length === 0 ? (
+                  <p className="journey-water-quiet">Nothing links here.</p>
+                ) : (
+                  <ul className="journey-water-links" aria-label="Incoming links">
+                    {model.incoming
+                      .filter((link) => link.collection != null)
+                      .map((link) => (
+                        <li key={link.edge_id}>
+                          <button
+                            type="button"
+                            className="journey-water-link-item"
+                            onClick={() => props.onOpenLink(link)}
+                          >
+                            <FileText className="size-3.5" aria-hidden />
+                            <span>{link.source.title}</span>
+                            <span className="journey-water-quiet">{link.collection?.title}</span>
+                          </button>
+                        </li>
+                      ))}
+                  </ul>
+                )}
+                {elsewhereIncoming > 0 && (
+                  <p className="journey-water-quiet">
+                    {elsewhereIncoming} more from a domain not on this device
+                  </p>
+                )}
+              </section>
+
+              <div className="journey-agent-slot" data-slot={JOURNEY_INSPECTOR_AGENT_SLOT}>
+                {props.agentResolver !== undefined && (
+                  <AgentSlot slot={JOURNEY_INSPECTOR_AGENT_SLOT} resolver={props.agentResolver} />
+                )}
+              </div>
+
+              {(inspector.editing ||
+                inspector.saveError !== null ||
+                syncing ||
+                inspector.proposed.length > 0) && (
+                <footer className="journey-water-foot">
+                  {syncing && (
+                    <p className="journey-water-quiet" role="status">
+                      {SAVED_SENTENCE}
+                    </p>
+                  )}
+                  {inspector.proposed.length > 0 && !inspector.editing && (
+                    <p className="journey-water-quiet" role="status">
+                      {PROPOSED_SENTENCE}
+                    </p>
+                  )}
+                  {inspector.saveError !== null && (
+                    <p className="journey-field-error" role="alert">
+                      {inspector.saveError}
+                    </p>
+                  )}
+                  {inspector.editing && (
+                    <div className="journey-panel-actions">
+                      <button
+                        type="button"
+                        className={cn("journey-button", "journey-button-primary")}
+                        disabled={inspector.saving}
+                        data-save
+                        onClick={() => {
+                          restoreFocus.current = "after-save";
+                          void inspector.save();
+                        }}
+                      >
+                        Save
+                      </button>
+                      <button
+                        type="button"
+                        className="journey-button"
+                        disabled={inspector.saving}
+                        onClick={() => {
+                          restoreFocus.current = "edit";
+                          inspector.cancel();
+                        }}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
+                </footer>
+              )}
+            </div>
+          ))}
+      </div>
+    </aside>
+  );
+}

@@ -566,7 +566,53 @@ mod os_secrets {
 }
 // One rule with keeperd's (story E05 S1): `keeper-daemon`'s.
 #[cfg(target_os = "linux")]
-use keeper_daemon::linux_secrets as os_secrets;
+mod os_secrets {
+    //! `keeper_daemon::linux_secrets`, and keeperd's debug seam beside it: a
+    //! debug build with `KEEPER_TEST_SECRETS` reads and writes that file as
+    //! keeperd does, so an embedded window in an end-to-end test holds the
+    //! same credential with no desktop keyring (epic-daemon-pure-client S5).
+    //! A release build has no such seam.
+    use keeper_daemon::linux_secrets;
+
+    #[cfg(debug_assertions)]
+    fn test_store() -> Option<std::sync::Arc<dyn keeper_daemon::secrets::Secrets>> {
+        static STORE: std::sync::OnceLock<
+            Option<std::sync::Arc<dyn keeper_daemon::secrets::Secrets>>,
+        > = std::sync::OnceLock::new();
+        STORE
+            .get_or_init(|| {
+                std::env::var_os(keeper_daemon::secrets::TEST_SECRETS_VAR)
+                    .map(|_| keeper_daemon::secrets::this_install())
+            })
+            .clone()
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn test_store() -> Option<std::sync::Arc<dyn keeper_daemon::secrets::Secrets>> {
+        None
+    }
+
+    pub fn get(key: &str) -> Result<Option<String>, String> {
+        match test_store() {
+            Some(store) => store.get(key).map_err(|error| error.to_string()),
+            None => linux_secrets::get(key),
+        }
+    }
+
+    pub fn set(key: &str, value: &str) -> Result<(), String> {
+        match test_store() {
+            Some(store) => store.set(key, value).map_err(|error| error.to_string()),
+            None => linux_secrets::set(key, value),
+        }
+    }
+
+    pub fn delete(key: &str) -> Result<(), String> {
+        match test_store() {
+            Some(store) => store.delete(key).map_err(|error| error.to_string()),
+            None => linux_secrets::delete(key),
+        }
+    }
+}
 
 /// The Tauri app handle used by the desktop `Platform::notify` port to post native
 /// notifications (Story 10.1). Set exactly once in `lib.rs` `setup()` via
@@ -3557,9 +3603,7 @@ pub async fn chat_inline_preview(
             // manifest's rows, pinned here or not, with no fetch and no disk
             // walk, within the same bounds (119.4).
             for held in crate::files_drives::held() {
-                let names = crate::files_drives::inline_names(&held, &|name| {
-                    inline::walk_finds(&query, name)
-                });
+                let names = crate::files_drives::inline_names(&held, &query);
                 found.push(match names {
                     Ok((paths, capped)) => (held.id(), held.drive, paths, capped),
                     Err(error) => {
@@ -6421,12 +6465,8 @@ impl RecordingSyncPort for FilesRecordingSync {
     fn path_durability(&self, profile_id: &str, path: &Path) -> Result<SegmentDurability, String> {
         let held = crate::files_drives::by_id(profile_id)
             .ok_or_else(|| format!("this device holds no drive {profile_id}"))?;
-        let hq = crate::hq_ipc::service()
-            .ok_or_else(|| crate::hq_ipc::unavailable_sentence().to_owned())?;
-        let files = crate::files_readonly_ipc::open_cached(&hq, &held.domain)?;
-        crate::files_drives::durability_of(&files, &held, path)
-            .map(segment_durability_of)
-            .map_err(|error| error.to_string())
+        // Daemon mode (0.14.1 S1): keeperd's replica answers.
+        crate::files_drives::durability_at(&held, path).map(segment_durability_of)
     }
 }
 

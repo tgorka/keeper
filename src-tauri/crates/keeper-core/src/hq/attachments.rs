@@ -821,6 +821,8 @@ pub fn served_mime(mime: &str) -> &'static str {
         "image/jpeg" => "image/jpeg",
         "image/gif" => "image/gif",
         "image/webp" => "image/webp",
+        "image/avif" => "image/avif",
+        "image/bmp" => "image/bmp",
         "image/heic" => "image/heic",
         "image/heif" => "image/heif",
         "audio/mpeg" => "audio/mpeg",

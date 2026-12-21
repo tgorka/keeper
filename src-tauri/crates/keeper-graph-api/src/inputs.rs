@@ -286,6 +286,12 @@ pub struct Find {
     /// without `text`, its own members in its order.
     #[serde(default)]
     pub collection: Option<String>,
+    /// When `collection` is set, restrict matches to its direct members
+    /// (`true`, depth 1) or search its full `contains` subtree (`false`, up
+    /// to 64 levels). Omitted keeps the default: direct members when `text`
+    /// is absent, subtree when `text` is present.
+    #[serde(default)]
+    pub direct: Option<bool>,
     /// Only nodes of this kind.
     #[serde(default)]
     pub kind: Option<String>,

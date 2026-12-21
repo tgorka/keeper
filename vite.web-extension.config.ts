@@ -36,6 +36,15 @@ const SUBSTITUTES: ReadonlyMap<string, string> = new Map([
     path.resolve(ROOT, "src/lib/core/tauri-transport.ts"),
     path.resolve(ROOT, "src/web/tauri-transport.ts"),
   ],
+  // The River panels share the desktop layout. Their agent surfaces and wire settings are native.
+  [
+    path.resolve(ROOT, "src/components/graph-journey/agent-slot.tsx"),
+    path.resolve(ROOT, "src/web/journey-agent.ts"),
+  ],
+  [
+    path.resolve(ROOT, "src/lib/stores/wire-reach.ts"),
+    path.resolve(ROOT, "src/web/journey-agent.ts"),
+  ],
 ]);
 
 function webSubstitutes(): Plugin {

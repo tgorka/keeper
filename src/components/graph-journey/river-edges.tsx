@@ -21,6 +21,9 @@ export interface StoneBox {
   x: number;
   y: number;
   width: number;
+  /** The expanded outcrop and its banks are stacked on a phone. */
+  height?: number;
+  stacked?: boolean;
 }
 
 /** A row as measured on the stage, in stage units: its left and right edges and its middle. */
@@ -58,6 +61,11 @@ export function drawnEdges(
     const width = (box: StoneBox) => (box.width / 100) * STAGE.width;
     let [start, end] = edgeAnchors(toStage(from), width(from), toStage(to), width(to));
     const links = edge.relation === LINKS_TO;
+    if (!links && from.stacked && to.stacked && from.height && to.height) {
+      const direction = from.y < to.y ? 1 : -1;
+      start = toStage({ ...from, y: from.y + direction * from.height * 0.4 });
+      end = toStage({ ...to, y: to.y - direction * to.height * 0.4 });
+    }
     let side: DrawnEdge["end"];
     if (links) {
       const target = rows.get(edge.to);
@@ -123,6 +131,8 @@ export function useRowBoxes(
         const r = row.getBoundingClientRect();
         // A row is never as wide as the stage: a box that is has no layout behind it.
         if (id === undefined || r.width === 0 || r.width >= box.width) continue;
+        const view = row.closest(".journey-face-scroller")?.getBoundingClientRect();
+        if (view && view.height > 0 && (r.bottom <= view.top || r.top >= view.bottom)) continue;
         next.set(id, {
           left: (r.left - box.left) * sx,
           right: (r.right - box.left) * sx,

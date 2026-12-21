@@ -411,6 +411,69 @@ fn invalid(answer: Reply, pointer: &str) {
 
 // ── E01-REQ-08 ─────────────────────────────────────────────────────────
 
+#[tokio::test(flavor = "current_thread")]
+async fn file_icons_use_only_live_file_references_in_the_hits_domain() {
+    let w = world();
+    let input = json!({"collection": id(Y2026), "direct": true, "text": "Tide table"});
+    let hit = |page: GraphFindVm| {
+        assert_eq!(hits(&page), ids(&[FILE]));
+        page.groups[0].hits[0].file_extension.clone()
+    };
+    assert_eq!(hit(w.found(input.clone()).await), None);
+    let file = |number, name: &str, domain: &str, lifecycle: &str| {
+        upsert(
+            "files_entries",
+            json!({
+                "id": id(number), "domain": domain, "drive_key": format!("{domain}/notes"),
+                "parent_id": id(5001), "name": name, "name_fold": name.to_lowercase(),
+                "kind": "file", "content_id": "c1", "size": 42, "media_type": null,
+                "mtime_ms": 1, "mode": "normal", "revision": "1", "lifecycle": lifecycle,
+                "created_event_id": "e", "updated_event_id": "e", "updated_seq": "1",
+                "author_actor": "ana", "author_client": "dev1",
+            }),
+        )
+    };
+    let entry = |name: &str, domain: &str, lifecycle: &str| file(5000, name, domain, lifecycle);
+    let reference = |number| {
+        upsert(
+            "kg_file_refs",
+            json!({
+                "entry_id": id(number), "graph": DB, "node_id": id(FILE), "node_kind": "Resource"
+            }),
+        )
+    };
+    w.replica
+        .mutate(vec![reference(5000), entry("report.final.PDF", DB, "live")])
+        .expect("file metadata");
+    let result = w.find(input.clone()).await.expect("typed hit");
+    assert!(!result.to_string().contains("report.final"));
+    assert_eq!(
+        hit(serde_json::from_value(result).expect("page")),
+        Some("pdf".into())
+    );
+    for row in [
+        entry(".hidden", DB, "live"),
+        entry("report.bad suffix", DB, "live"),
+        entry("report.md", DB, "deleted"),
+        entry("report.png", "elsewhere", "live"),
+    ] {
+        w.replica.mutate(vec![row]).expect("update file");
+        assert_eq!(hit(w.found(input.clone()).await), None);
+    }
+    w.replica
+        .mutate(vec![
+            reference(5002),
+            file(5002, "other.md", DB, "live"),
+            entry("first.png", DB, "live"),
+        ])
+        .expect("multiple live references");
+    assert_eq!(hit(w.found(input.clone()).await), Some("png".into()));
+    w.replica
+        .mutate(vec![entry("README", DB, "live")])
+        .expect("no suffix");
+    assert_eq!(hit(w.found(input).await), None);
+}
+
 /// E01-REQ-08: text, an incoming relation, a band and a tag together: the
 /// fixture's one matching entry, grouped under its collection with the
 /// collection's path from the root.
@@ -471,6 +534,23 @@ async fn text_matches_titles_descriptions_and_text_properties() {
         .found(json!({"text": "harbor", "collection": id(NOTES)}))
         .await;
     assert_eq!(hits(&under), ids(&[HARBOR, LIGHTS, JETTY, PILOT]));
+    // `direct: true` restricts a text search to depth-1 children of the collection (0.14.2).
+    let direct_notes = w
+        .found(json!({"text": "harbor", "collection": id(NOTES), "direct": true}))
+        .await;
+    assert_eq!(direct_notes.count, 0);
+    assert!(direct_notes.groups.is_empty());
+    let direct_y2026 = w
+        .found(json!({"text": "harbor", "collection": id(Y2026), "direct": true}))
+        .await;
+    assert_eq!(hits(&direct_y2026), ids(&[HARBOR, LIGHTS, JETTY, PILOT]));
+    assert_eq!(direct_y2026.count, 4);
+    // `direct: false` searches descendants even for chip-only filters without `text` (0.14.2).
+    let subtree_tag = w
+        .found(json!({"collection": id(NOTES), "direct": false, "tags": ["harbor"]}))
+        .await;
+    assert_eq!(hits(&subtree_tag), ids(&[HARBOR, LIGHTS]));
+    assert_eq!(subtree_tag.count, 2);
     let none = w
         .found(json!({"text": "harbor", "collection": id(WORK)}))
         .await;

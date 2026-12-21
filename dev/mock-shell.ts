@@ -10349,7 +10349,8 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
   // the journey entry at its link, as the extension's would be.
   journey_open_window: (payload) => {
     const link = String(payload.link ?? "");
-    window.open(`/journey.html?link=${encodeURIComponent(link)}`, "_blank", "noopener");
+    const mode = payload.mode === "file" ? "&mode=file" : "";
+    window.open(`/journey.html?link=${encodeURIComponent(link)}${mode}`, "_blank", "noopener");
     return "opened";
   },
   files_readonly_text: (payload) => {

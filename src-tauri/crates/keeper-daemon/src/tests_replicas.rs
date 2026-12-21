@@ -114,30 +114,37 @@ pub(crate) async fn keeperd_holding_seeded(
     seed: impl FnOnce(&Path),
 ) -> (tempfile::TempDir, Headless, String) {
     let dir = private_dir();
-    let hq = holding_tgdrive_seeded(dir.path(), seed).await;
+    // The kept domains are written before the `Hq` starts: once it runs,
+    // its own discovery writes the same file (through the same staged
+    // name), and two writers race (S3's report).
+    let data = dir.path().to_path_buf();
+    let hq = holding_tgdrive_seeded(dir.path(), move |replica| {
+        keep_tgdrive(&data, crate::test_support::TEST_SERVER);
+        seed(replica);
+    })
+    .await;
+    keeperd_over(dir, hq, extra).await
+}
+
+/// [`keeperd_holding_seeded`] over `routes` (a discovery that links
+/// `tgdrive`, so `keeper-files` opens it).
+pub(crate) async fn keeperd_holding_routed(
+    seed: impl FnOnce(&Path),
+    routes: Arc<dyn keeper_core::hq::routes::Routes>,
+) -> (tempfile::TempDir, Headless, String) {
+    let dir = private_dir();
+    // Its discovery answers: the `Hq` keeps the domains itself.
+    let hq = crate::test_support::holding_tgdrive_routed(dir.path(), seed, routes).await;
+    keeperd_over(dir, hq, &[]).await
+}
+
+async fn keeperd_over(
+    dir: tempfile::TempDir,
+    hq: Arc<keeper_core::hq::Hq>,
+    extra: &[(&str, &str)],
+) -> (tempfile::TempDir, Headless, String) {
     let server = server(dir.path());
-    keep_tgdrive(dir.path(), &server);
-    let lock = Arc::new(DataLock::acquire(dir.path(), "keeperd test").expect("the lock"));
-    let listed = json!([{"server": server, "domain": "tgdrive"}]).to_string();
-    let store = StateStore::open(&lock).expect("the store");
-    let mut values: Vec<(&str, String)> = vec![
-        ("daemon.mode", "daemon".to_owned()),
-        ("wire.enabled", "1".to_owned()),
-        ("wire.domains", listed),
-    ];
-    values.extend(extra.iter().map(|(k, v)| (*k, (*v).to_owned())));
-    store.set_many(&values).expect("seeded");
-    drop(store);
-    let headless = Headless::start_holding(
-        lock,
-        keeper_wire::Limits::default(),
-        DaemonHq::started(hq, dir.path()),
-    )
-    .expect("keeperd starts");
-    assert!(
-        headless.inner().bound(Duration::from_secs(10)).await,
-        "the inner core bound the Hq's domains"
-    );
+    let headless = crate::test_support::keeperd_over(dir.path(), hq, extra).await;
     (dir, headless, server)
 }
 
@@ -549,6 +556,9 @@ async fn an_absent_credential_warns_once_and_starts_unpaired() {
     hq.start(|| {});
     assert!(eventually(Duration::from_secs(10), || started(&hq)).await);
     assert!(hq.is_ready());
+    // The warning's line is written by the logger, not before `started`:
+    // wait for it, then hold that there is exactly one.
+    assert!(eventually(Duration::from_secs(10), || warnings() >= 1).await);
     assert_eq!(warnings(), 1);
     assert_eq!(secrets.reads(), 2, "the check, then the Hq's own read");
     hq.shutdown().await;
