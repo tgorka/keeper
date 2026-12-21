@@ -210,10 +210,17 @@ describe("reads and saves tied to their node (findings 2, 11, 13)", () => {
     expect(called<ViewNode>(t, "graph.view_node").slice(reads)).toEqual([]);
   });
 
-  it("keeps the fresh panel when it is folded and unfolded mid-save", async () => {
+  it("keeps the fresh panel when it is folded and unfolded mid-save (Chart)", async () => {
     const held = gate();
     const t = gatedEdits(held.promise);
     await inspectHarborWalk();
+    await chart();
+    fireEvent.click(screen.getByRole("button", { name: "Detail" }));
+    await waitFor(() =>
+      expect(document.querySelector(`[data-row="${RIVER_IDS.harborWalk}"]`)).not.toBeNull(),
+    );
+    fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    await waitFor(() => expect(within(panel()).getByText("Draft")).toBeInTheDocument());
     fireEvent.click(within(panel()).getByRole("button", { name: "Edit" }));
     editStatus("Reviewed");
     save();
@@ -428,6 +435,27 @@ describe("focus after fold, unfold, Edit, Save and Cancel (finding 8)", () => {
   it("moves between a rail and its panel's fold button, and I closes from inside", async () => {
     rig();
     await opened();
+    const trigger = screen.getByRole("button", { name: "Unfold inspector" });
+    trigger.focus();
+    fireEvent.click(trigger);
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByTestId("journey-inspector-toggle")),
+    );
+    fireEvent.click(screen.getByTestId("journey-inspector-toggle"));
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Unfold inspector" })),
+    );
+    // I from the trigger expands it, I from inside collapses it: focus never falls to the page.
+    fireEvent.keyDown(document.activeElement as Element, { key: "i" });
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByTestId("journey-inspector-toggle")),
+    );
+    fireEvent.keyDown(document.activeElement as Element, { key: "i" });
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Unfold inspector" })),
+    );
+
+    await chart();
     const leftRail = screen.getByRole("button", { name: "Unfold inspector" });
     leftRail.focus();
     fireEvent.click(leftRail);
@@ -438,17 +466,7 @@ describe("focus after fold, unfold, Edit, Save and Cancel (finding 8)", () => {
     await waitFor(() =>
       expect(document.activeElement).toBe(screen.getByRole("button", { name: "Unfold inspector" })),
     );
-    // I from the rail opens it, I from inside it folds it: focus never falls to the page.
-    fireEvent.keyDown(document.activeElement as Element, { key: "i" });
-    await waitFor(() =>
-      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Fold inspector" })),
-    );
-    fireEvent.keyDown(document.activeElement as Element, { key: "i" });
-    await waitFor(() =>
-      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Unfold inspector" })),
-    );
 
-    await chart();
     const rightRail = screen.getByRole("button", { name: "Unfold search & filters" });
     rightRail.focus();
     fireEvent.click(rightRail);
@@ -492,9 +510,12 @@ describe("focus after fold, unfold, Edit, Save and Cancel (finding 8)", () => {
     await waitFor(() =>
       expect(document.activeElement).toBe(within(panel()).getByRole("button", { name: "Edit" })),
     );
-    // Keys still reach the view: Escape folds the panels from there.
+    // Keys still reach the view: Escape collapses the bottom inspector back to summary.
     fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
-    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
+    expect(screen.getByRole("complementary", { name: "Inspector" })).toHaveAttribute(
+      "data-expanded",
+      "false",
+    );
   });
 });
 

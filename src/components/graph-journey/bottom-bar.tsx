@@ -4,7 +4,17 @@
  * the panel toggles — "N incoming" / "Hide incoming", the inspector and the results (E02-REQ-26,
  * E02-REQ-30; riverlight 04/05) — and the legend with the keys the map answers (E02-REQ-20).
  */
-import { ChevronLeft, ChevronRight, Info, Link2, List, Mouse, Search } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  Info,
+  Link2,
+  List,
+  Mouse,
+  Search,
+} from "lucide-react";
 import type { GraphRiverBankVm } from "@/lib/core/gen/operations";
 import { cn } from "@/lib/utils";
 import { levelTitle, pagerCopy, useSearchChordLabel, ZOOM_STOPS, type ZoomId } from "./layout";
@@ -38,13 +48,18 @@ export interface PagerProps {
   revealed: boolean;
   onTurn(delta: 1 | -1): void;
   onReveal(): void;
+  /** Compact in-map vertical style next to the right-bank sub-stones. */
+  vertical?: boolean;
 }
 
 /** "1–4 of 11 collections" / "7 hidden by priority", previous and next, and Reveal. */
-export function Pager({ bank, revealed, onTurn, onReveal }: PagerProps) {
+export function Pager({ bank, revealed, onTurn, onReveal, vertical = false }: PagerProps) {
   const copy = pagerCopy(bank);
   return (
-    <div className="flex items-center gap-2" data-testid="journey-pager">
+    <div
+      className={cn("flex items-center gap-2", vertical && "journey-bank-pager-inner")}
+      data-testid="journey-pager"
+    >
       <button
         type="button"
         className={BAR_BUTTON}
@@ -52,7 +67,11 @@ export function Pager({ bank, revealed, onTurn, onReveal }: PagerProps) {
         disabled={!copy.canPrevious}
         onClick={() => onTurn(-1)}
       >
-        <ChevronLeft className="size-3.5" aria-hidden />
+        {vertical ? (
+          <ChevronUp className="size-3.5" aria-hidden />
+        ) : (
+          <ChevronLeft className="size-3.5" aria-hidden />
+        )}
       </button>
       <p className="text-center text-xs leading-tight" aria-live="polite">
         <span className="block font-semibold text-foreground">{copy.range}</span>
@@ -65,7 +84,11 @@ export function Pager({ bank, revealed, onTurn, onReveal }: PagerProps) {
         disabled={!copy.canNext}
         onClick={() => onTurn(1)}
       >
-        <ChevronRight className="size-3.5" aria-hidden />
+        {vertical ? (
+          <ChevronDown className="size-3.5" aria-hidden />
+        ) : (
+          <ChevronRight className="size-3.5" aria-hidden />
+        )}
       </button>
       {!revealed && copy.belowPriority > 0 && (
         <button type="button" className={BAR_BUTTON} onClick={onReveal}>
@@ -156,11 +179,19 @@ export function PanelToggles(props: PanelTogglesProps) {
         onClick={props.onInspector}
         data-inspector-trigger={props.layout === "journey" ? "" : undefined}
         aria-label={
-          props.layout === "journey" && !props.inspectorOpen ? "Unfold inspector" : undefined
+          props.layout === "journey"
+            ? props.inspectorOpen
+              ? "Fold inspector"
+              : "Unfold inspector"
+            : undefined
         }
       >
         <Info className="size-3.5" aria-hidden />
-        {props.inspectorOpen ? "Close inspector" : "Inspector"}
+        {props.layout === "journey"
+          ? "Inspector"
+          : props.inspectorOpen
+            ? "Close inspector"
+            : "Inspector"}
       </button>
       <button type="button" className={BAR_BUTTON} onClick={props.onResults}>
         {props.layout === "journey" ? (

@@ -83,6 +83,14 @@ export const LANDSCAPES = [
   { source: "falls.png", name: "falls" },
 ] as const;
 
+/** Whole-canvas alpha sprites (defringed without trimming so sprite cell coordinates stay exact). */
+export const SPRITES = [
+  { source: "spike-poses.png", name: "spike-poses" },
+  { source: "spike-walk.png", name: "spike-walk" },
+  { source: "spike-leap.png", name: "spike-leap" },
+  { source: "spike-pine.png", name: "spike-pine" },
+] as const;
+
 /** Landscape widths: AVIF and WebP at both, PNG at the first only. */
 export const LANDSCAPE_WIDTHS = [1672, 1024] as const;
 
@@ -466,13 +474,14 @@ export const MANIFEST = "assets.json";
 /** The provenance record's name inside {@link SOURCE_DIR}. */
 export const PROVENANCE = "PROVENANCE.md";
 
-/** Every source file the derivation reads: three landscapes and four sheets. */
+/** Every source file the derivation reads: three landscapes, four sheets and four Spike sprites. */
 export const SOURCES: readonly string[] = [
   ...LANDSCAPES.map((landscape) => landscape.source),
   ...SHEETS.map((sheet) => sheet.source),
+  ...SPRITES.map((sprite) => sprite.source),
 ];
 
-export type AssetKind = "landscape" | SheetSpec["kind"];
+export type AssetKind = "landscape" | SheetSpec["kind"] | "sprite";
 export type AssetFormat = "avif" | "webp" | "png";
 /** Landscapes come at fixed widths; cut-outs at their trimmed natural size and at half of it. */
 export type AssetVariant = "1672" | "1024" | "natural" | "half";
@@ -535,6 +544,11 @@ export function expectedAssets(): ExpectedAsset[] {
       out.push({ name, kind: sheet.kind, format: "png", variant: "natural", source: sheet.source });
     }
   }
+  for (const { name, source } of SPRITES) {
+    for (const format of ["avif", "webp", "png"] as const) {
+      out.push({ name, kind: "sprite", format, variant: "natural", source });
+    }
+  }
   return out;
 }
 
@@ -544,16 +558,13 @@ export const assetFile = (name: string, width: number, format: AssetFormat) =>
 
 /**
  * The first scene, an upper bound until S2's `slots.json` names the slots: the bend at 1672, all
- * eight boulders, the four floor strips and the three calico poses at natural size.
+ * eight boulders, the four floor strips and Spike's sprite sheets at natural size.
  */
 export const FIRST_SCENE = {
   landscape: { name: "bend", variant: "1672" },
   cutouts: [
     ...SHEETS.filter((sheet) => sheet.kind !== "calico").flatMap((sheet) => sheet.names),
-    // The view mounts all three poses at once (one shown by opacity), so all three load.
-    "calico-back",
-    "calico-look",
-    "calico-loaf",
+    ...SPRITES.map((sprite) => sprite.name),
   ],
 } as const;
 
