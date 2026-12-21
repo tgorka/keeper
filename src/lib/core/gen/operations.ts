@@ -6,7 +6,7 @@ import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "e955d5301301aa4e43babd76d8fb2aa63b1d04d9ebd85f67bb21ee6eae804ce5";
+export const CATALOGUE_DIGEST = "3941f9b5977ab082f6fc2d57258dcfb1c5ed3230e2c322c8cf86c7566231dca4";
 
 export type { A2uiBatchVm };
 export type { LinkResolveInput };
@@ -1186,6 +1186,13 @@ export type GraphFindInput = {
    * without `text`, its own members in its order.
    */
   collection?: string | null;
+  /**
+   * When `collection` is set, restrict matches to its direct members
+   * (`true`, depth 1) or search its full `contains` subtree (`false`, up
+   * to 64 levels). Omitted keeps the default: direct members when `text`
+   * is absent, subtree when `text` is present.
+   */
+  direct?: boolean | null;
   /**
    * Only nodes an active edge of each of these types ends on. One
    * `--incoming` per type.

@@ -36,7 +36,7 @@ describe("the journey window's policy", () => {
   it("allows only the bundle, the hashed script, the drive's cache and Tauri's IPC", () => {
     const policy = directives(journeyCsp(["abc="]));
     expect(policy.get("default-src")).toEqual(["'self'"]);
-    expect(policy.get("script-src")).toEqual(["'self'", "'sha256-abc='"]);
+    expect(policy.get("script-src")).toEqual(["'self'", "'wasm-unsafe-eval'", "'sha256-abc='"]);
     expect(policy.get("connect-src")).toEqual(["'self'", "ipc:", "http://ipc.localhost"]);
     expect(policy.get("object-src")).toEqual([
       "keeper-hq-file:",

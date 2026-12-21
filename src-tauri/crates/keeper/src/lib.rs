@@ -1262,9 +1262,10 @@ pub fn run_with(mode: Mode) {
                 files_readonly_ipc::files_readonly_roots,
                 files_readonly_ipc::files_readonly_list,
                 files_readonly_ipc::files_readonly_get,
-                // The river's leaf viewer (journey E02 S4): a cached file's
-                // text, for keeper's app window and a journey window only.
+                // The river's leaf viewer (journey E02 S4, 0.14.2 E04): a cached file's
+                // text or binary bytes, for keeper's app window and a journey window only.
                 files_readonly_ipc::files_readonly_text,
+                files_readonly_ipc::files_readonly_bytes,
                 files_ipc::files_set_folder,
                 files_ipc::files_roles,
                 files_ipc::files_set_roles,

@@ -33,7 +33,9 @@ export function journeyCsp(scriptHashes: readonly string[]): string {
   const hashes = scriptHashes.map((hash) => `'sha256-${hash}'`);
   return [
     "default-src 'self'",
-    ["script-src", "'self'", ...hashes].join(" "),
+    // `'wasm-unsafe-eval'` lets PDF.js instantiate its bundled JPX/JBIG2/ICC WebAssembly decoders
+    // inside the worker on WebKitGTK/WKWebView without ever allowing JavaScript `eval` (0.14.2 M3).
+    ["script-src", "'self'", "'wasm-unsafe-eval'", ...hashes].join(" "),
     "style-src 'self' 'unsafe-inline'",
     ["img-src", "'self'", "data:", "blob:", ...CACHE].join(" "),
     ["media-src", "'self'", "data:", "blob:", ...CACHE].join(" "),

@@ -191,6 +191,12 @@ describe("search (E02-REQ-27)", () => {
     fireEvent.change(field(), { target: { value: "harbor" } });
     expect(within(searchPanel()).queryByRole("list", { name: "Results" })).toBeNull();
     expect(within(searchPanel()).queryByText("Winter light")).toBeNull();
+    // 0.14.2 E04-REQ-06: defaults to parent = current stone (2026: Harbor walk + Harbor lights).
+    await waitFor(() => expect(within(results()).getAllByRole("listitem")).toHaveLength(2));
+    // Switching Search in to the whole drive shows all 8 matches across tgdrive.
+    fireEvent.change(within(searchPanel()).getByRole("combobox", { name: "Search in" }), {
+      target: { value: "drive" },
+    });
     await waitFor(() => expect(within(results()).getAllByRole("listitem")).toHaveLength(8));
   });
 
@@ -208,16 +214,17 @@ describe("search (E02-REQ-27)", () => {
     await opened();
     await travel(RIVER_IDS.notes);
     await search("harbor");
-    fireEvent.change(within(searchPanel()).getByRole("combobox", { name: "Search in" }), {
-      target: { value: "collection" },
-    });
+    // 0.14.2 E04-REQ-06: defaults to strict parent = current stone (collection: Notes).
     await waitFor(() =>
       expect(finds(t)[finds(t).length - 1]).toMatchObject({
         text: "harbor",
         collection: RIVER_IDS.notes,
       }),
     );
-    // Session records and Own media are not under Notes.
+    // Expanding to subfolders under Notes finds the 6 matches below Notes (excluding Session records & Own media).
+    fireEvent.change(within(searchPanel()).getByRole("combobox", { name: "Search in" }), {
+      target: { value: "subtree" },
+    });
     await waitFor(() => expect(within(results()).getAllByRole("listitem")).toHaveLength(6));
   });
 
@@ -357,13 +364,14 @@ describe("Entries (E02-REQ-29)", () => {
     expect(within(list).getByText("Entry 97").closest("li")).toHaveAttribute("aria-posinset", "97");
   });
 
-  it("opens from 'All 32 entries →' and from selecting a row whose stone hides entries", async () => {
+  it("lists all 32 entries inside the map and opens Entries panel from the bottom bar", async () => {
     const t = rig();
     await opened();
     await travel(RIVER_IDS.notes);
     await travel(RIVER_IDS.journal);
     await travel(RIVER_IDS.y2026);
-    fireEvent.click(screen.getByRole("button", { name: "All 32 entries →" }));
+    expect(screen.getByTestId("journey-map-leaf-list")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Entries" }));
     const list = await within(searchPanel()).findByRole("list", { name: "2026 entries" });
     await waitFor(() => expect(within(list).getAllByRole("listitem").length).toBeGreaterThan(0));
     expect(within(list).getAllByRole("listitem")[0]).toHaveAttribute("aria-setsize", "32");

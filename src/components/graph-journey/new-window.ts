@@ -60,7 +60,9 @@ export function extensionTabUrl(api: ExtensionApi, link: string): string {
 }
 
 /** The shell's window opener, given by the desktop binding; `null` on the web. */
-export type OpenWindow = ((link: string, title: string) => Promise<unknown>) | null;
+export type OpenWindow =
+  | ((link: string, title: string, mode?: "river" | "file") => Promise<unknown>)
+  | null;
 
 /** Whether New window can open anything here: a tab of the extension page, or the shell's window. */
 export function canOpenWindow(open: OpenWindow, scope: unknown = globalThis): boolean {
@@ -86,6 +88,22 @@ export async function openNodeWindow(
       return;
     }
     if (open !== null) await open(link, node.title);
+  } catch (error: unknown) {
+    logged(error);
+  }
+}
+
+/**
+ * Open `node` in its own standalone OS file viewer window (0.14.2 E04-REQ-01, review H1): desktop
+ * shell only (`mode: "file"`). Never opens a web-extension tab without `mode=file`, which would
+ * focus a leaf as a river stone (INV-13). Settles once the request was made or refused; a refusal
+ * is logged, never thrown.
+ */
+export async function openFileWindow(node: WindowNode, open: OpenWindow): Promise<void> {
+  if (open === null) return;
+  const link = journeyViewLink(node.link);
+  try {
+    await open(link, node.title, "file");
   } catch (error: unknown) {
     logged(error);
   }

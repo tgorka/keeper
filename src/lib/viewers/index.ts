@@ -21,6 +21,7 @@ export {
   readOnlyFileUrl,
 } from "./file-asset-url";
 export { VIEWER_ICON } from "./icons";
+export { loadPdfCanvasViewer, type PdfCanvasViewerComponent } from "./pdf-canvas";
 export {
   extensionOf,
   FILE_FORMAT_ENTRIES,

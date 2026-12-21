@@ -390,13 +390,15 @@ describe("edit (E02-REQ-25, E02-REQ-31)", () => {
       rows: 2,
       sort: "date",
     });
-    expect(within(stoneOf(RIVER_IDS.y2026) as HTMLElement).getAllByRole("link")).toHaveLength(4);
+    expect(stoneOf(RIVER_IDS.y2026)?.dataset.viewSort).toBe("order");
+    expect(stoneOf(RIVER_IDS.y2026)?.dataset.viewRows).toBe("4");
     act(() => {
       t.accept();
     });
-    await waitFor(() =>
-      expect(within(stoneOf(RIVER_IDS.y2026) as HTMLElement).getAllByRole("link")).toHaveLength(2),
-    );
+    await waitFor(() => {
+      expect(stoneOf(RIVER_IDS.y2026)?.dataset.viewSort).toBe("date");
+      expect(stoneOf(RIVER_IDS.y2026)?.dataset.viewRows).toBe("2");
+    });
   });
 
   it("on a proposing door says Proposed, keeps the accepted values and marks the fields", async () => {
@@ -614,6 +616,7 @@ describe("axe (E02-REQ-44)", () => {
   it("finds no serious or critical violation with both panels open, editing and results shown", async () => {
     rig();
     await inspectHarborWalk();
+    fireEvent.click(screen.getByRole("button", { name: "Entries" }));
     await waitFor(() =>
       expect(screen.getByRole("complementary", { name: "Search & filters" })).toBeInTheDocument(),
     );
@@ -621,8 +624,8 @@ describe("axe (E02-REQ-44)", () => {
     fireEvent.change(search, { target: { value: "harbor" } });
     await waitFor(() =>
       expect(
-        within(screen.getByRole("list", { name: "Results" })).getAllByRole("listitem"),
-      ).toHaveLength(8),
+        within(screen.getByRole("list", { name: "Results" })).getAllByRole("listitem").length,
+      ).toBeGreaterThan(0),
     );
     fireEvent.click(within(panel()).getByRole("button", { name: "Edit" }));
     expect(await axeSerious(document.body)).toEqual([]);

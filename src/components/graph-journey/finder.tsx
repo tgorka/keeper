@@ -7,7 +7,7 @@
  * Agents draw only in the empty slot under the results (RJ/AD-7, journey E03).
  */
 import { Database, FileText, FolderOpen, PanelRightClose, Search, X } from "lucide-react";
-import { forwardRef, type ReactNode, useId, useState } from "react";
+import { forwardRef, type MouseEvent, type ReactNode, useId, useState } from "react";
 import type { NodeRefResolver } from "@/components/a2ui/node-ref-context";
 import type { GraphRiverPriority } from "@/lib/core/gen/operations";
 import { JOURNEY_FINDER_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
@@ -233,12 +233,16 @@ function HitRow({
   selected,
   entries,
   onPick,
+  onOpenRow,
+  onRowContextMenu,
 }: {
   hit: FinderHit;
   text: string;
   selected: boolean;
   entries: boolean;
   onPick(hit: FinderHit): void;
+  onOpenRow?(hit: FinderHit): void;
+  onRowContextMenu?(event: MouseEvent<HTMLElement>, hit: FinderHit): void;
 }) {
   const date = shortDate(hit.node.date);
   // The path below the drive's root: the domain chip already names the drive.
@@ -252,6 +256,12 @@ function HitRow({
       aria-current={selected ? "true" : undefined}
       className="journey-hit"
       onClick={() => onPick(hit)}
+      onDoubleClick={() => onOpenRow?.(hit)}
+      onContextMenu={(event) => {
+        if (onRowContextMenu === undefined) return;
+        event.stopPropagation();
+        onRowContextMenu(event, hit);
+      }}
     >
       <Icon className="journey-hit-icon" aria-hidden />
       <span className="journey-hit-text">
@@ -278,6 +288,8 @@ export interface FinderPanelProps {
   focusTitle: string | null;
   selected: string | null;
   onPick(hit: FinderHit): void;
+  onOpenRow?(hit: FinderHit): void;
+  onRowContextMenu?(event: MouseEvent<HTMLElement>, hit: FinderHit): void;
   onFold(): void;
   /**
    * keeper's resolver of the node links an agent surface in the finder's slot names (RJ/AD-7); the
@@ -327,8 +339,11 @@ export function FinderPanel(props: FinderPanelProps) {
                 value={finder.scope}
                 onChange={(event) => finder.setScope(event.target.value as SearchScope)}
               >
-                <option value="drive">{drive}</option>
                 {focusTitle !== null && <option value="collection">{focusTitle}</option>}
+                {focusTitle !== null && (
+                  <option value="subtree">{focusTitle} (and subfolders)</option>
+                )}
+                <option value="drive">{drive}</option>
               </select>
             </label>
             <Filters finder={finder} />
@@ -361,8 +376,10 @@ export function FinderPanel(props: FinderPanelProps) {
               </select>
             </label>
           </div>
-          {!entries && finder.text.trim() === "" && (
-            <p className="journey-muted">Type in the search field to search {drive}.</p>
+          {!entries && finder.text.trim() === "" && !filtered(finder.filters) && (
+            <p className="journey-muted">
+              Type in the search field or toggle a filter to search {drive}.
+            </p>
           )}
           {results.status === "loading" && results.hits.length === 0 && (
             <p className="journey-muted" role="status">
@@ -407,6 +424,8 @@ export function FinderPanel(props: FinderPanelProps) {
                   selected={hit.node.id === selected}
                   entries={entries}
                   onPick={props.onPick}
+                  onOpenRow={props.onOpenRow}
+                  onRowContextMenu={props.onRowContextMenu}
                 />
               )}
             />

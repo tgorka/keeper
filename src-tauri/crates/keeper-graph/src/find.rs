@@ -47,6 +47,7 @@ pub const MAX_FILTERS: usize = 16;
 pub struct Parsed {
     text: Option<String>,
     collection: Option<String>,
+    direct: bool,
     kind: Option<String>,
     tags: Vec<String>,
     bands: Vec<i64>,
@@ -56,13 +57,6 @@ pub struct Parsed {
     sort: Sort,
     limit: usize,
     offset: usize,
-}
-
-impl Parsed {
-    /// A collection's own members in order, not a search.
-    fn listing(&self) -> bool {
-        self.collection.is_some() && self.text.is_none()
-    }
 }
 
 /// `input` checked, or the member it is refused at (`InvalidArgument`).
@@ -100,7 +94,8 @@ pub fn parse(input: &Find) -> Result<Parsed, OpError> {
     if !(1..=page).contains(&input.limit) {
         return Err(OpError::invalid_argument("/limit", format!("1 to {page}")));
     }
-    let listing = input.collection.is_some() && text.is_none();
+    let direct = input.collection.is_some() && input.direct.unwrap_or(text.is_none());
+    let listing = input.collection.is_some() && text.is_none() && direct;
     let sort = match input.sort.as_deref() {
         None if listing => Sort::Order,
         None => Sort::Title,
@@ -149,6 +144,7 @@ pub fn parse(input: &Find) -> Result<Parsed, OpError> {
     Ok(Parsed {
         text,
         collection: input.collection.clone(),
+        direct,
         kind: input.kind.clone(),
         tags,
         bands,
@@ -182,7 +178,7 @@ impl Sql {
 fn body(parsed: &Parsed, domain: &str) -> (Sql, Sql) {
     let mut with = Sql::default();
     let mut from = Sql::default();
-    match (&parsed.collection, parsed.listing()) {
+    match (&parsed.collection, parsed.direct) {
         (Some(collection), true) => from.push(
             &format!(
                 " FROM kg_edges e JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
@@ -341,8 +337,8 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
     let ids: Vec<String> = hits.iter().map(|hit| hit.node.id.clone()).collect();
     let incoming = reader.links_in(&ids)?;
     let holders = match &scope {
-        // A collection's own list: every hit is its member.
-        Some(collection) if parsed.listing() => ids
+        // A collection's direct members: every hit is its member.
+        Some(collection) if parsed.direct => ids
             .iter()
             .map(|id| (id.clone(), collection.clone()))
             .collect(),

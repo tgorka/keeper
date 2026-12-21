@@ -829,7 +829,9 @@ describe("the re-check (one high, two mediums, four lows)", () => {
       await at2026();
       fireEvent.click(rowOf(RIVER_IDS.harborWalk));
       await waitFor(() => expect(panel()).toBeInTheDocument());
-      expect(searchPanel()).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Entries" }));
+      await waitFor(() => expect(searchPanel()).toBeInTheDocument());
+      expect(panel()).toBeInTheDocument();
     });
   });
 
@@ -979,7 +981,7 @@ describe("round 3", () => {
     await at2026();
     fireEvent.click(rowOf(RIVER_IDS.harborWalk));
     await waitFor(() => expect(inspectorShown()).toBeInTheDocument());
-    fireEvent.click(screen.getByRole("button", { name: "All 32 entries →" }));
+    fireEvent.click(screen.getByRole("button", { name: "Entries" }));
     await waitFor(() => expect(searchPanel()).toBeInTheDocument());
     expect(inspectorShown()).toBeNull();
     fireEvent.keyDown(document.body.querySelector(".journey-view") as Element, { key: "i" });
