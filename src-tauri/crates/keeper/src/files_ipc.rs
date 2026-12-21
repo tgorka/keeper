@@ -290,13 +290,6 @@ pub async fn files_set_release_mode(
     .map(Relayed::Here)
 }
 
-/// Whether this process drives the drives (rounds, write-back): embedded
-/// mode does; in daemon mode keeperd does (story 0.14.1 S1: the window
-/// knows keeperd's drives, and must never drive them a second time).
-pub(crate) fn drivers_run_here() -> bool {
-    !crate::hq_ipc::in_daemon_mode()
-}
-
 /// The success edge: every held domain whose replica is connected with
 /// nothing waiting in its outbox has completed a round, and `keeper-files`
 /// runs what follows it ([`Files::on_round`]): pins, the release pass under
@@ -306,7 +299,7 @@ pub(crate) fn drivers_run_here() -> bool {
 /// `drives`): the window starts none, and answers `false`.
 #[cfg_attr(not(desktop), allow(dead_code))]
 pub fn spawn_round_driver() -> bool {
-    if !drivers_run_here() {
+    if crate::hq_ipc::in_daemon_mode() {
         tracing::info!(
             "files: keeper's background service runs the drives' rounds; the window starts none"
         );
@@ -360,7 +353,7 @@ pub fn spawn_round_driver() -> bool {
 /// `drives`): the window starts none, and answers `false`.
 #[cfg_attr(not(desktop), allow(dead_code))]
 pub fn spawn_write_back_driver() -> bool {
-    if !drivers_run_here() {
+    if crate::hq_ipc::in_daemon_mode() {
         tracing::info!("files: keeper's background service runs the drives' write-back; the window starts none");
         return false;
     }

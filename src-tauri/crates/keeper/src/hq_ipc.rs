@@ -151,15 +151,11 @@ pub(crate) fn unavailable_sentence_shown() -> &'static str {
     }
 }
 
-/// What a byte scheme over the agents server answers with none here:
-/// `503` with [`DAEMON_REFUSAL`] in daemon mode, else `404` (the webview's
-/// retry affordance, as before).
+/// What a byte scheme over the agents server answers with none here: `404`
+/// (the webview's retry affordance). Daemon mode never comes here: its
+/// `keeper-hq-blob://` and `keeper-hq-file://` ask keeperd (0.14.1 S1).
 pub(crate) fn protocol_refusal() -> tauri::http::Response<Vec<u8>> {
-    if in_daemon_mode() {
-        crate::media_protocol::unavailable(DAEMON_REFUSAL)
-    } else {
-        crate::media_protocol::not_found()
-    }
+    crate::media_protocol::not_found()
 }
 
 /// Whether the service's start has finished (its replicas opened, or the

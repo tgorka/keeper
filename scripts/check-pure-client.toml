@@ -27,95 +27,6 @@
 
 # S1: the window reads keeperd's drives
 S1 = [
-  "chat_inline_preview:drives",
-  "chat_inline_preview:hq",
-  "chat_inline_preview:refuses",
-  "dictionary_accept_suggestion:drives",
-  "dictionary_term_delete:drives",
-  "dictionary_term_save:drives",
-  "dictionary_terms:drives",
-  "files_readonly_text:hq",
-  "files_readonly_text:refuses",
-  "media_block_clip:drives",
-  "media_block_clip:hq",
-  "media_block_clip:refuses",
-  "media_block_compose:drives",
-  "media_block_compose:hq",
-  "media_block_compose:refuses",
-  "media_block_find_marker:drives",
-  "media_block_find_marker:hq",
-  "media_block_find_marker:refuses",
-  "media_block_for_embed:drives",
-  "media_block_for_embed:hq",
-  "media_block_for_embed:refuses",
-  "media_block_resolve:drives",
-  "media_block_resolve:hq",
-  "media_block_resolve:refuses",
-  "protocol:file_protocol:drives",
-  "protocol:hq_blob_protocol:hq",
-  "protocol:hq_blob_protocol:refuses",
-  "protocol:hq_file_protocol:hq",
-  "protocol:hq_file_protocol:refuses",
-  "protocol:recording_protocol:drives",
-  "recording_destination_profiles:drives",
-  "recording_note_targets:drives",
-  "recording_open_path:drives",
-  "recording_path_preview:drives",
-  "recording_remove:drives",
-  "recording_remove_preview:drives",
-  "recording_retitle:drives",
-  "recording_reveal_folder:drives",
-  "recording_settings_get:drives",
-  "recording_settings_set:drives",
-  "recording_start:drives",
-  "recording_start:hq",
-  "recording_start:refuses",
-  "recordings_reconcile_now:drives",
-  "recovered_session_acknowledge:drives",
-  "recovered_sessions_list:drives",
-  "search_recordings:drives",
-  "setup:files_ipc::spawn_round_driver:hq",
-  "setup:files_ipc::spawn_round_driver:refuses",
-  "setup:files_ipc::spawn_write_back_driver:hq",
-  "setup:files_ipc::spawn_write_back_driver:refuses",
-  "setup:ipc::recordings_reconcile_tick:drives",
-  "setup:ipc::recover_orphaned_recordings:drives",
-  "setup:shell_mode::attach:hq",
-  "setup:wire::serves_nothing:hq",
-  "setup:wire::serves_nothing:refuses",
-  "share_out:drives",
-  "sync_browse:drives",
-  "sync_export_entry:drives",
-  "sync_export_pdf:drives",
-  "sync_open_entry:drives",
-  "sync_read_document:drives",
-  "sync_read_frontmatter:drives",
-  "sync_read_text:drives",
-  "sync_write_entry:drives",
-  "sync_write_entry:hq",
-  "sync_write_frontmatter:drives",
-  "sync_write_frontmatter:hq",
-  "transcript_add_speaker:drives",
-  "transcript_assign_speaker:drives",
-  "transcript_clip:drives",
-  "transcript_edit_utterance:drives",
-  "transcript_insert_utterance:drives",
-  "transcript_media:drives",
-  "transcript_merge_speakers:drives",
-  "transcript_read:drives",
-  "transcript_reassign_utterance:drives",
-  "transcript_rename_speaker:drives",
-  "transcript_split_utterance:drives",
-  "transcription_cancel:drives",
-  "transcription_models_fetch:drives",
-  "transcription_settings_set:drives",
-  "transcription_start:drives",
-  "transcription_status:drives",
-  "voices_people:drives",
-  "voices_people_merge:drives",
-  "voices_person_delete:drives",
-  "voices_person_rename:drives",
-  "voices_person_set_self:drives",
 ]
 
 # S2: keeperd hosts notes
@@ -151,9 +62,7 @@ S2 = [
   "notes_embed_write:notes",
   "notes_embedding_model_set:notes",
   "notes_export:drives",
-  "notes_export:hq",
   "notes_export:notes",
-  "notes_export:refuses",
   "notes_field_vocabulary:notes",
   "notes_forwardlinks:notes",
   "notes_gallery:notes",
@@ -227,6 +136,9 @@ S3 = [
   "cheat_sheet_sections:zones",
   "files_set_folder:zones",
   "files_set_roles:zones",
+  # S1's attach rescans the session zones on every change of keeperd's held drives (the
+  # registry is still the window's until S3 moves it).
+  "setup:shell_mode::attach:zones",
   "graph_collections:hq",
   "graph_collections:refuses",
   "graph_domains:hq",
@@ -241,7 +153,6 @@ S3 = [
   "graph_node:refuses",
   "graph_node_of_entry:hq",
   "graph_node_of_entry:refuses",
-  "graph_node_of_note:drives",
   "graph_node_of_note:hq",
   "graph_node_of_note:notes",
   "graph_node_of_note:refuses",
@@ -341,6 +252,10 @@ S3 = [
 
 # S4: keeperd owns the organisation account and pairing
 S4 = [
+  # From S1's list: the organisation's model set (`org_models`) and a pairing link
+  # (`hq_ipc::link_arrived`) are the account runtime and pairing, which S4 moves to keeperd.
+  "recording_start:hq",
+  "setup:shell_mode::attach:hq",
   "account_cancel_sign_in:account",
   "account_forget:account",
   "account_forget:hq",
@@ -482,6 +397,8 @@ S4 = [
 "fn:files_drives::FilesHistory::new:drives" = "`files_drives` internals behind `held`/`open`/`sessions_drive`: sinks, listed with every caller (S1)"
 "fn:files_drives::drive_folder:drives" = "`files_drives` internals behind `held`/`open`/`sessions_drive`: sinks, listed with every caller (S1)"
 "fn:files_drives::opener:drives" = "`files_drives` internals behind `held`/`open`/`sessions_drive`: sinks, listed with every caller (S1)"
+"fn:files_ipc::hq:refuses" = "embedded side: the relayed files commands and the drives' drivers; every command relays first and `spawn_round_driver`/`spawn_write_back_driver` return first in daemon mode (keeperd drives the drives)"
+"fn:files_ipc::write_back_domain:refuses" = "embedded only: `spawn_write_back_driver` returns first in daemon mode (keeperd runs write-back)"
 "fn:files_ipc::with_files:refuses" = "embedded side of relayed commands: every caller relays first (`relayed!` / `if in_daemon_mode()`)"
 "fn:files_organise_ipc::hq:refuses" = "embedded side of relayed commands: every caller relays first (`relayed!` / `if in_daemon_mode()`)"
 "fn:files_organise_ipc::with_domain:refuses" = "embedded side of relayed commands: every caller relays first (`relayed!` / `if in_daemon_mode()`)"
@@ -499,18 +416,13 @@ S4 = [
 "fn:notes_ipc::seed_default_spaces:notes" = "called only by `notes_vault`'s refresh: a sink, listed with every caller (S2)"
 "fn:notes_ipc::seed_default_templates:notes" = "called only by `notes_vault`'s refresh: a sink, listed with every caller (S2)"
 "fn:notes_ipc::sweep_pristine:notes" = "called only by `notes_vault`'s refresh: a sink, listed with every caller (S2)"
-"fn:wire::compose_runtime:hq" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
 "fn:wire::compose_runtime:notes" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
-"fn:wire::compose_runtime:refuses" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
 "fn:wire::hold_then_serve:hq" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
 "fn:wire::hold_then_serve:notes" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
-"fn:wire::hold_then_serve:refuses" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
 "fn:wire::serve:hq" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
 "fn:wire::serve:notes" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
-"fn:wire::serve:refuses" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
 "fn:wire::start:hq" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
 "fn:wire::start:notes" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
-"fn:wire::start:refuses" = "embedded only: setup runs `wire::start` in the `else` of `is_shell()`; in daemon mode the socket and its runtime are keeperd's"
 
 [e2e]
 # F1 (found by S5, no story owns it yet): a Core API call the window relays to keeperd

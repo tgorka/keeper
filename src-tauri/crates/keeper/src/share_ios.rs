@@ -123,6 +123,16 @@ pub async fn share_out(
     subpath: String,
 ) -> Result<(), IpcError> {
     let _ = &state;
+    // Daemon mode is a desktop's: no share sheet, and nothing fetched first.
+    if crate::hq_ipc::in_daemon_mode() {
+        let _ = (window, id, subpath);
+        return Err(IpcError {
+            code: keeper_core::vm::IpcErrorCode::Unsupported,
+            message: NOT_A_PHONE_SENTENCE.to_owned(),
+            account_id: None,
+            retriable: false,
+        });
+    }
     let named = subpath.clone();
     let target = tokio::task::spawn_blocking(move || {
         let held = crate::files_drives::by_id(&id)

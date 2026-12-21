@@ -100,7 +100,14 @@ pub(crate) fn open_cached(hq: &Hq, domain: &str) -> Result<Files, String> {
 /// served; only a server that cannot be reached lets the cache answer. A
 /// media element sends one request per seek; the entry it names was read,
 /// and its body cached, by `files_readonly_get` through [`open`].
+///
+/// Never in daemon mode: the window opens no replica there, and keeperd
+/// answers where its cache holds a body (`keeperds_cached_file`).
 pub(crate) fn open_served(hq: &Hq, domain: &str) -> Result<Files, String> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        return Err("keeper's background service serves this file".to_owned());
+    }
     build(hq, domain, true).map(|(_, files)| files)
 }
 

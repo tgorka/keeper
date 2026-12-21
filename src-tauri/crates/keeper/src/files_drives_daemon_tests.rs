@@ -426,9 +426,3 @@ async fn saves_ask_keeperd_first(
         "the emptied list rescans: no vault or zone stays on the forgotten drive"
     );
 }
-
-/// Embedded mode drives its own drives (the window holds its `Hq`).
-#[test]
-fn embedded_mode_drives_its_drives() {
-    assert!(crate::files_ipc::drivers_run_here());
-}

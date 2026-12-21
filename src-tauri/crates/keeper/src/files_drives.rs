@@ -508,20 +508,13 @@ pub(crate) fn inline_names(held: &HeldDrive, query: &str) -> Result<(Vec<String>
     if crate::hq_ipc::in_daemon_mode() {
         return daemon::inline_names(held, query);
     }
-    inline_names_here(held, &|name| {
-        keeper_core::chat::inline::walk_finds(query, name)
-    })
-}
-
-/// [`inline_names_in`] on the held domain, from its replica as it is.
-fn inline_names_here(
-    held: &HeldDrive,
-    matches: &dyn Fn(&str) -> bool,
-) -> Result<(Vec<String>, bool), String> {
     let hq =
         crate::hq_ipc::service().ok_or_else(|| crate::hq_ipc::unavailable_sentence().to_owned())?;
     let files = crate::files_readonly_ipc::open_cached(&hq, &held.domain)?;
-    inline_names_in(&files, held, matches).map_err(|error| error.to_string())
+    inline_names_in(&files, held, &|name| {
+        keeper_core::chat::inline::walk_finds(query, name)
+    })
+    .map_err(|error| error.to_string())
 }
 
 /// A sessions tree or Files pane entry's mark on a `keeper-files` drive
