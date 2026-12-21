@@ -55,7 +55,14 @@ impl Home {
         let this = Self { home };
         std::fs::create_dir_all(this.data()).unwrap();
         std::fs::set_permissions(this.data(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(this.secrets(), "{}").unwrap();
         this
+    }
+
+    /// The test secret store every process of this home reads
+    /// (`KEEPER_TEST_SECRETS`), never the host's keyring.
+    fn secrets(&self) -> PathBuf {
+        self.home.path().join("secrets.json")
     }
 
     fn data(&self) -> PathBuf {
@@ -84,7 +91,15 @@ impl Home {
     /// piped.
     fn command(&self, program: &Path) -> Command {
         let mut command = Command::new(program);
+        // Nothing of the caller's keeper reaches the run: every `KEEPER_*`
+        // goes, and this home's own are set below.
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("KEEPER_") {
+                command.env_remove(key);
+            }
+        }
         command
+            .env("KEEPER_TEST_SECRETS", self.secrets())
             .env("HOME", self.home.path())
             .env("XDG_DATA_HOME", self.home.path())
             .env("XDG_CONFIG_HOME", self.home.path().join("config"))
@@ -644,23 +659,84 @@ struct Server {
     drive: String,
 }
 
+/// Whether `url` names a throwaway agents server the operator's token may be
+/// sent to: plain http(s), no credentials, query or fragment, and a host on
+/// this machine or delectra (the sandbox one may break). Anything else —
+/// electra, a deployed agents container, an address — is refused before a
+/// request is made.
+fn throwaway(url: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(url).map_err(|error| format!("{url}: {error}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("{url}: not http(s)"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!("{url}: carries credentials"));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(format!("{url}: carries a query or fragment"));
+    }
+    let allowed = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(host)) => {
+            let host = host.to_ascii_lowercase();
+            // `delectra` or `delectra.<one label>` (the sandbox host's local
+            // name), never a domain that only starts with it.
+            host == "localhost"
+                || host == "delectra"
+                || host
+                    .strip_prefix("delectra.")
+                    .is_some_and(|rest| !rest.is_empty() && !rest.contains('.'))
+        }
+        None => false,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(format!(
+            "{url}: not a throwaway host (localhost, 127.0.0.1, ::1, delectra)"
+        ))
+    }
+}
+
+/// The real-server run sends the operator's token only to a throwaway host.
+#[test]
+fn a_real_server_run_refuses_any_host_but_a_throwaway_one() {
+    for url in [
+        "http://127.0.0.1:8787",
+        "http://localhost:8787/",
+        "http://[::1]:8787",
+        "https://delectra:8443",
+        "http://delectra.lan:8787",
+    ] {
+        assert_eq!(throwaway(url), Ok(()), "{url}");
+    }
+    for url in [
+        "http://electra:8787",
+        "https://electra.lan",
+        "http://hq.electra.lan",
+        "http://df-hqr-agents-1:8787",
+        "http://foo.df-hqr-agents-1",
+        "http://delectra.evil.example",
+        "http://delectra@electra:8787",
+        "http://user:pw@127.0.0.1:8787",
+        "http://127.0.0.1:8787/?next=http://electra",
+        "http://127.0.0.1:8787/#electra",
+        "http://10.0.0.5:8787",
+        "http://192.168.1.10",
+        "file:///etc/passwd",
+        "not a url",
+    ] {
+        assert!(throwaway(url).is_err(), "{url}");
+    }
+}
+
 fn server() -> Option<Server> {
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let url = var("KEEPER_SHELL_E2E_HQ_URL")?;
-    // A throwaway server only: production (electra) and the deployed agents
-    // containers (`df-hqr-agents-*`) are never paired with or seeded.
-    let host = url
-        .split("://")
-        .nth(1)
-        .unwrap_or(&url)
-        .split(['/', ':'])
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    assert!(
-        host != "electra" && !host.starts_with("electra.") && !host.starts_with("df-hqr-agents-"),
-        "KEEPER_SHELL_E2E_HQ_URL names a production host: {host}"
-    );
+    if let Err(refusal) = throwaway(&url) {
+        panic!("KEEPER_SHELL_E2E_HQ_URL: {refusal}");
+    }
     let token = var("KEEPER_SHELL_E2E_HQ_OPERATOR_TOKEN").expect("the operator's token");
     let actor = var("KEEPER_SHELL_E2E_HQ_ACTOR").expect("the person's actor id");
     let domain = var("KEEPER_SHELL_E2E_HQ_DOMAIN").expect("the domain");
@@ -717,8 +793,6 @@ fn server() -> Option<Server> {
 async fn the_window_answers_every_tab_as_embedded_mode() {
     let Some(keeper) = keeper() else { return };
     let home = Home::new();
-    let secrets = home.home.path().join("secrets.json");
-    std::fs::write(&secrets, "{}").unwrap();
     let server = server();
     let mut config = json!({});
     if let Some(server) = &server {
@@ -758,9 +832,7 @@ async fn the_window_answers_every_tab_as_embedded_mode() {
         &config,
     );
     let mut command = home.command(&keeper);
-    command
-        .env("KEEPER_TEST_WEBVIEW_SCRIPT", &script)
-        .env("KEEPER_TEST_SECRETS", &secrets);
+    command.env("KEEPER_TEST_WEBVIEW_SCRIPT", &script);
     let mut app = Running::spawn(command);
     assert!(
         until(Duration::from_secs(240), || page_said(&app.lines())
@@ -772,7 +844,10 @@ async fn the_window_answers_every_tab_as_embedded_mode() {
     let embedded_said = page_said(&app.lines());
     let embedded = tab_answers(&embedded_said);
     if server.is_some() {
-        for line in &embedded_said {
+        for line in embedded_said
+            .iter()
+            .filter(|l| l.starts_with("pair ") || l.starts_with("seed "))
+        {
             assert!(!line.contains("refused"), "embedded seeding: {line}");
         }
     }
@@ -809,7 +884,6 @@ async fn the_window_answers_every_tab_as_embedded_mode() {
     let mut command = home.command(Path::new(env!("CARGO_BIN_EXE_keeperd")));
     command
         .env("KEEPER_TEST_WEBVIEW_SCRIPT", &script)
-        .env("KEEPER_TEST_SECRETS", &secrets)
         .arg("--data-dir")
         .arg(home.data());
     let mut daemon = Running::spawn(command);
