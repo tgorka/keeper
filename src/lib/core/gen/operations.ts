@@ -6,7 +6,7 @@ import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "307221a051606006b04b036a5c9811ecf84cbe21b06dcba756fd7f1a906ec262";
+export const CATALOGUE_DIGEST = "73d8e4bf34ab977b46641a6accf99e17657f9db84caae008399a3abdb6fdfc32";
 
 export type { A2uiBatchVm };
 export type { LinkResolveInput };
@@ -785,6 +785,8 @@ export type Exact = {
   predicate: Relation;
 };
 
+export type Failure = "stale" | "closed" | "expired" | "offline" | "declined";
+
 /**
  * A failure's code and the worker's sentence.
  */
@@ -1019,6 +1021,27 @@ export type FilesReverseCommittedAnswer = {
   round?: unknown;
   round_error?: unknown;
   seq: unknown;
+};
+
+export type FilesTarget = {
+  device: string;
+  pair: string;
+  surface: Surface;
+  window: string;
+};
+
+/**
+ * No failure carries the old or replacement selection.
+ */
+export type FilesViewPresentReply = Presentation | {
+  status: Failure;
+};
+
+/**
+ * No failure carries the old or replacement selection.
+ */
+export type FilesViewSelectionReply = Selection | {
+  status: Failure;
 };
 
 /**
@@ -1975,6 +1998,13 @@ export type InstanceAnswer = {
   rank?: number | null;
 };
 
+export type Intent = {
+  entry_id: string;
+  expires_at_ms: number;
+  request_id: string;
+  revision: string;
+};
+
 export type Item = {
   citation: Citation;
   excerpt?: string | null;
@@ -2721,6 +2751,22 @@ export type PendingAnswer = {
   state: CommandStateAnswer;
 };
 
+export type PresentInput = {
+  execution_id: string;
+  intent: Intent;
+  target: FilesDomainTarget;
+};
+
+export type Presentation = {
+  entry_id: string;
+  request_id: string;
+  revision: string;
+  status: PresentationStatus;
+  target: FilesTarget;
+};
+
+export type PresentationStatus = "highlighted";
+
 /**
  * `files.preview_reversal`' answer: the server-planned inverse.
  */
@@ -2972,6 +3018,11 @@ export type QueryInput = {
   vault: string;
 };
 
+export type Reference = {
+  entry_id: string;
+  revision: string;
+};
+
 export type Relation = {
   direction: string;
   relation: string;
@@ -3125,6 +3176,22 @@ export type SearchInput = {
    */
   vault: string;
 };
+
+export type Selection = {
+  expires_at_ms: number;
+  items: Array<Reference>;
+  revision: string;
+  status: SelectionStatus;
+  target: FilesTarget;
+};
+
+export type SelectionInput = {
+  execution_id: string;
+  revision: string | null;
+  target: FilesDomainTarget;
+};
+
+export type SelectionStatus = "ready";
 
 /**
  * `sessions.send`'s answer.
@@ -3508,6 +3575,8 @@ export type SubmitterAnswer = {
   client: ClientAnswer;
   name?: string | null;
 };
+
+export type Surface = "journey" | "notes" | "atlas";
 
 /**
  * `a2ui.surface_delete`'s answer: the surface, its token and its action
@@ -4163,6 +4232,18 @@ export interface CoreOperations {
     effect: "read";
     input: UnreviewedInput;
     output: EventsAnswer;
+  };
+  "files.view_present": {
+    kind: "command";
+    effect: "write";
+    input: PresentInput;
+    output: FilesViewPresentReply;
+  };
+  "files.view_selection": {
+    kind: "query";
+    effect: "read";
+    input: SelectionInput;
+    output: FilesViewSelectionReply;
   };
   "graph.acknowledge": {
     kind: "command";

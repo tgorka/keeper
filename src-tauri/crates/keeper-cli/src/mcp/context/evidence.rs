@@ -43,7 +43,7 @@ pub(super) fn tools() -> Vec<Tool> {
     ]
 }
 
-fn parse(call: CallToolRequestParams) -> Option<Request> {
+pub(super) fn parse(call: CallToolRequestParams) -> Option<Request> {
     let mut args = call.arguments?;
     if args.contains_key("action") {
         return None;
@@ -78,7 +78,8 @@ fn accepts_memories(surface: &Surface, request: &Request, p: &Packet) -> bool {
     if p.memories.is_empty() && !omitted {
         return true;
     }
-    let (Surface::Memory, Request::Assemble { query, .. }) = (surface, request) else {
+    let (Surface::Memory | Surface::View, Request::Assemble { query, .. }) = (surface, request)
+    else {
         return false;
     };
     if !valid_memories(&p.memories)
@@ -223,13 +224,21 @@ fn accepts(surface: &Surface, input: &EvidenceInput, p: &Packet) -> bool {
 
 impl ContextDoor {
     pub(super) async fn evidence(&self, call: CallToolRequestParams) -> Option<CallToolResult> {
+        self.evidence_request(parse(call)?, None).await
+    }
+
+    pub(super) async fn evidence_request(
+        &self,
+        request: Request,
+        selection: Option<&keeper_files_api::live_view::Selection>,
+    ) -> Option<CallToolResult> {
         let input = EvidenceInput {
             target: DomainTarget {
                 server: self.server.as_str().to_owned(),
                 domain: self.binding.domain.clone(),
             },
             execution_id: self.binding.execution_id.clone(),
-            request: parse(call)?,
+            request,
         };
         let row = self
             .bound_call("files.context_evidence", json!(input))
@@ -241,6 +250,8 @@ impl ContextDoor {
         let packet: Packet = serde_json::from_value(row.clone()).ok()?;
         if serde_json::to_value(&packet).ok()? != row
             || !accepts(&self.binding.surface, &input, &packet)
+            || (self.binding.surface == Surface::View
+                && !selection.is_some_and(|s| super::live_view::covers(s, &packet)))
         {
             return None;
         }

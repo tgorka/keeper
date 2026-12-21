@@ -10,6 +10,7 @@
 //! and runs the device's round, as 116.4's verbs did; the answers are the
 //! JSON those verbs printed, without `ok`.
 
+mod live_view;
 mod memory;
 mod review;
 
@@ -26,6 +27,7 @@ use keeper_files_api::catalogue::{
 };
 use keeper_files_api::catalogue::{EvidenceInput, ReleaseInput};
 use keeper_files_api::evidence::{is_digest, Packet, Request};
+use keeper_files_api::live_view::{PresentInput, SelectionInput};
 use keeper_files_api::memory::{InspectInput, ProposeInput as MemoryProposeInput, ReviewInput};
 use keeper_files_api::wire::{ReviewerRole, Reviewers, RoleReviewers};
 use keeper_ports::ReplicaError;
@@ -750,12 +752,15 @@ impl Module for FilesModule {
             ($id:literal, $input:ty, $query:expr) => {{
                 bind_context!(read, $id, $input, $query, Some);
             }};
-            ($method:ident, $id:literal, $input:ty, $query:expr, $decode:expr) => {{
+            ($method:ident, $id:literal, $input:ty, $query:expr, $decode:expr $(, $caller:pat)?) => {{
                 let query = $query;
                 let held = Arc::clone(&self.bindings);
-                bindings.$method($id, move |_, raw| {
+                bindings.$method($id, move |_context, raw| {
                     let held = Arc::clone(&held);
                     async move {
+                        $(if !matches!(_context.caller(), $caller) {
+                            return Err(context_unavailable());
+                        })?
                         tokio::task::spawn_blocking(move || {
                             let input: $input = $decode(raw)?;
                             let binding = chosen(&held, &input.target).ok()?;
@@ -771,6 +776,25 @@ impl Module for FilesModule {
             }};
         }
         if let Some(assemble) = self.assemble {
+            // Keep the ephemeral highlight proposal on the restricted MCP
+            // route. Neither a local call nor another door can submit it.
+            use keeper_runtime_api::{Caller, Door};
+            bind_context!(
+                read,
+                "files.view_selection",
+                SelectionInput,
+                live_view::selection,
+                live_view::input,
+                Caller::Wire { door: Door::Mcp }
+            );
+            bind_context!(
+                write,
+                "files.view_present",
+                PresentInput,
+                live_view::present,
+                live_view::input,
+                Caller::Wire { door: Door::Mcp }
+            );
             bind_context!(
                 "files.context_evidence",
                 EvidenceInput,

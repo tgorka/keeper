@@ -88,7 +88,23 @@ pub(crate) fn directory_synced(path: &Path) {
 /// keeperd in daemon mode, the wire on and `tgdrive` listed (and `extra`),
 /// over a started `Hq` holding `tgdrive`, its directory synced.
 async fn keeperd_holding(extra: &[(&str, &str)]) -> (tempfile::TempDir, Headless, String) {
-    keeperd_holding_seeded(extra, directory_synced).await
+    let (dir, headless, server) = keeperd_holding_seeded(extra, directory_synced).await;
+    // Core::bound signals the first settled binding. A fixture that promises
+    // a synced personal domain also needs its live actor directory readable.
+    // Keep the actual wire calls single-shot, including graph.watch.
+    let host = headless.inner().live_host();
+    assert!(
+        eventually(Duration::from_secs(10), || {
+            host.held().iter().any(|domain| {
+                domain.server == server
+                    && domain.domain == "tgdrive"
+                    && host.eligible(domain).is_ok()
+            })
+        })
+        .await,
+        "keeperd holds the seeded personal domain and can read its synced directory"
+    );
+    (dir, headless, server)
 }
 
 /// [`keeperd_holding`] with `seed` run on the replica's file before the

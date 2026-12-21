@@ -5774,6 +5774,395 @@
     },
     {
       "cli": {
+        "positional": [],
+        "words": [
+          "files",
+          "view-present"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "files.view_present",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          },
+          "Intent": {
+            "additionalProperties": false,
+            "properties": {
+              "entry_id": {
+                "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$",
+                "type": "string"
+              },
+              "expires_at_ms": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "request_id": {
+                "type": "string"
+              },
+              "revision": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "request_id",
+              "revision",
+              "entry_id",
+              "expires_at_ms"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "execution_id": {
+            "type": "string"
+          },
+          "intent": {
+            "$ref": "#/$defs/Intent"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "execution_id",
+          "intent"
+        ],
+        "title": "PresentInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "Failure": {
+            "enum": [
+              "stale",
+              "closed",
+              "expired",
+              "offline",
+              "declined"
+            ],
+            "type": "string"
+          },
+          "Presentation": {
+            "additionalProperties": false,
+            "properties": {
+              "entry_id": {
+                "type": "string"
+              },
+              "request_id": {
+                "type": "string"
+              },
+              "revision": {
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/$defs/PresentationStatus"
+              },
+              "target": {
+                "$ref": "#/$defs/Target"
+              }
+            },
+            "required": [
+              "status",
+              "target",
+              "revision",
+              "request_id",
+              "entry_id"
+            ],
+            "type": "object"
+          },
+          "PresentationStatus": {
+            "enum": [
+              "highlighted"
+            ],
+            "type": "string"
+          },
+          "Surface": {
+            "enum": [
+              "journey",
+              "notes",
+              "atlas"
+            ],
+            "type": "string"
+          },
+          "Target": {
+            "additionalProperties": false,
+            "properties": {
+              "device": {
+                "type": "string"
+              },
+              "pair": {
+                "type": "string"
+              },
+              "surface": {
+                "$ref": "#/$defs/Surface"
+              },
+              "window": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "pair",
+              "device",
+              "window",
+              "surface"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/Presentation"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "status": {
+                "$ref": "#/$defs/Failure"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "No failure carries the old or replacement selection.",
+        "title": "Reply"
+      },
+      "page": null,
+      "proposal": "itself",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "request a highlight from a sharing window, subject to current consent",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "files",
+          "view-selection"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "files.view_selection",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "execution_id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "execution_id",
+          "revision"
+        ],
+        "title": "SelectionInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "Failure": {
+            "enum": [
+              "stale",
+              "closed",
+              "expired",
+              "offline",
+              "declined"
+            ],
+            "type": "string"
+          },
+          "Reference": {
+            "additionalProperties": false,
+            "properties": {
+              "entry_id": {
+                "type": "string"
+              },
+              "revision": {
+                "pattern": "^[0-9]{1,64}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "entry_id",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "Selection": {
+            "additionalProperties": false,
+            "properties": {
+              "expires_at_ms": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "items": {
+                "items": {
+                  "$ref": "#/$defs/Reference"
+                },
+                "maxItems": 16,
+                "type": "array"
+              },
+              "revision": {
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/$defs/SelectionStatus"
+              },
+              "target": {
+                "$ref": "#/$defs/Target"
+              }
+            },
+            "required": [
+              "status",
+              "target",
+              "revision",
+              "items",
+              "expires_at_ms"
+            ],
+            "type": "object"
+          },
+          "SelectionStatus": {
+            "enum": [
+              "ready"
+            ],
+            "type": "string"
+          },
+          "Surface": {
+            "enum": [
+              "journey",
+              "notes",
+              "atlas"
+            ],
+            "type": "string"
+          },
+          "Target": {
+            "additionalProperties": false,
+            "properties": {
+              "device": {
+                "type": "string"
+              },
+              "pair": {
+                "type": "string"
+              },
+              "surface": {
+                "$ref": "#/$defs/Surface"
+              },
+              "window": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "pair",
+              "device",
+              "window",
+              "surface"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "anyOf": [
+          {
+            "$ref": "#/$defs/Selection"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "status": {
+                "$ref": "#/$defs/Failure"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "No failure carries the old or replacement selection.",
+        "title": "Reply"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "check the shared selection of one paired window",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
         "positional": [
           "/event_id",
           "/delta_digest"

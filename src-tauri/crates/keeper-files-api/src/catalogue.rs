@@ -30,7 +30,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::memory;
+use crate::{live_view, memory};
 
 /// The module's id.
 pub const MODULE: &str = "files";
@@ -914,6 +914,39 @@ const fn op(
 
 /// Only hosts with a local evidence assembler serve these operations.
 pub static EVIDENCE_OPERATIONS: &[OperationSpec] = &[
+    op(
+        "files.view_selection",
+        (Kind::Query, Effect::Read),
+        "check the shared selection of one paired window",
+        (
+            schema::<live_view::SelectionInput>,
+            schema::<live_view::Reply<live_view::Selection>>,
+        ),
+        CliHint {
+            words: &["files", "view-selection"],
+            positional: &[],
+        },
+        &[],
+    ),
+    // The sender may only propose. A live desktop independently decides
+    // whether its current consent permits this one ephemeral highlight.
+    OperationSpec {
+        proposal: ProposalForm::Itself,
+        ..op(
+            "files.view_present",
+            (Kind::Command, Effect::Write),
+            "request a highlight from a sharing window, subject to current consent",
+            (
+                schema::<live_view::PresentInput>,
+                schema::<live_view::Reply<live_view::Presentation>>,
+            ),
+            CliHint {
+                words: &["files", "view-present"],
+                positional: &[],
+            },
+            &[],
+        )
+    },
     op(
         "files.context_evidence",
         (Kind::Query, Effect::Read),

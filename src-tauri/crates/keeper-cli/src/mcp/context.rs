@@ -1,6 +1,7 @@
 //! A launcher-bound stdio server. No discovery or arbitrary operation dispatch.
 mod evidence;
 mod graph;
+mod live_view;
 mod memory;
 
 use std::fs::File;
@@ -42,6 +43,7 @@ enum Surface {
     Graph,
     Evidence,
     Memory,
+    View,
 }
 
 fn surface<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Surface, D::Error> {
@@ -49,11 +51,17 @@ fn surface<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Surface, D::Error>
         "graph" => Ok(Surface::Graph),
         "evidence" => Ok(Surface::Evidence),
         "memory" => Ok(Surface::Memory),
+        "view" => Ok(Surface::View),
         _ => Err(serde::de::Error::custom("unknown context surface")),
     }
 }
 
+#[cfg(test)]
+type Script = std::sync::Mutex<std::collections::VecDeque<(&'static str, Value, Value)>>;
+
 pub(super) struct ContextDoor {
+    #[cfg(test)]
+    script: Option<Script>,
     door: Door,
     binding: Binding,
     server: keeper_ports::server::ServerUrl,
@@ -61,6 +69,8 @@ pub(super) struct ContextDoor {
     // Keep the original inode alive so an unlink/recreate cannot reuse its identity.
     original: File,
     closed: AtomicBool,
+    // An execution can lose its pairing but never acquire a replacement.
+    view_target: std::sync::OnceLock<keeper_files_api::live_view::Target>,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -80,6 +90,8 @@ impl Binding {
         if !valid_id(&binding.server)
             || !keeper_files_api::agent_write::is_domain_name(&binding.domain)
             || !valid_id(&binding.execution_id)
+            || (binding.surface == Surface::View
+                && !keeper_files_api::evidence::is_memory_id(&binding.execution_id))
         {
             return None;
         }
@@ -93,12 +105,15 @@ impl ContextDoor {
         // Keep comparing the raw launcher values, but address the paired server canonically.
         let server = keeper_ports::server::ServerUrl::parse(&binding.server).ok()??;
         Some(Self {
+            #[cfg(test)]
+            script: None,
             door,
             binding,
             server,
             path: path.to_owned(),
             original,
             closed: AtomicBool::new(false),
+            view_target: std::sync::OnceLock::new(),
         })
     }
 
@@ -120,6 +135,18 @@ impl ContextDoor {
 
     async fn bound_call(&self, operation: &str, input: Value) -> Option<Value> {
         self.current()?;
+        #[cfg(test)]
+        if let Some(script) = &self.script {
+            let (name, request, row) = script
+                .lock()
+                .expect("script")
+                .pop_front()
+                .expect("unexpected call");
+            assert_eq!(operation, name);
+            assert_eq!(input, request);
+            self.current()?;
+            return Some(row);
+        }
         let result = self.door.call(operation, input, Detail::Full).await;
         self.current()?;
         result.ok()
@@ -129,6 +156,7 @@ impl ContextDoor {
         self.current()?;
         match self.binding.surface {
             Surface::Graph => return self.graph(request).await,
+            Surface::View => return self.view(request).await,
             Surface::Memory if request.name == memory::PROPOSE => {
                 return self.propose(request).await
             }
@@ -191,6 +219,7 @@ impl ServerHandler for ContextDoor {
     ) -> Result<ListToolsResult, McpError> {
         let tools = match self.binding.surface {
             Surface::Graph => graph::tools(),
+            Surface::View => live_view::tools(),
             Surface::Evidence => evidence::tools(),
             Surface::Memory => memory::tools(),
             Surface::File => vec![Tool::new(

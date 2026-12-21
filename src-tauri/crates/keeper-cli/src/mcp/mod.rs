@@ -40,6 +40,7 @@ fn context_only(id: &str) -> bool {
     crate::files::is_context_query(id)
         || id.starts_with("graph.context_")
         || id.starts_with("files.memory_")
+        || id.starts_with("files.view_")
 }
 
 /// The fixed sentence of a `present` operation (A2UI/AD-8): in

@@ -36,6 +36,8 @@ pub mod evidence;
 pub mod facts;
 pub mod history;
 pub mod ids;
+#[cfg(feature = "catalogue")]
+pub mod live_view;
 pub mod local;
 #[cfg(feature = "catalogue")]
 pub mod memory;

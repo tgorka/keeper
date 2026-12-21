@@ -37,6 +37,7 @@ import {
 } from "react";
 import { useStore } from "zustand";
 import { nodeRefResolver, type ResolvedNode } from "@/components/a2ui/node-ref-resolver";
+import { ShareSelection, type ViewPairing } from "@/components/context-view/share-selection";
 import { coreClient } from "@/lib/core";
 import type {
   DomainVm,
@@ -446,7 +447,39 @@ interface Viewing {
   path: GraphRiverNodeVm[];
 }
 
+/** Scope local node ids to their drive. No graph id or locator is a file id. */
+export function journeyRowKey(domain: DomainVm, node: string): string {
+  return JSON.stringify([domain.server, domain.domain, node]);
+}
+
+/** Mirror StoneBody's visible entries, including the shorter lists on source stones. */
+function selectionRows(frame: GraphRiverOutput, domain: DomainVm, slots: ChartSlots) {
+  if (frame.domain !== domain.domain) return [];
+  const chart = frame.layout === "chart";
+  const stones = chart
+    ? frame.stones.filter((stone) => slots.has(stone.node.id))
+    : journeyPlacement(frame, LANDSCAPES[landscapeFor(frame.path.length)])
+        .filter(({ place }) => place !== "parent")
+        .map(({ stone }) => stone);
+  return stones.flatMap((stone) => {
+    const { mode } = stone.view;
+    const count =
+      stone.role === "source"
+        ? 1
+        : mode === "records"
+          ? stone.rows.length
+          : mode === "names" && (chart || stone.role !== "current")
+            ? 3
+            : 0;
+    return stone.rows
+      .slice(0, count)
+      .map(({ node }) => ({ id: journeyRowKey(domain, node.id), label: node.title }));
+  });
+}
+
 export interface RiverViewProps {
+  /** Only the paired desktop supplies approved refs, keyed by journeyRowKey. */
+  pairing?: ViewPairing;
   /** Start at this node (a detached window's), not at the first domain's root. */
   focus?: RiverFocus;
   /**
@@ -465,6 +498,7 @@ export interface RiverViewProps {
 }
 
 export default function RiverView({
+  pairing,
   focus,
   detached = false,
   onFocusTitle,
@@ -1055,6 +1089,17 @@ export default function RiverView({
           </div>
         </div>
       </header>
+      {pairing && (
+        <ShareSelection
+          surface="journey"
+          pairing={pairing}
+          rows={
+            frame && domain && status === "ready" && !error && !viewing
+              ? selectionRows(frame, domain, slots)
+              : []
+          }
+        />
+      )}
       {error !== null && (
         <div role="alert" className="journey-error" inert={viewing !== null}>
           <p>{error}</p>
