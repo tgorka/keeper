@@ -17,7 +17,9 @@ import {
   ChevronDown,
   ChevronUp,
   Database,
+  FilePlus,
   FolderOpen,
+  FolderPlus,
   MapPin,
   Search,
   Star,
@@ -235,6 +237,8 @@ export interface RiverStoneFaceProps {
   onInspectStone(stone: GraphRiverStoneVm): void;
   onOpenRow(node: GraphRiverNodeVm, path?: readonly GraphRiverNodeVm[]): void;
   onPickHit(hit: FinderHit): void;
+  onNewFile?(stone: GraphRiverStoneVm): void;
+  onNewFolder?(stone: GraphRiverStoneVm): void;
   onStoneContextMenu?(event: MouseEvent<HTMLElement>, stone: GraphRiverStoneVm): void;
   onRowContextMenu?(event: MouseEvent<HTMLElement>, hit: FinderHit): void;
 }
@@ -257,6 +261,8 @@ export function RiverStoneFace({
   onInspectStone,
   onOpenRow,
   onPickHit,
+  onNewFile,
+  onNewFolder,
   onStoneContextMenu,
   onRowContextMenu,
 }: RiverStoneFaceProps) {
@@ -367,9 +373,32 @@ export function RiverStoneFace({
                   ))}
                 </select>
               </label>
+              {onNewFile !== undefined && (
+                <button
+                  type="button"
+                  className="journey-face-minor"
+                  aria-label={`New file in ${stone.node.title}`}
+                  title="New file (.md)"
+                  onClick={() => onNewFile(stone)}
+                >
+                  <FilePlus className="size-4" aria-hidden />
+                </button>
+              )}
+              {onNewFolder !== undefined && (
+                <button
+                  type="button"
+                  className="journey-face-minor"
+                  aria-label={`New folder in ${stone.node.title}`}
+                  title="New folder (stone)"
+                  onClick={() => onNewFolder(stone)}
+                >
+                  <FolderPlus className="size-4" aria-hidden />
+                </button>
+              )}
               <button
                 type="button"
                 className="journey-face-minor"
+                data-filter-toggle=""
                 aria-expanded={showFilterBar}
                 aria-label={showFilterBar ? "Close filters" : `Filter in ${stone.node.title}`}
                 onClick={() => (showFilterBar ? clear() : onToggleFilter(true))}

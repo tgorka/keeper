@@ -3611,3 +3611,219 @@
     width: fit-content;
   }
 }
+
+/* ── LeafViewer editing toolbar & River Journey action modal (create / rename / delete) ──── */
+
+.journey-viewer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.journey-viewer-dirty {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 11px;
+  font-weight: 500;
+  border: 1px solid color-mix(in srgb, var(--held) 34%, transparent);
+  background: color-mix(in srgb, var(--held) 14%, transparent);
+  color: var(--held);
+}
+
+.journey-viewer-save:enabled {
+  border-color: color-mix(in srgb, var(--river-lantern) 55%, var(--border));
+}
+
+.journey-viewer-banner,
+.journey-viewer-banner-error {
+  display: flex;
+  align-items: center;
+  padding: 5px 14px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.journey-viewer-banner {
+  background: var(--secondary);
+  color: var(--foreground);
+}
+
+.journey-viewer-banner-error {
+  background: color-mix(in srgb, var(--destructive) 12%, var(--background));
+  color: var(--destructive);
+}
+
+.journey-water-btn-danger:hover {
+  color: var(--destructive);
+  border-color: color-mix(in srgb, var(--destructive) 48%, transparent);
+}
+
+.journey-action-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: color-mix(in srgb, var(--river-pill) 72%, transparent);
+}
+
+.journey-action-dialog {
+  --journey-ink: var(--river-edge-contains);
+  width: min(440px, 100%);
+  border: 1px solid color-mix(in srgb, var(--river-edge-contains) 24%, transparent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--river-pill) 98%, black);
+  color: var(--journey-ink);
+  box-shadow: 0 18px 46px color-mix(in srgb, var(--river-pill) 75%, transparent);
+  overflow: hidden;
+  --foreground: var(--journey-ink);
+  --muted-foreground: color-mix(in srgb, var(--journey-ink) 78%, var(--river-jade));
+  --border: color-mix(in srgb, var(--journey-ink) 20%, transparent);
+  --destructive: color-mix(in srgb, var(--river-flag) 58%, var(--journey-ink));
+}
+
+.journey-action-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 16px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.journey-action-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--journey-ink);
+}
+
+.journey-action-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  color: var(--muted-foreground);
+  cursor: pointer;
+}
+
+.journey-action-close:hover {
+  background: var(--river-row-selected);
+  color: var(--journey-ink);
+}
+
+.journey-action-close:focus-visible,
+.journey-action-btn:focus-visible {
+  outline: 2px solid var(--river-lantern);
+  outline-offset: 2px;
+}
+
+.journey-action-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px 16px;
+}
+
+.journey-action-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.journey-action-label {
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.journey-action-input {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: color-mix(in srgb, var(--river-pill) 80%, black);
+  color: var(--journey-ink);
+  font-size: 13.5px;
+}
+
+.journey-action-input:focus-visible {
+  outline: 2px solid var(--river-lantern);
+  outline-offset: 1px;
+}
+
+.journey-action-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--muted-foreground);
+}
+
+.journey-action-error {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--destructive);
+}
+
+.journey-action-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.journey-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 12px;
+  background: transparent;
+  color: var(--journey-ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.journey-action-btn:enabled:hover {
+  background: var(--river-row-selected);
+}
+
+.journey-action-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.journey-action-btn-primary {
+  border-color: color-mix(in srgb, var(--river-lantern) 55%, transparent);
+  background: color-mix(in srgb, var(--river-lantern) 18%, transparent);
+}
+
+.journey-action-btn-primary:enabled:hover {
+  background: color-mix(in srgb, var(--river-lantern) 28%, transparent);
+}
+
+.journey-action-btn-danger {
+  border-color: color-mix(in srgb, var(--river-flag) 55%, transparent);
+  background: color-mix(in srgb, var(--river-flag) 18%, transparent);
+  color: var(--destructive);
+}
+
+.journey-action-btn-danger:enabled:hover {
+  background: color-mix(in srgb, var(--river-flag) 28%, transparent);
+}

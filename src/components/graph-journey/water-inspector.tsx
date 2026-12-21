@@ -11,13 +11,17 @@ import {
   CircleCheck,
   CornerDownRight,
   Database,
+  FilePlus,
   FileText,
   FolderOpen,
+  FolderPlus,
   Info,
   Link2,
   Lock,
   Pencil,
   ShieldAlert,
+  TextCursorInput,
+  Trash2,
   X,
 } from "lucide-react";
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
@@ -25,6 +29,7 @@ import type { NodeRefResolver } from "@/components/a2ui/node-ref-context";
 import type {
   GraphInspectorPropertyVm,
   GraphRiverLinkVm,
+  GraphRiverNodeVm,
   GraphRiverPriority,
   GraphRiverStoneVm,
   GraphStoneMode,
@@ -403,6 +408,10 @@ export interface WaterInspectorProps {
   incomingShown: boolean;
   onToggleIncoming(): void;
   onOpenLink(link: GraphRiverLinkVm): void;
+  onNewFile?(node: GraphRiverNodeVm): void;
+  onNewFolder?(node: GraphRiverNodeVm): void;
+  onRenameNode?(node: GraphRiverNodeVm, currentName: string): void;
+  onDeleteNode?(node: GraphRiverNodeVm): void;
   agentResolver?: NodeRefResolver;
 }
 
@@ -536,6 +545,54 @@ export function WaterInspector(props: WaterInspectorProps) {
           </h2>
           <span className="journey-water-rule" aria-hidden />
           <div className="journey-water-head-actions">
+            {!inspector.editing && model !== null && isCollection && (
+              <>
+                {props.onNewFile !== undefined && (
+                  <button
+                    type="button"
+                    className="journey-water-btn"
+                    onClick={() => props.onNewFile?.(model.node)}
+                  >
+                    <FilePlus className="size-3.5" aria-hidden />
+                    New file
+                  </button>
+                )}
+                {props.onNewFolder !== undefined && (
+                  <button
+                    type="button"
+                    className="journey-water-btn"
+                    onClick={() => props.onNewFolder?.(model.node)}
+                  >
+                    <FolderPlus className="size-3.5" aria-hidden />
+                    New folder
+                  </button>
+                )}
+              </>
+            )}
+            {!inspector.editing && model !== null && !(root && !isSelectedFile) && (
+              <>
+                {props.onRenameNode !== undefined && (
+                  <button
+                    type="button"
+                    className="journey-water-btn"
+                    onClick={() => props.onRenameNode?.(model.node, model.node.title)}
+                  >
+                    <TextCursorInput className="size-3.5" aria-hidden />
+                    Rename
+                  </button>
+                )}
+                {props.onDeleteNode !== undefined && (
+                  <button
+                    type="button"
+                    className="journey-water-btn journey-water-btn-danger"
+                    onClick={() => props.onDeleteNode?.(model.node)}
+                  >
+                    <Trash2 className="size-3.5" aria-hidden />
+                    Delete
+                  </button>
+                )}
+              </>
+            )}
             {!inspector.editing && model?.editable && (
               <button type="button" className="journey-water-btn" data-edit onClick={startEdit}>
                 <Pencil className="size-3.5" aria-hidden />

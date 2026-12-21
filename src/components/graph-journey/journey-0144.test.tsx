@@ -10,11 +10,11 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { afterEach, describe, expect, it } from "vitest";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import { RIVER_DOMAIN, RIVER_IDS } from "../../../dev/river-fixture";
-import { riverTransport } from "../../../dev/river-transport";
+import { type RiverTransportOptions, riverTransport } from "../../../dev/river-transport";
 import RiverView from "./river-view";
 
-function rig() {
-  const transport = riverTransport();
+function rig(options?: RiverTransportOptions) {
+  const transport = riverTransport(options);
   resetCoreClientForTest(createCoreClient(transport));
   return transport;
 }
@@ -145,6 +145,87 @@ describe("0.14.4 right-bank in-map scrolling and scroll indicator", () => {
     fireEvent.wheel(currentRight, { deltaY: -60 });
     await waitFor(() =>
       expect(within(pager).getByText("1–4 of 11 collections")).toBeInTheDocument(),
+    );
+  });
+});
+
+describe("0.14.4 create file, create folder (stone), rename and delete from River Journey", () => {
+  it("opens New file and New folder dialogs from the main stone header and submits cleanly", async () => {
+    const edits: unknown[] = [];
+    rig({
+      answer: (op, input) => {
+        if (op === "graph.edit") {
+          edits.push(input);
+          return { ok: true, kept: true, created_node: "n-created" };
+        }
+        return undefined;
+      },
+    });
+    render(<RiverView focus={{ ...RIVER_DOMAIN, node: RIVER_IDS.notes }} />);
+    await screen.findByRole("list", { name: "Notes entries" });
+
+    // Create new file via the main stone's New file button.
+    fireEvent.click(screen.getByRole("button", { name: "New file in Notes" }));
+    const fileDialog = await screen.findByTestId("journey-action-dialog");
+    fireEvent.change(within(fileDialog).getByLabelText("File name (defaults to .md)"), {
+      target: { value: "Trip notes" },
+    });
+    fireEvent.click(within(fileDialog).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(screen.queryByTestId("journey-action-dialog")).toBeNull());
+    expect(edits).toContainEqual(
+      expect.objectContaining({
+        edit: expect.objectContaining({
+          kind: "connect",
+          node_id: RIVER_IDS.notes,
+          target: { kind: "new", node_kind: "Resource", title: "Trip notes.md" },
+        }),
+      }),
+    );
+
+    // Create new folder (stone) via the main stone's New folder button.
+    fireEvent.click(screen.getByRole("button", { name: "New folder in Notes" }));
+    const folderDialog = await screen.findByTestId("journey-action-dialog");
+    fireEvent.change(within(folderDialog).getByLabelText("Folder name"), {
+      target: { value: "Experiments" },
+    });
+    fireEvent.click(within(folderDialog).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(screen.queryByTestId("journey-action-dialog")).toBeNull());
+    expect(edits).toContainEqual(
+      expect.objectContaining({
+        edit: expect.objectContaining({
+          kind: "connect",
+          node_id: RIVER_IDS.notes,
+          target: { kind: "new", node_kind: "Collection", title: "Experiments" },
+        }),
+      }),
+    );
+
+    // Rename & Delete are exposed right on the bottom waterline inspector for non-root nodes.
+    const inspector = screen.getByRole("complementary", { name: "Inspector" });
+    fireEvent.click(within(inspector).getByRole("button", { name: "Rename" }));
+    const renameDialog = await screen.findByTestId("journey-action-dialog");
+    fireEvent.change(within(renameDialog).getByLabelText("New name"), {
+      target: { value: "Field Notes" },
+    });
+    fireEvent.click(within(renameDialog).getByRole("button", { name: "Rename" }));
+    await waitFor(() => expect(screen.queryByTestId("journey-action-dialog")).toBeNull());
+    expect(edits).toContainEqual(
+      expect.objectContaining({
+        edit: { kind: "set_title", node_id: RIVER_IDS.notes, title: "Field Notes" },
+      }),
+    );
+
+    // Delete via bottom inspector opens confirmation dialog and archives the node on confirm.
+    fireEvent.click(within(inspector).getByRole("button", { name: "Delete" }));
+    const deleteDialog = await screen.findByTestId("journey-action-dialog");
+    const confirmDelete = await within(deleteDialog).findByRole("button", { name: "Delete" });
+    await waitFor(() => expect(confirmDelete).toBeEnabled());
+    fireEvent.click(confirmDelete);
+    await waitFor(() => expect(screen.queryByTestId("journey-action-dialog")).toBeNull());
+    expect(edits).toContainEqual(
+      expect.objectContaining({
+        edit: { kind: "archive_node", node_id: RIVER_IDS.notes },
+      }),
     );
   });
 });

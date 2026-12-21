@@ -33,6 +33,8 @@ import { FormatToolbar } from "@/components/notes/format-toolbar";
 import { isOversizeForEditing, mountTextEditor, type TextEditorMount } from "./text-editor-host";
 import type { FileOrigin } from "./use-text-file";
 
+export { isOversizeForEditing };
+
 export interface TextEditorSurfaceProps {
   /** The buffer. Controlled: a change to this prop is adopted by the live view. */
   content: string;

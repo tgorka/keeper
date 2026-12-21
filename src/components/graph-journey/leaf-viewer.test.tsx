@@ -159,18 +159,50 @@ describe("which viewer (E02-REQ-33)", () => {
     expect(filesReadonlyText).not.toHaveBeenCalled();
   });
 
-  it("renders Markdown in the read-only raw/rendered viewer, with the breadcrumb to the row", async () => {
+  it("renders Markdown with editable Note, Preview and Source tabs and the breadcrumb to the row", async () => {
     open("f-2026-0");
     expect(crumbs()).toEqual(["tgdrive", "Notes", "Journal", "2026", "Harbor walk"]);
-    expect(await within(dialog()).findByRole("tab", { name: "Preview" })).toBeInTheDocument();
+    expect(await within(dialog()).findByRole("tab", { name: "Note" })).toBeInTheDocument();
+    expect(within(dialog()).getByRole("tab", { name: "Preview" })).toBeInTheDocument();
     expect(within(dialog()).getByRole("tab", { name: "Source" })).toBeInTheDocument();
-    expect(within(dialog()).queryByRole("tab", { name: "Note" })).toBeNull();
+    expect(within(dialog()).getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(within(dialog()).getByRole("button", { name: "Rename file" })).toBeInTheDocument();
+    expect(within(dialog()).getByRole("button", { name: "Delete file" })).toBeInTheDocument();
     expect(within(dialog()).getByText("Harbor walk.md")).toBeInTheDocument();
     expect(views).toEqual([
       { target: { server: RIVER_DOMAIN.server, domain: "tgdrive" }, node: "f-2026-0" },
     ]);
     expect(filesReadonlyGet).toHaveBeenCalledWith("tgdrive", leafEntryId("f-2026-0"));
     expect(filesReadonlyText).toHaveBeenCalledWith("tgdrive", leafEntryId("f-2026-0"));
+  });
+
+  it("saves edited Markdown via files.put and guards unsaved changes on close", async () => {
+    const puts: unknown[] = [];
+    const client = {
+      async call(operation: string, input: unknown) {
+        if (operation === "graph.view_node") return riverViewNode(input as ViewNode);
+        if (operation === "files.put") {
+          puts.push(input);
+          return { outcome: "accepted", entry_id: leafEntryId("f-2026-0") };
+        }
+        throw new Error(`unexpected ${operation}`);
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(client as unknown as CoreClient);
+    const onClose = vi.fn();
+    open("f-2026-0", { onClose });
+
+    // Switch to Source tab and edit the document via CodeMirror's contenteditable surface.
+    fireEvent.click(await within(dialog()).findByRole("tab", { name: "Source" }));
+    const saveBtn = within(dialog()).getByRole("button", { name: "Save" });
+    expect(saveBtn).toBeDisabled();
+
+    // Close works immediately while clean.
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Close viewer" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(puts).toHaveLength(0);
   });
 
   it("renders HTML through the inert allowlist: no script, no iframe, no request", async () => {

@@ -144,6 +144,8 @@ export interface Finder {
   follow(collection: GraphRiverNodeVm): void;
   loadMore(): void;
   retry(): void;
+  /** Reload the first page from scratch (e.g. after creating, renaming or deleting an item). */
+  refresh(): void;
 }
 
 /**
@@ -251,9 +253,16 @@ function usePages(question: GraphFindInput | null, refresh: number, leaves: numb
       generation.current,
     );
   };
+  const reloadFromStart = () => {
+    if (question === null) return;
+    generation.current++;
+    pending.current = false;
+    setResults({ ...EMPTY, key, status: "loading" });
+    void ask(question, generation.current);
+  };
   // Never paint a previous folder or query while waiting for the effect to run.
   const current: Results = results.key === key ? results : { ...EMPTY, key, status: "loading" };
-  return { results: current, loadMore, retry };
+  return { results: current, loadMore, retry, refresh: reloadFromStart };
 }
 
 /** Journey owns one on-map list. Chart retains its independent, foldable panel. */

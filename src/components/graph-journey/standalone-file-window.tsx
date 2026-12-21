@@ -4,6 +4,7 @@
  * zero journey modules enter `journey-main.tsx`'s initial chunk (`check:journey-chunks`).
  */
 import "./river.css";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Loader2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { type CoreClient, coreClient } from "@/lib/core";
@@ -150,7 +151,11 @@ export default function StandaloneFileWindow({ focus, onTitle }: StandaloneFileW
       domain={state.domain}
       node={state.node}
       path={state.path}
-      onClose={() => {}}
+      onClose={() => {
+        void getCurrentWindow()
+          .destroy()
+          .catch(() => window.close());
+      }}
       onJump={onJump}
       onKeeperLink={onKeeperLink}
       onResolvedName={onTitle}

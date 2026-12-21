@@ -18,18 +18,23 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   ArrowLeft,
+  Check,
   Copy,
   Download,
   FileText,
   FolderOpen,
   Loader2,
+  Pencil,
   RefreshCw,
+  Save,
+  Trash2,
   X,
 } from "lucide-react";
 import {
   type KeyboardEvent,
   type MouseEvent,
   Suspense,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -37,14 +42,18 @@ import {
 } from "react";
 import { safeHref } from "@/components/viewers/html-view";
 import { RawRenderedView } from "@/components/viewers/raw-rendered-view";
-import { TextEditorSurface } from "@/components/viewers/text-viewer";
+import { isOversizeForEditing, TextEditorSurface } from "@/components/viewers/text-viewer";
 import { type CoreClient, coreClient, isCoreError } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import {
+  filesDelete,
+  filesDeletePlan,
+  filesMakeFolder,
   filesReadonlyBytes,
   filesReadonlyGet,
   filesReadonlyText,
+  filesRename,
   type ReadOnlyGetVm,
 } from "@/lib/ipc/client";
 import { readOnlyFileUrl } from "@/lib/viewers/file-asset-url";
@@ -60,6 +69,13 @@ import {
   type RiverMenuState,
   wantsNativeContextMenu,
 } from "./context-menu";
+import { actionErrorSentence, saveFileText } from "./drive-actions";
+import {
+  JourneyActionDialog,
+  type JourneyActionOutcome,
+  type JourneyActionRequest,
+} from "./journey-action-dialog";
+import type { JourneyFilesShell } from "./shell-port";
 
 /** A row with no drive file behind it. */
 export const NO_FILE_SENTENCE = "This entry has no file to show.";
@@ -243,10 +259,16 @@ type Shown =
   | { kind: "loading"; phase: LoadingPhase }
   | { kind: "no-file" }
   | { kind: "failed"; sentence: string; retryable: boolean }
-  | { kind: "text"; file: ViewerFile; entry: ViewerEntry; text: string }
-  | { kind: "pdf"; file: ViewerFile; entry: ViewerEntry; bytes: Uint8Array }
-  | { kind: "refused"; file: ViewerFile; entry: ViewerEntry; sentence: string }
-  | { kind: "asset"; file: ViewerFile; entry: ViewerEntry; Component: ViewerComponent };
+  | { kind: "text"; entryId: string; file: ViewerFile; entry: ViewerEntry; text: string }
+  | { kind: "pdf"; entryId: string; file: ViewerFile; entry: ViewerEntry; bytes: Uint8Array }
+  | { kind: "refused"; entryId: string; file: ViewerFile; entry: ViewerEntry; sentence: string }
+  | {
+      kind: "asset";
+      entryId: string;
+      file: ViewerFile;
+      entry: ViewerEntry;
+      Component: ViewerComponent;
+    };
 
 function retryableOf(error: unknown): boolean {
   if (isCoreError(error)) return error.retryable;
@@ -311,12 +333,14 @@ async function read(
     return preliminaryEntry.viewer === "unknown"
       ? {
           kind: "asset",
+          entryId,
           file: preliminaryFile,
           entry: preliminaryEntry,
           Component: (await import("@/lib/viewers")).viewerComponentFor(preliminaryFile).Component,
         }
       : {
           kind: "refused",
+          entryId,
           file: preliminaryFile,
           entry: preliminaryEntry,
           sentence: NOT_HERE_SENTENCE,
@@ -335,11 +359,12 @@ async function read(
     return entry.viewer === "unknown"
       ? {
           kind: "asset",
+          entryId,
           file,
           entry,
           Component: (await import("@/lib/viewers")).viewerComponentFor(file).Component,
         }
-      : { kind: "refused", file, entry, sentence: NOT_HERE_SENTENCE };
+      : { kind: "refused", entryId, file, entry, sentence: NOT_HERE_SENTENCE };
   }
 
   if (entry.viewer === "document" && entry.format === "pdf") {
@@ -347,33 +372,33 @@ async function read(
       const buffer = await filesReadonlyBytes(domain.domain, entryId);
       if (buffer instanceof ArrayBuffer && buffer.byteLength > 0) {
         await ensurePdfCanvasViewer();
-        return { kind: "pdf", file, entry, bytes: new Uint8Array(buffer) };
+        return { kind: "pdf", entryId, file, entry, bytes: new Uint8Array(buffer) };
       }
     } catch (error: unknown) {
       // For PDFs over the 50 MiB binary IPC cap (`too_large`), fall back to `DocumentViewer`
       // (`<embed>`) rather than refusing so large PDFs still open on macOS (0.14.2 review L2).
       if (isCoreError(error) && error.reason !== "too_large" && NOT_SHOWN.has(error.reason)) {
-        return { kind: "refused", file, entry, sentence: error.message };
+        return { kind: "refused", entryId, file, entry, sentence: error.message };
       }
       // If binary IPC is unavailable (e.g., stubbed unit test) or PDF exceeds cap, fall back.
     }
     const { viewerComponentFor } = await import("@/lib/viewers");
     const resolved = viewerComponentFor(file);
-    return { kind: "asset", file, entry: resolved.entry, Component: resolved.Component };
+    return { kind: "asset", entryId, file, entry: resolved.entry, Component: resolved.Component };
   }
 
   if (entry.viewer !== "text") {
     const { viewerComponentFor } = await import("@/lib/viewers");
     const resolved = viewerComponentFor(file);
-    return { kind: "asset", file, entry: resolved.entry, Component: resolved.Component };
+    return { kind: "asset", entryId, file, entry: resolved.entry, Component: resolved.Component };
   }
 
   try {
     const { text } = await filesReadonlyText(domain.domain, entryId);
-    return { kind: "text", file, entry, text };
+    return { kind: "text", entryId, file, entry, text };
   } catch (error: unknown) {
     if (isCoreError(error) && NOT_SHOWN.has(error.reason)) {
-      return { kind: "refused", file, entry, sentence: error.message };
+      return { kind: "refused", entryId, file, entry, sentence: error.message };
     }
     throw error;
   }
@@ -402,6 +427,8 @@ export interface LeafViewerProps {
   standalone?: boolean;
   /** Optional callback fired whenever the resolved filename changes (updates standalone window title). */
   onResolvedName?(name: string): void;
+  /** Optional callback fired after this file is renamed or deleted from inside the viewer. */
+  onMutated?(outcome: JourneyActionOutcome): void;
 }
 
 /** What a link the file holds does when clicked: the webview itself never navigates. */
@@ -486,7 +513,21 @@ function LoadingState({ phase, title }: { phase: LoadingPhase; title: string }) 
   );
 }
 
-function Body({ shown, title, onRetry }: { shown: Shown; title: string; onRetry(): void }) {
+function Body({
+  shown,
+  title,
+  draft,
+  onChange,
+  onSave,
+  onRetry,
+}: {
+  shown: Shown;
+  title: string;
+  draft: string;
+  onChange(next: string): void;
+  onSave(next: string): Promise<void>;
+  onRetry(): void;
+}) {
   switch (shown.kind) {
     case "loading":
       return <LoadingState phase={shown.phase} title={title} />;
@@ -516,7 +557,9 @@ function Body({ shown, title, onRetry }: { shown: Shown; title: string; onRetry(
         </Suspense>
       );
     }
-    case "text":
+    case "text": {
+      const isMarkdown = shown.entry.format === "markdown";
+      const savable = shown.entry.writable && !isOversizeForEditing(shown.text);
       return (
         <div className="flex h-full min-h-0 flex-1 flex-col">
           <RawRenderedView
@@ -525,14 +568,19 @@ function Body({ shown, title, onRetry }: { shown: Shown; title: string; onRetry(
             format={shown.entry.format}
             rendered={shown.entry.rendered}
             language={shown.entry.language}
-            content={shown.text}
+            content={draft}
             sizeLabel={shown.file.sizeLabel ?? undefined}
-            readOnly
+            readOnly={!savable}
+            writingTools={isMarkdown && savable}
+            noteMode={isMarkdown && savable}
+            onChange={savable ? onChange : undefined}
+            onSave={savable ? onSave : undefined}
             preview={{ vaultId: null }}
             editor={TextEditorSurface}
           />
         </div>
       );
+    }
     case "asset": {
       const { Component } = shown;
       return (
@@ -544,6 +592,19 @@ function Body({ shown, title, onRetry }: { shown: Shown; title: string; onRetry(
   }
 }
 
+const LEAF_FILES_SHELL: JourneyFilesShell = {
+  makeFolder: filesMakeFolder,
+  rename: filesRename,
+  deletePlan: filesDeletePlan,
+  delete: filesDelete,
+};
+
+type PendingNav =
+  | { kind: "close" }
+  | { kind: "reload" }
+  | { kind: "jump"; node: GraphRiverNodeVm; depth: number }
+  | { kind: "link"; link: string };
+
 export function LeafViewer({
   domain,
   node,
@@ -554,23 +615,55 @@ export function LeafViewer({
   openExternal = openUrl,
   standalone = false,
   onResolvedName,
+  onMutated,
 }: LeafViewerProps) {
   const client = useMemo<CoreClient>(() => coreClient(), []);
   const [shown, setShown] = useState<Shown>({ kind: "loading", phase: "resolving" });
+  const [draft, setDraft] = useState("");
+  const [savedText, setSavedText] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [saveMessage, setSaveMessage] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [pendingNav, setPendingNav] = useState<PendingNav | null>(null);
+  const [displayNameOverride, setDisplayNameOverride] = useState<string | null>(null);
+  const [actionDialog, setActionDialog] = useState<JourneyActionRequest | null>(null);
   const [external, setExternal] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [menu, setMenu] = useState<RiverMenuState | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const discardBarRef = useRef<HTMLDivElement>(null);
+  const savingRef = useRef(false);
+  const loadGenRef = useRef(0);
+  const dirtyRef = useRef(false);
+  const nodeRef = useRef(node);
+  nodeRef.current = node;
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `attempt` is Retry/Reload.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset display name override when opening a different node.
+  useEffect(() => {
+    setDisplayNameOverride(null);
+  }, [node.id]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: keyed on scalar identity + `attempt` so parent re-renders never wipe an active draft.
   useEffect(() => {
     let live = true;
+    loadGenRef.current += 1;
     setShown({ kind: "loading", phase: "resolving" });
-    read(client, domain, node, (phase) => {
+    setSaveMessage(null);
+    setSaveError(null);
+    setPendingNav(null);
+    read(client, { server: domain.server, domain: domain.domain }, nodeRef.current, (phase) => {
       if (live) setShown({ kind: "loading", phase });
     }).then(
       (next) => {
-        if (live) setShown(next);
+        if (!live) return;
+        setShown(next);
+        if (next.kind === "text") {
+          setDraft(next.text);
+          setSavedText(next.text);
+        } else {
+          setDraft("");
+          setSavedText("");
+        }
       },
       (error: unknown) => {
         if (!live) return;
@@ -581,23 +674,125 @@ export function LeafViewer({
     return () => {
       live = false;
     };
-  }, [client, domain, node, attempt]);
+  }, [client, domain.server, domain.domain, node.id, attempt]);
 
   useEffect(() => {
     if (!standalone) containerRef.current?.focus();
   }, [standalone]);
 
-  const name =
+  const savable =
+    shown.kind === "text" && shown.entry.writable && !isOversizeForEditing(shown.text);
+  const dirty = savable && draft !== savedText;
+  dirtyRef.current = dirty;
+
+  // In standalone OS windows, intercept the window close button / Cmd+W when edits are unsaved.
+  useEffect(() => {
+    if (!standalone || !("__TAURI_INTERNALS__" in window)) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/window")
+      .then(({ getCurrentWindow }) =>
+        getCurrentWindow().onCloseRequested((event) => {
+          if (dirtyRef.current) {
+            event.preventDefault();
+            setPendingNav({ kind: "close" });
+          }
+        }),
+      )
+      .then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      })
+      .catch(logLeafFailure);
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [standalone]);
+
+  useEffect(() => {
+    if (pendingNav !== null) {
+      discardBarRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+    }
+  }, [pendingNav]);
+
+  const baseName =
     shown.kind === "text" ||
     shown.kind === "pdf" ||
     shown.kind === "asset" ||
     shown.kind === "refused"
       ? shown.file.name
       : node.title;
+  const name = displayNameOverride ?? baseName;
 
   useEffect(() => {
     onResolvedName?.(name);
   }, [name, onResolvedName]);
+
+  const save = useCallback(
+    async (nextText: string): Promise<boolean> => {
+      if (shown.kind !== "text" || !savable || savingRef.current) return false;
+      const gen = loadGenRef.current;
+      savingRef.current = true;
+      setSaving(true);
+      setSaveError(null);
+      setSaveMessage(null);
+      try {
+        const res = await saveFileText(client, domain, shown.entryId, nextText);
+        if (loadGenRef.current !== gen) return false;
+        if (res.recreated && res.entryId !== shown.entryId) {
+          setShown((prev) => (prev.kind === "text" ? { ...prev, entryId: res.entryId } : prev));
+        }
+        if (res.conflictCopy) {
+          // The open entry holds the other device's bytes; warn without marking original clean.
+          setSaveError(res.sentence);
+          return false;
+        }
+        // Advance `savedText` without overwriting `draft`, preserving any characters typed in flight.
+        setSavedText(nextText);
+        setSaveMessage(res.sentence);
+        return true;
+      } catch (error: unknown) {
+        if (loadGenRef.current !== gen) return false;
+        logLeafFailure(error);
+        setSaveError(actionErrorSentence(error, "keeper could not save this file."));
+        return false;
+      } finally {
+        savingRef.current = false;
+        setSaving(false);
+      }
+    },
+    [client, domain, shown, savable],
+  );
+
+  const runNav = useCallback(
+    (nav: PendingNav) => {
+      dirtyRef.current = false;
+      setPendingNav(null);
+      if (nav.kind === "close") {
+        onClose();
+      } else if (nav.kind === "reload") {
+        setAttempt((n) => n + 1);
+      } else if (nav.kind === "jump") {
+        if (!standalone) onClose();
+        onJump(nav.node, nav.depth);
+      } else if (nav.kind === "link") {
+        onKeeperLink?.(nav.link);
+      }
+    },
+    [onClose, onJump, onKeeperLink, standalone],
+  );
+
+  const guardNav = useCallback(
+    (nav: PendingNav) => {
+      if (dirty && !savingRef.current) {
+        setPendingNav(nav);
+        return;
+      }
+      if (!savingRef.current) runNav(nav);
+    },
+    [dirty, runNav],
+  );
 
   const onLinkClick = (event: MouseEvent<HTMLDivElement>) => {
     const anchor = anchorOf(event);
@@ -606,43 +801,92 @@ export function LeafViewer({
     event.stopPropagation();
     const action = linkAction(anchor.getAttribute("href"));
     if (action.kind === "external") setExternal(action.url);
-    if (action.kind === "keeper") onKeeperLink?.(action.link);
+    if (action.kind === "keeper" && onKeeperLink !== undefined) {
+      guardNav({ kind: "link", link: action.link });
+    }
   };
 
-  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (standalone || event.key !== "Escape") return;
+  const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.defaultPrevented) return;
+    if (
+      savable &&
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === "s"
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (dirty) void save(draft);
+      return;
+    }
+    if (event.key !== "Escape") return;
+    if (pendingNav !== null) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!saving) setPendingNav(null);
+      return;
+    }
+    if (standalone) return;
     event.preventDefault();
     event.stopPropagation();
-    onClose();
+    guardNav({ kind: "close" });
   };
 
-  const onViewerContextMenu = (event: MouseEvent<HTMLDivElement>) => {
+  const canManageFile =
+    shown.kind !== "loading" && shown.kind !== "no-file" && shown.kind !== "failed";
+
+  const onViewerContextMenu = (event: MouseEvent<HTMLElement>) => {
     if (wantsNativeContextMenu(event.target)) return;
     event.preventDefault();
     const { x, y } = menuPoint(event);
     const parent = path[path.length - 1] ?? null;
-    const entries: RiverMenuEntry[] = [
-      {
+    const entries: RiverMenuEntry[] = [];
+    if (savable) {
+      entries.push({
         kind: "item",
-        id: "reload",
-        label: "Reload file",
-        icon: <RefreshCw className="size-3.5" />,
-        onSelect: () => setAttempt((n) => n + 1),
-      },
-    ];
+        id: "save",
+        label: "Save changes",
+        icon: <Save className="size-3.5" />,
+        shortcut: "Ctrl S",
+        disabled: !dirty || saving,
+        onSelect: () => void save(draft),
+      });
+    }
+    entries.push({
+      kind: "item",
+      id: "reload",
+      label: "Reload file",
+      icon: <RefreshCw className="size-3.5" />,
+      onSelect: () => guardNav({ kind: "reload" }),
+    });
     if (parent !== null) {
       entries.push({
         kind: "item",
         id: "parent",
         label: `Open ${parent.title} in river`,
         icon: <FolderOpen className="size-3.5" />,
-        onSelect: () => {
-          if (!standalone) onClose();
-          onJump(parent, path.length);
-        },
+        onSelect: () => guardNav({ kind: "jump", node: parent, depth: path.length }),
       });
     }
     entries.push(
+      { kind: "separator", id: "sep-manage" },
+      {
+        kind: "item",
+        id: "rename-file",
+        label: "Rename…",
+        icon: <Pencil className="size-3.5" />,
+        disabled: !canManageFile,
+        onSelect: () => setActionDialog({ kind: "rename", node, currentName: name }),
+      },
+      {
+        kind: "item",
+        id: "delete-file",
+        label: "Delete…",
+        icon: <Trash2 className="size-3.5" />,
+        disabled: !canManageFile,
+        onSelect: () => setActionDialog({ kind: "delete", node }),
+      },
       { kind: "separator", id: "sep-copy" },
       {
         kind: "item",
@@ -662,46 +906,133 @@ export function LeafViewer({
     setMenu({ x, y, label: `${name} actions`, entries });
   };
 
+  const modalLocked = actionDialog !== null;
+
   const content = (
     <>
-      <header className="journey-viewer-head">
+      <header className="journey-viewer-head" inert={modalLocked}>
         <span className="journey-viewer-brand">keeper</span>
         <span className="journey-viewer-name">
           <FileText className="size-4 shrink-0" aria-hidden />
           <span className="truncate">{name}</span>
+          {dirty && <span className="journey-viewer-dirty">Unsaved</span>}
         </span>
-        {standalone ? (
+        <div className="journey-viewer-actions">
+          {savable && (
+            <button
+              type="button"
+              className="journey-viewer-button journey-viewer-save"
+              disabled={!dirty || saving}
+              onClick={() => void save(draft)}
+            >
+              {saving ? (
+                <Loader2 className="size-3.5 journey-spin" aria-hidden />
+              ) : !dirty && saveMessage !== null ? (
+                <Check className="size-3.5" aria-hidden />
+              ) : (
+                <Save className="size-3.5" aria-hidden />
+              )}
+              {saving ? "Saving…" : "Save"}
+            </button>
+          )}
           <button
             type="button"
             className="journey-viewer-button"
-            aria-label="Reload file"
-            onClick={() => setAttempt((n) => n + 1)}
+            aria-label="Rename file"
+            disabled={!canManageFile}
+            onClick={() => setActionDialog({ kind: "rename", node, currentName: name })}
           >
-            <RefreshCw className="size-3.5" aria-hidden />
-            Reload
+            <Pencil className="size-3.5" aria-hidden />
+            Rename
           </button>
-        ) : (
           <button
             type="button"
-            className="journey-viewer-close"
-            aria-label="Close viewer"
-            onClick={onClose}
+            className="journey-viewer-button"
+            aria-label="Delete file"
+            disabled={!canManageFile}
+            onClick={() => setActionDialog({ kind: "delete", node })}
           >
-            <X className="size-4" aria-hidden />
+            <Trash2 className="size-3.5" aria-hidden />
+            Delete
           </button>
-        )}
+          {standalone ? (
+            <button
+              type="button"
+              className="journey-viewer-button"
+              aria-label="Reload file"
+              onClick={() => guardNav({ kind: "reload" })}
+            >
+              <RefreshCw className="size-3.5" aria-hidden />
+              Reload
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="journey-viewer-close"
+              aria-label="Close viewer"
+              onClick={() => guardNav({ kind: "close" })}
+            >
+              <X className="size-4" aria-hidden />
+            </button>
+          )}
+        </div>
       </header>
-      <div className="journey-viewer-crumbs">
+      <div className="journey-viewer-crumbs" inert={modalLocked}>
         <Breadcrumb
           path={path}
-          row={node}
+          row={displayNameOverride === null ? node : { ...node, title: displayNameOverride }}
           domain={domain.domain}
-          onJump={(crumb, depth) => {
-            if (!standalone) onClose();
-            onJump(crumb, depth);
-          }}
+          onJump={(crumb, depth) => guardNav({ kind: "jump", node: crumb, depth })}
         />
       </div>
+      {(saveMessage !== null || saveError !== null) && (
+        <div
+          className={saveError !== null ? "journey-viewer-banner-error" : "journey-viewer-banner"}
+          role={saveError !== null ? "alert" : "status"}
+          inert={modalLocked}
+        >
+          <span>{saveError ?? saveMessage}</span>
+        </div>
+      )}
+      {pendingNav !== null && (
+        <div
+          ref={discardBarRef}
+          className="journey-viewer-link"
+          role="alertdialog"
+          aria-label="Unsaved changes"
+          inert={modalLocked}
+        >
+          <p>You have unsaved changes in “{name}”.</p>
+          <button
+            type="button"
+            className="journey-viewer-button"
+            disabled={saving}
+            onClick={async () => {
+              const target = pendingNav;
+              const ok = await save(draft);
+              if (ok) runNav(target);
+            }}
+          >
+            {pendingNav.kind === "reload" ? "Save & reload" : "Save & continue"}
+          </button>
+          <button
+            type="button"
+            className="journey-viewer-button"
+            disabled={saving}
+            onClick={() => runNav(pendingNav)}
+          >
+            Discard
+          </button>
+          <button
+            type="button"
+            className="journey-viewer-button"
+            disabled={saving}
+            onClick={() => setPendingNav(null)}
+          >
+            Keep editing
+          </button>
+        </div>
+      )}
       {external !== null && (
         <ExternalLink
           url={external}
@@ -716,31 +1047,79 @@ export function LeafViewer({
       <div
         className="journey-viewer-body"
         data-testid="journey-viewer-body"
+        inert={modalLocked}
         onClickCapture={onLinkClick}
         onAuxClickCapture={onLinkClick}
       >
-        <Body shown={shown} title={name} onRetry={() => setAttempt((n) => n + 1)} />
+        <Body
+          shown={shown}
+          title={name}
+          draft={draft}
+          onChange={(next) => {
+            setDraft(next);
+            setSaveMessage(null);
+            setSaveError(null);
+          }}
+          onSave={async (next) => {
+            await save(next);
+          }}
+          onRetry={() => setAttempt((n) => n + 1)}
+        />
       </div>
       {!standalone && (
-        <footer className="journey-viewer-foot">
-          <button type="button" className="journey-viewer-button" onClick={onClose}>
+        <footer className="journey-viewer-foot" inert={modalLocked}>
+          <button
+            type="button"
+            className="journey-viewer-button"
+            onClick={() => guardNav({ kind: "close" })}
+          >
             <ArrowLeft className="size-3.5" aria-hidden />
             Back to river
           </button>
         </footer>
       )}
       <RiverContextMenu menu={menu} onClose={() => setMenu(null)} />
+      <JourneyActionDialog
+        request={actionDialog}
+        client={client}
+        domain={domain}
+        filesShell={LEAF_FILES_SHELL}
+        onClose={() => setActionDialog(null)}
+        onComplete={(outcome) => {
+          onMutated?.(outcome);
+          if (outcome.kind === "renamed") {
+            const prevExt = extensionOf(name);
+            const nextExt = extensionOf(outcome.name);
+            if (!outcome.proposed) {
+              setDisplayNameOverride(outcome.name);
+              setSaveMessage(`Renamed to “${outcome.name}”.`);
+              if (prevExt !== nextExt && !dirty) {
+                setAttempt((n) => n + 1);
+              }
+            } else {
+              setSaveMessage(`Rename to “${outcome.name}” saved as a proposal.`);
+            }
+          } else if (outcome.kind === "deleted") {
+            if (outcome.proposed) {
+              setSaveMessage("Delete saved as a proposal awaiting review.");
+            } else {
+              dirtyRef.current = false;
+              onClose();
+            }
+          }
+        }}
+      />
     </>
   );
 
   if (standalone) {
     return (
       <section
-        ref={containerRef}
-        aria-label={node.title}
+        aria-label={name}
         className="journey-viewer journey-viewer-standalone"
         data-testid="journey-viewer"
         data-standalone="true"
+        onKeyDown={onKeyDown}
         onContextMenu={onViewerContextMenu}
       >
         {content}
@@ -753,7 +1132,7 @@ export function LeafViewer({
         ref={containerRef}
         role="dialog"
         aria-modal="true"
-        aria-label={node.title}
+        aria-label={name}
         tabIndex={-1}
         className="journey-viewer"
         data-testid="journey-viewer"

@@ -30,15 +30,19 @@ import {
   ChevronDown,
   Copy,
   Database,
+  FilePlus,
   FolderOpen,
+  FolderPlus,
   Info,
   Link2,
   Map as MapIcon,
   MoreHorizontal,
   Network,
+  Pencil,
   Search,
   Sparkles,
   Sun,
+  Trash2,
   Waves,
 } from "lucide-react";
 import {
@@ -86,6 +90,7 @@ import {
 } from "./context-menu";
 import { FinderPanel, SearchField } from "./finder";
 import { Inspector } from "./inspector";
+import { JourneyActionDialog, type JourneyActionRequest } from "./journey-action-dialog";
 import {
   bankOf,
   bothPanelsFit,
@@ -280,6 +285,8 @@ function JourneyMap(
     filterRef: RefObject<HTMLInputElement | null>;
     windowsOpen: "desktop" | "mobile" | false;
     onPickHit(hit: FinderHit): void;
+    onNewFile(stone: GraphRiverStoneVm): void;
+    onNewFolder(stone: GraphRiverStoneVm): void;
     bankOffset: number;
     bankCache: ReadonlyMap<number, GraphRiverStoneVm>;
     revealed: boolean;
@@ -308,6 +315,8 @@ function JourneyMap(
     filterRef,
     windowsOpen,
     onPickHit,
+    onNewFile,
+    onNewFolder,
     bankOffset,
     bankCache,
     revealed,
@@ -719,6 +728,8 @@ function JourneyMap(
                 onInspectStone={(s) => onActivate(s.node.id, "river")}
                 onOpenRow={onOpenRow}
                 onPickHit={onPickHit}
+                onNewFile={onNewFile}
+                onNewFolder={onNewFolder}
                 onStoneContextMenu={(event, s) => onStoneContextMenu(event, s, "river")}
                 onRowContextMenu={(event, hit) =>
                   onRowContextMenu(event, hit.node, hit.collection?.id ?? stone.node.id, hit)
@@ -1075,6 +1086,8 @@ export default function RiverView({
     path: readonly GraphRiverNodeVm[];
     returnTo: HTMLElement | null;
   } | null>(null);
+  const [actionDialog, setActionDialog] = useState<JourneyActionRequest | null>(null);
+  const modalOpen = openLeaf !== null || actionDialog !== null;
   const [contextMenu, setContextMenu] = useState<RiverMenuState | null>(null);
   const mapRef = useRef<HTMLElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -1610,7 +1623,7 @@ export default function RiverView({
 
   /** The view's own keys outside the map: the search chord anywhere, and I / Esc from a panel. */
   const onViewKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (openLeaf !== null) return;
+    if (modalOpen) return;
     if (
       (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) &&
       event.target instanceof HTMLElement &&
@@ -1704,6 +1717,53 @@ export default function RiverView({
         onSelect: () => river.toggleUnfold(stone.node.id),
       });
     }
+    const isRootStone = frame !== null && frame.path[0]?.id === stone.node.id;
+    entries.push(
+      { kind: "separator", id: "sep-manage" },
+      {
+        kind: "item",
+        id: "new-file",
+        label: `New file in ${stone.node.title}…`,
+        icon: <FilePlus className="size-3.5" />,
+        onSelect: () =>
+          setActionDialog({
+            kind: "create-file",
+            parentId: stone.node.id,
+            parentTitle: stone.node.title,
+          }),
+      },
+      {
+        kind: "item",
+        id: "new-folder",
+        label: `New folder in ${stone.node.title}…`,
+        icon: <FolderPlus className="size-3.5" />,
+        onSelect: () =>
+          setActionDialog({
+            kind: "create-folder",
+            parentId: stone.node.id,
+            parentTitle: stone.node.title,
+          }),
+      },
+    );
+    if (!isRootStone) {
+      entries.push(
+        {
+          kind: "item",
+          id: "rename-stone",
+          label: "Rename…",
+          icon: <Pencil className="size-3.5" />,
+          onSelect: () =>
+            setActionDialog({ kind: "rename", node: stone.node, currentName: stone.node.title }),
+        },
+        {
+          kind: "item",
+          id: "delete-stone",
+          label: "Delete…",
+          icon: <Trash2 className="size-3.5" />,
+          onSelect: () => setActionDialog({ kind: "delete", node: stone.node }),
+        },
+      );
+    }
     entries.push(
       { kind: "separator", id: "sep-copy" },
       {
@@ -1774,6 +1834,53 @@ export default function RiverView({
           river.showIncoming(river.asked.selected === node.id ? null : node.id);
         },
       },
+      { kind: "separator", id: "sep-manage" },
+      ...(isCollection
+        ? [
+            {
+              kind: "item" as const,
+              id: "row-new-file",
+              label: `New file in ${node.title}…`,
+              icon: <FilePlus className="size-3.5" />,
+              onSelect: () =>
+                setActionDialog({
+                  kind: "create-file",
+                  parentId: node.id,
+                  parentTitle: node.title,
+                }),
+            },
+            {
+              kind: "item" as const,
+              id: "row-new-folder",
+              label: `New folder in ${node.title}…`,
+              icon: <FolderPlus className="size-3.5" />,
+              onSelect: () =>
+                setActionDialog({
+                  kind: "create-folder",
+                  parentId: node.id,
+                  parentTitle: node.title,
+                }),
+            },
+          ]
+        : []),
+      ...(frame?.path[0]?.id !== node.id
+        ? [
+            {
+              kind: "item" as const,
+              id: "rename-row",
+              label: "Rename…",
+              icon: <Pencil className="size-3.5" />,
+              onSelect: () => setActionDialog({ kind: "rename", node, currentName: node.title }),
+            },
+            {
+              kind: "item" as const,
+              id: "delete-row",
+              label: "Delete…",
+              icon: <Trash2 className="size-3.5" />,
+              onSelect: () => setActionDialog({ kind: "delete", node }),
+            },
+          ]
+        : []),
       { kind: "separator", id: "sep-copy" },
       {
         kind: "item",
@@ -1845,6 +1952,35 @@ export default function RiverView({
     event.preventDefault();
     const { x, y } = menuPoint(event);
     const entries: RiverMenuEntry[] = [
+      ...(current !== null
+        ? [
+            {
+              kind: "item" as const,
+              id: "map-new-file",
+              label: `New file in ${current.node.title}…`,
+              icon: <FilePlus className="size-3.5" />,
+              onSelect: () =>
+                setActionDialog({
+                  kind: "create-file",
+                  parentId: current.node.id,
+                  parentTitle: current.node.title,
+                }),
+            },
+            {
+              kind: "item" as const,
+              id: "map-new-folder",
+              label: `New folder in ${current.node.title}…`,
+              icon: <FolderPlus className="size-3.5" />,
+              onSelect: () =>
+                setActionDialog({
+                  kind: "create-folder",
+                  parentId: current.node.id,
+                  parentTitle: current.node.title,
+                }),
+            },
+            { kind: "separator" as const, id: "sep-map-create" },
+          ]
+        : []),
       {
         kind: "item",
         id: "map-filter",
@@ -1966,7 +2102,7 @@ export default function RiverView({
       onKeyDown={onViewKeyDown}
     >
       {/* While the mobile leaf dialog is open, the view behind it is inert (review H1-R). */}
-      <header className="journey-header" inert={openLeaf !== null}>
+      <header className="journey-header" inert={modalOpen}>
         {current === null && breadcrumb}
         <div className="journey-header-tools">
           {layout === "journey" && (
@@ -2059,7 +2195,7 @@ export default function RiverView({
         </div>
       </header>
       {error !== null && (
-        <div role="alert" className="journey-error" inert={openLeaf !== null}>
+        <div role="alert" className="journey-error" inert={modalOpen}>
           <p>{error}</p>
           <button type="button" className="journey-error-retry" onClick={river.retry}>
             Retry
@@ -2069,7 +2205,7 @@ export default function RiverView({
       <div
         ref={bodyRef}
         className="journey-body"
-        inert={openLeaf !== null}
+        inert={modalOpen}
         data-left={layout === "chart" && inspectorOpen ? "open" : "folded"}
         data-right={finder.open ? "open" : "folded"}
       >
@@ -2174,7 +2310,7 @@ export default function RiverView({
                   else {
                     closeFilter();
                     if (current && current.entries + current.collections > 0)
-                      focusAfter.current = ".journey-face-minor";
+                      focusAfter.current = "[data-filter-toggle]";
                   }
                 }}
                 filterRef={filterRef}
@@ -2183,6 +2319,20 @@ export default function RiverView({
                   hit.node.kind === "Collection"
                     ? pick(hit)
                     : selectFile(hit.node.id, hit.collection?.id ?? frame.focus, hit.node, hit.path)
+                }
+                onNewFile={(stone) =>
+                  setActionDialog({
+                    kind: "create-file",
+                    parentId: stone.node.id,
+                    parentTitle: stone.node.title,
+                  })
+                }
+                onNewFolder={(stone) =>
+                  setActionDialog({
+                    kind: "create-folder",
+                    parentId: stone.node.id,
+                    parentTitle: stone.node.title,
+                  })
                 }
                 bankOffset={river.bankOffset}
                 bankCache={river.bankCache}
@@ -2222,6 +2372,24 @@ export default function RiverView({
               incomingShown={incomingShown}
               onToggleIncoming={() => river.showIncoming(incomingShown ? null : inspected)}
               onOpenLink={openLink}
+              onNewFile={(node) =>
+                setActionDialog({
+                  kind: "create-file",
+                  parentId: node.id,
+                  parentTitle: node.title,
+                })
+              }
+              onNewFolder={(node) =>
+                setActionDialog({
+                  kind: "create-folder",
+                  parentId: node.id,
+                  parentTitle: node.title,
+                })
+              }
+              onRenameNode={(node, currentName) =>
+                setActionDialog({ kind: "rename", node, currentName })
+              }
+              onDeleteNode={(node) => setActionDialog({ kind: "delete", node })}
               agentResolver={agentResolver}
             />
           )}
@@ -2259,7 +2427,7 @@ export default function RiverView({
             />
           ))}
       </div>
-      <footer className="journey-bottom" inert={openLeaf !== null}>
+      <footer className="journey-bottom" inert={modalOpen}>
         <LevelInset depth={depth} focus={focusTitle} />
         {frame !== null && frame.layout === "chart" && (
           <ChartControls
@@ -2288,12 +2456,74 @@ export default function RiverView({
         <Legend layout={layout} />
       </footer>
       <RiverContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
+      {domain !== null && (
+        <JourneyActionDialog
+          request={actionDialog}
+          client={coreClient()}
+          domain={domain}
+          filesShell={shell?.files}
+          onClose={() => setActionDialog(null)}
+          onComplete={(outcome) => {
+            if (outcome.kind === "renamed" && !outcome.proposed) {
+              setSelection((prev) =>
+                prev !== null && prev.id === outcome.nodeId && prev.node != null
+                  ? { ...prev, node: { ...prev.node, title: outcome.name } }
+                  : prev,
+              );
+            }
+            if (outcome.kind === "deleted" && !outcome.proposed) {
+              if (outcome.nodeId === selectedRow) {
+                setSelection(null);
+                river.showIncoming(null);
+              }
+              if (frame !== null) {
+                // If the deleted stone is the focus OR any ancestor in `frame.path` (e.g. parent stone),
+                // navigate up to the nearest surviving ancestor above it.
+                const pathIdx = frame.path.findIndex((crumb) => crumb.id === outcome.nodeId);
+                if (pathIdx > 0) {
+                  setSelection(null);
+                  river.travel(frame.path[pathIdx - 1].id, pathIdx);
+                  return;
+                }
+                if (outcome.nodeId === frame.focus && frame.parent != null) {
+                  setSelection(null);
+                  river.travel(frame.parent, Math.max(1, depth - 1));
+                  return;
+                }
+              }
+            }
+            river.retry();
+            finder.refresh();
+            inspector.retry();
+          }}
+        />
+      )}
       {openLeaf !== null && domain !== null && shell !== undefined && (
         <Suspense fallback={null}>
           <shell.LeafViewer
             domain={domain}
             node={openLeaf.node}
             path={openLeaf.path}
+            onMutated={(outcome) => {
+              if (outcome.kind === "renamed" && !outcome.proposed) {
+                setSelection((prev) =>
+                  prev !== null && prev.id === outcome.nodeId && prev.node != null
+                    ? { ...prev, node: { ...prev.node, title: outcome.name } }
+                    : prev,
+                );
+              }
+              if (
+                outcome.kind === "deleted" &&
+                !outcome.proposed &&
+                outcome.nodeId === selectedRow
+              ) {
+                setSelection(null);
+                river.showIncoming(null);
+              }
+              river.retry();
+              finder.refresh();
+              inspector.retry();
+            }}
             onClose={() => {
               const target = openLeaf.returnTo;
               setOpenLeaf(null);

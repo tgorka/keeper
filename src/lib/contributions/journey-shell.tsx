@@ -8,7 +8,13 @@ import { lazy, type ReactNode, Suspense } from "react";
 import type { JourneyShell } from "@/components/graph-journey/shell-port";
 import type { StandaloneFileWindowProps } from "@/components/graph-journey/standalone-file-window";
 import { JourneyView, type JourneyViewProps } from "@/lib/contributions/journey-view";
-import { journeyOpenWindow } from "@/lib/ipc/client";
+import {
+  filesDelete,
+  filesDeletePlan,
+  filesMakeFolder,
+  filesRename,
+  journeyOpenWindow,
+} from "@/lib/ipc/client";
 import { platformStore } from "@/lib/stores/platform";
 
 const LeafViewer = lazy(() =>
@@ -28,6 +34,12 @@ export const desktopJourneyShell: JourneyShell = {
   // Android reduced builds carry a device disclosure and keep the in-app `LeafViewer` dialog;
   // 0.14.2 review H1).
   canOpenFileWindow: () => platformStore.getState().disclosure === null,
+  files: {
+    makeFolder: filesMakeFolder,
+    rename: filesRename,
+    deletePlan: filesDeletePlan,
+    delete: filesDelete,
+  },
   LeafViewer,
 };
 
