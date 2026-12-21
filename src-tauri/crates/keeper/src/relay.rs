@@ -50,6 +50,17 @@ pub(crate) fn from_window(error: &WindowError) -> IpcError {
 /// Run `command` with `args` (named as the window's Rust command names
 /// them) on keeperd's agents server: its output.
 pub(crate) async fn call(command: &str, args: Value) -> Result<Value, IpcError> {
+    answer(command, args)
+        .await?
+        .map_err(|error| from_window(&error))
+}
+
+/// [`call`], keeperd's refusal kept whole (its `reason` too): `Err` only
+/// when the pair failed.
+pub(crate) async fn answer(
+    command: &str,
+    args: Value,
+) -> Result<Result<Value, WindowError>, IpcError> {
     let answer =
         crate::core_ipc::person_call("window.call", json!({"command": command, "args": args}))
             .await
@@ -62,10 +73,28 @@ pub(crate) async fn call(command: &str, args: Value) -> Result<Value, IpcError> 
         account_id: None,
         retriable: false,
     })?;
-    match called.error {
-        Some(error) => Err(from_window(&error)),
+    Ok(match called.error {
+        Some(error) => Err(error),
         None => Ok(called.output),
+    })
+}
+
+/// Wait on `future` from synchronous code: on one of the runtime's workers
+/// the worker is handed over first (`block_in_place`), so the runtime keeps
+/// running the pair.
+fn wait<T>(future: impl std::future::Future<Output = T>) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => tokio::task::block_in_place(|| handle.block_on(future)),
+        Err(_) => tauri::async_runtime::block_on(future),
     }
+}
+
+/// [`answer`] from synchronous code.
+pub(crate) fn answer_blocking(
+    command: &str,
+    args: Value,
+) -> Result<Result<Value, WindowError>, IpcError> {
+    wait(answer(command, args))
 }
 
 /// [`call`], its output read as `T`.
@@ -74,6 +103,30 @@ pub(crate) async fn call_as<T: DeserializeOwned>(
     args: Value,
 ) -> Result<T, IpcError> {
     let output = call(command, args).await?;
+    serde_json::from_value(output).map_err(|error| IpcError {
+        code: IpcErrorCode::Internal,
+        message: format!(
+            "keeper's background service answered what the window cannot read: {error}"
+        ),
+        account_id: None,
+        retriable: false,
+    })
+}
+
+/// [`call`] from synchronous code (a path reader on a blocking thread, a
+/// protocol's read task): it waits for keeperd's answer on this thread. On
+/// one of the runtime's workers the worker is handed over first
+/// (`block_in_place`), so the runtime keeps running the pair.
+pub(crate) fn call_blocking(command: &str, args: Value) -> Result<Value, IpcError> {
+    wait(call(command, args))
+}
+
+/// [`call_blocking`], its output read as `T`.
+pub(crate) fn call_blocking_as<T: DeserializeOwned>(
+    command: &str,
+    args: Value,
+) -> Result<T, IpcError> {
+    let output = call_blocking(command, args)?;
     serde_json::from_value(output).map_err(|error| IpcError {
         code: IpcErrorCode::Internal,
         message: format!(

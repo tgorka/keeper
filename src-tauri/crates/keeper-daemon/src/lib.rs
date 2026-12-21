@@ -81,6 +81,11 @@ pub mod start;
 pub mod state;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod store;
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux"),
+    any(test, feature = "test-support")
+))]
+pub mod test_support;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod user_file;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

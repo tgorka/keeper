@@ -10,11 +10,19 @@
 //!
 //! Every function taking a [`Files`] is the decision; the functions without
 //! one only find the held domains and open them.
+//!
+//! In daemon mode (story 0.14.1 S1) the window builds no `Hq` and opens no
+//! replica: [`held`] answers keeperd's held drives (`files_held`, kept here
+//! by [`follow_held`]), and what a reader asks of a drive's replica is asked
+//! of keeperd over the pair ([`Keeperd`], a [`DriveReplica`]). The files
+//! themselves are still read and written here, in the drive's folder,
+//! through `keeper-paths`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use keeper_agent::drive::{DriveFolder, DriveHistory, DriveRevision};
+pub(crate) use keeper_files::readers::EntryStatus as DriveEntryStatus;
 use keeper_files::readers::{drive_path, PathDurability};
 use keeper_files::{Files, FilesError};
 use keeper_files_api::roles::{DeviceDrive, DeviceUse, DriveRoles, FilesRef, SESSIONS};
@@ -73,21 +81,17 @@ fn canonical_or_parent(file: &Path) -> Option<PathBuf> {
 
 /// The drives of `files`' domain that have a folder on this device.
 pub(crate) fn held_in(files: &Files, domain: &str) -> Result<Vec<HeldDrive>, FilesError> {
-    let mut out = Vec::new();
-    for row in files.local_store().drives()? {
-        let Some(folder) = row.folder else {
-            continue;
-        };
-        let folder = folder.canonicalize().unwrap_or(folder);
-        out.push(HeldDrive {
+    Ok(files
+        .held_drives()?
+        .into_iter()
+        .map(|row| HeldDrive {
             domain: domain.to_owned(),
-            roles: files.roles(&row.drive)?,
-            reference: files.reference(&row.drive),
             drive: row.drive,
-            folder,
-        });
-    }
-    Ok(out)
+            folder: row.folder,
+            roles: row.roles,
+            reference: row.reference,
+        })
+        .collect())
 }
 
 /// The drive among `drives` whose folder holds `file`, with the path it
@@ -104,24 +108,20 @@ pub(crate) fn locate_in<'d>(
 /// The files of `drive` at the absolute `paths`, fetched first when they are
 /// not here (D-2's explicit verb: a play, an open, a transcription, an
 /// export). A path outside the drive's folder is refused.
-pub(crate) fn fetch_absolute(
-    files: &Files,
+pub(crate) fn fetch_absolute<R: DriveReplica + ?Sized>(
+    files: &R,
     held: &HeldDrive,
     paths: &[PathBuf],
-) -> Result<Vec<PathBuf>, FilesError> {
+) -> Result<(), String> {
     let rels = paths
         .iter()
         .map(|path| {
-            held.relative(path).ok_or_else(|| {
-                FilesError::NotFound(format!("{} is not in this drive.", path.display()))
-            })
+            held.relative(path)
+                .ok_or_else(|| format!("{} is not in this drive.", path.display()))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    files.fetch_for_job(&held.drive, &rels)
+    files.fetch(&held.drive, &rels)
 }
-
-/// The bound on the files a job folder (a recording session) fetches.
-pub(crate) const JOB_WALK_MAX: usize = 10_000;
 
 /// What a job on `target` reads, fetched first when it is not here: the
 /// file, or every file under the folder (a recording session's segments,
@@ -135,27 +135,7 @@ pub(crate) fn fetch_job_target(
     let Some(rel) = held.relative(target) else {
         return Ok(false);
     };
-    let entry = match files.resolve_path(&held.drive, &rel) {
-        Ok(entry) => entry,
-        Err(FilesError::NotFound(_) | FilesError::NotAFolder(_)) => return Ok(false),
-        Err(other) => return Err(other),
-    };
-    let paths = if entry.kind == keeper_files_api::rows::Kind::Dir {
-        files
-            .find_names(
-                &held.drive,
-                &rel,
-                JOB_WALK_MAX,
-                JOB_WALK_MAX,
-                &|_| true,
-                &|_| true,
-            )?
-            .paths
-    } else {
-        vec![rel]
-    };
-    files.fetch_for_job(&held.drive, &paths)?;
-    Ok(true)
+    files.fetch_job_target(&held.drive, &rel)
 }
 
 /// A file's durability when it is in a held drive (`None`: no file there).
@@ -257,6 +237,10 @@ pub(crate) fn drive_folder(
 /// Every held domain's drives with a folder on this device; nothing when the
 /// agents server is not started.
 pub(crate) fn held() -> Vec<HeldDrive> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        return daemon::keeperds::drives();
+    }
     let Some(hq) = crate::hq_ipc::service() else {
         return Vec::new();
     };
@@ -279,7 +263,8 @@ pub(crate) fn held() -> Vec<HeldDrive> {
     out
 }
 
-/// `domain` opened with a transfer (a fetch may follow).
+/// `domain` opened with a transfer (a fetch may follow). In daemon mode the
+/// window opens no replica: a reader asks [`Keeperd`] instead.
 pub(crate) fn open(domain: &str) -> Result<Files, String> {
     let hq =
         crate::hq_ipc::service().ok_or_else(|| crate::hq_ipc::unavailable_sentence().to_owned())?;
@@ -450,8 +435,13 @@ pub(crate) fn fetch_paths(paths: &[PathBuf]) -> Result<(), String> {
         if inside.is_empty() {
             continue;
         }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if crate::hq_ipc::in_daemon_mode() {
+            fetch_absolute(&daemon::Keeperd::of(held), held, &inside)?;
+            continue;
+        }
         let files = open(&held.domain)?;
-        fetch_absolute(&files, held, &inside).map_err(|error| error.to_string())?;
+        fetch_absolute(&files, held, &inside)?;
     }
     Ok(())
 }
@@ -466,9 +456,13 @@ pub(crate) fn locate(file: &Path) -> Option<(HeldDrive, String)> {
 /// ([`fetch_job_target`]); `Ok(false)` outside every drive or when the
 /// manifest holds nothing there.
 pub(crate) fn fetch_target(target: &Path) -> Result<bool, String> {
-    let Some((held, _)) = locate(target) else {
+    let Some((held, rel)) = locate(target) else {
         return Ok(false);
     };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        return daemon::Keeperd::of(&held).call_as("files_fetch_target", &held, &rel);
+    }
     let files = open(&held.domain)?;
     fetch_job_target(&files, &held, target).map_err(|error| error.to_string())
 }
@@ -477,6 +471,10 @@ pub(crate) fn fetch_target(target: &Path) -> Result<bool, String> {
 /// never the disk; `None` when no held drive's folder holds it.
 pub(crate) fn in_drive_at(file: &Path) -> Option<bool> {
     let (held, rel) = locate(file)?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        return daemon::Keeperd::of(&held).in_drive(&held.drive, &rel).ok();
+    }
     let hq = crate::hq_ipc::service()?;
     let files = crate::files_readonly_ipc::open_cached(&hq, &held.domain).ok()?;
     files.in_drive(&held.drive, &rel).ok()
@@ -502,8 +500,21 @@ pub(crate) fn inline_names_in(
     Ok((found.paths, found.walk_capped))
 }
 
+/// The chat's file query `query` ([`keeper_core::chat::inline::file_query`])
+/// over `held`, from its replica as it is: here, or keeperd's in daemon
+/// mode.
+pub(crate) fn inline_names(held: &HeldDrive, query: &str) -> Result<(Vec<String>, bool), String> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        return daemon::inline_names(held, query);
+    }
+    inline_names_here(held, &|name| {
+        keeper_core::chat::inline::walk_finds(query, name)
+    })
+}
+
 /// [`inline_names_in`] on the held domain, from its replica as it is.
-pub(crate) fn inline_names(
+fn inline_names_here(
     held: &HeldDrive,
     matches: &dyn Fn(&str) -> bool,
 ) -> Result<(Vec<String>, bool), String> {
@@ -513,44 +524,109 @@ pub(crate) fn inline_names(
     inline_names_in(&files, held, matches).map_err(|error| error.to_string())
 }
 
-/// A sessions tree or Files pane entry's durability status on a `keeper-files` drive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DriveEntryStatus {
-    /// A folder, or a file delivered with its content.
-    Synced,
-    /// A file whose change waits in the outbox or exists only on this device.
-    Waiting,
-    /// A path the drive holds that this device has not fetched.
-    Virtual,
-    /// A path whose status the drive could not answer.
-    Unknown,
-}
-
-/// A sessions tree or Files pane entry's mark on a `keeper-files` drive:
-/// a folder is synced; a file delivered with its content is synced; one whose
-/// change waits in the outbox, or that is only here, is waiting; a path the
-/// drive holds but this device does not is virtual; one the drive cannot answer
-/// is unknown.
+/// A sessions tree or Files pane entry's mark on a `keeper-files` drive
+/// ([`Files::entry_status`]).
 pub(crate) fn entry_status(
     files: &Files,
     held: &HeldDrive,
     subpath: &str,
     is_dir: bool,
 ) -> DriveEntryStatus {
-    if is_dir {
-        return DriveEntryStatus::Synced;
+    files.entry_status(&held.drive, subpath, is_dir)
+}
+
+/// A recording file's durability in `held` (`None`: no file there), from
+/// the domain's replica as it is: here, or keeperd's in daemon mode.
+pub(crate) fn durability_at(
+    held: &HeldDrive,
+    file: &Path,
+) -> Result<Option<PathDurability>, String> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        let Some(rel) = held.relative(file) else {
+            return Ok(None);
+        };
+        return daemon::Keeperd::of(held).call_as("files_durability", held, &rel);
     }
-    match files.path_durability(&held.drive, subpath) {
-        Ok(Some(PathDurability::Pushed)) => DriveEntryStatus::Synced,
-        Ok(Some(PathDurability::Committed | PathDurability::Local)) => DriveEntryStatus::Waiting,
-        Ok(None) => match files.in_drive(&held.drive, subpath) {
-            Ok(true) => DriveEntryStatus::Virtual,
-            Ok(false) => DriveEntryStatus::Waiting,
-            Err(_) => DriveEntryStatus::Unknown,
-        },
-        Err(_) => DriveEntryStatus::Unknown,
+    let hq =
+        crate::hq_ipc::service().ok_or_else(|| crate::hq_ipc::unavailable_sentence().to_owned())?;
+    let files = crate::files_readonly_ipc::open_cached(&hq, &held.domain)?;
+    durability_of(&files, held, file).map_err(|error| error.to_string())
+}
+
+// ── a drive's replica, here or keeperd's (0.14.1 S1) ─────────────────────
+
+/// What a path reader asks of a drive's replica beyond the disk: "in this
+/// drive", a fetch before a job, the Files pane's marks. [`Files`] answers
+/// it here (embedded mode); [`Keeperd`] asks keeperd's replica over the
+/// pair (daemon mode).
+pub(crate) trait DriveReplica {
+    /// Whether `path` of `drive` is a live entry of the manifest.
+    fn in_drive(&self, drive: &str, path: &str) -> Result<bool, String>;
+    /// `paths` of `drive` fetched first when they are not here.
+    fn fetch(&self, drive: &str, paths: &[String]) -> Result<(), String>;
+    /// Each of `entries` (drive-relative path, is a folder)'s mark.
+    fn entry_statuses(&self, drive: &str, entries: &[(String, bool)]) -> Vec<DriveEntryStatus>;
+}
+
+impl DriveReplica for Files {
+    fn in_drive(&self, drive: &str, path: &str) -> Result<bool, String> {
+        Files::in_drive(self, drive, path).map_err(|error| error.to_string())
+    }
+    fn fetch(&self, drive: &str, paths: &[String]) -> Result<(), String> {
+        self.fetch_for_job(drive, paths)
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+    fn entry_statuses(&self, drive: &str, entries: &[(String, bool)]) -> Vec<DriveEntryStatus> {
+        entries
+            .iter()
+            .map(|(path, is_dir)| self.entry_status(drive, path, *is_dir))
+            .collect()
     }
 }
+
+impl<T: DriveReplica + ?Sized> DriveReplica for Box<T> {
+    fn in_drive(&self, drive: &str, path: &str) -> Result<bool, String> {
+        (**self).in_drive(drive, path)
+    }
+    fn fetch(&self, drive: &str, paths: &[String]) -> Result<(), String> {
+        (**self).fetch(drive, paths)
+    }
+    fn entry_statuses(&self, drive: &str, entries: &[(String, bool)]) -> Vec<DriveEntryStatus> {
+        (**self).entry_statuses(drive, entries)
+    }
+}
+
+/// `held`'s replica for a path reader: its domain opened here with a
+/// transfer, or keeperd's in daemon mode (the window opens none).
+pub(crate) fn replica(held: &HeldDrive) -> Result<Box<dyn DriveReplica>, String> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        return Ok(Box::new(daemon::Keeperd::of(held)));
+    }
+    open(&held.domain).map(|files| Box::new(files) as Box<dyn DriveReplica>)
+}
+
+impl<T: DriveReplica + ?Sized> DriveReplica for &T {
+    fn in_drive(&self, drive: &str, path: &str) -> Result<bool, String> {
+        (**self).in_drive(drive, path)
+    }
+    fn fetch(&self, drive: &str, paths: &[String]) -> Result<(), String> {
+        (**self).fetch(drive, paths)
+    }
+    fn entry_statuses(&self, drive: &str, entries: &[(String, bool)]) -> Vec<DriveEntryStatus> {
+        (**self).entry_statuses(drive, entries)
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "files_drives_daemon.rs"]
+pub(crate) mod daemon;
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[path = "files_drives_daemon_tests.rs"]
+mod daemon_tests;
 
 #[cfg(test)]
 #[path = "files_drives_tests.rs"]

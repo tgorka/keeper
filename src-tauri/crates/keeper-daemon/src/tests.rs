@@ -759,48 +759,6 @@ pub(crate) mod desktop_tests {
         );
     }
 
-    /// A device paired as `ana` on `server`: its one keychain item.
-    struct Paired {
-        dir: PathBuf,
-        key: String,
-        item: String,
-    }
-
-    impl Platform for Paired {
-        fn data_dir(&self) -> Result<PathBuf, CoreError> {
-            Ok(self.dir.clone())
-        }
-        fn keychain_set(&self, _: &str, _: &str) -> Result<(), CoreError> {
-            Ok(())
-        }
-        fn keychain_get(&self, key: &str) -> Result<Option<String>, CoreError> {
-            Ok((key == self.key).then(|| self.item.clone()))
-        }
-        fn keychain_delete(&self, _: &str) -> Result<(), CoreError> {
-            Ok(())
-        }
-        fn open_url(&self, _: &str) -> Result<(), CoreError> {
-            Ok(())
-        }
-        fn notify(
-            &self,
-            _: &str,
-            _: &str,
-            _: &keeper_core::vm::NotifyTarget,
-        ) -> Result<(), CoreError> {
-            Ok(())
-        }
-        fn sidecar_path(&self, _: &str) -> Result<PathBuf, CoreError> {
-            Err(CoreError::Unsupported("no sidecars".to_owned()))
-        }
-        fn exclude_from_backup(&self, _: &Path) -> Result<(), CoreError> {
-            Ok(())
-        }
-        fn set_badge_count(&self, _: Option<u32>) -> Result<(), CoreError> {
-            Ok(())
-        }
-    }
-
     /// An `Hq` paired as `ana` on an agents server nothing answers, holding
     /// `tgdrive` (its replica already on disk), started.
     pub(crate) async fn holding_tgdrive(data_dir: &Path) -> Arc<Hq> {
@@ -813,64 +771,12 @@ pub(crate) mod desktop_tests {
         data_dir: &Path,
         seed: impl FnOnce(&Path),
     ) -> Arc<Hq> {
-        holding_tgdrive_routed(
+        crate::test_support::holding_tgdrive_routed(
             data_dir,
             seed,
             Arc::new(keeper_core::hq::routes::HttpRoutes::new()),
         )
         .await
-    }
-
-    /// [`holding_tgdrive_seeded`] over `routes` (a discovery that links
-    /// `tgdrive`, so `keeper-files` opens it).
-    pub(crate) async fn holding_tgdrive_routed(
-        data_dir: &Path,
-        seed: impl FnOnce(&Path),
-        routes: Arc<dyn keeper_core::hq::routes::Routes>,
-    ) -> Arc<Hq> {
-        use keeper_ports::Replica as _;
-        let server = keeper_ports::server::ServerUrl::parse("http://127.0.0.1:9")
-            .expect("url")
-            .expect("an address");
-        keeper_core::registry::set_agents_server_url(data_dir, Some(&server)).expect("server");
-        let path = keeper_core::hq::databases::replica(data_dir, &server, "tgdrive", "ana");
-        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
-        let replica = keeper_replica::SyncularReplica::open(keeper_ports::ReplicaSpec {
-            database: "tgdrive".to_owned(),
-            path,
-            client_id: Some("dev1".to_owned()),
-            link: None,
-            units: Vec::new(),
-            watch_presence: None,
-        })
-        .expect("opens");
-        replica.close();
-        replica.join();
-        seed(&keeper_core::hq::databases::replica(
-            data_dir, &server, "tgdrive", "ana",
-        ));
-        let device = Paired {
-            dir: data_dir.to_path_buf(),
-            key: format!("agents-server/{}", server.as_str()),
-            item:
-                json!({"token": "keeper-test", "actorId": "ana", "clientId": "dev1", "name": "x"})
-                    .to_string(),
-        };
-        let hq = Hq::new(
-            Arc::new(device),
-            Arc::new(keeper_replica::SyncularOpener),
-            routes,
-            Arc::new(keeper_core::hq::signin::NoAccount),
-            "keeper on test".to_owned(),
-            || keeper_core::hq::DeviceHosts::same("test"),
-        );
-        hq.start().await.expect("starts");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while hq.sources().is_empty() {
-            assert!(Instant::now() < deadline, "tgdrive's replica did not open");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        hq
     }
 
     /// Story D1.3, review item 10 a (KD/AD-8): with the switch off, after

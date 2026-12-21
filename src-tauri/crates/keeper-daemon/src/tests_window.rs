@@ -724,122 +724,11 @@ async fn a_pasted_attachment_is_staged_only_from_the_windows_folder() {
 
 // ── story 0.14.1 S1: the window reads keeperd's drives ──────────────────
 
-/// `tgdrive`'s replica as if its files had synced: one drive `tg` whose
-/// root holds `notes/a.md` (in the manifest, not on this device).
+/// `tgdrive`'s replica naming the agent `nixie`, with the drive `tg`
+/// ([`crate::test_support::seed_a_drive`]).
 pub(crate) fn with_a_drive(path: &Path) {
     with_an_agent(path);
-    let conn = rusqlite::Connection::open(path).expect("the replica");
-    conn.execute(
-        "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, author_actor, \
-         author_client, _syncular_version) VALUES ('tgdrive', 'tgdrive', '1', 'e1', 'd1', \
-         '[{\"name\":\"tg\",\"root_id\":\"root1\"}]', 'ana', 'dev1', 1)",
-        [],
-    )
-    .expect("the head");
-    // (id, parent, name, kind, content id, size)
-    let entries = [
-        ("root1", "root1", "tg", "dir", None::<&str>, None::<i64>),
-        ("dir1", "root1", "notes", "dir", None, None),
-        ("file1", "dir1", "a.md", "file", Some("c1"), Some(3)),
-    ];
-    for (id, parent, name, kind, content, size) in entries {
-        conn.execute(
-            "INSERT INTO files_entries (id, domain, drive_key, parent_id, name, name_fold, kind, \
-             content_id, size, media_type, mtime_ms, mode, revision, lifecycle, \
-             created_event_id, updated_event_id, updated_seq, author_actor, author_client, \
-             _syncular_version) \
-             VALUES (?1, 'tgdrive', 'tgdrive/tg', ?2, ?3, ?3, ?4, ?5, ?6, NULL, 1, 'normal', \
-             'r1', 'live', 'e1', 'e1', '1', 'ana', 'dev1', 1)",
-            rusqlite::params![id, parent, name, kind, content, size],
-        )
-        .expect("an entry");
-    }
-}
-
-/// An agents server whose discovery opens `tgdrive` (so keeperd links it
-/// and `keeper-files` opens it); every other route is unreachable.
-struct Discovers;
-
-mod discovers {
-    use keeper_core::hq::pairing::PairingCode;
-    use keeper_core::hq::push::{PushTarget, PushedItem};
-    use keeper_core::hq::routes::{
-        Answer, Attested, AuthConfig, Discovery, Enrolled, Enrolment, Issued, Redeemed, RouteError,
-        Routes,
-    };
-    use keeper_ports::server::ServerUrl;
-
-    fn unreachable<'a, T: Send + 'a>() -> Answer<'a, T> {
-        Box::pin(async { Err(RouteError::Unreachable("a test".to_owned())) })
-    }
-
-    impl Routes for super::Discovers {
-        fn discover<'a>(&'a self, _: &'a ServerUrl, _: &'a str) -> Answer<'a, Discovery> {
-            let entry = serde_json::from_value(serde_json::json!({
-                "name": "tgdrive", "mount": "/tgdrive", "kind": "personal",
-                "display_name": "tgdrive", "files_writes": "open"
-            }))
-            .expect("an entry");
-            Box::pin(async move {
-                Ok(Discovery {
-                    actor_id: "ana".to_owned(),
-                    client_id: "dev1".to_owned(),
-                    databases: vec!["tgdrive".to_owned()],
-                    entries: vec![entry],
-                })
-            })
-        }
-        fn redeem<'a>(
-            &'a self,
-            _: &'a ServerUrl,
-            _: &'a PairingCode,
-            _: &'a str,
-            _: &'a str,
-        ) -> Answer<'a, Redeemed> {
-            unreachable()
-        }
-        fn start<'a>(&'a self, _: &'a ServerUrl, _: &'a str) -> Answer<'a, Issued> {
-            unreachable()
-        }
-        fn revoke<'a>(&'a self, _: &'a ServerUrl, _: &'a str, _: &'a str) -> Answer<'a, ()> {
-            unreachable()
-        }
-        fn set_push_target<'a>(
-            &'a self,
-            _: &'a ServerUrl,
-            _: &'a str,
-            _: Option<&'a PushTarget>,
-        ) -> Answer<'a, ()> {
-            unreachable()
-        }
-        fn push_item<'a>(
-            &'a self,
-            _: &'a ServerUrl,
-            _: &'a str,
-            _: &'a PushedItem,
-        ) -> Answer<'a, Vec<u8>> {
-            unreachable()
-        }
-        fn auth_config<'a>(&'a self, _: &'a ServerUrl) -> Answer<'a, AuthConfig> {
-            unreachable()
-        }
-        fn enroll<'a>(
-            &'a self,
-            _: &'a ServerUrl,
-            _: &'a str,
-            _: &'a str,
-            _: &'a str,
-            _: Option<&'a str>,
-        ) -> Answer<'a, Enrolled> {
-            unreachable()
-        }
-        fn attest<'a>(&'a self, _: &'a ServerUrl, _: &'a str, _: &'a str) -> Answer<'a, Attested> {
-            unreachable()
-        }
-        fn enrolments<'a>(&'a self, _: &'a ServerUrl, _: &'a str) -> Answer<'a, Vec<Enrolment>> {
-            unreachable()
-        }
-    }
+    crate::test_support::seed_a_drive(path);
 }
 
 /// keeperd holding `tgdrive` with its drive `tg`, the window attached, and
@@ -851,8 +740,11 @@ pub(crate) async fn attached_with_a_drive() -> (
     ShellChannel,
     std::path::PathBuf,
 ) {
-    let (dir, headless, _server) =
-        crate::tests_replicas::keeperd_holding_routed(with_a_drive, Arc::new(Discovers)).await;
+    let (dir, headless, _server) = crate::tests_replicas::keeperd_holding_routed(
+        with_a_drive,
+        Arc::new(crate::test_support::Discovers),
+    )
+    .await;
     let channel = attach(&headless, report()).await;
     assert!(
         eventually(Duration::from_secs(10), || keeperds_hq(&headless)

@@ -111,7 +111,7 @@ pub(crate) async fn keeperd_holding_routed(
 ) -> (tempfile::TempDir, Headless, String) {
     let dir = private_dir();
     // Its discovery answers: the `Hq` keeps the domains itself.
-    let hq = crate::tests::desktop_tests::holding_tgdrive_routed(dir.path(), seed, routes).await;
+    let hq = crate::test_support::holding_tgdrive_routed(dir.path(), seed, routes).await;
     keeperd_over(dir, hq, &[]).await
 }
 
@@ -121,27 +121,7 @@ async fn keeperd_over(
     extra: &[(&str, &str)],
 ) -> (tempfile::TempDir, Headless, String) {
     let server = server(dir.path());
-    let lock = Arc::new(DataLock::acquire(dir.path(), "keeperd test").expect("the lock"));
-    let listed = json!([{"server": server, "domain": "tgdrive"}]).to_string();
-    let store = StateStore::open(&lock).expect("the store");
-    let mut values: Vec<(&str, String)> = vec![
-        ("daemon.mode", "daemon".to_owned()),
-        ("wire.enabled", "1".to_owned()),
-        ("wire.domains", listed),
-    ];
-    values.extend(extra.iter().map(|(k, v)| (*k, (*v).to_owned())));
-    store.set_many(&values).expect("seeded");
-    drop(store);
-    let headless = Headless::start_holding(
-        lock,
-        keeper_wire::Limits::default(),
-        DaemonHq::started(hq, dir.path()),
-    )
-    .expect("keeperd starts");
-    assert!(
-        headless.inner().bound(Duration::from_secs(10)).await,
-        "the inner core bound the Hq's domains"
-    );
+    let headless = crate::test_support::keeperd_over(dir.path(), hq, extra).await;
     (dir, headless, server)
 }
 

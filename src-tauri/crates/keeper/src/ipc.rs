@@ -3557,9 +3557,7 @@ pub async fn chat_inline_preview(
             // manifest's rows, pinned here or not, with no fetch and no disk
             // walk, within the same bounds (119.4).
             for held in crate::files_drives::held() {
-                let names = crate::files_drives::inline_names(&held, &|name| {
-                    inline::walk_finds(&query, name)
-                });
+                let names = crate::files_drives::inline_names(&held, &query);
                 found.push(match names {
                     Ok((paths, capped)) => (held.id(), held.drive, paths, capped),
                     Err(error) => {
@@ -6421,12 +6419,8 @@ impl RecordingSyncPort for FilesRecordingSync {
     fn path_durability(&self, profile_id: &str, path: &Path) -> Result<SegmentDurability, String> {
         let held = crate::files_drives::by_id(profile_id)
             .ok_or_else(|| format!("this device holds no drive {profile_id}"))?;
-        let hq = crate::hq_ipc::service()
-            .ok_or_else(|| crate::hq_ipc::unavailable_sentence().to_owned())?;
-        let files = crate::files_readonly_ipc::open_cached(&hq, &held.domain)?;
-        crate::files_drives::durability_of(&files, &held, path)
-            .map(segment_durability_of)
-            .map_err(|error| error.to_string())
+        // Daemon mode (0.14.1 S1): keeperd's replica answers.
+        crate::files_drives::durability_at(&held, path).map(segment_durability_of)
     }
 }
 

@@ -4,7 +4,6 @@
 //! does not change, serving each request from [`crate::files_drives`],
 //! `keeper-paths`, and `keeper-folder`.
 
-use std::borrow::Borrow;
 use std::path::{Path, PathBuf};
 
 use keeper_core::vm::{
@@ -16,7 +15,7 @@ use keeper_folder::export::{self, ExportRefusal};
 use keeper_folder::{files_write, listing};
 use keeper_paths::{WriteRefusal, WriteRoute, WriteScope};
 
-use crate::files_drives::{DriveEntryStatus, HeldDrive};
+use crate::files_drives::{DriveEntryStatus, DriveReplica, HeldDrive};
 use crate::ipc::AppState;
 
 /// Build a non-retriable internal IPC error for file-open and drive failures.
@@ -79,8 +78,7 @@ fn held_drive(id: &str) -> Result<HeldDrive, IpcError> {
 /// fenced drive an edit id; this holds even if one reaches here another way.
 fn writable_drive(id: &str) -> Result<HeldDrive, IpcError> {
     let held = held_drive(id)?;
-    let writes = crate::hq_ipc::service()
-        .and_then(|hq| crate::files_readonly_ipc::writes(&hq, &held.domain));
+    let writes = domain_writes(&held.domain);
     let verdict = keeper_files::readonly::write_verdict(writes);
     if verdict.writable {
         return Ok(held);
@@ -91,9 +89,19 @@ fn writable_drive(id: &str) -> Result<HeldDrive, IpcError> {
     })))
 }
 
+/// `domain`'s `files_writes` as discovery last said it: this window's
+/// agents server's, or keeperd's in daemon mode.
+fn domain_writes(domain: &str) -> Option<keeper_files::readonly::Writes> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        return crate::files_drives::daemon::keeperds::writes(domain);
+    }
+    crate::hq_ipc::service().and_then(|hq| crate::files_readonly_ipc::writes(&hq, domain))
+}
+
 /// Resolve `subpath` inside `held`, fetching it first when the drive holds the
 /// file and this device has not materialized it yet.
-fn resolve_in<F: Borrow<keeper_files::Files>>(
+fn resolve_in<F: DriveReplica>(
     open: impl FnOnce() -> Result<F, String>,
     held: &HeldDrive,
     subpath: &str,
@@ -101,15 +109,11 @@ fn resolve_in<F: Borrow<keeper_files::Files>>(
     let joined = keeper_paths::lexical_join(&held.folder, subpath)
         .map_err(|refusal| open_failure(refusal.to_string()))?;
     if !joined.exists() {
-        let opened = open().map_err(open_failure)?;
-        let files = opened.borrow();
-        if files
-            .in_drive(&held.drive, subpath)
-            .map_err(|error| open_failure(error.to_string()))?
-        {
+        let files = open().map_err(open_failure)?;
+        if files.in_drive(&held.drive, subpath).map_err(open_failure)? {
             files
-                .fetch_for_job(&held.drive, &[subpath.to_owned()])
-                .map_err(|error| open_failure(error.to_string()))?;
+                .fetch(&held.drive, &[subpath.to_owned()])
+                .map_err(open_failure)?;
         }
     }
     keeper_paths::resolve(&held.folder, subpath)
@@ -119,7 +123,7 @@ fn resolve_in<F: Borrow<keeper_files::Files>>(
 
 #[cfg(any(desktop, target_os = "macos"))]
 fn resolve_drive_file(held: &HeldDrive, subpath: &str) -> Result<PathBuf, IpcError> {
-    resolve_in(|| crate::files_drives::open(&held.domain), held, subpath)
+    resolve_in(|| crate::files_drives::replica(held), held, subpath)
 }
 
 /// Project one [`listing::BrowseListing`] into the VM the Files tab renders.
@@ -127,7 +131,7 @@ fn files_listing_vm(
     held: &HeldDrive,
     subpath: String,
     listing: listing::BrowseListing,
-    files: Option<&keeper_files::Files>,
+    files: Option<&dyn DriveReplica>,
     files_failure: Option<&str>,
     scope: &WriteScope<'_>,
 ) -> FilesListingVm {
@@ -140,19 +144,24 @@ fn files_listing_vm(
     };
     let (state, entries, detail, truncated) = match listing {
         listing::BrowseListing::Listed(dir) => {
+            let asked: Vec<(String, bool)> = dir
+                .entries
+                .iter()
+                .map(|entry| (entry.relative_path.clone(), entry.is_dir))
+                .collect();
+            let statuses = match files {
+                Some(files) => files.entry_statuses(&held.drive, &asked),
+                None => Vec::new(),
+            };
             let entries = dir
                 .entries
                 .into_iter()
-                .map(|entry| {
-                    let status = match files {
-                        Some(files) => crate::files_drives::entry_status(
-                            files,
-                            held,
-                            &entry.relative_path,
-                            entry.is_dir,
-                        ),
-                        None => DriveEntryStatus::Unknown,
-                    };
+                .enumerate()
+                .map(|(at, entry)| {
+                    let status = statuses
+                        .get(at)
+                        .copied()
+                        .unwrap_or(DriveEntryStatus::Unknown);
                     let sync = entry_mark(status, files_failure);
                     let write = match scope.owner(&entry.relative_path, entry.is_dir) {
                         Ok(keeper_paths::WriteOwner::Vault) => FilesWriteVm::allowed(),
@@ -303,12 +312,13 @@ fn notes_write_error(error: keeper_core::notes::NotesError) -> IpcError {
     }
 }
 
-fn browse_in(
+pub(crate) fn browse_in<R: DriveReplica>(
     held: &HeldDrive,
     vault: Option<&crate::notes_vault::Vault>,
     subpath: String,
-    files: Result<&keeper_files::Files, &str>,
+    files: Result<&R, &str>,
 ) -> Result<FilesListingVm, IpcError> {
+    let files = files.map(|files| files as &dyn DriveReplica);
     let excludes = ExcludeSet::new(&[]).map_err(|err| open_failure(err.to_string()))?;
     let listing = listing::browse_root(&held.folder, &subpath, &excludes)
         .map_err(|refusal| open_failure(refusal.to_string()))?;
@@ -346,7 +356,7 @@ pub async fn sync_browse(
     tokio::task::spawn_blocking(move || {
         let held = held_drive(&id)?;
         let vault = crate::notes_vault::vault(&held.id());
-        let files = crate::files_drives::open(&held.domain);
+        let files = crate::files_drives::replica(&held);
         browse_in(
             &held,
             vault.as_ref(),
@@ -390,7 +400,7 @@ pub async fn sync_open_entry(
     }
 }
 
-fn read_text_in<F: Borrow<keeper_files::Files>>(
+pub(crate) fn read_text_in<F: DriveReplica>(
     open: impl FnOnce() -> Result<F, String>,
     held: &HeldDrive,
     subpath: &str,
@@ -411,7 +421,7 @@ pub async fn sync_read_text(
     let named = subpath.clone();
     tokio::task::spawn_blocking(move || {
         let held = held_drive(&id)?;
-        read_text_in(|| crate::files_drives::open(&held.domain), &held, &subpath)
+        read_text_in(|| crate::files_drives::replica(&held), &held, &subpath)
     })
     .await
     .map_err(|err| open_failure(format!("could not read {named}: {err}")))?
@@ -534,7 +544,7 @@ pub async fn sync_export_pdf(
     }
 }
 
-fn read_document_in<F: Borrow<keeper_files::Files>>(
+fn read_document_in<F: DriveReplica>(
     open: impl FnOnce() -> Result<F, String>,
     held: &HeldDrive,
     subpath: &str,
@@ -555,21 +565,21 @@ pub async fn sync_read_document(
     let named = subpath.clone();
     tokio::task::spawn_blocking(move || {
         let held = held_drive(&id)?;
-        read_document_in(|| crate::files_drives::open(&held.domain), &held, &subpath)
+        read_document_in(|| crate::files_drives::replica(&held), &held, &subpath)
     })
     .await
     .map_err(|err| open_failure(format!("could not read {named}: {err}")))?
 }
 
-fn export_entry_in(
-    files: &keeper_files::Files,
+fn export_entry_in<R: DriveReplica + ?Sized>(
+    files: &R,
     held: &HeldDrive,
     subpath: &str,
     target: &Path,
 ) -> Result<export::Exported, IpcError> {
     files
-        .fetch_for_job(&held.drive, &[subpath.to_owned()])
-        .map_err(|error| open_failure(error.to_string()))?;
+        .fetch(&held.drive, &[subpath.to_owned()])
+        .map_err(open_failure)?;
     export::export_entry(&held.folder, subpath, target).map_err(|refusal| export_refused(&refusal))
 }
 
@@ -586,8 +596,8 @@ pub async fn sync_export_entry(
     let target = PathBuf::from(&destination);
     let done = tokio::task::spawn_blocking(move || {
         let held = held_drive(&id)?;
-        let files = crate::files_drives::open(&held.domain).map_err(open_failure)?;
-        export_entry_in(&files, &held, &subpath, &target)
+        let files = crate::files_drives::replica(&held).map_err(open_failure)?;
+        export_entry_in(&*files, &held, &subpath, &target)
     })
     .await
     .map_err(|err| open_failure(format!("could not export {named}: {err}")))??;
@@ -654,7 +664,7 @@ pub async fn sync_write_entry(
     Ok(())
 }
 
-fn read_frontmatter_in<F: Borrow<keeper_files::Files>>(
+fn read_frontmatter_in<F: DriveReplica>(
     open: impl FnOnce() -> Result<F, String>,
     held: &HeldDrive,
     vault: Option<crate::notes_vault::Vault>,
@@ -684,7 +694,7 @@ pub async fn sync_read_frontmatter(
         let held = held_drive(&id)?;
         let vault = crate::notes_vault::vault(&held.id());
         read_frontmatter_in(
-            || crate::files_drives::open(&held.domain),
+            || crate::files_drives::replica(&held),
             &held,
             vault,
             &subpath,
@@ -694,7 +704,7 @@ pub async fn sync_read_frontmatter(
     .map_err(|err| open_failure(format!("could not read {named}: {err}")))?
 }
 
-fn write_frontmatter_in<F: Borrow<keeper_files::Files>>(
+fn write_frontmatter_in<F: DriveReplica>(
     open: impl FnOnce() -> Result<F, String>,
     held: &HeldDrive,
     vault: Option<crate::notes_vault::Vault>,
@@ -756,7 +766,7 @@ pub async fn sync_write_frontmatter(
             let held = writable_drive(&id)?;
             let vault = crate::notes_vault::vault(&held.id());
             write_frontmatter_in(
-                || crate::files_drives::open(&held.domain),
+                || crate::files_drives::replica(&held),
                 &held,
                 vault,
                 &subpath,

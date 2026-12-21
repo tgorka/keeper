@@ -1,0 +1,195 @@
+//! The window's half of daemon mode for keeper's path readers (story
+//! 0.14.1 S1): keeperd's held drives kept here ([`keeperds`],
+//! [`follow_held`]) and a drive's replica asked of keeperd over the pair
+//! ([`Keeperd`]). macOS and Linux only, as the pair is.
+
+use std::sync::Arc;
+
+use super::{DriveEntryStatus, DriveReplica, HeldDrive};
+
+/// A held domain's replica as keeperd holds it, asked over the window's
+/// pair (`window.call`'s drive reads). Called off the async workers.
+pub(crate) struct Keeperd {
+    domain: String,
+}
+
+impl Keeperd {
+    /// `held`'s domain on keeperd.
+    pub(crate) fn of(held: &HeldDrive) -> Self {
+        Self {
+            domain: held.domain.clone(),
+        }
+    }
+
+    /// `command` on `held`'s drive at `path`, its output read as `T`.
+    pub(crate) fn call_as<T: serde::de::DeserializeOwned>(
+        &self,
+        command: &str,
+        held: &HeldDrive,
+        path: &str,
+    ) -> Result<T, String> {
+        crate::relay::call_blocking_as(
+            command,
+            serde_json::json!({"domain": self.domain, "drive": held.drive, "path": path}),
+        )
+        .map_err(|error| error.message)
+    }
+}
+
+impl DriveReplica for Keeperd {
+    fn in_drive(&self, drive: &str, path: &str) -> Result<bool, String> {
+        crate::relay::call_blocking_as(
+            "files_in_drive",
+            serde_json::json!({"domain": self.domain, "drive": drive, "path": path}),
+        )
+        .map_err(|error| error.message)
+    }
+    fn fetch(&self, drive: &str, paths: &[String]) -> Result<(), String> {
+        crate::relay::call_blocking(
+            "files_fetch",
+            serde_json::json!({"domain": self.domain, "drive": drive, "paths": paths}),
+        )
+        .map(drop)
+        .map_err(|error| error.message)
+    }
+    fn entry_statuses(&self, drive: &str, entries: &[(String, bool)]) -> Vec<DriveEntryStatus> {
+        crate::relay::call_blocking_as(
+            "files_entry_marks",
+            serde_json::json!({"domain": self.domain, "drive": drive, "entries": entries}),
+        )
+        .unwrap_or_else(|error| {
+            tracing::warn!(domain = %self.domain, %drive, message = %error.message, "files: keeperd did not mark the entries");
+            vec![DriveEntryStatus::Unknown; entries.len()]
+        })
+    }
+}
+
+// ── keeperd's held drives, kept for the window (0.14.1 S1) ───────────────
+
+/// keeperd's held drives as `files_held` last answered them, and each
+/// domain's writes; `None` until the first answer.
+pub(crate) mod keeperds {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, PoisonError};
+
+    use keeper_daemon_api::window::HeldDriveVm;
+    use keeper_files::readonly::Writes;
+    use keeper_files_api::roles::{DriveRoles, FilesRef};
+
+    use super::super::HeldDrive;
+
+    #[derive(Default)]
+    struct Held {
+        drives: Vec<HeldDrive>,
+        writes: BTreeMap<String, Option<Writes>>,
+    }
+
+    static HELD: Mutex<Option<Held>> = Mutex::new(None);
+
+    fn lock() -> std::sync::MutexGuard<'static, Option<Held>> {
+        HELD.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The drives keeperd last said it holds (none before its first answer).
+    pub(crate) fn drives() -> Vec<HeldDrive> {
+        lock()
+            .as_ref()
+            .map(|held| held.drives.clone())
+            .unwrap_or_default()
+    }
+
+    /// `domain`'s `files_writes` as keeperd last said it.
+    pub(crate) fn writes(domain: &str) -> Option<Writes> {
+        lock()
+            .as_ref()
+            .and_then(|held| held.writes.get(domain).copied().flatten())
+    }
+
+    /// One drive as keeperd answered it; `None` for a reference that does
+    /// not read (logged).
+    fn drive_of(vm: &HeldDriveVm) -> Option<HeldDrive> {
+        let Some(reference) = FilesRef::parse(&vm.reference) else {
+            tracing::warn!(drive = %vm.drive, "files: keeperd named a drive by no reference");
+            return None;
+        };
+        Some(HeldDrive {
+            domain: vm.domain.clone(),
+            drive: vm.drive.clone(),
+            folder: PathBuf::from(&vm.folder),
+            roles: DriveRoles(vm.roles.clone()),
+            reference,
+        })
+    }
+
+    /// Keep `list` as keeperd's held drives: whether it differs from what
+    /// was kept.
+    pub(crate) fn keep(list: &[HeldDriveVm]) -> bool {
+        let drives: Vec<HeldDrive> = list.iter().filter_map(drive_of).collect();
+        let writes = list
+            .iter()
+            .map(|vm| {
+                let writes = vm
+                    .writes
+                    .as_deref()
+                    .and_then(|word| serde_json::from_value(serde_json::json!(word)).ok());
+                (vm.domain.clone(), writes)
+            })
+            .collect();
+        let mut kept = lock();
+        let changed = kept.as_ref().is_none_or(|held| held.drives != drives);
+        *kept = Some(Held { drives, writes });
+        changed
+    }
+}
+
+/// Ask keeperd for its held drives now and keep them: whether they changed.
+/// `Err`: keeperd did not answer (the list kept stays).
+pub(crate) async fn refresh_held() -> Result<bool, keeper_core::vm::IpcError> {
+    let list: Vec<keeper_daemon_api::window::HeldDriveVm> =
+        crate::relay::call_as("files_held", serde_json::json!({})).await?;
+    Ok(keeperds::keep(&list))
+}
+
+/// Follow keeperd's held drives for as long as the window is attached:
+/// keep each list `files_held` streams and, when it changed, run
+/// `changed` (the notes vaults and session zones read it again).
+pub(crate) fn follow_held(changed: impl Fn() + Send + Sync + 'static) {
+    let changed = Arc::new(changed);
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let changed = Arc::clone(&changed);
+            let followed = crate::relay::run("files_held", serde_json::json!({}), move |item| {
+                match serde_json::from_value::<Vec<keeper_daemon_api::window::HeldDriveVm>>(item) {
+                    Ok(list) => {
+                        if keeperds::keep(&list) {
+                            changed();
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "files: keeperd's held drives did not read");
+                    }
+                }
+                true
+            })
+            .await;
+            if crate::shell_mode::channel().is_none_or(|channel| channel.is_closed()) {
+                return;
+            }
+            if let Err(error) = followed {
+                tracing::debug!(message = %error.message, "files: keeperd's held drives stream ended");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    });
+}
+
+/// The chat's file query `query` over `held`, from keeperd's replica.
+pub(crate) fn inline_names(held: &HeldDrive, query: &str) -> Result<(Vec<String>, bool), String> {
+    let found: keeper_daemon_api::window::InlineNamesVm = crate::relay::call_blocking_as(
+        "files_inline_names",
+        serde_json::json!({"domain": held.domain, "drive": held.drive, "query": query}),
+    )
+    .map_err(|error| error.message)?;
+    Ok((found.paths, found.capped))
+}

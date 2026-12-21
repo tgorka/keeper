@@ -102,6 +102,7 @@ pub async fn files_set_folder(
             serde_json::json!({"domain": domain, "drive": drive, "folder": folder}),
         )
         .await?;
+        held_moved().await;
         roles_changed(&app);
         return Ok(());
     }
@@ -149,6 +150,7 @@ pub async fn files_set_roles(
             serde_json::json!({"domain": domain, "drive": drive, "roles": roles}),
         )
         .await?;
+        held_moved().await;
         roles_changed(&app);
         return Ok(());
     }
@@ -163,6 +165,16 @@ pub async fn files_set_roles(
     .await?;
     roles_changed(&app);
     Ok(())
+}
+
+/// Daemon mode: keeperd's held drives read again now, so the rescans that
+/// follow see the folder or roles just set (the `files_held` stream would
+/// bring them a moment later).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn held_moved() {
+    if let Err(error) = crate::files_drives::daemon::refresh_held().await {
+        tracing::debug!(message = %error.message, "files: keeperd's held drives not read again");
+    }
 }
 
 fn roles_changed(app: &tauri::AppHandle) {
