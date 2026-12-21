@@ -1,7 +1,8 @@
 //! The graph module's catalogue (story 123.2; A-4): one operation per verb
-//! of `keeper-cli graph` — twenty-six (113.5's seventeen, 116.5's
+//! of `keeper-cli graph` — twenty-nine (113.5's seventeen, 116.5's
 //! `annotate`, 117.5's `outline` and `neighbours`, and the river journey's
-//! `river`, `view-node`, `find`, `watch` and `edit`, RJ/AD-3) — each naming
+//! `river`, `view-node`, `find`, `watch` and `edit`, RJ/AD-3, plus three
+//! execution-scoped context reads) — each naming
 //! the `(server, domain)` pair it addresses at `/target`.
 //!
 //! A crate of its own, not a feature of `keeper-graph-protocol`: cargo
@@ -16,6 +17,7 @@
 //! authority. They run over the committed vectors files under
 //! `catalogue/vectors/` (CR-5).
 
+mod context;
 mod gate;
 mod inputs;
 mod journey_vm;
@@ -24,6 +26,7 @@ pub mod schemas;
 mod ui_vm;
 mod wire_vm;
 
+pub use context::*;
 pub use gate::{edit_gate, edit_to_proposal, propose_gate, to_proposal, wire_gate};
 pub use inputs::{
     Acknowledge, Annotate, Direction, Discard, Edit, Entity, EventId, Find, Inspect, Neighbours,
@@ -358,6 +361,13 @@ const WALKED: Option<PageSpec> = Some(PageSpec {
     next: "/page/after",
 });
 
+/// Subsequent context pages also require the first page's revision.
+const CONTEXT_PAGE: Option<PageSpec> = Some(PageSpec {
+    cursor: "/continuation",
+    limit: "/limit",
+    next: "/continuation",
+});
+
 /// `graph.find`: the page's own `next` offset.
 const FOUND: Option<PageSpec> = Some(PageSpec {
     cursor: "/after",
@@ -578,6 +588,38 @@ pub static OPERATIONS: &[OperationSpec] = &[
             (derived::<Neighbours>, walked),
             &["graph", "neighbours"],
             &["/node"],
+        )
+    },
+    OperationSpec {
+        concise: &["/domain", "/revision", "/scope", "/coverage", "/matched_nodes", "/continuation"],
+        page: CONTEXT_PAGE,
+        ..read(
+            "graph.context_map",
+            "map authorized collections or a bounded neighbourhood for one execution online",
+            (derived::<ContextMapInput>, derived::<ContextMapAnswer>),
+            &["graph", "context-map"],
+            &[],
+        )
+    },
+    OperationSpec {
+        concise: &["/domain", "/revision", "/scope", "/coverage", "/continuation"],
+        page: CONTEXT_PAGE,
+        ..read(
+            "graph.context_query",
+            "follow one authorized relation at a pinned graph revision online",
+            (derived::<ContextQueryInput>, derived::<ContextQueryAnswer>),
+            &["graph", "context-query"],
+            &[],
+        )
+    },
+    OperationSpec {
+        concise: &["/allowed"],
+        ..read(
+            "graph.context_check",
+            "confirm current access to an execution's exact graph revision online",
+            (derived::<ContextCheckInput>, derived::<ContextCheckAnswer>),
+            &["graph", "context-check"],
+            &[],
         )
     },
     read(

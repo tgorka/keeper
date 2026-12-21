@@ -230,6 +230,99 @@ fn run_err(files: &Files, verb: &[&str]) -> Value {
 }
 
 #[test]
+fn context_verbs_refuse_to_open_an_outbox_with_unsent_writes() {
+    let state = TempDir::new().expect("state");
+    seed_replica_with_outbox(state.path(), DOMAIN, "a.c");
+    let mut args = test_args(state.path(), SERVER_URL, DOMAIN, PathBuf::new());
+    for id in [
+        "files.context_read",
+        "files.context_check",
+        "files.context_evidence",
+        "files.context_release",
+        "files.memory_inspect",
+    ] {
+        let refusal = open_generated(&mut args, "fixture", id)
+            .err()
+            .expect("pull-only refusal");
+        assert_eq!(refusal["code"], "config");
+        assert!(refusal["error"]
+            .as_str()
+            .expect("message")
+            .contains("unsent commits"));
+    }
+}
+
+#[test]
+fn memory_review_uses_a_fresh_replica_and_leaves_pending_changes_alone() {
+    let state = TempDir::new().expect("state");
+    seed_replica_with_outbox(state.path(), DOMAIN, "a.c");
+    let store = StandIn::start(DOMAIN);
+    let mut args = test_args(state.path(), &store.server_url(), DOMAIN, PathBuf::new());
+    let (source, scratch) = open_generated(&mut args, store.token(), "files.memory_review")
+        .expect("independent review replica");
+    assert_eq!(args.state, scratch.as_ref().expect("private state").path());
+    assert_ne!(args.state, state.path());
+    assert_eq!(source.replica.state().outbox, 0);
+    source.replica.close();
+    source.replica.join();
+    drop(scratch);
+    assert!(!args.state.exists());
+    args.state = state.path().to_owned();
+    assert!(open_pull_only(&args, store.token(), &[])
+        .err()
+        .expect("unsent")["error"]
+        .as_str()
+        .expect("message")
+        .contains("unsent commits"));
+}
+
+#[test]
+fn memory_review_has_a_receipt_and_quotes_untrusted_origin() {
+    let id = "00000000-0000-4000-8000-000000000005";
+    assert_eq!(
+        sentence(&json!({"ok":true,"id":id})),
+        format!("Memory request {id} acknowledged.")
+    );
+    let text = sentence(
+        &json!({"ok":true,"candidate":{"kind":"preference","topic":"theme","id":id,"statement":"blue","citation":{}},
+        "origin":{"actor":"owner","client":"x\u{9b}0m","model":"model","prompt":"prompt","audience":"owner"}}),
+    );
+    assert!(!text.contains('\u{9b}'));
+    assert!(text.contains("owner"));
+}
+
+#[test]
+fn context_verbs_parse_and_render_untrusted_text_on_one_line() {
+    for (word, id, extra) in [
+        ("context-read", "files.context_read", &[][..]),
+        (
+            "context-check",
+            "files.context_check",
+            &["--revision", "7", "--content-id", "digest"][..],
+        ),
+    ] {
+        let mut args = vec![word, "--execution-id", "run", "--entry-id", "entry"];
+        args.extend_from_slice(extra);
+        let Call::Op(operation, input) = command(&args) else {
+            panic!("expected generated verb")
+        };
+        assert_eq!(operation, id);
+        assert_eq!(input["execution_id"], "run");
+        assert_eq!(input["entry_id"], "entry");
+        if !extra.is_empty() {
+            assert_eq!(input["revision"], "7");
+            assert_eq!(input["content_id"], "digest");
+        }
+    }
+    let text = sentence(&json!({"ok":true,"excerpt":"x\n\u{1b}[31m\"test\""}));
+    assert_eq!(text, r#"Untrusted excerpt: "x\n\u{1b}[31m\"test\"""#);
+    assert_eq!(
+        sentence(&json!({"ok":true,"allowed":true})),
+        "Context access allowed."
+    );
+}
+
+#[test]
 fn editor_puts_twice_and_history_records_two_human_events() {
     let world = World::new();
     let ed = person(&world, "ed", "ed.1", Role::Editor);

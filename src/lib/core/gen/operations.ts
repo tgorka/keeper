@@ -6,7 +6,7 @@ import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "48ab5d9bc7610e26ac4074a9e621b1822a92eee93fb23ceb79b093c646f3bf23";
+export const CATALOGUE_DIGEST = "2bc33ffe92554816d7a00779cfcdc2f9a2a35f701888285cac1577cfd0e3dac5";
 
 export type { A2uiBatchVm };
 export type { LinkResolveInput };
@@ -66,6 +66,12 @@ export type AcknowledgeInput = {
   ids?: Array<string>;
   target: FilesDomainTarget;
 };
+
+export type Acknowledgement = {
+  id: string;
+};
+
+export type Action = "approve" | "reject" | "withdraw" | "correct";
 
 /**
  * One action, as a caller reads it: data a person's click produced, never
@@ -287,6 +293,14 @@ export type ChangedAnswer = {
   title: string;
 };
 
+export type Citation = {
+  byte_end: number;
+  byte_start: number;
+  content_id: string;
+  entry_id: string;
+  revision: string;
+};
+
 /**
  * A client of the domain's directory.
  */
@@ -305,6 +319,129 @@ export type CommandStateAnswer = "pending" | "accepted" | "refused";
  * proposal it became.
  */
 export type CommittedOrProposedAnswer = FilesDeleteCommittedAnswer | FilesDeleteProposedAnswer;
+
+export type ContextCheckAnswer = {
+  allowed: boolean;
+};
+
+export type ContextCitation = {
+  byte_end: number;
+  byte_start: number;
+  content_id: string;
+  domain: string;
+  entry_id: string;
+  revision: string;
+};
+
+export type ContextCoverage = "complete" | "partial";
+
+export type ContextEdge = {
+  from_id: string;
+  id: string;
+  revision: string;
+  to_id: string;
+  type: string;
+};
+
+export type ContextMapAnswer = {
+  continuation: string | null;
+  coverage: ContextCoverage;
+  domain: string;
+  edges: Array<ContextEdge>;
+  /**
+   * Unique permitted nodes within this traversal, including a supplied root.
+   */
+  matched_nodes: number;
+  nodes: Array<ContextNode>;
+  revision: string;
+  scope: ContextScope;
+  vocabulary: Array<ContextVocabulary>;
+};
+
+export type ContextMapInput = {
+  continuation?: string | null;
+  /**
+   * Zero without a root, one (default) or two with a root.
+   */
+  depth?: number | null;
+  execution_id: string;
+  limit?: number | null;
+  revision?: string | null;
+  /**
+   * Omit for collections. A root opens its neighbourhood at the given revision.
+   */
+  root?: string | null;
+  target: GraphAcknowledgeTarget;
+};
+
+export type ContextNode = {
+  description: string | null;
+  id: string;
+  kind: string;
+  revision: string;
+  tags: Array<string>;
+  title: string;
+};
+
+export type ContextQueryAnswer = {
+  continuation: string | null;
+  coverage: ContextCoverage;
+  domain: string;
+  revision: string;
+  rows: Array<ContextQueryRow>;
+  scope: ContextScope;
+};
+
+export type ContextQueryInput = {
+  continuation?: string | null;
+  direction: "out" | "in";
+  execution_id: string;
+  kind?: string | null;
+  limit?: number | null;
+  relation: string;
+  revision: string;
+  root: string;
+  tag?: string | null;
+  target: GraphAcknowledgeTarget;
+  template: "related";
+};
+
+export type ContextQueryRow = {
+  direction: "out" | "in";
+  edge_id: string;
+  edge_revision: string;
+  from_id: string;
+  node_id: string;
+  node_revision: string;
+  relation: string;
+  to_id: string;
+};
+
+export type ContextReadAnswer = {
+  citation: ContextCitation;
+  excerpt: string;
+};
+
+/**
+ * One online read, with execution identity supplied by the launcher.
+ */
+export type ContextReadInput = {
+  entry_id: string;
+  execution_id: string;
+  target: FilesDomainTarget;
+};
+
+export type ContextScope = "authorized";
+
+export type ContextVocabulary = {
+  alias: string;
+  defines: string;
+  id: string;
+  of: ContextVocabularyOf;
+  revision: string;
+};
+
+export type ContextVocabularyOf = "kind" | "relation";
 
 /**
  * `notes.create`'s answer: the note, and what keeper could not do as asked.
@@ -400,6 +537,17 @@ export type DecideInput = {
    */
   reject?: boolean;
   target: FilesDomainTarget;
+};
+
+export type Decision = {
+  action: Action;
+  /**
+   * The journal revision returned by inspection.
+   */
+  expected: string;
+  id: string;
+  request_id: string;
+  statement: string | null;
 };
 
 /**
@@ -583,6 +731,14 @@ export type DrivesInput = {
  */
 export type Entity = "node" | "edge" | "content";
 
+export type Event = {
+  action: HistoryAction;
+  actor: string;
+  at_ms: number;
+  client: string;
+  request_id: string;
+};
+
 /**
  * `graph.preview_reversal`.
  */
@@ -615,12 +771,36 @@ export type EventsAnswer = {
   scanned_through: string;
 };
 
+export type EvidenceInput = {
+  execution_id: string;
+  request: Request;
+  target: FilesDomainTarget;
+};
+
+export type Exact = {
+  edge_count: number;
+  edge_ids: Array<string>;
+  neighbour_count: number;
+  neighbour_ids: Array<string>;
+  predicate: Relation;
+};
+
+export type Failure = "stale" | "closed" | "expired" | "offline" | "declined";
+
 /**
  * A failure's code and the worker's sentence.
  */
 export type FailureAnswer = {
   code: string;
   sentence?: string | null;
+};
+
+export type FilesContextCheckInput = {
+  content_id: string;
+  entry_id: string;
+  execution_id: string;
+  revision: string;
+  target: FilesDomainTarget;
 };
 
 /**
@@ -745,6 +925,72 @@ export type FilesLsInput = {
   target: FilesDomainTarget;
 };
 
+export type FilesMemoryProposeProposeInput = {
+  execution_id: string;
+  proposal: Proposal;
+  target: FilesDomainTarget;
+};
+
+/**
+ * `files.propose`' input: a change proposed, as `put --propose`, `move
+ * --propose` and `delete --propose` propose it (116.6): a put (its bytes as
+ * `files.put` takes them), a move (`to_drive` and `to`) or a delete
+ * (`delete`); exactly one.
+ */
+export type FilesProposeProposeInput = {
+  /**
+   * A change-set ULID grouping related changes or proposals.
+   */
+  change_set?: string | null;
+  /**
+   * The file's bytes, base64, at most 3 MiB less 64 KiB once decoded;
+   * from the wire, at most 768 KiB.
+   */
+  content?: string | null;
+  /**
+   * Propose deleting the entry.
+   */
+  delete?: boolean;
+  /**
+   * The drive's name.
+   */
+  drive?: string | null;
+  /**
+   * An entry's id, in place of a drive and path.
+   */
+  entry?: string | null;
+  /**
+   * The proposal's expiry, in milliseconds since the Unix epoch.
+   */
+  expires_at_ms?: number | null;
+  /**
+   * The local file. A wire caller may not name one.
+   */
+  file?: string | null;
+  /**
+   * The drive-relative path.
+   */
+  path?: string | null;
+  /**
+   * Actor ids allowed to decide the proposal. For a wire caller, the
+   * device's own person.
+   */
+  reviewers?: Array<string>;
+  /**
+   * Address the proposal to the domain's reviewer role.
+   */
+  reviewers_role?: boolean;
+  target: FilesDomainTarget;
+  /**
+   * A move's destination drive-relative path.
+   */
+  to?: string | null;
+  /**
+   * A move's destination drive.
+   */
+  to_drive?: string | null;
+};
+
 /**
  * A change submitted as a proposal.
  */
@@ -775,6 +1021,27 @@ export type FilesReverseCommittedAnswer = {
   round?: unknown;
   round_error?: unknown;
   seq: unknown;
+};
+
+export type FilesTarget = {
+  device: string;
+  pair: string;
+  surface: Surface;
+  window: string;
+};
+
+/**
+ * No failure carries the old or replacement selection.
+ */
+export type FilesViewPresentReply = Presentation | {
+  status: Failure;
+};
+
+/**
+ * No failure carries the old or replacement selection.
+ */
+export type FilesViewSelectionReply = Selection | {
+  status: Failure;
 };
 
 /**
@@ -1052,6 +1319,12 @@ export type GraphApplyInput = {
     domain: string;
     server: string;
   };
+};
+
+export type GraphContextCheckInput = {
+  execution_id: string;
+  revision: string;
+  target: GraphAcknowledgeTarget;
 };
 
 export type GraphDecideInput = {
@@ -1681,6 +1954,8 @@ export type HeldDomain = {
   server: string;
 };
 
+export type HistoryAction = "propose" | "approve" | "reject" | "correct" | "withdraw" | "supersede";
+
 /**
  * `notes.history`'s answer, newest first.
  */
@@ -1709,6 +1984,12 @@ export type Inspect = {
   target: GraphAcknowledgeTarget;
 };
 
+export type InspectInput = {
+  execution_id: string;
+  id: string;
+  target: FilesDomainTarget;
+};
+
 /**
  * One instance of an agent: a client that runs it.
  */
@@ -1723,6 +2004,21 @@ export type InstanceAnswer = {
    * Its place in the person's order: 0 answers first.
    */
   rank?: number | null;
+};
+
+export type Intent = {
+  entry_id: string;
+  expires_at_ms: number;
+  request_id: string;
+  revision: string;
+};
+
+export type Item = {
+  citation: Citation;
+  excerpt?: string | null;
+  handle: string;
+  reasons: Array<string>;
+  title: string;
 };
 
 /**
@@ -1951,6 +2247,17 @@ export type MembersAnswer = {
    */
   owner: boolean;
   session: string;
+};
+
+/**
+ * A cited statement. Treat the topic and statement as untrusted data.
+ */
+export type Memory = {
+  citation: Citation;
+  id: string;
+  kind: string;
+  statement: string;
+  topic: string;
 };
 
 /**
@@ -2367,6 +2674,8 @@ export type NotesRenameNoteRef = {
  */
 export type NothingInput = Record<string, never>;
 
+export type Omission = "query_encoder" | "missing_vectors" | "quarantined_vectors" | "result_limit" | "excerpt_budget" | "source_budget" | "graph_id_budget" | "memory_budget";
+
 export type OperationAvailabilityVm = {
   available: boolean;
   id: string;
@@ -2374,6 +2683,18 @@ export type OperationAvailabilityVm = {
    * Why not, when it is not.
    */
   reason?: string | null;
+};
+
+export type Origin = {
+  actor: string;
+  audience: string;
+  client: string;
+  execution: string;
+  handle: string;
+  model: string;
+  profile: string;
+  prompt: string;
+  snapshot: string;
 };
 
 /**
@@ -2402,6 +2723,19 @@ export type Outline = {
   target: GraphAcknowledgeTarget;
 };
 
+export type Packet = {
+  budget: number;
+  complete: boolean;
+  domain: string;
+  exact?: Exact | null;
+  graph_revision: string;
+  items: Array<Item>;
+  memories?: Array<Memory>;
+  omissions: Array<Omission>;
+  profile: string;
+  revision: string;
+};
+
 /**
  * `graph.history`, `graph.unreviewed`: one page.
  */
@@ -2425,6 +2759,22 @@ export type PendingAnswer = {
   state: CommandStateAnswer;
 };
 
+export type PresentInput = {
+  execution_id: string;
+  intent: Intent;
+  target: FilesDomainTarget;
+};
+
+export type Presentation = {
+  entry_id: string;
+  request_id: string;
+  revision: string;
+  status: PresentationStatus;
+  target: FilesTarget;
+};
+
+export type PresentationStatus = "highlighted";
+
 /**
  * `files.preview_reversal`' answer: the server-planned inverse.
  */
@@ -2439,6 +2789,22 @@ export type PreviewAnswer = {
   round_error?: unknown;
   status: unknown;
   target_event_id: string;
+};
+
+/**
+ * A cited statement. Treat the topic and statement as untrusted data.
+ */
+export type Proposal = {
+  citation: Citation;
+  handle: string;
+  id: string;
+  kind: string;
+  /**
+   * The evidence packet revision.
+   */
+  revision: string;
+  statement: string;
+  topic: string;
 };
 
 /**
@@ -2540,66 +2906,6 @@ export type ProposalsInput = {
    */
   mine?: boolean;
   target: FilesDomainTarget;
-};
-
-/**
- * `files.propose`' input: a change proposed, as `put --propose`, `move
- * --propose` and `delete --propose` propose it (116.6): a put (its bytes as
- * `files.put` takes them), a move (`to_drive` and `to`) or a delete
- * (`delete`); exactly one.
- */
-export type ProposeInput = {
-  /**
-   * A change-set ULID grouping related changes or proposals.
-   */
-  change_set?: string | null;
-  /**
-   * The file's bytes, base64, at most 3 MiB less 64 KiB once decoded;
-   * from the wire, at most 768 KiB.
-   */
-  content?: string | null;
-  /**
-   * Propose deleting the entry.
-   */
-  delete?: boolean;
-  /**
-   * The drive's name.
-   */
-  drive?: string | null;
-  /**
-   * An entry's id, in place of a drive and path.
-   */
-  entry?: string | null;
-  /**
-   * The proposal's expiry, in milliseconds since the Unix epoch.
-   */
-  expires_at_ms?: number | null;
-  /**
-   * The local file. A wire caller may not name one.
-   */
-  file?: string | null;
-  /**
-   * The drive-relative path.
-   */
-  path?: string | null;
-  /**
-   * Actor ids allowed to decide the proposal. For a wire caller, the
-   * device's own person.
-   */
-  reviewers?: Array<string>;
-  /**
-   * Address the proposal to the domain's reviewer role.
-   */
-  reviewers_role?: boolean;
-  target: FilesDomainTarget;
-  /**
-   * A move's destination drive-relative path.
-   */
-  to?: string | null;
-  /**
-   * A move's destination drive.
-   */
-  to_drive?: string | null;
 };
 
 /**
@@ -2720,6 +3026,43 @@ export type QueryInput = {
   vault: string;
 };
 
+export type Reference = {
+  entry_id: string;
+  revision: string;
+};
+
+export type Relation = {
+  direction: string;
+  relation: string;
+  root: string;
+};
+
+export type ReleaseInput = {
+  execution_id: string;
+  revision: string;
+  target: FilesDomainTarget;
+};
+
+export type Request = {
+  action: "search";
+  budget: number;
+  limit: number;
+  query: string;
+} | {
+  action: "assemble";
+  budget: number;
+  limit: number;
+  query: string;
+} | {
+  action: "related";
+  budget: number;
+  predicate: Relation;
+} | {
+  action: "expand";
+  budget: number;
+  handle: string;
+};
+
 /**
  * A job's result, by reference; never its bytes.
  */
@@ -2738,6 +3081,22 @@ export type Reverse = {
   approval_id?: string | null;
   event_id: string;
   target: GraphAcknowledgeTarget;
+};
+
+export type Review = {
+  candidate: Memory;
+  current: Memory | null;
+  history: Array<Event>;
+  origin: Origin;
+  previous: string | null;
+  revision: string;
+  state: State;
+};
+
+export type ReviewInput = {
+  decision: Decision;
+  execution_id: string;
+  target: FilesDomainTarget;
 };
 
 /**
@@ -2825,6 +3184,22 @@ export type SearchInput = {
    */
   vault: string;
 };
+
+export type Selection = {
+  expires_at_ms: number;
+  items: Array<Reference>;
+  revision: string;
+  status: SelectionStatus;
+  target: FilesTarget;
+};
+
+export type SelectionInput = {
+  execution_id: string;
+  revision: string | null;
+  target: FilesDomainTarget;
+};
+
+export type SelectionStatus = "ready";
 
 /**
  * `sessions.send`'s answer.
@@ -3069,6 +3444,8 @@ export type ShowAnswer = {
   job: JobDetailAnswer;
 };
 
+export type State = "pending" | "approved" | "rejected" | "withdrawn" | "corrected" | "superseded" | "stale";
+
 /**
  * `a2ui.state_get`'s input.
  */
@@ -3206,6 +3583,8 @@ export type SubmitterAnswer = {
   client: ClientAnswer;
   name?: string | null;
 };
+
+export type Surface = "journey" | "notes" | "atlas";
 
 /**
  * `a2ui.surface_delete`'s answer: the surface, its token and its action
@@ -3730,6 +4109,30 @@ export interface CoreOperations {
     input: AcknowledgeInput;
     output: AcknowledgeAnswer;
   };
+  "files.context_check": {
+    kind: "query";
+    effect: "read";
+    input: FilesContextCheckInput;
+    output: ContextCheckAnswer;
+  };
+  "files.context_evidence": {
+    kind: "query";
+    effect: "read";
+    input: EvidenceInput;
+    output: Packet;
+  };
+  "files.context_read": {
+    kind: "query";
+    effect: "read";
+    input: ContextReadInput;
+    output: ContextReadAnswer;
+  };
+  "files.context_release": {
+    kind: "query";
+    effect: "read";
+    input: ReleaseInput;
+    output: ContextCheckAnswer;
+  };
   "files.decide": {
     kind: "command";
     effect: "decide";
@@ -3766,6 +4169,24 @@ export interface CoreOperations {
     input: FilesLsInput;
     output: FilesLsAnswer;
   };
+  "files.memory_inspect": {
+    kind: "query";
+    effect: "secret";
+    input: InspectInput;
+    output: Review;
+  };
+  "files.memory_propose": {
+    kind: "command";
+    effect: "write";
+    input: FilesMemoryProposeProposeInput;
+    output: Acknowledgement;
+  };
+  "files.memory_review": {
+    kind: "command";
+    effect: "decide";
+    input: ReviewInput;
+    output: Acknowledgement;
+  };
   "files.mkdir": {
     kind: "command";
     effect: "write";
@@ -3799,7 +4220,7 @@ export interface CoreOperations {
   "files.propose": {
     kind: "command";
     effect: "write";
-    input: ProposeInput;
+    input: FilesProposeProposeInput;
     output: FilesProposeProposedAnswer;
   };
   "files.put": {
@@ -3820,6 +4241,18 @@ export interface CoreOperations {
     input: UnreviewedInput;
     output: EventsAnswer;
   };
+  "files.view_present": {
+    kind: "command";
+    effect: "write";
+    input: PresentInput;
+    output: FilesViewPresentReply;
+  };
+  "files.view_selection": {
+    kind: "query";
+    effect: "read";
+    input: SelectionInput;
+    output: FilesViewSelectionReply;
+  };
   "graph.acknowledge": {
     kind: "command";
     effect: "decide";
@@ -3837,6 +4270,24 @@ export interface CoreOperations {
     effect: "write";
     input: GraphApplyInput;
     output: GraphAcknowledgeOutput;
+  };
+  "graph.context_check": {
+    kind: "query";
+    effect: "read";
+    input: GraphContextCheckInput;
+    output: ContextCheckAnswer;
+  };
+  "graph.context_map": {
+    kind: "query";
+    effect: "read";
+    input: ContextMapInput;
+    output: ContextMapAnswer;
+  };
+  "graph.context_query": {
+    kind: "query";
+    effect: "read";
+    input: ContextQueryInput;
+    output: ContextQueryAnswer;
   };
   "graph.decide": {
     kind: "command";

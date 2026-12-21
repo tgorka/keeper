@@ -2381,3 +2381,34 @@ than the one the server holds (it was offline), and the next pull settles it, so
 not, and should not, refuse a row for its key. If it does, it compares `(epoch, definition_rev)`
 only, never the hash, and knows that the commit's state rows belong to that same older document,
 which every device ignores once the greater one arrives.
+
+## Scoped section vectors (experimental, version 1)
+
+[Reference cases](context-derivation.vectors.json) exercise the Notes chunker on
+exact UTF-8 text, with half-open byte ranges. Section ordinals start at 1. Hash
+the UTF-8 of `embedding_text(title, section)` with SHA-256 (lowercase hex).
+The file name is the title. Exclude metadata rows. The two test profiles use
+different salts for the same symmetric document/query encoder. Split on Unicode
+whitespace, count words in bucket `SHA256(profile || 0x00 || word)[0] % 16`,
+then L2 normalize in f32. Each finite unit vector is 64 bytes, serialized as
+padded standard base64. Its digest covers the raw bytes.
+
+On one authorized, current UTF-8 file (at most 4096 bytes, 64 chunks),
+`context.vector_source` takes version, execution_id and entry_id. It returns the
+current file excerpt and citation plus the trusted partition and profile. Verify
+both before sending any local digest. Then `context.vector_pull` takes version, execution_id, entry_id, profile and
+`known` vector digests scoped to that access partition. It returns one row
+with version, domain, partition, entry_id, revision, content_id, title, profile,
+can_publish and ordered bindings. Each binding extends the reference case with
+status, vector_digest and vector. Missing or quarantined items carry two nulls.
+A ready item omits bytes (null) only for a known digest. The client verifies
+the inputs independently against the cited bytes before installing a snapshot.
+
+`context.vector_publish` takes version, execution_id, entry_id, profile, revision,
+content_id, ordinal, byte_start, byte_end, input_digest and vector. A command
+acknowledges processing. Pull again for the current result. Duplicate identical
+publications converge within the same domain, principal, permission partition,
+read epoch, profile and input. Conflicting bytes quarantine the key. The server
+assigns producer roles and enforces a 30-second grace period on fallback
+production. No public subscription or schema migration is required. These
+profiles exercise transport and invalidation only.

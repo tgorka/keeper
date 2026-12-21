@@ -1,0 +1,140 @@
+//! Poll the authorized projection and publish a complete, leased SQLite snapshot.
+//! Transport and device admission belong to the caller.
+
+mod projection;
+mod state;
+#[cfg(test)]
+mod tests;
+
+use std::path::Path;
+
+use anyhow::{bail, ensure, Result};
+use rusqlite::Connection;
+use serde_json::{json, Value};
+
+use self::projection::Manifest;
+use self::state::Meta;
+
+const VERSION: u8 = 2;
+const PROFILE: &str = "kce-e5-small-384-v1";
+const INVALID: &str = "Invalid context replica";
+// The first replica transfer can span hundreds of file batches. During a
+// backfill the producer can finish a new batch between several consecutive
+// head checks. Keep reusing the private stage, with a finite retry bound.
+const MAX_REBASES: usize = 64;
+
+type Query<'a> = dyn FnMut(Value) -> Result<Value> + 'a;
+
+/// Invalidate the lease immediately, including any in-flight publication.
+/// May be called by the transport from inside a query on explicit refusal.
+pub fn deny(root: &Path) {
+    if state::private_root(root).is_ok() {
+        let _ = state::purge(root);
+    }
+}
+
+/// Validate the device's lease and the exact snapshot it names on every open.
+pub fn open(root: &Path, client: &str) -> Result<Connection> {
+    Ok(state::snapshot(root, client)?.0)
+}
+
+/// The callback accepts raw v2 params and returns a single unwrapped row.
+/// The transport supplies its configured `domain` on every manifest response.
+/// A transport outage before the first manifest leaves a valid lease intact.
+/// Once a change is known, the previous generation must never be served again.
+pub fn refresh(
+    root: &Path,
+    client: &str,
+    query: &mut dyn FnMut(Value) -> Result<Value>,
+) -> Result<()> {
+    state::private_root(root)?;
+    ensure!(!client.trim().is_empty(), INVALID);
+    let _writer = state::lock(root)?;
+    state::clean_stage(root)?;
+    let previous = match state::snapshot(root, client) {
+        Ok((_, meta)) => Some(meta),
+        Err(_) => {
+            state::purge(root)?;
+            None
+        }
+    };
+    let mut pending = state::pending_lease(root)?;
+    let reply = match query(manifest_request(previous.as_ref())) {
+        Ok(reply) => reply,
+        Err(error) => {
+            state::clean_stage(root)?;
+            return Err(error);
+        }
+    };
+
+    let result = (|| {
+        // Block before decoding a possibly large list of tombstones or new labels.
+        let changed = reply.get("unchanged") != Some(&Value::Bool(true));
+        if changed {
+            state::block(root)?;
+        }
+        let manifest = Manifest::parse(reply)?;
+        let (meta, expires) = if changed {
+            build_current(root, client, previous.as_ref(), manifest, query)?
+        } else {
+            let meta = Meta::new(client, &manifest);
+            ensure!(previous.as_ref() == Some(&meta), INVALID);
+            (meta, manifest.expires_ms)
+        };
+        state::publish(root, &mut pending, meta, expires, changed)
+    })();
+    if result.is_err() {
+        deny(root);
+    }
+    result
+}
+
+fn build_current(
+    root: &Path,
+    client: &str,
+    previous: Option<&Meta>,
+    mut manifest: Manifest,
+    query: &mut Query<'_>,
+) -> Result<(Meta, u64)> {
+    let mut meta = Meta::new(client, &manifest);
+    let reuse = previous.is_some_and(|old| old.same_scope(&meta));
+    let mut stage = state::stage(root, reuse)?;
+    for attempt in 0..=MAX_REBASES {
+        projection::apply(&mut stage, &meta, manifest, !reuse && attempt == 0, query)?;
+
+        // A moving head returns the full next manifest. Keep the committed
+        // stage private and use its verified pins as the next delta's base.
+        manifest = Manifest::parse(query(manifest_request(Some(&meta)))?)?;
+        let next = Meta::new(client, &manifest);
+        if manifest.unchanged {
+            ensure!(next == meta, INVALID);
+            stage.close().map_err(|(_, error)| error)?;
+            return Ok((meta, manifest.expires_ms));
+        }
+        ensure!(
+            meta.same_scope(&next) && next.generation != meta.generation,
+            INVALID
+        );
+        meta = next;
+    }
+    bail!("Context replica still changing")
+}
+
+fn manifest_request(known: Option<&Meta>) -> Value {
+    let mut request = json!({"kind":"manifest","version":VERSION});
+    if let Some(meta) = known {
+        request["known"] = json!(meta.generation);
+    }
+    request
+}
+
+fn decimal(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}

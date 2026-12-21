@@ -210,7 +210,10 @@ impl Domains {
             Arc::new(self.graph),
             Arc::new(keeper_accounts::module::AccountsModule::new(self.accounts)),
             Arc::new(keeper_jobs::module::JobsModule::new(self.jobs)),
-            Arc::new(keeper_files::module::FilesModule::new(self.files)),
+            Arc::new(
+                keeper_files::module::FilesModule::new(self.files)
+                    .with_evidence(keeper_core::notes::evidence::assemble),
+            ),
             // Story 123.8: what keeper already holds, by name — the notes of
             // the ticked vaults, and the listed domains' agent sessions over
             // the `Hq` the Agents window reads.

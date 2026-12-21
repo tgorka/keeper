@@ -10,7 +10,15 @@ edition.workspace = true
 [lints]
 workspace = true
 
+[features]
+native-kce = ["dep:keeper-kce", "dep:anyhow"]
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies.keeper-kce]
+path = "../keeper-kce"
+optional = true
+
 [dependencies]
+anyhow = {version = "1", optional = true}
 keeper-ports = { path = "../keeper-ports" }
 # The accounts module (story 114.5): `Hq` asks keeper-accounts what to do with
 # each held domain and keeps its view; the entry types are the contract's.

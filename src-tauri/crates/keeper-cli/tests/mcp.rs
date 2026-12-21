@@ -37,6 +37,8 @@ use reaped::Reaped;
 mod adapter;
 
 const URL: &str = "http://127.0.0.1:9/";
+const BINDING_URL: &str = "https://MiXeD.example.test/";
+const PAIRED_URL: &str = "https://mixed.example.test";
 const NOT_RUNNING: &str = "keeper is not running with its wire on";
 const SERVE_SENTENCE: &str =
     "keeper-cli serve makes no proposals: they are made where keeper itself listens.";
@@ -444,6 +446,11 @@ struct Fixture {
     extra: AtomicBool,
     /// The capabilities changed after the program started (AC2).
     changed: AtomicBool,
+    // Change launcher evidence while a specified wire response is pending.
+    change_binding: Mutex<Option<(&'static str, PathBuf)>>,
+    decision: Mutex<Option<Value>>,
+    graph_reply: Mutex<Option<Value>>,
+    evidence_reply: Mutex<Option<Value>>,
     /// The doors calls came through.
     doors: Mutex<Vec<RtDoor>>,
     barrier: Option<tokio::sync::Barrier>,
@@ -485,6 +492,15 @@ fn history(after: u64, limit: u64) -> Value {
 }
 
 const FX_OPS: &[(&str, Kind, &str, &str)] = &[
+    ("graph.context_map", Kind::Query, "read", "bound map"),
+    ("graph.context_query", Kind::Query, "read", "bound query"),
+    ("graph.context_check", Kind::Query, "read", "bound check"),
+    (
+        "graph.context_future",
+        Kind::Query,
+        "read",
+        "future bound read",
+    ),
     (
         "app.capabilities",
         Kind::Query,
@@ -547,6 +563,15 @@ impl Dispatch for FixtureDispatch {
         "fixture-digest".into()
     }
     fn kind(&self, _door: RtDoor, operation: &str) -> Option<Kind> {
+        if matches!(
+            operation,
+            "files.context_read"
+                | "files.context_check"
+                | "files.context_evidence"
+                | "files.context_release"
+        ) {
+            return Some(Kind::Query);
+        }
         self.ops()
             .into_iter()
             .find(|(id, ..)| id == operation)
@@ -568,7 +593,91 @@ impl Dispatch for FixtureDispatch {
             .collect();
         let operation = operation.to_owned();
         Box::pin(async move {
+            if let Some((stage, path)) = fx.change_binding.lock().unwrap().as_ref() {
+                if *stage == operation {
+                    fs::write(
+                        path,
+                        json!({"server":BINDING_URL,"domain":"private","execution_id":"other"})
+                            .to_string(),
+                    )
+                    .unwrap();
+                }
+            }
             match operation.as_str() {
+                "graph.context_map"
+                    if input == bound_context(json!({}))
+                        || input == bound_context(root_args())
+                        || input
+                            == bound_context(
+                                json!({"revision":REVISION,"continuation":"next"}),
+                            ) =>
+                {
+                    Ok(fx
+                        .graph_reply
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(map_answer))
+                }
+                "graph.context_query"
+                    if input == bound_context(query_args())
+                        || input == bound_context(incoming_args()) =>
+                {
+                    Ok(fx
+                        .graph_reply
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(query_answer))
+                }
+                "files.context_evidence"
+                    if input
+                        == bound_context(json!({
+                            "request":{"action":"assemble","query":"Harbor","budget":4096,"limit":5}
+                        })) =>
+                {
+                    Ok(fx
+                        .evidence_reply
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(evidence_answer))
+                }
+                "files.context_check" | "graph.context_check" | "files.context_release" => {
+                    let expected = if operation == "files.context_check" {
+                        json!({
+                            "target":{"server":PAIRED_URL,"domain":"private"},"execution_id":"bound",
+                            "entry_id":"source","revision":"7","content_id":context_answer()["citation"]["content_id"]
+                        })
+                    } else if operation == "files.context_release" {
+                        bound_context(json!({"revision":"d".repeat(64)}))
+                    } else {
+                        bound_context(json!({"revision":REVISION}))
+                    };
+                    if input != expected {
+                        return Err(OpError::new(ErrorCode::Refused, "wrong_binding", ""));
+                    }
+                    let decision = fx
+                        .decision
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(|| json!({"allowed":true}));
+                    if decision.is_null() {
+                        return Err(OpError::new(
+                            ErrorCode::Unavailable,
+                            "offline",
+                            "internal detail",
+                        ));
+                    }
+                    Ok(decision)
+                }
+                "files.context_read"
+                    if input
+                        == json!({"target":{"server":PAIRED_URL,"domain":"private"},"execution_id":"bound","entry_id":"source"}) =>
+                {
+                    Ok(context_answer())
+                }
                 "app.capabilities" => Ok(json!({"platform": "linux", "operations": available})),
                 "app.domains" => Ok(json!({"domains": [{"server": "local", "domain": "a"}]})),
                 "graph.history" => match input.pointer("/target/domain").and_then(Value::as_str) {
@@ -1053,6 +1162,37 @@ async fn search_finds_the_files_module() {
         .iter()
         .map(|op| (op["id"].as_str().unwrap(), op["effect"].as_str().unwrap()))
         .collect();
+    for id in [
+        "files.context_read",
+        "files.context_check",
+        "files.context_evidence",
+        "files.context_release",
+    ] {
+        assert!(!found.iter().any(|(found, _)| *found == id));
+        for tool in ["describe_operation", "call_operation"] {
+            let result = door.call(tool, json!({"operation":id})).await;
+            assert!(is_error(&result));
+            assert!(text(&result).contains("NOT_FOUND"));
+        }
+    }
+    for detail in ["full", "concise"] {
+        let mut args = json!({"operation":"app.capabilities","detail":detail,"arguments":{}});
+        let mut saw_public = false;
+        loop {
+            let result = door.call("call_operation", args.clone()).await;
+            assert!(!is_error(&result));
+            assert!(!door.last_call_line().contains("files.context_"));
+            saw_public |= text(&result).contains("files.get");
+            let Some(cursor) = structured(&result)["next_cursor"]
+                .as_str()
+                .map(str::to_owned)
+            else {
+                break;
+            };
+            args["cursor"] = json!(cursor);
+        }
+        assert!(saw_public);
+    }
     for expected in [
         ("files.drives", "read"),
         ("files.ls", "read"),
@@ -1916,4 +2056,698 @@ async fn futures_join<T>(handles: Vec<tokio::task::JoinHandle<T>>) -> Vec<T> {
         out.push(handle.await.unwrap());
     }
     out
+}
+
+fn context_answer() -> Value {
+    use sha2::{Digest as _, Sha256};
+    let excerpt = "źródło";
+    json!({"excerpt":excerpt,"citation":{"domain":"private","entry_id":"source",
+        "revision":"7","content_id":format!("sha256:{:x}",Sha256::digest(excerpt.as_bytes())),
+        "byte_start":0,"byte_end":excerpt.len()}})
+}
+
+fn write_binding(path: &Path) {
+    fs::write(
+        path,
+        json!({"server":BINDING_URL,"domain":"private","execution_id":"bound"}).to_string(),
+    )
+    .unwrap();
+}
+
+async fn scoped_door(listener: &FixtureListener, path: &Path, mode: Mode) -> McpDoor {
+    write_binding(path);
+    let mut cmd = door_command(listener.path(), None);
+    cmd.arg("--context-binding").arg(path);
+    McpDoor::start_with(cmd, mode).await
+}
+
+async fn refused_source(door: &McpDoor) {
+    let result = door
+        .call("context_read", json!({"entry_id":"source"}))
+        .await;
+    assert!(is_error(&result));
+    assert_eq!(text(&result), "Context unavailable");
+    assert!(result.structured_content.is_none());
+    let line = door.last_call_line();
+    for hidden in ["źródło", "bound", "sha256:", "internal detail"] {
+        assert!(!line.contains(hidden));
+    }
+}
+
+#[tokio::test]
+async fn context_release_requires_a_fresh_exact_positive_check() {
+    let mut listener = FixtureListener::start(Fixture::default());
+    let path = listener.path().join("binding.json");
+    let door = scoped_door(&listener, &path, Mode::Discover).await;
+    // A prior success must never substitute for a fresh decision.
+    assert_eq!(
+        structured(
+            &door
+                .call("context_read", json!({"entry_id":"source"}))
+                .await
+        ),
+        context_answer()
+    );
+    for decision in [
+        json!({"allowed":false}),
+        json!({}),
+        json!({"allowed":1}),
+        json!([true]),
+        json!({"allowed":true,"extra":1}),
+        Value::Null,
+    ] {
+        listener.fixture.doors.lock().unwrap().clear();
+        *listener.fixture.decision.lock().unwrap() = Some(decision);
+        refused_source(&door).await;
+        assert_eq!(listener.fixture.doors.lock().unwrap().len(), 2);
+    }
+    door.close().await;
+    listener.stop().await;
+}
+
+#[tokio::test]
+async fn context_binding_loss_latches_before_read_after_read_and_at_handoff() {
+    let mut listener = FixtureListener::start(Fixture::default());
+    let path = listener.path().join("binding.json");
+    for (stage, calls) in [
+        ("missing", 0),
+        ("replaced", 0),
+        ("files.context_read", 1),
+        ("files.context_check", 2),
+    ] {
+        listener.fixture.doors.lock().unwrap().clear();
+        let door = scoped_door(&listener, &path, Mode::Discover).await;
+        match stage {
+            "missing" => fs::remove_file(&path).unwrap(),
+            "replaced" => {
+                let new = path.with_extension("new");
+                write_binding(&new);
+                fs::rename(new, &path).unwrap();
+            }
+            _ => *listener.fixture.change_binding.lock().unwrap() = Some((stage, path.clone())),
+        }
+        refused_source(&door).await;
+        *listener.fixture.change_binding.lock().unwrap() = None;
+        write_binding(&path);
+        refused_source(&door).await;
+        assert_eq!(listener.fixture.doors.lock().unwrap().len(), calls);
+        door.close().await;
+    }
+    listener.stop().await;
+}
+
+#[tokio::test]
+async fn context_binding_normalizes_the_server_and_never_forwards_overrides() {
+    let mut listener = FixtureListener::start(Fixture::default());
+    let path = listener.path().join("binding.json");
+    for mode in [Mode::Discover, Mode::Initialize] {
+        listener.fixture.doors.lock().unwrap().clear();
+        let door = scoped_door(&listener, &path, mode).await;
+        let list = door.tools().await;
+        assert_eq!(names(&list), ["context_read"]);
+        assert_eq!(
+            tool(&list, "context_read")["inputSchema"]["additionalProperties"],
+            false
+        );
+        for (name, args) in [
+            ("search_operations", json!({})),
+            ("describe_operation", json!({"operation":"files.get"})),
+            (
+                "call_operation",
+                json!({"operation":"files.get","arguments":{}}),
+            ),
+            ("context_read", json!({})),
+            ("context_map", json!({})),
+            ("context_query", query_args()),
+            ("context_read", json!({"entry_id":7})),
+            (
+                "context_read",
+                json!({"entry_id":"source","execution_id":"override"}),
+            ),
+            ("context_read", json!({"entry_id":"source","target":{}})),
+            ("context_read", json!({"entry_id":"missing"})),
+        ] {
+            let result = door.call(name, args).await;
+            assert!(is_error(&result));
+            assert_eq!(text(&result), "Context unavailable");
+            assert!(result.structured_content.is_none());
+        }
+        let result = door
+            .call("context_read", json!({"entry_id":"source"}))
+            .await;
+        assert_eq!(structured(&result), context_answer());
+        assert_eq!(
+            serde_json::from_str::<Value>(&text(&result)).unwrap(),
+            context_answer()
+        );
+        assert_eq!(
+            *listener.fixture.doors.lock().unwrap(),
+            [RtDoor::Mcp, RtDoor::Mcp, RtDoor::Mcp]
+        );
+        door.close().await;
+    }
+    listener.stop().await;
+}
+
+#[tokio::test]
+async fn malformed_context_binding_exits_without_serving() {
+    let state = private_dir();
+    let path = state.path().join("binding.json");
+    for value in [
+        json!({}),
+        json!([URL, "private", "run"]),
+        json!({"server":URL,"domain":"../other","execution_id":"x"}),
+        json!({"server":URL,"domain":"private","execution_id":""}),
+        json!({"server":"bad","domain":"private","execution_id":"x"}),
+        json!({"server":" https://example.test/","domain":"private","execution_id":"x"}),
+        json!({"server":URL,"domain":"private","execution_id":"x","entry_id":"override"}),
+        json!({"server":URL,"domain":"private","execution_id":"x","surface":null}),
+        json!({"server":URL,"domain":"private","execution_id":"x","surface":"all"}),
+        json!({"server":URL,"domain":"private","execution_id":"x","surface":{"graph":null}}),
+        json!({"server":URL,"domain":"private","execution_id":"x","surface":{"evidence":null}}),
+        json!({"server":URL,"domain":"private","execution_id":"x","surface":"file"}),
+    ] {
+        fs::write(&path, value.to_string()).unwrap();
+        let output = door_command(state.path(), None)
+            .arg("--context-binding")
+            .arg(&path)
+            .output()
+            .await
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+    }
+}
+
+const REVISION: &str = "aea421cd-dac9-4612-8411-e4f268aa79c1";
+const ROOT: &str = "01J00000000000000000000001";
+const CHILD: &str = "01J00000000000000000000002";
+
+fn root_args() -> Value {
+    json!({"root":ROOT,"depth":2,"revision":REVISION,"limit":2})
+}
+
+fn query_args() -> Value {
+    json!({"template":"related","root":ROOT,"revision":REVISION,"relation":"contains",
+        "direction":"out","kind":"Concept","tag":"blue","limit":1})
+}
+
+fn incoming_args() -> Value {
+    json!({"template":"related","root":ROOT,"revision":REVISION,"relation":"contains",
+        "direction":"in"})
+}
+
+fn bound_context(mut args: Value) -> Value {
+    args["target"] = json!({"server":PAIRED_URL,"domain":"private"});
+    args["execution_id"] = json!("bound");
+    args
+}
+
+fn map_answer() -> Value {
+    json!({"domain":"private","revision":REVISION,"scope":"authorized",
+        "coverage":"complete","continuation":null,
+        "matched_nodes":1,"nodes":[{"id":ROOT,"kind":"Collection","title":"Example","description":null,
+            "revision":"1","tags":[]}],"edges":[],"vocabulary":[]})
+}
+
+fn query_answer() -> Value {
+    json!({"domain":"private","revision":REVISION,"scope":"authorized",
+        "coverage":"complete","continuation":null,
+        "rows":[{"edge_id":"01J00000000000000000000003","from_id":ROOT,"to_id":CHILD,
+            "relation":"contains","direction":"out","edge_revision":"1",
+            "node_id":CHILD,"node_revision":"2"}]})
+}
+
+fn write_graph_binding(path: &Path) {
+    fs::write(
+        path,
+        json!({"server":BINDING_URL,"domain":"private","execution_id":"bound",
+        "surface":"graph"})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+async fn graph_door(listener: &FixtureListener, path: &Path, mode: Mode) -> McpDoor {
+    write_graph_binding(path);
+    let mut cmd = door_command(listener.path(), None);
+    cmd.arg("--context-binding").arg(path);
+    McpDoor::start_with(cmd, mode).await
+}
+
+async fn refused_graph(door: &McpDoor, name: &str, args: Value) {
+    let result = door.call(name, args).await;
+    assert!(is_error(&result));
+    assert_eq!(text(&result), "Context unavailable");
+    assert!(result.structured_content.is_none());
+    let line = door.last_call_line();
+    for hidden in [
+        "execution_id",
+        "bound",
+        "internal detail",
+        ROOT,
+        CHILD,
+        REVISION,
+        "Example",
+    ] {
+        assert!(!line.contains(hidden), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn context_graph_tools_are_exclusive_and_only_forward_bound_requests() {
+    let mut listener = FixtureListener::start(Fixture::default());
+    let path = listener.path().join("binding.json");
+    for mode in [Mode::Discover, Mode::Initialize] {
+        listener.fixture.doors.lock().unwrap().clear();
+        let door = graph_door(&listener, &path, mode).await;
+        let list = door.tools().await;
+        assert_eq!(names(&list), ["context_map", "context_query"]);
+        assert!(!compact(&list).contains("execution_id"));
+        for (name, args) in [
+            ("context_read", json!({"entry_id":"source"})),
+            ("context_check", json!({"revision":REVISION})),
+            ("search_operations", json!({})),
+            (
+                "describe_operation",
+                json!({"operation":"graph.context_map"}),
+            ),
+            (
+                "call_operation",
+                json!({"operation":"graph.query","arguments":{}}),
+            ),
+            ("graph_history", json!({})),
+        ] {
+            refused_graph(&door, name, args).await;
+        }
+        for (name, valid) in [("context_map", json!({})), ("context_query", query_args())] {
+            let schema = &tool(&list, name)["inputSchema"];
+            assert_eq!(schema["additionalProperties"], false);
+            assert!(schema["properties"].get("target").is_none());
+            let validator = jsonschema::draft202012::new(schema).unwrap();
+            assert!(validator.is_valid(&valid));
+            for (key, value) in [
+                ("target", json!({"server":PAIRED_URL,"domain":"private"})),
+                ("execution_id", json!("bound")),
+                ("cypher", json!("ignored")),
+                ("limit", json!(33)),
+                ("limit", json!(0)),
+                ("limit", Value::Null),
+                ("root", json!(7)),
+                ("root", json!("bad")),
+                ("revision", json!("bad")),
+                ("continuation", json!({})),
+            ] {
+                let mut args = valid.clone();
+                args[key] = value;
+                assert!(!validator.is_valid(&args), "{args}");
+                refused_graph(&door, name, args).await;
+            }
+        }
+        for args in [
+            json!({"root":ROOT}),
+            json!({"depth":1}),
+            json!({"continuation":"token"}),
+            json!({"root":ROOT,"depth":0,"revision":REVISION}),
+            json!({"root":ROOT,"depth":3,"revision":REVISION}),
+        ] {
+            refused_graph(&door, "context_map", args).await;
+        }
+        refused_graph(&door, "context_query", json!({})).await;
+        for (key, value) in [
+            ("template", "raw"),
+            ("direction", "both"),
+            ("relation", " "),
+        ] {
+            let mut args = query_args();
+            args[key] = json!(value);
+            refused_graph(&door, "context_query", args).await;
+        }
+        assert!(listener.fixture.doors.lock().unwrap().is_empty());
+        for (name, args, expected) in [
+            ("context_map", json!({}), map_answer()),
+            ("context_map", root_args(), map_answer()),
+            ("context_query", query_args(), query_answer()),
+        ] {
+            let result = door.call(name, args).await;
+            assert_eq!(structured(&result), expected);
+            check_shape(&list, name, &result);
+            assert!(!door.last_call_line().contains("execution_id"));
+        }
+        assert_eq!(*listener.fixture.doors.lock().unwrap(), [RtDoor::Mcp; 6]);
+        door.close().await;
+    }
+    listener.stop().await;
+}
+
+#[tokio::test]
+async fn context_graph_withholds_mismatched_results_and_rechecks_each_page() {
+    let mut listener = FixtureListener::start(Fixture::default());
+    let path = listener.path().join("binding.json");
+    let door = graph_door(&listener, &path, Mode::Discover).await;
+    let mut partial = map_answer();
+    partial["coverage"] = json!("partial");
+    partial["continuation"] = json!("next");
+    *listener.fixture.graph_reply.lock().unwrap() = Some(partial.clone());
+    assert_eq!(
+        structured(&door.call("context_map", json!({})).await),
+        partial
+    );
+    *listener.fixture.graph_reply.lock().unwrap() = None;
+    *listener.fixture.decision.lock().unwrap() = Some(json!({"allowed":false}));
+    refused_graph(
+        &door,
+        "context_map",
+        json!({"revision":REVISION,"continuation":"next"}),
+    )
+    .await;
+    assert_eq!(listener.fixture.doors.lock().unwrap().len(), 4);
+    for (name, args, answer) in [
+        ("context_map", root_args(), map_answer()),
+        ("context_query", query_args(), query_answer()),
+    ] {
+        for (key, value) in [
+            ("domain", "other"),
+            ("scope", "all"),
+            ("coverage", "partial"),
+            ("execution_id", "bound"),
+            ("revision", "aea421cd-dac9-4612-8411-e4f268aa79c2"),
+        ] {
+            let mut bad = answer.clone();
+            bad[key] = json!(value);
+            *listener.fixture.graph_reply.lock().unwrap() = Some(bad);
+            listener.fixture.doors.lock().unwrap().clear();
+            refused_graph(&door, name, args.clone()).await;
+            assert_eq!(listener.fixture.doors.lock().unwrap().len(), 1);
+        }
+        *listener.fixture.graph_reply.lock().unwrap() = None;
+        *listener.fixture.decision.lock().unwrap() = None;
+        assert_eq!(structured(&door.call(name, args.clone()).await), answer);
+        for decision in [
+            json!({"allowed":false}),
+            json!([true]),
+            json!({"allowed":true,"extra":1}),
+            Value::Null,
+        ] {
+            *listener.fixture.decision.lock().unwrap() = Some(decision);
+            listener.fixture.doors.lock().unwrap().clear();
+            refused_graph(&door, name, args.clone()).await;
+            assert_eq!(listener.fixture.doors.lock().unwrap().len(), 2);
+        }
+    }
+    door.close().await;
+    listener.stop().await;
+}
+
+#[tokio::test]
+async fn context_graph_rejects_inconsistent_counts_and_endpoints_before_handoff() {
+    let mut listener = FixtureListener::start(Fixture::default());
+    let path = listener.path().join("binding.json");
+    let door = graph_door(&listener, &path, Mode::Discover).await;
+
+    for (args, matched, count) in [
+        (json!({}), 65, 1),
+        (json!({}), 0, 1),
+        (root_args(), 3, 3),
+        (json!({}), 17, 17),
+    ] {
+        let mut bad = map_answer();
+        bad["matched_nodes"] = json!(matched);
+        bad["nodes"] = Value::Array(vec![bad["nodes"][0].clone(); count]);
+        *listener.fixture.graph_reply.lock().unwrap() = Some(bad);
+        listener.fixture.doors.lock().unwrap().clear();
+        refused_graph(&door, "context_map", args).await;
+        assert_eq!(listener.fixture.doors.lock().unwrap().len(), 1);
+    }
+
+    let mut incoming = query_answer();
+    incoming["rows"][0]["direction"] = json!("in");
+    incoming["rows"][0]["from_id"] = json!(CHILD);
+    incoming["rows"][0]["to_id"] = json!(ROOT);
+    for (args, answer, limit, wrong_direction, root, neighbour) in [
+        (query_args(), query_answer(), 1, "in", "from_id", "to_id"),
+        (incoming_args(), incoming, 16, "out", "to_id", "from_id"),
+    ] {
+        *listener.fixture.graph_reply.lock().unwrap() = Some(answer.clone());
+        assert_eq!(
+            structured(&door.call("context_query", args.clone()).await),
+            answer
+        );
+        for (field, value) in [
+            ("direction", "both"),
+            ("direction", wrong_direction),
+            (root, CHILD),
+            (neighbour, ROOT),
+            ("node_id", ROOT),
+        ] {
+            let mut bad = answer.clone();
+            // Only the last row disagrees with the request.
+            bad["rows"] = Value::Array(vec![answer["rows"][0].clone(); limit]);
+            bad["rows"][limit - 1][field] = json!(value);
+            *listener.fixture.graph_reply.lock().unwrap() = Some(bad);
+            listener.fixture.doors.lock().unwrap().clear();
+            refused_graph(&door, "context_query", args.clone()).await;
+            assert_eq!(listener.fixture.doors.lock().unwrap().len(), 1);
+        }
+        let mut oversized = answer.clone();
+        oversized["rows"] = Value::Array(vec![answer["rows"][0].clone(); limit + 1]);
+        *listener.fixture.graph_reply.lock().unwrap() = Some(oversized);
+        listener.fixture.doors.lock().unwrap().clear();
+        refused_graph(&door, "context_query", args).await;
+        assert_eq!(listener.fixture.doors.lock().unwrap().len(), 1);
+    }
+    door.close().await;
+    listener.stop().await;
+}
+
+#[tokio::test]
+async fn context_graph_binding_loss_latches_before_and_after_each_call() {
+    let mut listener = FixtureListener::start(Fixture::default());
+    let path = listener.path().join("binding.json");
+    for (stage, calls) in [
+        ("surface", 0),
+        ("graph.context_map", 1),
+        ("graph.context_check", 2),
+    ] {
+        listener.fixture.doors.lock().unwrap().clear();
+        let door = graph_door(&listener, &path, Mode::Discover).await;
+        if stage == "surface" {
+            write_binding(&path);
+        } else {
+            *listener.fixture.change_binding.lock().unwrap() = Some((stage, path.clone()));
+        }
+        refused_graph(&door, "context_map", json!({})).await;
+        *listener.fixture.change_binding.lock().unwrap() = None;
+        write_graph_binding(&path);
+        refused_graph(&door, "context_query", query_args()).await;
+        assert_eq!(listener.fixture.doors.lock().unwrap().len(), calls);
+        door.close().await;
+    }
+    listener.stop().await;
+}
+
+#[tokio::test]
+async fn general_mcp_hides_graph_context_even_if_the_listener_advertises_it() {
+    let mut listener = FixtureListener::start(Fixture::default());
+    let door = McpDoor::start(listener.path(), Mode::Discover).await;
+    let catalogue = whole_catalogue(&door).await;
+    assert!(catalogue.iter().any(|op| op["id"] == "graph.history"));
+    assert!(!json!(catalogue).to_string().contains("graph.context_"));
+    listener.fixture.doors.lock().unwrap().clear();
+    for id in [
+        "graph.context_map",
+        "graph.context_query",
+        "graph.context_check",
+        "graph.context_future",
+    ] {
+        for name in ["describe_operation", "call_operation"] {
+            let result = door
+                .call(name, json!({"operation":id,"arguments":{}}))
+                .await;
+            assert!(is_error(&result));
+            assert!(text(&result).starts_with("NOT_FOUND: "));
+        }
+    }
+    assert!(listener.fixture.doors.lock().unwrap().is_empty());
+    for detail in ["full", "concise"] {
+        let result = door
+            .call(
+                "call_operation",
+                json!({"operation":"app.capabilities","detail":detail,"arguments":{}}),
+            )
+            .await;
+        assert!(text(&result).contains("graph.history"));
+        assert!(!door.last_call_line().contains("graph.context_"));
+    }
+    door.close().await;
+    listener.stop().await;
+}
+
+fn evidence_answer() -> Value {
+    use keeper_files_api::evidence::Citation;
+    let revision = "d".repeat(64);
+    let citation = Citation {
+        entry_id: ROOT.into(),
+        revision: "7".into(),
+        content_id: format!("sha256:{}", "c".repeat(64)),
+        byte_start: 0,
+        byte_end: 8,
+    };
+    json!({
+        "domain":"private","revision":revision,"graph_revision":REVISION,
+        "profile":"kce-test-16-v1","budget":4096,"complete":true,"omissions":[],
+        "items":[{"handle":citation.handle(&revision).unwrap(),"title":"Harbor",
+                  "citation":citation,"reasons":["lexical"],"excerpt":"unquoted"}],
+        "exact":null
+    })
+}
+
+async fn evidence_door(listener: &FixtureListener, path: &Path) -> McpDoor {
+    fs::write(path,json!({"server":BINDING_URL,"domain":"private","execution_id":"bound","surface":"evidence"}).to_string()).unwrap();
+    let mut cmd = door_command(listener.path(), None);
+    cmd.arg("--context-binding").arg(path);
+    McpDoor::start_with(cmd, Mode::Discover).await
+}
+
+fn evidence_args() -> Value {
+    json!({"query":"Harbor","budget":4096})
+}
+
+async fn refused_evidence(door: &McpDoor, args: Value) {
+    let result = door.call("context_assemble", args).await;
+    assert!(is_error(&result));
+    assert_eq!(text(&result), "Context unavailable");
+    assert!(result.structured_content.is_none());
+    let line = door.last_call_line();
+    for secret in [
+        "unquoted",
+        "Harbor",
+        "internal detail",
+        ROOT,
+        "sha256:",
+        "execution_id",
+    ] {
+        assert!(!line.contains(secret));
+    }
+}
+
+#[tokio::test]
+async fn context_evidence_schema_and_wire_enforce_exclusive_intent() {
+    let mut listener = FixtureListener::start(Fixture::default());
+    let path = listener.path().join("binding.json");
+    let door = evidence_door(&listener, &path).await;
+    let list = door.tools().await;
+    assert_eq!(
+        names(&list),
+        ["context_search", "context_assemble", "context_expand"]
+    );
+    let validator =
+        jsonschema::draft202012::new(&tool(&list, "context_assemble")["inputSchema"]).unwrap();
+    let predicate = json!({"root":ROOT,"relation":"contains","direction":"out"});
+    for valid in [
+        evidence_args(),
+        json!({"predicate":predicate,"budget":4096}),
+        json!({"query":"Harbor","limit":1,"budget":4096}),
+    ] {
+        assert!(validator.is_valid(&valid));
+    }
+    for invalid in [
+        json!({"predicate":predicate,"query":"Harbor","budget":4096}),
+        json!({"predicate":predicate,"query":"Harbor","budget":4096,"limit":5}),
+        json!({"predicate":predicate,"budget":4096,"limit":5}),
+        json!({"budget":4096}),
+        json!({"query":"Harbor","budget":4096,"execution_id":"other"}),
+        json!({"query":"Harbor","budget":4096,"query_vector":"unquoted"}),
+        json!({"query":"Harbor","budget":4096,"query_digest":"a".repeat(64)}),
+    ] {
+        assert!(!validator.is_valid(&invalid));
+        refused_evidence(&door, invalid).await;
+    }
+    assert!(listener.fixture.doors.lock().unwrap().is_empty());
+    let result = door.call("context_assemble", evidence_args()).await;
+    assert_eq!(structured(&result), evidence_answer());
+    assert_eq!(listener.fixture.doors.lock().unwrap().len(), 2);
+    door.close().await;
+    listener.stop().await;
+}
+
+#[tokio::test]
+async fn context_evidence_rejects_malformed_packets_and_failed_final_release() {
+    let mut listener = FixtureListener::start(Fixture::default());
+    let path = listener.path().join("binding.json");
+    let door = evidence_door(&listener, &path).await;
+    for (location, value) in [
+        ("/items/0/handle", json!("a".repeat(64))),
+        ("/items/0/citation/byte_end", json!(2)),
+        ("/items/0/excerpt", json!("x")),
+        ("/items/0/reasons", json!(["expanded"])),
+        ("/budget", json!(6000)),
+        ("/domain", json!("other")),
+        ("/profile", json!("kce-e5-small-384-v2")),
+        ("/omissions", json!(["query_encoder"])),
+        ("/complete", json!(false)),
+    ] {
+        let mut malformed = evidence_answer();
+        *malformed.pointer_mut(location).unwrap() = value;
+        *listener.fixture.evidence_reply.lock().unwrap() = Some(malformed);
+        listener.fixture.doors.lock().unwrap().clear();
+        refused_evidence(&door, evidence_args()).await;
+        assert_eq!(
+            listener.fixture.doors.lock().unwrap().len(),
+            1,
+            "{location}"
+        );
+    }
+    for field in ["query_vector", "query_digest"] {
+        let mut malformed = evidence_answer();
+        malformed["profile"] = json!("kce-e5-small-384-v1");
+        malformed[field] = json!("unquoted");
+        *listener.fixture.evidence_reply.lock().unwrap() = Some(malformed);
+        refused_evidence(&door, evidence_args()).await;
+    }
+    *listener.fixture.evidence_reply.lock().unwrap() = None;
+    for decision in [
+        Value::Null,
+        json!({"allowed":false}),
+        json!({"allowed":true,"extra":"unquoted"}),
+    ] {
+        *listener.fixture.decision.lock().unwrap() = Some(decision);
+        listener.fixture.doors.lock().unwrap().clear();
+        refused_evidence(&door, evidence_args()).await;
+        assert_eq!(listener.fixture.doors.lock().unwrap().len(), 2);
+    }
+    door.close().await;
+    listener.stop().await;
+}
+
+#[tokio::test]
+async fn context_evidence_binding_loss_prevents_handoff_and_latches() {
+    let mut listener = FixtureListener::start(Fixture::default());
+    let path = listener.path().join("binding.json");
+    for (stage, calls) in [
+        ("missing", 0),
+        ("replaced", 0),
+        ("files.context_evidence", 1),
+        ("files.context_release", 2),
+    ] {
+        listener.fixture.doors.lock().unwrap().clear();
+        let door = evidence_door(&listener, &path).await;
+        let original = fs::read(&path).unwrap();
+        match stage {
+            "missing" => fs::remove_file(&path).unwrap(),
+            "replaced" => {
+                let new = path.with_extension("new");
+                fs::write(&new, &original).unwrap();
+                fs::rename(new, &path).unwrap();
+            }
+            _ => *listener.fixture.change_binding.lock().unwrap() = Some((stage, path.clone())),
+        }
+        refused_evidence(&door, evidence_args()).await;
+        *listener.fixture.change_binding.lock().unwrap() = None;
+        fs::write(&path, original).unwrap();
+        refused_evidence(&door, evidence_args()).await;
+        assert_eq!(listener.fixture.doors.lock().unwrap().len(), calls);
+        door.close().await;
+    }
+    listener.stop().await;
 }

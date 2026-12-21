@@ -59,6 +59,11 @@ import {
 } from "react";
 import { useStore } from "zustand";
 import { nodeRefResolver, type ResolvedNode } from "@/components/a2ui/node-ref-resolver";
+import {
+  type SelectionRow,
+  ShareSelection,
+  type ViewPairing,
+} from "@/components/context-view/share-selection";
 import { coreClient } from "@/lib/core";
 import type {
   DomainVm,
@@ -277,6 +282,7 @@ function syntheticChildStone(
 function JourneyMap(
   props: MapProps & {
     domain: DomainVm | null;
+    onSelectionRows?: (rows: SelectionRow[]) => void;
     fit: PlaneFit;
     ambience: Ambience;
     finder: Finder;
@@ -540,6 +546,22 @@ function JourneyMap(
     filterOpen ||
     (currentRiverStone !== undefined &&
       currentRiverStone.entries + currentRiverStone.collections > 0);
+
+  // Only this map knows the filtered, scrolled bank and the entries on the expanded face.
+  const { onSelectionRows } = props;
+  useLayoutEffect(() => {
+    if (!onSelectionRows || !domain || frame.domain !== domain.domain) return;
+    const hits = finder.results.status === "ready" ? finder.results.hits : [];
+    onSelectionRows(selectionRows(domain, placed, expanded ? hits : undefined));
+  }, [
+    domain,
+    frame.domain,
+    placed,
+    expanded,
+    finder.results.status,
+    finder.results.hits,
+    onSelectionRows,
+  ]);
 
   const [size, setSize] = useState({ width: STAGE.width, height: STAGE.height });
   useLayoutEffect(() => {
@@ -1045,7 +1067,37 @@ export function resetFollowedLinksForTest(): void {
   followedLinks = 0;
 }
 
+/** Scope local node ids to their drive. No graph id or locator is a file id. */
+export function journeyRowKey(domain: DomainVm, node: string): string {
+  return JSON.stringify([domain.server, domain.domain, node]);
+}
+
+/** Mirror StoneBody, including compact records on the right bank and source stones. */
+function selectionRows(
+  domain: DomainVm,
+  placed: readonly { stone: GraphRiverStoneVm; place: StonePlace }[],
+  expandedHits?: readonly FinderHit[],
+): SelectionRow[] {
+  const rows = placed.flatMap(({ stone, place }) => {
+    if (place === "parent") return [];
+    if (place === "river" && expandedHits) return expandedHits.map((hit) => hit.node);
+    const { mode } = stone.view;
+    const count =
+      stone.role === "source" || (place === "right" && mode === "records")
+        ? 1
+        : mode === "records"
+          ? stone.rows.length
+          : mode === "names" && (place === "chart" || stone.role !== "current")
+            ? 3
+            : 0;
+    return stone.rows.slice(0, count).map(({ node }) => node);
+  });
+  return rows.map((node) => ({ id: journeyRowKey(domain, node.id), label: node.title }));
+}
+
 export interface RiverViewProps {
+  /** Only the paired desktop supplies approved refs, keyed by journeyRowKey. */
+  pairing?: ViewPairing;
   /** Start at this node (a detached window's), not at the first domain's root. */
   focus?: RiverFocus;
   /**
@@ -1064,6 +1116,7 @@ export interface RiverViewProps {
 }
 
 export default function RiverView({
+  pairing,
   focus,
   detached = false,
   onFocusTitle,
@@ -1087,6 +1140,15 @@ export default function RiverView({
     returnTo: HTMLElement | null;
   } | null>(null);
   const [actionDialog, setActionDialog] = useState<JourneyActionRequest | null>(null);
+  const [journeyRows, setJourneyRows] = useState<SelectionRow[]>([]);
+  const updateJourneyRows = useCallback((rows: SelectionRow[]) => {
+    setJourneyRows((last) =>
+      last.length === rows.length &&
+      rows.every((row, i) => row.id === last[i]?.id && row.label === last[i]?.label)
+        ? last
+        : rows,
+    );
+  }, []);
   const modalOpen = openLeaf !== null || actionDialog !== null;
   const [contextMenu, setContextMenu] = useState<RiverMenuState | null>(null);
   const mapRef = useRef<HTMLElement>(null);
@@ -2194,6 +2256,29 @@ export default function RiverView({
           {layout === "journey" && lighting}
         </div>
       </header>
+      {pairing && (
+        <ShareSelection
+          surface="journey"
+          pairing={pairing}
+          rows={
+            frame &&
+            domain &&
+            frame.domain === domain.domain &&
+            status === "ready" &&
+            !error &&
+            !modalOpen
+              ? frame.layout === "chart"
+                ? selectionRows(
+                    domain,
+                    frame.stones
+                      .filter((stone) => slots.has(stone.node.id))
+                      .map((stone) => ({ stone, place: "chart" })),
+                  )
+                : journeyRows
+              : []
+          }
+        />
+      )}
       {error !== null && (
         <div role="alert" className="journey-error" inert={modalOpen}>
           <p>{error}</p>
@@ -2292,6 +2377,7 @@ export default function RiverView({
             )}
             {frame !== null && frame.layout === "journey" && (
               <JourneyMap
+                onSelectionRows={pairing ? updateJourneyRows : undefined}
                 frame={frame}
                 domain={domain}
                 fit="cover"

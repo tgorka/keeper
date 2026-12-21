@@ -30,6 +30,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::{live_view, memory};
+
 /// The module's id.
 pub const MODULE: &str = "files";
 
@@ -53,6 +55,88 @@ pub struct DomainTarget {
     pub server: String,
     /// The domain's name.
     pub domain: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceInput {
+    pub target: DomainTarget,
+    pub execution_id: String,
+    pub request: crate::evidence::Request,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseInput {
+    pub target: DomainTarget,
+    pub execution_id: String,
+    pub revision: String,
+}
+
+/// One online read, with execution identity supplied by the launcher.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContextReadInput {
+    pub target: DomainTarget,
+    pub execution_id: String,
+    pub entry_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContextCheckInput {
+    pub target: DomainTarget,
+    pub execution_id: String,
+    pub entry_id: String,
+    pub revision: String,
+    pub content_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContextCheckAnswer {
+    pub allowed: bool,
+}
+
+impl ContextCheckAnswer {
+    /// Accept only the exact positive object, including at the wire boundary.
+    pub fn positive(value: &Value) -> bool {
+        value == &serde_json::json!({"allowed": true})
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContextCitation {
+    pub domain: String,
+    pub entry_id: String,
+    pub revision: String,
+    pub content_id: String,
+    pub byte_start: u32,
+    pub byte_end: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContextReadAnswer {
+    pub excerpt: String,
+    pub citation: ContextCitation,
+}
+
+impl ContextReadAnswer {
+    /// Only complete, byte-exact results for the requested source may leave the reader.
+    pub fn matches(&self, input: &ContextReadInput) -> bool {
+        use sha2::{Digest as _, Sha256};
+        let c = &self.citation;
+        c.domain == input.target.domain
+            && c.entry_id == input.entry_id
+            && !c.revision.is_empty()
+            && c.revision.bytes().all(|b| b.is_ascii_digit())
+            && c.byte_start == 0
+            && c.byte_end <= 4096
+            && c.byte_end as usize == self.excerpt.len()
+            && c.content_id == format!("sha256:{:x}", Sha256::digest(self.excerpt.as_bytes()))
+    }
 }
 
 /// `files.drives`' input.
@@ -828,8 +912,159 @@ const fn op(
     }
 }
 
-/// The files module's operations.
+/// Only hosts with a local evidence assembler serve these operations.
+pub static EVIDENCE_OPERATIONS: &[OperationSpec] = &[
+    op(
+        "files.view_selection",
+        (Kind::Query, Effect::Read),
+        "check the shared selection of one paired window",
+        (
+            schema::<live_view::SelectionInput>,
+            schema::<live_view::Reply<live_view::Selection>>,
+        ),
+        CliHint {
+            words: &["files", "view-selection"],
+            positional: &[],
+        },
+        &[],
+    ),
+    // The sender may only propose. A live desktop independently decides
+    // whether its current consent permits this one ephemeral highlight.
+    OperationSpec {
+        proposal: ProposalForm::Itself,
+        ..op(
+            "files.view_present",
+            (Kind::Command, Effect::Write),
+            "request a highlight from a sharing window, subject to current consent",
+            (
+                schema::<live_view::PresentInput>,
+                schema::<live_view::Reply<live_view::Presentation>>,
+            ),
+            CliHint {
+                words: &["files", "view-present"],
+                positional: &[],
+            },
+            &[],
+        )
+    },
+    op(
+        "files.context_evidence",
+        (Kind::Query, Effect::Read),
+        "assemble scoped evidence under a verified budget",
+        (schema::<EvidenceInput>, schema::<crate::evidence::Packet>),
+        CliHint {
+            words: &["files", "context-evidence"],
+            positional: &[],
+        },
+        &[],
+    ),
+    op(
+        "files.context_release",
+        (Kind::Query, Effect::Read),
+        "confirm current access to an exact evidence snapshot",
+        (schema::<ReleaseInput>, schema::<ContextCheckAnswer>),
+        CliHint {
+            words: &["files", "context-release"],
+            positional: &[],
+        },
+        &[],
+    ),
+    OperationSpec {
+        proposal: ProposalForm::Itself,
+        ..op(
+            "files.memory_propose",
+            (Kind::Command, Effect::Write),
+            "submit a cited private memory for human review",
+            (
+                schema::<memory::ProposeInput>,
+                schema::<memory::Acknowledgement>,
+            ),
+            CliHint {
+                words: &["files", "memory-propose"],
+                positional: &[],
+            },
+            &[],
+        )
+    },
+];
+
+/// The daemon's inner dispatcher and its outer listener must agree on these operations.
+#[must_use]
+pub fn with_evidence() -> &'static [OperationSpec] {
+    static ALL: std::sync::LazyLock<Vec<OperationSpec>> =
+        std::sync::LazyLock::new(|| [OPERATIONS, EVIDENCE_OPERATIONS].concat());
+    &ALL
+}
+
+/// A standalone node has no paired window. Keep its additional operations
+/// explicit so future desktop capabilities stay off by default.
+#[must_use]
+pub fn with_node_context() -> &'static [OperationSpec] {
+    static NODE: std::sync::LazyLock<Vec<OperationSpec>> = std::sync::LazyLock::new(|| {
+        OPERATIONS
+            .iter()
+            .chain(EVIDENCE_OPERATIONS.iter().filter(|op| {
+                matches!(
+                    op.id,
+                    "files.context_evidence" | "files.context_release" | "files.memory_propose"
+                )
+            }))
+            .copied()
+            .collect()
+    });
+    &NODE
+}
+
+/// The files module's operations shared by all hosts.
 pub static OPERATIONS: &[OperationSpec] = &[
+    // The private journal and its decisions require local witnesses.
+    op(
+        "files.memory_inspect",
+        (Kind::Query, Effect::Secret),
+        "inspect a private memory and its history as a reviewer",
+        (schema::<memory::InspectInput>, schema::<memory::Review>),
+        CliHint {
+            words: &["files", "memory-inspect"],
+            positional: &[],
+        },
+        &[],
+    ),
+    op(
+        "files.memory_review",
+        (Kind::Command, Effect::Decide),
+        "submit a reviewer decision at the inspected journal revision",
+        (
+            schema::<memory::ReviewInput>,
+            schema::<memory::Acknowledgement>,
+        ),
+        CliHint {
+            words: &["files", "memory-review"],
+            positional: &[],
+        },
+        &[],
+    ),
+    op(
+        "files.context_check",
+        (Kind::Query, Effect::Read),
+        "confirm current access to one exact committed revision online",
+        (schema::<ContextCheckInput>, schema::<ContextCheckAnswer>),
+        CliHint {
+            words: &["files", "context-check"],
+            positional: &[],
+        },
+        &[],
+    ),
+    op(
+        "files.context_read",
+        (Kind::Query, Effect::Read),
+        "read one authorized committed text and its citation online",
+        (schema::<ContextReadInput>, schema::<ContextReadAnswer>),
+        CliHint {
+            words: &["files", "context-read"],
+            positional: &[],
+        },
+        &[],
+    ),
     op(
         "files.drives",
         (Kind::Query, Effect::Read),

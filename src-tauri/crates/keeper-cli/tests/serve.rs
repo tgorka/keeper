@@ -583,6 +583,17 @@ fn ac13_writes_propose_exits_2() {
     assert!(!keeper_wire_api::socket_path(dir.path()).exists());
 }
 
+#[test]
+fn node_context_rejects_other_write_modes_before_claiming_state() {
+    for mode in ["apply", "propose"] {
+        let dir = fresh_state_dir();
+        let (status, line) = run_with(dir.path(), &["--node-context", "--writes", mode]);
+        assert_eq!(status.code(), Some(2), "{line}");
+        assert_eq!(line["ok"], false);
+        assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+    }
+}
+
 /// 123.4-AC13 (DR-5, MA/OQ-3): a `--domain` that may not be listed exits
 /// `3` with its sentence: one whose directory never reached this state, and
 /// one not opened here at all.
@@ -822,6 +833,8 @@ mod fresh_state_standin {
     struct Shared {
         domains: BTreeMap<String, DomainSpec>,
         discovery_requests: usize,
+        operations: Vec<Value>,
+        replies: std::collections::VecDeque<Value>,
     }
 
     struct StandInServer {
@@ -842,6 +855,8 @@ mod fresh_state_standin {
             let shared = Arc::new(Mutex::new(Shared {
                 domains: map,
                 discovery_requests: 0,
+                operations: Vec::new(),
+                replies: Default::default(),
             }));
             let stop = Arc::new(AtomicBool::new(false));
 
@@ -1110,6 +1125,19 @@ mod fresh_state_standin {
         }
 
         if method == "POST" {
+            if path == "/mine/operations" {
+                let mut guard = shared.lock().unwrap();
+                guard.operations.push(serde_json::from_slice(body).unwrap());
+                if let Some(reply) = guard.replies.pop_front() {
+                    write_http(
+                        &mut stream,
+                        "200 OK",
+                        "application/vnd.syncular.operations.v1+json",
+                        &serde_json::to_vec(&tagged(&reply)).unwrap(),
+                    );
+                }
+                return;
+            }
             if let Some(db) = path.strip_prefix('/').and_then(|p| p.strip_suffix("/sync")) {
                 let Ok(req) = decode_message(body) else {
                     write_http(&mut stream, "400 Bad Request", "application/json", b"{}");
@@ -1226,12 +1254,7 @@ mod fresh_state_standin {
             .collect()
     }
 
-    fn spawn_serve_against(
-        state: &Path,
-        url: &str,
-        databases: &[&str],
-        domains: &[&str],
-    ) -> Reaped {
+    fn serve_against(state: &Path, url: &str, databases: &[&str], domains: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_keeper-cli"));
         cmd.args(["--json", "serve", "--state"])
             .arg(state)
@@ -1243,12 +1266,316 @@ mod fresh_state_standin {
         for domain in domains {
             cmd.args(["--domain", domain]);
         }
+        cmd
+    }
+
+    fn spawn_serve_against(
+        state: &Path,
+        url: &str,
+        databases: &[&str],
+        domains: &[&str],
+    ) -> Reaped {
+        let mut cmd = serve_against(state, url, databases, domains);
         Reaped(
             cmd.stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()
                 .expect("spawn keeper-cli serve"),
         )
+    }
+
+    // The subset of Syncular's tagged operation values used by the fixture.
+    fn tagged(value: &Value) -> Value {
+        match value {
+            Value::Null => json!({"t":"null"}),
+            Value::Bool(b) => json!({"t":"boolean","v":b}),
+            Value::String(s) => json!({"t":"string","v":s}),
+            Value::Number(n) => json!({"t":"number","v":n}),
+            Value::Array(a) => json!({"t":"array","v":a.iter().map(tagged).collect::<Vec<_>>()}),
+            Value::Object(o) => json!({"t":"object","v":o.iter()
+                .map(|(k,v)| json!([k,tagged(v)])).collect::<Vec<_>>()}),
+        }
+    }
+
+    fn resource_snapshot(root: &str, revision: &str) -> Value {
+        use keeper_core::notes::chunk::{chunk_body, embedding_text};
+        use sha2::{Digest, Sha256};
+
+        let entry = "00000000000000000000000002";
+        let body = "Use blue";
+        let content = format!("sha256:{:x}", Sha256::digest(body));
+        let input = embedding_text("Test", &chunk_body(body)[0]);
+        json!({
+            "version":1,"domain":"mine","revision":revision,"partition":"mine",
+            "profile":"kce-test-16-v1","query_enabled":false,"max_tokens":2048,
+            "graph":{"domain":"mine","revision":"00000000-0000-4000-8000-000000000001",
+                "owner_projection":true,"edges":[],"vocabulary":[],
+                "nodes":[{"id":root,"kind":"Resource","title":"Test","revision":"1","description":null,"tags":[]}]},
+            "files":[{"entry_id":entry,"node_id":root,
+                "source":{"partition":"mine","profile":"kce-test-16-v1","excerpt":body,"citation":{
+                    "domain":"mine","entry_id":entry,"revision":"1","content_id":content,
+                    "byte_start":0,"byte_end":body.len()}},
+                "manifest":{"version":1,"domain":"mine","partition":"mine","entry_id":entry,
+                    "revision":"1","content_id":content,"title":"Test","profile":"kce-test-16-v1",
+                    "can_publish":false,"bindings":[{"ordinal":1,"byte_start":0,"byte_end":body.len(),
+                    "input_digest":format!("{:x}",Sha256::digest(input)),
+                    "status":"missing","vector_digest":null,"vector":null}]}}]
+        })
+    }
+
+    // Use the actual stdio client path, including the final release check.
+    async fn propose_cited_memory(
+        state: &Path,
+        url: &str,
+        id: &str,
+        search: &str,
+        reason: &str,
+    ) -> Value {
+        use rmcp::model::{
+            CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation,
+            ProtocolVersion,
+        };
+        use rmcp::{ClientLifecycleMode, ClientServiceExt as _};
+
+        let binding = state.join("binding.json");
+        std::fs::write(
+            &binding,
+            json!({
+                "server":url,"domain":"mine","execution_id":"run","surface":"memory"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
+            .args(["mcp", "--state"])
+            .arg(state)
+            .arg("--context-binding")
+            .arg(binding)
+            .env_remove("KEEPER_GRAPH_TOKEN")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let transport = (child.stdout.take().unwrap(), child.stdin.take().unwrap());
+        let service = ClientConfig::new(
+            ClientCapabilities::default(),
+            Implementation::new("node-test", "0"),
+        )
+        .with_protocol_version(ProtocolVersion::V_2025_11_25)
+        .serve_with_lifecycle(transport, ClientLifecycleMode::Initialize)
+        .await
+        .unwrap();
+        let call = |tool: &'static str, args: &Value| {
+            service.call_tool(
+                CallToolRequestParams::new(tool).with_arguments(args.as_object().unwrap().clone()),
+            )
+        };
+        let result = call("context_assemble", &json!({"query":search,"budget":4096}))
+            .await
+            .unwrap();
+        let wire = json!(result).to_string();
+        assert!(!wire.contains("query_vector") && !wire.contains("query_digest"));
+        let packet = result.structured_content.expect("released evidence");
+        assert_eq!(packet["budget"], 2048);
+        assert!(!packet.to_string().contains("owner_projection"));
+        let item = &packet["items"][0];
+        assert_eq!(item["reasons"], json!([reason]));
+        assert_eq!(item["excerpt"], "Use blue");
+        let proposal = json!({"id":id,"kind":"preference","topic":"color","statement":"Use blue",
+            "revision":packet["revision"],"citation":item["citation"],"handle":item["handle"]});
+        let ack = call("memory_propose", &proposal).await.unwrap();
+        assert_eq!(ack.structured_content, Some(json!({"id":id})));
+        let _ = service.cancel().await;
+        assert!(tokio::time::timeout(WAIT_EXIT_TIMEOUT, child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success());
+        proposal
+    }
+
+    #[tokio::test]
+    async fn node_context_only_allows_mcp_memory_proposals_and_checks_evidence_release() {
+        check_node_context("blue", "lexical", resource_snapshot).await;
+    }
+
+    #[tokio::test]
+    async fn node_context_uses_only_the_snapshot_for_e5_and_rechecks_before_release() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use sha2::{Digest, Sha256};
+        check_node_context("sapphire", "semantic", |root, revision| {
+            let mut row = resource_snapshot(root, revision);
+            let profile = "kce-e5-small-384-v1";
+            let mut bytes = [0_u8; 1536];
+            bytes[1532..].copy_from_slice(&1_f32.to_le_bytes());
+            row["profile"] = json!(profile);
+            row["query_enabled"] = json!(true);
+            row["query_digest"] = json!(format!("{:x}", Sha256::digest("sapphire")));
+            row["query_vector"] = json!(STANDARD.encode(bytes));
+            row["files"][0]["source"]["profile"] = json!(profile);
+            let manifest = &mut row["files"][0]["manifest"];
+            manifest["profile"] = json!(profile);
+            let binding = &mut manifest["bindings"][0];
+            binding["status"] = json!("ready");
+            binding["vector_digest"] = json!(format!("{:x}", Sha256::digest(bytes)));
+            binding["vector"] = json!(STANDARD.encode(bytes));
+            row
+        })
+        .await;
+    }
+
+    async fn check_node_context(search: &str, reason: &str, snapshot: fn(&str, &str) -> Value) {
+        use keeper_wire_api::{client::CallOptions, Describe, Door};
+
+        let standin = StandInServer::start(&[("mine", "personal", &["a1"])]);
+        let url = standin.url();
+        let base = url.trim_end_matches('/');
+        let dir = fresh_state_dir();
+        let mut server = Reaped(
+            serve_against(dir.path(), &url, &["mine"], &["mine"])
+                .args(["--node-context", "--writes", "refuse"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        wait_serving(&mut server);
+        let client = Client::connect(dir.path(), "test").await.unwrap();
+        let target = json!({"server":base, "domain":"mine"});
+        let mcp = CallOptions {
+            door: Some(Door::Mcp),
+            ..Default::default()
+        };
+        let propose = "files.memory_propose";
+        for door in [Door::Mcp, Door::Cli] {
+            let list = client
+                .describe(Describe {
+                    door: Some(door),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            for id in ["files.context_evidence", "files.context_release", propose] {
+                assert!(list.operations.iter().any(|op| op.id == id), "{id}");
+            }
+            for id in [
+                "files.memory_review",
+                "files.memory_inspect",
+                "files.view_present",
+                "files.view_selection",
+            ] {
+                assert!(!list.operations.iter().any(|op| op.id == id), "{id}");
+            }
+            for op in list.operations.iter().filter(|op| op.effect == "write") {
+                if op.id == propose && door == Door::Mcp {
+                    assert_eq!(op.write_as.as_deref(), Some("proposal"));
+                    continue;
+                }
+                assert_eq!(op.write_as.as_deref(), Some("refused"), "{}", op.id);
+                let options = CallOptions {
+                    door: Some(door),
+                    ..Default::default()
+                };
+                let err = client
+                    .call(&op.id, json!({"target":target}), options)
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code, Code::Refused, "{}", op.id);
+            }
+        }
+        // Even a non-KCE read must leave previously queued file work alone.
+        let drives = client
+            .call("files.drives", json!({"target":target}), mcp.clone())
+            .await
+            .unwrap();
+        assert_eq!(drives["flushed"], json!([]));
+        assert!(drives.get("round").is_none() && drives.get("round_error").is_none());
+        let root = "00000000000000000000000001";
+        let revision = "a".repeat(64);
+        let snapshot = snapshot(root, &revision);
+        let query = |op: &str, row: Value| {
+            json!({
+                "revision":1,"kind":"query","operationId":op,"rows":[row],"maxCommitSeq":1
+            })
+        };
+        let id = "00000000-0000-4000-8000-000000000001";
+        standin.shared.lock().unwrap().replies.extend([
+            query("context.evidence_snapshot", snapshot.clone()),
+            query("context.evidence_check", json!({"allowed":false})),
+            query("context.evidence_snapshot", snapshot),
+            query("context.evidence_check", json!({"allowed":true})),
+            query("context.evidence_check", json!({"allowed":true})),
+            json!({"revision":1,"kind":"command","operationId":"context.memory_propose",
+                "requestId":id,"status":"applied","results":[]}),
+            json!({"revision":1,"kind":"command","operationId":"context.memory_propose",
+                "requestId":id,"status":"cached","results":[]}),
+        ]);
+        let evidence = json!({"target":target,"execution_id":"run","request":{
+            "action":"related","predicate":{"root":root,"relation":"contains","direction":"out"},"budget":4096}});
+        let denied = client
+            .call("files.context_evidence", evidence, mcp.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code, Code::Unavailable);
+
+        let proposal = tokio::time::timeout(
+            WAIT_SERVING_TIMEOUT,
+            propose_cited_memory(dir.path(), &url, id, search, reason),
+        )
+        .await
+        .expect("bound MCP calls");
+        let input = json!({"target":target,"execution_id":"run","proposal":proposal});
+        let mut hidden = input.clone();
+        hidden["target"]["domain"] = json!("hidden");
+        assert_eq!(
+            client
+                .call(propose, hidden, mcp.clone())
+                .await
+                .unwrap_err()
+                .code,
+            Code::NotFound
+        );
+        let mut invalid = input.clone();
+        invalid["proposal"]["action"] = json!("approve");
+        assert!(client.call(propose, invalid, mcp.clone()).await.is_err());
+        // A new wire call with the same proposal id gets HQ's cached answer.
+        // Replaying that call id must not send even the retry twice.
+        let options = CallOptions {
+            call_id: Some(keeper_wire_api::new_call_id()),
+            ..mcp
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                client
+                    .call(propose, input.clone(), options.clone())
+                    .await
+                    .unwrap(),
+                json!({"id":id})
+            );
+        }
+        let calls = standin.shared.lock().unwrap().operations.clone();
+        assert_eq!(calls.len(), 7);
+        for [snapshot, check] in calls[..4].as_chunks::<2>().0 {
+            assert_eq!(
+                *snapshot,
+                tagged(&json!({"revision":1.0,"kind":"query","clientId":"c1",
+                "operationId":"context.evidence_snapshot","params":{"version":1,"execution_id":"run"}}))
+            );
+            assert_eq!(
+                *check,
+                tagged(&json!({"revision":1.0,"kind":"query","clientId":"c1",
+                "operationId":"context.evidence_check","params":{"version":1,"execution_id":"run","revision":revision}}))
+            );
+        }
+        assert_eq!(calls[4], calls[3]);
+        assert_eq!(calls[6], calls[5]);
+        assert_eq!(
+            calls[5],
+            tagged(&json!({"revision":1.0,"kind":"command","clientId":"c1",
+            "operationId":"context.memory_propose","requestId":id,
+            "params":{"version":1,"execution_id":"run","proposal":proposal}}))
+        );
+        assert_eq!(stop(&mut server).code(), Some(0));
     }
 
     /// A123-01 / F-123-4 (a): on a fresh state directory with `--database mine

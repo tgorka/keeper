@@ -523,7 +523,11 @@ pub(crate) async fn serve_halves(
     let mut mode = shared.mode.subscribe();
     let dispatch = match &*mode.borrow_and_update() {
         Mode::Launcher => None,
-        Mode::Catalogue(dispatch) => Some(Arc::clone(dispatch)),
+        Mode::Catalogue(dispatch) => Some(
+            dispatch
+                .connection()
+                .unwrap_or_else(|| Arc::clone(dispatch)),
+        ),
     };
     let mut draining = shared.draining.subscribe();
     let conn = Arc::new(Conn {

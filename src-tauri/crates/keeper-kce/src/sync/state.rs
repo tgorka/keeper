@@ -1,0 +1,308 @@
+//! Owner-only storage. A missing lease or a denial marker always wins over SQLite.
+
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{ensure, Result};
+use rusqlite::{params, Connection, OpenFlags};
+use rustix::{fs::OFlags, process::geteuid};
+use serde::{Deserialize, Serialize};
+
+use super::{decimal, digest, Manifest, INVALID, PROFILE, VERSION};
+
+const DAY_MS: u64 = 86_400_000;
+const ACTIVE: &str = "active.sqlite";
+const ACTIVE_SIDECARS: [&str; 3] = [
+    "active.sqlite-journal",
+    "active.sqlite-wal",
+    "active.sqlite-shm",
+];
+const STAGING: &str = "staging.sqlite";
+const PART: &str = "lease.part";
+
+#[derive(PartialEq, Serialize, Deserialize)]
+pub(super) struct Meta {
+    version: String,
+    client: String,
+    pub domain: String,
+    pub profile: String,
+    pub generation: String,
+    pub epoch: String,
+}
+
+impl Meta {
+    pub fn new(client: &str, manifest: &Manifest) -> Self {
+        Self {
+            version: VERSION.to_string(),
+            client: client.into(),
+            domain: manifest.domain.clone(),
+            profile: manifest.profile.clone(),
+            generation: manifest.generation.clone(),
+            epoch: manifest.epoch.clone(),
+        }
+    }
+
+    pub fn same_scope(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.client == other.client
+            && self.domain == other.domain
+            && self.profile == other.profile
+            && self.epoch == other.epoch
+    }
+
+    fn entries(&self) -> [(&'static str, &str); 6] {
+        [
+            ("version", &self.version),
+            ("client", &self.client),
+            ("domain", &self.domain),
+            ("profile", &self.profile),
+            ("generation", &self.generation),
+            ("epoch", &self.epoch),
+        ]
+    }
+
+    pub fn write(&self, db: &Connection) -> Result<()> {
+        db.execute("DELETE FROM meta", [])?;
+        let mut insert = db.prepare("INSERT INTO meta VALUES (?,?)")?;
+        for (key, value) in self.entries() {
+            insert.execute(params![key, value])?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Lease {
+    #[serde(flatten)]
+    meta: Meta,
+    verified: u64,
+    expires: u64,
+}
+
+pub(super) fn now() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_millis()
+        .try_into()?)
+}
+
+impl Lease {
+    fn validate(&self, client: &str) -> Result<()> {
+        let t = now()?;
+        ensure!(
+            self.meta.version == VERSION.to_string()
+                && !client.trim().is_empty()
+                && self.meta.client == client
+                && !self.meta.domain.trim().is_empty()
+                && self.meta.profile == PROFILE
+                && decimal(&self.meta.epoch)
+                && digest(&self.meta.generation)
+                && self.verified <= t + 5_000
+                && t < self.expires
+                && self.verified < self.expires
+                && self.expires - self.verified <= DAY_MS,
+            INVALID
+        );
+        Ok(())
+    }
+}
+
+fn private(st: &Metadata) -> bool {
+    st.uid() == geteuid().as_raw() && st.mode() & 0o077 == 0
+}
+
+pub(super) fn private_root(root: &Path) -> Result<()> {
+    let st = root.symlink_metadata()?;
+    ensure!(st.is_dir() && private(&st), INVALID);
+    Ok(())
+}
+
+fn checked_file(st: &Metadata) -> Result<()> {
+    ensure!(st.is_file() && st.nlink() == 1 && private(st), INVALID);
+    Ok(())
+}
+
+fn options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options
+        .mode(0o600)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    options
+}
+
+fn read_private(path: &Path) -> Result<File> {
+    let file = options().read(true).open(path)?;
+    checked_file(&file.metadata()?)?;
+    Ok(file)
+}
+
+pub(super) fn lock(root: &Path) -> Result<File> {
+    let file = options()
+        .append(true)
+        .create(true)
+        .open(root.join("sync.lock"))?;
+    checked_file(&file.metadata()?)?;
+    file.try_lock()?;
+    Ok(file)
+}
+
+fn absent(path: &Path) -> bool {
+    matches!(path.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound)
+}
+
+fn stamp(root: &Path) -> Result<(u64, u64, u64, i64, i64)> {
+    ensure!(absent(&root.join("denied")), INVALID);
+    // A published database is self-contained. Never replay another image's journal.
+    for name in ACTIVE_SIDECARS {
+        ensure!(absent(&root.join(name)), INVALID);
+    }
+    let st = root.join(ACTIVE).symlink_metadata()?;
+    checked_file(&st)?;
+    Ok((st.dev(), st.ino(), st.len(), st.mtime(), st.mtime_nsec()))
+}
+
+pub(super) fn snapshot(root: &Path, client: &str) -> Result<(Connection, Meta)> {
+    private_root(root)?;
+    let start = stamp(root)?;
+    let file = read_private(&root.join("lease"))?;
+    ensure!(file.metadata()?.len() <= 8192, INVALID);
+    let lease: Lease = serde_json::from_reader(file).map_err(|_| anyhow::anyhow!(INVALID))?;
+    lease.validate(client)?;
+    let db = Connection::open_with_flags(
+        root.canonicalize()?.join(ACTIVE),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+    {
+        let mut statement = db.prepare("SELECT key,value FROM meta")?;
+        let mut rows = statement.query([])?;
+        let mut expected = std::collections::HashMap::from(lease.meta.entries());
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let value: String = row.get(1)?;
+            ensure!(
+                expected.remove(key.as_str()) == Some(value.as_str()),
+                INVALID
+            );
+        }
+        ensure!(expected.is_empty(), INVALID);
+    }
+    ensure!(stamp(root)? == start, INVALID);
+    lease.validate(client)?;
+    Ok((db, lease.meta))
+}
+
+fn unlink(root: &Path, name: &str) -> io::Result<()> {
+    match fs::remove_file(root.join(name)) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn sync_dir(root: &Path) -> io::Result<()> {
+    File::open(root)?.sync_all()
+}
+
+pub(super) fn block(root: &Path) -> Result<()> {
+    let marker = options()
+        .create_new(true)
+        .write(true)
+        .open(root.join("denied"));
+    let revoked = unlink(root, "lease");
+    if let Err(error) = marker {
+        if error.kind() != ErrorKind::AlreadyExists {
+            return Err(error.into());
+        }
+    }
+    revoked?;
+    sync_dir(root)?;
+    Ok(())
+}
+
+pub(super) fn clean_stage(root: &Path) -> Result<()> {
+    for name in [
+        PART,
+        STAGING,
+        "staging.sqlite-journal",
+        "staging.sqlite-wal",
+        "staging.sqlite-shm",
+    ] {
+        unlink(root, name)?;
+    }
+    Ok(())
+}
+
+pub(super) fn purge(root: &Path) -> Result<()> {
+    // Attempt all three even if one path is damaged. Removing PART also
+    // prevents an in-flight refresh from installing a lease after refusal.
+    let blocked = block(root);
+    let staged = clean_stage(root);
+    let active = unlink(root, ACTIVE);
+    blocked?;
+    staged?;
+    active?;
+    for name in ACTIVE_SIDECARS {
+        unlink(root, name)?;
+    }
+    sync_dir(root)?;
+    Ok(())
+}
+
+pub(super) fn pending_lease(root: &Path) -> Result<File> {
+    Ok(options()
+        .create_new(true)
+        .write(true)
+        .open(root.join(PART))?)
+}
+
+pub(super) fn stage(root: &Path, reuse: bool) -> Result<Connection> {
+    let path = root.canonicalize()?.join(STAGING);
+    let mut file = options().create_new(true).write(true).open(&path)?;
+    if reuse {
+        let mut source = read_private(&root.join(ACTIVE))?;
+        io::copy(&mut source, &mut file)?;
+    }
+    drop(file);
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    // projection::apply checks every foreign key in bulk before commit.
+    db.execute_batch(
+        "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=OFF; PRAGMA secure_delete=ON;
+         PRAGMA temp_store=MEMORY; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;",
+    )?;
+    Ok(db)
+}
+
+pub(super) fn publish(
+    root: &Path,
+    mut pending: &mut File,
+    meta: Meta,
+    expires: u64,
+    changed: bool,
+) -> Result<()> {
+    let verified = now()?;
+    let lease = Lease {
+        meta,
+        verified,
+        expires: expires.min(verified + DAY_MS),
+    };
+    lease.validate(&lease.meta.client)?;
+    serde_json::to_writer(&mut pending, &lease)?;
+    pending.sync_all()?;
+    checked_file(&pending.metadata()?)?;
+    if changed {
+        fs::rename(root.join(STAGING), root.join(ACTIVE))?;
+    }
+    fs::rename(root.join(PART), root.join("lease"))?;
+    sync_dir(root)?;
+    if changed {
+        fs::remove_file(root.join("denied"))?;
+        sync_dir(root)?;
+    }
+    Ok(())
+}

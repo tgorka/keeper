@@ -43,6 +43,8 @@
  */
 import { FilterX, Folder, Layers, NotebookPen, NotebookText, Search, Tags } from "lucide-react";
 import { Fragment, type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
+import { useStore } from "zustand";
+import { ShareSelection, type ViewPairing } from "@/components/context-view/share-selection";
 import { PanelStrip } from "@/components/layout/panel-strip";
 import { type SurfaceRail, useSurfaceColumn } from "@/components/layout/surface-column";
 import { NoteDeleteDialog } from "@/components/notes/note-delete-dialog";
@@ -70,6 +72,7 @@ import type { NoteRailVaultVm, NoteRowVm, NoteSpaceVm } from "@/lib/ipc/client";
 import { notesSubscribeSearch, notesUnsubscribeChanges } from "@/lib/ipc/client";
 import { ALL_SPACE_ID } from "@/lib/notes/all-spaces";
 import { columnFoldStore } from "@/lib/stores/column-fold";
+import { documentKey, notesEditorStore } from "@/lib/stores/notes-editor";
 import {
   emptyFilterReason,
   hydrateHideServiceFiles,
@@ -138,7 +141,28 @@ export const NOTES_NOTICE_SLOT = "notes-create-notice";
  */
 export const NOTES_PANEL_EMPTY_SENTENCE = "Nothing is open here yet. Click a note to open it.";
 
-export function NotesPane() {
+/** The host keys refs with documentKey(vaultId, noteId), including for combined lists. */
+function NotesSelection({ pairing, rows }: { pairing: ViewPairing; rows: NoteRowVm[] }) {
+  const documents = useStore(notesEditorStore, (state) => state.documents);
+  const visible = rows.flatMap((row) => {
+    const id = documentKey(row.vaultId, row.id);
+    const doc = documents[id];
+    if (
+      !pairing.refs.has(id) ||
+      row.unresolvedTarget ||
+      row.conflict ||
+      doc?.dirty ||
+      doc?.pending ||
+      doc?.gone ||
+      doc?.saving
+    )
+      return [];
+    return [{ id, label: row.title }];
+  });
+  return <ShareSelection surface="notes" pairing={pairing} rows={visible} />;
+}
+
+export function NotesPane({ pairing }: { pairing?: ViewPairing }) {
   const vaults = useNotesVaultsStore((s) => s.vaults);
   const activeVaultId = useNotesVaultsStore((s) => s.activeVaultId);
   const activeVault = useActiveVault();
@@ -651,6 +675,12 @@ export function NotesPane() {
                 searchRef={searchRef}
                 onHideServiceFilesChange={onHideServiceFilesChange}
                 onCreateNotices={setNotices}
+              />
+            )}
+            {pairing && (
+              <NotesSelection
+                pairing={pairing}
+                rows={loaded && !searchError && !noVault && total > 0 ? rows : []}
               />
             )}
             {actionError !== null && (

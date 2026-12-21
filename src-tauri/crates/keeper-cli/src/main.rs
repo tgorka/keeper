@@ -9,9 +9,9 @@
 //!
 //! # One command line over the list (story 123.5, MA/AD-7)
 //!
-//! Every verb but the hand-written `serve`, `mcp`, `debug` and the `files`
+//! Except for `serve`, `mcp`, `context-review`, `debug` and the `files`
 //! verbs not on the files catalogue yet ([`files::Command`], parsed under
-//! the same `files` word) is generated from the catalogue ([`grammar`]);
+//! the same `files` word), verbs are generated from the catalogue ([`grammar`]);
 //! `describe [words…]` lists the operations. The mode ([`modes`]): connected
 //! to the listener of `--state`'s (else the app's) data directory, a thin
 //! client of its list ([`thin`]); otherwise in-process, only on a state of
@@ -39,6 +39,8 @@ mod accounts;
 mod app_start;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod compose;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod context_review;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod debug;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -92,13 +94,16 @@ mod cli {
         /// An MCP server over stdio onto keeper's socket: reads, and
         /// writes as proposals only (MA/AD-8).
         Mcp(super::mcp::Args),
+        /// Review context proposals on the paired device. Reads and writes one JSON object.
+        #[command(subcommand)]
+        ContextReview(super::context_review::Args),
         /// Test-only verbs; not part of keeper-cli's surface.
         #[command(subcommand, hide = true)]
         Debug(super::debug::Args),
     }
 
-    /// Their names: an invocation naming one never dials.
-    pub const FIXED: &[&str] = &["serve", "mcp", "debug"];
+    /// These commands bypass catalogue discovery and mode selection.
+    pub const FIXED: &[&str] = &["serve", "mcp", "context-review", "debug"];
 }
 
 /// The whole command tree over `verbs`: the hand-written commands,
@@ -238,6 +243,12 @@ fn fixed(args: &[std::ffi::OsString], printer: &output::Printer) -> u8 {
         .and_then(|m| cli::Fixed::from_arg_matches(&m));
     let command = match parsed {
         Ok(command) => command,
+        // A review grant accidentally passed on argv must not be echoed.
+        Err(error)
+            if error.use_stderr() && Scan::of(args).first.as_deref() == Some("context-review") =>
+        {
+            return context_review::invalid(printer);
+        }
         // clap's own diagnostics and code (`2`, `0` for `--help`).
         Err(error) => {
             let _ = error.print();
@@ -247,6 +258,7 @@ fn fixed(args: &[std::ffi::OsString], printer: &output::Printer) -> u8 {
     match command {
         cli::Fixed::Serve(args) => serve::main(args, printer),
         cli::Fixed::Mcp(args) => mcp::main(args),
+        cli::Fixed::ContextReview(args) => context_review::main(args, printer),
         cli::Fixed::Debug(args) => debug::main(args, printer),
     }
 }

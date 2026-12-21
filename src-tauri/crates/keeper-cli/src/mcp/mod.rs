@@ -12,7 +12,9 @@
 //!
 //! The app never speaks MCP; only this binary links `rmcp` (MA-G10).
 
+mod context;
 mod door;
+mod kce;
 mod shape;
 mod surface;
 
@@ -34,6 +36,14 @@ use serde_json::{json, Map, Value};
 use self::door::{Door, ToolError};
 use self::surface::{Surface, CALL, DESCRIBE, PINNED, SEARCH};
 use crate::{EXIT_CONFIG, EXIT_FAILURE, EXIT_OK};
+
+fn context_only(id: &str) -> bool {
+    crate::files::is_context_query(id)
+        || id.starts_with("kce.")
+        || id.starts_with("graph.context_")
+        || id.starts_with("files.memory_")
+        || id.starts_with("files.view_")
+}
 
 /// The fixed sentence of a `present` operation (A2UI/AD-8): in
 /// [`INSTRUCTIONS`], and the `note` of a `present` entry `describe`
@@ -72,6 +82,12 @@ pub struct Args {
     /// directory). Default: the app's own.
     #[arg(long)]
     state: Option<PathBuf>,
+    /// Serve only the local context tools over a single Keeper wire session.
+    #[arg(long, conflicts_with = "context_binding")]
+    context: bool,
+    /// Restrict this process to one execution from a trusted JSON binding.
+    #[arg(long, value_name = "PATH")]
+    context_binding: Option<PathBuf>,
 }
 
 /// Whether the program keeps an environment variable (m4): only what it
@@ -164,18 +180,30 @@ pub fn main(args: Args) -> u8 {
     else {
         return EXIT_FAILURE;
     };
+    if args.context {
+        return kce::serve(&runtime, &data_dir);
+    }
     runtime.block_on(async move {
         let door = Door::new(data_dir);
-        let surface = decide(&door).await;
-        let server = McpDoor { door, surface };
-        let Ok(running) = server.serve(rmcp::transport::stdio()).await else {
-            return EXIT_FAILURE;
-        };
-        match running.waiting().await {
-            Ok(_) => EXIT_OK,
-            Err(_) => EXIT_FAILURE,
+        if let Some(path) = args.context_binding {
+            let Some(server) = context::ContextDoor::load(door, &path) else {
+                return EXIT_CONFIG;
+            };
+            return serve(server).await;
         }
+        let surface = decide(&door).await;
+        serve(McpDoor { door, surface }).await
     })
+}
+
+async fn serve(server: impl ServerHandler) -> u8 {
+    let Ok(running) = server.serve(rmcp::transport::stdio()).await else {
+        return EXIT_FAILURE;
+    };
+    match running.waiting().await {
+        Ok(_) => EXIT_OK,
+        Err(_) => EXIT_FAILURE,
+    }
 }
 
 /// The surface for this run, decided once from the listener's `describe`
@@ -288,7 +316,7 @@ impl McpDoor {
             .operations()
             .await?
             .into_iter()
-            .filter(|entry| entry.kind != "stream")
+            .filter(|entry| entry.kind != "stream" && !context_only(&entry.id))
             .filter_map(|entry| {
                 let id = entry.id.to_lowercase();
                 let summary = entry.summary.to_lowercase();
@@ -343,6 +371,9 @@ impl McpDoor {
 
     async fn describe(&self, args: &JsonObject) -> Result<Value, ToolError> {
         let id = required(args, "operation")?;
+        if context_only(id) {
+            return Err(ToolError::fixed(Code::NotFound));
+        }
         let entry = self
             .door
             .operation(id, Detail::Full)
@@ -367,6 +398,9 @@ impl McpDoor {
 
     async fn call(&self, args: &JsonObject) -> Result<Value, ToolError> {
         let operation = required(args, "operation")?;
+        if context_only(operation) {
+            return Err(ToolError::fixed(Code::NotFound));
+        }
         let arguments = match args.get("arguments") {
             None | Some(Value::Null) => json!({}),
             Some(value @ Value::Object(_)) => value.clone(),

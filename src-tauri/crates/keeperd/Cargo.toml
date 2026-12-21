@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 edition.workspace = true
 
+[features]
+native-kce = ["keeper-daemon/native-kce"]
+
 [lints]
 workspace = true
 

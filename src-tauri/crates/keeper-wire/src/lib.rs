@@ -37,7 +37,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-pub use dispatch::{Dispatch, Launcher, Stream};
+pub use dispatch::{with_context, ContextCall, Dispatch, Launcher, Stream};
 pub use keeper_runtime::WireDispatcher;
 pub use switch::{
     debug_override, follow_switch, follow_switch_daemon, follow_switch_daemon_on, DEBUG_ON_VAR,

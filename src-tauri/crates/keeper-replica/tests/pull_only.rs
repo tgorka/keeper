@@ -79,6 +79,44 @@ fn written(dir: &Path, store: &StandIn, ops: Vec<RowOp>) {
     keeper_testkit::bootstrapped(&dir.join("alpha.sqlite"));
 }
 
+#[test]
+fn node_context_keeps_sync_pull_only_and_restricts_commands() {
+    let store = StandIn::start("alpha");
+    let waiting = tempfile::tempdir().expect("state");
+    written(waiting.path(), &store, vec![message("waiting")]);
+    assert!(
+        SyncularReplica::open_node_context(spec(waiting.path(), &store, true))
+            .is_err_and(|e| e.to_string().starts_with(PULL_ONLY))
+    );
+    assert!(store.bodies().is_empty());
+
+    let dir = tempfile::tempdir().expect("clean state");
+    let plain = SyncularReplica::open_pull_only(spec(dir.path(), &store, false)).expect("reader");
+    assert!(plain
+        .remote_command("context.memory_propose", "id", json!({}))
+        .is_err_and(|e| e.to_string().starts_with(PULL_ONLY)));
+    close(&plain);
+    drop(plain);
+    let node = SyncularReplica::open_node_context(spec(dir.path(), &store, false)).expect("node");
+    assert!(node
+        .mutate(vec![message("through-node")])
+        .is_err_and(|e| e.to_string().starts_with(PULL_ONLY)));
+    for id in [
+        "context.memory_review",
+        "context.view_present",
+        "graph.apply",
+        "files.put",
+        "context.memory_propose.extra",
+    ] {
+        assert!(
+            node.remote_command(id, "id", json!({}))
+                .is_err_and(|e| e.to_string().starts_with(PULL_ONLY)),
+            "{id}"
+        );
+    }
+    close(&node);
+}
+
 /// A commit appended to the file while a pull-only replica holds it (by a
 /// writer of its own), and every write through the pull-only replica, are
 /// never sent; a replica holding a commit to send is refused to pull only

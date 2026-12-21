@@ -168,7 +168,7 @@ pub struct NoteDoc<'a> {
     pub stat: Option<&'a str>,
 }
 pub struct SearchIndex {
-    conn: Connection,
+    pub(super) conn: Connection,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingChunk {
@@ -247,7 +247,7 @@ impl SearchIndex {
             }
             Ok(conn)
         })();
-        let mut conn = match opened {
+        let conn = match opened {
             Ok(conn) => conn,
             Err(error) if existed && disposable_error(&error) => {
                 tracing::warn!("discarding corrupt or incompatible notes search index");
@@ -267,6 +267,16 @@ impl SearchIndex {
             }
             Err(error) => return Err(error.into()),
         };
+        Self::initialize(conn, vault_id)
+    }
+
+    pub(super) fn memory(vault_id: &str) -> Result<Self, SearchIndexError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;")?;
+        Self::initialize(conn, vault_id)
+    }
+
+    fn initialize(mut conn: Connection, vault_id: &str) -> Result<Self, SearchIndexError> {
         let tx = conn.transaction()?;
         tx.execute_batch(DDL)?;
         tx.execute(
@@ -361,16 +371,7 @@ impl SearchIndex {
         tx.execute("DELETE FROM chunks WHERE note_id=?1", [doc.id])?;
         for c in chunks {
             let text_hash = hash_parts(&[doc.title, &c.heading, &c.text]);
-            tx.execute("INSERT INTO chunks(note_id,ordinal,heading,byte_start,byte_end,text,text_hash) VALUES(?1,?2,?3,?4,?5,?6,?7)", params![doc.id,c.ordinal,c.heading,c.byte_start,c.byte_end,c.text,text_hash])?;
-            let rowid = tx.last_insert_rowid();
-            tx.execute(
-                "INSERT INTO chunks_fts(rowid,title,text) VALUES(?1,?2,?3)",
-                params![
-                    rowid,
-                    search::fold_str(&format!("{} {}", doc.title, c.heading)),
-                    search::fold_str(&c.text)
-                ],
-            )?;
+            let rowid = insert_chunk(&tx, doc.id, doc.title, &c, &text_hash)?;
             if let Some((model, dim, bytes)) = saved.get(&text_hash) {
                 tx.execute(
                     "INSERT INTO vectors(chunk_rowid,model,dim,vec) VALUES(?1,?2,?3,?4)",
@@ -579,11 +580,40 @@ impl SearchIndex {
         k: usize,
         meter: &mut Meter,
     ) -> Result<Vec<ChunkHit>, SearchIndexError> {
+        self.cosine_candidates(model, query, k, meter, false)
+    }
+
+    pub(super) fn cosine_notes(
+        &self,
+        model: &str,
+        query: &[f32],
+        k: usize,
+    ) -> Result<Vec<ChunkHit>, SearchIndexError> {
+        self.cosine_candidates(model, query, k, &mut Meter::unbounded(), true)
+    }
+
+    fn cosine_candidates(
+        &self,
+        model: &str,
+        query: &[f32],
+        k: usize,
+        meter: &mut Meter,
+        distinct_notes: bool,
+    ) -> Result<Vec<ChunkHit>, SearchIndexError> {
         if k == 0 {
             return Ok(Vec::new());
         }
         let query = normalize_vector(query)?;
-        let mut stmt = self.conn.prepare("SELECT c.rowid,c.ordinal,octet_length(c.note_id),octet_length(v.vec) FROM vectors v JOIN chunks c ON c.rowid=v.chunk_rowid WHERE v.model=?1 AND v.dim=?2")?;
+        // Group occurrences for source ranking only. Keep the bounded
+        // chunk reader's original scan and accounting unchanged.
+        let sql = "SELECT c.rowid,c.ordinal,octet_length(c.note_id),octet_length(v.vec)
+                   FROM vectors v JOIN chunks c ON c.rowid=v.chunk_rowid
+                   WHERE v.model=?1 AND v.dim=?2";
+        let grouped = format!("{sql} ORDER BY c.note_id,c.ordinal");
+        let mut stmt = self
+            .conn
+            .prepare(if distinct_notes { &grouped } else { sql })?;
+        let mut pending: Option<Candidate> = None;
         let mut vector_of = self
             .conn
             .prepare("SELECT vec FROM vectors WHERE chunk_rowid=?1")?;
@@ -633,6 +663,22 @@ impl SearchIndex {
                 chunk_rowid,
                 score,
             });
+            let candidate = if distinct_notes {
+                if let Some(best) = pending.as_mut() {
+                    if best.0.note_id == candidate.0.note_id {
+                        if candidate < *best {
+                            *best = candidate;
+                        }
+                        continue;
+                    }
+                }
+                let Some(previous) = pending.replace(candidate) else {
+                    continue;
+                };
+                previous
+            } else {
+                candidate
+            };
             if heap.len() < k {
                 heap.push(candidate);
             } else if heap.peek().is_some_and(|worst| candidate < *worst) {
@@ -640,10 +686,37 @@ impl SearchIndex {
                 heap.push(candidate);
             }
         }
+        if let Some(last) = pending {
+            heap.push(last);
+            if heap.len() > k {
+                heap.pop();
+            }
+        }
         let mut hits: Vec<_> = heap.into_iter().map(|c| c.0).collect();
         hits.sort_by(hit_order);
         Ok(hits)
     }
+}
+
+/// Keep folded lexical content and the source range on the same row identity.
+pub(super) fn insert_chunk(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    title: &str,
+    c: &Chunk,
+    text_hash: &str,
+) -> rusqlite::Result<i64> {
+    tx.execute("INSERT INTO chunks(note_id,ordinal,heading,byte_start,byte_end,text,text_hash) VALUES(?1,?2,?3,?4,?5,?6,?7)", params![id,c.ordinal,c.heading,c.byte_start,c.byte_end,c.text,text_hash])?;
+    let rowid = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO chunks_fts(rowid,title,text) VALUES(?1,?2,?3)",
+        params![
+            rowid,
+            search::fold_str(&format!("{} {}", title, c.heading)),
+            search::fold_str(&c.text)
+        ],
+    )?;
+    Ok(rowid)
 }
 
 fn disposable_error(error: &rusqlite::Error) -> bool {
@@ -660,7 +733,7 @@ fn writer(path: &Path) -> rusqlite::Result<Connection> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
     Ok(conn)
 }
-fn hash_parts(parts: &[&str]) -> String {
+pub(super) fn hash_parts(parts: &[&str]) -> String {
     let mut hash = blake3::Hasher::new();
     for part in parts {
         hash.update(&(part.len() as u64).to_le_bytes());

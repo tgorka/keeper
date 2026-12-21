@@ -108,6 +108,34 @@ reason = "write: deletes an entry through the contract's files.delete, the one-o
 sha256 = "f63fef09ab256e2c8d3347f2572ecd8f4afc2121b60e97e0c78c5448ea0e5b52"
 
 [[classified]]
+id = "files.context_check"
+change = "added"
+reviewer = "Independent review by Gemini Neon, follow-up fixes by Codex"
+reason = "read: fresh online admission for a bound execution and exact committed revision, returning only a positive decision without fetching content; proposal none, wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "files.context_evidence"
+change = "added"
+reviewer = "Independent review by Gemini Neon, follow-up fixes by Codex"
+reason = "read: assemble and expand explicitly authorized evidence through local retrieval and verify the entire snapshot before release. No proposal or wire mutation."
+sha256 = "3e275210cd4c7e5ba42d90415c0b9dd53d19e64dd15fc3e61e56b8618d58bb76"
+
+[[classified]]
+id = "files.context_read"
+change = "added"
+reviewer = "Independent review by Gemini Neon, follow-up fixes by Codex"
+reason = "read: one online committed text and citation for a bound execution and device, without flushing writes or accessing cached content; proposal none, wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "files.context_release"
+change = "added"
+reviewer = "Independent review by Gemini Neon, follow-up fixes by Codex"
+reason = "read: final release check against the exact approved compound snapshot. No content in the response. No proposal or wire mutation."
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
 id = "files.drives"
 change = "added"
 reviewer = "123.7 files-read rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
@@ -134,6 +162,13 @@ change = "added"
 reviewer = "123.7 files-read rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
 reason = "read: a folder's entries of a held domain from its replica, or with no drive or entry its read-only roots (118.4); files_writes only narrows what is shown; proposal \"none\", wire_forbid []"
 sha256 = "2bb132ee7ed5bf564de1dfde0e356cd95c1a2ce3c7320cd90043ea5c74dc2641"
+
+[[classified]]
+id = "files.memory_propose"
+change = "added"
+reviewer = "Independent review by Gemini Neon, follow-up fixes by Codex"
+reason = "write: a private cited candidate is itself a proposal. Only the bound producer may submit. A separate local reviewer decides. No decision or direct publication over the wire."
+sha256 = "1e5b561ddc59a03902f4c7ef02bb9a0e9aed0c0fc11da45557d88faf797fbc3e"
 
 [[classified]]
 id = "files.mkdir"
@@ -192,6 +227,20 @@ reason = "read: one page of the domain's unreviewed agent-, tool- and job-origin
 sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
+id = "files.view_present"
+change = "added"
+reviewer = "Paired views, independent Quick review by Gemini 4 Neon"
+reason = "write: one expiry-bound highlight on a selected resource in the explicitly shared destination. The sender only proposes. The recipient decides locally under an explicit grant. No shell control or knowledge mutation."
+sha256 = "1e5b561ddc59a03902f4c7ef02bb9a0e9aed0c0fc11da45557d88faf797fbc3e"
+
+[[classified]]
+id = "files.view_selection"
+change = "added"
+reviewer = "Paired views, independent Quick review by Gemini 4 Neon"
+reason = "read: resolve synchronized references and a fresh revision for a specific shared window. No draft contents, view control or knowledge mutation."
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
 id = "graph.annotate"
 change = "added"
 reviewer = "116.5 client rung, Opus 5.5 integrator; confirmed by the rung's review"
@@ -204,6 +253,27 @@ change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"
 reason = "graph write as the epic's table gives it (123.2); proposal {\"via\": \"graph.propose\"}, wire_forbid ['/approval_id', '/event_time_ms']"
 sha256 = "7b585e8c8590df0dfed0a27178252692ce2c59ed34af72c7bedd73ddab548c49"
+
+[[classified]]
+id = "graph.context_check"
+change = "added"
+reviewer = "Independent review by Neon, corrections verified by implementer"
+reason = "read: confirm current access to one exact execution-bound graph revision online, returning only a positive decision. No proposal or wire rule."
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "graph.context_map"
+change = "added"
+reviewer = "Independent review by Neon, corrections verified by implementer"
+reason = "read: one page of authorized collections or a bounded neighbourhood from an execution-scoped online snapshot, with a fresh revision check before release. No proposal or wire rule."
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "graph.context_query"
+change = "added"
+reviewer = "Independent review by Neon, corrections verified by implementer"
+reason = "read: one page of related nodes in a single direction (out or in) from the execution's authorized graph snapshot, with a fresh revision check before release. No proposal or wire rule."
+sha256 = "223052bfc374b32cde6eeef4426cd5bfa2fb9a3240280fc8f60883886a3a3277"
 
 [[classified]]
 id = "graph.edit"

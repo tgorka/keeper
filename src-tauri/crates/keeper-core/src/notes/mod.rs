@@ -9,18 +9,19 @@
 //! (AD-56). That split is the reason this phase is testable at all: every rule
 //! below is exercised over `&str` inputs, with no vault, no tokio and no Tauri.
 //!
-//! One module holds a file of its own: [`search_index`] owns `<vault>/.keeper/
-//! search.db` (Epic 76, AD-261) — a derived, disposable SQLite index the shell
-//! hands a path to and feeds note text it has already read. It is still a rule
-//! over bytes it is given: it reads no note, and everything in it can be
-//! rebuilt from the files.
+//! [`search_index`] owns the vault's disposable SQLite search index (AD-261).
+//! [`derivation`] uses separate scoped indexes for revisioned inputs. Both
+//! work only from text the caller supplies and never read a source file.
 
 pub mod attach;
 pub mod chunk;
 pub mod counts;
 pub mod csv;
 pub mod default_spaces;
+pub mod derivation;
+pub mod derivation_sync;
 pub mod embed;
+pub mod evidence;
 pub mod export;
 pub mod frontmatter;
 pub mod index;
@@ -37,6 +38,7 @@ pub mod outline;
 pub mod prompt;
 pub mod query;
 pub mod rail;
+pub mod ranking;
 pub mod recording_note;
 pub mod search;
 pub mod search_index;

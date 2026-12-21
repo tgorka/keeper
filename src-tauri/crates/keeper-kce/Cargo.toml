@@ -1,0 +1,32 @@
+[package]
+name = "keeper-kce"
+description = "Device-local Keeper context replica, evidence sessions and native semantic search"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+unicase.workspace = true
+unicode-normalization.workspace = true
+anyhow = "1"
+base64.workspace = true
+hex.workspace = true
+httparse = "1"
+lru = "0.16"
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std","load-dynamic","api-23"] }
+rand = "0.9"
+regex = "1"
+rusqlite.workspace = true
+rustix = {workspace = true, features = ["net", "process", "fs"]}
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokenizers = { version = "=0.22.1", default-features = false, features = ["fancy-regex"] }
+
+[dev-dependencies]
+tempfile.workspace = true
