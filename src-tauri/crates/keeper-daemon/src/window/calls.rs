@@ -116,6 +116,7 @@ pub const COMMANDS: &[&str] = &[
     "files_upload_plan",
     "files_upload_cancel",
     "files_write_back_card",
+    "files_held",
 ];
 
 /// A command's answer: its output, or its refusal (in words).
@@ -847,7 +848,7 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                 drive,
                 roles,
             } = read_args(args)?;
-            with_files(host, domain, move |files| {
+            let done = with_files(host, domain, move |files| {
                 let mut set = DriveRoles::default();
                 for (role, folder) in &roles {
                     set.set(role, folder).map_err(|refused| {
@@ -856,7 +857,9 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                 }
                 files.set_roles_pinned(&drive, &set, this_device_use())
             })
-            .await
+            .await;
+            host.held_moved();
+            done
         }
         "files_set_folder" => {
             let Folder {
@@ -864,7 +867,10 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                 drive,
                 folder,
             } = read_args(args)?;
-            with_files(host, domain, move |files| files.set_folder(&drive, &folder)).await
+            let done =
+                with_files(host, domain, move |files| files.set_folder(&drive, &folder)).await;
+            host.held_moved();
+            done
         }
         "files_pin" => {
             let DrivePath {
@@ -1060,6 +1066,10 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
         "files_write_back_card" => {
             let Drive { domain, drive } = read_args(args)?;
             output(host.drives.card(&domain, &drive))
+        }
+        "files_held" => {
+            read_args::<NoArgs>(args)?;
+            blocking_with(host, |hq| Ok(super::drives::held_drives(&hq))).await
         }
         _ => return Err(unknown()),
     })

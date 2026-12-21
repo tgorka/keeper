@@ -21,6 +21,7 @@
 //! no command here writes `keeper.db`.
 
 pub mod calls;
+pub mod drives;
 pub mod streams;
 
 use std::path::PathBuf;
@@ -57,6 +58,9 @@ pub struct WindowHost {
     /// The uploads running, and those asked to stop, by the run id the
     /// window gave them.
     pub(crate) uploads: Uploads,
+    /// Bumped when a held drive's folder or roles change through the
+    /// window: the `files_held` stream reads the list again.
+    pub(crate) held_moved: tokio::sync::watch::Sender<u64>,
 }
 
 /// The window's uploads in keeperd (the security review): each runs on a
@@ -198,7 +202,14 @@ impl WindowHost {
             drives,
             file_set,
             uploads: Uploads::default(),
+            held_moved: tokio::sync::watch::channel(0).0,
         }
+    }
+
+    /// A held drive's folder or roles changed: the `files_held` stream
+    /// reads the list again.
+    pub(crate) fn held_moved(&self) {
+        self.held_moved.send_modify(|at| *at = at.wrapping_add(1));
     }
 
     /// keeperd's agents server, or why there is none.

@@ -99,6 +99,25 @@ pub(crate) async fn keeperd_holding_seeded(
 ) -> (tempfile::TempDir, Headless, String) {
     let dir = private_dir();
     let hq = holding_tgdrive_seeded(dir.path(), seed).await;
+    keeperd_over(dir, hq, extra).await
+}
+
+/// [`keeperd_holding_seeded`] over `routes` (a discovery that links
+/// `tgdrive`, so `keeper-files` opens it).
+pub(crate) async fn keeperd_holding_routed(
+    seed: impl FnOnce(&Path),
+    routes: Arc<dyn keeper_core::hq::routes::Routes>,
+) -> (tempfile::TempDir, Headless, String) {
+    let dir = private_dir();
+    let hq = crate::tests::desktop_tests::holding_tgdrive_routed(dir.path(), seed, routes).await;
+    keeperd_over(dir, hq, &[]).await
+}
+
+async fn keeperd_over(
+    dir: tempfile::TempDir,
+    hq: Arc<keeper_core::hq::Hq>,
+    extra: &[(&str, &str)],
+) -> (tempfile::TempDir, Headless, String) {
     let server = server(dir.path());
     keep_tgdrive(dir.path(), &server);
     let lock = Arc::new(DataLock::acquire(dir.path(), "keeperd test").expect("the lock"));

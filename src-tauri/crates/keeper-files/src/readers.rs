@@ -224,6 +224,66 @@ impl Files {
         }
     }
 
+    /// The drives of this domain that have a folder on this device, each
+    /// with its roles and reference.
+    pub fn held_drives(&self) -> Result<Vec<HeldDriveRow>, FilesError> {
+        let mut out = Vec::new();
+        for row in self.local_store().drives()? {
+            let Some(folder) = row.folder else {
+                continue;
+            };
+            let folder = folder.canonicalize().unwrap_or(folder);
+            out.push(HeldDriveRow {
+                roles: self.roles(&row.drive)?,
+                reference: self.reference(&row.drive),
+                drive: row.drive,
+                folder,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The mark of `subpath` of `drive` ([`EntryStatus`]), asked of the
+    /// manifest and the outbox.
+    #[must_use]
+    pub fn entry_status(&self, drive: &str, subpath: &str, is_dir: bool) -> EntryStatus {
+        if is_dir {
+            return EntryStatus::Synced;
+        }
+        match self.path_durability(drive, subpath) {
+            Ok(Some(PathDurability::Pushed)) => EntryStatus::Synced,
+            Ok(Some(PathDurability::Committed | PathDurability::Local)) => EntryStatus::Waiting,
+            Ok(None) => match self.in_drive(drive, subpath) {
+                Ok(true) => EntryStatus::Virtual,
+                Ok(false) => EntryStatus::Waiting,
+                Err(_) => EntryStatus::Unknown,
+            },
+            Err(_) => EntryStatus::Unknown,
+        }
+    }
+
+    /// What a job on `path` of `drive` reads, fetched first when it is not
+    /// here: the file, or every file under the folder (a recording session's
+    /// segments, its manifest and transcripts), at most [`JOB_WALK_MAX`].
+    /// `Ok(false)` when the manifest holds nothing at `path`.
+    pub fn fetch_job_target(&self, drive: &str, path: &str) -> Result<bool, FilesError> {
+        let entry = match self.resolve_path(drive, path) {
+            Ok(entry) => entry,
+            Err(FilesError::NotFound(_) | FilesError::NotAFolder(_)) => return Ok(false),
+            Err(other) => return Err(other),
+        };
+        let paths = if entry.kind == Kind::Dir {
+            self.find_names(drive, path, JOB_WALK_MAX, JOB_WALK_MAX, &|_| true, &|_| {
+                true
+            })?
+            .paths
+        } else {
+            vec![path.to_owned()]
+        };
+        self.fetch_for_job(drive, &paths)?;
+        Ok(true)
+    }
+
     /// The files a job (a transcription, a play, an open, an export) reads,
     /// in the drive's folder: each fetched first if it is not here (D-2's
     /// explicit verb). Answers each file's path on disk, in order.
@@ -497,7 +557,10 @@ pub struct Restored {
 }
 
 /// A recording segment's durability as the Recording pane reads it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum PathDurability {
     /// On this device only.
     Local,
@@ -506,6 +569,42 @@ pub enum PathDurability {
     /// Delivered with its content.
     Pushed,
 }
+
+/// A drive of this domain with a folder on this device, as keeper's path
+/// readers find it (the window's `files_drives::held`, keeperd's
+/// `files_held`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldDriveRow {
+    /// The drive's name.
+    pub drive: String,
+    /// Its folder here, canonical when it can be.
+    pub folder: PathBuf,
+    /// Its roles (`notes`, `sessions`, …), possibly none.
+    pub roles: DriveRoles,
+    /// The reference a setting carries for it.
+    pub reference: FilesRef,
+}
+
+/// A Files pane or sessions tree entry's mark on a drive: a folder is
+/// synced; a file delivered with its content is synced; one whose change
+/// waits in the outbox, or that is only here, is waiting; a path the drive
+/// holds but this device does not is virtual; one the drive cannot answer is
+/// unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryStatus {
+    /// A folder, or a file delivered with its content.
+    Synced,
+    /// A file whose change waits in the outbox or exists only on this device.
+    Waiting,
+    /// A path the drive holds that this device has not fetched.
+    Virtual,
+    /// A path whose status the drive could not answer.
+    Unknown,
+}
+
+/// The bound on the files a job folder (a recording session) fetches.
+pub const JOB_WALK_MAX: usize = 10_000;
 
 /// What [`Files::find_names`] found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

@@ -721,3 +721,248 @@ async fn a_pasted_attachment_is_staged_only_from_the_windows_folder() {
     drop(channel);
     drop(headless.stop().await);
 }
+
+// ── story 0.14.1 S1: the window reads keeperd's drives ──────────────────
+
+/// `tgdrive`'s replica as if its files had synced: one drive `tg` whose
+/// root holds `notes/a.md` (in the manifest, not on this device).
+pub(crate) fn with_a_drive(path: &Path) {
+    with_an_agent(path);
+    let conn = rusqlite::Connection::open(path).expect("the replica");
+    conn.execute(
+        "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, author_actor, \
+         author_client, _syncular_version) VALUES ('tgdrive', 'tgdrive', '1', 'e1', 'd1', \
+         '[{\"name\":\"tg\",\"root_id\":\"root1\"}]', 'ana', 'dev1', 1)",
+        [],
+    )
+    .expect("the head");
+    // (id, parent, name, kind, content id, size)
+    let entries = [
+        ("root1", "root1", "tg", "dir", None::<&str>, None::<i64>),
+        ("dir1", "root1", "notes", "dir", None, None),
+        ("file1", "dir1", "a.md", "file", Some("c1"), Some(3)),
+    ];
+    for (id, parent, name, kind, content, size) in entries {
+        conn.execute(
+            "INSERT INTO files_entries (id, domain, drive_key, parent_id, name, name_fold, kind, \
+             content_id, size, media_type, mtime_ms, mode, revision, lifecycle, \
+             created_event_id, updated_event_id, updated_seq, author_actor, author_client, \
+             _syncular_version) \
+             VALUES (?1, 'tgdrive', 'tgdrive/tg', ?2, ?3, ?3, ?4, ?5, ?6, NULL, 1, 'normal', \
+             'r1', 'live', 'e1', 'e1', '1', 'ana', 'dev1', 1)",
+            rusqlite::params![id, parent, name, kind, content, size],
+        )
+        .expect("an entry");
+    }
+}
+
+/// An agents server whose discovery opens `tgdrive` (so keeperd links it
+/// and `keeper-files` opens it); every other route is unreachable.
+struct Discovers;
+
+mod discovers {
+    use keeper_core::hq::pairing::PairingCode;
+    use keeper_core::hq::push::{PushTarget, PushedItem};
+    use keeper_core::hq::routes::{
+        Answer, Attested, AuthConfig, Discovery, Enrolled, Enrolment, Issued, Redeemed, RouteError,
+        Routes,
+    };
+    use keeper_ports::server::ServerUrl;
+
+    fn unreachable<'a, T: Send + 'a>() -> Answer<'a, T> {
+        Box::pin(async { Err(RouteError::Unreachable("a test".to_owned())) })
+    }
+
+    impl Routes for super::Discovers {
+        fn discover<'a>(&'a self, _: &'a ServerUrl, _: &'a str) -> Answer<'a, Discovery> {
+            let entry = serde_json::from_value(serde_json::json!({
+                "name": "tgdrive", "mount": "/tgdrive", "kind": "personal",
+                "display_name": "tgdrive", "files_writes": "open"
+            }))
+            .expect("an entry");
+            Box::pin(async move {
+                Ok(Discovery {
+                    actor_id: "ana".to_owned(),
+                    client_id: "dev1".to_owned(),
+                    databases: vec!["tgdrive".to_owned()],
+                    entries: vec![entry],
+                })
+            })
+        }
+        fn redeem<'a>(
+            &'a self,
+            _: &'a ServerUrl,
+            _: &'a PairingCode,
+            _: &'a str,
+            _: &'a str,
+        ) -> Answer<'a, Redeemed> {
+            unreachable()
+        }
+        fn start<'a>(&'a self, _: &'a ServerUrl, _: &'a str) -> Answer<'a, Issued> {
+            unreachable()
+        }
+        fn revoke<'a>(&'a self, _: &'a ServerUrl, _: &'a str, _: &'a str) -> Answer<'a, ()> {
+            unreachable()
+        }
+        fn set_push_target<'a>(
+            &'a self,
+            _: &'a ServerUrl,
+            _: &'a str,
+            _: Option<&'a PushTarget>,
+        ) -> Answer<'a, ()> {
+            unreachable()
+        }
+        fn push_item<'a>(
+            &'a self,
+            _: &'a ServerUrl,
+            _: &'a str,
+            _: &'a PushedItem,
+        ) -> Answer<'a, Vec<u8>> {
+            unreachable()
+        }
+        fn auth_config<'a>(&'a self, _: &'a ServerUrl) -> Answer<'a, AuthConfig> {
+            unreachable()
+        }
+        fn enroll<'a>(
+            &'a self,
+            _: &'a ServerUrl,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+            _: Option<&'a str>,
+        ) -> Answer<'a, Enrolled> {
+            unreachable()
+        }
+        fn attest<'a>(&'a self, _: &'a ServerUrl, _: &'a str, _: &'a str) -> Answer<'a, Attested> {
+            unreachable()
+        }
+        fn enrolments<'a>(&'a self, _: &'a ServerUrl, _: &'a str) -> Answer<'a, Vec<Enrolment>> {
+            unreachable()
+        }
+    }
+}
+
+/// keeperd holding `tgdrive` with its drive `tg`, the window attached, and
+/// `tg`'s folder set (through the window's relayed `files_set_folder`) at
+/// `<dir>/tg`.
+pub(crate) async fn attached_with_a_drive() -> (
+    tempfile::TempDir,
+    Headless,
+    ShellChannel,
+    std::path::PathBuf,
+) {
+    let (dir, headless, _server) =
+        crate::tests_replicas::keeperd_holding_routed(with_a_drive, Arc::new(Discovers)).await;
+    let channel = attach(&headless, report()).await;
+    assert!(
+        eventually(Duration::from_secs(10), || keeperds_hq(&headless)
+            .domain_link("tgdrive")
+            .is_some())
+        .await,
+        "keeperd links tgdrive"
+    );
+    let folder = dir.path().join("tg");
+    call(
+        &channel,
+        "files_set_folder",
+        json!({"domain": "tgdrive", "drive": "tg", "folder": folder}),
+    )
+    .await
+    .expect("the folder is set");
+    (dir, headless, channel, folder)
+}
+
+/// keeperd's `Hq`, as its window host holds it.
+fn keeperds_hq(headless: &Headless) -> Arc<keeper_core::hq::Hq> {
+    headless
+        .window_host()
+        .hq()
+        .expect("keeperd's agents server")
+}
+
+/// E05-REQ-06 (0.14.1 S1): `files_held` answers the drive keeperd holds
+/// with its folder — domain, drive, id, folder, roles, reference — exactly
+/// as `keeper-files` lists it from keeperd's replica (what the embedded
+/// window's `held()` answers); no wire door reaches it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_held_answers_keeperds_drives() {
+    let (dir, headless, channel, folder) = attached_with_a_drive().await;
+    let held = call(&channel, "files_held", json!({}))
+        .await
+        .expect("the held drives");
+    let held: Vec<keeper_daemon_api::window::HeldDriveVm> =
+        serde_json::from_value(held).expect("held drives");
+    assert_eq!(held.len(), 1, "{held:?}");
+    let tg = &held[0];
+    assert_eq!((tg.domain.as_str(), tg.drive.as_str()), ("tgdrive", "tg"));
+    assert_eq!(tg.folder, folder.canonicalize().expect("canonical"));
+    assert!(
+        tg.id.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX),
+        "{}",
+        tg.id
+    );
+    let embedded = crate::ports::open_files_with(&keeperds_hq(&headless), "tgdrive", false, false)
+        .expect("tgdrive opens")
+        .held_drives()
+        .expect("listed");
+    assert_eq!(embedded.len(), 1);
+    assert_eq!(embedded[0].reference.to_string(), tg.reference);
+    assert_eq!(embedded[0].reference.drive_id(), tg.id);
+    assert_eq!(embedded[0].folder, tg.folder);
+    assert_eq!(embedded[0].roles.0, tg.roles);
+
+    let wire = Client::connect(dir.path(), "keeperd-window-test")
+        .await
+        .expect("wire.sock");
+    for each in [Door::Cli, Door::Mcp] {
+        let refused = wire
+            .call(
+                "window.call",
+                json!({"command": "files_held", "args": {}}),
+                door(each),
+            )
+            .await
+            .expect_err("no door reaches it");
+        assert_eq!(refused.code, Code::NotFound, "{each:?}");
+    }
+    drop(channel);
+    drop(headless.stop().await);
+}
+
+/// E05-REQ-06 (0.14.1 S1): the `files_held` stream hands the window the
+/// list, then the list again when a drive's roles change through the
+/// window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_files_held_stream_follows_a_roles_change() {
+    let (_dir, headless, channel, _folder) = attached_with_a_drive().await;
+    let subscription = subscribe(&channel, "files_held", json!({})).await;
+    let first = next(&channel, &subscription, 0)
+        .await
+        .expect("the first list");
+    let items = first["items"].as_array().expect("items");
+    let seq = items.last().expect("an item")["seq"].as_u64().expect("seq");
+    assert_eq!(items.last().expect("an item")["output"][0]["drive"], "tg");
+    assert_eq!(
+        items.last().expect("an item")["output"][0]["roles"],
+        json!({})
+    );
+
+    call(
+        &channel,
+        "files_set_roles",
+        json!({"domain": "tgdrive", "drive": "tg", "roles": {"notes": "notes"}}),
+    )
+    .await
+    .expect("the roles are set");
+    let after = next(&channel, &subscription, seq)
+        .await
+        .expect("the next list");
+    let output = &after["items"]
+        .as_array()
+        .expect("items")
+        .last()
+        .expect("an item")["output"];
+    assert_eq!(output[0]["roles"], json!({"notes": "notes"}), "{after}");
+    drop(channel);
+    drop(headless.stop().await);
+}

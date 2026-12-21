@@ -813,6 +813,21 @@ pub(crate) mod desktop_tests {
         data_dir: &Path,
         seed: impl FnOnce(&Path),
     ) -> Arc<Hq> {
+        holding_tgdrive_routed(
+            data_dir,
+            seed,
+            Arc::new(keeper_core::hq::routes::HttpRoutes::new()),
+        )
+        .await
+    }
+
+    /// [`holding_tgdrive_seeded`] over `routes` (a discovery that links
+    /// `tgdrive`, so `keeper-files` opens it).
+    pub(crate) async fn holding_tgdrive_routed(
+        data_dir: &Path,
+        seed: impl FnOnce(&Path),
+        routes: Arc<dyn keeper_core::hq::routes::Routes>,
+    ) -> Arc<Hq> {
         use keeper_ports::Replica as _;
         let server = keeper_ports::server::ServerUrl::parse("http://127.0.0.1:9")
             .expect("url")
@@ -844,7 +859,7 @@ pub(crate) mod desktop_tests {
         let hq = Hq::new(
             Arc::new(device),
             Arc::new(keeper_replica::SyncularOpener),
-            Arc::new(keeper_core::hq::routes::HttpRoutes::new()),
+            routes,
             Arc::new(keeper_core::hq::signin::NoAccount),
             "keeper on test".to_owned(),
             || keeper_core::hq::DeviceHosts::same("test"),

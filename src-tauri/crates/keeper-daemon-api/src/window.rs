@@ -137,6 +137,48 @@ pub struct WindowUnsubscribe {
 #[serde(deny_unknown_fields)]
 pub struct WindowDone {}
 
+/// One drive keeperd holds with a folder on this device, as `window.call
+/// files_held` and the `files_held` stream answer it (story 0.14.1 S1): the
+/// window's `files_drives::held` reads this list in daemon mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeldDriveVm {
+    /// The domain holding the drive.
+    pub domain: String,
+    /// The drive's name.
+    pub drive: String,
+    /// The id keeper keys it by beside sync profile ids: `files-<hex>`.
+    pub id: String,
+    /// Its folder on this device, canonical when it can be.
+    pub folder: std::path::PathBuf,
+    /// Its roles: role → drive-relative folder (`""` the drive's root).
+    pub roles: std::collections::BTreeMap<String, String>,
+    /// The reference a setting carries for it (`keeper-files`' `FilesRef`).
+    pub reference: String,
+    /// Its domain's `files_writes` as discovery last said it (`open`,
+    /// `shadow`), `None` when discovery said nothing.
+    #[serde(default)]
+    pub writes: Option<String>,
+}
+
+/// A file keeperd vouches for, for the window to read (a read-only root's
+/// cached body, an attachment's staged bytes): its path and media type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VouchedFileVm {
+    pub file: std::path::PathBuf,
+    #[serde(default)]
+    pub media_type: Option<String>,
+}
+
+/// The chat's file query over one drive, as keeperd's replica answers it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InlineNamesVm {
+    pub paths: Vec<String>,
+    pub capped: bool,
+}
+
 fn call_input() -> Schema {
     schemars::schema_for!(WindowCall)
 }
