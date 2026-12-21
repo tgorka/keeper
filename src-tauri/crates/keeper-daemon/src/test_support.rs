@@ -65,7 +65,7 @@ pub async fn holding_tgdrive_routed(
     routes: Arc<dyn keeper_core::hq::routes::Routes>,
 ) -> Arc<Hq> {
     use keeper_ports::Replica as _;
-    let server = keeper_ports::server::ServerUrl::parse("http://127.0.0.1:9")
+    let server = keeper_ports::server::ServerUrl::parse(TEST_SERVER)
         .expect("url")
         .expect("an address");
     keeper_core::registry::set_agents_server_url(data_dir, Some(&server)).expect("server");
@@ -107,6 +107,9 @@ pub async fn holding_tgdrive_routed(
     }
     hq
 }
+
+/// The agents server the test `Hq` is paired with: nothing answers there.
+pub const TEST_SERVER: &str = "http://127.0.0.1:9";
 
 /// keeperd in daemon mode over `hq` in `dir`, the wire on and `tgdrive`
 /// listed (and `extra` stored), once its inner core bound the `Hq`'s

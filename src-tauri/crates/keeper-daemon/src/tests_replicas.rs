@@ -98,8 +98,15 @@ pub(crate) async fn keeperd_holding_seeded(
     seed: impl FnOnce(&Path),
 ) -> (tempfile::TempDir, Headless, String) {
     let dir = private_dir();
-    let hq = holding_tgdrive_seeded(dir.path(), seed).await;
-    keep_tgdrive(dir.path(), &server(dir.path()));
+    // The kept domains are written before the `Hq` starts: once it runs,
+    // its own discovery writes the same file (through the same staged
+    // name), and two writers race (S3's report).
+    let data = dir.path().to_path_buf();
+    let hq = holding_tgdrive_seeded(dir.path(), move |replica| {
+        keep_tgdrive(&data, crate::test_support::TEST_SERVER);
+        seed(replica);
+    })
+    .await;
     keeperd_over(dir, hq, extra).await
 }
 
@@ -533,6 +540,9 @@ async fn an_absent_credential_warns_once_and_starts_unpaired() {
     hq.start(|| {});
     assert!(eventually(Duration::from_secs(10), || started(&hq)).await);
     assert!(hq.is_ready());
+    // The warning's line is written by the logger, not before `started`:
+    // wait for it, then hold that there is exactly one.
+    assert!(eventually(Duration::from_secs(10), || warnings() >= 1).await);
     assert_eq!(warnings(), 1);
     assert_eq!(secrets.reads(), 2, "the check, then the Hq's own read");
     hq.shutdown().await;
