@@ -18,22 +18,8 @@ fn setting(key: &str) -> String {
     std::env::var(format!("KEEPER_VECTOR_{key}")).unwrap_or_else(|_| panic!("missing {key}"))
 }
 
-// A symmetric, profile-specific feature hash for this fixture alone.
 fn encode(profile: &str, input: &str) -> Vec<f32> {
-    assert!(matches!(profile, V1 | V2));
-    let mut features = vec![0.0_f32; 16];
-    for word in input.split_whitespace() {
-        let hash = Sha256::new()
-            .chain_update(profile)
-            .chain_update([0])
-            .chain_update(word)
-            .finalize();
-        features[usize::from(hash[0] % 16)] += 1.0;
-    }
-    let norm = features.iter().map(|v| v * v).sum::<f32>().sqrt();
-    assert!(norm > 0.0);
-    features.iter_mut().for_each(|v| *v /= norm);
-    features
+    keeper_core::notes::evidence::encode(profile, input).expect("nonempty test input")
 }
 
 #[test]

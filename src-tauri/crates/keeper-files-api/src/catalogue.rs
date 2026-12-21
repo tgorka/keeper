@@ -55,6 +55,22 @@ pub struct DomainTarget {
     pub domain: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceInput {
+    pub target: DomainTarget,
+    pub execution_id: String,
+    pub request: crate::evidence::Request,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseInput {
+    pub target: DomainTarget,
+    pub execution_id: String,
+    pub revision: String,
+}
+
 /// One online read, with execution identity supplied by the launcher.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -894,7 +910,41 @@ const fn op(
     }
 }
 
-/// The files module's operations.
+/// Only hosts with a local evidence assembler can serve these reads.
+pub static EVIDENCE_OPERATIONS: &[OperationSpec] = &[
+    op(
+        "files.context_evidence",
+        (Kind::Query, Effect::Read),
+        "assemble scoped evidence under a verified budget",
+        (schema::<EvidenceInput>, schema::<crate::evidence::Packet>),
+        CliHint {
+            words: &["files", "context-evidence"],
+            positional: &[],
+        },
+        &[],
+    ),
+    op(
+        "files.context_release",
+        (Kind::Query, Effect::Read),
+        "confirm current access to an exact evidence snapshot",
+        (schema::<ReleaseInput>, schema::<ContextCheckAnswer>),
+        CliHint {
+            words: &["files", "context-release"],
+            positional: &[],
+        },
+        &[],
+    ),
+];
+
+/// The daemon's inner dispatcher and its outer listener must agree on these reads.
+#[must_use]
+pub fn with_evidence() -> &'static [OperationSpec] {
+    static ALL: std::sync::LazyLock<Vec<OperationSpec>> =
+        std::sync::LazyLock::new(|| [OPERATIONS, EVIDENCE_OPERATIONS].concat());
+    &ALL
+}
+
+/// The files module's operations shared by all hosts.
 pub static OPERATIONS: &[OperationSpec] = &[
     op(
         "files.context_check",

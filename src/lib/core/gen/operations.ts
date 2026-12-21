@@ -6,7 +6,7 @@ import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "e93f06763d64b7b33d369fe21124b6efdf5975862a3e677ed87869890b987532";
+export const CATALOGUE_DIGEST = "30fa1e105e049965662320e119e190fedf67cbba90338ca697f50aa8cceaa142";
 
 export type { A2uiBatchVm };
 export type { LinkResolveInput };
@@ -285,6 +285,14 @@ export type ChangedAnswer = {
   archived: boolean;
   session: string;
   title: string;
+};
+
+export type Citation = {
+  byte_end: number;
+  byte_start: number;
+  content_id: string;
+  entry_id: string;
+  revision: string;
 };
 
 /**
@@ -736,6 +744,20 @@ export type EventsAnswer = {
   round?: unknown;
   round_error?: unknown;
   scanned_through: string;
+};
+
+export type EvidenceInput = {
+  execution_id: string;
+  request: Request;
+  target: FilesDomainTarget;
+};
+
+export type Exact = {
+  edge_count: number;
+  edge_ids: Array<string>;
+  neighbour_count: number;
+  neighbour_ids: Array<string>;
+  predicate: Relation;
 };
 
 /**
@@ -1854,6 +1876,14 @@ export type InstanceAnswer = {
   rank?: number | null;
 };
 
+export type Item = {
+  citation: Citation;
+  excerpt?: string | null;
+  handle: string;
+  reasons: Array<string>;
+  title: string;
+};
+
 /**
  * One job.
  */
@@ -2496,6 +2526,8 @@ export type NotesRenameNoteRef = {
  */
 export type NothingInput = Record<string, never>;
 
+export type Omission = "query_encoder" | "missing_vectors" | "quarantined_vectors" | "result_limit" | "excerpt_budget" | "source_budget" | "graph_id_budget";
+
 export type OperationAvailabilityVm = {
   available: boolean;
   id: string;
@@ -2529,6 +2561,18 @@ export type Outline = {
    */
   limit?: number;
   target: GraphAcknowledgeTarget;
+};
+
+export type Packet = {
+  budget: number;
+  complete: boolean;
+  domain: string;
+  exact?: Exact | null;
+  graph_revision: string;
+  items: Array<Item>;
+  omissions: Array<Omission>;
+  profile: string;
+  revision: string;
 };
 
 /**
@@ -2847,6 +2891,38 @@ export type QueryInput = {
    * The vault's id.
    */
   vault: string;
+};
+
+export type Relation = {
+  direction: string;
+  relation: string;
+  root: string;
+};
+
+export type ReleaseInput = {
+  execution_id: string;
+  revision: string;
+  target: FilesDomainTarget;
+};
+
+export type Request = {
+  action: "search";
+  budget: number;
+  limit: number;
+  query: string;
+} | {
+  action: "assemble";
+  budget: number;
+  limit: number;
+  query: string;
+} | {
+  action: "related";
+  budget: number;
+  predicate: Relation;
+} | {
+  action: "expand";
+  budget: number;
+  handle: string;
 };
 
 /**
@@ -3865,11 +3941,23 @@ export interface CoreOperations {
     input: FilesContextCheckInput;
     output: ContextCheckAnswer;
   };
+  "files.context_evidence": {
+    kind: "query";
+    effect: "read";
+    input: EvidenceInput;
+    output: Packet;
+  };
   "files.context_read": {
     kind: "query";
     effect: "read";
     input: ContextReadInput;
     output: ContextReadAnswer;
+  };
+  "files.context_release": {
+    kind: "query";
+    effect: "read";
+    input: ReleaseInput;
+    output: ContextCheckAnswer;
   };
   "files.decide": {
     kind: "command";

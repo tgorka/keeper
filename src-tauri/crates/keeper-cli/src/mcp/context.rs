@@ -1,4 +1,5 @@
 //! A launcher-bound stdio server. No discovery or arbitrary operation dispatch.
+mod evidence;
 mod graph;
 
 use std::fs::File;
@@ -28,15 +29,23 @@ struct Binding {
     server: String,
     domain: String,
     execution_id: String,
-    // Missing selects the original file reader. Only the literal "graph"
-    // selects a different surface, including when rechecking the binding.
-    #[serde(default, rename = "surface", deserialize_with = "graph_surface")]
-    graph: bool,
+    #[serde(default, deserialize_with = "surface")]
+    surface: Surface,
 }
 
-fn graph_surface<'de, D: serde::Deserializer<'de>>(de: D) -> Result<bool, D::Error> {
+#[derive(Default, PartialEq)]
+enum Surface {
+    // Only a missing surface selects the original reader.
+    #[default]
+    File,
+    Graph,
+    Evidence,
+}
+
+fn surface<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Surface, D::Error> {
     match String::deserialize(de)?.as_str() {
-        "graph" => Ok(true),
+        "graph" => Ok(Surface::Graph),
+        "evidence" => Ok(Surface::Evidence),
         _ => Err(serde::de::Error::custom("unknown context surface")),
     }
 }
@@ -115,8 +124,10 @@ impl ContextDoor {
 
     async fn read(&self, request: CallToolRequestParams) -> Option<CallToolResult> {
         self.current()?;
-        if self.binding.graph {
-            return self.graph(request).await;
+        match self.binding.surface {
+            Surface::Graph => return self.graph(request).await,
+            Surface::Evidence => return self.evidence(request).await,
+            Surface::File => {}
         }
         let args = request.arguments?;
         if request.name != "context_read" || args.len() != 1 {
@@ -172,10 +183,10 @@ impl ServerHandler for ContextDoor {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        let tools = if self.binding.graph {
-            graph::tools()
-        } else {
-            vec![Tool::new(
+        let tools = match self.binding.surface {
+            Surface::Graph => graph::tools(),
+            Surface::Evidence => evidence::tools(),
+            Surface::File => vec![Tool::new(
                 "context_read",
                 "Read one permitted text with its citation.",
                 object(json!({
@@ -183,7 +194,7 @@ impl ServerHandler for ContextDoor {
                     "required":["entry_id"],"additionalProperties":false
                 })),
             )
-            .with_annotations(ToolAnnotations::new().read_only(true))]
+            .with_annotations(ToolAnnotations::new().read_only(true))],
         };
         Ok(ListToolsResult::with_all_items(tools)
             .with_cache_scope(CacheScope::Private)

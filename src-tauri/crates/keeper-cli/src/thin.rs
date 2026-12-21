@@ -333,9 +333,19 @@ mod tests {
         for (id, answer) in [
             ("files.context_read", json!({"excerpt":"line\nbreak"})),
             ("files.context_check", json!({"allowed":true})),
+            ("files.context_release", json!({"allowed":true})),
+            (
+                "files.context_evidence",
+                json!({"complete":false,"items":[{"title":"secret\n"}]}),
+            ),
+            (
+                "files.context_evidence",
+                json!({"complete":true,"items":[],"exact":{"edge_count":2,"neighbour_count":1}}),
+            ),
         ] {
             let spec = crate::compose::linked()
                 .into_iter()
+                .chain(keeper_files_api::catalogue::EVIDENCE_OPERATIONS)
                 .find(|op| op.id == id)
                 .expect("context verb");
             let line = human(&Verb::linked(spec), &answer);

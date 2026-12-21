@@ -85,7 +85,7 @@ pub use crate::start::ShellStarter;
 #[must_use]
 pub fn catalogue(module: &str) -> Option<&'static [OperationSpec]> {
     Some(match module {
-        "files" => keeper_files_api::catalogue::OPERATIONS,
+        "files" => keeper_files_api::catalogue::with_evidence(),
         "graph" => keeper_graph_api::OPERATIONS,
         "accounts" => keeper_accounts_api::catalogue::OPERATIONS,
         "jobs" => keeper_jobs_api::catalogue::OPERATIONS,

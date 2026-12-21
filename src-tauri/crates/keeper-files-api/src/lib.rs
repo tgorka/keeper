@@ -32,6 +32,7 @@ pub mod caller;
 #[cfg(feature = "catalogue")]
 pub mod catalogue;
 pub mod drive_file;
+pub mod evidence;
 pub mod facts;
 pub mod history;
 pub mod ids;

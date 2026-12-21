@@ -234,7 +234,12 @@ fn context_verbs_refuse_to_open_an_outbox_with_unsent_writes() {
     let state = TempDir::new().expect("state");
     seed_replica_with_outbox(state.path(), DOMAIN, "a.c");
     let args = test_args(state.path(), SERVER_URL, DOMAIN, PathBuf::new());
-    for id in ["files.context_read", "files.context_check"] {
+    for id in [
+        "files.context_read",
+        "files.context_check",
+        "files.context_evidence",
+        "files.context_release",
+    ] {
         let refusal = open_generated(&args, "fixture", id)
             .err()
             .expect("pull-only refusal");

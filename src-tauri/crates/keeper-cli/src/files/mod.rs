@@ -953,6 +953,22 @@ pub(crate) fn sentence(answer: &Value) -> String {
     if answer["allowed"] == true {
         return "Context access allowed.".to_owned();
     }
+    if let (Some(complete), Some(items)) =
+        (answer["complete"].as_bool(), answer["items"].as_array())
+    {
+        let coverage = if complete { "complete" } else { "incomplete" };
+        let exact = &answer["exact"];
+        if let (Some(edges), Some(neighbours)) = (
+            exact["edge_count"].as_u64(),
+            exact["neighbour_count"].as_u64(),
+        ) {
+            return format!("Evidence ({coverage}), {edges} edges and {neighbours} neighbours.");
+        }
+        return format!(
+            "Evidence ({coverage}), {} sources. Use --json for citations.",
+            items.len()
+        );
+    }
     if let Some(drives) = answer["drives"].as_array() {
         return drives
             .iter()
@@ -1135,7 +1151,13 @@ pub(crate) async fn run_verb(
 }
 
 pub(crate) fn is_context_query(id: &str) -> bool {
-    matches!(id, "files.context_read" | "files.context_check")
+    matches!(
+        id,
+        "files.context_read"
+            | "files.context_check"
+            | "files.context_evidence"
+            | "files.context_release"
+    )
 }
 
 fn open_generated(args: &Args, token: &str, id: &str) -> Result<Source, Value> {

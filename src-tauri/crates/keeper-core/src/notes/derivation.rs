@@ -32,7 +32,7 @@ pub enum Error {
 }
 
 pub struct Index {
-    db: SearchIndex,
+    pub(super) db: SearchIndex,
     scope: String,
     accepted: bool,
 }
@@ -60,7 +60,7 @@ fn check_profile(profile: &str) -> Result<(), Error> {
     }
 }
 
-fn valid(vector: &[f32]) -> bool {
+pub(super) fn valid(vector: &[f32]) -> bool {
     if vector.len() != DIM {
         return false;
     }
@@ -86,23 +86,23 @@ fn select(tx: &Transaction<'_>, profile: &str) -> Result<(), Error> {
 // The ordinary Notes scorer consumes one vector per row. Project just the
 // selected profile onto every matching occurrence, including repeated chunks.
 fn refresh(tx: &Transaction<'_>, entry: Option<&str>) -> Result<(), Error> {
+    // A nullable OR filter lets SQLite scan all artifacts for every single
+    // note edit. Keep the equality visible to the (note_id, ordinal) index.
+    const PROJECT: &str = "INSERT INTO vectors(chunk_rowid,model,dim,vec)
+         SELECT c.rowid,a.profile,?1,a.vec FROM chunks c
+         JOIN artifacts a ON a.note_id=c.note_id AND a.digest=c.text_hash
+         WHERE c.ordinal>0 AND a.profile=(SELECT profile FROM selection)";
     if let Some(id) = entry {
         tx.execute(
             "DELETE FROM vectors WHERE chunk_rowid IN
              (SELECT rowid FROM chunks WHERE note_id=?1)",
             [id],
         )?;
+        tx.execute(&format!("{PROJECT} AND c.note_id=?2"), params![DIM, id])?;
     } else {
         tx.execute("DELETE FROM vectors", [])?;
+        tx.execute(PROJECT, [DIM])?;
     }
-    tx.execute(
-        "INSERT INTO vectors(chunk_rowid,model,dim,vec)
-         SELECT c.rowid,a.profile,?2,a.vec FROM chunks c
-         JOIN artifacts a ON a.note_id=c.note_id AND a.digest=c.text_hash
-         JOIN selection s ON s.profile=a.profile
-         WHERE c.ordinal>0 AND (?1 IS NULL OR c.note_id=?1)",
-        params![entry, DIM],
-    )?;
     Ok(())
 }
 
@@ -117,12 +117,27 @@ impl Index {
         partition: &str,
         accepted: bool,
     ) -> Result<Self, Error> {
+        let scope = Self::scope(domain, partition)?;
+        let kind = if accepted { "accepted" } else { "draft" };
+        let db = SearchIndex::open(&root.join(format!("{kind}-{scope}.db")), &scope)?;
+        Self::initialize(db, scope, accepted)
+    }
+
+    /// Fresh, isolated index for a single authorized set. Populate with
+    /// `accept` before retrieval. Never reopens a draft or replica cache.
+    pub fn memory(domain: &str, partition: &str) -> Result<Self, Error> {
+        let scope = Self::scope(domain, partition)?;
+        Self::initialize(SearchIndex::memory(&scope)?, scope, true)
+    }
+
+    fn scope(domain: &str, partition: &str) -> Result<String, Error> {
         if domain.trim().is_empty() || partition.trim().is_empty() {
             return Err(Error::Identity);
         }
-        let scope = scope_id(domain, partition);
-        let kind = if accepted { "accepted" } else { "draft" };
-        let db = SearchIndex::open(&root.join(format!("{kind}-{scope}.db")), &scope)?;
+        Ok(scope_id(domain, partition))
+    }
+
+    fn initialize(db: SearchIndex, scope: String, accepted: bool) -> Result<Self, Error> {
         db.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS artifacts(
                 note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,

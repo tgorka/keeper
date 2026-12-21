@@ -247,7 +247,7 @@ impl SearchIndex {
             }
             Ok(conn)
         })();
-        let mut conn = match opened {
+        let conn = match opened {
             Ok(conn) => conn,
             Err(error) if existed && disposable_error(&error) => {
                 tracing::warn!("discarding corrupt or incompatible notes search index");
@@ -267,6 +267,16 @@ impl SearchIndex {
             }
             Err(error) => return Err(error.into()),
         };
+        Self::initialize(conn, vault_id)
+    }
+
+    pub(super) fn memory(vault_id: &str) -> Result<Self, SearchIndexError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;")?;
+        Self::initialize(conn, vault_id)
+    }
+
+    fn initialize(mut conn: Connection, vault_id: &str) -> Result<Self, SearchIndexError> {
         let tx = conn.transaction()?;
         tx.execute_batch(DDL)?;
         tx.execute(
@@ -570,11 +580,40 @@ impl SearchIndex {
         k: usize,
         meter: &mut Meter,
     ) -> Result<Vec<ChunkHit>, SearchIndexError> {
+        self.cosine_candidates(model, query, k, meter, false)
+    }
+
+    pub(super) fn cosine_notes(
+        &self,
+        model: &str,
+        query: &[f32],
+        k: usize,
+    ) -> Result<Vec<ChunkHit>, SearchIndexError> {
+        self.cosine_candidates(model, query, k, &mut Meter::unbounded(), true)
+    }
+
+    fn cosine_candidates(
+        &self,
+        model: &str,
+        query: &[f32],
+        k: usize,
+        meter: &mut Meter,
+        distinct_notes: bool,
+    ) -> Result<Vec<ChunkHit>, SearchIndexError> {
         if k == 0 {
             return Ok(Vec::new());
         }
         let query = normalize_vector(query)?;
-        let mut stmt = self.conn.prepare("SELECT c.rowid,c.ordinal,octet_length(c.note_id),octet_length(v.vec) FROM vectors v JOIN chunks c ON c.rowid=v.chunk_rowid WHERE v.model=?1 AND v.dim=?2")?;
+        // Group occurrences for source ranking only. Keep the bounded
+        // chunk reader's original scan and accounting unchanged.
+        let sql = "SELECT c.rowid,c.ordinal,octet_length(c.note_id),octet_length(v.vec)
+                   FROM vectors v JOIN chunks c ON c.rowid=v.chunk_rowid
+                   WHERE v.model=?1 AND v.dim=?2";
+        let grouped = format!("{sql} ORDER BY c.note_id,c.ordinal");
+        let mut stmt = self
+            .conn
+            .prepare(if distinct_notes { &grouped } else { sql })?;
+        let mut pending: Option<Candidate> = None;
         let mut vector_of = self
             .conn
             .prepare("SELECT vec FROM vectors WHERE chunk_rowid=?1")?;
@@ -624,11 +663,33 @@ impl SearchIndex {
                 chunk_rowid,
                 score,
             });
+            let candidate = if distinct_notes {
+                if let Some(best) = pending.as_mut() {
+                    if best.0.note_id == candidate.0.note_id {
+                        if candidate < *best {
+                            *best = candidate;
+                        }
+                        continue;
+                    }
+                }
+                let Some(previous) = pending.replace(candidate) else {
+                    continue;
+                };
+                previous
+            } else {
+                candidate
+            };
             if heap.len() < k {
                 heap.push(candidate);
             } else if heap.peek().is_some_and(|worst| candidate < *worst) {
                 heap.pop();
                 heap.push(candidate);
+            }
+        }
+        if let Some(last) = pending {
+            heap.push(last);
+            if heap.len() > k {
+                heap.pop();
             }
         }
         let mut hits: Vec<_> = heap.into_iter().map(|c| c.0).collect();

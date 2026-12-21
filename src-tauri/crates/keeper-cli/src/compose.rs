@@ -179,6 +179,8 @@ mod tests {
             sha256_hex(&bytes)
         };
         let mut specs = runtime.catalogue();
+        // The standalone listener has no Core assembler. The paired daemon does.
+        specs.extend(keeper_files_api::catalogue::EVIDENCE_OPERATIONS);
         specs.extend(keeper_sessions_api::catalogue::OPERATIONS);
         specs.extend(keeper_sessions_api::catalogue::AGENTS_OPERATIONS);
         specs.extend(keeper_sessions_api::catalogue::HQ_OPERATIONS);

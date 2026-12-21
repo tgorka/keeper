@@ -23,6 +23,8 @@ use keeper_files_api::catalogue::{
     ProposalsInput, ProposeInput, PutInput, UnreviewedInput, MODULE, OPERATIONS,
     PUT_INLINE_MAX_BYTES, WIRE_PROPOSAL_INLINE_MAX_BYTES,
 };
+use keeper_files_api::catalogue::{EvidenceInput, ReleaseInput};
+use keeper_files_api::evidence::{is_digest, Packet, Request};
 use keeper_files_api::wire::{ReviewerRole, Reviewers, RoleReviewers};
 use keeper_ports::ReplicaError;
 use keeper_runtime_api::{
@@ -60,8 +62,13 @@ pub struct FilesBinding {
     pub open: Opener,
 }
 
+/// The composition supplies the pure ranking and assembly function. The
+/// files module owns source admission and the final online release check.
+pub type Assemble = fn(&str, &str, &Request, Value) -> Option<Packet>;
+
 /// The files module.
 pub struct FilesModule {
+    assemble: Option<Assemble>,
     bindings: Arc<Vec<FilesBinding>>,
 }
 
@@ -71,7 +78,14 @@ impl FilesModule {
     pub fn new(bindings: Vec<FilesBinding>) -> Self {
         Self {
             bindings: Arc::new(bindings),
+            assemble: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_evidence(mut self, assemble: Assemble) -> Self {
+        self.assemble = Some(assemble);
+        self
     }
 }
 
@@ -646,12 +660,58 @@ fn context_check(files: &Files, input: &ContextCheckInput) -> Option<Value> {
     ContextCheckAnswer::positive(&row).then_some(row)
 }
 
+fn context_release(files: &Files, input: &ReleaseInput) -> Option<Value> {
+    if !is_digest(&input.revision) {
+        return None;
+    }
+    let answer = context_row(
+        files,
+        "context.evidence_check",
+        json!({
+            "version":1,"execution_id":input.execution_id,"revision":input.revision
+        }),
+    )?;
+    ContextCheckAnswer::positive(&answer).then_some(answer)
+}
+
+fn context_evidence(files: &Files, input: &EvidenceInput, assemble: Assemble) -> Option<Value> {
+    if !input.request.valid() {
+        return None;
+    }
+    // Questions, handles and budgets remain local to the device.
+    let row = context_row(
+        files,
+        "context.evidence_snapshot",
+        json!({
+            "version":1,"execution_id":input.execution_id
+        }),
+    )?;
+    let answer = assemble(
+        &input.target.domain,
+        &input.execution_id,
+        &input.request,
+        row,
+    )?;
+    let check = ReleaseInput {
+        target: input.target.clone(),
+        execution_id: input.execution_id.clone(),
+        revision: answer.revision.clone(),
+    };
+    let prepared = serde_json::to_value(answer).ok()?;
+    context_release(files, &check)?;
+    Some(prepared)
+}
+
 impl Module for FilesModule {
     fn manifest(&self) -> Manifest {
         Manifest {
             id: MODULE,
             requires: &[],
-            operations: OPERATIONS,
+            operations: if self.assemble.is_some() {
+                keeper_files_api::catalogue::with_evidence()
+            } else {
+                OPERATIONS
+            },
             contributions: &CONTRIBUTIONS,
         }
     }
@@ -671,9 +731,10 @@ impl Module for FilesModule {
                 });
             }};
         }
-        // Neither online decision may pass through the flush/round wrapper.
+        // No context decision may pass through the flush/round wrapper.
         macro_rules! bind_context {
-            ($id:literal, $input:ty, $query:ident) => {{
+            ($id:literal, $input:ty, $query:expr) => {{
+                let query = $query;
                 let held = Arc::clone(&self.bindings);
                 bindings.read($id, move |_: CallContext<Read>, input: $input| {
                     let held = Arc::clone(&held);
@@ -681,7 +742,7 @@ impl Module for FilesModule {
                         tokio::task::spawn_blocking(move || {
                             let binding = chosen(&held, &input.target).ok()?;
                             let files = (binding.open)().ok()?;
-                            $query(&files, &input)
+                            query(&files, &input)
                         })
                         .await
                         .ok()
@@ -690,6 +751,16 @@ impl Module for FilesModule {
                     }
                 });
             }};
+        }
+        if let Some(assemble) = self.assemble {
+            bind_context!(
+                "files.context_evidence",
+                EvidenceInput,
+                move |files: &Files, input: &EvidenceInput| context_evidence(
+                    files, input, assemble
+                )
+            );
+            bind_context!("files.context_release", ReleaseInput, context_release);
         }
         bind_context!("files.context_read", ContextReadInput, context_read);
         bind_context!("files.context_check", ContextCheckInput, context_check);

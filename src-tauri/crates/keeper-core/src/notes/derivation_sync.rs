@@ -132,6 +132,10 @@ impl Source {
                 "version":1, "execution_id":grant.execution_id, "entry_id":grant.entry_id
             }),
         )?;
+        Self::decode(row, grant)
+    }
+
+    fn decode(row: Value, grant: &Grant) -> Result<Self, Error> {
         let body = row["excerpt"].as_str().ok_or(Error::Refused)?;
         let revision = row["citation"]["revision"].as_str().ok_or(Error::Refused)?;
         if body.len() > 4096
@@ -274,6 +278,15 @@ fn pull(
             "profile":grant.profile, "known":known.keys().collect::<Vec<_>>()
         }),
     )?;
+    decode_pull(row, grant, source, known)
+}
+
+fn decode_pull(
+    row: Value,
+    grant: &Grant,
+    source: &Source,
+    known: &Vectors,
+) -> Result<Snapshot, Error> {
     // Serde also accepts positional arrays for structs.
     let bindings = row["bindings"].as_array().ok_or(Error::Refused)?;
     if bindings.len() != source.chunks.len() || !bindings.iter().all(Value::is_object) {
@@ -340,6 +353,28 @@ fn pull(
         work,
         report,
     })
+}
+
+/// Reuse the exact single-source verification for a compound snapshot. The
+/// caller must still recheck the complete authority before releasing a result.
+pub(super) fn verified_pair(
+    grant: &Grant,
+    source: Value,
+    manifest: Value,
+) -> Result<(String, String, String, Vectors, Report), Error> {
+    grant.validate()?;
+    let source = Source::decode(source, grant)?;
+    let confirmed = decode_pull(manifest, grant, &source, &Vectors::new())?;
+    if confirmed.report.can_publish {
+        return Err(Error::Refused);
+    }
+    Ok((
+        source.revision,
+        confirmed.title,
+        source.body,
+        confirmed.artifacts,
+        confirmed.report,
+    ))
 }
 
 fn known_vectors(artifacts: &Vectors) -> Vectors {
