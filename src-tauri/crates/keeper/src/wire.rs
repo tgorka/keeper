@@ -487,6 +487,14 @@ fn bind_domains(
     ));
 }
 
+/// The app quits: the search index's threads end first, so that none is
+/// stopped in the middle of what it writes. In daemon mode there are none.
+pub(crate) fn stop_search_for_quit() {
+    if let Ok(core) = crate::shell_registry::core() {
+        core.stop_search();
+    }
+}
+
 /// This process serves no socket and opens no A2UI store: it does not hold
 /// the data directory's lock, the lock cannot be asked for here, or the data
 /// directory could not be named (`data_dir` is `None`). Where the lock

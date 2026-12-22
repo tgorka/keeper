@@ -39,6 +39,8 @@ pub mod write;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod admission;
+#[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]
+pub mod cypher;
 #[cfg(feature = "module")]
 pub mod find;
 #[cfg(all(
@@ -67,12 +69,16 @@ pub mod river;
 mod river_tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod runtime;
+#[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]
+pub mod search;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod supervisor;
 #[cfg(feature = "module")]
 pub mod ui;
 #[cfg(all(test, feature = "module"))]
 mod ui_tests;
+#[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]
+pub mod vocabulary;
 #[cfg(feature = "module")]
 pub mod watch;
 #[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]

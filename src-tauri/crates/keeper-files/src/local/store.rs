@@ -1152,6 +1152,10 @@ impl LocalStore {
                 ],
             )
             .map_err(db_err)?;
+        drop(conn);
+        if written > 0 && row.fetch_tmp.is_none() {
+            crate::readers::arrived(&self.server, &self.domain, &row.entry_id);
+        }
         Ok(written > 0)
     }
 

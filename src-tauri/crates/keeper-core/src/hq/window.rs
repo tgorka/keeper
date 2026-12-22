@@ -91,6 +91,16 @@ impl Hq {
             .collect()
     }
 
+    /// Whether the agents server no longer knows this device. Every replica is
+    /// then unlinked and stays readable, and its link alone does not tell it
+    /// from one of a device that started offline ([`LinkState::Local`]).
+    ///
+    /// [`LinkState::Local`]: keeper_ports::LinkState::Local
+    #[must_use]
+    pub fn removed(&self) -> bool {
+        lock(&self.inner).authorization.removed
+    }
+
     pub(crate) fn source(&self, database: &str) -> Result<Source, HqError> {
         self.sources()
             .into_iter()

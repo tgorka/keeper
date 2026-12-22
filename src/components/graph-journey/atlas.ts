@@ -20,8 +20,12 @@
 import { type CoreClient, isCoreError } from "@/lib/core";
 import type {
   DomainVm,
+  GraphCypherCellVm,
+  GraphCypherOutput,
+  GraphCypherProblemVm,
   GraphFindInput,
   GraphFindOutput,
+  GraphPlacedNodeVm,
   GraphRiverBankVm,
   GraphRiverEdgeVm,
   GraphRiverNodeVm,
@@ -29,8 +33,15 @@ import type {
   GraphRiverPriority,
   GraphRiverRowVm,
   GraphRiverStoneVm,
+  GraphSearchFileVm,
+  GraphSearchIndexVm,
+  GraphSearchInput,
+  GraphSearchMode,
+  GraphSearchPartVm,
+  GraphSearchReason,
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import type { CypherVocabulary } from "./cypher/contract";
 import { LINKS_TO } from "./river-edges";
 
 /** The root's name when it holds several drives. */
@@ -46,6 +57,8 @@ const MOST_CHILDREN = 5;
 const PAGE = 100;
 /** The most source stones drawn for the selected row's incoming links. */
 const MOST_SOURCES = 3;
+/** The most things `graph.search` counts in one drive (its `MOST`): one more says there are more. */
+const MOST_COUNTED = 1_000;
 /** Between the ids of a merged stone; no node id holds it. */
 const JOIN = "+";
 
@@ -53,6 +66,8 @@ const RANK: Record<GraphRiverPriority, number> = { high: 2, normal: 1, low: 0 };
 
 /** One drive among the listed ones. */
 export const driveKey = (drive: DomainVm): string => `${drive.server} ${drive.domain}`;
+/** The domain a {@link driveKey} names, also of a drive this device does not list. */
+export const domainOf = (key: string): string => key.slice(key.lastIndexOf(" ") + 1);
 
 /** Two folders are one when these are equal: case and spacing aside, the same name. */
 export const nameKey = (title: string): string =>
@@ -157,17 +172,146 @@ export interface AtlasAnswer {
   failed: readonly string[];
 }
 
+/** A collection a question names, by an id this atlas gave or an earlier session's. */
+export interface NamedUnder {
+  id: string;
+  title?: string;
+  /** The drive of each part of `id`, by {@link driveKey}: an id alone does not say it. */
+  drives?: readonly string[];
+}
+
+/** Where a question of the bar is asked (JS/AD-7). */
+export interface AskedWhere {
+  /**
+   * The drives asked, by {@link driveKey}, on the map or not; `null` is every drive on the map,
+   * those that are not on this device yet too.
+   */
+  drives: readonly string[] | null;
+  /** The drives off the map. */
+  hidden: readonly string[];
+  /** Only under this collection: of the drives it is in alone, on the map or not. */
+  under: NamedUnder | null;
+}
+
+/** What the search bar asks of the map. */
+export interface AtlasSearch extends AskedWhere {
+  text: string;
+  mode: GraphSearchMode;
+  kind: string | null;
+  priorities: GraphRiverPriority[];
+  tags: string[];
+  properties: string[];
+  limit: number;
+  after?: string | null;
+}
+
+/** One hit of the bar: a node where it sits, or a file with no node. */
+export interface SearchHit {
+  /** Its own among the hits: the node's id, or the file's entry in its drive. */
+  id: string;
+  drive: DomainVm;
+  placed: FinderHit | null;
+  file: GraphSearchFileVm | null;
+  score: number;
+  reasons: readonly GraphSearchReason[];
+  title: readonly GraphSearchPartVm[];
+  passage: readonly GraphSearchPartVm[];
+}
+
+/** What came of asking the drives, beside what they answered. */
+export interface AskedOf {
+  /** The drives that could not answer. */
+  failed: readonly string[];
+  /** The drives that are not on this device yet: no failure, and asked again once they are. */
+  away: readonly string[];
+  /** The collection asked under is gone, as its own drive says: everything was asked. */
+  underGone: boolean;
+}
+
+export interface AtlasFound extends AskedOf {
+  hits: SearchHit[];
+  count: number;
+  next: string | null;
+  /** There are more than {@link count}: a drive stopped counting. */
+  beyond?: boolean;
+  /** The drives something was found in. */
+  drives: readonly string[];
+  /** How far the asked drives' indexes are, as one; `null` when no drive said. */
+  index: GraphSearchIndexVm | null;
+}
+
+/** One drive's rows of a query's answer. */
+export interface CypherPart {
+  drive: DomainVm;
+  columns: readonly string[];
+  rows: readonly (readonly GraphCypherCellVm[])[];
+  /** There are more rows than these. */
+  truncated: boolean;
+  elapsedMs: number;
+}
+
+/** A drive that did not run a query another ran. */
+export interface CypherApart {
+  domain: string;
+  /** The name in the query that is not in this drive; `null` when it was something else. */
+  lacks: string | null;
+  /** Why, as the drive says it. */
+  why: string;
+  /** It may answer when it is asked again: it was stopped, or busy. */
+  again: boolean;
+}
+
+/** What is wrong with a query. */
+export interface CypherMistake extends GraphCypherProblemVm {
+  /** Nothing is where it is not narrowed: the name it lacks is elsewhere on the map. */
+  narrowed?: boolean;
+}
+
+export interface CypherAnswer extends AskedOf {
+  /** The drives that ran the query, in the map's order. */
+  parts: CypherPart[];
+  /** Those that could not, unless that is the mistake in the query ({@link problem}). */
+  apart: CypherApart[];
+  /** Whether a node of `drive`'s rows is under the collection asked under, when there is one. */
+  isUnder(drive: DomainVm, node: GraphPlacedNodeVm): boolean;
+  /** What is wrong with the query, when every drive says that something is. */
+  problem: CypherMistake | null;
+  /** What the drives say of their rows, each once: that a search in it may have missed some. */
+  notes: readonly string[];
+}
+
+/** What a drive's refusal is: not on this device, the collection is not there, or a failure. */
+type Refusal = "away" | "gone" | "failed";
+
+/** Where a question goes: each drive with the collection it is narrowed to there, if any. */
+interface Scope {
+  places: { drive: DomainVm; collection: string | null }[];
+  away: string[];
+  /** The drives that could not say where the collection is, and why. */
+  failed: ReadonlyMap<string, unknown>;
+}
+
 /** One drive's part of a question. */
-interface Part {
+interface Part<I = Omit<GraphFindInput, "target">> {
   drive: DomainVm;
   except?: string;
-  input: Omit<GraphFindInput, "target">;
+  input: I;
+}
+
+/** One page of a drive, as {@link Atlas.merge} lays it among the others'. */
+interface Laid<H> {
+  /** The hits in their drive's order, each with its own id there. */
+  hits: { own: string; hit: H }[];
+  count: number;
+  next: string | null;
 }
 
 /** How far one drive's answers were taken: the page read next, and what of it was given already. */
 interface Taken {
-  /** `null` once everything was given. */
-  at: number | null;
+  /** Its `after`: `""` is the first page, `null` once everything was given, or it refused. */
+  at: string | null;
+  /** It refused: its answers have no place among the others' until all of it is read again. */
+  refused?: Refusal;
   given: string[];
   /** How many hits the drive counted. */
   count: number;
@@ -181,6 +325,8 @@ interface Cursor {
   parts: Record<string, Taken>;
   /** Hits counted that are no row of their own. */
   dropped: number;
+  /** The drives that could not be asked at all, by domain. */
+  unsaid?: string[];
 }
 
 /** Where a stone's list stands: the drive listed, how far, and the drives passed over. */
@@ -190,7 +336,8 @@ interface ListCursor {
   failed: string[];
 }
 
-const partKey = ({ drive, input }: Part): string => `${driveKey(drive)} ${input.collection ?? ""}`;
+const partKey = ({ drive, input }: Part<{ collection?: string | null }>): string =>
+  `${driveKey(drive)} ${input.collection ?? ""}`;
 
 /** An ask, and the drives that failed it so far. */
 interface Asking extends AtlasAsk {
@@ -198,6 +345,9 @@ interface Asking extends AtlasAsk {
 }
 
 const logPart = logFailure("journey.atlas");
+
+/** Whether the graph module says a node, or the drive it was asked of, is not there. */
+const isGone = (error: unknown): boolean => isCoreError(error) && error.code === "NOT_FOUND";
 
 /** Why a drive's graph is not on this device, as the Core API answers it. */
 export function notHere(error: unknown): boolean {
@@ -1010,24 +1160,42 @@ export class Atlas {
 
   private hitsOf(drive: DomainVm, output: GraphFindOutput): FinderHit[] {
     return output.groups.flatMap((group) => {
-      const path = this.pathOf(drive, group.path);
-      const root = this.rootGroup;
-      if (root !== null && root.members.length > 1 && path[0]?.id === root.id) {
-        path[0] = this.nodeOf(root);
-      }
-      const collection =
-        group.collection == null
-          ? null
-          : (path.find((node) => node.id === this.idAt(drive, group.collection?.id ?? "")) ??
-            this.adopt(drive, group.collection));
+      const place = this.placeOf(drive, group.path, group.collection ?? null);
       return group.hits.map((hit) => ({
         node: this.adopt(drive, hit.node),
         incoming: hit.incoming,
         fileExtension: hit.file_extension,
-        collection,
-        path,
+        ...place,
       }));
     });
+  }
+
+  /** A collection of `drive` and the path to it, as the map's. */
+  private placeOf(
+    drive: DomainVm,
+    above: readonly GraphRiverNodeVm[],
+    holder: GraphRiverNodeVm | null,
+  ): Pick<FinderHit, "collection" | "path"> {
+    const path = this.pathOf(drive, above);
+    const root = this.rootGroup;
+    if (root !== null && root.members.length > 1 && path[0]?.id === root.id) {
+      path[0] = this.nodeOf(root);
+    }
+    const collection =
+      holder === null
+        ? null
+        : (path.find((node) => node.id === this.idAt(drive, holder.id)) ??
+          this.adopt(drive, holder));
+    return { collection, path };
+  }
+
+  private placed(drive: DomainVm, one: GraphPlacedNodeVm): FinderHit {
+    return {
+      node: this.adopt(drive, one.node),
+      incoming: one.incoming,
+      fileExtension: one.file_extension,
+      ...this.placeOf(drive, one.path, one.collection ?? null),
+    };
   }
 
   /** One page of a search, or of a stone's members, over the drives not in `hidden`. */
@@ -1141,84 +1309,606 @@ export class Atlas {
     };
   }
 
-  /**
-   * One question asked of several drives, their answers merged by band and sort. The cursor says
-   * how far each drive was taken, by the ids given of the page it is on: whatever order a drive
-   * counts its hits in, none is lost or given twice.
-   */
+  /** One question asked of several drives, their answers merged by band and sort. */
   private async mixed(
     asks: readonly Part[],
     input: Omit<GraphFindInput, "target">,
   ): Promise<AtlasAnswer> {
-    const limit = input.limit ?? PAGE;
     const sort = input.sort ?? "title";
-    const cursor: Cursor =
-      input.after == null ? { parts: {}, dropped: 0 } : (JSON.parse(input.after) as Cursor);
-    const failed = new Set<string>();
-    const open = asks
-      .map((ask) => {
-        const key = partKey(ask);
-        const taken = cursor.parts[key] ?? { at: 0, given: [], count: 0 };
-        cursor.parts[key] = taken;
-        return { ...ask, taken };
-      })
-      .filter((ask) => ask.taken.at !== null);
-    const pages = await each(open, failed, async (ask) => {
-      const output = await this.find(ask.drive, {
-        ...ask.input,
-        limit: PAGE,
-        after: ask.taken.at === 0 ? undefined : String(ask.taken.at),
-      });
-      ask.taken.count = output.count;
-      const drawn = this.hitsOf(ask.drive, output);
-      const given = new Set(ask.taken.given);
-      // `find.rs` groups a page by collection: lay its hits in one order again.
-      const hits = output.groups
-        .flatMap((group) => group.hits.map((hit) => hit.node))
-        .map((node, at) => ({ node, hit: drawn[at] }))
-        .filter(({ node }) => !given.has(node.id))
-        .sort((a, b) => compareIn(sort, a.node, b.node));
-      return { ask, output, hits, at: 0 };
+    const nodes = new Map<FinderHit, GraphRiverNodeVm>();
+    const node = (hit: FinderHit) => nodes.get(hit) ?? hit.node;
+    const { hits, count, next, failed } = await this.merge(asks, input, {
+      read: async (ask, after) => {
+        const output = await this.find(ask.drive, { ...ask.input, limit: PAGE, after });
+        const drawn = this.hitsOf(ask.drive, output);
+        // `find.rs` groups a page by collection: lay its hits in one order again.
+        const laid = output.groups
+          .flatMap((group) => group.hits.map((hit) => hit.node))
+          .map((own, at) => {
+            nodes.set(drawn[at], own);
+            return { own: own.id, hit: drawn[at] };
+          })
+          .sort((a, b) => compareIn(sort, node(a.hit), node(b.hit)));
+        return { hits: laid, count: output.count, next: output.next ?? null };
+      },
+      compare: (a, b) => compareIn(sort, node(a), node(b)),
+      idOf: (hit) => hit.node.id,
     });
-    const hits: FinderHit[] = [];
+    return { hits, count, next, failed };
+  }
+
+  /**
+   * One question asked of several drives, their answers laid into one list by `compare`. The cursor
+   * says how far each drive was taken, by the ids given of the page it is on: whatever order a drive
+   * counts its hits in, none is lost or given twice. A drive's own root and folder are no hit. One
+   * that refuses a page is named on every page after it, and asked again from the start alone.
+   */
+  private async merge<H, I extends { collection?: string | null }>(
+    asks: readonly Part<I>[],
+    page: { limit?: number; after?: string | null },
+    how: {
+      read(ask: Part<I>, after: string | undefined): Promise<Laid<H>>;
+      compare(a: H, b: H): number;
+      idOf(hit: H): string;
+      /** What a refusal says; without it, that the drive failed. */
+      refusal?(ask: Part<I>, error: unknown): Promise<Refusal>;
+      /** Leave out a drive that was not there on the first page. */
+      whole?: boolean;
+      /** The drives that could not even be asked: named on every page, as one that fails is. */
+      unsaid?: readonly string[];
+    },
+  ): Promise<{
+    hits: H[];
+    count: number;
+    next: string | null;
+    failed: string[];
+    away: string[];
+    /** Every drive asked said the collection is not there. */
+    gone: boolean;
+    /** The drives that hold any hit, in the map's order. */
+    holding: DomainVm[];
+  }> {
+    const limit = page.limit ?? PAGE;
+    const cursor: Cursor =
+      page.after == null ? { parts: {}, dropped: 0 } : (JSON.parse(page.after) as Cursor);
+    if (page.after == null) cursor.unsaid = [...(how.unsaid ?? [])];
+    const late = how.whole === true && page.after != null;
+    const parts = asks.flatMap((ask) => {
+      const key = partKey(ask);
+      if (late && cursor.parts[key] === undefined) return [];
+      const taken = cursor.parts[key] ?? { at: "", given: [], count: 0 };
+      cursor.parts[key] = taken;
+      return [{ ...ask, taken }];
+    });
+    const read = async (ask: (typeof parts)[number]) => {
+      const output = await how.read(ask, ask.taken.at || undefined);
+      ask.taken.count = output.count;
+      const given = new Set(ask.taken.given);
+      return { ask, output, hits: output.hits.filter(({ own }) => !given.has(own)), at: 0 };
+    };
+    const open = parts.filter(({ taken }) => taken.at !== null);
+    const settled = await Promise.allSettled(open.map(read));
+    const pages = settled.flatMap((one) => (one.status === "fulfilled" ? [one.value] : []));
+    const reasons: unknown[] = [];
+    for (const [at, one] of settled.entries()) {
+      if (one.status === "fulfilled") continue;
+      const { taken } = open[at];
+      taken.at = null;
+      taken.refused = (await how.refusal?.(open[at], one.reason)) ?? "failed";
+      if (taken.refused === "failed") reasons.push(one.reason);
+    }
+    if (pages.length === 0 && reasons.length > 0) throw reasons[0];
+    for (const reason of reasons) logPart(reason);
+    const refusing = (why: Refusal) => [
+      ...new Set(
+        parts.filter(({ taken }) => taken.refused === why).map(({ drive }) => drive.domain),
+      ),
+    ];
+    const hits: H[] = [];
     const seen = new Set<string>();
-    const spent = (page: (typeof pages)[number]) => page.at >= page.hits.length;
+    const spent = (one: (typeof pages)[number]) => one.at >= one.hits.length;
     // A drive whose page ran out has more to say before anything after it can be placed.
-    const starved = () => pages.some((page) => spent(page) && page.output.next != null);
+    const starved = () => pages.some((one) => spent(one) && one.output.next !== null);
     while (hits.length < limit && !starved()) {
       const [next] = pages
-        .filter((page) => !spent(page))
-        .sort((a, b) => compareIn(sort, a.hits[a.at].node, b.hits[b.at].node));
+        .filter((one) => !spent(one))
+        .sort((a, b) => how.compare(a.hits[a.at].hit, b.hits[b.at].hit));
       if (next === undefined) break;
-      const { node: own, hit } = next.hits[next.at];
+      const { own, hit } = next.hits[next.at];
       next.at += 1;
-      next.ask.taken.given.push(own.id);
+      next.ask.taken.given.push(own);
       const top = this.trunks.get(driveKey(next.ask.drive));
       if (
-        own.id === next.ask.except ||
-        own.id === top?.root.id ||
-        own.id === top?.folder?.id ||
-        seen.has(hit.node.id)
+        own === next.ask.except ||
+        own === top?.root.id ||
+        own === top?.folder?.id ||
+        seen.has(how.idOf(hit))
       ) {
         cursor.dropped += 1;
         continue;
       }
-      seen.add(hit.node.id);
+      seen.add(how.idOf(hit));
       hits.push(hit);
     }
-    for (const page of pages) {
-      if (!spent(page)) continue;
-      page.ask.taken.at = page.output.next == null ? null : Number(page.output.next);
-      page.ask.taken.given = [];
+    for (const one of pages) {
+      if (!spent(one)) continue;
+      one.ask.taken.at = one.output.next;
+      one.ask.taken.given = [];
     }
     const counted = Object.values(cursor.parts).reduce((sum, part) => sum + part.count, 0);
     return {
       hits,
       count: Math.max(hits.length, counted - cursor.dropped),
       next: pages.some(({ ask }) => ask.taken.at !== null) ? JSON.stringify(cursor) : null,
-      failed: [...failed],
+      failed: [...new Set([...(cursor.unsaid ?? []), ...refusing("failed")])],
+      away: refusing("away"),
+      gone: parts.length > 0 && parts.every(({ taken }) => taken.refused === "gone"),
+      holding: this.drives.filter((drive) =>
+        parts.some((part) => part.drive === drive && part.taken.count > 0),
+      ),
     };
   }
+
+  // ── The search bar ───────────────────────────────────────────────────────────────────────
+
+  /** The drives on the map that are on this device. */
+  private readable(hidden: readonly string[]): DomainVm[] {
+    return this.drives.filter(
+      (drive) => !hidden.includes(driveKey(drive)) && !this.absent.has(driveKey(drive)),
+    );
+  }
+
+  /**
+   * What `drive` refused with `error`. The graph module says the same of a node it does not know
+   * and of a drive it does not: a drive knows its own nodes when its top can be read now, which
+   * what was kept of it does not say.
+   */
+  private async refusal(drive: DomainVm, error: unknown): Promise<Refusal> {
+    if (!isGone(error)) return notHere(error) ? "away" : "failed";
+    try {
+      await this.read(drive, { focus: null, minPriority: "low" });
+      return "gone";
+    } catch (why: unknown) {
+      return notHere(why) ? "away" : "failed";
+    }
+  }
+
+  /**
+   * Where the parts of `under` are, each asked of the drive it is said to be in, or of every drive
+   * when nothing says. With `check`, one this atlas knows is asked for again: it may be gone.
+   */
+  private async recall(
+    under: NamedUnder,
+    check: boolean,
+  ): Promise<{ places: Place[]; away: Set<string>; failed: Map<string, unknown> }> {
+    const parts = under.id.split(JOIN);
+    const out = { places: [] as Place[], away: new Set<string>(), failed: new Map() };
+    const suffix = (drive: DomainVm) => `@${drive.domain}@${drive.server}`;
+    const found = await Promise.all(
+      parts.map(async (part, index) => {
+        const held = this.places.get(part);
+        const by = this.drives.find((drive) => part.endsWith(suffix(drive)));
+        const said = under.drives?.length === parts.length ? under.drives[index] : undefined;
+        const known = said === undefined || (held && driveKey(held.drive) === said) ? held : null;
+        if (known && !check) return { place: known, refused: [] };
+        const own = known?.id ?? (by === undefined ? part : part.slice(0, -suffix(by).length));
+        const key = known ? driveKey(known.drive) : (said ?? (by && driveKey(by)));
+        const asked =
+          key === undefined ? this.drives : this.drives.filter((drive) => driveKey(drive) === key);
+        if (key !== undefined && asked.length === 0) {
+          return { place: null, refused: [{ key, why: "away" as Refusal, error: null }] };
+        }
+        const answers = await Promise.allSettled(
+          asked.map((drive) =>
+            this.client.call("graph.view_node", {
+              target: { server: drive.server, domain: drive.domain },
+              node: own,
+            }),
+          ),
+        );
+        const at = answers.findIndex(({ status }) => status === "fulfilled");
+        if (at >= 0) {
+          this.idOf(asked[at], own);
+          return { place: { drive: asked[at], id: own }, refused: [] };
+        }
+        const refused = await Promise.all(
+          answers.flatMap((one, at) =>
+            one.status === "fulfilled"
+              ? []
+              : [
+                  this.refusal(asked[at], one.reason).then((why) => ({
+                    key: driveKey(asked[at]),
+                    why,
+                    error: one.reason as unknown,
+                  })),
+                ],
+          ),
+        );
+        return { place: null, refused };
+      }),
+    );
+    for (const { place, refused } of found) {
+      if (place !== null) out.places.push(place);
+      for (const { key, why, error } of refused) {
+        if (why === "away") out.away.add(key);
+        else if (why === "failed") out.failed.set(key, error);
+      }
+    }
+    return out;
+  }
+
+  /** A question asked of whole drives: those it names, or every one on the map. */
+  private whole({ drives, hidden }: AskedWhere): Scope {
+    const listed = new Set(this.drives.map(driveKey));
+    const asked = this.drives.filter((drive) =>
+      drives === null ? !hidden.includes(driveKey(drive)) : drives.includes(driveKey(drive)),
+    );
+    return {
+      places: asked.map((drive) => ({ drive, collection: null })),
+      away: (drives ?? []).filter((key) => !listed.has(key)).map(domainOf),
+      failed: new Map(),
+    };
+  }
+
+  /** Where a question goes; `null` when the collection it is narrowed to is gone. */
+  private async scope(where: AskedWhere, check: boolean): Promise<Scope | null> {
+    const { drives, under } = where;
+    if (under === null || this.isRoot(under.id)) return this.whole(where);
+    const asked = (key: string) => drives === null || drives.includes(key);
+    const { places, away, failed } = await this.recall(under, check);
+    if (places.length + away.size + failed.size === 0) return null;
+    return {
+      places: places
+        .filter(({ drive }) => asked(driveKey(drive)))
+        .map(({ drive, id }) => ({ drive, collection: id })),
+      away: [...away].filter(asked).map(domainOf),
+      failed: new Map([...failed].filter(([key]) => asked(key))),
+    };
+  }
+
+  /** `scope`'s drives that could not say, named beside the others; alone, they are the answer. */
+  private unsaid({ places, failed }: Scope): string[] {
+    const reasons = [...failed.values()];
+    if (places.length === 0 && reasons.length > 0) throw reasons[0];
+    for (const reason of reasons) logPart(reason);
+    return [...failed.keys()].map(domainOf);
+  }
+
+  /** One page of the bar's search: every asked drive's hits as one list, best first. */
+  async searchAll(question: AtlasSearch): Promise<AtlasFound> {
+    // Where a hit stands beside its like in another drive: read again when a drive moved since.
+    if (this.several) await this.under(await this.root(), "order", new Set());
+    const scope = await this.scope(question, false);
+    if (scope !== null) {
+      const found = await this.searchIn(question, scope);
+      if (!found.underGone) return found;
+    }
+    return { ...(await this.searchIn(question, this.whole(question))), underGone: true };
+  }
+
+  /** `question` asked where `scope` says, which may turn out to be gone. */
+  private async searchIn(question: AtlasSearch, scope: Scope): Promise<AtlasFound> {
+    const unsaid = this.unsaid(scope);
+    const { limit, after } = question;
+    const input: Omit<GraphSearchInput, "target"> = {
+      text: question.text,
+      mode: question.mode,
+      ...(question.kind === null ? {} : { kind: question.kind }),
+      ...(question.priorities.length === 0 ? {} : { priorities: question.priorities }),
+      ...(question.tags.length === 0 ? {} : { tags: question.tags }),
+      ...(question.properties.length === 0 ? {} : { properties: question.properties }),
+    };
+    const asks = scope.places.map(
+      ({ drive, collection }): Part<Omit<GraphSearchInput, "target">> => ({
+        drive,
+        input: collection === null ? input : { ...input, collection },
+      }),
+    );
+    const indexes = new Map<DomainVm, GraphSearchIndexVm>();
+    // The drives with more than `graph.search` counts: each says one more than its most.
+    const beyond = new Set<DomainVm>();
+    const rank = new Map(this.drives.map((drive, at) => [drive, at]));
+    const { holding, gone, ...found } = await this.merge(
+      asks,
+      { limit, after },
+      {
+        read: async (ask, from) => {
+          const output = await this.client.call("graph.search", {
+            ...ask.input,
+            target: { server: ask.drive.server, domain: ask.drive.domain },
+            limit: PAGE,
+            after: from,
+          });
+          indexes.set(ask.drive, output.index);
+          const hits = output.hits.flatMap((hit): { own: string; hit: SearchHit }[] => {
+            const { drive } = ask;
+            const { score, reasons, title, passage } = hit;
+            const said = { drive, score, reasons, title, passage };
+            if (hit.placed != null) {
+              const placed = this.placed(drive, hit.placed);
+              return [
+                {
+                  own: hit.placed.node.id,
+                  hit: { ...said, id: placed.node.id, placed, file: null },
+                },
+              ];
+            }
+            if (hit.file == null) return [];
+            const id = `file ${driveKey(drive)} ${hit.file.entry}`;
+            return [{ own: id, hit: { ...said, id, placed: null, file: hit.file } }];
+          });
+          if (output.count > MOST_COUNTED) beyond.add(ask.drive);
+          return { hits, count: Math.min(output.count, MOST_COUNTED), next: output.next ?? null };
+        },
+        compare: (a, b) => b.score - a.score || (rank.get(a.drive) ?? 0) - (rank.get(b.drive) ?? 0),
+        idOf: (hit) => hit.id,
+        // Only a collection can be gone: of a whole drive, the same words say it is not here.
+        refusal: async ({ drive, input: { collection } }, error) =>
+          collection == null && isGone(error) ? "away" : this.refusal(drive, error),
+        whole: true,
+        unsaid,
+      },
+    );
+    return {
+      ...found,
+      away: [...new Set([...scope.away, ...found.away])],
+      drives: holding.map((drive) => drive.domain),
+      beyond: beyond.size > 0,
+      index: oneIndex([...indexes.values()]),
+      // What went between two pages is told by the tick that says so.
+      underGone: gone && scope.away.length + unsaid.length === 0 && after == null,
+    };
+  }
+
+  private cypher(
+    drive: DomainVm,
+    input: { query: string; check?: boolean; limit?: number },
+  ): Promise<GraphCypherOutput> {
+    return this.client.call("graph.cypher", {
+      ...input,
+      target: { server: drive.server, domain: drive.domain },
+    });
+  }
+
+  /**
+   * A query run in each asked drive, their rows kept apart (no query crosses a domain). A name one
+   * drive has and another has not is a mistake only there: the query is wrong when no drive ran it.
+   */
+  async cypherAll(
+    ask: AskedWhere & {
+      query: string;
+      /** The most rows of each drive. */
+      limit: number;
+      /** The same when it is narrowed to a collection: those are kept of what the query finds. */
+      limitUnder: number;
+    },
+  ): Promise<CypherAnswer> {
+    if (this.several) await this.under(await this.root(), "order", new Set());
+    const under = await this.scope(ask, true);
+    const scope = under ?? this.whole(ask);
+    const failed = new Set(this.unsaid(scope));
+    const away = new Set(scope.away);
+    const narrowed = scope.places.some(({ collection }) => collection !== null);
+    const drives = this.drives.filter((drive) => scope.places.some((one) => one.drive === drive));
+    const answers = await each(
+      drives.map((drive) => ({ drive })),
+      failed,
+      async ({ drive }) => {
+        try {
+          const limit = narrowed ? ask.limitUnder : ask.limit;
+          return { drive, output: await this.cypher(drive, { query: ask.query, limit }) };
+        } catch (error: unknown) {
+          if (!notHere(error)) throw error;
+          away.add(drive.domain);
+          return null;
+        }
+      },
+    );
+    const said = answers.filter((one) => one !== null);
+    const ran = said.filter(({ output }) => output.problem == null);
+    const problem = await this.mistake(
+      ask.query,
+      ask,
+      oneProblem(
+        ask.query,
+        said.map(({ output }) => output),
+        failed.size + away.size === 0,
+      ),
+    );
+    return {
+      parts: ran.map(({ drive, output }) => ({
+        drive,
+        columns: output.columns,
+        rows: output.rows,
+        truncated: output.truncated,
+        elapsedMs: output.elapsed_ms,
+      })),
+      apart:
+        problem !== null
+          ? []
+          : said.flatMap(({ drive, output }) =>
+              output.problem == null ? [] : [apart(ask.query, drive, output.problem)],
+            ),
+      isUnder: (drive, node) =>
+        !narrowed ||
+        scope.places.some(
+          (one) => one.drive === drive && node.path.some(({ id }) => id === one.collection),
+        ),
+      problem,
+      notes: [...new Set(ran.flatMap(({ output }) => output.note ?? []))],
+      failed: [...failed],
+      away: [...away],
+      underGone: under === null,
+    };
+  }
+
+  /** What is wrong with `query`, not running it, by the rule {@link cypherAll} has. */
+  async checkCypher(query: string, where: AskedWhere): Promise<CypherMistake | null> {
+    const { here, failed, all } = await this.asked(where);
+    const answers = await each(
+      here.map((drive) => ({ drive })),
+      failed,
+      ({ drive }) => this.cypher(drive, { query, check: true }),
+    );
+    return this.mistake(query, where, oneProblem(query, answers, all && failed.size === 0));
+  }
+
+  /**
+   * `problem`, or that it is none on the whole map: a name `query` uses is in a drive that is not
+   * asked, for the query is narrowed.
+   */
+  private async mistake(
+    query: string,
+    { drives, hidden, under }: AskedWhere,
+    problem: GraphCypherProblemVm | null,
+  ): Promise<CypherMistake | null> {
+    if (problem === null || (drives === null && under === null)) return problem;
+    if (lacked(query, problem) === null) return problem;
+    const everywhere = { drives: null, hidden, under: null };
+    if ((await this.checkCypher(query, everywhere)) !== null) return problem;
+    const place =
+      under === null
+        ? `in ${(drives ?? []).map(domainOf).join(" and ")}`
+        : `under ${under.title ?? "this folder"}`;
+    return { ...problem, message: `Not ${place}.`, replacement: null, narrowed: true };
+  }
+
+  /** The drives on this device that a query asked `where` goes to; `all` when no other would. */
+  private async asked(
+    where: AskedWhere,
+  ): Promise<{ here: DomainVm[]; failed: Set<string>; all: boolean }> {
+    const scope = (await this.scope(where, false)) ?? this.whole(where);
+    const asked = this.drives.filter((drive) => scope.places.some((one) => one.drive === drive));
+    const here = asked.filter((drive) => !this.absent.has(driveKey(drive)));
+    return {
+      here,
+      failed: new Set(scope.failed.keys()),
+      all: scope.away.length === 0 && here.length === asked.length,
+    };
+  }
+
+  /** The hit a node of a query's answer is. */
+  hitOf(drive: DomainVm, one: GraphPlacedNodeVm): SearchHit {
+    const placed = this.placed(drive, one);
+    return {
+      id: placed.node.id,
+      drive,
+      placed,
+      file: null,
+      score: 0,
+      reasons: [],
+      title: [{ text: placed.node.title, hit: false }],
+      passage: [],
+    };
+  }
+
+  /** The names a query asked `where` can use, most used first. */
+  async vocabulary(where: AskedWhere): Promise<CypherVocabulary> {
+    // Only a query needs them, and the map is drawn without one.
+    const [{ oneVocabulary }, { here }] = await Promise.all([
+      import("./cypher/vocabulary"),
+      this.asked(where),
+    ]);
+    const drives = await each(
+      here.map((drive) => ({ drive })),
+      new Set(),
+      async ({ drive }) => ({
+        names: await this.client.call("graph.vocabulary", {
+          target: { server: drive.server, domain: drive.domain },
+        }),
+        read: (query: string) => this.names(drive, query),
+      }),
+    );
+    return oneVocabulary(drives);
+  }
+
+  /**
+   * The properties of what is in the drives that `written` may be, whole, as a query reads a name:
+   * itself where a drive has it so, else those that end so. None when no drive has one, or says.
+   */
+  async propertiesCalled(written: string, hidden: readonly string[]): Promise<string[]> {
+    const { KEYS_OF_NODES, called } = await import("./cypher/vocabulary");
+    const drives = this.readable(hidden);
+    const keys = await Promise.all(drives.map((drive) => this.names(drive, KEYS_OF_NODES)));
+    return called(written, [...new Set(keys.flat())]);
+  }
+
+  /** The names that `query` answers in `drive`; none when it cannot. */
+  private async names(drive: DomainVm, query: string): Promise<string[]> {
+    try {
+      const { rows } = await this.cypher(drive, { query, limit: MOST_NAMES });
+      return rows.flatMap(([cell]) => (cell?.kind === "text" ? cell.text : []));
+    } catch (error: unknown) {
+      logPart(error);
+      return [];
+    }
+  }
+}
+
+/** Several drives' indexes as one: building while any is, there when any is. */
+function oneIndex(all: readonly GraphSearchIndexVm[]): GraphSearchIndexVm | null {
+  if (all.length === 0) return null;
+  const state = (side: "words" | "meaning") =>
+    all.some((one) => one[side] === "building")
+      ? "building"
+      : all.some((one) => one[side] === "ready")
+        ? "ready"
+        : "absent";
+  return {
+    words: state("words"),
+    meaning: state("meaning"),
+    indexed: all.reduce((sum, one) => sum + one.indexed, 0),
+    total: all.reduce((sum, one) => sum + one.total, 0),
+  };
+}
+
+/** The most rows `graph.cypher` answers. */
+const MOST_NAMES = 1000;
+
+/**
+ * The name in `query` that a drive says it has not. Read from its sentence: any other sentence, and
+ * these ones in other words, is told as the drive says it.
+ */
+function lacked(query: string, { message, start, end }: GraphCypherProblemVm): string | null {
+  if (!/^(No .+ is called|There is no (kind|relation|property)) /.test(message)) return null;
+  return query.slice(start, end).replace(/^`|`$/g, "") || null;
+}
+
+/** Why `drive` did not run a query. */
+function apart(query: string, drive: DomainVm, problem: GraphCypherProblemVm): CypherApart {
+  return {
+    domain: drive.domain,
+    lacks: lacked(query, problem),
+    why: problem.message,
+    again: /\bwas stopped\b|\btry again\b/i.test(problem.message),
+  };
+}
+
+/**
+ * What is wrong with `query` as several drives answered it: nothing when one can run it, for a name
+ * another has not is no mistake; nor while a drive that may have the name was not heard (`all`).
+ * Else what a drive that has every name says, or the one that read furthest, and of those one that
+ * knows what was meant.
+ */
+function oneProblem(
+  query: string,
+  answers: readonly Pick<GraphCypherOutput, "problem">[],
+  all: boolean,
+): GraphCypherProblemVm | null {
+  const problems = answers.map(({ problem }) => problem ?? null);
+  if (problems.includes(null)) return null;
+  const rank = (one: GraphCypherProblemVm) => [
+    lacked(query, one) === null ? 1 : 0,
+    one.start,
+    one.replacement == null ? 0 : 1,
+  ];
+  const told = problems.reduce((best, one) => {
+    if (best === null || one === null) return best ?? one;
+    const [a, b] = [rank(best), rank(one)];
+    const at = a.findIndex((value, i) => value !== b[i]);
+    return at >= 0 && b[at] > a[at] ? one : best;
+  }, null);
+  return told !== null && !all && lacked(query, told) !== null ? null : told;
 }
 
 const NOTHING: AtlasAnswer = { hits: [], count: 0, next: null, failed: [] };

@@ -1,19 +1,23 @@
 //! Poll the authorized projection and publish a complete, leased SQLite snapshot.
 //! Transport and device admission belong to the caller.
 
+mod document;
 mod projection;
 mod state;
 #[cfg(test)]
 mod tests;
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{bail, ensure, Result};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
+pub use self::document::{document, listing, Document, Passage};
 use self::projection::Manifest;
 use self::state::Meta;
+pub use self::state::Stamp;
 
 const VERSION: u8 = 2;
 const PROFILE: &str = "kce-e5-small-384-v1";
@@ -38,6 +42,26 @@ pub fn open(root: &Path, client: &str) -> Result<Connection> {
     Ok(state::snapshot(root, client)?.0)
 }
 
+/// Which file the snapshot is now, for one who keeps something about it: it
+/// changes with every generation. `None` while there is none to open. It
+/// admits nobody: [`open`] does.
+pub fn stamp(root: &Path) -> Option<Stamp> {
+    state::stamp(root).ok()
+}
+
+/// Whether another generation of the snapshot is being written now, so that
+/// the last one may not be read any more and the next one not yet.
+pub fn renewing(root: &Path) -> bool {
+    state::denied(root) && state::lock(root).is_err()
+}
+
+/// How much longer the device's lease of the snapshot runs; `None` when it has
+/// none, or it is over. For one who kept something of the snapshot elsewhere,
+/// who may show it no longer than that.
+pub fn leased(root: &Path, client: &str) -> Option<Duration> {
+    state::leased(root, client).ok()
+}
+
 /// The callback accepts raw v2 params and returns a single unwrapped row.
 /// The transport supplies its configured `domain` on every manifest response.
 /// A transport outage before the first manifest leaves a valid lease intact.
@@ -49,7 +73,7 @@ pub fn refresh(
 ) -> Result<()> {
     state::private_root(root)?;
     ensure!(!client.trim().is_empty(), INVALID);
-    let _writer = state::lock(root)?;
+    let _writer = state::writer(root)?;
     state::clean_stage(root)?;
     let previous = match state::snapshot(root, client) {
         Ok((_, meta)) => Some(meta),

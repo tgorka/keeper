@@ -34,6 +34,14 @@ impl keeper_daemon::Shell for ShellPorts {
         crate::files_readonly_ipc::open(hq, domain, true)
     }
 
+    fn open_files_here(&self, hq: &Hq, domain: &str) -> Result<Files, String> {
+        // Daemon mode: keeperd's search index is keeperd's own.
+        if crate::hq_ipc::in_daemon_mode() {
+            return Err("keeper's background service holds this domain".to_owned());
+        }
+        keeper_daemon::ports::open_files_here(hq, domain)
+    }
+
     fn vaults(&self) -> Arc<dyn NotesVaults> {
         Arc::new(crate::module_ports::ShellVaults)
     }

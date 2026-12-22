@@ -4309,6 +4309,7 @@ dependencies = [
  "keeper-replica",
  "keeper-runtime",
  "keeper-runtime-api",
+ "keeper-search",
  "keeper-sessions-api",
  "keeper-settings",
  "keeper-settings-api",
@@ -4423,6 +4424,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-cypher"
+version = "0.14.4"
+dependencies = [
+ "cap",
+ "regex-automata",
+ "regex-syntax",
+ "serde_json",
+ "thiserror 2.0.21",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "keeper-daemon"
 version = "0.14.4"
 dependencies = [
@@ -4453,6 +4466,7 @@ dependencies = [
  "keeper-replica",
  "keeper-runtime",
  "keeper-runtime-api",
+ "keeper-search",
  "keeper-sessions-api",
  "keeper-settings",
  "keeper-testkit",
@@ -4555,13 +4569,17 @@ name = "keeper-graph"
 version = "0.14.4"
 dependencies = [
  "futures-core",
+ "keeper-app-api",
+ "keeper-cypher",
  "keeper-files-api",
  "keeper-graph-api",
  "keeper-graph-protocol",
+ "keeper-link-api",
  "keeper-ports",
  "keeper-replica",
  "keeper-runtime",
  "keeper-runtime-api",
+ "keeper-search",
  "keeper-testkit",
  "landlock",
  "rusqlite",
@@ -4825,6 +4843,27 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "ts-rs",
+]
+
+[[package]]
+name = "keeper-search"
+version = "0.14.4"
+dependencies = [
+ "keeper-graph-api",
+ "keeper-kce",
+ "keeper-ports",
+ "keeper-replica",
+ "keeper-testkit",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "unicode-normalization",
 ]
 
 [[package]]

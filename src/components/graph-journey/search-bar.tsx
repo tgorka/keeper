@@ -1,0 +1,1062 @@
+/**
+ * The search bar in the sky (epic-journey-search, E05-REQ-15; EXPERIENCE.md › States of the bar): a
+ * pill at the top of the map that grows in place when it is pressed. No card and no dialog: a veil
+ * darkens the sky behind the words and melts into it (`river-search.css`).
+ *
+ * It owns nothing but how it looks: what is asked and answered is `use-search.ts`, and the answer
+ * stands on the search stone (`search-stone.tsx`). Every word a drive supplies is React text
+ * (INV-12); only `transform` and `opacity` move, and nothing does with Motion off (INV-16).
+ */
+import { Search as SearchIcon, X } from "lucide-react";
+import {
+  type ClipboardEvent,
+  type FocusEvent,
+  Fragment,
+  forwardRef,
+  type KeyboardEvent,
+  lazy,
+  type MouseEvent,
+  type RefObject,
+  Suspense,
+  useCallback,
+  useEffect,
+  useId,
+  useImperativeHandle,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import type { DomainVm } from "@/lib/core/gen/operations";
+import { logFailure } from "@/lib/failure";
+import { cn } from "@/lib/utils";
+import { domainOf, driveKey } from "./atlas";
+import type { CypherPanelProps } from "./cypher/contract";
+import { DriveMark } from "./drive-marks";
+import { type Added, withNamedProperty, withTag } from "./find-rules";
+import { AddChip, BANDS, Chip, KINDS } from "./finder";
+import { PRIORITY_LABEL, useSearchChordLabel } from "./layout";
+import type { SearchQuestion } from "./search-question";
+import {
+  isQuery,
+  MAX_ASKED,
+  type Question,
+  type SearchAnswer,
+  type SearchState,
+  type useCypherHelp,
+} from "./use-search";
+import "./search-bar.css";
+
+/** Where a query is written, whichever panel holds it. */
+const QUERY_FIELD = ".journey-cypher :is(textarea, [contenteditable='true'])";
+
+/** What takes the cursor by itself when it is pressed. */
+const TYPED_IN = "input, textarea, select, [contenteditable]:not([contenteditable='false'])";
+/** What can have focus. */
+const CONTROL = `${TYPED_IN}, button, a[href], summary, [tabindex]`;
+
+/** How long the bar takes to unfold, and the stones to sink. */
+const UNFOLD_MS = 200;
+
+const HOW: { id: SearchQuestion["how"]; label: string }[] = [
+  { id: "best", label: "Best match" },
+  { id: "words", label: "Exact words" },
+  { id: "meaning", label: "Meaning" },
+  { id: "cypher", label: "Cypher" },
+];
+
+const plural = (count: number, one: string, many: string) =>
+  `${count.toLocaleString("en")} ${count === 1 ? one : many}`;
+
+/** Where something was found: the drive when it is one, else how many. */
+export function whereFound(drives: readonly string[]): string {
+  return drives.length === 1 ? `in ${drives[0]}` : `in ${drives.length} drives`;
+}
+
+/** A sentence of the Cypher engine's: the words of a query it puts in backticks, in quotes. */
+export const quoted = (sentence: string): string => sentence.replace(/`([^`]+)`/g, "“$1”");
+
+/** Which drives are waited for. */
+export function awaited(away: readonly string[]): string {
+  return `${away.join(" and ")} ${away.length === 1 ? "is" : "are"} not on this device yet.`;
+}
+
+/** How many were found, or that there are more than were counted. */
+export const counted = ({ count, beyond }: Pick<SearchAnswer, "count" | "beyond">): string =>
+  `${beyond ? "more than " : ""}${count.toLocaleString("en")}`;
+
+/** What an answer with nothing in it says. */
+export function nothingFound({ question: { how } }: SearchAnswer): string {
+  if (how === "cypher") return "The query ran and matched nothing.";
+  return how === "words" ? "No file has these words." : "Nothing says or means this.";
+}
+
+/** The answer in one sentence, for a person who does not see the stone. */
+export function announced(answer: SearchAnswer | null): string {
+  if (answer === null) return "";
+  if (answer.status === "failed") return answer.error ?? "";
+  if (answer.problem !== null) return quoted(answer.problem.message);
+  // Else the stone's own sentences say it.
+  if (answer.nowhere) return answer.away.length === 0 ? "" : awaited(answer.away);
+  if (answer.count === 0) return nothingFound(answer);
+  if (answer.question.how === "cypher") return plural(answer.count, "row", "rows");
+  return `${counted(answer)} found ${whereFound(answer.drives)}`;
+}
+
+/** One filter that is on: what it is called, and the question without it. */
+export interface NamedFilter {
+  key: string;
+  label: string;
+  without: SearchQuestion;
+}
+
+/** Every filter on `question`, each with its name (E05-REQ-02). */
+export function namedFilters(question: SearchQuestion, drives: readonly DomainVm[]): NamedFilter[] {
+  const { under, kind, priorities, tags, properties } = question;
+  const { drives: named } = question;
+  // Those of the map, all of them, narrow nothing.
+  const narrowing =
+    named !== null &&
+    (named.length !== drives.length || !drives.every((drive) => named.includes(driveKey(drive))));
+  return [
+    ...(!narrowing
+      ? []
+      : [
+          {
+            key: "drives",
+            label: `Only in ${named.map(domainOf).join(" and ")}`,
+            without: { ...question, drives: null },
+          },
+        ]),
+    ...(under === null
+      ? []
+      : [
+          {
+            key: "under",
+            label: `Only under ${under.title}`,
+            without: { ...question, under: null },
+          },
+        ]),
+    ...(kind === null
+      ? []
+      : [
+          {
+            key: kind,
+            label: KINDS.find(({ id }) => id === kind)?.label ?? kind,
+            without: { ...question, kind: null },
+          },
+        ]),
+    ...priorities.map((band) => ({
+      key: band,
+      label: PRIORITY_LABEL[band],
+      without: { ...question, priorities: priorities.filter((one) => one !== band) },
+    })),
+    ...tags.map((tag) => ({
+      key: `#${tag}`,
+      label: `#${tag}`,
+      without: { ...question, tags: tags.filter((one) => one !== tag) },
+    })),
+    ...properties.map((pair) => ({
+      key: pair,
+      label: pair,
+      without: { ...question, properties: properties.filter((one) => one !== pair) },
+    })),
+  ];
+}
+
+/** What narrows `question`, in words that go on from “Search”; `null` when nothing does. */
+function limits(question: SearchQuestion, drives: readonly DomainVm[]): string | null {
+  const named = namedFilters(question, drives).map(({ label }) => label);
+  return named.length === 0 ? null : named.join(", ").replace(/^Only/, "only");
+}
+
+/** Whether two questions are asked of the same place. */
+const samePlace = (a: SearchQuestion, b: SearchQuestion): boolean =>
+  JSON.stringify([a.drives, a.under?.id]) === JSON.stringify([b.drives, b.under?.id]);
+
+/** The drives to choose from: those on the map, and those `question` names though they are not. */
+function drivesOffered(
+  { drives: named }: SearchQuestion,
+  drives: readonly DomainVm[],
+): readonly DomainVm[] {
+  const on = new Set(drives.map(driveKey));
+  const off = (named ?? []).filter((key) => !on.has(key));
+  return [
+    ...drives,
+    ...off.map((key) => {
+      const domain = domainOf(key);
+      return { domain, server: key.slice(0, -domain.length - 1) };
+    }),
+  ];
+}
+
+const logPanel = logFailure("journey.cypherPanel");
+
+/** The query's text and nothing else: until the panel is here, and when it cannot be. */
+function PlainQuery({ query, onChange, onRun, onLeave }: CypherPanelProps) {
+  return (
+    <div className="journey-cypher">
+      <textarea
+        className="journey-cypher-field"
+        aria-label="Cypher query"
+        rows={3}
+        spellCheck={false}
+        value={query}
+        onChange={(event) => onChange(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            onLeave("bar");
+          } else if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+            event.preventDefault();
+            onRun(query, null);
+          }
+        }}
+      />
+    </div>
+  );
+}
+
+const loadPanel = () => import("./cypher/cypher-panel");
+const CypherPanel = lazy(() =>
+  loadPanel().catch((error: unknown) => {
+    // The person keeps their query, and it still runs.
+    logPanel(error);
+    return { default: PlainQuery };
+  }),
+);
+
+/** Tells once that what it stands beside is mounted, through a `Suspense`. */
+function Mounted({ then }: { then(): void }) {
+  const told = useRef(then);
+  useEffect(() => told.current(), []);
+  return null;
+}
+
+/**
+ * What changed its place or size with `state` slides there from where it was: the pill's ground
+ * scales, what is in it moves with its edge. Measured, so it holds in every window's width.
+ */
+function useGrowth(bar: RefObject<HTMLElement | null>, state: string, motion: boolean) {
+  const last = useRef<{ state: string; boxes: ReadonlyMap<string, DOMRect> } | null>(null);
+  useLayoutEffect(() => {
+    const parts = [...(bar.current?.querySelectorAll<HTMLElement>("[data-grow]") ?? [])];
+    const boxes = new Map(
+      parts.map((part) => [part.dataset.grow ?? "", part.getBoundingClientRect()]),
+    );
+    const before = last.current;
+    last.current = { state, boxes };
+    if (!motion || before === null || before.state === state) return;
+    for (const part of parts) {
+      const kind = part.dataset.grow ?? "";
+      const [from, to] = [before.boxes.get(kind), boxes.get(kind)];
+      if (from === undefined || to === undefined || from.width === 0 || to.width === 0) continue;
+      if (typeof part.animate !== "function") continue;
+      const x = kind === "end" ? from.right - to.right : from.left - to.left;
+      const y = from.top - to.top;
+      const scale =
+        kind === "ground" ? ` scale(${from.width / to.width}, ${from.height / to.height})` : "";
+      part.animate([{ transform: `translate(${x}px, ${y}px)${scale}` }, { transform: "none" }], {
+        duration: UNFOLD_MS,
+        easing: "ease-in-out",
+      });
+    }
+  });
+}
+
+/**
+ * The veil's size: the bar's own, so the dark always reaches past the words. Kept when the bar
+ * folds, so what melts away is the veil that was there.
+ */
+function useVeil(bar: RefObject<HTMLElement | null>, unfolded: boolean) {
+  const [size, setSize] = useState({ width: 0, height: 0 });
+  useLayoutEffect(() => {
+    const el = bar.current;
+    if (el === null || !unfolded) return;
+    const measure = () => {
+      const { offsetWidth: width, offsetHeight: height } = el;
+      setSize((held) =>
+        held.width === width && held.height === height ? held : { width, height },
+      );
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [bar, unfolded]);
+  return size;
+}
+
+export interface SearchBarHandle {
+  /** Unfold and put the cursor in the field, its text selected. */
+  open(): void;
+  focus(): void;
+}
+
+export interface SearchBarProps {
+  search: SearchState;
+  /** The drives on the map: what the bar searches. */
+  drives: readonly DomainVm[];
+  /** The stone the person is on, unless it is the root, which holds everything. */
+  current: { id: string; title: string } | null;
+  /** What is searched, in words: the field's name. */
+  within: string;
+  motion: boolean;
+  help: ReturnType<typeof useCypherHelp>;
+  /** Escape, or Down past the field: where focus goes next is the map's to say. */
+  onLeave(to: "answer" | "bar"): void;
+}
+
+export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function SearchBar(
+  { search, drives, current, within, motion, help, onLeave },
+  ref,
+) {
+  const { question, answer, unfolded, waiting } = search;
+  const bar = useRef<HTMLElement>(null);
+  const field = useRef<HTMLInputElement>(null);
+  const tabs = useId();
+  const sheet = useId();
+  const chord = useSearchChordLabel();
+  const cypher = question.how === "cypher";
+  const empty = question.text.trim() === "";
+  const standing = answer !== null || waiting;
+  /** What the words are searched for in, when that is not everything; the stone says it of an answer. */
+  const limited = cypher || !empty ? null : limits(question, drives);
+  /** Where the panel's help stands. */
+  const [below, setBelow] = useState<HTMLElement | null>(null);
+  const state = unfolded ? "open" : standing ? "answer" : "folded";
+  const [notice, setNotice] = useState<string | null>(null);
+  useGrowth(bar, `${state} ${cypher}`, motion);
+  const veil = useVeil(bar, unfolded);
+
+  // A query that was run, or a search asked again, gives its place to the answer: the panel would
+  // stand over it. One with a mistake stays, with the cursor in it. `before` is what stood when it
+  // was asked: not its answer. `folded` is a bar that was folded for it.
+  const ran = useRef<{
+    before: SearchAnswer | null;
+    text: string;
+    how: SearchQuestion["how"];
+    folded: boolean;
+  } | null>(null);
+
+  // ── Focus ──
+  /** The field there is: the words', or the query's. */
+  const fieldNow = useCallback(
+    () => field.current ?? bar.current?.querySelector<HTMLElement>(QUERY_FIELD) ?? null,
+    [],
+  );
+  const focusField = useCallback(
+    (select = false) => {
+      const target = fieldNow();
+      if (target === null) return;
+      target.focus();
+      if (target instanceof HTMLInputElement) {
+        if (select) target.select();
+      } else if (target instanceof HTMLTextAreaElement) {
+        const end = target.value.length;
+        target.setSelectionRange(select ? 0 : end, end);
+      }
+    },
+    [fieldNow],
+  );
+  /** The field, or the button a query is in while the bar is folded. */
+  const focusPill = useCallback(() => {
+    if (fieldNow() !== null) focusField();
+    else bar.current?.querySelector<HTMLElement>(".journey-search-query")?.focus();
+  }, [fieldNow, focusField]);
+  // What a press unmounts (a tab's field, a recent search) hands focus to the field that is there
+  // next: the words', or the query's. `folded` waits for the bar to be.
+  const wanted = useRef<{ query: boolean; select?: boolean; folded?: boolean } | null>(null);
+  useEffect(() => {
+    const { current } = wanted;
+    if (current === null || current.query !== cypher) return;
+    if (current.folded === true ? unfolded : fieldNow() === null) return;
+    wanted.current = null;
+    if (current.folded === true) focusPill();
+    else focusField(current.select);
+  });
+  // What else goes with the cursor in it — a chip that took itself off, the field of words read as a
+  // query while they are typed — leaves it to the field too.
+  const held = useRef<Element | null>(null);
+  useEffect(() => {
+    if (held.current === null || held.current.isConnected) return;
+    held.current = null;
+    if (unfolded && document.activeElement === document.body) focusField();
+  });
+  useImperativeHandle(
+    ref,
+    () => ({
+      open: () => {
+        wanted.current = { query: cypher, select: true };
+        search.unfold();
+        // Already unfolded, nothing is drawn again.
+        if (unfolded) {
+          wanted.current = null;
+          focusField(true);
+        }
+      },
+      focus: focusPill,
+    }),
+    [search.unfold, unfolded, cypher, focusField, focusPill],
+  );
+  useEffect(() => {
+    if (unfolded) void loadPanel().catch(logPanel);
+    else setNotice(null);
+  }, [unfolded]);
+
+  // What the pointer is down on, wherever it is: on a Mac a pressed button takes no focus, so a
+  // blur alone does not say where the person went.
+  const pressed = useRef<Element | null>(null);
+  useEffect(() => {
+    if (!unfolded) return;
+    const down = ({ target }: Event) => {
+      pressed.current = target instanceof Element ? target : null;
+    };
+    const up = () => {
+      pressed.current = null;
+    };
+    const events = { pointerdown: down, mousedown: down, pointercancel: up, mouseup: up };
+    for (const [name, then] of Object.entries(events)) document.addEventListener(name, then, true);
+    return () => {
+      up();
+      for (const [name, then] of Object.entries(events)) {
+        document.removeEventListener(name, then, true);
+      }
+    };
+  }, [unfolded]);
+
+  const onBlur = (event: FocusEvent<HTMLElement>) => {
+    const root = event.currentTarget;
+    if (root.contains(event.relatedTarget)) return;
+    if (event.relatedTarget !== null) {
+      // The person has gone on: an answer still on its way does not call them back.
+      ran.current = null;
+      search.fold();
+      return;
+    }
+    if (!unfolded) return;
+    const inside = root.contains(pressed.current);
+    const control = pressed.current?.closest<HTMLElement>(CONTROL) ?? null;
+    // Nothing took focus: the window lost it, a control of the bar's own left, or the person
+    // pressed what takes none. Pressed in the bar, the cursor stays in the field. Pressed on a
+    // control elsewhere, that has it, as it would on any other machine, or what it opened has. Else
+    // it goes where Escape sends it.
+    requestAnimationFrame(() => {
+      if (!document.hasFocus() || !root.isConnected) return;
+      const active = document.activeElement;
+      const nowhere = active === null || active === document.body;
+      if (nowhere && inside) {
+        focusField();
+        return;
+      }
+      if (nowhere && control === null) {
+        onLeave("bar");
+        return;
+      }
+      if (!nowhere && root.contains(active)) return;
+      ran.current = null;
+      if (nowhere) control?.focus({ preventScroll: true });
+      search.fold();
+    });
+  };
+  // A press in the bar leaves the cursor in the field: on a chip, a tab, a recent search, and on the
+  // words between them.
+  const onMouseDown = (event: MouseEvent<HTMLElement>) => {
+    if (event.target instanceof Element && event.target.closest(TYPED_IN) !== null) return;
+    event.preventDefault();
+  };
+
+  const run = () => {
+    if (!empty) search.run();
+  };
+  const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      onLeave("bar");
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      search.unfold();
+      run();
+    } else if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (answer !== null) onLeave("answer");
+      else search.unfold();
+    }
+  };
+  // Escape anywhere else in the bar is the field's.
+  const onBarKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.key !== "Escape" || event.defaultPrevented) return;
+    event.preventDefault();
+    event.stopPropagation();
+    onLeave("bar");
+  };
+
+  useEffect(() => {
+    const { current } = ran;
+    if (current === null || waiting || answer === null || answer === current.before) return;
+    ran.current = null;
+    // Whoever has written since, asks in another way, or opened the bar again, is not done here.
+    const same = question.text === current.text && question.how === current.how;
+    if (answer.problem === null && same && !(current.folded && unfolded)) onLeave("answer");
+  }, [waiting, answer, question.text, question.how, unfolded, onLeave]);
+
+  // One asked before is asked as anything else outside the bar asks it: the bar folds, and the
+  // answer has the cursor when it lands.
+  const pick = (next: SearchQuestion) => {
+    wanted.current = { query: next.how === "cypher", folded: true };
+    ran.current = { before: answer, text: next.text, how: next.how, folded: true };
+    search.ask(next);
+  };
+
+  const how = (id: SearchQuestion["how"], from: "press" | "arrow") => {
+    if (from === "press") wanted.current = { query: id === "cypher" };
+    search.setHow(id);
+  };
+
+  // A paste is one press, and may be a query whole: its lines, and all of it, which the words' field
+  // would not take.
+  const onPaste = (event: ClipboardEvent<HTMLInputElement>) => {
+    const { value, selectionStart, selectionEnd } = event.currentTarget;
+    const [from, to] = [selectionStart ?? value.length, selectionEnd ?? value.length];
+    const pasted = event.clipboardData.getData("text/plain").replace(/\r\n?/g, "\n");
+    const whole = value.slice(0, from) + pasted + value.slice(to);
+    setNotice(null);
+    if (isQuery(whole)) {
+      event.preventDefault();
+      wanted.current = { query: true };
+      search.unfold();
+      search.paste(whole);
+    } else if (whole.length > MAX_ASKED) {
+      setNotice(`The first ${MAX_ASKED} letters are searched for: no search takes more.`);
+    }
+  };
+
+  const mistaken = answer?.question.how === "cypher" ? answer : null;
+  const panel: CypherPanelProps = {
+    query: question.text,
+    onChange: (text, whole) => search.change({ text }, whole),
+    onRun: (text, sentence) => {
+      const same = text === question.text;
+      ran.current = { before: answer, text, how: "cypher", folded: false };
+      search.run({ text, sentence: sentence ?? (same ? question.sentence : null) });
+    },
+    onEverywhere: () => {
+      ran.current = { before: answer, text: question.text, how: "cypher", folded: false };
+      search.run({ drives: null, under: null });
+    },
+    // The same text asked of another place is another query.
+    running:
+      search.asking?.how === "cypher" && samePlace(search.asking, question)
+        ? search.asking.text
+        : null,
+    problem:
+      mistaken?.question.text === question.text.trim() && samePlace(mistaken.question, question)
+        ? mistaken.problem
+        : null,
+    vocabulary: help.vocabulary,
+    check: help.check,
+    titles: help.titles,
+    onLeave,
+    below,
+  };
+
+  // Beside a query that is written it empties the field; anywhere else it ends the search.
+  const writing = cypher && unfolded;
+  const clear = (
+    <button
+      type="button"
+      className="journey-search-clear"
+      aria-label={writing ? "Empty the query" : "Clear search"}
+      title={writing ? "Empty the query" : undefined}
+      onClick={() => {
+        if (writing) search.drop();
+        else search.end();
+        if (unfolded) wanted.current = { query: writing };
+      }}
+    >
+      <X className="size-4" aria-hidden />
+    </button>
+  );
+
+  return (
+    <search
+      ref={bar}
+      className="journey-search"
+      aria-label={within}
+      data-state={state}
+      data-how={cypher ? "cypher" : "words"}
+      data-over={answer === null ? undefined : ""}
+      onFocus={(event) => {
+        held.current = event.target;
+      }}
+      onBlur={onBlur}
+      onMouseDown={onMouseDown}
+      onKeyDown={onBarKeyDown}
+    >
+      <div
+        className="journey-search-veil"
+        aria-hidden
+        style={
+          veil.width === 0
+            ? undefined
+            : ({ "--bar-w": `${veil.width}px`, "--bar-h": `${veil.height}px` } as object)
+        }
+      />
+      {writing ? (
+        <>
+          <SearchIcon className="journey-search-icon" aria-hidden />
+          <Suspense fallback={<PlainQuery {...panel} />}>
+            <CypherPanel {...panel} />
+            <Mounted
+              then={() => {
+                // The panel took the plain field's place with the cursor in it.
+                const held = document.activeElement;
+                if (held === document.body || held === null) focusField();
+              }}
+            />
+          </Suspense>
+          {!empty && clear}
+        </>
+      ) : (
+        // biome-ignore lint/a11y/noStaticElementInteractions: the pill widens the field it holds; keys go to the field itself.
+        // biome-ignore lint/a11y/useKeyWithClickEvents: as above.
+        <div
+          className="journey-search-field"
+          onClick={(event) => {
+            if (event.target instanceof Element && event.target.closest("button") !== null) return;
+            search.unfold();
+            field.current?.focus();
+          }}
+        >
+          <span className="journey-search-ground" data-grow="ground" aria-hidden />
+          <span className="journey-search-lead" data-grow="lead">
+            <SearchIcon className="journey-search-icon" aria-hidden />
+            {cypher ? (
+              <button
+                type="button"
+                className="journey-search-query"
+                aria-label={`Change the query: ${question.text}`}
+                onClick={() => {
+                  wanted.current = { query: true };
+                  search.unfold();
+                }}
+              >
+                {question.text.replace(/\s+/g, " ")}
+              </button>
+            ) : (
+              <input
+                ref={field}
+                type="search"
+                className="journey-search-input"
+                aria-label={`Search ${within}`}
+                aria-description={limited ?? undefined}
+                aria-busy={waiting}
+                placeholder={`Search ${limited ?? within}`}
+                maxLength={MAX_ASKED}
+                spellCheck={false}
+                autoComplete="off"
+                value={question.text}
+                onChange={(event) => {
+                  search.unfold();
+                  search.change({ text: event.target.value });
+                }}
+                onKeyDown={onKeyDown}
+                onPaste={onPaste}
+              />
+            )}
+          </span>
+          <span className="journey-search-end" data-grow="end">
+            {waiting && <span className="journey-search-waiting">Searching…</span>}
+            {empty && limited === null ? <kbd className="journey-kbd">{chord}</kbd> : clear}
+          </span>
+        </div>
+      )}
+      {unfolded && (
+        <div className="journey-search-how">
+          <Tabs id={tabs} controls={sheet} how={question.how} onPick={how} />
+          {search.switched && (
+            <button
+              type="button"
+              className="journey-search-offer"
+              onClick={() => {
+                wanted.current = { query: false };
+                search.asWords();
+              }}
+            >
+              Search for these words instead
+            </button>
+          )}
+          {cypher && search.dropped !== null && (
+            <button
+              type="button"
+              className="journey-search-offer"
+              title={search.dropped}
+              onClick={() => {
+                wanted.current = { query: true };
+                search.putBack();
+              }}
+            >
+              Put back what you wrote
+            </button>
+          )}
+        </div>
+      )}
+      {unfolded && (
+        <div
+          id={sheet}
+          role="tabpanel"
+          aria-labelledby={`${tabs}-${question.how}`}
+          className="journey-search-sheet"
+        >
+          <Where
+            question={question}
+            drives={drives}
+            current={current}
+            notice={notice}
+            onNotice={setNotice}
+            onChange={search.change}
+            propertiesCalled={help.propertiesCalled}
+          />
+          {cypher && <div ref={setBelow} className="journey-cypher" />}
+          {empty && !cypher && (
+            <Before
+              recent={search.recent}
+              drives={drives}
+              questions={help.questions}
+              onPick={pick}
+              onAsk={({ query, parts }) => {
+                wanted.current = { query: true };
+                search.setHow("cypher");
+                const sentence = parts.map((part) => part.text).join("");
+                // The panel goes to its first blank when there is one.
+                search.change({ text: query, sentence });
+              }}
+            />
+          )}
+        </div>
+      )}
+      <p className="sr-only" role="status" aria-live="polite">
+        {waiting ? "" : announced(answer)}
+      </p>
+    </search>
+  );
+});
+
+function Tabs({
+  id,
+  controls,
+  how,
+  onPick,
+}: {
+  id: string;
+  controls: string;
+  how: SearchQuestion["how"];
+  onPick(how: SearchQuestion["how"], from: "press" | "arrow"): void;
+}) {
+  const list = useRef<HTMLDivElement>(null);
+  return (
+    <div
+      ref={list}
+      role="tablist"
+      aria-label="How to search"
+      className="journey-search-tabs"
+      onKeyDown={(event) => {
+        const at = HOW.findIndex((one) => one.id === how);
+        const to =
+          event.key === "ArrowRight"
+            ? (at + 1) % HOW.length
+            : event.key === "ArrowLeft"
+              ? (at + HOW.length - 1) % HOW.length
+              : event.key === "Home"
+                ? 0
+                : event.key === "End"
+                  ? HOW.length - 1
+                  : -1;
+        if (to < 0 || event.ctrlKey || event.metaKey || event.altKey) return;
+        event.preventDefault();
+        event.stopPropagation();
+        onPick(HOW[to].id, "arrow");
+        list.current?.querySelectorAll<HTMLElement>('[role="tab"]')[to]?.focus();
+      }}
+    >
+      {HOW.map((one) => (
+        <button
+          key={one.id}
+          id={`${id}-${one.id}`}
+          type="button"
+          role="tab"
+          aria-selected={one.id === how}
+          aria-controls={one.id === how ? controls : undefined}
+          tabIndex={one.id === how ? 0 : -1}
+          className="journey-search-tab"
+          onClick={() => onPick(one.id, "press")}
+        >
+          {one.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * Where to search: every drive, unless the person narrows it here (E05-REQ-02). A query says for
+ * itself what it looks for, so it has only the chips that say where.
+ */
+function Where({
+  question,
+  drives,
+  current,
+  notice,
+  onNotice,
+  onChange,
+  propertiesCalled,
+}: {
+  question: SearchQuestion;
+  drives: readonly DomainVm[];
+  current: { id: string; title: string } | null;
+  notice: string | null;
+  onNotice(notice: string | null): void;
+  onChange(part: Partial<SearchQuestion>): void;
+  propertiesCalled(written: string): Promise<string[]>;
+}) {
+  const { under, kind, priorities, tags, properties } = question;
+  const latest = useRef(properties);
+  latest.current = properties;
+  const cypher = question.how === "cypher";
+  const change = (part: Partial<SearchQuestion>) => {
+    onNotice(null);
+    onChange(part);
+  };
+  const offered = drivesOffered(question, drives);
+  const asked = question.drives ?? drives.map(driveKey);
+  const toggle = (key: string) => {
+    const next = offered
+      .map(driveKey)
+      .filter((one) => (one === key ? !asked.includes(key) : asked.includes(one)));
+    const all =
+      next.length === drives.length && drives.every((one) => next.includes(driveKey(one)));
+    change({ drives: all ? null : next });
+  };
+  /** Nothing but the drives stands here. */
+  const alone = cypher && under === null && current === null;
+  if (alone && offered.length < 2) return null;
+  return (
+    <>
+      {/* biome-ignore lint/a11y/useSemanticElements: a group of filter toggles, not a form's fieldset. */}
+      <div
+        role="group"
+        aria-label="Where to search"
+        className="journey-search-where"
+        data-drives={alone ? "" : undefined}
+      >
+        {offered.length > 1 && (
+          <>
+            {offered.map((drive) => {
+              const on = asked.includes(driveKey(drive));
+              const last = on && asked.length === 1;
+              return (
+                <Chip
+                  key={driveKey(drive)}
+                  pressed={on}
+                  // Something is searched, whatever is pressed.
+                  disabled={last}
+                  title={
+                    last
+                      ? undefined
+                      : on
+                        ? `Leave ${drive.domain} out`
+                        : `Search ${drive.domain} too`
+                  }
+                  onClick={() => toggle(driveKey(drive))}
+                >
+                  <DriveMark drive={drive} />
+                  {drive.domain}
+                </Chip>
+              );
+            })}
+            {!alone && <span className="journey-search-rule" aria-hidden />}
+          </>
+        )}
+        {under !== null && under.id !== current?.id && (
+          <Chip pressed onClick={() => change({ under: null })}>
+            Only under {under.title}
+          </Chip>
+        )}
+        {current !== null && (
+          <Chip
+            pressed={under?.id === current.id}
+            onClick={() => change({ under: under?.id === current.id ? null : current })}
+          >
+            Only under {current.title}
+          </Chip>
+        )}
+        {!cypher && (
+          <>
+            {KINDS.map(({ id, label }) => (
+              <Chip
+                key={id}
+                pressed={kind === id}
+                onClick={() => change({ kind: kind === id ? null : id })}
+              >
+                {label}
+              </Chip>
+            ))}
+            {BANDS.map((band) => (
+              <Chip
+                key={band}
+                pressed={priorities.includes(band)}
+                onClick={() =>
+                  change({
+                    priorities: priorities.includes(band)
+                      ? priorities.filter((one) => one !== band)
+                      : [...priorities, band],
+                  })
+                }
+              >
+                {PRIORITY_LABEL[band]}
+              </Chip>
+            ))}
+            {tags.map((tag) => (
+              <Chip
+                key={`#${tag}`}
+                pressed
+                onClick={() => change({ tags: tags.filter((one) => one !== tag) })}
+              >
+                #{tag}
+                <span className="sr-only"> (remove)</span>
+              </Chip>
+            ))}
+            {properties.map((pair) => (
+              <Chip
+                key={pair}
+                pressed
+                onClick={() => change({ properties: properties.filter((one) => one !== pair) })}
+              >
+                {pair}
+                <span className="sr-only"> (remove)</span>
+              </Chip>
+            ))}
+            <AddChip
+              label="Only with a tag"
+              placeholder="+ #tag"
+              onAdd={(raw) => {
+                const { list, notice } = withTag(tags, raw);
+                if (list !== tags) change({ tags: list });
+                onNotice(notice);
+                return notice === null;
+              }}
+            />
+            <AddChip
+              label="Only with a property"
+              placeholder="+ key=value"
+              onAdd={(raw) => {
+                const take = ({ list, notice }: Added) => {
+                  if (list !== latest.current) change({ properties: list });
+                  onNotice(notice);
+                  return notice === null;
+                };
+                const added = withNamedProperty(() => latest.current, raw, propertiesCalled);
+                return added instanceof Promise ? added.then(take) : take(added);
+              }}
+            />
+          </>
+        )}
+      </div>
+      {notice !== null && (
+        <p className="journey-search-notice" role="status">
+          {notice}
+        </p>
+      )}
+    </>
+  );
+}
+
+/** Before a word is typed: what was asked lately, and four sentences that ask the graph. */
+function Before({
+  recent,
+  drives,
+  questions,
+  onPick,
+  onAsk,
+}: {
+  recent: SearchState["recent"];
+  drives: readonly DomainVm[];
+  questions: readonly Question[] | null;
+  onPick(question: SearchQuestion): void;
+  onAsk(question: Question): void;
+}) {
+  const [recentId, askId] = [useId(), useId()];
+  return (
+    <div className="journey-search-columns">
+      <section aria-labelledby={recentId}>
+        <h3 id={recentId}>Recent</h3>
+        {recent.length === 0 ? (
+          <p className="journey-search-quiet">What you find is kept here, on this device.</p>
+        ) : (
+          <ul>
+            {recent.map(({ question, found }) => {
+              const query = question.how === "cypher";
+              const said = question.sentence ?? question.text.replace(/\s+/g, " ");
+              // Two that say the same are told apart by where and for what they were asked.
+              const narrowed = namedFilters(question, drives).map(({ label }) => label);
+              return (
+                <li key={JSON.stringify(question)}>
+                  <button
+                    type="button"
+                    className="journey-search-item"
+                    title={[said, ...narrowed].join(" · ")}
+                    onClick={() => onPick(question)}
+                  >
+                    <span
+                      className={cn(
+                        "journey-search-said",
+                        query && !question.sentence && "journey-search-code",
+                      )}
+                    >
+                      {said}
+                    </span>
+                    {narrowed.length > 0 && (
+                      <span className="journey-search-limits">{narrowed.join(", ")}</span>
+                    )}
+                    <small>
+                      {query ? plural(found, "row", "rows") : `${found.toLocaleString("en")} found`}
+                    </small>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+      {questions?.length !== 0 && (
+        <section aria-labelledby={askId}>
+          <h3 id={askId}>Ask the graph</h3>
+          {questions === null ? (
+            <p className="journey-search-quiet">Reading the names in your drives…</p>
+          ) : (
+            <ul>
+              {questions.map((question) => (
+                <li key={question.id}>
+                  <button
+                    type="button"
+                    className="journey-search-item"
+                    onClick={() => onAsk(question)}
+                  >
+                    <span className="journey-search-said">
+                      {question.parts.map(({ text, blank }) =>
+                        blank ? <em key={text}>{text}</em> : <Fragment key={text}>{text}</Fragment>,
+                      )}
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}

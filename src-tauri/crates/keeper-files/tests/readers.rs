@@ -884,6 +884,133 @@ fn s1194_a_role_added_later_gets_its_default_pin_and_a_removed_one_stays_removed
     );
 }
 
+/// What this device keeps for its own search index (JS/AD-2): the bytes of a
+/// row from the drive's folder while they are that row's, else from the
+/// cache, else none; and never a request.
+#[test]
+fn a_files_held_bytes_are_its_rows_and_never_fetched() {
+    let world = World::new();
+    let text = "umowa najmu\n".as_bytes();
+    let note = world.file("10-notes/Łódź/umowa #1.md", text);
+    let far = world.file("20-other/far.md", b"far away\n");
+    let a = member(&world, "ana.1", DeviceUse::default());
+    let row = |id: &str| {
+        let entry = a.files.entry(id).expect("reads").expect("a row");
+        (
+            entry.content_id.expect("content"),
+            entry.size.expect("a size"),
+        )
+    };
+    let (content, size) = row(&note);
+    let (far_content, far_size) = row(&far);
+    let grants = world.store.grant_requests().len();
+    let gets = world.store.store_gets();
+    let held = |id: &str, content: &str, size: u64| a.files.held_bytes(id, content, size);
+
+    assert_eq!(
+        held(&note, &content, size).expect("reads").as_deref(),
+        Some(text)
+    );
+    assert_eq!(
+        held(&far, &far_content, far_size).expect("reads"),
+        None,
+        "in the drive, and not on this device"
+    );
+
+    // Edited here and not sent: the folder's bytes are not the row's. The
+    // cache still has those.
+    let place = a.path("10-notes/Łódź/umowa #1.md");
+    fs::write(&place, "umowa najmy\n").expect("an edit of the same length");
+    let cached = a.files.cache().path(&content).expect("a key");
+    fs::create_dir_all(cached.parent().expect("a directory")).expect("the cache");
+    fs::write(&cached, text).expect("cached");
+    assert_eq!(
+        held(&note, &content, size).expect("reads").as_deref(),
+        Some(text)
+    );
+    // A cached body that is not what its name says is none.
+    fs::write(&cached, "umowa najmy\n").expect("damaged");
+    assert_eq!(held(&note, &content, size).expect("reads"), None);
+    fs::remove_file(&cached).expect("gone");
+    assert_eq!(held(&note, &content, size).expect("reads"), None);
+
+    // Its bytes are of use for the rows of this device alone: an entry they
+    // do not show gets none, though the cache has them.
+    fs::write(&cached, text).expect("cached");
+    assert!(held("01K00000000000000000000NO1", &content, size).is_err());
+    assert_eq!(
+        world.store.grant_requests().len(),
+        grants,
+        "no grant is asked"
+    );
+    assert_eq!(world.store.store_gets(), gets, "nothing is downloaded");
+}
+
+/// A labelled entry's body is not held for this device, in the cache or in
+/// the folder, as `get` refuses it.
+#[test]
+fn a_labelled_entry_has_no_held_bytes() {
+    let world = World::new();
+    let text = "what may not leave\n".as_bytes();
+    let note = world.file("10-notes/secret.md", text);
+    let a = member(&world, "ana.1", DeviceUse::default());
+    let entry = a.files.entry(&note).expect("reads").expect("a row");
+    let (content, size) = (
+        entry.content_id.expect("content"),
+        entry.size.expect("size"),
+    );
+    let cached = a.files.cache().path(&content).expect("a key");
+    fs::create_dir_all(cached.parent().expect("a directory")).expect("the cache");
+    fs::write(&cached, text).expect("cached");
+    let held = || a.files.held_bytes(&note, &content, size).expect("reads");
+    assert_eq!(held().as_deref(), Some(text));
+
+    a.replica
+        .hold_sources(&a.files.at().domain.clone(), &note, &["other"]);
+    assert_eq!(held(), None);
+    let got = a.files.get(&Target::Entry(note.clone()), &mut |_| {});
+    assert!(
+        matches!(got, Err(keeper_files::FilesError::Labelled(_))),
+        "as get does"
+    );
+}
+
+/// What comes to this device is told by its entry, once its bytes can be read:
+/// to a folder, and to the cache. What another domain's reader asks is not.
+#[test]
+fn what_comes_to_this_device_is_told() {
+    let world = World::new();
+    let a = member(&world, "ana.1", DeviceUse::default());
+    let mut arrivals = a.files.subscribe_arrivals();
+    let mut nobody = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut came = |files: &Files| -> Vec<String> {
+        let std::task::Poll::Ready(entries) = arrivals.poll(&mut nobody) else {
+            return Vec::new();
+        };
+        for entry in &entries {
+            let row = files.entry(entry).expect("reads").expect("a row");
+            let (content, size) = (row.content_id.expect("content"), row.size.expect("size"));
+            let held = files.held_bytes(entry, &content, size).expect("reads");
+            assert!(held.is_some(), "told of what is not here yet");
+        }
+        entries
+    };
+    assert!(came(&a.files).is_empty());
+
+    // A note is pinned: it comes to the folder by itself.
+    let note = world.file("10-notes/idea.md", b"# idea\n");
+    let big = world.file("20-other/big.txt", &[b'a'; 4096]);
+    a.follow();
+    assert!(came(&a.files).contains(&note), "to the folder");
+
+    let got = a.files.get(&Target::Entry(big.clone()), &mut |_| {});
+    assert!(got.expect("fetched").fetched);
+    assert_eq!(came(&a.files), std::slice::from_ref(&big), "to the cache");
+    let again = a.files.get(&Target::Entry(big), &mut |_| {});
+    assert!(!again.expect("cached").fetched);
+    assert!(came(&a.files).is_empty(), "it was here");
+}
+
 /// E01-REQ-21: a file only here under a session's `workspace/` is scratch,
 /// never "waiting to sync"; one beside it, or under a `workspace` folder that
 /// is not a session's, still waits.

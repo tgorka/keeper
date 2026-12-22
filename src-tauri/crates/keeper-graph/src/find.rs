@@ -19,11 +19,16 @@
 //! a page is at most `graphFindPage` hits, and `next` is the offset of the
 //! following one. Hits are grouped by the collection holding them, in the
 //! order of each group's first hit, each with its path from the root.
+//!
+//! `graph.search` ([`crate::search`]) narrows what an index ranked by the
+//! same scope and filters ([`among`]) and draws a node where it sits by the
+//! same rule ([`placed`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use keeper_graph_api::{
-    Find, GraphFindGroupVm, GraphFindHitVm, GraphFindVm, GraphRiverNodeVm, RIVER_LIMITS,
+    Find, GraphFindGroupVm, GraphFindHitVm, GraphFindVm, GraphPlacedNodeVm, GraphRiverNodeVm,
+    RIVER_LIMITS,
 };
 use keeper_ports::Source;
 use keeper_runtime_api::OpError;
@@ -54,9 +59,33 @@ pub struct Parsed {
     incoming: Vec<String>,
     outgoing: Vec<String>,
     properties: Vec<(String, String)>,
+    /// Whether the `Vocabulary` definitions are among what is found: they
+    /// name the graph's words, and are nothing a person kept in it.
+    definitions: bool,
     sort: Sort,
-    limit: usize,
-    offset: usize,
+    pub(crate) limit: usize,
+    pub(crate) offset: usize,
+}
+
+impl Parsed {
+    /// Without the graph's own definitions, as `graph.search` finds.
+    pub(crate) fn no_definitions(self) -> Self {
+        Self {
+            definitions: false,
+            ..self
+        }
+    }
+
+    /// Whether it asks for something only a node of the map can be or have.
+    pub(crate) fn of_nodes(&self) -> bool {
+        self.collection.is_some()
+            || self.kind.is_some()
+            || !self.tags.is_empty()
+            || !self.bands.is_empty()
+            || !self.incoming.is_empty()
+            || !self.outgoing.is_empty()
+            || !self.properties.is_empty()
+    }
 }
 
 /// `input` checked, or the member it is refused at (`InvalidArgument`).
@@ -151,6 +180,7 @@ pub fn parse(input: &Find) -> Result<Parsed, OpError> {
         incoming: input.incoming.iter().map(|r| r.trim().to_owned()).collect(),
         outgoing: input.outgoing.iter().map(|r| r.trim().to_owned()).collect(),
         properties,
+        definitions: true,
         sort,
         limit: usize::try_from(input.limit).unwrap_or(usize::MAX),
         offset,
@@ -229,6 +259,9 @@ fn body(parsed: &Parsed, domain: &str) -> (Sql, Sql) {
     if let Some(kind) = &parsed.kind {
         from.push(" AND n.kind = ?", [json!(kind)]);
     }
+    if !parsed.definitions {
+        from.push(" AND n.kind <> 'Vocabulary'", []);
+    }
     for tag in &parsed.tags {
         from.push(
             " AND EXISTS (SELECT 1 FROM kg_node_tags nt JOIN kg_tags t ON t.id = nt.tag_id \
@@ -294,15 +327,7 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
         domain: &source.database,
     };
     let revision = source.replica.state().rows.to_string();
-    let scope = match &parsed.collection {
-        Some(id) => Some(
-            reader
-                .node(id)?
-                .filter(Item::collection)
-                .ok_or(RiverError::Unknown)?,
-        ),
-        None => None,
-    };
+    let scope = scope(&reader, parsed)?;
     let (with, from) = body(parsed, &source.database);
     let band = river::band_sql();
     let (key, direction, path) = parsed.sort.key_sql("?");
@@ -337,27 +362,7 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
     let ids: Vec<String> = hits.iter().map(|hit| hit.node.id.clone()).collect();
     let incoming = reader.links_in(&ids)?;
     let mut extensions = file_extensions(&reader, &ids)?;
-    let holders = match &scope {
-        // A collection's direct members: every hit is its member.
-        Some(collection) if parsed.direct => ids
-            .iter()
-            .map(|id| (id.clone(), collection.clone()))
-            .collect(),
-        // Under a collection: a holder inside the scope, else the first.
-        Some(_) => {
-            let mut inside = holders_in(&reader, &with, &ids)?;
-            let outside: Vec<String> = ids
-                .iter()
-                .filter(|id| !inside.contains_key(*id))
-                .cloned()
-                .collect();
-            for (child, holder) in reader.holders(&outside)? {
-                inside.entry(child).or_insert(holder);
-            }
-            inside
-        }
-        None => reader.holders(&ids)?,
-    };
+    let holders = shown_in(&reader, parsed, scope.as_ref(), &with, &ids)?;
     let root = reader.root()?;
     let mut groups: Vec<GraphFindGroupVm> = Vec::new();
     let mut at: HashMap<Option<String>, usize> = HashMap::new();
@@ -400,6 +405,122 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
     })
 }
 
+/// The collection a search goes under, which must be an active one here.
+pub(crate) fn scope(reader: &Reader<'_>, parsed: &Parsed) -> Result<Option<Item>, RiverError> {
+    let Some(id) = &parsed.collection else {
+        return Ok(None);
+    };
+    let collection = reader.node(id)?.filter(Item::collection);
+    collection.map(Some).ok_or(RiverError::Unknown)
+}
+
+/// The collection each of `ids`, hits of `parsed`, is shown in.
+fn shown_in(
+    reader: &Reader<'_>,
+    parsed: &Parsed,
+    scope: Option<&Item>,
+    with: &Sql,
+    ids: &[String],
+) -> Result<HashMap<String, Item>, RiverError> {
+    Ok(match scope {
+        // A collection's direct members: every hit is its member.
+        Some(collection) if parsed.direct => ids
+            .iter()
+            .map(|id| (id.clone(), collection.clone()))
+            .collect(),
+        // Under a collection: a holder inside the scope, else the first.
+        Some(_) => {
+            let mut inside = holders_in(reader, with, ids)?;
+            let outside: Vec<String> = ids
+                .iter()
+                .filter(|id| !inside.contains_key(*id))
+                .cloned()
+                .collect();
+            for (child, holder) in reader.holders(&outside)? {
+                inside.entry(child).or_insert(holder);
+            }
+            inside
+        }
+        None => reader.holders(ids)?,
+    })
+}
+
+/// How many ids one statement is given.
+const AMONG: usize = 500;
+
+/// Those of `ids` that are nodes `parsed` lets through.
+pub(crate) fn among(
+    reader: &Reader<'_>,
+    parsed: &Parsed,
+    ids: &[String],
+) -> Result<HashSet<String>, RiverError> {
+    let (with, from) = body(parsed, reader.domain);
+    let mut through = HashSet::with_capacity(ids.len());
+    for part in ids.chunks(AMONG) {
+        let mut sql = Sql::default();
+        sql.push(&with.text, with.params.iter().cloned());
+        sql.push("SELECT DISTINCT n.id AS id", []);
+        sql.push(&from.text, from.params.iter().cloned());
+        sql.push(
+            " AND n.id IN (SELECT value FROM json_each(?))",
+            [json!(json!(part).to_string())],
+        );
+        let rows = reader.query(&sql.text, &sql.params)?;
+        through.extend(rows.iter().filter_map(|row| river::text(row, "id")));
+    }
+    Ok(through)
+}
+
+/// The nodes `ids`, hits of `parsed` under `scope`, with where each sits.
+pub(crate) fn placed(
+    reader: &Reader<'_>,
+    parsed: &Parsed,
+    scope: Option<&Item>,
+    ids: &[String],
+) -> Result<HashMap<String, GraphPlacedNodeVm>, RiverError> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let sql = format!(
+        "SELECT {NODE} FROM kg_nodes n WHERE n.graph = ? AND {ACTIVE} AND n.id IN ({})",
+        river::placeholders(ids.len())
+    );
+    let params: Vec<Value> = std::iter::once(json!(reader.domain))
+        .chain(river::ids(ids))
+        .collect();
+    let nodes = reader.items(&reader.query(&sql, &params)?);
+    let (with, _) = body(parsed, reader.domain);
+    let holders = shown_in(reader, parsed, scope, &with, ids)?;
+    let incoming = reader.links_in(ids)?;
+    let mut extensions = file_extensions(reader, ids)?;
+    let root = reader.root()?;
+    let mut paths: HashMap<&str, Vec<GraphRiverNodeVm>> = HashMap::new();
+    let mut placed = HashMap::with_capacity(nodes.len());
+    for item in nodes {
+        let holder = holders.get(item.id());
+        if let Some(holder) = holder.filter(|holder| !paths.contains_key(holder.id())) {
+            let path = reader.path(root.as_ref(), holder)?;
+            paths.insert(
+                holder.id(),
+                path.into_iter().map(|item| item.node).collect(),
+            );
+        }
+        placed.insert(
+            item.node.id.clone(),
+            GraphPlacedNodeVm {
+                incoming: incoming.get(item.id()).copied().unwrap_or(0),
+                file_extension: extensions.remove(item.id()),
+                collection: holder.map(|holder| holder.node.clone()),
+                path: holder
+                    .and_then(|holder| paths.get(holder.id()).cloned())
+                    .unwrap_or_default(),
+                node: item.node,
+            },
+        );
+    }
+    Ok(placed)
+}
+
 /// A display title often drops the extension. Look up only this page's live
 /// files, in one local read. A graph-only replica still answers the search.
 /// Neither the path nor the original filename goes onto the wire.
@@ -430,18 +551,20 @@ fn file_extensions(
     Ok(rows
         .iter()
         .filter_map(|row| {
-            let name = row.get("name")?.as_str()?;
-            let (stem, ext) = name.rsplit_once('.')?;
-            // A hidden basename or an arbitrary suffix is not a format hint.
-            if stem.is_empty()
-                || !(1..=12).contains(&ext.len())
-                || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
-            {
-                return None;
-            }
-            Some((river::text(row, "node_id")?, ext.to_ascii_lowercase()))
+            let extension = extension_of(row.get("name")?.as_str()?)?;
+            Some((river::text(row, "node_id")?, extension))
         })
         .collect())
+}
+
+/// The lowercase extension of a file called `name`. A hidden basename or an
+/// arbitrary suffix is not a format hint.
+pub(crate) fn extension_of(name: &str) -> Option<String> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    (!stem.is_empty()
+        && (1..=12).contains(&ext.len())
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+    .then(|| ext.to_ascii_lowercase())
 }
 
 /// Each of `ids`' holder inside the scope `with` defines (the collection

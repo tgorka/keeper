@@ -230,15 +230,32 @@ pub fn seed_a_settings_file(path: &Path) {
 /// person; every other route is unreachable.
 pub struct Discovers {
     writes: std::sync::Mutex<&'static str>,
+    /// The person's actor, this device's client and the domain it opens.
+    opens: [String; 3],
+    removed: std::sync::atomic::AtomicBool,
 }
 
 impl Discovers {
     /// Discovery saying `files_writes: open`.
     #[must_use]
     pub fn open() -> Arc<Self> {
+        Self::opening("ana", "dev1", "tgdrive")
+    }
+
+    /// [`Self::open`] for `actor`'s device `client`, opening `domain`.
+    #[must_use]
+    pub fn opening(actor: &str, client: &str, domain: &str) -> Arc<Self> {
         Arc::new(Self {
             writes: std::sync::Mutex::new("open"),
+            opens: [actor, client, domain].map(str::to_owned),
+            removed: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// From the next discovery on, the server no longer knows this device.
+    pub fn remove(&self) {
+        self.removed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// From the next discovery on, `files_writes` is `writes`.
@@ -269,17 +286,22 @@ mod discovers {
                 .writes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let [actor_id, client_id, domain] = self.opens.clone();
             let entry = serde_json::from_value(serde_json::json!({
-                "name": "tgdrive", "mount": "/tgdrive", "kind": "personal",
-                "display_name": "tgdrive", "files_writes": writes,
+                "name": domain, "mount": format!("/{domain}"), "kind": "personal",
+                "display_name": domain, "files_writes": writes,
                 "delegated_keys": ["drive/card.toml"]
             }))
             .expect("an entry");
+            let removed = self.removed.load(std::sync::atomic::Ordering::SeqCst);
             Box::pin(async move {
+                if removed {
+                    return Err(RouteError::Unauthorized);
+                }
                 Ok(Discovery {
-                    actor_id: "ana".to_owned(),
-                    client_id: "dev1".to_owned(),
-                    databases: vec!["tgdrive".to_owned()],
+                    actor_id,
+                    client_id,
+                    databases: vec![domain],
                     entries: vec![entry],
                 })
             })

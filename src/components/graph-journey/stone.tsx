@@ -56,6 +56,29 @@ interface StoneBodyProps {
   onAllEntries?(stone: GraphRiverStoneVm): void;
 }
 
+/**
+ * The lantern on the search's stone, where the flag stands on the current one (epic-journey-search,
+ * DESIGN.md): the flag says where the person is, the lantern what answers them.
+ */
+export function Lantern() {
+  return (
+    <span className="journey-lamp" aria-hidden="true">
+      <span className="journey-lamp-glow" />
+      <svg viewBox="0 0 44 92" aria-hidden="true">
+        <path className="journey-lamp-post" d="M22 57V92" />
+        <path className="journey-lamp-iron" d="M22 7 38.5 21.5H5.5Z" />
+        <path className="journey-lamp-frame" d="M10 22.5h24v28H10Z" />
+        <path
+          className="journey-lamp-pane"
+          d="M12.5 25h8.2v10.6h-8.2ZM23.3 25h8.2v10.6h-8.2ZM12.5 38.2h8.2v10.2h-8.2ZM23.3 38.2h8.2v10.2h-8.2Z"
+        />
+        <path className="journey-lamp-iron" d="M6.5 51.5h31L34 57H10Z" />
+        <circle cx="22" cy="4.4" r="2.9" fill="var(--river-lantern)" />
+      </svg>
+    </span>
+  );
+}
+
 /** The body by display mode (E02-REQ-13). Rows only from `stone.rows` (E02-REQ-12). */
 function StoneBody({
   compact,
@@ -176,6 +199,12 @@ export interface StoneProps {
   onRowContextMenu?(event: MouseEvent<HTMLElement>, node: GraphRiverNodeVm, stoneId: string): void;
   onPreview?(stone: GraphRiverStoneVm): void;
   onAllEntries?(stone: GraphRiverStoneVm): void;
+  /** Over the name instead of what its place says. */
+  eyebrow?: string;
+  /** Under the name instead of what it holds. */
+  note?: string;
+  /** The person is on it, though another stone stands in the river. */
+  here?: boolean;
 }
 
 /**
@@ -218,7 +247,8 @@ export function Stone(props: StoneProps) {
   const parent = place === "parent";
   const { atlas } = useContext(DriveLookContext);
   const marked = !current && (atlas?.several ?? false) && atlas?.isRoot(stone.node.id) === false;
-  const eyebrow = current ? (root ? "Drive root" : "Current") : parent ? "Parent" : null;
+  const eyebrow =
+    props.eyebrow ?? (current ? (root ? "Drive root" : "Current") : parent ? "Parent" : null);
   const style = { "--x": x, "--y": y, "--w": scale, ...props.bounds } as CSSProperties;
   const sizes = `${Math.ceil(scale)}vw`;
   const count = itemCount(stone);
@@ -262,7 +292,7 @@ export function Stone(props: StoneProps) {
             type="button"
             className="journey-stone-button"
             data-stone-button={stone.node.id}
-            aria-current={current ? "location" : undefined}
+            aria-current={current || props.here ? "location" : undefined}
             onClick={(event) => {
               event.stopPropagation();
               props.onActivate(stone, place);
@@ -289,8 +319,8 @@ export function Stone(props: StoneProps) {
             )}
           </button>
         </h3>
-        {parent ? (
-          <p className="journey-counts">{itemsLine(stone)}</p>
+        {parent || props.note !== undefined ? (
+          <p className="journey-counts">{props.note ?? itemsLine(stone)}</p>
         ) : (
           <StoneBody
             compact={place === "right" || stone.role === "source"}

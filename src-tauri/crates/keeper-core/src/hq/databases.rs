@@ -142,21 +142,57 @@ pub fn settings_waiting(
     replica(data_dir, server, database, actor).with_extension("settings")
 }
 
+/// One database's search index for `actor` (`keeper-search`), beside its
+/// replica: a cache of what the replica and the drive hold, with the text of
+/// the person's files in it, so it goes when they do.
+pub fn search_index(data_dir: &Path, server: &ServerUrl, database: &str, actor: &str) -> PathBuf {
+    replica(data_dir, server, database, actor).with_extension("search")
+}
+
+/// The files of the search index `index`. The log first: an index left without
+/// it is only older, where a log left alone would be played back into the next
+/// one.
+pub(crate) fn index_files(index: PathBuf) -> [PathBuf; 3] {
+    [
+        index.with_extension("search-wal"),
+        index.with_extension("search-shm"),
+        index,
+    ]
+}
+
+/// Delete the search index `index` ([`search_index`]), its log with it: it goes
+/// whenever the text in it may not stay, whatever else of its database does.
+/// Nobody writes it any more. None there is none to delete.
+pub fn remove_search_index(index: &Path) -> std::io::Result<()> {
+    for file in index_files(index.to_owned()) {
+        match std::fs::remove_file(&file) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// What else of one database's copy for `actor` lies beside its replica:
-/// the graph's query projection and intent queue, the jobs state directory
-/// and the settings waiting to be published. The replica's own files are the opener's
+/// the graph's query projection and intent queue, the jobs state directory,
+/// the settings waiting to be published and the search index with its log.
+/// The replica's own files are the opener's
 /// ([`keeper_ports::Opener::remove`]).
 pub fn beside_replica(
     data_dir: &Path,
     server: &ServerUrl,
     database: &str,
     actor: &str,
-) -> [PathBuf; 4] {
+) -> [PathBuf; 7] {
+    let [log, shared, index] = index_files(search_index(data_dir, server, database, actor));
     [
         projection(data_dir, server, database, actor),
         graph_queue(data_dir, server, database, actor),
         jobs_state(data_dir, server, database, actor),
         settings_waiting(data_dir, server, database, actor),
+        log,
+        shared,
+        index,
     ]
 }
 
@@ -358,6 +394,29 @@ mod tests {
         assert_eq!(jobs_dir.file_name(), Some("ana.jobs".as_ref()));
         assert!(jobs_dir.starts_with(server_dir(data, &a)));
         assert_eq!(beside_replica(data, &a, "alpha", "ana")[2], jobs_dir);
+    }
+
+    /// The search index lies beside its replica under names SQLite gives its
+    /// log too, and all three go with a left domain.
+    #[test]
+    fn the_search_index_lies_beside_its_replica_and_goes_with_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = server("http://100.64.0.7:8790");
+        let index = search_index(dir.path(), &a, "alpha", "ana");
+        assert_eq!(
+            index.parent(),
+            replica(dir.path(), &a, "alpha", "ana").parent()
+        );
+        assert_eq!(index.file_name(), Some("ana.search".as_ref()));
+        std::fs::create_dir_all(index.parent().expect("parent")).expect("mkdir");
+        let db = rusqlite::Connection::open(&index).expect("opens");
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t (x);")
+            .expect("written");
+        let beside = beside_replica(dir.path(), &a, "alpha", "ana");
+        let made = std::fs::read_dir(index.parent().expect("parent")).expect("lists");
+        let made: Vec<PathBuf> = made.map(|entry| entry.expect("an entry").path()).collect();
+        assert_eq!(made.len(), 3, "{made:?}");
+        assert!(made.iter().all(|path| beside.contains(path)), "{made:?}");
     }
 
     /// The terminal names counted as resolved are exactly the graph

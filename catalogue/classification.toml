@@ -283,6 +283,13 @@ reason = "read: one page of related nodes in a single direction (out or in) from
 sha256 = "223052bfc374b32cde6eeef4426cd5bfa2fb9a3240280fc8f60883886a3a3277"
 
 [[classified]]
+id = "graph.cypher"
+change = "added"
+reviewer = "epic-journey-search contract commit (2026-12-22), coordinator; the epic's review against the built code is owed (R-HQ-18)"
+reason = "read (JS/AD-4, JS/AD-5, INV-3): one openCypher query of reading clauses only over this device's replica of the domain and, by CALL search.*, its search index on this device (INV-18: no remote call); beside the graph's own rows it returns passage, as graph.search does: text from inside the domain's files as that index holds it, and only while the file's row is live here; a writing clause is an answer (problem), never an effect; bounded in time, steps, rows and memory, and in how many run at once; proposal \"none\", no wire rule"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
 id = "graph.edit"
 change = "added"
 reviewer = "journey E01 story 2 (graph.find, graph.watch and graph.edit), Opus 5.5 implementer; the review lane's check against the built code is owed (R-HQ-18)"
@@ -395,6 +402,13 @@ reason = "read (RJ/AD-3, INV-3): one frame of the river map computed from this d
 sha256 = "0d7189c97748666e05e725f9583777ca4971488bcbae6aff0e6ebf6430316810"
 
 [[classified]]
+id = "graph.search"
+change = "added"
+reviewer = "epic-journey-search contract commit (2026-12-22), coordinator; the epic's review against the built code is owed (R-HQ-18)"
+reason = "read (JS/AD-1, INV-3): the domain's nodes and files that say or mean some words, ranked by this device's search index and drawn from the replica's rows as they are now (INV-18: no remote call, no download), with the passage that matched: text from inside the domain's files as that index holds it, and only while the file's row is live here; the same domains as graph.find, and no file files.get would not give the same caller; paged by offset; bounded in time and in how many run at once; proposal \"none\", no wire rule"
+sha256 = "85546a066530d4faa56e54d4e01aa4e9d60ce35e860692a67dcdd8c8bca50243"
+
+[[classified]]
 id = "graph.status"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"
@@ -420,6 +434,13 @@ id = "graph.view_node"
 change = "added"
 reviewer = "journey E01 story 1 (graph.river and graph.view_node), Opus 5.5 implementer; the review lane's check against the built code is owed (R-HQ-18)"
 reason = "read (RJ/AD-3, INV-3): the inspector's model of one node (properties with their locks, $locator, incoming links) from this device's replica of the domain only, with this device's waiting edits when the domain's queue file exists (never created by the read); a node or domain not here is the wire's unknown_domain NOT_FOUND; proposal \"none\", no wire rule"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "graph.vocabulary"
+change = "added"
+reviewer = "epic-journey-search contract commit (2026-12-22), coordinator; the epic's review against the built code is owed (R-HQ-18)"
+reason = "read (JS/AD-6, INV-3): the kinds, relations, property keys with frequent values, tags and functions a query can name, counted over this device's replica of the domain; proposal \"none\", no wire rule"
 sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]

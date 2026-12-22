@@ -13,6 +13,9 @@
 //! server (refreshing them periodically while serving) and holds each listed
 //! domain's directory, as the app does.
 //!
+//! Beside the replica of each listed domain it keeps that domain's search
+//! index ([`crate::search`]), which `graph.search` answers from.
+//!
 //! `--home <domain>` holds the organisation's domain for `app.home` alone: it
 //! is opened and its directory followed, and it is handed to nothing else.
 //!
@@ -31,6 +34,7 @@ use std::time::Duration;
 use keeper_accounts_api::DomainKind;
 use keeper_graph::module::DomainBinding;
 use keeper_graph::wire_host::{eligibility, GraphWireHost, HeldDomain};
+use keeper_graph_api::SearchIndex;
 use keeper_ports::Source;
 use keeper_runtime::system_now_ms;
 use keeper_runtime_api::{DomainRef, Listener, WirePolicy, WriteMode};
@@ -39,6 +43,7 @@ use keeper_wire_api::{DataLock, LockError};
 use serde_json::json;
 
 use crate::output::Printer;
+use crate::search::Kept;
 use crate::{EXIT_FAILURE, EXIT_OK, EXIT_PREREQUISITE};
 
 /// `keeper-cli serve`'s arguments.
@@ -225,7 +230,7 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
     let home_held = held_domains(&home);
     // The reach list, checked once here and again at every call (MA/OQ-3):
     // the replica's half, then the domain's kind (123.7, A-9, A-22 d).
-    let discovery_error = match token.as_deref() {
+    let undiscovered = match token.as_deref() {
         Some(tok) => {
             let (state, url, tok) = (args.state.clone(), args.url.clone(), tok.to_owned());
             match tokio::task::spawn_blocking(move || {
@@ -234,12 +239,14 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
             .await
             {
                 Ok(Ok(())) => None,
-                Ok(Err(sentence)) => Some(sentence),
-                Err(error) => Some(error.to_string()),
+                Ok(Err(why)) => Some(why),
+                Err(error) => Some(error.to_string().into()),
             }
         }
         None => None,
     };
+    let removed = undiscovered.as_ref().is_some_and(|why| why.removed);
+    let discovery_error = undiscovered.map(|why| why.sentence);
     let listed_refs: Vec<DomainRef> = args
         .domain
         .iter()
@@ -317,6 +324,22 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         crate::files::bindings_over(&args.state, &args.url, &listed_sources, token.as_deref());
     let host = wire_host(&args.state, policy, held);
     let config = crate::graph::serve_config(&args.state);
+    // The index of what the socket reaches, and of nothing else opened here;
+    // none, and none left, where the server no longer knows this device.
+    let indexes = {
+        let (state, url) = (args.state.clone(), args.url.clone());
+        let sources = listed_sources.clone();
+        let opened = tokio::task::spawn_blocking(move || {
+            let kept = Kept::of(&state, &url, &sources);
+            match removed {
+                true => kept.remove(),
+                false => kept.open(),
+            }
+            Arc::new(kept)
+        });
+        opened.await.ok()
+    };
+    let search = indexes.clone().map(|i| i as Arc<dyn SearchIndex>);
     let dispatch = match crate::compose::serve(
         config,
         &args.url,
@@ -326,6 +349,7 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         files,
         Arc::new(host),
         args.node_context,
+        search,
     ) {
         Ok(dispatch) => Arc::new(dispatch),
         Err(error) => {
@@ -369,6 +393,7 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
     });
     let rediscovery = token.map(|tok| {
         let (state, url) = (args.state.clone(), args.url.clone());
+        let indexes = indexes.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(crate::reach::REDISCOVERY);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -376,8 +401,12 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
             loop {
                 tick.tick().await;
                 let (state, url, tok) = (state.clone(), url.clone(), tok.clone());
+                let indexes = indexes.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _ = crate::reach::keep_discovered(&state, &url, &tok);
+                    let kept = crate::reach::keep_discovered(&state, &url, &tok);
+                    if let Some(indexes) = indexes {
+                        indexes.discovered(&kept);
+                    }
                 })
                 .await;
             }
@@ -388,6 +417,10 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         task.abort();
     }
     server.stop().await;
+    // Before the replicas it follows close.
+    if let Some(indexes) = indexes {
+        let _ = tokio::task::spawn_blocking(move || indexes.stop()).await;
+    }
     EXIT_OK
 }
 

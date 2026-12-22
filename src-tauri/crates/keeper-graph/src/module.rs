@@ -181,6 +181,8 @@ struct Inner {
     domains: Vec<DomainBinding>,
     /// What reads a document's own words ([`crate::ui::DocumentFacts`]).
     documents: Option<crate::ui::DocumentReader>,
+    /// This composition's search index, where it keeps one.
+    search: Option<Arc<dyn api::SearchIndex>>,
 }
 
 /// The facade the graph's handlers are given: one method per verb, each
@@ -250,12 +252,25 @@ impl GraphModule {
         domains: Vec<DomainBinding>,
         documents: Option<crate::ui::DocumentReader>,
     ) -> Self {
+        Self::searching(config, domains, documents, None)
+    }
+
+    /// [`GraphModule::reading`] with this composition's search index, which
+    /// `graph.search` and `graph.cypher`'s `search.*` procedures rank with.
+    #[must_use]
+    pub fn searching(
+        config: GraphConfig,
+        domains: Vec<DomainBinding>,
+        documents: Option<crate::ui::DocumentReader>,
+        search: Option<Arc<dyn api::SearchIndex>>,
+    ) -> Self {
         Self {
             facade: Arc::new(GraphFacade {
                 inner: Arc::new(Inner {
                     config,
                     domains,
                     documents,
+                    search,
                 }),
             }),
         }
@@ -344,6 +359,21 @@ impl Module for GraphModule {
         bind!(b, f, read, "graph.river", river);
         bind!(b, f, read, "graph.view_node", view_node);
         bind!(b, f, read, "graph.find", find);
+        bind!(b, f, read, "graph.vocabulary", vocabulary);
+        // `graph.search` and `graph.cypher` read who calls: one place among
+        // those that run is the person's.
+        let facade = Arc::clone(f);
+        b.read("graph.search", move |context, input| {
+            let facade = Arc::clone(&facade);
+            let local = context.caller().is_local();
+            async move { facade.search(context.witness(), local, input).await }
+        });
+        let facade = Arc::clone(f);
+        b.read("graph.cypher", move |context, input| {
+            let facade = Arc::clone(&facade);
+            let local = context.caller().is_local();
+            async move { facade.cypher(context.witness(), local, input).await }
+        });
         // `graph.edit` reads who calls: only the person joins waiting edits.
         let facade = Arc::clone(f);
         b.write("graph.edit", move |context, input| {
@@ -378,6 +408,17 @@ impl Module for GraphModule {
         };
         runtime(&args).err().map(|e| e.to_string())
     }
+}
+
+/// `read`, blocking on the replica, as an operation's answer.
+async fn reading<T: serde::Serialize + Send + 'static>(
+    read: impl FnOnce() -> Result<T, OpError> + Send + 'static,
+) -> Reply {
+    let answer = tokio::task::spawn_blocking(read).await.map_err(|e| {
+        OpError::new(ErrorCode::Unavailable, "storage_unavailable", e.to_string())
+    })??;
+    serde_json::to_value(answer)
+        .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()))
 }
 
 /// A domain not bound here, or a node not here: the wire's `NOT_FOUND`
@@ -442,7 +483,7 @@ fn refused_edit(sentence: String) -> EditAnswer {
 }
 
 /// A journey read's refusal as the catalogue answers it.
-fn river_error(error: crate::river::RiverError) -> OpError {
+pub(crate) fn river_error(error: crate::river::RiverError) -> OpError {
     match error {
         crate::river::RiverError::Unknown => unknown_domain(),
         crate::river::RiverError::NotHere => OpError::new(
@@ -1276,6 +1317,29 @@ impl GraphFacade {
             .map_err(river_error)?;
         serde_json::to_value(page)
             .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()))
+    }
+
+    /// `graph.search` (JS/AD-1): what says or means some words in one
+    /// domain, ranked by this device's index, or by names and properties
+    /// alone where it keeps none. A person (`local`) has a place of their own
+    /// among the searches that run; a call let go of ends its search.
+    pub async fn search(&self, _: &Read, local: bool, input: api::Search) -> Reply {
+        let (_, source) = self.bound(&input.target)?;
+        crate::search::asked(source, input, self.inner.search.clone(), local).await
+    }
+
+    /// `graph.cypher` (JS/AD-4): one query that only reads, over the
+    /// domain's replica, offline too. A person (`local`) has a place of their
+    /// own among the queries that run; a call let go of ends its query.
+    pub async fn cypher(&self, _: &Read, local: bool, input: api::Cypher) -> Reply {
+        let (_, source) = self.bound(&input.target)?;
+        crate::cypher::asked(source, input, self.inner.search.clone(), local).await
+    }
+
+    /// `graph.vocabulary` (JS/AD-6): the names a query can use here.
+    pub async fn vocabulary(&self, _: &Read, input: api::Vocabulary) -> Reply {
+        let (_, source) = self.bound(&input.target)?;
+        reading(move || crate::vocabulary::vocabulary(&source)).await
     }
 
     /// `graph.watch` (RJ/AD-3, KD/AD-9): a tick after each commit that

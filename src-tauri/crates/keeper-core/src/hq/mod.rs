@@ -1384,17 +1384,21 @@ impl Hq {
             // Whatever becomes of the replica, the files state of a domain the
             // person left goes now: its cache, its waiting puts and this
             // device's rows; pinned files stay in their folders (119.1,
-            // DF/AD-13).
+            // DF/AD-13). The search index goes with it, as the text of the
+            // same files is in it (JS/AD-2).
             let state_dir = databases::replica(&data_dir, &server, name, &pairing.actor_id)
                 .with_extension("files");
+            let index = databases::search_index(&data_dir, &server, name, &pairing.actor_id);
             let (server_name, domain) = (server.as_str().to_owned(), name.clone());
             let left_files = tokio::task::spawn_blocking(move || {
+                let index_gone = databases::remove_search_index(&index);
                 keeper_files::local::leave(
                     &keeper_files::Layout::under(&state_dir),
                     &server_name,
                     &domain,
                 )
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?;
+                index_gone.map_err(|error| error.to_string())
             })
             .await
             .unwrap_or_else(|error| Err(error.to_string()));

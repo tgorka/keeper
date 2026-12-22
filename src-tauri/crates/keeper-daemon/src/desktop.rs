@@ -67,6 +67,10 @@ pub trait Shell: Send + Sync + 'static {
     /// `domain` opened as `keeper-files` reads it, with its transfer, as the
     /// Files view opens it.
     fn open_files(&self, hq: &Hq, domain: &str) -> Result<Files, String>;
+    /// `domain`'s files as this device holds them, with no transfer and no
+    /// subscription, linked or not: what the search index reads texts from,
+    /// which downloads nothing.
+    fn open_files_here(&self, hq: &Hq, domain: &str) -> Result<Files, String>;
     /// The notes vaults this process holds (AD-56: vault IO is the
     /// shell's).
     fn vaults(&self) -> Arc<dyn NotesVaults>;
@@ -272,6 +276,16 @@ pub fn graph_parts(
     state: PathBuf,
     sources: Vec<keeper_ports::Source>,
 ) -> (AppInfo, GraphModule) {
+    graph_searching(server, state, sources, None)
+}
+
+/// [`graph_parts`], its graph module ranking with `search`.
+fn graph_searching(
+    server: &str,
+    state: PathBuf,
+    sources: Vec<keeper_ports::Source>,
+    search: Option<Arc<dyn keeper_graph_api::SearchIndex>>,
+) -> (AppInfo, GraphModule) {
     let domains: Vec<DomainBinding> = sources
         .into_iter()
         .map(|source| DomainBinding {
@@ -302,17 +316,19 @@ pub fn graph_parts(
     };
     (
         info,
-        GraphModule::reading(config, domains, Some(crate::document_facts::read)),
+        GraphModule::searching(config, domains, Some(crate::document_facts::read), search),
     )
 }
 
 /// The modules bound to `data_dir`'s domains over `shell`'s `Hq`, the
-/// runtime's info, and the wire's host.
+/// runtime's info, and the wire's host. The graph ranks with `search`, which
+/// is only handed over here: nothing is opened for it.
 fn bind(
     data_dir: &Path,
     shell: &Arc<dyn Shell>,
     slot: Option<StateSlot>,
     relayed: &Arc<RwLock<Vec<String>>>,
+    search: Arc<dyn keeper_graph_api::SearchIndex>,
 ) -> (AppInfo, Domains, Arc<GraphWireHost>) {
     let hq = shell.hq();
     let sources = hq.as_ref().map(|hq| hq.sources()).unwrap_or_default();
@@ -385,7 +401,7 @@ fn bind(
             move || reached_vaults(slot, &relayed, host_vaults.as_ref())
         }),
     );
-    let (info, graph) = graph_parts(&server, state, sources);
+    let (info, graph) = graph_searching(&server, state, sources, Some(search));
     // Story 123.7: the accounts module reads the view keeper-core keeps under
     // the data directory for this device's agents server.
     let accounts = keeper_accounts::module::AccountsConfig {
@@ -421,6 +437,8 @@ fn bind(
 pub(crate) struct DomainsKey {
     server: Option<String>,
     hq: Option<Arc<Hq>>,
+    /// The server no longer knows this device: nothing of its files answers.
+    removed: bool,
     domains: Vec<HeldKey>,
 }
 
@@ -445,6 +463,7 @@ impl PartialEq for HeldKey {
 impl PartialEq for DomainsKey {
     fn eq(&self, other: &Self) -> bool {
         self.server == other.server
+            && self.removed == other.removed
             && match (&self.hq, &other.hq) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 (None, None) => true,
@@ -485,6 +504,7 @@ impl DomainsKey {
         });
         Self {
             server,
+            removed: hq.as_ref().is_some_and(|hq| hq.removed()),
             hq,
             domains,
         }
@@ -520,7 +540,13 @@ impl Core {
     /// host answers the section's reach list, its dispatcher decides the
     /// socket's proposals), and each binding's.
     pub fn compose(&self, data_dir: &Path, shell: &Arc<dyn Shell>) -> Result<Composed, String> {
-        let (mut info, domains, host) = bind(data_dir, shell, self.state, &self.ticked_vaults);
+        let (mut info, domains, host) = bind(
+            data_dir,
+            shell,
+            self.state,
+            &self.ticked_vaults,
+            Arc::clone(&self.search) as Arc<dyn keeper_graph_api::SearchIndex>,
+        );
         info.build.clone_from(&self.build);
         info.reserved_actions.clone_from(&self.reserved_actions);
         let graph_edits = domains.graph.sender();
@@ -576,6 +602,18 @@ impl Core {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(composed.graph_edits.run());
         }
+        // The search index is of the live binding alone. It opens on a thread
+        // of its own: a switch-on binds on an async one.
+        self.search.bind({
+            let (dir, ports) = (data_dir.to_path_buf(), Arc::clone(shell));
+            move || {
+                let Some(hq) = ports.hq() else {
+                    return crate::search::Wanted::default();
+                };
+                let (server, _) = server_and_state(&dir);
+                crate::search::domains(&dir, &server, &hq, &ports)
+            }
+        });
         *self.bound_to.lock().unwrap_or_else(PoisonError::into_inner) = Some(key);
         self.settle_if_ready(shell);
         if switched_on(self.state) {
@@ -673,6 +711,13 @@ impl Core {
     #[must_use]
     pub fn live_host(&self) -> Arc<dyn WireHost> {
         Arc::clone(&self.host) as Arc<dyn WireHost>
+    }
+
+    /// End the search index's background work, for good, before the replicas
+    /// it follows close: some tenths of a second at most, blocking. No later
+    /// binding opens one.
+    pub fn stop_search(&self) {
+        self.search.stop();
     }
 
     /// Wake [`Core::follow_domains`] now: the shell's agents server finished

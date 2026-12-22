@@ -7,10 +7,12 @@
  *   screenshot at 1920×1080 and at 1280×800 with one docked panel, as `cdp-NN-<width>.webp` in
  *   `OUT`, so the owner can lay each beside its still and record acceptance per scene. Scene 06
  *   (the floating reading window) is the shell's leaf viewer (journey E02 S4); where Open is not
- *   offered it is listed as not drawn.
+ *   offered it is listed as not drawn. Scenes 11 to 13 are the search's (epic-journey-search): the
+ *   bar unfolded, its answer on the stone with the lantern, and a query being written.
  * - Motion: after 10 s idle with Motion on, every running animation in the view animates only
  *   `transform` and `opacity` and at most 12 leaves are mounted; a blurred window and a hidden
- *   document leave none running; with reduced motion emulated, none runs at all.
+ *   document leave none running; with reduced motion emulated, none runs at all. The same while the
+ *   search bar unfolds, its stone rises and the bar folds.
  *
  *   bun run dev --host 127.0.0.1 --port 8133 --strictPort        # the app
  *   chromium --headless=new --disable-gpu --hide-scrollbars \
@@ -312,16 +314,101 @@ async function scenes(session: Session, width: number, height: number): Promise<
   }
   await session.evaluate(`${q(".journey-water-link-toggle")}.click()`);
   await clickButton(session, "Close inspector");
-  // Typed as React hears it: the native setter, then an input event.
-  await session.evaluate(`(() => {
-    const field = ${q(".journey-search-input")};
-    field.focus();
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, 'harbor');
-    field.dispatchEvent(new Event('input', { bubbles: true }));
-  })()`);
+  await clickButton(session, "Filter in 2026");
+  await type(session, "[data-filter-field]", "harbor");
   await waitFor(session, "filtered results on the stone", q(".journey-face [data-row] mark"));
   shots.push(await shoot(session, name("08")));
+
+  await unfold(session);
+  shots.push(await shoot(session, name("11")));
+  await type(session, ".journey-search-input", "harbor berth");
+  await waitFor(session, "the search stone", q('[data-stone="journey-search"] [data-row]'));
+  await press(session, "Escape");
+  shots.push(await shoot(session, name("12")));
+  await unfold(session);
+  await clickButton(session, "Cypher");
+  await waitFor(session, "the query's field", q(".journey-cypher"));
+  shots.push(await shoot(session, name("13")));
   return shots;
+}
+
+/** Type `text` as React hears it: the native setter, then an input event. */
+async function type(session: Session, field: string, text: string): Promise<void> {
+  await session.evaluate(`(() => {
+    const field = ${q(field)};
+    field.focus();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')
+      .set.call(field, ${JSON.stringify(text)});
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+}
+
+const unfold = (session: Session) => session.evaluate(`${q(".journey-search-input")}.click()`);
+
+/**
+ * What moves in the first frames after `act`: the view's animations that were not there before, by
+ * what they animate.
+ */
+async function moved(session: Session, act: string): Promise<{ count: number; names: string[] }> {
+  return session.evaluate(`(async () => {
+    const view = document.querySelector('.journey-view');
+    const mine = () => document.getAnimations().filter((a) => {
+      const target = a.effect && a.effect.target;
+      return target instanceof Element && view.contains(target);
+    });
+    const before = new Set(mine());
+    const seen = new Set();
+    const names = new Set();
+    ${act};
+    for (let i = 0; i < 40; i += 1) {
+      await new Promise((r) => setTimeout(r, 16));
+      for (const a of mine()) {
+        // A hover's tint is the person's hand on the map, not what the search moves.
+        if (before.has(a) || seen.has(a) || a.playState !== 'running') continue;
+        seen.add(a);
+        for (const frame of a.effect.getKeyframes()) {
+          for (const key of Object.keys(frame)) {
+            if (!['offset', 'computedOffset', 'easing', 'composite'].includes(key)) names.add(key);
+          }
+        }
+      }
+    }
+    return { count: seen.size, names: [...names].sort() };
+  })()`);
+}
+
+/** The search's own motion: the bar unfolding, the stone rising, the bar folding. */
+async function searchMotion(session: Session, still: boolean): Promise<string[]> {
+  const problems: string[] = [];
+  const said = still ? "reduced motion" : "Motion on";
+  const steps: [string, () => Promise<{ count: number; names: string[] }>][] = [
+    ["unfolds", () => moved(session, `${q(".journey-search-input")}.click()`)],
+    [
+      "answers",
+      async () => {
+        const waiting = moved(session, "await new Promise((r) => setTimeout(r, 150))");
+        await type(session, ".journey-search-input", "harbor berth");
+        return waiting;
+      },
+    ],
+    [
+      "folds",
+      () =>
+        moved(
+          session,
+          `${q(".journey-search-input")}.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`,
+        ),
+    ],
+  ];
+  for (const [step, run] of steps) {
+    const { count, names } = await run();
+    console.log(`${said}: the search ${step}:`, JSON.stringify({ count, names }));
+    const extra = names.filter((name) => name !== "transform" && name !== "opacity");
+    if (extra.length > 0) problems.push(`the search ${step}: animates ${extra.join(", ")}`);
+    if (still && count > 0) problems.push(`${said}: ${count} running while the search ${step}`);
+    if (!still && count === 0) problems.push(`the search ${step} with nothing moving`);
+  }
+  return problems;
 }
 
 async function motion(session: Session): Promise<string[]> {
@@ -336,6 +423,8 @@ async function motion(session: Session): Promise<string[]> {
   if (idle.leaves > 12) problems.push(`idle: ${idle.leaves} leaves`);
   const extra = idle.properties.filter((p) => p !== "transform" && p !== "opacity");
   if (extra.length > 0) problems.push(`idle: animates ${extra.join(", ")}`);
+  problems.push(...(await searchMotion(session, false)));
+  await clickButton(session, "Clear search");
 
   await session.evaluate(`window.dispatchEvent(new Event('blur'))`);
   await sleep(SETTLE_MS);
@@ -374,6 +463,7 @@ async function motion(session: Session): Promise<string[]> {
     // The shell's own (a loading spinner beside the account menu in the mock shell): not the view's.
     console.log(`reduced motion: ${reduced.anywhere - reduced.running} running outside the view`);
   }
+  problems.push(...(await searchMotion(session, true)));
   await session.send("Emulation.setEmulatedMedia", { features: [] });
   return problems;
 }

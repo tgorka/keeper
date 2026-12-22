@@ -4536,3 +4536,47 @@ async fn discovery_sets_and_updates_store_slots_in_place() {
 mod home_tests;
 #[path = "publish_tests.rs"]
 mod publish_tests;
+
+/// JS/AD-2: the index has the text of the domain's files in it, so it goes with
+/// the files cache, although the replica stays for the writes only it has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_search_index_of_a_left_domain_goes_though_its_copy_is_kept() {
+    use keeper_accounts_api::DomainKind::{General, Group};
+    let world = World::new();
+    let server = world.paired("https://hq.example.org", &[]);
+    seeded(
+        &world,
+        &server,
+        &[("makidrive", &["ana", "bo"]), ("crew", &["ana"])],
+    );
+    let both = described(&[entry("makidrive", General), entry("crew", Group)]);
+    *lock(&world.routes.discovery) = Some(Ok(both));
+    let opener = Arc::new(Unlinked::default());
+    let hq = real_hq(&world, Arc::clone(&opener) as Arc<dyn Opener>);
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    until("both linked", || {
+        linked(&hq, "makidrive") && linked(&hq, "crew")
+    })
+    .await;
+    let replica = databases::replica(&world.data_dir(), &server, "crew", "ana");
+    let index = databases::search_index(&world.data_dir(), &server, "crew", "ana");
+    for file in databases::index_files(index.clone()) {
+        std::fs::write(&file, "the text of every file of crew").expect("an index");
+    }
+    let other = databases::search_index(&world.data_dir(), &server, "makidrive", "ana");
+    std::fs::write(&other, "of the domain that stays").expect("an index");
+    let cache = replica.with_extension("files").join("cache");
+    std::fs::create_dir_all(&cache).expect("a cache");
+    std::fs::write(cache.join("x"), "a body").expect("a body");
+
+    *lock(&world.routes.discovery) = Some(Ok(described(&[entry("makidrive", General)])));
+    until("crew left", || left_shown(&hq, "crew")).await;
+    assert!(replica.is_file(), "the unsent write is kept");
+    assert!(!cache.exists());
+    for file in databases::index_files(index) {
+        assert!(!file.exists(), "{}", file.display());
+    }
+    assert!(other.is_file());
+    hq.shutdown().await;
+}

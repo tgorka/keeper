@@ -282,7 +282,8 @@ describe("open (E02-REQ-09, E02-REQ-16)", () => {
     };
     render(<RiverView />);
     await screen.findByText("tgdrive is not on this device.");
-    expect(fake.watches).toHaveLength(1);
+    // The watch opens in an effect after the sentence is drawn: on a busy machine, later than it.
+    await waitFor(() => expect(fake.watches).toHaveLength(1));
     fake.fail = null;
     fake.watchRefused = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));

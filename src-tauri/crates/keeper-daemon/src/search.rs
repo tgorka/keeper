@@ -1,0 +1,493 @@
+//! The search index of this device's drives (JS/AD-2), as one [`crate::Core`]
+//! keeps it: one `keeper-search` index beside each held domain's replica,
+//! bound when the core's modules are and stopped before the replicas close.
+//!
+//! - [`Search`] is what every composition's graph module ranks with. Only
+//!   [`Search::bind`] opens anything: a composition Settings makes for itself
+//!   asks the live index, and keeper's window in daemon mode, which holds no
+//!   domain, opens none (INV-1). A device the server removed opens none
+//!   either, and deletes those it had.
+//! - A file's text comes from what this device already holds of it
+//!   ([`HeldTexts`]): the context engine's snapshot, with the vectors it
+//!   brought and under its lease, then the drive's folder, then the file
+//!   cache. Never the network.
+//! - Vectors come from the process's one embedding model, where this build
+//!   has it and the person installed it.
+
+use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use keeper_core::hq::{databases, Hq};
+use keeper_files::readers::Arrivals;
+use keeper_files::Files;
+use keeper_graph_api::{SearchIndex, SearchQuestion, SearchRanking};
+use keeper_ports::server::ServerUrl;
+use keeper_ports::{LinkState, Source};
+use keeper_search::{Domain, Embedder, Entry, Indexes, Lease, News, Read, Texts};
+
+use crate::desktop::Shell;
+
+/// The indexes of a core's live binding, whichever that is.
+#[derive(Default)]
+pub struct Search {
+    held: Mutex<Held>,
+    /// Told of a binding and of a stop.
+    moved: Condvar,
+    /// Held while one binding's indexes give way to the next one's, so no
+    /// file has two writers.
+    changing: Mutex<()>,
+}
+
+#[derive(Default)]
+struct Held {
+    indexes: Option<Arc<Indexes>>,
+    /// Counts the bindings: an opening another binding overtook is dropped.
+    binding: u64,
+    stopped: bool,
+}
+
+/// How often a domain left out for holding nothing but logs is looked at
+/// again: a drive may be made in it at any time, which changes no binding.
+#[cfg(not(test))]
+const LOOK_AGAIN: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const LOOK_AGAIN: Duration = Duration::from_millis(50);
+
+/// What a binding is to index.
+#[derive(Default)]
+pub(crate) struct Wanted {
+    pub(crate) domains: Vec<Domain>,
+    /// Those of the binding's that are left out, for now.
+    logs: Vec<HeldTexts>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Held {
+    fn wants(&self, binding: u64) -> bool {
+        !self.stopped && self.binding == binding
+    }
+}
+
+impl Search {
+    /// From now on the indexes of what `wanted` answers, in place of those of
+    /// the binding before. It returns at once: opening reads the files, tenths
+    /// of a second for a large drive, and until then the names answer.
+    pub(crate) fn bind(self: &Arc<Self>, wanted: impl Fn() -> Wanted + Send + 'static) {
+        let Some(binding) = self.next() else {
+            return;
+        };
+        let search = Arc::clone(self);
+        let thread = std::thread::Builder::new().name("keeper-search-open".to_owned());
+        let spawned = thread.spawn(move || {
+            let mut logs = search.change(binding, &wanted);
+            while search.left_out_long(binding, &logs) {
+                logs = search.change(binding, &wanted);
+            }
+        });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "search: this device's drives are not indexed");
+        }
+    }
+
+    /// The number of a new binding; `None` after a stop.
+    fn next(&self) -> Option<u64> {
+        let mut held = lock(&self.held);
+        if held.stopped {
+            return None;
+        }
+        held.binding += 1;
+        self.moved.notify_all();
+        Some(held.binding)
+    }
+
+    /// Opens what `binding` wants, unless another came after it; what it left
+    /// out.
+    fn change(&self, binding: u64, wanted: &dyn Fn() -> Wanted) -> Vec<HeldTexts> {
+        let _one_at_a_time = lock(&self.changing);
+        let before = {
+            let mut held = lock(&self.held);
+            // The later one may have been the quicker: what is open is its.
+            if !held.wants(binding) {
+                return Vec::new();
+            }
+            held.indexes.take()
+        };
+        if let Some(before) = before {
+            before.stop();
+        }
+        let Wanted { domains, logs } = wanted();
+        if domains.is_empty() {
+            return logs;
+        }
+        let indexes = Arc::new(Indexes::open(domains));
+        let mut held = lock(&self.held);
+        // Stopped, or bound again, while it opened: it never begins.
+        if held.wants(binding) {
+            Arc::clone(&indexes).follow();
+            held.indexes = Some(indexes);
+        }
+        logs
+    }
+
+    /// Waits until one of `logs` holds more than that; `false` once `binding`
+    /// is over, or when there are none.
+    fn left_out_long(&self, binding: u64, logs: &[HeldTexts]) -> bool {
+        while !logs.is_empty() {
+            let mut held = lock(&self.held);
+            if held.wants(binding) {
+                held = self
+                    .moved
+                    .wait_timeout(held, LOOK_AGAIN)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+            if !held.wants(binding) {
+                return false;
+            }
+            drop(held);
+            if !logs.iter().all(HeldTexts::logs_alone) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Ends the background work for good and waits for it, some tenths of a
+    /// second at most; what was read is kept, and the next start goes on from
+    /// there. Blocking. Names answer from then on.
+    pub fn stop(&self) {
+        let indexes = {
+            let mut held = lock(&self.held);
+            held.stopped = true;
+            self.moved.notify_all();
+            held.indexes.take()
+        };
+        if let Some(indexes) = indexes {
+            indexes.stop();
+        }
+        // An opening under way sees the stop and lets its files go.
+        drop(lock(&self.changing));
+    }
+
+    /// Waits until no opening is under way.
+    #[cfg(test)]
+    pub(crate) fn settled(&self) {
+        drop(lock(&self.changing));
+    }
+
+    /// Whether an index is open now.
+    #[cfg(test)]
+    pub(crate) fn is_open(&self) -> bool {
+        lock(&self.held).indexes.is_some()
+    }
+}
+
+impl SearchIndex for Search {
+    fn rank(&self, server: &str, domain: &str, question: &SearchQuestion) -> Option<SearchRanking> {
+        let indexes = lock(&self.held).indexes.clone()?;
+        indexes.rank(server, domain, question)
+    }
+}
+
+/// The domains to index: those `app.domains` lists, but for one with nothing
+/// in it but keeper's own logs. `server` is the paired one as the modules'
+/// bindings name it.
+///
+/// None where the server no longer knows this device, and what was indexed is
+/// deleted: the text of the drive's files is in it. No index is open then: the
+/// one before gave way first ([`Search::change`]).
+pub(crate) fn domains(
+    data_dir: &Path,
+    server: &str,
+    hq: &Arc<Hq>,
+    shell: &Arc<dyn Shell>,
+) -> Wanted {
+    let mut wanted = Wanted::default();
+    let Ok(Some(address)) = ServerUrl::parse(server) else {
+        return wanted;
+    };
+    if hq.removed() {
+        for source in hq.sources() {
+            let file = databases::search_index(data_dir, &address, &source.database, &source.actor);
+            if let Err(error) = databases::remove_search_index(&file) {
+                tracing::warn!(domain = %source.database, %error, "search: the index of a removed device is still here");
+            }
+        }
+        return wanted;
+    }
+    let embedder = embedder();
+    for source in hq.sources() {
+        // Its domain is being let go, and its index with it.
+        if source.replica.state().link == LinkState::Closed {
+            continue;
+        }
+        let texts = HeldTexts::new(address.as_str(), &source, hq, shell);
+        if texts.logs_alone() {
+            wanted.logs.push(texts);
+            continue;
+        }
+        wanted.domains.push(Domain {
+            server: server.to_owned(),
+            file: databases::search_index(data_dir, &address, &source.database, &source.actor),
+            source,
+            texts: Arc::new(texts),
+            embedder: embedder.clone(),
+        });
+    }
+    wanted
+}
+
+/// A domain's texts, as this device holds them.
+struct HeldTexts {
+    #[cfg(feature = "native-kce")]
+    snapshot: Option<keeper_core::hq::kce::Snapshot>,
+    domain: String,
+    hq: Arc<Hq>,
+    shell: Arc<dyn Shell>,
+    /// Opened at the first text, and then kept: it reads thousands in a row.
+    files: Mutex<Option<Files>>,
+    /// The bytes that come here, from the first text on.
+    arrivals: OnceLock<Mutex<Arrivals>>,
+}
+
+impl HeldTexts {
+    #[cfg_attr(not(feature = "native-kce"), allow(unused_variables))]
+    fn new(server: &str, source: &Source, hq: &Arc<Hq>, shell: &Arc<dyn Shell>) -> Self {
+        Self {
+            #[cfg(feature = "native-kce")]
+            snapshot: keeper_core::hq::kce::Snapshot::of(server, source),
+            domain: source.database.clone(),
+            hq: Arc::clone(hq),
+            shell: Arc::clone(shell),
+            files: Mutex::default(),
+            arrivals: OnceLock::new(),
+        }
+    }
+
+    fn with_files<T>(&self, read: impl FnOnce(&Files) -> Option<T>) -> Option<T> {
+        let mut files = lock(&self.files);
+        if files.is_none() {
+            match self.shell.open_files_here(&self.hq, &self.domain) {
+                Ok(opened) => *files = Some(opened),
+                Err(error) => {
+                    tracing::debug!(domain = %self.domain, %error, "search: a drive's files are not here");
+                }
+            }
+        }
+        files.as_ref().and_then(read)
+    }
+
+    /// Whether the domain's drives are keeper's own logs and nothing else.
+    fn logs_alone(&self) -> bool {
+        self.with_files(|files| {
+            let drives = files.drives().ok()?;
+            Some(drives.len() == 1 && files.has_logs_drive().ok()?)
+        })
+        .unwrap_or(false)
+    }
+
+    /// From now on it is told what comes ([`Texts::poll_news`]).
+    fn listen(&self) {
+        if self.arrivals.get().is_none() {
+            let arrivals = self.with_files(|files| Some(files.subscribe_arrivals()));
+            if let Some(arrivals) = arrivals {
+                self.arrivals.get_or_init(|| Mutex::new(arrivals));
+            }
+        }
+    }
+
+    /// The bytes of `entry` in its drive's folder or in the cache.
+    fn bytes(&self, entry: &Entry) -> Option<Vec<u8>> {
+        self.with_files(|files| {
+            files
+                .held_bytes(&entry.id, &entry.content_id, entry.size)
+                .unwrap_or_else(|error| {
+                    tracing::debug!(entry = %entry.id, %error, "search: a file could not be read");
+                    None
+                })
+        })
+    }
+}
+
+impl Texts for HeldTexts {
+    fn read(&self, entry: &Entry) -> Read {
+        // Heard of from before it is looked for: it may come right after.
+        self.listen();
+        #[cfg(feature = "native-kce")]
+        if let Some(snapshot) = &self.snapshot {
+            use keeper_core::hq::kce::Held;
+            match snapshot.read(&entry.id, &entry.content_id) {
+                Held::Here(document) => return embedded(document, self.bytes(entry).is_some()),
+                Held::Soon => return Read::NotYet,
+                Held::No => {}
+            }
+        }
+        self.bytes(entry).map_or(Read::NotHere, Read::of)
+    }
+
+    fn lease(&self) -> Lease {
+        #[cfg(feature = "native-kce")]
+        if let Some(snapshot) = &self.snapshot {
+            use keeper_core::hq::kce::Lease as Its;
+            return match snapshot.lease() {
+                Its::Runs(left) => Lease::Runs(left),
+                Its::Renewing => Lease::Renewing,
+                Its::Over => Lease::Over,
+            };
+        }
+        Lease::Over
+    }
+
+    fn poll_news(&self, cx: &mut Context<'_>) -> Poll<News> {
+        let mut news: Option<News> = None;
+        let arrivals = self.arrivals.get();
+        if let Some(Poll::Ready(came)) = arrivals.map(|arrivals| lock(arrivals).poll(cx)) {
+            news.get_or_insert_default().came = came;
+        }
+        #[cfg(feature = "native-kce")]
+        if let Some(Poll::Ready(moved)) = self.snapshot.as_ref().map(|s| s.poll_moved(cx)) {
+            let news = news.get_or_insert_default();
+            news.came.extend(moved.awaited);
+            news.lent = moved.files;
+        }
+        news.map_or(Poll::Pending, Poll::Ready)
+    }
+}
+
+/// `document` with the vectors it brought: lent, unless its bytes are on this
+/// device `anyway`.
+#[cfg(feature = "native-kce")]
+fn embedded(document: keeper_core::hq::kce::Document, anyway: bool) -> Read {
+    let passages = document.passages.into_iter();
+    let passages = passages
+        .map(|passage| keeper_search::Passage {
+            start: passage.start,
+            end: passage.end,
+            vector: Some(passage.vector),
+        })
+        .collect();
+    let text = document.text;
+    match anyway {
+        true => Read::Text { text, passages },
+        false => Read::Lent { text, passages },
+    }
+}
+
+/// The process's embedding model, where this build has one and it is
+/// installed.
+fn embedder() -> Option<Arc<dyn Embedder>> {
+    #[cfg(feature = "native-kce")]
+    if let Some(model) = keeper_core::hq::kce::Model::installed() {
+        return Some(Arc::new(OnThisDevice(model)));
+    }
+    None
+}
+
+#[cfg(feature = "native-kce")]
+struct OnThisDevice(Arc<keeper_core::hq::kce::Model>);
+
+#[cfg(feature = "native-kce")]
+impl Embedder for OnThisDevice {
+    fn profile(&self) -> &str {
+        keeper_core::hq::kce::PROFILE
+    }
+    fn dimensions(&self) -> usize {
+        keeper_core::hq::kce::DIM
+    }
+    fn query(&self, text: &str) -> Option<Vec<f32>> {
+        self.0.query(text)
+    }
+    fn passage(&self, text: &str) -> Option<Vec<f32>> {
+        self.0.passage(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use keeper_graph_api::GraphSearchMode;
+    use keeper_ports::ReplicaSpec;
+    use keeper_replica::SyncularReplica;
+
+    use super::*;
+
+    struct Nothing;
+
+    impl Texts for Nothing {
+        fn read(&self, _: &Entry) -> Read {
+            Read::NotHere
+        }
+    }
+
+    const SERVER: &str = "https://hq.example/";
+
+    /// The one domain `name`, its replica and its index under `dir`.
+    fn one(dir: &Path, name: &str) -> impl Fn() -> Wanted + Send + 'static {
+        let spec = ReplicaSpec {
+            database: name.to_owned(),
+            path: dir.join(format!("{name}.sqlite")),
+            client_id: Some("dev1".to_owned()),
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        };
+        let source = Source {
+            database: name.to_owned(),
+            replica: Arc::new(SyncularReplica::open(spec).expect("a replica")),
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        };
+        let file = dir.join(format!("{name}.search"));
+        move || Wanted {
+            domains: vec![Domain {
+                server: SERVER.to_owned(),
+                source: source.clone(),
+                file: file.clone(),
+                texts: Arc::new(Nothing),
+                embedder: None,
+            }],
+            logs: Vec::new(),
+        }
+    }
+
+    fn answers(search: &Search, domain: &str) -> bool {
+        let question = SearchQuestion {
+            text: "x".to_owned(),
+            mode: GraphSearchMode::Words,
+            most: 1,
+            until: None,
+            nodes: false,
+            nearest: None,
+        };
+        search.rank(SERVER, domain, &question).is_some()
+    }
+
+    /// The indexes are those of the last binding, whichever of their threads
+    /// was the quicker: one that comes late neither closes what is open nor
+    /// opens anything.
+    #[test]
+    fn a_binding_that_comes_late_leaves_the_last_ones_open() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let (alpha, beta) = (one(dir.path(), "alpha"), one(dir.path(), "beta"));
+        let search = Search::default();
+        let first = search.next().expect("a binding");
+        search.change(first, &alpha);
+        assert!(answers(&search, "alpha"));
+        let (second, third) = (search.next().unwrap(), search.next().unwrap());
+        search.change(third, &beta);
+        assert!(answers(&search, "beta") && !answers(&search, "alpha"));
+        search.change(second, &alpha);
+        assert!(answers(&search, "beta") && !answers(&search, "alpha"));
+        search.stop();
+        assert!(!answers(&search, "beta"));
+        assert_eq!(search.next(), None);
+        search.change(third, &beta);
+        assert!(!answers(&search, "beta"), "stopped is stopped");
+    }
+}

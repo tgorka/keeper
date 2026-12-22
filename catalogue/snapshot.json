@@ -7802,6 +7802,336 @@
     {
       "cli": {
         "positional": [
+          "/query"
+        ],
+        "words": [
+          "graph",
+          "cypher"
+        ]
+      },
+      "concise": [
+        "/ok"
+      ],
+      "effect": "read",
+      "id": "graph.cypher",
+      "input": {
+        "$defs": {
+          "Target": {
+            "additionalProperties": false,
+            "description": "The domain an operation addresses: the agents server's address and the\ndatabase.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`graph.cypher` (JS/AD-4): one openCypher query that only reads, over the\ndomain's graph on this device.",
+        "properties": {
+          "check": {
+            "default": false,
+            "description": "Only check the query: `problem` or nothing, and never a row.",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 200,
+            "description": "The most rows answered: 1 to 1000.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "params": {
+            "default": "{}",
+            "description": "The values of its `$parameters`, as one JSON object in text, at most\n256 KiB.",
+            "type": "string"
+          },
+          "query": {
+            "description": "The query, at most 16 KiB. Clauses that write are refused.",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/Target"
+          }
+        },
+        "required": [
+          "target",
+          "query"
+        ],
+        "title": "Cypher",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "GraphCypherCellKind": {
+            "enum": [
+              "null",
+              "text",
+              "number",
+              "boolean",
+              "node",
+              "relation",
+              "path",
+              "list",
+              "map"
+            ],
+            "type": "string"
+          },
+          "GraphCypherCellVm": {
+            "properties": {
+              "kind": {
+                "$ref": "#/$defs/GraphCypherCellKind"
+              },
+              "nodes": {
+                "items": {
+                  "$ref": "#/$defs/GraphPlacedNodeVm"
+                },
+                "type": "array"
+              },
+              "relations": {
+                "items": {
+                  "$ref": "#/$defs/GraphCypherRelationVm"
+                },
+                "type": "array"
+              },
+              "text": {
+                "type": "string"
+              },
+              "value": {}
+            },
+            "required": [
+              "kind",
+              "text",
+              "value",
+              "nodes",
+              "relations"
+            ],
+            "type": "object"
+          },
+          "GraphCypherProblemVm": {
+            "properties": {
+              "end": {
+                "type": "integer"
+              },
+              "message": {
+                "type": "string"
+              },
+              "replacement": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "start": {
+                "type": "integer"
+              },
+              "unfinished": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "message",
+              "start",
+              "end",
+              "unfinished"
+            ],
+            "type": "object"
+          },
+          "GraphCypherRelationVm": {
+            "properties": {
+              "from": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "relation": {
+                "type": "string"
+              },
+              "to": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "relation",
+              "from",
+              "to"
+            ],
+            "type": "object"
+          },
+          "GraphPlacedNodeVm": {
+            "properties": {
+              "collection": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/GraphRiverNodeVm"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "file_extension": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "incoming": {
+                "type": "integer"
+              },
+              "node": {
+                "$ref": "#/$defs/GraphRiverNodeVm"
+              },
+              "path": {
+                "items": {
+                  "$ref": "#/$defs/GraphRiverNodeVm"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "node",
+              "incoming",
+              "path"
+            ],
+            "type": "object"
+          },
+          "GraphRiverNodeVm": {
+            "properties": {
+              "date": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "importance": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "type": "string"
+              },
+              "link": {
+                "type": "string"
+              },
+              "priority": {
+                "$ref": "#/$defs/GraphRiverPriority"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "kind",
+              "title",
+              "link",
+              "priority"
+            ],
+            "type": "object"
+          },
+          "GraphRiverPriority": {
+            "enum": [
+              "low",
+              "normal",
+              "high"
+            ],
+            "type": "string"
+          }
+        },
+        "properties": {
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "elapsed_ms": {
+            "type": "integer"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "problem": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/GraphCypherProblemVm"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "revision": {
+            "type": "string"
+          },
+          "rows": {
+            "items": {
+              "items": {
+                "$ref": "#/$defs/GraphCypherCellVm"
+              },
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "domain",
+          "revision",
+          "columns",
+          "rows",
+          "truncated",
+          "elapsed_ms"
+        ],
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "one openCypher query that only reads, over this device's replica: a table, or where the query is wrong",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
           ""
         ],
         "words": [
@@ -11915,6 +12245,426 @@
     },
     {
       "cli": {
+        "positional": [
+          "/text"
+        ],
+        "words": [
+          "graph",
+          "search"
+        ]
+      },
+      "concise": [
+        "/ok"
+      ],
+      "effect": "read",
+      "id": "graph.search",
+      "input": {
+        "$defs": {
+          "GraphRiverPriority": {
+            "enum": [
+              "low",
+              "normal",
+              "high"
+            ],
+            "type": "string"
+          },
+          "GraphSearchMode": {
+            "enum": [
+              "best",
+              "words",
+              "meaning"
+            ],
+            "type": "string"
+          },
+          "Target": {
+            "additionalProperties": false,
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "`graph.search` (JS/AD-1): the domain's nodes and files that say or mean\nsome words, best first, from the search index this device keeps beside\nthe replica.",
+        "properties": {
+          "after": {
+            "description": "The page cursor the previous page answered (`next`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "collection": {
+            "description": "Only what is under this collection, at any depth.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "description": "Only nodes of this kind.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "default": 30,
+            "description": "1 to `graphFindPage`.",
+            "type": "integer"
+          },
+          "mode": {
+            "$ref": "#/$defs/GraphSearchMode",
+            "default": "best"
+          },
+          "priorities": {
+            "default": [],
+            "description": "Only nodes in one of these priority bands. One `--priority` per band.",
+            "items": {
+              "$ref": "#/$defs/GraphRiverPriority"
+            },
+            "type": "array",
+            "x-cli-flag": "priority"
+          },
+          "properties": {
+            "default": [],
+            "description": "Only nodes whose property `key` reads `value` as text, each written\n`key=value`. One `--property` per pair.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "x-cli-flag": "property"
+          },
+          "tags": {
+            "default": [],
+            "description": "Only nodes holding every one of these tags. One `--tag` per tag.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "x-cli-flag": "tag"
+          },
+          "target": {
+            "$ref": "#/$defs/Target"
+          },
+          "text": {
+            "description": "1 to 512 characters once trimmed. `\"two words\"` is a phrase and\n`-word` leaves a word out; case and diacritics never matter.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "text"
+        ],
+        "type": "object"
+      },
+      "input_enums": {
+        "/mode": [
+          "best",
+          "words",
+          "meaning"
+        ],
+        "/priorities/-": [
+          "low",
+          "normal",
+          "high"
+        ]
+      },
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "GraphPlacedNodeVm": {
+            "properties": {
+              "collection": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/GraphRiverNodeVm"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "file_extension": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "incoming": {
+                "type": "integer"
+              },
+              "node": {
+                "$ref": "#/$defs/GraphRiverNodeVm"
+              },
+              "path": {
+                "items": {
+                  "$ref": "#/$defs/GraphRiverNodeVm"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "node",
+              "incoming",
+              "path"
+            ],
+            "type": "object"
+          },
+          "GraphRiverNodeVm": {
+            "properties": {
+              "date": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "importance": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "kind": {
+                "type": "string"
+              },
+              "link": {
+                "type": "string"
+              },
+              "priority": {
+                "$ref": "#/$defs/GraphRiverPriority"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "kind",
+              "title",
+              "link",
+              "priority"
+            ],
+            "type": "object"
+          },
+          "GraphRiverPriority": {
+            "enum": [
+              "low",
+              "normal",
+              "high"
+            ],
+            "type": "string"
+          },
+          "GraphSearchFileVm": {
+            "properties": {
+              "entry": {
+                "type": "string"
+              },
+              "folder": {
+                "type": "string"
+              },
+              "link": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "entry",
+              "name",
+              "folder",
+              "link"
+            ],
+            "type": "object"
+          },
+          "GraphSearchHitVm": {
+            "properties": {
+              "file": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/GraphSearchFileVm"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "passage": {
+                "items": {
+                  "$ref": "#/$defs/GraphSearchPartVm"
+                },
+                "type": "array"
+              },
+              "placed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/GraphPlacedNodeVm"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reasons": {
+                "items": {
+                  "$ref": "#/$defs/GraphSearchReason"
+                },
+                "type": "array"
+              },
+              "score": {
+                "type": "integer"
+              },
+              "title": {
+                "items": {
+                  "$ref": "#/$defs/GraphSearchPartVm"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "score",
+              "reasons",
+              "title",
+              "passage"
+            ],
+            "type": "object"
+          },
+          "GraphSearchIndexVm": {
+            "properties": {
+              "indexed": {
+                "type": "integer"
+              },
+              "meaning": {
+                "$ref": "#/$defs/GraphSearchState"
+              },
+              "total": {
+                "type": "integer"
+              },
+              "words": {
+                "$ref": "#/$defs/GraphSearchState"
+              }
+            },
+            "required": [
+              "words",
+              "meaning",
+              "indexed",
+              "total"
+            ],
+            "type": "object"
+          },
+          "GraphSearchPartVm": {
+            "properties": {
+              "hit": {
+                "type": "boolean"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "text",
+              "hit"
+            ],
+            "type": "object"
+          },
+          "GraphSearchReason": {
+            "enum": [
+              "name",
+              "words",
+              "meaning"
+            ],
+            "type": "string"
+          },
+          "GraphSearchState": {
+            "oneOf": [
+              {
+                "enum": [
+                  "ready"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "building",
+                "type": "string"
+              },
+              {
+                "const": "absent",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "properties": {
+          "count": {
+            "type": "integer"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "hits": {
+            "items": {
+              "$ref": "#/$defs/GraphSearchHitVm"
+            },
+            "type": "array"
+          },
+          "index": {
+            "$ref": "#/$defs/GraphSearchIndexVm"
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "domain",
+          "revision",
+          "hits",
+          "count",
+          "index"
+        ],
+        "type": "object"
+      },
+      "page": {
+        "cursor": "/after",
+        "limit": "/limit",
+        "next": "/next"
+      },
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "the nodes and files that say or mean some words, best first with the passage that matched, from this device's search index",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
         "positional": [],
         "words": [
           "graph",
@@ -12556,6 +13306,255 @@
         "domain": "/target"
       },
       "summary": "the inspector's model of one node: properties with their locks, source locator and incoming links, from this device's replica",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "graph",
+          "vocabulary"
+        ]
+      },
+      "concise": [
+        "/ok"
+      ],
+      "effect": "read",
+      "id": "graph.vocabulary",
+      "input": {
+        "$defs": {
+          "Target": {
+            "additionalProperties": false,
+            "description": "The domain an operation addresses: the agents server's address and the\ndatabase.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`graph.vocabulary` (JS/AD-6): the names the domain's graph uses.",
+        "properties": {
+          "target": {
+            "$ref": "#/$defs/Target"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "Vocabulary",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "GraphVocabularyFunctionVm": {
+            "properties": {
+              "class": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "signature": {
+                "type": "string"
+              },
+              "summary": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "signature",
+              "summary",
+              "class"
+            ],
+            "type": "object"
+          },
+          "GraphVocabularyJoinVm": {
+            "properties": {
+              "count": {
+                "type": "integer"
+              },
+              "from": {
+                "type": "string"
+              },
+              "relation": {
+                "type": "string"
+              },
+              "to": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "relation",
+              "from",
+              "to",
+              "count"
+            ],
+            "type": "object"
+          },
+          "GraphVocabularyNameVm": {
+            "properties": {
+              "count": {
+                "type": "integer"
+              },
+              "label": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "label",
+              "count"
+            ],
+            "type": "object"
+          },
+          "GraphVocabularyPropertyVm": {
+            "properties": {
+              "count": {
+                "type": "integer"
+              },
+              "key": {
+                "type": "string"
+              },
+              "kinds": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "label": {
+                "type": "string"
+              },
+              "relations": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "samples": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "value": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "label",
+              "kinds",
+              "relations",
+              "value",
+              "count",
+              "samples"
+            ],
+            "type": "object"
+          },
+          "GraphVocabularyTagVm": {
+            "properties": {
+              "count": {
+                "type": "integer"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "text",
+              "count"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "domain": {
+            "type": "string"
+          },
+          "functions": {
+            "items": {
+              "$ref": "#/$defs/GraphVocabularyFunctionVm"
+            },
+            "type": "array"
+          },
+          "joins": {
+            "items": {
+              "$ref": "#/$defs/GraphVocabularyJoinVm"
+            },
+            "type": "array"
+          },
+          "kinds": {
+            "items": {
+              "$ref": "#/$defs/GraphVocabularyNameVm"
+            },
+            "type": "array"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "properties": {
+            "items": {
+              "$ref": "#/$defs/GraphVocabularyPropertyVm"
+            },
+            "type": "array"
+          },
+          "relations": {
+            "items": {
+              "$ref": "#/$defs/GraphVocabularyNameVm"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "$ref": "#/$defs/GraphVocabularyTagVm"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "ok",
+          "domain",
+          "revision",
+          "kinds",
+          "relations",
+          "joins",
+          "properties",
+          "tags",
+          "functions"
+        ],
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "the kinds, relations, properties, tags and functions a Cypher query can name here, with counts",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],

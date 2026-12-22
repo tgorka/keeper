@@ -1,0 +1,42 @@
+[package]
+name = "keeper-search"
+description = "The search index of a drive on this device: words (FTS5) and meaning (vectors) over the graph's nodes and the drive's files"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+# First-party edges are the ports and the contracts only: the composition
+# hands in what reads a file's text and what embeds it (JS/AD-2).
+[dependencies]
+keeper-graph-api = { path = "../keeper-graph-api" }
+keeper-ports = { path = "../keeper-ports" }
+rusqlite = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+unicode-normalization = { workspace = true }
+
+# The background threads' own priority (`nice`, Linux) and whether the index's
+# file may be opened (`access`): safe bindings.
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
+[dev-dependencies]
+# The tests follow a real replica, on this device alone.
+keeper-replica = { path = "../keeper-replica" }
+keeper-testkit = { path = "../keeper-testkit" }
+tempfile = { workspace = true }
+# What a question costs the processor, whatever else the machine does (`timed`).
+rustix = { workspace = true, features = ["time"] }
+serde = { workspace = true }
+
+# The installed model, for the ignored test that asks across languages.
+[target.'cfg(unix)'.dev-dependencies]
+keeper-kce = { path = "../keeper-kce" }

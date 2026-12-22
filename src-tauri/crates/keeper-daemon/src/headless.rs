@@ -559,8 +559,8 @@ fn held_domains(inner: &Core) -> Vec<HeldDomain> {
         .collect()
 }
 
-/// Each held domain's stores under the data directory: its replica and its
-/// jobs queue (E05-REQ-03, E05-REQ-08).
+/// Each held domain's stores under the data directory: its replica, its jobs
+/// queue (E05-REQ-03, E05-REQ-08) and its search index.
 fn domain_stores(data_dir: &Path, hq: &keeper_core::hq::Hq) -> Vec<String> {
     let Some(server) = hq.status().borrow().server.clone() else {
         return Vec::new();
@@ -580,6 +580,7 @@ fn domain_stores(data_dir: &Path, hq: &keeper_core::hq::Hq) -> Vec<String> {
             keeper_core::hq::databases::replica(data_dir, &server, &source.database, &source.actor);
         stores.push(relative(replica.clone()));
         stores.push(relative(replica.with_extension("jobs")));
+        stores.push(relative(replica.with_extension("search")));
     }
     stores
 }
@@ -1340,6 +1341,7 @@ impl Headless {
             quit,
             pair_quit,
             follow,
+            inner,
             inner_quit,
             inner_tasks,
             hq,
@@ -1438,15 +1440,22 @@ impl Headless {
         // every upload is asked to stop before its next file, and keeperd
         // waits for them before the replicas close. One still running past
         // the bound keeps the data directory's lock until keeperd exits.
-        // The drives' drivers end alongside, within the same bound.
+        // The drives' drivers and the search index end alongside, within the
+        // same bound. What the index has not written it reads again at the
+        // next start, so it never keeps the lock.
         subscriptions.end_all();
         window_host.uploads().cancel_all();
-        let (uploads_stopped, drives_stopped) =
+        let search = tokio::task::spawn_blocking(move || inner.stop_search());
+        let (uploads_stopped, drives_stopped, _) =
             tokio::time::timeout_at(within(UPLOAD_STOP_WAIT), async {
-                tokio::join!(window_host.uploads().wait(UPLOAD_STOP_WAIT), drives.stop())
+                tokio::join!(
+                    window_host.uploads().wait(UPLOAD_STOP_WAIT),
+                    drives.stop(),
+                    search
+                )
             })
             .await
-            .unwrap_or((false, false));
+            .unwrap_or((false, false, Ok(())));
         if !uploads_stopped {
             tracing::warn!(target: "keeper::daemon", within_s = UPLOAD_STOP_WAIT.as_secs(), running = window_host.uploads().running(), "an upload did not stop within the stop's bound; keeperd keeps the data directory's lock until it exits");
         }

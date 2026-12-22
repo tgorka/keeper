@@ -5,6 +5,7 @@
 use std::fmt::Write as _;
 
 use keeper_graph::protocol::generated;
+use keeper_graph::search::MOST;
 use serde_json::{Map, Value};
 
 /// A scalar as a person reads it: strings bare, `null` as `none`, and
@@ -78,11 +79,13 @@ pub fn sentence(verb: &str, answer: &Value) -> String {
             text(&answer["completeness"])
         ),
         "query" => rows(answer),
+        "cypher" => table(answer),
         "inspect" => inspected(answer),
         "history" | "unreviewed" => page(verb, answer),
         "proposals" => proposals(answer),
         "proposal" => revisions(answer),
         "outline" | "neighbours" => walk(answer),
+        "search" => found(answer),
         "preview-reversal" => preview(&answer["preview"]),
         "status" => status(answer),
         _ => answer.to_string(),
@@ -187,6 +190,155 @@ fn rows(answer: &Value) -> String {
         out.push_str(&format!("\n  {}", shown(&row.to_string())));
     }
     out
+}
+
+/// `graph.cypher`'s table (JS/AD-4), its columns side by side, or what is
+/// wrong with the query and where, in characters as an editor counts them.
+fn table(answer: &Value) -> String {
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    if let Some(problem) = answer["problem"].as_object() {
+        let mut out = format!(
+            "{} (characters {} to {})",
+            text(&problem["message"]),
+            text(&problem["start"]),
+            text(&problem["end"])
+        );
+        if let Some(replacement) = problem["replacement"].as_str() {
+            let _ = write!(out, "\nWrite {} there.", shown(replacement));
+        }
+        return out;
+    }
+    let columns: Vec<String> = list(&answer["columns"]).iter().map(text).collect();
+    if columns.is_empty() {
+        return "The query can run.".to_owned();
+    }
+    let rows: Vec<Vec<String>> = list(&answer["rows"])
+        .iter()
+        .map(|row| list(row).iter().map(|cell| text(&cell["text"])).collect())
+        .collect();
+    // A cell wider than this stands out of its column, and the others stay
+    // where they are.
+    const WIDEST: usize = 60;
+    let widths: Vec<usize> = (0..columns.len())
+        .map(|at| {
+            let cells = rows
+                .iter()
+                .filter_map(|row| row.get(at))
+                .chain(columns.get(at));
+            let wide = cells.map(|cell| cell.chars().count()).max();
+            wide.unwrap_or(0).min(WIDEST)
+        })
+        .collect();
+    let line = |cells: &[String]| {
+        let cells = cells.iter().zip(&widths);
+        let padded: Vec<String> = cells
+            .map(|(cell, width)| {
+                let short = width.saturating_sub(cell.chars().count());
+                format!("{cell}{}", " ".repeat(short))
+            })
+            .collect();
+        padded.join("  ").trim_end().to_owned()
+    };
+    let rule: Vec<String> = widths.iter().map(|width| "-".repeat(*width)).collect();
+    let mut out = vec![line(&columns), line(&rule)];
+    out.extend(rows.iter().map(|row| line(row)));
+    out.push(format!(
+        "{}{}.",
+        plural(rows.len(), "row", "rows"),
+        if answer["truncated"] == true {
+            ", and there are more"
+        } else {
+            ""
+        }
+    ));
+    if !answer["note"].is_null() {
+        out.push(text(&answer["note"]));
+    }
+    out.join("\n")
+}
+
+/// A run of a hit's title or passage in one line, what matched in it as
+/// `«water»`: a terminal's own marks would not outlive a pipe.
+fn marked(parts: &Value) -> String {
+    let parts = parts.as_array().map_or(&[][..], Vec::as_slice);
+    let part = |part: &Value| match (text(&part["text"]), part["hit"] == true) {
+        (words, true) => format!("«{words}»"),
+        (words, false) => words,
+    };
+    parts.iter().map(part).collect()
+}
+
+/// Why a hit was found, strongest first, as the person says it.
+fn why(hit: &Value) -> String {
+    let reasons = hit["reasons"].as_array().map_or(&[][..], Vec::as_slice);
+    let reasons: Vec<String> = reasons.iter().map(text).collect();
+    match reasons.is_empty() {
+        true => String::new(),
+        false => format!("  by {}", reasons.join(", ")),
+    }
+}
+
+/// `graph.search`'s hits (JS/AD-1), best first: what each is, where and why
+/// it was found, the passage that matched with its words marked (E05-REQ-06),
+/// then how many there are and how far the index is.
+fn found(answer: &Value) -> String {
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    for hit in list(&answer["hits"]) {
+        let file = &hit["file"];
+        let place = match file.is_null() {
+            true => {
+                let above = list(&hit["placed"]["path"]);
+                let above: Vec<String> = above.iter().map(|node| text(&node["title"])).collect();
+                above.join(" › ")
+            }
+            false => text(&file["folder"]),
+        };
+        let place = match place.as_str() {
+            "" => String::new(),
+            place => format!("  ({place})"),
+        };
+        out.push(format!("{}{place}{}", marked(&hit["title"]), why(&hit)));
+        let passage = marked(&hit["passage"]);
+        if !passage.is_empty() {
+            out.push(format!("    {passage}"));
+        }
+    }
+    let index = &answer["index"];
+    // One more than are ever shown says that there are more, not how many.
+    let mut end = match answer["count"].as_u64() {
+        Some(count) if count > MOST as u64 => format!("More than {MOST} found."),
+        _ => format!("{} found.", text(&answer["count"])),
+    };
+    if let Some(next) = answer["next"].as_str() {
+        let _ = write!(end, " For more, add --after {}.", shown(next));
+    }
+    match index["words"].as_str() {
+        Some("building") => {
+            let _ = write!(
+                end,
+                " The index is still being built: {} of {} files are read.",
+                text(&index["indexed"]),
+                text(&index["total"])
+            );
+        }
+        Some("absent") => end.push_str(
+            " Names, descriptions and properties alone were searched: there is no index here.",
+        ),
+        // The words are all here; what they mean may not be.
+        _ => match index["meaning"].as_str() {
+            Some("absent") => {
+                end.push_str(" Only the words were looked for: there is no meaning model here.")
+            }
+            // Of some files, or for this question: the model may be busy.
+            Some("building") => end.push_str(
+                " What they mean was not looked for everywhere: the index or its model is not ready.",
+            ),
+            _ => {}
+        },
+    }
+    out.push(end);
+    out.join("\n")
 }
 
 fn inspected(answer: &Value) -> String {
@@ -970,5 +1122,95 @@ mod tests {
             "  Moved (Resource) [generated: title; stale]",
         );
         assert_eq!(sentence("outline", &answer), expected);
+    }
+
+    /// A search's hits: what each is, where, and what of it matched, with
+    /// nothing that could drive the terminal; then how far the index is.
+    #[test]
+    fn search_prints_what_was_found_and_where() {
+        let part = |text: &str, hit: bool| json!({"text": text, "hit": hit});
+        let mut answer = json!({
+            "ok": true, "count": 12, "next": "2",
+            "index": {"words": "building", "meaning": "absent", "indexed": 3, "total": 40},
+            "hits": [
+                {"file": null, "placed": {"node": {"title": "Tide\u{1b}[2J table"},
+                    "path": [{"title": "Harbour"}, {"title": "Notes"}]},
+                 "title": [part("Tide", true), part("\u{1b}[2J table", false)],
+                 "reasons": ["words", "name", "meaning"],
+                 "passage": [part("when the ", false), part("wa\u{1b}ter", true), part(" turns", false)]},
+                {"placed": null, "file": {"name": "umowa.txt", "folder": ""},
+                 "title": [part("umowa.txt", false)],
+                 "reasons": ["meaning"], "passage": []},
+            ],
+        });
+        assert_eq!(
+            sentence("search", &answer),
+            "«Tide»\\u{1b}[2J table  (Harbour › Notes)  by words, name, meaning\n    \
+             when the «wa\\u{1b}ter» turns\numowa.txt  by meaning\n\
+             12 found. For more, add --after 2. \
+             The index is still being built: 3 of 40 files are read."
+        );
+        answer["hits"] = json!([]);
+        (answer["count"], answer["next"]) = (json!(0), Value::Null);
+        answer["index"]["words"] = json!("ready");
+        assert_eq!(
+            sentence("search", &answer),
+            "0 found. Only the words were looked for: there is no meaning model here."
+        );
+        answer["index"]["meaning"] = json!("ready");
+        assert_eq!(sentence("search", &answer), "0 found.");
+        answer["count"] = json!(1_000);
+        assert_eq!(sentence("search", &answer), "1000 found.");
+        answer["count"] = json!(1_001);
+        assert_eq!(sentence("search", &answer), "More than 1000 found.");
+        answer["index"]["meaning"] = json!("building");
+        assert_eq!(
+            sentence("search", &answer),
+            "More than 1000 found. What they mean was not looked for everywhere: \
+             the index or its model is not ready."
+        );
+    }
+
+    /// A query's table: columns side by side, how many rows, and nothing
+    /// that could drive the terminal; a mistake with its place and what to
+    /// write there.
+    #[test]
+    fn cypher_prints_a_table_or_the_mistake() {
+        let cell = |text: &str| json!({"kind": "text", "text": text, "value": text});
+        let answer = json!({"ok": true, "columns": ["folder", "files"], "truncated": true, "problem": null,
+            "rows": [[cell("Zażółć"), cell("3")], [cell("a\u{1b}[2J"), cell("")]]});
+        assert_eq!(
+            sentence("cypher", &answer),
+            "folder      files\n----------  -----\nZażółć      3\na\\u{1b}[2J\n2 rows, and there are more."
+        );
+        // What the table cannot say stands under it.
+        let mut answer = json!({"ok": true, "columns": ["n"], "truncated": false, "problem": null,
+            "rows": [[cell("1")]], "note": "Still being built."});
+        assert_eq!(
+            sentence("cypher", &answer),
+            "n\n-\n1\n1 row.\nStill being built."
+        );
+        answer["note"] = Value::Null;
+        assert_eq!(sentence("cypher", &answer), "n\n-\n1\n1 row.");
+        // A cell of any length: a list of a whole drive is one.
+        let long = "x".repeat(70_000);
+        let answer = json!({"ok": true, "columns": ["all", "n"], "truncated": false, "problem": null,
+            "rows": [[cell(&long), cell("1")], [cell("y"), cell("2")]]});
+        let printed = sentence("cypher", &answer);
+        assert_eq!(printed.lines().nth(2), Some(format!("{long}  1").as_str()));
+        assert_eq!(
+            printed.lines().nth(3),
+            Some(format!("y{}  2", " ".repeat(59)).as_str())
+        );
+        let answer = json!({"ok": true, "columns": [], "rows": [], "truncated": false, "problem":
+            {"message": "No property is called `titel`.", "start": 18, "end": 23,
+             "unfinished": false, "replacement": "title"}});
+        assert_eq!(
+            sentence("cypher", &answer),
+            "No property is called `titel`. (characters 18 to 23)\nWrite title there."
+        );
+        let answer =
+            json!({"ok": true, "columns": [], "rows": [], "truncated": false, "problem": null});
+        assert_eq!(sentence("cypher", &answer), "The query can run.");
     }
 }

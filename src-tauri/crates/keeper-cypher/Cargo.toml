@@ -1,0 +1,31 @@
+[package]
+name = "keeper-cypher"
+description = "openCypher's reading language over a graph in memory: parser, checks and evaluator, with mistakes placed and explained"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+# A leaf (JS/AD-4): no first-party crate, no I/O, no clock of its own.
+[dependencies]
+# Read and lay out the pattern of `=~`; the walk along the text is
+# `src/pattern.rs`'s, so none of the crate's engines is asked for.
+regex-syntax = "0.8"
+regex-automata = { version = "0.4", default-features = false, features = [
+    "std",
+    "syntax",
+    "unicode",
+    "nfa-thompson",
+] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+unicode-normalization = { workspace = true }
+
+[dev-dependencies]
+# Counts what the tests of memory hold (`src/weighed.rs`), without an unsafe
+# item here.
+cap = { version = "=0.1.2", features = ["stats"] }

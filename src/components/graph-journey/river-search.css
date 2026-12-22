@@ -1,0 +1,932 @@
+/*
+ * The river's search (epic-journey-search; EXPERIENCE.md, DESIGN.md): the bar that unfolds in the
+ * sky, the veil behind it, and the stone with a lantern that answers. No card and no border around
+ * the whole: sections are parted by one hairline and by space. `--river-lantern` is the search's
+ * colour; the flag's red stays the current stone's. Only `transform` and `opacity` move, and what
+ * moves is named in both reduced-motion lists of river.css.
+ */
+
+/* ── The bar ─────────────────────────────────────────────────────────────────────────────── */
+
+.journey-search-field {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  height: 34px;
+  padding: 0 7px 0 12px;
+  cursor: text;
+}
+
+.journey-search-ground {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  border-radius: 23px;
+  background: var(--search-ground);
+  transform-origin: 0 0;
+}
+
+.journey-search[data-state="folded"] .journey-search-field:hover .journey-search-ground {
+  background: var(--river-pill);
+}
+
+.journey-search:not([data-state="folded"]) .journey-search-field {
+  height: 46px;
+  padding: 0 10px 0 17px;
+  font-size: 16px;
+}
+
+/* Over the veil the pill is thinner, with a rim and a breath of lantern light. */
+.journey-search[data-state="open"] .journey-search-ground {
+  background: color-mix(in srgb, var(--river-pill) 70%, transparent);
+  box-shadow:
+    inset 0 0 0 1px var(--search-line),
+    0 0 44px color-mix(in srgb, var(--river-lantern) 13%, transparent);
+}
+
+.journey-search-field:has(:focus-visible) .journey-search-ground {
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--river-lantern) 58%, transparent),
+    0 0 44px color-mix(in srgb, var(--river-lantern) 13%, transparent);
+}
+
+.journey-search-lead {
+  display: flex;
+  flex: 1 1 0%;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.journey-search-end {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+
+.journey-search-icon {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  color: var(--river-lantern);
+}
+
+.journey-search-input {
+  flex: 1 1 0%;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--journey-ink);
+  caret-color: var(--river-lantern);
+  font-size: inherit;
+  outline: none;
+}
+
+.journey-search-input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.journey-search-input::placeholder {
+  color: inherit;
+  opacity: 1;
+}
+
+.journey-search[data-state="open"] .journey-search-input::placeholder {
+  color: var(--search-soft);
+}
+
+/* The field around it carries the focus ring. */
+.journey-map .journey-search .journey-search-input:focus-visible {
+  outline: none;
+}
+
+.journey-search-query {
+  flex: 1 1 0%;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--journey-ink);
+  font: 500 14px / 23px var(--font-mono);
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.journey-search .journey-kbd {
+  border-color: color-mix(in srgb, var(--journey-ink) 42%, transparent);
+  color: var(--search-soft);
+}
+
+.journey-search-waiting {
+  color: var(--search-soft);
+  font-size: 12.5px;
+}
+
+.journey-search-clear {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  color: var(--search-soft);
+}
+
+.journey-search-clear:hover {
+  background: color-mix(in srgb, var(--journey-ink) 12%, transparent);
+  color: var(--journey-ink);
+}
+
+/*
+ * The veil: `--river-pill`, densest at the top centre, nothing at its edges. It hangs on the bar, not
+ * on the map, and is as large as what is unfolded asks (`--bar-w`, `--bar-h`), so the words stand on
+ * its dark part in every window; what is past the map's edge is clipped by it.
+ */
+.journey-search-veil {
+  position: absolute;
+  z-index: -2;
+  top: -14px;
+  left: 50%;
+  width: calc(var(--bar-w, 100%) * 2.5);
+  height: calc(var(--bar-h, 0px) * 1.86 + 112px);
+  margin-left: calc(var(--bar-w, 100%) * -1.25);
+  pointer-events: none;
+  opacity: 0;
+  background: radial-gradient(
+    50% 100% at 50% 0,
+    color-mix(in srgb, var(--river-pill) 92%, transparent) 0 44%,
+    color-mix(in srgb, var(--river-pill) 82%, transparent) 63%,
+    color-mix(in srgb, var(--river-pill) 34%, transparent) 83%,
+    transparent 100%
+  );
+  transition: opacity 200ms ease-in-out;
+}
+
+.journey-search[data-state="open"] .journey-search-veil {
+  opacity: 1;
+}
+
+/* What is under the field slides out of it. */
+.journey-search-how,
+.journey-search-sheet {
+  animation: journey-unfold 200ms ease-in-out;
+}
+
+@keyframes journey-unfold {
+  from {
+    opacity: 0;
+    transform: translateY(var(--unfold-from, -12px));
+  }
+}
+
+.journey-search-how {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px 18px;
+  padding: 12px 18px 0;
+}
+
+.journey-search-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 22px;
+}
+
+.journey-search-tab {
+  position: relative;
+  padding: 3px 0 7px;
+  color: var(--search-soft);
+  font-size: 14px;
+  font-weight: 550;
+  line-height: 20px;
+}
+
+.journey-search-tab:hover {
+  color: var(--journey-ink);
+}
+
+.journey-search-tab[aria-selected="true"] {
+  color: var(--journey-ink);
+  font-weight: 680;
+}
+
+.journey-search-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--river-lantern);
+}
+
+.journey-search-offer {
+  padding: 3px 0 7px;
+  color: var(--journey-ink);
+  font-size: 13px;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--river-lantern) 80%, transparent);
+  text-decoration-style: dashed;
+  text-underline-offset: 4px;
+}
+
+.journey-search-sheet {
+  max-height: calc(100cqh - 124px);
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.journey-search-where {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 7px;
+  padding: 9px 16px 12px;
+}
+
+.journey-search-where .journey-chip-button,
+.journey-search-where .journey-chip-input,
+.journey-found-filters .journey-chip-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  border: 0;
+  border-radius: 999px;
+  padding: 3px 11px;
+  color: var(--journey-ink);
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--search-line);
+  font-size: 12.5px;
+  line-height: 19px;
+}
+
+.journey-search-where .journey-chip-button:not([aria-disabled="true"]):hover,
+.journey-found-filters .journey-chip-button:not([aria-disabled="true"]):hover {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--journey-ink) 52%, transparent);
+}
+
+.journey-search-where .journey-chip-on {
+  background: color-mix(in srgb, var(--journey-ink) 13%, transparent);
+  box-shadow: none;
+}
+
+/* A drive is asked unless it is taken out; a filter that is on says so in the search's colour. */
+.journey-search-where .journey-search-rule ~ .journey-chip-on,
+.journey-search-where:not(:has(.journey-search-rule)) .journey-chip-on,
+.journey-found-filters .journey-chip-button {
+  background: color-mix(in srgb, var(--river-lantern) 20%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--river-lantern) 62%, transparent);
+}
+
+/* As wide as what it says, and never less than what it asks for. */
+.journey-search-where .journey-chip-input {
+  width: 7rem;
+  height: 25px;
+}
+
+@supports (field-sizing: content) {
+  .journey-search-where .journey-chip-input {
+    width: auto;
+    max-width: 16rem;
+    field-sizing: content;
+  }
+}
+
+.journey-search-where .journey-chip-input::placeholder {
+  color: var(--journey-ink);
+  opacity: 1;
+}
+
+.journey-search-rule {
+  width: 1px;
+  height: 17px;
+  margin: 0 3px;
+  background: var(--search-line);
+}
+
+.journey-search-notice {
+  margin: -4px 18px 10px;
+  color: color-mix(in srgb, var(--river-lantern) 70%, var(--journey-ink));
+  font-size: 12.5px;
+}
+
+.journey-search-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 4px 34px;
+  padding: 8px 18px 4px;
+  border-top: 1px solid var(--search-line);
+}
+
+.journey-search-columns h3 {
+  margin: 10px 0 3px;
+  color: var(--search-soft);
+  font: 500 11px / 1.5 var(--font-mono);
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+}
+
+.journey-search-columns li {
+  border-bottom: 1px solid color-mix(in srgb, var(--journey-ink) 9%, transparent);
+}
+
+.journey-search-item {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 0;
+  color: var(--journey-ink);
+  font-size: 14px;
+  line-height: 20px;
+  text-align: left;
+}
+
+.journey-search-item:hover {
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--journey-ink) 9%, transparent) 12% 70%,
+    transparent
+  );
+}
+
+.journey-search-said {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.journey-search-code {
+  font: 600 13px / 20px var(--font-mono);
+}
+
+.journey-search-item em {
+  padding: 0 2px;
+  border-bottom: 1.5px dashed var(--river-lantern);
+  font-style: normal;
+}
+
+.journey-search-item small {
+  flex: none;
+  margin-left: auto;
+  color: var(--search-soft);
+  font: 500 11px var(--font-mono);
+}
+
+.journey-search-quiet {
+  padding: 6px 0;
+  color: var(--search-soft);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+/* ── Writing a query: the panel's field first, the tabs under it, its help below them ─────── */
+
+.journey-search[data-how="cypher"][data-state="open"] > .journey-search-icon {
+  position: absolute;
+  z-index: 1;
+  top: 14px;
+  left: 17px;
+}
+
+.journey-search[data-how="cypher"][data-state="open"] > .journey-search-clear {
+  position: absolute;
+  z-index: 1;
+  top: 10px;
+  right: 10px;
+}
+
+.journey-search[data-how="cypher"][data-state="open"] > .journey-search-how {
+  order: 1;
+}
+
+.journey-search .journey-cypher {
+  display: contents;
+}
+
+.journey-search .journey-cypher > * {
+  order: 2;
+}
+
+.journey-search .journey-cypher > :first-child {
+  order: 0;
+}
+
+:where(.journey-search) .journey-cypher-field {
+  width: 100%;
+  min-height: 92px;
+  max-height: 242px;
+  padding: 11px 44px 11px 45px;
+  border-radius: 23px;
+  background: color-mix(in srgb, var(--river-pill) 70%, transparent);
+  box-shadow:
+    inset 0 0 0 1px var(--search-line),
+    0 0 44px color-mix(in srgb, var(--river-lantern) 13%, transparent);
+  color: var(--journey-ink);
+  caret-color: var(--river-lantern);
+  font: 500 14px / 23px var(--font-mono);
+  outline: none;
+  resize: none;
+  field-sizing: content;
+}
+
+:where(.journey-search) .journey-cypher-field:focus-visible {
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--river-lantern) 58%, transparent),
+    0 0 44px color-mix(in srgb, var(--river-lantern) 13%, transparent);
+}
+
+:where(.journey-search) .journey-cypher > button {
+  align-self: flex-start;
+  margin: 10px 18px 0;
+  padding: 4px 14px;
+  border-radius: 999px;
+  background: var(--river-lantern);
+  color: var(--river-on-lantern);
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 18px;
+}
+
+:where(.journey-search) .journey-cypher > p {
+  margin: 8px 18px 0;
+  font-size: 13.5px;
+}
+
+/* ── The stones while the bar asks ───────────────────────────────────────────────────────── */
+
+.journey-plane {
+  transition: opacity 200ms ease-in-out;
+}
+
+.journey-plane[data-sunk] {
+  opacity: 0.3;
+  pointer-events: none;
+}
+
+.journey-plane[data-sunk] * {
+  pointer-events: none;
+}
+
+/* ── The search stone ────────────────────────────────────────────────────────────────────── */
+
+.journey-plane[data-found] .journey-stone {
+  animation: journey-rise 320ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@keyframes journey-rise {
+  from {
+    opacity: 0;
+    transform: translateY(24px);
+  }
+}
+
+.journey-lamp {
+  position: absolute;
+  bottom: 93%;
+  left: 49.8%;
+  height: 18%;
+  max-height: 86px;
+  aspect-ratio: 44 / 92;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.journey-lamp svg {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  filter: drop-shadow(0 2px 2px color-mix(in srgb, var(--river-pill) 60%, transparent));
+}
+
+.journey-lamp-glow {
+  position: absolute;
+  top: 40%;
+  left: 50%;
+  width: 340%;
+  aspect-ratio: 1;
+  margin: -170% 0 0 -170%;
+  border-radius: 50%;
+  background: radial-gradient(
+    closest-side,
+    color-mix(in srgb, var(--river-lantern) 88%, transparent),
+    color-mix(in srgb, var(--river-lantern) 38%, transparent) 40%,
+    color-mix(in srgb, var(--river-lantern) 12%, transparent) 70%,
+    transparent
+  );
+  mix-blend-mode: screen;
+  animation: journey-flicker 3.4s ease-in-out infinite alternate;
+}
+
+.journey-lamp-post {
+  fill: none;
+  stroke: var(--journey-ink);
+  stroke-width: 2.6;
+}
+
+.journey-lamp-iron {
+  fill: color-mix(in srgb, var(--river-pill) 88%, var(--river-jade));
+  stroke: var(--journey-ink);
+  stroke-width: 1.7;
+  stroke-linejoin: round;
+}
+
+.journey-lamp-frame {
+  fill: color-mix(in srgb, var(--river-pill) 88%, var(--river-jade));
+}
+
+.journey-lamp-pane {
+  fill: color-mix(in srgb, var(--river-lantern) 40%, var(--river-lantern-pane));
+}
+
+.journey-search-stone .journey-face {
+  outline: none;
+  --found-line: color-mix(in srgb, var(--journey-ink) 13%, transparent);
+}
+
+.journey-search-stone .journey-face-topbar {
+  min-height: 26px;
+}
+
+.journey-search-stone .journey-face-kicker {
+  gap: 8px;
+  font-size: clamp(10px, 1.9cqw, 12px);
+  letter-spacing: 0.09em;
+}
+
+.journey-search-stone .journey-face-total {
+  color: var(--journey-ink);
+  font-size: clamp(12px, 2.2cqw, 14px);
+  font-weight: 600;
+}
+
+.journey-search-stone .journey-face-sort {
+  font-size: clamp(12px, 2.2cqw, 14px);
+}
+
+.journey-found-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--river-lantern);
+}
+
+.journey-found-title {
+  overflow: hidden;
+  color: var(--journey-ink);
+  font-size: clamp(20px, 4.9cqw, 32px);
+  font-weight: 700;
+  line-height: 1.32;
+  letter-spacing: -0.015em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* What a query asks, in a sentence, is read whole where two lines hold it. */
+.journey-face[data-titled="sentence"] .journey-found-title {
+  display: -webkit-box;
+  font-size: clamp(19px, 4.6cqw, 30px);
+  white-space: normal;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+/* A query written by hand is called by its first line, drawn as what it is. */
+.journey-face[data-titled="code"] .journey-found-title {
+  font: 600 clamp(13.5px, 2.9cqw, 19px) / 1.9 var(--font-mono);
+  letter-spacing: -0.01em;
+}
+
+.journey-found-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 6px;
+  padding-bottom: 2px;
+}
+
+.journey-found-note {
+  flex: none;
+  padding: 5px var(--face-side) 1px;
+  color: color-mix(in srgb, var(--river-lantern) 40%, var(--journey-ink));
+  font-size: clamp(11.5px, 2.1cqw, 13px);
+  line-height: 1.4;
+}
+
+/* What went wrong stands in line with what else is said. */
+.journey-search-stone .journey-face-notice {
+  flex: none;
+  justify-content: flex-start;
+  gap: 10px;
+  max-height: 76px;
+  padding: 7px var(--face-side) 2px;
+  font-size: clamp(11.5px, 2.1cqw, 13px);
+}
+
+.journey-search-stone .journey-face-notice .journey-face-clear {
+  flex: none;
+}
+
+.journey-found-next {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+.journey-search-stone .journey-face-empty {
+  padding-block: 22px;
+}
+
+.journey-search-stone .journey-face-empty p:first-child {
+  color: var(--journey-ink);
+  font-size: clamp(13px, 2.6cqw, 16px);
+}
+
+/* The row under the cursor is lit as the lantern lights it; no box is drawn around it. */
+.journey-map .journey-found .journey-face-pick:focus-visible {
+  outline: none;
+}
+
+.journey-found:has(.journey-face-pick:focus-visible) {
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--river-lantern) 20%, transparent),
+    var(--river-row-selected) 45%,
+    transparent
+  );
+  box-shadow: inset 3px 0 0 var(--river-lantern);
+}
+
+/* A result: its name, what matched, where it is; why and in which drive at its end. */
+.journey-search-stone .journey-vlist-row + .journey-vlist-row .journey-face-row::after {
+  inset-inline: 0;
+  background: var(--found-line);
+}
+
+.journey-found .journey-face-pick {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 2px 10px;
+  padding: 10px 6px 10px var(--face-side);
+  font-weight: 400;
+}
+
+.journey-found.journey-face-row-selected {
+  background: linear-gradient(90deg, var(--river-row-selected), transparent);
+  box-shadow: none;
+}
+
+.journey-found.journey-face-row-selected::before {
+  display: none;
+}
+
+.journey-found .journey-face-row-icon {
+  width: 20px;
+  height: 20px;
+  margin-top: 2px;
+}
+
+.journey-found-name {
+  overflow: hidden;
+  font-size: clamp(14px, 2.75cqw, 17px);
+  font-weight: 620;
+  line-height: 24px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.journey-found mark {
+  border-radius: 3px;
+  padding: 0 1px;
+  background: color-mix(in srgb, var(--river-lantern) 34%, var(--river-pill));
+  color: inherit;
+  font-weight: 650;
+}
+
+.journey-found-more {
+  display: flex;
+  flex-direction: column;
+  grid-area: 2 / 2;
+  gap: 2px;
+  min-width: 0;
+}
+
+.journey-found-passage {
+  display: -webkit-box;
+  overflow: hidden;
+  color: color-mix(in srgb, var(--journey-ink) 90%, var(--river-jade));
+  font-size: clamp(12px, 2.3cqw, 13.5px);
+  line-height: 19px;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.journey-found-path {
+  overflow: hidden;
+  color: var(--face-mist);
+  font: 500 clamp(10.5px, 1.95cqw, 11.5px) / 18px var(--font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.journey-found-end {
+  display: flex;
+  grid-area: 1 / 3 / span 2;
+  align-items: center;
+  gap: 9px;
+  padding-top: 3px;
+  font-size: 12px;
+}
+
+.journey-found-why {
+  padding: 1px 8px;
+  border-radius: 999px;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--journey-ink) 26%, transparent);
+  color: color-mix(in srgb, var(--journey-ink) 92%, var(--river-jade));
+  line-height: 17px;
+}
+
+.journey-found-why[data-reason="meaning"] {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--river-lantern) 55%, transparent);
+  color: var(--river-lantern);
+}
+
+.journey-found .journey-drive-marks {
+  margin: 0;
+  padding: 0;
+}
+
+.journey-found .journey-drive-mark {
+  width: 19px;
+  height: 19px;
+}
+
+/* The arrow waits under the row's end until the row is under a hand. */
+.journey-found .journey-face-detach {
+  position: absolute;
+  right: 2px;
+  bottom: 7px;
+  width: 26px;
+  height: 26px;
+  opacity: 0;
+}
+
+.journey-found:is(:hover, :focus-within, .journey-face-row-selected) .journey-face-detach {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .journey-found .journey-face-detach {
+    opacity: 1;
+  }
+}
+
+/* A table's part of keeper is on its way: its room is kept (answer-table.css draws it). */
+.journey-answer-coming {
+  flex: 1 1 0%;
+}
+
+/* A drive left out of the search loses its colour, as one taken off the map does. */
+.journey-search-where .journey-chip-button[aria-pressed="false"] .journey-drive-mark {
+  filter: grayscale(1);
+  opacity: 0.6;
+}
+
+/* ── Narrow windows ──────────────────────────────────────────────────────────────────────── */
+
+@container (max-width: 1020px) {
+  /* The bar unfolds over the breadcrumb and Options. */
+  .journey-topline[data-search="open"] .journey-search {
+    grid-column: 1 / -1;
+  }
+
+  .journey-topline[data-search="open"] > :is(.journey-breadcrumb, .journey-map-options) {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+@container (max-width: 900px) {
+  .journey-search[data-state="folded"] .journey-kbd {
+    display: none;
+  }
+
+  .journey-search-columns {
+    column-gap: 22px;
+  }
+}
+
+/* A phone: the bar is under the thumb and unfolds upward. */
+@container (max-width: 630px) {
+  .journey-topline .journey-search {
+    flex-direction: column-reverse;
+    --unfold-from: 12px;
+  }
+
+  .journey-topline[data-search="open"] .journey-search {
+    grid-area: 3 / 1 / auto / -1;
+  }
+
+  /* The path is far above it: it stays. */
+  .journey-topline[data-search="open"] > .journey-breadcrumb {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  /* A query's field stays above its help: only its foot is under the thumb. */
+  .journey-topline .journey-search[data-how="cypher"][data-state="open"] {
+    flex-direction: column;
+  }
+
+  .journey-search-veil {
+    top: auto;
+    bottom: -14px;
+    --veil: radial-gradient(
+      62% 100% at 50% 100%,
+      color-mix(in srgb, var(--river-pill) 96%, transparent) 0 56%,
+      color-mix(in srgb, var(--river-pill) 82%, transparent) 72%,
+      color-mix(in srgb, var(--river-pill) 34%, transparent) 88%,
+      transparent 100%
+    );
+    background: var(--veil);
+  }
+
+  /* A query's panel stands over its answer, and is written on what is written on too: laid twice. */
+  .journey-search[data-over] .journey-search-veil {
+    background: var(--veil), var(--veil);
+  }
+
+  /* As words are typed what they find stands over the bar (`aboveBar`): the veil is the bar's own
+   * ground and ends 32px above it, where the results do. */
+  .journey-search[data-over]:not([data-how="cypher"]) .journey-search-veil {
+    height: calc(var(--bar-h, 0px) + 46px);
+    --veil: linear-gradient(
+      0deg,
+      color-mix(in srgb, var(--river-pill) 96%, transparent) 0 calc(100% - 32px),
+      transparent 100%
+    );
+  }
+
+  .journey-search-how {
+    padding: 4px 8px 8px;
+  }
+
+  /* In line with the panel's own words, over and under them. */
+  .journey-search[data-how="cypher"][data-state="open"] > .journey-search-how {
+    padding-inline: 18px;
+  }
+
+  .journey-search-tabs {
+    gap: 0 18px;
+  }
+
+  .journey-search-where {
+    padding: 9px 6px 6px;
+  }
+
+  .journey-search-columns {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 0 8px 6px;
+    border-top: 0;
+    border-bottom: 1px solid var(--search-line);
+  }
+
+  .journey-search-sheet {
+    display: flex;
+    flex-direction: column-reverse;
+  }
+}
+
+/* The stone is a container of its own: in a small one a passage runs under what stands at its end. */
+@container (max-width: 520px) {
+  .journey-found .journey-face-pick {
+    padding-block: 8px;
+  }
+
+  .journey-found-more {
+    grid-column: 2 / -1;
+    padding-right: 24px;
+  }
+
+  .journey-found-end {
+    grid-row: 1;
+  }
+}
+
+/* A narrow one keeps the names whole. */
+@container (max-width: 340px) {
+  .journey-found-why {
+    display: none;
+  }
+}

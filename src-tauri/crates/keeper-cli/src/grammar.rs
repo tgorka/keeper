@@ -1082,6 +1082,7 @@ mod tests {
                 "context-check",
                 "context-map",
                 "context-query",
+                "cypher",
                 "decide",
                 "discard",
                 "edit",
@@ -1100,10 +1101,12 @@ mod tests {
                 "resume",
                 "reverse",
                 "river",
+                "search",
                 "status",
                 "sync",
                 "unreviewed",
                 "view-node",
+                "vocabulary",
                 "watch"
             ]
         );

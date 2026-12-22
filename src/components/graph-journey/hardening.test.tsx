@@ -73,7 +73,14 @@ const edits = (t: RiverTransport) => called<GraphEditInput>(t, "graph.edit").map
 const finds = (t: RiverTransport) => called<GraphFindInput>(t, "graph.find");
 const rivers = (t: RiverTransport) => called<GraphRiverInput>(t, "graph.river");
 const last = <T,>(list: readonly T[]): T | undefined => list[list.length - 1];
-const searchField = () => screen.getByRole("searchbox");
+/** The current stone's own filter field, its filter opened first when it is closed. */
+const filterField = () => {
+  const toggle = document.querySelector<HTMLElement>('[data-filter-toggle][aria-expanded="false"]');
+  if (toggle !== null) fireEvent.click(toggle);
+  return screen.getByRole("textbox", { name: /^Filter (?!by )/ });
+};
+/** The search bar at the top. */
+const searchBar = () => screen.getByRole("searchbox");
 
 async function opened() {
   render(<RiverView />);
@@ -494,9 +501,9 @@ describe("graph.find races (finding 4)", () => {
       },
     });
     await opened();
-    fireEvent.change(searchField(), { target: { value: "harbor" } });
+    fireEvent.change(filterField(), { target: { value: "harbor" } });
     await waitFor(() => expect(finds(t).filter((f) => f.text)).toHaveLength(1));
-    fireEvent.change(searchField(), { target: { value: "winter" } });
+    fireEvent.change(filterField(), { target: { value: "winter" } });
     await waitFor(() => expect(finds(t).filter((f) => f.text)).toHaveLength(2));
     const list = await screen.findByRole("list", { name: "tgdrive filter results" });
     await waitFor(() => expect(within(list).getAllByRole("listitem")).toHaveLength(2));
@@ -557,7 +564,7 @@ describe("graph.find's limits (finding 5)", () => {
   async function searching() {
     const t = rig();
     await opened();
-    fireEvent.change(searchField(), { target: { value: "harbor" } });
+    fireEvent.change(filterField(), { target: { value: "harbor" } });
     await within(filterBar()).findByRole("group", { name: "Filters" });
     return t;
   }
@@ -569,7 +576,7 @@ describe("graph.find's limits (finding 5)", () => {
 
   it("caps the words at 200 characters", async () => {
     await searching();
-    expect(searchField()).toHaveAttribute("maxLength", "200");
+    expect(filterField()).toHaveAttribute("maxLength", "200");
   });
 
   it("normalises tags, refuses a non-tag and a seventeenth, and says why", async () => {
@@ -593,15 +600,23 @@ describe("graph.find's limits (finding 5)", () => {
       within(filterBar()).getByText("A property filter needs a key before “=”."),
     ).toBeInTheDocument();
     add("Filter by property", 'a"b=1');
-    expect(within(filterBar()).getByText('“a"b” is not a property key.')).toBeInTheDocument();
-    add("Filter by property", "status=draft");
-    expect(within(filterBar()).getByText("“status” is not a property key.")).toBeInTheDocument();
+    expect(await within(filterBar()).findByText('“a"b” is not a property key.')).toBeVisible();
+    // What keeper holds of every node is no property of its own, where nothing of a drive ends so.
+    add("Filter by property", "lifecycle=active");
+    expect(
+      await within(filterBar()).findByText("“lifecycle” is not a property key."),
+    ).toBeVisible();
     add("Filter by property", "weather");
     expect(
       within(filterBar()).getByText("Write a property filter as key=value."),
     ).toBeInTheDocument();
     add("Filter by property", "okf:weather=Fog");
     await waitFor(() => expect(last(finds(t))?.properties).toEqual(["okf:weather=Fog"]));
+    // As a query writes it: the whole name is the drive's to say.
+    add("Filter by property", "status=Draft");
+    await waitFor(() =>
+      expect(last(finds(t))?.properties).toEqual(["okf:weather=Fog", "okf:status=Draft"]),
+    );
     expect(within(filterBar()).queryByText(/property key|key=value|needs a key/)).toBeNull();
     expect(finds(t).some((f) => f.properties?.some((p) => !p.startsWith("okf:")))).toBe(false);
   });
@@ -617,7 +632,7 @@ describe("graph.find's limits (finding 5)", () => {
   });
 });
 
-describe("the search chord and the debounce (findings 12, 14)", () => {
+describe("the search chord and the filter's debounce (findings 12, 14)", () => {
   const desktop = (vm: DesktopVm | undefined) =>
     platformStore
       .getState()
@@ -631,9 +646,9 @@ describe("the search chord and the debounce (findings 12, 14)", () => {
     act(() => desktop({ chord: "linux" } as DesktopVm));
     expect(document.querySelector(".journey-kbd")).toHaveTextContent("Alt K");
     fireEvent.keyDown(button(RIVER_IDS.root), { key: "k", altKey: true, isComposing: true });
-    expect(document.activeElement).not.toBe(searchField());
+    expect(searchBar()).not.toHaveFocus();
     fireEvent.keyDown(button(RIVER_IDS.root), { key: "k", altKey: true });
-    expect(document.activeElement).toBe(searchField());
+    expect(searchBar()).toHaveFocus();
   });
 
   it("asks graph.find once for keystrokes inside 150 ms", async () => {
@@ -641,7 +656,7 @@ describe("the search chord and the debounce (findings 12, 14)", () => {
     await opened();
     vi.useFakeTimers();
     for (const text of ["h", "ha", "har", "harb"]) {
-      fireEvent.change(searchField(), { target: { value: text } });
+      fireEvent.change(filterField(), { target: { value: text } });
       act(() => {
         vi.advanceTimersByTime(100);
       });
@@ -742,13 +757,13 @@ describe("the re-check (one high, two mediums, four lows)", () => {
     editStatus("Reviewed");
     save();
     fireEvent.click(rowOf(RIVER_IDS.winterLight));
-    searchField().focus();
+    searchBar().focus();
     await waitFor(() =>
       expect(within(panel()).getByRole("button", { name: "Edit" })).toBeInTheDocument(),
     );
     await act(async () => held.open());
     await act(async () => {});
-    expect(document.activeElement).toBe(searchField());
+    expect(searchBar()).toHaveFocus();
   });
 
   describe("Show incoming follows the selection", () => {
@@ -772,10 +787,10 @@ describe("the re-check (one high, two mediums, four lows)", () => {
       await waitFor(() => expect(last(rivers(t))?.selected).toBeUndefined());
     });
 
-    it("hides it when Search picks another node here", async () => {
+    it("hides it when the stone's filter picks another node here", async () => {
       const t = rig();
       await shown(t);
-      fireEvent.change(searchField(), { target: { value: "winter light" } });
+      fireEvent.change(filterField(), { target: { value: "winter light" } });
       fireEvent.click(await screen.findByRole("link", { name: /Winter light/ }));
       await waitFor(() => expect(last(rivers(t))?.selected).toBeUndefined());
     });
