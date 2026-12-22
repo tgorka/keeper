@@ -1,0 +1,429 @@
+/**
+ * What stands on a feature's stone (epic-journey-places, E06-REQ-10, E06-REQ-12): its rows in the
+ * river's windowed list, and the acts of a row or of the stone.
+ *
+ * A click selects a row; Enter, a double click and its arrow open it. An act is pressed once until
+ * it is settled, and what it refused is one sentence for the stone to say.
+ */
+import { ArrowRight, LoaderCircle } from "lucide-react";
+import {
+  type MouseEvent,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import type { DomainVm } from "@/lib/core/gen/operations";
+import { logFailure } from "@/lib/failure";
+import { syncErrorMessage } from "@/lib/stores/sync";
+import { cn } from "@/lib/utils";
+import { DriveMark } from "../drive-marks";
+import { VirtualList } from "../virtual-list";
+import type { PlaceAct, PlaceRow, PlaceTarget } from "./contract";
+import { PlaceGlyph } from "./icons";
+
+// ── Time ─────────────────────────────────────────────────────────────────────────────────────
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+/** The latest moment a `Date` can hold. A time past it is nobody's, and formatting it throws. */
+const MOST_MS = 8.64e15;
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+const midnight = (ms: number) => {
+  const day = new Date(ms);
+  return new Date(day.getFullYear(), day.getMonth(), day.getDate()).getTime();
+};
+
+/**
+ * How long ago `ms` was, as short as it can be said: `now`, `2 min`, `3 h`, `yesterday`, `4 days`,
+ * then the date. Half a day back is still hours, so the evening is not `yesterday` at one at night.
+ * A clock that runs ahead is `now`; what is no time at all says nothing.
+ */
+export function shortAge(ms: number | null | undefined, now: number): string | null {
+  if (ms == null || !Number.isFinite(ms) || ms <= 0 || ms > MOST_MS) return null;
+  const past = now - ms;
+  if (past < MINUTE) return "now";
+  if (past < HOUR) return `${Math.floor(past / MINUTE)} min`;
+  // Rounded: a day of 23 or 25 hours is one day.
+  const days = Math.round((midnight(now) - midnight(ms)) / (24 * HOUR));
+  if (days === 0 || past < 12 * HOUR) return `${Math.floor(past / HOUR)} h`;
+  if (days === 1) return "yesterday";
+  if (days < 7) return `${days} days`;
+  const at = new Date(ms);
+  const date = `${at.getDate()} ${MONTHS[at.getMonth()]}`;
+  return at.getFullYear() === new Date(now).getFullYear() ? date : `${date} ${at.getFullYear()}`;
+}
+
+/** The time in the reader's own words, whole. */
+const wholeTime = (ms: number) =>
+  new Intl.DateTimeFormat(undefined, { dateStyle: "full", timeStyle: "short" }).format(ms);
+
+/** Now, read again every `everyMs`; `null` asks for no more than the first reading. */
+export function useNow(everyMs: number | null): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (everyMs === null) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), everyMs);
+    return () => clearInterval(timer);
+  }, [everyMs]);
+  return now;
+}
+
+// ── Acts ─────────────────────────────────────────────────────────────────────────────────────
+
+export interface Acts {
+  /** The acts on their way, by key. */
+  running: ReadonlySet<string>;
+  /** Why the last one did nothing; `at` tells two equal refusals apart. */
+  refusal: { text: string; at: number } | null;
+  press(key: string, act: PlaceAct): void;
+  /** Say why something cannot be done or chosen. */
+  refuse(sentence: string): void;
+}
+
+const NONE: ReadonlySet<string> = new Set();
+
+/** The acts of one stone: each runs once at a time, and the stone says what one refused. */
+export function useActs(): Acts {
+  const pressed = useRef(new Set<string>());
+  const [running, setRunning] = useState(NONE);
+  const [refusal, setRefusal] = useState<Acts["refusal"]>(null);
+  const refuse = useCallback((text: string) => {
+    setRefusal((last) => ({ text, at: (last?.at ?? 0) + 1 }));
+  }, []);
+  const press = useCallback(
+    (key: string, act: PlaceAct) => {
+      // Asked of the set, not of what is drawn: a second press can come before the first is.
+      if (pressed.current.has(key)) return;
+      if (act.off) {
+        refuse(act.off);
+        return;
+      }
+      const settle = (sentence: string | null | undefined) => {
+        pressed.current.delete(key);
+        setRunning(new Set(pressed.current));
+        if (sentence) refuse(sentence);
+      };
+      pressed.current.add(key);
+      setRunning(new Set(pressed.current));
+      setRefusal(null);
+      (async () => act.run())().then(settle, (raw: unknown) => {
+        logFailure("river.place-act")(raw);
+        settle(syncErrorMessage(raw, `“${act.label}” did not work. Try again.`));
+      });
+    },
+    [refuse],
+  );
+  return { running, refusal, press, refuse };
+}
+
+export interface ActButtonProps {
+  act: PlaceAct;
+  /** Its own among the acts of the stone: two rows may both offer `see`. */
+  id: string;
+  acts: Acts;
+  className?: string;
+}
+
+/**
+ * An act that cannot be pressed keeps its place in the tab order (`aria-disabled`), so its reason
+ * is heard where it is met; pressing it says the reason on the stone.
+ */
+export function ActButton({ act, id, acts, className }: ActButtonProps) {
+  const reason = useId();
+  const running = acts.running.has(id);
+  const off = act.off || null;
+  return (
+    <>
+      <button
+        type="button"
+        className={cn("place-stone-act", act.main && "place-stone-act-main", className)}
+        data-act={act.id}
+        aria-busy={running || undefined}
+        aria-disabled={running || off !== null || undefined}
+        aria-describedby={off === null ? undefined : reason}
+        title={off ?? act.label}
+        onClick={(event) => {
+          event.stopPropagation();
+          acts.press(id, act);
+        }}
+        onDoubleClick={(event) => event.stopPropagation()}
+      >
+        {running ? (
+          <LoaderCircle className="place-stone-act-icon place-stone-act-spinner" aria-hidden />
+        ) : (
+          act.icon !== undefined && <PlaceGlyph icon={act.icon} className="place-stone-act-icon" />
+        )}
+        <span className="place-stone-act-label">{act.label}</span>
+        {running && <span className="sr-only">, working</span>}
+      </button>
+      {off !== null && (
+        <span id={reason} hidden>
+          {off}
+        </span>
+      )}
+    </>
+  );
+}
+
+// ── Scrolling ────────────────────────────────────────────────────────────────────────────────
+
+export interface Scrolled {
+  top: number;
+  height: number;
+  extent: number;
+}
+
+const STILL: Scrolled = { top: 0, height: 0, extent: 0 };
+
+/** Where `el` is scrolled to, and how to read it again; its own size is watched. */
+export function useScrolled(el: RefObject<HTMLElement | null>): [Scrolled, () => void] {
+  const [at, setAt] = useState(STILL);
+  const read = useCallback(() => {
+    if (el.current === null) return;
+    const { scrollTop: top, clientHeight: height, scrollHeight: extent } = el.current;
+    setAt((last) =>
+      last.top === top && last.height === height && last.extent === extent
+        ? last
+        : { top, height, extent },
+    );
+  }, [el]);
+  useLayoutEffect(() => {
+    read();
+    if (el.current === null || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(read);
+    observer.observe(el.current);
+    return () => observer.disconnect();
+  }, [el, read]);
+  return [at, read];
+}
+
+/** The classes that let what is cut above and below fade out. */
+export const fades = ({ top, height, extent }: Scrolled) =>
+  cn(top > 1 && "journey-fade-above", top < extent - height - 1 && "journey-fade-below");
+
+// ── Rows ─────────────────────────────────────────────────────────────────────────────────────
+
+/** The insets of a list on the rock, above its first row and under its last, together. */
+const INSETS = 20;
+/** Details as short as these stand beside the title, one line a row. */
+const SHORT_DETAIL = 24;
+
+const within = (least: number, value: number, most: number) =>
+  Math.round(Math.max(least, Math.min(most, value)));
+
+/** A stone's rows are alike: one line each when every detail is short, else two. */
+export const rowLines = (rows: readonly PlaceRow[]): 1 | 2 =>
+  rows.some((row) => (row.detail?.length ?? 0) > SHORT_DETAIL) ? 2 : 1;
+
+/** A row's height, in whole pixels, on a stone `width` wide. */
+export const rowHeight = (lines: 1 | 2, width: number) =>
+  lines === 2 ? within(46, width * 0.105, 64) : within(38, width * 0.068, 46);
+
+export interface PlaceRowsProps {
+  label: string;
+  rows: readonly PlaceRow[];
+  /** The stone's width: what a row's height follows. */
+  width: number;
+  /** The row the person came back to, until something else is chosen. */
+  returnedTo: string | null;
+  selected: string | null;
+  acts: Acts;
+  driveOf(at: { domain: string; server?: string | null }): DomainVm | undefined;
+  onSelect(id: string): void;
+  onTarget(target: PlaceTarget): void;
+}
+
+/** A feature's rows: as tall as they need, then whole rows that scroll inside the stone. */
+export function PlaceRows({ label, rows, width, returnedTo, selected, ...row }: PlaceRowsProps) {
+  const scroller = useRef<HTMLDivElement>(null);
+  const [view, read] = useScrolled(scroller);
+  const now = useNow(rows.some((r) => r.atMs != null) ? MINUTE / 2 : null);
+  const lines = rowLines(rows);
+  const ideal = rowHeight(lines, width);
+  const whole = rows.length * ideal + INSETS;
+  const usable = Math.max(0, view.height - INSETS);
+  // No row is cut in half at rest: as many as fit, each a little taller or lower, in whole pixels
+  // under what there is, or all of them would still leave something to scroll.
+  const pitch =
+    view.height === 0 || whole <= view.height
+      ? ideal
+      : Math.max(32, Math.floor((usable - 0.5) / Math.max(1, Math.round(usable / ideal))));
+
+  // The list opens on the row the person came back to, and keeps its first row in place whenever the
+  // rows grow or shrink: their height follows the stone's.
+  const settled = useRef<{ pitch: number; first: number } | null>(null);
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (el === null || view.height === 0) return;
+    const last = settled.current;
+    if (last === null) {
+      const above = Math.floor((usable / pitch - 1) / 2);
+      el.scrollTop = (rows.findIndex((r) => r.id === returnedTo) - above) * pitch;
+    } else if (last.pitch !== pitch) {
+      el.scrollTop = last.first * pitch;
+    }
+    settled.current = { pitch, first: el.scrollTop / pitch };
+  }, [view, rows, returnedTo, usable, pitch]);
+
+  const icons = rows.some((r) => r.icon !== undefined);
+  return (
+    <div
+      className={cn("journey-face-list place-rows", fades(view))}
+      data-lines={lines}
+      style={{ flexBasis: whole, minHeight: Math.min(whole, 2 * ideal + INSETS) }}
+    >
+      <VirtualList
+        items={rows}
+        total={rows.length}
+        rowHeight={pitch}
+        label={label}
+        keyOf={(r) => r.id}
+        face={{ scroller, initialScrollTop: 0, onPosition: read }}
+        renderRow={(r) => (
+          <Row
+            {...row}
+            row={r}
+            now={now}
+            icons={icons}
+            selected={r.id === selected}
+            returned={r.id === returnedTo}
+          />
+        )}
+      />
+    </div>
+  );
+}
+
+interface RowProps extends Pick<PlaceRowsProps, "acts" | "driveOf" | "onSelect" | "onTarget"> {
+  row: PlaceRow;
+  now: number;
+  /** Some row has an icon: one without keeps the room for it. */
+  icons: boolean;
+  selected: boolean;
+  returned: boolean;
+}
+
+function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onTarget }: RowProps) {
+  const end = useId();
+  const { target } = row;
+  const drive = row.drive == null ? undefined : driveOf(row.drive);
+  const age = shortAge(row.atMs, now);
+  const select = () => onSelect(row.id);
+  // The row a person leaves through is the one they come back to: it is chosen before it opens.
+  const open = () => {
+    select();
+    if (target !== undefined) onTarget(target);
+  };
+  const own = (does?: () => void) => (event: MouseEvent) => {
+    event.stopPropagation();
+    does?.();
+  };
+  return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: the whole row takes the pointer; its first button is the control, and takes the keys.
+    // biome-ignore lint/a11y/useKeyWithClickEvents: as above.
+    <div
+      className={cn("journey-face-row place-row", selected && "journey-face-row-selected")}
+      data-tone={row.tone ?? "quiet"}
+      data-fresh={row.fresh ? "" : undefined}
+      data-returned={returned ? "" : undefined}
+      onClick={select}
+      onDoubleClick={open}
+    >
+      <button
+        type="button"
+        role={target === undefined ? undefined : "link"}
+        data-vrow
+        data-place-row={row.id}
+        className="journey-face-pick place-row-pick"
+        aria-current={selected ? "true" : undefined}
+        aria-describedby={drive !== undefined || age !== null ? end : undefined}
+        onKeyDown={(event) => {
+          if (event.key !== "Enter" || event.ctrlKey || event.metaKey || event.altKey) return;
+          event.preventDefault();
+          event.stopPropagation();
+          open();
+        }}
+      >
+        {row.icon === undefined ? (
+          icons && <span className="journey-face-row-icon" />
+        ) : (
+          <PlaceGlyph icon={row.icon} className="journey-face-row-icon" />
+        )}
+        <span className="place-row-words">
+          <span className="journey-face-line">
+            <span className="journey-face-name" title={row.title}>
+              {row.title}
+            </span>
+            {row.fresh && (
+              <span className="place-row-new">
+                <span className="sr-only">, new</span>
+              </span>
+            )}
+          </span>
+          {row.detail && (
+            <>
+              <span className="sr-only">, </span>
+              <span className="place-row-detail" title={row.detail}>
+                {row.detail}
+              </span>
+            </>
+          )}
+          {returned && <span className="sr-only">, you were here</span>}
+        </span>
+      </button>
+      {row.acts !== undefined && row.acts.length > 0 && (
+        <span className="place-row-acts">
+          <span className="place-row-acts-over">
+            {row.acts.map((act) => (
+              <ActButton
+                key={act.id}
+                act={act}
+                id={`${row.id}/${act.id}`}
+                acts={acts}
+                className={act.icon && "place-stone-act-iconed"}
+              />
+            ))}
+          </span>
+        </span>
+      )}
+      <span className="place-row-end" id={end}>
+        {drive !== undefined && (
+          <>
+            <span className="sr-only">
+              in {drive.domain}
+              {age !== null && ", "}
+            </span>
+            <DriveMark drive={drive} />
+          </>
+        )}
+        {age !== null && row.atMs != null && (
+          <time
+            className="journey-face-date"
+            dateTime={new Date(row.atMs).toISOString()}
+            title={wholeTime(row.atMs)}
+          >
+            {age}
+          </time>
+        )}
+      </span>
+      {target !== undefined && (
+        <button
+          type="button"
+          className="journey-face-detach"
+          aria-label={`Open ${row.title}`}
+          title={`Open ${row.title}`}
+          onClick={own(open)}
+          onDoubleClick={own()}
+        >
+          <ArrowRight className="size-4" aria-hidden />
+        </button>
+      )}
+    </div>
+  );
+}

@@ -12,3 +12,769 @@
 /* ── Flags (story 1) ─────────────────────────────────────────────────────────────────────── */
 
 /* ── A feature's stone (story 2) ─────────────────────────────────────────────────────────── */
+/* The stone is the current one's (`.journey-stone-expanded`, `.journey-face` in river.css). Its
+ * column scrolls only when a small map leaves it less than it needs; the rows scroll before it. */
+:is(.place-stone, .place-strip) {
+  --place-live: #ff8d75;
+  --place-warn: #ffd1a3;
+  --place-dark: #0e1815;
+  --place-small: clamp(11.5px, 2.35cqw, 14.5px);
+  --place-line: color-mix(in srgb, var(--journey-ink) 33%, transparent);
+}
+
+/* Where the current stone's red flag stands. */
+.place-stone-cloth {
+  position: absolute;
+  left: 49.8%;
+  bottom: 92.5%;
+  display: block;
+  width: auto;
+  height: 20%;
+  max-height: 104px;
+  aspect-ratio: 5 / 8;
+  transform: translateX(-50%);
+  pointer-events: none;
+  filter: drop-shadow(0 2px 2px color-mix(in srgb, var(--river-pill) 60%, transparent));
+}
+
+.place-stone-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: clamp(5px, 1.3cqw, 10px);
+  min-height: 0;
+  /* Room for the rings of what has the focus at the edge. */
+  margin: -4px;
+  padding: 4px;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  pointer-events: auto;
+}
+
+.place-stone-body::-webkit-scrollbar {
+  display: none;
+}
+
+.place-stone-body:is(.journey-fade-above, .journey-fade-below) {
+  mask-image: linear-gradient(
+    180deg,
+    transparent,
+    black var(--body-above, 0px),
+    black calc(100% - var(--body-below, 0px)),
+    transparent
+  );
+}
+
+.place-stone-body.journey-fade-above {
+  --body-above: 18px;
+}
+
+.place-stone-body.journey-fade-below {
+  --body-below: 18px;
+}
+
+.place-stone-body > * {
+  flex: none;
+  margin-block: 0;
+  padding-inline: var(--face-side);
+}
+
+/* In the middle of the rock while it is short, from its top once it is not. */
+.place-stone-body > :first-child {
+  margin-top: auto;
+}
+
+.place-stone-body > :last-child {
+  margin-bottom: auto;
+}
+
+/* A long answer to the pin control (which flag gives its place) takes a line of its own. */
+.place-stone-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  min-height: 28px;
+}
+
+.place-stone-kicker {
+  gap: 0.6em;
+  color: var(--river-lantern);
+}
+
+.place-stone-kicker-icon {
+  flex: none;
+  width: 1.25em;
+  height: 1.25em;
+}
+
+.place-stone-pin:empty {
+  display: none;
+}
+
+.place-stone-title {
+  display: -webkit-box;
+  overflow: hidden;
+  border-radius: 4px;
+  color: var(--journey-ink);
+  font-size: clamp(20px, 5.4cqw, 34px);
+  font-weight: 650;
+  line-height: 1.12;
+  letter-spacing: -0.03em;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+:is(.place-stone-title, .place-strip-says):focus-visible {
+  outline: 2px solid var(--river-lantern);
+  outline-offset: 2px;
+}
+
+.place-stone-lead {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--face-mist);
+  font-size: clamp(12.5px, 2.75cqw, 16.5px);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.place-stone-note {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.place-stone-note,
+.place-stone-empty {
+  color: var(--face-mist);
+  font-size: var(--place-small);
+  line-height: 1.4;
+}
+
+.place-stone-empty {
+  position: relative;
+  padding-block: clamp(10px, 3cqw, 22px);
+  text-align: center;
+}
+
+/* What is true now. */
+.place-stone-state {
+  display: flex;
+  align-items: center;
+  gap: 0.5em;
+  min-width: 0;
+  color: var(--journey-ink);
+  font-size: var(--face-text);
+  font-weight: 590;
+}
+
+.place-stone-state[data-tone="warn"],
+.place-stone-refusal {
+  color: var(--place-warn);
+}
+
+.place-stone-state-icon {
+  flex: none;
+  width: 1.1em;
+  height: 1.1em;
+}
+
+.place-stone-state-dot {
+  flex: none;
+  width: 0.58em;
+  height: 0.58em;
+  margin-inline: 0.2em;
+  border-radius: 50%;
+  background: var(--place-live);
+  box-shadow: 0 0 7px color-mix(in srgb, var(--place-live) 60%, transparent);
+}
+
+.place-stone-state-words {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.place-stone-state-clock {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 1.05em;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.place-stone-refusal {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5em;
+  font-size: var(--place-small);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.place-stone-refusal .place-stone-state-icon {
+  align-self: flex-start;
+  margin-top: 0.12em;
+}
+
+/* Choices: a line a group, its name before its options. */
+.place-stone-choice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 6px;
+  min-width: 0;
+  font-size: var(--place-small);
+}
+
+.place-stone-choice-label {
+  flex: none;
+  max-width: 100%;
+  margin-right: 0.3em;
+  color: var(--face-mist);
+}
+
+.place-stone-choice-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5em;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 27px;
+  border-radius: 999px;
+  padding: 0.2em 0.85em 0.2em 0.55em;
+  background: color-mix(in srgb, var(--journey-ink) 11%, transparent);
+  color: var(--journey-ink);
+  font-weight: 550;
+  line-height: 1.3;
+}
+
+.place-stone-choice-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.place-stone-choice-ring {
+  flex: none;
+  width: 0.95em;
+  height: 0.95em;
+  border: 1.5px solid var(--face-mist);
+  border-radius: 50%;
+}
+
+.place-stone-choice-option[aria-checked="true"] {
+  background: color-mix(in srgb, var(--river-lantern) 20%, var(--river-pill));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--river-lantern) 62%, transparent);
+}
+
+.place-stone-choice-option[aria-checked="true"] .place-stone-choice-ring {
+  border-color: var(--river-lantern);
+  background: radial-gradient(closest-side, var(--river-lantern) 58%, transparent 64%);
+}
+
+.place-stone-choice-joined {
+  flex: none;
+  flex-wrap: nowrap;
+  gap: 0;
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 1px var(--place-line);
+}
+
+.place-stone-choice-joined .place-stone-choice-option {
+  min-height: 29px;
+  border-radius: 8px;
+  padding: 0.25em 0.95em;
+  background: transparent;
+  color: var(--face-mist);
+  font-variant-numeric: tabular-nums;
+}
+
+.place-stone-choice-joined .place-stone-choice-option[aria-checked="true"] {
+  background: color-mix(in srgb, var(--river-lantern) 20%, var(--river-pill));
+  color: color-mix(in srgb, var(--river-lantern) 65%, var(--journey-ink));
+  font-weight: 650;
+}
+
+/* What the stone can do: the main act filled, the rest outlined. */
+.place-stone-steer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* While it asks, what answers stays in sight: on a small map the choices scroll behind it. */
+.place-stone-asks .place-stone-steer {
+  position: sticky;
+  z-index: 1;
+  bottom: -4px;
+  padding-block: 8px 5px;
+  background: linear-gradient(180deg, transparent, var(--place-dark) 9px);
+}
+
+.place-stone-body.place-stone-asks.journey-fade-below {
+  --body-below: 0px;
+}
+
+.place-stone-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.place-stone-choice-joined + .place-stone-acts {
+  margin-left: auto;
+}
+
+.place-stone-acts-main {
+  flex: 1 1 100%;
+}
+
+.place-stone-act {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45em;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 29px;
+  border: 1px solid var(--place-line);
+  border-radius: 8px;
+  padding: 0.3em 0.8em;
+  background: color-mix(in srgb, var(--journey-ink) 4%, transparent);
+  color: var(--journey-ink);
+  font-size: var(--place-small);
+  font-weight: 610;
+  line-height: 1.25;
+}
+
+.place-stone-acts-main .place-stone-act {
+  flex: 1 1 8em;
+  min-height: clamp(32px, 6.4cqw, 40px);
+  font-size: clamp(13px, 2.75cqw, 16.5px);
+}
+
+.place-stone-act:hover {
+  border-color: color-mix(in srgb, var(--journey-ink) 62%, transparent);
+  background: color-mix(in srgb, var(--journey-ink) 12%, transparent);
+}
+
+.place-stone-act-main {
+  border-color: var(--river-lantern);
+  background: var(--river-lantern);
+  color: var(--place-dark);
+}
+
+.place-stone-act-main:hover {
+  border-color: color-mix(in srgb, var(--river-lantern) 60%, var(--journey-ink));
+  background: color-mix(in srgb, var(--river-lantern) 80%, var(--journey-ink));
+}
+
+:is(.place-stone-act, .place-stone-choice-option)[aria-disabled="true"] {
+  cursor: default;
+}
+
+:is(.place-stone-act, .place-stone-choice-option)[aria-disabled="true"]:not([aria-busy="true"]) {
+  border-style: dashed;
+  opacity: 0.62;
+}
+
+.place-stone-act-icon {
+  flex: none;
+  width: 1.15em;
+  height: 1.15em;
+}
+
+.place-stone-act-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The rows: the river's own list, as tall as what it holds until the rock ends. */
+.place-stone .place-rows {
+  flex-grow: 0;
+  flex-shrink: 1;
+  padding-inline: 0;
+}
+
+:is(.place-rows, .place-stone-empty)::before {
+  content: "";
+  position: absolute;
+  inset: 0 var(--face-side) auto;
+  height: 1px;
+  background: color-mix(in srgb, var(--journey-ink) 20%, transparent);
+}
+
+/* Scrolled, the rule over the first row in sight is the one. */
+.place-rows.journey-fade-above::before {
+  display: none;
+}
+
+.place-rows .journey-vlist-row .journey-face-row.place-row::after {
+  content: "";
+  position: absolute;
+  inset: 0 var(--face-side) auto;
+  height: 1px;
+  background: color-mix(in srgb, var(--journey-ink) 13%, transparent);
+  pointer-events: none;
+}
+
+.place-rows .journey-vlist-row:first-child .journey-face-row.place-row::after {
+  display: none;
+}
+
+/* The rock's thin thumb, by the platform's own scrollbar: it can be dragged as any other. */
+.place-rows .journey-face-scroller {
+  scrollbar-width: auto;
+}
+
+:is(.place-rows .journey-face-scroller, .place-strip-choices)::-webkit-scrollbar {
+  display: block;
+  width: 11px;
+}
+
+:is(.place-rows .journey-face-scroller, .place-strip-choices)::-webkit-scrollbar-track {
+  margin-block: 10px;
+}
+
+:is(.place-rows .journey-face-scroller, .place-strip-choices)::-webkit-scrollbar-thumb {
+  min-height: 34px;
+  border: 4px solid transparent;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--face-mist) 65%, transparent) content-box;
+}
+
+:is(.place-rows .journey-face-scroller, .place-strip-choices)::-webkit-scrollbar-thumb:hover {
+  background-color: var(--river-lantern);
+}
+
+.place-row {
+  align-items: center;
+  cursor: pointer;
+}
+
+.place-row-pick {
+  align-self: stretch;
+}
+
+/* The ring is around the row: Enter opens the whole of it. */
+.journey-map .place-row .place-row-pick:focus-visible {
+  outline: none;
+}
+
+.place-row:has(.place-row-pick:focus-visible) {
+  outline: 2px solid var(--river-lantern);
+  outline-offset: -2px;
+}
+
+.place-row-words {
+  display: flex;
+  flex: 1 1 0%;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  line-height: 1.3;
+}
+
+.place-row-detail {
+  overflow: hidden;
+  color: var(--face-mist);
+  font-size: var(--place-small);
+  font-weight: 450;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.place-rows[data-lines="1"] .place-row-words {
+  flex-direction: row;
+  align-items: baseline;
+  gap: 0.8em;
+}
+
+.place-rows[data-lines="1"] .place-row-detail {
+  flex: 0 1 auto;
+  max-width: 55%;
+  margin-left: auto;
+}
+
+.place-row[data-fresh] .journey-face-name {
+  font-weight: 660;
+}
+
+/* The brass diamond of the cloths, small: this one is new. */
+.place-row-new {
+  flex: none;
+  width: 0.44em;
+  height: 0.44em;
+  margin-inline: 0.2em;
+  background: var(--river-lantern);
+  transform: rotate(45deg);
+}
+
+.place-row[data-tone="warn"] :is(.journey-face-row-icon, .place-row-detail) {
+  color: var(--place-warn);
+}
+
+.place-row[data-tone="live"] .journey-face-row-icon {
+  color: var(--place-live);
+}
+
+.place-row[data-tone="fresh"] .journey-face-row-icon {
+  color: var(--river-lantern);
+}
+
+/* The row the person left through, until another is chosen. */
+.place-row[data-returned] {
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--journey-ink) 11%, transparent),
+    transparent 85%
+  );
+}
+
+.place-row[data-returned]::before {
+  content: "";
+  position: absolute;
+  inset: 18% auto 18% 0;
+  width: 2.5px;
+  border-radius: 0 3px 3px 0;
+  background: var(--journey-ink);
+}
+
+.place-row-end {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 7px;
+  padding-left: 6px;
+}
+
+.place-row-end:empty {
+  padding: 0;
+}
+
+/* With no arrow the ends of the rows still stand in one line. */
+.place-row > .place-row-end:last-child {
+  margin-right: clamp(26px, 5.8cqw, 36px);
+}
+
+.place-row .journey-face-detach {
+  align-self: stretch;
+}
+
+/* A row's own acts lie over the end of its words while it is pointed at or has the focus. */
+.place-row-acts {
+  position: relative;
+  flex: none;
+  align-self: stretch;
+  width: 0;
+}
+
+.place-row-acts-over {
+  position: absolute;
+  inset: 1px 0 1px auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-inline: 30px 6px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--place-dark) 26px calc(100% - 8px),
+    transparent
+  );
+  opacity: 0;
+  pointer-events: none;
+}
+
+.place-row:is(:hover, :focus-within, :has([aria-busy="true"])) .place-row-acts-over {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.place-row-acts .place-stone-act {
+  min-height: 26px;
+  padding: 0.2em 0.65em;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .place-row-acts {
+    display: flex;
+    width: auto;
+  }
+  .place-row-acts-over {
+    position: static;
+    padding-left: 6px;
+    background: none;
+    opacity: 1;
+    pointer-events: auto;
+  }
+  :is(.place-stone-act, .place-stone-choice-option, .place-row-acts .place-stone-act) {
+    min-height: 40px;
+  }
+  /* Always there, so it takes no more of the title than its icon; its name is its label still. */
+  .place-row-acts .place-stone-act-iconed {
+    width: 40px;
+    padding: 0;
+  }
+  .place-stone-act-iconed .place-stone-act-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+  }
+  .place-row .journey-face-detach {
+    width: 40px;
+  }
+}
+
+/* ── A feature on its folder's stone (story 2) ── */
+.place-strip {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 10px;
+  padding: 5px var(--face-side) 7px;
+  pointer-events: auto;
+}
+
+.place-strip p {
+  margin: 0;
+}
+
+.place-strip-says {
+  display: flex;
+  flex: 1 1 12em;
+  align-items: baseline;
+  gap: 0.8em;
+  min-width: 0;
+  border-radius: 4px;
+}
+
+.place-strip .place-stone-state {
+  flex: none;
+  align-items: center;
+  max-width: 100%;
+  font-size: clamp(12.5px, 2.6cqw, 15.5px);
+}
+
+.place-strip .place-stone-state-clock {
+  margin-left: 0.2em;
+}
+
+.place-strip-lead {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--face-mist);
+  font-size: var(--place-small);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.place-strip-choices {
+  display: flex;
+  flex: 1 1 100%;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  max-height: 136px;
+  overflow-y: auto;
+  padding-bottom: 12px;
+  mask-image: linear-gradient(180deg, black calc(100% - 14px), transparent);
+}
+
+.place-strip .place-stone-acts {
+  flex-wrap: nowrap;
+}
+
+.place-strip .place-stone-acts-main {
+  flex: 0 1 auto;
+}
+
+.place-strip .place-stone-acts .place-stone-act {
+  flex: 0 1 auto;
+  min-height: 29px;
+  font-size: var(--place-small);
+}
+
+.place-strip .place-stone-refusal {
+  flex: 1 1 100%;
+}
+
+/* ── Its neighbours on the right bank (story 2) ── */
+.journey-plane .place-link-detail {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4em;
+}
+
+.place-link-detail > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The edge says it, until the map is too narrow for the names of edges (`.journey-pill`). */
+.place-link-verb {
+  display: none;
+  margin: 0;
+  overflow: hidden;
+  color: var(--river-edge-links-to);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.25;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@container (max-width: 1020px) {
+  .place-link-verb {
+    display: block;
+  }
+}
+
+@media (forced-colors: active) {
+  .place-row-new,
+  .place-stone-state-dot {
+    background: CanvasText;
+    forced-color-adjust: none;
+  }
+  .place-row[data-returned],
+  .place-stone-choice-option[aria-checked="true"] {
+    outline: 1px solid Highlight;
+  }
+}
+
+/* Motion: what runs breathes and an act on its way turns, only while Motion is on. */
+@keyframes place-stone-breathe {
+  to {
+    opacity: 0.45;
+  }
+}
+
+.journey-view[data-motion="full"] .place-stone-state[data-tone="live"] .place-stone-state-dot {
+  animation: place-stone-breathe 1.8s ease-in-out infinite alternate;
+}
+
+.journey-view[data-motion="full"] .place-stone-act-spinner {
+  animation: journey-spin 1.1s linear infinite;
+}
+
+/* Hidden or unfocused, it holds where it is, as the river's own do. */
+.journey-view[data-ambient="paused"] .place-stone-state .place-stone-state-dot {
+  animation-play-state: paused;
+}
