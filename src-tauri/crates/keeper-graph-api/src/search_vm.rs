@@ -281,7 +281,11 @@ pub struct SearchQuestion {
     /// Trimmed, 1 to 512 characters.
     pub text: String,
     pub mode: GraphSearchMode,
-    /// The most things ranked.
+    /// Only what is a node of the map: a file counts as its node, and one
+    /// without a node is not ranked at all.
+    pub nodes: bool,
+    /// The most things ranked: the best of all there are, in the order they
+    /// have among as many as there are.
     pub most: usize,
 }
 
@@ -302,6 +306,10 @@ pub struct SearchRanked {
 pub struct SearchRanking {
     pub ranked: Vec<SearchRanked>,
     pub index: GraphSearchIndexVm,
+    /// Meaning was asked for, and the model did not answer this question in
+    /// time: the words alone did. `index.meaning` then says `building` as it
+    /// does while passages wait to be embedded; this is never true for that.
+    pub late: bool,
 }
 
 /// The search index of every domain this composition holds, kept by

@@ -15,7 +15,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::cut::{self, Piece};
-use crate::drive::{signed, unsigned, Change, Drive, Progress};
+use crate::drive::{signed, unsigned, Change, Drive, Known, Progress};
 use crate::fold::{each_word, folded};
 use crate::kind::{junk, Kind};
 use crate::store::{self, row_of, rows_of, thing_of, Trouble, MOST_PLACES};
@@ -403,13 +403,14 @@ fn take_node(
     if let Ok(properties) = serde_json::from_str(text(row, "properties")) {
         said_by(&properties, &mut about, description.len() + PROPERTIES);
     }
+    let changed = made(text(row, "event"));
     tx.prepare_cached(
         "INSERT INTO things (node, mark, title, tags, about, changed) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
          ON CONFLICT (node) WHERE node IS NOT NULL DO UPDATE SET mark = excluded.mark, \
          title = excluded.title, tags = excluded.tags, about = excluded.about, \
          changed = excluded.changed",
     )?
-    .execute(params![id, mark, title, tags, about, made(text(row, "event"))])?;
+    .execute(params![id, mark, title, tags, about, changed])?;
     let thing: i64 = tx
         .prepare_cached("SELECT id FROM things WHERE node = ?1")?
         .query_row([id], |row| row.get(0))?;
@@ -424,8 +425,7 @@ fn take_node(
     ])?;
     changes.push(Change::Thing {
         thing,
-        folder: 0,
-        home: 0,
+        known: Known::new(0, 0, changed, true, title),
     });
     unsay(tx, thing, true, changes)?;
     // The beginning of a long one says what it is about.
@@ -746,10 +746,10 @@ fn take_file(
         tx.prepare_cached("INSERT OR REPLACE INTO words (rowid, name) VALUES (?1, ?2)")?
             .execute(params![row_of(thing, 0), folded(name)])?;
     }
+    let home = held.as_ref().map_or(0, |(.., home)| *home);
     changes.push(Change::Thing {
         thing,
-        folder,
-        home: held.as_ref().map_or(0, |(.., home)| *home),
+        known: Known::new(folder, home, changed, false, name),
     });
 
     // Its text: whether it belongs, and whether it is to be read (again).
@@ -883,8 +883,7 @@ fn drop_things(
                     .execute([thing])?;
                 changes.push(Change::Thing {
                     thing: *thing,
-                    folder: 0,
-                    home: 0,
+                    known: Known::default(),
                 });
             }
             Ok(())

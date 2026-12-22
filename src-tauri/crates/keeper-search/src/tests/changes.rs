@@ -485,6 +485,7 @@ fn a_file_that_cannot_be_opened_is_made_anew() {
     let question = SearchQuestion {
         text: "latarnia".to_owned(),
         mode: GraphSearchMode::Words,
+        nodes: false,
         most: 10,
     };
     until("it answers", || {
@@ -550,6 +551,7 @@ fn a_file_damaged_while_it_is_open_is_made_anew() {
     let question = SearchQuestion {
         text: "latarnia".to_owned(),
         mode: GraphSearchMode::Words,
+        nodes: false,
         most: 2_000,
     };
     until("all of it again", || {
@@ -621,6 +623,7 @@ fn a_file_taken_away_while_it_is_open_is_made_anew() {
     let question = SearchQuestion {
         text: "latarnia".to_owned(),
         mode: GraphSearchMode::Words,
+        nodes: false,
         most: 10,
     };
     until("it answers again", || {

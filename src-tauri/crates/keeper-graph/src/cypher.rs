@@ -302,6 +302,7 @@ impl Searches<'_> {
             let question = SearchQuestion {
                 text: text.clone(),
                 mode: *mode,
+                nodes: false,
                 most: ranked,
             };
             let ranking = index
