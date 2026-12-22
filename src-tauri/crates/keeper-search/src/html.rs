@@ -5,6 +5,7 @@
 use unicode_normalization::UnicodeNormalization;
 
 use crate::fold::silent;
+use crate::store::Trouble;
 
 /// The elements nothing is read from.
 const SILENT: [&str; 6] = ["script", "style", "svg", "template", "noscript", "iframe"];
@@ -38,16 +39,25 @@ const BLOCKS: [&str; 22] = [
     "details",
 ];
 
-pub fn text(html: &str) -> String {
+/// How many tags are read between two looks at whether to go on.
+const TAGS: usize = 1_024;
+
+/// The text of `html`. Its time grows with the page alone, whatever is in it:
+/// nothing is read again because it led to nothing ([`Tags`]).
+pub fn text(html: &str, go_on: &dyn Fn() -> Result<(), Trouble>) -> Result<String, Trouble> {
     let mut out = String::with_capacity(html.len() / 2);
     let mut rest = html;
-    // No tag ends past the last `>`, and an element that is never closed is
-    // not looked for again: a page of beginnings is read once, not once each.
-    let ends = html.rfind('>').map_or(0, |at| at + 1);
+    let mut tags = Tags::of(html);
+    // An element that is never closed is not looked for again.
     let mut never_closed: Vec<String> = Vec::new();
+    let mut count = 0_usize;
     // A line broken inside a heading does not end it.
     let mut in_heading = false;
     while let Some(open) = rest.find('<') {
+        count += 1;
+        if count.is_multiple_of(TAGS) {
+            go_on()?;
+        }
         words(&rest[..open], &mut out);
         rest = &rest[open..];
         if let Some(after) = rest.strip_prefix("<!--") {
@@ -57,16 +67,13 @@ pub fn text(html: &str) -> String {
             rest = short.or_else(long).unwrap_or_default();
             continue;
         }
-        if html.len() - rest.len() >= ends {
-            break;
-        }
         let Some((name, closing)) = tag(rest) else {
             // `a < b`, `I <3 you`: a sign, not a tag.
             out.push('<');
             rest = &rest[1..];
             continue;
         };
-        let Some(end) = tag_end(rest) else {
+        let Some(end) = tags.end(html.len() - rest.len()) else {
             // It never ends, so it was none.
             out.push('<');
             rest = &rest[1..];
@@ -80,8 +87,12 @@ pub fn text(html: &str) -> String {
             if closing || empty || never_closed.contains(&name) {
                 continue;
             }
-            match after_element(rest, &name) {
-                Some(after) => rest = after,
+            match closed(rest, &name) {
+                Some(at) => {
+                    rest = &rest[at..];
+                    let end = tags.end(html.len() - rest.len());
+                    rest = &rest[end.unwrap_or(rest.len())..];
+                }
                 // As a browser reads it: never closed, it holds the rest.
                 None if matches!(name.as_str(), "script" | "style") => rest = "",
                 None => never_closed.push(name),
@@ -106,7 +117,7 @@ pub fn text(html: &str) -> String {
         }
     }
     words(rest, &mut out);
-    out
+    Ok(out)
 }
 
 /// The name of the tag `text` begins with, and whether it closes one. A tag
@@ -137,34 +148,75 @@ fn heading(name: &str) -> Option<usize> {
     }
 }
 
-/// The bytes of the tag `text` begins with, a `>` inside a quoted value
-/// passed over; `None` when it never ends. A quote opens a value only where
-/// one begins: `<p title=it's>` has none.
-fn tag_end(text: &str) -> Option<usize> {
-    let mut quote = None;
-    let mut value = false;
-    for (at, byte) in text.bytes().enumerate() {
-        match (quote, byte) {
-            (None, b'>') => return Some(at + 1),
-            (None, b'"' | b'\'') if value => quote = Some(byte),
-            (Some(open), byte) if open == byte => quote = None,
-            _ => {}
-        }
-        value = byte == b'=' || value && byte.is_ascii_whitespace();
-    }
-    // A quote that is never closed took the rest: then it was no quote.
-    quote.and_then(|_| text.find('>')).map(|at| at + 1)
+/// Where the tags of a page end. From a `<` whose tag never ends the page is
+/// read to its last byte, and there may be as many as the page is long. But
+/// two such readings that stand at one byte, both outside a quoted value, go
+/// on alike: so the bytes that were read outside one are remembered, and who
+/// comes to one of them knows that no end follows.
+struct Tags<'a> {
+    page: &'a [u8],
+    /// Past the last `>`: no tag ends there.
+    last: usize,
+    /// A bit for each byte of the page. Those before a tag that did end are
+    /// set too; nothing begins there any more.
+    read: Vec<u64>,
 }
 
-/// What follows the end of the element `name`, whose text `rest` begins with.
-fn after_element<'a>(rest: &'a str, name: &str) -> Option<&'a str> {
+impl<'a> Tags<'a> {
+    fn of(page: &'a str) -> Self {
+        Self {
+            page: page.as_bytes(),
+            last: page.rfind('>').map_or(0, |at| at + 1),
+            read: vec![0; page.len() / 64 + 1],
+        }
+    }
+
+    /// The bytes of the tag that begins at `from`, a `>` inside a quoted
+    /// value passed over; `None` when it never ends. A quote opens a value
+    /// only where one begins: `<p title=it's>` has none. Where a quote is
+    /// never closed, or every `>` is in a value, the first `>` ends the tag:
+    /// then something in it is broken, and what follows is read.
+    fn end(&mut self, from: usize) -> Option<usize> {
+        if from >= self.last {
+            return None;
+        }
+        let mut quote = None;
+        let mut value = false;
+        for (at, byte) in (from..).zip(self.page.get(from..)?) {
+            match quote {
+                Some(open) if open == *byte => quote = None,
+                Some(_) => {}
+                None => {
+                    if *byte == b'>' {
+                        return Some(at + 1 - from);
+                    }
+                    let (word, bit) = (at / 64, 1_u64 << (at % 64));
+                    let read = self.read.get_mut(word)?;
+                    if *read & bit != 0 {
+                        break;
+                    }
+                    *read |= bit;
+                    if value && matches!(byte, b'"' | b'\'') {
+                        quote = Some(*byte);
+                    }
+                }
+            }
+            value = *byte == b'=' || value && byte.is_ascii_whitespace();
+        }
+        let first = self.page.get(from..)?.iter().position(|b| *b == b'>');
+        first.map(|at| at + 1)
+    }
+}
+
+/// Where the tag that closes the element `name` is in `rest`, which its text
+/// begins.
+fn closed(rest: &str, name: &str) -> Option<usize> {
     let mut from = 0;
     while let Some(at) = rest[from..].find("</") {
         let tag = from + at;
         let named = rest.as_bytes().get(tag + 2..tag + 2 + name.len());
         if named.is_some_and(|found| found.eq_ignore_ascii_case(name.as_bytes())) {
-            let end = tag_end(&rest[tag..]).unwrap_or(rest.len() - tag);
-            return Some(&rest[tag + end..]);
+            return Some(tag);
         }
         from = tag + 2;
     }
@@ -267,6 +319,11 @@ fn named(name: &str) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::processor;
+
+    fn text(page: &str) -> String {
+        super::text(page, &|| Ok(())).expect("nobody stops it")
+    }
 
     #[test]
     fn a_page_is_read_as_its_words() {
@@ -321,15 +378,93 @@ mod tests {
         }
     }
 
-    /// Nothing in a page makes it slow to read.
+    /// Whatever is in a page, eight times as much of it takes some eight times
+    /// as long, not sixty-four.
     #[test]
-    fn a_page_of_nothing_but_beginnings_is_read_at_once() {
-        let began = std::time::Instant::now();
-        for part in [
-            "<", "<a", "<a b=\"", "<script>", "</", "<!--", "&", "<svg>", "<p x='>",
-        ] {
-            text(&part.repeat(256 * 1024 / part.len()));
+    fn nothing_in_a_page_makes_it_slow_to_read() {
+        let pages: [fn(usize) -> String; 14] = [
+            |n| "<".repeat(n),
+            |n| "<a".repeat(n / 2),
+            |n| "<a b=\"".repeat(n / 6),
+            |n| "<script>".repeat(n / 8),
+            |n| "</".repeat(n / 2),
+            |n| "<!--".repeat(n / 4),
+            |n| "&".repeat(n),
+            |n| "<svg>".repeat(n / 5),
+            |n| "<p x='>".repeat(n / 7),
+            // Every `>` is in a value, and no tag before it ends.
+            |n| format!("{}<a b=\">\"{}", "<a ".repeat(n / 6), "x ".repeat(n / 4)),
+            |n| "<a b=\">\" ".repeat(n / 9),
+            // Every reading begins in the value of the one before, and joins
+            // it before the next begins.
+            |n| format!("<a =\"{}", "<a \"=\"".repeat(n / 7)) + ">\"",
+            |n| {
+                format!(
+                    "{}{}>",
+                    "<a b='c\" ".repeat(n / 20),
+                    "<a b=\"c' ".repeat(n / 20)
+                )
+            },
+            |n| "<svg></svgx".repeat(n / 11),
+        ];
+        for (which, page) in pages.iter().enumerate() {
+            let read = |size: usize| {
+                let page = page(size);
+                let began = processor();
+                text(&page);
+                processor() - began
+            };
+            let (little, much) = (read(64 << 10), read(512 << 10));
+            // So little that the clock's own grain is most of it.
+            let little = little.max(std::time::Duration::from_micros(500));
+            assert!(much < little * 24, "{which}: {little:?}, then {much:?}");
         }
-        assert!(began.elapsed().as_secs() < 20, "{:?}", began.elapsed());
+    }
+
+    /// What is remembered of the readings before changes nothing.
+    #[test]
+    fn a_tag_ends_where_it_would_if_nothing_were_remembered() {
+        let alone = |page: &str, from: usize| -> Option<usize> { Tags::of(page).end(from) };
+        let mut chance = 0x9E37_79B9_7F4A_7C15_u64;
+        for _ in 0..20_000 {
+            let page: String = (0..40)
+                .map(|_| {
+                    chance ^= chance << 13;
+                    chance ^= chance >> 7;
+                    chance ^= chance << 17;
+                    char::from(b"<<<==\"\"''> a"[(chance % 12) as usize])
+                })
+                .collect();
+            let mut tags = Tags::of(&page);
+            let mut from = 0;
+            while let Some(at) = page[from..].find('<') {
+                from += at;
+                let end = tags.end(from);
+                assert_eq!(end, alone(&page, from), "{page:?} from {from}");
+                from += end.unwrap_or(1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_inside_a_page_is_none_of_its_words() {
+        let picture = "iVBORw0KGgo".repeat(20_000);
+        let page = format!("<p>przed</p><img src=\"data:image/png;base64,{picture}\"><p>po</p>");
+        assert_eq!(text(&page).trim(), "przed\n\npo");
+    }
+
+    #[test]
+    fn a_reading_is_ended_where_it_is() {
+        let page = "<b>x</b>".repeat(100_000);
+        let asked = std::cell::Cell::new(0);
+        let stopped = super::text(&page, &|| {
+            asked.set(asked.get() + 1);
+            match asked.get() < 3 {
+                true => Ok(()),
+                false => Err(Trouble::Stopped),
+            }
+        });
+        assert!(matches!(stopped, Err(Trouble::Stopped)));
+        assert_eq!(asked.get(), 3);
     }
 }

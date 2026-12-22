@@ -9,6 +9,8 @@ mod changes;
 mod meanings;
 mod nearest;
 mod order;
+mod sizes;
+mod slow;
 mod timed;
 
 use std::collections::HashMap;

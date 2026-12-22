@@ -554,9 +554,10 @@ fn no_text_and_no_question_is_too_odd_to_read() {
             Kind::Plain,
             Kind::Other,
         ] {
-            cut::tests::whole(&text, &cut::pieces(&text, kind));
+            cut::tests::whole(&text, &cut::tests::pieces(&text, kind));
         }
-        cut::pieces(&html::text(&text), Kind::Html);
+        let page = html::text(&text, &|| Ok(())).expect("nobody stops it");
+        cut::tests::pieces(&page, Kind::Html);
         let bytes: Vec<u8> = (0..below(40)).map(|_| below(256) as u8).collect();
         Read::of(bytes);
     }
