@@ -415,17 +415,36 @@ async fn the_rows_decide_what_an_index_that_lags_may_show() {
     w.replica.mutate(vec![deleted]).expect("deleted");
     assert_eq!(w.search(json!({"text": "x"})).await.count, 0);
 
-    // The same of a node whose file went: it is shown, and not by what may be
-    // the file's words.
-    w.rank(vec![hit(
-        Some(PILOT),
-        Some(OLDS_FILE),
-        500,
-        "Pilot station",
-    )]);
+    // A node found by the words of a file this device lost: they are not
+    // shown, and it is not, until the index has read it again.
+    for gone in [GONE, OLDS_FILE, 9_998] {
+        w.rank(vec![hit(Some(PILOT), Some(gone), 500, "Pilot station")]);
+        assert_eq!(w.search(json!({"text": "x"})).await.hits, [], "{gone}");
+    }
+    w.rank(vec![hit(Some(PILOT), None, 500, "Pilot station")]);
     let answer = w.search(json!({"text": "x"})).await;
     assert_eq!(shown(&answer), ["Pilot station"]);
-    assert_eq!(answer.hits[0].passage, []);
+}
+
+/// The definitions that name the graph's words are nothing in it, with an
+/// index or without, as in `graph.cypher` and `graph.vocabulary`.
+#[tokio::test]
+async fn a_definition_of_the_graphs_words_is_no_hit() {
+    let w = World::new();
+    const TIDE: u32 = 13;
+    let definition = node(TIDE, "Vocabulary", "tide level", json!({}));
+    w.replica.mutate(vec![definition]).expect("defined");
+    let named = json!({"text": "tide"});
+    assert_eq!(shown(&w.search(named.clone()).await), ["Tide table"]);
+    w.rank(vec![
+        hit(Some(TIDE), None, 900, "tide level"),
+        hit(Some(TIDES), Some(TIDES_FILE), 800, "Tide table"),
+    ]);
+    let answer = w.search(named).await;
+    assert_eq!(
+        (shown(&answer), answer.count),
+        (vec!["Tide table".to_owned()], 1)
+    );
 }
 
 /// E05-REQ-07: a file is found as deep as a drive goes; and the devices' own

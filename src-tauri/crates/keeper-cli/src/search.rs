@@ -23,7 +23,7 @@ fn asks(id: &str, input: &Map<String, Value>) -> bool {
     let query = || input.get("query").and_then(Value::as_str).unwrap_or("");
     match id {
         "graph.search" => true,
-        "graph.cypher" => query().to_ascii_lowercase().contains("search"),
+        "graph.cypher" => query().to_ascii_lowercase().contains("search."),
         _ => false,
     }
 }
@@ -34,7 +34,7 @@ fn means(input: &Map<String, Value>) -> bool {
     match input.get("query").and_then(Value::as_str) {
         Some(query) => {
             let query = query.to_ascii_lowercase();
-            query.contains("meaning") || query.contains("best")
+            query.contains("search.meaning") || query.contains("search.best")
         }
         None => input.get("mode") != serde_json::to_value(GraphSearchMode::Words).ok().as_ref(),
     }
