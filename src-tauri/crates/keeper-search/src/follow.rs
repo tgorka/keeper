@@ -73,6 +73,11 @@ const SWEEP_REST: Duration = Duration::from_secs(60 * 60);
 /// moved is whole again well before.
 const FORGET: Duration = Duration::from_secs(10 * 60);
 
+/// When a text that took too long is tried again, all others read; then twice
+/// as late.
+const SLOW_FIRST: Duration = Duration::from_secs(60);
+const SLOW_LAST: Duration = Duration::from_secs(60 * 60);
+
 /// The rest after a failure; then twice as long.
 const FAILED_FIRST: Duration = Duration::from_secs(2);
 const FAILED_LAST: Duration = Duration::from_secs(5 * 60);
@@ -193,6 +198,8 @@ struct Writer<'a> {
     lease_at: Instant,
     /// Told while it slept.
     news: Option<News>,
+    /// Texts were put aside that took too long.
+    slow: Later,
     /// The passages to give the encoder next, and the digests of those it has
     /// or that were made and not written yet.
     line: VecDeque<Due>,
@@ -240,6 +247,7 @@ impl<'a> Writer<'a> {
             caught_up: false,
             lease_at: Instant::now(),
             news: None,
+            slow: Later::new(SLOW_FIRST, SLOW_LAST),
             line: VecDeque::new(),
             given: HashSet::new(),
             made: Vec::new(),
@@ -405,7 +413,9 @@ impl<'a> Writer<'a> {
                 self.missing.once(thing);
             }
             self.caught_up = false;
-            // What failed before the last stop, and what was not swept yet.
+            // What took too long or failed before the last stop, and what was
+            // not swept yet.
+            self.slow.again();
             if drive.encoder.is_some() {
                 self.failed_passages.again();
             }
@@ -506,6 +516,10 @@ impl<'a> Writer<'a> {
             if took.gone {
                 self.gone();
             }
+            // One of them may have taken too long.
+            if self.slow.at.is_none() {
+                self.slow.again();
+            }
             return Ok(Turn::Again);
         }
         self.caught_up = true;
@@ -522,6 +536,17 @@ impl<'a> Writer<'a> {
                 }
             }
             took?;
+            return Ok(Turn::Again);
+        }
+        if self.slow.come() {
+            let took = write::slow(drive, db, &stopping)?;
+            match took.asked {
+                0 => self.slow.never(),
+                _ => self.slow.again(),
+            }
+            for thing in took.missing {
+                self.missing.soon(thing);
+            }
             return Ok(Turn::Again);
         }
         self.feed()?;
@@ -549,6 +574,7 @@ impl<'a> Writer<'a> {
         let next = [
             changed.then_some(self.pass_at),
             self.missing.next(),
+            self.slow.at,
             self.made_at,
             self.refused.at.filter(|_| self.refused.ahead()),
             self.failed_passages.at.filter(|_| self.room()),

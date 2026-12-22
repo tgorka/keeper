@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
+use std::time::Duration;
 
 use keeper_graph_api::{GraphSearchIndexVm, GraphSearchState, SearchQuestion, SearchRanking};
 use keeper_ports::{LinkState, Source};
@@ -14,7 +15,7 @@ use crate::fold::each_word_of;
 use crate::meaning::Meaning;
 use crate::store::{self, Readers, Trouble};
 use crate::vectors::Vectors;
-use crate::write::State;
+use crate::write::{self, State};
 use crate::{rank, Domain, Lease, Texts};
 
 pub struct Drive {
@@ -23,6 +24,8 @@ pub struct Drive {
     pub file: PathBuf,
     pub texts: Arc<dyn Texts>,
     pub encoder: Option<Arc<Encoder>>,
+    /// The longest one file's text is worked on ([`write::TOO_LONG`]).
+    pub too_long: Duration,
     /// This process writes the index.
     pub keep: bool,
     pub readers: Readers,
@@ -272,7 +275,7 @@ impl Progress {
             match State::of(row.get(0)?) {
                 State::Due => progress.due = count,
                 State::Held => progress.held = count,
-                State::Missing => progress.missing = count,
+                State::Missing | State::Slow => progress.missing += count,
                 State::NotText => {}
             }
         }
@@ -303,6 +306,7 @@ impl Drive {
             file: domain.file,
             texts: domain.texts,
             encoder,
+            too_long: write::TOO_LONG,
             keep,
             mail: Arc::default(),
             refused: AtomicBool::new(false),

@@ -19,7 +19,7 @@ use crate::drive::{signed, unsigned, Change, Drive, Known, Progress};
 use crate::fold::{each_word, folded};
 use crate::kind::{junk, Kind};
 use crate::store::{self, row_of, rows_of, thing_of, Trouble, MOST_PLACES};
-use crate::{html, Entry, News, Read};
+use crate::{html, Entry, News, Passage, Read};
 
 /// The rows of one page of a listing. The replica has one reader for
 /// everyone, so none holds it for long.
@@ -32,6 +32,14 @@ const ROWS: usize = 512;
 const TEXTS: i64 = 64;
 const TEXT_BYTES: usize = 1024 * 1024;
 const TEXT_TIME: Duration = Duration::from_millis(100);
+
+/// The longest one text is worked on, once it is read. One of 2 MiB takes a
+/// tenth of that beside a busy machine; whatever takes longer is put aside
+/// and the others go on ([`slow`]).
+pub const TOO_LONG: Duration = Duration::from_secs(10);
+
+/// How often a text that took too long is tried in all, until it changes.
+const SLOW_TRIES: i64 = 3;
 
 /// The bytes looked at for a NUL.
 const HEAD: usize = 8 * 1024;
@@ -59,6 +67,10 @@ const MEANT: usize = 4;
 /// The bytes of a node's text properties that are kept.
 const PROPERTIES: usize = 8 * 1024;
 
+/// The bytes of a folder's path that are kept, the nearest folders first:
+/// every folder has its own, and they may be hundreds deep.
+const PATH: usize = 1024;
+
 /// What became of a file's text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -68,6 +80,8 @@ pub enum State {
     /// Its bytes are not on this device.
     Missing = 3,
     NotText = 4,
+    /// It took too long, and is tried again when nothing else is to be read.
+    Slow = 5,
 }
 
 impl State {
@@ -76,6 +90,7 @@ impl State {
             2 => Self::Held,
             3 => Self::Missing,
             4 => Self::NotText,
+            5 => Self::Slow,
             _ => Self::Due,
         }
     }
@@ -597,12 +612,28 @@ fn paths(listed: &HashMap<String, (String, String)>) -> HashMap<String, Option<S
                 .filter(|_| !junk(name))
                 .map(|path| match path.as_str() {
                     "" => name.clone(),
-                    path => format!("{path}/{name}"),
+                    path => nearest(format!("{path}/{name}")),
                 });
             paths.insert(entry.clone(), path.clone());
         }
     }
     paths
+}
+
+/// The last whole steps of `path` that [`PATH`] bytes hold.
+fn nearest(path: String) -> String {
+    let Some(over) = path.len().checked_sub(PATH).filter(|over| *over > 0) else {
+        return path;
+    };
+    // No name is as long, so one of its steps begins after that.
+    let bytes = path.bytes().enumerate().skip(over - 1);
+    let step = bytes
+        .filter(|(_, b)| *b == b'/')
+        .map(|(at, _)| at + 1)
+        .next();
+    step.and_then(|at| path.get(at..))
+        .unwrap_or(&path)
+        .to_owned()
 }
 
 fn files(
@@ -782,6 +813,7 @@ fn take_file(
         "INSERT INTO texts (thing, state, changed, size, media, content) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (thing) DO UPDATE SET \
          state = CASE WHEN ?7 THEN state ELSE excluded.state END, \
+         slow = CASE WHEN ?7 THEN slow ELSE 0 END, \
          held = CASE WHEN ?8 THEN held END, changed = excluded.changed, \
          size = excluded.size, media = excluded.media, content = excluded.content",
     )?
@@ -1036,6 +1068,18 @@ pub fn unlend(
     Ok(())
 }
 
+/// Tries one of the texts again that took too long, the one that did so least
+/// often. Nothing is asked when there is none, or each was tried
+/// [`SLOW_TRIES`] times.
+pub fn slow(drive: &Drive, db: &mut Connection, stopping: Stopping<'_>) -> Result<Took, Trouble> {
+    let wanted = wanted(
+        db,
+        "x.state = ?1 AND x.slow < ?2 ORDER BY x.slow, x.changed DESC LIMIT 1",
+        [State::Slow as i64, SLOW_TRIES],
+    )?;
+    take(drive, db, wanted, stopping)
+}
+
 /// Every thing whose text is missing.
 pub fn all_missing(db: &Connection) -> Result<Vec<i64>, Trouble> {
     let mut things = db.prepare_cached("SELECT thing FROM texts WHERE state = ?1")?;
@@ -1073,6 +1117,24 @@ fn wanted(
 /// The texts read at once.
 pub const BATCH: usize = TEXTS as usize;
 
+/// A text as it is written, or why there is none.
+enum Prepared {
+    Text {
+        kind: Kind,
+        text: String,
+        pieces: Vec<Piece>,
+        /// Those somebody else cut and embedded.
+        passages: Vec<Passage>,
+        lent: bool,
+    },
+    NotHere {
+        /// It may be in a moment.
+        soon: bool,
+    },
+    NotText,
+    TooLong,
+}
+
 /// Reads as many of `wanted` as one batch takes and writes what came.
 fn take(
     drive: &Drive,
@@ -1081,38 +1143,46 @@ fn take(
     stopping: Stopping<'_>,
 ) -> Result<Took, Trouble> {
     let began = Instant::now();
-    let mut read: Vec<(Wanted, Read)> = Vec::new();
+    let mut read: Vec<(Wanted, Prepared)> = Vec::new();
     let mut bytes = 0;
     let mut took = Took::default();
-    // Read before the commit begins: a slow disk holds no lock.
+    // Read and cut before the commit begins: a slow disk holds no lock.
     for wanted in wanted {
         stopping()?;
         if bytes >= TEXT_BYTES || took.asked > 0 && began.elapsed() >= TEXT_TIME {
             took.left.push(wanted.thing);
             continue;
         }
-        // A reader that panics over one file is not the end of the index.
-        let read_it = AssertUnwindSafe(|| drive.texts.read(&wanted.entry));
-        let answer = catch_unwind(read_it).unwrap_or_else(|_| {
-            tracing::warn!(entry = %wanted.entry.id, "search: a text could not be read");
-            Read::NotText
+        // One file whose reading panics is not the end of the index.
+        let prepare = AssertUnwindSafe(|| {
+            let answer = drive.texts.read(&wanted.entry);
+            in_time(drive, stopping, |go_on| {
+                prepared(&wanted.entry, answer, go_on)
+            })
         });
+        let answer = match catch_unwind(prepare) {
+            Ok(Err(Trouble::TooLong)) => Prepared::TooLong,
+            Ok(answer) => answer?,
+            Err(_) => {
+                tracing::warn!(entry = %wanted.entry.id, "search: a text could not be read");
+                Prepared::NotText
+            }
+        };
         took.asked += 1;
         match &answer {
-            Read::Text { text, .. } | Read::Lent { text, .. } => bytes += text.len(),
-            Read::NotHere | Read::NotYet
+            Prepared::Text { text, .. } => bytes += text.len(),
+            Prepared::NotHere { soon }
                 if wanted.held.as_ref() != Some(&wanted.entry.content_id) =>
             {
-                took.missing.push(wanted.thing);
-                if answer == Read::NotYet {
+                if *soon {
                     took.soon.insert(wanted.thing);
                 }
+                took.missing.push(wanted.thing);
             }
             _ => {}
         }
         // Still not here: nothing to write, however many they are.
-        let not_here = matches!(answer, Read::NotHere | Read::NotYet);
-        if !not_here || wanted.state != State::Missing {
+        if !matches!(answer, Prepared::NotHere { .. }) || wanted.state != State::Missing {
             read.push((wanted, answer));
         }
     }
@@ -1123,67 +1193,141 @@ fn take(
         let mut gone = false;
         for (wanted, answer) in read {
             stopping()?;
-            gone |= take_text(drive, tx, &wanted, answer, changes)?;
+            // What was written of one that takes too long is taken back, and
+            // the others of the batch stay.
+            let before = changes.len();
+            tx.execute_batch("SAVEPOINT one")?;
+            let written = in_time(drive, stopping, |go_on| {
+                take_text(drive, tx, &wanted, answer, changes, go_on)
+            });
+            gone |= match written {
+                Err(Trouble::TooLong) => {
+                    tx.execute_batch("ROLLBACK TO one")?;
+                    changes.truncate(before);
+                    put_aside(tx, &wanted, changes)?;
+                    wanted.lent
+                }
+                written => written?,
+            };
+            tx.execute_batch("RELEASE one")?;
         }
         Ok(gone)
     })?;
     Ok(took)
 }
 
+/// What `work` comes to when it is done in time. It asks what it is given
+/// whether to go on, many times a second.
+fn in_time<T>(
+    drive: &Drive,
+    stopping: Stopping<'_>,
+    work: impl FnOnce(Stopping<'_>) -> Result<T, Trouble>,
+) -> Result<T, Trouble> {
+    let began = Instant::now();
+    work(&|| {
+        stopping()?;
+        match began.elapsed() >= drive.too_long {
+            true => Err(Trouble::TooLong),
+            false => Ok(()),
+        }
+    })
+}
+
+/// Marks a text that took too long. It is not due any more, so the next start
+/// does not begin with it; and what it said before it no longer says.
+fn put_aside(
+    tx: &Transaction<'_>,
+    wanted: &Wanted,
+    changes: &mut Vec<Change>,
+) -> Result<(), Trouble> {
+    tracing::warn!(entry = %wanted.entry.id, "search: a text takes too long and is put aside");
+    drop_text(tx, wanted.thing, changes)?;
+    tx.prepare_cached(
+        "UPDATE texts SET state = ?2, held = NULL, lent = 0, slow = slow + 1 WHERE thing = ?1",
+    )?
+    .execute(params![wanted.thing, State::Slow as i64])?;
+    Ok(())
+}
+
+/// The words of what was read, cut into passages.
+fn prepared(entry: &Entry, answer: Read, go_on: Stopping<'_>) -> Result<Prepared, Trouble> {
+    let lent = matches!(answer, Read::Lent { .. });
+    let (text, passages) = match answer {
+        Read::Text { text, passages } | Read::Lent { text, passages } if !nul(text.as_bytes()) => {
+            (text, passages)
+        }
+        Read::NotHere => return Ok(Prepared::NotHere { soon: false }),
+        Read::NotYet => return Ok(Prepared::NotHere { soon: true }),
+        _ => return Ok(Prepared::NotText),
+    };
+    let Some(kind) = Kind::of(&entry.name, entry.media_type.as_deref(), entry.size) else {
+        return Ok(Prepared::NotText);
+    };
+    go_on()?;
+    // A page's markup is not its text, so ranges over it are none of ours.
+    let (text, passages) = match kind {
+        Kind::Html => (html::text(&text, go_on)?, Vec::new()),
+        _ => (text, passages),
+    };
+    let mut pieces = cut::pieces(&text, kind, go_on)?;
+    // Never so many (`cut::BESIDE`), and the numbers of the rows hang on it.
+    pieces.truncate(MOST_PLACES);
+    Ok(Prepared::Text {
+        kind,
+        text,
+        pieces,
+        passages,
+        lent,
+    })
+}
+
+/// How many passages are written between two looks at whether to go on.
+const WRITTEN: usize = 64;
+
 /// Writes what came of one text. Whether one that was lent went.
 fn take_text(
     drive: &Drive,
     tx: &Transaction<'_>,
     wanted: &Wanted,
-    answer: Read,
+    answer: Prepared,
     changes: &mut Vec<Change>,
+    go_on: Stopping<'_>,
 ) -> Result<bool, Trouble> {
     let entry = &wanted.entry;
-    let kind = Kind::of(&entry.name, entry.media_type.as_deref(), entry.size);
     let set = |state: State, held: Option<&str>, lent: bool| -> Result<(), Trouble> {
         tx.prepare_cached("UPDATE texts SET state = ?2, held = ?3, lent = ?4 WHERE thing = ?1")?
             .execute(params![wanted.thing, state as i64, held, lent])?;
         Ok(())
     };
-    let lent = matches!(answer, Read::Lent { .. });
-    let (text, passages) = match (kind, answer) {
-        (Some(_), Read::Text { text, passages } | Read::Lent { text, passages })
-            if !nul(text.as_bytes()) =>
-        {
-            (text, passages)
-        }
+    let state = match &answer {
+        Prepared::NotHere { .. } => State::Missing,
+        Prepared::NotText => State::NotText,
+        Prepared::TooLong => return Err(Trouble::TooLong),
+        Prepared::Text { .. } => State::Held,
+    };
+    let Prepared::Text {
+        kind,
+        text,
+        pieces,
+        passages,
+        lent,
+    } = answer
+    else {
         // Asked for its vectors alone, and the text here is of these bytes.
-        (_, Read::NotHere | Read::NotYet) if wanted.held.as_ref() == Some(&entry.content_id) => {
+        if state == State::Missing && wanted.held.as_ref() == Some(&entry.content_id) {
             set(State::Held, Some(&entry.content_id), wanted.lent)?;
             return Ok(false);
         }
-        (_, answer) => {
-            // What it said before it no longer says.
-            drop_text(tx, wanted.thing, changes)?;
-            let state = match answer {
-                Read::NotHere | Read::NotYet => State::Missing,
-                _ => State::NotText,
-            };
-            set(state, None, false)?;
-            return Ok(wanted.lent);
-        }
-    };
-    let Some(kind) = kind else {
-        return Ok(false);
-    };
-    // A page's markup is not its text, so ranges over it are none of ours.
-    let (text, passages) = match kind {
-        Kind::Html => (html::text(&text), Vec::new()),
-        _ => (text, passages),
+        // What it said before it no longer says.
+        drop_text(tx, wanted.thing, changes)?;
+        set(state, None, false)?;
+        return Ok(wanted.lent);
     };
     drop_text(tx, wanted.thing, changes)?;
-    let mut pieces = cut::pieces(&text, kind);
-    if pieces.len() > MOST_PLACES {
-        // Headings with a word or two under each: a list, not a document.
-        pieces = cut::pieces(&text, Kind::Other);
-        pieces.truncate(MOST_PLACES);
-    }
     for (place, piece) in pieces.iter().enumerate() {
+        if place.is_multiple_of(WRITTEN) {
+            go_on()?;
+        }
         let row = row_of(wanted.thing, place + 1);
         let part = text.get(piece.start..piece.end).unwrap_or_default();
         tx.prepare_cached(
@@ -1201,6 +1345,7 @@ fn take_text(
     if kind.prose() {
         let given = !passages.is_empty()
             && passages.len() <= MOST_PLACES
+            && cut::bearable(&text, passages.len())
             && passages.iter().all(|p| {
                 text.get(p.start..p.end)
                     .is_some_and(|part| (1..=4 * cut::MOST).contains(&part.len()))
@@ -1214,6 +1359,9 @@ fn take_text(
             pieces.iter().map(|p| (p.start, p.end, None)).collect()
         };
         for (place, (start, end, vector)) in ranges.into_iter().enumerate() {
+            if place.is_multiple_of(WRITTEN) {
+                go_on()?;
+            }
             let said = Said {
                 row: row_of(wanted.thing, place + 1),
                 start,

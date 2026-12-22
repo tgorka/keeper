@@ -261,6 +261,7 @@ fn nobody_is_kept_past_the_time_they_have() {
             text: "zwrot kaucji".to_owned(),
             mode,
             nodes: false,
+            nearest: Some(NEAREST),
             most: 5,
             until,
         };
@@ -443,6 +444,7 @@ fn nothing_waits_for_a_model_that_hangs() {
             text: text.to_owned(),
             mode: GraphSearchMode::Words,
             nodes: false,
+            nearest: Some(NEAREST),
             most: 10,
             until: None,
         };
@@ -699,6 +701,7 @@ fn one_question_of_several_domains_is_one_question_of_the_model() {
             text: "a dog".to_owned(),
             mode: GraphSearchMode::Meaning,
             nodes: false,
+            nearest: Some(NEAREST),
             most: 10,
             until: None,
         };
@@ -720,6 +723,7 @@ fn one_question_of_several_domains_is_one_question_of_the_model() {
                 text: "a ship".to_owned(),
                 mode: GraphSearchMode::Best,
                 nodes: false,
+                nearest: Some(NEAREST),
                 most: 10,
                 until: None,
             };

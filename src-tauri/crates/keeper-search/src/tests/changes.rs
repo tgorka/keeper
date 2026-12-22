@@ -488,6 +488,7 @@ fn a_file_that_cannot_be_opened_is_made_anew() {
         text: "latarnia".to_owned(),
         mode: GraphSearchMode::Words,
         nodes: false,
+        nearest: Some(NEAREST),
         most: 10,
         until: None,
     };
@@ -555,6 +556,7 @@ fn a_file_damaged_while_it_is_open_is_made_anew() {
         text: "latarnia".to_owned(),
         mode: GraphSearchMode::Words,
         nodes: false,
+        nearest: Some(NEAREST),
         most: 2_000,
         until: None,
     };
@@ -628,6 +630,7 @@ fn a_file_taken_away_while_it_is_open_is_made_anew() {
         text: "latarnia".to_owned(),
         mode: GraphSearchMode::Words,
         nodes: false,
+        nearest: Some(NEAREST),
         most: 10,
         until: None,
     };
@@ -851,6 +854,7 @@ fn an_index_deleted_with_its_domain_is_not_made_anew() {
         mode: GraphSearchMode::Words,
         nodes: false,
         most: 10,
+        nearest: None,
         until: None,
     };
     assert!(asked.0.rank(SERVER, DB, &question).is_none());

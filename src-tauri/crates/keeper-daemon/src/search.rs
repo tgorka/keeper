@@ -463,6 +463,7 @@ mod tests {
             most: 1,
             until: None,
             nodes: false,
+            nearest: None,
         };
         search.rank(SERVER, domain, &question).is_some()
     }
