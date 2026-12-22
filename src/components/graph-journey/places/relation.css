@@ -13,6 +13,11 @@
   z-index: -1;
 }
 
+/* Over the large stone, under the flags: it ends on the water the stone's own picture carries. */
+.journey-edge-layer[data-over] {
+  z-index: 3;
+}
+
 /* Over the large stone too: a link ends on a row inside it, so half its names would be under it. */
 .journey-edge-names {
   z-index: 3;

@@ -780,7 +780,7 @@
 /* ── A feature's stone (story 2) ─────────────────────────────────────────────────────────── */
 /* The stone is the current one's (`.journey-stone-expanded`, `.journey-face` in river.css). Its
  * column scrolls only when a small map leaves it less than it needs; the rows scroll before it. */
-:is(.place-stone, .place-strip) {
+:is(.place-stone, .place-strip, .journey-search-stone) {
   --place-live: #ff8d75;
   --place-warn: #ffd1a3;
   --place-dark: #0e1815;
@@ -1290,23 +1290,39 @@
   scrollbar-width: auto;
 }
 
-:is(.place-rows .journey-face-scroller, .place-strip-choices)::-webkit-scrollbar {
+:is(
+  .place-rows .journey-face-scroller,
+  .place-strip-choices,
+  .journey-face-summary
+)::-webkit-scrollbar {
   display: block;
   width: 11px;
 }
 
-:is(.place-rows .journey-face-scroller, .place-strip-choices)::-webkit-scrollbar-track {
+:is(
+  .place-rows .journey-face-scroller,
+  .place-strip-choices,
+  .journey-face-summary
+)::-webkit-scrollbar-track {
   margin-block: 10px;
 }
 
-:is(.place-rows .journey-face-scroller, .place-strip-choices)::-webkit-scrollbar-thumb {
+:is(
+  .place-rows .journey-face-scroller,
+  .place-strip-choices,
+  .journey-face-summary
+)::-webkit-scrollbar-thumb {
   min-height: 34px;
   border: 4px solid transparent;
   border-radius: 999px;
   background: color-mix(in srgb, var(--face-mist) 65%, transparent) content-box;
 }
 
-:is(.place-rows .journey-face-scroller, .place-strip-choices)::-webkit-scrollbar-thumb:hover {
+:is(
+  .place-rows .journey-face-scroller,
+  .place-strip-choices,
+  .journey-face-summary
+)::-webkit-scrollbar-thumb:hover {
   background-color: var(--river-lantern);
 }
 

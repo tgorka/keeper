@@ -52,6 +52,8 @@ export interface DrawnEdge {
   from?: string;
   to?: string;
   links: boolean;
+  /** Drawn on the stones, not under them: it ends in front of one. */
+  over?: boolean;
   path: string;
   middle: Point;
   /** A "Links to" edge: which edge of its target it ends on. */
@@ -199,6 +201,53 @@ export interface RiverEdgesProps {
   titleOf?(id: string): string | undefined;
 }
 
+/** The curves, each with its arrow. */
+function Lines({ edges }: { edges: readonly DrawnEdge[] }) {
+  return (
+    <svg
+      aria-hidden="true"
+      className="journey-edges"
+      viewBox={`0 0 ${STAGE.width} ${STAGE.height}`}
+      preserveAspectRatio="none"
+    >
+      <defs>
+        <marker
+          id="journey-arrow-contains"
+          viewBox="0 0 10 10"
+          refX="9"
+          refY="5"
+          markerWidth="7"
+          markerHeight="7"
+          orient="auto-start-reverse"
+        >
+          <path d="M0 0 L10 5 L0 10 Z" className="journey-arrow-contains" />
+        </marker>
+        <marker
+          id="journey-arrow-links"
+          viewBox="0 0 10 10"
+          refX="9"
+          refY="5"
+          markerWidth="7"
+          markerHeight="7"
+          orient="auto-start-reverse"
+        >
+          <path d="M0 0 L10 5 L0 10 Z" className="journey-arrow-links" />
+        </marker>
+      </defs>
+      {edges.map((edge) => (
+        <path
+          key={edge.id}
+          d={edge.path}
+          data-edge={edge.id}
+          data-end={edge.end}
+          className={edge.links ? "journey-edge-links" : "journey-edge-contains"}
+          markerEnd={`url(#${edge.links ? "journey-arrow-links" : "journey-arrow-contains"})`}
+        />
+      ))}
+    </svg>
+  );
+}
+
 export function RiverEdges({ edges, onName, titleOf }: RiverEdgesProps) {
   const spoken = ({ from, name, to }: DrawnEdge): string | undefined => {
     const source = from === undefined ? undefined : titleOf?.(from);
@@ -214,47 +263,7 @@ export function RiverEdges({ edges, onName, titleOf }: RiverEdgesProps) {
         data-under={onName === undefined ? undefined : ""}
         aria-hidden
       >
-        <svg
-          aria-hidden="true"
-          className="journey-edges"
-          viewBox={`0 0 ${STAGE.width} ${STAGE.height}`}
-          preserveAspectRatio="none"
-        >
-          <defs>
-            <marker
-              id="journey-arrow-contains"
-              viewBox="0 0 10 10"
-              refX="9"
-              refY="5"
-              markerWidth="7"
-              markerHeight="7"
-              orient="auto-start-reverse"
-            >
-              <path d="M0 0 L10 5 L0 10 Z" className="journey-arrow-contains" />
-            </marker>
-            <marker
-              id="journey-arrow-links"
-              viewBox="0 0 10 10"
-              refX="9"
-              refY="5"
-              markerWidth="7"
-              markerHeight="7"
-              orient="auto-start-reverse"
-            >
-              <path d="M0 0 L10 5 L0 10 Z" className="journey-arrow-links" />
-            </marker>
-          </defs>
-          {edges.map((edge) => (
-            <path
-              key={edge.id}
-              d={edge.path}
-              data-edge={edge.id}
-              data-end={edge.end}
-              className={edge.links ? "journey-edge-links" : "journey-edge-contains"}
-              markerEnd={`url(#${edge.links ? "journey-arrow-links" : "journey-arrow-contains"})`}
-            />
-          ))}
-        </svg>
+        <Lines edges={edges.filter((edge) => !edge.over)} />
         {onName === undefined &&
           edges.map((edge) => (
             <span
@@ -267,6 +276,11 @@ export function RiverEdges({ edges, onName, titleOf }: RiverEdgesProps) {
             </span>
           ))}
       </div>
+      {edges.some((edge) => edge.over) && (
+        <div className="journey-edge-layer" data-over="" aria-hidden>
+          <Lines edges={edges.filter((edge) => edge.over)} />
+        </div>
+      )}
       {onName !== undefined && edges.length > 0 && (
         // biome-ignore lint/a11y/useSemanticElements: names on a map, not a form's fieldset.
         <div

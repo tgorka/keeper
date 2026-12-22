@@ -612,7 +612,16 @@ export function edgePath(from: Point, to: Point): string {
   return `M ${from.x} ${from.y} C ${from.x + dx} ${from.y}, ${to.x - dx} ${to.y}, ${to.x} ${to.y}`;
 }
 
-/** The point at the middle of {@link edgePath} (t = 0.5 of the cubic). */
+/**
+ * {@link edgePath} between what stands one over the other: it leaves and arrives upright, so its
+ * arrow points up or down as the line goes, not aside.
+ */
+export function uprightPath(from: Point, to: Point): string {
+  const dy = (to.y - from.y) * 0.5;
+  return `M ${from.x} ${from.y} C ${from.x} ${from.y + dy}, ${to.x} ${to.y - dy}, ${to.x} ${to.y}`;
+}
+
+/** The point at the middle of {@link edgePath} and {@link uprightPath} (t = 0.5 of the cubic). */
 export function edgeMiddle(from: Point, to: Point): Point {
   return { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 };
 }
