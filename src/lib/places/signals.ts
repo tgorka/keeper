@@ -228,7 +228,8 @@ export const syncSignal: Live<SyncRead> = shared<SyncRead>(NOT_READ, (say) => {
   const tell = () => {
     const originals: Record<string, Original> = {};
     for (const [key, { original }] of found) if (original !== null) originals[key] = original;
-    say({ vm, failed, offline: longOffline(runs, Date.now()), originals });
+    const offline = vm === null ? {} : longOffline(runs, vm, Date.now());
+    say({ vm, failed, offline, originals });
   };
   const look = async (next: DrivesSyncVm) => {
     if (looking) return;
