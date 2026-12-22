@@ -62,7 +62,6 @@ const rowOf = (id: string) => {
   return el;
 };
 const panel = () => screen.getByRole("complementary", { name: "Inspector" });
-const searchPanel = () => screen.getByRole("complementary", { name: "Search & filters" });
 const field = (name: string) => {
   const el = panel().querySelector<HTMLElement>(`[data-field="${name}"]`);
   if (el === null) throw new Error(`no field ${name}`);
@@ -74,16 +73,11 @@ const edits = (t: RiverTransport) => called<GraphEditInput>(t, "graph.edit").map
 const finds = (t: RiverTransport) => called<GraphFindInput>(t, "graph.find");
 const rivers = (t: RiverTransport) => called<GraphRiverInput>(t, "graph.river");
 const last = <T,>(list: readonly T[]): T | undefined => list[list.length - 1];
-const searchField = () => screen.getByRole("searchbox", { name: "Search tgdrive" });
+const searchField = () => screen.getByRole("searchbox");
 
 async function opened() {
   render(<RiverView />);
   await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
-}
-
-async function chart() {
-  fireEvent.click(screen.getByRole("button", { name: "River chart" }));
-  await screen.findByRole("button", { name: "Unfold search & filters" });
 }
 
 async function travel(id: string) {
@@ -99,11 +93,18 @@ async function at2026() {
   await screen.findByRole("list", { name: "2026 entries" });
 }
 
+/** The inspector whole: it opens as a summary, and All properties lists the rest. */
+async function allProperties() {
+  const toggle = await screen.findByTestId("journey-inspector-toggle");
+  if (panel().dataset.expanded !== "true") fireEvent.click(toggle);
+}
+
 async function inspectHarborWalk() {
   await at2026();
   fireEvent.click(rowOf(RIVER_IDS.harborWalk));
   fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
   await waitFor(() => expect(within(panel()).getByText("Draft")).toBeInTheDocument());
+  await allProperties();
 }
 
 function editStatus(value: string) {
@@ -210,24 +211,19 @@ describe("reads and saves tied to their node (findings 2, 11, 13)", () => {
     expect(called<ViewNode>(t, "graph.view_node").slice(reads)).toEqual([]);
   });
 
-  it("keeps the fresh panel when it is folded and unfolded mid-save (Chart)", async () => {
+  it("keeps the fresh panel when it is closed and opened mid-save", async () => {
     const held = gate();
     const t = gatedEdits(held.promise);
     await inspectHarborWalk();
-    await chart();
-    fireEvent.click(screen.getByRole("button", { name: "Detail" }));
-    await waitFor(() =>
-      expect(document.querySelector(`[data-row="${RIVER_IDS.harborWalk}"]`)).not.toBeNull(),
-    );
-    fireEvent.click(rowOf(RIVER_IDS.harborWalk));
-    await waitFor(() => expect(within(panel()).getByText("Draft")).toBeInTheDocument());
     fireEvent.click(within(panel()).getByRole("button", { name: "Edit" }));
     editStatus("Reviewed");
     save();
     await waitFor(() => expect(edits(t)).toHaveLength(1));
-    fireEvent.click(within(panel()).getByRole("button", { name: "Fold inspector" }));
-    fireEvent.click(screen.getByRole("button", { name: "Unfold inspector" }));
+    fireEvent.click(within(panel()).getByRole("button", { name: "Close inspector" }));
+    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
+    fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
     await waitFor(() => expect(within(panel()).getByText("Draft")).toBeInTheDocument());
+    await allProperties();
     const reads = called<ViewNode>(t, "graph.view_node").length;
     await act(async () => held.open());
     await act(async () => {});
@@ -431,56 +427,27 @@ describe("locks, editable and whitespace (finding 9, 14)", () => {
   });
 });
 
-describe("focus after fold, unfold, Edit, Save and Cancel (finding 8)", () => {
-  it("moves between a rail and its panel's fold button, and I closes from inside", async () => {
+describe("focus after open, close, Edit, Save and Cancel (finding 8)", () => {
+  it("goes into an inspector opened from Options, and back to the stone when it closes", async () => {
     rig();
     await opened();
-    const trigger = screen.getByRole("button", { name: "Unfold inspector" });
-    trigger.focus();
-    fireEvent.click(trigger);
-    await waitFor(() =>
-      expect(document.activeElement).toBe(screen.getByTestId("journey-inspector-toggle")),
-    );
-    fireEvent.click(screen.getByTestId("journey-inspector-toggle"));
-    await waitFor(() =>
-      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Unfold inspector" })),
-    );
-    // I from the trigger expands it, I from inside collapses it: focus never falls to the page.
-    fireEvent.keyDown(document.activeElement as Element, { key: "i" });
-    await waitFor(() =>
-      expect(document.activeElement).toBe(screen.getByTestId("journey-inspector-toggle")),
-    );
-    fireEvent.keyDown(document.activeElement as Element, { key: "i" });
-    await waitFor(() =>
-      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Unfold inspector" })),
-    );
-
-    await chart();
-    const leftRail = screen.getByRole("button", { name: "Unfold inspector" });
-    leftRail.focus();
-    fireEvent.click(leftRail);
-    await waitFor(() =>
-      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Fold inspector" })),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Fold inspector" }));
-    await waitFor(() =>
-      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Unfold inspector" })),
-    );
-
-    const rightRail = screen.getByRole("button", { name: "Unfold search & filters" });
-    rightRail.focus();
-    fireEvent.click(rightRail);
-    await waitFor(() =>
-      expect(document.activeElement).toBe(
-        screen.getByRole("button", { name: "Fold search and filters" }),
-      ),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Fold search and filters" }));
-    await waitFor(() =>
-      expect(document.activeElement).toBe(
-        screen.getByRole("button", { name: "Unfold search & filters" }),
-      ),
-    );
+    const options = screen.getByRole("button", { name: "Options" });
+    const close = () => within(panel()).getByRole("button", { name: "Close inspector" });
+    options.focus();
+    fireEvent.click(options);
+    screen.getByRole("menuitemcheckbox", { name: /Inspector/ }).focus();
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: /Inspector/ }));
+    await waitFor(() => expect(document.activeElement).toBe(close()));
+    fireEvent.click(close());
+    await waitFor(() => expect(document.activeElement).toBe(button(RIVER_IDS.root)));
+    // I from the stone opens it and leaves focus there; I from inside closes it.
+    fireEvent.keyDown(button(RIVER_IDS.root), { key: "i" });
+    await waitFor(() => expect(panel()).toBeInTheDocument());
+    expect(document.activeElement).toBe(button(RIVER_IDS.root));
+    close().focus();
+    fireEvent.keyDown(close(), { key: "i" });
+    await waitFor(() => expect(document.activeElement).toBe(button(RIVER_IDS.root)));
+    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
   });
 
   it("moves Edit → Save, Cancel → Edit and Save → Edit", async () => {
@@ -510,12 +477,9 @@ describe("focus after fold, unfold, Edit, Save and Cancel (finding 8)", () => {
     await waitFor(() =>
       expect(document.activeElement).toBe(within(panel()).getByRole("button", { name: "Edit" })),
     );
-    // Keys still reach the view: Escape collapses the bottom inspector back to summary.
+    // Keys still reach the view: Escape closes the inspector.
     fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
-    expect(screen.getByRole("complementary", { name: "Inspector" })).toHaveAttribute(
-      "data-expanded",
-      "false",
-    );
+    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
   });
 });
 
@@ -530,17 +494,16 @@ describe("graph.find races (finding 4)", () => {
       },
     });
     await opened();
-    await chart();
     fireEvent.change(searchField(), { target: { value: "harbor" } });
     await waitFor(() => expect(finds(t).filter((f) => f.text)).toHaveLength(1));
     fireEvent.change(searchField(), { target: { value: "winter" } });
     await waitFor(() => expect(finds(t).filter((f) => f.text)).toHaveLength(2));
-    const list = await within(searchPanel()).findByRole("list", { name: "Results" });
+    const list = await screen.findByRole("list", { name: "tgdrive filter results" });
     await waitFor(() => expect(within(list).getAllByRole("listitem")).toHaveLength(2));
     await act(async () => slow.open());
     await act(async () => {});
-    expect(within(searchPanel()).getAllByRole("listitem")).toHaveLength(2);
-    expect(within(searchPanel()).queryByText(/Harbor walk/)).toBeNull();
+    expect(within(list).getAllByRole("listitem")).toHaveLength(2);
+    expect(within(list).queryByText(/Harbor walk/)).toBeNull();
   });
 
   it("drops a next page still in flight when a tick re-reads the first, and asks one at a time", async () => {
@@ -590,16 +553,16 @@ describe("graph.find races (finding 4)", () => {
 });
 
 describe("graph.find's limits (finding 5)", () => {
+  const filterBar = () => screen.getByTestId("journey-map-filter");
   async function searching() {
     const t = rig();
     await opened();
-    await chart();
     fireEvent.change(searchField(), { target: { value: "harbor" } });
-    await within(searchPanel()).findByRole("group", { name: "Filters" });
+    await within(filterBar()).findByRole("group", { name: "Filters" });
     return t;
   }
   const add = (label: string, value: string) => {
-    const input = within(searchPanel()).getByRole("textbox", { name: label });
+    const input = within(filterBar()).getByRole("textbox", { name: label });
     fireEvent.change(input, { target: { value } });
     fireEvent.keyDown(input, { key: "Enter" });
   };
@@ -615,11 +578,11 @@ describe("graph.find's limits (finding 5)", () => {
     await waitFor(() => expect(last(finds(t))?.tags).toEqual(["harbor-walk"]));
     add("Filter by tag", "HARBOR walk");
     add("Filter by tag", "#---");
-    expect(within(searchPanel()).getByText("“#---” is not a tag.")).toBeInTheDocument();
+    expect(within(filterBar()).getByText("“#---” is not a tag.")).toBeInTheDocument();
     for (let i = 1; i < 16; i += 1) add("Filter by tag", `t${i}`);
     await waitFor(() => expect(last(finds(t))?.tags).toHaveLength(16));
     add("Filter by tag", "one-more");
-    expect(within(searchPanel()).getByText("At most 16 tags.")).toBeInTheDocument();
+    expect(within(filterBar()).getByText("At most 16 tags.")).toBeInTheDocument();
     expect(finds(t).every((f) => (f.tags?.length ?? 0) <= 16)).toBe(true);
   });
 
@@ -627,19 +590,19 @@ describe("graph.find's limits (finding 5)", () => {
     const t = await searching();
     add("Filter by property", "=val");
     expect(
-      within(searchPanel()).getByText("A property filter needs a key before “=”."),
+      within(filterBar()).getByText("A property filter needs a key before “=”."),
     ).toBeInTheDocument();
     add("Filter by property", 'a"b=1');
-    expect(within(searchPanel()).getByText('“a"b” is not a property key.')).toBeInTheDocument();
+    expect(within(filterBar()).getByText('“a"b” is not a property key.')).toBeInTheDocument();
     add("Filter by property", "status=draft");
-    expect(within(searchPanel()).getByText("“status” is not a property key.")).toBeInTheDocument();
+    expect(within(filterBar()).getByText("“status” is not a property key.")).toBeInTheDocument();
     add("Filter by property", "weather");
     expect(
-      within(searchPanel()).getByText("Write a property filter as key=value."),
+      within(filterBar()).getByText("Write a property filter as key=value."),
     ).toBeInTheDocument();
     add("Filter by property", "okf:weather=Fog");
     await waitFor(() => expect(last(finds(t))?.properties).toEqual(["okf:weather=Fog"]));
-    expect(within(searchPanel()).queryByText(/property key|key=value|needs a key/)).toBeNull();
+    expect(within(filterBar()).queryByText(/property key|key=value|needs a key/)).toBeNull();
     expect(finds(t).some((f) => f.properties?.some((p) => !p.startsWith("okf:")))).toBe(false);
   });
 
@@ -651,32 +614,6 @@ describe("graph.find's limits (finding 5)", () => {
     expect(() => findNodes({ target, text: "x".repeat(201) })).toThrow();
     const hits: GraphFindOutput = findNodes({ target, text: "harbor", tags: ["#HARBOR"] });
     expect(hits.count).toBe(1);
-  });
-});
-
-describe("a drive change (finding 10)", () => {
-  it("forgets the old drive's Entries collection", async () => {
-    const other = { domain: "neuradrive", server: RIVER_DOMAIN.server };
-    const t = rig({ domains: [RIVER_DOMAIN, other] });
-    await opened();
-    await travel(RIVER_IDS.notes);
-    await travel(RIVER_IDS.journal);
-    await travel(RIVER_IDS.y2026);
-    await screen.findByRole("list", { name: "2026 entries" });
-    fireEvent.change(screen.getByRole("combobox", { name: "Drive" }), {
-      target: { value: `${other.server} ${other.domain}` },
-    });
-    await waitFor(() =>
-      expect(last(rivers(t))?.target).toEqual({ server: other.server, domain: other.domain }),
-    );
-    await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
-    await waitFor(() =>
-      expect(finds(t).filter((f) => f.target.domain === other.domain).length).toBeGreaterThan(0),
-    );
-    // Never the old drive's 2026 on the new drive: Entries lists the new drive's root.
-    const asked = finds(t).filter((f) => f.target.domain === other.domain);
-    expect(asked.some((f) => f.collection === RIVER_IDS.y2026)).toBe(false);
-    expect(last(asked)?.collection).toBe(RIVER_IDS.root);
   });
 });
 
@@ -693,13 +630,10 @@ describe("the search chord and the debounce (findings 12, 14)", () => {
     expect(document.querySelector(".journey-kbd")).toHaveTextContent("Ctrl K");
     act(() => desktop({ chord: "linux" } as DesktopVm));
     expect(document.querySelector(".journey-kbd")).toHaveTextContent("Alt K");
-    expect(document.querySelector(".journey-bottom")).toHaveTextContent("Alt KSearch");
     fireEvent.keyDown(button(RIVER_IDS.root), { key: "k", altKey: true, isComposing: true });
     expect(document.activeElement).not.toBe(searchField());
     fireEvent.keyDown(button(RIVER_IDS.root), { key: "k", altKey: true });
-    expect(document.activeElement).toBe(
-      screen.getByRole("searchbox", { name: "Filter inside tgdrive" }),
-    );
+    expect(document.activeElement).toBe(searchField());
   });
 
   it("asks graph.find once for keystrokes inside 150 ms", async () => {
@@ -765,7 +699,7 @@ describe("row-edge anchoring (finding 14)", () => {
 });
 
 describe("deselect hides incoming links (finding 13)", () => {
-  it("clears Show incoming on Escape's deselect and on a layout switch", async () => {
+  it("clears Show incoming on Escape's deselect", async () => {
     const t = rig();
     await inspectHarborWalk();
     fireEvent.click(within(panel()).getByRole("button", { name: "Show" }));
@@ -775,14 +709,6 @@ describe("deselect hides incoming links (finding 13)", () => {
     fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
     await waitFor(() => expect(last(rivers(t))?.selected).toBeUndefined());
     expect(document.querySelectorAll('[data-place="source"]')).toHaveLength(0);
-
-    fireEvent.click(rowOf(RIVER_IDS.harborWalk));
-    fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
-    fireEvent.click(await within(panel()).findByRole("button", { name: "Show" }));
-    await waitFor(() => expect(last(rivers(t))?.selected).toBe(RIVER_IDS.harborWalk));
-    fireEvent.click(screen.getByRole("button", { name: "River chart" }));
-    await waitFor(() => expect(last(rivers(t))).toMatchObject({ layout: "chart" }));
-    expect(last(rivers(t))?.selected).toBeUndefined();
   });
 });
 
@@ -823,52 +749,6 @@ describe("the re-check (one high, two mediums, four lows)", () => {
     await act(async () => held.open());
     await act(async () => {});
     expect(document.activeElement).toBe(searchField());
-  });
-
-  describe("panels at 1280 and 1920 wide", () => {
-    function viewport(width: number) {
-      vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (
-        this: HTMLElement,
-      ) {
-        return this.classList.contains("journey-body") ? width - 156 : 0;
-      });
-      vi.spyOn(window, "innerWidth", "get").mockReturnValue(width);
-    }
-
-    it("keeps only the panel opened last at 1280, and Chart's budget is 9 with it", async () => {
-      viewport(1280);
-      const t = rig();
-      await at2026();
-      // The inspector stays open when switching to Chart.
-      fireEvent.click(rowOf(RIVER_IDS.harborWalk));
-      fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
-      await chart();
-      await waitFor(() => expect(panel()).toBeInTheDocument());
-      expect(screen.queryByRole("complementary", { name: "Search & filters" })).toBeNull();
-      expect(screen.getByRole("button", { name: "Unfold search & filters" })).toBeInTheDocument();
-      // Search & filters opened now: the inspector folds.
-      fireEvent.click(screen.getByRole("button", { name: "Unfold search & filters" }));
-      await waitFor(() => expect(searchPanel()).toBeInTheDocument());
-      expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
-      await waitFor(() => expect(last(rivers(t))).toMatchObject({ layout: "chart", budget: 9 }));
-      fireEvent.click(
-        within(searchPanel()).getByRole("button", { name: "Fold search and filters" }),
-      );
-      await waitFor(() => expect(last(rivers(t))).toMatchObject({ budget: 16 }));
-    });
-
-    it("keeps both at 1920", async () => {
-      viewport(1920);
-      rig();
-      await at2026();
-      fireEvent.click(rowOf(RIVER_IDS.harborWalk));
-      fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
-      await chart();
-      await waitFor(() => expect(panel()).toBeInTheDocument());
-      fireEvent.click(screen.getByRole("button", { name: "Entries" }));
-      await waitFor(() => expect(searchPanel()).toBeInTheDocument());
-      expect(panel()).toBeInTheDocument();
-    });
   });
 
   describe("Show incoming follows the selection", () => {
@@ -977,18 +857,9 @@ describe("the re-check (one high, two mediums, four lows)", () => {
 });
 
 describe("round 3", () => {
-  function viewport(width: number) {
-    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (
-      this: HTMLElement,
-    ) {
-      return this.classList.contains("journey-body") ? width - 156 : 0;
-    });
-    vi.spyOn(window, "innerWidth", "get").mockReturnValue(width);
-  }
   const inspectorShown = () => screen.queryByRole("complementary", { name: "Inspector" });
 
-  it("keeps the inspector at 1280 when a second row is selected", async () => {
-    viewport(1280);
+  it("keeps the inspector open when a second row is selected", async () => {
     rig();
     await at2026();
     fireEvent.click(rowOf(RIVER_IDS.harborWalk));
@@ -997,38 +868,18 @@ describe("round 3", () => {
     fireEvent.click(rowOf(RIVER_IDS.winterLight));
     await waitFor(() => expect(within(panel()).getByText("Winter light")).toBeInTheDocument());
     expect(inspectorShown()).toBeInTheDocument();
-    expect(screen.queryByRole("complementary", { name: "Search & filters" })).toBeNull();
   });
 
-  it("keeps the inspector at 1280 when a row is selected after the current stone", async () => {
-    viewport(1280);
+  it("keeps the inspector open when a row is selected after the current stone", async () => {
     rig();
     await at2026();
     fireEvent.click(button(RIVER_IDS.y2026));
-    await waitFor(() => expect(within(field("type")).getByText("Collection")).toBeInTheDocument());
+    await waitFor(() =>
+      expect(within(panel()).getByText("Current collection")).toBeInTheDocument(),
+    );
     fireEvent.click(rowOf(RIVER_IDS.harborWalk));
     await waitFor(() => expect(within(panel()).getByText("Harbor walk")).toBeInTheDocument());
     expect(inspectorShown()).toBeInTheDocument();
-    expect(screen.queryByRole("complementary", { name: "Search & filters" })).toBeNull();
-  });
-
-  it("keeps Search & filters at 1280 when the person opens it after the inspector", async () => {
-    viewport(1280);
-    rig();
-    await at2026();
-    fireEvent.click(rowOf(RIVER_IDS.harborWalk));
-    fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
-    await waitFor(() => expect(inspectorShown()).toBeInTheDocument());
-    await chart();
-    fireEvent.click(screen.getByRole("button", { name: "Entries" }));
-    await waitFor(() => expect(searchPanel()).toBeInTheDocument());
-    expect(inspectorShown()).toBeNull();
-    fireEvent.keyDown(document.body.querySelector(".journey-view") as Element, { key: "i" });
-    await waitFor(() => expect(inspectorShown()).toBeInTheDocument());
-    expect(screen.queryByRole("complementary", { name: "Search & filters" })).toBeNull();
-    fireEvent.change(searchField(), { target: { value: "harbor" } });
-    await waitFor(() => expect(searchPanel()).toBeInTheDocument());
-    expect(inspectorShown()).toBeNull();
   });
 
   it("names a bank stone's whole title on hover, and none on the river", async () => {

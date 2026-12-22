@@ -1,19 +1,18 @@
 /**
  * The contrast sampler (journey E02 S5; E02-REQ-45, OKR-7): every stone slot of the bend, the
- * bridge and the falls — river (on each cut-out it may take), parent, right bank and sources — and
- * every cell of Chart's two grids, under Soft shade, Original and Dusk, with the scrim the slot
+ * bridge and the falls — river (on each cut-out it may take), parent, right bank and sources —
+ * under Soft shade, Original and Dusk, with the scrim the slot
  * names: the label's cream ink is 4.5:1 or more over the brightest composited pixel under the
- * label's largest box, every lantern lit. A slot that fails takes `scrim-strong` in `slots.json`.
+ * label's largest box, every lantern lit. So are the words that float over the map's top edge. A slot that fails takes `scrim-strong` in `slots.json`.
  *
  * Measured on the COMMITTED derived art (`src/assets/graph-journey/<name>.<w>.png`), the frame the
- * map draws with both panels folded (the stones' plane covers the art one to one).
+ * map draws (the stones' plane covers the art one to one).
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { SCENES, type Scene } from "../src/components/graph-journey/ambience.ts";
 import {
-  CHART,
   LABEL_MAX_HEIGHT,
   LABEL_MAX_WIDTH,
   LANDSCAPES,
@@ -266,32 +265,35 @@ describe("label contrast over the art (E02-REQ-45)", () => {
     });
   }
 
-  it(`keeps every Chart cell over the shaded bend at ${FLOOR}:1 in every light`, () => {
-    const landscape = art("bend");
-    const shade = readToken(CSS, "river-scrim-strong");
+  it(`keeps the breadcrumb, the search field and Options at ${FLOOR}:1 over any sky`, () => {
+    const controls = readFileSync(
+      join(ROOT, "src/components/graph-journey/river-controls.css"),
+      "utf8",
+    );
+    // The share of the pill's colour behind each, the lighter the less.
+    const share = (rule: string) => {
+      const at = controls.indexOf(rule);
+      const found = /var\(--river-pill\) (\d+)%, transparent/.exec(controls.slice(at));
+      if (at < 0 || found === null) throw new Error(`no background under ${rule}`);
+      return Number(found[1]) / 100;
+    };
+    const pill = readToken(CSS, "river-pill");
     const failures: string[] = [];
-    for (const grid of ["grid9", "grid16"] as const) {
-      const scale = CHART.scale[grid];
-      const cells = CHART.grids[grid];
-      // A cell is as tall as the grid's row pitch and as wide as a Chart stone (labels fill it).
-      const pitch = py(Math.abs(cells[2].y - cells[0].y));
-      const all = [
-        { name: "centre", x: CHART.center.x, y: CHART.center.y, width: px(scale * 0.7) },
-        ...cells.map((cell, i) => ({ name: `${i}`, x: cell.x, y: cell.y, width: px(scale) })),
-      ];
-      for (const cell of all) {
-        for (const [light, layer] of lights(SCENES.bend)) {
-          const { ratio } = sampleLabel(
-            {
-              landscape,
-              shade,
-              light: layer,
-              scrim: SCRIMS["scrim-strong"],
-              label: centred(cell.x, cell.y, cell.width, pitch),
-            },
-            INK,
-          );
-          if (ratio < FLOOR) failures.push(`${grid} ${cell.name} ${light}: ${ratio.toFixed(2)}:1`);
+    for (const [what, rule] of [
+      ["the search field", ".journey-topline .journey-search {"],
+      [
+        "the breadcrumb and Options",
+        ".journey-topline :is(.journey-breadcrumb, .journey-map-options) {",
+      ],
+    ]) {
+      const scrim = { ...pill, alpha: pill.alpha * share(rule) };
+      for (const id of Object.keys(LANDSCAPES) as LandscapeId[]) {
+        for (const [light, layer] of lights(SCENES[id])) {
+          // A wide view crops the sky, so any of the art's upper third may lie behind them.
+          const label = { left: 0, top: 0, width: STAGE.width, height: py(34) };
+          const landscape = art(LANDSCAPES[id].art);
+          const { ratio } = sampleLabel({ landscape, light: layer, scrim, label }, INK);
+          if (ratio < FLOOR) failures.push(`${what}, ${id} ${light}: ${ratio.toFixed(2)}:1`);
         }
       }
     }

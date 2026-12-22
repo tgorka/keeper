@@ -1,6 +1,6 @@
 /**
  * End-to-end UI tests for River Journey 0.14.4:
- * - always-visible bottom waterline inspector switching between current collection & selected file;
+ * - waterline inspector switching between current collection & selected file while it is open;
  * - main stone header controls (Order & Filter) above the full-width title;
  * - main stone listing all direct items (sub-collections + files) and filtering sub-stones too;
  * - right-bank sub-stone in-map scrolling (wheel + vertical scroll rail + pager beside stones);
@@ -27,11 +27,14 @@ afterEach(() => {
 });
 
 describe("0.14.4 bottom waterline inspector", () => {
-  it("always shows current collection metadata and switches to clicked file metadata", async () => {
+  it("shows current collection metadata and switches to clicked file metadata", async () => {
     rig();
     render(<RiverView focus={{ ...RIVER_DOMAIN, node: RIVER_IDS.y2026 }} />);
 
-    // Initially shows the current collection (2026) in summary mode.
+    // Closed until asked for: the map has the whole view. It opens as a summary of 2026.
+    const stone = await screen.findByRole("button", { name: "2026" });
+    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
+    fireEvent.keyDown(stone, { key: "i" });
     await waitFor(() => expect(within(panel()).getByText("2026")).toBeInTheDocument());
     expect(panel()).toHaveAttribute("data-expanded", "false");
     expect(within(panel()).getByText("Current collection")).toBeInTheDocument();
@@ -99,7 +102,7 @@ describe("0.14.4 main stone header layout & unified item filtering", () => {
 
     // Filter for a folder name ("Journal"): right-bank sub-stones narrow to Journal only.
     fireEvent.click(screen.getByRole("button", { name: "Filter in Notes" }));
-    fireEvent.change(screen.getByRole("searchbox", { name: "Filter inside Notes" }), {
+    fireEvent.change(screen.getByRole("searchbox"), {
       target: { value: "Journal" },
     });
     await waitFor(() => {
@@ -108,7 +111,7 @@ describe("0.14.4 main stone header layout & unified item filtering", () => {
     });
 
     // Filter for a file-only word ("Reading"): right bank reports no matching collections.
-    fireEvent.change(screen.getByRole("searchbox", { name: "Filter inside Notes" }), {
+    fireEvent.change(screen.getByRole("searchbox"), {
       target: { value: "Reading" },
     });
     await waitFor(() => {
@@ -124,10 +127,9 @@ describe("0.14.4 right-bank in-map scrolling and scroll indicator", () => {
     render(<RiverView focus={{ ...RIVER_DOMAIN, node: RIVER_IDS.notes }} />);
     await screen.findByRole("list", { name: "Notes entries" });
 
-    // Pager lives inside .journey-plane beside right-bank stones, not in footer.journey-bottom.
+    // Pager lives inside .journey-plane beside right-bank stones.
     const pager = screen.getByTestId("journey-pager");
     expect(pager.closest(".journey-plane")).not.toBeNull();
-    expect(pager.closest(".journey-bottom")).toBeNull();
     expect(within(pager).getByText("1–4 of 11 collections")).toBeInTheDocument();
 
     // Vertical scroll track is visible when there are more collections than slots.
@@ -200,9 +202,10 @@ describe("0.14.4 create file, create folder (stone), rename and delete from Rive
       }),
     );
 
-    // Rename & Delete are exposed right on the bottom waterline inspector for non-root nodes.
+    // Rename & Delete are exposed right on the waterline inspector for non-root nodes.
+    fireEvent.keyDown(screen.getByRole("button", { name: "Notes" }), { key: "i" });
     const inspector = screen.getByRole("complementary", { name: "Inspector" });
-    fireEvent.click(within(inspector).getByRole("button", { name: "Rename" }));
+    fireEvent.click(await within(inspector).findByRole("button", { name: "Rename" }));
     const renameDialog = await screen.findByTestId("journey-action-dialog");
     fireEvent.change(within(renameDialog).getByLabelText("New name"), {
       target: { value: "Field Notes" },

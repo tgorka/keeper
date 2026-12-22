@@ -1,9 +1,9 @@
 /**
- * The Inspector beside the river (journey E02 S3) through the real `createCoreClient` over the
+ * The Inspector over the water (journey E02 S3) through the real `createCoreClient` over the
  * fixture transport (`dev/river-transport.ts`): inspect a row and a collection, locks and their
  * reasons, Edit / Save / Cancel through `graph.edit` (kept, refused, rejected, proposed), Changed
  * elsewhere, a stone's View, Show incoming on the map, markup as text (INV-12), the breadcrumb in
- * every state (INV-14) and axe with both panels open (E02-REQ-44).
+ * every state (INV-14) and axe while editing over a search (E02-REQ-44).
  */
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
@@ -70,12 +70,19 @@ async function at2026() {
   await screen.findByRole("list", { name: "2026 entries" });
 }
 
+/** The inspector whole: it opens as a summary, and All properties lists the rest. */
+async function allProperties() {
+  const toggle = await screen.findByTestId("journey-inspector-toggle");
+  if (panel().dataset.expanded !== "true") fireEvent.click(toggle);
+}
+
 /** Flow A step 5: Harbor walk selected, the inspector read. */
 async function inspectHarborWalk() {
   await at2026();
   fireEvent.click(rowOf(RIVER_IDS.harborWalk));
   fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
   await waitFor(() => expect(within(panel()).getByText("Harbor walk")).toBeInTheDocument());
+  await allProperties();
 }
 
 async function axeSerious(root: Element) {
@@ -146,6 +153,7 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
     const t = rig();
     await at2026();
     fireEvent.click(button(RIVER_IDS.y2026));
+    await allProperties();
     await waitFor(() => expect(within(field("type")).getByText("Collection")).toBeInTheDocument());
     expect(
       (called(t, "graph.view_node") as ViewNode[]).filter((v) => v.node === RIVER_IDS.y2026),
@@ -155,11 +163,11 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
     expect(within(view).getByText("4")).toBeInTheDocument();
     expect(within(field("parent")).getByText("Journal")).toBeInTheDocument();
 
-    // In Journey mode, the bottom waterline inspector stays visible; I collapses and expands it.
+    // I closes it, leaving the map whole, and opens it as a summary again.
     fireEvent.keyDown(button(RIVER_IDS.y2026), { key: "i" });
-    expect(panel()).toHaveAttribute("data-expanded", "false");
+    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
     fireEvent.keyDown(button(RIVER_IDS.y2026), { key: "I" });
-    await waitFor(() => expect(panel()).toHaveAttribute("data-expanded", "true"));
+    expect(panel()).toHaveAttribute("data-expanded", "false");
     await waitFor(() => expect(within(panel()).getByText("2026")).toBeInTheDocument());
   });
 
@@ -232,6 +240,7 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
     fireEvent.click(rowOf(RIVER_IDS.harborWalk));
     fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
     await waitFor(() => expect(within(panel()).getByText(markup)).toBeInTheDocument());
+    await allProperties();
     expect(within(panel()).getAllByText(link).length).toBeGreaterThanOrEqual(2);
     expect(panel().querySelector("img")).toBeNull();
     expect(panel().querySelector("a")).toBeNull();
@@ -384,6 +393,7 @@ describe("edit (E02-REQ-25, E02-REQ-31)", () => {
     const t = rig();
     await at2026();
     fireEvent.click(button(RIVER_IDS.y2026));
+    await allProperties();
     await waitFor(() =>
       expect(within(panel()).getByRole("region", { name: "View" })).toBeInTheDocument(),
     );
@@ -437,7 +447,6 @@ describe("incoming links on the map (E02-REQ-26)", () => {
   it("draws the three sources with dashed paths ending on the row's near edges, and hides them", async () => {
     const t = rig();
     await inspectHarborWalk();
-    expect(screen.getByRole("button", { name: "3 incoming" })).toBeInTheDocument();
     fireEvent.click(within(panel()).getByRole("button", { name: "Show" }));
     await waitFor(() => expect(document.querySelectorAll('[data-place="source"]')).toHaveLength(3));
     const rivers = called(t, "graph.river") as GraphRiverInput[];
@@ -467,11 +476,9 @@ describe("incoming links on the map (E02-REQ-26)", () => {
       "l-harbor-day": "right",
     });
     expect(document.querySelectorAll("path.journey-edge-contains")).toHaveLength(1);
-    // The selection is unchanged, and the bottom bar says how to undo.
+    // The selection is unchanged, and the inspector says how to undo.
     expect(rowOf(RIVER_IDS.harborWalk)).toHaveAttribute("aria-current", "true");
-    expect(within(panel()).getByRole("button", { name: "Hide incoming" })).toBeInTheDocument();
-    const bar = document.querySelector<HTMLElement>(".journey-bottom") as HTMLElement;
-    fireEvent.click(within(bar).getByRole("button", { name: "Hide incoming" }));
+    fireEvent.click(within(panel()).getByRole("button", { name: "Hide incoming" }));
     await waitFor(() => expect(document.querySelectorAll('[data-place="source"]')).toHaveLength(0));
     expect(document.querySelectorAll("path.journey-edge-links")).toHaveLength(0);
     const after = called(t, "graph.river") as GraphRiverInput[];
@@ -635,7 +642,7 @@ describe("axe (E02-REQ-44)", () => {
     rig();
     await inspectHarborWalk();
 
-    const search = screen.getByRole("searchbox", { name: "Search tgdrive" });
+    const search = screen.getByRole("searchbox");
     fireEvent.change(search, { target: { value: "harbor" } });
     await waitFor(() =>
       expect(

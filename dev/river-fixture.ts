@@ -54,6 +54,14 @@ import type {
 } from "@/lib/core/gen/operations";
 
 export const RIVER_DOMAIN = { domain: "tgdrive", server: "https://hq.example" };
+/**
+ * Two drives beside it, each wrapped in a folder of its own name as the OKF import makes them: a
+ * group's, with folders of `tgdrive`'s names, and an organisation's, holding the settings.
+ */
+export const TEAM_DOMAIN = { domain: "neuradrive", server: "https://hq.example" };
+export const HOME_DOMAIN = { domain: "makidrive", server: "https://hq.example" };
+/** Every drive of the fixture, as `app.domains` lists them. */
+export const RIVER_DRIVES = [RIVER_DOMAIN, TEAM_DOMAIN, HOME_DOMAIN];
 
 /** The relation a document's link is (`okf-profile.json`). */
 export const LINKS_TO = "okf:links_to";
@@ -144,6 +152,40 @@ export const RIVER_IDS = {
   pierSchedule: "f-pier",
   harborDay: "f-harbor-day",
 } as const;
+
+export const TEAM_IDS = {
+  root: "t-root",
+  folder: "t-folder",
+  wiki: "t-wiki",
+  sessions: "t-sessions",
+  agents: "t-agents",
+  settings: "t-settings",
+  workflows: "t-workflows",
+  standup: "tf-standup",
+} as const;
+
+export const HOME_IDS = {
+  root: "h-root",
+  folder: "h-folder",
+  settings: "h-settings",
+  card: "hf-card",
+  icon: "hf-icon",
+} as const;
+
+/** Each drive's graph root. */
+const ROOTS: Record<string, string> = {
+  [RIVER_DOMAIN.domain]: RIVER_IDS.root,
+  [TEAM_DOMAIN.domain]: TEAM_IDS.root,
+  [HOME_DOMAIN.domain]: HOME_IDS.root,
+};
+const rootOf = (target: { domain: string }) => ROOTS[target.domain] ?? RIVER_IDS.root;
+
+/** The drive node `id` is in. */
+function driveOf(id: string): string {
+  let at = id;
+  for (let up = PARENT.get(at); up !== undefined; up = PARENT.get(at)) at = up;
+  return Object.keys(ROOTS).find((domain) => ROOTS[domain] === at) ?? RIVER_DOMAIN.domain;
+}
 
 /** The Flow A–E drive, from scratch: every edit and acceptance forgotten. */
 export function resetRiverFixture(): void {
@@ -281,6 +323,25 @@ export function resetRiverFixture(): void {
   add("n-nixi", "Nixi", RIVER_IDS.agents);
   add("n-templates", "Templates", RIVER_IDS.agents);
 
+  // The group's drive: three folders of names tgdrive has too, one of them with a subfolder of one.
+  add(TEAM_IDS.root, "neuradrive", null);
+  add(TEAM_IDS.folder, "neuradrive", TEAM_IDS.root);
+  add(TEAM_IDS.sessions, "Session records", TEAM_IDS.folder, { importance: HIGH });
+  add(TEAM_IDS.wiki, "Company wiki", TEAM_IDS.folder);
+  add(TEAM_IDS.agents, "agents", TEAM_IDS.folder);
+  add(TEAM_IDS.settings, "settings", TEAM_IDS.folder);
+  add(TEAM_IDS.workflows, "Workflows", TEAM_IDS.agents);
+  file(TEAM_IDS.folder, "tf-readme", "Working in neuradrive");
+  file(TEAM_IDS.sessions, TEAM_IDS.standup, "Standup", "2026-12-18");
+  file(TEAM_IDS.wiki, "tf-handbook", "Handbook", "2026-11-30");
+  file(TEAM_IDS.settings, "tf-card", "card.toml");
+  // The organisation's: its folder carries a remark, and it holds the drives' pictures.
+  add(HOME_IDS.root, "makidrive", null);
+  add(HOME_IDS.folder, "makidrive (dysk)", HOME_IDS.root);
+  add(HOME_IDS.settings, "settings", HOME_IDS.folder);
+  file(HOME_IDS.settings, HOME_IDS.card, "makidrive-card.toml");
+  file(HOME_IDS.settings, HOME_IDS.icon, "tgdrive-icon.svg", undefined, { extension: "svg" });
+
   // Three documents link to Harbor walk (Flow B).
   LINKS = [
     { id: "l-dawn", from: RIVER_IDS.dawnSurvey, to: RIVER_IDS.harborWalk },
@@ -310,7 +371,7 @@ function nodeVm(node: FixtureNode): GraphRiverNodeVm {
     id: node.id,
     title: node.title,
     kind: node.collection ? "Collection" : "Resource",
-    link: `keeper://d/${RIVER_DOMAIN.domain}/node/${node.id}`,
+    link: `keeper://d/${driveOf(node.id)}/node/${node.id}`,
     priority: band(node),
     importance: node.importance ?? null,
     date: node.date ?? null,
@@ -423,12 +484,17 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
   const threshold = RANK[minPriority];
   const budget = input.budget ?? 9;
   const page = input.page ?? 0;
+  const root = rootOf(input.target);
+  const domain = driveOf(root);
+  for (const named of [input.selected, input.focus]) {
+    if (named != null && NODES.has(named) && driveOf(named) !== domain) unknownDomain();
+  }
   let selected = input.selected == null ? null : get(input.selected);
-  let focus = get(input.focus ?? RIVER_IDS.root);
+  let focus = get(input.focus ?? root);
   if (!focus.collection) {
     // A leaf is framed in its collection, selected (INV-13).
     selected ??= focus;
-    focus = get(PARENT.get(focus.id) ?? RIVER_IDS.root);
+    focus = get(PARENT.get(focus.id) ?? root);
   }
   const path = pathTo(focus);
   const parentId = PARENT.get(focus.id);
@@ -627,7 +693,7 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
 
   return {
     ok: true,
-    domain: RIVER_DOMAIN.domain,
+    domain,
     revision: String(revision),
     layout,
     budget,
@@ -690,7 +756,7 @@ function locatorOf(
   return {
     kind: stored?.kind ?? "internal",
     management: stored?.management ?? "drive",
-    locator: stored?.locator ?? `files:${RIVER_DOMAIN.domain}/${entry}`,
+    locator: stored?.locator ?? `files:${driveOf(node.id)}/${entry}`,
     entry_id: entry,
     format: LEAF_FORMATS[node.id]?.format ?? stored?.format ?? "markdown",
   };
@@ -765,7 +831,7 @@ function inspectorProperty(
 /** The inspector's model of `input.node`, as `graph.view_node` answers it. */
 export function viewNode(input: ViewNode): GraphViewNodeOutput {
   const node = NODES.get(input.node);
-  if (node === undefined) unknownDomain();
+  if (node === undefined || driveOf(node.id) !== input.target.domain) unknownDomain();
   const accepted = propertiesOf(node);
   const waiting = PENDING.get(node.id);
   const properties = Object.entries(accepted).map(([key, value]) =>
@@ -795,7 +861,7 @@ export function viewNode(input: ViewNode): GraphViewNodeOutput {
   const parent = holder(node.id);
   return {
     ok: true,
-    domain: RIVER_DOMAIN.domain,
+    domain: input.target.domain,
     revision: String(revision),
     node: nodeVm(node),
     description: node.description ?? null,
@@ -862,6 +928,7 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
   if (input.collection != null) {
     const node = NODES.get(input.collection);
     if (node === undefined || !node.collection) unknownDomain();
+    if (driveOf(node.id) !== input.target.domain) unknownDomain();
     scope = node;
   }
   const hasFilters =
@@ -884,7 +951,9 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
     ? (scope?.members ?? []).map(get)
     : scope !== null
       ? descendants(scope)
-      : [...NODES.values()].filter((node) => node.id !== RIVER_IDS.root);
+      : [...NODES.values()].filter(
+          (node) => node.id !== rootOf(input.target) && driveOf(node.id) === input.target.domain,
+        );
   const order = new Map(pool.map((node, index) => [node.id, index]));
   const hits = pool.filter((node) => {
     if (text !== null && !matches(node, text)) return false;
@@ -939,7 +1008,7 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
   }
   return {
     ok: true,
-    domain: RIVER_DOMAIN.domain,
+    domain: input.target.domain,
     revision: String(revision),
     groups,
     count: sorted.length,

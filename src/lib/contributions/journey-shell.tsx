@@ -8,7 +8,14 @@ import { lazy, type ReactNode, Suspense } from "react";
 import type { JourneyShell } from "@/components/graph-journey/shell-port";
 import type { StandaloneFileWindowProps } from "@/components/graph-journey/standalone-file-window";
 import { JourneyView, type JourneyViewProps } from "@/lib/contributions/journey-view";
-import { filesDelete, filesDeletePlan, filesRename, journeyOpenWindow } from "@/lib/ipc/client";
+import {
+  filesDelete,
+  filesDeletePlan,
+  filesReadonlyGet,
+  filesReadonlyText,
+  filesRename,
+  journeyOpenWindow,
+} from "@/lib/ipc/client";
 import { platformStore } from "@/lib/stores/platform";
 
 const LeafViewer = lazy(() =>
@@ -32,6 +39,10 @@ export const desktopJourneyShell: JourneyShell = {
     rename: filesRename,
     deletePlan: filesDeletePlan,
     delete: filesDelete,
+  },
+  readFile: async (domain, entryId) => {
+    await filesReadonlyGet(domain, entryId);
+    return (await filesReadonlyText(domain, entryId)).text;
   },
   LeafViewer,
 };

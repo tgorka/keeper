@@ -10,19 +10,9 @@
  * {@link WaterLayer} (the backdrop, in the art's own coordinates) · {@link RiverRipples} · edges ·
  * stones · {@link Calico} (the stones' plane, following the stones).
  */
-import { CloudSun, Moon, Pause, Play, Sun } from "lucide-react";
 import { type AnimationEvent, type CSSProperties, useId, useMemo } from "react";
-import {
-  LIGHT_LABEL,
-  type Light,
-  leavesFor,
-  POSES,
-  type Pose,
-  SCENES,
-  type SceneId,
-} from "./ambience.ts";
+import { type Light, leavesFor, POSES, type Pose, SCENES, type SceneId } from "./ambience.ts";
 import { artSources } from "./art";
-import { BAR_BUTTON } from "./bottom-bar";
 import type { Rect } from "./layout";
 import SLOTS from "./slots.json";
 import type { TapRipple } from "./use-ambience";
@@ -280,58 +270,6 @@ export function Calico({ at, pose }: { at: { x: number; y: number }; pose: Pose 
           </picture>
         );
       })}
-    </div>
-  );
-}
-
-const LIGHT_ICON: Record<Light, typeof Sun> = {
-  "soft-shade": CloudSun,
-  original: Sun,
-  dusk: Moon,
-};
-
-/** The map's Light cycle and Motion toggle (`L`, `M`; E02-REQ-36, E02-REQ-43). */
-export function AmbienceControls(props: {
-  light: Light;
-  motion: boolean;
-  onLight(): void;
-  onMotion(): void;
-}) {
-  const { light, motion, onLight, onMotion } = props;
-  const LightIcon = LIGHT_ICON[light];
-  return (
-    <div className="journey-ambience flex items-center gap-2">
-      <button
-        type="button"
-        className={BAR_BUTTON}
-        title={`Light: ${LIGHT_LABEL[light]} (L)`}
-        data-testid="journey-light"
-        onClick={onLight}
-      >
-        <LightIcon className="size-3.5" aria-hidden />
-        <span>
-          <span className="journey-light-label">Light: </span>
-          {LIGHT_LABEL[light]}
-        </span>
-      </button>
-      <button
-        type="button"
-        className={BAR_BUTTON}
-        data-testid="journey-motion"
-        title={motion ? "Pause motion (M)" : "Resume motion (M)"}
-        aria-pressed={motion}
-        onClick={onMotion}
-      >
-        {motion ? (
-          <Pause className="size-3.5" aria-hidden />
-        ) : (
-          <Play className="size-3.5" aria-hidden />
-        )}
-        {/* The name stays "Motion"; `aria-pressed` carries the state, the word is for the eye. */}
-        <span>
-          Motion<span aria-hidden="true">{motion ? " on" : " off"}</span>
-        </span>
-      </button>
     </div>
   );
 }

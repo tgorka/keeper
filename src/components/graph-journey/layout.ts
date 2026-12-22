@@ -1,7 +1,7 @@
 /**
  * The river map's layout, pure (journey E02 S2; RJ/AD-2, RJ/AD-10): which landscape a depth
  * shows, how many child stones a Journey page holds, which slot of `slots.json` each stone of a
- * `graph.river` frame sits in (Journey and Chart), the Chart's zoom stops, the pager's copy and the
+ * `graph.river` frame sits in, the pager's copy and the
  * keyboard map. Nothing here reads the replica or the DOM; the view hands it frames and keys.
  */
 
@@ -12,7 +12,6 @@ import type {
   GraphRiverOutput,
   GraphRiverPriority,
   GraphRiverStoneVm,
-  GraphStoneMode,
 } from "@/lib/core/gen/operations";
 import { usePlatformStore } from "@/lib/stores/platform";
 import SLOTS from "./slots.json";
@@ -61,14 +60,9 @@ export function pageSizeFor(depth: number): number {
   return LANDSCAPES[landscapeFor(depth)].right.length;
 }
 
-/** The level inset's place name: the root is the drive root, then the landscape's. */
-export function levelTitle(depth: number): string {
-  return depth <= 1 ? "Drive root" : LANDSCAPES[landscapeFor(depth)].title;
-}
-
 // ── The stones' plane ─────────────────────────────────────────────────────────────────────
 
-/** How the stones' plane sits in the map: covering it (no panel open), or inside it. */
+/** How the art's plane sits in a map: covering it, or inside it. */
 export type PlaneFit = "cover" | "contain";
 
 export interface Rect {
@@ -76,29 +70,6 @@ export interface Rect {
   top: number;
   width: number;
   height: number;
-}
-
-/** The panels beside the map, as `river.css` sizes them, in CSS pixels. */
-export const PANELS = { left: 330, right: 400, rail: 40 } as const;
-/** The narrowest map both panels may leave: below it, only the panel opened last stays open. */
-export const MIN_MAP_WIDTH = 640;
-
-/** Each panel's width in a `viewport` this wide: `min(330px, 34vw)` and `min(400px, 38vw)`. */
-export function panelWidths(viewport: number): { left: number; right: number } {
-  return {
-    left: Math.min(PANELS.left, viewport * 0.34),
-    right: Math.min(PANELS.right, viewport * 0.38),
-  };
-}
-
-/**
- * Whether both panels may stay open in a view body `body` pixels wide (in a `viewport` this wide):
- * the map between them keeps {@link MIN_MAP_WIDTH}. An unmeasured body (0) folds nothing.
- */
-export function bothPanelsFit(body: number, viewport: number): boolean {
-  if (body <= 0) return true;
-  const { left, right } = panelWidths(viewport);
-  return body - left - right >= MIN_MAP_WIDTH;
 }
 
 /**
@@ -408,133 +379,6 @@ export function journeyBounds(
   return boxes;
 }
 
-// ── Chart ─────────────────────────────────────────────────────────────────────────────────────
-
-export interface GridSlot {
-  x: number;
-  y: number;
-  side: "left" | "right";
-  ring: "inner" | "outer";
-  row: number;
-}
-
-export type GridId = "grid9" | "grid16";
-
-export const CHART = {
-  center: SLOTS.chart.center,
-  grids: { grid9: SLOTS.chart.grid9, grid16: SLOTS.chart.grid16 } as Record<GridId, GridSlot[]>,
-  scale: SLOTS.chart.scale as Record<GridId, number>,
-};
-
-/** E02-REQ-17: 9 stones with a panel open, 16 with both folded. */
-export function chartBudget(panelsOpen: boolean): 9 | 16 {
-  return panelsOpen ? 9 : 16;
-}
-
-export function gridFor(budget: number): GridId {
-  return budget > 9 ? "grid16" : "grid9";
-}
-
-/** Which grid slot each stone id holds; the current stone is the centre (`-1`). */
-export type ChartSlots = ReadonlyMap<string, number>;
-
-export const CENTRE = -1;
-
-/**
- * Chart placement (E02-REQ-18): the current stone at the centre; a stone that held a slot in
- * `previous` keeps it; every other stone takes a free slot — the current stone's children the
- * inner columns, right then left, top to bottom; an unfolded stone's bank the outer column on its
- * owner's side, nearest its owner's row; the parent and sources any free slot. A stone with no
- * free slot is not drawn. Pass `previous` only while the focus is the same.
- */
-export function chartPlacement(
-  frame: GraphRiverOutput,
-  grid: readonly GridSlot[],
-  previous: ChartSlots = new Map(),
-): Map<string, number> {
-  const out = new Map<string, number>();
-  const taken = new Set<number>();
-  const drawn = new Set(frame.stones.map((stone) => stone.node.id));
-  out.set(frame.focus, CENTRE);
-  for (const [id, index] of previous) {
-    if (id !== frame.focus && drawn.has(id) && index >= 0 && index < grid.length) {
-      if (!taken.has(index)) {
-        out.set(id, index);
-        taken.add(index);
-      }
-    }
-  }
-  const free = (prefer: (slot: GridSlot, index: number) => number) => {
-    let best = -1;
-    let bestScore = Number.POSITIVE_INFINITY;
-    grid.forEach((slot, index) => {
-      if (taken.has(index)) return;
-      const score = prefer(slot, index);
-      if (score < bestScore) {
-        best = index;
-        bestScore = score;
-      }
-    });
-    return best;
-  };
-  const place = (id: string, prefer: (slot: GridSlot, index: number) => number) => {
-    if (out.has(id)) return;
-    const index = free(prefer);
-    if (index >= 0) {
-      out.set(id, index);
-      taken.add(index);
-    }
-  };
-  const inner = (slot: GridSlot, index: number) => (slot.ring === "inner" ? 0 : 1000) + index;
-  // The parent: the inner left column's middle when free.
-  if (frame.parent != null && drawn.has(frame.parent)) {
-    place(
-      frame.parent,
-      (slot, index) => (slot.side === "left" ? 0 : 500) + Math.abs(slot.row - 1.5) * 10 + index,
-    );
-  }
-  for (const id of bankOf(frame, frame.focus)?.stones ?? []) {
-    place(id, inner);
-  }
-  for (const bank of frame.banks) {
-    if (bank.owner === frame.focus) continue;
-    const ownerSlot = grid[out.get(bank.owner) ?? Number.NaN];
-    for (const id of bank.stones) {
-      place(id, (slot, index) => {
-        if (ownerSlot === undefined) return inner(slot, index);
-        const sameSide = slot.side === ownerSlot.side ? 0 : 1000;
-        const outer = slot.ring === "outer" ? 0 : 500;
-        return sameSide + outer + Math.abs(slot.row - ownerSlot.row) * 10 + index / 100;
-      });
-    }
-  }
-  for (const stone of frame.stones) {
-    place(stone.node.id, inner);
-  }
-  return out;
-}
-
-/** The Chart's semantic zoom (E02-REQ-19): a display mode and rows per stone for each stop. */
-export interface ZoomStop {
-  id: "drive" | "groups" | "items" | "detail";
-  label: string;
-  mode: GraphStoneMode;
-  rows: number;
-}
-
-export const ZOOM_STOPS: readonly ZoomStop[] = [
-  { id: "drive", label: "Drive", mode: "title", rows: 1 },
-  { id: "groups", label: "Groups", mode: "names", rows: 2 },
-  { id: "items", label: "Items", mode: "names", rows: 3 },
-  { id: "detail", label: "Detail", mode: "records", rows: 4 },
-];
-
-export type ZoomId = ZoomStop["id"];
-
-export function zoomStop(id: ZoomId): ZoomStop {
-  return ZOOM_STOPS.find((stop) => stop.id === id) ?? ZOOM_STOPS[1];
-}
-
 // ── Copy ──────────────────────────────────────────────────────────────────────────────────────
 
 const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
@@ -565,8 +409,8 @@ export interface PagerCopy {
 }
 
 /**
- * "1–4 of 11 collections" / "7 hidden by priority", or "All 5 collections" when one page holds
- * them all. The last page is the one that reaches the members at or above the shown priority.
+ * "1–4 of 11 collections" / "4 hidden by priority" (never those a later page holds), or "All 5
+ * collections" when one page holds them all. The last page is the one that reaches the members at or above the shown priority.
  */
 export function pagerCopy(bank: GraphRiverBankVm): PagerCopy {
   const shown = bank.stones.length;
@@ -582,7 +426,7 @@ export function pagerCopy(bank: GraphRiverBankVm): PagerCopy {
         : `${from}–${to} of ${bank.total} ${noun}`;
   return {
     range,
-    hidden: bank.hidden_nodes > 0 ? `${bank.hidden_nodes} hidden by priority` : null,
+    hidden: bank.below_priority > 0 ? `${bank.below_priority} hidden by priority` : null,
     canPrevious: bank.first > 0,
     canNext: to < reachable,
     belowPriority: bank.below_priority,
@@ -658,7 +502,6 @@ export type KeyAction =
   | { type: "move"; delta: 1 | -1 }
   | { type: "open" }
   | { type: "deselect" }
-  | { type: "unfold" }
   | { type: "inspector" }
   | { type: "new-window" }
   | { type: "light" }
@@ -674,14 +517,13 @@ export function isTyping(target: EventTarget | null): boolean {
 
 /**
  * E02-REQ-20: ← parent, → first child, ↑/↓ within a bank or a stone's rows, Enter open, Esc
- * deselect (the view closes an open panel first), U unfold (Chart only), I the inspector, L the
+ * deselect (the view closes the inspector first), I the inspector, L the
  * light and M motion (E02-REQ-36, E02-REQ-43); E02-REQ-32: `Ctrl Enter` (`⌘ Enter`) opens a new
  * window. Every other modified key is the shell's, never the map's — except {@link isSearchChord}.
  */
 export function keyAction(
   key: string,
   modifiers: { ctrl: boolean; meta: boolean; alt: boolean },
-  layout: "journey" | "chart",
 ): KeyAction | null {
   if (key === "Enter" && (modifiers.ctrl || modifiers.meta) && !modifiers.alt) {
     return { type: "new-window" };
@@ -700,9 +542,6 @@ export function keyAction(
       return { type: "open" };
     case "Escape":
       return { type: "deselect" };
-    case "u":
-    case "U":
-      return layout === "chart" ? { type: "unfold" } : null;
     case "i":
     case "I":
       return { type: "inspector" };

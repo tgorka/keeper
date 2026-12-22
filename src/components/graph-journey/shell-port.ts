@@ -33,6 +33,8 @@ export interface JourneyShell {
   canOpenFileWindow?(): boolean;
   /** Desktop drive-organise bridges (subtree delete, Rust delete plans, validated rename). */
   files?: JourneyFilesShell;
+  /** The text of a drive's file from the device's files: the drives' own pictures. */
+  readFile?(domain: string, entryId: string): Promise<string>;
   /** The leaf viewer component (used by standalone file windows, mobile fallback and tests). */
   LeafViewer: ComponentType<LeafViewerProps>;
 }

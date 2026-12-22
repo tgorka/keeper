@@ -9,7 +9,7 @@
  * jsdom lays nothing out: the setup's shim answers every element's rect as 1024×768 at the origin,
  * so a point of the art at stage percent (x, y) is client pixel (10.24 x, 7.68 y) here.
  */
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { writeCookie } from "@/components/ui/cookie-writer";
@@ -40,8 +40,15 @@ const plane = () => {
 };
 const all = (selector: string) => [...document.querySelectorAll<HTMLElement>(selector)];
 const at = (x: number, y: number) => ({ clientX: (1024 * x) / 100, clientY: (768 * y) / 100 });
-const lightButton = () => screen.getByTestId("journey-light");
-const motionButton = () => screen.getByTestId("journey-motion");
+/** The Light and Motion entries of Options, which each press of one closes. */
+const inOptions = (name: RegExp) => {
+  if (screen.queryByRole("menu") === null) {
+    fireEvent.click(screen.getByRole("button", { name: "Options" }));
+  }
+  return within(screen.getByRole("menu")).getByText(name).closest("button") as HTMLElement;
+};
+const lightButton = () => inOptions(/^Light:/);
+const motionButton = () => inOptions(/^Motion$/);
 const spike = () => {
   const el = document.querySelector<HTMLElement>(".journey-spike");
   if (el === null) throw new Error("no spike");
@@ -130,7 +137,7 @@ afterEach(() => {
 });
 
 describe("light (E02-REQ-36)", () => {
-  it("starts in Soft shade, cycles with L, names it on the bar and is kept for the next mount", async () => {
+  it("starts in Soft shade, cycles with L, names it in Options and is kept for the next mount", async () => {
     const { unmount } = await opened();
     expect(view()).toHaveAttribute("data-light", "soft-shade");
     expect(lightButton()).toHaveTextContent("Light: Soft shade");
@@ -142,8 +149,8 @@ describe("light (E02-REQ-36)", () => {
     expect(seen).toEqual(["original", "dusk", "soft-shade"]);
     fireEvent.click(lightButton());
     expect(lightButton()).toHaveTextContent("Light: Original");
-    // L outside the map (the bottom bar) is the view's too.
-    key(lightButton(), "L");
+    key(window.document.body, "Escape");
+    key(button(RIVER_IDS.root), "L");
     expect(lightButton()).toHaveTextContent("Light: Dusk");
     unmount();
     resetCoreClientForTest();
@@ -172,12 +179,9 @@ describe("light (E02-REQ-36)", () => {
     expect(backdrop().querySelector("mask, filter")).toBeNull();
   });
 
-  it("lays the light over the landscape in Journey and over Chart's shaded bend", async () => {
+  it("lays the light over the landscape", async () => {
     await opened();
     expect(document.querySelector(".journey-backdrop .journey-light")).not.toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "River chart" }));
-    await waitFor(() => expect(document.querySelector('[data-place="chart"]')).toBeInTheDocument());
-    expect(document.querySelector('[data-layout="chart"] .journey-light')).not.toBeNull();
   });
 });
 
@@ -349,15 +353,6 @@ describe("ambient water (E02-REQ-39)", () => {
       expect(leaf).toBe(before[index]);
     });
   });
-
-  it("draws no leaves and no Spike in Chart", async () => {
-    await opened();
-    fireEvent.click(screen.getByRole("button", { name: "River chart" }));
-    await waitFor(() => expect(document.querySelector('[data-place="chart"]')).toBeInTheDocument());
-    expect(all(".journey-leaf")).toHaveLength(0);
-    expect(all(".journey-spike")).toHaveLength(0);
-    expect(all(".journey-water")).toHaveLength(0);
-  });
 });
 
 describe("Spike easter egg (0.14.4)", () => {
@@ -375,23 +370,17 @@ describe("Spike easter egg (0.14.4)", () => {
     expect(all(".journey-tap-ripple")).toHaveLength(0);
   });
 
-  it("keeps Spike visible on dry land even when the bottom inspector expands", async () => {
+  it("keeps Spike visible on dry land even when the inspector is open", async () => {
     await opened();
     expect(all(".journey-spike")).toHaveLength(1);
     key(button(RIVER_IDS.root), "i");
     await waitFor(() =>
-      expect(screen.getByRole("complementary", { name: "Inspector" })).toHaveAttribute(
-        "data-expanded",
-        "true",
-      ),
+      expect(screen.getByRole("complementary", { name: "Inspector" })).toBeInTheDocument(),
     );
     expect(all(".journey-spike")).toHaveLength(1);
     key(button(RIVER_IDS.root), "i");
     await waitFor(() =>
-      expect(screen.getByRole("complementary", { name: "Inspector" })).toHaveAttribute(
-        "data-expanded",
-        "false",
-      ),
+      expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull(),
     );
     expect(all(".journey-spike")).toHaveLength(1);
   });
@@ -406,10 +395,7 @@ describe("reduced motion (E02-REQ-41)", () => {
       expect(view()).toHaveAttribute("data-ambient", "off");
       expect(all(".journey-water")).toHaveLength(0);
       expect(all(".journey-river-ripples")).toHaveLength(0);
-      expect(motionButton()).toHaveTextContent("Motion off");
-      expect(motionButton()).toHaveAttribute("aria-pressed", "false");
-      // One name, "Motion"; the state is aria-pressed's alone.
-      expect(screen.getByRole("button", { name: "Motion" })).toBe(motionButton());
+      expect(motionButton()).toHaveAttribute("aria-checked", "false");
       // The lanterns are drawn still.
       expect(all(".journey-lantern").length).toBeGreaterThan(0);
       fireEvent.click(motionButton());
@@ -474,12 +460,12 @@ describe("the Motion toggle (E02-REQ-43)", () => {
     expect(view()).toHaveAttribute("data-ambient", "off");
     expect(all(".journey-water")).toHaveLength(0);
     expect(all(".journey-river-ripples")).toHaveLength(0);
-    expect(motionButton()).toHaveAttribute("aria-pressed", "false");
+    expect(motionButton()).toHaveAttribute("aria-checked", "false");
     unmount();
     resetCoreClientForTest();
     await opened();
     expect(view()).toHaveAttribute("data-motion", "reduce");
-    expect(motionButton()).toHaveTextContent("Motion off");
+    expect(motionButton()).toHaveAttribute("aria-checked", "false");
     key(button(RIVER_IDS.root), "M");
     expect(view()).toHaveAttribute("data-motion", "full");
     expect(all(".journey-water")).toHaveLength(1);
