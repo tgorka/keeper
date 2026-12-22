@@ -573,7 +573,8 @@ async fn what_the_context_engine_lends_is_not_fetched() {
 }
 
 /// As many notes as the owner's computer lacks, 567 of 16 MB, beside 40 800
-/// other files: how long they take, and how long a question takes meanwhile.
+/// other files: how long they take, and how long a question takes meanwhile. The
+/// store sends 1 MB a second, for they are here at once otherwise.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "takes a minute; prints numbers"]
 async fn many_notes_come_while_questions_are_answered() {
@@ -598,6 +599,7 @@ async fn many_notes_come_while_questions_are_answered() {
         .map(|(id, name, text)| (id.as_str(), name.as_str(), text.as_str()))
         .collect();
     let w = World::new(&more, |_| {}).await;
+    w.server.throttle(Some((1_000, Duration::from_millis(1))));
     let (core, _ports) = w.core();
     assert!(eventually(|| core.search.fetches()).await, "it begins");
     let began = Instant::now();
