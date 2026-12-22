@@ -2094,6 +2094,8 @@ pub fn run_with(mode: Mode) {
             // (E04 story 1). A store on this device alone has nothing to do.
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             a2ui_store::stop_for_quit();
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            wire::stop_search_for_quit();
             // A short, bounded graceful shutdown: `shutdown_all` awaits each
             // account's `sync.stop()`. Bounding it keeps quit responsive even if a
             // network teardown hangs.

@@ -883,3 +883,65 @@ fn s1194_a_role_added_later_gets_its_default_pin_and_a_removed_one_stays_removed
         "the removed rule stays removed"
     );
 }
+
+/// What this device keeps for its own search index (JS/AD-2): the bytes of a
+/// row from the drive's folder while they are that row's, else from the
+/// cache, else none; and never a request.
+#[test]
+fn a_files_held_bytes_are_its_rows_and_never_fetched() {
+    let world = World::new();
+    let text = "umowa najmu\n".as_bytes();
+    let note = world.file("10-notes/Łódź/umowa #1.md", text);
+    let far = world.file("20-other/far.md", b"far away\n");
+    let a = member(&world, "ana.1", DeviceUse::default());
+    let row = |id: &str| {
+        let entry = a.files.entry(id).expect("reads").expect("a row");
+        (
+            entry.content_id.expect("content"),
+            entry.size.expect("a size"),
+        )
+    };
+    let (content, size) = row(&note);
+    let (far_content, far_size) = row(&far);
+    let grants = world.store.grant_requests().len();
+    let gets = world.store.store_gets();
+    let held = |id: &str, content: &str, size: u64| a.files.held_bytes(id, content, size);
+
+    assert_eq!(
+        held(&note, &content, size).expect("reads").as_deref(),
+        Some(text)
+    );
+    assert_eq!(
+        held(&far, &far_content, far_size).expect("reads"),
+        None,
+        "in the drive, and not on this device"
+    );
+
+    // Edited here and not sent: the folder's bytes are not the row's. The
+    // cache still has those.
+    let place = a.path("10-notes/Łódź/umowa #1.md");
+    fs::write(&place, "umowa najmy\n").expect("an edit of the same length");
+    let cached = a.files.cache().path(&content).expect("a key");
+    fs::create_dir_all(cached.parent().expect("a directory")).expect("the cache");
+    fs::write(&cached, text).expect("cached");
+    assert_eq!(
+        held(&note, &content, size).expect("reads").as_deref(),
+        Some(text)
+    );
+    // A cached body that is not what its name says is none.
+    fs::write(&cached, "umowa najmy\n").expect("damaged");
+    assert_eq!(held(&note, &content, size).expect("reads"), None);
+    fs::remove_file(&cached).expect("gone");
+    assert_eq!(held(&note, &content, size).expect("reads"), None);
+
+    // Its bytes are of use for the rows of this device alone: an entry they
+    // do not show gets none, though the cache has them.
+    fs::write(&cached, text).expect("cached");
+    assert!(held("01K00000000000000000000NO1", &content, size).is_err());
+    assert_eq!(
+        world.store.grant_requests().len(),
+        grants,
+        "no grant is asked"
+    );
+    assert_eq!(world.store.store_gets(), gets, "nothing is downloaded");
+}

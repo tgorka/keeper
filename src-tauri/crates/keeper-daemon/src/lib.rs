@@ -70,6 +70,8 @@ pub mod ports;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod proxy;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod search;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod secrets;
 #[cfg(target_os = "linux")]
 pub mod service;
@@ -319,6 +321,9 @@ pub struct Core {
     /// settles.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     registry: tokio::sync::watch::Sender<u64>,
+    /// The search index of the live binding's domains ([`search::Search`]).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    search: Arc<search::Search>,
 }
 
 impl Core {
@@ -365,6 +370,8 @@ impl Core {
             ticked_vaults: Arc::new(RwLock::new(Vec::new())),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             registry: tokio::sync::watch::channel(0).0,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            search: Arc::default(),
         })
     }
 
@@ -478,5 +485,7 @@ mod tests_pair;
 mod tests_replicas;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_river_live;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests_search;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_window;

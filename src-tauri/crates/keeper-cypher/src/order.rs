@@ -321,7 +321,8 @@ fn sources(
                     let having = lookups.nodes(graph, (key, value), meter, span)?;
                     having.nodes().len()
                 }
-                _ => graph.len() / 100 + 1,
+                // What it is only a row tells.
+                _ => lookups.alike(graph, key, meter, span)?,
             };
             sources[node].push(Source {
                 size,

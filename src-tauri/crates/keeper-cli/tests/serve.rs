@@ -2248,4 +2248,125 @@ mod fresh_state_standin {
             }
         }
     }
+
+    /// A state whose replica of `mine` holds the drive `tg` with one file that
+    /// has no node, its bytes in the file cache, as `files get` leaves them.
+    fn state_with_a_file(name: &str, text: &str) -> tempfile::TempDir {
+        use keeper_ports::{Replica as _, ReplicaSpec, RowOp};
+        let dir = fresh_state_dir();
+        let replica = keeper_replica::SyncularReplica::open(ReplicaSpec {
+            database: "mine".to_owned(),
+            path: dir.path().join("mine.sqlite"),
+            client_id: Some("c1".to_owned()),
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        })
+        .expect("opens");
+        let content = keeper_testkit::blob_id(text.as_bytes());
+        let entry = |id: &str, name: &str, bytes: Option<usize>| {
+            let Value::Object(values) = json!({
+                "id": id, "domain": "mine", "drive_key": "mine/tg", "parent_id": "root1",
+                "name": name, "name_fold": name, "kind": if bytes.is_some() { "file" } else { "dir" },
+                "content_id": bytes.map(|_| content.clone()), "size": bytes, "media_type": null,
+                "mtime_ms": 1, "mode": "normal", "revision": "1", "lifecycle": "live",
+                "created_event_id": "e1", "updated_event_id": "e1", "updated_seq": "1",
+                "author_actor": "a1", "author_client": "c1",
+            }) else {
+                unreachable!()
+            };
+            RowOp::Upsert {
+                table: "files_entries".to_owned(),
+                values,
+                base_version: None,
+            }
+        };
+        replica
+            .mutate(vec![
+                entry("root1", "tg", None),
+                entry("file1", name, Some(text.len())),
+            ])
+            .expect("seeded");
+        replica.close();
+        assert!(replica.join());
+        let cache = dir.path().join("mine.files/cache/sha256");
+        std::fs::create_dir_all(&cache).expect("the cache");
+        let hex = content.strip_prefix("sha256:").expect("a digest");
+        std::fs::write(cache.join(hex), text).expect("cached");
+        dir
+    }
+
+    /// `keeper-cli --json graph search <words>` run in-process on `state`.
+    fn search_once(state: &Path, url: &str, words: &str) -> Value {
+        graph_once(state, url, &["search", words])
+    }
+
+    /// `keeper-cli --json graph <verb>` run in-process on `state`.
+    fn graph_once(state: &Path, url: &str, verb: &[&str]) -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
+            .args(["--json", "graph", "--state"])
+            .arg(state)
+            .args(["--url", url, "--database", "mine", "--actor", "a1"])
+            .args(["--client", "c1"])
+            .args(verb)
+            .env("KEEPER_GRAPH_TOKEN", STANDIN_TOKEN)
+            .output()
+            .expect("keeper-cli runs");
+        serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)))
+    }
+
+    /// Story 5.6 (E05-REQ-04, E05-REQ-18): `serve` keeps the search index of
+    /// the domain its socket reaches, and of no other it opened, and
+    /// `graph.search` finds what stands inside a file. A verb run in-process
+    /// later asks that index and changes nothing of it, and makes none where
+    /// there is none.
+    #[tokio::test]
+    async fn serve_keeps_an_index_and_a_verb_run_once_only_asks_it() {
+        let text = "The pilot boards the ship two miles off the harbour.";
+        let dir = state_with_a_file("pilot #1.md", text);
+        let standin = StandInServer::start(&[
+            ("mine", "personal", &["a1"]),
+            ("other", "personal", &["a1"]),
+        ]);
+        let url = standin.url();
+        let index = dir.path().join("mine.search");
+        let phrase = "\"boards the ship\"";
+        let named = |answer: &Value| answer["hits"][0]["file"]["name"].clone();
+
+        let answer = search_once(dir.path(), &url, phrase);
+        assert_eq!(answer["index"]["words"], "absent", "{answer}");
+        assert!(!index.exists(), "asked once, it makes none");
+
+        let mut server = spawn_serve_against(dir.path(), &url, &["mine", "other"], &["mine"]);
+        wait_serving(&mut server);
+        let client = Client::connect(dir.path(), "test").await.expect("connects");
+        let input = json!({"target": {"server": &url, "domain": "mine"}, "text": phrase});
+        let deadline = Instant::now() + WAIT_SERVING_TIMEOUT;
+        loop {
+            let answer = client
+                .call("graph.search", input.clone(), Default::default())
+                .await
+                .expect("graph.search");
+            if named(&answer) == "pilot #1.md" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "not found: {answer}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!dir.path().join("other.search").exists(), "not reached");
+        drop(client);
+        assert_eq!(stop(&mut server).code(), Some(0));
+
+        let kept = std::fs::read(&index).expect("the index");
+        let answer = search_once(dir.path(), &url, phrase);
+        assert_eq!(named(&answer), "pilot #1.md", "{answer}");
+        assert_eq!(answer["index"]["indexed"], 1);
+        // A query that starts from a search asks it too: the file has no node.
+        let query = "CALL search.words('boards') YIELD node RETURN count(node) AS n";
+        let answer = graph_once(dir.path(), &url, &["cypher", query]);
+        assert_eq!(answer["problem"], Value::Null, "{answer}");
+        assert_eq!(answer["rows"][0][0]["value"], 0, "{answer}");
+        assert_eq!(std::fs::read(&index).expect("the index"), kept);
+    }
 }

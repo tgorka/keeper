@@ -1,0 +1,610 @@
+//! `graph.search` (JS/AD-1) through the real dispatcher, over a real on-disk
+//! replica seeded as a sync leaves it. What ranks is the test's own: an index
+//! that answers what it is told to, so that what is shown is this module's
+//! doing. The fixture is fictional.
+
+use std::sync::{Arc, Mutex};
+
+use keeper_graph_api::{GraphSearchMode, GraphSearchState, SearchRanking};
+use keeper_ports::{Replica, RowOp};
+use keeper_replica::SyncularReplica;
+use keeper_runtime::LocalDispatcher;
+use keeper_runtime_api::{ErrorCode, OpError};
+use serde_json::{json, Value};
+use tempfile::{tempdir, TempDir};
+
+use super::*;
+use crate::journey_tests::Recording;
+use crate::module::{DomainBinding, GraphConfig, GraphModule};
+use crate::river_tests::{edge, id, node, open, target, unknown, upsert, DB, SERVER};
+
+const ROOT: u32 = 1;
+const NOTES: u32 = 2;
+const WORK: u32 = 3;
+const TIDES: u32 = 10;
+const PILOT: u32 = 11;
+const OLD: u32 = 12;
+/// The drive's root folder, then folders and files under it.
+const DRIVE: u32 = 5_000;
+const DEEP: u32 = 5_001;
+const DEEPER: u32 = 5_002;
+const TIDES_FILE: u32 = 5_010;
+const LOOSE: u32 = 5_011;
+const AT_ROOT: u32 = 5_012;
+const GONE: u32 = 5_013;
+const OLDS_FILE: u32 = 5_014;
+
+fn entry(n: u32, parent: u32, name: &str, kind: &str, lifecycle: &str) -> RowOp {
+    upsert(
+        "files_entries",
+        json!({
+            "id": id(n), "domain": DB, "drive_key": format!("{DB}/harbour"),
+            "parent_id": id(parent), "name": name, "name_fold": name.to_lowercase(),
+            "kind": kind, "content_id": (kind == "file").then_some("c1"),
+            "size": (kind == "file").then_some(3), "media_type": null, "mtime_ms": 1,
+            "mode": "normal", "revision": "1", "lifecycle": lifecycle, "created_event_id": "e",
+            "updated_event_id": "e", "updated_seq": "1", "author_actor": "ana",
+            "author_client": "dev1",
+        }),
+    )
+}
+
+fn bound(entry: u32, node: u32) -> RowOp {
+    upsert(
+        "kg_file_refs",
+        json!({"entry_id": id(entry), "graph": DB, "node_id": id(node), "node_kind": "Resource"}),
+    )
+}
+
+fn with_life(op: RowOp, lifecycle: &str) -> RowOp {
+    let RowOp::Upsert {
+        table, mut values, ..
+    } = op
+    else {
+        panic!("an upsert");
+    };
+    values.insert("lifecycle".to_owned(), json!(lifecycle));
+    RowOp::Upsert {
+        table,
+        values,
+        base_version: None,
+    }
+}
+
+fn harbour() -> Vec<RowOp> {
+    vec![
+        node(
+            ROOT,
+            "Collection",
+            "Harbour",
+            json!({"okf:profile_version": 2}),
+        ),
+        node(NOTES, "Collection", "Notes", json!({})),
+        node(WORK, "Collection", "Work", json!({})),
+        node(
+            TIDES,
+            "Resource",
+            "Tide table",
+            json!({"okf:importance": 90, "okf:status": "draft"}),
+        ),
+        node(PILOT, "Resource", "Pilot station", json!({})),
+        with_life(node(OLD, "Resource", "Old chart", json!({})), "archived"),
+        edge(101, "contains", ROOT, NOTES, json!({})),
+        edge(102, "contains", ROOT, WORK, json!({})),
+        edge(103, "contains", NOTES, TIDES, json!({})),
+        edge(104, "contains", WORK, PILOT, json!({})),
+        edge(105, "okf:links_to", PILOT, TIDES, json!({})),
+        upsert(
+            "kg_tags",
+            json!({"graph": DB, "id": id(900), "text": "sea", "label": null, "revision": "1",
+                   "created_event_id": "e", "updated_event_id": "e", "author_actor": "server",
+                   "author_client": "server"}),
+        ),
+        upsert(
+            "kg_node_tags",
+            json!({"graph": DB, "id": id(901), "node_id": id(TIDES), "tag_id": id(900),
+                   "created_event_id": "e", "author_actor": "server", "author_client": "server"}),
+        ),
+        entry(DRIVE, DRIVE, "harbour", "dir", "live"),
+        entry(DEEP, DRIVE, "Łódź & spółka #2", "dir", "live"),
+        entry(DEEPER, DEEP, "100% pewne?", "dir", "live"),
+        entry(TIDES_FILE, DRIVE, "tides.MD", "file", "live"),
+        entry(
+            LOOSE,
+            DEEPER,
+            "umowa najmu [kopia] + ąęś.txt",
+            "file",
+            "live",
+        ),
+        entry(AT_ROOT, DRIVE, "read me.md", "file", "live"),
+        entry(GONE, DRIVE, "gone.md", "file", "deleted"),
+        entry(OLDS_FILE, DRIVE, "old chart.md", "file", "live"),
+        bound(TIDES_FILE, TIDES),
+        bound(OLDS_FILE, OLD),
+    ]
+}
+
+/// An index that ranks what it is told to.
+#[derive(Default)]
+struct Told {
+    ranked: Mutex<Option<Vec<SearchRanked>>>,
+    asked: Mutex<Vec<(String, String, SearchQuestion)>>,
+}
+
+impl Told {
+    fn asked(&self) -> Vec<(String, String, SearchQuestion)> {
+        self.asked.lock().expect("asked").clone()
+    }
+}
+
+impl SearchIndex for Told {
+    fn rank(&self, server: &str, domain: &str, question: &SearchQuestion) -> Option<SearchRanking> {
+        let mut asked = self.asked.lock().expect("asked");
+        asked.push((server.to_owned(), domain.to_owned(), question.clone()));
+        let mut ranked = self.ranked.lock().expect("ranked").clone()?;
+        ranked.truncate(question.most);
+        Some(SearchRanking {
+            ranked,
+            index: GraphSearchIndexVm {
+                words: GraphSearchState::Ready,
+                meaning: GraphSearchState::Building,
+                indexed: 3,
+                total: 4,
+            },
+        })
+    }
+}
+
+/// `node` and `entry` ranked at `score`, called `title`.
+fn hit(node: Option<u32>, entry: Option<u32>, score: u32, title: &str) -> SearchRanked {
+    let (first, rest) = title.split_at(title.find(' ').unwrap_or(title.len()));
+    SearchRanked {
+        node: node.map(id),
+        entry: entry.map(id),
+        score,
+        reasons: vec![GraphSearchReason::Words, GraphSearchReason::Name],
+        title: [(first, true), (rest, false)]
+            .into_iter()
+            .filter(|(text, _)| !text.is_empty())
+            .map(|(text, hit)| part(text, hit))
+            .collect(),
+        passage: vec![part("when the ", false), part("water", true)],
+    }
+}
+
+struct World {
+    _dir: TempDir,
+    replica: Arc<SyncularReplica>,
+    told: Arc<Told>,
+    d: LocalDispatcher,
+}
+
+impl World {
+    fn new() -> Self {
+        let dir = tempdir().expect("dir");
+        let replica = open(dir.path());
+        replica.mutate(harbour()).expect("seeded");
+        let told = Arc::new(Told::default());
+        let d = dispatcher(
+            Arc::clone(&replica) as Arc<dyn Replica>,
+            Some(Arc::clone(&told) as Arc<dyn SearchIndex>),
+        );
+        Self {
+            _dir: dir,
+            replica,
+            told,
+            d,
+        }
+    }
+
+    fn rank(&self, ranked: Vec<SearchRanked>) {
+        *self.told.ranked.lock().expect("ranked") = Some(ranked);
+    }
+
+    async fn search(&self, input: Value) -> GraphSearchVm {
+        ask(&self.d, input).await.expect("an answer")
+    }
+}
+
+fn dispatcher(replica: Arc<dyn Replica>, index: Option<Arc<dyn SearchIndex>>) -> LocalDispatcher {
+    let module = GraphModule::searching(
+        GraphConfig {
+            state: std::env::temp_dir(),
+            worker: None,
+            macos_evidence: false,
+            worker_sha256: None,
+            ledger: None,
+        },
+        vec![DomainBinding {
+            server: SERVER.to_owned(),
+            database: DB.to_owned(),
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+            source: Ok(Source {
+                database: DB.to_owned(),
+                replica,
+                actor: "ana".to_owned(),
+                client: "dev1".to_owned(),
+            }),
+        }],
+        None,
+        index,
+    );
+    let info = keeper_runtime::AppInfo {
+        version: "test".into(),
+        build: "test".into(),
+        snapshot_digest: String::new(),
+        domains: vec![keeper_app_api::DomainVm {
+            server: SERVER.to_owned(),
+            domain: DB.to_owned(),
+        }],
+        reserved_actions: Vec::new(),
+    };
+    let modules: Vec<Arc<dyn keeper_runtime_api::Module>> =
+        vec![keeper_runtime::link_module(), Arc::new(module)];
+    let (_, dispatcher) = keeper_runtime::Runtime::build(info, modules).expect("starts");
+    dispatcher
+}
+
+async fn ask(d: &LocalDispatcher, mut input: Value) -> Result<GraphSearchVm, OpError> {
+    input["target"] = target();
+    let answer = d.call("graph.search", input).await?;
+    Ok(serde_json::from_value(answer).expect("the answer's shape"))
+}
+
+/// What each hit is: a node's title, or a file's folder and name.
+fn shown(answer: &GraphSearchVm) -> Vec<String> {
+    let hit = |hit: &GraphSearchHitVm| match (&hit.placed, &hit.file) {
+        (Some(placed), None) => placed.node.title.clone(),
+        (None, Some(file)) => format!("{}|{}", file.folder, file.name),
+        _ => panic!("a node or a file: {hit:?}"),
+    };
+    answer.hits.iter().map(hit).collect()
+}
+
+/// E05-REQ-04: a hit is the index's score, reasons and passage around the
+/// row, and the row says where it sits.
+#[tokio::test]
+async fn a_ranked_node_is_drawn_from_its_row() {
+    let w = World::new();
+    w.rank(vec![hit(Some(TIDES), Some(TIDES_FILE), 640, "Tide table")]);
+    let answer = w.search(json!({"text": "  water ", "mode": "words"})).await;
+    assert_eq!((answer.count, answer.next), (1, None));
+    assert_eq!(answer.index.words, GraphSearchState::Ready);
+    assert_eq!((answer.index.indexed, answer.index.total), (3, 4));
+    let [found] = answer.hits.as_slice() else {
+        panic!("one hit: {:?}", answer.hits);
+    };
+    assert_eq!(found.score, 640);
+    assert_eq!(
+        found.reasons,
+        [GraphSearchReason::Words, GraphSearchReason::Name]
+    );
+    assert_eq!(found.title, [part("Tide", true), part(" table", false)]);
+    assert_eq!(
+        found.passage,
+        [part("when the ", false), part("water", true)]
+    );
+    let placed = found.placed.as_ref().expect("a node");
+    assert_eq!(placed.incoming, 1);
+    assert_eq!(placed.file_extension.as_deref(), Some("md"));
+    assert_eq!(
+        placed.collection.as_ref().map(|c| c.title.as_str()),
+        Some("Notes")
+    );
+    let path: Vec<&str> = placed.path.iter().map(|n| n.title.as_str()).collect();
+    assert_eq!(path, ["Harbour", "Notes"]);
+    let [(server, domain, question)] = &w.told.asked()[..] else {
+        panic!("asked once: {:?}", w.told.asked());
+    };
+    assert_eq!((server.as_str(), domain.as_str()), (SERVER, DB));
+    assert_eq!(question.text, "water");
+    assert_eq!(question.mode, GraphSearchMode::Words);
+}
+
+/// E05-REQ-07: a file with no node comes with its folder and a link the one
+/// grammar reads back to where it is, whatever its name holds.
+#[tokio::test]
+async fn a_file_off_the_map_has_its_folder_and_a_link_that_opens_it() {
+    let w = World::new();
+    w.rank(vec![
+        hit(None, Some(LOOSE), 700, "umowa najmu [kopia] + ąęś.txt"),
+        hit(None, Some(AT_ROOT), 600, "read me.md"),
+    ]);
+    let answer = w.search(json!({"text": "umowa"})).await;
+    let folder = "Łódź & spółka #2/100% pewne?";
+    assert_eq!(
+        shown(&answer),
+        [
+            format!("{folder}|umowa najmu [kopia] + ąęś.txt"),
+            "|read me.md".to_owned()
+        ]
+    );
+    for (hit, path) in answer.hits.iter().zip([
+        format!("{folder}/umowa najmu [kopia] + ąęś.txt"),
+        "read me.md".to_owned(),
+    ]) {
+        let file = hit.file.as_ref().expect("a file");
+        assert!(file.link.is_ascii(), "{}", file.link);
+        let target =
+            w.d.call("link.resolve", json!({"link": file.link}))
+                .await
+                .unwrap_or_else(|error| panic!("{} resolves: {error:?}", file.link));
+        assert_eq!(target["kind"], "path");
+        assert_eq!(target["domain"], DB);
+        assert_eq!(target["path"], path);
+    }
+    assert_eq!(
+        answer.hits[1].title,
+        [part("read", true), part(" me.md", false)]
+    );
+}
+
+/// E05-REQ-07: every filter only a node can satisfy leaves such files out,
+/// and lets through the nodes that satisfy it.
+#[tokio::test]
+async fn a_filter_of_nodes_leaves_the_files_out() {
+    let w = World::new();
+    w.rank(vec![
+        hit(None, Some(LOOSE), 900, "umowa najmu [kopia] + ąęś.txt"),
+        hit(Some(PILOT), None, 800, "Pilot station"),
+        hit(Some(TIDES), Some(TIDES_FILE), 700, "Tide table"),
+        hit(Some(NOTES), None, 600, "Notes"),
+    ]);
+    let all = w.search(json!({"text": "x"})).await;
+    assert_eq!(all.count, 4);
+    for (filter, expected) in [
+        (json!({"tags": ["#Sea"]}), vec!["Tide table"]),
+        (json!({"kind": "Collection"}), vec!["Notes"]),
+        (json!({"priorities": ["high"]}), vec!["Tide table"]),
+        (
+            json!({"properties": ["okf:status=draft"]}),
+            vec!["Tide table"],
+        ),
+        (json!({"collection": id(WORK)}), vec!["Pilot station"]),
+        (
+            json!({"collection": id(ROOT), "kind": "Resource"}),
+            vec!["Pilot station", "Tide table"],
+        ),
+    ] {
+        let mut input = filter.clone();
+        input["text"] = json!("x");
+        let answer = w.search(input).await;
+        assert_eq!(shown(&answer), expected, "{filter}");
+        assert_eq!(answer.count as usize, expected.len(), "{filter}");
+    }
+    let under = json!({"text": "x", "collection": id(PILOT)});
+    assert_eq!(ask(&w.d, under).await.expect_err("refused"), unknown());
+    let wrong = json!({"text": "x", "properties": ["status"]});
+    let refused = ask(&w.d, wrong).await.expect_err("refused");
+    assert_eq!(refused.code, ErrorCode::InvalidArgument);
+}
+
+/// E05-REQ-07, JS/AD-1: whatever the index still holds, the rows decide.
+#[tokio::test]
+async fn the_rows_decide_what_an_index_that_lags_may_show() {
+    let w = World::new();
+    w.rank(vec![
+        // An archived node, and nothing of it: never.
+        hit(Some(OLD), None, 950, "Old chart"),
+        // A deleted file, a node and a file never heard of.
+        hit(None, Some(GONE), 940, "gone.md"),
+        hit(Some(9_999), None, 930, "nobody"),
+        hit(None, Some(9_998), 920, "nothing.md"),
+        // The index does not know yet that the file has a node.
+        hit(None, Some(TIDES_FILE), 910, "tides.MD"),
+        hit(Some(TIDES), None, 900, "Tide table"),
+        // Its title was another one when the index read it.
+        hit(Some(PILOT), None, 890, "Pilot house"),
+    ]);
+    let answer = w.search(json!({"text": "x"})).await;
+    assert_eq!(shown(&answer), ["Tide table", "Pilot station"]);
+    assert_eq!(answer.count, 2);
+    assert_eq!(answer.hits[0].score, 910, "the best of the two");
+    assert_eq!(answer.hits[0].title, [part("Tide table", false)]);
+    assert_eq!(answer.hits[1].title, [part("Pilot station", false)]);
+
+    // An archived node's file is still in the drive: a file off the map.
+    w.rank(vec![hit(Some(OLD), Some(OLDS_FILE), 500, "Old chart")]);
+    let answer = w.search(json!({"text": "x"})).await;
+    assert_eq!(shown(&answer), ["|old chart.md"]);
+    assert_eq!(answer.hits[0].title, [part("old chart.md", false)]);
+    assert_eq!(answer.hits[0].passage, [], "it may be the archived node's");
+    // Deleted between two questions, it is gone at the next one.
+    let deleted = entry(OLDS_FILE, DRIVE, "old chart.md", "file", "deleted");
+    w.replica.mutate(vec![deleted]).expect("deleted");
+    assert_eq!(w.search(json!({"text": "x"})).await.count, 0);
+
+    // A node found by the words of a file this device lost: they are not
+    // shown, and it is not, until the index has read it again.
+    for gone in [GONE, OLDS_FILE, 9_998] {
+        w.rank(vec![hit(Some(PILOT), Some(gone), 500, "Pilot station")]);
+        assert_eq!(w.search(json!({"text": "x"})).await.hits, [], "{gone}");
+    }
+    w.rank(vec![hit(Some(PILOT), None, 500, "Pilot station")]);
+    let answer = w.search(json!({"text": "x"})).await;
+    assert_eq!(shown(&answer), ["Pilot station"]);
+}
+
+/// The definitions that name the graph's words are nothing in it, with an
+/// index or without, as in `graph.cypher` and `graph.vocabulary`.
+#[tokio::test]
+async fn a_definition_of_the_graphs_words_is_no_hit() {
+    let w = World::new();
+    const TIDE: u32 = 13;
+    let definition = node(TIDE, "Vocabulary", "tide level", json!({}));
+    w.replica.mutate(vec![definition]).expect("defined");
+    let named = json!({"text": "tide"});
+    assert_eq!(shown(&w.search(named.clone()).await), ["Tide table"]);
+    w.rank(vec![
+        hit(Some(TIDE), None, 900, "tide level"),
+        hit(Some(TIDES), Some(TIDES_FILE), 800, "Tide table"),
+    ]);
+    let answer = w.search(named).await;
+    assert_eq!(
+        (shown(&answer), answer.count),
+        (vec!["Tide table".to_owned()], 1)
+    );
+}
+
+/// E05-REQ-07: a file is found as deep as a drive goes; and the devices' own
+/// logs, in the reserved drive beside the person's, are no files of theirs.
+#[tokio::test]
+async fn a_deep_file_is_found_and_a_devices_log_is_not() {
+    let w = World::new();
+    const LEVELS: u32 = 200;
+    let mut rows: Vec<RowOp> = (0..LEVELS)
+        .map(|n| {
+            let parent = if n == 0 { DRIVE } else { 7_000 + n - 1 };
+            entry(7_000 + n, parent, &format!("{n}"), "dir", "live")
+        })
+        .collect();
+    rows.push(entry(7_900, 7_000 + LEVELS - 1, "deep.md", "file", "live"));
+    let logs = |n, parent, name, kind| {
+        let RowOp::Upsert {
+            table, mut values, ..
+        } = entry(n, parent, name, kind, "live")
+        else {
+            panic!("an upsert");
+        };
+        let drive = format!("{DB}/{}", keeper_files_api::RESERVED_DRIVE);
+        values.insert("drive_key".to_owned(), json!(drive));
+        RowOp::Upsert {
+            table,
+            values,
+            base_version: None,
+        }
+    };
+    rows.push(logs(8_000, 8_000, keeper_files_api::RESERVED_DRIVE, "dir"));
+    rows.push(logs(8_001, 8_000, "dev1.log", "file"));
+    w.replica.mutate(rows).expect("seeded");
+    w.rank(vec![
+        hit(None, Some(8_001), 900, "dev1.log"),
+        hit(None, Some(7_900), 800, "deep.md"),
+    ]);
+    let answer = w.search(json!({"text": "x"})).await;
+    assert_eq!(answer.count, 1);
+    let file = answer.hits[0].file.as_ref().expect("a file");
+    assert_eq!(file.name, "deep.md");
+    assert_eq!(file.folder.split('/').count(), LEVELS as usize);
+    assert!(file.folder.starts_with("0/1/2/") && file.folder.ends_with("/199"));
+}
+
+/// Pages are cut from what is there, not from what was ranked, and count the
+/// same on every one.
+#[tokio::test]
+async fn pages_are_cut_from_what_is_there() {
+    let w = World::new();
+    let many: Vec<RowOp> = (0..700)
+        .map(|n| node(20_000 + n, "Resource", &format!("Buoy {n}"), json!({})))
+        .collect();
+    w.replica.mutate(many).expect("seeded");
+    let ranked = (0..1_400).map(|n| {
+        // Every other one is not here any more.
+        let node = if n % 2 == 0 {
+            20_000 + n / 2
+        } else {
+            40_000 + n
+        };
+        hit(Some(node), None, 1_000 - n / 2, "Buoy")
+    });
+    w.rank(ranked.collect());
+    let mut after: Option<String> = None;
+    let mut seen = Vec::new();
+    loop {
+        let mut input = json!({"text": "buoy", "limit": 100});
+        if let Some(after) = &after {
+            input["after"] = json!(after);
+        }
+        let page = w.search(input).await;
+        assert_eq!(page.count, 700, "after {after:?}");
+        seen.extend(shown(&page));
+        after = page.next;
+        if after.is_none() {
+            break;
+        }
+    }
+    let expected: Vec<String> = (0..700).map(|n| format!("Buoy {n}")).collect();
+    assert_eq!(seen, expected);
+    assert!(w.told.asked().iter().all(|(.., asked)| asked.most <= MOST));
+}
+
+/// With no index, or one that cannot answer now, the names do, and their
+/// titles say where.
+#[tokio::test]
+async fn without_an_index_the_names_answer() {
+    let w = World::new();
+    let without = dispatcher(Arc::clone(&w.replica) as Arc<dyn Replica>, None);
+    for d in [&w.d, &without] {
+        let answer = ask(d, json!({"text": "TABLE"})).await.expect("an answer");
+        assert_eq!(shown(&answer), ["Tide table"]);
+        assert_eq!(answer.index, GraphSearchIndexVm::default());
+        assert_eq!(answer.index.words, GraphSearchState::Absent);
+        let found = &answer.hits[0];
+        assert_eq!(found.title, [part("Tide ", false), part("table", true)]);
+        assert_eq!(found.reasons, [GraphSearchReason::Name]);
+        assert!(found.placed.as_ref().is_some_and(|p| p.incoming == 1));
+        // In a property alone.
+        let answer = ask(d, json!({"text": "draft"})).await.expect("an answer");
+        assert_eq!(shown(&answer), ["Tide table"]);
+        assert_eq!(answer.hits[0].title, [part("Tide table", false)]);
+        assert_eq!(answer.hits[0].reasons, [GraphSearchReason::Words]);
+    }
+}
+
+#[test]
+fn a_title_is_cut_at_every_place_it_has_the_text() {
+    let cut = |title: &str, text: &str| -> String {
+        marked(title, text)
+            .iter()
+            .map(|part| match part.hit {
+                true => format!("[{}]", part.text),
+                false => part.text.clone(),
+            })
+            .collect()
+    };
+    assert_eq!(cut("Łan łan LAN lan", "lan"), "Łan łan [LAN] [lan]");
+    assert_eq!(cut("żółć i Żółć", "ółć"), "ż[ółć] i Ż[ółć]");
+    assert_eq!(cut("aaa", "aa"), "[aa]a");
+    assert_eq!(cut("", "a"), "");
+    assert_eq!(marked("", "a").len(), 1);
+}
+
+/// INV-18, JS/AD-2: a domain whose server refused this device, or that is
+/// closed, answers nothing, with an index or without.
+#[tokio::test]
+async fn a_refused_or_closed_domain_answers_nothing() {
+    let w = World::new();
+    w.rank(vec![hit(Some(TIDES), None, 900, "Tide table")]);
+    let told = || Some(Arc::clone(&w.told) as Arc<dyn SearchIndex>);
+    for (link, index) in [
+        (LinkState::Refused, told()),
+        (LinkState::Refused, None),
+        (LinkState::Closed, told()),
+    ] {
+        let refused = Recording::new(Arc::clone(&w.replica), link);
+        let d = dispatcher(Arc::new(refused), index);
+        let answer = ask(&d, json!({"text": "tide"})).await.expect("an answer");
+        assert_eq!((answer.hits.len(), answer.count), (0, 0));
+    }
+    assert!(w.told.asked().is_empty(), "nobody is asked");
+}
+
+#[tokio::test]
+async fn a_text_or_a_page_out_of_bounds_is_refused() {
+    let w = World::new();
+    w.rank(Vec::new());
+    for (input, pointer) in [
+        (json!({"text": "  "}), "/text"),
+        (json!({"text": "x".repeat(MAX_TEXT + 1)}), "/text"),
+        (json!({"text": "x", "limit": 0}), "/limit"),
+        (json!({"text": "x", "after": "-1"}), "/after"),
+    ] {
+        let refused = ask(&w.d, input.clone()).await.expect_err("refused");
+        assert_eq!(refused.code, ErrorCode::InvalidArgument, "{input}");
+        assert_eq!(refused.reason, pointer, "{input}");
+    }
+    // Longer than a name is looked for, and still a question.
+    let long = json!({"text": "x".repeat(MAX_TEXT)});
+    assert_eq!(w.search(long).await.count, 0);
+}

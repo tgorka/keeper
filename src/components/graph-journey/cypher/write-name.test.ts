@@ -136,28 +136,31 @@ describe("elsewhere it goes to the nearest part that takes it", () => {
   ])("%s + $1.name", (marked, named, written) => expect(clicked(marked, named)).toBe(written));
 });
 
-it("leaves a query that runs one that runs, whatever is clicked and wherever the cursor is", () => {
-  let clicks = 0;
-  for (const query of CLICK_QUERIES) {
-    expect(shapeOf(query, CLICK_NAMES.joins).whole, query).toBe(true);
-    const seen = new Set<string>();
-    for (let at = 0; at <= query.length; at += 1) {
-      for (const named of CLICKS) {
-        clicks += 1;
-        const { edits, from, to } = writeName(query, at, named, CLICK_NAMES);
-        const gone = edits.map((edit) => query.slice(edit.from, edit.to)).join("");
-        const written = edited(query, edits);
-        const said = `${query.slice(0, at)}|${query.slice(at)} + ${named.name}`;
-        // No gap in a whole query holds half a word, so nothing goes at all.
-        if (gone !== "") expect(gone, said).toBe("");
-        if (from > to || to > written.length) expect([from, to], said).toEqual([]);
-        if (seen.has(written)) continue;
-        seen.add(written);
-        if (!shapeOf(written, CLICK_NAMES.joins).whole) expect(written, said).toBe("a whole query");
-      }
+it("clicks at every place of enough queries to mean something", () => {
+  const clicks = CLICK_QUERIES.reduce((sum, query) => sum + (query.length + 1) * CLICKS.length, 0);
+  expect(clicks).toBeGreaterThan(60_000);
+});
+
+// A test a query: all of them in one take longer than a test may on a busy machine.
+it.each(
+  CLICK_QUERIES,
+)("leaves a query that runs one that runs, wherever a name is clicked: %s", (query) => {
+  expect(shapeOf(query, CLICK_NAMES.joins).whole, query).toBe(true);
+  const seen = new Set<string>();
+  for (let at = 0; at <= query.length; at += 1) {
+    for (const named of CLICKS) {
+      const { edits, from, to } = writeName(query, at, named, CLICK_NAMES);
+      const gone = edits.map((edit) => query.slice(edit.from, edit.to)).join("");
+      const written = edited(query, edits);
+      const said = `${query.slice(0, at)}|${query.slice(at)} + ${named.name}`;
+      // No gap in a whole query holds half a word, so nothing goes at all.
+      if (gone !== "") expect(gone, said).toBe("");
+      if (from > to || to > written.length) expect([from, to], said).toEqual([]);
+      if (seen.has(written)) continue;
+      seen.add(written);
+      if (!shapeOf(written, CLICK_NAMES.joins).whole) expect(written, said).toBe("a whole query");
     }
   }
-  expect(clicks).toBeGreaterThan(60_000);
 });
 
 it("takes only the half of a word it completes from a query that is not one yet", () => {

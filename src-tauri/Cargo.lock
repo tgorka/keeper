@@ -4348,6 +4348,7 @@ dependencies = [
  "keeper-replica",
  "keeper-runtime",
  "keeper-runtime-api",
+ "keeper-search",
  "keeper-sessions-api",
  "keeper-settings",
  "keeper-settings-api",
@@ -4503,6 +4504,7 @@ dependencies = [
  "keeper-replica",
  "keeper-runtime",
  "keeper-runtime-api",
+ "keeper-search",
  "keeper-sessions-api",
  "keeper-settings",
  "keeper-testkit",
@@ -4605,10 +4607,12 @@ name = "keeper-graph"
 version = "0.14.4"
 dependencies = [
  "futures-core",
+ "keeper-app-api",
  "keeper-cypher",
  "keeper-files-api",
  "keeper-graph-api",
  "keeper-graph-protocol",
+ "keeper-link-api",
  "keeper-ports",
  "keeper-replica",
  "keeper-runtime",

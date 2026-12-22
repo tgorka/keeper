@@ -28,6 +28,8 @@ test-facts-overlay = []
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 keeper-graph = { path = "../keeper-graph", features = ["human-reads", "module"] }
 keeper-graph-api = { path = "../keeper-graph-api" }
+# The search index `serve` keeps beside its replicas (`search`).
+keeper-search = { path = "../keeper-search" }
 keeper-runtime = { path = "../keeper-runtime" }
 keeper-runtime-api = { path = "../keeper-runtime-api" }
 # With the contributions on (DR-14): the registry snapshot is this
