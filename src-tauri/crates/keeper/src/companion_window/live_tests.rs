@@ -57,6 +57,7 @@ fn run(program: &str, arguments: &[&str]) -> Option<String> {
     output.status.success().then_some(text)
 }
 
+#[track_caller]
 fn wait(what: &str, within: u64, done: impl Fn() -> bool) {
     let start = Instant::now();
     while !done() {
@@ -256,6 +257,7 @@ impl Desk {
     }
 
     /// keeper's question about `host` is up; `yes` answers it.
+    #[track_caller]
     fn answer(&self, shot: Option<&str>, yes: bool) {
         wait("keeper asks", 20, || self.questions() == 1);
         std::thread::sleep(Duration::from_millis(300));
@@ -360,6 +362,10 @@ fn serve(mut stream: TcpStream, site: &Site) {
             "Location: http://redirect.invalid/\r\n",
             "",
         ),
+        ("GET", "/slow") => {
+            std::thread::sleep(Duration::from_secs(4));
+            respond(&mut stream, "200 OK", "", "");
+        }
         ("GET", "/notes") => respond(
             &mut stream,
             "200 OK",
@@ -463,6 +469,12 @@ async fn a_click_opens_one_address_and_soon() {
     desk.page("(window.both[1].location.href = 'http://second.invalid/', 1)");
     desk.answer(None, false);
     assert_eq!(desk.browsed(), Vec::<String>::new());
+
+    // Asked for only after the page's server answered, four seconds later.
+    desk.click("slow");
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(desk.browsed(), [format!("{elsewhere}/slow")]);
+    assert_eq!(desk.questions(), 0);
 
     desk.click("late");
     desk.answer(None, false);

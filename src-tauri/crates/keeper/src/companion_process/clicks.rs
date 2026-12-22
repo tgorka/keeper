@@ -26,12 +26,10 @@ pub(crate) const WORLD: &str = "keeper";
 pub(crate) const SEEN: &str = "keeperSeen()";
 pub(crate) const ORIGIN: &str = "self.origin";
 
-/// How long a click stands for what the page does next: it may ask its
-/// server before it opens a window.
-const CLICK_MS: u64 = 3_000;
 /// How long after a click an address may come that opens without a question:
-/// a window opened empty is sent on when the page's server agreed.
-const ADDRESS_MS: u64 = 10_000;
+/// the page may ask its server before it opens a window, or before it sends
+/// one it opened empty on.
+const CLICK_MS: u64 = 10_000;
 /// How long an address the page set out for stands for the navigation WebKit
 /// asks about.
 const LEFT_MS: u64 = 3_000;
@@ -117,7 +115,7 @@ pub(crate) struct Spent(Vec<(String, Instant)>);
 impl Spent {
     pub(crate) fn add(&mut self, click: String, now: Instant) {
         // One this old opens nothing any more.
-        let stands = Duration::from_millis(2 * ADDRESS_MS);
+        let stands = Duration::from_millis(2 * CLICK_MS);
         self.0.retain(|(_, at)| now.duration_since(*at) <= stands);
         self.0.push((click, now));
     }
@@ -138,9 +136,8 @@ pub(crate) fn verdict(asked: &Asked<'_>, saw: &Seen, spent: &Spent) -> Verdict {
     let click = saw
         .click
         .as_ref()
-        .filter(|click| click.ago_ms <= CLICK_MS && !spent.holds(&click.id))
-        .filter(|click| click.ago_ms.saturating_add(after) <= ADDRESS_MS)
-        .filter(|_| asked.gesture != Some(false));
+        .filter(|click| click.ago_ms.saturating_add(after) <= CLICK_MS)
+        .filter(|click| !spent.holds(&click.id));
     let on_link = |click: &&Click| {
         click
             .href
@@ -149,7 +146,8 @@ pub(crate) fn verdict(asked: &Asked<'_>, saw: &Seen, spent: &Spent) -> Verdict {
     };
     match asked.how {
         How::Goes { redirect } => {
-            if let Some(click) = click.filter(on_link).filter(|_| !redirect) {
+            let clicked = click.filter(|_| asked.gesture != Some(false) && !redirect);
+            if let Some(click) = clicked.filter(on_link) {
                 return Verdict::Browser {
                     click: click.id.clone(),
                 };
@@ -168,8 +166,24 @@ pub(crate) fn verdict(asked: &Asked<'_>, saw: &Seen, spent: &Spent) -> Verdict {
             // A click on something that is no link (a button) may open one; a
             // click on a link opens what the link says.
             if let Some(click) = click.filter(|click| click.href.is_none() || on_link(click)) {
-                return Verdict::Browser {
-                    click: click.id.clone(),
+                // A frame may open one by itself after a click in the page.
+                // Where WebKit names no gesture (it forgets one in a second)
+                // the window must be the page's, or the link's own.
+                if asked.gesture == Some(true)
+                    || saw.frames == 0
+                    || own == Some(true)
+                    || on_link(&click)
+                {
+                    return Verdict::Browser {
+                        click: click.id.clone(),
+                    };
+                }
+                return match (own, asked.gesture) {
+                    (None, _) => Verdict::WhoseWindow,
+                    // WebKit never says here, and a window without an opener
+                    // is of no origin either.
+                    (Some(_), None) => Verdict::Ask,
+                    (Some(_), Some(_)) => Verdict::Nothing,
                 };
             }
             match own {
@@ -278,7 +292,7 @@ mod tests {
             "and frames"
         );
         for (case, click) in [
-            ("a click long ago", (9_000, Some(TO))),
+            ("a click long ago", (10_001, Some(TO))),
             ("a click on another link", (20, Some(OTHER))),
             ("a click on no link", (20, None)),
         ] {
@@ -314,13 +328,26 @@ mod tests {
         assert_eq!(second, Verdict::Ask, "a second window for one click");
         let other = seen(Some((20, Some(OTHER))), None, 0);
         assert_eq!(opens(None, yes, &other), Verdict::Ask, "another link");
-        assert_eq!(opens(None, no, &button), Verdict::Ask, "a script");
+        assert_eq!(opens(None, no, &button), browser(), "a while after it");
         assert_eq!(opens(None, no, &seen(None, None, 0)), Verdict::Ask);
 
         let framed = seen(None, None, 1);
         assert_eq!(opens(None, yes, &framed), Verdict::WhoseWindow);
         assert_eq!(opens(yes, yes, &framed), Verdict::Ask, "the page's own");
         assert_eq!(opens(no, yes, &framed), Verdict::Nothing, "a frame's");
+
+        // After a click in the page a frame may open one by itself: what no
+        // gesture led to is asked whose it is, unless the click says.
+        let beside = seen(Some((400, None)), None, 1);
+        let linked = seen(Some((400, Some(TO))), None, 1);
+        for gesture in [no, None] {
+            assert_eq!(opens(None, gesture, &beside), Verdict::WhoseWindow);
+            assert_eq!(opens(yes, gesture, &beside), browser(), "the page's");
+            assert_eq!(opens(None, gesture, &linked), browser(), "that link");
+        }
+        assert_eq!(opens(no, no, &beside), Verdict::Nothing, "a frame's");
+        let unsaid = opens(no, None, &beside);
+        assert_eq!(unsaid, Verdict::Ask, "or one that has no opener");
     }
 
     /// A click opens one address, and only one that comes within ten seconds
@@ -340,6 +367,16 @@ mod tests {
         ] {
             let verdict = at(opens, Some(true), &button, after, spent);
             assert_eq!(verdict, expected, "{after} {spent:?}");
+        }
+        for (ago, expected) in [
+            (4_000, browser()),
+            (10_000, browser()),
+            (10_001, Verdict::Ask),
+        ] {
+            // The page asked its server first, and only then for the window.
+            let button = seen(Some((ago, None)), None, 0);
+            assert_eq!(of(opens, Some(true), &button, None), expected, "{ago}");
+            assert_eq!(of(opens, Some(false), &button, None), expected, "{ago}");
         }
         let link = seen(Some((20, Some(TO))), Some((9, TO)), 0);
         let goes = How::Goes { redirect: false };
