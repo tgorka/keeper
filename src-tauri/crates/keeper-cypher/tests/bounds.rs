@@ -328,6 +328,61 @@ fn a_pattern_is_read_and_walked_within_the_limits() {
     }
 }
 
+/// Nothing can stop the reading of a pattern, so what takes long in it is
+/// counted before: classes of many letters, above all in any case. What
+/// people write is far below that, however long it is laid out.
+#[test]
+fn a_pattern_s_classes_are_counted_before_they_are_read() {
+    let g = drive();
+    let ask = |pattern: &str, steps: u64| {
+        let params: Params = [("p".to_owned(), pattern.into())].into();
+        let mut limits = LIMITS;
+        limits.steps = steps;
+        let answer = ask_with(&g, "RETURN 'x' =~ $p AS x", &params, &NoProcedures, &limits);
+        answer
+            .map(|table| table.rows[0][0].to_text(&g))
+            .map_err(|p| p.message)
+    };
+    let large = Err("This pattern is too large for `=~`.".to_owned());
+    for piece in [
+        r"[\S]",
+        r"[\S&&\S]",
+        r"\p{Any}",
+        "[ -\u{10ffff}]",
+        r"[^\s]",
+        r"[\W~~\S]",
+        r"\PL",
+        r"[[\S]]",
+        r"\D",
+    ] {
+        for case in ["(?i)", ""] {
+            let all = format!("{case}{}", piece.repeat(4090 / piece.len()));
+            assert_eq!(ask(&all, 9_000), large, "{case}{piece}");
+        }
+        // As many as may be are charged before they are read.
+        let some = format!("(?i){}", piece.repeat(8));
+        let says = ask(&some, 9_000);
+        assert!(says.is_err() && says != large, "{piece}: {says:?}");
+    }
+    for ordinary in [
+        r"\w{3,10} \w{3,10}",
+        r"\w{1,100}",
+        r"(\w+ ){0,12}\w+",
+        r"(?i)(\w+[ -]){1,10}\w+",
+        r"^\W*\w+(\W+\w+){0,30}\W*$",
+        r"\p{Lu}\p{Ll}+( \p{Lu}\p{Ll}+)*",
+        r"[\w.+-]+@[\w-]+\.[\w.-]+",
+        ".{1,1000}",
+        r"(?i).*\b(mon|tues|wednes|thurs|fri|satur|sun)day\b.*",
+    ] {
+        assert!(
+            ask(ordinary, LIMITS.steps).is_ok(),
+            "{ordinary}: {:?}",
+            ask(ordinary, LIMITS.steps)
+        );
+    }
+}
+
 /// Whatever walks a text is charged for its length, so the clock is read
 /// however few rows there are: every function, called with a long text in
 /// every place it takes one, and every comparison. What is not stopped here
@@ -764,12 +819,13 @@ fn an_answer_has_64_columns_at_most() {
 fn the_patterns_of_a_query_are_read_once() {
     let g = large();
     for many in [5, 40] {
+        // Each holds for every node, so every one is asked of each.
         let all: Vec<String> = (0..many)
-            .map(|i| format!("n.title =~ '.*{i}.*x?'"))
+            .map(|i| format!("n.title =~ 'Thing .*|{i}'"))
             .collect();
-        let query = format!("MATCH (n) WHERE {} RETURN count(n) AS c", all.join(" OR "));
+        let query = format!("MATCH (n) WHERE {} RETURN count(n) AS c", all.join(" AND "));
         let table = ask(g, &query).unwrap_or_else(|p| panic!("{many}: {p:?}"));
-        assert_ne!(table.rows[0][0].to_text(g), "0");
+        assert_eq!(table.rows[0][0].to_text(g), "5000");
     }
     // Those made anew for each row do not push out the one met in every row.
     let made = "MATCH (n) WITH n LIMIT 2000 WITH n, 'T.*' + (n.date IS NULL) + '|T.*' AS p WHERE n.title =~ p AND NOT n.title =~ (n.date + '.*') RETURN count(*) AS c";

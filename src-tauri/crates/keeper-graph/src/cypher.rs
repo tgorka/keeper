@@ -61,7 +61,7 @@ pub(crate) mod asked;
 
 pub(crate) use asked::asked;
 use asked::nothing;
-pub use asked::Asked;
+pub use asked::Call;
 
 /// The most rows one query answers.
 const MAX_ROWS: u32 = 1000;
@@ -99,11 +99,11 @@ const BOOKKEEPING: [&str; 5] = [
 /// query is an answer (`problem`), not an error.
 pub fn cypher(
     source: &Source,
-    asked: &Asked,
+    call: &Call,
     input: &Cypher,
     index: Option<&dyn SearchIndex>,
 ) -> Result<GraphCypherVm, OpError> {
-    let begun = asked.begun;
+    let begun = call.begun;
     let params = params(&input.params)?;
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     let now = now.unwrap_or_default();
@@ -117,7 +117,7 @@ pub fn cypher(
         hops: HOPS,
         deadline: Duration::from_secs(SECONDS),
         clock: &clock,
-        cancelled: Some(&asked.off),
+        cancelled: Some(&call.off),
         now_ms: i64::try_from(now.as_millis()).unwrap_or(i64::MAX),
         seed: now.as_secs() ^ u64::from(now.subsec_nanos()),
     };

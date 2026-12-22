@@ -59,9 +59,9 @@ impl Places {
     }
 }
 
-/// A question on its way: when it was asked, and whether anybody still wants
-/// to know.
-pub struct Asked {
+/// A call on its way: when it was made, and whether anybody still wants its
+/// answer.
+pub struct Call {
     pub begun: Instant,
     pub off: Arc<AtomicBool>,
 }
@@ -95,14 +95,14 @@ pub(crate) async fn asked(
         return json(busy(&source, &input, begun));
     };
     let wanted = Wanted(Arc::default());
-    let asked = Asked {
+    let call = Call {
         begun,
         off: Arc::clone(&wanted.0),
     };
     let answer = tokio::task::spawn_blocking(move || {
         // Kept until the answer is made: it is the largest thing there is.
         let _place = place;
-        json(super::cypher(&source, &asked, &input, index.as_deref())?)
+        json(super::cypher(&source, &call, &input, index.as_deref())?)
     });
     answer
         .await

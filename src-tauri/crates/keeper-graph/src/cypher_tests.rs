@@ -820,7 +820,7 @@ async fn a_call_let_go_of_ends_its_query() {
     let w = World::of(nested(1_100));
     w.rows("RETURN 1 AS x").await;
     // Seconds of work that no other limit stops: it holds one text.
-    let long = "WITH reduce(s = '0', i IN range(1, 24) | s + s) AS s UNWIND range(1, 10000) AS i RETURN sum(toInteger(s)) AS n";
+    let long = "WITH reduce(s = '0', i IN range(1, 20) | s + s) AS s UNWIND range(1, 100000) AS i RETURN sum(toInteger(s)) AS n";
     let begun = Instant::now();
     for _ in 0..12 {
         let one = tokio::spawn(by_an_agent(w.source(), json!({"query": long})));
@@ -837,7 +837,7 @@ async fn a_call_let_go_of_ends_its_query() {
     );
 
     // One that is called off before it has begun does nothing.
-    let off = Asked {
+    let off = Call {
         begun: Instant::now(),
         off: Arc::new(true.into()),
     };
