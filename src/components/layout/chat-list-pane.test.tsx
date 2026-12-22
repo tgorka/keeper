@@ -85,6 +85,7 @@ vi.mock("@/lib/ipc/client", () => ({
 }));
 
 import { CHAT_LIST_RAIL_LABEL, ChatListPane } from "@/components/layout/chat-list-pane";
+import { useInboxSubscription } from "@/hooks/use-inbox-subscription";
 import { composerStore } from "@/lib/stores/composer";
 import { draftsStore } from "@/lib/stores/drafts";
 import { favoritesRoomsStore } from "@/lib/stores/favorites-rooms";
@@ -92,6 +93,12 @@ import { favoritesUiStore } from "@/lib/stores/favorites-ui";
 import { networksStore } from "@/lib/stores/networks";
 import { pinsRoomsStore } from "@/lib/stores/pins-rooms";
 import { spacesStore } from "@/lib/stores/spaces";
+
+/** The list as the shell mounts it: beside the one inbox subscription it reads (JP/AD-8). */
+function ShellChatList() {
+  useInboxSubscription();
+  return <ChatListPane />;
+}
 
 const account: AccountVm = {
   accountId: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
@@ -216,7 +223,7 @@ describe("ChatListPane", () => {
   it("shows the loading skeleton before the first batch arrives", () => {
     subscribeInbox.mockResolvedValue(1);
     accountsStore.getState().addAccount(account);
-    render(<ChatListPane />);
+    render(<ShellChatList />);
     expect(screen.getByLabelText("Loading conversations")).toBeInTheDocument();
     expect(screen.queryByText("No conversations yet.")).not.toBeInTheDocument();
   });
@@ -228,7 +235,7 @@ describe("ChatListPane", () => {
       return Promise.resolve(1);
     });
     accountsStore.getState().addAccount(account);
-    render(<ChatListPane />);
+    render(<ShellChatList />);
 
     captured.onBatch?.({ ops: [{ op: "reset", rooms: [] }], total: 0 });
 
@@ -245,7 +252,7 @@ describe("ChatListPane", () => {
       return Promise.resolve(1);
     });
     accountsStore.getState().hydrateAll([account, bob]);
-    render(<ChatListPane />);
+    render(<ShellChatList />);
 
     expect(subscribeInbox).toHaveBeenCalledWith(
       expect.any(Function),
@@ -282,7 +289,7 @@ describe("ChatListPane", () => {
       return Promise.resolve(1);
     });
     accountsStore.getState().addAccount(account);
-    render(<ChatListPane />);
+    render(<ShellChatList />);
 
     captured.onBatch?.({
       ops: [
@@ -312,7 +319,7 @@ describe("ChatListPane", () => {
   it("unsubscribes and clears the store on unmount", async () => {
     subscribeInbox.mockResolvedValue(7);
     accountsStore.getState().addAccount(account);
-    const { unmount } = render(<ChatListPane />);
+    const { unmount } = render(<ShellChatList />);
 
     await waitFor(() => {
       expect(subscribeInbox).toHaveBeenCalled();
@@ -329,7 +336,7 @@ describe("ChatListPane", () => {
   it("shows an inline error when the merged subscribe fails with syncUnavailable", async () => {
     subscribeInbox.mockRejectedValue(ipcError("syncUnavailable"));
     accountsStore.getState().addAccount(account);
-    render(<ChatListPane />);
+    render(<ShellChatList />);
 
     await waitFor(() => {
       expect(screen.getByText(/Couldn't start syncing/)).toBeInTheDocument();
@@ -337,7 +344,7 @@ describe("ChatListPane", () => {
   });
 
   it("does not subscribe when there are no accounts", () => {
-    render(<ChatListPane />);
+    render(<ShellChatList />);
     expect(subscribeInbox).not.toHaveBeenCalled();
     expect(screen.getByLabelText("Loading conversations")).toBeInTheDocument();
   });
@@ -349,7 +356,7 @@ describe("ChatListPane", () => {
       return Promise.resolve(1);
     });
     accountsStore.getState().addAccount(account);
-    const { unmount } = render(<ChatListPane />);
+    const { unmount } = render(<ShellChatList />);
 
     await waitFor(() => {
       expect(subscribeInbox).toHaveBeenCalled();
@@ -374,7 +381,7 @@ describe("ChatListPane", () => {
       return Promise.resolve(1);
     });
     accountsStore.getState().hydrateAll([account, bob]);
-    render(<ChatListPane />);
+    render(<ShellChatList />);
 
     captured.onBatch?.({
       ops: [
@@ -423,7 +430,7 @@ describe("ChatListPane", () => {
       },
     );
     accountsStore.getState().addAccount(account);
-    render(<ChatListPane />);
+    render(<ShellChatList />);
 
     // Feed the inbox window one row and the archive window another.
     captured.onInbox?.({
@@ -470,7 +477,7 @@ describe("ChatListPane", () => {
     );
     accountsStore.getState().addAccount(account);
     primaryViewStore.getState().setView("archive");
-    render(<ChatListPane />);
+    render(<ShellChatList />);
 
     captured.onArchive?.({ ops: [{ op: "reset", rooms: [] }], total: 0 });
 
@@ -496,7 +503,7 @@ describe("ChatListPane", () => {
     );
     accountsStore.getState().addAccount(account);
     primaryViewStore.getState().setView("archive");
-    render(<ChatListPane />);
+    render(<ShellChatList />);
 
     // Only the inbox window has delivered; the archive channel has not emitted
     // yet. The archive view must still show its loading skeleton, never the
@@ -533,7 +540,7 @@ describe("ChatListPane", () => {
       },
     );
     accountsStore.getState().addAccount(account);
-    render(<ChatListPane />);
+    render(<ShellChatList />);
 
     // No pins yet → the strip is hidden entirely.
     expect(screen.queryByLabelText("Pinned conversations")).not.toBeInTheDocument();
@@ -577,7 +584,7 @@ describe("ChatListPane", () => {
       },
     );
     accountsStore.getState().addAccount(account);
-    render(<ChatListPane />);
+    render(<ShellChatList />);
 
     captured.onPins?.({
       ops: [
@@ -619,7 +626,7 @@ describe("ChatListPane", () => {
       },
     );
     accountsStore.getState().addAccount(account);
-    render(<ChatListPane />);
+    render(<ShellChatList />);
 
     // No favourites yet → the section is hidden entirely.
     expect(screen.queryByRole("region", { name: "Favorites" })).not.toBeInTheDocument();
@@ -664,7 +671,7 @@ describe("ChatListPane", () => {
       },
     );
     accountsStore.getState().addAccount(account);
-    render(<ChatListPane />);
+    render(<ShellChatList />);
 
     captured.onFavourites?.({
       ops: [
@@ -696,7 +703,7 @@ describe("ChatListPane", () => {
     getFavoritesCollapsed.mockResolvedValue(true);
     subscribeInbox.mockResolvedValue(1);
     accountsStore.getState().addAccount(account);
-    render(<ChatListPane />);
+    render(<ShellChatList />);
 
     await waitFor(() => {
       expect(getFavoritesCollapsed).toHaveBeenCalled();
@@ -721,7 +728,7 @@ describe("ChatListPane", () => {
       },
     );
     accountsStore.getState().addAccount(account);
-    render(<ChatListPane />);
+    render(<ShellChatList />);
 
     captured.onSpaces?.({
       spaces: [
@@ -760,7 +767,7 @@ describe("ChatListPane", () => {
     spacesStore
       .getState()
       .setActiveSpace({ accountId: "gone-account", spaceId: "!gone:example.org" });
-    render(<ChatListPane />);
+    render(<ShellChatList />);
     await waitFor(() => {
       expect(captured.onSpaces).not.toBeNull();
     });
@@ -803,7 +810,7 @@ describe("ChatListPane", () => {
     spacesStore
       .getState()
       .setActiveSpace({ accountId: account.accountId, spaceId: "!s:example.org" });
-    render(<ChatListPane />);
+    render(<ShellChatList />);
     await waitFor(() => {
       expect(captured.onSpaces).not.toBeNull();
     });
@@ -848,7 +855,7 @@ describe("ChatListPane", () => {
     spacesStore
       .getState()
       .setActiveSpace({ accountId: account.accountId, spaceId: "!s:example.org" });
-    render(<ChatListPane />);
+    render(<ShellChatList />);
     await waitFor(() => {
       expect(captured.onSpaces).not.toBeNull();
     });
@@ -894,7 +901,7 @@ describe("ChatListPane", () => {
     spacesStore
       .getState()
       .setActiveSpace({ accountId: account.accountId, spaceId: "!s:example.org" });
-    render(<ChatListPane />);
+    render(<ShellChatList />);
     await waitFor(() => {
       expect(captured.onSpaces).not.toBeNull();
     });
@@ -928,7 +935,7 @@ describe("ChatListPane", () => {
     spacesStore
       .getState()
       .setActiveSpace({ accountId: account.accountId, spaceId: "!s:example.org" });
-    render(<ChatListPane />);
+    render(<ShellChatList />);
 
     await waitFor(() => {
       expect(subscribeInbox).toHaveBeenCalledTimes(1);
@@ -967,7 +974,7 @@ describe("ChatListPane — Network filter (Story 4.6)", () => {
       },
     );
     accountsStore.getState().addAccount(account);
-    render(<ChatListPane />);
+    render(<ShellChatList />);
     await waitFor(() => {
       expect(captured.onNetworks).not.toBeNull();
     });
@@ -979,7 +986,7 @@ describe("ChatListPane — Network filter (Story 4.6)", () => {
     subscribeInbox.mockResolvedValue(1);
     accountsStore.getState().addAccount(account);
     networksStore.getState().setActiveNetwork("Telegram");
-    render(<ChatListPane />);
+    render(<ShellChatList />);
 
     const clearBtn = await screen.findByRole("button", { name: "Clear Telegram filter" });
     expect(clearBtn).toBeInTheDocument();
@@ -1010,7 +1017,7 @@ describe("ChatListPane — Network filter (Story 4.6)", () => {
       .getState()
       .setActiveSpace({ accountId: account.accountId, spaceId: "!s:example.org" });
     networksStore.getState().setActiveNetwork("Telegram");
-    render(<ChatListPane />);
+    render(<ShellChatList />);
     await waitFor(() => {
       expect(captured.onSpaces).not.toBeNull();
     });
@@ -1049,7 +1056,7 @@ describe("ChatListPane — Network filter (Story 4.6)", () => {
       .getState()
       .setActiveSpace({ accountId: account.accountId, spaceId: "!s:example.org" });
     networksStore.getState().setActiveNetwork("Telegram");
-    render(<ChatListPane />);
+    render(<ShellChatList />);
     await waitFor(() => {
       expect(captured.onSpaces).not.toBeNull();
     });
@@ -1096,7 +1103,7 @@ describe("ChatListPane — Network filter (Story 4.6)", () => {
       .getState()
       .setActiveSpace({ accountId: account.accountId, spaceId: "!s:example.org" });
     networksStore.getState().setActiveNetwork("Telegram");
-    render(<ChatListPane />);
+    render(<ShellChatList />);
     await waitFor(() => {
       expect(captured.onSpaces).not.toBeNull();
     });
@@ -1131,7 +1138,7 @@ describe("ChatListPane — Network filter (Story 4.6)", () => {
       .getState()
       .setActiveSpace({ accountId: account.accountId, spaceId: "!s:example.org" });
     networksStore.getState().setActiveNetwork("Telegram");
-    render(<ChatListPane />);
+    render(<ShellChatList />);
 
     const chip = await screen.findByRole("button", { name: "Clear Telegram filter" });
     fireEvent.keyDown(chip, { key: "Escape" });
@@ -1166,7 +1173,7 @@ describe("ChatListPane — Network filter (Story 4.6)", () => {
       .getState()
       .setActiveSpace({ accountId: account.accountId, spaceId: "!s:example.org" });
     networksStore.getState().setActiveNetwork("Telegram");
-    render(<ChatListPane />);
+    render(<ShellChatList />);
     await waitFor(() => {
       expect(captured.onSpaces).not.toBeNull();
     });
@@ -1194,7 +1201,7 @@ describe("ChatListPane — Network filter (Story 4.6)", () => {
     subscribeInbox.mockResolvedValue(1);
     accountsStore.getState().addAccount(account);
     networksStore.getState().setActiveNetwork("Telegram");
-    render(<ChatListPane />);
+    render(<ShellChatList />);
 
     await waitFor(() => {
       expect(setNetworkFilter).toHaveBeenCalledWith("Telegram");
@@ -1227,7 +1234,7 @@ describe("ChatListPane — Network filter (Story 4.6)", () => {
     );
     accountsStore.getState().addAccount(account);
     networksStore.getState().setActiveNetwork("Telegram");
-    render(<ChatListPane />);
+    render(<ShellChatList />);
     await waitFor(() => {
       expect(captured.onNetworks).not.toBeNull();
     });
@@ -1249,7 +1256,7 @@ describe("ChatListPane draft-mirror subscription (Story 7.2)", () => {
       return Promise.resolve(9);
     });
     accountsStore.getState().addAccount(account);
-    render(<ChatListPane />);
+    render(<ShellChatList />);
 
     await waitFor(() => {
       expect(captured.onBatch).not.toBeNull();
@@ -1283,7 +1290,7 @@ describe("ChatListPane draft-mirror subscription (Story 7.2)", () => {
     subscribeInbox.mockResolvedValue(1);
     subscribeDraftMirror.mockResolvedValue(11);
     accountsStore.getState().addAccount(account);
-    const { unmount } = render(<ChatListPane />);
+    const { unmount } = render(<ShellChatList />);
 
     await waitFor(() => {
       expect(subscribeDraftMirror).toHaveBeenCalled();
@@ -1307,7 +1314,7 @@ describe("ChatListPane keyboard navigation (Story 9.2)", () => {
       return Promise.resolve(1);
     });
     accountsStore.getState().addAccount(account);
-    render(<ChatListPane />);
+    render(<ShellChatList />);
     captured.onInbox?.({
       ops: [
         {
@@ -1561,7 +1568,7 @@ describe("ChatListPane keyboard navigation (Story 9.2)", () => {
       return Promise.resolve(1);
     });
     accountsStore.getState().addAccount(account);
-    render(<ChatListPane />);
+    render(<ShellChatList />);
     captured.onInbox?.({ ops: [{ op: "reset", rooms: [] }], total: 0 });
     await waitFor(() => {
       expect(screen.getByText("No conversations yet.")).toBeInTheDocument();
@@ -1586,7 +1593,7 @@ describe("ChatListPane keyboard navigation (Story 9.2)", () => {
       return Promise.resolve(1);
     });
     accountsStore.getState().addAccount(account);
-    render(<ChatListPane />);
+    render(<ShellChatList />);
     captured.onInbox?.({ ops: [{ op: "reset", rooms: [] }], total: 0 });
     await waitFor(() => {
       expect(screen.getByText("No conversations yet.")).toBeInTheDocument();
@@ -1632,7 +1639,7 @@ describe("ChatListPane — the inbox is a column", () => {
   it("folds to a strip that still holds the way back", () => {
     subscribeInbox.mockResolvedValue(1);
     accountsStore.getState().addAccount(account);
-    render(<ChatListPane />);
+    render(<ShellChatList />);
 
     fireEvent.click(screen.getByRole("button", { name: `${COLUMN_COLLAPSE_PREFIX} ${label}` }));
 
@@ -1655,7 +1662,7 @@ describe("ChatListPane — the inbox is a column", () => {
       return Promise.resolve(1);
     });
     accountsStore.getState().addAccount(account);
-    render(<ChatListPane />);
+    render(<ShellChatList />);
     captured.onInbox?.({
       ops: [
         {
@@ -1694,7 +1701,7 @@ describe("ChatListPane — the inbox is a column", () => {
     spacesStore
       .getState()
       .setActiveSpace({ accountId: account.accountId, spaceId: "!s:example.org" });
-    render(<ChatListPane />);
+    render(<ShellChatList />);
 
     fireEvent.click(screen.getByRole("button", { name: `${COLUMN_COLLAPSE_PREFIX} ${label}` }));
 
@@ -1710,7 +1717,7 @@ describe("ChatListPane — the inbox is a column", () => {
   it("resizes and remembers it across a remount", () => {
     subscribeInbox.mockResolvedValue(1);
     accountsStore.getState().addAccount(account);
-    const first = render(<ChatListPane />);
+    const first = render(<ShellChatList />);
 
     fireEvent.keyDown(screen.getByRole("separator", { name: `${COLUMN_RESIZER_LABEL} ${label}` }), {
       key: "ArrowRight",
@@ -1719,7 +1726,7 @@ describe("ChatListPane — the inbox is a column", () => {
     expect(readColumnWidths(document.cookie)["chat-list"]).toBe(wider);
 
     first.unmount();
-    render(<ChatListPane />);
+    render(<ShellChatList />);
     expect(
       screen.getByLabelText("Loading conversations").closest("[id='column-chat-list']"),
     ).toHaveStyle({ flexBasis: `${wider}px` });
@@ -1734,7 +1741,7 @@ describe("ChatListPane — the inbox is a column", () => {
     subscribeInbox.mockResolvedValue(1);
     accountsStore.getState().addAccount(account);
 
-    render(<ChatListPane />);
+    render(<ShellChatList />);
 
     expect(screen.getByLabelText("Loading conversations")).toBeInTheDocument();
     expect(

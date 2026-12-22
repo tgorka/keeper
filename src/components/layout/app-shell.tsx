@@ -25,6 +25,7 @@ import { useCheatSheetShortcut } from "@/hooks/use-cheat-sheet-shortcut";
 import { useCommandPaletteShortcut } from "@/hooks/use-command-palette-shortcut";
 import { useEncryptionStatuses } from "@/hooks/use-encryption-statuses";
 import { useGlobalHotkey } from "@/hooks/use-global-hotkey";
+import { useInboxSubscription } from "@/hooks/use-inbox-subscription";
 import { useKeyBackupStatuses } from "@/hooks/use-key-backup-statuses";
 import { useMenuActions } from "@/hooks/use-menu-actions";
 import { useNewChatShortcut } from "@/hooks/use-new-chat-shortcut";
@@ -73,6 +74,9 @@ export function AppShell() {
   // store: the card dot + state word, the sidebar roll-up, the affected chat-row dot,
   // and the in-conversation re-link banner are pure projections of that map (Story 6.5).
   useBridgeHealthSubscription();
+  // Stream the merged inbox for as long as there is an account, whatever view is on screen:
+  // the chat list and the river map's Messages flag read the stores it fills (JP/AD-8).
+  useInboxSubscription();
   // Wire the search entry points (⌘⇧F global, ⌘F in-chat) to the search surface.
   useSearchShortcuts();
   // Wire ⌘N to the new-chat dialog (Story 6.6).

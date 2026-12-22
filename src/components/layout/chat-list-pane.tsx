@@ -1,17 +1,11 @@
 /**
  * Chat-list pane: the merged unified inbox (FR-18, AD-8/9/20).
  *
- * Subscribes to the Rust-computed merged inbox channel on mount, mirrors the
- * streamed ops into the recency-ordered {@link roomsStore} (never sorting), and
- * renders 64 px rows inside a `ScrollArea`. Each row carries its owning account
- * and hue, so selecting one records `{ accountId, roomId }`. On effect cleanup —
- * including React 19 StrictMode's double-mount — it unsubscribes the backend
- * task and clears the store, so streams never leak or duplicate. A stream-start
+ * Reads the recency-ordered {@link roomsStore} (never sorting), which the shell's
+ * one subscription to the Rust-computed merged inbox fills (`use-inbox-subscription.ts`,
+ * JP/AD-8), and renders 64 px rows inside a `ScrollArea`. Each row carries its owning
+ * account and hue, so selecting one records `{ accountId, roomId }`. A stream-start
  * failure surfaces an honest inline error rather than a silent spinner (AD-21).
- *
- * The inbox re-subscribes whenever the set of signed-in accounts changes (an
- * account added or signed out): the effect keys on the account-id set so the
- * merged window always covers exactly the live accounts.
  */
 import { FilterX, MessagesSquare, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -24,9 +18,10 @@ import { Kbd } from "@/components/ui/kbd";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton } from "@/components/ui/skeleton";
 import { IconHint } from "@/components/ui/tooltip";
+import { askInboxAgain, useInboxStream } from "@/hooks/use-inbox-subscription";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { logFailure, sayFailure } from "@/lib/failure";
-import type { InboxBatch, InboxRoomVm, NetworksSnapshot, SpacesSnapshot } from "@/lib/ipc/client";
+import type { InboxRoomVm } from "@/lib/ipc/client";
 import {
   archiveRoom,
   chatNotifyModeSet,
@@ -39,22 +34,20 @@ import {
   setNetworkFilter,
   setSpaceFilter,
   subscribeDraftMirror,
-  subscribeInbox,
   unarchiveRoom,
   unfavoriteRoom,
   unpinRoom,
   unsubscribeDraftMirror,
-  unsubscribeInbox,
 } from "@/lib/ipc/client";
 import { useAccountsStore } from "@/lib/stores/accounts";
-import { archiveRoomsStore, useArchiveRoomsStore } from "@/lib/stores/archive-rooms";
+import { useArchiveRoomsStore } from "@/lib/stores/archive-rooms";
 import { chatListFocusStore, useChatListFocusNonce } from "@/lib/stores/chat-list-focus";
 import { columnFoldStore } from "@/lib/stores/column-fold";
 import { composerStore } from "@/lib/stores/composer";
 import { draftsStore } from "@/lib/stores/drafts";
-import { favoritesRoomsStore, useFavoritesRoomsStore } from "@/lib/stores/favorites-rooms";
+import { useFavoritesRoomsStore } from "@/lib/stores/favorites-rooms";
 import { networksStore, useNetworksStore } from "@/lib/stores/networks";
-import { pinsRoomsStore, usePinsRoomsStore } from "@/lib/stores/pins-rooms";
+import { usePinsRoomsStore } from "@/lib/stores/pins-rooms";
 import { usePrimaryView } from "@/lib/stores/primary-view";
 import { effectiveIsUnread, roomsStore, useRoomsStore } from "@/lib/stores/rooms";
 import { spacesStore, useSpacesStore } from "@/lib/stores/spaces";
@@ -83,8 +76,7 @@ export function ChatListPane() {
 }
 
 function MatrixChatListPane() {
-  // Key the subscription on the set of account ids: an add/sign-out re-subscribes
-  // the merged inbox so it covers exactly the live accounts.
+  // The set of account ids: an add/sign-out re-seeds the draft markers below.
   const accountKey = useAccountsStore((s) =>
     s.accounts
       .map((a) => a.accountId)
@@ -129,14 +121,12 @@ function MatrixChatListPane() {
   // only to render the dismissible chip + empty state and to re-apply the filter
   // after an account-set re-subscribe. `null` means unfiltered.
   const activeNetwork = useNetworksStore((s) => s.activeNetwork);
-  const [errored, setErrored] = useState(false);
-  // Track skeleton-dismissal per window: the Inbox and Archive stream on
-  // independent channels, so gating one view's skeleton on the *other* view's
-  // arrival would flash a premature empty-state (e.g. "Nothing archived." before
-  // the archive window has actually loaded). Each flag flips only when its own
-  // window delivers a batch.
-  const [loadedInbox, setLoadedInbox] = useState(false);
-  const [loadedArchive, setLoadedArchive] = useState(false);
+  // How the shell's one inbox stream stands. Skeleton-dismissal is per window: each flag
+  // flips only when its own window delivers a batch, so "Nothing archived." is never said
+  // before the archive window has loaded.
+  const errored = useInboxStream((s) => s.errored);
+  const loadedInbox = useInboxStream((s) => s.loadedInbox);
+  const loadedArchive = useInboxStream((s) => s.loadedArchive);
   // Roving keyboard focus over the main list (Story 9.2): the stable
   // `${accountId}:${roomId}` key of the row that carries the visible focus ring +
   // `tabIndex={0}`, or `null` when no row is keyboard-focused (the ring is cleared,
@@ -164,139 +154,9 @@ function MatrixChatListPane() {
   // empty), reusing the Story 9.2 roving-focus state without lifting it out.
   const focusNonce = useChatListFocusNonce();
 
-  useEffect(() => {
-    if (accountKey.length === 0) {
-      // No signed-in accounts: clear the Space and Network lists *and* their
-      // selections (a full sign-out has nothing to filter to).
-      spacesStore.getState().clear();
-      networksStore.getState().clear();
-      return;
-    }
-
-    setErrored(false);
-    setLoadedInbox(false);
-    setLoadedArchive(false);
-    // Establish clean state at mount so the newest mount always wins; clearing
-    // in cleanup instead would race the next mount.
-    roomsStore.getState().clear();
-    archiveRoomsStore.getState().clear();
-    pinsRoomsStore.getState().clear();
-    favoritesRoomsStore.getState().clear();
-    // The Space list is replaced wholesale by each snapshot, so reset only the
-    // list here; the active Space *selection* is preserved across an account-set
-    // re-subscribe so the Rust filter can be re-applied below (survive resubscribe).
-    spacesStore.getState().applySnapshot({ spaces: [] });
-    // Same for the Network list (Story 4.6): reset only the list; the active Network
-    // *selection* is preserved across an account-set re-subscribe so the Rust filter
-    // can be re-applied below.
-    networksStore.getState().applySnapshot({ networks: [] });
-    // Capture the carried-over selections (from before this run) so we can re-apply
-    // the Rust-side filters once the new subscription is live.
-    const carriedSpace = spacesStore.getState().activeSpace;
-    const carriedNetwork = networksStore.getState().activeNetwork;
-    let subscriptionId: number | null = null;
-    let cancelled = false;
-
-    // Gate all sinks so they no-op after cleanup (post-unmount / StrictMode late
-    // batches never mutate the stores). Each window marks itself loaded when its
-    // own channel first delivers.
-    const onInbox = (b: InboxBatch) => {
-      if (!cancelled) {
-        roomsStore.getState().applyBatch(b);
-        setLoadedInbox(true);
-      }
-    };
-    const onArchive = (b: InboxBatch) => {
-      if (!cancelled) {
-        archiveRoomsStore.getState().applyBatch(b);
-        setLoadedArchive(true);
-      }
-    };
-    const onPins = (b: InboxBatch) => {
-      if (!cancelled) {
-        pinsRoomsStore.getState().applyBatch(b);
-      }
-    };
-    const onFavourites = (b: InboxBatch) => {
-      if (!cancelled) {
-        favoritesRoomsStore.getState().applyBatch(b);
-      }
-    };
-    const onSpaces = (snapshot: SpacesSnapshot) => {
-      if (!cancelled) {
-        spacesStore.getState().applySnapshot(snapshot);
-        // Reconcile a stale selection: if the active Space is no longer in the
-        // streamed list (its owner account signed out, or the user left the
-        // Space), clear the selection and the Rust filter — otherwise the merger
-        // stays filtered on a `(account, space)` with no members and empties every
-        // window indefinitely while the chip shows a now-nameless Space.
-        const sel = spacesStore.getState().activeSpace;
-        if (
-          sel !== null &&
-          !snapshot.spaces.some((s) => s.accountId === sel.accountId && s.spaceId === sel.spaceId)
-        ) {
-          spacesStore.getState().setActiveSpace(null);
-          void setSpaceFilter(null, null).catch(logFailure("inbox.clearSpaceFilter"));
-        }
-      }
-    };
-    const onNetworks = (snapshot: NetworksSnapshot) => {
-      if (!cancelled) {
-        networksStore.getState().applySnapshot(snapshot);
-        // Reconcile a stale selection (Story 4.6): if the active Network is no longer
-        // in the streamed list (its last bridged room left, or an owner account
-        // signed out), clear the selection and the Rust filter — otherwise the merger
-        // stays filtered on a Network with no rooms and empties every window
-        // indefinitely while the chip shows a now-absent Network.
-        const sel = networksStore.getState().activeNetwork;
-        if (sel !== null && !snapshot.networks.some((n) => n.name === sel)) {
-          networksStore.getState().setActiveNetwork(null);
-          void setNetworkFilter(null).catch(logFailure("inbox.clearNetworkFilter"));
-        }
-      }
-    };
-    subscribeInbox(onInbox, onArchive, onPins, onFavourites, onSpaces, onNetworks)
-      .then((id) => {
-        if (cancelled) {
-          // Unmounted before the id resolved — tear down immediately.
-          void unsubscribeInbox(id);
-          return;
-        }
-        subscriptionId = id;
-        // Re-apply the ephemeral Space filter after a (re)subscribe so it survives
-        // an account-set re-subscribe (Story 4.5). The Rust merger starts each new
-        // subscription unfiltered, so a carried-over selection must be re-poked.
-        if (carriedSpace !== null) {
-          void setSpaceFilter(carriedSpace.accountId, carriedSpace.spaceId).catch(
-            logFailure("inbox.reapplySpaceFilter"),
-          );
-        }
-        // Re-apply the ephemeral Network filter too (Story 4.6): the Rust merger
-        // starts each new subscription unfiltered, so a carried-over selection must
-        // be re-poked (survive resubscribe, compose AND with the Space filter).
-        if (carriedNetwork !== null) {
-          void setNetworkFilter(carriedNetwork).catch(logFailure("inbox.reapplyNetworkFilter"));
-        }
-      })
-      .catch((raw: unknown) => {
-        logFailure("inbox.subscribe")(raw);
-        if (!cancelled) {
-          setErrored(true);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-      // Clear the mirrored Space + Network lists on unsubscribe; the selections are
-      // kept so a re-subscribe can re-apply the filters (cleared fully only on full
-      // sign-out via the stores' own `clear`, when there are no accounts).
-      spacesStore.getState().applySnapshot({ spaces: [] });
-      networksStore.getState().applySnapshot({ networks: [] });
-      if (subscriptionId !== null) {
-        void unsubscribeInbox(subscriptionId);
-      }
-    };
-  }, [accountKey]);
+  // Opening the list asks for the inbox again where the last start failed or left an
+  // account out: coming back here is how a person tries again.
+  useEffect(askInboxAgain, []);
 
   // Hydrate the Favorites section's collapse chrome from the persisted registry
   // setting once on mount (Story 4.4). Idempotent; a read failure keeps the
