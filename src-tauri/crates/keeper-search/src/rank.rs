@@ -101,6 +101,11 @@ pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, T
     }
     let mut late = false;
     let since = Instant::now();
+    let in_time = || match question.until {
+        Some(until) if Instant::now() >= until => Err(Trouble::TimeUp),
+        _ => Ok(()),
+    };
+    in_time()?;
     let encoder = drive
         .encoder
         .as_ref()
@@ -116,6 +121,7 @@ pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, T
         let wanted = Wanted {
             shut: &shut,
             nodes: question.nodes,
+            in_time: &in_time,
         };
         // The words are looked for while the encoder works.
         let mut worded = match question.mode {
@@ -124,7 +130,7 @@ pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, T
         };
         let near = match encoder {
             None => Near::new(),
-            Some(encoder) => match encoder.answer(&asked.meant, since) {
+            Some(encoder) => match encoder.answer(&asked.meant, since, question.until) {
                 Some(vector) => near(drive, band(encoder.profile()), &vector, &wanted),
                 None => {
                     // The vector is kept when it comes, so asking again finds
@@ -141,7 +147,7 @@ pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, T
         let bounds = Bounds::new(&asked, question.mode);
         let candidates = candidates(drive, &bounds, worded.as_ref(), &near);
         let mut judge = Judge::new(db, &asked, question.mode)?;
-        let best = judge.best(candidates, question.most)?;
+        let best = judge.best(candidates, question.most, &in_time)?;
         let mut ranked = Vec::with_capacity(best.len());
         for candidate in best {
             ranked.extend(judge.shown(candidate)?);
@@ -155,10 +161,17 @@ pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, T
     })
 }
 
-/// Which things are ranked at all.
+/// Whether anybody still waits for the answer.
+type InTime<'a> = &'a dyn Fn() -> Result<(), Trouble>;
+
+/// How many rows of the lists are walked between two looks at the time.
+const WALKED: usize = 8_192;
+
+/// Which things are ranked at all, and until when they are looked for.
 struct Wanted<'a> {
     shut: &'a HashSet<i64>,
     nodes: bool,
+    in_time: InTime<'a>,
 }
 
 impl Wanted<'_> {
@@ -287,6 +300,7 @@ impl Worded {
     ) -> Result<Self, Trouble> {
         let mut found = Vec::with_capacity(asked.units.len());
         for unit in &asked.units {
+            (wanted.in_time)()?;
             found.push((lists.list(db, unit)?, 0));
         }
         let folders = folders(db, &asked.units)?;
@@ -294,6 +308,7 @@ impl Worded {
         // Where each thing's side is, by its number.
         let mut at = vec![0_u32; memory.things()];
         let mut sides: Vec<Side> = Vec::new();
+        let mut walked = 0;
         // Every word's rows are in order: one walk along them all meets each
         // row once, with the words it has.
         while let Some(row) = found
@@ -301,6 +316,10 @@ impl Worded {
             .filter_map(|(list, next)| list.get(*next).map(|found| found.row))
             .min()
         {
+            walked += 1;
+            if walked % WALKED == 0 {
+                (wanted.in_time)()?;
+            }
             let (mut has, mut headings, mut order) = (Has::default(), 0_u32, 0.0_f32);
             for (unit, (list, next)) in found.iter_mut().enumerate() {
                 if let Some(found) = list.get(*next).filter(|found| found.row == row) {
@@ -759,10 +778,12 @@ impl<'a> Judge<'a> {
         &mut self,
         mut left: BinaryHeap<Candidate<'a>>,
         most: usize,
+        in_time: InTime<'_>,
     ) -> Result<Vec<Candidate<'a>>, Trouble> {
         let mut best: Vec<Candidate<'a>> = Vec::new();
         let mut many = most.max(AT_ONCE);
         loop {
+            in_time()?;
             let enough = best.len() >= most && {
                 let (_, last, _) = best.select_nth_unstable_by(most - 1, |a, b| b.cmp(a));
                 // None of the others can stand before the last of them.

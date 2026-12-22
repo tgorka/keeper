@@ -438,6 +438,7 @@ impl Drive {
         }
         match rank::rank(self, question) {
             Ok(ranking) => Some(ranking),
+            Err(Trouble::TimeUp) => None,
             Err(error) => {
                 // The words asked for are the person's: never in a log.
                 tracing::warn!(

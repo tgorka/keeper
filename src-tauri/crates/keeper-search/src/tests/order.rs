@@ -59,6 +59,7 @@ fn rank(
         mode,
         nodes,
         most,
+        until: None,
     };
     asked.0.rank(SERVER, DB, &question).expect("an index")
 }

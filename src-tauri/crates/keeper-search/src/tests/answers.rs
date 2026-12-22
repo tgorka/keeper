@@ -411,6 +411,7 @@ fn only_so_many_are_ranked_and_they_are_the_best() {
         mode: GraphSearchMode::Words,
         nodes: false,
         most,
+        until: None,
     };
     let rank = |most| asked.0.rank(SERVER, DB, &question(most)).expect("an index");
     assert_eq!(rank(100).ranked.len(), 51);
@@ -435,6 +436,7 @@ fn only_so_many_are_ranked_and_they_are_the_best() {
             mode: GraphSearchMode::Words,
             nodes: false,
             most: 1,
+            until: None,
         };
         titles(
             &asked
@@ -491,6 +493,7 @@ fn a_process_beside_only_asks() {
         mode: GraphSearchMode::Words,
         nodes: false,
         most: 10,
+        until: None,
     };
     assert!(beside().0.rank(SERVER, DB, &question).is_none());
     assert!(!world.index_file().exists(), "asking makes nothing");

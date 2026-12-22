@@ -12,7 +12,7 @@ use crate::eval::Run;
 use crate::functions::Agg;
 use crate::plan::{Branch, Ex, Op, Plan, Slot, Sum};
 use crate::problem::{Fallible, Problem, Span};
-use crate::procedures::database;
+use crate::procedures::{database, Room, Unanswered};
 use crate::value::{order, Key, Value, VALUE};
 
 /// Where a finished row goes; `false` when no more are wanted.
@@ -267,14 +267,24 @@ impl Run<'_> {
                         (rows, true)
                     }
                     None => {
-                        let rows = (self.procedures.call(name, &given, self.graph))
-                            .map_err(|refusal| refusal.placed(*named, values))?;
+                        let room = Room::of(&self.meter);
+                        let rows = self.procedures.call(name, &given, self.graph, &room);
+                        // Out of time, whatever it answers.
                         self.meter.look(*span)?;
+                        let rows = rows.map_err(|why| match why {
+                            Unanswered::Refused(refusal) => refusal.placed(*named, values),
+                            Unanswered::NoRoom => self.meter.too_much(*span),
+                        })?;
                         (rows, false)
                     }
                 };
                 let size = ROW + yields.len() * VALUE;
-                let _weight = self.meter.take(rows.len().saturating_mul(size), *span)?;
+                let texts: usize = match ours {
+                    true => 0,
+                    false => rows.iter().flatten().map(Value::weight).sum(),
+                };
+                let held = rows.len().saturating_mul(size).saturating_add(texts);
+                let _weight = self.meter.take(held, *span)?;
                 for found in rows {
                     self.meter.step(1, *span)?;
                     for (column, slot) in yields {
