@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::home;
 use crate::refusal::Refusal;
 use crate::write::DomainKind;
 use crate::Limits;
@@ -34,6 +35,13 @@ pub enum ConfigWriter {
         /// Domain role, if any.
         #[serde(default)]
         role: Option<Role>,
+        /// Whether they are a current member of the domain, with a role or
+        /// without one.
+        #[serde(default)]
+        member: bool,
+        /// The home documents the operator delegated to them in the domain.
+        #[serde(default)]
+        delegated: Vec<String>,
     },
     /// An agent instance.
     Agent,
@@ -83,7 +91,41 @@ pub fn names_domain(text: &str, domains: &[&str]) -> bool {
         })
 }
 
-/// Validate a `config_values` write in strict check order.
+/// Whether `writer` may write or remove `key` in a domain of this kind.
+///
+/// The operator's admin path may everywhere, and alone does in the general
+/// domain. Elsewhere a home document ([`home::KEYS`]) takes a current member
+/// it is delegated to, whatever their role, and any other key takes an owner.
+fn check_writer(writer: &ConfigWriter, domain: DomainKind, key: &str) -> Result<(), Refusal> {
+    match (writer, domain) {
+        (ConfigWriter::Admin, _) => Ok(()),
+        (
+            ConfigWriter::Person {
+                member, delegated, ..
+            },
+            DomainKind::Personal | DomainKind::Group,
+        ) if home::KEYS.contains(&key) => {
+            if !member {
+                Err(Refusal::ConfigWriterRefused)
+            } else if delegated.iter().any(|named| named == key) {
+                Ok(())
+            } else {
+                Err(Refusal::ConfigNotDelegated)
+            }
+        }
+        (
+            ConfigWriter::Person {
+                role: Some(Role::Owner),
+                ..
+            },
+            DomainKind::Personal | DomainKind::Group,
+        ) => Ok(()),
+        _ => Err(Refusal::ConfigWriterRefused),
+    }
+}
+
+/// Validate a `config_values` write in strict check order. A removal is judged
+/// as a write of an empty value.
 pub fn check_config_write(
     writer: &ConfigWriter,
     domain: DomainKind,
@@ -92,20 +134,7 @@ pub fn check_config_write(
     domains: &[&str],
     limits: &Limits,
 ) -> Result<(), Refusal> {
-    let allowed = match domain {
-        DomainKind::General => matches!(writer, ConfigWriter::Admin),
-        DomainKind::Personal | DomainKind::Group => matches!(
-            writer,
-            ConfigWriter::Admin
-                | ConfigWriter::Person {
-                    role: Some(Role::Owner),
-                }
-        ),
-    };
-    if !allowed {
-        return Err(Refusal::ConfigWriterRefused);
-    }
-
+    check_writer(writer, domain, key)?;
     check_key(key)?;
     // The model namespace has its own grammar, sealing and completeness
     // rules; a generic write may not reach it (`models::check_model_write`).
@@ -205,11 +234,17 @@ mod tests {
             serde_json::from_str::<ConfigWriter>(r#"{"kind":"person","role":"owner"}"#).ok(),
             Some(ConfigWriter::Person {
                 role: Some(Role::Owner),
+                member: false,
+                delegated: Vec::new(),
             })
         );
         assert_eq!(
             serde_json::from_str::<ConfigWriter>(r#"{"kind":"person"}"#).ok(),
-            Some(ConfigWriter::Person { role: None })
+            Some(ConfigWriter::Person {
+                role: None,
+                member: false,
+                delegated: Vec::new(),
+            })
         );
     }
 }

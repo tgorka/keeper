@@ -15,12 +15,14 @@
     "settings.scope_refused",
     "settings.adoption_refused",
     "config.writer_refused",
+    "config.not_delegated",
     "config.names_domain",
     "config.malformed",
     "config.model_sealed",
     "config.model_incomplete",
     "config.model_too_large"
   ],
+  "homeKeys": ["keeper/channels.toml", "keeper/features.toml", "drive/card.toml"],
   "credentialPatterns": [
     {
       "name": "private_key",
@@ -2214,6 +2216,353 @@
       "value": "{}",
       "domains": ["anadrive", "makidrive", "teamdrive"],
       "refusal": "config.malformed"
+    },
+    {
+      "name": "group owner without a delegation refused keeper/channels.toml",
+      "writer": {
+        "kind": "person",
+        "role": "owner",
+        "member": true,
+        "delegated": []
+      },
+      "domain_kind": "group",
+      "key": "keeper/channels.toml",
+      "value": "version = 1\nuse = \"latest\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.not_delegated"
+    },
+    {
+      "name": "group owner without a delegation refused the removal of keeper/channels.toml",
+      "writer": {
+        "kind": "person",
+        "role": "owner",
+        "member": true,
+        "delegated": []
+      },
+      "domain_kind": "group",
+      "key": "keeper/channels.toml",
+      "value": "",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.not_delegated"
+    },
+    {
+      "name": "group owner without a delegation refused keeper/features.toml",
+      "writer": {
+        "kind": "person",
+        "role": "owner",
+        "member": true,
+        "delegated": []
+      },
+      "domain_kind": "group",
+      "key": "keeper/features.toml",
+      "value": "version = 1\n\n[features]\nnotes = \"nightly\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.not_delegated"
+    },
+    {
+      "name": "group owner without a delegation refused the removal of keeper/features.toml",
+      "writer": {
+        "kind": "person",
+        "role": "owner",
+        "member": true,
+        "delegated": []
+      },
+      "domain_kind": "group",
+      "key": "keeper/features.toml",
+      "value": "",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.not_delegated"
+    },
+    {
+      "name": "group owner without a delegation refused drive/card.toml",
+      "writer": {
+        "kind": "person",
+        "role": "owner",
+        "member": true,
+        "delegated": []
+      },
+      "domain_kind": "group",
+      "key": "drive/card.toml",
+      "value": "version = 1\npurpose = \"Where the work starts.\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.not_delegated"
+    },
+    {
+      "name": "group owner without a delegation refused the removal of drive/card.toml",
+      "writer": {
+        "kind": "person",
+        "role": "owner",
+        "member": true,
+        "delegated": []
+      },
+      "domain_kind": "group",
+      "key": "drive/card.toml",
+      "value": "",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.not_delegated"
+    },
+    {
+      "name": "personal domain's owner without a delegation refused",
+      "writer": {
+        "kind": "person",
+        "role": "owner",
+        "member": true,
+        "delegated": []
+      },
+      "domain_kind": "personal",
+      "key": "drive/card.toml",
+      "value": "version = 1\npurpose = \"Where the work starts.\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.not_delegated"
+    },
+    {
+      "name": "personal domain's owner with a delegation writes it",
+      "writer": {
+        "kind": "person",
+        "role": "owner",
+        "member": true,
+        "delegated": ["drive/card.toml"]
+      },
+      "domain_kind": "personal",
+      "key": "drive/card.toml",
+      "value": "version = 1\npurpose = \"Where the work starts.\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": null
+    },
+    {
+      "name": "group owner with a delegation writes it",
+      "writer": {
+        "kind": "person",
+        "role": "owner",
+        "member": true,
+        "delegated": ["keeper/channels.toml", "keeper/features.toml", "drive/card.toml"]
+      },
+      "domain_kind": "group",
+      "key": "keeper/channels.toml",
+      "value": "version = 1\nuse = \"latest\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": null
+    },
+    {
+      "name": "reader with a delegation writes it",
+      "writer": {
+        "kind": "person",
+        "role": "reader",
+        "member": true,
+        "delegated": ["drive/card.toml"]
+      },
+      "domain_kind": "group",
+      "key": "drive/card.toml",
+      "value": "version = 1\npurpose = \"Where the work starts.\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": null
+    },
+    {
+      "name": "reader with a delegation removes it",
+      "writer": {
+        "kind": "person",
+        "role": "reader",
+        "member": true,
+        "delegated": ["drive/card.toml"]
+      },
+      "domain_kind": "group",
+      "key": "drive/card.toml",
+      "value": "",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": null
+    },
+    {
+      "name": "editor with a delegation writes it",
+      "writer": {
+        "kind": "person",
+        "role": "editor",
+        "member": true,
+        "delegated": ["keeper/features.toml"]
+      },
+      "domain_kind": "group",
+      "key": "keeper/features.toml",
+      "value": "version = 1\n\n[features]\nnotes = \"nightly\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": null
+    },
+    {
+      "name": "member without a role with a delegation writes it",
+      "writer": {
+        "kind": "person",
+        "member": true,
+        "delegated": ["drive/card.toml"]
+      },
+      "domain_kind": "group",
+      "key": "drive/card.toml",
+      "value": "version = 1\npurpose = \"Where the work starts.\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": null
+    },
+    {
+      "name": "a delegation of one home document gives no other",
+      "writer": {
+        "kind": "person",
+        "role": "editor",
+        "member": true,
+        "delegated": ["drive/card.toml"]
+      },
+      "domain_kind": "group",
+      "key": "keeper/features.toml",
+      "value": "version = 1\n\n[features]\nnotes = \"nightly\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.not_delegated"
+    },
+    {
+      "name": "a delegation without a current membership gives nothing",
+      "writer": {
+        "kind": "person",
+        "member": false,
+        "delegated": ["drive/card.toml"]
+      },
+      "domain_kind": "group",
+      "key": "drive/card.toml",
+      "value": "version = 1\npurpose = \"Where the work starts.\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.writer_refused"
+    },
+    {
+      "name": "a delegation gives nothing in the general domain",
+      "writer": {
+        "kind": "person",
+        "role": "owner",
+        "member": true,
+        "delegated": ["drive/card.toml"]
+      },
+      "domain_kind": "general",
+      "key": "drive/card.toml",
+      "value": "version = 1\npurpose = \"Where the work starts.\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.writer_refused"
+    },
+    {
+      "name": "a delegation of a key that is no home document gives nothing",
+      "writer": {
+        "kind": "person",
+        "role": "editor",
+        "member": true,
+        "delegated": ["test/domain-setting"]
+      },
+      "domain_kind": "group",
+      "key": "test/domain-setting",
+      "value": "x",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.writer_refused"
+    },
+    {
+      "name": "an owner's delegation changes no other key's rule",
+      "writer": {
+        "kind": "person",
+        "role": "owner",
+        "member": true,
+        "delegated": ["drive/card.toml"]
+      },
+      "domain_kind": "group",
+      "key": "test/domain-setting",
+      "value": "x",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": null
+    },
+    {
+      "name": "a key beside the home documents keeps the owner's rule",
+      "writer": {
+        "kind": "person",
+        "role": "owner",
+        "member": true,
+        "delegated": []
+      },
+      "domain_kind": "group",
+      "key": "drive/card.toml.bak",
+      "value": "x",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": null
+    },
+    {
+      "name": "admin writes a home document without a delegation in a group",
+      "writer": {
+        "kind": "admin"
+      },
+      "domain_kind": "group",
+      "key": "drive/card.toml",
+      "value": "version = 1\npurpose = \"Where the work starts.\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": null
+    },
+    {
+      "name": "admin writes a home document in the general domain",
+      "writer": {
+        "kind": "admin"
+      },
+      "domain_kind": "general",
+      "key": "keeper/features.toml",
+      "value": "version = 1\n\n[features]\nnotes = \"nightly\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": null
+    },
+    {
+      "name": "agent refused a home document in a group",
+      "writer": {
+        "kind": "agent"
+      },
+      "domain_kind": "group",
+      "key": "drive/card.toml",
+      "value": "version = 1\npurpose = \"Where the work starts.\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.writer_refused"
+    },
+    {
+      "name": "tool refused a home document in a group",
+      "writer": {
+        "kind": "tool"
+      },
+      "domain_kind": "group",
+      "key": "drive/card.toml",
+      "value": "version = 1\npurpose = \"Where the work starts.\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.writer_refused"
+    },
+    {
+      "name": "service refused a home document in a group",
+      "writer": {
+        "kind": "service"
+      },
+      "domain_kind": "group",
+      "key": "drive/card.toml",
+      "value": "version = 1\npurpose = \"Where the work starts.\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.writer_refused"
+    },
+    {
+      "name": "a delegated home document naming a domain refused",
+      "writer": {
+        "kind": "person",
+        "role": "reader",
+        "member": true,
+        "delegated": ["drive/card.toml"]
+      },
+      "domain_kind": "group",
+      "key": "drive/card.toml",
+      "value": "version = 1\npurpose = \"See anadrive.\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.names_domain"
+    },
+    {
+      "name": "a home document naming a domain without a delegation refused for the delegation",
+      "writer": {
+        "kind": "person",
+        "role": "owner",
+        "member": true,
+        "delegated": []
+      },
+      "domain_kind": "group",
+      "key": "drive/card.toml",
+      "value": "version = 1\npurpose = \"See anadrive.\"\n",
+      "domains": ["anadrive", "makidrive", "teamdrive"],
+      "refusal": "config.not_delegated"
     }
   ],
   "templateKeys": [

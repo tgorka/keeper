@@ -33,6 +33,11 @@ pub const FEATURES_KEY: &str = "keeper/features.toml";
 /// The key of a drive's card.
 pub const CARD_KEY: &str = "drive/card.toml";
 
+/// Every home document's key. Outside the general domain a person writes one
+/// only when the operator delegated it to them
+/// ([`crate::config::check_config_write`]).
+pub const KEYS: [&str; 3] = [CHANNELS_KEY, FEATURES_KEY, CARD_KEY];
+
 /// The one document version this keeper reads.
 const VERSION: i64 = 1;
 

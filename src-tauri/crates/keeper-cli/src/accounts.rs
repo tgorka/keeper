@@ -174,6 +174,7 @@ mod tests {
                 graph_root: None,
                 files_writes: None,
                 store: None,
+                delegated_keys: None,
             }],
             1,
         );

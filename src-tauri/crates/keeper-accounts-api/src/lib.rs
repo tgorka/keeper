@@ -75,3 +75,33 @@ pub enum FilesWrites {
     Shadow,
     Open,
 }
+
+/// A home document: the three `config_values` keys the operator may delegate
+/// to a member of a personal or group domain, and no other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HomeDocument {
+    /// Which keeper a device runs.
+    #[serde(rename = "keeper/channels.toml")]
+    Channels,
+    /// What keeper shows.
+    #[serde(rename = "keeper/features.toml")]
+    Features,
+    /// What the domain's drive is.
+    #[serde(rename = "drive/card.toml")]
+    Card,
+}
+
+impl HomeDocument {
+    /// Every home document, in the vectors' order.
+    pub const ALL: [Self; 3] = [Self::Channels, Self::Features, Self::Card];
+
+    /// The document's `config_values` key.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Channels => "keeper/channels.toml",
+            Self::Features => "keeper/features.toml",
+            Self::Card => "drive/card.toml",
+        }
+    }
+}

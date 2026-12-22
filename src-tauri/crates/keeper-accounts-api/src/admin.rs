@@ -48,8 +48,8 @@
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::grant::{agent_domain, AgentGrantRecord, Capability};
-use crate::{DomainKind, FilesWrites, Role};
+use crate::grant::{not_general, AgentGrantRecord, Capability};
+use crate::{DomainKind, FilesWrites, HomeDocument, Role};
 
 /// The largest integer this contract carries, 2^53−1: the largest JCS and a
 /// JavaScript reader hold exactly. A request integer beyond ±this does not
@@ -133,8 +133,8 @@ pub enum AdminCommand {
         )]
         expires_at_ms: Option<i64>,
     },
-    /// A person leaves a domain: their credentials there are revoked and their
-    /// sockets on it closed.
+    /// A person leaves a domain: their credentials there are revoked, their
+    /// sockets on it closed and their delegations there removed.
     RemoveMembership {
         domain: String,
         actor_id: String,
@@ -160,7 +160,7 @@ pub enum AdminCommand {
     /// An agent's capability in a domain, replacing any earlier one. Never
     /// in the general domain; the agent is one of the credential file's.
     SetAgentGrant {
-        #[serde(deserialize_with = "agent_domain")]
+        #[serde(deserialize_with = "not_general")]
         domain: String,
         agent_id: String,
         capability: Capability,
@@ -176,9 +176,28 @@ pub enum AdminCommand {
     /// An agent's capability in a domain is withdrawn, whether or not the
     /// agent is still in the credential file.
     RemoveAgentGrant {
-        #[serde(deserialize_with = "agent_domain")]
+        #[serde(deserialize_with = "not_general")]
         domain: String,
         agent_id: String,
+    },
+    /// A person may write one home document of a domain. Never in the general
+    /// domain; the person is a current member of the domain
+    /// ([`Refusal::NotAMember`]), with any role or none.
+    ///
+    /// [`Refusal::NotAMember`]: crate::refusal::Refusal::NotAMember
+    SetSettingsDelegation {
+        #[serde(deserialize_with = "not_general")]
+        domain: String,
+        actor_id: String,
+        key: HomeDocument,
+    },
+    /// A person's delegation of one home document of a domain is withdrawn;
+    /// what they published stays.
+    RemoveSettingsDelegation {
+        #[serde(deserialize_with = "not_general")]
+        domain: String,
+        actor_id: String,
+        key: HomeDocument,
     },
     /// Re-applies the map after a failed apply or an old restore. Every
     /// `(person, domain)` that differs from the last applied map must be sent
@@ -333,6 +352,9 @@ pub struct MapView {
     /// Present only when a grant exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_grants: Option<Vec<AgentGrantRecord>>,
+    /// Present only when a delegation exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_delegations: Option<Vec<SettingsDelegationRecord>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -374,6 +396,17 @@ pub struct MembershipRecord {
     pub granted_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<i64>,
+}
+
+/// One home document of one domain that one member may write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsDelegationRecord {
+    pub domain: String,
+    pub actor_id: String,
+    pub key: HomeDocument,
+    pub issuer: Issuer,
+    pub revision: u64,
+    pub granted_at_ms: i64,
 }
 
 /// A request integer within [`MAX_EXACT_INTEGER`].

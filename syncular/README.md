@@ -262,10 +262,17 @@ travel data, generated from the key registry (`keeper-settings-api`) and never e
 - **Shared configuration.** `config_values` in the `makidrive` domain is written only on the
   operator's admin path — never by a device credential, the domain owner's included, an agent, a
   tool or the server's own client (`config.writer_refused`). In any other domain the admin path or
-  a person holding `owner` there writes it. Its keys are `/`-separated lowercase segments
-  (`config.malformed`); the setting seeds are `template/keeper.toml`, `template/settings.toml`,
+  a person holding `owner` there writes it, the home documents below excepted. Its keys are
+  `/`-separated lowercase segments (`config.malformed`); the setting seeds are `template/keeper.toml`, `template/settings.toml`,
   `template/class/<class>.toml` and `template/settings/<class>.toml`, each one file's text. A key
   or value naming a domain is refused (`config.names_domain`).
+- **Home documents.** `keeper/channels.toml`, `keeper/features.toml` and `drive/card.toml`
+  (`homeKeys`) are what keeper's Home reads. In a personal or group domain a person writes or
+  removes one only while they are a current member there, with any role or none
+  (`config.writer_refused` otherwise), and the operator has delegated that document of that domain to
+  them (*Domains and the map*; `config.not_delegated` otherwise). The domain's owner needs a
+  delegation too; the admin path needs none. A delegation admits no other key, and nothing in the
+  general domain. Withdrawing one, or a member leaving, keeps what they published.
 
 On a revision conflict the syncing device writes its pending value again over the newer one, so
 per key the write the server accepts last wins: still "last to sync" (D-26).
@@ -323,9 +330,9 @@ with one of `vocabulary.json`'s `roles` — `reader`, `editor`, `reviewer`, `own
 same four roles name a person's standing in every module of a domain; what each admits is that
 module's rule. `keeper-accounts-api` is keeper's copy of these types (story 114.2).
 
-**The map is server-only.** Which domains exist, who is in each and with which role, which agents
-serve whom and which sign-in subject is which person are the server's own tables in the general
-domain's schema. They are not a table of this contract, a scope or a replica's: no row of them
+**The map is server-only.** Which domains exist, who is in each and with which role, which home
+documents are delegated to whom, which agents serve whom and which sign-in subject is which person
+are the server's own tables in the general domain's schema. They are not a table of this contract, a scope or a replica's: no row of them
 reaches any device or agent instance. They change only on the operator's admin path, whose one
 client is the operator's tool and whose one guard is the operator's token; a device credential —
 an owner's included —, an agent instance, the service client and the import token change nothing
@@ -338,9 +345,10 @@ widzi z domeny, do której nie należy: nic" — not its name, not that it exist
 - `GET /databases` lists only the domains the credential opens. Each entry is `name`, `mount`,
   `kind`, `display_name`, and, when they exist, `replaced_repository` (the git repository the
   domain replaced, told only to its members), `graph_root` (the id of the domain's root
-  `Collection`, the node carrying `okf:profile_version`) and `files_writes` (`shadow` | `open`, the
-  domain's file-write record). A client ignores an entry field it does not know, and skips an
-  entry whose `kind` or `files_writes` is a value it does not know, reading the others: a kind
+  `Collection`, the node carrying `okf:profile_version`), `files_writes` (`shadow` | `open`, the
+  domain's file-write record) and `delegated_keys` (the home documents delegated to the person whose
+  device asks, never another member's; absent for none). A client ignores an entry field it does not
+  know, and skips an entry whose `kind` or `files_writes` is a value it does not know, reading the others: a kind
   added later hides that one domain from an older client, never the whole body. `kind` and
   `display_name` are required, so a body from a server older than story 114.2 does not parse; a
   client of story 114.5 or later does not support that server.
@@ -420,6 +428,19 @@ Which modes the server lets the operator store is the server's rule, not a parse
 carries `agent_grants` only when a grant exists: each `{domain, agent_id, issuer, revision,
 expires_at_ms?, capability}`, the capability as the request gave it and read with the same
 grammar, so a member this contract does not have fails the reader rather than being dropped.
+
+**A delegation of a home document** names one person, one domain and one of `home_documents`, and
+admits that person's write of that document there (*Settings*). `set_settings_delegation {domain,
+actor_id, key}` writes it and `remove_settings_delegation {domain, actor_id, key}` withdraws it.
+One naming the general domain or any other key is refused `hq.admin.malformed` at parse. Both name a
+domain the map lists (`hq.admin.unknown_domain`) and a person of the map (`hq.admin.unknown_person`),
+and `set_settings_delegation` a current member of the domain (`hq.admin.not_a_member`). A
+delegation gives no access: it admits nothing once the membership has ended or expired. It ends with
+the membership: `remove_membership` removes the person's delegations in the domain, and a
+`set_membership` over an expired membership starts without any. Delegations are rows of the map, so
+no row of this contract holds one and a person's device learns only their own, in `delegated_keys`.
+The list answer carries `settings_delegations` only when one exists: each `{domain, actor_id, key,
+issuer, revision, granted_at_ms}`.
 
 ## Scopes
 
