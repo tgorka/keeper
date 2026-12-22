@@ -126,6 +126,7 @@ describe("what Settings says", () => {
       // A domain's id is never shown in place of its name.
       ["A shared setting", FAULT.sentence, "warn"],
     ]);
+    expect(place.face.lead).toBe("From Makispace. Settings lists each of them.");
     const [first] = place.face.rows;
     if (first.target?.to === "elsewhere") first.target.run();
     expect(does.home).toHaveBeenCalled();
@@ -137,6 +138,8 @@ describe("what Settings says", () => {
       ],
     });
     expect(onMap.reading.text).toBe("1 setting not applied");
+    // Over the folder's own files, too, it says what it is and points at no list below it.
+    expect(onMap.face.lead).toBe(`Makispace: ${FAULT.sentence}`);
     expect(onMap.folders).toEqual([LINK]);
     expect(onMap.face.rows[0].target).toEqual({ to: "node", link: LINK });
     expect(

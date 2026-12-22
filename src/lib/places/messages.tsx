@@ -94,6 +94,16 @@ function whoOf(rows: readonly AgentSessionRowVm[], one: string, many: string): s
   return names.length === 1 ? `${names[0]} ${one}` : `${names.length} agents ${many}`;
 }
 
+/**
+ * How far a count of unread reaches when a filter in Chats narrows it: Rust hands out only the rooms
+ * the filter leaves, while the dock counts them all. The agents' conversations are in no Space, so
+ * they are counted whole beside it.
+ */
+function reach(sessions: number, within: string | null): string {
+  if (within === null) return "";
+  return sessions === 0 ? ` in ${within}` : `, chats in ${within} only`;
+}
+
 /** The clauses as one sentence. */
 function lead(clauses: readonly string[]): string {
   const said =
@@ -122,8 +132,8 @@ export function messagesVm({ chats, agents, alerts, go }: MessagesState): PlaceV
   const waiting = sessions.filter(({ attention }) => attention === "needsYou");
   const working = sessions.filter(({ attention }) => attention === "working");
   const unknown = sessions.filter(({ attention }) => attention === "unknown");
-  const unread =
-    unreadRooms.length + sessions.filter((row) => isFresh(row) && !waiting.includes(row)).length;
+  const told = sessions.filter((row) => isFresh(row) && !waiting.includes(row)).length;
+  const unread = unreadRooms.length + told;
 
   const rows: (PlaceRow & { first: boolean })[] = [
     ...sessions.map((row) => {
@@ -167,7 +177,7 @@ export function messagesVm({ chats, agents, alerts, go }: MessagesState): PlaceV
       : unread > 0
         ? {
             tone: "fresh",
-            text: `${unread.toLocaleString()} unread`,
+            text: `${unread.toLocaleString()} unread${reach(told, within)}`,
             icon: "mail",
             onlyFresh: true,
           }
@@ -187,7 +197,9 @@ export function messagesVm({ chats, agents, alerts, go }: MessagesState): PlaceV
 
   const clauses = [
     waiting.length > 0 ? whoOf(waiting, "needs your answer", "need your answer") : null,
-    unread > 0 ? `${unread.toLocaleString()} ${unread === 1 ? "is" : "are"} unread` : null,
+    unread > 0
+      ? `${unread.toLocaleString()} ${unread === 1 ? "is" : "are"} unread${reach(told, within)}`
+      : null,
     working.length > 0 ? whoOf(working, "is working", "are working") : null,
   ].filter((clause) => clause !== null);
   const quiet = within === null ? "Everything is read." : `Everything in ${within} is read.`;
