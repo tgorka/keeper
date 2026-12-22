@@ -4204,13 +4204,17 @@ fn s1193_n2_a_held_folder_on_a_reused_inode_is_named_until_it_is_sent() {
     );
 }
 
-/// The drive's roles with a sessions folder (E01-REQ-21).
-fn sessions_roles() -> keeper_files_api::roles::DriveRoles {
+/// The drive's roles with its sessions folder at `folder` (E01-REQ-21).
+fn sessions_at(folder: &str) -> keeper_files_api::roles::DriveRoles {
     let mut roles = keeper_files_api::roles::DriveRoles::default();
     roles
-        .set(keeper_files_api::roles::SESSIONS, "60-sessions")
+        .set(keeper_files_api::roles::SESSIONS, folder)
         .expect("sessions");
     roles
+}
+
+fn sessions_roles() -> keeper_files_api::roles::DriveRoles {
+    sessions_at("60-sessions")
 }
 
 /// E01-REQ-21: a session's `workspace/` is the machine's scratch
@@ -4338,4 +4342,151 @@ fn workspace_rows_already_in_the_drive_are_left_alone() {
         world.server.entry(&workspace).expect("workspace").lifecycle,
         Lifecycle::Live
     );
+}
+
+/// Write each of `rels` with its own path as its bytes.
+fn write_all(dev: &Device, rels: &[&str]) {
+    for rel in rels {
+        let path = dev.path(rel);
+        fs::create_dir_all(path.parent().expect("parent")).expect("folders");
+        fs::write(&path, rel.as_bytes()).expect("write");
+    }
+}
+
+/// What went up from `dev` once `rels` were written, sorted.
+fn sent_of(dev: &Device, rels: &[&str]) -> Vec<String> {
+    write_all(dev, rels);
+    let mut up = uploaded(&settle(dev, &mut wb()), DRIVE);
+    up.sort();
+    up
+}
+
+/// E01-REQ-21: a drive that is a sessions folder from its root has the same
+/// scratch: `active/<s>/workspace/` and `archive/<y>/<s>/workspace/`.
+#[test]
+fn workspace_stays_when_the_sessions_folder_is_the_drives_root() {
+    let world = World::new();
+    let a = device(&world);
+    a.files.set_roles(DRIVE, &sessions_at("")).expect("roles");
+    assert_eq!(
+        sent_of(
+            &a,
+            &[
+                "active/s/workspace/a.txt",
+                "active/s/workspace/deep/b.txt",
+                "archive/2026/s/workspace/f.txt",
+                "active/s/artifacts/c.txt",
+                "other/workspace/d.txt",
+                "workspace/e.txt",
+            ]
+        ),
+        [
+            "active/s/artifacts/c.txt",
+            "other/workspace/d.txt",
+            "workspace/e.txt",
+        ]
+    );
+    assert_eq!(
+        a.files
+            .entry_status(DRIVE, "active/s/workspace/a.txt", false),
+        keeper_files::readers::EntryStatus::Scratch
+    );
+}
+
+/// E01-REQ-21: another spelling the Mac's volume takes for the same folder
+/// is the same scratch: `Workspace`, a long s, a decomposed accent. A session
+/// each, so no two spellings meet in one folder.
+#[test]
+fn workspace_in_another_case_or_unicode_spelling_stays() {
+    let world = World::new();
+    let a = device(&world);
+    a.files
+        .set_roles(DRIVE, &sessions_at("s\u{e9}ances"))
+        .expect("roles");
+    assert_eq!(
+        sent_of(
+            &a,
+            &[
+                "se\u{301}ances/active/one/Workspace/a.txt",
+                "se\u{301}ances/active/two/WORKSPACE/deep/b.txt",
+                "se\u{301}ances/active/three/work\u{17f}pace/c.txt",
+                "se\u{301}ances/active/four/Workspaces/d.txt",
+            ]
+        ),
+        ["se\u{301}ances/active/four/Workspaces/d.txt"],
+        "only the folder that is not a workspace goes up"
+    );
+}
+
+/// E01-REQ-21: a file the drive holds, renamed into a session's
+/// `workspace/`, is scratch there and its row stays as it was; renamed back,
+/// it is that row again.
+#[test]
+fn a_tracked_file_renamed_into_workspace_and_back_keeps_its_row() {
+    let world = World::new();
+    let a = device(&world);
+    a.files.set_roles(DRIVE, &sessions_roles()).expect("roles");
+    let (record, scratch) = (
+        "60-sessions/active/s/artifacts/a.txt",
+        "60-sessions/active/s/workspace/a.txt",
+    );
+    let mut wb = wb();
+    write_all(&a, &[record]);
+    let _ = settle(&a, &mut wb);
+    let rows = world.live_with(&sha(record.as_bytes()));
+    assert_eq!(rows.len(), 1, "the file is in the drive");
+    let commands = world.server.commands();
+
+    fs::create_dir_all(a.path("60-sessions/active/s/workspace")).expect("workspace");
+    for (from, to) in [(record, scratch), (scratch, record)] {
+        fs::rename(a.path(from), a.path(to)).expect("rename");
+        a.knobs.advance(SETTLE * 2);
+        let reports = settle(&a, &mut wb);
+        let _ = settle(&a, &mut wb);
+        assert_eq!(uploaded(&reports, DRIVE), Vec::<String>::new(), "to {to}");
+        assert_eq!(world.server.commands(), commands, "to {to}: nothing sent");
+        assert_eq!(world.live_with(&sha(record.as_bytes())), rows, "to {to}");
+        assert!(a.path(to).is_file(), "{to} is the person's to move");
+    }
+}
+
+/// E01-REQ-21: a file renamed out of a session's `workspace/` goes up as a
+/// new file, one the drive never held and one it holds alike; the row under
+/// `workspace/` is neither moved nor deleted.
+#[test]
+fn a_file_renamed_out_of_workspace_goes_up_and_the_row_there_stays() {
+    let world = World::new();
+    let zone = world.server.mkdir("owner", &world.root, "60-sessions");
+    let active = world.server.mkdir("owner", &zone, "active");
+    let session = world.server.mkdir("owner", &active, "s");
+    let workspace = world.server.mkdir("owner", &session, "workspace");
+    let held = world.file(&workspace, "held.txt", b"held");
+    let a = device(&world);
+    a.files.set_roles(DRIVE, &sessions_roles()).expect("roles");
+    fetch_all(&a, &["60-sessions/active/s/workspace/held.txt"]);
+    write_all(&a, &["60-sessions/active/s/workspace/new.txt"]);
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+    let row = world.server.entry(&held).expect("held");
+
+    fs::create_dir_all(a.path("60-sessions/active/s/artifacts")).expect("artifacts");
+    for name in ["held.txt", "new.txt"] {
+        fs::rename(
+            a.path(&format!("60-sessions/active/s/workspace/{name}")),
+            a.path(&format!("60-sessions/active/s/artifacts/{name}")),
+        )
+        .expect("rename out");
+    }
+    a.knobs.advance(SETTLE * 2);
+    let mut up = uploaded(&settle(&a, &mut wb), DRIVE);
+    up.sort();
+    assert_eq!(
+        up,
+        [
+            "60-sessions/active/s/artifacts/held.txt",
+            "60-sessions/active/s/artifacts/new.txt",
+        ]
+    );
+    let _ = settle(&a, &mut wb);
+    assert_eq!(world.server.entry(&held).expect("held"), row);
 }
