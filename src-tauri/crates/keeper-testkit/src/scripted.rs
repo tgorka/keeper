@@ -10,6 +10,7 @@ use keeper_ports::{
     ReplicaError, ReplicaState, RowOp, RowWrites, Unit, UploadRefusal, WindowBase, WindowState,
 };
 use serde_json::{Map, Value};
+use tokio::sync::watch;
 
 /// Rows a query answers.
 type Rows = Vec<Map<String, Value>>;
@@ -26,9 +27,51 @@ pub struct Scripted {
     answers: Mutex<HashMap<String, Vec<Map<String, Value>>>>,
     rows: Mutex<Vec<(String, Rows)>>,
     server: Mutex<Option<Remote>>,
+    /// The link it says it has, and its states with that in them; none, and it
+    /// says connected and tells `inner`'s states.
+    link: Option<(watch::Sender<LinkState>, watch::Receiver<ReplicaState>)>,
 }
 
 impl Scripted {
+    /// [`Scripted::new`], whose link is what [`Scripted::set_link`] says,
+    /// connected at first, until `inner` closes.
+    pub fn linked(inner: Arc<dyn Replica>) -> Self {
+        let (link, mut says) = watch::channel(LinkState::Connected);
+        let mut inners = inner.watch();
+        let with = |state: ReplicaState, link: LinkState| match state.link {
+            LinkState::Closed => state,
+            _ => ReplicaState { link, ..state },
+        };
+        let (tell, states) = watch::channel(with(*inners.borrow(), LinkState::Connected));
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().build();
+            runtime.expect("a runtime").block_on(async {
+                loop {
+                    let (state, link) = (*inners.borrow_and_update(), *says.borrow_and_update());
+                    tell.send_replace(with(state, link));
+                    let more = tokio::select! {
+                        more = inners.changed() => more,
+                        more = says.changed() => more,
+                    };
+                    if more.is_err() {
+                        return;
+                    }
+                }
+            });
+        });
+        Self {
+            link: Some((link, states)),
+            ..Self::new(inner)
+        }
+    }
+
+    /// From now on its link is `link`.
+    pub fn set_link(&self, link: LinkState) {
+        if let Some((says, _)) = &self.link {
+            says.send_replace(link);
+        }
+    }
+
     /// Script nothing yet: no directory granted, every remote query empty.
     pub fn new(inner: Arc<dyn Replica>) -> Self {
         Self {
@@ -38,6 +81,7 @@ impl Scripted {
             answers: Mutex::new(HashMap::new()),
             rows: Mutex::new(Vec::new()),
             server: Mutex::new(None),
+            link: None,
         }
     }
 
@@ -240,13 +284,26 @@ impl Replica for Scripted {
     }
 
     fn state(&self) -> ReplicaState {
+        if let Some((says, _)) = &self.link {
+            let state = self.inner.state();
+            return match state.link {
+                LinkState::Closed => state,
+                _ => ReplicaState {
+                    link: *says.borrow(),
+                    ..state
+                },
+            };
+        }
         ReplicaState {
             link: LinkState::Connected,
             ..self.inner.state()
         }
     }
 
-    fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+    fn watch(&self) -> watch::Receiver<ReplicaState> {
+        if let Some((_, states)) = &self.link {
+            return states.clone();
+        }
         self.inner.watch()
     }
 

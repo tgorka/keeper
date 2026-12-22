@@ -175,6 +175,14 @@ impl Kind {
         }
     }
 
+    /// Whether a person wrote it to be read.
+    pub fn is_note(self) -> bool {
+        match self {
+            Self::Markdown | Self::Org | Self::Rst | Self::Plain => true,
+            Self::Html | Self::Other => false,
+        }
+    }
+
     /// Whether its passages are embedded.
     pub fn prose(self) -> bool {
         self != Self::Other
@@ -210,5 +218,6 @@ mod tests {
         assert_eq!(of(".env", None), None);
         assert_eq!(Kind::of("big.md", None, MOST_BYTES + 1), None);
         assert!(Kind::Html.prose() && !Kind::Other.prose());
+        assert!(!Kind::Html.is_note() && !Kind::Other.is_note());
     }
 }
