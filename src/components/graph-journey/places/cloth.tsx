@@ -7,7 +7,7 @@
  * Two drawings on one canvas, so only the cloth sways: it moves as a layer of its own and the staff
  * is not painted again. The colours are `places.css`'s.
  */
-import { type CSSProperties, useId } from "react";
+import { type CSSProperties, memo, useId } from "react";
 import { cn } from "@/lib/utils";
 import type { PlaceCloth, PlaceIcon } from "./contract";
 import { PLACE_ICON } from "./icons";
@@ -23,7 +23,8 @@ const SEAM =
 const TIES =
   "M17 10.6V17M29.2 9.9V16M41.4 10.2V16.4M52.2 11V17.6M5.6 24.4L15 25.6M5.4 44L15.6 45M5.4 65.6L15.8 66.6";
 
-export function PlaceClothArt({
+/** Forty shapes that never change with the map: each step would draw them again for every flag. */
+export const PlaceClothArt = memo(function PlaceClothArt({
   icon,
   cloth,
   className,
@@ -119,4 +120,4 @@ export function PlaceClothArt({
       </svg>
     </span>
   );
-}
+});
