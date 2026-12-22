@@ -81,6 +81,8 @@ export interface Acts {
   running: ReadonlySet<string>;
   /** Why the last one did nothing; `at` tells two equal refusals apart. */
   refusal: { text: string; at: number } | null;
+  /** The key of the act that ran last: the one a question that opens now comes from. */
+  last: RefObject<string | null>;
   press(key: string, act: PlaceAct): void;
   /** Say why something cannot be done or chosen. */
   refuse(sentence: string): void;
@@ -91,6 +93,7 @@ const NONE: ReadonlySet<string> = new Set();
 /** The acts of one stone: each runs once at a time, and the stone says what one refused. */
 export function useActs(): Acts {
   const pressed = useRef(new Set<string>());
+  const last = useRef<string | null>(null);
   const [running, setRunning] = useState(NONE);
   const [refusal, setRefusal] = useState<Acts["refusal"]>(null);
   const refuse = useCallback((text: string) => {
@@ -109,6 +112,7 @@ export function useActs(): Acts {
         setRunning(new Set(pressed.current));
         if (sentence) refuse(sentence);
       };
+      last.current = key;
       pressed.current.add(key);
       setRunning(new Set(pressed.current));
       setRefusal(null);
@@ -119,7 +123,7 @@ export function useActs(): Acts {
     },
     [refuse],
   );
-  return { running, refusal, press, refuse };
+  return { running, refusal, last, press, refuse };
 }
 
 export interface ActButtonProps {
@@ -143,7 +147,7 @@ export function ActButton({ act, id, acts, className }: ActButtonProps) {
       <button
         type="button"
         className={cn("place-stone-act", act.main && "place-stone-act-main", className)}
-        data-act={act.id}
+        data-act={id}
         aria-busy={running || undefined}
         aria-disabled={running || off !== null || undefined}
         aria-describedby={off === null ? undefined : reason}

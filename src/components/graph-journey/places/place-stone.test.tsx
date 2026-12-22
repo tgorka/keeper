@@ -36,7 +36,7 @@ const run = (does: PlaceAct["run"] = () => null) => vi.fn(does);
 function stone(shown: PlaceVm, props: Partial<PlaceStoneProps> = {}) {
   const heard = {
     onTarget: vi.fn<(target: PlaceTarget) => void>(),
-    onRow: vi.fn<(id: string) => void>(),
+    onRow: vi.fn<(id: string | null) => void>(),
     onOnlyFresh: vi.fn<(only: boolean) => void>(),
     onKeyDown: vi.fn(),
   };
@@ -219,13 +219,28 @@ describe("a row", () => {
   });
 
   it("is let go by Escape before the map hears one", () => {
-    const { onKeyDown } = stone(place("messages"));
+    const { onKeyDown, onRow } = stone(place("messages"));
     fireEvent.click(row("m2"));
     fireEvent.keyDown(row("m2"), { key: "Escape" });
     expect(row("m2")).not.toHaveAttribute("aria-current");
+    expect(onRow).toHaveBeenLastCalledWith(null);
     expect(onKeyDown).not.toHaveBeenCalled();
     fireEvent.keyDown(row("m2"), { key: "Escape" });
     expect(onKeyDown).toHaveBeenCalledTimes(1);
+  });
+
+  it("is let go by a press on the bare stone, and by none on what does something", () => {
+    const { onRow } = stone(place("notifications"));
+    const title = screen.getByRole("heading", { name: "Notifications" });
+    fireEvent.click(title);
+    expect(onRow).not.toHaveBeenCalled();
+    fireEvent.click(row("update"));
+    fireEvent.click(screen.getByRole("button", { name: "Pinned" }));
+    fireEvent.click(screen.getAllByRole("radio")[0]);
+    expect(row("update")).toHaveAttribute("aria-current", "true");
+    fireEvent.click(title);
+    expect(row("update")).not.toHaveAttribute("aria-current");
+    expect(onRow.mock.calls).toEqual([["update"], [null]]);
   });
 
   it("the person came back to is marked until another is chosen", () => {
@@ -436,6 +451,158 @@ describe("a choice", () => {
   });
 });
 
+describe("what a question may be told in words", () => {
+  const change = vi.fn<(value: string) => void>();
+  afterEach(() => change.mockReset());
+  const naming = (value: string) =>
+    place("recordings", {
+      fields: [{ id: "title", label: "Call it", value, placeholder: "Harbor call", change }],
+      acts: [{ id: "start", label: "Start", main: true, run: run() }],
+    });
+  const field = () => screen.getByRole<HTMLInputElement>("textbox", { name: "Call it" });
+
+  it("says each letter, and no letter is a key of the map", () => {
+    const { onKeyDown } = stone(naming(""));
+    expect(field()).toHaveAttribute("placeholder", "Harbor call");
+    fireEvent.change(field(), { target: { value: "Tide" } });
+    expect(change).toHaveBeenLastCalledWith("Tide");
+    for (const key of ["p", "[", "Home", "ArrowLeft", "i", "Enter"]) {
+      fireEvent.keyDown(field(), { key });
+    }
+    expect(onKeyDown).not.toHaveBeenCalled();
+    // keeper's own chord goes on to who hears it.
+    fireEvent.keyDown(field(), { key: "k", ctrlKey: true });
+    expect(onKeyDown).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps what is typed when the feature answers a letter late", () => {
+    const { redraw } = stone(naming(""));
+    fireEvent.change(field(), { target: { value: "T" } });
+    fireEvent.change(field(), { target: { value: "Ti" } });
+    redraw(naming("T"));
+    expect(field()).toHaveValue("Ti");
+    fireEvent.blur(field());
+    redraw(naming("Ti"));
+    expect(field()).toHaveValue("Ti");
+  });
+
+  it("stands in the strip too, and is the first asked when nothing is chosen", async () => {
+    const asks = place("recordings", { acts: [{ id: "new", label: "New", run: run() }] });
+    const strip = (shown: PlaceVm) => (
+      <PlaceStrip place={shown} pin={null} onTarget={() => {}} driveOf={driveOf} />
+    );
+    const { container, rerender } = render(strip(asks));
+    screen.getByRole("button", { name: "New" }).focus();
+    rerender(strip(naming("")));
+    expect(field()).toHaveFocus();
+    expect(await violations(container)).toEqual([]);
+  });
+});
+
+describe("a question taken back", () => {
+  const cancel = vi.fn();
+  afterEach(() => cancel.mockReset());
+  const idle = () =>
+    place("recordings", {
+      acts: [{ id: "new", label: "New recording", main: true, run: run() }],
+    });
+  const asks = () =>
+    place("recordings", {
+      choices: [
+        {
+          id: "drive",
+          label: "Keep it in",
+          value: "tg",
+          options: [{ id: "tg", label: "tgdrive" }],
+          choose: () => {},
+        },
+      ],
+      acts: [{ id: "start", label: "Start", main: true, run: run() }],
+      cancel,
+    });
+
+  it("by Escape goes before the chosen row and the map, and back to the act that asked", async () => {
+    const { onKeyDown, onRow, redraw } = stone(idle());
+    fireEvent.click(row("r1"));
+    const asker = screen.getByRole("button", { name: "New recording" });
+    asker.focus();
+    fireEvent.click(asker);
+    await waitFor(() => expect(asker).not.toHaveAttribute("aria-busy"));
+    redraw(asks());
+    const chosen = screen.getByRole("radio", { name: "tgdrive" });
+    expect(chosen).toHaveFocus();
+    fireEvent.keyDown(chosen, { key: "Escape" });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(row("r1")).toHaveAttribute("aria-current", "true");
+    redraw(idle());
+    expect(screen.getByRole("button", { name: "New recording" })).toHaveFocus();
+    fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+    expect(onRow).toHaveBeenLastCalledWith(null);
+    expect(onKeyDown).not.toHaveBeenCalled();
+  });
+
+  it("by its button does the same, and goes to the stone when nothing here asked", () => {
+    const { redraw } = stone(asks());
+    const [back, start] = screen.getAllByRole("button", { name: /^(Cancel|Start)$/ });
+    expect(back).toHaveTextContent("Cancel");
+    expect(start).toHaveTextContent("Start");
+    back.focus();
+    fireEvent.click(back);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    redraw(idle());
+    expect(screen.getByRole("heading", { name: "Recordings" })).toHaveFocus();
+  });
+
+  it("is taken back on the strip as on the stone", () => {
+    const heard = vi.fn();
+    render(
+      <ul onKeyDown={heard}>
+        <li>
+          <PlaceStrip place={asks()} pin={null} onTarget={() => {}} driveOf={driveOf} />
+        </li>
+      </ul>,
+    );
+    fireEvent.keyDown(screen.getByRole("radio", { name: "tgdrive" }), { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(cancel).toHaveBeenCalledTimes(2);
+    expect(heard).not.toHaveBeenCalled();
+  });
+});
+
+describe("how loud it is", () => {
+  const at = (level: number | null | undefined, sinceMs: number | null = Date.now()): PlaceVm => ({
+    ...place("recordings", { level }),
+    reading: { tone: "live", text: "Recording", clock: { baseMs: 0, sinceMs } },
+  });
+  const meter = () => document.querySelector<HTMLElement>(".place-stone-meter");
+  const heights = () =>
+    [...(meter()?.children ?? [])].map((bar) =>
+      Number((bar as HTMLElement).style.getPropertyValue("--loud")),
+    );
+
+  it("moves the bars with the level, within the meter, and says nothing aloud", () => {
+    const { redraw } = stone(at(0.2));
+    const quiet = heights();
+    expect(quiet.length).toBeGreaterThanOrEqual(5);
+    expect(quiet.length).toBeLessThanOrEqual(7);
+    expect(meter()).toHaveAttribute("aria-hidden", "true");
+    redraw(at(0.9));
+    const loud = heights();
+    expect(loud.every((height, i) => height > quiet[i])).toBe(true);
+    redraw(at(7));
+    expect(Math.max(...heights())).toBe(1);
+  });
+
+  it("stands still while paused, and is not drawn when nobody can say", () => {
+    const { redraw } = stone(at(0.5, null));
+    expect(meter()).toHaveAttribute("data-still");
+    for (const none of [null, undefined, Number.NaN]) {
+      redraw(at(none));
+      expect(meter()).toBeNull();
+    }
+  });
+});
+
 describe("the focus, when what had it goes away", () => {
   const seen = (...ids: string[]) =>
     place("notifications", {
@@ -454,6 +621,19 @@ describe("the focus, when what had it goes away", () => {
     expect(row("recording:saved")).toHaveFocus();
     redraw(place("notifications", { rows: [] }));
     expect(screen.getByRole("heading", { name: "Notifications" })).toHaveFocus();
+  });
+
+  it("stays at the pin control while its question comes and goes", () => {
+    const { redraw } = stone(place("messages"));
+    screen.getByRole("button", { name: "Pinned" }).focus();
+    redraw(place("messages"), {
+      pin: (
+        <button type="button" key="ask">
+          Replace Settings
+        </button>
+      ),
+    });
+    expect(screen.getByRole("button", { name: "Replace Settings" })).toHaveFocus();
   });
 
   it("is not taken from elsewhere", () => {
@@ -485,6 +665,25 @@ describe("a feature on its folder's stone", () => {
     fireEvent.click(within(strip).getByRole("button", { name: "Pause" }));
     expect(await within(strip).findByRole("alert")).toHaveTextContent("It could not be paused.");
     expect(pause).toHaveBeenCalledTimes(1);
+    expect(await violations(container)).toEqual([]);
+  });
+
+  it("leads to all the feature has, where the map can open it", async () => {
+    const onAll = vi.fn();
+    const strip = (all?: () => void) => (
+      <PlaceStrip
+        place={place("settings")}
+        pin={null}
+        onTarget={() => {}}
+        driveOf={driveOf}
+        onAll={all}
+      />
+    );
+    const { container, rerender } = render(strip());
+    expect(screen.queryByRole("button")).toBeNull();
+    rerender(strip(onAll));
+    fireEvent.click(screen.getByRole("button", { name: "All of Settings" }));
+    expect(onAll).toHaveBeenCalledTimes(1);
     expect(await violations(container)).toEqual([]);
   });
 
