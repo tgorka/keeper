@@ -22,7 +22,7 @@
 //! segment means to a session are not decided here.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,10 @@ use crate::recording_audio::{Loudness, PauseCommand, PauseRequests};
 /// the ten seconds a quit waits (`ipc::QUIT_FINALIZE_TIMEOUT`).
 const START_WAIT: Duration = Duration::from_secs(4);
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+/// How long the sound server may take over a question, and a pipeline over letting go of
+/// it. A server that hangs answers neither, and nothing of a session waits for it longer.
+const SERVER_WAIT: Duration = Duration::from_secs(2);
 
 /// How often a run is looked at: whether sound still comes, and from the same device.
 const WATCH: Duration = Duration::from_secs(1);
@@ -165,6 +169,14 @@ impl Sound {
             .or_else(|| self.microphones.iter().find(|one| one.is_default))
             .or_else(|| self.microphones.first())
     }
+
+    /// Whether there is anything here to record, with the computer's sound if `computer`.
+    pub(crate) fn can_be_recorded(&self, computer: bool) -> Result<(), String> {
+        if self.microphones.is_empty() && !(computer && self.computer) {
+            return Err("No microphone is connected".to_owned());
+        }
+        Ok(())
+    }
 }
 
 /// The machine's sound as the recorder asks for it. A port so that a run which loses its
@@ -176,6 +188,28 @@ pub(crate) trait SoundServer: Send + Sync + 'static {
     fn microphone(&self, id: &str) -> Result<gst::Element, String>;
     /// The element that hears what the computer plays.
     fn computer(&self) -> Result<gst::Element, String>;
+    /// The device the server has this microphone's element listening to, when it says.
+    /// Blocks for one round trip.
+    fn listens_to(&self, microphone: &gst::Element) -> Option<String>;
+}
+
+/// Run what asks the sound server on the blocking pool, for so long at most: a server
+/// that hangs holds the thread that asked it, and that is never one of the runtime's.
+async fn within<T: Send + 'static>(
+    wait: Duration,
+    body: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    tokio::time::timeout(wait, tokio::task::spawn_blocking(body))
+        .await
+        .ok()?
+        .ok()
+}
+
+/// What can be heard now, or the sentence that says why nobody knows.
+pub(crate) async fn sound_here(server: Arc<dyn SoundServer>) -> Result<Sound, String> {
+    within(SERVER_WAIT, move || server.here())
+        .await
+        .unwrap_or_else(|| Err("The sound server does not answer".to_owned()))
 }
 
 /// PulseAudio, or PipeWire answering for it.
@@ -237,6 +271,13 @@ impl SoundServer for Pulse {
         // The server's own name for "what the default loudspeaker plays".
         pulse_source("@DEFAULT_MONITOR@")
     }
+
+    fn listens_to(&self, microphone: &gst::Element) -> Option<String> {
+        microphone.find_property("current-device")?;
+        microphone
+            .property::<Option<String>>("current-device")
+            .filter(|name| !name.is_empty())
+    }
 }
 
 fn pulse_source(device: &str) -> Result<gst::Element, String> {
@@ -284,6 +325,33 @@ struct Plan {
     segment_nanos: u64,
     microphone: Option<Microphone>,
     computer: bool,
+    /// Whether anybody waits for this run ([`Wanted`]).
+    wanted: Arc<AtomicBool>,
+}
+
+/// Says to a run that is still being opened when nobody waits for it any more: the wait
+/// was given up, or the person stopped. It may come to life later, when the sound server
+/// answers after all, and must not write over the segment of the run that came instead.
+struct Wanted(Option<Arc<AtomicBool>>);
+
+impl Wanted {
+    fn new() -> (Self, Arc<AtomicBool>) {
+        let wanted = Arc::new(AtomicBool::new(true));
+        (Self(Some(Arc::clone(&wanted))), wanted)
+    }
+
+    /// The run is here and is kept.
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Wanted {
+    fn drop(&mut self) {
+        if let Some(wanted) = self.0.take() {
+            wanted.store(false, Ordering::SeqCst);
+        }
+    }
 }
 
 /// One live pipeline. Dropping it stops it, so a recorder that is thrown away leaves no
@@ -291,6 +359,8 @@ struct Plan {
 struct Run {
     pipeline: gst::Pipeline,
     signals: mpsc::UnboundedReceiver<Signal>,
+    /// Where what each input hears enters the rest of the pipeline.
+    entries: Vec<gst::Pad>,
     /// The microphone's element and what it said it was listening to when it began.
     microphone: Option<(Microphone, gst::Element)>,
     /// When a sound was last heard from the microphone, in milliseconds since `epoch`.
@@ -298,11 +368,19 @@ struct Run {
     epoch: Instant,
     /// Whether the pipeline said [`Signal::Ended`].
     ended: bool,
+    /// Whether it was stopped already ([`discard`]).
+    stopped: bool,
 }
 
 impl Drop for Run {
     fn drop(&mut self) {
-        let _ = self.pipeline.set_state(gst::State::Null);
+        if self.stopped {
+            return;
+        }
+        // Stopping joins its threads and tells the sound server, which may hang: not on
+        // the thread that lets go of it, which may be one of the runtime's.
+        let pipeline = self.pipeline.clone();
+        std::thread::spawn(move || pipeline.set_state(gst::State::Null));
     }
 }
 
@@ -352,10 +430,11 @@ impl Run {
             entry.clone()
         };
 
+        let mut entries = Vec::new();
         let mut microphone = None;
         if let Some(one) = &plan.microphone {
             let source = server.microphone(&one.id)?;
-            add_input(&pipeline, MICROPHONE, &source, &into)?;
+            entries.push(add_input(&pipeline, MICROPHONE, &source, &into)?);
             let heard = Arc::clone(&last_heard);
             source
                 .static_pad("src")
@@ -369,7 +448,7 @@ impl Run {
         }
         if plan.computer {
             let source = server.computer()?;
-            add_input(&pipeline, COMPUTER, &source, &into)?;
+            entries.push(add_input(&pipeline, COMPUTER, &source, &into)?);
         }
 
         pipeline
@@ -387,10 +466,12 @@ impl Run {
         let mut run = Self {
             pipeline,
             signals,
+            entries,
             microphone,
             last_heard,
             epoch,
             ended: false,
+            stopped: false,
         };
         if run.pipeline.set_state(gst::State::Playing).is_err() {
             // The state change only says that it failed; the element said why.
@@ -403,6 +484,9 @@ impl Run {
                 );
             return Err(why.unwrap_or_else(|| "the sound could not be opened".to_owned()));
         }
+        if !plan.wanted.load(Ordering::SeqCst) {
+            return Err("nobody waits for this run any more".to_owned());
+        }
         Ok(run)
     }
 
@@ -411,15 +495,6 @@ impl Run {
         self.epoch.elapsed().saturating_sub(Duration::from_millis(
             self.last_heard.load(Ordering::Relaxed),
         ))
-    }
-
-    /// The device the sound server has this run listening to, when it says.
-    fn listens_to(&self) -> Option<String> {
-        let (_, source) = self.microphone.as_ref()?;
-        source.find_property("current-device")?;
-        source
-            .property::<Option<String>>("current-device")
-            .filter(|name| !name.is_empty())
     }
 }
 
@@ -450,13 +525,14 @@ fn add_chain(pipeline: &gst::Pipeline, elements: &[gst::Element]) -> Result<(), 
 }
 
 /// An input under its own name: the source, room for ten seconds of it while the disk is
-/// busy, and the one format everything after it has.
+/// busy, and the one format everything after it has. The answer is where the source's
+/// sound comes in, which is where a run is ended.
 fn add_input(
     pipeline: &gst::Pipeline,
     name: &str,
     source: &gst::Element,
     into: &gst::Element,
-) -> Result<(), String> {
+) -> Result<gst::Pad, String> {
     let queue = gst::ElementFactory::make("queue")
         .property("max-size-time", 10_000_000_000u64)
         .property("max-size-buffers", 0u32)
@@ -467,6 +543,7 @@ fn add_input(
         .property("caps", sound_caps())
         .build()
         .map_err(readable)?;
+    let entry = queue.static_pad("sink").ok_or("a queue takes no sound")?;
     let chain = [
         source.clone(),
         queue,
@@ -485,7 +562,8 @@ fn add_input(
     let ghost = gst::GhostPad::with_target(&out).map_err(readable)?;
     bin.add_pad(&ghost).map_err(readable)?;
     pipeline.add(&bin).map_err(readable)?;
-    bin.link(into).map_err(readable)
+    bin.link(into).map_err(readable)?;
+    Ok(entry)
 }
 
 /// The encoder and what stands before and after it. The meter hears what is written:
@@ -533,7 +611,11 @@ fn sink_of(plan: &Plan) -> Result<gst::Element, String> {
     let folder = plan.folder.clone();
     let first = plan.first;
     let extension = plan.format.extension();
+    let wanted = Arc::clone(&plan.wanted);
     sink.connect("format-location", false, move |values| {
+        if !wanted.load(Ordering::SeqCst) {
+            return Some("/dev/null".to_value());
+        }
         let nth = values.get(1).and_then(|value| value.get::<u32>().ok());
         let index = first + nth.unwrap_or(0);
         let name = format!("audio-{index:04}.{extension}{PARTIAL_SEGMENT_SUFFIX}");
@@ -666,6 +748,7 @@ impl Recorder for LinuxAudioRecorder {
             picked: params.microphone.and_then(|one| one.device_id),
             computer: params.system_audio,
             loudness: self.loudness.clone(),
+            wants_computer: params.system_audio,
             tell: on_event,
             began: Instant::now(),
             run_zero: 0.0,
@@ -673,6 +756,10 @@ impl Recorder for LinuxAudioRecorder {
             open: None,
             next: 0,
             closed: 0,
+            unresolved: Vec::new(),
+            unsaved: None,
+            microphone_lost: None,
+            computer_lost: None,
         }
         .record(stop, requests)
         .await;
@@ -684,8 +771,7 @@ impl Recorder for LinuxAudioRecorder {
     }
 
     async fn list_sources(&self) -> Result<RecordingSourcesVm, CoreError> {
-        let server = Arc::clone(&self.server);
-        let sound = off_the_runtime(move || server.here())
+        let sound = sound_here(Arc::clone(&self.server))
             .await
             .map_err(CoreError::Unsupported)?;
         Ok(RecordingSourcesVm {
@@ -717,15 +803,6 @@ impl Recorder for LinuxAudioRecorder {
     }
 }
 
-/// Run what blocks on the blocking pool; a panic there is a sentence, not a crash.
-async fn off_the_runtime<T: Send + 'static>(
-    body: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<T, String> {
-    tokio::task::spawn_blocking(body)
-        .await
-        .unwrap_or_else(|error| Err(format!("the recorder stopped: {error}")))
-}
-
 /// Why a run ended without anybody asking.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Lost {
@@ -748,7 +825,9 @@ struct Session {
     segment_nanos: u64,
     /// The microphone the person picked; `None`, or a lost one, is the default.
     picked: Option<String>,
+    /// Whether the computer's sound is recorded, and whether the person asked for it.
     computer: bool,
+    wants_computer: bool,
     loudness: Loudness,
     tell: Box<dyn FnMut(RecordingEvent) + Send>,
     /// The session's own timeline: every segment's bounds are seconds after this.
@@ -762,6 +841,15 @@ struct Session {
     /// The index of the next segment, and how many were kept.
     next: u32,
     closed: u32,
+    /// The segments whose files were left under their `.partial` names for
+    /// [`Session::end`] to look into: index, and where each began and ended.
+    unresolved: Vec<(u32, f64, f64)>,
+    /// The last segment that could not be given its name: its sound is on the disk.
+    unsaved: Option<String>,
+    /// When the last run was opened because a microphone, or the computer's sound, went
+    /// away: lost again soon after, that is not worth a third try ([`HOLDS_AFTER`]).
+    microphone_lost: Option<Instant>,
+    computer_lost: Option<Instant>,
 }
 
 impl Session {
@@ -775,14 +863,19 @@ impl Session {
         mut requests: PauseRequests,
     ) {
         self.tell(RecordingEvent::PreflightStarted);
-        let mut run = match self.start().await {
+        tokio::pin!(stop);
+        // Every start is raced with the stop: opening devices can take its whole wait.
+        let opened = tokio::select! {
+            biased;
+            () = &mut stop => Err("Stopped before anything was recorded".to_owned()),
+            opened = self.start() => opened,
+        };
+        let mut run = match opened {
             Ok(run) => Some(run),
             Err(message) => return self.tell(RecordingEvent::Failed { message }),
         };
-        let mut restarted: Option<Instant> = None;
         let mut watch = tokio::time::interval(WATCH);
         watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        tokio::pin!(stop);
         loop {
             let lost = tokio::select! {
                 biased;
@@ -797,15 +890,24 @@ impl Session {
                             let _ = done.send(Ok(()));
                         }
                         PauseCommand::Resume(done) => {
-                            let answer = if run.is_some() {
-                                Ok(())
-                            } else {
-                                self.start().await.map(|opened| {
-                                    restarted = None;
-                                    run = Some(opened);
-                                })
-                            };
-                            let _ = done.send(answer);
+                            if run.is_none() {
+                                // The person tries again, so everything they asked for is.
+                                self.computer = self.wants_computer;
+                                (self.microphone_lost, self.computer_lost) = (None, None);
+                                let opened = tokio::select! {
+                                    biased;
+                                    () = &mut stop => break,
+                                    opened = self.start() => opened,
+                                };
+                                match opened {
+                                    Ok(opened) => run = Some(opened),
+                                    Err(why) => {
+                                        let _ = done.send(Err(why));
+                                        continue;
+                                    }
+                                }
+                            }
+                            let _ = done.send(Ok(()));
                         }
                     }
                     None
@@ -822,7 +924,12 @@ impl Session {
             if let Some(ended) = run.take() {
                 self.end(ended).await;
             }
-            match self.go_on(lost, &mut restarted).await {
+            let next = tokio::select! {
+                biased;
+                () = &mut stop, if !matches!(lost, Lost::Broken(_)) => break,
+                next = self.go_on(lost.clone()) => next,
+            };
+            match next {
                 Ok(next) => run = next,
                 Err(message) => return self.tell(RecordingEvent::Failed { message }),
             }
@@ -837,9 +944,14 @@ impl Session {
         if self.closed > 0 {
             self.tell(RecordingEvent::Finalized);
         } else {
-            self.tell(RecordingEvent::Failed {
-                message: "Nothing was recorded: no sound came in".to_owned(),
-            });
+            let message = match self.unsaved.take() {
+                Some(name) => format!(
+                    "{name} could not be saved, what was recorded is in \
+                     {name}{PARTIAL_SEGMENT_SUFFIX}"
+                ),
+                None => "Nothing was recorded: no sound came in".to_owned(),
+            };
+            self.tell(RecordingEvent::Failed { message });
         }
     }
 
@@ -847,16 +959,13 @@ impl Session {
     /// microphone when the picked one is gone, and to the microphone alone when the
     /// computer's sound cannot be opened.
     async fn start(&mut self) -> Result<Run, String> {
-        let server = Arc::clone(&self.server);
-        let sound = off_the_runtime(move || server.here()).await?;
+        let sound = sound_here(Arc::clone(&self.server)).await?;
+        sound.can_be_recorded(self.computer)?;
         let microphone = sound.microphone(self.picked.as_deref()).cloned();
         let gone = self.picked.is_some()
             && self.picked.as_deref() != microphone.as_ref().map(|one| one.id.as_str());
         if gone {
             self.picked = None;
-        }
-        if microphone.is_none() && !(self.computer && sound.computer) {
-            return Err("No microphone is connected".to_owned());
         }
         let mut computer = self.computer && sound.computer;
         let mut run = self.open(microphone.clone(), computer).await;
@@ -898,6 +1007,7 @@ impl Session {
         computer: bool,
     ) -> Result<Run, String> {
         let server = Arc::clone(&self.server);
+        let (waits, wanted) = Wanted::new();
         let plan = Plan {
             folder: self.folder.clone(),
             format: self.format,
@@ -906,15 +1016,21 @@ impl Session {
             segment_nanos: self.segment_nanos,
             microphone,
             computer,
+            wanted,
         };
         let loudness = self.loudness.clone();
-        let mut run = off_the_runtime(move || Run::open(server.as_ref(), &plan, loudness)).await?;
         let deadline = tokio::time::Instant::now() + START_WAIT;
+        let mut run = within(START_WAIT, move || {
+            Run::open(server.as_ref(), &plan, loudness)
+        })
+        .await
+        .ok_or("The sound server does not answer")??;
         loop {
             let signal = tokio::time::timeout_at(deadline, run.signals.recv()).await;
             match signal {
                 Ok(Some(Signal::Sound)) => {
                     self.first_sound = Some(self.began.elapsed().as_secs_f64());
+                    waits.keep();
                     return Ok(run);
                 }
                 Ok(Some(Signal::Failed { message, .. })) => {
@@ -971,18 +1087,22 @@ impl Session {
     }
 
     /// The watch's look at a run: PipeWire moves a stream whose microphone was unplugged
-    /// onto another one without a word, so what it listens to is asked, not waited for.
+    /// onto another one without a word, so what it listens to is asked, not waited for. A
+    /// server that does not say sends no sound either.
     async fn look(&mut self, run: &mut Run) -> Option<Lost> {
-        let (listened, _) = run.microphone.as_ref()?;
+        let (listened, source) = run.microphone.as_ref()?;
         if run.silent_for() > SILENT_FOR {
             return Some(Lost::Silent);
         }
-        let now = run.listens_to()?;
+        let (server, source) = (Arc::clone(&self.server), source.clone());
+        let Some(now) = within(SERVER_WAIT, move || server.listens_to(&source)).await else {
+            return Some(Lost::Silent);
+        };
+        let now = now?;
         if now == listened.id {
             return None;
         }
-        let server = Arc::clone(&self.server);
-        let here = off_the_runtime(move || server.here()).await.ok()?;
+        let here = sound_here(Arc::clone(&self.server)).await.ok()?;
         if here.microphones.iter().any(|one| one.id == listened.id) {
             // The person moved the stream in the sound settings: that is their choice.
             if let (Some(moved), Some((listened, _))) = (
@@ -998,11 +1118,7 @@ impl Session {
 
     /// After a loss: the next run, or `None` when the session waits, paused, for the
     /// person. An error is a session that cannot go on at all.
-    async fn go_on(
-        &mut self,
-        lost: Lost,
-        restarted: &mut Option<Instant>,
-    ) -> Result<Option<Run>, String> {
+    async fn go_on(&mut self, lost: Lost) -> Result<Option<Run>, String> {
         if let Lost::Broken(message) = lost {
             return Err(message);
         }
@@ -1012,29 +1128,44 @@ impl Session {
             Lost::Computer => "The computer's sound went away",
             _ => "The microphone was disconnected",
         };
+        let before = match lost {
+            Lost::Computer => self.computer_lost.replace(Instant::now()),
+            _ => self.microphone_lost.replace(Instant::now()),
+        };
+        let again = before.is_some_and(|at| at.elapsed() < HOLDS_AFTER);
         if lost != Lost::Computer {
             self.picked = None;
+        } else if again {
+            // What the computer plays comes and goes. The microphone is not to blame.
+            self.computer = false;
         }
-        let again = restarted.is_some_and(|at| at.elapsed() < HOLDS_AFTER);
-        *restarted = Some(Instant::now());
         let code = match lost {
             Lost::Silent => "micStalled",
             Lost::Computer => "systemAudioLost",
             _ => "micLost",
         };
-        let next = if again {
+        let next = if again && lost != Lost::Computer {
             Err("it was lost again at once".to_owned())
         } else {
             self.start().await
         };
         match next {
             Ok(run) => {
+                let alone = if lost == Lost::Computer && !self.computer {
+                    " alone"
+                } else {
+                    ""
+                };
                 let message = match &run.microphone {
-                    Some((one, _)) => format!("{what}, recording goes on from {}", one.name),
+                    Some((one, _)) => format!("{what}, recording goes on from {}{alone}", one.name),
                     None => format!("{what}, recording goes on"),
                 };
                 self.warn(code, message);
-                *restarted = Some(Instant::now());
+                // Counted from when it was heard again, not from when it was looked for.
+                match lost {
+                    Lost::Computer => self.computer_lost = Some(Instant::now()),
+                    _ => self.microphone_lost = Some(Instant::now()),
+                }
                 Ok(Some(run))
             }
             Err(reason) => {
@@ -1056,8 +1187,17 @@ impl Session {
     /// End a run so that everything it heard is in closed files, waiting for its end.
     async fn end(&mut self, mut run: Run) {
         let deadline = tokio::time::Instant::now() + CLOSE_WAIT;
+        let over = self.began.elapsed();
         if !run.ended {
-            run.pipeline.send_event(gst::event::Eos::new());
+            // Said to what comes after the inputs, not to them: a microphone whose sound
+            // server hangs would not pass it on, and the last seconds would be lost.
+            let entries = std::mem::take(&mut run.entries);
+            within(SERVER_WAIT, move || {
+                for entry in entries {
+                    entry.send_event(gst::event::Eos::new());
+                }
+            })
+            .await;
         }
         // Each closed segment is told only once the next word of the pipeline is
         // known: one followed by another was a rotation, the last one was the end.
@@ -1096,18 +1236,41 @@ impl Session {
         }
         discard(run).await;
         self.loudness.hush();
-        if let Some((partial, began, at)) = last {
-            self.keep(partial, began, at).await;
+        // A segment that was opened and never closed ended when the run was over, not
+        // when its close was given up.
+        if let Some((partial, began)) = self.open.take() {
+            self.leave(&partial, began, over);
         }
-        // A segment that was opened and never closed is what a crash would have left:
-        // it is kept or dropped by the crash's own rule.
-        if self.open.take().is_some() {
-            for resolved in resolve_partial_segments(&self.folder) {
-                if resolved.outcome == PartialSegmentOutcome::Finalized {
-                    let name = format!("audio-{:04}.{}", resolved.index, self.format.extension());
-                    self.closed_segment(resolved.index, &self.folder.join(name), None);
-                }
+        if self.unresolved.is_empty() {
+            if let Some((partial, began, at)) = last {
+                self.keep(partial, began, at).await;
             }
+            return;
+        }
+        // What is left half written is what a crash would have left: the crash's own rule
+        // looks into every such file and keeps it or drops it. The last segment is one of
+        // them for it, and they are told in their order.
+        let mut ends = std::mem::take(&mut self.unresolved);
+        ends.extend(last.and_then(|(partial, began, at)| Some((index_of(&partial)?, began, at))));
+        let mut resolved = resolve_partial_segments(&self.folder);
+        resolved.sort_by_key(|one| one.index);
+        for one in resolved {
+            let bounds = ends.iter().find(|(index, ..)| *index == one.index);
+            if let (PartialSegmentOutcome::Finalized, Some((index, began, at))) =
+                (one.outcome, bounds)
+            {
+                let name = format!("audio-{index:04}.{}", self.format.extension());
+                self.closed_segment(*index, &self.folder.join(name), *began, *at);
+            }
+        }
+    }
+
+    /// Leave a segment's file for [`Self::end`] to look into: it was written to until
+    /// `over`, on the session's timeline.
+    fn leave(&mut self, partial: &Path, began: f64, over: Duration) {
+        if let Some(index) = index_of(partial) {
+            let ended = over.as_secs_f64() - self.run_zero;
+            self.unresolved.push((index, began, ended.max(began)));
         }
     }
 
@@ -1121,20 +1284,21 @@ impl Session {
         self.open = Some((partial, at));
     }
 
-    /// Give a finished segment its own name and tell the session. One that holds nothing
-    /// is removed: a pause in the first instant of a run is not a recording.
+    /// Give a finished segment its own name and tell the session. A segment said to end
+    /// where it began is left as it is: that is how a write that failed is closed too, and
+    /// what was recorded until then is in the file.
     async fn keep(&mut self, partial: PathBuf, began: f64, ended: f64) {
         let Some(index) = index_of(&partial) else {
             return;
         };
+        if ended <= began {
+            self.leave(&partial, began, self.began.elapsed());
+            return;
+        }
         let name = partial.to_string_lossy();
         let finished = PathBuf::from(name.strip_suffix(PARTIAL_SEGMENT_SUFFIX).unwrap_or(&name));
-        let holds_sound = ended > began;
         let target = finished.clone();
         let landed = tokio::task::spawn_blocking(move || {
-            if !holds_sound {
-                return std::fs::remove_file(&partial);
-            }
             // On the disk, not on its way there: a pause promises that.
             std::fs::File::open(&partial)?.sync_all()?;
             std::fs::rename(&partial, &target)
@@ -1142,31 +1306,33 @@ impl Session {
         .await
         .unwrap_or_else(|error| Err(std::io::Error::other(error)));
         match landed {
-            Ok(()) if holds_sound => {
-                let bounds = (self.run_zero + began, self.run_zero + ended);
-                self.closed_segment(index, &finished, Some(bounds));
-            }
-            Ok(()) => {}
+            Ok(()) => self.closed_segment(index, &finished, began, ended),
             Err(error) => {
                 tracing::error!(target: "keeper::recording", %error, index, "a segment could not be finished");
+                let name = finished
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 self.warn(
                     "segmentLost",
-                    format!("Part {} of the recording could not be saved", index + 1),
+                    format!(
+                        "{name} could not be saved, it is kept as {name}{PARTIAL_SEGMENT_SUFFIX}"
+                    ),
                 );
+                self.unsaved = Some(name);
             }
         }
     }
 
-    fn closed_segment(&mut self, index: u32, path: &Path, bounds: Option<(f64, f64)>) {
+    fn closed_segment(&mut self, index: u32, path: &Path, began: f64, ended: f64) {
         self.closed += 1;
-        let (pts_start, pts_end) = bounds.unzip();
         self.tell(RecordingEvent::SegmentClosed {
             index,
             path: Some(path.to_string_lossy().into_owned()),
             bytes: std::fs::metadata(path).ok().map(|metadata| metadata.len()),
             track: Some("audio".to_owned()),
-            pts_start,
-            pts_end,
+            pts_start: Some(self.run_zero + began),
+            pts_end: Some(self.run_zero + ended),
         });
     }
 }
@@ -1180,9 +1346,17 @@ async fn next_signal(run: &mut Option<Run>) -> Signal {
     }
 }
 
-/// Stop a run off the runtime: joining its threads blocks.
-async fn discard(run: Run) {
-    let _ = tokio::task::spawn_blocking(move || drop(run)).await;
+/// Stop a run off the runtime and wait for it, as long as a sound server that answers
+/// takes: one that hangs is let go of, and the thread that waits for it with it.
+async fn discard(mut run: Run) {
+    let stopped = within(SERVER_WAIT, move || {
+        run.stopped = true;
+        run.pipeline.set_state(gst::State::Null)
+    })
+    .await;
+    if stopped.is_none() {
+        tracing::warn!(target: "keeper::recording", "the sound server does not let go of a run");
+    }
 }
 
 /// `7` for `audio-0007.m4a.partial`.

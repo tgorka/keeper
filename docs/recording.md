@@ -63,7 +63,14 @@ same numbering, so a recording made here opens there.
 - **A microphone that goes away** ends its segment, and the recording goes on from
   the default one with a warning. With none left it is paused, and *Go on* picks up
   whatever microphone is there by then. One that is still listed and sends nothing
-  for three seconds counts as gone too.
+  for three seconds, or whose sound server does not answer, counts as gone too. A
+  pause nobody asked for is always notified. The computer's sound that goes away twice
+  in ten seconds is given up; the microphone goes on alone.
+- **A disk that fills up** (or any write that fails) ends the recording as failed, and
+  what was written until then is kept: the file is judged by the rule for a crash. A
+  finished segment that cannot take its name stays under its `.partial` one, and the
+  message names it.
+- **A computer that sleeps** records nothing meanwhile, and the clock leaves it out.
 - **A crash** (or a kill) costs the last two or three seconds: every segment is
   written through under its `.partial` name with its index renewed every two
   seconds, and the next start or launch finishes it or, if it holds no sound yet,
@@ -643,7 +650,9 @@ anything else reads as the default), `debug.mode` (bool).
   a message where GStreamer's plugins are missing. Your own microphone, by hand:
   `KEEPER_TEST_ROOM=$(mktemp -d)/s cargo nextest run -p keeper recorder_linux::tests::this_room_by_hand --run-ignored all --no-capture`
   (`KEEPER_TEST_COMPUTER=1` adds the computer's sound,
-  `KEEPER_TEST_MICROPHONE=<source>` picks one of `pactl list short sources`).
+  `KEEPER_TEST_MICROPHONE=<source>` picks one of `pactl list short sources`, and
+  `KEEPER_TEST_STEPS="wait 2; pause; wait 1; resume; sh <command>; wait 2"` says what
+  happens to it; with `PULSE_SERVER` set to a private PulseAudio it is nobody's room).
   It records the room you are in: delete the folder afterwards.
 - Real capture needs a **signed build**: sign keeper and the `keeper-rec`
   sidecar with an Apple Development certificate (a free Personal Team works).

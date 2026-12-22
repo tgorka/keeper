@@ -13,13 +13,14 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use keeper_core::error::CoreError;
 use keeper_core::recording::{RecordingClock, RecordingEvent};
 use keeper_core::telemetry::Telemetry;
 use keeper_core::vm::{
     IpcError, RecordingAudioDestinationVm, RecordingAudioSetupVm, RecordingAudioSourceVm,
-    RecordingAudioStartVm, RecordingClockVm, RecordingStatusVm, RecordingTargetVm,
+    RecordingAudioStartVm, RecordingClockVm, RecordingStatusVm, RecordingTargetVm, TccPermission,
 };
 use tauri::State;
 use tokio::sync::{mpsc, oneshot};
@@ -144,43 +145,94 @@ impl PauseControl {
     }
 }
 
-/// A session's recorded time as its status snapshot carries it.
+/// A session's recorded time as its status snapshot carries it: written by the events of
+/// its recorder, and read with each snapshot.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SessionClock(Arc<Mutex<ClockState>>);
+
 #[derive(Debug, Default)]
-pub(crate) struct SessionClock {
+struct ClockState {
     clock: RecordingClock,
     can_pause: bool,
     began: bool,
+    /// The wall clock and the time that goes by, as they were last seen together.
+    met: Option<(u64, Instant)>,
 }
 
-impl SessionClock {
-    pub(crate) fn new(can_pause: bool) -> Self {
-        Self {
-            can_pause,
-            ..Self::default()
+/// How far the two may be apart before it means something: more than any adjustment of
+/// the wall clock by the second, less than a nap.
+const APART_MS: i64 = 1_000;
+
+impl ClockState {
+    /// Look at both clocks. A computer that slept, or whose clock was set, finds the wall
+    /// clock further on than time went by, and the present run did not record that much:
+    /// it began so much later.
+    fn meet(&mut self, wall: u64, at: Instant) {
+        if let Some((wall_then, then)) = self.met {
+            let went_by = i64::try_from(at.duration_since(then).as_millis()).unwrap_or(i64::MAX);
+            let on_the_wall =
+                i64::try_from(i128::from(wall) - i128::from(wall_then)).unwrap_or_default();
+            let apart = on_the_wall.saturating_sub(went_by);
+            if apart.abs() < APART_MS {
+                return;
+            }
+            self.clock.skip(apart);
         }
+        self.met = Some((wall, at));
     }
 
-    /// Fold an event the session machine accepted into the snapshot's clock.
-    pub(crate) fn fold(&mut self, event: &RecordingEvent, status: &Mutex<RecordingStatusVm>) {
-        self.clock.apply(event, ipc::epoch_ms_now());
-        match event {
-            RecordingEvent::CaptureStarted => self.began = true,
-            RecordingEvent::Stopping
-            | RecordingEvent::Finalized
-            | RecordingEvent::Recovered
-            | RecordingEvent::Failed { .. } => self.can_pause = false,
-            _ => {}
-        }
-        if !self.began {
-            return;
-        }
-        ipc::status_lock(status).clock = Some(RecordingClockVm {
+    fn vm(&self) -> RecordingClockVm {
+        RecordingClockVm {
             recorded_ms: self.clock.recorded_ms(),
             running_since_epoch_ms: self.clock.running_since_epoch_ms(),
             can_pause: self.can_pause,
             // Of the moment it is read ([`PauseControl::read_level`]), never of an event.
             level: None,
-        });
+        }
+    }
+}
+
+impl SessionClock {
+    pub(crate) fn new(can_pause: bool) -> Self {
+        Self(Arc::new(Mutex::new(ClockState {
+            can_pause,
+            ..ClockState::default()
+        })))
+    }
+
+    /// Fold an event the session machine accepted into the snapshot's clock.
+    pub(crate) fn fold(&self, event: &RecordingEvent, status: &Mutex<RecordingStatusVm>) {
+        let now = ipc::epoch_ms_now();
+        let mut state = self.state();
+        state.meet(now, Instant::now());
+        state.clock.apply(event, now);
+        match event {
+            RecordingEvent::CaptureStarted => state.began = true,
+            RecordingEvent::Stopping
+            | RecordingEvent::Finalized
+            | RecordingEvent::Recovered
+            | RecordingEvent::Failed { .. } => state.can_pause = false,
+            _ => {}
+        }
+        if state.began {
+            ipc::status_lock(status).clock = Some(state.vm());
+        }
+    }
+
+    /// The clock as it is now in a snapshot that is being read, a sleep since the last
+    /// event left out. A session that is over keeps the one it ended with.
+    pub(crate) fn read(&self, snapshot: &mut RecordingStatusVm) {
+        let mut state = self.state();
+        if state.began && snapshot.state.is_live() {
+            state.meet(ipc::epoch_ms_now(), Instant::now());
+            snapshot.clock = Some(state.vm());
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, ClockState> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -272,7 +324,15 @@ pub async fn recording_resume(state: State<'_, AppState>) -> Result<RecordingSta
 /// The recorder's reason as a refusal. Its reasons carry no full stop, because a failure
 /// notice and the tray line go on after them.
 fn sentence(why: String) -> IpcError {
-    refused(format!("{why}."))
+    refused(said(why))
+}
+
+fn said(why: String) -> String {
+    if why.ends_with('.') {
+        why
+    } else {
+        format!("{why}.")
+    }
 }
 
 /// The live session's pause, or the sentence that says why there is none.
@@ -290,13 +350,11 @@ struct Hearable {
 
 #[cfg(target_os = "linux")]
 async fn hearable(_state: &AppState) -> Result<Hearable, String> {
-    use crate::recorder_linux::{Format, Pulse, SoundServer as _};
-    let sound = ipc::off_async_runtime(|| {
-        Format::here()?;
-        Pulse.here()
-    })
-    .await
-    .map_err(|error| error.message)??;
+    use crate::recorder_linux::{sound_here, Format, Pulse};
+    ipc::off_async_runtime(Format::here)
+        .await
+        .map_err(|error| error.message)??;
+    let sound = sound_here(Arc::new(Pulse)).await.map_err(said)?;
     Ok(Hearable {
         computer: sound.computer,
         microphones: sound
@@ -354,20 +412,30 @@ async fn begin(
     telemetry: &Arc<Telemetry>,
     mut session: SessionStart,
 ) -> Result<RecordingStatusVm, IpcError> {
-    use crate::recorder_linux::{Format, LinuxAudioRecorder, Pulse};
+    let recorder = linux_recorder(Arc::new(crate::recorder_linux::Pulse), &mut session).await?;
+    ipc::start_recording_session(app, state, telemetry, session, Arc::new(recorder))
+}
+
+/// The recorder of one session, or why nothing can be recorded now: said before a session
+/// is started, because a start makes a folder, a manifest and a note in the drive.
+#[cfg(target_os = "linux")]
+async fn linux_recorder(
+    server: Arc<dyn crate::recorder_linux::SoundServer>,
+    session: &mut SessionStart,
+) -> Result<crate::recorder_linux::LinuxAudioRecorder, IpcError> {
+    use crate::recorder_linux::{sound_here, Format, LinuxAudioRecorder};
     let format = ipc::off_async_runtime(Format::here)
         .await?
         .map_err(refused)?;
+    sound_here(Arc::clone(&server))
+        .await
+        .and_then(|sound| sound.can_be_recorded(session.system_audio == Some(true)))
+        .map_err(sentence)?;
     let (pause, requests) = PauseControl::new();
     session.audio_extension = format.extension();
-    let recorder = Arc::new(LinuxAudioRecorder::new(
-        Arc::new(Pulse),
-        format,
-        requests,
-        pause.loudness(),
-    ));
+    let recorder = LinuxAudioRecorder::new(server, format, requests, pause.loudness());
     session.pause = Some(pause);
-    ipc::start_recording_session(app, state, telemetry, session, recorder)
+    Ok(recorder)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -380,8 +448,26 @@ async fn begin(
     sidecar_begin(app, state, telemetry, session).await
 }
 
+/// Why a Mac would record nothing of what was asked for, by what the OS answered: the
+/// sidecar hears what the computer plays through ScreenCaptureKit, which is Screen
+/// Recording's to allow (`screen` is `None` where that was not asked for).
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn sidecar_refusal(microphone: TccPermission, screen: Option<bool>) -> Option<&'static str> {
+    if microphone != TccPermission::Granted {
+        return Some(
+            "keeper may not use the microphone. Allow it in System Settings, Privacy & Security, \
+             Microphone.",
+        );
+    }
+    (screen == Some(false)).then_some(
+        "keeper may not hear what the computer plays. Allow it in System Settings, Privacy & \
+         Security, Screen & System Audio Recording, or record the microphone alone.",
+    )
+}
+
 /// The sidecar's audio-only session. The person pressed Start, so this is where the OS
-/// may ask for the microphone.
+/// may ask for the microphone, and for Screen Recording when the computer's sound is
+/// wanted: before a session is started, which makes a folder in the drive.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 async fn sidecar_begin(
     app: tauri::AppHandle,
@@ -390,22 +476,32 @@ async fn sidecar_begin(
     session: SessionStart,
 ) -> Result<RecordingStatusVm, IpcError> {
     use keeper_core::recording::Recorder as _;
-    use keeper_core::vm::TccPermission;
     if !crate::macos_version::recording_supported() {
         return Err(ipc::to_ipc_error(CoreError::Unsupported(
             NOT_HERE.to_owned(),
         )));
     }
-    let permission = state
+    let microphone = state
         .recorder
         .request_microphone()
         .await
         .map_err(ipc::to_ipc_error)?;
-    if permission != TccPermission::Granted {
-        return Err(refused(
-            "keeper may not use the microphone. Allow it in System Settings, Privacy & Security, \
-             Microphone.",
-        ));
+    let screen = if microphone == TccPermission::Granted && session.system_audio == Some(true) {
+        let granted = state
+            .recorder
+            .request_screen_recording()
+            .await
+            .map_err(ipc::to_ipc_error)?;
+        // The one real prompt is spent, as the Recording view's own request says.
+        state
+            .recording_permission_requested
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Some(granted)
+    } else {
+        None
+    };
+    if let Some(why) = sidecar_refusal(microphone, screen) {
+        return Err(refused(why));
     }
     ipc::start_recording_session(app, state, telemetry, session, Arc::clone(&state.recorder))
 }
@@ -536,7 +632,7 @@ mod tests {
     #[test]
     fn the_snapshot_has_a_clock_from_the_first_sound_and_says_what_can_be_paused() {
         let status = Mutex::new(RecordingStatusVm::idle());
-        let mut clock = SessionClock::new(true);
+        let clock = SessionClock::new(true);
         clock.fold(&RecordingEvent::PreflightStarted, &status);
         assert_eq!(at(&status), None, "nothing runs while the devices open");
         clock.fold(&RecordingEvent::CaptureStarted, &status);
@@ -550,7 +646,7 @@ mod tests {
         clock.fold(&RecordingEvent::Stopping, &status);
         assert_eq!(at(&status), Some((false, false)), "a stop cannot be paused");
 
-        let mut mac = SessionClock::new(false);
+        let mac = SessionClock::new(false);
         mac.fold(&RecordingEvent::CaptureStarted, &status);
         assert_eq!(at(&status), Some((true, false)));
     }
@@ -591,6 +687,136 @@ mod tests {
         assert_eq!(level(None), None, "a paused recording is not loud");
         loudness.hush();
         assert_eq!(level(Some(1)), None);
+    }
+
+    /// The snapshot is read after the computer slept for an hour, or after its clock was
+    /// set back: what was recorded is what it was, and it runs on.
+    #[test]
+    fn a_snapshot_read_after_a_sleep_does_not_count_it() {
+        let from = Instant::now();
+        let at = |seconds: u64| from + std::time::Duration::from_secs(seconds);
+        let (wall, hour) = (1_700_000_000_000, 3_600_000);
+        let shown = |state: &ClockState, now: u64| {
+            state.clock.recorded_ms() + now - state.clock.running_since_epoch_ms().expect("runs")
+        };
+        let mut state = ClockState::default();
+        state.meet(wall, at(0));
+        state.clock.apply(&RecordingEvent::CaptureStarted, wall);
+        state.meet(wall + 10_200, at(10));
+        assert_eq!(
+            shown(&state, wall + 10_200),
+            10_200,
+            "a wall clock is never exact"
+        );
+        // Ten seconds, a sleep of an hour, five more seconds.
+        state.meet(wall + hour + 15_000, at(15));
+        assert_eq!(shown(&state, wall + hour + 15_000), 15_000);
+        // The clock is set back by half an hour, and a minute goes by.
+        let back = wall + hour / 2 + 75_000;
+        state.meet(back, at(75));
+        assert_eq!(shown(&state, back), 75_000);
+    }
+
+    /// Nothing is started that cannot record: a start leaves a folder, a manifest and a
+    /// note in the drive, whatever comes of it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_start_with_nothing_to_hear_is_refused_before_a_session_is_made() {
+        use crate::recorder_linux::{Format, Microphone, Sound, SoundServer};
+        struct Here(Result<Sound, String>);
+        impl SoundServer for Here {
+            fn here(&self) -> Result<Sound, String> {
+                self.0.clone()
+            }
+            fn microphone(&self, _id: &str) -> Result<gstreamer::Element, String> {
+                Err("not asked for".to_owned())
+            }
+            fn computer(&self) -> Result<gstreamer::Element, String> {
+                Err("not asked for".to_owned())
+            }
+            fn listens_to(&self, _microphone: &gstreamer::Element) -> Option<String> {
+                None
+            }
+        }
+        if let Err(sentence) = Format::here() {
+            eprintln!("SKIPPED, this machine cannot record: {sentence}");
+            return;
+        }
+        let microphone = Microphone {
+            id: "m".to_owned(),
+            name: "M".to_owned(),
+            is_default: true,
+        };
+        let sound = |microphones: Vec<Microphone>, computer| {
+            Ok(Sound {
+                microphones,
+                computer,
+            })
+        };
+        for (here, wants_computer, refusal) in [
+            (
+                sound(vec![], true),
+                false,
+                Some("No microphone is connected."),
+            ),
+            (
+                sound(vec![], false),
+                true,
+                Some("No microphone is connected."),
+            ),
+            (sound(vec![], true), true, None),
+            (sound(vec![microphone], false), true, None),
+            (
+                Err("No sound server answers.".to_owned()),
+                true,
+                Some("No sound server answers."),
+            ),
+        ] {
+            let mut session = SessionStart {
+                system_audio: Some(wants_computer),
+                ..nothing_asked()
+            };
+            let recorder = linux_recorder(Arc::new(Here(here)), &mut session).await;
+            assert_eq!(
+                recorder.err().map(|error| error.message).as_deref(),
+                refusal
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn nothing_asked() -> SessionStart {
+        SessionStart {
+            target: Some(RecordingTargetVm::AudioOnly),
+            system_audio: None,
+            microphone_enabled: Some(true),
+            microphone_device_id: None,
+            camera_enabled: Some(false),
+            camera_device_id: None,
+            meta_title: None,
+            meta_participants: None,
+            meta_note: None,
+            meta_tags: None,
+            meta_custom: None,
+            note: None,
+            destination: None,
+            audio_extension: "m4a",
+            pause: None,
+        }
+    }
+
+    /// The computer's sound is Screen Recording's to allow on a Mac, and only it.
+    #[test]
+    fn a_mac_that_may_not_hear_what_was_asked_for_says_which_one() {
+        use TccPermission::{Denied, Granted, NotDetermined};
+        assert_eq!(sidecar_refusal(Granted, None), None);
+        assert_eq!(sidecar_refusal(Granted, Some(true)), None);
+        for microphone in [Denied, NotDetermined] {
+            let why = sidecar_refusal(microphone, None).expect("refused");
+            assert!(why.contains("the microphone"), "{why}");
+        }
+        let why = sidecar_refusal(Granted, Some(false)).expect("refused");
+        assert!(why.contains("Screen & System Audio Recording"), "{why}");
     }
 
     #[tokio::test]

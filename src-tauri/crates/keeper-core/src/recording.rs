@@ -155,8 +155,11 @@ pub struct RecordingSession {
     segments_closed: u32,
     /// The sticky, non-fatal session warning (Story 19.4): set by
     /// [`RecordingEvent::Warning`] (last-write-wins message) and never cleared
-    /// for the session's lifetime — a fresh session starts clean.
+    /// for the session's lifetime — a fresh session starts clean — but for one that
+    /// says why the session is paused, which goes when it goes on.
     warning: Option<String>,
+    /// Whether [`Self::warning`] was raised while the session was paused.
+    warned_paused: bool,
 }
 
 impl RecordingSession {
@@ -167,6 +170,7 @@ impl RecordingSession {
             state: SessionState::Idle,
             segments_closed: 0,
             warning: None,
+            warned_paused: false,
         }
     }
 
@@ -183,7 +187,9 @@ impl RecordingSession {
 
     /// The sticky, non-fatal session warning (Story 19.4), or `None` when the
     /// session never warned. Last-write-wins; never cleared for the session's
-    /// lifetime (a fresh session starts clean via [`RecordingSession::new`]).
+    /// lifetime (a fresh session starts clean via [`RecordingSession::new`]), but for
+    /// one raised while it was paused: "the recording is paused" is over once capture
+    /// starts again.
     pub fn warning(&self) -> Option<&str> {
         self.warning.as_deref()
     }
@@ -249,6 +255,7 @@ impl RecordingSession {
             return match self.state {
                 S::Recording | S::Rotating | S::Paused | S::Stopping => {
                     self.warning = Some(message.clone());
+                    self.warned_paused = self.state == S::Paused;
                     Ok(())
                 }
                 _ => Err(self.illegal(&event)),
@@ -269,6 +276,10 @@ impl RecordingSession {
             (S::Stopping, E::Recovered) => S::Recovered,
             _ => return Err(self.illegal(&event)),
         };
+        if self.state == S::Paused && next == S::Recording && self.warned_paused {
+            self.warning = None;
+            self.warned_paused = false;
+        }
         self.state = next;
         Ok(())
     }
@@ -329,6 +340,14 @@ impl RecordingClock {
         self.running_since_epoch_ms
     }
 
+    /// The wall clock went `ms` further than time did — the computer slept, or its clock
+    /// was set — so the present run began that much later on it.
+    pub fn skip(&mut self, ms: i64) {
+        if let Some(since) = self.running_since_epoch_ms.as_mut() {
+            *since = since.saturating_add_signed(ms);
+        }
+    }
+
     /// Fold one accepted event in.
     pub fn apply(&mut self, event: &RecordingEvent, now_epoch_ms: u64) {
         match event {
@@ -353,9 +372,11 @@ impl RecordingClock {
                 let length = segment_length_ms(*pts_start, *pts_end)
                     .unwrap_or_else(|| now_epoch_ms.saturating_sub(since));
                 self.recorded_ms = self.recorded_ms.saturating_add(length);
-                // The next segment began where this one ended, not when its close
-                // was reported, so the reading does not jump at a rotation.
-                self.running_since_epoch_ms = Some(since.saturating_add(length).min(now_epoch_ms));
+                // Everything until now is in that length or was not recorded: a computer
+                // that slept in the middle of a segment has an hour on its wall clock
+                // that no file holds. What the next segment has already is a moment, and
+                // counted when it closes.
+                self.running_since_epoch_ms = Some(now_epoch_ms);
             }
             // What was captured is in a closed segment, or was never written.
             RecordingEvent::Paused => self.running_since_epoch_ms = None,
@@ -3133,6 +3154,9 @@ mod tests {
             })
             .expect("a paused session can still warn");
         assert_eq!(waits.state(), SessionState::Paused);
+        assert_eq!(waits.warning(), Some("no microphone"));
+        waits.apply(RecordingEvent::CaptureStarted).expect("on");
+        assert_eq!(waits.warning(), None, "it does not wait any more");
         for refused in [
             closed(1, None),
             RecordingEvent::Paused,
@@ -3171,8 +3195,8 @@ mod tests {
         ]);
         assert_eq!(
             (clock.recorded_ms(), clock.running_since_epoch_ms()),
-            (3_000, Some(hour + 1_000)),
-            "the next segment began where the last one ended, not when that was said"
+            (3_000, Some(hour + 1_030)),
+            "the closed segment is all that was recorded until its close"
         );
         let mut clock = clock;
         clock.apply(&closed(2, Some((3_600.0, 3_602.0))), hour + 3_050);
@@ -3181,6 +3205,39 @@ mod tests {
         assert_eq!(
             (clock.recorded_ms(), clock.running_since_epoch_ms()),
             (5_000, None)
+        );
+    }
+
+    /// The computer sleeps for an hour ten seconds into a segment of half an hour: the
+    /// wall clock has it, and no file does.
+    #[test]
+    fn the_clock_does_not_count_a_sleep() {
+        let (minute, hour) = (60_000, 3_600_000);
+        let rotated = hour + 30 * minute;
+        let (_, mut clock) = played(vec![
+            (0, RecordingEvent::PreflightStarted),
+            (0, RecordingEvent::CaptureStarted),
+            (rotated, RecordingEvent::SegmentRotating),
+            (rotated, closed(0, Some((0.0, 1_800.0)))),
+            (rotated, RecordingEvent::CaptureStarted),
+        ]);
+        let shown = |clock: &RecordingClock, now: u64| {
+            clock.recorded_ms() + now - clock.running_since_epoch_ms().expect("it runs")
+        };
+        assert_eq!(shown(&clock, rotated) / minute, 30);
+
+        // The next one is noticed in the middle of a segment, by the wall clock alone.
+        clock.skip(i64::try_from(hour).expect("fits"));
+        assert_eq!(shown(&clock, rotated + hour + 2 * minute) / minute, 32);
+        clock.apply(
+            &closed(1, Some((1_800.0, 1_920.0))),
+            rotated + hour + 2 * minute,
+        );
+        clock.apply(&RecordingEvent::Paused, rotated + hour + 2 * minute);
+        clock.skip(i64::try_from(hour).expect("fits"));
+        assert_eq!(
+            (clock.recorded_ms(), clock.running_since_epoch_ms()),
+            (32 * minute, None)
         );
     }
 

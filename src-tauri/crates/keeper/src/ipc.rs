@@ -211,6 +211,9 @@ pub struct RecordingRun {
     durability: Option<Arc<RecordingDurabilityReader>>,
     /// How this session is paused, or `None` when its recorder cannot.
     pause: Option<PauseControl>,
+    /// The session's recorded time, the sink's own: read with each snapshot, because the
+    /// computer may have slept since the last event.
+    clock: SessionClock,
 }
 
 /// Lock an optional-slot mutex, recovering a poisoned lock instead of propagating —
@@ -5520,7 +5523,8 @@ pub(crate) fn status_lock(
 /// Onset detection happens under the snapshot lock (compare-then-set): the
 /// notification fires only when `error` / `warning` transitions `None → Some`.
 /// A sticky warning that repeats (last-write-wins message update, Story 19.4)
-/// updates the text but never re-fires. The `platform.notify` call itself runs
+/// updates the text but never re-fires, unless it says that the session is paused:
+/// nothing is recorded until somebody comes. The `platform.notify` call itself runs
 /// AFTER the lock is released — a slow/blocking notifier must never stall the
 /// snapshot readers (tray tick, status poll, quit finalize).
 fn fold_recording_event(
@@ -5542,9 +5546,16 @@ fn fold_recording_event(
         _ => None,
     };
     let started = matches!(event, RecordingEvent::CaptureStarted);
+    let warned = machine.warning().map(str::to_owned);
     if machine.apply(event).is_err() {
         return false;
     }
+    // Going on ends the warning that said why the session waited: the snapshot's goes
+    // with it, unless it is another one's by now (the disk guard's).
+    let settled = warned.filter(|_| machine.warning().is_none());
+    // A session that waits for the person has to say so whatever it said before; one
+    // that goes on says its first warning and keeps the rest on the snapshot.
+    let waits = machine.state() == SessionState::Paused;
     let (fault_onset, warning_onset) = {
         let mut snapshot = status_lock(status);
         snapshot.state = recording_ui_state(machine.state());
@@ -5557,8 +5568,11 @@ fn fold_recording_event(
             snapshot.error = Some(message.clone());
             onset.then_some(message)
         });
+        if settled.is_some() && snapshot.warning == settled {
+            snapshot.warning = None;
+        }
         let warning_onset = warning.and_then(|message| {
-            let onset = snapshot.warning.is_none();
+            let onset = snapshot.warning.is_none() || waits;
             snapshot.warning = Some(message.clone());
             onset.then_some(message)
         });
@@ -5571,7 +5585,7 @@ fn fold_recording_event(
         keeper_core::notify::notify_recording_fault(platform, &reason);
     }
     if let Some(message) = warning_onset {
-        if machine.state() == SessionState::Paused {
+        if waits {
             keeper_core::notify::notify_recording_paused(platform, &message);
         } else {
             keeper_core::notify::notify_recording_warning(platform, &message);
@@ -7685,6 +7699,7 @@ pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
         crate::note_recording_ipc::started(note, session_id);
     }
     let clock = SessionClock::new(pause.is_some());
+    let task_clock = clock.clone();
     // The handle is stored into the run slot below (Story 18.2): aborting it is
     // the quit kill-timeout's force-kill lever (see `RecordingRun::driver`).
     let driver = tauri::async_runtime::spawn(async move {
@@ -7700,7 +7715,7 @@ pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
             archive: task_archive,
             mic_lost: Box::new(move |cause| task_telemetry.capture_mic_lost(cause)),
             mic_lost_reported: [false; 3],
-            clock,
+            clock: task_clock,
         };
         let sink = Box::new(move |event: RecordingEvent| sink_state.handle(event))
             as Box<dyn FnMut(RecordingEvent) + Send>;
@@ -7810,6 +7825,7 @@ pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
         // folder, which never asks the engine anything.
         durability,
         pause,
+        clock,
     });
     Ok(snapshot)
 }
@@ -7896,6 +7912,7 @@ fn live_snapshot(
     // Bind the clone first so the transient `status` MutexGuard drops before
     // `guard` (both released as this returns).
     let mut snapshot = status_lock(&run.status).clone();
+    run.clock.read(&mut snapshot);
     if let (Some(clock), Some(pause)) = (snapshot.clock.as_mut(), run.pause.as_ref()) {
         pause.read_level(clock);
     }
@@ -13456,6 +13473,7 @@ mod tests {
             // `local`, and no engine is ever asked (Story 41.6).
             durability: None,
             pause: None,
+            clock: SessionClock::default(),
         }))
     }
 
@@ -17139,6 +17157,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(folder.parent().expect("temp"));
     }
 
+    /// A USB microphone goes and recording goes on from the laptop's, which is said once;
+    /// later that one goes too, and the recording waits. Nobody asked for that, so it is
+    /// said whatever was said before, every time, and is over once it goes on.
+    #[test]
+    fn a_pause_nobody_asked_for_is_said_whatever_was_said_before() {
+        let folder = scan_temp_dir("rec-paused-again").join("session");
+        let mut sink = recording_sink_in(&folder, None);
+        let platform = Arc::new(CapturingPlatform::new());
+        sink.platform = platform.clone();
+        sink.clock = SessionClock::new(true);
+        let warn = |message: &str| RecordingEvent::Warning {
+            code: "micLost".to_owned(),
+            message: message.to_owned(),
+        };
+        let shown = |sink: &RecordingSink| status_lock(&sink.status).warning.clone();
+        const PAUSED: &str = "The microphone was disconnected, the recording is paused";
+        const ELSEWHERE: &str = "The microphone was disconnected, recording goes on from Laptop";
+        sink.handle(RecordingEvent::PreflightStarted);
+        sink.handle(RecordingEvent::CaptureStarted);
+        close_segment(&mut sink, 0);
+        sink.handle(RecordingEvent::Paused);
+        sink.handle(RecordingEvent::CaptureStarted);
+        sink.handle(warn(ELSEWHERE));
+        for index in [1, 2] {
+            close_segment(&mut sink, index);
+            sink.handle(RecordingEvent::Paused);
+            sink.handle(warn(PAUSED));
+            assert_eq!(shown(&sink).as_deref(), Some(PAUSED));
+            sink.handle(RecordingEvent::CaptureStarted);
+            assert_eq!(shown(&sink), None, "it is not paused any more");
+        }
+        let said: Vec<String> = platform.calls().into_iter().map(|one| one.0).collect();
+        assert_eq!(
+            said,
+            ["Recording warning", "Recording paused", "Recording paused"]
+        );
+
+        // What is wrong while it records stays said when it is paused and goes on.
+        sink.handle(warn(ELSEWHERE));
+        close_segment(&mut sink, 3);
+        sink.handle(RecordingEvent::Paused);
+        sink.handle(RecordingEvent::CaptureStarted);
+        assert_eq!(shown(&sink).as_deref(), Some(ELSEWHERE));
+        // And the disk guard's own warning is not the microphone's to clear.
+        close_segment(&mut sink, 4);
+        sink.handle(RecordingEvent::Paused);
+        sink.handle(warn(PAUSED));
+        status_lock(&sink.status).warning = Some("Low disk space".to_owned());
+        sink.handle(RecordingEvent::CaptureStarted);
+        assert_eq!(shown(&sink).as_deref(), Some("Low disk space"));
+        let _ = std::fs::remove_dir_all(folder.parent().expect("temp"));
+    }
+
     /// The AC's counters in one session (FR-137, FR-146): 48 rotations produce 48
     /// ledger lines and 48 assertions, ONE `.gitattributes` write and ONE
     /// `manifest.json` write — the metadata of a live session is not rewritten
@@ -17455,6 +17526,7 @@ mod tests {
                 archive,
             ))),
             pause: None,
+            clock: SessionClock::default(),
         }))
     }
 
@@ -17576,6 +17648,7 @@ mod tests {
             destination_dir: folder.clone(),
             durability: None,
             pause: None,
+            clock: SessionClock::default(),
         }));
 
         for _ in 0..3 {
