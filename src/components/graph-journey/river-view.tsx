@@ -136,6 +136,7 @@ import { type Flag, PinButton, PlaceFlags, ReplaceFlag } from "./places/flags";
 import { PlaceGlyph } from "./places/icons";
 import { KeepSearch } from "./places/keep-search";
 import {
+  type KeptAnswer,
   keptOf,
   keptReading,
   lookedAt,
@@ -199,6 +200,10 @@ const FILTER_FIELD = "[data-filter-field]";
 /** The first result on the search stone, and the stone itself when it lists none. */
 const FIRST_FOUND = `[data-index="0"] [data-row-of="${SEARCH_STONE}"]`;
 const FOUND_STONE = "[data-search-answer]";
+/** What takes focus on whatever stands in the river: the stone's name. */
+const RIVER_HOME = '[data-place="river"] [data-stone-button], [data-place-stone] [data-focus-home]';
+/** How long a row that is come back to may take to be listed. */
+const REVEAL_MS = 1_200;
 
 function Landscape({ id }: { id: LandscapeId }) {
   const sources = artSources(LANDSCAPES[id].art);
@@ -334,6 +339,8 @@ interface PlacesProps {
   onlyFresh: boolean;
   onOnlyFresh(only: boolean): void;
   onTarget(target: PlaceTarget): void;
+  /** A neighbour on the bank was pressed: no row of the stone. */
+  onNeighbour(target: PlaceTarget): void;
   onPlaceRow(id: string | null): void;
   /** The pin control of what stands in the river, or the question which flag gives its place. */
   pin: ReactNode;
@@ -1064,7 +1071,7 @@ function JourneyMap(
             <PlaceBank
               links={place.face.links}
               boxes={placeBoxes}
-              onTarget={props.onTarget}
+              onTarget={props.onNeighbour}
               driveOf={driveOf}
             />
           )}
@@ -1181,6 +1188,25 @@ function JourneyMap(
     </>
   );
 }
+
+/** A flag that is up in keeper's own window and not in this one: it can give its place all the same. */
+const standInFor = (pin: Pin | null | undefined, slot: number): Flag | null =>
+  pin == null || pin.kind === "node"
+    ? null
+    : {
+        slot,
+        key: `${pin.kind}:${pin.id}`,
+        title:
+          pin.kind === "search"
+            ? "A kept search"
+            : // A feature's id is its name, in small letters.
+              `${pin.id.charAt(0).toUpperCase()}${pin.id.slice(1)}`,
+        icon: pin.kind === "search" ? "bookmark" : "pin",
+        cloth: "plum",
+        reading: { tone: "quiet", text: "Not in this window" },
+        here: false,
+        away: null,
+      };
 
 /** The listed drive a feature names. */
 const driveNamed = (
@@ -1573,6 +1599,9 @@ export default function RiverView({
   });
   /** The kept search whose answer stands. */
   const keptHere = found === null ? null : keptOf(kept, found.question);
+  /** Waiting for a row to show itself, before the focus goes to the stone instead. */
+  const revealing = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(revealing.current), []);
   /** The map asked for the answer on its way, and has counted the going. */
   const askedHere = useRef(false);
   /** The places, for what is asked of them before they are made below. */
@@ -1598,6 +1627,15 @@ export default function RiverView({
               picked: pickedId,
             },
       searching,
+      asking: () =>
+        found === null && askedHere.current && search.waiting
+          ? {
+              question: search.question,
+              title: search.question.sentence ?? `“${search.question.text}”`,
+              saved: null,
+              picked: null,
+            }
+          : null,
       ask: (question) => {
         askedHere.current = !standing;
         search.ask(question);
@@ -1608,18 +1646,37 @@ export default function RiverView({
         else if (at === "answer") {
           setPickedId(id);
           setRevealFound(id);
+          return;
         } else focusAfter.current = `[data-place-row="${CSS.escape(id)}"]`;
+        // A row that is gone, or that never was one, leaves the focus to the stone.
+        const wanted = focusAfter.current;
+        clearTimeout(revealing.current);
+        revealing.current = setTimeout(() => {
+          setReveal((now) => (now === id ? null : now));
+          if (wanted !== null && focusAfter.current === wanted) focusAfter.current = null;
+          const { activeElement } = document;
+          if (activeElement !== null && activeElement !== document.body) return;
+          viewRef.current?.querySelector<HTMLElement>(RIVER_HOME)?.focus({ preventScroll: true });
+        }, REVEAL_MS);
+      },
+      scroll: () => {
+        // Once the list stands: it is another one, or the same one that was scrolled meanwhile.
+        requestAnimationFrame(() => {
+          const list = mapRef.current?.querySelector<HTMLElement>(
+            '[data-place="river"] .journey-face-scroller',
+          );
+          const { entries, matches } = tops.current;
+          const kept = list?.closest('[data-filtering="true"]') ? matches : entries;
+          if (list != null) list.scrollTop = kept.top;
+        });
       },
       focusRiver: (at) => {
-        focusAfter.current =
-          at === "map"
-            ? '[data-place="river"] [data-stone-button]'
-            : at === "place"
-              ? "[data-place-stone] [data-focus-home]"
-              : FOUND_STONE;
+        focusAfter.current = at === "answer" ? FOUND_STONE : RIVER_HOME;
       },
       say: setRefusal,
       placeTitle: (id) => placesNow.current.get(id)?.title ?? "a place",
+      placeIsHere: (id) => placesNow.current.has(id),
+      drives: atlas?.drives.map(driveKey).join() ?? "",
     },
     detached ? null : { at: keptWalk, client, resume: initial.focus === undefined },
   );
@@ -1678,17 +1735,21 @@ export default function RiverView({
               },
               go: (slot) => pinningNow.current?.flag(slot),
             });
-      const settings = withMapSettings(feeds.find(({ id }) => id === "settings") ?? null, {
-        light,
-        lights: LIGHTS,
-        setLight,
-        motion,
-        toggleMotion,
-        pins,
-      });
+      // A window of one node has no feature's flag (JP/AD-3): the light and Motion are in Options.
+      const feed = feeds.find(({ id }) => id === "settings");
+      const settings =
+        feed &&
+        withMapSettings(feed, {
+          light,
+          lights: LIGHTS,
+          setLight,
+          motion,
+          toggleMotion,
+          pins,
+        });
       return [
         ...feeds.filter(({ id }) => id !== "settings"),
-        settings,
+        ...(settings === undefined ? [] : [settings]),
         ...(pins === null ? [] : [pins]),
         ...(port === undefined
           ? []
@@ -1731,7 +1792,10 @@ export default function RiverView({
   /** The feature whose own stone stands in the river. */
   const placeHere = onPlace === null ? null : (places.byId.get(onPlace) ?? null);
   // A feature that is not here any more leaves its stone to the map.
-  const placeGone = onPlace !== null && placeHere === null && places.byId.size > 0;
+  const met = useRef<string | null>(null);
+  if (onPlace === null) met.current = null;
+  else if (placeHere !== null) met.current = onPlace;
+  const placeGone = onPlace !== null && placeHere === null && met.current === onPlace;
   const { toMap } = walk;
   useEffect(() => {
     if (placeGone) toMap(focusedId);
@@ -1753,24 +1817,46 @@ export default function RiverView({
   const answersNow = useRef(answers);
   answersNow.current = answers;
   const keptId = keptHere?.id ?? null;
+  /** What stands on the stone, as its own reading: newer than the last check of it may be. */
+  const onStone = useRef<KeptAnswer | null>(null);
+  if (keptId !== null && found !== null) {
+    onStone.current =
+      found.status === "ready" && found.partial === null && found.problem === null
+        ? {
+            status: "ready",
+            count: found.count,
+            more: found.rest || found.truncated,
+            links: found.hits.flatMap((hit) => hit.placed?.node.link ?? hit.file?.link ?? []),
+            fresh: [],
+          }
+        : null;
+  }
   useEffect(() => {
     if (keptId === null) return;
     return () => {
       const search = port?.doc.get()?.searches.find(({ id }) => id === keptId);
-      const next =
-        search === undefined ? null : lookedAt(search, answersNow.current[keptId] ?? UNREAD);
+      const seen = onStone.current ?? answersNow.current[keptId] ?? UNREAD;
+      onStone.current = null;
+      const next = search === undefined ? null : lookedAt(search, seen);
       if (next !== null) port?.change({ kind: "keepSearch", search: next }).catch(logRiverFailure);
     };
   }, [keptId, port]);
 
   // An answer asked for in the bar is somewhere new: Back returns to what stood there. One the map
   // itself asked for (a flag, a step back) was counted before it was asked.
-  const { leaveUnder } = walk;
+  const { leaveUnder, settleUnder } = walk;
   useEffect(() => {
-    if (!standing) return;
+    // Called off before it answered: the next one is the bar's.
+    if (!searching) askedHere.current = false;
+  }, [searching]);
+  useEffect(() => {
+    if (!standing) {
+      settleUnder();
+      return;
+    }
     if (!askedHere.current) leaveUnder();
     askedHere.current = false;
-  }, [standing, leaveUnder]);
+  }, [standing, leaveUnder, settleUnder]);
   /** Stand a question's answer up from where the person is now. */
   const askFrom = (question: SearchQuestion, through: string | null = null) => {
     walk.leave(through);
@@ -1807,7 +1893,10 @@ export default function RiverView({
     river.travel(to, folder ? hit.path.length + 1 : Math.max(hit.path.length, 1));
   };
   const goLink = async (link: string, through: string | null = null) => {
+    const asked = walk.ticket();
     const state = await places.links.read(link);
+    // They have gone on meanwhile: nobody is moved from where they are now.
+    if (asked !== walk.ticket()) return;
     if (typeof state !== "string") goNode(state.hit, through);
     else {
       setRefusal(
@@ -1826,7 +1915,9 @@ export default function RiverView({
   ) => {
     const place = places.byId.get(id);
     if (place === undefined) return;
+    const asked = walk.ticket();
     const folder = own || onlyFresh ? null : await places.folderOf(place);
+    if (asked !== walk.ticket()) return;
     if (folder !== null) goNode(folder.hit, through);
     else {
       setInspectorOpen(false);
@@ -1860,8 +1951,7 @@ export default function RiverView({
     const flag = places.flags[slot] ?? null;
     if (pin === null || flag === null) return;
     if (flag.here && !onlyFresh) {
-      focusAfter.current =
-        '[data-place="river"] [data-stone-button], [data-place-stone] [data-focus-home]';
+      focusAfter.current = RIVER_HOME;
       setInspectorOpen((open) => open && onPlace === null);
       return;
     }
@@ -1937,10 +2027,11 @@ export default function RiverView({
       folder: node.kind === "Collection",
     },
     title: node.title,
+    links: atlas === null ? [] : linksOf(atlas, node.id),
   });
   const pinEntry = (what: Pinning | null): RiverMenuEntry[] => {
     if (what === null || places.doc === null) return [];
-    const up = places.slotOf(what.pin) >= 0;
+    const up = places.slotOf(what.pin, what.links) >= 0;
     return [
       {
         kind: "item",
@@ -1955,14 +2046,14 @@ export default function RiverView({
   const pinControl = pinHere !== null && !standing && (
     <PinButton
       title={pinHere.title}
-      pinned={places.slotOf(pinHere.pin) >= 0}
+      pinned={places.slotOf(pinHere.pin, pinHere.links) >= 0}
       onToggle={() => pinning.toggle(pinHere)}
     />
   );
   const replaceFlag = pinning.replacing !== null && (
     <ReplaceFlag
       title={pinning.replacing.title}
-      flags={places.flags}
+      flags={places.flags.map((flag, slot) => flag ?? standInFor(places.doc?.pins[slot], slot))}
       onReplace={pinning.replace}
       onCancel={pinning.cancel}
     />
@@ -2052,6 +2143,7 @@ export default function RiverView({
   // biome-ignore lint/correctness/useExhaustiveDependencies: another stone in the river has other edges.
   useEffect(() => {
     setRelated(null);
+    placeRow.current = null;
     // Which flag gives its place was asked of the stone they were on.
     cancelPinning();
   }, [focusedId, onPlace, standing]);
@@ -2080,11 +2172,22 @@ export default function RiverView({
     }
   };
 
+  /**
+   * From the answer to the stone it stands over. When a feature stood between them that is somewhere
+   * new, for the feature is what they were on; else they never left.
+   */
+  const offAnswer = (through: string | null = null) => {
+    if (walk.under !== null) {
+      walk.leave(through);
+      walk.toMap(frame?.focus ?? null);
+    }
+    search.end();
+  };
+
   const activate = (id: string, place: StonePlace) => {
     if (frame === null) return;
     if (standing && id === frame.focus) {
-      // Back to the stone the person never left.
-      search.end();
+      offAnswer();
       return;
     }
     if (placeHere !== null && id === frame.focus) {
@@ -2109,6 +2212,10 @@ export default function RiverView({
   // A crumb is the map's own travel too: the crumb activated becomes the current crumb (a span,
   // not focusable), so focus lands on the new focus stone, as after a travel from the map.
   const jump = (node: GraphRiverNodeVm, at: number) => {
+    if (frame !== null && node.id === frame.focus && standing) {
+      offAnswer();
+      return;
+    }
     if (frame !== null && node.id === frame.focus && placeHere !== null) {
       walk.toUnder();
       return;
@@ -2274,7 +2381,7 @@ export default function RiverView({
     if (frame === null) return;
     if (hit.placed?.node.kind === "Collection") {
       // The search ends when its stone is reached.
-      if (hit.placed.node.id === frame.focus) search.end();
+      if (hit.placed.node.id === frame.focus) offAnswer(hit.id);
       else pick(hit.placed);
     } else if (hit.placed !== null) {
       setPickedId(hit.id);
@@ -2492,7 +2599,9 @@ export default function RiverView({
   };
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (frame === null || event.defaultPrevented) return;
-    if (event.key === "Escape" && current && !standing && (mapFilterOpen || finder.searching)) {
+    // The filter of the stone in sight: under a feature or an answer it waits.
+    const filtering = mapFilterOpen || finder.searching;
+    if (event.key === "Escape" && current && !standing && placeHere === null && filtering) {
       event.preventDefault();
       closeFilter();
       return;
@@ -2741,6 +2850,25 @@ export default function RiverView({
       ambience.toggleMotion();
     }
   };
+
+  // With nothing focused a key goes to the page, not to the map: the places' keys are heard there too
+  // while River is on screen, before keeper's own views hear them (Alt 1 to 5 are theirs on Linux).
+  const fromNowhere = useRef<(event: globalThis.KeyboardEvent) => void>(() => {});
+  fromNowhere.current = (event) => {
+    const { target } = event;
+    if (modalOpen || (target !== document.body && target !== document.documentElement)) return;
+    if (document.querySelector('[role="dialog"], [aria-modal="true"]') !== null) return;
+    const key = placeKey(event);
+    if (key === null) return;
+    event.preventDefault();
+    event.stopPropagation();
+    onPlacesKey(key);
+  };
+  useEffect(() => {
+    const hear = (event: globalThis.KeyboardEvent) => fromNowhere.current(event);
+    window.addEventListener("keydown", hear, true);
+    return () => window.removeEventListener("keydown", hear, true);
+  }, []);
 
   /** Read the map, its lists and the inspector again after a change. */
   const refresh = () => {
@@ -3362,6 +3490,7 @@ export default function RiverView({
                   onlyFresh={walk.standing?.onlyFresh ?? false}
                   onOnlyFresh={walk.setOnlyFresh}
                   onTarget={(target) => goTarget(target, placeRow.current)}
+                  onNeighbour={(target) => goTarget(target)}
                   onPlaceRow={(id) => {
                     placeRow.current = id;
                     walk.settle();

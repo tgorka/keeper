@@ -52,8 +52,11 @@ export interface Places {
   byId: ReadonlyMap<string, PlaceVm>;
   flags: readonly (Flag | null)[];
   links: Links;
-  /** The slot of a pin, or -1. */
-  slotOf(pin: Pin): number;
+  /**
+   * The slot of a pin, or -1. `links` are all the links of what it is about: a stone of several
+   * drives may have been pinned by any of them.
+   */
+  slotOf(pin: Pin, links?: readonly string[]): number;
   /** The feature that lives in the folder in the river. */
   inFolder: PlaceVm | null;
   /**
@@ -146,7 +149,12 @@ export function usePlaces(ask: PlacesAsk): Places {
   );
 
   const slotOf = useCallback(
-    (pin: Pin) => (doc?.pins ?? []).findIndex((held) => held !== null && samePin(held, pin)),
+    (pin: Pin, links: readonly string[] = []) =>
+      (doc?.pins ?? []).findIndex(
+        (held) =>
+          held !== null &&
+          (samePin(held, pin) || (held.kind === "node" && links.includes(held.link))),
+      ),
     [doc],
   );
 
@@ -193,6 +201,8 @@ export function flagTies(
 export interface Pinning {
   pin: Pin;
   title: string;
+  /** Every link of a stone of several drives. */
+  links?: readonly string[];
 }
 
 /** Pinning from the stone: into the first free slot, or asking which flag gives its place. */
@@ -208,13 +218,13 @@ export function usePinning(places: Places, say: (sentence: string) => void) {
   );
   // What is asked about is gone from the question once it is pinned, in whichever window.
   useEffect(() => {
-    if (replacing !== null && slotOf(replacing.pin) >= 0) setReplacing(null);
+    if (replacing !== null && slotOf(replacing.pin, replacing.links) >= 0) setReplacing(null);
   }, [replacing, slotOf]);
   return {
     replacing,
     cancel: useCallback(() => setReplacing(null), []),
     toggle: (what: Pinning) => {
-      const slot = slotOf(what.pin);
+      const slot = slotOf(what.pin, what.links);
       if (slot >= 0) {
         void said({ kind: "unpin", slot });
         return;

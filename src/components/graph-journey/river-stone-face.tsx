@@ -376,7 +376,7 @@ export function RiverStoneFace({
             onMore={finder.loadMore}
             onRetry={finder.retry}
             pager={filtering ? null : PAGER}
-            reveal={filtering ? null : reveal}
+            reveal={reveal}
             onRevealed={onRevealed}
             measure={measure}
             renderRow={(hit) => {

@@ -37,6 +37,8 @@ export interface UseVisits {
   drop(gone: (visit: Visit) => boolean, here: Visit): void;
   /** Everything behind and ahead, to go on with when the map is mounted again. */
   all(): Visits;
+  /** The drives are other ones: nothing that was visited is known here. */
+  clear(): void;
 }
 
 /** Where the map is going, until it lands. */
@@ -116,6 +118,7 @@ export function useVisits(from: Visits = NO_VISITS): UseVisits {
       drop: (gone: (visit: Visit) => boolean, here: Visit) =>
         set(drop(now.current.visits, gone, here), null),
       all: () => now.current.visits,
+      clear: () => set(NO_VISITS, null),
     };
   }, []);
 

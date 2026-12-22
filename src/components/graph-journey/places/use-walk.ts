@@ -33,17 +33,25 @@ export interface WalkView {
     saved: string | null;
     picked: string | null;
   } | null;
+  /** The answer the map asked for that has not come: where the person is on their way to. */
+  asking(): WalkView["answer"];
   /** Something is asked and has not answered, or stands. */
   searching: boolean;
   ask(question: SearchQuestion): void;
   endSearch(): void;
-  /** Bring a row of what stands into view and focus it. */
+  /** Bring a row of what stands into view and focus it; what stands takes focus when it is gone. */
   reveal(at: Stand["at"], id: string): void;
+  /** Scroll the current stone's lists back to where `tops` says. */
+  scroll(): void;
   /** Focus what stands in the river. */
   focusRiver(at: Stand["at"]): void;
   /** Say one sentence to the person. */
   say(sentence: string): void;
   placeTitle(id: string): string;
+  /** Whether the feature can be stood on here. */
+  placeIsHere(id: string): boolean;
+  /** The drives the map is of, so what was visited over others is not offered. */
+  drives: string;
 }
 
 /** One stone, though a drive may have come to it or gone from it since. */
@@ -83,14 +91,21 @@ export interface Walk {
   /** They chose something else: nothing is marked as come back to. */
   settle(): void;
   capture(through?: string | null): Visit | null;
+  /** Moves on whenever the person does: an answer that comes under an old one is not acted on. */
+  ticket(): number;
+  /** An answer went: a step that would lead to where they stand is none. */
+  settleUnder(): void;
+  /** The feature an answer stands over, if one does. */
+  under: Standing | null;
 }
 
 /** What the app window's map was when the person left it for another view of keeper. */
 export interface KeptWalk {
   visits: Visits;
   here: Visit;
-  /** The client it was read through: another one knows other drives. */
+  /** The client it was read through, and the drives it was of. */
   client: unknown;
+  drives: string;
 }
 
 export interface KeepWalk {
@@ -123,7 +138,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
   const capture = useCallback((through: string | null = null, under = false): Visit | null => {
     const { view, standing } = now.current;
     const { frame, river, finder } = view;
-    const answer = under ? null : view.answer;
+    const answer = under ? null : (view.answer ?? view.asking());
     if (frame === null) return null;
     const stand: Stand =
       answer !== null
@@ -166,6 +181,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
     const { view } = now.current;
     const { finder } = view;
     view.tops.current = visit.tops;
+    view.scroll();
     if (visit.filter === null) finder.clearSearch();
     else {
       finder.setText(visit.filter.text);
@@ -186,13 +202,25 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
   }, []);
 
   const go = useCallback(
-    async (visit: Visit) => {
+    async (visit: Visit, resumed = false) => {
       turn.current += 1;
       const mine = turn.current;
       const { view } = now.current;
       const { shown } = view.river;
-      const { request } = visit;
+      const { request, stand } = visit;
+      const passOver = (sentence: string) => {
+        landing.current = null;
+        now.current.view.say(sentence);
+        const next = now.current.visits.passOver(visit);
+        if (next !== null) void go(next);
+      };
+      // One just mounted has not heard its features yet: they are waited for on their stone.
+      if (stand.at === "place" && !resumed && !view.placeIsHere(stand.id)) {
+        passOver(`${visit.title} is not here now.`);
+        return;
+      }
       const there =
+        view.river.settled() &&
         sameFocus(view.frame?.focus ?? null, request.focus) &&
         shown.minPriority === request.minPriority &&
         JSON.stringify(shown.hidden) === JSON.stringify(request.hidden);
@@ -205,10 +233,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
       landing.current = visit;
       const became = await view.river.revisit(request, visit.bankOffset);
       if (mine !== turn.current || became !== "gone") return;
-      landing.current = null;
-      now.current.view.say(`${visit.title} is gone.`);
-      const next = now.current.visits.passOver(visit);
-      if (next !== null) void go(next);
+      passOver(`${visit.title} is gone.`);
     },
     [putBack],
   );
@@ -236,7 +261,10 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
   useEffect(() => {
     if (resumed.current || frame === null) return;
     resumed.current = true;
-    if (before !== null && resume) void go(before.here);
+    if (before === null) return;
+    // Another person's drives, or fewer: their titles are not offered here.
+    if (before.drives !== now.current.view.drives) now.current.visits.clear();
+    else if (resume) void go(before.here, true);
   }, [before, resume, frame, go]);
   const at = keep?.at;
   const client = keep?.client;
@@ -244,7 +272,8 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
     if (at === undefined) return;
     return () => {
       const here = capture();
-      if (here !== null) at.current = { visits: now.current.visits.all(), here, client };
+      const { visits, view } = now.current;
+      if (here !== null) at.current = { visits: visits.all(), here, client, drives: view.drives };
     };
   }, [at, client, capture]);
 
@@ -259,6 +288,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
     const step = (way: "goBack" | "goForward") => () => {
       const from = capture();
       if (from === null) return;
+      turn.current += 1;
       const to = now.current.visits[way](from);
       if (to !== null) void go(to);
     };
@@ -267,6 +297,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
       leave,
       leaveUnder: () => {
         const from = capture(null, true);
+        turn.current += 1;
         setReturnedTo(null);
         if (from !== null) now.current.visits.leave(from);
       },
@@ -278,7 +309,8 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
           back();
           return;
         }
-        leave();
+        // Reached from another feature: the way they came stays behind them, and this is no visit.
+        turn.current += 1;
         setStanding(null);
         view.focusRiver("map");
       },
@@ -309,12 +341,18 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
         if (here !== null) now.current.visits.drop(gone, here);
       },
       settle: () => setReturnedTo(null),
+      ticket: () => turn.current,
+      settleUnder: () => {
+        const here = capture();
+        if (here !== null) now.current.visits.drop(() => false, here);
+      },
       capture,
     };
   }, [capture, go]);
 
   return {
     standing: view.answer === null ? standing : null,
+    under: view.answer === null ? null : standing,
     back: visits.back?.title ?? null,
     forward: visits.forward?.title ?? null,
     returnedTo,

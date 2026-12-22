@@ -177,6 +177,8 @@ export interface River extends RiverState {
    * `gone` when its stone is not there any more, and the map stays where it is.
    */
   revisit(request: RiverRequest, bankOffset: number): Promise<Revisited>;
+  /** Nothing is being read for the person: the frame on screen is where they asked to be. */
+  settled(): boolean;
   /** How many stones the right bank draws: flags beside it may leave room for fewer than a page. */
   setBankShown(count: number): void;
   retry(): void;
@@ -242,6 +244,8 @@ export function useRiver(start?: RiverFocus): River {
   const bankKey = useRef("");
   /** Pages currently being fetched for smooth scrolling so we never duplicate in-flight reads. */
   const bankFetching = useRef(new Set<number>());
+  /** A step back that is looking its stone up, and has not asked for its frame yet. */
+  const recalling = useRef(0);
   /** The most stones the bank draws at once. */
   const bankShown = useRef(Number.POSITIVE_INFINITY);
 
@@ -284,6 +288,8 @@ export function useRiver(start?: RiverFocus): River {
           bankFetching.current.clear();
         }
         const ownBank = frame.banks.find((b) => b.owner === frame.focus);
+        // What is asked next in the same breath, before React has drawn this, goes on from here.
+        latest.current = { ...latest.current, frame, shown: settled, asked: settled };
         setState((s) => {
           const cache = mergeBankFromFrame(s.bankKey, s.bankCache, frame, nextBankKey);
           // Watch re-reads (`!step`) on the same focus/drives/priority preserve the person's
@@ -706,12 +712,22 @@ export function useRiver(start?: RiverFocus): River {
         const { atlas } = latest.current;
         if (atlas === null) return "failed";
         const { focus } = request;
+        // Its turn begins now: what is pressed while it is looked up overtakes it, and what was being
+        // read is overtaken.
+        seq.current += 1;
+        const mine = seq.current;
+        pending.current = null;
+        recalling.current = mine;
         // A window opened anew has not met this stone yet.
-        if (focus !== null && (await atlas.recall(focus)).length === 0) return "gone";
+        const there = focus === null || (await atlas.recall(focus)).length > 0;
+        if (recalling.current === mine) recalling.current = 0;
+        if (mine !== seq.current) return "failed";
+        if (!there) return "gone";
         return (await load(atlas, { ...request, selected: null }, true, bankOffset)) ?? "failed";
       },
       [load],
     ),
+    settled: useCallback(() => pending.current === null && recalling.current === 0, []),
     setBankShown: useCallback((count) => {
       bankShown.current = count;
     }, []),

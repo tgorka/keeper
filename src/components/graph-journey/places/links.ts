@@ -117,6 +117,8 @@ export function useLinks(
   }, [seq]);
 
   const key = [...new Set(wanted)].sort().join("\n");
+  // A drive that has come says nothing of itself: what was away in it is looked for again.
+  const missing = atlas?.missing.map((one) => one.domain).join() ?? "";
   // biome-ignore lint/correctness/useExhaustiveDependencies: each round reads what is known again.
   useEffect(() => {
     if (atlas === null || key === "") return;
@@ -137,7 +139,7 @@ export function useLinks(
     return () => {
       live = false;
     };
-  }, [client, atlas, key, round]);
+  }, [client, atlas, key, round, missing]);
 
   return useMemo(
     () => ({

@@ -6,70 +6,26 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
+import { resetCoreClientForTest } from "@/lib/core";
 import { nodeLink } from "@/lib/links/keeper-link";
-import { RIVER_DRIVES, RIVER_IDS } from "../../../../dev/river-fixture";
-import { docFixture, placesFixture, placesPort } from "../../../../dev/river-places-fixture";
-import { type RiverTransportOptions, riverTransport } from "../../../../dev/river-transport";
+import {
+  back,
+  crumbs,
+  enter,
+  flags,
+  forward,
+  goTo,
+  NO_PINS,
+  NOTES,
+  opened,
+  rig,
+  river,
+  shellWith,
+} from "@/test/river-map-rig";
+import { RIVER_IDS } from "../../../../dev/river-fixture";
+import { docFixture, placesFixture } from "../../../../dev/river-places-fixture";
 import RiverView from "../river-view";
-import type { JourneyShell } from "../shell-port";
-import type { PlacesDoc, PlaceVm } from "./contract";
-
-const NOTES = nodeLink("tgdrive", RIVER_IDS.notes);
-
-function rig(options: RiverTransportOptions = {}) {
-  const transport = riverTransport({
-    domains: RIVER_DRIVES,
-    ...options,
-    answer: (operation, input) => {
-      const own = options.answer?.(operation, input);
-      if (own !== undefined || operation !== "link.resolve") return own;
-      const [, domain, node] =
-        /^keeper:\/\/d\/([^/]+)\/node\/(.+)$/.exec((input as { link: string }).link) ?? [];
-      return { kind: "node", server: RIVER_DRIVES[0].server, domain, node };
-    },
-  });
-  resetCoreClientForTest(createCoreClient(transport));
-  return transport;
-}
-
-const NO_PINS: PlacesDoc = { pins: [null, null, null, null, null], searches: [], seen: {} };
-
-function shellWith(port: ReturnType<typeof placesPort> | undefined): JourneyShell {
-  return {
-    openWindow: vi.fn(async () => "opened"),
-    LeafViewer: () => null,
-    places: port,
-  };
-}
-
-async function opened({
-  places = placesFixture(0),
-  doc = docFixture(0) as PlacesDoc | null,
-  port = placesPort(places, doc) as ReturnType<typeof placesPort> | undefined,
-} = {}) {
-  const view = render(<RiverView shell={shellWith(port)} />);
-  await screen.findByRole("list", { name: "All drives entries" });
-  return { port: port as ReturnType<typeof placesPort>, view };
-}
-
-const river = () => document.querySelector<HTMLElement>('[data-place="river"]') as HTMLElement;
-const crumbs = () =>
-  within(screen.getByRole("navigation", { name: "Breadcrumb" }))
-    .getAllByRole("listitem")
-    .map((item) => item.textContent);
-const flags = () => screen.getByRole("group", { name: "Pinned places" });
-const goTo = (name: string) =>
-  fireEvent.click(within(flags()).getByRole("button", { name: new RegExp(`^Go to ${name}`) }));
-const back = () => screen.getByRole("button", { name: /^Back/ });
-const forward = () => screen.getByRole("button", { name: /^Forward/ });
-const enter = async (name: string) => {
-  const stone = [...document.querySelectorAll<HTMLElement>('[data-place="right"]')].find(
-    (el) => el.querySelector(".journey-title-text")?.textContent === name,
-  );
-  fireEvent.click(stone?.querySelector("[data-stone-button]") as HTMLElement);
-  await screen.findByRole("list", { name: `${name} entries` });
-};
+import type { PlaceVm } from "./contract";
 
 afterEach(() => {
   resetCoreClientForTest();
