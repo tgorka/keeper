@@ -37,7 +37,9 @@ struct Held {
     replica: Arc<dyn Replica>,
 }
 
-fn kind(kind: keeper_accounts_api::DomainKind) -> DomainKind {
+/// A domain's kind as the server lists it, in the words [`read`] takes.
+#[must_use]
+pub fn kind(kind: keeper_accounts_api::DomainKind) -> DomainKind {
     match kind {
         keeper_accounts_api::DomainKind::General => DomainKind::General,
         keeper_accounts_api::DomainKind::Personal => DomainKind::Personal,

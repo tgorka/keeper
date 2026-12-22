@@ -4310,6 +4310,8 @@ dependencies = [
  "keeper-runtime",
  "keeper-runtime-api",
  "keeper-sessions-api",
+ "keeper-settings",
+ "keeper-settings-api",
  "keeper-testkit",
  "keeper-wire",
  "keeper-wire-api",
@@ -4452,6 +4454,7 @@ dependencies = [
  "keeper-runtime",
  "keeper-runtime-api",
  "keeper-sessions-api",
+ "keeper-settings",
  "keeper-wire",
  "keeper-wire-api",
  "keyring",
@@ -4838,6 +4841,7 @@ name = "keeper-settings"
 version = "0.14.4"
 dependencies = [
  "hex",
+ "keeper-app-api",
  "keeper-paths",
  "keeper-ports",
  "keeper-replica",

@@ -1738,6 +1738,153 @@
         "positional": [],
         "words": [
           "app",
+          "home"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "app.home",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Every `app` operation takes no argument.",
+        "title": "NoInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "AppHomeChannel": {
+            "description": "Which keeper a device runs.",
+            "enum": [
+              "latest",
+              "nightly"
+            ],
+            "type": "string"
+          },
+          "AppHomeFeatureVm": {
+            "properties": {
+              "from": {
+                "$ref": "#/$defs/AppHomeLayer"
+              },
+              "id": {
+                "description": "keeper's own id of the feature.",
+                "type": "string"
+              },
+              "locked": {
+                "description": "The organisation set it for everyone.",
+                "type": "boolean"
+              },
+              "shown": {
+                "description": "Whether its stage shows it on this device's channel.",
+                "type": "boolean"
+              },
+              "stage": {
+                "$ref": "#/$defs/AppHomeStage"
+              }
+            },
+            "required": [
+              "id",
+              "stage",
+              "shown",
+              "locked",
+              "from"
+            ],
+            "type": "object"
+          },
+          "AppHomeLayer": {
+            "description": "The kind of layer a value comes from; never which domain.",
+            "oneOf": [
+              {
+                "const": "default",
+                "description": "Built into keeper.",
+                "type": "string"
+              },
+              {
+                "const": "organisation",
+                "description": "The organisation's document.",
+                "type": "string"
+              },
+              {
+                "const": "group",
+                "description": "A group's document.",
+                "type": "string"
+              },
+              {
+                "const": "you",
+                "description": "The person's own document.",
+                "type": "string"
+              },
+              {
+                "const": "device",
+                "description": "The person's own document, for this device.",
+                "type": "string"
+              }
+            ]
+          },
+          "AppHomeStage": {
+            "description": "Where a feature is shown, the most visible first.",
+            "enum": [
+              "latest",
+              "nightly",
+              "off"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "What keeper shows on this device, and why. Visibility only: it grants and\nprotects nothing. Every field is a flag, a number or a word of keeper's\nown closed lists, so a caller learns no domain it may not read.",
+        "properties": {
+          "channel": {
+            "$ref": "#/$defs/AppHomeChannel"
+          },
+          "channel_from": {
+            "$ref": "#/$defs/AppHomeLayer"
+          },
+          "features": {
+            "items": {
+              "$ref": "#/$defs/AppHomeFeatureVm"
+            },
+            "type": "array"
+          },
+          "organisation": {
+            "description": "Whether this device reads an organisation's domain; never its name.",
+            "type": "boolean"
+          },
+          "unused_documents": {
+            "description": "How many documents could not be used; a domain that could not be read\nat all counts as one.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "organisation",
+          "channel",
+          "channel_from",
+          "features",
+          "unused_documents"
+        ],
+        "title": "AppHomeVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "the channel and the features resolved for this device; no domain is named",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "app",
           "modules"
         ]
       },

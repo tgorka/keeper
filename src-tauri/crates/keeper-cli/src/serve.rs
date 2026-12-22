@@ -13,15 +13,22 @@
 //! server (refreshing them periodically while serving) and holds each listed
 //! domain's directory, as the app does.
 //!
-//! Exit codes: `0` stopped by a signal; `2` `--writes propose`; `3` the
-//! state is not keeper-cli's, is unsafe, is locked by another process,
-//! cannot be locked here, its socket's place is refused, or a `--domain` is
-//! not opened here or may not be listed (MA/OQ-3); `1` anything else.
+//! `--home <domain>` holds the organisation's domain for `app.home` alone: it
+//! is opened and its directory followed, and it is handed to nothing else.
+//!
+//! Exit codes: `0` stopped by a signal; `2` `--writes propose`, or a `--home`
+//! that is no `--database` or is a `--domain` too; `3` the state is not
+//! keeper-cli's, is unsafe, is locked by another process, cannot be locked
+//! here, its socket's place is refused, a `--domain` is not opened here or
+//! may not be listed (MA/OQ-3), or the `--home` is not opened here or is not
+//! the organisation's; `1` anything else.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use keeper_accounts_api::DomainKind;
+use keeper_graph::module::DomainBinding;
 use keeper_graph::wire_host::{eligibility, GraphWireHost, HeldDomain};
 use keeper_ports::Source;
 use keeper_runtime::system_now_ms;
@@ -55,6 +62,11 @@ pub struct Args {
     /// None: the socket reaches no domain.
     #[arg(long)]
     domain: Vec<String>,
+    /// The organisation's domain, read only to answer `app.home`: one of the
+    /// `--database`s and no `--domain`. Nothing else reaches or names it.
+    /// None: `app.home` answers keeper's built-in defaults.
+    #[arg(long)]
+    home: Option<String>,
     /// How a write through the socket is treated: `refuse` or `apply`.
     #[arg(long, default_value = "refuse")]
     writes: String,
@@ -96,6 +108,20 @@ pub fn main(mut args: Args, printer: &Printer) -> u8 {
             return crate::EXIT_CONFIG;
         }
     };
+    if let Some(home) = &args.home {
+        let detail = if !args.database.contains(home) {
+            Some("--home names one of the --database domains")
+        } else if args.domain.contains(home) {
+            Some("--home is read for app.home alone: it cannot also be a --domain")
+        } else {
+            None
+        };
+        if let Some(detail) = detail {
+            let answer = json!({"ok": false, "error": "invalid_home", "detail": detail});
+            printer.answer(&answer, |_| detail.to_owned());
+            return crate::EXIT_CONFIG;
+        }
+    }
     if args.node_context {
         // Match the server identity sent by the launcher-bound MCP reader.
         let Ok(Some(server)) = keeper_ports::server::ServerUrl::parse(&args.url) else {
@@ -144,6 +170,19 @@ fn listable(state: &Path, source: &Source, domain: &DomainRef) -> Result<(), Str
     keeper_accounts::listable_now(state, &domain.server, &domain.domain)
 }
 
+/// The domains of `bindings` whose replicas opened.
+fn held_domains(bindings: &[DomainBinding]) -> Vec<HeldDomain> {
+    bindings
+        .iter()
+        .filter_map(|b| {
+            Some(HeldDomain {
+                domain: DomainRef::new(&b.server, &b.database),
+                source: b.source.as_ref().ok()?.clone(),
+            })
+        })
+        .collect()
+}
+
 /// The wire's host over `held`, asking the domain's kind at every call.
 fn wire_host(state: &Path, policy: WirePolicy, held: Vec<HeldDomain>) -> GraphWireHost {
     let kept = state.to_path_buf();
@@ -176,16 +215,13 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
             return crate::EXIT_CONFIG;
         }
     };
-    let held: Vec<HeldDomain> = bindings
-        .iter()
-        .filter_map(|b| {
-            let source = b.source.as_ref().ok()?;
-            Some(HeldDomain {
-                domain: DomainRef::new(&b.server, &b.database),
-                source: source.clone(),
-            })
-        })
-        .collect();
+    // `--home`'s domain leaves the list here: no module, `app.domains` or
+    // wire host below is given it, so nothing but `app.home` can reach it.
+    let (home, bindings): (Vec<DomainBinding>, Vec<DomainBinding>) = bindings
+        .into_iter()
+        .partition(|b| args.home.as_deref() == Some(b.database.as_str()));
+    let held = held_domains(&bindings);
+    let home_held = held_domains(&home);
     // The reach list, checked once here and again at every call (MA/OQ-3):
     // the replica's half, then the domain's kind (123.7, A-9, A-22 d).
     let discovery_error = match token.as_deref() {
@@ -208,7 +244,33 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         .iter()
         .map(|n| DomainRef::new(&args.url, n))
         .collect();
-    crate::reach::follow_directory(&held, &listed_refs, crate::reach::DIRECTORY_WAIT).await;
+    // The home's documents are rows of its directory unit, its one unit.
+    let followed = [held.clone(), home_held.clone()].concat();
+    let follow: Vec<DomainRef> = listed_refs
+        .iter()
+        .cloned()
+        .chain(home_held.iter().map(|h| h.domain.clone()))
+        .collect();
+    crate::reach::follow_directory(&followed, &follow, crate::reach::DIRECTORY_WAIT).await;
+    if let Some(name) = &args.home {
+        if home_held.is_empty() {
+            let detail = format!("{name} cannot be the home: it is not opened here");
+            return refuse(printer, "home_refused", &detail);
+        }
+        match crate::home::kind_of(&args.state, &args.url, name) {
+            Some(DomainKind::General) => {}
+            Some(DomainKind::Personal | DomainKind::Group) => {
+                let detail =
+                    format!("{name} cannot be the home: it is not the organisation's domain");
+                return refuse(printer, "home_refused", &detail);
+            }
+            // Asked again at every call: the node serves without it.
+            None => tracing::warn!(
+                domain = %name,
+                "what kind of domain the home is is not known here yet; app.home answers without it"
+            ),
+        }
+    }
     let mut listed = Vec::with_capacity(args.domain.len());
     for (name, pair) in args.domain.iter().zip(listed_refs) {
         let refusal = match held.iter().find(|h| h.domain == pair) {
@@ -245,6 +307,11 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
             tracing::info!(%domain, %error, "graph: a domain's graph is not subscribed");
         }
     }
+    let home: Vec<Source> = home_held
+        .into_iter()
+        .map(|h| h.source)
+        .chain(listed_sources.iter().cloned())
+        .collect();
     let jobs = crate::jobs::bindings_over(&args.state, &args.url, &listed_sources);
     let files =
         crate::files::bindings_over(&args.state, &args.url, &listed_sources, token.as_deref());
@@ -253,6 +320,7 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
     let dispatch = match crate::compose::serve(
         config,
         &args.url,
+        home,
         bindings,
         jobs,
         files,
@@ -351,8 +419,6 @@ mod tests {
 
     use keeper_accounts::{DomainsVm, NotListable};
     use keeper_accounts_api::discovery::DomainEntry;
-    use keeper_accounts_api::DomainKind;
-    use keeper_graph::module::DomainBinding;
     use keeper_ports::server::ServerUrl;
     use keeper_ports::{Replica, ReplicaSpec, RowOp};
     use keeper_replica::SyncularReplica;

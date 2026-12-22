@@ -1142,6 +1142,49 @@ async fn the_home_stream_follows_a_card_and_nothing_else() {
     drop(headless.stop().await);
 }
 
+/// `app.home` over the pair and over `wire.sock` is keeperd's own home, less
+/// every name: the held domain is not in it, and a document of it that cannot
+/// be used is a number.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_home_is_keeperd_s_home_and_names_no_domain() {
+    use keeper_core::org_account::layout::DeviceClass;
+
+    let (dir, headless, _server, channel) = attached(report()).await;
+    let hq = keeperds_hq(&headless);
+    let Value::Object(values) = json!({
+        "key": "drive/card.toml", "dir": "", "value": json!("tgdrive is no card").to_string(),
+        "value_blob": null, "revision": 1, "issuer": "admin", "updated_at_ms": 1,
+        "author_actor": "admin", "author_client": "admin",
+    }) else {
+        unreachable!("an object literal")
+    };
+    hq.replica("tgdrive")
+        .expect("held")
+        .mutate(vec![keeper_ports::RowOp::Upsert {
+            table: "config_values".to_owned(),
+            values,
+            base_version: None,
+        }])
+        .expect("written");
+    let home = hq.home(DeviceClass::Desktop).expect("open");
+    assert_eq!(home.drives[0].domain, "tgdrive", "{home:?}");
+    assert_eq!(home.faults.len(), 1, "{home:?}");
+
+    let pair = channel.call("app.home", json!({})).await.expect("the home");
+    assert_eq!(pair, json!(home.answer()));
+    assert_eq!(pair["unused_documents"], 1, "{pair}");
+    assert!(!pair.to_string().contains("tgdrive"), "{pair}");
+    let wire = Client::connect(dir.path(), "keeperd-window-test")
+        .await
+        .expect("connects");
+    for through in [Door::Cli, Door::Mcp] {
+        let answer = wire.call("app.home", json!({}), door(through)).await;
+        assert_eq!(answer.expect("the home"), pair, "{through:?}");
+    }
+    drop(channel);
+    drop(headless.stop().await);
+}
+
 /// INV-3: with no agents server in keeperd, `home` answers the built-in
 /// default and stays open, where every other stream is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1164,6 +1207,10 @@ async fn with_no_agents_server_the_home_is_the_default() {
     let (seq, home) = next_home(&channel, &subscription, 0).await;
     assert_eq!(home, json!(keeper_core::hq::home::built_in()));
     assert_eq!(home["drives"], json!([]));
+    assert_eq!(
+        channel.call("app.home", json!({})).await.expect("the home"),
+        json!(keeper_core::hq::home::built_in().answer())
+    );
     let quiet = next(&channel, &subscription, seq)
         .await
         .expect("a quiet poll");

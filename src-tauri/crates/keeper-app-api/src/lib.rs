@@ -1,4 +1,4 @@
-//! The `app` module's contract (story 123.2): five `read` operations of
+//! The `app` module's contract (story 123.2): six `read` operations of
 //! scope `App`, answered by `keeper-runtime` itself.
 //!
 //! - `app.version`: version, build, and the digest of the one committed
@@ -10,7 +10,10 @@
 //!   available here and, when not, why (an operation is never silently
 //!   absent on one platform);
 //! - `app.domains`: the caller's visible domains — nothing for a wire
-//!   caller before 123.4.
+//!   caller before 123.4;
+//! - `app.home`: the channel and the features resolved for this device, in
+//!   keeper's own words alone: [`AppHomeVm`] has no field that could name a
+//!   domain or quote a document.
 //!
 //! **Contributions (epic 124).** Under the `catalogue` feature, the
 //! `app` module declares today's interface — 13 views, 10 settings
@@ -118,6 +121,66 @@ pub struct DomainsVm {
     pub domains: Vec<DomainVm>,
 }
 
+/// Which keeper a device runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AppHomeChannel {
+    Latest,
+    Nightly,
+}
+
+/// Where a feature is shown, the most visible first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AppHomeStage {
+    Latest,
+    Nightly,
+    Off,
+}
+
+/// The kind of layer a value comes from; never which domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AppHomeLayer {
+    /// Built into keeper.
+    Default,
+    /// The organisation's document.
+    Organisation,
+    /// A group's document.
+    Group,
+    /// The person's own document.
+    You,
+    /// The person's own document, for this device.
+    Device,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AppHomeFeatureVm {
+    /// keeper's own id of the feature.
+    pub id: String,
+    pub stage: AppHomeStage,
+    /// Whether its stage shows it on this device's channel.
+    pub shown: bool,
+    /// The organisation set it for everyone.
+    pub locked: bool,
+    pub from: AppHomeLayer,
+}
+
+/// What keeper shows on this device, and why. Visibility only: it grants and
+/// protects nothing. Every field is a flag, a number or a word of keeper's
+/// own closed lists, so a caller learns no domain it may not read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct AppHomeVm {
+    /// Whether this device reads an organisation's domain; never its name.
+    pub organisation: bool,
+    pub channel: AppHomeChannel,
+    pub channel_from: AppHomeLayer,
+    pub features: Vec<AppHomeFeatureVm>,
+    /// How many documents could not be used; a domain that could not be read
+    /// at all counts as one.
+    pub unused_documents: u32,
+}
+
 fn schema<T: JsonSchema>() -> schemars::Schema {
     schemars::schema_for!(T)
 }
@@ -183,5 +246,11 @@ pub static OPERATIONS: &[OperationSpec] = &[
         "the caller's visible domains",
         &["app", "domains"],
         schema::<DomainsVm>,
+    ),
+    op(
+        "app.home",
+        "the channel and the features resolved for this device; no domain is named",
+        &["app", "home"],
+        schema::<AppHomeVm>,
     ),
 ];

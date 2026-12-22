@@ -206,7 +206,26 @@ pub(crate) struct Domains {
     hq: Option<(Arc<Hq>, String)>,
 }
 
+/// What `app.home` answers over `hq`: this device's home, of the class every
+/// computer has, a window or none (`window/streams.rs`'s `home` too); the
+/// built-in defaults with no `Hq`.
+pub(crate) fn home(hq: Option<Arc<Hq>>) -> keeper_runtime::HomeProvider {
+    use keeper_core::hq::home::built_in;
+    use keeper_core::org_account::layout::DeviceClass;
+
+    Arc::new(move || {
+        hq.as_ref()
+            .map_or_else(|| Some(built_in()), |hq| hq.home(DeviceClass::Desktop))
+            .map(|home| home.answer())
+    })
+}
+
 impl Domains {
+    /// The `Hq` this binding is over, if any.
+    pub(crate) fn hq(&self) -> Option<Arc<Hq>> {
+        self.hq.as_ref().map(|(hq, _)| Arc::clone(hq))
+    }
+
     pub(crate) fn modules(self) -> Vec<Arc<dyn Module>> {
         let mut modules: Vec<Arc<dyn Module>> = vec![
             Arc::new(self.graph),
