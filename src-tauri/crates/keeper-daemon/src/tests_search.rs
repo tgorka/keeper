@@ -512,8 +512,37 @@ async fn only_the_live_binding_opens_an_index() {
     assert!(core
         .bind_if_changed(dir.path(), &(hq as Arc<dyn Shell>))
         .expect("binds"));
-    tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!core.search.is_open(), "stopped is stopped");
+}
+
+/// A domain whose one drive is keeper's own logs is not indexed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_domain_of_logs_alone_has_no_index() {
+    let dir = private_dir();
+    let hq = holding(dir.path(), |replica| {
+        a_drive(replica, &[]);
+        let drives = json!([{"name": keeper_files_api::RESERVED_DRIVE, "root_id": "root1"}]);
+        rusqlite::Connection::open(replica)
+            .expect("the replica")
+            .execute("UPDATE files_head SET drives = ?1", [drives.to_string()])
+            .expect("the drives");
+    })
+    .await;
+    let ports = Ports::over(Some(hq));
+    let core = core();
+    let shell = Arc::clone(&ports) as Arc<dyn Shell>;
+    assert!(core.bind_if_changed(dir.path(), &shell).expect("binds"));
+    assert!(
+        eventually(|| *ports.opened.lock().unwrap() > 0).await,
+        "looked at"
+    );
+    // Waits until what opens has opened.
+    let search = Arc::clone(&core.search);
+    tokio::task::spawn_blocking(move || search.settled())
+        .await
+        .expect("settles");
+    assert!(!core.search.is_open() && !index_of(dir.path()).exists());
+    core.stop_search();
 }
 
 /// A binding, and a stop, that come while another opens: the last word counts,
@@ -632,10 +661,10 @@ fn percentile(sorted: &[Duration], of: usize) -> f64 {
     sorted[at].as_secs_f64() * 1000.0
 }
 
-/// This process's memory, in megabytes.
-fn resident() -> u64 {
+/// This process's memory now (`VmRSS`), or at its most (`VmHWM`), in megabytes.
+fn memory(which: &str) -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let line = status.lines().find(|line| line.starts_with("VmRSS:"));
+    let line = status.lines().find(|line| line.starts_with(which));
     let kilobytes = line.and_then(|line| line.split_whitespace().nth(1)?.parse::<u64>().ok());
     kilobytes.unwrap_or_default() / 1024
 }
@@ -684,7 +713,7 @@ async fn a_real_drive_is_built_and_answers_in_time() {
         eventually(|| hq.domain_link(&domain).is_some()).await,
         "linked"
     );
-    let before = resident();
+    let before = memory("VmRSS");
     let core = core();
     let shell: Arc<dyn Shell> = Ports::over(Some(Arc::clone(&hq)));
     let began = Instant::now();
@@ -702,9 +731,8 @@ async fn a_real_drive_is_built_and_answers_in_time() {
         if index["words"] == "ready" && words_at.is_none() {
             words_at = Some(began.elapsed());
             println!(
-                "words ready after {:.1} s: {index}, {} MB more in memory",
-                began.elapsed().as_secs_f64(),
-                resident().saturating_sub(before)
+                "words ready after {:.1} s: {index}",
+                began.elapsed().as_secs_f64()
             );
         }
         let embedded = index["meaning"] != "building";
@@ -713,15 +741,20 @@ async fn a_real_drive_is_built_and_answers_in_time() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
+    let file = keeper_core::hq::databases::search_index(&dir, &server, &domain, &actor);
+    let size = |path: &Path| std::fs::metadata(path).map_or(0, |file| file.len() >> 20);
     println!(
-        "after {:.1} s: {index}, {} MB more in memory",
+        "after {:.1} s: {index}\nmemory {before} MB before, {} now, {} at most; \
+         {} MB on disk and a log of {}",
         began.elapsed().as_secs_f64(),
-        resident().saturating_sub(before)
+        memory("VmRSS"),
+        memory("VmHWM"),
+        size(&file),
+        size(&file.with_extension("search-wal")),
     );
 
     // Questions of the drive's own words: some of a title or a name, two
     // that stand together in a text, and each typed letter by letter.
-    let file = keeper_core::hq::databases::search_index(&dir, &server, &domain, &actor);
     let db = rusqlite::Connection::open(&file).expect("the index");
     let some = |sql: &str| -> Vec<String> {
         let mut rows = db.prepare(sql).expect("prepares");
@@ -776,6 +809,10 @@ async fn a_real_drive_is_built_and_answers_in_time() {
     tokio::task::spawn_blocking(move || core.stop_search())
         .await
         .expect("stops");
-    println!("stopped in {} ms", began.elapsed().as_millis());
+    println!(
+        "stopped in {} ms, {} MB at most",
+        began.elapsed().as_millis(),
+        memory("VmHWM")
+    );
     hq.shutdown().await;
 }

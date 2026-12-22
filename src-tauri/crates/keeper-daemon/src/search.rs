@@ -109,6 +109,12 @@ impl Search {
         drop(lock(&self.changing));
     }
 
+    /// Waits until no opening is under way.
+    #[cfg(test)]
+    pub(crate) fn settled(&self) {
+        drop(lock(&self.changing));
+    }
+
     /// Whether an index is open now.
     #[cfg(test)]
     pub(crate) fn is_open(&self) -> bool {
