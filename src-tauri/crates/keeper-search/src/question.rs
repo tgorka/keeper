@@ -15,6 +15,7 @@
 
 use std::ops::Range;
 
+use crate::drive::Name;
 use crate::fold::{each_word, each_word_of};
 
 const QUOTES: [char; 6] = ['"', '„', '“', '”', '«', '»'];
@@ -49,7 +50,7 @@ pub struct Unit {
     /// The words of the units before it.
     before: usize,
     /// The last word is a beginning.
-    open: bool,
+    pub open: bool,
     /// What the word's other forms begin with ([`Question::with_forms`]).
     form: Option<String>,
     /// In quotes: always looked for as it stands.
@@ -114,6 +115,15 @@ pub enum How {
     Begun,
     /// It is another form of it, or a word that begins as one would.
     Form,
+}
+
+/// The units had, a bit each, those of them had as they were asked for, and
+/// of these those that are not only begun.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Has {
+    pub any: u32,
+    pub sure: u32,
+    pub whole: u32,
 }
 
 /// Where a unit stands in a text: its first and last word.
@@ -267,6 +277,36 @@ impl Question {
             .sum()
     }
 
+    /// Where the units `had` stand in a title known by what its words begin
+    /// with. `None` where that does not tell them from its other words.
+    pub fn marks_of(&self, name: Name, had: Has) -> Option<Vec<Mark>> {
+        let mut marks = Vec::new();
+        for (unit, asked) in self.units.iter().enumerate() {
+            let bit = 1 << unit;
+            if had.any & bit == 0 {
+                continue;
+            }
+            let at = match asked.words.as_slice() {
+                [word] => name.place_of(word)?,
+                _ => return None,
+            };
+            marks.push(Mark {
+                unit,
+                first: at,
+                last: at,
+                start: 0,
+                end: 0,
+                how: match (had.whole & bit, had.sure & bit) {
+                    (0, 0) => How::Form,
+                    (0, _) => How::Begun,
+                    _ => How::Whole,
+                },
+            });
+        }
+        marks.sort_by_key(|mark| mark.first);
+        Some(marks)
+    }
+
     /// Where the units stand in `words`, in its order.
     pub fn marks(&self, words: &Words) -> Vec<Mark> {
         let mut marks = Vec::new();
@@ -333,7 +373,7 @@ impl Unit {
     }
 
     /// A single letter: looked for in titles and file names alone.
-    fn letter(&self) -> bool {
+    pub fn letter(&self) -> bool {
         let mut letters = self.words.iter().flat_map(|word| word.chars());
         let alone = letters.next().is_some_and(char::is_alphabetic) && letters.next().is_none();
         alone && !self.quoted
@@ -342,9 +382,21 @@ impl Unit {
     /// The unit as FTS5 is asked for it. Its words are letters and digits,
     /// so nothing in them reads as an operator.
     pub fn expression(&self) -> String {
-        let columns = if self.letter() { "{title name} : " } else { "" };
         let open = if self.open { " *" } else { "" };
-        format!("{columns}\"{}\"{open}", self.words.join(" "))
+        self.whole_expression() + open
+    }
+
+    /// The same for the unit with nothing after it.
+    pub fn whole_expression(&self) -> String {
+        let columns = if self.letter() { "{title name} : " } else { "" };
+        format!("{columns}\"{}\"", self.words.join(" "))
+    }
+
+    /// The most words of a title it can stand for, by what is known of the
+    /// title: 0 when it is not there.
+    pub fn most_of(&self, name: Name) -> usize {
+        let times = self.words.iter().map(|word| name.most_of(word));
+        times.min().unwrap_or_default() * self.words.len()
     }
 
     /// The unit as a folder's path or a passage's headings are asked for it;

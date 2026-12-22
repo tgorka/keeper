@@ -1328,6 +1328,7 @@ impl SearchIndex for Index {
                 meaning: self.model,
                 ..GraphSearchIndexVm::default()
             },
+            late: false,
         })
     }
 }
@@ -1658,6 +1659,7 @@ fn what_is_found_by_meaning_is_told_from_what_is_not() {
                 meaning,
                 ..GraphSearchIndexVm::default()
             },
+            late: false,
         })
         .is_ok()
     };
