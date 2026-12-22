@@ -19,6 +19,8 @@ compatible homeserver + bridges, see [deploy/companion-stack](deploy/companion-s
 - Multi-account: several Matrix accounts (e.g. beeper.com + self-hosted) at once
 - Beeper-style UX: unified inbox, Spaces as network/room filters, favorites, command palette
 - Drafts with explicit confirm-to-send, undo send (delayed dispatch window)
+- The River: one map of every drive on this device, and a bar that searches all of them by words, by
+  meaning and in Cypher, with ready questions for whoever does not know it ([docs/search.md](docs/search.md))
 - Incognito mode (no read receipts / typing indicators), hotkeys, native notifications
 
 See [docs/](docs/) and the BMAD planning artifacts in

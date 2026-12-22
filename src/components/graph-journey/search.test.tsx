@@ -1781,18 +1781,15 @@ describe("Cypher in the same bar", () => {
     expect(document.activeElement).toBe(stoneButton(river() as string));
   });
 
-  it("lists an answer of nodes alone, folds the bar and focuses it", async () => {
+  it("lists an answer of one column of nodes, folds the bar and focuses it", async () => {
     const t = rig({
       answer: (operation, input) => {
         if (operation !== "graph.cypher") return undefined;
         const { target } = input as Cypher;
         return target.domain === TG.domain
           ? answer(TG.domain, {
-              columns: ["file", "folder"],
-              rows: [
-                [node("Harbor review"), node("Session records")],
-                [node("Dawn survey"), node("Session records")],
-              ],
+              columns: ["file"],
+              rows: [[node("Harbor review")], [node("Dawn survey")]],
             })
           : answer(target.domain, {});
       },
@@ -1801,26 +1798,28 @@ describe("Cypher in the same bar", () => {
     fireEvent.click(bar());
     fireEvent.click(screen.getByRole("tab", { name: "Cypher" }));
     const query = await editor();
-    write(query, "MATCH (file)<--(folder)\nRETURN file, folder");
+    write(query, "MATCH (file)<--(folder)\nRETURN DISTINCT file");
     expect(queries(t)).toHaveLength(0);
     run(query);
     await waitFor(() => expect(stone()).not.toBeNull());
     expect(queries(t).map((one) => one.target.domain)).toEqual(RIVER_DRIVES.map((d) => d.domain));
+    // The bar folds once the stone stands.
+    await waitFor(() => expect(row("f-harbor-review")).toHaveFocus());
     expect(search()).toHaveAttribute("data-state", "answer");
-    expect(row("f-harbor-review")).toHaveFocus();
     const found = within(stone() as HTMLElement);
     expect(found.getByText("Answer")).toBeInTheDocument();
     expect(found.getByText("2 rows")).toBeInTheDocument();
     expect(found.getByRole("heading", { name: "MATCH (file)<--(folder)" })).toBeInTheDocument();
-    expect(rows()).toHaveLength(3);
+    expect(rows()).toHaveLength(2);
     expect(found.queryByRole("table")).toBeNull();
+    expect(found.queryByRole("button", { name: "Copy" })).toBeNull();
     expect(found.queryByRole("combobox")).toBeNull();
     // The pill holds the query, and gives it back when it is pressed.
     fireEvent.click(screen.getByRole("button", { name: /^Change the query: MATCH/ }));
-    expect(said(await editor())).toBe("MATCH (file)<--(folder)\nRETURN file, folder");
+    expect(said(await editor())).toBe("MATCH (file)<--(folder)\nRETURN DISTINCT file");
   });
 
-  it("stands any other answer as a plain table, drive by drive", async () => {
+  it("stands any other answer as a table, drive by drive", async () => {
     rig({
       answer: (operation, input) => {
         if (operation !== "graph.cypher") return undefined;
@@ -1840,19 +1839,29 @@ describe("Cypher in the same bar", () => {
     expect(said(query)).toMatch(/^MATCH \(folder:Collection\)/);
     expect(query).toHaveFocus();
     run(query);
-    await waitFor(() => expect(screen.getAllByRole("table")).toHaveLength(2));
+    const table = await screen.findByRole("table");
     const found = within(stone() as HTMLElement);
     expect(
       found.getByRole("heading", { name: "Folders holding the most files" }),
     ).toBeInTheDocument();
-    expect(found.getByRole("table", { name: /tgdrive/ })).toHaveTextContent("In tgdrive41");
-    expect(found.getAllByRole("columnheader").map((one) => one.textContent)).toEqual([
-      "name",
-      "files",
-      "name",
-      "files",
+    // One table, so the drives' columns are in line; a drive that found nothing has no heading.
+    expect(within(table).getAllByRole("columnheader")).toHaveLength(2);
+    expect(
+      within(table)
+        .getAllByRole("row")
+        .map((one) => one.textContent),
+    ).toEqual([
+      "namefiles",
+      "tg tgdrive1 row",
+      "In tgdrive41",
+      "ne neuradrive1 row",
+      "In neuradrive41",
     ]);
-    expect(found.getByText("The first 200 rows. Add LIMIT or narrow it.")).toBeInTheDocument();
+    expect(
+      found.getByText("The first row of tgdrive. Add LIMIT or narrow it."),
+    ).toBeInTheDocument();
+    // Nothing in it can be gone to: the table has the cursor, to be scrolled.
+    expect(found.getByRole("region", { name: "Rows" })).toHaveFocus();
   });
 
   it("keeps a mistake in the panel, and one drive's unknown name is none", async () => {
@@ -1864,7 +1873,7 @@ describe("Cypher in the same bar", () => {
         if (!unknown.includes(domain)) return answer(domain, {});
         return answer(domain, {
           problem: {
-            message: "There is no kind “Folders”.",
+            message: "No kind is called `Folders` here; did you mean `Folder`?",
             start: 9,
             end: 16,
             unfinished: false,
@@ -1879,7 +1888,9 @@ describe("Cypher in the same bar", () => {
     const query = await editor();
     write(query, "MATCH (n:Folders) RETURN n");
     run(query);
-    expect(await screen.findByRole("alert")).toHaveTextContent("There is no kind “Folders”.");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "No kind is called Folders here; did you mean Folder?",
+    );
     expect(stone()).toBeNull();
     expect(search()).toHaveAttribute("data-state", "open");
     expect(query).toHaveFocus();
@@ -1928,7 +1939,7 @@ describe("a query's answer, as it is", () => {
           revision: "0",
           columns: (rows[0] ?? []).map((_, at) => `c${at}`),
           rows,
-          truncated,
+          truncated: truncated && rows.length === limit,
           elapsed_ms: 1,
           problem: null,
         } satisfies GraphCypherOutput;
@@ -1947,16 +1958,17 @@ describe("a query's answer, as it is", () => {
   it("counts its rows in the head and its nodes in the list, and goes back up to the pill", async () => {
     rigOf(
       inTg(() => [
-        [nodeCell("Harbor review"), nodeCell("Session records")],
-        [nodeCell("Winter costs"), nodeCell("Boat")],
-        [nodeCell("Winter costs"), cell({})],
+        [nodeCell("Harbor review")],
+        [nodeCell("Winter costs")],
+        [cell({})],
+        [nodeCell("Winter costs")],
       ]),
     );
     await opened();
     await ran();
-    expect(within(stone() as HTMLElement).getByText("3 rows")).toBeInTheDocument();
-    expect(rows()).toHaveLength(4);
-    expect(rows()[3]).toHaveAttribute("aria-setsize", "4");
+    expect(within(stone() as HTMLElement).getByText("4 rows")).toBeInTheDocument();
+    expect(rows()).toHaveLength(2);
+    expect(rows()[1]).toHaveAttribute("aria-setsize", "2");
     fireEvent.keyDown(document.activeElement as Element, { key: "ArrowUp" });
     expect(screen.getByRole("button", { name: /^Change the query/ })).toHaveFocus();
   });
@@ -1988,13 +2000,16 @@ describe("a query's answer, as it is", () => {
       if (domain === HOME_DOMAIN.domain) return [];
       if (domain === NEURA.domain) return [[nodeOf(NEURA, "Standup")]];
       // What is under the folder comes after the rows that are asked of a whole drive.
-      const others = Array.from({ length: 300 }, () => [nodeCell("Winter costs")]);
-      return [...others, [nodeCell("Harbor review")]].slice(0, limit);
+      const costs = nodeCell("Winter costs");
+      const others = (length: number) => Array.from({ length }, () => [costs]);
+      return [...others(300), [nodeCell("Harbor review")], ...others(900)].slice(0, limit);
     }, true);
     await opened({ ...TG, node: RIVER_IDS.sessions });
     await ran();
     expect(
-      within(stone() as HTMLElement).getByText("The first 200 rows. Add LIMIT or narrow it."),
+      within(stone() as HTMLElement).getByText(
+        "The first 200 rows of tgdrive. Add LIMIT or narrow it.",
+      ),
     ).toBeInTheDocument();
     expect(document.querySelector('[data-row="f-harbor-review"]')).toBeNull();
     // The stone it came from is one folder of two drives.
@@ -2044,6 +2059,8 @@ describe("a query's answer, as it is", () => {
     await waitFor(() => expect(stone()).not.toBeNull());
     await waitFor(() => expect(rows()).toHaveLength(2));
     expect(screen.queryByRole("button", { name: "Only under Gone" })).toBeNull();
+    const said = "The folder “Gone” is gone, so everywhere was searched instead.";
+    expect(within(stone() as HTMLElement).getByText(said)).toBeInTheDocument();
   });
 
   it("keeps the cursor in a query that was changed while it ran", async () => {
@@ -2509,6 +2526,13 @@ describe("what others call (JS/AD-7)", () => {
     await waitFor(() => expect(hook.result.current.question.under).toBeNull());
     expect(searches(transport).every((one) => one.collection === undefined)).toBe(true);
     expect(new Set(searches(transport).map((one) => one.target.domain)).size).toBe(3);
+    // The answer keeps the folder's name, until something else is asked.
+    const { answer } = hook.result.current;
+    expect(answer?.question.under).toBeNull();
+    expect(answer?.gone).toEqual({ id: "n-gone", title: "Gone" });
+    act(() => hook.result.current.ask({ ...NO_QUESTION, text: "berth" }));
+    await waitFor(() => expect(hook.result.current.answer?.question.text).toBe("berth"));
+    expect(hook.result.current.answer?.gone).toBeNull();
   });
 
   it("asks everywhere when that collection goes while keeper runs, and only then", async () => {

@@ -39,7 +39,6 @@ import type {
   GraphSearchMode,
   GraphSearchPartVm,
   GraphSearchReason,
-  GraphVocabularyOutput,
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import type { CypherVocabulary } from "./cypher/contract";
@@ -241,17 +240,30 @@ export interface CypherPart {
   drive: DomainVm;
   columns: readonly string[];
   rows: readonly (readonly GraphCypherCellVm[])[];
+  /** There are more rows than these. */
+  truncated: boolean;
   elapsedMs: number;
+}
+
+/** A drive that did not run a query another ran. */
+export interface CypherApart {
+  domain: string;
+  /** The name in the query that is not in this drive; `null` when it was something else. */
+  lacks: string | null;
+  /** Why, as the drive says it. */
+  why: string;
+  /** It may answer when it is asked again: it was stopped, or busy. */
+  again: boolean;
 }
 
 export interface CypherAnswer extends AskedOf {
   /** The drives that ran the query, in the map's order. */
   parts: CypherPart[];
+  /** Those that could not, unless that is the mistake in the query ({@link problem}). */
+  apart: CypherApart[];
   /** Whether a node of `drive`'s rows is under the collection asked under, when there is one. */
   isUnder(drive: DomainVm, node: GraphPlacedNodeVm): boolean;
-  /** Some drive has more rows than were asked. */
-  truncated: boolean;
-  /** What is wrong with the query, when no drive could run it. */
+  /** What is wrong with the query, when every drive says that something is. */
   problem: GraphCypherProblemVm | null;
 }
 
@@ -1677,38 +1689,50 @@ export class Atlas {
     );
     const said = answers.filter((one) => one !== null);
     const ran = said.filter(({ output }) => output.problem == null);
+    const problem = oneProblem(
+      ask.query,
+      said.map(({ output }) => output),
+      failed.size + away.size === 0,
+    );
     return {
       parts: ran.map(({ drive, output }) => ({
         drive,
         columns: output.columns,
         rows: output.rows,
+        truncated: output.truncated,
         elapsedMs: output.elapsed_ms,
       })),
+      apart:
+        problem !== null
+          ? []
+          : said.flatMap(({ drive, output }) =>
+              output.problem == null ? [] : [apart(ask.query, drive, output.problem)],
+            ),
       isUnder: (drive, node) =>
         !narrowed ||
         scope.places.some(
           (one) => one.drive === drive && node.path.some(({ id }) => id === one.collection),
         ),
-      truncated: ran.some(({ output }) => output.truncated),
-      problem: ran.length > 0 ? null : (said[0]?.output.problem ?? null),
+      problem,
       failed: [...failed],
       away: [...away],
       underGone: under === null,
     };
   }
 
-  /** What is wrong with `query`, not running it; `null` when some asked drive could run it. */
-  async checkCypher(
-    query: string,
-    hidden: readonly string[],
-  ): Promise<GraphCypherProblemVm | null> {
+  /** What is wrong with `query`, not running it, by the rule {@link cypherAll} has. */
+  async checkCypher(query: string, where: AskedWhere): Promise<GraphCypherProblemVm | null> {
+    const scope = (await this.scope(where, false)) ?? this.whole(where);
+    const asked = this.drives.filter((drive) => scope.places.some((one) => one.drive === drive));
+    const here = asked.filter((drive) => !this.absent.has(driveKey(drive)));
+    const failed = new Set(scope.failed.keys());
     const answers = await each(
-      this.readable(hidden).map((drive) => ({ drive })),
-      new Set(),
+      here.map((drive) => ({ drive })),
+      failed,
       ({ drive }) => this.cypher(drive, { query, check: true }),
     );
-    if (answers.some((answer) => answer.problem == null)) return null;
-    return answers[0]?.problem ?? null;
+    const all = failed.size + scope.away.length === 0 && here.length === asked.length;
+    return oneProblem(query, answers, all);
   }
 
   /** The hit a node of a query's answer is. */
@@ -1728,16 +1752,29 @@ export class Atlas {
 
   /** The names a query can use in any drive on the map, most used first. */
   async vocabulary(hidden: readonly string[]): Promise<CypherVocabulary> {
-    return oneVocabulary(
-      await each(
+    // Only a query needs them, and the map is drawn without one.
+    const [{ oneVocabulary }, drives] = await Promise.all([
+      import("./cypher/vocabulary"),
+      each(
         this.readable(hidden).map((drive) => ({ drive })),
         new Set(),
-        ({ drive }) =>
-          this.client.call("graph.vocabulary", {
+        async ({ drive }) => ({
+          names: await this.client.call("graph.vocabulary", {
             target: { server: drive.server, domain: drive.domain },
           }),
+          read: async (query: string) => {
+            try {
+              const { rows } = await this.cypher(drive, { query, limit: MOST_NAMES });
+              return rows.flatMap(([cell]) => (cell?.kind === "text" ? cell.text : []));
+            } catch (error: unknown) {
+              logPart(error);
+              return [];
+            }
+          },
+        }),
       ),
-    );
+    ]);
+    return oneVocabulary(drives);
   }
 }
 
@@ -1758,58 +1795,53 @@ function oneIndex(all: readonly GraphSearchIndexVm[]): GraphSearchIndexVm | null
   };
 }
 
-/** `lists`' entries, those of one `key` as one, most used first. */
-function added<T extends { count: number }>(
-  lists: readonly (readonly T[])[],
-  key: (one: T) => string,
-  join: (a: T, b: T) => T = (a) => a,
-): T[] {
-  const out = new Map<string, T>();
-  for (const one of lists.flat()) {
-    const held = out.get(key(one));
-    out.set(
-      key(one),
-      held === undefined ? one : { ...join(held, one), count: held.count + one.count },
-    );
-  }
-  return [...out.values()].sort((a, b) => b.count - a.count);
+/** The most rows `graph.cypher` answers. */
+const MOST_NAMES = 1000;
+
+/**
+ * The name in `query` that a drive says it has not. Read from its sentence: any other sentence, and
+ * these ones in other words, is told as the drive says it.
+ */
+function lacked(query: string, { message, start, end }: GraphCypherProblemVm): string | null {
+  if (!/^(No .+ is called|There is no (kind|relation|property)) /.test(message)) return null;
+  return query.slice(start, end).replace(/^`|`$/g, "") || null;
 }
 
-/** The most frequent values kept of a property, as `graph.vocabulary` answers them. */
-const MOST_SAMPLES = 12;
-
-function oneVocabulary(all: readonly GraphVocabularyOutput[]): CypherVocabulary {
-  const union = (a: readonly string[], b: readonly string[]) => [...new Set([...a, ...b])];
-  const functions = new Map(all.flatMap((one) => one.functions).map((one) => [one.name, one]));
+/** Why `drive` did not run a query. */
+function apart(query: string, drive: DomainVm, problem: GraphCypherProblemVm): CypherApart {
   return {
-    kinds: added(
-      all.map((one) => one.kinds),
-      (one) => one.name,
-    ),
-    relations: added(
-      all.map((one) => one.relations),
-      (one) => one.name,
-    ),
-    joins: added(
-      all.map((one) => one.joins),
-      (one) => JSON.stringify([one.relation, one.from, one.to]),
-    ),
-    properties: added(
-      all.map((one) => one.properties),
-      (one) => one.key,
-      (a, b) => ({
-        ...a,
-        kinds: union(a.kinds, b.kinds),
-        relations: union(a.relations, b.relations),
-        samples: union(a.samples, b.samples).slice(0, MOST_SAMPLES),
-      }),
-    ),
-    tags: added(
-      all.map((one) => one.tags),
-      (one) => one.text,
-    ),
-    functions: [...functions.values()],
+    domain: drive.domain,
+    lacks: lacked(query, problem),
+    why: problem.message,
+    again: /\bwas stopped\b|\btry again\b/i.test(problem.message),
   };
+}
+
+/**
+ * What is wrong with `query` as several drives answered it: nothing when one can run it, for a name
+ * another has not is no mistake; nor while a drive that may have the name was not heard (`all`).
+ * Else what a drive that has every name says, or the one that read furthest, and of those one that
+ * knows what was meant.
+ */
+function oneProblem(
+  query: string,
+  answers: readonly Pick<GraphCypherOutput, "problem">[],
+  all: boolean,
+): GraphCypherProblemVm | null {
+  const problems = answers.map(({ problem }) => problem ?? null);
+  if (problems.includes(null)) return null;
+  const rank = (one: GraphCypherProblemVm) => [
+    lacked(query, one) === null ? 1 : 0,
+    one.start,
+    one.replacement == null ? 0 : 1,
+  ];
+  const told = problems.reduce((best, one) => {
+    if (best === null || one === null) return best ?? one;
+    const [a, b] = [rank(best), rank(one)];
+    const at = a.findIndex((value, i) => value !== b[i]);
+    return at >= 0 && b[at] > a[at] ? one : best;
+  }, null);
+  return told !== null && !all && lacked(query, told) !== null ? null : told;
 }
 
 const NOTHING: AtlasAnswer = { hits: [], count: 0, next: null, failed: [] };

@@ -2553,3 +2553,31 @@ w jednym kamieniu".
 - **What went:** the drive picker, the top and bottom bars, and the River chart (`layout: "chart"`
   stays an operation's input; no view asks for it). The Inspector opens only when asked for.
 - **Status / owner:** decided and built 2026-12-22; the owner.
+
+## D-48 — The River's bar is a search of every drive, by words, by meaning and in Cypher
+
+Owner, 2026-12-22: "implement the main search bar not to be a mirror of the search in the stone but
+being full citizen search bar in all the elements (unless set the filters) add embeddings search full
+text search but also add possiblility to write the full cypher queries (with full help of creating
+this queries - it should be easy to use …)".
+
+- **What it changes:** 0.14.2 made one filter of the bar and the stone, scoped to the current
+  collection (E04-REQ-06, E04-REQ-07). The stone's own filter keeps both rules. The bar no longer
+  follows them: it searches every drive on the map wherever the person stands, and only the filters
+  set on it narrow it.
+- **What it is:** results stand on a stone of their own, with a lantern; the current stone waits on
+  the left bank and nobody has travelled. How to use it is [search.md](search.md).
+- **Three operations, all reads of this device's replica:** `graph.search` (words and meaning),
+  `graph.cypher` (openCypher's reading clauses) and `graph.vocabulary` (the names a query can use).
+  `graph.find` stays for lists and for the stone's filter. `graph.query` and `KG-Cypher/1` stay for
+  the confined worker's callers: its names are written in hex and it is not in the desktop package,
+  so it is no language to type.
+- **The index is keeper's own, on this device** (`keeper-search`): one SQLite file a drive beside its
+  replica, a cache that goes when the drive does. It is made of what the device already holds:
+  nothing is downloaded or sent for it, and the rows decide what may be shown.
+- **The language is keeper's own too** (`keeper-cypher`), because the rows are in memory anyway and a
+  query must stop at its time and its memory whatever is typed. It never writes: a change goes
+  through `graph.edit`, where it can be refused, proposed and undone.
+- **No operation crosses a domain for it** (D-47 holds): a query runs in each drive, and the window
+  lays the answers side by side. A name one drive has is no mistake there; the others are named.
+- **Status / owner:** decided and built 2026-12-22; the owner.
