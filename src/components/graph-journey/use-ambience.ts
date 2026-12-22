@@ -77,6 +77,7 @@ export interface Ambience {
   ripple: TapRipple | null;
   /** The calico's pose as shown (hover turns its head while it has its back turned). */
   pose: Pose;
+  setLight(light: Light): void;
   cycleLight(): void;
   toggleMotion(): void;
   clearRipple(): void;
@@ -95,7 +96,7 @@ export function useAmbience(scene: SceneId | null, focus: string | null): Ambien
         ? { light: null, motion: null }
         : readAmbience(document.cookie);
   }
-  const [light, setLight] = useState<Light>(() => kept.current?.light ?? "soft-shade");
+  const [light, showLight] = useState<Light>(() => kept.current?.light ?? "soft-shade");
   // The person's toggle this session; until then the start rule (E02-REQ-41, E02-REQ-43).
   const [session, setSession] = useState<boolean | null>(null);
   const motion = session ?? motionAtStart(reduced, kept.current.motion);
@@ -132,11 +133,11 @@ export function useAmbience(scene: SceneId | null, focus: string | null): Ambien
       // A jar that refuses the write costs the person the restore, never the choice.
     }
   };
-  const cycleLight = () => {
-    const next = nextLight(light);
-    setLight(next);
+  const setLight = (next: Light) => {
+    showLight(next);
     write({ light: next, motion: kept.current?.motion ?? null });
   };
+  const cycleLight = () => setLight(nextLight(light));
   const toggleMotion = () => {
     const next = !motion;
     setSession(next);
@@ -286,6 +287,7 @@ export function useAmbience(scene: SceneId | null, focus: string | null): Ambien
     lit,
     ripple,
     pose,
+    setLight,
     cycleLight,
     toggleMotion,
     clearRipple: () => setRipple(null),
