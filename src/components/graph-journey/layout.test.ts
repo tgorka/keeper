@@ -9,6 +9,8 @@ import ASSETS from "@/assets/graph-journey/assets.json";
 import type { GraphRiverBankVm } from "@/lib/core/gen/operations";
 import { RIVER_DOMAIN, RIVER_IDS, riverFrame } from "../../../dev/river-fixture";
 import {
+  aboveBar,
+  BAR_FADE,
   countsLine,
   edgeAnchors,
   isTyping,
@@ -395,6 +397,29 @@ describe("every stone and label inside the map, none overlapping (review)", () =
       aspect(LANDSCAPES.falls.parent.cutout),
     );
     expect(parent.left).toBeLessThan(0);
+  });
+});
+
+describe("the stone that answers over a phone's unfolded bar", () => {
+  const face = (box: Rect) => box.top + box.height * 0.87;
+
+  it("ends its face where the bar's veil begins, and has room for the first results", () => {
+    for (const height of [490, 572, 632, 772, 872, 1100]) {
+      for (const room of [152, 169, 200, 240]) {
+        for (const full of [220, 353, 455]) {
+          const box = { left: 62, top: height - 58 - full, width: 475, height: full };
+          const over = aboveBar(box, height, room);
+          const where = `${height}, ${room} for the bar, ${full} tall`;
+          expect(over, where).toMatchObject({ left: 62, width: 475 });
+          expect(face(over), where).toBeCloseTo(height - room - BAR_FADE);
+          expect(over.top, where).toBeGreaterThanOrEqual(56 - 1e-6);
+          expect(over.height, where).toBeLessThanOrEqual(full);
+          // Under the bank where the map is tall enough, over it where it is not.
+          if (height >= 772) expect(over.top, where).toBeGreaterThanOrEqual(219 - 1e-6);
+          if (height >= 632) expect(over.height, where).toBeGreaterThanOrEqual(Math.min(full, 260));
+        }
+      }
+    }
   });
 });
 

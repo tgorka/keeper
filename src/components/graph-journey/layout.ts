@@ -379,6 +379,27 @@ export function journeyBounds(
   return boxes;
 }
 
+/** How far over a phone's unfolded bar its veil reaches, fading (`river-search.css`). */
+export const BAR_FADE = 32;
+/** The share of a stone's height that is rock under its face (`.journey-face`). */
+const UNDER_FACE = 0.13;
+/** Where a phone's bank ends, and the stone in the river may begin. */
+const UNDER_BANK = 219;
+/** So tall the stone that answers is at least: its head, and the first results. */
+const ANSWER_LEAST = 260;
+
+/**
+ * The stone that answers, on a phone while its bar is unfolded over the `room` pixels at the map's
+ * foot: its face ends where the bar's veil begins, so what is read on it is under nothing. It gives
+ * height for that, and in a low map stands over the bank as well.
+ */
+export function aboveBar(box: Rect, height: number, room: number): Rect {
+  const end = height - room - BAR_FADE;
+  const tall = (top: number) => (end - top) / (1 - UNDER_FACE);
+  const h = Math.min(box.height, Math.max(tall(UNDER_BANK), Math.min(ANSWER_LEAST, tall(56))));
+  return { ...box, top: end - h * (1 - UNDER_FACE), height: h };
+}
+
 // ── Copy ──────────────────────────────────────────────────────────────────────────────────────
 
 const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;

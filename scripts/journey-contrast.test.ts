@@ -15,6 +15,7 @@ import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { SCENES, type Scene } from "../src/components/graph-journey/ambience.ts";
 import {
+  BAR_FADE,
   LABEL_MAX_HEIGHT,
   LABEL_MAX_WIDTH,
   LANDSCAPES,
@@ -405,7 +406,26 @@ describe("the unfolded search over its veil (epic-journey-search, OKR-7)", () =>
   expect(css).toMatch(
     /\[data-over\] \.journey-search-veil \{\s*background: var\(--veil\), var\(--veil\);/,
   );
-  const twice: Veil = { ...phone, times: 2, through: 1 };
+  // Over what words find it is the bar's own ground, as dark at every word of it, and what is read
+  // on the stone ends where it begins. A query's panel stands over its answer still.
+  const own = css.indexOf('.journey-search[data-over]:not([data-how="cypher"])');
+  const ground = css.slice(own, css.indexOf("\n  }", own));
+  const [, dense, fade] =
+    /var\(--river-pill\) (\d+)%, transparent\) 0 calc\(100% - (\d+)px\)/.exec(ground) ?? [];
+  const spare = /height: calc\(var\(--bar-h, 0px\) \+ (\d+)px\);/.exec(ground)?.[1];
+  const answering: Veil = {
+    ...phone,
+    times: 2,
+    through: 1,
+    height: (bar) => bar + Number(spare),
+    stops: [[1, Number(dense) / 100]],
+  };
+  const query: Veil = { ...phone, times: 2, through: 1 };
+  it("ends where the stone's own words do, on a phone", () => {
+    expect(Number(fade)).toBe(BAR_FADE);
+    // It hangs 14px under the bar.
+    expect(Number(spare)).toBe(14 + BAR_FADE);
+  });
 
   const alphaAt = ({ stops, times }: Veil, t: number): number => {
     const next = stops.findIndex(([at]) => at >= t);
@@ -423,9 +443,11 @@ describe("the unfolded search over its veil (epic-journey-search, OKR-7)", () =>
     ["1280×800", [1124, 800], 662, [349, 159], wide],
     ["900×800", [900, 800], 867, [349, 159], wide],
     ["600×900", [600, 900], 580, [450], phone],
-    ["600×900 over an answer", [600, 900], 580, [152], twice],
+    ["600×900 over an answer", [600, 900], 580, [152], answering],
+    ["600×900, a query over its answer", [600, 900], 580, [152], query],
     ["390×800", [390, 800], 370, [560], phone],
-    ["390×800 over an answer", [390, 800], 370, [214], twice],
+    ["390×800 over an answer", [390, 800], 370, [214], answering],
+    ["390×800, a query over its answer", [390, 800], 370, [214], query],
   ] as [string, [number, number], number, number[], Veil][]) {
     it(`keeps every word at ${FLOOR}:1 at ${what}`, () => {
       const [width, height] = map;

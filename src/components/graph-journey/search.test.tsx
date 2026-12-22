@@ -10,6 +10,7 @@ import { completionStatus } from "@codemirror/autocomplete";
 import { EditorView } from "@codemirror/view";
 import {
   act,
+  cleanup,
   fireEvent,
   render,
   renderHook,
@@ -777,6 +778,45 @@ describe("the search stone (E05-REQ-16)", () => {
     const [first, asked] = [said().textContent, searches(t).length];
     await waitFor(() => expect(searches(t).length).toBeGreaterThan(asked), { timeout: 4000 });
     await waitFor(() => expect(said().textContent).not.toBe(first));
+  });
+
+  it("stands over a phone's bar while words are typed, and where it was once that folds", async () => {
+    const size = { width: 600, height: 872 };
+    const barTop = 703;
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(() => size.width);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(() => size.height);
+    const rect = Element.prototype.getBoundingClientRect;
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: Element,
+    ) {
+      if (this.matches(".journey-map")) return new DOMRect(0, 28, size.width, size.height);
+      if (this.matches(".journey-search")) return new DOMRect(10, 28 + barTop, 580, 159);
+      return rect.call(this);
+    });
+    const at = () => {
+      const { top, height } = (stone() as HTMLElement).style;
+      return { top: Number.parseFloat(top), height: Number.parseFloat(height) };
+    };
+    rig();
+    await opened();
+    await ask();
+    const typing = at();
+    // Its face, which is all of it that is read, ends over the bar and its veil.
+    expect(typing.top + typing.height * 0.87).toBeCloseTo(barTop - 32);
+    expect(typing.height).toBe(455);
+    fireEvent.keyDown(bar(), { key: "ArrowDown" });
+    await waitFor(() => expect(search()).toHaveAttribute("data-state", "answer"));
+    expect(at()).toEqual({ top: 359, height: 455 });
+    // A wide map's bar is over its head: nothing gives way to it.
+    cleanup();
+    size.width = 900;
+    rig();
+    await opened();
+    await ask();
+    const wide = at();
+    fireEvent.keyDown(bar(), { key: "ArrowDown" });
+    await waitFor(() => expect(search()).toHaveAttribute("data-state", "answer"));
+    expect(at()).toEqual(wide);
   });
 
   it("says aloud once that the index is built, and once that it was", async () => {
