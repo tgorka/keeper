@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use keeper_graph_api::{GraphSearchMode, GraphSearchState, SearchRanking};
+use keeper_graph_api::{GraphSearchState, SearchNear, SearchRanking};
 use keeper_ports::{Replica, RowOp};
 use keeper_replica::SyncularReplica;
 use keeper_runtime::LocalDispatcher;
@@ -170,6 +170,7 @@ fn hit(node: Option<u32>, entry: Option<u32>, score: u32, title: &str) -> Search
             .map(|(text, hit)| part(text, hit))
             .collect(),
         passage: vec![part("when the ", false), part("water", true)],
+        near: None,
     }
 }
 
@@ -564,6 +565,162 @@ async fn a_filter_of_nodes_asks_the_index_for_nodes_alone() {
     w.search(json!({"text": "water", "tags": ["boat"]})).await;
     let nodes: Vec<bool> = w.told.asked().iter().map(|(.., q)| q.nodes).collect();
     assert_eq!(nodes, [false, true, true]);
+}
+
+/// `thing` ranked for how near its meaning is, and nothing else if `alone`.
+fn near(mut thing: SearchRanked, millionths: u32, alone: bool) -> SearchRanked {
+    thing.score = millionths / 1_000;
+    thing.near = Some(SearchNear { millionths, alone });
+    thing
+}
+
+/// The nearest are the nearest of what may be shown: what is gone or outside
+/// the filters takes none of their places, and copies take one together.
+#[tokio::test]
+async fn the_nearest_are_counted_after_the_filters() {
+    let w = World::new();
+    let ops = (0..70).flat_map(|n| {
+        let holder = if n < 45 { WORK } else { NOTES };
+        [
+            node(300 + n, "Resource", &format!("Note {n}"), json!({})),
+            edge(400 + n, "contains", holder, 300 + n, json!({})),
+        ]
+    });
+    w.replica.mutate(ops.collect()).expect("notes");
+    // Two are gone, 45 outside the collection, and the farthest five say one
+    // thing, which is the thirtieth of them.
+    let note = |n: u32, near_by: u32| {
+        near(
+            hit(Some(300 + n), None, 0, &format!("Note {n}")),
+            near_by,
+            true,
+        )
+    };
+    let mut ranked = vec![
+        near(hit(Some(OLD), None, 0, "Old chart"), 990_000, true),
+        near(hit(None, Some(GONE), 0, "gone.md"), 980_000, true),
+    ];
+    ranked.extend((0..65).map(|n| note(n, 900_000 - n * 10_000)));
+    ranked.extend((65..70).map(|n| note(n, 200_000)));
+    w.rank(ranked);
+    let titles =
+        |from: u32, to: u32| -> Vec<String> { (from..to).map(|n| format!("Note {n}")).collect() };
+    let ask = json!({"text": "water", "mode": "meaning", "limit": 100});
+    let all = w.search(ask.clone()).await;
+    assert_eq!((shown(&all), all.count), (titles(0, 30), 30));
+    let mut within = ask;
+    within["collection"] = json!(id(NOTES));
+    let some = w.search(within.clone()).await;
+    assert_eq!((shown(&some), some.count), (titles(45, 70), 25));
+    // In `best` the nearest of them says how near is near.
+    within["mode"] = json!("best");
+    let best = w.search(within.clone()).await;
+    assert_eq!(shown(&best), titles(45, 70), "450 and a quarter of it");
+    let asked = w.told.asked();
+    let nearest: Vec<Option<usize>> = asked.iter().map(|(.., q)| q.nearest).collect();
+    assert_eq!(nearest, [Some(60), None, None]);
+
+    // What has the words is there however far its meaning is, and takes its
+    // place among the nearest too.
+    let mut ranked: Vec<SearchRanked> = (45..70).map(|n| note(n, 900_000 - n * 1_000)).collect();
+    ranked.push(near(hit(Some(TIDES), None, 0, "Tide table"), 1, false));
+    ranked.push(hit(Some(NOTES), None, 5, "Notes"));
+    ranked.push(note(0, 950_000));
+    w.rank(ranked);
+    within["mode"] = json!("best");
+    let best = w.search(within).await;
+    let mut expected = titles(45, 70);
+    expected.push("Tide table".to_owned());
+    assert_eq!(shown(&best), expected);
+}
+
+/// The same with a real index: five notes of one collection, forty nearer
+/// ones in another, and before none of the five was a hit.
+#[tokio::test]
+async fn a_collection_s_notes_are_found_by_meaning_whatever_is_nearer_elsewhere() {
+    struct NoTexts;
+    impl keeper_search::Texts for NoTexts {
+        fn read(&self, _: &keeper_search::Entry) -> keeper_search::Read {
+            keeper_search::Read::NotHere
+        }
+    }
+    /// A text is as near every question as it says in its last word.
+    struct Told;
+    impl keeper_search::Embedder for Told {
+        fn profile(&self) -> &str {
+            "told"
+        }
+        fn dimensions(&self) -> usize {
+            2
+        }
+        fn query(&self, _: &str) -> Option<Vec<f32>> {
+            Some(vec![1.0, 0.0])
+        }
+        fn passage(&self, text: &str) -> Option<Vec<f32>> {
+            let last = text.split_whitespace().last();
+            let near: f32 = last.and_then(|last| last.parse().ok()).unwrap_or(0.0);
+            Some(vec![near, (1.0 - near * near).sqrt()])
+        }
+    }
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    replica.mutate(harbour()).expect("seeded");
+    let ops = (0..45_u32).flat_map(|n| {
+        let (holder, near) = match n {
+            0..40 => (WORK, 0.8 - f64::from(n) * 0.004),
+            _ => (NOTES, 0.55),
+        };
+        let mut note = node(300 + n, "Resource", &format!("Note {n}"), json!({}));
+        if let RowOp::Upsert { values, .. } = &mut note {
+            values.insert("description".to_owned(), json!(format!("It is {near:.3}")));
+        }
+        [note, edge(400 + n, "contains", holder, 300 + n, json!({}))]
+    });
+    replica.mutate(ops.collect()).expect("notes");
+    let index = Arc::new(keeper_search::Indexes::open(vec![keeper_search::Domain {
+        server: SERVER.to_owned(),
+        source: Source {
+            database: DB.to_owned(),
+            replica: Arc::clone(&replica) as Arc<dyn Replica>,
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        },
+        file: dir.path().join("graph.search"),
+        texts: Arc::new(NoTexts),
+        embedder: Some(Arc::new(Told)),
+    }]));
+    Arc::clone(&index).follow();
+    let d = dispatcher(
+        Arc::clone(&replica) as Arc<dyn Replica>,
+        Some(Arc::clone(&index) as Arc<dyn SearchIndex>),
+    );
+    let ask_in = |mode: &str| json!({"text": "water", "mode": mode, "collection": id(NOTES)});
+    let began = std::time::Instant::now();
+    loop {
+        let answer = ask(&d, ask_in("meaning")).await.expect("an answer");
+        let state = (answer.index.words, answer.index.meaning);
+        if state == (GraphSearchState::Ready, GraphSearchState::Ready) {
+            break;
+        }
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(60),
+            "{answer:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    for mode in ["meaning", "best"] {
+        let mut found = shown(&ask(&d, ask_in(mode)).await.expect("an answer"));
+        found.sort();
+        let five: Vec<String> = (40..45).map(|n| format!("Note {n}")).collect();
+        assert_eq!(found, five, "{mode}");
+        let everywhere = json!({"text": "water", "mode": mode, "limit": 100});
+        let all = shown(&ask(&d, everywhere).await.expect("an answer"));
+        assert!(
+            all.len() <= 31 && all.iter().all(|t| !five.contains(t)),
+            "{all:?}"
+        );
+    }
+    index.stop();
 }
 
 #[test]

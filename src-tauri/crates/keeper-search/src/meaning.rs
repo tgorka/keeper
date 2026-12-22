@@ -15,26 +15,18 @@
 //! below what has the question's words, and beside them it hardly counts.
 //!
 //! **The nearest.** Something is always a little like the question, so what
-//! is found by its meaning alone is among the [`MOST`] nearest of its domain,
-//! and in `best` not far behind the first of them. That only says whether it
-//! is listed, never at what score.
+//! is found by its meaning alone is among the nearest of its domain, and in
+//! `best` not far behind the first of them ([`near_enough`]). That only says
+//! whether it is listed, never at what score.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use keeper_graph_api::GraphSearchMode;
+use keeper_graph_api::{near_enough, GraphSearchMode};
 
 use crate::vectors::{length, quantised};
 
 mod e5_small;
-
-/// How many things are found by their meaning alone, at most: more only when
-/// they are as near as the last of these, as copies of one text are.
-const MOST: usize = 30;
-
-/// How near each of them is in `best` at least, as a share of the nearest:
-/// where one thing answers the question, thirty more are only noise.
-const SHARE: f32 = 0.25;
 
 /// The nearness of a passage that says as much as one can. The little that is
 /// left keeps two such in order.
@@ -166,35 +158,31 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(a, b)| a * b).sum()
 }
 
+/// A nearness as it is told apart from another.
+pub fn millionths(nearness: f32) -> u32 {
+    (nearness * 1_000_000.0).round() as u32
+}
+
 /// How near the question each thing is by its nearest passage, and that
 /// passage's row. One that is not near at all is not here.
 #[derive(Default)]
 pub struct Near {
     of: HashMap<i64, (f32, i64)>,
-    /// As near as this, a thing is found by its meaning alone.
-    enough: f32,
+    /// As near as this, in millionths, a thing is found by its meaning alone.
+    enough: u32,
 }
 
 impl Near {
-    pub fn new(of: HashMap<i64, (f32, i64)>, mode: GraphSearchMode) -> Self {
-        let mut nearest: Vec<f32> = of.values().map(|(nearness, _)| *nearness).collect();
-        let last = match nearest.len() > MOST {
-            true => {
-                *nearest
-                    .select_nth_unstable_by(MOST - 1, |a, b| b.total_cmp(a))
-                    .1
-            }
-            false => 0.0,
-        };
-        let first = nearest.iter().copied().fold(0.0, f32::max);
-        let share = match mode {
-            GraphSearchMode::Best => SHARE,
-            GraphSearchMode::Words | GraphSearchMode::Meaning => 0.0,
-        };
-        Self {
-            of,
-            enough: last.max(share * first),
-        }
+    /// Of these, the `nearest` are found by their meaning; all of them when
+    /// who asks is to tell.
+    pub fn new(
+        of: HashMap<i64, (f32, i64)>,
+        nearest: Option<usize>,
+        mode: GraphSearchMode,
+    ) -> Self {
+        let near = of.values().map(|(nearness, _)| millionths(*nearness));
+        let enough = nearest.map_or(0, |most| near_enough(near.collect(), most, mode));
+        Self { of, enough }
     }
 
     pub fn get(&self, thing: i64) -> Option<(f32, i64)> {
@@ -213,7 +201,7 @@ impl Near {
     }
 
     fn is_enough(&self, (nearness, _): (f32, i64)) -> bool {
-        nearness >= self.enough
+        millionths(nearness) >= self.enough
     }
 }
 
