@@ -57,6 +57,8 @@ const MOST_CHILDREN = 5;
 const PAGE = 100;
 /** The most source stones drawn for the selected row's incoming links. */
 const MOST_SOURCES = 3;
+/** The most things `graph.search` counts in one drive (its `MOST`): one more says there are more. */
+const MOST_COUNTED = 1_000;
 /** Between the ids of a merged stone; no node id holds it. */
 const JOIN = "+";
 
@@ -230,6 +232,8 @@ export interface AtlasFound extends AskedOf {
   hits: SearchHit[];
   count: number;
   next: string | null;
+  /** There are more than {@link count}: a drive stopped counting. */
+  beyond?: boolean;
   /** The drives something was found in. */
   drives: readonly string[];
   /** How far the asked drives' indexes are, as one; `null` when no drive said. */
@@ -1599,6 +1603,8 @@ export class Atlas {
       }),
     );
     const indexes = new Map<DomainVm, GraphSearchIndexVm>();
+    // The drives with more than `graph.search` counts: each says one more than its most.
+    const beyond = new Set<DomainVm>();
     const rank = new Map(this.drives.map((drive, at) => [drive, at]));
     const { holding, gone, ...found } = await this.merge(
       asks,
@@ -1629,7 +1635,8 @@ export class Atlas {
             const id = `file ${driveKey(drive)} ${hit.file.entry}`;
             return [{ own: id, hit: { ...said, id, placed: null, file: hit.file } }];
           });
-          return { hits, count: output.count, next: output.next ?? null };
+          if (output.count > MOST_COUNTED) beyond.add(ask.drive);
+          return { hits, count: Math.min(output.count, MOST_COUNTED), next: output.next ?? null };
         },
         compare: (a, b) => b.score - a.score || (rank.get(a.drive) ?? 0) - (rank.get(b.drive) ?? 0),
         idOf: (hit) => hit.id,
@@ -1644,6 +1651,7 @@ export class Atlas {
       ...found,
       away: [...new Set([...scope.away, ...found.away])],
       drives: holding.map((drive) => drive.domain),
+      beyond: beyond.size > 0,
       index: oneIndex([...indexes.values()]),
       // What went between two pages is told by the tick that says so.
       underGone: gone && scope.away.length + unsaid.length === 0 && after == null,

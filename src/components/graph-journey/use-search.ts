@@ -62,7 +62,7 @@ const TICK_LEAST_MS = 1_000;
  * are read, seldom once only the meanings are, which takes hours; and a drive that is not here, when
  * the map has not said first that it came.
  */
-const AGAIN_MS = { words: 2_500, meaning: 30_000, away: 30_000 };
+const AGAIN_MS = { words: 2_500, soon: 3_000, meaning: 30_000, away: 30_000 };
 /** Names offered where a query names a thing. */
 const MOST_TITLES = 10;
 
@@ -108,6 +108,8 @@ export interface SearchAnswer {
   about: readonly SearchHit[];
   /** How many there are: hits, or a query's rows. */
   count: number;
+  /** There are more than {@link count}: nobody counted further. */
+  beyond: boolean;
   /** The drives something was found in. */
   drives: readonly string[];
   /** A query's rows when they are more than a list of nodes. */
@@ -225,6 +227,8 @@ interface AnswerPage extends Page<SearchHit> {
   nowhere: boolean;
   index: GraphSearchIndexVm | null;
   underGone: boolean;
+  /** There are more than were counted. */
+  beyond?: boolean;
   /** A query's rows; `null` for words. */
   rows: number | null;
   /** As {@link SearchAnswer.about}, where it is not the hits. */
@@ -444,6 +448,7 @@ export function useSearch(
       hits,
       about: first?.about ?? hits,
       count: first?.rows ?? results.count,
+      beyond: first?.beyond ?? false,
       drives: first?.drives ?? [],
       table: first?.table ?? null,
       index: first?.index ?? null,
@@ -685,10 +690,19 @@ export function useSearch(
         : landed?.index?.meaning === "building"
           ? "meaning"
           : null;
+  // The model may only have been waking up: a question is asked again soon, once.
+  const soon = useRef<SearchQuestion | null>(null);
   // biome-ignore lint/correctness/useExhaustiveDependencies: every reading that still finds it so waits again.
   useEffect(() => {
     if (unfinished === null) return;
-    const wait = setTimeout(() => setAgain((n) => n + 1), AGAIN_MS[unfinished]);
+    const first = unfinished === "meaning" && soon.current !== asked;
+    const wait = setTimeout(
+      () => {
+        if (first) soon.current = asked;
+        setAgain((n) => n + 1);
+      },
+      AGAIN_MS[first ? "soon" : unfinished],
+    );
     return () => clearTimeout(wait);
   }, [unfinished, results]);
 

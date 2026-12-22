@@ -80,6 +80,10 @@ export function awaited(away: readonly string[]): string {
   return `${away.join(" and ")} ${away.length === 1 ? "is" : "are"} not on this device yet.`;
 }
 
+/** How many were found, or that there are more than were counted. */
+export const counted = ({ count, beyond }: Pick<SearchAnswer, "count" | "beyond">): string =>
+  `${beyond ? "more than " : ""}${count.toLocaleString("en")}`;
+
 /** What an answer with nothing in it says. */
 export function nothingFound({ question: { how } }: SearchAnswer): string {
   if (how === "cypher") return "The query ran and matched nothing.";
@@ -95,7 +99,7 @@ export function announced(answer: SearchAnswer | null): string {
   if (answer.nowhere) return answer.away.length === 0 ? "" : awaited(answer.away);
   if (answer.count === 0) return nothingFound(answer);
   if (answer.question.how === "cypher") return plural(answer.count, "row", "rows");
-  return `${answer.count.toLocaleString("en")} found ${whereFound(answer.drives)}`;
+  return `${counted(answer)} found ${whereFound(answer.drives)}`;
 }
 
 /** One filter that is on: what it is called, and the question without it. */

@@ -65,6 +65,9 @@ sound is not searched yet: such a file is found by its name.
 While keeper reads the files for the first time the stone says how far it is (`Reading the files:
 1,240 of 4,914`), and the results grow by themselves.
 
+The meanings are read after the words. Until they are, the stone says `Meanings are still being read, so
+more may be found soon.`; it says so for a moment after keeper starts too, while the model wakes up.
+
 **Meaning** needs keeper's embedding model on this device, and the background service `keeperd`,
 which reads with it. Without either the search goes by words and says so in one sentence.
 
