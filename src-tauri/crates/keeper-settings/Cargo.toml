@@ -23,12 +23,15 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
+# The home view model reaches the webview as generated types.
+ts-rs = { workspace = true }
 tempfile = { workspace = true }
 # The device id an install mints once (`identity::device_id`).
 ulid = { workspace = true }
 # Reads legacy `sync.db` read-only (plain SQLite, no keeper-sync).
 rusqlite = { workspace = true }
-# Warns when the identity file's directory sync fails after the id is placed.
+# Warns when the identity file's directory sync fails after the id is placed,
+# and keeps the replica's own words for a fault `home` reports plainly.
 tracing = { workspace = true }
 
 [dev-dependencies]

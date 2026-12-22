@@ -15,6 +15,8 @@
 //!   listening on.
 //! - [`seed`]: records seeded from the `makidrive` domain's `config_values`
 //!   `template/…` rows, the device's own values winning.
+//! - [`home`]: the channel, the features and the drives of keeper's home,
+//!   read from the `config_values` rows of every domain this device opens.
 //! - [`models`]: the organisation's model set, published as `config_values`
 //!   rows of the general domain (story 121.3), hydrated onto this device by
 //!   path through the blob port's download.
@@ -40,6 +42,7 @@ use keeper_settings_api::Refusal;
 
 pub mod bridge;
 pub mod device;
+pub mod home;
 pub mod identity;
 pub mod models;
 pub mod move_once;
