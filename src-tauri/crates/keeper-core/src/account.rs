@@ -2464,16 +2464,25 @@ impl AccountManager {
                 if discovered.status != crate::vm::BridgeStatus::LoggedIn {
                     continue;
                 }
+                // One session per logged-in bridge instance, so a hosted and a
+                // self-hosted bridge of one network each have their own health.
                 let session = MonitoredSession {
                     account_id: account_id.clone(),
                     network_id: discovered.network_id.clone(),
-                    network_name: name_for(&discovered.network_id),
+                    bot: discovered.bot.clone(),
+                    // A self-hosted session says so, so a notification or banner
+                    // names which of two bridges of one network dropped.
+                    network_name: if discovered
+                        .bot
+                        .starts_with(crate::bridges::data::SELF_HOSTED_BOT_PREFIX)
+                    {
+                        format!("{} (self-hosted)", name_for(&discovered.network_id))
+                    } else {
+                        name_for(&discovered.network_id)
+                    },
                     state: HealthState::new_healthy(),
                 };
-                all_sessions.insert(
-                    (account_id.clone(), discovered.network_id.clone()),
-                    session.clone(),
-                );
+                all_sessions.insert(session.key(), session.clone());
                 sessions.push(session);
             }
             sessions_by_account.insert(account_id.clone(), sessions);
@@ -2620,9 +2629,10 @@ impl AccountManager {
             None => {
                 // No provisioning API — resolve/create the Bridge Bot DM and drive
                 // over chat. An unresolvable bot surfaces `BridgeError::Bot` here,
-                // before the task spawns (no silent fallback to an unknown bot).
+                // before the task spawns (no silent fallback to an unknown bot). Login
+                // always drives the network's default (hosted) bot.
                 let (room, bot_mxid) =
-                    crate::bridges::resolve_bot_room(&client, network_id).await?;
+                    crate::bridges::resolve_bot_room(&client, network_id, None).await?;
                 let protocol = crate::bridges::data::bot_commands()?.protocol_for(network_id);
                 LoginTransport::Bot(BotDriver::new(client.clone(), room, bot_mxid, protocol))
             }
@@ -2741,7 +2751,8 @@ impl AccountManager {
     }
 
     /// Resolve-or-create the Bridge Bot DM room for `network_id` (Story 6.4,
-    /// FR-27, UX-DR19), activating the account on demand if it is registered but
+    /// FR-27, UX-DR19) — with the instance's `bot` localpart, or the network's
+    /// default bot for `None` — activating the account on demand if it is registered but
     /// not yet live, and return its room id, so the frontend can navigate
     /// straight to the raw Bridge Bot chat (the manual escape hatch from the
     /// card Manage menu / a login failure). An id absent from the registry
@@ -2753,9 +2764,10 @@ impl AccountManager {
         platform: &Arc<dyn Platform>,
         account_id: &str,
         network_id: &str,
+        bot: Option<&str>,
     ) -> Result<String, CoreError> {
         let client = self.bridge_client(platform, account_id).await?;
-        let (room, _bot_mxid) = crate::bridges::resolve_bot_room(&client, network_id).await?;
+        let (room, _bot_mxid) = crate::bridges::resolve_bot_room(&client, network_id, bot).await?;
         Ok(room.room_id().to_string())
     }
 
@@ -6881,8 +6893,14 @@ async fn room_item_to_vm(item: &RoomListItem, notify: &NotifyConfig) -> RoomVm {
     // (Story 6.5, FR-28) — from the same local `m.bridge` state via the pure
     // `parse_bridge_protocol_id` wrapper. This is the join key that matches a room to
     // an unhealthy bridge session on `(account_id, network_id)`, distinct from the
-    // display `network` label above. A native room resolves to `None`.
-    let network_id = bridge::room_bridge_protocol_id(item).await;
+    // display `network` label above. A native room resolves to `None`. A published id
+    // is resolved to its catalogue network (`slackgo` → `slack`, E01-REQ-22) so the
+    // room's health matches its card; an id keeper does not know stays raw.
+    let network_id = bridge::room_bridge_protocol_id(item).await.map(|raw| {
+        crate::bridges::data::canonical_network_id(&raw)
+            .map(str::to_owned)
+            .unwrap_or(raw)
+    });
 
     // Resolve the durable per-Chat / per-Network mute intent for the row glyph
     // (Story 10.2). `RoomListItem` derefs to `matrix_sdk::Room`; fail-open `None` on

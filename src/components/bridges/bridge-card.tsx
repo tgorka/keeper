@@ -15,7 +15,8 @@
  * which drives the provisioning login state machine natively. A Network already
  * discovered as `loggedIn` offers no Connect/Set up action at all (the Manage menu is
  * its affordance); a `loggedIn` session whose live health went `disconnected` offers
- * Re-link instead.
+ * Re-link instead. A card is one bridge instance, named by its `bot`: a self-hosted
+ * bridge (`sh-` bot) is marked "Self-hosted" beside a hosted one of the same network.
  */
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -41,7 +42,12 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Lamp, type LampState } from "@/components/ui/lamp";
-import { BRIDGE_HEALTH_LABEL, BRIDGE_HEALTH_LAMP, BRIDGE_STATUS_LABEL } from "@/lib/bridges";
+import {
+  BRIDGE_HEALTH_LABEL,
+  BRIDGE_HEALTH_LAMP,
+  BRIDGE_STATUS_LABEL,
+  isSelfHostedBot,
+} from "@/lib/bridges";
 import { formatRoomTimestamp } from "@/lib/format-time";
 import { goToView, viewIsThere } from "@/lib/go-to-view";
 import type { BadgeStyle, BridgeHealth, BridgeNetworkVm, BridgeStatus } from "@/lib/ipc/client";
@@ -84,6 +90,8 @@ interface BridgeCardProps {
   network: BridgeNetworkVm;
   /** The account id this card is keyed to (Network × Account). */
   accountId: string;
+  /** The bridge instance's bot localpart (empty when the network has no known bot). */
+  bot: string;
   /** The discovered setup/login status (Story 6.2). */
   status: BridgeStatus;
 }
@@ -93,15 +101,19 @@ function isUnhealthy(health: BridgeHealth): boolean {
   return health === "degraded" || health === "disconnected";
 }
 
-export function BridgeCard({ network, accountId, status }: BridgeCardProps) {
+export function BridgeCard({ network, accountId, bot, status }: BridgeCardProps) {
   const [ackOpen, setAckOpen] = useState(false);
   const [loginOpen, setLoginOpen] = useState(false);
   const badge = BADGE_STYLE[network.badgeStyle];
 
-  // The live health for this exact (accountId, networkId) session, from the
+  // The live health for this exact (accountId, networkId, bot) session, from the
   // Rust-authoritative store (Story 6.5). `undefined` when the session is not
   // monitored (not logged in) — the card then shows no live-health dot/word/edge.
-  const health = useBridgeHealth(accountId, network.networkId);
+  const health = useBridgeHealth(accountId, network.networkId, bot);
+  // A self-hosted bridge: login drives the network's hosted bot, so this card never
+  // opens the login sheet — its action opens its own bot's chat instead.
+  const selfHosted = isSelfHostedBot(bot);
+  const cardName = selfHosted ? `${network.name} (self-hosted)` : network.name;
   const liveHealth = health?.health;
 
   // Pulse-twice-then-steady on a transition INTO an unhealthy state (UX-DR8): the dot
@@ -134,7 +146,9 @@ export function BridgeCard({ network, accountId, status }: BridgeCardProps) {
   // connect — offering "Connect"/"Set up" would tell the user to redo what they have
   // already done. Its affordance is the Manage menu. The one exception is a live
   // session that has gone disconnected: its Re-link action is the way back in.
-  const offersAction = showRedEdge || status !== "loggedIn";
+  const chatsHidden = useHiddenViews().includes("inbox");
+  // A self-hosted card's action opens a chat, so it has none while Chats is hidden.
+  const offersAction = (showRedEdge || status !== "loggedIn") && !(selfHosted && chatsHidden);
 
   // Proceed (post-ack, or directly for a non-gated Network): close any gate and
   // open the native login Sheet, which drives the provisioning login (Story 6.3).
@@ -144,6 +158,10 @@ export function BridgeCard({ network, accountId, status }: BridgeCardProps) {
   };
 
   const onAction = () => {
+    if (selfHosted) {
+      void openBotChat();
+      return;
+    }
     // A disconnected session re-links straight into the existing login stepper
     // (Story 6.5, AD-16) — the session was already acknowledged at first login, so the
     // volatile/conditional ack gate is not re-shown on a re-link.
@@ -167,7 +185,8 @@ export function BridgeCard({ network, accountId, status }: BridgeCardProps) {
       return;
     }
     try {
-      const roomId = await bridgeBotRoom(accountId, network.networkId);
+      // An empty bot (no known bot for the network) asks for the default, as before.
+      const roomId = await bridgeBotRoom(accountId, network.networkId, bot || undefined);
       goToView("inbox");
       roomsStore.getState().selectRoom({ accountId, roomId });
     } catch (error) {
@@ -175,8 +194,6 @@ export function BridgeCard({ network, accountId, status }: BridgeCardProps) {
       toast.error("Couldn't open the Bridge Bot chat. Try again.");
     }
   };
-
-  const chatsHidden = useHiddenViews().includes("inbox");
 
   const tierBadge = (
     <Badge variant={badge.variant} className={badge.className}>
@@ -189,6 +206,7 @@ export function BridgeCard({ network, accountId, status }: BridgeCardProps) {
       size="sm"
       data-account-id={accountId}
       data-network-id={network.networkId}
+      data-bot={bot}
       className={cn(
         "relative flex-row items-center gap-3 px-4",
         // A 3 px disconnected-red left edge on a dead session (UX-DR11) — a
@@ -210,6 +228,11 @@ export function BridgeCard({ network, accountId, status }: BridgeCardProps) {
         <div className="flex items-center gap-2">
           <span className="truncate font-medium">{network.name}</span>
           {tierBadge}
+          {selfHosted && (
+            <Badge variant="outline" data-slot="bridge-self-hosted">
+              Self-hosted
+            </Badge>
+          )}
         </div>
         {/* Discovery status word + lamp (Story 6.2) — the setup/login state, distinct
             from the live-health lamp on the right (Story 6.5). The lamp is silent to
@@ -264,7 +287,7 @@ export function BridgeCard({ network, accountId, status }: BridgeCardProps) {
           size="sm"
           variant={showRedEdge ? "default" : "outline"}
           onClick={onAction}
-          aria-label={`${showRedEdge ? "Re-link" : actionLabel} ${network.name}`}
+          aria-label={`${showRedEdge ? "Re-link" : actionLabel} ${cardName}`}
         >
           {showRedEdge ? "Re-link" : actionLabel}
         </Button>
@@ -276,7 +299,7 @@ export function BridgeCard({ network, accountId, status }: BridgeCardProps) {
       {!chatsHidden && (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button type="button" size="sm" variant="ghost" aria-label={`Manage ${network.name}`}>
+            <Button type="button" size="sm" variant="ghost" aria-label={`Manage ${cardName}`}>
               Manage
             </Button>
           </DropdownMenuTrigger>
@@ -288,7 +311,7 @@ export function BridgeCard({ network, accountId, status }: BridgeCardProps) {
         </DropdownMenu>
       )}
 
-      {network.requiresAck && (
+      {network.requiresAck && !selfHosted && (
         <AlertDialog open={ackOpen} onOpenChange={setAckOpen}>
           <AlertDialogContent>
             <AlertDialogHeader>
@@ -308,13 +331,15 @@ export function BridgeCard({ network, accountId, status }: BridgeCardProps) {
         </AlertDialog>
       )}
 
-      <BridgeLoginSheet
-        accountId={accountId}
-        networkId={network.networkId}
-        networkName={network.name}
-        open={loginOpen}
-        onOpenChange={setLoginOpen}
-      />
+      {!selfHosted && (
+        <BridgeLoginSheet
+          accountId={accountId}
+          networkId={network.networkId}
+          networkName={network.name}
+          open={loginOpen}
+          onOpenChange={setLoginOpen}
+        />
+      )}
     </Card>
   );
 }

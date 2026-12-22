@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { BridgeCard } from "@/components/bridges/bridge-card";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { BRIDGE_HEALTH_LABEL } from "@/lib/bridges";
 import type {
   BadgeStyle,
   BridgeHealth,
@@ -19,14 +20,14 @@ import { homeVm } from "@/test/home-vm";
 // it so the card tests never touch a real Tauri channel. A never-resolving start
 // keeps the Sheet in its initial waiting state. `bridgeBotRoom` is mocked so the
 // Manage → Open Bridge Bot chat action resolves a room id without a real Tauri call.
-const bridgeBotRoomMock = vi.fn((_accountId: string, _networkId: string) =>
+const bridgeBotRoomMock = vi.fn((_accountId: string, _networkId: string, _bot?: string) =>
   Promise.resolve("!bot:example.org"),
 );
 vi.mock("@/lib/ipc/client", () => ({
   startBridgeLogin: vi.fn(() => new Promise<number>(() => {})),
   submitBridgeLogin: vi.fn(() => Promise.resolve()),
   cancelBridgeLogin: vi.fn(() => Promise.resolve()),
-  bridgeBotRoom: (...args: [string, string]) => bridgeBotRoomMock(...args),
+  bridgeBotRoom: (...args: [string, string, string?]) => bridgeBotRoomMock(...args),
 }));
 
 const ACCOUNT_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
@@ -59,10 +60,10 @@ const volatile = network({
   ackCopy: VOLATILE_ACK,
 });
 
-function renderCard(vm: BridgeNetworkVm, status: BridgeStatus = "configured") {
+function renderCard(vm: BridgeNetworkVm, status: BridgeStatus = "configured", bot = "") {
   return render(
     <TooltipProvider>
-      <BridgeCard network={vm} accountId={ACCOUNT_ID} status={status} />
+      <BridgeCard network={vm} accountId={ACCOUNT_ID} bot={bot} status={status} />
     </TooltipProvider>,
   );
 }
@@ -76,13 +77,14 @@ describe("BridgeCard", () => {
     bridgeHealthStore.getState().reset();
   });
 
-  /** Seed one session's live health into the store for `(ACCOUNT_ID, networkId)`. */
-  function seedHealth(networkId: string, health: BridgeHealth) {
+  /** Seed one session's live health into the store for `(ACCOUNT_ID, networkId, bot)`. */
+  function seedHealth(networkId: string, health: BridgeHealth, bot = "") {
     bridgeHealthStore.getState().applySnapshot({
       sessions: [
         {
           accountId: ACCOUNT_ID,
           networkId,
+          bot,
           networkName: networkId,
           health,
           lastCheckedMs: 1_720_000_000_000,
@@ -119,14 +121,14 @@ describe("BridgeCard", () => {
 
     rerender(
       <TooltipProvider>
-        <BridgeCard network={network()} accountId={ACCOUNT_ID} status="notLoggedIn" />
+        <BridgeCard network={network()} accountId={ACCOUNT_ID} bot="" status="notLoggedIn" />
       </TooltipProvider>,
     );
     expect(screen.getByText("Action needed")).toBeInTheDocument();
 
     rerender(
       <TooltipProvider>
-        <BridgeCard network={network()} accountId={ACCOUNT_ID} status="configured" />
+        <BridgeCard network={network()} accountId={ACCOUNT_ID} bot="" status="configured" />
       </TooltipProvider>,
     );
     expect(screen.getByText("Not set up")).toBeInTheDocument();
@@ -207,7 +209,8 @@ describe("BridgeCard", () => {
 
     // The escape hatch resolves the bot DM for this account × network …
     await waitFor(() => {
-      expect(bridgeBotRoomMock).toHaveBeenCalledWith(ACCOUNT_ID, "matrix");
+      // Matrix has no known bot, so the default is asked for.
+      expect(bridgeBotRoomMock).toHaveBeenCalledWith(ACCOUNT_ID, "matrix", undefined);
     });
     // … then navigates: primary view → Inbox and the resolved room selected.
     await waitFor(() => {
@@ -252,5 +255,104 @@ describe("BridgeCard", () => {
     renderCard(network(), "loggedIn");
     expect(screen.getByTestId("bridge-health-word")).toHaveTextContent("Action needed");
     expect(document.querySelector('[data-slot="bridge-health-edge"]')).not.toBeInTheDocument();
+  });
+
+  // E01-REQ-22: a hosted and a self-hosted bridge of one network are two cards.
+  describe("bridge instances", () => {
+    const discord = network({ networkId: "discord", name: "Discord", glyph: "DC" });
+
+    it("marks a self-hosted bridge and not a hosted one", () => {
+      const { unmount } = renderCard(discord, "loggedIn", "sh-discordbot");
+      expect(screen.getByText("Self-hosted")).toBeInTheDocument();
+      unmount();
+      renderCard(discord, "loggedIn", "discordbot");
+      expect(screen.queryByText("Self-hosted")).toBeNull();
+    });
+
+    it("shows each Discord card its own health", async () => {
+      bridgeHealthStore.getState().applySnapshot({
+        sessions: [
+          {
+            accountId: ACCOUNT_ID,
+            networkId: "discord",
+            bot: "discordbot",
+            networkName: "Discord",
+            health: "healthy",
+            lastCheckedMs: 1_720_000_000_000,
+            detail: null,
+          },
+          {
+            accountId: ACCOUNT_ID,
+            networkId: "discord",
+            bot: "sh-discordbot",
+            networkName: "Discord",
+            health: "disconnected",
+            lastCheckedMs: 1_720_000_000_000,
+            detail: null,
+          },
+        ],
+      });
+      const { container } = render(
+        <TooltipProvider>
+          <BridgeCard network={discord} accountId={ACCOUNT_ID} bot="discordbot" status="loggedIn" />
+          <BridgeCard
+            network={discord}
+            accountId={ACCOUNT_ID}
+            bot="sh-discordbot"
+            status="loggedIn"
+          />
+        </TooltipProvider>,
+      );
+      const card = (bot: string) => {
+        const el = container.querySelector<HTMLElement>(`[data-bot="${bot}"]`);
+        if (el === null) {
+          throw new Error(`no card for ${bot}`);
+        }
+        return el;
+      };
+      expect(within(card("discordbot")).getByTestId("bridge-health-word")).toHaveTextContent(
+        BRIDGE_HEALTH_LABEL.healthy,
+      );
+      expect(within(card("sh-discordbot")).getByTestId("bridge-health-word")).toHaveTextContent(
+        BRIDGE_HEALTH_LABEL.disconnected,
+      );
+      // Only the dead one offers Re-link, named apart from the hosted card.
+      const relink = within(card("sh-discordbot")).getByRole("button", {
+        name: "Re-link Discord (self-hosted)",
+      });
+      expect(within(card("discordbot")).queryByRole("button", { name: /Re-link/ })).toBeNull();
+      expect(
+        within(card("discordbot")).getByRole("button", { name: "Manage Discord" }),
+      ).toBeInTheDocument();
+
+      // Login drives the hosted bot, so a self-hosted Re-link opens that instance's
+      // own bot chat — never the login sheet.
+      fireEvent.click(relink);
+      await waitFor(() => {
+        expect(bridgeBotRoomMock).toHaveBeenCalledWith(ACCOUNT_ID, "discord", "sh-discordbot");
+      });
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    it("never opens the login sheet from a self-hosted card's Set up", async () => {
+      renderCard(discord, "notLoggedIn", "sh-discordbot");
+      fireEvent.click(screen.getByRole("button", { name: "Connect Discord (self-hosted)" }));
+      await waitFor(() => {
+        expect(bridgeBotRoomMock).toHaveBeenCalledWith(ACCOUNT_ID, "discord", "sh-discordbot");
+      });
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    it("opens the instance's own Bridge Bot chat", async () => {
+      renderCard(discord, "loggedIn", "sh-discordbot");
+      const trigger = screen.getByRole("button", { name: "Manage Discord (self-hosted)" });
+      fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false });
+      fireEvent.pointerUp(trigger, { button: 0 });
+      const menu = await screen.findByRole("menu");
+      fireEvent.click(within(menu).getByRole("menuitem", { name: "Open Bridge Bot chat" }));
+      await waitFor(() => {
+        expect(bridgeBotRoomMock).toHaveBeenCalledWith(ACCOUNT_ID, "discord", "sh-discordbot");
+      });
+    });
   });
 });

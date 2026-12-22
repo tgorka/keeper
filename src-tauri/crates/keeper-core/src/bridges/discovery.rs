@@ -25,8 +25,15 @@
 //! Discovered Networks are **catalog-gated**: only Networks present in the 6.1
 //! [`catalog`](crate::bridges::catalog) surface as [`DiscoveredBridgeVm`]s; a
 //! discovered protocol with no catalog entry is logged and dropped (keeper has no
-//! vetted risk data for it). No bot MXID, token, or session material crosses back
-//! to the caller — only non-secret network ids and statuses.
+//! vetted risk data for it). Every published id is first resolved through
+//! [`data::canonical_network_id`], so a self-hosted bridge's own id (`slackgo`,
+//! `discordgo`) counts as its network.
+//!
+//! Evidence is kept per bridge **instance** `(network_id, bot localpart)` (E01-REQ-22):
+//! a hosted bridge (`discordbot`) and a self-hosted one (`sh-discordbot`) of one
+//! network are two instances and two discovered entries. No bot MXID, token, or
+//! session material crosses back to the caller — only non-secret network ids, bot
+//! localparts and statuses.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,13 +43,17 @@ use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::{OwnedUserId, ServerName, UserId};
 use matrix_sdk::Client;
 
-use crate::bridge::room_bridge_protocol_id;
-use crate::bridges::data::{self, KnownBotsDoc};
+use crate::bridge::room_bridge_info;
+use crate::bridges::data::{self, SELF_HOSTED_BOT_PREFIX};
 use crate::error::BridgeError;
 use crate::vm::{BridgeDiscoveryVm, BridgeNetworkVm, BridgeStatus, DiscoveredBridgeVm};
 
-/// Per-Network evidence gathered by the three sources, fed to the pure
-/// [`merge_discovery`]. Keyed by catalog `networkId` in the shell.
+/// One bridge instance: its catalogue `network_id` and its bot localpart. The bot is
+/// empty when the network has no known bot to attribute it to.
+pub type Instance = (String, String);
+
+/// Per-instance evidence gathered by the three sources, fed to the pure
+/// [`merge_discovery`]. Keyed by [`Instance`] in the shell.
 ///
 /// `Default` is all-`false` (no evidence → the Network is not discovered).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -107,32 +118,35 @@ pub async fn discover(client: &Client) -> Result<BridgeDiscoveryVm, BridgeError>
     let protocol_ids = fetch_protocol_ids(client, &catalog_ids).await?;
 
     // Source (c): scan joined rooms once for portals and bot DMs.
-    let scan = scan_rooms(client, known_bots, &catalog_ids, &server_name).await;
+    let scan = scan_rooms(client, &catalog_ids, &server_name).await;
 
-    // Assemble per-Network evidence for every catalog Network seen by (a) or (c).
-    let mut evidence: BTreeMap<String, NetworkEvidence> = BTreeMap::new();
-    for id in &protocol_ids {
-        evidence.entry(id.clone()).or_default().in_protocols = true;
-    }
-    for id in &scan.portals {
-        evidence.entry(id.clone()).or_default().has_portal = true;
-    }
-    for id in &scan.bot_dms {
-        evidence.entry(id.clone()).or_default().has_bot_dm = true;
-    }
+    // Assemble per-instance evidence for every catalog Network seen by (a) or (c).
+    let mut evidence = assemble_evidence(&protocol_ids, &scan);
 
     // Source (b): probe known-bot MXIDs only for catalog Networks NOT already found
-    // by (a) or (c), to bound round-trips.
+    // by (a) or (c), to bound round-trips. Both the hosted and the self-hosted
+    // (`sh-`) bot are probed, and each one that resolves is its own instance.
+    let found: BTreeSet<String> = evidence
+        .keys()
+        .map(|(network, _)| network.clone())
+        .collect();
     for bot in &known_bots.bots {
         let network_id = bot.network_id.as_str();
-        if !catalog_ids.contains(network_id) || evidence.contains_key(network_id) {
+        if !catalog_ids.contains(network_id) || found.contains(network_id) {
             continue;
         }
-        if probe_network_bots(client, &bot.localparts, server_name.as_str()).await {
-            evidence
-                .entry(network_id.to_owned())
-                .or_default()
-                .mxid_resolves = true;
+        for localpart in &bot.localparts {
+            for candidate in [
+                localpart.clone(),
+                format!("{SELF_HOSTED_BOT_PREFIX}{localpart}"),
+            ] {
+                if probe_bot(client, &candidate, server_name.as_str()).await {
+                    evidence
+                        .entry((network_id.to_owned(), candidate))
+                        .or_default()
+                        .mxid_resolves = true;
+                }
+            }
         }
     }
 
@@ -145,26 +159,97 @@ pub async fn discover(client: &Client) -> Result<BridgeDiscoveryVm, BridgeError>
     })
 }
 
-/// Merge gathered evidence into the catalog-ordered discovered set. Only
-/// Networks that both exist in the catalog and merge to a status surface.
+/// Merge gathered evidence into the catalog-ordered discovered set: one entry per
+/// instance that merges to a status, networks in catalog order and, within a
+/// network, its default (hosted) bot first, then the others by localpart. Only
+/// Networks that exist in the catalog surface.
 fn merge_catalog(
     catalog: &[BridgeNetworkVm],
-    evidence: &BTreeMap<String, NetworkEvidence>,
+    evidence: &BTreeMap<Instance, NetworkEvidence>,
 ) -> Vec<DiscoveredBridgeVm> {
     let mut networks = Vec::new();
     for network in catalog {
-        let ev = evidence
-            .get(&network.network_id)
-            .copied()
-            .unwrap_or_default();
-        if let Some(status) = merge_discovery(ev) {
-            networks.push(DiscoveredBridgeVm {
-                network_id: network.network_id.clone(),
-                status,
-            });
+        let default = data::default_bot(&network.network_id).unwrap_or("");
+        let mut instances: Vec<(&str, NetworkEvidence)> = evidence
+            .iter()
+            .filter(|((id, _), _)| *id == network.network_id)
+            .map(|((_, bot), ev)| (bot.as_str(), *ev))
+            .collect();
+        instances.sort_by_key(|(bot, _)| (*bot != default, *bot));
+        for (bot, ev) in instances {
+            if let Some(status) = merge_discovery(ev) {
+                networks.push(DiscoveredBridgeVm {
+                    network_id: network.network_id.clone(),
+                    bot: bot.to_owned(),
+                    status,
+                });
+            }
         }
     }
     networks
+}
+
+/// Assemble per-instance evidence from sources (a) and (c) (pure). The protocols
+/// endpoint names no bot, so it counts for the network's default instance — but only
+/// when the room scan found no instance of that network: a self-hosted-only bridge
+/// whose homeserver lists `discordgo` must not gain a phantom hosted card.
+fn assemble_evidence(
+    protocol_ids: &BTreeSet<String>,
+    scan: &RoomScan,
+) -> BTreeMap<Instance, NetworkEvidence> {
+    let mut evidence: BTreeMap<Instance, NetworkEvidence> = BTreeMap::new();
+    for instance in &scan.portals {
+        evidence.entry(instance.clone()).or_default().has_portal = true;
+    }
+    for instance in &scan.bot_dms {
+        evidence.entry(instance.clone()).or_default().has_bot_dm = true;
+    }
+    for id in protocol_ids {
+        if evidence.keys().any(|(network, _)| network == id) {
+            continue;
+        }
+        evidence
+            .entry(default_instance(id))
+            .or_default()
+            .in_protocols = true;
+    }
+    evidence
+}
+
+/// The catalogue network a published `protocol.id` stands for, when it is a catalog
+/// Network: an alias resolves to its network, an unknown or uncatalogued id to
+/// `None` (pure).
+fn protocol_network<'a>(protocol_id: &str, catalog_ids: &BTreeSet<&'a str>) -> Option<&'a str> {
+    let network = data::canonical_network_id(protocol_id)?;
+    catalog_ids.get(network).copied()
+}
+
+/// The instance of `network_id` that has its default (hosted) bot.
+fn default_instance(network_id: &str) -> Instance {
+    let bot = data::default_bot(network_id).unwrap_or("");
+    (network_id.to_owned(), bot.to_owned())
+}
+
+/// The instance a portal room belongs to (pure): its `protocol.id` resolved to a
+/// catalog Network, and its `bridgebot` when that bot is on the account's own server
+/// and recognised for that network — else the network's default bot (a portal that
+/// names no bot, or one keeper does not recognise, still counts for its network).
+/// `None` when the protocol id is unknown or uncatalogued.
+fn portal_instance(
+    protocol_id: &str,
+    bridgebot: Option<&UserId>,
+    catalog_ids: &BTreeSet<&str>,
+    own_server: &ServerName,
+) -> Option<Instance> {
+    let network = protocol_network(protocol_id, catalog_ids)?;
+    let recognised = bridgebot
+        .filter(|bot| bot.server_name() == own_server)
+        .map(UserId::localpart)
+        .filter(|localpart| data::bot_network(localpart).is_some_and(|(n, _)| n == network));
+    match recognised {
+        Some(bot) => Some((network.to_owned(), bot.to_owned())),
+        None => Some(default_instance(network)),
+    }
 }
 
 /// Whether a `thirdparty/protocols` error is the expected "endpoint not
@@ -180,9 +265,10 @@ fn protocols_error_degrades(kind: Option<&ErrorKind>) -> bool {
     )
 }
 
-/// Source (a): fetch the homeserver's `thirdparty/protocols` and keep only keys
-/// that are catalog Networks. A missing endpoint (404 / `M_UNRECOGNIZED`) yields an
-/// empty set (logged) — degrade to sources (b)+(c). A genuine transport failure or
+/// Source (a): fetch the homeserver's `thirdparty/protocols` and keep the catalog
+/// Networks its keys stand for (an alias such as `slackgo` counts as `slack`). A
+/// missing endpoint (404 / `M_UNRECOGNIZED`) yields an empty set (logged) — degrade
+/// to sources (b)+(c). A genuine transport failure or
 /// other errcode returns [`BridgeError::Discovery`] (retriable). Uncatalogued
 /// protocol ids are logged and dropped.
 async fn fetch_protocol_ids(
@@ -193,8 +279,8 @@ async fn fetch_protocol_ids(
     match client.send(get_protocols::v3::Request::new()).await {
         Ok(resp) => {
             for protocol_id in resp.protocols.into_keys() {
-                if catalog_ids.contains(protocol_id.as_str()) {
-                    out.insert(protocol_id);
+                if let Some(network) = protocol_network(&protocol_id, catalog_ids) {
+                    out.insert(network.to_owned());
                 } else {
                     tracing::debug!(
                         protocol = %protocol_id,
@@ -224,41 +310,32 @@ async fn fetch_protocol_ids(
     Ok(out)
 }
 
-/// The catalog network ids found by the joined-room scan (source c).
+/// The instances found by the joined-room scan (source c).
 #[derive(Debug, Default)]
 struct RoomScan {
-    /// Networks with an `m.bridge` portal room.
-    portals: BTreeSet<String>,
-    /// Networks with a bot management DM (known bot direct target).
-    bot_dms: BTreeSet<String>,
+    /// Instances with an `m.bridge` portal room.
+    portals: BTreeSet<Instance>,
+    /// Instances with a bot management DM (known bot direct target).
+    bot_dms: BTreeSet<Instance>,
 }
 
 /// Source (c): scan the account's joined rooms once. A room carrying `m.bridge`
-/// with a catalog `protocol.id` is a portal for that Network; a direct room whose
-/// target is a known bot localpart (on this server) is a bot management DM.
+/// with a known `protocol.id` is a portal for that Network's instance
+/// ([`portal_instance`]); a direct room whose target is a known bot, hosted or
+/// self-hosted, on this server is that instance's bot management DM.
 async fn scan_rooms(
     client: &Client,
-    known_bots: &KnownBotsDoc,
     catalog_ids: &BTreeSet<&str>,
     own_server: &ServerName,
 ) -> RoomScan {
-    // localpart → networkId, restricted to catalog Networks (join key).
-    let mut bot_localparts: BTreeMap<&str, &str> = BTreeMap::new();
-    for bot in &known_bots.bots {
-        if !catalog_ids.contains(bot.network_id.as_str()) {
-            continue;
-        }
-        for localpart in &bot.localparts {
-            bot_localparts.insert(localpart.as_str(), bot.network_id.as_str());
-        }
-    }
-
     let mut scan = RoomScan::default();
     for room in client.joined_rooms() {
-        // Portal: an m.bridge state event with a catalog protocol.id.
-        if let Some(protocol_id) = room_bridge_protocol_id(&room).await {
-            if catalog_ids.contains(protocol_id.as_str()) {
-                scan.portals.insert(protocol_id);
+        // Portal: an m.bridge state event with a known protocol.id.
+        if let Some((protocol_id, bridgebot)) = room_bridge_info(&room).await {
+            if let Some(instance) =
+                portal_instance(&protocol_id, bridgebot.as_deref(), catalog_ids, own_server)
+            {
+                scan.portals.insert(instance);
             } else {
                 tracing::debug!(
                     protocol = %protocol_id,
@@ -274,10 +351,8 @@ async fn scan_rooms(
             Ok(true) => {
                 for target in room.direct_targets() {
                     if let Some(user_id) = target.as_user_id() {
-                        if let Some(network_id) =
-                            bot_network_for(user_id, &bot_localparts, own_server)
-                        {
-                            scan.bot_dms.insert(network_id.to_owned());
+                        if let Some(instance) = bot_network_for(user_id, catalog_ids, own_server) {
+                            scan.bot_dms.insert(instance);
                         }
                     }
                 }
@@ -291,53 +366,57 @@ async fn scan_rooms(
     scan
 }
 
-/// Resolve a DM target `user_id` to a catalog networkId iff its localpart is a
-/// known bot AND it lives on the account's own server (a bot on a foreign server
-/// is not this account's management DM). `own_server` is resolved once by the
-/// caller from the account's user id, so this stays a pure lookup.
-fn bot_network_for<'a>(
+/// Resolve a DM target `user_id` to its instance iff its localpart is a known bot,
+/// hosted or self-hosted ([`data::bot_network`]), of a catalog Network AND it lives on
+/// the account's own server (a bot on a foreign server is not this account's
+/// management DM). `own_server` is resolved once by the caller from the account's
+/// user id, so this stays a pure lookup.
+fn bot_network_for(
     user_id: &UserId,
-    bot_localparts: &BTreeMap<&str, &'a str>,
+    catalog_ids: &BTreeSet<&str>,
     own_server: &ServerName,
-) -> Option<&'a str> {
+) -> Option<Instance> {
     if user_id.server_name() != own_server {
         return None;
     }
-    bot_localparts.get(user_id.localpart()).copied()
+    let localpart = user_id.localpart();
+    let (network, _self_hosted) = data::bot_network(localpart)?;
+    if !catalog_ids.contains(network) {
+        return None;
+    }
+    Some((network.to_owned(), localpart.to_owned()))
 }
 
-/// Source (b): probe a Network's candidate bot localparts via `get_profile` until
-/// one resolves. `Ok` → present; `Err` with `M_NOT_FOUND` → absent (not an error);
-/// any other / unknown error kind → skip that probe and log it (best-effort). A
-/// malformed MXID skips too.
-async fn probe_network_bots(client: &Client, localparts: &[String], server_name: &str) -> bool {
-    for localpart in localparts {
-        let mxid = format!("@{localpart}:{server_name}");
-        let user_id = match OwnedUserId::try_from(mxid.as_str()) {
-            Ok(user_id) => user_id,
-            Err(e) => {
-                tracing::debug!(error = %e, "discovery: skipping malformed bot mxid");
-                continue;
+/// Source (b): probe one bot localpart via `get_profile`. `Ok` → present; `Err`
+/// with `M_NOT_FOUND` → absent (not an error); any other / unknown error kind →
+/// absent, logged (best-effort). A malformed MXID is absent too.
+async fn probe_bot(client: &Client, localpart: &str, server_name: &str) -> bool {
+    let mxid = format!("@{localpart}:{server_name}");
+    let user_id = match OwnedUserId::try_from(mxid.as_str()) {
+        Ok(user_id) => user_id,
+        Err(e) => {
+            tracing::debug!(error = %e, "discovery: skipping malformed bot mxid");
+            return false;
+        }
+    };
+    match client.send(get_profile::v3::Request::new(user_id)).await {
+        Ok(_) => true,
+        Err(e) => {
+            if !matches!(e.client_api_error_kind(), Some(ErrorKind::NotFound)) {
+                tracing::debug!(
+                    error = %e,
+                    "discovery: bot mxid probe inconclusive; skipping this localpart"
+                );
             }
-        };
-        match client.send(get_profile::v3::Request::new(user_id)).await {
-            Ok(_) => return true,
-            Err(e) => match e.client_api_error_kind() {
-                Some(ErrorKind::NotFound) => {}
-                _ => {
-                    tracing::debug!(
-                        error = %e,
-                        "discovery: bot mxid probe inconclusive; skipping this localpart"
-                    );
-                }
-            },
+            false
         }
     }
-    false
 }
 
 #[cfg(test)]
 mod tests {
+    use matrix_sdk::ruma::{server_name, user_id};
+
     use super::*;
 
     /// The full I/O matrix, exercised on the pure merge — no homeserver needed.
@@ -409,6 +488,10 @@ mod tests {
         assert_eq!(merge_discovery(ev), Some(BridgeStatus::NotLoggedIn));
     }
 
+    fn instance(network: &str, bot: &str) -> Instance {
+        (network.to_owned(), bot.to_owned())
+    }
+
     #[test]
     fn merge_catalog_gates_and_orders_and_drops_uncatalogued() {
         // A tiny catalog stand-in in a fixed order.
@@ -417,10 +500,10 @@ mod tests {
             sample_network("whatsapp"),
             sample_network("signal"),
         ];
-        let mut evidence: BTreeMap<String, NetworkEvidence> = BTreeMap::new();
+        let mut evidence: BTreeMap<Instance, NetworkEvidence> = BTreeMap::new();
         // whatsapp: portal → logged in.
         evidence.insert(
-            "whatsapp".to_owned(),
+            instance("whatsapp", "whatsappbot"),
             NetworkEvidence {
                 has_portal: true,
                 ..NetworkEvidence::default()
@@ -428,7 +511,7 @@ mod tests {
         );
         // signal: protocol only → configured.
         evidence.insert(
-            "signal".to_owned(),
+            instance("signal", "signalbot"),
             NetworkEvidence {
                 in_protocols: true,
                 ..NetworkEvidence::default()
@@ -436,7 +519,7 @@ mod tests {
         );
         // An uncatalogued network with evidence must NOT surface.
         evidence.insert(
-            "bogusnet".to_owned(),
+            instance("bogusnet", ""),
             NetworkEvidence {
                 in_protocols: true,
                 ..NetworkEvidence::default()
@@ -447,9 +530,253 @@ mod tests {
         // matrix has no evidence → dropped; only whatsapp + signal, in catalog order.
         assert_eq!(discovered.len(), 2);
         assert_eq!(discovered[0].network_id, "whatsapp");
+        assert_eq!(discovered[0].bot, "whatsappbot");
         assert_eq!(discovered[0].status, BridgeStatus::LoggedIn);
         assert_eq!(discovered[1].network_id, "signal");
         assert_eq!(discovered[1].status, BridgeStatus::Configured);
+    }
+
+    #[test]
+    fn merge_catalog_emits_one_card_per_discord_bridge_default_first() {
+        let catalog = vec![sample_network("discord"), sample_network("slack")];
+        let mut evidence: BTreeMap<Instance, NetworkEvidence> = BTreeMap::new();
+        evidence.insert(
+            instance("discord", "sh-discordbot"),
+            NetworkEvidence {
+                has_bot_dm: true,
+                ..NetworkEvidence::default()
+            },
+        );
+        evidence.insert(
+            instance("discord", "discordbot"),
+            NetworkEvidence {
+                has_portal: true,
+                ..NetworkEvidence::default()
+            },
+        );
+        let discovered = merge_catalog(&catalog, &evidence);
+        let got: Vec<(&str, &str, BridgeStatus)> = discovered
+            .iter()
+            .map(|d| (d.network_id.as_str(), d.bot.as_str(), d.status))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("discord", "discordbot", BridgeStatus::LoggedIn),
+                ("discord", "sh-discordbot", BridgeStatus::NotLoggedIn),
+            ]
+        );
+    }
+
+    #[test]
+    fn protocols_evidence_never_adds_a_phantom_hosted_card() {
+        let protocols: BTreeSet<String> = ["discord".to_owned(), "slack".to_owned()].into();
+        // Discord: only a self-hosted bridge, by portal. Slack: nothing in the rooms.
+        let scan = RoomScan {
+            portals: [instance("discord", "sh-discordbot")].into(),
+            bot_dms: BTreeSet::new(),
+        };
+        let evidence = assemble_evidence(&protocols, &scan);
+        let catalog = vec![sample_network("discord"), sample_network("slack")];
+        let got: Vec<(String, String, BridgeStatus)> = merge_catalog(&catalog, &evidence)
+            .into_iter()
+            .map(|d| (d.network_id, d.bot, d.status))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "discord".to_owned(),
+                    "sh-discordbot".to_owned(),
+                    BridgeStatus::LoggedIn
+                ),
+                (
+                    "slack".to_owned(),
+                    "slackbot".to_owned(),
+                    BridgeStatus::Configured
+                ),
+            ]
+        );
+
+        // The same with the self-hosted bridge seen only by its bot DM.
+        let scan = RoomScan {
+            portals: BTreeSet::new(),
+            bot_dms: [instance("discord", "sh-discordbot")].into(),
+        };
+        let evidence = assemble_evidence(&protocols, &scan);
+        assert!(!evidence.contains_key(&instance("discord", "discordbot")));
+        assert_eq!(evidence.len(), 2);
+    }
+
+    fn catalog_ids() -> BTreeSet<&'static str> {
+        ["matrix", "whatsapp", "signal", "discord", "slack"]
+            .into_iter()
+            .collect()
+    }
+
+    fn own() -> &'static ServerName {
+        server_name!("example.org")
+    }
+
+    #[test]
+    fn a_slackgo_portal_is_slack_on_its_self_hosted_bot() {
+        assert_eq!(
+            portal_instance(
+                "slackgo",
+                Some(user_id!("@sh-slackbot:example.org")),
+                &catalog_ids(),
+                own()
+            ),
+            Some(instance("slack", "sh-slackbot"))
+        );
+    }
+
+    #[test]
+    fn a_discordgo_portal_is_discord() {
+        assert_eq!(
+            portal_instance(
+                "discordgo",
+                Some(user_id!("@sh-discordbot:example.org")),
+                &catalog_ids(),
+                own()
+            ),
+            Some(instance("discord", "sh-discordbot"))
+        );
+    }
+
+    #[test]
+    fn hosted_ids_and_bots_are_unchanged() {
+        assert_eq!(
+            portal_instance(
+                "slack",
+                Some(user_id!("@slackbot:example.org")),
+                &catalog_ids(),
+                own()
+            ),
+            Some(instance("slack", "slackbot"))
+        );
+        assert_eq!(
+            portal_instance("discord", None, &catalog_ids(), own()),
+            Some(instance("discord", "discordbot"))
+        );
+    }
+
+    #[test]
+    fn a_portal_without_a_recognised_bot_counts_for_the_default_bot() {
+        // Missing.
+        assert_eq!(
+            portal_instance("discordgo", None, &catalog_ids(), own()),
+            Some(instance("discord", "discordbot"))
+        );
+        // Not a known bot (a custom bbctl name).
+        assert_eq!(
+            portal_instance(
+                "discordgo",
+                Some(user_id!("@sh-mydiscordbot:example.org")),
+                &catalog_ids(),
+                own()
+            ),
+            Some(instance("discord", "discordbot"))
+        );
+        // Another network's bot.
+        assert_eq!(
+            portal_instance(
+                "discordgo",
+                Some(user_id!("@sh-slackbot:example.org")),
+                &catalog_ids(),
+                own()
+            ),
+            Some(instance("discord", "discordbot"))
+        );
+        // A recognised bot on a foreign server.
+        assert_eq!(
+            portal_instance(
+                "discordgo",
+                Some(user_id!("@sh-discordbot:elsewhere.example.net")),
+                &catalog_ids(),
+                own()
+            ),
+            Some(instance("discord", "discordbot"))
+        );
+    }
+
+    #[test]
+    fn an_unknown_protocol_stays_dropped() {
+        assert_eq!(
+            portal_instance(
+                "bogusnet",
+                Some(user_id!("@sh-bogusbot:example.org")),
+                &catalog_ids(),
+                own()
+            ),
+            None
+        );
+        // Known to the catalogue but not a catalog Network here.
+        let only_matrix: BTreeSet<&str> = ["matrix"].into_iter().collect();
+        assert_eq!(portal_instance("slackgo", None, &only_matrix, own()), None);
+    }
+
+    #[test]
+    fn protocols_endpoint_aliases_resolve() {
+        assert_eq!(protocol_network("slackgo", &catalog_ids()), Some("slack"));
+        assert_eq!(
+            protocol_network("discordgo", &catalog_ids()),
+            Some("discord")
+        );
+        assert_eq!(protocol_network("bogusnet", &catalog_ids()), None);
+        assert_eq!(default_instance("slack"), instance("slack", "slackbot"));
+    }
+
+    #[test]
+    fn a_self_hosted_bot_dm_is_its_networks_instance() {
+        assert_eq!(
+            bot_network_for(
+                user_id!("@sh-discordbot:example.org"),
+                &catalog_ids(),
+                own()
+            ),
+            Some(instance("discord", "sh-discordbot"))
+        );
+        assert_eq!(
+            bot_network_for(user_id!("@discordbot:example.org"), &catalog_ids(), own()),
+            Some(instance("discord", "discordbot"))
+        );
+        for (bot, network) in [
+            ("@sh-whatsappbot:example.org", "whatsapp"),
+            ("@sh-signalbot:example.org", "signal"),
+            ("@sh-slackbot:example.org", "slack"),
+        ] {
+            let user = UserId::parse(bot).expect("valid user id");
+            assert_eq!(
+                bot_network_for(&user, &catalog_ids(), own()).map(|(n, _)| n),
+                Some(network.to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn a_bot_dm_on_a_foreign_server_or_unknown_bot_is_ignored() {
+        assert_eq!(
+            bot_network_for(
+                user_id!("@sh-discordbot:elsewhere.example.net"),
+                &catalog_ids(),
+                own()
+            ),
+            None
+        );
+        assert_eq!(
+            bot_network_for(user_id!("@sh-bogusbot:example.org"), &catalog_ids(), own()),
+            None
+        );
+        // A known bot of a network that is not in the catalog set.
+        assert_eq!(
+            bot_network_for(
+                user_id!("@sh-telegrambot:example.org"),
+                &catalog_ids(),
+                own()
+            ),
+            None
+        );
     }
 
     #[test]
