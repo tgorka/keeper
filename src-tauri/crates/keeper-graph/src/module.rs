@@ -360,8 +360,14 @@ impl Module for GraphModule {
         bind!(b, f, read, "graph.view_node", view_node);
         bind!(b, f, read, "graph.find", find);
         bind!(b, f, read, "graph.search", search);
-        bind!(b, f, read, "graph.cypher", cypher);
         bind!(b, f, read, "graph.vocabulary", vocabulary);
+        // `graph.cypher` reads who calls: one place is the person's.
+        let facade = Arc::clone(f);
+        b.read("graph.cypher", move |context, input| {
+            let facade = Arc::clone(&facade);
+            let local = context.caller().is_local();
+            async move { facade.cypher(context.witness(), local, input).await }
+        });
         // `graph.edit` reads who calls: only the person joins waiting edits.
         let facade = Arc::clone(f);
         b.write("graph.edit", move |context, input| {
@@ -1317,11 +1323,11 @@ impl GraphFacade {
     }
 
     /// `graph.cypher` (JS/AD-4): one query that only reads, over the
-    /// domain's replica, offline too.
-    pub async fn cypher(&self, _: &Read, input: api::Cypher) -> Reply {
+    /// domain's replica, offline too. A person (`local`) has a place of their
+    /// own among the queries that run; a call let go of ends its query.
+    pub async fn cypher(&self, _: &Read, local: bool, input: api::Cypher) -> Reply {
         let (_, source) = self.bound(&input.target)?;
-        let index = self.inner.search.clone();
-        reading(move || crate::cypher::cypher(&source, &input, index.as_deref())).await
+        crate::cypher::asked(source, input, self.inner.search.clone(), local).await
     }
 
     /// `graph.vocabulary` (JS/AD-6): the names a query can use here.

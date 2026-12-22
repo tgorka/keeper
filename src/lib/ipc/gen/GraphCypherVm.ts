@@ -5,13 +5,17 @@ import type { GraphCypherProblemVm } from "./GraphCypherProblemVm";
 /**
  * `graph.cypher`'s answer: a table, or the `problem` with the query.
  */
-export type GraphCypherVm = { ok: boolean, domain: string, revision: string, columns: Array<string>, 
+export type GraphCypherVm = { ok: boolean, domain: string, revision: string, 
+/**
+ * At most 64.
+ */
+columns: Array<string>, 
 /**
  * One cell a column in every row.
  */
 rows: Array<Array<GraphCypherCellVm>>, 
 /**
  * There are more rows than `limit`, or than the 3 MB an answer comes to
- * at most.
+ * at most as it is sent and the 64 MB it takes meanwhile.
  */
 truncated: boolean, elapsed_ms: number, problem: GraphCypherProblemVm | null, };

@@ -13,7 +13,8 @@ use serde_json::{json, Value as Json};
 
 use crate::budget::{heap, shared, Weight};
 use crate::graph::Graph;
-use crate::time::{instant, Duration};
+use crate::plan::Naming;
+use crate::time::{beside, instant, Duration};
 
 /// A node of a [`Graph`], by its place in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -51,6 +52,9 @@ pub struct Text(Arc<Body>);
 #[derive(Debug)]
 struct Body {
     text: Box<str>,
+    /// It was read from the graph as one of these names, so what it is
+    /// compared with is read as one too, wherever the query has put it.
+    naming: Option<Naming>,
     /// Kept for as long as the text is: dropping it gives the bytes back.
     _weight: Weight,
 }
@@ -79,7 +83,17 @@ impl Text {
     pub(crate) fn new(text: Box<str>, weight: Weight) -> Self {
         Self(Arc::new(Body {
             text,
+            naming: None,
             _weight: weight,
+        }))
+    }
+
+    /// One of the graph's own names.
+    pub(crate) fn name(text: &str, naming: Option<Naming>) -> Self {
+        Self(Arc::new(Body {
+            text: Box::from(text),
+            naming,
+            _weight: Weight::default(),
         }))
     }
 }
@@ -347,6 +361,16 @@ impl Value {
         }
     }
 
+    /// Whether a name of the graph's is in it.
+    pub(crate) fn names(&self) -> bool {
+        match self {
+            Self::Text(text) => text.0.naming.is_some(),
+            Self::List(list) => list.items.iter().any(Self::names),
+            Self::Map(map) => map.values().any(Self::names),
+            _ => false,
+        }
+    }
+
     /// A text's words; nothing of anything else.
     pub(crate) fn as_text(&self) -> &str {
         match self {
@@ -408,115 +432,118 @@ impl Value {
     /// As JSON; a node and a relation is its id, a path the ids along it.
     #[must_use]
     pub fn to_json(&self, graph: &Graph) -> Json {
-        match self {
+        self.to_json_within(graph, &mut { usize::MAX })
+            .unwrap_or_default()
+    }
+
+    /// The same while it takes no more memory than `room`, which it leaves
+    /// so much smaller; `None` when it would. In memory JSON is many times
+    /// what it is written out: a map of one member takes some 700 bytes.
+    #[must_use]
+    pub fn to_json_within(&self, graph: &Graph, room: &mut usize) -> Option<Json> {
+        let id = |id: Text, room: &mut usize| {
+            *room = room.checked_sub(heap(id.len()))?;
+            Some(Json::String((*id).to_owned()))
+        };
+        Some(match self {
             Self::Null => Json::Null,
             Self::Bool(b) => json!(b),
             Self::Int(n) => json!(n),
             // JSON has no word for infinity.
             Self::Float(n) => json!(n),
-            Self::Text(text) => json!(**text),
-            Self::List(list) => list.items.iter().map(|v| v.to_json(graph)).collect(),
-            Self::Map(map) => Json::Object(
-                map.iter()
-                    .map(|(key, v)| ((**key).to_owned(), v.to_json(graph)))
-                    .collect(),
-            ),
-            Self::Node(id) => json!(&*graph.node_key(*id)),
-            Self::Relation(id) => json!(&*graph.relation_key(*id)),
+            Self::Text(text) => id(text.clone(), room)?,
+            Self::List(list) => {
+                *room = room.checked_sub(heap(list.items.len() * size_of::<Json>()))?;
+                let mut all = Vec::with_capacity(list.items.len());
+                for item in &list.items {
+                    all.push(item.to_json_within(graph, room)?);
+                }
+                Json::Array(all)
+            }
+            Self::Map(map) => {
+                *room = room.checked_sub(json_map(map.len()))?;
+                let mut all = serde_json::Map::new();
+                for (key, item) in map.iter() {
+                    *room = room.checked_sub(heap(key.len()))?;
+                    all.insert((**key).to_owned(), item.to_json_within(graph, room)?);
+                }
+                Json::Object(all)
+            }
+            Self::Node(node) => id(graph.node_key(*node), room)?,
+            Self::Relation(relation) => id(graph.relation_key(*relation), room)?,
             Self::Path(path) => {
-                let mut ids = Vec::with_capacity(path.nodes.len() * 2);
+                let long = path.nodes.len() + path.relations.len();
+                *room = room.checked_sub(heap(long * size_of::<Json>()))?;
+                let mut ids = Vec::with_capacity(long);
                 for (i, node) in path.nodes.iter().enumerate() {
-                    ids.push(json!(&*graph.node_key(*node)));
+                    ids.push(id(graph.node_key(*node), room)?);
                     if let Some(relation) = path.relations.get(i) {
-                        ids.push(json!(&*graph.relation_key(*relation)));
+                        ids.push(id(graph.relation_key(*relation), room)?);
                     }
                 }
                 Json::Array(ids)
             }
             Self::Duration(lasting) => json!(lasting.duration.to_string()),
-        }
+        })
     }
 
     /// In words, for reading and copying: a node is its title, a path its
     /// titles with arrows between.
     #[must_use]
     pub fn to_text(&self, graph: &Graph) -> String {
-        self.to_text_until(graph, usize::MAX)
+        self.to_text_within(graph, usize::MAX, usize::MAX)
+            .unwrap_or_default()
     }
 
     /// The same up to the `most` first nodes and as many relations: what
-    /// comes after them is left out, from where the next would stand.
+    /// comes after them is left out, from where the next would stand. `None`
+    /// when even that is longer than `longest` bytes.
     #[must_use]
-    pub fn to_text_until(&self, graph: &Graph, most: usize) -> String {
-        let mut out = String::new();
-        self.write(graph, &mut [most; 2], &mut out);
-        out
+    pub fn to_text_within(&self, graph: &Graph, most: usize, longest: usize) -> Option<String> {
+        let mut words = Words {
+            out: String::new(),
+            nodes: most,
+            relations: most,
+            longest,
+            fits: true,
+        };
+        self.write(graph, &mut words);
+        words.fits.then_some(words.out)
     }
 
-    /// Whether all of it is written: `left` counts the nodes and the
-    /// relations that still may be.
-    fn write(&self, graph: &Graph, left: &mut [usize; 2], out: &mut String) -> bool {
-        let mut may = |of: usize| {
-            let may = left[of] > 0;
-            left[of] = left[of].saturating_sub(1);
-            may
-        };
+    /// Whether all of it is written.
+    fn write(&self, graph: &Graph, words: &mut Words) -> bool {
         match self {
-            Self::Null => {}
-            Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Self::Int(n) => out.push_str(&n.to_string()),
-            Self::Float(n) => out.push_str(&float_text(*n)),
-            Self::Text(text) => out.push_str(text),
-            Self::List(list) => {
-                for (i, item) in list.items.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    if !item.write(graph, left, out) {
-                        return false;
-                    }
-                }
-            }
-            Self::Map(map) => {
-                for (i, (key, item)) in map.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    out.push_str(key);
-                    out.push_str(": ");
-                    if !item.write(graph, left, out) {
-                        return false;
-                    }
-                }
-            }
-            Self::Node(id) => {
-                if !may(0) {
-                    return false;
-                }
-                out.push_str(&graph.title(*id));
-            }
+            Self::Null => true,
+            Self::Bool(b) => words.say(if *b { "true" } else { "false" }),
+            Self::Int(n) => words.say(&n.to_string()),
+            Self::Float(n) => words.say(&float_text(*n)),
+            Self::Text(text) => words.say(text),
+            Self::List(list) => (list.items.iter().enumerate())
+                .all(|(i, item)| (i == 0 || words.say(", ")) && item.write(graph, words)),
+            Self::Map(map) => map.iter().enumerate().all(|(i, (key, item))| {
+                (i == 0 || words.say(", "))
+                    && words.say(key)
+                    && words.say(": ")
+                    && item.write(graph, words)
+            }),
+            Self::Node(id) => words.node(graph, *id),
             Self::Relation(id) => {
-                if !may(1) {
-                    return false;
-                }
-                out.push_str(&graph.relation_words(*id));
+                let may = words.relations > 0;
+                words.relations = words.relations.saturating_sub(1);
+                may && words.say(&graph.relation_words(*id))
             }
-            Self::Path(path) => {
-                for (i, node) in path.nodes.iter().enumerate() {
-                    if let Some(relation) = i.checked_sub(1).and_then(|i| path.relations.get(i)) {
-                        // Which way it runs: a path may go against a relation.
-                        let forward = graph.ends(*relation).1 == *node;
-                        out.push_str(if forward { " → " } else { " ← " });
-                    }
-                    if !may(0) {
-                        return false;
-                    }
-                    out.push_str(&graph.title(*node));
-                }
-            }
-            Self::Duration(lasting) => out.push_str(&lasting.duration.to_string()),
+            Self::Path(path) => path.nodes.iter().enumerate().all(|(i, node)| {
+                let before = i.checked_sub(1).and_then(|i| path.relations.get(i));
+                let arrow = before.is_none_or(|relation| {
+                    // Which way it runs: a path may go against a relation.
+                    let forward = graph.ends(*relation).1 == *node;
+                    words.say(if forward { " → " } else { " ← " })
+                });
+                arrow && words.node(graph, *node)
+            }),
+            Self::Duration(lasting) => words.say(&lasting.duration.to_string()),
         }
-        true
     }
 
     /// What this is, in words, for a sentence about a mistake.
@@ -533,6 +560,41 @@ impl Value {
             Self::Path(_) => "a path",
             Self::Duration(_) => "a length of time",
         }
+    }
+}
+
+/// About what a map of JSON takes for `members` beside their keys and what is
+/// in them: its tree has leaves of eleven, of which half may be free.
+fn json_map(members: usize) -> usize {
+    let leaf = heap(11 * (size_of::<String>() + size_of::<Json>()) + 16);
+    members.div_ceil(6) * leaf + members / 36 * leaf / 2
+}
+
+/// A value being written in words.
+struct Words {
+    out: String,
+    /// How many nodes and relations still may be.
+    nodes: usize,
+    relations: usize,
+    longest: usize,
+    /// It is not longer than that.
+    fits: bool,
+}
+
+impl Words {
+    /// Write `words`, or stop.
+    fn say(&mut self, words: &str) -> bool {
+        self.fits = words.len() <= self.longest.saturating_sub(self.out.len());
+        if self.fits {
+            self.out.push_str(words);
+        }
+        self.fits
+    }
+
+    fn node(&mut self, graph: &Graph, id: NodeId) -> bool {
+        let may = self.nodes > 0;
+        self.nodes = self.nodes.saturating_sub(1);
+        may && self.say(&graph.title(id))
     }
 }
 
@@ -584,8 +646,18 @@ fn numbers(a: &Value, b: &Value) -> Option<Option<Ordering>> {
     })
 }
 
+/// `a` and `b` as they are compared when one of them is a name of the
+/// graph's: the other is read as such a name, `Folder` as `Collection`.
+fn as_names(a: &Text, b: &Text, graph: &Graph) -> Option<(Text, Text)> {
+    match (a.0.naming, b.0.naming) {
+        (Some(naming), None) => Some((a.clone(), graph.names(naming).full(b))),
+        (None, Some(naming)) => Some((graph.names(naming).full(a), b.clone())),
+        _ => None,
+    }
+}
+
 /// `a = b`: `None` when it cannot be known.
-pub(crate) fn equals(a: &Value, b: &Value) -> Option<bool> {
+pub(crate) fn equals(a: &Value, b: &Value, graph: &Graph) -> Option<bool> {
     if let Some(order) = numbers(a, b) {
         return Some(order == Some(Ordering::Equal));
     }
@@ -595,22 +667,29 @@ pub(crate) fn equals(a: &Value, b: &Value) -> Option<bool> {
             if a.items.len() != b.items.len() {
                 return Some(false);
             }
-            all_equal(a.items.iter().zip(&b.items))
+            all_equal(a.items.iter().zip(&b.items), graph)
         }
         (Value::Map(a), Value::Map(b)) => {
             if !a.keys().eq(b.keys()) {
                 return Some(false);
             }
-            all_equal(a.values().zip(b.values()))
+            all_equal(a.values().zip(b.values()), graph)
         }
+        (Value::Text(a), Value::Text(b)) if a != b => match as_names(a, b, graph) {
+            Some((a, b)) => Some(a == b),
+            None => Some(instant(a) == instant(b)),
+        },
         _ => Some(same(a, b)),
     }
 }
 
-fn all_equal<'v>(pairs: impl Iterator<Item = (&'v Value, &'v Value)>) -> Option<bool> {
+fn all_equal<'v>(
+    pairs: impl Iterator<Item = (&'v Value, &'v Value)>,
+    graph: &Graph,
+) -> Option<bool> {
     let mut known = Some(true);
     for (a, b) in pairs {
-        match equals(a, b) {
+        match equals(a, b, graph) {
             Some(true) => {}
             Some(false) => return Some(false),
             None => known = None,
@@ -621,16 +700,20 @@ fn all_equal<'v>(pairs: impl Iterator<Item = (&'v Value, &'v Value)>) -> Option<
 
 /// How `a` stands to `b` under `<`: `None` when it cannot be known, and
 /// `Some(None)` when it is neither less, equal nor more (`NaN`).
-pub(crate) fn compare(a: &Value, b: &Value) -> Option<Option<Ordering>> {
+pub(crate) fn compare(a: &Value, b: &Value, graph: &Graph) -> Option<Option<Ordering>> {
     if let Some(order) = numbers(a, b) {
         return Some(order);
     }
     match (a, b) {
-        (Value::Text(a), Value::Text(b)) => Some(Some(texts(a, b))),
+        (Value::Text(a), Value::Text(b)) => Some(Some(match as_names(a, b, graph) {
+            Some((a, b)) => a.cmp(&b),
+            None if Arc::ptr_eq(&a.0, &b.0) => Ordering::Equal,
+            None => beside(a, b),
+        })),
         (Value::Bool(a), Value::Bool(b)) => Some(Some(a.cmp(b))),
         (Value::List(a), Value::List(b)) => {
             for (a, b) in a.items.iter().zip(&b.items) {
-                match compare(a, b) {
+                match compare(a, b, graph) {
                     Some(Some(Ordering::Equal)) => {}
                     other => return other,
                 }
@@ -641,8 +724,8 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Option<Option<Ordering>> {
     }
 }
 
-/// How two texts stand to each other: as they are written, but for a moment
-/// with its time, which is the same however it is written ([`instant`]).
+/// The place of two texts in an order: as they are written, but for a moment
+/// with its time, which stands where it happens ([`instant`]).
 fn texts(a: &Text, b: &Text) -> Ordering {
     match (instant(a), instant(b)) {
         // One text is not walked to find that it is itself.
@@ -823,18 +906,19 @@ mod tests {
 
     #[test]
     fn equality_keeps_the_unknown_unknown() {
+        let graph = Graph::builder().build();
         let (one, two, null) = (Value::Int(1), Value::Int(2), Value::Null);
-        assert_eq!(equals(&one, &Value::Float(1.0)), Some(true));
-        assert_eq!(equals(&one, &null), None);
-        assert_eq!(equals(&one, &Value::from("1")), Some(false));
+        assert_eq!(equals(&one, &Value::Float(1.0), &graph), Some(true));
+        assert_eq!(equals(&one, &null, &graph), None);
+        assert_eq!(equals(&one, &Value::from("1"), &graph), Some(false));
         let known = list(vec![one.clone(), two.clone()]);
         let unknown = list(vec![one.clone(), null.clone()]);
-        assert_eq!(equals(&known, &unknown), None);
+        assert_eq!(equals(&known, &unknown, &graph), None);
         let other = list(vec![two, null.clone()]);
-        assert_eq!(equals(&known, &other), Some(false));
-        assert_eq!(equals(&known, &list(vec![one])), Some(false));
+        assert_eq!(equals(&known, &other, &graph), Some(false));
+        assert_eq!(equals(&known, &list(vec![one]), &graph), Some(false));
         let nan = Value::Float(f64::NAN);
-        assert_eq!(equals(&nan, &nan), Some(false));
+        assert_eq!(equals(&nan, &nan, &graph), Some(false));
         assert!(same(&nan, &nan) && same(&null, &null));
     }
 

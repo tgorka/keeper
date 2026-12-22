@@ -116,6 +116,12 @@ impl<'a> Meter<'a> {
         }
     }
 
+    /// Look at the clock now, however little was used since the last look.
+    pub fn look(&mut self, span: Span) -> Fallible<()> {
+        self.look = self.steps;
+        self.step(0, span)
+    }
+
     /// Use `n` steps for what stands at `span`.
     pub fn step(&mut self, n: usize, span: Span) -> Fallible<()> {
         self.steps = self.steps.saturating_add(n as u64);
