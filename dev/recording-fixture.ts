@@ -9,7 +9,11 @@
  * eight seconds after the start.
  */
 import { IDLE_RECORDING_STATUS } from "@/hooks/use-recording-session";
-import type { RecordingStatusVm } from "@/lib/ipc/client";
+import type {
+  RecordingProfileVm,
+  RecordingSessionMetaVm,
+  RecordingStatusVm,
+} from "@/lib/ipc/client";
 import type { RecordingAudioDestinationVm } from "@/lib/ipc/gen/RecordingAudioDestinationVm";
 import type { RecordingAudioSetupVm } from "@/lib/ipc/gen/RecordingAudioSetupVm";
 import type { RecordingAudioStartVm } from "@/lib/ipc/gen/RecordingAudioStartVm";
@@ -33,6 +37,19 @@ const DESTINATIONS: RecordingAudioDestinationVm[] = [
     folder: "40-media/recordings",
   },
 ];
+
+/** The page's home, which every folder below is in. */
+const HOME = "/Users/tgorka";
+
+/** The same drives as the destination picker lists them: Rust reads both from one table. */
+export const RECORDING_MOCK_PROFILES: RecordingProfileVm[] = DESTINATIONS.map(
+  ({ profileId, drive, name, folder }) => ({
+    id: profileId,
+    name,
+    recordingsRoot: `${HOME}/${drive}/${folder}`,
+    subfolder: folder,
+  }),
+);
 
 interface Session {
   state: RecordingStatusVm["state"];
@@ -93,9 +110,7 @@ export function recordingMockHandlers(
     return live;
   };
   if (audio === "live" || audio === "paused") {
-    const live = begin(
-      "/Users/tgorka/tgdrive/40-media/recordings/2026/2026-12-22 1012 Harbor call",
-    );
+    const live = begin(`${HOME}/tgdrive/40-media/recordings/2026/2026-12-22 1012 Harbor call`);
     live.state = "recording";
     live.startedAt = Date.now() - 761_000;
     live.recordedMs = audio === "paused" ? 761_000 : 721_000;
@@ -177,7 +192,7 @@ export function recordingMockHandlers(
       }
       last = profileId;
       const name = ["2026-12-22 1012", title?.trim()].filter(Boolean).join(" ");
-      begin(`/Users/tgorka/${into.drive}/${into.folder}/2026/${name}`);
+      begin(`${HOME}/${into.drive}/${into.folder}/2026/${name}`);
       return status();
     },
     recording_pause: () => {
@@ -190,6 +205,14 @@ export function recordingMockHandlers(
       return status();
     },
     recording_status: status,
+    // What its manifest says: the folder is named by the moment and the title.
+    recording_session_meta: ({ folder }): RecordingSessionMetaVm => ({
+      title: String(folder).split("/").pop()?.slice("2026-12-22 1012 ".length) ?? "",
+      participants: "",
+      note: "",
+      tags: "",
+      custom: [],
+    }),
     recording_stop: () => {
       const live = session;
       if (live !== null && !["stopping", "finalized", "failed"].includes(live.state)) {
