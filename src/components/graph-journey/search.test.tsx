@@ -5,6 +5,9 @@
  * (E05-REQ-15), the search stone and its sentences (E05-REQ-16), rows (E05-REQ-06, E05-REQ-07) and
  * what can be done with one (E05-REQ-17).
  */
+
+import { completionStatus } from "@codemirror/autocomplete";
+import { EditorView } from "@codemirror/view";
 import {
   act,
   fireEvent,
@@ -23,7 +26,9 @@ import type {
   GraphCypherOutput,
   GraphPlacedNodeVm,
   GraphSearchInput,
+  Vocabulary,
 } from "@/lib/core/gen/operations";
+import { readVocabulary } from "../../../dev/river-cypher-fixture";
 import {
   growRiver,
   HOME_DOMAIN,
@@ -39,13 +44,14 @@ import {
   type RiverTransportOptions,
   riverTransport,
 } from "../../../dev/river-transport";
+import { withRangeRects } from "../../test/layout";
 import { Atlas, driveKey } from "./atlas";
 import { RECENT_KEY } from "./recent-searches";
 import RiverView from "./river-view";
 import { NO_QUESTION, type SearchQuestion } from "./search-question";
 import type { JourneyShell } from "./shell-port";
 import { FIRST_WAIT_MS } from "./use-river";
-import { useSearch } from "./use-search";
+import { useCypherHelp, useSearch } from "./use-search";
 
 const ASKED = "what did we agree about the harbor berth";
 const [TG, NEURA] = [RIVER_DOMAIN, TEAM_DOMAIN];
@@ -122,6 +128,35 @@ async function answered(text = ASKED) {
 const chip = (name: string | RegExp) =>
   within(screen.getByRole("group", { name: "Where to search" })).getByRole("button", { name });
 
+/** The panel's editor, once it has loaded and stands where the plain field did. */
+const editor = () => screen.findByRole("combobox", { name: "Cypher query" });
+const viewOf = (el: HTMLElement): EditorView => {
+  const view = EditorView.findFromDOM(el);
+  if (view === null) throw new Error("no editor");
+  return view;
+};
+const said = (el: HTMLElement) => viewOf(el).state.doc.toString();
+/** What is selected in it: a blank to fill. */
+const selected = (el: HTMLElement) => {
+  const { state } = viewOf(el);
+  return state.sliceDoc(state.selection.main.from, state.selection.main.to);
+};
+/** Write `text` over what is in it, as a person does. */
+const write = (el: HTMLElement, text: string) =>
+  act(() => {
+    const view = viewOf(el);
+    const changes = { from: 0, to: view.state.doc.length, insert: text };
+    view.dispatch({ changes, selection: { anchor: text.length }, userEvent: "input.type" });
+  });
+const run = (el: HTMLElement) =>
+  fireEvent.keyDown(el, { key: "Enter", ctrlKey: true, keyCode: 13 });
+/** One of the four questions the bar offers before anything is typed. */
+const question = (name: string) =>
+  within(screen.getByRole("region", { name: "Ask the graph" })).findByRole("button", { name });
+/** A query that is run, not one the panel checks while it is written. */
+const isRun = (operation: string, input: unknown) =>
+  operation === "graph.cypher" && (input as Cypher).check !== true;
+
 async function axeSerious(root: Element) {
   const found = await axe.run(root, {
     resultTypes: ["violations"],
@@ -132,7 +167,10 @@ async function axeSerious(root: Element) {
     .map((one) => `${one.id}: ${one.nodes.map((node) => node.html.slice(0, 120)).join(" | ")}`);
 }
 
+// jsdom lays nothing out; the editor asks where its text is, to place its list.
+let restore = () => {};
 beforeEach(() => {
+  restore = withRangeRects();
   vi.stubGlobal("localStorage", memory());
   openWindow.mockReset().mockResolvedValue("opened");
   openLink.mockReset().mockResolvedValue(true);
@@ -142,6 +180,7 @@ afterEach(() => {
   resetCoreClientForTest();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  restore();
 });
 
 describe("two searches, never one state (E05-REQ-01, E05-REQ-03)", () => {
@@ -466,11 +505,9 @@ describe("the bar's states (E05-REQ-15)", () => {
       "true",
     );
     expect(screen.getByRole("heading", { name: "Recent" })).toBeInTheDocument();
-    expect(
-      within(screen.getByRole("region", { name: "Ask the graph" }))
-        .getAllByRole("button")
-        .map((one) => one.textContent),
-    ).toEqual([
+    const four = within(screen.getByRole("region", { name: "Ask the graph" }));
+    // The names they are asked with are read when the bar opens.
+    expect((await four.findAllByRole("button")).map((one) => one.textContent)).toEqual([
       "Files linked from a note",
       "Folders holding the most files",
       "Everything tagged #tag and what it links to",
@@ -1284,15 +1321,12 @@ describe("a press where a button takes no focus (WebKit on a Mac)", () => {
     rig();
     await opened();
     fireEvent.click(bar());
-    await pressOnMac(
-      within(screen.getByRole("region", { name: "Ask the graph" })).getByRole("button", {
-        name: "Folders holding the most files",
-      }),
-    );
+    await pressOnMac(await question("Files linked from a note"));
     unfolded();
-    const query = await screen.findByRole("textbox", { name: "Cypher query" });
-    expect((query as HTMLTextAreaElement).value).toMatch(/^MATCH \(folder:Collection\)/);
+    const query = await editor();
+    expect(said(query)).toMatch(/^MATCH \(file:Resource\)/);
     expect(query).toHaveFocus();
+    await waitFor(() => expect(selected(query)).toBe("a note"));
   });
 
   it("picks the result that is pressed with the bar open, where the list is", async () => {
@@ -1583,28 +1617,47 @@ describe("Cypher in the same bar", () => {
     ...part,
   });
   const queries = (t: RiverTransport) =>
-    t.calls.filter((c) => c.operation === "graph.cypher").map((c) => c.input as Cypher);
-  const field = () => screen.findByRole("textbox", { name: "Cypher query" });
-  const run = (el: HTMLElement) => fireEvent.keyDown(el, { key: "Enter", ctrlKey: true });
+    t.calls.filter((c) => isRun(c.operation, c.input)).map((c) => c.input as Cypher);
 
-  it("opens the query's field from its tab, and keeps each way's own text", async () => {
+  it("opens the query's editor from its tab, and keeps each way's own text", async () => {
     rig();
     await opened();
     await ask("harbor");
     fireEvent.click(screen.getByRole("tab", { name: "Cypher" }));
-    const query = await field();
+    const query = await editor();
     expect(query).toHaveFocus();
-    expect(query).toHaveValue("");
+    expect(said(query)).toBe("");
     // The words' answer went with them, and the stones wait for the query.
     expect(stone()).toBeNull();
     expect(plane()).toHaveAttribute("data-sunk");
-    fireEvent.change(query, { target: { value: "MATCH (n) RETURN n" } });
+    write(query, "MATCH (n) RETURN n");
     fireEvent.click(screen.getByRole("tab", { name: "Exact words" }));
     expect(bar()).toHaveValue("harbor");
     expect(bar()).toHaveFocus();
     await waitFor(() => expect(stone()).not.toBeNull());
     fireEvent.click(screen.getByRole("tab", { name: "Cypher" }));
-    expect(await field()).toHaveValue("MATCH (n) RETURN n");
+    expect(said(await editor())).toBe("MATCH (n) RETURN n");
+  });
+
+  it("takes a query in a plain field until the editor is there, and hands it over", async () => {
+    const t = rig();
+    await opened();
+    fireEvent.click(bar());
+    fireEvent.click(screen.getByRole("tab", { name: "Cypher" }));
+    const plain = screen.getByRole("textbox", { name: "Cypher query" });
+    expect(plain).toHaveFocus();
+    fireEvent.change(plain, { target: { value: "MATCH (f:Resource) RETURN f LIMIT 3" } });
+    // It runs there too.
+    fireEvent.keyDown(plain, { key: "Enter", ctrlKey: true });
+    await waitFor(() => expect(stone()).not.toBeNull());
+    expect(queries(t)[0].query).toBe("MATCH (f:Resource) RETURN f LIMIT 3");
+    fireEvent.click(screen.getByRole("button", { name: /^Change the query: MATCH/ }));
+    const again = screen.getByRole("textbox", { name: "Cypher query" });
+    fireEvent.change(again, { target: { value: "MATCH (f:Resource) RETURN f LIMIT 4" } });
+    const query = await editor();
+    expect(said(query)).toBe("MATCH (f:Resource) RETURN f LIMIT 4");
+    expect(query).toHaveFocus();
+    expect(search()).toHaveAttribute("data-state", "open");
   });
 
   it("reads text that begins as a query as one, once, and gives it back as words", async () => {
@@ -1617,8 +1670,8 @@ describe("Cypher in the same bar", () => {
       "true",
     );
     fireEvent.change(bar(), { target: { value: "with love" } });
-    const query = await field();
-    expect(query).toHaveValue("with love");
+    const query = await editor();
+    expect(said(query)).toBe("with love");
     expect(query).toHaveFocus();
     expect(screen.getByRole("tab", { name: "Cypher" })).toHaveAttribute("aria-selected", "true");
     fireEvent.click(screen.getByRole("button", { name: "Search for these words instead" }));
@@ -1626,7 +1679,106 @@ describe("Cypher in the same bar", () => {
     expect(bar()).toHaveFocus();
     fireEvent.change(bar(), { target: { value: "with love from the harbor" } });
     await waitFor(() => expect(searches(t).slice(-1)[0]?.text).toBe("with love from the harbor"));
-    expect(screen.queryByRole("textbox", { name: "Cypher query" })).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Cypher query" })).toBeNull();
+  });
+
+  it("runs a question from its blank through to its answer on the stone", async () => {
+    const t = rig();
+    await opened();
+    fireEvent.click(bar());
+    const four = within(screen.getByRole("region", { name: "Ask the graph" }));
+    await four.findAllByRole("button");
+    expect(four.getAllByRole("button").map((one) => one.textContent)).toEqual([
+      "Files linked from a note",
+      "Folders holding the most files",
+      "Everything tagged #tag and what it links to",
+      "How this and that are connected",
+    ]);
+    fireEvent.click(four.getByRole("button", { name: "Files linked from a note" }));
+    const query = await editor();
+    await waitFor(() => expect(selected(query)).toBe("a note"));
+    expect(query).toHaveFocus();
+    // Running it before the blank is filled goes back to the blank.
+    run(query);
+    expect(queries(t)).toHaveLength(0);
+    expect(screen.getByText("Choose a file first.")).toBeInTheDocument();
+    act(() => {
+      const view = viewOf(query);
+      view.dispatch({ ...view.state.replaceSelection("Harbor walk"), userEvent: "input.type" });
+    });
+    run(query);
+    await waitFor(() => expect(stone()).not.toBeNull());
+    expect(search()).toHaveAttribute("data-state", "answer");
+    expect(
+      screen.getByRole("heading", { name: "Files linked from Harbor walk" }),
+    ).toBeInTheDocument();
+    expect(rows()[0]).toContainElement(document.activeElement as HTMLElement);
+  });
+
+  it.each([
+    ["Everything tagged #tag and what it links to", "#tag"],
+    ["How this and that are connected", "this"],
+  ])("opens the panel on the first blank of “%s”", async (sentence, blank) => {
+    rig();
+    await opened();
+    fireEvent.click(bar());
+    fireEvent.click(await question(sentence));
+    const query = await editor();
+    await waitFor(() => expect(selected(query)).toBe(blank));
+    expect(query).toHaveFocus();
+  });
+
+  it("offers no question whose names no drive has", async () => {
+    const t = rig({
+      answer: (operation, input) => {
+        if (operation !== "graph.vocabulary") return undefined;
+        const { target } = input as Vocabulary;
+        return { ...readVocabulary({ target }), tags: [] };
+      },
+    });
+    await opened();
+    expect(t.calls.some((c) => c.operation === "graph.vocabulary")).toBe(false);
+    fireEvent.click(bar());
+    const four = within(screen.getByRole("region", { name: "Ask the graph" }));
+    expect(four.getByText("Reading the names in your drives…")).toBeInTheDocument();
+    await four.findAllByRole("button");
+    expect(four.getAllByRole("button").map((one) => one.textContent)).toEqual([
+      "Files linked from a note",
+      "Folders holding the most files",
+      "How this and that are connected",
+      "What links to a note",
+    ]);
+  });
+
+  it("steps out one level at a time: the list, the panel, the answer, the bar", async () => {
+    rig();
+    await opened();
+    fireEvent.click(bar());
+    fireEvent.click(await question("Files linked from a note"));
+    const query = await editor();
+    await waitFor(() => expect(selected(query)).toBe("a note"));
+    await waitFor(() => expect(completionStatus(viewOf(query).state)).toBe("active"));
+    const out = () =>
+      fireEvent.keyDown(document.activeElement as Element, { key: "Escape", keyCode: 27 });
+    out();
+    expect(completionStatus(viewOf(query).state)).toBeNull();
+    expect(query).toHaveFocus();
+    act(() => {
+      const view = viewOf(query);
+      view.dispatch({ ...view.state.replaceSelection("Harbor walk"), userEvent: "input.type" });
+    });
+    run(query);
+    await waitFor(() => expect(search()).toHaveAttribute("data-state", "answer"));
+    fireEvent.click(screen.getByRole("button", { name: /^Change the query: MATCH/ }));
+    const again = await editor();
+    await waitFor(() => expect(again).toHaveFocus());
+    out();
+    expect(search()).toHaveAttribute("data-state", "answer");
+    expect(rows()[0]).toContainElement(document.activeElement as HTMLElement);
+    out();
+    expect(stone()).toBeNull();
+    expect(search()).toHaveAttribute("data-state", "folded");
+    expect(document.activeElement).toBe(stoneButton(river() as string));
   });
 
   it("lists an answer of nodes alone, folds the bar and focuses it", async () => {
@@ -1648,8 +1800,8 @@ describe("Cypher in the same bar", () => {
     await opened();
     fireEvent.click(bar());
     fireEvent.click(screen.getByRole("tab", { name: "Cypher" }));
-    const query = await field();
-    fireEvent.change(query, { target: { value: "MATCH (file)<--(folder)\nRETURN file, folder" } });
+    const query = await editor();
+    write(query, "MATCH (file)<--(folder)\nRETURN file, folder");
     expect(queries(t)).toHaveLength(0);
     run(query);
     await waitFor(() => expect(stone()).not.toBeNull());
@@ -1665,7 +1817,7 @@ describe("Cypher in the same bar", () => {
     expect(found.queryByRole("combobox")).toBeNull();
     // The pill holds the query, and gives it back when it is pressed.
     fireEvent.click(screen.getByRole("button", { name: /^Change the query: MATCH/ }));
-    expect(await field()).toHaveValue("MATCH (file)<--(folder)\nRETURN file, folder");
+    expect(said(await editor())).toBe("MATCH (file)<--(folder)\nRETURN file, folder");
   });
 
   it("stands any other answer as a plain table, drive by drive", async () => {
@@ -1683,13 +1835,9 @@ describe("Cypher in the same bar", () => {
     });
     await opened();
     fireEvent.click(bar());
-    fireEvent.click(
-      within(screen.getByRole("region", { name: "Ask the graph" })).getByRole("button", {
-        name: "Folders holding the most files",
-      }),
-    );
-    const query = await field();
-    expect((query as HTMLTextAreaElement).value).toMatch(/^MATCH \(folder:Collection\)/);
+    fireEvent.click(await question("Folders holding the most files"));
+    const query = await editor();
+    expect(said(query)).toMatch(/^MATCH \(folder:Collection\)/);
     expect(query).toHaveFocus();
     run(query);
     await waitFor(() => expect(screen.getAllByRole("table")).toHaveLength(2));
@@ -1728,12 +1876,16 @@ describe("Cypher in the same bar", () => {
     await opened();
     fireEvent.click(bar());
     fireEvent.click(screen.getByRole("tab", { name: "Cypher" }));
-    const query = await field();
-    fireEvent.change(query, { target: { value: "MATCH (n:Folders) RETURN n" } });
+    const query = await editor();
+    write(query, "MATCH (n:Folders) RETURN n");
     run(query);
     expect(await screen.findByRole("alert")).toHaveTextContent("There is no kind “Folders”.");
     expect(stone()).toBeNull();
     expect(search()).toHaveAttribute("data-state", "open");
+    expect(query).toHaveFocus();
+    // One press writes what was meant.
+    fireEvent.click(screen.getByRole("button", { name: "Use Folder" }));
+    expect(said(query)).toBe("MATCH (n:Folder) RETURN n");
     expect(query).toHaveFocus();
     unknown = [TG.domain, NEURA.domain];
     run(query);
@@ -1786,9 +1938,9 @@ describe("a query's answer, as it is", () => {
   const ran = async (text = "MATCH (n) RETURN n") => {
     fireEvent.click(bar());
     fireEvent.click(screen.getByRole("tab", { name: "Cypher" }));
-    const query = await screen.findByRole("textbox", { name: "Cypher query" });
-    fireEvent.change(query, { target: { value: text } });
-    fireEvent.keyDown(query, { key: "Enter", ctrlKey: true });
+    const query = await editor();
+    write(query, text);
+    run(query);
     await waitFor(() => expect(stone()).not.toBeNull());
   };
 
@@ -1831,7 +1983,7 @@ describe("a query's answer, as it is", () => {
 
   it("narrows to a folder two drives have, among a thousand rows", async () => {
     const queries = () =>
-      t.calls.filter((c) => c.operation === "graph.cypher").map((c) => c.input as Cypher);
+      t.calls.filter((c) => isRun(c.operation, c.input)).map((c) => c.input as Cypher);
     const t = rigOf((domain, limit) => {
       if (domain === HOME_DOMAIN.domain) return [];
       if (domain === NEURA.domain) return [[nodeOf(NEURA, "Standup")]];
@@ -1899,24 +2051,24 @@ describe("a query's answer, as it is", () => {
     const answer = rigOf(inTg(() => [[nodeCell("Harbor review")]]));
     const call = answer.call.bind(answer);
     answer.call = async (operation, input) => {
-      if (operation === "graph.cypher") await new Promise<void>((then) => waiting.push(then));
+      if (isRun(operation, input)) await new Promise<void>((then) => waiting.push(then));
       return call(operation, input);
     };
     await opened();
     fireEvent.click(bar());
     fireEvent.click(screen.getByRole("tab", { name: "Cypher" }));
-    const query = await screen.findByRole("textbox", { name: "Cypher query" });
-    fireEvent.change(query, { target: { value: "MATCH (n) RETURN n" } });
-    fireEvent.keyDown(query, { key: "Enter", ctrlKey: true });
+    const query = await editor();
+    write(query, "MATCH (n) RETURN n");
+    run(query);
     await waitFor(() => expect(waiting).toHaveLength(3));
-    fireEvent.change(query, { target: { value: "MATCH (n) RETURN n LIMIT 5" } });
+    write(query, "MATCH (n) RETURN n LIMIT 5");
     await act(async () => {
       for (const then of waiting) then();
     });
     await waitFor(() => expect(stone()).not.toBeNull());
     expect(search()).toHaveAttribute("data-state", "open");
     expect(query).toHaveFocus();
-    expect(query).toHaveValue("MATCH (n) RETURN n LIMIT 5");
+    expect(said(query)).toBe("MATCH (n) RETURN n LIMIT 5");
   });
 
   it("leaves the cursor with words asked for instead of a query that still runs", async () => {
@@ -1924,16 +2076,13 @@ describe("a query's answer, as it is", () => {
     const t = rig();
     const call = t.call.bind(t);
     t.call = async (operation, input) => {
-      if (operation === "graph.cypher" && (input as Cypher).check !== true) {
-        await new Promise<void>((then) => waiting.push(then));
-      }
+      if (isRun(operation, input)) await new Promise<void>((then) => waiting.push(then));
       return call(operation, input);
     };
     await opened();
     fireEvent.click(bar());
     fireEvent.change(bar(), { target: { value: "match harbor" } });
-    const query = await screen.findByRole("textbox", { name: "Cypher query" });
-    fireEvent.keyDown(query, { key: "Enter", ctrlKey: true });
+    run(await editor());
     await waitFor(() => expect(waiting).toHaveLength(3));
     fireEvent.click(screen.getByRole("button", { name: "Search for these words instead" }));
     expect(bar()).toHaveFocus();
@@ -1973,9 +2122,7 @@ describe("a query's answer, as it is", () => {
     await opened();
     fireEvent.click(bar());
     fireEvent.click(screen.getByRole("tab", { name: "Cypher" }));
-    fireEvent.keyDown(await screen.findByRole("textbox", { name: "Cypher query" }), {
-      key: "Escape",
-    });
+    fireEvent.keyDown(await editor(), { key: "Escape", keyCode: 27 });
     expect(search()).toHaveAttribute("data-state", "folded");
     expect(bar()).toHaveAttribute("placeholder", "Search every drive");
   });
@@ -2331,6 +2478,22 @@ describe("what others call (JS/AD-7)", () => {
     ]);
     fireEvent.click(recent.getByRole("button", { name: /^berth/ }));
     await waitFor(() => expect(stone()).not.toBeNull());
+  });
+
+  it("offers names of folders alone, or of files alone, where a query wants one", async () => {
+    const transport = rig();
+    const atlas = new Atlas(createCoreClient(transport), RIVER_DRIVES);
+    const { titles } = renderHook(() => useCypherHelp(atlas, HIDDEN, false)).result.current;
+    const kinds = async (text: string, collection?: boolean) =>
+      new Set((await titles(text, collection)).map((one) => one.collection));
+    expect(await titles("harbor", true)).toEqual([
+      { title: "Harbor", where: "Notes", collection: true },
+    ]);
+    expect(await kinds("harbor", false)).toEqual(new Set([false]));
+    expect(await kinds("harbor")).toEqual(new Set([true, false]));
+    // Before a letter is typed: what changed last.
+    expect(await kinds("", true)).toEqual(new Set([true]));
+    expect(await titles("", false)).toHaveLength(10);
   });
 
   it("asks everywhere when the collection it was under is gone, and says so", async () => {

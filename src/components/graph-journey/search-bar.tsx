@@ -35,7 +35,13 @@ import { withProperty, withTag } from "./find-rules";
 import { AddChip, BANDS, Chip, KINDS } from "./finder";
 import { PRIORITY_LABEL, useSearchChordLabel } from "./layout";
 import type { SearchQuestion } from "./search-question";
-import { MAX_ASKED, type SearchAnswer, type SearchState, type useCypherHelp } from "./use-search";
+import {
+  MAX_ASKED,
+  type Question,
+  type SearchAnswer,
+  type SearchState,
+  type useCypherHelp,
+} from "./use-search";
 
 /** Where a query is written, whichever panel holds it. */
 const QUERY_FIELD = ".journey-cypher :is(textarea, [contenteditable='true'])";
@@ -54,50 +60,6 @@ const HOW: { id: SearchQuestion["how"]; label: string }[] = [
   { id: "meaning", label: "Meaning" },
   { id: "cypher", label: "Cypher" },
 ];
-
-/** A sentence that asks the graph; `blank` is what the person puts their own word for. */
-interface Template {
-  parts: readonly (string | { blank: string })[];
-  query: string;
-}
-
-/**
- * The four the bar offers before anything is typed. The panel has them all (`cypher/templates.ts`),
- * and reads a sentence and its blanks back from the query's text: these are its queries, word for
- * word, so one picked here opens there with its blanks to fill.
- */
-export const ASK_THE_GRAPH: readonly Template[] = [
-  {
-    parts: ["Files linked from ", { blank: "a note" }],
-    query: `MATCH (file:Resource)<-[:links_to]-(other:Resource)
-WHERE other.name = 'a note'
-RETURN DISTINCT file
-ORDER BY file.name`,
-  },
-  {
-    parts: ["Folders holding the most files"],
-    query: `MATCH (folder:Collection)-[:contains]->(file:Resource)
-RETURN folder, count(file) AS files
-ORDER BY files DESC
-LIMIT 25`,
-  },
-  {
-    parts: ["Everything tagged ", { blank: "#tag" }, " and what it links to"],
-    query: `MATCH (thing)-[:HAS_TAG]->(:Tag {text: '#tag'})
-OPTIONAL MATCH (thing)-[:links_to]->(other)
-RETURN thing, collect(other) AS links
-ORDER BY thing.name`,
-  },
-  {
-    parts: ["How ", { blank: "this" }, " and ", { blank: "that" }, " are connected"],
-    query: `MATCH (one {name: 'this'}), (two {name: 'that'}),
-  path = shortestPath((one)-[*..8]-(two))
-RETURN path`,
-  },
-];
-
-const inWords = (template: Template) =>
-  template.parts.map((part) => (typeof part === "string" ? part : part.blank)).join("");
 
 const plural = (count: number, one: string, many: string) =>
   `${count.toLocaleString("en")} ${count === 1 ? one : many}`;
@@ -688,11 +650,14 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
           {empty && (
             <Before
               recent={search.recent}
+              questions={help.questions}
               onPick={pick}
-              onTemplate={(template) => {
+              onAsk={({ query, parts }) => {
                 wanted.current = { query: true };
                 search.setHow("cypher");
-                search.change({ text: template.query, sentence: inWords(template) });
+                const sentence = parts.map((part) => part.text).join("");
+                // The panel goes to its first blank when there is one.
+                search.change({ text: query, sentence });
               }}
             />
           )}
@@ -912,12 +877,14 @@ function Where({
 /** Before a word is typed: what was asked lately, and four sentences that ask the graph. */
 function Before({
   recent,
+  questions,
   onPick,
-  onTemplate,
+  onAsk,
 }: {
   recent: SearchState["recent"];
+  questions: readonly Question[] | null;
   onPick(question: SearchQuestion): void;
-  onTemplate(template: Template): void;
+  onAsk(question: Question): void;
 }) {
   const [recentId, askId] = [useId(), useId()];
   return (
@@ -953,31 +920,32 @@ function Before({
           </ul>
         )}
       </section>
-      <section aria-labelledby={askId}>
-        <h3 id={askId}>Ask the graph</h3>
-        <ul>
-          {ASK_THE_GRAPH.map((template) => (
-            <li key={template.query}>
-              <button
-                type="button"
-                className="journey-search-item"
-                onClick={() => onTemplate(template)}
-              >
-                <span className="journey-search-said">
-                  {template.parts.map((part, at) =>
-                    typeof part === "string" ? (
-                      // biome-ignore lint/suspicious/noArrayIndexKey: a sentence's parts never move.
-                      <Fragment key={at}>{part}</Fragment>
-                    ) : (
-                      <em key={part.blank}>{part.blank}</em>
-                    ),
-                  )}
-                </span>
-              </button>
-            </li>
-          ))}
-        </ul>
-      </section>
+      {questions?.length !== 0 && (
+        <section aria-labelledby={askId}>
+          <h3 id={askId}>Ask the graph</h3>
+          {questions === null ? (
+            <p className="journey-search-quiet">Reading the names in your drives…</p>
+          ) : (
+            <ul>
+              {questions.map((question) => (
+                <li key={question.id}>
+                  <button
+                    type="button"
+                    className="journey-search-item"
+                    onClick={() => onAsk(question)}
+                  >
+                    <span className="journey-search-said">
+                      {question.parts.map(({ text, blank }) =>
+                        blank ? <em key={text}>{text}</em> : <Fragment key={text}>{text}</Fragment>,
+                      )}
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
     </div>
   );
 }

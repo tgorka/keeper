@@ -1183,7 +1183,9 @@ export default function RiverView({
       ? null
       : search.answer;
   const cypher = search.question.how === "cypher";
-  const help = useCypherHelp(atlas, shown.hidden, search.unfolded && cypher);
+  // For the query that is written, and for the questions offered before a word is.
+  const asking = cypher || search.question.text.trim() === "";
+  const help = useCypherHelp(atlas, shown.hidden, search.unfolded && asking);
   /** The result picked on the search stone: the map's own selection waits for the search to end. */
   const [pickedId, setPickedId] = useState<string | null>(null);
   const picked =

@@ -587,6 +587,29 @@ export function useSearch(
 
 const logHelp = logFailure("journey.cypherHelp");
 
+/** A question of the panel's as the bar offers it before anything is typed. */
+export interface Question {
+  id: string;
+  /** Its sentence, cut at its blanks. */
+  parts: readonly { text: string; blank: boolean }[];
+  query: string;
+}
+
+/** The four the bar offers first (EXPERIENCE.md › States of the bar), of those the drives have. */
+const FIRST_ASKED = ["linked-from", "fullest-folders", "tagged", "connected"];
+const MOST_ASKED = 4;
+
+/** The panel's questions that these names can ask. They load with the panel, not with the map. */
+async function questionsOf(vocabulary: CypherVocabulary): Promise<Question[]> {
+  const { offeredTemplates, sentenceParts, writeTemplate } = await import("./cypher/templates");
+  const offered = offeredTemplates(vocabulary);
+  const first = FIRST_ASKED.flatMap((id) => offered.find((one) => one.id === id) ?? []);
+  return [...new Set([...first, ...offered])].slice(0, MOST_ASKED).flatMap((template) => {
+    const query = writeTemplate(template, vocabulary);
+    return query === null ? [] : [{ id: template.id, parts: sentenceParts(template), query }];
+  });
+}
+
 const NO_WORDS: CypherVocabulary = {
   kinds: [],
   relations: [],
@@ -599,6 +622,23 @@ const NO_WORDS: CypherVocabulary = {
 /** What helps to write a query over the drives on the map, read while `active`. */
 export function useCypherHelp(atlas: Atlas | null, hidden: readonly string[], active: boolean) {
   const [vocabulary, setVocabulary] = useState<CypherVocabulary | null>(null);
+  const [questions, setQuestions] = useState<readonly Question[] | null>(null);
+  useEffect(() => {
+    if (vocabulary === null) return;
+    let live = true;
+    questionsOf(vocabulary).then(
+      (all) => {
+        if (live) setQuestions(all);
+      },
+      (error: unknown) => {
+        logHelp(error);
+        if (live) setQuestions([]);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [vocabulary]);
   useEffect(() => {
     if (!active || atlas === null) return;
     let live = true;
@@ -666,5 +706,5 @@ export function useCypherHelp(atlas: Atlas | null, hidden: readonly string[], ac
     },
     [atlas, hidden],
   );
-  return { vocabulary, check, titles };
+  return { vocabulary, questions, check, titles };
 }

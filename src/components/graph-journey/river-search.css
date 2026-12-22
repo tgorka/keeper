@@ -891,6 +891,11 @@
     padding: 4px 8px 8px;
   }
 
+  /* In line with the panel's own words, over and under them. */
+  .journey-search[data-how="cypher"][data-state="open"] > .journey-search-how {
+    padding-inline: 18px;
+  }
+
   .journey-search-tabs {
     gap: 0 18px;
   }
