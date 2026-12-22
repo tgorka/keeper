@@ -1114,7 +1114,10 @@ async fn an_answer_is_drawn_within_the_memory_of_a_query() {
         assert!(answer.rows.len() >= rows, "{query:.90}");
         assert!(size <= DRAWN + (64 << 10), "{query:.90}: {size} bytes");
         assert!(
-            peak.is_none_or(|peak| peak < 256),
+            // The whole test process with what its allocator keeps: about
+            // 190 alone, 260 seen on a busy machine, 690 when cells were
+            // drawn before they were measured.
+            peak.is_none_or(|peak| peak < 384),
             "{query:.90}: {peak:?} MB"
         );
     }

@@ -11,6 +11,7 @@ use rusqlite::{Connection, InterruptHandle};
 
 use crate::encoder::{Encoder, Mail};
 use crate::fold::each_word_of;
+use crate::meaning::Meaning;
 use crate::store::{self, Readers, Trouble};
 use crate::vectors::Vectors;
 use crate::write::State;
@@ -383,7 +384,7 @@ impl Drive {
         let profile = self.encoder.as_ref().map(|encoder| encoder.profile());
         let current = store::get(db, "profile")?.as_deref() == profile;
         if let Some(encoder) = &self.encoder {
-            let mut vectors = Vectors::new(encoder.width());
+            let mut vectors = Vectors::new(encoder.width(), Meaning::of(encoder.profile()));
             if current {
                 let mut said = db.prepare(
                     "SELECT m.id, v.vector FROM meanings m JOIN vectors v ON v.digest = m.digest \

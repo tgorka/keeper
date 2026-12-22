@@ -45,6 +45,16 @@ pub struct Names {
     other: HashMap<String, (u32, &'static str)>,
 }
 
+/// What a name is of. A query finds each sort by itself: a key two nodes
+/// have and one a relation has may end alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameOf {
+    Kind,
+    Relation,
+    NodeKey,
+    RelationKey,
+}
+
 /// What a word of a query names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Found {
@@ -145,6 +155,11 @@ impl Names {
         } else {
             name_literal(&name)
         }
+    }
+
+    /// [`Self::written`] of the name itself, one of these or not.
+    pub(crate) fn literal(&self, name: &str) -> String {
+        (self.ids.get(name)).map_or_else(|| name_literal(name), |id| self.written(*id))
     }
 
     /// Every word that finds one name.
@@ -272,6 +287,39 @@ mod tests {
         assert_eq!(names.nearest("linksto").as_deref(), Some("links_to"));
         assert_eq!(names.nearest("elephant"), None);
         assert!(names.begins("link") && names.begins("fold") && !names.begins("x"));
+    }
+
+    /// What a list of a graph's names prints, and a correction offers.
+    #[test]
+    fn a_name_is_written_short_only_when_no_other_ends_so() {
+        let mut names = Names::default();
+        let table = [
+            ("Collection", "Collection"),
+            ("okf:links_to", "links_to"),
+            ("okf:status", "`okf:status`"),
+            ("my:Status", "`my:Status`"),
+            ("order_key", "order_key"),
+            ("my:order_key", "`my:order_key`"),
+            // The namespace ends at the first `:`.
+            ("a:b:c", "`b:c`"),
+            // What follows it is another name, whole.
+            ("q:d:e", "`q:d:e`"),
+            ("d:e", "e"),
+            ("okf:near to", "`near to`"),
+            ("my:Zażółć", "`Zażółć`"),
+            ("my:2nd", "`2nd`"),
+            ("my:a`b", "`a``b`"),
+            ("my:end:", "`end:`"),
+            // Nothing follows the namespace: there is no shorter name.
+            ("my:", "`my:`"),
+        ];
+        for (name, _) in table {
+            names.add(name);
+        }
+        for (name, expected) in table {
+            assert_eq!(names.literal(name), expected, "{name}");
+        }
+        assert_eq!(names.literal("my:none"), "`my:none`");
     }
 
     /// `é` as one letter and as two is one name to a person, and yet two

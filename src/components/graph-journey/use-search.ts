@@ -12,11 +12,31 @@
  *   behind what is shown, and only once what is being read has landed.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { GraphCypherProblemVm, GraphSearchIndexVm } from "@/lib/core/gen/operations";
+import type {
+  DomainVm,
+  GraphCypherCellVm,
+  GraphPlacedNodeVm,
+  GraphSearchIndexVm,
+} from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
-import { type Atlas, type CypherPart, driveKey, type SearchHit } from "./atlas";
+import {
+  type AskedWhere,
+  type Atlas,
+  type CypherApart,
+  type CypherMistake,
+  type CypherPart,
+  driveKey,
+  type SearchHit,
+} from "./atlas";
 import type { CypherTitle, CypherVocabulary } from "./cypher/contract";
-import { keepRecent, type RecentSearch, readRecent, withRecent } from "./recent-searches";
+import {
+  keepQuery,
+  keepRecent,
+  type RecentSearch,
+  readQuery,
+  readRecent,
+  withRecent,
+} from "./recent-searches";
 import { NO_QUESTION, type SearchQuestion } from "./search-question";
 import { type Page, usePages } from "./use-pages";
 import type { RiverTick } from "./use-river";
@@ -46,31 +66,63 @@ const AGAIN_MS = { words: 2_500, meaning: 30_000, away: 30_000 };
 /** Names offered where a query names a thing. */
 const MOST_TITLES = 10;
 
+const logTable = logFailure("journey.answerTable");
+
 export type SearchOrder = "best" | "newest" | "name";
 
-/** Text that begins as a query does. */
-const CLAUSE = /^\s*(?:optional\s+match|match|call|unwind|with|return)[\s([{]/i;
+/** Text that begins as a query does, after what it says of itself; and the word it begins with. */
+const CLAUSE =
+  /^((?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*)(optional\s+match|match|call|unwind|with|return)(?=[\s([{])/i;
+export const isQuery = (text: string): boolean => CLAUSE.test(text);
+
+/** A cell of a query's answer. */
+export interface AnswerCell extends GraphCypherCellVm {
+  /** What each of its nodes is as a result; `null` for a tag, which stands nowhere on the map. */
+  hits: readonly (SearchHit | null)[];
+}
+
+/** One drive's rows of a query's answer. */
+export interface AnswerPart {
+  drive: DomainVm;
+  columns: readonly string[];
+  rows: readonly (readonly AnswerCell[])[];
+  elapsedMs: number;
+}
+
+/** The drives with more rows than were read of them, each with how many were. */
+export interface AnswerCut {
+  rows: readonly { domain: string; rows: number }[];
+  /** Every drive that ran the query is among them. */
+  all: boolean;
+}
 
 export interface SearchAnswer {
   /** What this answers: not always what is in the bar by now. */
   question: SearchQuestion;
+  /** The collection it was asked under, when that is gone: {@link question} was asked instead. */
+  gone: SearchQuestion["under"];
   status: "ready" | "failed";
+  /** What was found, or every node in a table's cells: what can be opened, picked and inspected. */
   hits: readonly SearchHit[];
+  /** What it was that was found, for where most of it is: of a table, the first thing of each row. */
+  about: readonly SearchHit[];
   /** How many there are: hits, or a query's rows. */
   count: number;
   /** The drives something was found in. */
   drives: readonly string[];
   /** A query's rows when they are more than a list of nodes. */
-  table: readonly CypherPart[] | null;
+  table: readonly AnswerPart[] | null;
   index: GraphSearchIndexVm | null;
-  /** A query found more rows than were asked. */
-  truncated: boolean;
-  problem: GraphCypherProblemVm | null;
+  /** A query found more rows than were read; `null` when these are all. */
+  cut: AnswerCut | null;
+  /** The drives that could not run a query others ran, and why. */
+  apart: readonly CypherApart[];
+  problem: CypherMistake | null;
   error: string | null;
   partial: string | null;
   /** The drives asked that are not on this device yet; they are asked when they come. */
   away: readonly string[];
-  /** None of the drives asked is here: nothing was searched. */
+  /** None of the drives asked is here, or none could run the query: nothing was searched. */
   nowhere: boolean;
   /** Another page can be read. */
   more: boolean;
@@ -101,13 +153,26 @@ export interface SearchState extends Search {
   answer: SearchAnswer | null;
   /** Something is asked and has not answered yet. */
   waiting: boolean;
+  /** What that is. */
+  asking: SearchQuestion | null;
   unfolded: boolean;
   unfold(): void;
   fold(): void;
-  /** Change some of the question, as typing or a press does. */
-  change(part: Partial<SearchQuestion>): void;
-  /** Another way to ask; each keeps its own text for when the person comes back to it. */
+  /** Change some of the question, as typing or a press does; `whole` when that is not typing on. */
+  change(part: Partial<SearchQuestion>, whole?: boolean): void;
+  /**
+   * Another way to ask. Each keeps its own text for when the person comes back to it, a query even
+   * after the search ended; where it is asked is one row of chips for both.
+   */
   setHow(how: SearchQuestion["how"]): void;
+  /** Text that begins as a query does, given whole: it is one. */
+  paste(query: string): void;
+  /** Empty the field a query is written in, and stay there. */
+  drop(): void;
+  /** What a person wrote that something else took the place of, or that they emptied. */
+  dropped: string | null;
+  /** Put that back. */
+  putBack(): void;
   /** Ask what is in the bar now, with `part` of it changed. */
   run(part?: Partial<SearchQuestion>): void;
   /** The text was read as a query by itself, and the person may say it is not one. */
@@ -162,27 +227,39 @@ interface AnswerPage extends Page<SearchHit> {
   underGone: boolean;
   /** A query's rows; `null` for words. */
   rows: number | null;
-  table: readonly CypherPart[] | null;
-  truncated: boolean;
-  problem: GraphCypherProblemVm | null;
+  /** As {@link SearchAnswer.about}, where it is not the hits. */
+  about: readonly SearchHit[] | null;
+  table: readonly AnswerPart[] | null;
+  cut: AnswerCut | null;
+  apart: readonly CypherApart[];
+  problem: CypherMistake | null;
 }
 
-/** Whether every column of `parts` holds nodes, and nothing where a row has none. */
-function nodesOnly(parts: readonly CypherPart[]): boolean {
+/** A tag is a node to a query, and stands nowhere on the map: it is a word there, never a row. */
+const isPlace = ({ node }: GraphPlacedNodeVm): boolean => node.kind !== "Tag";
+
+/** Whether the rows are one column of what stands on the map, and nothing where there is none. */
+function isList(parts: readonly CypherPart[]): boolean {
   const rows = parts.flatMap((part) => part.rows);
-  const width = Math.max(0, ...rows.map((row) => row.length));
-  return Array.from({ length: width }, (_, at) => rows.map((row) => row[at]?.kind ?? "null")).every(
-    (column) =>
-      column.includes("node") && column.every((kind) => kind === "node" || kind === "null"),
+  const isOne = ([cell]: readonly GraphCypherCellVm[]) =>
+    cell.kind === "node" && cell.nodes.every(isPlace);
+  return (
+    rows.some((row) => row.length === 1 && isOne(row)) &&
+    rows.every((row) => row.length === 1 && (row[0].kind === "null" || isOne(row)))
   );
 }
 
+/** What draws a table. Nobody waits for it but who asks a query. */
+export const loadAnswerTable = () => import("./answer-table");
+
 /**
- * A query's answer: a list when every column holds nodes only, else a table. Narrowed to a
- * collection, it is the rows that hold something under it: a query says for itself where it looks.
+ * A query's answer: a list when it is one column of nodes, else a table. Narrowed to a collection,
+ * it is the rows that hold something under it: a query says for itself where it looks.
  */
 async function askCypher(atlas: Atlas, { question, hidden }: Asked): Promise<AnswerPage> {
-  const { parts, isUnder, truncated, problem, failed, away, underGone } = await atlas.cypherAll({
+  // Read beside the query, so a table is drawn as soon as there is one.
+  void loadAnswerTable().catch(logTable);
+  const { parts, apart, isUnder, problem, failed, away, underGone } = await atlas.cypherAll({
     query: question.text,
     drives: question.drives,
     hidden,
@@ -199,28 +276,46 @@ async function askCypher(atlas: Atlas, { question, hidden }: Asked): Promise<Ans
       ),
     }))
     .filter(({ rows }) => rows.length > 0);
-  const list = nodesOnly(kept);
-  const hits = list
-    ? kept.flatMap(({ drive, rows }) =>
-        rows
-          .flat()
-          .flatMap(({ nodes }) => nodes.filter((node) => isUnder(drive, node)))
-          .map((node) => atlas.hitOf(drive, node)),
-      )
-    : [];
+  const list = isList(kept);
+  const cut = parts.filter(({ truncated }) => truncated);
+  const table = kept.map(
+    ({ drive, columns, rows, elapsedMs }): AnswerPart => ({
+      drive,
+      columns,
+      elapsedMs,
+      rows: rows.map((row) =>
+        row.map((cell) => ({
+          ...cell,
+          hits: cell.nodes.map((node) => (isPlace(node) ? atlas.hitOf(drive, node) : null)),
+        })),
+      ),
+    }),
+  );
+  const rows = table.flatMap(({ rows }) => rows);
+  const found = ({ hits }: AnswerCell) => hits.filter((hit) => hit !== null);
+  const hits = rows.flatMap((row) => row.flatMap(found));
+  const first = rows.flatMap((row) => row.map(found).find((one) => one.length > 0) ?? []);
   return {
     hits,
+    about: list ? null : [...new Map(first.map((hit) => [hit.id, hit])).values()],
     count: hits.length,
     next: null,
     failed,
     drives: kept.map(({ drive }) => drive.domain),
     away,
-    nowhere: away.length > 0 && parts.length === 0 && problem === null,
+    nowhere: parts.length === 0 && problem === null,
     index: null,
     underGone,
-    rows: kept.reduce((sum, { rows }) => sum + rows.length, 0),
-    table: list ? null : kept,
-    truncated,
+    rows: rows.length,
+    table: list ? null : table,
+    cut:
+      cut.length === 0
+        ? null
+        : {
+            rows: cut.map(({ drive, rows }) => ({ domain: drive.domain, rows: rows.length })),
+            all: cut.length === parts.length,
+          },
+    apart,
     problem,
   };
 }
@@ -240,7 +335,16 @@ async function askWords(atlas: Atlas, { question, hidden, after }: Asked): Promi
     after,
   });
   const nowhere = found.away.length > 0 && found.index === null;
-  return { ...found, nowhere, rows: null, table: null, truncated: false, problem: null };
+  return {
+    ...found,
+    nowhere,
+    rows: null,
+    about: null,
+    table: null,
+    cut: null,
+    apart: NONE,
+    problem: null,
+  };
 }
 
 /** What is kept under Recent now, `held` where nothing can be read. */
@@ -248,6 +352,8 @@ function recentNow(held: readonly RecentSearch[]): readonly RecentSearch[] {
   const kept = readRecent();
   return kept.length === 0 ? held : kept;
 }
+
+const NONE: readonly never[] = [];
 
 const titleOf = (hit: SearchHit) => hit.title.map((part) => part.text).join("");
 
@@ -288,8 +394,18 @@ export function useSearch(
   const [switched, setSwitched] = useState(false);
   const [order, setOrder] = useState<SearchOrder>("best");
   const [recent, setRecent] = useState<readonly RecentSearch[]>(readRecent);
-  /** The question left when the person went from words to a query, or back. */
-  const left = useRef<Partial<Record<"words" | "cypher", SearchQuestion>>>({});
+  /**
+   * The question left when the person went from words to a query, or back. A query stays until the
+   * person empties it, whatever ends the search or closes the River: it takes work to write.
+   */
+  const [stored] = useState(readQuery);
+  const left = useRef<Partial<Record<"words" | "cypher", SearchQuestion>>>(
+    stored === null ? {} : { cypher: stored },
+  );
+  /** A query that is written nowhere now; one the person emptied until the bar folds. */
+  const [dropped, setDropped] = useState<{ query: SearchQuestion; meant: boolean } | null>(null);
+  /** How the word began that is written large in the query it became. */
+  const raised = useRef<{ from: string; to: string } | null>(null);
   /** The query that was left there before words were read as another. */
   const earlier = useRef<SearchQuestion | undefined>(undefined);
   /** The words were read as a query once: they are not again, until there are others. */
@@ -314,19 +430,25 @@ export function useSearch(
     { ...PAGES, refresh: again },
   );
 
+  /** The collection a question named that is gone, by the question asked in its place. */
+  const [lost, setLost] = useState<{ asked: SearchQuestion; under: SearchQuestion["under"] }>();
   const landed = useMemo<SearchAnswer | null>(() => {
     if (asked === null || (results.status !== "ready" && results.status !== "failed")) return null;
     const { first } = results;
+    const hits = ordered(results.hits, order);
     return {
       // Everywhere was asked when what it was under is gone: that is what this answers.
       question: first?.underGone ? { ...asked, under: null } : asked,
+      gone: first?.underGone ? asked.under : lost?.asked === asked ? lost.under : null,
       status: results.status,
-      hits: ordered(results.hits, order),
+      hits,
+      about: first?.about ?? hits,
       count: first?.rows ?? results.count,
       drives: first?.drives ?? [],
       table: first?.table ?? null,
       index: first?.index ?? null,
-      truncated: first?.truncated ?? false,
+      cut: first?.cut ?? null,
+      apart: first?.apart ?? NONE,
       problem: first?.problem ?? null,
       error: results.error,
       partial: results.partial,
@@ -335,7 +457,7 @@ export function useSearch(
       more: results.next !== null && (order === "best" || results.hits.length < SORTED_MOST),
       rest: results.next !== null,
     };
-  }, [asked, results, order]);
+  }, [asked, lost, results, order]);
   // What stood before stays until this lands.
   const [stood, setStood] = useState<SearchAnswer | null>(null);
   useEffect(() => {
@@ -344,8 +466,8 @@ export function useSearch(
   }, [asked, landed]);
   const answer = asked === null ? null : (landed ?? stood);
 
-  const latest = useRef({ question, answer: landed });
-  latest.current = { question, answer: landed };
+  const latest = useRef({ question, answer: landed, recent });
+  latest.current = { question, answer: landed, recent };
 
   /** The question from now on, for what is done next in the same breath too. */
   const setQuestion = useCallback((next: SearchQuestion) => {
@@ -370,17 +492,38 @@ export function useSearch(
   }, []);
   useEffect(() => settle, [settle]);
 
-  /** Keep what stands under Recent, when it found something. */
+  /** Keep what stands under Recent: words that found something, and every query that ran. */
   const remember = useCallback(() => {
     const { answer } = latest.current;
-    if (answer === null || answer.status !== "ready" || answer.count === 0) return;
+    if (answer === null || answer.status !== "ready") return;
+    const ran = answer.question.how === "cypher" && answer.problem === null && !answer.nowhere;
+    if (answer.count === 0 && !ran) return;
     // As it is kept by now: another window may have asked something since.
-    setRecent((held) => {
-      const next = withRecent(recentNow(held), answer.question, answer.count);
-      keepRecent(next);
-      return next;
-    });
+    const next = withRecent(recentNow(latest.current.recent), answer.question, answer.count);
+    latest.current = { ...latest.current, recent: next };
+    keepRecent(next);
+    setRecent(next);
   }, []);
+
+  /** The query that is written, in the bar or where it was left; `null` when there is none. */
+  const written = useCallback((): SearchQuestion | null => {
+    const { question } = latest.current;
+    const query = question.how === "cypher" ? question : left.current.cypher;
+    return query === undefined || query.text.trim() === "" ? null : query;
+  }, []);
+  useEffect(() => () => keepQuery(written()), [written]);
+  /** `text` takes that one's place: it can be put back, unless it ran and is under Recent. */
+  const displace = useCallback(
+    (text: string, meant = false) => {
+      const query = written();
+      if (query === null || query.text.trim() === text.trim()) return;
+      const kept = recentNow(latest.current.recent).some(
+        ({ question }) => question.how === "cypher" && question.text === query.text.trim(),
+      );
+      if (meant || !kept) setDropped({ query, meant });
+    },
+    [written],
+  );
 
   /** Ask `next` now, or nothing when it says nothing. */
   const put = useCallback(
@@ -403,7 +546,9 @@ export function useSearch(
         return;
       }
       left.current[from as "words" | "cypher"] = now;
-      const next = { ...(left.current[to as "words" | "cypher"] ?? NO_QUESTION), how };
+      const { drives, under } = now;
+      const before = left.current[to as "words" | "cypher"] ?? NO_QUESTION;
+      const next = { ...before, how, drives, under };
       setQuestion(next);
       setSwitched(false);
       // A query runs when it is told to; words come back with their answer.
@@ -412,24 +557,38 @@ export function useSearch(
     [put, setQuestion],
   );
 
+  /** `words` are a query: `text`. */
+  const become = useCallback(
+    (words: SearchQuestion, text: string) => {
+      const { drives, under } = words;
+      read.current = true;
+      earlier.current = left.current.cypher;
+      displace(text);
+      left.current.words = words;
+      setQuestion({ ...NO_QUESTION, how: "cypher", text, drives, under });
+      setSwitched(true);
+      put(NO_QUESTION);
+    },
+    [displace, put, setQuestion],
+  );
+
   const change = useCallback(
-    (part: Partial<SearchQuestion>) => {
+    (part: Partial<SearchQuestion>, whole = false) => {
       const now = latest.current.question;
       const next = placed({ ...now, ...part });
       const typed = part.text !== undefined && part.text !== now.text;
       // A sentence says the query it came with, no other.
       if (typed && part.sentence === undefined) next.sentence = null;
       if (typed && next.text.trim() === "") read.current = false;
-      if (typed && next.how !== "cypher" && !read.current && CLAUSE.test(next.text)) {
-        read.current = true;
-        earlier.current = left.current.cypher;
-        left.current.words = next;
-        left.current.cypher = { ...NO_QUESTION, how: "cypher", text: next.text };
-        setQuestion(left.current.cypher);
-        setSwitched(true);
-        put(NO_QUESTION);
+      const clause = typed && next.how !== "cypher" && !read.current && CLAUSE.exec(next.text);
+      if (clause) {
+        const [from, before, word] = clause;
+        const to = before + word.toUpperCase();
+        raised.current = { from, to };
+        become(next, to + next.text.slice(from.length));
         return;
       }
+      if (typed && now.how === "cypher" && (whole || part.sentence != null)) displace(next.text);
       setQuestion(next);
       if (next.how === "cypher" || next.text.trim() === "") {
         // A query stands until it is run again, or taken out.
@@ -443,14 +602,16 @@ export function useSearch(
       settle();
       timer.current = setTimeout(() => put(next), ASK_PAUSE_MS);
     },
-    [placed, put, settle, setQuestion],
+    [become, displace, placed, put, settle, setQuestion],
   );
 
   const outside = useCallback(
     (given: SearchQuestion) => {
       remember();
       const next = placed({ ...NO_QUESTION, ...given });
-      left.current = {};
+      const query = written();
+      if (next.how === "cypher") displace(next.text);
+      left.current = query === null || next.how === "cypher" ? {} : { cypher: query };
       read.current = next.how !== "cypher";
       setUnfolded(false);
       setSwitched(false);
@@ -460,29 +621,31 @@ export function useSearch(
       // The same question asked again is read again.
       setAgain((n) => n + 1);
     },
-    [placed, put, remember, setQuestion],
+    [displace, placed, put, remember, setQuestion, written],
   );
 
   const end = useCallback(() => {
     remember();
-    left.current = {};
+    const query = written();
+    left.current = query === null ? {} : { cypher: query };
     read.current = false;
     setSwitched(false);
     setOrder("best");
     setQuestion(NO_QUESTION);
     put(NO_QUESTION);
-  }, [put, remember, setQuestion]);
+  }, [put, remember, setQuestion, written]);
 
   // The collection searched under is gone: the question says what was asked instead.
   const underGone = results.first?.underGone === true;
-  const gone = asked?.under?.id;
   useEffect(() => {
-    if (!underGone) return;
+    if (!underGone || asked === null || asked.under === null) return;
     const { question } = latest.current;
     // The person may have named another in the meantime.
-    if (question.under?.id === gone) setQuestion({ ...question, under: null });
-    setAsked((now) => (now === null ? now : { ...now, under: null }));
-  }, [underGone, gone, setQuestion]);
+    if (question.under?.id === asked.under.id) setQuestion({ ...question, under: null });
+    const instead = { ...asked, under: null };
+    setLost({ asked: instead, under: asked.under });
+    setAsked((now) => (now === asked ? instead : now));
+  }, [underGone, asked, setQuestion]);
 
   const standing = asked !== null;
   const { seq } = tick;
@@ -543,6 +706,7 @@ export function useSearch(
     end,
     answer,
     waiting: standing && landed === null,
+    asking: landed === null ? asked : null,
     unfolded,
     unfold: useCallback(() => {
       setUnfolded(true);
@@ -551,14 +715,37 @@ export function useSearch(
     fold: useCallback(() => {
       setUnfolded(false);
       remember();
+      keepQuery(written());
+      setDropped((held) => (held?.meant ? null : held));
       // An empty query is nothing to come back to: the bar asks for words again.
-      const { how, text } = latest.current.question;
+      const { how, text, drives, under } = latest.current.question;
       if (how !== "cypher" || text.trim() !== "") return;
       left.current = {};
-      setQuestion(NO_QUESTION);
-    }, [remember, setQuestion]),
+      setQuestion({ ...NO_QUESTION, drives, under });
+    }, [remember, setQuestion, written]),
     change,
     setHow,
+    paste: useCallback(
+      (query: string) => {
+        raised.current = null;
+        become(latest.current.question, query);
+      },
+      [become],
+    ),
+    drop: useCallback(() => {
+      remember();
+      displace("", true);
+      setQuestion({ ...latest.current.question, text: "", sentence: null });
+      put(NO_QUESTION);
+    }, [displace, put, remember, setQuestion]),
+    dropped: dropped?.query.text ?? null,
+    putBack: useCallback(() => {
+      if (dropped === null) return;
+      const { drives, under } = latest.current.question;
+      setDropped(null);
+      displace(dropped.query.text);
+      setQuestion({ ...dropped.query, how: "cypher", drives, under });
+    }, [displace, dropped, setQuestion]),
     run: useCallback(
       (part: Partial<SearchQuestion> = {}) => {
         const next = placed({ ...latest.current.question, ...part });
@@ -570,12 +757,16 @@ export function useSearch(
     ),
     switched,
     asWords: useCallback(() => {
-      const { text } = latest.current.question;
+      const { from, to } = raised.current ?? { from: "", to: "" };
+      const said = latest.current.question.text;
+      const typed = said.startsWith(to) ? from + said.slice(to.length) : said;
+      const text = typed.replace(/\s*\n\s*/g, " ").slice(0, MAX_ASKED);
       const words = { ...(left.current.words ?? NO_QUESTION), text };
       left.current.words = words;
       setHow(words.how === "cypher" ? "best" : words.how);
       // It was never a query: the one written before is still there.
       left.current.cypher = earlier.current;
+      setDropped(null);
     }, [setHow]),
     order,
     setOrder,
@@ -619,8 +810,20 @@ const NO_WORDS: CypherVocabulary = {
   functions: [],
 };
 
-/** What helps to write a query over the drives on the map, read while `active`. */
-export function useCypherHelp(atlas: Atlas | null, hidden: readonly string[], active: boolean) {
+/** Where a query is asked, as the bar's question says. */
+type Where = Pick<SearchQuestion, "drives" | "under">;
+
+/** What helps to write a query that is asked `where`, read while `active`. */
+export function useCypherHelp(
+  atlas: Atlas | null,
+  hidden: readonly string[],
+  active: boolean,
+  { drives, under }: Where = NO_QUESTION,
+) {
+  // The same value says the same place: what is asked again is asked for another alone.
+  const key = JSON.stringify([drives, under]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `key` is what they say.
+  const where = useMemo((): AskedWhere => ({ hidden, drives, under }), [hidden, key]);
   const [vocabulary, setVocabulary] = useState<CypherVocabulary | null>(null);
   const [questions, setQuestions] = useState<readonly Question[] | null>(null);
   useEffect(() => {
@@ -642,7 +845,7 @@ export function useCypherHelp(atlas: Atlas | null, hidden: readonly string[], ac
   useEffect(() => {
     if (!active || atlas === null) return;
     let live = true;
-    atlas.vocabulary(hidden).then(
+    atlas.vocabulary(where).then(
       (names) => {
         if (live) setVocabulary(names);
       },
@@ -655,16 +858,17 @@ export function useCypherHelp(atlas: Atlas | null, hidden: readonly string[], ac
     return () => {
       live = false;
     };
-  }, [atlas, hidden, active]);
+  }, [atlas, where, active]);
   const check = useCallback(
-    async (query: string) => (atlas === null ? null : atlas.checkCypher(query, hidden)),
-    [atlas, hidden],
+    async (query: string) => (atlas === null ? null : atlas.checkCypher(query, where)),
+    [atlas, where],
   );
   /** Names that say `text`; with `collection`, of folders alone or of files alone. */
   const titles = useCallback(
     async (text: string, collection?: boolean): Promise<CypherTitle[]> => {
       if (atlas === null) return [];
       const kind = collection === undefined ? null : collection ? "Collection" : "Resource";
+      const { hidden, drives, under } = where;
       const placed =
         text.trim() === ""
           ? // Nothing said yet: what changed last.
@@ -674,16 +878,20 @@ export function useCypherHelp(atlas: Atlas | null, hidden: readonly string[], ac
                 ...(kind === null ? {} : { kind }),
                 sort: "date",
                 limit: MOST_TITLES,
-                hidden,
+                hidden:
+                  drives === null
+                    ? hidden
+                    : atlas.drives.map(driveKey).filter((one) => !drives.includes(one)),
+                ...(under === null ? {} : { collection: under.id, direct: false }),
               })
             ).hits
           : (
               await atlas.searchAll({
                 text: text.trim().slice(0, MAX_ASKED),
                 mode: "words",
-                drives: null,
+                drives,
                 hidden,
-                under: null,
+                under,
                 kind,
                 priorities: [],
                 tags: [],
@@ -704,7 +912,13 @@ export function useCypherHelp(atlas: Atlas | null, hidden: readonly string[], ac
         collection: node.kind === "Collection",
       }));
     },
-    [atlas, hidden],
+    [atlas, where],
   );
-  return { vocabulary, questions, check, titles };
+  /** The properties `written` may be, whole. */
+  const propertiesCalled = useCallback(
+    async (written: string) =>
+      (await atlas?.propertiesCalled(written, where.hidden).catch(logHelp)) ?? [],
+    [atlas, where],
+  );
+  return { vocabulary, questions, check, titles, propertiesCalled };
 }

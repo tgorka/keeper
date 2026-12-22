@@ -7,9 +7,11 @@
 //! them all, those that lack one are left out. `best` takes a word's other
 //! forms for it too, at half its worth.
 //!
-//! **Meaning.** The nearest of its passages to the question, between the
-//! cosine at which everything is near everything and the one at which two
-//! texts say the same.
+//! **Meaning.** The nearest of its passages to the question ([`Meaning`]).
+//! What has none of the question's words, or lacks one that others have, is
+//! there when it is among the nearest of all.
+//!
+//! [`Meaning`]: crate::meaning::Meaning
 //!
 //! **What is counted how.** FTS5 lists the rows of each word, which costs a
 //! tenth of what `bm25()` over them does, and is all a share of words needs.
@@ -38,6 +40,7 @@ use rusqlite::{params, CachedStatement, Connection, OptionalExtension, Row};
 use crate::drive::{Drive, Known, Memory};
 use crate::excerpt;
 use crate::lists::{listed, Lists};
+use crate::meaning::Near;
 use crate::question::{nearness, Has, How, Mark, Question, Unit, Words};
 use crate::store::{names_row, rows_of, thing_of, Trouble};
 
@@ -68,23 +71,9 @@ const OFTEN: f32 = 0.15;
 /// The most each side brings to `best`: neither alone is certain.
 const BY_WORDS: f32 = 0.9;
 const BY_MEANING: f32 = 0.8;
-
-/// Between which cosines a profile's meaning runs, from nothing to all.
-///
-/// `kce-e5-small-384-v1`, measured on 22 December 2026 over 4 000 passages
-/// (about 1 200 characters each) of keeper's and keeper-hq's Markdown, in
-/// English with some Polish. 24 questions in both languages about something
-/// else (recipes, football, law, random letters): the nearest passage of all
-/// stood at 0.795 to 0.838, half of them under 0.816, and one letter at 0.863.
-/// 24 questions these documents answer: 0.808 to 0.879, half over 0.853. So a
-/// passage under 0.82 says nothing, and 0.88 is as near as a question comes.
-fn band(profile: &str) -> (f32, f32) {
-    match profile {
-        "kce-e5-small-384-v1" => (0.82, 0.88),
-        // Never measured: the middle of what cosines of sentences are.
-        _ => (0.3, 0.9),
-    }
-}
+/// A thing found by its words is said to be found by its meaning too when
+/// that brings as much as this.
+const SAYS: f32 = 0.05;
 
 pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, Trouble> {
     let silent = drive.silent();
@@ -131,9 +120,9 @@ pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, T
             _ => Some(Worded::of(drive, db, lists, &asked, &wanted)?),
         };
         let near = match encoder {
-            None => Near::new(),
+            None => Near::default(),
             Some(encoder) => match encoder.answer(&asked.meant, since, question.until) {
-                Some(vector) => near(drive, band(encoder.profile()), &vector, &wanted),
+                Some(vector) => near(drive, question.mode, &vector, &wanted),
                 None => {
                     // The vector is kept when it comes, so asking again finds
                     // more.
@@ -142,7 +131,7 @@ pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, T
                     if worded.is_none() {
                         worded = Some(Worded::of(drive, db, lists, &asked, &wanted)?);
                     }
-                    Near::new()
+                    Near::default()
                 }
             },
         };
@@ -407,26 +396,26 @@ fn folders(db: &Connection, units: &[Unit]) -> Result<HashMap<i64, u32>, Trouble
     Ok(folders)
 }
 
-/// How near the question a thing's nearest passage is: 0 to 1, and which.
-type Near = HashMap<i64, (f32, i64)>;
-
-fn near(drive: &Drive, (nothing, all): (f32, f32), question: &[i8], wanted: &Wanted<'_>) -> Near {
-    let mut near = Near::new();
+/// How near the question each thing's nearest passage is. Only what is
+/// wanted is counted among the nearest.
+fn near(drive: &Drive, mode: GraphSearchMode, question: &[i8], wanted: &Wanted<'_>) -> Near {
     let memory = drive.memory();
-    if let Some(vectors) = &memory.vectors {
-        vectors.compare(question, |row, cosine| {
-            if cosine > nothing && !wanted.hides(&memory, row) {
-                let nearness = ((cosine - nothing) / (all - nothing)).min(1.0);
-                let nearest = near.entry(memory.home(thing_of(row))).or_insert((0.0, row));
-                // The first of equals, whatever order they are held in.
-                if nearness > nearest.0 || nearness == nearest.0 && row < nearest.1 {
-                    *nearest = (nearness, row);
-                }
+    let Some(vectors) = &memory.vectors else {
+        return Near::default();
+    };
+    let mut near: HashMap<i64, (f32, i64)> = HashMap::new();
+    vectors.compare(question, |row, cosine| {
+        let nearness = vectors.meaning.nearness(cosine);
+        if nearness > 0.0 && !wanted.hides(&memory, row) {
+            let nearest = near.entry(memory.home(thing_of(row))).or_insert((0.0, row));
+            // The first of equals, whatever order they are held in.
+            if nearness > nearest.0 || nearness == nearest.0 && row < nearest.1 {
+                *nearest = (nearness, row);
             }
-        });
-    }
+        }
+    });
     near.retain(|home, _| wanted.has(*home, memory.known(*home)));
-    near
+    Near::new(near, mode)
 }
 
 /// Where a thing stands among the others: by its score, then by what
@@ -610,9 +599,9 @@ fn candidates<'a>(
         }
     };
     let Some(worded) = worded else {
-        let near = near.iter();
         return near
-            .map(|(home, near)| candidate(*home, None, Some(*near)))
+            .found()
+            .map(|(home, near)| candidate(home, None, Some(near)))
             .collect();
     };
     let asked = bounds.asked;
@@ -620,19 +609,19 @@ fn candidates<'a>(
     let mut candidates = Vec::with_capacity(worded.sides.len());
     let mut known: HashSet<i64> = HashSet::new();
     for side in &worded.sides {
-        let near = near.get(&side.home).copied();
+        let (near, found) = (near.get(side.home), near.finds(side.home));
         // Even without every word, a thing that means the question is one.
-        let enough = !worded.whole || side.all() == asked.all() || near.is_some();
+        let enough = !worded.whole || side.all() == asked.all() || found;
         if enough && side.all() & quoted == quoted {
             candidates.push(candidate(side.home, Some(side), near));
         }
-        if near.is_some() {
+        if found {
             known.insert(side.home);
         }
     }
     if quoted == 0 {
-        let near = near.iter().filter(|(home, _)| !known.contains(home));
-        candidates.extend(near.map(|(home, near)| candidate(*home, None, Some(*near))));
+        let near = near.found().filter(|(home, _)| !known.contains(home));
+        candidates.extend(near.map(|(home, near)| candidate(home, None, Some(near))));
     }
     candidates.into()
 }
@@ -975,10 +964,16 @@ impl<'a> Judge<'a> {
         }
         let worth = &read.worth;
         let nearness = candidate.near.map_or(0.0, |(nearness, _)| nearness);
+        let named = worth.share(|worth| worth[NAME]);
+        let worded = worth.share(|worth| worth[WORDS]);
+        let meant = match BY_MEANING * nearness {
+            meant if meant < SAYS && named + worded > 0.0 => 0.0,
+            meant => meant,
+        };
         let mut reasons = [
-            (GraphSearchReason::Name, worth.share(|worth| worth[NAME])),
-            (GraphSearchReason::Words, worth.share(|worth| worth[WORDS])),
-            (GraphSearchReason::Meaning, BY_MEANING * nearness),
+            (GraphSearchReason::Name, named),
+            (GraphSearchReason::Words, worded),
+            (GraphSearchReason::Meaning, meant),
         ];
         reasons.sort_by(|a, b| b.1.total_cmp(&a.1));
         let mut files = things.iter().filter(|thing| thing.entry.is_some());

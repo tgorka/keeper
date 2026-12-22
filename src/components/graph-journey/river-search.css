@@ -591,6 +591,21 @@
   white-space: nowrap;
 }
 
+/* What a query asks, in a sentence, is read whole where two lines hold it. */
+.journey-face[data-titled="sentence"] .journey-found-title {
+  display: -webkit-box;
+  font-size: clamp(19px, 4.6cqw, 30px);
+  white-space: normal;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+/* A query written by hand is called by its first line, drawn as what it is. */
+.journey-face[data-titled="code"] .journey-found-title {
+  font: 600 clamp(13.5px, 2.9cqw, 19px) / 1.9 var(--font-mono);
+  letter-spacing: -0.01em;
+}
+
 .journey-found-filters {
   display: flex;
   flex-wrap: wrap;
@@ -604,6 +619,20 @@
   color: color-mix(in srgb, var(--river-lantern) 40%, var(--journey-ink));
   font-size: clamp(11.5px, 2.1cqw, 13px);
   line-height: 1.4;
+}
+
+/* What went wrong stands in line with what else is said. */
+.journey-search-stone .journey-face-notice {
+  flex: none;
+  justify-content: flex-start;
+  gap: 10px;
+  max-height: 76px;
+  padding: 7px var(--face-side) 2px;
+  font-size: clamp(11.5px, 2.1cqw, 13px);
+}
+
+.journey-search-stone .journey-face-notice .journey-face-clear {
+  flex: none;
 }
 
 .journey-found-next {
@@ -763,58 +792,9 @@
   }
 }
 
-/* A query's columns, until the epic's story 8 draws them. */
-.journey-found-table {
+/* A table's part of keeper is on its way: its room is kept (answer-table.css draws it). */
+.journey-answer-coming {
   flex: 1 1 0%;
-  min-height: 0;
-  overflow: auto;
-  padding: 0 var(--face-side);
-  pointer-events: auto;
-  scrollbar-width: thin;
-}
-
-.journey-found-table table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: clamp(12.5px, 2.4cqw, 14px);
-}
-
-.journey-found-table caption {
-  padding: 10px 0 2px;
-  color: var(--face-mist);
-  font-size: 12.5px;
-  text-align: left;
-}
-
-.journey-found-table caption .journey-drive-mark {
-  vertical-align: -3px;
-}
-
-.journey-found-table th {
-  padding: 8px 14px 6px 0;
-  color: var(--face-mist);
-  font: 500 11.5px var(--font-mono);
-  letter-spacing: 0.06em;
-  text-align: left;
-  white-space: nowrap;
-}
-
-.journey-found-table td {
-  max-width: 26em;
-  overflow: hidden;
-  padding: 9px 14px 9px 0;
-  border-top: 1px solid var(--found-line);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.journey-found-table td[data-kind="number"] {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-}
-
-.journey-found-table td[data-kind="node"] {
-  font-weight: 600;
 }
 
 /* A drive left out of the search loses its colour, as one taken off the map does. */
@@ -882,9 +862,20 @@
     background: var(--veil);
   }
 
-  /* Over an answer it is written on what is written on too: laid twice. */
+  /* A query's panel stands over its answer, and is written on what is written on too: laid twice. */
   .journey-search[data-over] .journey-search-veil {
     background: var(--veil), var(--veil);
+  }
+
+  /* As words are typed what they find stands over the bar (`aboveBar`): the veil is the bar's own
+   * ground and ends 32px above it, where the results do. */
+  .journey-search[data-over]:not([data-how="cypher"]) .journey-search-veil {
+    height: calc(var(--bar-h, 0px) + 46px);
+    --veil: linear-gradient(
+      0deg,
+      color-mix(in srgb, var(--river-pill) 96%, transparent) 0 calc(100% - 32px),
+      transparent 100%
+    );
   }
 
   .journey-search-how {

@@ -10,6 +10,7 @@ import { completionStatus } from "@codemirror/autocomplete";
 import { EditorView } from "@codemirror/view";
 import {
   act,
+  cleanup,
   fireEvent,
   render,
   renderHook,
@@ -702,7 +703,7 @@ describe("the search stone (E05-REQ-16)", () => {
     const review = row("f-harbor-review");
     expect(review).toHaveAccessibleName("Harbor review");
     expect(review).toHaveAccessibleDescription(
-      /so we agreed to keep the berth.*Session records.*matched by words/,
+      /so we agreed to keep the berth.*Matched by words.*Session records.*, in tgdrive$/,
     );
     expect([...review.querySelectorAll("mark")].map((mark) => mark.textContent)).toEqual([
       "Harbor",
@@ -720,7 +721,7 @@ describe("the search stone (E05-REQ-16)", () => {
     expect(contract.querySelector(".journey-found-path")).toHaveTextContent(
       "clients/marina/contracts — not on the map",
     );
-    expect(contract).toHaveAccessibleDescription(/in neuradrive/);
+    expect(contract).toHaveAccessibleDescription(/— not on the map, in neuradrive$/);
     fireEvent.keyDown(review, { key: "End" });
     await waitFor(() => expect(rows().slice(-1)[0]).toHaveAttribute("aria-posinset", "28"));
     expect(document.querySelector(".journey-face img[src='x']")).toBeNull();
@@ -777,6 +778,108 @@ describe("the search stone (E05-REQ-16)", () => {
     const [first, asked] = [said().textContent, searches(t).length];
     await waitFor(() => expect(searches(t).length).toBeGreaterThan(asked), { timeout: 4000 });
     await waitFor(() => expect(said().textContent).not.toBe(first));
+  });
+
+  it("stands over a phone's bar while words are typed, and where it was once that folds", async () => {
+    const size = { width: 600, height: 872 };
+    const barTop = 703;
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(() => size.width);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(() => size.height);
+    const rect = Element.prototype.getBoundingClientRect;
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: Element,
+    ) {
+      if (this.matches(".journey-map")) return new DOMRect(0, 28, size.width, size.height);
+      if (this.matches(".journey-search")) return new DOMRect(10, 28 + barTop, 580, 159);
+      return rect.call(this);
+    });
+    const at = () => {
+      const { top, height } = (stone() as HTMLElement).style;
+      return { top: Number.parseFloat(top), height: Number.parseFloat(height) };
+    };
+    rig();
+    await opened();
+    await ask();
+    const typing = at();
+    // Its face, which is all of it that is read, ends over the bar and its veil.
+    expect(typing.top + typing.height * 0.87).toBeCloseTo(barTop - 32);
+    expect(typing.height).toBe(455);
+    fireEvent.keyDown(bar(), { key: "ArrowDown" });
+    await waitFor(() => expect(search()).toHaveAttribute("data-state", "answer"));
+    expect(at()).toEqual({ top: 359, height: 455 });
+    // A wide map's bar is over its head: nothing gives way to it.
+    cleanup();
+    size.width = 900;
+    rig();
+    await opened();
+    await ask();
+    const wide = at();
+    fireEvent.keyDown(bar(), { key: "ArrowDown" });
+    await waitFor(() => expect(search()).toHaveAttribute("data-state", "answer"));
+    expect(at()).toEqual(wide);
+  });
+
+  it("says aloud once that the index is built, and once that it was", async () => {
+    let done = false;
+    const heard: string[] = [];
+    rig({
+      search: "building",
+      answer: (operation, input) => {
+        if (!done || operation !== "graph.search") return undefined;
+        return searchNodes(input as GraphSearchInput);
+      },
+    });
+    await opened();
+    await ask();
+    const found = within(stone() as HTMLElement);
+    const regions = () => found.getAllByRole("status").map((one) => one.textContent);
+    const listen = new MutationObserver(() => {
+      const now = regions().filter((said) => said !== "");
+      if (now.join() !== heard[heard.length - 1]) heard.push(now.join());
+    });
+    listen.observe(stone() as HTMLElement, { subtree: true, childList: true, characterData: true });
+    const progress = () => found.queryByText(/^Reading the files: /);
+    await waitFor(() => expect(regions().join()).toMatch(/still reading the files/));
+    // The line itself counts on, and is no live region.
+    expect(progress()).not.toHaveAttribute("role");
+    expect(progress()?.closest("[aria-live], [role='status'], [role='alert']")).toBeNull();
+    const first = progress()?.textContent;
+    await waitFor(() => expect(progress()?.textContent).not.toBe(first), { timeout: 4000 });
+    done = true;
+    await waitFor(() => expect(progress()).toBeNull(), { timeout: 4000 });
+    await waitFor(() => expect(regions().join()).toMatch(/All files are read/));
+    listen.disconnect();
+    expect(heard).toEqual([
+      "keeper is still reading the files. Results grow as it goes.",
+      "All files are read.",
+    ]);
+  });
+
+  it("says the drives of a result once and last, whatever its place says already", async () => {
+    rig({
+      answer: (operation, input) => {
+        if (operation !== "graph.search") return undefined;
+        const output = searchNodes(input as GraphSearchInput);
+        for (const { placed, file } of output.hits) {
+          // At the top of their drive: the place of both is the drive itself.
+          if (placed?.node.id === "f-search-costs") placed.path = placed.path.slice(0, 1);
+          if (file?.entry === "e-marina-contract") file.folder = "";
+        }
+        return output;
+      },
+    });
+    await opened();
+    await answered("session");
+    // Several drives' folders of one name are one result, at the top of them all.
+    const sessions = within(results()).getByRole("link", { name: "Session records" });
+    expect(sessions).toHaveAccessibleDescription(/tgdrive, and in neuradrive$/);
+    expect(sessions).not.toHaveAccessibleDescription(/tgdrive.*tgdrive/);
+    await answered();
+    await waitFor(() => row("f-search-costs"));
+    expect(row("f-search-costs")).toHaveAccessibleDescription(/Matched by .*\. ?tgdrive$/);
+    expect(row(`file ${driveKey(NEURA)} e-marina-contract`)).toHaveAccessibleDescription(
+      /Matched by .*\. ?neuradrive — not on the map$/,
+    );
   });
 
   it("says when this device has no meaning model, unless words are what was asked", async () => {
@@ -1671,7 +1774,7 @@ describe("Cypher in the same bar", () => {
     );
     fireEvent.change(bar(), { target: { value: "with love" } });
     const query = await editor();
-    expect(said(query)).toBe("with love");
+    expect(said(query)).toBe("WITH love");
     expect(query).toHaveFocus();
     expect(screen.getByRole("tab", { name: "Cypher" })).toHaveAttribute("aria-selected", "true");
     fireEvent.click(screen.getByRole("button", { name: "Search for these words instead" }));
@@ -1781,18 +1884,15 @@ describe("Cypher in the same bar", () => {
     expect(document.activeElement).toBe(stoneButton(river() as string));
   });
 
-  it("lists an answer of nodes alone, folds the bar and focuses it", async () => {
+  it("lists an answer of one column of nodes, folds the bar and focuses it", async () => {
     const t = rig({
       answer: (operation, input) => {
         if (operation !== "graph.cypher") return undefined;
         const { target } = input as Cypher;
         return target.domain === TG.domain
           ? answer(TG.domain, {
-              columns: ["file", "folder"],
-              rows: [
-                [node("Harbor review"), node("Session records")],
-                [node("Dawn survey"), node("Session records")],
-              ],
+              columns: ["file"],
+              rows: [[node("Harbor review")], [node("Dawn survey")]],
             })
           : answer(target.domain, {});
       },
@@ -1801,26 +1901,28 @@ describe("Cypher in the same bar", () => {
     fireEvent.click(bar());
     fireEvent.click(screen.getByRole("tab", { name: "Cypher" }));
     const query = await editor();
-    write(query, "MATCH (file)<--(folder)\nRETURN file, folder");
+    write(query, "MATCH (file)<--(folder)\nRETURN DISTINCT file");
     expect(queries(t)).toHaveLength(0);
     run(query);
     await waitFor(() => expect(stone()).not.toBeNull());
     expect(queries(t).map((one) => one.target.domain)).toEqual(RIVER_DRIVES.map((d) => d.domain));
+    // The bar folds once the stone stands.
+    await waitFor(() => expect(row("f-harbor-review")).toHaveFocus());
     expect(search()).toHaveAttribute("data-state", "answer");
-    expect(row("f-harbor-review")).toHaveFocus();
     const found = within(stone() as HTMLElement);
     expect(found.getByText("Answer")).toBeInTheDocument();
     expect(found.getByText("2 rows")).toBeInTheDocument();
     expect(found.getByRole("heading", { name: "MATCH (file)<--(folder)" })).toBeInTheDocument();
-    expect(rows()).toHaveLength(3);
+    expect(rows()).toHaveLength(2);
     expect(found.queryByRole("table")).toBeNull();
+    expect(found.queryByRole("button", { name: "Copy" })).toBeNull();
     expect(found.queryByRole("combobox")).toBeNull();
     // The pill holds the query, and gives it back when it is pressed.
     fireEvent.click(screen.getByRole("button", { name: /^Change the query: MATCH/ }));
-    expect(said(await editor())).toBe("MATCH (file)<--(folder)\nRETURN file, folder");
+    expect(said(await editor())).toBe("MATCH (file)<--(folder)\nRETURN DISTINCT file");
   });
 
-  it("stands any other answer as a plain table, drive by drive", async () => {
+  it("stands any other answer as a table, drive by drive", async () => {
     rig({
       answer: (operation, input) => {
         if (operation !== "graph.cypher") return undefined;
@@ -1840,19 +1942,29 @@ describe("Cypher in the same bar", () => {
     expect(said(query)).toMatch(/^MATCH \(folder:Collection\)/);
     expect(query).toHaveFocus();
     run(query);
-    await waitFor(() => expect(screen.getAllByRole("table")).toHaveLength(2));
+    const table = await screen.findByRole("table");
     const found = within(stone() as HTMLElement);
     expect(
       found.getByRole("heading", { name: "Folders holding the most files" }),
     ).toBeInTheDocument();
-    expect(found.getByRole("table", { name: /tgdrive/ })).toHaveTextContent("In tgdrive41");
-    expect(found.getAllByRole("columnheader").map((one) => one.textContent)).toEqual([
-      "name",
-      "files",
-      "name",
-      "files",
+    // One table, so the drives' columns are in line; a drive that found nothing has no heading.
+    expect(within(table).getAllByRole("columnheader")).toHaveLength(2);
+    expect(
+      within(table)
+        .getAllByRole("row")
+        .map((one) => one.textContent),
+    ).toEqual([
+      "namefiles",
+      "tg tgdrive1 row",
+      "In tgdrive41",
+      "ne neuradrive1 row",
+      "In neuradrive41",
     ]);
-    expect(found.getByText("The first 200 rows. Add LIMIT or narrow it.")).toBeInTheDocument();
+    expect(
+      found.getByText("The first row of tgdrive. Add LIMIT or narrow it."),
+    ).toBeInTheDocument();
+    // Nothing in it can be gone to: the table has the cursor, to be scrolled.
+    expect(found.getByRole("region", { name: "Rows" })).toHaveFocus();
   });
 
   it("keeps a mistake in the panel, and one drive's unknown name is none", async () => {
@@ -1864,7 +1976,7 @@ describe("Cypher in the same bar", () => {
         if (!unknown.includes(domain)) return answer(domain, {});
         return answer(domain, {
           problem: {
-            message: "There is no kind “Folders”.",
+            message: "No kind is called `Folders` here; did you mean `Folder`?",
             start: 9,
             end: 16,
             unfinished: false,
@@ -1879,7 +1991,9 @@ describe("Cypher in the same bar", () => {
     const query = await editor();
     write(query, "MATCH (n:Folders) RETURN n");
     run(query);
-    expect(await screen.findByRole("alert")).toHaveTextContent("There is no kind “Folders”.");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "No kind is called Folders here; did you mean Folder?",
+    );
     expect(stone()).toBeNull();
     expect(search()).toHaveAttribute("data-state", "open");
     expect(query).toHaveFocus();
@@ -1928,7 +2042,7 @@ describe("a query's answer, as it is", () => {
           revision: "0",
           columns: (rows[0] ?? []).map((_, at) => `c${at}`),
           rows,
-          truncated,
+          truncated: truncated && rows.length === limit,
           elapsed_ms: 1,
           problem: null,
         } satisfies GraphCypherOutput;
@@ -1947,16 +2061,17 @@ describe("a query's answer, as it is", () => {
   it("counts its rows in the head and its nodes in the list, and goes back up to the pill", async () => {
     rigOf(
       inTg(() => [
-        [nodeCell("Harbor review"), nodeCell("Session records")],
-        [nodeCell("Winter costs"), nodeCell("Boat")],
-        [nodeCell("Winter costs"), cell({})],
+        [nodeCell("Harbor review")],
+        [nodeCell("Winter costs")],
+        [cell({})],
+        [nodeCell("Winter costs")],
       ]),
     );
     await opened();
     await ran();
-    expect(within(stone() as HTMLElement).getByText("3 rows")).toBeInTheDocument();
-    expect(rows()).toHaveLength(4);
-    expect(rows()[3]).toHaveAttribute("aria-setsize", "4");
+    expect(within(stone() as HTMLElement).getByText("4 rows")).toBeInTheDocument();
+    expect(rows()).toHaveLength(2);
+    expect(rows()[1]).toHaveAttribute("aria-setsize", "2");
     fireEvent.keyDown(document.activeElement as Element, { key: "ArrowUp" });
     expect(screen.getByRole("button", { name: /^Change the query/ })).toHaveFocus();
   });
@@ -1988,13 +2103,16 @@ describe("a query's answer, as it is", () => {
       if (domain === HOME_DOMAIN.domain) return [];
       if (domain === NEURA.domain) return [[nodeOf(NEURA, "Standup")]];
       // What is under the folder comes after the rows that are asked of a whole drive.
-      const others = Array.from({ length: 300 }, () => [nodeCell("Winter costs")]);
-      return [...others, [nodeCell("Harbor review")]].slice(0, limit);
+      const costs = nodeCell("Winter costs");
+      const others = (length: number) => Array.from({ length }, () => [costs]);
+      return [...others(300), [nodeCell("Harbor review")], ...others(900)].slice(0, limit);
     }, true);
     await opened({ ...TG, node: RIVER_IDS.sessions });
     await ran();
     expect(
-      within(stone() as HTMLElement).getByText("The first 200 rows. Add LIMIT or narrow it."),
+      within(stone() as HTMLElement).getByText(
+        "The first 200 rows of tgdrive. Add LIMIT or narrow it.",
+      ),
     ).toBeInTheDocument();
     expect(document.querySelector('[data-row="f-harbor-review"]')).toBeNull();
     // The stone it came from is one folder of two drives.
@@ -2044,6 +2162,8 @@ describe("a query's answer, as it is", () => {
     await waitFor(() => expect(stone()).not.toBeNull());
     await waitFor(() => expect(rows()).toHaveLength(2));
     expect(screen.queryByRole("button", { name: "Only under Gone" })).toBeNull();
+    const said = "The folder “Gone” is gone, so everywhere was searched instead.";
+    expect(within(stone() as HTMLElement).getByText(said)).toBeInTheDocument();
   });
 
   it("keeps the cursor in a query that was changed while it ran", async () => {
@@ -2509,6 +2629,13 @@ describe("what others call (JS/AD-7)", () => {
     await waitFor(() => expect(hook.result.current.question.under).toBeNull());
     expect(searches(transport).every((one) => one.collection === undefined)).toBe(true);
     expect(new Set(searches(transport).map((one) => one.target.domain)).size).toBe(3);
+    // The answer keeps the folder's name, until something else is asked.
+    const { answer } = hook.result.current;
+    expect(answer?.question.under).toBeNull();
+    expect(answer?.gone).toEqual({ id: "n-gone", title: "Gone" });
+    act(() => hook.result.current.ask({ ...NO_QUESTION, text: "berth" }));
+    await waitFor(() => expect(hook.result.current.answer?.question.text).toBe("berth"));
+    expect(hook.result.current.answer?.gone).toBeNull();
   });
 
   it("asks everywhere when that collection goes while keeper runs, and only then", async () => {
@@ -2550,7 +2677,7 @@ describe("what others call (JS/AD-7)", () => {
     act(() => hook.result.current.change({ text: "MATCH (a) RETURN a" }));
     act(() => hook.result.current.setHow("best"));
     act(() => hook.result.current.change({ text: "with love" }));
-    expect(hook.result.current.question).toMatchObject({ how: "cypher", text: "with love" });
+    expect(hook.result.current.question).toMatchObject({ how: "cypher", text: "WITH love" });
     act(() => hook.result.current.asWords());
     expect(hook.result.current.question).toMatchObject({ how: "best", text: "with love" });
     act(() => hook.result.current.change({ text: "with love, again" }));

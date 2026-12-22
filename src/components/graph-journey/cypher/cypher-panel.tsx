@@ -5,11 +5,12 @@
  * the query — its blanks, its sentence, the builder's choices — it reads from that text.
  *
  * The bar lays it out: the first part, the field with the sentence under it, stands over the bar's
- * tabs and the rest under them, and the bar draws its own magnifier and × over the field's corners.
- * So the panel's root may have no box of its own (`display: contents`), and nothing here needs one.
+ * tabs and the rest under them (`below`), and the bar draws its own magnifier and × over the field's
+ * corners. So the panel's root may have no box of its own (`display: contents`), and nothing here
+ * needs one.
  */
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { flushSync } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { logFailure } from "@/lib/failure";
 import { usePlatformStore } from "@/lib/stores/platform";
 import { NO_TEXT_SUBSTITUTION } from "@/lib/text-entry";
@@ -29,6 +30,7 @@ import {
   templateInWords,
   writeTemplate,
 } from "./templates";
+import { Told } from "./told";
 import { useCheck } from "./use-check";
 import { writeName } from "./write-name";
 import "./cypher.css";
@@ -36,7 +38,7 @@ import "./cypher.css";
 const LABEL = "Cypher query";
 
 export default function CypherPanel(props: CypherPanelProps) {
-  const { query, onChange, onRun, running, problem, vocabulary, titles, onLeave } = props;
+  const { query, onChange, onRun, running, problem, vocabulary, titles, onLeave, below } = props;
   const line = useId();
   const host = useRef<HTMLDivElement>(null);
   const plain = useRef<HTMLTextAreaElement>(null);
@@ -71,11 +73,15 @@ export default function CypherPanel(props: CypherPanelProps) {
     query.slice(cursor, checked.start).trim() === "";
   const wrong = problem ?? (checked === null || checked.unfinished || inside ? null : checked);
 
+  /** The person's own query, which neither a question nor the builder wrote, is written over. */
+  const over = useRef(false);
   /** Text the panel writes for the person: into the editor as theirs, or into the plain field. */
   const write = (text: string) => {
+    over.current = read === null && sentence === null;
     if (editor.current !== null) editor.current.set(text, true);
     // At once, for what follows puts the cursor in it.
-    else if (text !== query) flushSync(() => onChange(text));
+    else if (text !== query) flushSync(() => onChange(text, over.current));
+    over.current = false;
   };
 
   /** Edits the person asked for by a press, and the cursor in what they wrote. */
@@ -105,7 +111,7 @@ export default function CypherPanel(props: CypherPanelProps) {
   const run = () => {
     // As the field has it: the last letter may not have come back from the bar yet.
     let text = editor.current?.text() ?? query;
-    if (running || text.trim() === "") return;
+    if (text.trim() === "" || text.trim() === running) return;
     let asked = findTemplate(text, vocabulary);
     if (asked?.blanks.some(({ filled }) => !filled)) {
       fill(text);
@@ -146,7 +152,7 @@ export default function CypherPanel(props: CypherPanelProps) {
         describedBy: line,
         onChange: (text) => {
           told.current.push(text);
-          latest.current.onChange(text);
+          latest.current.onChange(text, over.current);
         },
         onCursor: (at) => setCursor(at),
         onRun: () => latest.current.run(),
@@ -236,6 +242,7 @@ export default function CypherPanel(props: CypherPanelProps) {
     put([{ from, to, insert }], from + insert.length);
   };
 
+  const busy = running !== null && running === query.trim();
   const at =
     cursor === null ? -1 : blanks.findIndex(({ from, to }) => from <= cursor && cursor <= to);
   const hint = (): string => {
@@ -259,6 +266,43 @@ export default function CypherPanel(props: CypherPanelProps) {
     if (checked?.unfinished) return "Not finished yet";
     return at >= 0 ? "Enter runs it." : "";
   };
+
+  const help = (
+    <div className="cypher-help">
+      {vocabulary === null || vocabulary.kinds.length === 0 ? (
+        <p className="cypher-reading">
+          {vocabulary === null
+            ? "Reading the names in your drives…"
+            : "These drives have no names to offer. You can still write a query."}
+        </p>
+      ) : (
+        <>
+          <Builder
+            query={query}
+            sentence={sentence}
+            fromTemplate={read !== null}
+            vocabulary={vocabulary}
+            floats={floats}
+            titles={named}
+            onQuery={write}
+            onRun={run}
+          />
+          <div className="cypher-cols">
+            <Questions templates={templates} onPick={pick} />
+            <DriveNames
+              vocabulary={vocabulary}
+              onPick={(named) => {
+                const at = editor.current?.cursor() ?? plain.current?.selectionEnd ?? query.length;
+                const { edits, from, to } = writeName(query, at, named, vocabulary);
+                put(edits, from, to);
+                if (named.is === "property") editor.current?.complete();
+              }}
+            />
+          </div>
+        </>
+      )}
+    </div>
+  );
 
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: the keys of everything in it
@@ -305,18 +349,25 @@ export default function CypherPanel(props: CypherPanelProps) {
           <button
             type="button"
             className="cypher-run"
-            aria-disabled={running || query.trim() === ""}
+            aria-disabled={busy || query.trim() === ""}
             aria-keyshortcuts={linux ? "Control+Enter" : "Meta+Enter"}
             onClick={run}
           >
-            {running ? "Running…" : "Run"}
+            {busy ? "Running…" : "Run"}
             <kbd aria-hidden>{chord}</kbd>
           </button>
         </div>
         <div id={line} className="cypher-line" role={problem ? "alert" : "status"}>
           {wrong ? (
             <>
-              <span className="cypher-problem">{wrong.message}</span>
+              <span className="cypher-problem">
+                <Told text={wrong.message} />
+              </span>
+              {wrong.narrowed && (
+                <button type="button" className="cypher-correct" onClick={props.onEverywhere}>
+                  Search everywhere
+                </button>
+              )}
               {wrong.replacement != null && (
                 <button type="button" className="cypher-correct" onClick={correct}>
                   Use {wrong.replacement}
@@ -328,41 +379,7 @@ export default function CypherPanel(props: CypherPanelProps) {
           )}
         </div>
       </div>
-      <div className="cypher-help">
-        {vocabulary === null || vocabulary.kinds.length === 0 ? (
-          <p className="cypher-reading">
-            {vocabulary === null
-              ? "Reading the names in your drives…"
-              : "These drives have no names to offer. You can still write a query."}
-          </p>
-        ) : (
-          <>
-            <Builder
-              query={query}
-              sentence={sentence}
-              fromTemplate={read !== null}
-              vocabulary={vocabulary}
-              floats={floats}
-              titles={named}
-              onQuery={write}
-              onRun={run}
-            />
-            <div className="cypher-cols">
-              <Questions templates={templates} onPick={pick} />
-              <DriveNames
-                vocabulary={vocabulary}
-                onPick={(named) => {
-                  const at =
-                    editor.current?.cursor() ?? plain.current?.selectionEnd ?? query.length;
-                  const { edits, from, to } = writeName(query, at, named, vocabulary);
-                  put(edits, from, to);
-                  if (named.is === "property") editor.current?.complete();
-                }}
-              />
-            </div>
-          </>
-        )}
-      </div>
+      {below === undefined ? help : below && createPortal(help, below)}
       <div ref={setFloats} className="cypher-floats" />
     </div>
   );

@@ -3,6 +3,8 @@
 //! some ten milliseconds; an approximate index would save little and could
 //! miss.
 
+use crate::meaning::Meaning;
+
 /// The vectors of one block. A block is taken whole, so growing never
 /// copies what is held nor reserves twice as much.
 const BLOCK: usize = 1024;
@@ -20,7 +22,7 @@ pub fn quantised(vector: &[f32]) -> Option<Vec<i8>> {
     })
 }
 
-fn length(vector: &[i8]) -> f32 {
+pub fn length(vector: &[i8]) -> f32 {
     let squares: i64 = vector.iter().map(|v| i64::from(*v) * i64::from(*v)).sum();
     (squares as f32).sqrt()
 }
@@ -28,33 +30,41 @@ fn length(vector: &[i8]) -> f32 {
 /// Vectors of one width, each under the number of what it stands for.
 pub struct Vectors {
     width: usize,
+    /// How they are read.
+    pub meaning: Meaning,
     blocks: Vec<Vec<i8>>,
     ids: Vec<i64>,
     lengths: Vec<f32>,
 }
 
 impl Vectors {
-    pub fn new(width: usize) -> Self {
+    pub fn new(width: usize, meaning: Meaning) -> Self {
         Self {
             width,
+            meaning,
             blocks: Vec::new(),
             ids: Vec::new(),
             lengths: Vec::new(),
         }
     }
 
+    /// `vector`, when it can be compared with the others.
+    fn of_ours<'a>(&self, vector: &'a [i8]) -> Option<&'a [i8]> {
+        Some(vector).filter(|v| v.len() == self.width && length(v) > 0.0)
+    }
+
     /// Adds `vector` under `id`; one of another width or with no direction
     /// is left out.
     pub fn add(&mut self, id: i64, vector: &[i8]) {
-        let length = length(vector);
-        if vector.len() != self.width || length == 0.0 {
+        let Some(vector) = self.of_ours(vector).and_then(|v| self.meaning.passage(v)) else {
             return;
-        }
+        };
+        let length = length(&vector);
         if self.ids.len() == self.blocks.len() * BLOCK {
             self.blocks.push(Vec::with_capacity(BLOCK * self.width));
         }
         if let Some(block) = self.blocks.last_mut() {
-            block.extend_from_slice(vector);
+            block.extend_from_slice(&vector);
             self.ids.push(id);
             self.lengths.push(length);
         }
@@ -94,10 +104,11 @@ impl Vectors {
 
     /// Calls `each` with the cosine of `question` and every vector.
     pub fn compare(&self, question: &[i8], mut each: impl FnMut(i64, f32)) {
-        let asked = length(question);
-        if question.len() != self.width || asked == 0.0 {
+        let question = self.of_ours(question);
+        let Some(question) = question.and_then(|v| self.meaning.question(v)) else {
             return;
-        }
+        };
+        let asked = length(&question);
         // Widened once: the compiler then multiplies eight at a time.
         let question: Vec<i16> = question.iter().map(|v| i16::from(*v)).collect();
         let vectors = self.blocks.iter().flat_map(|b| b.chunks_exact(self.width));
@@ -146,7 +157,7 @@ mod tests {
         let dot: f32 = a.iter().zip(&b).map(|(a, b)| a * b).sum();
         let length = |v: &[f32]| v.iter().map(|v| v * v).sum::<f32>().sqrt();
         let exact = dot / (length(&a) * length(&b));
-        let mut vectors = Vectors::new(384);
+        let mut vectors = Vectors::new(384, Meaning::of("plain"));
         vectors.add(1, &quantised(&b).expect("a direction"));
         vectors.add(2, &quantised(&a).expect("a direction"));
         let found = found(&vectors, &a);
@@ -156,7 +167,7 @@ mod tests {
 
     #[test]
     fn what_is_dropped_is_gone_and_the_rest_keep_their_vectors() {
-        let mut vectors = Vectors::new(2);
+        let mut vectors = Vectors::new(2, Meaning::of("plain"));
         let one = |i: i64| {
             let angle = i as f32 * 0.000_5;
             [angle.cos(), angle.sin()]
@@ -183,7 +194,7 @@ mod tests {
         assert_eq!(quantised(&[0.0, 0.0]), None);
         assert_eq!(quantised(&[f32::NAN, 1.0]), None);
         assert_eq!(quantised(&[]), None);
-        let mut vectors = Vectors::new(2);
+        let mut vectors = Vectors::new(2, Meaning::of("plain"));
         vectors.add(1, &[0, 0]);
         vectors.add(1, &[1, 1, 1]);
         assert_eq!(vectors.len(), 0);

@@ -2,10 +2,19 @@
  * The stone that rises to answer (epic-journey-search, E05-REQ-16; EXPERIENCE.md › The search
  * stone): the river's large stone with a lantern on it instead of the flag, in the current stone's
  * place. It lists what was found, each with what matched and why (E05-REQ-06); a query's columns
- * stand on it as a table. What a drive supplies is React text (INV-12).
+ * stand on it as a table, which is loaded for them (`answer-table.tsx`). What a drive supplies is
+ * React text (INV-12).
  */
-import { ChevronDown, File as FileIcon, Info, X } from "lucide-react";
-import { type KeyboardEvent, type MouseEvent, useId } from "react";
+import { ArrowUpRight, ChevronDown, File as FileIcon, Info, X } from "lucide-react";
+import {
+  type ComponentType,
+  lazy,
+  type MouseEvent,
+  Suspense,
+  useEffect,
+  useId,
+  useState,
+} from "react";
 import type {
   DomainVm,
   GraphRiverNodeVm,
@@ -13,18 +22,20 @@ import type {
   GraphSearchPartVm,
 } from "@/lib/core/gen/operations";
 import { cn } from "@/lib/utils";
-import { type CypherPart, driveKey, type SearchHit } from "./atlas";
-import { DriveMark, NodeDrives } from "./drive-marks";
+import type { AnswerCopyProps, AnswerTools } from "./answer-table";
+import { type CypherApart, domainOf, type SearchHit } from "./atlas";
+import type { RiverMenuEntry } from "./context-menu";
+import { DriveMark, NodeDrives, useNodeDrives } from "./drive-marks";
 import { Chip } from "./finder";
 import type { Rect } from "./layout";
-import { awaited, namedFilters, nothingFound, whereFound } from "./search-bar";
+import { awaited, namedFilters, nothingFound, quoted, whereFound } from "./search-bar";
 import type { SearchQuestion } from "./search-question";
 import { Lantern } from "./stone";
 import { Boulder, FaceList, FaceRow, fileType } from "./stone-face";
 import {
-  CYPHER_ROWS,
-  CYPHER_ROWS_UNDER,
+  type AnswerCut,
   everywhere,
+  loadAnswerTable,
   narrowedBy,
   type SearchAnswer,
   type SearchOrder,
@@ -95,6 +106,9 @@ const ORDERS: { id: SearchOrder; label: string }[] = [
 
 const PAGER = { next: "Next results", first: "Back to the first result" };
 
+/** The menu that copies a table. */
+const COPY_MENU = "Copy the answer";
+
 const idOf = (hit: SearchHit) => hit.id;
 export const hitTitle = (hit: SearchHit) => hit.title.map((part) => part.text).join("");
 
@@ -136,6 +150,16 @@ export function hitPlace(hit: SearchHit): string {
   return below.length === 0 ? hit.drive.domain : below.join(" › ");
 }
 
+/**
+ * The drives of `domains` a hit is in, for whoever does not see their marks; nothing of the one that
+ * {@link hitPlace} has said already, where that is all there is to say of the place.
+ */
+function hitDrives(hit: SearchHit, domains: readonly string[]): string | null {
+  const said = hit.file !== null ? hit.file.folder === "" : (hit.placed?.path.length ?? 0) < 2;
+  const rest = [...new Set(domains)].filter((domain) => !said || domain !== hit.drive.domain);
+  return rest.length === 0 ? null : `, ${said ? "and " : ""}in ${rest.join(" and ")}`;
+}
+
 export interface SearchStoneProps {
   answer: SearchAnswer;
   /** Something newer is asked and has not answered. */
@@ -165,6 +189,9 @@ export interface SearchStoneProps {
   onRevealed(): void;
   /** Ask the same with other filters, or another way. */
   onAsk(question: SearchQuestion): void;
+  /** Open a menu under a button of the stone's own, or close it again; and which one is open. */
+  onButtonMenu(button: HTMLButtonElement, label: string, entries: RiverMenuEntry[]): void;
+  menuOpen: string | null;
 }
 
 export function SearchStone(props: SearchStoneProps) {
@@ -193,6 +220,7 @@ export function SearchStone(props: SearchStoneProps) {
         aria-labelledby={heading}
         aria-busy={waiting}
         data-search-answer=""
+        data-titled={!cypher ? undefined : question.sentence === null ? "code" : "sentence"}
         tabIndex={-1}
       >
         <div className="journey-face-summary">
@@ -225,6 +253,15 @@ export function SearchStone(props: SearchStoneProps) {
                 </select>
               </label>
             )}
+            {answer.table !== null && answer.count > 0 && (
+              <Suspense>
+                <AnswerCopy
+                  parts={answer.table}
+                  open={props.menuOpen === COPY_MENU}
+                  onMenu={(button, entries) => props.onButtonMenu(button, COPY_MENU, entries)}
+                />
+              </Suspense>
+            )}
           </div>
           <h3 id={heading} className="journey-found-title" title={answerTitle(answer)}>
             {answerTitle(answer)}
@@ -247,6 +284,7 @@ export function SearchStone(props: SearchStoneProps) {
           )}
         </div>
         <Notes answer={answer} order={props.order} onRetry={props.onRetry} />
+        <Reading words={answer.index?.words ?? null} />
         {none && (
           <div className="journey-face-empty">
             {!answer.nowhere && <p>{nothingFound(answer)}</p>}
@@ -273,9 +311,24 @@ export function SearchStone(props: SearchStoneProps) {
           </div>
         )}
         {answer.table !== null && answer.count > 0 && (
-          <Table parts={answer.table} several={several} label={answerTitle(answer)} />
+          <Suspense fallback={<div className="journey-answer-coming" />}>
+            <AnswerTable
+              // Another question starts at its top; the same one read again stays where it is.
+              key={JSON.stringify(question)}
+              parts={answer.table}
+              tools={TOOLS}
+              picked={selected}
+              canOpen={props.canOpen}
+              onPick={props.onPick}
+              onOpen={props.onOpen}
+              onMenu={props.onMenu}
+              onLeaveTop={props.onLeaveTop}
+              reveal={props.reveal}
+              onRevealed={props.onRevealed}
+            />
+          </Suspense>
         )}
-        {answer.hits.length > 0 && (
+        {answer.table === null && answer.hits.length > 0 && (
           <FaceList
             // Another question starts at its top; the same one read again stays where it is.
             key={JSON.stringify([question, props.order])}
@@ -317,6 +370,32 @@ export function SearchStone(props: SearchStoneProps) {
 
 const NOTHING = () => {};
 
+/** Where a table would stand, had its part of keeper come. */
+function NoTable() {
+  return (
+    <p className="journey-face-empty" role="alert">
+      keeper could not draw this answer here.
+    </p>
+  );
+}
+/** What a table draws its things with, as the list here does. */
+const TOOLS: AnswerTools = {
+  of: SEARCH_STONE,
+  fileType,
+  DriveMark,
+  Arrow: ArrowUpRight,
+  placeOf: hitPlace,
+};
+const NoCopy = (_: AnswerCopyProps) => null;
+const AnswerTable = lazy(() => loadAnswerTable().catch(() => ({ default: NoTable })));
+const AnswerCopy = lazy<ComponentType<AnswerCopyProps>>(async () => {
+  try {
+    return { default: (await loadAnswerTable()).AnswerCopy };
+  } catch {
+    return { default: NoCopy };
+  }
+});
+
 function foundLabel({ question, index }: SearchAnswer): string {
   if (question.how === "cypher") return "Answer";
   return index?.words === "building" ? "Found so far" : "Found";
@@ -329,6 +408,47 @@ function foundTotal({ question, index, count: total, drives, nowhere }: SearchAn
   return total === 0 ? "nothing" : `${count(total)} ${whereFound(drives)}`;
 }
 
+const both = (all: readonly string[]) => all.join(" and ");
+
+/** Which rows these are, of an answer with more. */
+function cutShort({ rows, all }: AnswerCut, narrowed: boolean): string {
+  const many = (n: number) => (n === 1 ? "row" : `${count(n)} rows`);
+  const most = rows.reduce((most, one) => Math.max(most, one.rows), 0);
+  if (narrowed) return `Among the first ${many(most)}.`;
+  const of = both(rows.map(({ domain }) => domain));
+  const which = !rows.every((one) => one.rows === most)
+    ? both(rows.map((one) => `${many(one.rows)} of ${one.domain}`))
+    : !all
+      ? `${many(most)} of ${of}`
+      : rows.length > 1
+        ? `${many(most)} of each drive`
+        : many(most);
+  return `The first ${which}. Add LIMIT or narrow it.`;
+}
+
+/** The drives that did not answer a query others did: those that lack a name in one line, any other each with why. */
+function toldApart(apart: readonly CypherApart[]): string[] {
+  const names = new Map<string, string[]>();
+  for (const { domain, lacks } of apart) {
+    if (lacks !== null) names.set(lacks, [...(names.get(lacks) ?? []), domain]);
+  }
+  const lacking = [...names].map(
+    ([name, drives]) => `${both(drives)} ${drives.length === 1 ? "has" : "have"} no “${name}”`,
+  );
+  return [
+    ...(lacking.length === 0 ? [] : [`${lacking.join(", ")}.`]),
+    ...apart.flatMap((one) => (one.lacks !== null || one.again ? [] : saidBy(one))),
+  ];
+}
+
+/** What a drive says of itself, with its name. */
+const saidBy = ({ domain, why }: CypherApart): string =>
+  quoted(why.includes(domain) ? why : `${domain}: ${why}`);
+
+/** Where a question goes that is under no folder. */
+const wholeOf = ({ drives }: SearchQuestion): string =>
+  drives === null ? "everywhere" : `all of ${both(drives.map(domainOf))}`;
+
 /** What the person should know of an answer, each in one sentence. */
 function Notes({
   answer,
@@ -339,39 +459,44 @@ function Notes({
   order: SearchOrder;
   onRetry(): void;
 }) {
-  const { question, index, problem, partial, error, truncated, away } = answer;
+  const { question, index, problem, partial, error, cut, apart, away, gone } = answer;
   const said = [
-    ...(problem === null ? [] : [problem.message]),
+    ...(gone === null
+      ? []
+      : [`The folder “${gone.title}” is gone, so ${wholeOf(question)} was searched instead.`]),
+    ...(problem === null ? [] : [quoted(problem.message)]),
     ...(away.length === 0 ? [] : [awaited(away)]),
-    ...(index?.words === "building"
-      ? [
-          `Reading the files: ${count(index.indexed)} of ${count(index.total)}. Results grow as it goes.`,
-        ]
-      : []),
     ...(index?.meaning === "absent" && question.how !== "words"
       ? ["Searching by words only: this device has no meaning model."]
       : []),
-    ...(!truncated
-      ? []
-      : question.under === null
-        ? [`The first ${CYPHER_ROWS} rows. Add LIMIT or narrow it.`]
-        : [`Among the first ${count(CYPHER_ROWS_UNDER)} rows.`]),
+    ...(cut === null ? [] : [cutShort(cut, question.under !== null)]),
+    ...toldApart(apart),
     ...(order !== "best" && answer.rest && !answer.more
       ? [
           `The ${count(SORTED_MOST)} best matches, ${order === "newest" ? "the newest first" : "by name"}.`,
         ]
       : []),
   ];
-  const failure = error ?? partial;
+  // What may be answered when it is asked again.
+  const failures = [error ?? partial, ...apart.filter(({ again }) => again).map(saidBy)].filter(
+    (one) => one !== null,
+  );
   return (
     <>
-      {failure !== null && (
+      {failures.length > 0 && (
         <div className="journey-face-notice" role="alert">
-          <span>{failure}</span>
+          <span>{failures.join(" ")}</span>
           <button type="button" className="journey-face-clear" onClick={onRetry}>
             Retry
           </button>
         </div>
+      )}
+      {/* It counts on every few seconds: for the eye alone, `Reading` says it once. */}
+      {index?.words === "building" && (
+        <p className="journey-found-note">
+          Reading the files: {count(index.indexed)} of {count(index.total)}. Results grow as it
+          goes.
+        </p>
       )}
       {said.map((sentence) => (
         <p key={sentence} className="journey-found-note" role="status">
@@ -379,6 +504,29 @@ function Notes({
         </p>
       ))}
     </>
+  );
+}
+
+const STILL_READING = "keeper is still reading the files. Results grow as it goes.";
+
+/**
+ * Says aloud that the files are still being read, once, and once that they all were. What a reading
+ * that failed knows of it is nothing: it stays as it was.
+ */
+function Reading({ words }: { words: string | null }) {
+  const [said, setSaid] = useState("");
+  useEffect(() => {
+    if (words === null) return;
+    // Said after it is drawn: what a live region holds as it comes is not heard everywhere.
+    setSaid((held) => {
+      if (words === "building") return STILL_READING;
+      return held !== "" && words === "ready" ? "All files are read." : "";
+    });
+  }, [words]);
+  return (
+    <p className="sr-only" role="status">
+      {said}
+    </p>
   );
 }
 
@@ -406,6 +554,8 @@ function Found({
   const title = hitTitle(hit);
   const collection = placed?.node.kind === "Collection";
   const { Icon, tone } = fileType({ title, collection, extension: placed?.fileExtension });
+  const held = useNodeDrives(placed?.node.id ?? null);
+  const drives = placed === null ? [hit.drive] : held;
   return (
     <FaceRow
       id={hit.id}
@@ -460,64 +610,19 @@ function Found({
             <Marked parts={hit.passage} />
           </span>
         )}
+        {reasons.length > 0 && <span className="sr-only">Matched by {reasons.join(", ")}.</span>}
         <span className="journey-found-path">{hitPlace(hit)}</span>
-        {reasons.length > 0 && <span className="sr-only">, matched by {reasons.join(", ")}</span>}
-        {several && placed === null && <span className="sr-only">, in {hit.drive.domain}</span>}
+        {several && (
+          <span className="sr-only">
+            {hitDrives(
+              hit,
+              drives.map(({ domain }) => domain),
+            )}
+          </span>
+        )}
       </span>
     </FaceRow>
   );
-}
-
-/** A query's columns, plain: its nodes act and it is copied in the epic's story 8. */
-function Table({
-  parts,
-  several,
-  label,
-}: {
-  parts: readonly CypherPart[];
-  several: boolean;
-  label: string;
-}) {
-  return (
-    // biome-ignore lint/a11y/noNoninteractiveTabindex: what scrolls is reached by keyboard.
-    <section className="journey-found-table" aria-label={label} tabIndex={0} onKeyDown={scrollKeys}>
-      {parts.map(({ drive, columns, rows }) => (
-        <table key={driveKey(drive)}>
-          {several && (
-            <caption>
-              <DriveMark drive={drive} /> {drive.domain}
-            </caption>
-          )}
-          <thead>
-            <tr>
-              {columns.map((column) => (
-                <th key={column} scope="col">
-                  {column}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((row, at) => (
-              // biome-ignore lint/suspicious/noArrayIndexKey: a query's rows have no id and never move.
-              <tr key={at}>
-                {row.map((cell, column) => (
-                  <td key={columns[column]} data-kind={cell.kind}>
-                    {cell.text}
-                  </td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      ))}
-    </section>
-  );
-}
-
-/** The arrows scroll the table here, and never walk the map. */
-function scrollKeys(event: KeyboardEvent<HTMLElement>) {
-  if (event.key.startsWith("Arrow") || event.key.startsWith("Page")) event.stopPropagation();
 }
 
 /**

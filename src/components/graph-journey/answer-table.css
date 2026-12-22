@@ -1,0 +1,464 @@
+/*
+ * A query's answer on the search stone (EXPERIENCE.md › A table; mockups/table.webp): column names in
+ * the mono face, a hairline between rows, numbers in line at the right. Few rows share the stone's
+ * height; many are closer together. One row is a sheet, and its path goes down the stone. The tones
+ * of what a thing is are the list's (river.css). Nothing here moves.
+ */
+
+.journey-answer {
+  position: relative;
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0 var(--face-side) 10px;
+  pointer-events: auto;
+  scroll-padding: 34px var(--face-side) 12px;
+  scrollbar-color: color-mix(in srgb, var(--face-mist) 60%, transparent) transparent;
+  scrollbar-width: thin;
+  /* The rock's own dark, laid over itself until nothing shows through. */
+  --pill: linear-gradient(color-mix(in srgb, var(--river-pill) 93%, var(--river-jade-deep)) 0 0);
+  --ground: var(--pill), var(--pill), var(--pill), var(--pill);
+  mask-image:
+    linear-gradient(180deg, #000 calc(100% - var(--fade-below, 0px)), transparent),
+    linear-gradient(90deg, #000 calc(100% - var(--fade-right, 0px)), transparent);
+  mask-composite: intersect;
+  -webkit-mask-composite: source-in;
+}
+
+/* What goes on past an edge fades into it. */
+.journey-answer[data-more~="below"] {
+  --fade-below: 22px;
+}
+
+.journey-answer[data-more~="right"] {
+  --fade-right: 30px;
+}
+
+/* A row gone to stands under the names of the columns, and under its drive's. */
+.journey-answer:has(.journey-answer-drive) {
+  scroll-padding-top: 70px;
+}
+
+.journey-map .journey-answer:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--river-lantern) 70%, transparent);
+  outline-offset: -2px;
+  border-radius: 8px;
+}
+
+.journey-answer table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  text-align: left;
+}
+
+/* ── Rows ────────────────────────────────────────────────────────────────────────────────── */
+
+.journey-answer-table {
+  font-size: clamp(12.5px, 2.35cqw, 14.5px);
+  /* A column of words has its share of the stone, and no less than a name takes; one of lists or
+     paths has two. */
+  --share: calc((72cqw - 5em) / var(--wide));
+  --cell: max(9.5em, var(--share));
+}
+
+.journey-answer-table [data-several] {
+  --cell: max(9.5em, 2 * var(--share));
+}
+
+.journey-answer-drive > th {
+  position: sticky;
+  z-index: 1;
+  top: 33px;
+  padding: 16px 0 6px;
+  color: var(--journey-ink);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+}
+
+.journey-answer-table > thead th {
+  position: sticky;
+  z-index: 2;
+  top: 0;
+  max-width: var(--cell);
+  overflow: hidden;
+  padding: 9px 16px 6px 0;
+  color: var(--face-mist);
+  font: 500 clamp(10.5px, 1.95cqw, 12px) / 18px var(--font-mono);
+  letter-spacing: 0.06em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.journey-answer-table > thead + tbody > .journey-answer-drive > th {
+  padding-top: 6px;
+}
+
+.journey-answer[data-down] .journey-answer-drive > th {
+  background: var(--ground);
+}
+
+/* The rows go under the names of the columns once they scroll. */
+.journey-answer[data-down] > .journey-answer-table > thead th {
+  background: var(--ground);
+}
+
+.journey-answer-table :is(th, td)[data-numbers] {
+  text-align: right;
+}
+
+.journey-answer-table :is(th, td):last-child {
+  padding-right: 6px;
+}
+
+.journey-answer-table td {
+  max-width: var(--cell);
+  padding: var(--air) 16px var(--air) 0;
+  border-top: 1px solid var(--found-line);
+  line-height: 22px;
+  vertical-align: middle;
+}
+
+.journey-answer-table td[data-numbers] {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* The row under the hand, as on the list. */
+.journey-answer-table > tbody > tr[data-index]:hover > td {
+  background: color-mix(in srgb, var(--river-edge-contains) 3.92%, transparent);
+}
+
+.journey-answer-drive > th > span {
+  position: sticky;
+  left: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.journey-answer-drive small {
+  color: var(--face-mist);
+  font-size: 12px;
+  font-weight: 450;
+}
+
+/* ── What a cell holds ───────────────────────────────────────────────────────────────────── */
+
+.journey-answer-one {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.journey-answer-thing,
+.journey-answer-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  /* As wide as its place, and its ground a little wider on both sides. */
+  max-width: calc(100% + 10px);
+  margin: -2px -5px;
+  padding: 2px 5px;
+  border-radius: 6px;
+  color: inherit;
+  font-weight: 600;
+  line-height: 22px;
+  text-align: left;
+}
+
+.journey-answer-tag {
+  font-weight: 500;
+}
+
+.journey-answer .journey-face-row-icon {
+  width: 17px;
+  height: 17px;
+}
+
+.journey-answer-tag .journey-face-row-icon {
+  width: 14px;
+  height: 14px;
+  margin-right: -4px;
+}
+
+.journey-answer-name,
+.journey-answer-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.journey-answer-text {
+  display: block;
+}
+
+/* One line is one: a path's places to break count only where there are more. */
+.journey-answer-table:not(.journey-answer-roomy) wbr {
+  display: none;
+}
+
+/* Few rows have the room for what a longer text says. */
+.journey-answer-roomy .journey-answer-text {
+  display: -webkit-box;
+  overflow-wrap: break-word;
+  white-space: normal;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+/* New since it was last looked at: a small light beside the name. */
+.journey-answer-new {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-left: 1px;
+  background: var(--river-lantern);
+  rotate: 45deg;
+}
+
+.journey-answer-thing:hover {
+  background: color-mix(in srgb, var(--river-edge-contains) 9%, transparent);
+}
+
+.journey-answer-thing[aria-current="true"] {
+  background: var(--river-row-selected);
+}
+
+.journey-map .journey-answer :is(.journey-answer-thing, .journey-answer-rest):focus-visible {
+  outline: none;
+  background: color-mix(in srgb, var(--river-lantern) 24%, transparent);
+  box-shadow: inset 0 0 0 1.5px var(--river-lantern);
+}
+
+.journey-answer-open {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin: -1px 0 -1px 8px;
+  border-radius: 6px;
+  color: var(--river-lantern);
+}
+
+.journey-answer-open:hover {
+  background: color-mix(in srgb, var(--river-pill) 80%, transparent);
+}
+
+.journey-answer-things,
+.journey-answer-path {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 13px;
+}
+
+.journey-answer-path {
+  column-gap: 7px;
+}
+
+.journey-answer-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.journey-answer-way {
+  flex: none;
+  color: var(--face-mist);
+}
+
+.journey-answer-rest {
+  flex: none;
+  padding: 0 8px;
+  border-radius: 999px;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--river-edge-contains) 28%, transparent);
+  color: var(--face-mist);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 19px;
+}
+
+.journey-answer-rest:hover {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--river-edge-contains) 60%, transparent);
+  color: var(--journey-ink);
+}
+
+.journey-answer-quiet {
+  color: var(--face-mist);
+  font-weight: 400;
+}
+
+.journey-answer-where {
+  overflow: hidden;
+  color: var(--face-mist);
+  font: 500 clamp(10.5px, 1.95cqw, 11.5px) / 18px var(--font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── One row: a sheet ────────────────────────────────────────────────────────────────────── */
+
+.journey-answer-sheet {
+  font-size: clamp(14px, 2.75cqw, 17px);
+}
+
+.journey-answer-sheet tr {
+  display: block;
+  padding: 13px 0 14px;
+}
+
+.journey-answer-sheet tr + tr {
+  border-top: 1px solid var(--found-line);
+}
+
+.journey-answer-sheet :is(th, td) {
+  display: block;
+}
+
+.journey-answer-sheet th {
+  padding-bottom: 6px;
+  color: var(--face-mist);
+  font: 500 clamp(10.5px, 1.95cqw, 12px) / 18px var(--font-mono);
+  letter-spacing: 0.06em;
+  overflow-wrap: anywhere;
+}
+
+.journey-answer-sheet td[data-kind="number"] {
+  font-size: clamp(30px, 7.4cqw, 50px);
+  font-variant-numeric: tabular-nums;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  line-height: 1.12;
+}
+
+.journey-answer-sheet .journey-answer-text {
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+.journey-answer-sheet .journey-face-row-icon {
+  width: 20px;
+  height: 20px;
+}
+
+.journey-answer-sheet .journey-answer-one,
+.journey-answer-stop {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.journey-answer-sheet .journey-answer-thing {
+  max-width: calc(100% - 28px);
+}
+
+.journey-answer-sheet .journey-answer-where {
+  flex: 0 0 100%;
+  padding-left: 27px;
+}
+
+/* A path, down the stone: each step, and between two of them the relation that joins them. */
+.journey-answer-trail {
+  display: flex;
+  flex-direction: column;
+}
+
+/* A tag's name is in line with the others'. */
+.journey-answer-trail .journey-answer-tag .journey-face-row-icon {
+  width: 20px;
+  height: 20px;
+  margin-right: 0;
+  padding: 2px;
+}
+
+.journey-answer-trail .journey-answer-way {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-height: 40px;
+  padding-left: 27px;
+  font-size: 13px;
+  --way: color-mix(in srgb, var(--journey-ink) 62%, transparent);
+}
+
+.journey-answer-line {
+  position: absolute;
+  inset: 4px auto 6px 9px;
+  width: 1.5px;
+  border-radius: 2px;
+  background: var(--way);
+}
+
+/* The head of the arrow is where the relation goes to: down the path, or back up it. */
+.journey-answer-line::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  width: 7px;
+  height: 7px;
+  margin-left: -4.5px;
+  border: solid var(--way);
+  border-width: 1.5px 0 0 1.5px;
+  top: 0;
+  rotate: 45deg;
+}
+
+.journey-answer-way[data-forward] > .journey-answer-line::after {
+  top: auto;
+  bottom: 0;
+  rotate: 225deg;
+}
+
+/* The stone is a container of its own: on a small one a path's steps are nearer to each other. */
+@container (max-width: 480px) {
+  .journey-answer-sheet tr {
+    padding: 9px 0 10px;
+  }
+
+  .journey-answer-trail .journey-answer-way {
+    min-height: 28px;
+  }
+}
+
+/* ── Under and over the rows ─────────────────────────────────────────────────────────────── */
+
+.journey-answer-foot {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5em;
+  padding-top: 5px;
+  color: var(--face-mist);
+  font-size: clamp(10.5px, 2.1cqw, 12.5px);
+  font-variant-numeric: tabular-nums;
+}
+
+.journey-answer-foot > .journey-face-more {
+  gap: 0.3em;
+  margin: 0;
+  font-size: inherit;
+}
+
+.journey-answer-copy {
+  margin-right: -0.55em;
+}
+
+@media (forced-colors: active) {
+  .journey-answer {
+    mask: none;
+  }
+
+  .journey-answer-thing[aria-current="true"] {
+    outline: 1px solid Highlight;
+  }
+}
