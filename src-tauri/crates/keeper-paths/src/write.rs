@@ -724,8 +724,11 @@ impl<'a> WriteScope<'a> {
     /// that enforces it** (FR-254): the session tree renders a read-only mark
     /// on exactly these paths, and a shell-side "the third segment is
     /// `workspace`" would be a second predicate that gets edited once.
-    /// Nothing outside [`Self::classify`] may act on the answer; elsewhere it
-    /// decides a glyph and a sentence, never a write.
+    /// Nothing outside [`Self::classify`] may write on the answer; elsewhere it
+    /// decides a glyph and a sentence, and — through
+    /// [`Self::session_workspace_lock`] — what drive write-back
+    /// (`keeper-files`) leaves on this machine: never uploaded, never deleted
+    /// or taken out on a remote change.
     pub fn in_session_workspace(&self, subpath: &str) -> bool {
         matches!(self.workspace_position(subpath), WorkspacePosition::Inside)
     }

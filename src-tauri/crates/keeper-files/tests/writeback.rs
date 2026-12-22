@@ -4203,3 +4203,139 @@ fn s1193_n2_a_held_folder_on_a_reused_inode_is_named_until_it_is_sent() {
         problems(&reports, DRIVE)
     );
 }
+
+/// The drive's roles with a sessions folder (E01-REQ-21).
+fn sessions_roles() -> keeper_files_api::roles::DriveRoles {
+    let mut roles = keeper_files_api::roles::DriveRoles::default();
+    roles
+        .set(keeper_files_api::roles::SESSIONS, "60-sessions")
+        .expect("sessions");
+    roles
+}
+
+/// E01-REQ-21: a session's `workspace/` is the machine's scratch
+/// (`docs/sessions.md`): nothing under it goes up, in either lifecycle
+/// layout and at any depth, and the card names nothing there. A file beside
+/// it, a `workspace` folder outside any session and one at the zone's root
+/// go up as before.
+#[test]
+fn workspace_of_a_session_stays_on_this_machine_and_the_rest_goes_up() {
+    let world = World::new();
+    let a = device(&world);
+    a.files.set_roles(DRIVE, &sessions_roles()).expect("roles");
+    let mut wb = wb();
+    let scratch = [
+        "60-sessions/active/s/workspace/a.txt",
+        "60-sessions/active/s/workspace/deep/b.txt",
+        "60-sessions/archive/2026/s/workspace/f.txt",
+    ];
+    let sent = [
+        "60-sessions/active/s/artifacts/c.txt",
+        "other/workspace/d.txt",
+        "60-sessions/workspace/e.txt",
+    ];
+    for rel in scratch.iter().chain(sent.iter()) {
+        let path = a.path(rel);
+        fs::create_dir_all(path.parent().expect("parent")).expect("folders");
+        fs::write(&path, rel.as_bytes()).expect("write");
+    }
+    let reports = settle(&a, &mut wb);
+
+    let mut up = uploaded(&reports, DRIVE);
+    up.sort();
+    let mut want: Vec<String> = sent.iter().map(|rel| (*rel).to_owned()).collect();
+    want.sort();
+    assert_eq!(up, want, "only what is not a session's scratch goes up");
+    for rel in scratch {
+        assert!(
+            world.live_with(&sha(rel.as_bytes())).is_empty(),
+            "{rel} is not in the drive"
+        );
+    }
+    assert!(
+        !world
+            .server
+            .entries()
+            .iter()
+            .any(|e| e.lifecycle == Lifecycle::Live
+                && e.name == "workspace"
+                && world
+                    .server
+                    .entry(&e.parent_id)
+                    .is_some_and(|p| p.name == "s")),
+        "not even the session's workspace folder is made"
+    );
+    let card = reports
+        .iter()
+        .filter_map(|r| r.drive(DRIVE))
+        .flat_map(|d| {
+            d.problems
+                .iter()
+                .map(|p| p.path.clone())
+                .chain(d.settling.iter().cloned())
+        })
+        .filter(|path| path.contains("/s/workspace"))
+        .collect::<Vec<_>>();
+    assert!(card.is_empty(), "nothing named for scratch: {card:?}");
+    assert_eq!(
+        a.files.entry_status(DRIVE, scratch[0], false),
+        keeper_files::readers::EntryStatus::Scratch,
+        "the Files pane does not call scratch waiting"
+    );
+    assert_eq!(
+        a.files
+            .entry_status(DRIVE, "60-sessions/active/s/workspace", true),
+        keeper_files::readers::EntryStatus::Synced,
+        "a folder keeps its mark"
+    );
+}
+
+/// E01-REQ-21: a row the drive already holds under a session's
+/// `workspace/` is left alone: edited or deleted here, no command is sent
+/// that replaces or deletes it.
+#[test]
+fn workspace_rows_already_in_the_drive_are_left_alone() {
+    let world = World::new();
+    let zone = world.server.mkdir("owner", &world.root, "60-sessions");
+    let active = world.server.mkdir("owner", &zone, "active");
+    let session = world.server.mkdir("owner", &active, "s");
+    let workspace = world.server.mkdir("owner", &session, "workspace");
+    let old = world.file(&workspace, "old.txt", b"old v1");
+    let gone = world.file(&workspace, "gone.txt", b"gone v1");
+    let a = device(&world);
+    a.files.set_roles(DRIVE, &sessions_roles()).expect("roles");
+    a.files
+        .pin(&at("60-sessions/active/s/workspace"), &mut |_| {})
+        .expect("pin");
+    let mut wb = wb();
+    let _ = settle(&a, &mut wb);
+    assert!(a.path("60-sessions/active/s/workspace/old.txt").is_file());
+    let commands = world.server.commands();
+
+    fs::write(a.path("60-sessions/active/s/workspace/old.txt"), b"old v2").expect("edit");
+    fs::remove_file(a.path("60-sessions/active/s/workspace/gone.txt")).expect("rm");
+    a.knobs.advance(SETTLE * 2);
+    let _ = settle(&a, &mut wb);
+
+    assert_eq!(world.server.commands(), commands, "no command sent");
+    for (id, bytes) in [(&old, &b"old v1"[..]), (&gone, &b"gone v1"[..])] {
+        let entry = world.server.entry(id).expect("entry");
+        assert_eq!(entry.lifecycle, Lifecycle::Live);
+        assert_eq!(entry.content_id.as_deref(), Some(sha(bytes).as_str()));
+    }
+    assert_eq!(
+        a.files
+            .entry_status(DRIVE, "60-sessions/active/s/workspace/old.txt", false),
+        keeper_files::readers::EntryStatus::Scratch,
+        "an edit there is not waiting either"
+    );
+
+    // Even the whole workspace folder removed here deletes nothing.
+    fs::remove_dir_all(a.path("60-sessions/active/s/workspace")).expect("rm workspace");
+    let _ = settle(&a, &mut wb);
+    assert_eq!(world.server.commands(), commands, "still nothing sent");
+    assert_eq!(
+        world.server.entry(&workspace).expect("workspace").lifecycle,
+        Lifecycle::Live
+    );
+}
