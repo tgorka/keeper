@@ -42,9 +42,8 @@ pub(crate) fn recording_place(
     session_id: &str,
 ) -> Option<RecordingPlace> {
     let data_dir = platform.data_dir().ok()?;
-    let destination_root = crate::ipc::effective_destination_dir(&data_dir, platform);
-    let targets =
-        crate::ipc::recording_note_targets_in(&data_dir, &destination_root, session_id).ok()??;
+    let roots = crate::ipc::followed_recordings_roots(&data_dir, platform);
+    let targets = crate::ipc::recording_note_targets_in(&data_dir, &roots, session_id).ok()??;
     let folder = targets
         .into_iter()
         .find(|target| target.kind == RecordingNoteTargetKind::Folder)?;
@@ -322,9 +321,9 @@ pub async fn media_block_for_embed(
                 .filter(|file| media_block::is_playable(file))
                 .collect();
             if let Ok(data_dir) = platform.data_dir() {
-                let root = crate::ipc::effective_destination_dir(&data_dir, &platform);
+                let roots = crate::ipc::followed_recordings_roots(&data_dir, &platform);
                 if let Ok(Some(targets)) =
-                    crate::ipc::recording_note_targets_in(&data_dir, &root, &session_id)
+                    crate::ipc::recording_note_targets_in(&data_dir, &roots, &session_id)
                 {
                     media.extend(
                         targets

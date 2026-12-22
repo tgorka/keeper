@@ -24,6 +24,7 @@ import type { CorrectionResultVm } from "./gen/CorrectionResultVm";
 import type { DaemonServiceVm } from "./gen/DaemonServiceVm";
 import type { DefaultAgentVm } from "./gen/DefaultAgentVm";
 import type { DeletePlanVm } from "./gen/DeletePlanVm";
+import type { DeviceFactsVm } from "./gen/DeviceFactsVm";
 import type { DictionaryTermVm } from "./gen/DictionaryTermVm";
 import type { DockBadgeMode } from "./gen/DockBadgeMode";
 import type { DocumentVm } from "./gen/DocumentVm";
@@ -46,6 +47,9 @@ import type { GraphSuggestionsVm } from "./gen/GraphSuggestionsVm";
 import type { GraphSyncLineVm } from "./gen/GraphSyncLineVm";
 import type { IpcError } from "./gen/IpcError";
 import type { JobsVm } from "./gen/JobsVm";
+import type { JourneyPlacesChangeVm } from "./gen/JourneyPlacesChangeVm";
+import type { JourneyPlacesVm } from "./gen/JourneyPlacesVm";
+import type { KeeperWindowVm } from "./gen/KeeperWindowVm";
 import type { LifecyclePhase } from "./gen/LifecyclePhase";
 import type { LineEditVm } from "./gen/LineEditVm";
 import type { LinkTargetVm } from "./gen/LinkTargetVm";
@@ -72,6 +76,8 @@ import type { ReadOnlyGetVm } from "./gen/ReadOnlyGetVm";
 import type { ReadOnlyListingVm } from "./gen/ReadOnlyListingVm";
 import type { ReadOnlyRootVm } from "./gen/ReadOnlyRootVm";
 import type { ReadOnlyTextVm } from "./gen/ReadOnlyTextVm";
+import type { RecordingAudioSetupVm } from "./gen/RecordingAudioSetupVm";
+import type { RecordingAudioStartVm } from "./gen/RecordingAudioStartVm";
 import type { ReleaseCheckVm } from "./gen/ReleaseCheckVm";
 import type { ReleaseMode } from "./gen/ReleaseMode";
 import type { SignInLinkVm } from "./gen/SignInLinkVm";
@@ -8091,6 +8097,73 @@ export async function agentsDefaultSet(agent: string | null): Promise<DefaultAge
  */
 export async function agentsDefaultChooserDismiss(): Promise<void> {
   await invoke<null>("agents_default_chooser_dismiss");
+}
+
+/** Said by Rust when what the river map keeps changed in any window. Payload-free: read it again. */
+export const JOURNEY_PLACES_CHANGED_EVENT = "keeper://journey-places-changed";
+
+/** Subscribe to {@link JOURNEY_PLACES_CHANGED_EVENT}; resolves with an unlisten function. */
+export async function listenJourneyPlacesChanged(onChanged: () => void): Promise<() => void> {
+  return await listen(JOURNEY_PLACES_CHANGED_EVENT, () => {
+    onChanged();
+  });
+}
+
+/** The river map's flags, saved searches and seen notices on this device (epic-journey-places). */
+export async function journeyPlacesGet(): Promise<JourneyPlacesVm> {
+  return await invoke<JourneyPlacesVm>("journey_places_get");
+}
+
+/** Apply one change to them and answer what is kept now. Rejects when keeper refuses it. */
+export async function journeyPlacesChange(change: JourneyPlacesChangeVm): Promise<JourneyPlacesVm> {
+  return await invoke<JourneyPlacesVm>("journey_places_change", { change });
+}
+
+/** What this device and keeper's own processes use now. keeper's app window only. */
+export async function deviceFacts(): Promise<DeviceFactsVm> {
+  return await invoke<DeviceFactsVm>("device_facts");
+}
+
+/** Said by Rust when a keeper window opened, closed, or took another title. Payload-free. */
+export const KEEPER_WINDOWS_CHANGED_EVENT = "keeper://windows-changed";
+
+/** Subscribe to {@link KEEPER_WINDOWS_CHANGED_EVENT}; resolves with an unlisten function. */
+export async function listenKeeperWindowsChanged(onChanged: () => void): Promise<() => void> {
+  return await listen(KEEPER_WINDOWS_CHANGED_EVENT, () => {
+    onChanged();
+  });
+}
+
+/** keeper's open windows, the app window first. keeper's app window only. */
+export async function keeperWindows(): Promise<KeeperWindowVm[]> {
+  return await invoke<KeeperWindowVm[]>("keeper_windows");
+}
+
+/** Bring one of {@link keeperWindows} to the front; `false` when it is gone. */
+export async function keeperWindowShow(label: string): Promise<boolean> {
+  return await invoke<boolean>("keeper_window_show", { label });
+}
+
+/** Whether this device can record audio, from what, and into which drives. */
+export async function recordingAudioSetup(): Promise<RecordingAudioSetupVm> {
+  return await invoke<RecordingAudioSetupVm>("recording_audio_setup");
+}
+
+/** Start an audio recording into one drive; {@link recordingStatus} and `recordingStop` go on. */
+export async function recordingAudioStart(
+  start: RecordingAudioStartVm,
+): Promise<RecordingStatusVm> {
+  return await invoke<RecordingStatusVm>("recording_audio_start", { start });
+}
+
+/** Pause the live recording: what was recorded is on disk before this answers. */
+export async function recordingPause(): Promise<RecordingStatusVm> {
+  return await invoke<RecordingStatusVm>("recording_pause");
+}
+
+/** Go on with a paused recording, in the same session. */
+export async function recordingResume(): Promise<RecordingStatusVm> {
+  return await invoke<RecordingStatusVm>("recording_resume");
 }
 
 /**

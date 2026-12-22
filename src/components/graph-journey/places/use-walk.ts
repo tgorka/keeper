@@ -1,0 +1,384 @@
+/**
+ * Walking the map (epic-journey-places, JP/AD-5): what stands in the river beside the map's own
+ * collection, and Back and Forward over whole visits. The view says how things are and how to put
+ * them back; this hook decides when a going is a visit and how a step lands.
+ *
+ * - The view calls {@link Walk.leave} as the person goes somewhere new, before anything moves.
+ * - A step first asks for the map that was under the visit, and puts the rest back (the filter, the
+ *   lists' offsets, the row, the place or the answer) once that frame is on screen.
+ * - A place's stone stays until the map it is left for has come, so nothing flashes between.
+ */
+import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { AtlasFrame } from "../atlas";
+import type { KeptTops } from "../river-stone-face";
+import type { SearchQuestion } from "../search-question";
+import type { Finder } from "../use-finder";
+import type { River } from "../use-river";
+import type { KeptPlace } from "./place-stone";
+import { type UseVisits, useVisits } from "./use-visits";
+import { type KeptRow, leave as leaveFrom, type Stand, type Visit, type Visits } from "./visits";
+
+export interface WalkView {
+  frame: AtlasFrame | null;
+  river: River;
+  finder: Finder;
+  filterOpen: boolean;
+  setFilterOpen(open: boolean): void;
+  tops: RefObject<KeptTops>;
+  /**
+   * How the person has the feature's stone, its row and its scroll: said by the stone as it changes,
+   * and read by it as it comes to stand, after a step back as after an answer that stood over it.
+   */
+  placeKept: RefObject<KeptPlace | null>;
+  row: KeptRow | null;
+  setRow(row: KeptRow | null): void;
+  /** The answer that stands on the search stone, and the result picked on it. */
+  answer: {
+    question: SearchQuestion;
+    title: string;
+    saved: string | null;
+    picked: string | null;
+  } | null;
+  /** The answer the map asked for that has not come: where the person is on their way to. */
+  asking(): WalkView["answer"];
+  /** Something is asked and has not answered, or stands. */
+  searching: boolean;
+  ask(question: SearchQuestion): void;
+  endSearch(): void;
+  /** Bring a row of what stands into view and focus it; what stands takes focus when it is gone. */
+  reveal(at: Stand["at"], id: string): void;
+  /** Scroll the current stone's lists back to where `tops` says. */
+  scroll(): void;
+  /** Focus what stands in the river. */
+  focusRiver(at: Stand["at"]): void;
+  /** Say one sentence to the person. */
+  say(sentence: string): void;
+  placeTitle(id: string): string;
+  /** Whether the feature can be stood on here. */
+  placeIsHere(id: string): boolean;
+  /** The drives the map is of, so what was visited over others is not offered. */
+  drives: string;
+}
+
+/** One stone, though a drive may have come to it or gone from it since. */
+const sameFocus = (a: string | null, b: string | null): boolean =>
+  a === b || (a !== null && b !== null && a.split("+").some((id) => b.split("+").includes(id)));
+
+export interface Standing {
+  id: string;
+  onlyFresh: boolean;
+}
+
+export interface Walk {
+  /** The feature whose own stone stands in the river, unless an answer does. */
+  standing: Standing | null;
+  back: string | null;
+  forward: string | null;
+  /** What Back leads to: a stone of the map, a feature or an answer. */
+  backTo: Stand["at"] | null;
+  /** The row or the stone the person came back to, until they choose something else. */
+  returnedTo: string | null;
+  /** The person goes on from here, through a row or a stone when they left by one. */
+  leave(through?: string | null): void;
+  /**
+   * An answer came to stand where they were, asked in the bar: what stood under it is what Back
+   * returns to.
+   */
+  leaveUnder(): void;
+  /** Off a place's stone, to the map it stands over: a step back when they came from there. */
+  toUnder(): void;
+  /** They went to the map: a place's stone goes when the map has come, or now when it is there. */
+  toMap(focus: string | null): void;
+  /** Stand on a feature's own stone. */
+  standAt(id: string, onlyFresh?: boolean, through?: string | null): void;
+  setOnlyFresh(only: boolean): void;
+  goBack(): void;
+  goForward(): void;
+  /** Something was deleted: no step leads there any more. */
+  forget(gone: (visit: Visit) => boolean): void;
+  /** They chose something else: nothing is marked as come back to. */
+  settle(): void;
+  capture(through?: string | null): Visit | null;
+  /** Moves on whenever the person does: an answer that comes under an old one is not acted on. */
+  ticket(): number;
+  /** A ticket of its own for a going that must be looked up first: the last one pressed is gone. */
+  press(): number;
+  /** An answer went: a step that would lead to where they stand is none. */
+  settleUnder(): void;
+  /** The feature an answer stands over, if one does. */
+  under: Standing | null;
+}
+
+/** What the app window's map was when the person left it for another view of keeper. */
+export interface KeptWalk {
+  visits: Visits;
+  here: Visit;
+  /** The client it was read through, and the drives it was of. */
+  client: unknown;
+  drives: string;
+}
+
+export interface KeepWalk {
+  /** Longer than the map is mounted. */
+  at: { current: KeptWalk | null };
+  client: unknown;
+  /** Go on from there; `false` when the map was opened at something: then that is one step behind. */
+  resume: boolean;
+}
+
+export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
+  const [before] = useState(() => {
+    const kept = keep?.at.current ?? null;
+    return kept !== null && kept.client === keep?.client ? kept : null;
+  });
+  const [resume] = useState(keep?.resume ?? false);
+  const visits: UseVisits = useVisits(
+    before === null ? undefined : resume ? before.visits : leaveFrom(before.visits, before.here),
+  );
+  const [standing, setStanding] = useState<Standing | null>(null);
+  const [returnedTo, setReturnedTo] = useState<string | null>(null);
+  const now = useRef({ view, standing, visits });
+  now.current = { view, standing, visits };
+  /** The visit a step is on its way to: put back once its map is on screen. */
+  const landing = useRef<Visit | null>(null);
+  /** The place's stone goes with the next frame. */
+  const leavingPlace = useRef(false);
+  const turn = useRef(0);
+
+  const capture = useCallback((through: string | null = null, under = false): Visit | null => {
+    const { view, standing } = now.current;
+    const { frame, river, finder } = view;
+    const answer = under ? null : (view.answer ?? view.asking());
+    if (frame === null) return null;
+    const stand: Stand =
+      answer !== null
+        ? { at: "answer", question: answer.question, saved: answer.saved }
+        : standing !== null
+          ? { at: "place", ...standing, kept: view.placeKept.current }
+          : { at: "map" };
+    const current = frame.path[frame.path.length - 1];
+    return {
+      stand,
+      request: { ...river.shown, focus: frame.focus, selected: null },
+      title:
+        answer !== null
+          ? answer.title
+          : standing !== null
+            ? view.placeTitle(standing.id)
+            : (current?.title ?? "the map"),
+      filter:
+        view.filterOpen || finder.searching
+          ? {
+              open: view.filterOpen,
+              text: finder.text,
+              scope: finder.scope,
+              filters: finder.filters,
+            }
+          : null,
+      row:
+        answer !== null
+          ? answer.picked === null
+            ? null
+            : { id: answer.picked, holder: null }
+          : view.row,
+      through,
+      tops: view.tops.current,
+      bankOffset: river.bankOffset,
+    };
+  }, []);
+
+  const putBack = useCallback((visit: Visit) => {
+    const { view } = now.current;
+    const { finder } = view;
+    view.tops.current = visit.tops;
+    view.scroll();
+    if (visit.filter === null) finder.clearSearch();
+    else {
+      finder.setText(visit.filter.text);
+      finder.setScope(visit.filter.scope);
+      finder.setFilters(visit.filter.filters);
+    }
+    view.setFilterOpen(visit.filter?.open ?? false);
+    leavingPlace.current = false;
+    const { stand } = visit;
+    if (stand.at === "place") {
+      const { id, onlyFresh, kept = null } = stand;
+      view.placeKept.current = kept;
+      setStanding({ id, onlyFresh });
+    } else setStanding(null);
+    if (stand.at === "answer") view.ask(stand.question);
+    else if (view.searching) view.endSearch();
+    view.setRow(stand.at === "map" ? visit.row : null);
+    const back = visit.through ?? visit.row?.id ?? null;
+    setReturnedTo(back);
+    if (back === null) view.focusRiver(stand.at);
+    else view.reveal(stand.at, back);
+  }, []);
+
+  const go = useCallback(
+    async (visit: Visit, resumed = false) => {
+      turn.current += 1;
+      const mine = turn.current;
+      const { view } = now.current;
+      const { shown } = view.river;
+      const { request, stand } = visit;
+      const passOver = (sentence: string) => {
+        landing.current = null;
+        now.current.view.say(sentence);
+        const next = now.current.visits.passOver(visit);
+        if (next !== null) void go(next);
+      };
+      // One just mounted has not heard its features yet: they are waited for on their stone.
+      if (stand.at === "place" && !resumed && !view.placeIsHere(stand.id)) {
+        passOver(`${visit.title} is not here now.`);
+        return;
+      }
+      const there =
+        view.river.settled() &&
+        sameFocus(view.frame?.focus ?? null, request.focus) &&
+        shown.minPriority === request.minPriority &&
+        JSON.stringify(shown.hidden) === JSON.stringify(request.hidden);
+      if (there) {
+        landing.current = null;
+        view.river.setBankOffset(visit.bankOffset);
+        putBack(visit);
+        return;
+      }
+      landing.current = visit;
+      const became = await view.river.revisit(request, visit.bankOffset);
+      if (mine !== turn.current || became !== "gone") return;
+      passOver(`${visit.title} is gone.`);
+    },
+    [putBack],
+  );
+
+  // A step's map is on screen, or the map a place was left for: after everything else this frame
+  // moved (a travel ends a search), so what is put back stays.
+  const { frame } = view;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each frame that lands.
+  useEffect(() => {
+    const visit = landing.current;
+    if (visit !== null && frame !== null && sameFocus(frame.focus, visit.request.focus)) {
+      landing.current = null;
+      putBack(visit);
+      return;
+    }
+    if (leavingPlace.current) {
+      leavingPlace.current = false;
+      setStanding(null);
+    }
+  }, [frame]);
+
+  // The app window's map is taken off the screen by another view of keeper: when it comes back, it is
+  // where the person left it, with what was behind and ahead.
+  const resumed = useRef(false);
+  useEffect(() => {
+    if (resumed.current || frame === null) return;
+    resumed.current = true;
+    if (before === null) return;
+    // Another person's drives, or fewer: their titles are not offered here.
+    if (before.drives !== now.current.view.drives) now.current.visits.clear();
+    else if (resume) void go(before.here, true);
+  }, [before, resume, frame, go]);
+  const at = keep?.at;
+  const client = keep?.client;
+  useEffect(() => {
+    if (at === undefined) return;
+    return () => {
+      const here = capture();
+      const { visits, view } = now.current;
+      if (here !== null) at.current = { visits: visits.all(), here, client, drives: view.drives };
+    };
+  }, [at, client, capture]);
+
+  const actions = useMemo(() => {
+    const leave = (through: string | null = null) => {
+      const from = capture(through);
+      landing.current = null;
+      turn.current += 1;
+      setReturnedTo(null);
+      if (from !== null) now.current.visits.leave(from);
+    };
+    const step = (way: "goBack" | "goForward") => () => {
+      const from = capture();
+      if (from === null) return;
+      turn.current += 1;
+      const to = now.current.visits[way](from);
+      if (to !== null) void go(to);
+    };
+    const back = step("goBack");
+    return {
+      leave,
+      leaveUnder: () => {
+        const from = capture(null, true);
+        turn.current += 1;
+        setReturnedTo(null);
+        if (from !== null) now.current.visits.leave(from);
+      },
+      toUnder: () => {
+        const { view, standing, visits } = now.current;
+        if (standing === null) return;
+        const { back: last } = visits;
+        if (last?.stand.at === "map" && sameFocus(last.request.focus, view.frame?.focus ?? null)) {
+          back();
+          return;
+        }
+        // Reached from another feature: the way they came stays behind them, and this is no visit.
+        turn.current += 1;
+        setStanding(null);
+        view.focusRiver("map");
+      },
+      toMap: (focus: string | null) => {
+        if (now.current.standing === null) return;
+        if (sameFocus(focus, now.current.view.frame?.focus ?? null)) setStanding(null);
+        else leavingPlace.current = true;
+      },
+      standAt: (id: string, onlyFresh = false, through: string | null = null) => {
+        const { standing, view } = now.current;
+        if (view.answer === null && standing?.id === id) {
+          setStanding({ id, onlyFresh });
+          view.focusRiver("place");
+          return;
+        }
+        leave(through);
+        leavingPlace.current = false;
+        view.setRow(null);
+        if (view.searching) view.endSearch();
+        view.placeKept.current = null;
+        // A travel still on its way would change the map under the feature, and what is behind it.
+        view.river.stay();
+        setStanding({ id, onlyFresh });
+        view.focusRiver("place");
+      },
+      setOnlyFresh: (onlyFresh: boolean) =>
+        setStanding((held) => (held === null ? held : { ...held, onlyFresh })),
+      goBack: back,
+      goForward: step("goForward"),
+      forget: (gone: (visit: Visit) => boolean) => {
+        const here = capture();
+        if (here !== null) now.current.visits.drop(gone, here);
+      },
+      settle: () => setReturnedTo(null),
+      ticket: () => turn.current,
+      press: () => {
+        turn.current += 1;
+        return turn.current;
+      },
+      settleUnder: () => {
+        const here = capture();
+        if (here !== null) now.current.visits.drop(() => false, here);
+      },
+      capture,
+    };
+  }, [capture, go]);
+
+  return {
+    standing: view.answer === null ? standing : null,
+    under: view.answer === null ? null : standing,
+    back: visits.back?.title ?? null,
+    forward: visits.forward?.title ?? null,
+    backTo: visits.back?.stand.at ?? null,
+    returnedTo,
+    ...actions,
+  };
+}

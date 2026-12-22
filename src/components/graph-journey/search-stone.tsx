@@ -10,9 +10,11 @@ import {
   type ComponentType,
   lazy,
   type MouseEvent,
+  type ReactNode,
   Suspense,
   useEffect,
   useId,
+  useMemo,
   useState,
 } from "react";
 import type {
@@ -189,6 +191,12 @@ export interface SearchStoneProps {
   onRevealed(): void;
   /** Ask the same with other filters, or another way. */
   onAsk(question: SearchQuestion): void;
+  /** What keeps this answer under a name (epic-journey-places). */
+  keep?: ReactNode;
+  /** What shows its new results alone, or all of them. */
+  news?: ReactNode;
+  /** The results that are new in a kept search since it was last looked at, by link. */
+  fresh?: ReadonlySet<string>;
   /** Open a menu under a button of the stone's own, or close it again; and which one is open. */
   onButtonMenu(button: HTMLButtonElement, label: string, entries: RiverMenuEntry[]): void;
   menuOpen: string | null;
@@ -197,6 +205,17 @@ export interface SearchStoneProps {
 export function SearchStone(props: SearchStoneProps) {
   const { answer, waiting, drives, several, bounds, measure, windowsOpen, selected } = props;
   const { question } = answer;
+  const { fresh } = props;
+  // The table marks a thing by its id on the map; what is new is known by its link.
+  const freshIds = useMemo(
+    () =>
+      new Set(
+        answer.table === null || fresh === undefined
+          ? []
+          : answer.hits.flatMap((hit) => (fresh.has(hitLink(hit)) ? [hit.id] : [])),
+      ),
+    [answer, fresh],
+  );
   const heading = useId();
   const cypher = question.how === "cypher";
   const narrowed = narrowedBy(question);
@@ -235,6 +254,29 @@ export function SearchStone(props: SearchStoneProps) {
                 </>
               )}
             </p>
+            {props.keep}
+          </div>
+          <div className="journey-found-head">
+            <h3 id={heading} className="journey-found-title" title={answerTitle(answer)}>
+              {answerTitle(answer)}
+            </h3>
+            {filters.length > 0 && (
+              // biome-ignore lint/a11y/useSemanticElements: a group of filter toggles, not a form's fieldset.
+              <div role="group" aria-label="Narrowed to" className="journey-found-filters">
+                {filters.map(({ key, label, without }) => (
+                  <Chip
+                    key={key}
+                    pressed
+                    title={`Search without “${label}”`}
+                    onClick={() => props.onAsk(without)}
+                  >
+                    {label}
+                    <X className="size-3" aria-hidden />
+                  </Chip>
+                ))}
+              </div>
+            )}
+            {props.news}
             {!cypher && answer.count > 0 && (
               <label className="journey-face-sort">
                 <span className="sr-only">Order</span>
@@ -263,25 +305,6 @@ export function SearchStone(props: SearchStoneProps) {
               </Suspense>
             )}
           </div>
-          <h3 id={heading} className="journey-found-title" title={answerTitle(answer)}>
-            {answerTitle(answer)}
-          </h3>
-          {filters.length > 0 && (
-            // biome-ignore lint/a11y/useSemanticElements: a group of filter toggles, not a form's fieldset.
-            <div role="group" aria-label="Narrowed to" className="journey-found-filters">
-              {filters.map(({ key, label, without }) => (
-                <Chip
-                  key={key}
-                  pressed
-                  title={`Search without “${label}”`}
-                  onClick={() => props.onAsk(without)}
-                >
-                  {label}
-                  <X className="size-3" aria-hidden />
-                </Chip>
-              ))}
-            </div>
-          )}
         </div>
         <Notes answer={answer} order={props.order} onRetry={props.onRetry} />
         <Reading words={answer.index?.words ?? null} />
@@ -325,6 +348,7 @@ export function SearchStone(props: SearchStoneProps) {
               onLeaveTop={props.onLeaveTop}
               reveal={props.reveal}
               onRevealed={props.onRevealed}
+              fresh={freshIds}
             />
           </Suspense>
         )}
@@ -356,6 +380,7 @@ export function SearchStone(props: SearchStoneProps) {
                 selected={hit.id === selected}
                 windowsOpen={windowsOpen}
                 canOpen={props.canOpen(hit)}
+                fresh={fresh?.has(hitLink(hit)) === true}
                 onPick={() => props.onPick(hit)}
                 onOpen={() => props.onOpen(hit)}
                 onMenu={(event) => props.onMenu(event, hit)}
@@ -369,6 +394,9 @@ export function SearchStone(props: SearchStoneProps) {
 }
 
 const NOTHING = () => {};
+
+/** The keeper link of a result, on the map or not. */
+const hitLink = (hit: SearchHit): string => hit.placed?.node.link ?? hit.file?.link ?? "";
 
 /** Where a table would stand, had its part of keeper come. */
 function NoTable() {
@@ -542,6 +570,7 @@ function Found({
   selected,
   windowsOpen,
   canOpen,
+  fresh,
   onPick,
   onOpen,
   onMenu,
@@ -551,6 +580,7 @@ function Found({
   selected: boolean;
   windowsOpen: "desktop" | "mobile" | false;
   canOpen: boolean;
+  fresh: boolean;
   onPick(): void;
   onOpen(): void;
   onMenu(event: MouseEvent<HTMLElement>): void;
@@ -590,6 +620,11 @@ function Found({
       <Icon className="journey-face-row-icon" aria-hidden />
       <span id={name} className="journey-found-name">
         <Marked parts={hit.title} />
+        {fresh && (
+          <span className="place-row-new journey-found-new">
+            <span className="sr-only">, new</span>
+          </span>
+        )}
       </span>
       <span className="journey-found-end">
         {reasons.length > 0 && (

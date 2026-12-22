@@ -501,7 +501,7 @@ describe("the keyboard (E02-REQ-20)", () => {
     // the row selected, the second deselects the row.
     expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
     fireEvent.keyDown(rows[1], { key: "i" });
-    expect(screen.getByRole("complementary", { name: "Inspector" })).toBeInTheDocument();
+    expect(await screen.findByRole("complementary", { name: "Inspector" })).toBeInTheDocument();
     fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
     expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
     expect(rows[1]).toHaveAttribute("aria-current", "true");

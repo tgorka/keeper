@@ -2182,3 +2182,44 @@ async fn a_refused_or_closed_domain_finds_nothing() {
         assert!(index.asked().is_empty());
     }
 }
+
+/// What the river map asks about a relationship whose name is pressed
+/// (`places/relation.tsx`, E06-REQ-32): each answers with nodes alone, named
+/// by the drive's own ids, in the order of their names.
+#[tokio::test(flavor = "current_thread")]
+async fn the_river_asks_about_a_relationship() {
+    let w = World::of(harbour());
+    let listed = "RETURN DISTINCT thing\nORDER BY thing.name";
+    for (matched, expected) in [
+        (
+            format!("(note {{id: '{}'}})-[:links_to]->(thing)", id(TIDES)),
+            vec![PILOT],
+        ),
+        (
+            format!("(thing)-[:links_to]->(note {{id: '{}'}})", id(TIDES)),
+            vec![JETTY, PILOT],
+        ),
+        (
+            format!("(folder {{id: '{}'}})-[:contains*]->(thing)", id(HARBOUR)),
+            vec![ASIDE, JETTY, NOTES, PILOT, TIDES],
+        ),
+        // The item pressed is not beside itself, though both its folders hold it.
+        (
+            format!(
+                "(item {{id: '{}'}})<-[:contains]-(folder)-[:contains]->(thing)",
+                id(JETTY)
+            ),
+            vec![PILOT, TIDES],
+        ),
+    ] {
+        let query = format!("MATCH {matched}\n{listed}");
+        let answer = w.ask(&query).await;
+        assert_eq!(answer.problem, None, "{query}");
+        assert_eq!(answer.columns, ["thing"]);
+        let found: Vec<&str> = (answer.rows.iter())
+            .map(|row| row[0].nodes[0].node.id.as_str())
+            .collect();
+        let expected: Vec<String> = expected.into_iter().map(id).collect();
+        assert_eq!(found, expected, "{query}");
+    }
+}

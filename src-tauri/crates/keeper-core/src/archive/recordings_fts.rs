@@ -49,13 +49,13 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::error::ArchiveError;
-use crate::recording::SessionMetaField;
+use crate::recording::{SessionManifest, SessionMetaField};
 use crate::vm::{
     RecordingFilterVm, RecordingHitVm, RecordingNoteTargetKind, RecordingNoteTargetVm,
     RecordingSearchVm,
 };
 
-use super::recordings::{in_transaction, RecordingRow};
+use super::recordings::{fallback_session_id, in_transaction, KnownRoot, RecordingRow};
 
 /// The default (and maximum) number of hits a single [`search_recordings`]
 /// returns. Bounded for [`super::fts::DEFAULT_LIMIT`]'s reasons and at its
@@ -796,10 +796,12 @@ impl Predicates {
 /// getting one for a `SUM` — so the projection lives here, one layer above
 /// [`search_recordings`], which it does not touch.
 ///
-/// `destination_root` is the EFFECTIVE recordings destination, resolved by the
-/// shell (Story 41.2) and passed in rather than discovered: this crate reads no
-/// registry and knows no platform, and the row's absolute path must be the one
-/// the recorder would write to, composed exactly once (AD-65).
+/// `roots` is every recordings root the archive follows now, the EFFECTIVE
+/// destination's first, resolved by the shell (Story 41.2) and passed in rather
+/// than discovered: this crate reads no registry and knows no platform, and a
+/// row's absolute path is composed exactly once (AD-65), under the root the row
+/// itself names ([`root_of`]) — a session kept in another drive than the present
+/// destination is in that drive.
 ///
 /// Two prepared statements, reused across every hit rather than one aggregate
 /// over the whole table: `recording_segments`' primary key begins with
@@ -814,7 +816,7 @@ impl Predicates {
 pub fn search_recording_vms(
     conn: &Connection,
     filter: &RecordingFilter,
-    destination_root: &Path,
+    roots: &[KnownRoot],
 ) -> Result<RecordingSearchVm, ArchiveError> {
     if !recordings_indexed(conn)? {
         // A pre-42.1 `archive.db` has nothing to count and nothing to list.
@@ -828,8 +830,14 @@ pub fn search_recording_vms(
     }
     let total = count_recordings(conn, filter)?;
     let hits = search_recordings(conn, filter)?;
-    let mut total_bytes_stmt = conn
-        .prepare("SELECT COALESCE(SUM(bytes), 0) FROM recording_segments WHERE session_id = ?1")
+    // The camera runs beside the screen: its bytes count, its minutes do not.
+    let mut totals_stmt = conn
+        .prepare(
+            "SELECT COALESCE(SUM(bytes), 0), \
+             SUM(CASE WHEN track <> 'camera' THEN pts_end - pts_start END), \
+             COALESCE(SUM(track <> 'camera' AND (pts_end IS NULL OR pts_start IS NULL)), 0) \
+             FROM recording_segments WHERE session_id = ?1",
+        )
         .map_err(|e| ArchiveError::Sqlite(format!("could not prepare the segment sum: {e}")))?;
     // Screen first, then the lowest index, then the track name so the answer is
     // total: a session that captured no screen (an audio-only one) still has a
@@ -844,39 +852,93 @@ pub fn search_recording_vms(
         .map_err(|e| ArchiveError::Sqlite(format!("could not prepare the segment lookup: {e}")))?;
     let mut vms = Vec::with_capacity(hits.len());
     for hit in hits {
-        let total_bytes: i64 = total_bytes_stmt
-            .query_row(rusqlite::params![&hit.session_id], |r| r.get(0))
+        let (total_bytes, seconds, unmeasured): (i64, Option<f64>, i64) = totals_stmt
+            .query_row(rusqlite::params![&hit.session_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
             .map_err(|e| {
-                ArchiveError::Sqlite(format!("could not sum a session's segment bytes: {e}"))
+                ArchiveError::Sqlite(format!("could not sum a session's segments: {e}"))
             })?;
+        let recorded_ms = seconds
+            .filter(|seconds| unmeasured == 0 && *seconds >= 0.0)
+            .map(|seconds| (seconds * 1000.0).round() as i64);
         let playable_relative: Option<String> = playable_stmt
             .query_row(rusqlite::params![&hit.session_id], |r| r.get(0))
             .optional()
             .map_err(|e| {
                 ArchiveError::Sqlite(format!("could not read a session's first segment: {e}"))
             })?;
+        let root = root_holding(
+            roots,
+            &hit.root_kind,
+            hit.profile_id.as_deref(),
+            &hit.session_id,
+            &hit.relative_path,
+        );
         let mut vm = recording_hit_vm(
             hit,
-            destination_root,
+            root,
             total_bytes,
+            recorded_ms,
             playable_relative.as_deref(),
         );
         // The folder as it is on this machine now: a manifest read and a
         // head read per audio segment, only for the page being shown.
-        let (transcribable, transcript) =
-            crate::transcription::plan::session_facts(Path::new(&vm.absolute_path));
-        vm.transcribable = transcribable;
-        vm.transcript = transcript.map(|json| path_string(&json));
+        if root.is_some() {
+            let (transcribable, transcript) =
+                crate::transcription::plan::session_facts(Path::new(&vm.absolute_path));
+            vm.transcribable = transcribable;
+            vm.transcript = transcript.map(|json| path_string(&json));
+        }
         vms.push(vm);
     }
     Ok(RecordingSearchVm { rows: vms, total })
+}
+
+/// The root a session is under, of those the archive follows now: the one its row
+/// names, or none. Every root shares one path template, so the same relative path under
+/// another one may well be another recording.
+fn root_of<'a>(
+    roots: &'a [KnownRoot],
+    root_kind: &str,
+    profile_id: Option<&str>,
+) -> Option<&'a Path> {
+    roots
+        .iter()
+        .find(|root| root.is(root_kind, profile_id))
+        .map(|root| root.root.as_path())
+}
+
+/// [`root_of`], unless another recording is there: a drive is known by its id, but a
+/// plain folder's row says only that it was a plain folder, and the one that is followed
+/// now may be another one with a session at the same path.
+fn root_holding<'a>(
+    roots: &'a [KnownRoot],
+    root_kind: &str,
+    profile_id: Option<&str>,
+    session_id: &str,
+    relative_path: &str,
+) -> Option<&'a Path> {
+    root_of(roots, root_kind, profile_id).filter(|root| {
+        root_kind != "folder"
+            || SessionManifest::load(&join_relative(root, relative_path)).map_or(true, |manifest| {
+                manifest
+                    .meta
+                    .and_then(|meta| meta.session_id)
+                    .unwrap_or_else(|| fallback_session_id(relative_path))
+                    == session_id
+            })
+    })
 }
 
 /// One hit, plus what only the database could add, as the row Story 42.3
 /// renders. Pure — every fact arrives as a parameter, so the derivations below
 /// are asserted without a connection.
 ///
-/// **Duration is `ended - started`, and only when both stamps exist.** A
+/// **Duration is what was recorded, where every segment says its own length**
+/// (`recorded_ms`): a session that was paused did not record the pause. Without that —
+/// `keeper-rec` does not say when its last segment ended, and a recovered session has
+/// no bounds at all — it is `ended - started`, and only when both stamps exist. A
 /// session that is still running, or one a crash left without an end, has no
 /// duration — "now minus the start" is elapsed time, a different fact wearing
 /// this one's name, and read off a clock this crate deliberately does not own.
@@ -891,14 +953,15 @@ pub fn search_recording_vms(
 /// dropped — an empty chip narrows nothing and renders as a gap.
 fn recording_hit_vm(
     hit: RecordingHit,
-    destination_root: &Path,
+    root: Option<&Path>,
     total_bytes: i64,
+    recorded_ms: Option<i64>,
     playable_relative: Option<&str>,
 ) -> RecordingHitVm {
     let duration_ms = hit
         .started_ts
         .zip(hit.ended_ts)
-        .map(|(started, ended)| ended - started)
+        .map(|(started, ended)| recorded_ms.unwrap_or(ended - started))
         .filter(|duration| *duration >= 0);
     let tags = hit
         .tags_json
@@ -909,9 +972,13 @@ fn recording_hit_vm(
         .filter(|tag| !tag.is_empty())
         .collect();
     RecordingHitVm {
-        absolute_path: path_string(&join_relative(destination_root, &hit.relative_path)),
-        playable_path: playable_relative
-            .map(|relative| path_string(&join_relative(destination_root, relative))),
+        absolute_path: root.map_or_else(
+            || hit.relative_path.clone(),
+            |root| path_string(&join_relative(root, &hit.relative_path)),
+        ),
+        playable_path: root
+            .zip(playable_relative)
+            .map(|(root, relative)| path_string(&join_relative(root, relative))),
         session_id: hit.session_id,
         relative_path: hit.relative_path,
         title: hit.title,
@@ -972,30 +1039,40 @@ pub(crate) fn recordings_indexed(conn: &Connection) -> Result<bool, ArchiveError
 /// recording is — and the surface answers all three the same way: the note's
 /// own text, and no action that would open nothing.
 ///
-/// `destination_root` is the EFFECTIVE recordings destination, resolved by the
-/// shell and passed in for [`search_recording_vms`]' reason: this crate reads
-/// no registry and knows no platform, and the join happens exactly once
-/// (AD-65).
+/// `roots` is every recordings root the archive follows now, resolved by the shell
+/// and passed in for [`search_recording_vms`]' reason: this crate reads no registry
+/// and knows no platform, and the join happens exactly once (AD-65), under the root
+/// the session's row names. A session whose root is not followed is one this machine
+/// cannot reach.
 pub fn session_note_targets(
     conn: &Connection,
     session_id: &str,
-    destination_root: &Path,
+    roots: &[KnownRoot],
 ) -> Result<Option<Vec<RecordingNoteTargetVm>>, ArchiveError> {
     if !recordings_indexed(conn)? {
         return Ok(None);
     }
-    let indexed_folder: Option<String> = conn
+    let indexed: Option<(String, String, Option<String>)> = conn
         .query_row(
-            "SELECT relative_path FROM recordings WHERE session_id = ?1",
+            "SELECT relative_path, root_kind, profile_id FROM recordings WHERE session_id = ?1",
             rusqlite::params![session_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(|e| ArchiveError::Sqlite(format!("could not look up a session's folder: {e}")))?;
-    let Some(relative_folder) = indexed_folder else {
+    let Some((relative_folder, root_kind, profile_id)) = indexed else {
         return Ok(None);
     };
-    let folder = join_relative(destination_root, &relative_folder);
+    let Some(root) = root_holding(
+        roots,
+        &root_kind,
+        profile_id.as_deref(),
+        session_id,
+        &relative_folder,
+    ) else {
+        return Ok(None);
+    };
+    let folder = join_relative(root, &relative_folder);
     // A folder that cannot be listed is a folder nothing can be opened inside
     // of — moved outside keeper, on a volume that is not mounted, or behind a
     // permission this process does not have. All of those are "keeper cannot
@@ -2199,7 +2276,8 @@ mod tests {
         // own `rows.len()`. Asserted here rather than left to the projection's
         // other tests, all of whose fixtures are under the cap and would pass
         // just as happily on a `total` derived from the vector.
-        let vm = search_recording_vms(&conn, &filter, Path::new("/recordings")).expect("browse");
+        let vm = search_recording_vms(&conn, &filter, &[plain(Path::new("/recordings"))])
+            .expect("browse");
         assert_eq!(
             vm.rows.len(),
             usize::try_from(DEFAULT_LIMIT).expect("a positive cap")
@@ -2395,9 +2473,26 @@ mod tests {
         }
     }
 
+    /// A plain folder's root, as the archive follows it.
+    fn plain(root: &Path) -> KnownRoot {
+        KnownRoot {
+            root: root.to_path_buf(),
+            root_kind: "folder".to_owned(),
+            profile_id: None,
+        }
+    }
+
+    fn drive(id: &str, root: &str) -> KnownRoot {
+        KnownRoot {
+            root: PathBuf::from(root),
+            root_kind: "profile".to_owned(),
+            profile_id: Some(id.to_owned()),
+        }
+    }
+
     /// The rows the browser would render for an unrestricted filter.
     fn browsed(conn: &Connection, root: &Path) -> Vec<RecordingHitVm> {
-        search_recording_vms(conn, &RecordingFilter::default(), root)
+        search_recording_vms(conn, &RecordingFilter::default(), &[plain(root)])
             .expect("browse")
             .rows
     }
@@ -2496,6 +2591,92 @@ mod tests {
         );
     }
 
+    /// Each session is where it was recorded: in the drive its row names, whichever drive
+    /// recordings go into now. Every root shares one path template, so a session of a
+    /// drive that is not here, or of a plain folder no longer followed, is nowhere rather
+    /// than at the same path of another one.
+    #[test]
+    fn every_row_is_under_the_root_it_was_recorded_into() {
+        let conn = memory_db();
+        for (id, profile) in [
+            ("01DEVICE-01HERE", Some("here")),
+            ("01DEVICE-02THERE", Some("there")),
+            ("01DEVICE-03GONE", Some("gone")),
+            ("01DEVICE-04PLAIN", None),
+        ] {
+            let mut row = bare_row(id, Some(1_000));
+            row.relative_path = "2026/call".to_owned();
+            if profile.is_some() {
+                row.root_kind = "profile".to_owned();
+                row.profile_id = profile.map(str::to_owned);
+            }
+            upsert_recording(&conn, &row).expect("index");
+            let mut first = segment(id, 0, "audio", 8);
+            first.relative_path = "2026/call/audio-0000.m4a".to_owned();
+            upsert_segment(&conn, &first).expect("segment");
+        }
+        let roots = [
+            drive("here", "/drives/here/recordings"),
+            drive("there", "/drives/there/media/recordings"),
+        ];
+
+        let paths: Vec<(String, Option<String>)> =
+            search_recording_vms(&conn, &RecordingFilter::default(), &roots)
+                .expect("browse")
+                .rows
+                .into_iter()
+                .map(|row| (row.absolute_path, row.playable_path))
+                .collect();
+
+        let under = |root: &str| {
+            let folder = join_relative(Path::new(root), "2026/call");
+            (
+                path_string(&folder),
+                Some(path_string(&folder.join("audio-0000.m4a"))),
+            )
+        };
+        assert_eq!(
+            paths,
+            [
+                under("/drives/here/recordings"),
+                under("/drives/there/media/recordings"),
+                ("2026/call".to_owned(), None),
+                ("2026/call".to_owned(), None),
+            ]
+        );
+    }
+
+    /// A paused session's length is what it recorded, not how long ago it was started;
+    /// one segment that does not say how long it is leaves the stamps to say it.
+    #[test]
+    fn a_paused_sessions_duration_leaves_the_pause_out() {
+        let conn = memory_db();
+        for (id, last_end) in [
+            ("01DEVICE-01PAUSED", Some(3_720.0)),
+            ("01DEVICE-02MAC", None),
+        ] {
+            let mut row = bare_row(id, Some(1_000));
+            row.ended_ts = Some(1_000 + 3_720_000);
+            upsert_recording(&conn, &row).expect("index");
+            for (index, start, end) in [(0, 0.0, Some(60.0)), (1, 3_660.0, last_end)] {
+                let mut part = segment(id, index, "audio", 8);
+                part.pts_start = Some(start);
+                part.pts_end = end;
+                upsert_segment(&conn, &part).expect("segment");
+            }
+            let mut camera = segment(id, 0, "camera", 8);
+            camera.pts_start = Some(0.0);
+            camera.pts_end = Some(60.0);
+            upsert_segment(&conn, &camera).expect("camera");
+        }
+
+        let rows = browsed(&conn, Path::new("/recordings"));
+
+        assert_eq!(rows[0].duration_ms, Some(120_000));
+        assert_eq!(rows[1].duration_ms, Some(3_720_000));
+        assert_eq!(rows[0].total_bytes, 24);
+    }
+
     /// Story 42.3: a session that captured no screen still has something to
     /// play. The ordering is total, so the answer cannot depend on which row
     /// SQLite visited first.
@@ -2557,7 +2738,7 @@ mod tests {
                 query: "standup".to_owned(),
                 ..RecordingFilter::default()
             },
-            Path::new("/recordings"),
+            &[plain(Path::new("/recordings"))],
         )
         .expect("search");
         let missing = search_recording_vms(
@@ -2566,7 +2747,7 @@ mod tests {
                 query: "retrospective".to_owned(),
                 ..RecordingFilter::default()
             },
-            Path::new("/recordings"),
+            &[plain(Path::new("/recordings"))],
         )
         .expect("search");
 
@@ -2611,9 +2792,12 @@ mod tests {
     fn browsing_an_archive_that_predates_the_recordings_tables_yields_no_rows() {
         let conn = Connection::open_in_memory().expect("open in-memory archive");
 
-        let found =
-            search_recording_vms(&conn, &RecordingFilter::default(), Path::new("/recordings"))
-                .expect("an archive with no recordings tables is an empty answer, never an error");
+        let found = search_recording_vms(
+            &conn,
+            &RecordingFilter::default(),
+            &[plain(Path::new("/recordings"))],
+        )
+        .expect("an archive with no recordings tables is an empty answer, never an error");
 
         assert!(found.rows.is_empty());
         assert_eq!(found.total, 0);
@@ -2712,7 +2896,7 @@ mod tests {
         row.relative_path = "2026/2026-08-08 15.52 test".to_owned();
         upsert_recording(&conn, &row).expect("index the session");
 
-        let targets = session_note_targets(&conn, "01DEVICE-01SESSION", &root)
+        let targets = session_note_targets(&conn, "01DEVICE-01SESSION", &[plain(&root)])
             .expect("a known session resolves")
             .expect("a session on disk has targets");
 
@@ -2859,7 +3043,7 @@ mod tests {
         move_session(&conn, "01DEVICE-01MOVED", "2026/2026-08-08 1552 standup")
             .expect("retitle the session");
 
-        let targets = session_note_targets(&conn, "01DEVICE-01MOVED", &root)
+        let targets = session_note_targets(&conn, "01DEVICE-01MOVED", &[plain(&root)])
             .expect("a retitled session resolves")
             .expect("its folder is on disk under the new name");
 
@@ -2883,19 +3067,19 @@ mod tests {
         upsert_recording(&conn, &row).expect("index the session");
 
         assert_eq!(
-            session_note_targets(&conn, "01DEVICE-01UNKNOWN", &root).expect("no error"),
+            session_note_targets(&conn, "01DEVICE-01UNKNOWN", &[plain(&root)]).expect("no error"),
             None,
             "a session this archive has never seen"
         );
         assert_eq!(
-            session_note_targets(&conn, "01DEVICE-01GONE", &root).expect("no error"),
+            session_note_targets(&conn, "01DEVICE-01GONE", &[plain(&root)]).expect("no error"),
             None,
             "a session whose folder is not on this machine"
         );
 
         let bare = Connection::open_in_memory().expect("open in-memory archive");
         assert_eq!(
-            session_note_targets(&bare, "01DEVICE-01GONE", &root).expect("no error"),
+            session_note_targets(&bare, "01DEVICE-01GONE", &[plain(&root)]).expect("no error"),
             None,
             "an archive that predates the recordings table"
         );

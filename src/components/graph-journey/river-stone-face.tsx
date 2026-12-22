@@ -27,7 +27,7 @@ import {
   Star,
   X,
 } from "lucide-react";
-import { type MouseEvent, type RefObject, useCallback } from "react";
+import { type MouseEvent, type ReactNode, type RefObject, useCallback } from "react";
 import type { NodeRefResolver } from "@/components/a2ui/node-ref-context";
 import type { DomainVm, GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import { JOURNEY_FINDER_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
@@ -87,6 +87,12 @@ export interface RiverStoneFaceProps {
   filterOpen: boolean;
   /** Where its lists were scrolled to: kept by the map, longer than this stone stands. */
   tops: RefObject<KeptTops>;
+  /** The control that puts its flag up (epic-journey-places). */
+  pin?: ReactNode;
+  /** What stands between its name and its list: a feature that lives in this folder. */
+  strip?: ReactNode;
+  /** The row the person came back to, until they choose something else. */
+  returnedTo?: string | null;
   /** A row to bring into view and focus (Show on the map). */
   reveal: string | null;
   onRevealed(): void;
@@ -117,6 +123,9 @@ export function RiverStoneFace({
   finder,
   filterOpen,
   tops,
+  pin,
+  strip,
+  returnedTo = null,
   reveal,
   onRevealed,
   onToggleFilter,
@@ -241,6 +250,7 @@ export function RiverStoneFace({
                   ))}
                 </select>
               </label>
+              {pin}
               {onNewFile !== undefined && (
                 <button
                   type="button"
@@ -297,6 +307,7 @@ export function RiverStoneFace({
           )}
         </div>
 
+        {strip}
         {showFilterBar && (
           <div className="journey-face-filter" data-testid="journey-map-filter">
             <div className="journey-face-query">
@@ -365,7 +376,7 @@ export function RiverStoneFace({
             onMore={finder.loadMore}
             onRetry={finder.retry}
             pager={filtering ? null : PAGER}
-            reveal={filtering ? null : reveal}
+            reveal={reveal}
             onRevealed={onRevealed}
             measure={measure}
             renderRow={(hit) => {
@@ -392,6 +403,7 @@ export function RiverStoneFace({
                   of={stone.node.id}
                   tone={tone}
                   selected={node.id === selectedRow}
+                  className={node.id === returnedTo ? "journey-face-returned" : undefined}
                   onPick={() => onPickHit(hit)}
                   onOpen={!isCollection && windowsOpen ? open : undefined}
                   onContextMenu={(event) => onRowContextMenu?.(event, hit)}

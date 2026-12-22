@@ -5,8 +5,10 @@
  * is drawn only while the map holds more than one drive, and says the drive's name to a screen
  * reader and on hover.
  */
+import { AppWindow } from "lucide-react";
 import { createContext, useContext } from "react";
 import type { DomainVm } from "@/lib/core/gen/operations";
+import { nodeLink } from "@/lib/links/keeper-link";
 import { cn } from "@/lib/utils";
 import { type Atlas, driveKey } from "./atlas";
 
@@ -16,6 +18,8 @@ export interface DriveLook {
   hidden: readonly string[];
   /** A drive's picture as an image address, by `driveKey`. */
   icons: ReadonlyMap<string, string>;
+  /** The links of what other windows of keeper show now (epic-journey-places, E06-REQ-19). */
+  elsewhere?: ReadonlySet<string>;
 }
 
 export const DriveLookContext = createContext<DriveLook>({
@@ -56,6 +60,22 @@ export function DriveMark({ drive }: { drive: DomainVm }) {
   );
 }
 
+/** Another window of keeper shows node `id` now. */
+function WindowMark({ id }: { id: string }) {
+  const { atlas, elsewhere } = useContext(DriveLookContext);
+  if (atlas === null || elsewhere === undefined || elsewhere.size === 0) return null;
+  const open = atlas
+    .foldersOf(id)
+    .some((place) => elsewhere.has(nodeLink(place.drive.domain, place.id)));
+  if (!open) return null;
+  return (
+    <span className="journey-window-mark" title="Open in another window">
+      <AppWindow aria-hidden />
+      <span className="sr-only">, open in another window</span>
+    </span>
+  );
+}
+
 /**
  * The drives node `id` is in, those on the map when any is; none on a map of one drive, or of the
  * root.
@@ -69,17 +89,21 @@ export function useNodeDrives(id: string | null): readonly DomainVm[] {
   return on.length === 0 ? all : on;
 }
 
-/** The marks of the drives node `id` is in ({@link useNodeDrives}). */
+/** The marks of node `id`: the window that shows it, and the drives it is in ({@link useNodeDrives}). */
 export function NodeDrives({ id }: { id: string }) {
   const drives = useNodeDrives(id);
-  if (drives.length === 0) return null;
   return (
-    <span className="journey-drive-marks">
-      <span className="sr-only">, in {drives.map((drive) => drive.domain).join(", ")}</span>
-      {drives.map((drive) => (
-        <DriveMark key={driveKey(drive)} drive={drive} />
-      ))}
-    </span>
+    <>
+      <WindowMark id={id} />
+      {drives.length > 0 && (
+        <span className="journey-drive-marks">
+          <span className="sr-only">, in {drives.map((drive) => drive.domain).join(", ")}</span>
+          {drives.map((drive) => (
+            <DriveMark key={driveKey(drive)} drive={drive} />
+          ))}
+        </span>
+      )}
+    </>
   );
 }
 

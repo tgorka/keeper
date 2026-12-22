@@ -1,0 +1,139 @@
+/**
+ * The river map's shell half for `bun run dev` (epic-journey-places): the flags, kept searches and
+ * seen notices, what the device uses, and keeper's open windows. A viewing aid; the rules are Rust's
+ * (`keeper_settings::journey_places`, `device_facts.rs`, `keeper_windows.rs`).
+ *
+ * The browser rig opens a node's window as a tab, so what is kept lives in `localStorage`: every tab
+ * shows the same flags, a change in one reaches the others, and they are there after a reload. Put
+ * anything else under {@link KEPT_KEY} to see a damaged value start over.
+ */
+import { emit } from "@tauri-apps/api/event";
+import type { PlacesChange } from "@/components/graph-journey/places/contract";
+import { JOURNEY_PLACES_CHANGED_EVENT, KEEPER_WINDOWS_CHANGED_EVENT } from "@/lib/ipc/client";
+import type { DeviceFactsVm } from "@/lib/ipc/gen/DeviceFactsVm";
+import type { JourneyPlacesVm } from "@/lib/ipc/gen/JourneyPlacesVm";
+import type { KeeperWindowVm } from "@/lib/ipc/gen/KeeperWindowVm";
+import { applied } from "@/lib/places/kept";
+
+const KEPT_KEY = "keeper.mock.journey-places";
+/** Rust's bounds, those a person can meet. */
+const SEARCHES_MAX = 64;
+const QUESTION_MAX = 20 * 1024;
+
+const FIRST: JourneyPlacesVm = {
+  pins: [
+    ...["recordings", "messages", "settings", "notifications"].map((id) => ({
+      kind: "place" as const,
+      id,
+    })),
+    null,
+  ],
+  searches: [],
+  seen: {},
+};
+
+function kept(): JourneyPlacesVm {
+  try {
+    const stored = JSON.parse(localStorage.getItem(KEPT_KEY) ?? "null");
+    return Array.isArray(stored?.pins) ? stored : FIRST;
+  } catch (error) {
+    console.debug("[mock-shell] what is kept of the map does not read", error);
+    return FIRST;
+  }
+}
+
+/** Why Rust refuses `change`, or `null`. */
+function refusal(change: PlacesChange, doc: JourneyPlacesVm): string | null {
+  if ((change.kind === "pin" || change.kind === "unpin") && !(change.slot in FIRST.pins)) {
+    return "There is room for five flags on the bank. Take one down first.";
+  }
+  if (change.kind === "keepSearch") {
+    if (change.search.name.trim() === "") return "A kept search needs a name.";
+    if (JSON.stringify(change.search.question).length > QUESTION_MAX) {
+      return "This search is too long to keep.";
+    }
+    const known = doc.searches.some(({ id }) => id === change.search.id);
+    if (!known && doc.searches.length >= SEARCHES_MAX) {
+      return "keeper keeps up to 64 searches. Forget one first.";
+    }
+  }
+  return null;
+}
+
+/** The windows opened from this tab: a tab of the browser says nothing when it closes. */
+const opened = new Map<string, KeeperWindowVm>();
+let front = "main";
+
+/** `journey_open_window` opened `link` (`keeper://view/journey?focus=…`) in a tab. */
+export function mockWindowOpened(link: string, title: string, file: boolean): void {
+  const node = new URL(link).searchParams.get("focus");
+  const label = `journey-${file ? "file" : "river"}-${node}`;
+  opened.set(label, { label, kind: file ? "file" : "river", title, link: node, focused: false });
+  front = label;
+  void emit(KEEPER_WINDOWS_CHANGED_EVENT);
+}
+
+function windows(): KeeperWindowVm[] {
+  const main: KeeperWindowVm = {
+    label: "main",
+    kind: "main",
+    title: "keeper",
+    link: null,
+    focused: false,
+  };
+  return [main, ...opened.values()].map((one) => ({ ...one, focused: one.label === front }));
+}
+
+/** A machine that is a little busy, never the same twice. */
+function facts(): DeviceFactsVm {
+  const GB = 1024 ** 3;
+  const wave = Math.sin(Date.now() / 20_000);
+  return {
+    atMs: Date.now(),
+    cpuPercent: 34 + 12 * wave,
+    memoryUsedBytes: Math.round((6.2 + 0.4 * wave) * GB),
+    memoryTotalBytes: 16 * GB,
+    diskFreeBytes: 212 * GB,
+    diskTotalBytes: 512 * GB,
+    keeper: [
+      { name: "keeper", cpuPercent: 4 + 2 * wave, memoryBytes: Math.round(0.6 * GB) },
+      { name: "keeperd", cpuPercent: 1.2, memoryBytes: Math.round(0.2 * GB) },
+    ],
+  };
+}
+
+export function placesMockHandlers(): Record<
+  string,
+  (payload: Record<string, unknown>) => unknown
+> {
+  // Another tab changed what is kept: `storage` is said in every tab but the one that wrote.
+  window.addEventListener("storage", ({ key }) => {
+    if (key === KEPT_KEY) void emit(JOURNEY_PLACES_CHANGED_EVENT);
+  });
+  return {
+    journey_places_get: () => kept(),
+    journey_places_change: (payload) => {
+      const change = payload.change as PlacesChange;
+      const doc = kept();
+      const message = refusal(change, doc);
+      if (message !== null) {
+        return Promise.reject({ code: "internal", message, retriable: false });
+      }
+      // The window's own guess of a change is Rust's rule, which is all a viewing aid needs.
+      const next = applied(doc as Parameters<typeof applied>[0], change);
+      localStorage.setItem(KEPT_KEY, JSON.stringify(next));
+      void emit(JOURNEY_PLACES_CHANGED_EVENT);
+      return next;
+    },
+    // As long as Rust takes to see a processor work.
+    device_facts: () => new Promise((answer) => setTimeout(() => answer(facts()), 500)),
+    keeper_windows: () => windows(),
+    keeper_window_show: (payload) => {
+      const label = String(payload.label ?? "");
+      if (!windows().some((one) => one.label === label)) return false;
+      front = label;
+      void emit(KEEPER_WINDOWS_CHANGED_EVENT);
+      return true;
+    },
+  };
+}

@@ -136,6 +136,12 @@ pub fn plan_for_session(
     let tracks = assign_track_roles(&devices, &expected);
     let mut parts = Vec::with_capacity(segments.len());
     for segment in segments {
+        // Linux writes `.ogg` where it has no AAC encoder, and the engine reads none.
+        if !is_media_file(&segment.file) {
+            return Err(PlanRefusal::NotMedia {
+                name: segment.file.clone(),
+            });
+        }
         let path = folder.join(&segment.file);
         if !is_plain_segment(&segment.file) || !path.is_file() {
             return Err(PlanRefusal::MediaMissing {
@@ -408,6 +414,28 @@ mod tests {
                 (TrackSelect::Index(1), TrackOrigin::Microphone)
             ]
         );
+        std::fs::remove_dir_all(&folder).expect("cleanup");
+    }
+
+    /// A Linux machine with no AAC encoder writes Ogg, which this engine does not read:
+    /// the session is not offered, as the file alone is not.
+    #[test]
+    fn a_session_in_a_format_the_engine_cannot_read_is_refused() {
+        let folder = scratch();
+        std::fs::write(folder.join("audio-0000.ogg"), b"media").expect("write");
+        let manifest = manifest(devices(false, true), "audioOnly", &[(0, "audio-0000.ogg")]);
+        assert_eq!(
+            plan_for_session(&folder, &manifest),
+            Err(PlanRefusal::NotMedia {
+                name: "audio-0000.ogg".to_owned()
+            })
+        );
+        std::fs::write(
+            folder.join("manifest.json"),
+            serde_json::to_vec(&manifest).expect("json"),
+        )
+        .expect("write");
+        assert_eq!(session_facts(&folder), (false, None));
         std::fs::remove_dir_all(&folder).expect("cleanup");
     }
 

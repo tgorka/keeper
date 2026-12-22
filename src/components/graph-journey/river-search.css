@@ -553,12 +553,39 @@
   --found-line: color-mix(in srgb, var(--journey-ink) 13%, transparent);
 }
 
+/* How many were found is never cut: what is done with the answer stands beside it while both fit,
+ * else on a line of its own. */
 .journey-search-stone .journey-face-topbar {
+  flex-wrap: wrap;
+  row-gap: 4px;
   min-height: 26px;
 }
 
+.journey-search-stone .journey-face-topbar > :not(.journey-face-kicker) {
+  margin-left: auto;
+}
+
+/* Which flag gives its place: while it is asked the question is what the head is about, and it scrolls
+ * on the rock before it leaves it. */
+.journey-search-stone .journey-face-topbar > .place-replace {
+  flex: 1 0 100%;
+  margin-left: 0;
+}
+
+.journey-search-stone .journey-face-summary:has(.place-replace) {
+  min-height: 0;
+  overflow: hidden auto;
+  pointer-events: auto;
+}
+
+.journey-search-stone:has(.place-replace) :is(.journey-found-head, .journey-face-more) {
+  display: none;
+}
+
 .journey-search-stone .journey-face-kicker {
+  flex: none;
   gap: 8px;
+  max-width: 100%;
   font-size: clamp(10px, 1.9cqw, 12px);
   letter-spacing: 0.09em;
 }
@@ -570,7 +597,10 @@
 }
 
 .journey-search-stone .journey-face-sort {
+  flex: none;
+  margin-left: auto;
   font-size: clamp(12px, 2.2cqw, 14px);
+  white-space: nowrap;
 }
 
 .journey-found-dot {
@@ -611,6 +641,25 @@
   flex-wrap: wrap;
   gap: 5px 6px;
   padding-bottom: 2px;
+}
+
+/* The order ends the last line over the list: the title's when that is all there is, else what
+ * narrows the answer. Each line before the last is whole. */
+.journey-found-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: clamp(3px, 0.8cqw, 6px) 8px;
+}
+
+.journey-found-head > :is(.journey-found-title, .journey-found-filters) {
+  flex: 1 1 0%;
+  min-width: 0;
+}
+
+.journey-found-head:has(> :is(.journey-found-filters, .place-stone-choice)) > .journey-found-title,
+.journey-found-head:has(> .place-stone-choice) > .journey-found-filters {
+  flex-basis: 100%;
 }
 
 .journey-found-note {

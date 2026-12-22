@@ -1,0 +1,833 @@
+/**
+ * A feature's stone (epic-journey-places, E06-REQ-10…14): on the river's large stone what it says,
+ * what it does and what it holds; on the right bank what it is connected to, each edge named. Drawn
+ * from a {@link PlaceVm} alone, so a new feature needs nothing here.
+ *
+ * The stone is the current stone's: its cut-out, scrim, type and list (`river.css`). What differs is
+ * the feature's own cloth where the red flag stands, and a column that keeps to the middle of the
+ * rock while it is short.
+ */
+import {
+  type CSSProperties,
+  type FocusEvent,
+  type KeyboardEvent,
+  type MouseEvent,
+  type ReactNode,
+  type RefObject,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import type { DomainVm } from "@/lib/core/gen/operations";
+import { cn } from "@/lib/utils";
+import { artSources } from "../art";
+import { DriveMark } from "../drive-marks";
+import { edgeMiddle, edgePath, type Point, type Rect, uprightPath } from "../layout";
+import type { DrawnEdge } from "../river-edges";
+import { PlaceClothArt } from "./cloth";
+import type {
+  PlaceChoice,
+  PlaceFace,
+  PlaceField,
+  PlaceLink,
+  PlaceReading,
+  PlaceRow,
+  PlaceTarget,
+  PlaceVm,
+} from "./contract";
+import { PlaceGlyph } from "./icons";
+import { ActButton, type Acts, fades, PlaceRows, useActs, useNow, useScrolled } from "./place-row";
+
+interface FromPlace {
+  onTarget(target: PlaceTarget): void;
+  /** The listed drive a row names, for its mark. */
+  driveOf(at: { domain: string; server?: string | null }): DomainVm | undefined;
+}
+
+/** A cut-out or a floor strip: decorative, AVIF then WebP (RJ/AD-12). */
+function CutOut({ name, className, sizes }: { name: string; className: string; sizes: string }) {
+  const sources = artSources(name);
+  if (sources === null) return null;
+  return (
+    <picture className={className} aria-hidden>
+      <source type="image/avif" srcSet={sources.avif} sizes={sizes} />
+      <source type="image/webp" srcSet={sources.webp} sizes={sizes} />
+      <img src={sources.fallback} alt="" decoding="async" draggable={false} />
+    </picture>
+  );
+}
+
+// ── Choices ──────────────────────────────────────────────────────────────────────────────────
+
+interface RadiosProps extends Pick<FromPlace, "driveOf"> {
+  choice: PlaceChoice;
+  /** What cannot be chosen says why. */
+  onOff(reason: string): void;
+  /** Two halves of one control, its label for a screen reader alone. */
+  joined?: boolean;
+}
+
+/**
+ * One choice of a few, as a radio group: one stop for Tab, the arrow keys move and choose. An
+ * option that cannot be chosen is still reached, so its reason is heard.
+ */
+function Radios({ choice, driveOf, onOff, joined = false }: RadiosProps) {
+  const id = useId();
+  const { label, options, value } = choice;
+  // Where the arrow keys stand when that is not what is chosen.
+  const [at, setAt] = useState<string | null>(null);
+  const stop = (options.find((o) => o.id === at) ?? options.find((o) => o.id === value))?.id;
+  const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
+    if (step === undefined || event.ctrlKey || event.metaKey || event.altKey) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const radios = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="radio"]')];
+    const from = radios.indexOf(event.target as HTMLElement);
+    const next = (from + step + radios.length) % radios.length;
+    const option = options[next];
+    radios[next].focus();
+    setAt(option.id);
+    if (!option.off && option.id !== value) choice.choose(option.id);
+  };
+  return (
+    <div
+      role="radiogroup"
+      aria-labelledby={`${id}-label`}
+      className={cn("place-stone-choice", joined && "place-stone-choice-joined")}
+      onKeyDown={onKeyDown}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setAt(null);
+      }}
+    >
+      <span id={`${id}-label`} className={joined ? "sr-only" : "place-stone-choice-label"}>
+        {label}
+      </span>
+      {options.map((option, index) => {
+        const drive = option.drive == null ? undefined : driveOf(option.drive);
+        const off = option.off || null;
+        return (
+          // biome-ignore lint/a11y/useSemanticElements: a native radio that is disabled is skipped by the keys, and its reason with it.
+          <button
+            key={option.id}
+            type="button"
+            role="radio"
+            className="place-stone-choice-option"
+            aria-checked={option.id === value}
+            aria-disabled={off !== null || undefined}
+            aria-describedby={off === null ? undefined : `${id}-${index}`}
+            tabIndex={option.id === (stop ?? options[0].id) ? 0 : -1}
+            title={off ?? option.label}
+            onClick={() => {
+              if (off !== null) onOff(off);
+              else if (option.id !== value) choice.choose(option.id);
+            }}
+          >
+            {!joined && <span className="place-stone-choice-ring" aria-hidden />}
+            {drive !== undefined && <DriveMark drive={drive} />}
+            <span className="place-stone-choice-name">{option.label}</span>
+            {off !== null && (
+              <span id={`${id}-${index}`} hidden>
+                {off}
+              </span>
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/**
+ * One line of text the person may give. While it has the focus what is typed stands: the feature
+ * answers a letter by publishing again, which comes after the next one is typed.
+ */
+function Field({ field }: { field: PlaceField }) {
+  const id = useId();
+  const [typed, setTyped] = useState<string | null>(null);
+  return (
+    <div className="place-stone-field">
+      <label htmlFor={id} className="place-stone-choice-label">
+        {field.label}
+      </label>
+      <input
+        id={id}
+        type="text"
+        autoComplete="off"
+        placeholder={field.placeholder}
+        value={typed ?? field.value}
+        onChange={(event) => {
+          setTyped(event.target.value);
+          field.change(event.target.value);
+        }}
+        onBlur={() => setTyped(null)}
+        onKeyDown={(event) => {
+          // A letter is the text's. Escape is the question's, and a chord is keeper's.
+          if (event.key === "Escape" || event.ctrlKey || event.metaKey || event.altKey) return;
+          event.stopPropagation();
+        }}
+      />
+    </div>
+  );
+}
+
+const asksFor = ({ choices, fields }: PlaceFace) =>
+  (choices?.length ?? 0) + (fields?.length ?? 0) > 0;
+
+/** What a stone asks in place: its choices, then what may be written. */
+function Asked({
+  face,
+  driveOf,
+  onOff,
+}: { face: PlaceFace } & Pick<RadiosProps, "driveOf" | "onOff">) {
+  return (
+    <>
+      {face.choices?.map((choice) => (
+        <Radios key={choice.id} choice={choice} driveOf={driveOf} onOff={onOff} />
+      ))}
+      {face.fields?.map((field) => (
+        <Field key={field.id} field={field} />
+      ))}
+    </>
+  );
+}
+
+/**
+ * While a feature asks something in place, the question can be taken back: `null` when none is, else
+ * what does it. The focus then goes back to the act that asked, or to the stone.
+ */
+function useQuestion(
+  root: RefObject<HTMLElement | null>,
+  cancel: PlaceFace["cancel"],
+  acts: Acts,
+): (() => void) | null {
+  const asked = useRef<string | null>(null);
+  const open = useRef(false);
+  const taken = useRef(false);
+  useLayoutEffect(() => {
+    const asks = cancel !== undefined;
+    if (asks === open.current) return;
+    open.current = asks;
+    if (asks) {
+      asked.current = acts.last.current;
+      taken.current = false;
+    } else if (taken.current) {
+      const by = CSS.escape(asked.current ?? "");
+      const act = root.current?.querySelector<HTMLElement>(`[data-act="${by}"]`);
+      (act ?? root.current?.querySelector<HTMLElement>("[data-focus-home]"))?.focus();
+    }
+  });
+  return cancel === undefined
+    ? null
+    : () => {
+        taken.current = true;
+        cancel();
+      };
+}
+
+// ── The state ────────────────────────────────────────────────────────────────────────────────
+
+/** Recorded time as a clock says it: `12:41`, `1:02:09`. */
+export function clockFace(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  const two = (n: number) => String(n).padStart(2, "0");
+  const [h, m, s] = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60];
+  return h > 0 ? `${h}:${two(m)}:${two(s)}` : `${m}:${two(s)}`;
+}
+
+/** How much of a loud moment each bar of the meter takes: the middle ones the most. */
+const BARS = [0.42, 0.66, 0.88, 1, 0.8, 0.58, 0.36];
+
+/**
+ * How loud it is, beside the running clock: that something is heard, not a measure to read. It moves
+ * by `level` alone (`places.css`), and not at all while paused or with Motion off.
+ */
+function Meter({ level, still }: { level: number; still: boolean }) {
+  const loud = Math.max(0, Math.min(1, level));
+  return (
+    <span className="place-stone-meter" data-still={still ? "" : undefined} aria-hidden>
+      {BARS.map((part) => (
+        <span
+          key={part}
+          style={{ "--loud": (0.14 + 0.86 * loud * part).toFixed(2) } as CSSProperties}
+        />
+      ))}
+    </span>
+  );
+}
+
+/**
+ * What is true now, in words, and a shape for each tone: a dot, a warning, two bars. A clock is
+ * recorded time (`PlaceClock`), so its words are what it does; what warns keeps its own.
+ */
+function State({ reading, level }: { reading: PlaceReading; level: PlaceFace["level"] }) {
+  const { clock, tone } = reading;
+  const now = useNow(clock !== undefined && clock.sinceMs !== null ? 1000 : null);
+  const paused = clock !== undefined && clock.sinceMs === null;
+  return (
+    <p className="place-stone-state" data-tone={tone}>
+      {tone === "live" && !paused ? (
+        <span className="place-stone-state-dot" aria-hidden />
+      ) : (
+        <PlaceGlyph
+          icon={tone === "warn" ? "warning" : paused ? "pause" : (reading.icon ?? "check")}
+          className="place-stone-state-icon"
+        />
+      )}
+      <span className="place-stone-state-words">
+        {clock === undefined || tone === "warn" ? reading.text : paused ? "Paused" : "Recording"}
+      </span>
+      {clock !== undefined && level != null && Number.isFinite(level) && (
+        <Meter level={level} still={paused} />
+      )}
+      {clock !== undefined && (
+        <span className="place-stone-state-clock">
+          {clockFace(clock.baseMs + (clock.sinceMs === null ? 0 : now - clock.sinceMs))}
+        </span>
+      )}
+    </p>
+  );
+}
+
+/** A state the stone says by itself: what runs or needs the person. What is new is the rows'. */
+const speaks = (reading: PlaceReading) =>
+  reading.clock !== undefined || reading.tone === "live" || reading.tone === "warn";
+
+/** The acts in one group: what takes a question back first, the main one last, where the hand ends. */
+function ActsOf({
+  place,
+  acts,
+  onCancel,
+}: {
+  place: PlaceVm;
+  acts: Acts;
+  onCancel: (() => void) | null;
+}) {
+  const all = place.face.acts;
+  if (all.length === 0 && onCancel === null) return null;
+  const main = all.filter((act) => act.main);
+  return (
+    <div className={cn("place-stone-acts", main.length > 0 && "place-stone-acts-main")}>
+      {onCancel !== null && (
+        <button
+          type="button"
+          className="place-stone-act place-stone-act-quiet"
+          onClick={(event) => {
+            event.stopPropagation();
+            onCancel();
+          }}
+        >
+          Cancel
+        </button>
+      )}
+      {[...all.filter((act) => !act.main), ...main].map((act) => (
+        <ActButton key={act.id} act={act} id={act.id} acts={acts} />
+      ))}
+    </div>
+  );
+}
+
+function Refusal({ acts }: { acts: Acts }) {
+  // A new element each time: the same sentence twice is said twice.
+  return acts.refusal === null ? null : (
+    <p key={acts.refusal.at} className="place-stone-refusal" role="alert">
+      <PlaceGlyph icon="warning" className="place-stone-state-icon" />
+      <span>{acts.refusal.text}</span>
+    </p>
+  );
+}
+
+/**
+ * A feature that answers an act by taking its control away (a notice marked seen, `New recording`
+ * that asks where to) leaves the focus nowhere, and the next key goes to the page. It goes on where
+ * the person was: to the row that took the place of theirs, to the pin control, to what is asked
+ * now, else to `[data-focus-home]`.
+ */
+function useKeptFocus(root: RefObject<HTMLElement | null>, rows: readonly PlaceRow[]) {
+  const held = useRef<{ row: string | null; at: number; pin: boolean } | null>(null);
+  useLayoutEffect(() => {
+    const el = root.current;
+    const { activeElement } = document;
+    if (held.current === null || el === null) return;
+    if (activeElement !== null && activeElement !== document.body) return;
+    const { row, at, pin } = held.current;
+    let next: HTMLElement | null | undefined;
+    if (pin) {
+      next = el.querySelector<HTMLElement>(".place-stone-pin button");
+    } else if (row === null) {
+      next = el.querySelector<HTMLElement>(
+        '.place-stone-choice:not(.place-stone-choice-joined) [tabindex="0"], .place-stone-field input',
+      );
+    } else {
+      const drawn = [...el.querySelectorAll<HTMLElement>("[data-place-row]")];
+      next = drawn.find((button) => button.dataset.placeRow === row);
+      if (next === undefined && rows.some(({ id }) => id === row)) {
+        // It was scrolled out of the list by hand: nothing was taken away.
+        held.current = null;
+        return;
+      }
+      next ??= drawn[Math.min(at, drawn.length - 1)];
+    }
+    (next ?? el.querySelector<HTMLElement>("[data-focus-home]"))?.focus();
+  });
+  return {
+    onFocus: (event: FocusEvent<HTMLElement>) => {
+      const own = event.target
+        .closest("[data-index]")
+        ?.querySelector<HTMLElement>("[data-place-row]");
+      held.current = {
+        row: own?.dataset.placeRow ?? null,
+        at: [...event.currentTarget.querySelectorAll("[data-place-row]")].indexOf(own as Element),
+        pin: event.target.closest(".place-stone-pin") !== null,
+      };
+    },
+    // A control taken from the page says no blur: only the person leaving does.
+    onBlur: () => {
+      held.current = null;
+    },
+  };
+}
+
+// ── The stone ────────────────────────────────────────────────────────────────────────────────
+
+export interface PlaceStoneProps extends FromPlace {
+  place: PlaceVm;
+  bounds: Rect;
+  /** The rock it is drawn on (`artSources`). */
+  cutout: string;
+  onlyFresh: boolean;
+  onOnlyFresh(only: boolean): void;
+  /** The pin control, or the question which flag to replace. */
+  pin: ReactNode;
+  /** The row the person came back to: marked until something else is chosen. */
+  returnedTo: string | null;
+  /** The row chosen on the stone; `null` when it was let go. */
+  onRow(id: string | null): void;
+  /** How the person had it when they left: read once, as the stone comes to stand. */
+  kept?: KeptPlace | null;
+  /** How they have it now, as either changes. It is called at every scroll: keep it, draw nothing. */
+  onKept?(kept: KeptPlace): void;
+}
+
+/** What a visit keeps of a feature's stone: the row chosen on it, and how far its list is scrolled. */
+export interface KeptPlace {
+  row: string | null;
+  top: number;
+}
+
+/** Escape, and not the one that ends a composed letter. */
+const isEscape = (event: KeyboardEvent) =>
+  event.key === "Escape" && !event.defaultPrevented && !event.nativeEvent.isComposing;
+
+/** A press on the rock or its words, on nothing that does something of its own. */
+const isBare = ({ target, currentTarget }: MouseEvent) =>
+  target instanceof Element &&
+  currentTarget.contains(target) &&
+  target.closest("button, input, label, .place-row, .place-stone-pin") === null;
+
+/** Another place is another stone: nothing of one's selection, scroll or acts reaches the next. */
+export function PlaceStone(props: PlaceStoneProps) {
+  return <Stone key={props.place.id} {...props} />;
+}
+
+function Stone({
+  place,
+  bounds,
+  cutout,
+  onlyFresh,
+  onOnlyFresh,
+  pin,
+  returnedTo,
+  onRow,
+  onTarget,
+  driveOf,
+  kept = null,
+  onKept,
+}: PlaceStoneProps) {
+  const { face, title } = place;
+  const name = useId();
+  const acts = useActs();
+  const [chosen, setChosen] = useState(kept?.row ?? null);
+  // Until a row is chosen or let go here, the one the person came back to is marked.
+  const [touched, setTouched] = useState(false);
+  const fresh = face.rows.filter((row) => row.fresh);
+  // Nothing new is left once it was all seen: the stone shows what it holds.
+  const only = onlyFresh && fresh.length > 0;
+  const rows = only ? fresh : face.rows;
+
+  // One that left (a notice settled) is no longer there to be let go.
+  const picked = face.rows.some(({ id }) => id === chosen) ? chosen : null;
+
+  // The scroll is one list's: the other of `New` and `All` opens at its own top.
+  const at = useRef({ row: chosen, top: kept?.top ?? 0, onlyFresh });
+  const say = useRef(onKept);
+  say.current = onKept;
+  const keep = (row: string | null, top: number) => {
+    const last = at.current;
+    at.current = { row, top, onlyFresh };
+    if (last.row !== row || last.top !== top) say.current?.({ row, top });
+  };
+  const choose = (row: string | null) => {
+    setTouched(true);
+    setChosen(row);
+    keep(row, at.current.top);
+    onRow(row);
+  };
+
+  const body = useRef<HTMLDivElement>(null);
+  const takeBack = useQuestion(body, face.cancel, acts);
+  const focus = useKeptFocus(body, rows);
+  const steers = face.acts.length > 0 || takeBack !== null;
+  const [view, readView] = useScrolled(body);
+  // While it asks, the acts stay in sight: whether something of the question is behind them now.
+  const [covers, setCovers] = useState(false);
+  const read = () => {
+    readView();
+    const steer = body.current?.querySelector(".place-stone-asks > .place-stone-steer");
+    const before = steer?.previousElementSibling?.getBoundingClientRect().bottom ?? 0;
+    setCovers(steer != null && before > steer.getBoundingClientRect().top + 1);
+  };
+  // What the column holds changes without its box changing.
+  useLayoutEffect(read);
+
+  return (
+    <li
+      className="journey-stone journey-stone-expanded place-stone"
+      data-place="river"
+      data-place-stone={place.id}
+      data-placed=""
+      style={bounds}
+      onKeyDown={(event) => {
+        if (!isEscape(event)) return;
+        if (takeBack !== null) takeBack();
+        else if (picked !== null) choose(null);
+        else return;
+        event.preventDefault();
+        event.stopPropagation();
+      }}
+      onClick={(event) => {
+        if (picked !== null && isBare(event)) choose(null);
+      }}
+    >
+      <CutOut name={cutout} className="journey-expanded-boulder" sizes="44vw" />
+      <PlaceClothArt icon={place.icon} cloth={place.cloth} className="place-stone-cloth" />
+      {/* biome-ignore lint/a11y/useSemanticElements: the place's name over all it says, not a form's fieldset. */}
+      <div className="journey-face" role="group" aria-labelledby={name}>
+        <div
+          ref={body}
+          className={cn(
+            "place-stone-body",
+            asksFor(face) && takeBack !== null && "place-stone-asks",
+            fades(view),
+          )}
+          onScroll={read}
+          {...focus}
+        >
+          <div className="place-stone-head">
+            <p className="journey-face-kicker place-stone-kicker">
+              <PlaceGlyph icon={place.icon} className="place-stone-kicker-icon" />
+              <span>On this device</span>
+            </p>
+            <div className="place-stone-pin">{pin}</div>
+          </div>
+          {/* The map puts the focus here when nothing on the stone had it. */}
+          <h3
+            id={name}
+            className="place-stone-title"
+            title={title}
+            tabIndex={-1}
+            data-focus-home=""
+          >
+            {title}
+          </h3>
+          {face.lead && (
+            <p className="place-stone-lead" title={face.lead}>
+              {face.lead}
+            </p>
+          )}
+          {speaks(place.reading) && <State reading={place.reading} level={face.level} />}
+          <Asked face={face} driveOf={driveOf} onOff={acts.refuse} />
+          {(fresh.length > 0 || steers) && (
+            <div className="place-stone-steer" data-covers={covers ? "" : undefined}>
+              {fresh.length > 0 && (
+                <Radios
+                  joined
+                  driveOf={driveOf}
+                  onOff={acts.refuse}
+                  choice={{
+                    id: "fresh",
+                    label: "Show",
+                    value: only ? "new" : "all",
+                    options: [
+                      { id: "new", label: `New ${fresh.length}` },
+                      { id: "all", label: `All ${face.rows.length}` },
+                    ],
+                    choose: (id) => onOnlyFresh(id === "new"),
+                  }}
+                />
+              )}
+              <ActsOf place={place} acts={acts} onCancel={takeBack} />
+            </div>
+          )}
+          <Refusal acts={acts} />
+          {rows.length > 0 ? (
+            <PlaceRows
+              // Another list, from its top.
+              key={only ? "new" : "all"}
+              label={`${title} entries`}
+              rows={rows}
+              width={bounds.width}
+              returnedTo={touched ? null : returnedTo}
+              selected={picked}
+              openAt={at.current.onlyFresh === onlyFresh ? at.current.top : 0}
+              onTop={(top) => keep(at.current.row, top)}
+              acts={acts}
+              driveOf={driveOf}
+              onTarget={onTarget}
+              onSelect={choose}
+            />
+          ) : (
+            face.empty && (
+              <p className="place-stone-empty" role="status">
+                {face.empty}
+              </p>
+            )
+          )}
+          {/* Always there: a region is heard only when it stood before its words came. A stone with
+              nothing to press answers nobody: its note is an age that ticks, and is not read out. */}
+          <p
+            className="place-stone-note"
+            role={face.acts.length > 0 ? "status" : undefined}
+            title={face.note || undefined}
+          >
+            {face.note}
+          </p>
+        </div>
+      </div>
+    </li>
+  );
+}
+
+const NO_ROWS: readonly PlaceRow[] = [];
+
+/**
+ * The same feature on its own folder's stone: a strip above the folder's list, never over it. What is
+ * true and what can be done, a line each; what an act asks stands between them while it asks, and
+ * takes the room it needs from the list. The feature's own rows are not here: `onAll` opens the stone
+ * that has them.
+ */
+export function PlaceStrip({
+  place,
+  pin,
+  driveOf,
+  onAll,
+}: FromPlace & { place: PlaceVm; pin: ReactNode; onAll?: () => void }) {
+  const acts = useActs();
+  const { face, reading } = place;
+  const strip = useRef<HTMLDivElement>(null);
+  const takeBack = useQuestion(strip, face.cancel, acts);
+  const focus = useKeptFocus(strip, NO_ROWS);
+  return (
+    // biome-ignore lint/a11y/useSemanticElements: what the feature says on this stone, not a form's fieldset.
+    <div
+      ref={strip}
+      role="group"
+      aria-label={place.title}
+      className="place-strip"
+      data-place-strip={place.id}
+      data-asks={takeBack !== null ? "question" : asksFor(face) ? "" : undefined}
+      onKeyDown={(event) => {
+        if (takeBack === null || !isEscape(event)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        takeBack();
+      }}
+      {...focus}
+    >
+      <div className="place-strip-line place-strip-head">
+        <div className="place-strip-says" tabIndex={-1} data-focus-home="">
+          {(speaks(reading) || !face.lead) && <State reading={reading} level={face.level} />}
+          {face.lead && (
+            <p className="place-strip-lead" title={face.lead}>
+              {face.lead}
+            </p>
+          )}
+        </div>
+        <div className="place-stone-pin">{pin}</div>
+      </div>
+      {asksFor(face) && (
+        <div className="place-strip-choices">
+          <Asked face={face} driveOf={driveOf} onOff={acts.refuse} />
+        </div>
+      )}
+      {(face.acts.length > 0 || takeBack !== null || onAll !== undefined) && (
+        <div className="place-strip-line place-strip-does">
+          <ActsOf place={place} acts={acts} onCancel={takeBack} />
+          {onAll !== undefined && (
+            <button
+              type="button"
+              className="place-stone-act place-stone-act-quiet place-strip-all"
+              title={`All of ${place.title}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                onAll();
+              }}
+            >
+              <span className="place-stone-act-label">All of {place.title}</span>
+              <PlaceGlyph icon="arrow" className="place-stone-act-icon" />
+            </button>
+          )}
+        </div>
+      )}
+      <Refusal acts={acts} />
+    </div>
+  );
+}
+
+// ── The bank ─────────────────────────────────────────────────────────────────────────────────
+
+/** The bank's rocks in turn, as the landscapes lay them (`slots.json`). */
+const ROCKS = [
+  { cutout: "rock-lichen", floor: "floor-fern" },
+  { cutout: "rock-fern", floor: "floor-leaves" },
+  { cutout: "rock-grass", floor: "floor-lichen" },
+] as const;
+
+/** Its neighbours on the right bank, in `boxes`' order. One without a box is not drawn. */
+export function PlaceBank({
+  links,
+  boxes,
+  onTarget,
+  driveOf,
+}: FromPlace & { links: readonly PlaceLink[]; boxes: readonly Rect[] }) {
+  const move = (event: KeyboardEvent<HTMLElement>) => {
+    const all = [
+      ...(event.currentTarget.closest("ul")?.querySelectorAll<HTMLElement>("[data-place-link]") ??
+        []),
+    ];
+    const to = {
+      ArrowUp: all.indexOf(event.currentTarget) - 1,
+      ArrowDown: all.indexOf(event.currentTarget) + 1,
+      Home: 0,
+      End: all.length - 1,
+    }[event.key];
+    if (to === undefined || event.ctrlKey || event.metaKey || event.altKey) return;
+    event.preventDefault();
+    event.stopPropagation();
+    all[to]?.focus();
+  };
+  return links.slice(0, boxes.length).map((link, index) => {
+    const rock = ROCKS[index % ROCKS.length];
+    const drive = link.drive == null ? undefined : driveOf(link.drive);
+    const go = (event: MouseEvent) => {
+      event.stopPropagation();
+      onTarget(link.target);
+    };
+    return (
+      // biome-ignore lint/a11y/useKeyWithClickEvents: the keys are the button's; the whole rock takes the pointer, as every stone's does.
+      <li
+        key={link.id}
+        className="journey-stone place-link"
+        data-place="right"
+        data-placed=""
+        style={boxes[index]}
+        onClick={go}
+      >
+        <CutOut name={rock.cutout} className="journey-cutout" sizes="20vw" />
+        <CutOut name={rock.floor} className="journey-floor" sizes="20vw" />
+        <div className="journey-label" data-scrim="scrim">
+          {/* Where the map has no room for the edge's name, the stone says it. */}
+          <p className="place-link-verb" aria-hidden>
+            {link.verb}
+          </p>
+          <h3 className="journey-title">
+            <button
+              type="button"
+              className="journey-stone-button"
+              data-place-link={link.id}
+              onClick={go}
+              onKeyDown={move}
+            >
+              <span className="sr-only">{link.verb}: </span>
+              <PlaceGlyph icon={link.icon} className="journey-kind" />
+              <span className="journey-title-text" title={link.title}>
+                {link.title}
+              </span>
+            </button>
+          </h3>
+          {(link.detail || drive !== undefined) && (
+            <p className="journey-counts place-link-detail">
+              {drive !== undefined && (
+                <>
+                  <span className="sr-only">
+                    in {drive.domain}
+                    {link.detail && ", "}
+                  </span>
+                  <DriveMark drive={drive} />
+                </>
+              )}
+              {link.detail && (
+                <span className="place-link-said" title={link.detail}>
+                  {link.detail}
+                </span>
+              )}
+            </p>
+          )}
+        </div>
+      </li>
+    );
+  });
+}
+
+/** How much of a rock's width its words take: an edge ends where they begin. */
+const FACE = 0.89;
+const LABEL = 0.8;
+
+/**
+ * The edges from a feature's stone to its neighbours, in whatever unit the boxes are in: the edge
+ * layer draws them when both are given in the stage's (`STAGE`). They leave the stone fanned out,
+ * each half-way to its neighbour's height, so two never share a line; on a phone, where the bank
+ * stands over the stone, they leave its top.
+ */
+export function bankEdges(
+  links: readonly PlaceLink[],
+  boxes: readonly Rect[],
+  stoneBox: Rect,
+): DrawnEdge[] {
+  const stone: Point = {
+    x: stoneBox.left + stoneBox.width / 2,
+    y: stoneBox.top + stoneBox.height / 2,
+  };
+  return links.slice(0, boxes.length).map((link, index) => {
+    const box = boxes[index];
+    const to: Point = { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+    const beside = box.left >= stone.x + stoneBox.width / 4;
+    const lean = (from: number, towards: number, most: number) =>
+      from + Math.max(-most, Math.min(most, (towards - from) / 2));
+    const [near, far]: [Point, Point] = beside
+      ? [
+          {
+            x: stone.x + (stoneBox.width * FACE) / 2,
+            y: lean(stone.y, to.y, stoneBox.height * 0.35),
+          },
+          { x: to.x - (box.width * LABEL) / 2, y: to.y },
+        ]
+      : [
+          {
+            x: lean(stone.x, to.x, stoneBox.width * 0.35),
+            y: to.y < stone.y ? stoneBox.top : stoneBox.top + stoneBox.height,
+          },
+          { x: to.x, y: to.y < stone.y ? box.top + box.height : box.top },
+        ];
+    // The arrow is at the end of the path.
+    const [start, end] = link.inward ? [far, near] : [near, far];
+    return {
+      id: `place:${link.id}`,
+      links: true,
+      name: link.verb,
+      path: (beside ? edgePath : uprightPath)(start, end),
+      middle: edgeMiddle(start, end),
+    };
+  });
+}

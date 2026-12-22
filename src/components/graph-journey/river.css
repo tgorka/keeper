@@ -2593,7 +2593,8 @@
   flex-direction: column;
   gap: 8px;
   padding: 6px clamp(16px, 3.2cqw, 48px) 12px;
-  max-height: 54cqh;
+  /* A low map keeps 340 px over it: the flags, and the stone between them. */
+  max-height: min(54cqh, 100cqh - 340px);
   overflow-y: auto;
 }
 

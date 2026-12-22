@@ -8,7 +8,7 @@
  * finish, and reads again once after it.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
-import { sentenceOf } from "./use-inspector";
+import { sentenceOf } from "./core-sentence";
 
 /** One page as an atlas answers it. */
 export interface Page<H> {

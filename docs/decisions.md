@@ -2581,3 +2581,23 @@ this queries - it should be easy to use …)".
 - **No operation crosses a domain for it** (D-47 holds): a query runs in each drive, and the window
   lays the answers side by side. A name one drive has is no mistake there; the others are named.
 - **Status / owner:** decided and built 2026-12-22; the owner.
+
+## D-49 — What keeper does has a place on the River, and a pin is a flag
+
+Owner, 2026-12-22: "what if the feature woud be connected to the stone (like recording for the
+recordinsts folder …) … the pinned stones would be visible all the time in the map … back, forward so
+i could alsways come back to what i was looking for".
+
+- **What it is:** a feature stands on its folder's stone where it has one, else on a stone of its own;
+  up to five places a person pins have a flag on the bank with a live reading; Back and Forward go
+  over whole visits. How it is used and extended: [river.md](river.md).
+- **A feature is data.** It publishes what it says and does; the map draws it and holds no feature's
+  code. So a feature is added without an edit of the map, and the web page bundles none.
+- **It widens INV-12.** The map was drawn from the drives' rows alone; a place is drawn from what
+  keeper itself says on this device. Never from an agent's payload: those stay framed.
+- **Private to the device.** Pins, kept searches and seen notices are one device-only setting
+  (`ui.journey_places`). They are no operation of the Core API: no agent, command line or web page
+  reads or changes them.
+- **keeper records audio on Linux**, with a pause, over the session folder a Mac writes. Screen and
+  camera recording stay a Mac's; a Mac's recording cannot be paused yet.
+- **Status / owner:** decided and built 2026-12-22; the owner.

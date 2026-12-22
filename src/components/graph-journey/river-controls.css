@@ -37,6 +37,11 @@
     grid-template-columns: fit-content(34%) minmax(150px, 1fr) auto;
     gap: 8px;
   }
+
+  /* Unfolded it is as wide as the map, and stands over the flags of the far bank (6). */
+  .journey-topline[data-search="open"] {
+    z-index: 7;
+  }
 }
 
 .journey-topline > * {
@@ -126,6 +131,19 @@
 /* In front of a bank stone's name, where a folder's icon stands on a map of one drive. */
 .journey-stone-button .journey-drive-marks {
   order: -1;
+}
+
+.journey-window-mark {
+  display: inline-flex;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--river-lantern);
+}
+
+.journey-window-mark > svg {
+  width: 100%;
+  height: 100%;
 }
 
 .journey-drive-mark {

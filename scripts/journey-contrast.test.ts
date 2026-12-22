@@ -4,8 +4,9 @@
  * under Soft shade, Original and Dusk, with the scrim the slot
  * names: the label's cream ink is 4.5:1 or more over the brightest composited pixel under the
  * label's largest box, every lantern lit. So are the words that float over the map's top edge, those
- * of the unfolded search over its veil, and a result's on the search stone. A slot that fails takes
- * `scrim-strong` in `slots.json`.
+ * of the unfolded search over its veil, a result's on the search stone, and a pinned place's name and
+ * reading beside its flag (epic-journey-places DESIGN.md). A slot that fails takes `scrim-strong` in
+ * `slots.json`.
  *
  * Measured on the COMMITTED derived art (`src/assets/graph-journey/<name>.<w>.png`), the frame the
  * map draws (the stones' plane covers the art one to one).
@@ -23,6 +24,12 @@ import {
   type Slot,
   STAGE,
 } from "../src/components/graph-journey/layout";
+import { GROUND, LOW_ROCK } from "../src/components/graph-journey/places/flags";
+import {
+  type FlagBox,
+  overInspector,
+  placesLayout,
+} from "../src/components/graph-journey/places/slots";
 import { ASSET_DIR } from "./lib/journey-art";
 import {
   type Box,
@@ -499,4 +506,214 @@ describe("the unfolded search over its veil (epic-journey-search, OKR-7)", () =>
       expect(failures.slice(0, 5)).toEqual([]);
     });
   }
+});
+
+describe("the pinned places' flags (epic-journey-places, OKR-7)", () => {
+  const places = readFileSync(join(ROOT, "src/components/graph-journey/places/places.css"), "utf8");
+  const LIVE = readToken(CSS, "place-live").rgb;
+  const WARN = readToken(CSS, "place-warn").rgb;
+
+  /** The rule under `selector`, which the geometry below is read from. */
+  const rule = (selector: string) => {
+    const at = places.indexOf(`\n${selector} {`);
+    if (at < 0) throw new Error(`no rule ${selector}`);
+    return places.slice(at, places.indexOf("}", at));
+  };
+  const number = (selector: string, pattern: RegExp) => {
+    const found = pattern.exec(rule(selector));
+    if (found === null) throw new Error(`${selector} has no ${pattern}`);
+    return Number(found[1]);
+  };
+
+  /** A flag's parts in the map's pixels: its rock, what grows at its foot, and its words' box. */
+  function parts(slot: number, { form, left, top, width, height }: FlagBox) {
+    const bottom = top + height;
+    const standing = (share: number, wide: number, from: number): Box => ({
+      left: from,
+      top: bottom - height * share,
+      width: wide,
+      height: height * share,
+    });
+    const growth = number(".place-floor", /height: (\d+)%/) / 100;
+    if (form !== "full") {
+      const low = '.place-flag[data-form="compact"]';
+      const wide = Math.min(width, height * 3.2);
+      const indent =
+        height * number(`${low} .place-words`, /left: calc\(var\(--flag-h\) \* ([\d.]+)/);
+      const foot = bottom - number(`${low} .place-words`, /bottom: (\d+)px/);
+      const lines = height >= 48 ? 14 * 1.25 + 22 : 22;
+      return {
+        rock: standing(number(`${low} .place-rock`, /height: (\d+)%/) / 100, wide, left - 2),
+        floor: standing(growth, wide, left - 2),
+        words: { left: left + indent, top: foot - lines, width: width - indent, height: lines },
+      };
+    }
+    const staff = number(
+      slot === 4 ? '.place-flag[data-slot="4"]' : ".place-flag",
+      /--staff: ([\d.]+)%/,
+    );
+    const indent =
+      (width * staff) / 100 + height * number(".place-words", /--flag-h\) \* ([\d.]+)\)/);
+    const foot = bottom - (height * number(".place-words", /bottom: (\d+)%/)) / 100;
+    const lines = 21 * 1.25 + 28;
+    return {
+      rock: standing(number(".place-rock,\n.place-floor", /height: (\d+)%/) / 100, width, left),
+      floor: standing(growth, width, left),
+      words: { left: left + indent, top: foot - lines, width: width - indent, height: lines },
+    };
+  }
+
+  for (const id of Object.keys(LANDSCAPES) as LandscapeId[]) {
+    it(`keep every name and reading at ${FLOOR}:1 over the ${id}, in every light and size`, () => {
+      const failures: string[] = [];
+      for (const [width, height, sources] of [
+        [1500, 900, false],
+        [1180, 780, false],
+        [1500, 900, true],
+        [900, 700, false],
+        [700, 800, false],
+      ] as const) {
+        // The art covers the map, centred and standing on its foot (`.journey-stage`).
+        const scale = STAGE.width / Math.max(width, (height * STAGE.width) / STAGE.height);
+        const shift = (STAGE.width - width * scale) / 2;
+        const inArt = (box: Box): Box => ({
+          left: box.left * scale + shift,
+          top: STAGE.height - (height - box.top) * scale,
+          width: box.width * scale,
+          height: box.height * scale,
+        });
+        const { flags } = placesLayout({
+          width,
+          height,
+          filled: [true, true, true, true, true],
+          rightSlots: 4,
+          sources,
+          bottomReserve: 0,
+        });
+        flags.forEach((box, slot) => {
+          if (box === null) throw new Error("a flag is missing");
+          const { rock, floor, words } = parts(slot, box);
+          const ground = GROUND[slot];
+          const low = box.form === "compact" && ground.floor !== null;
+          const cutouts = [
+            { png: art(low ? LOW_ROCK : ground.rock), box: inArt(rock) },
+            ...(ground.floor === null ? [] : [{ png: art(ground.floor), box: inArt(floor) }]),
+          ];
+          for (const [light, layer] of lights(SCENES[id])) {
+            // Each cut-out alone over the art: where they overlap, neither is brighter than both.
+            for (const cutout of cutouts) {
+              const { brightest } = sampleLabel(
+                {
+                  landscape: art(LANDSCAPES[id].art),
+                  light: layer,
+                  glows: glowsOf(SCENES[id]),
+                  cutout,
+                  scrim: SCRIMS["scrim-strong"],
+                  label: inArt(words),
+                },
+                INK,
+              );
+              const quiet = over(brightest, { rgb: INK, alpha: 0.8 });
+              // The dot is a shape beside words in the ink: 3:1 is its line.
+              for (const [what, ink, least] of [
+                ["name", INK, FLOOR],
+                ["quiet", quiet, FLOOR],
+                ["fresh", LANTERN, FLOOR],
+                ["warn", WARN, FLOOR],
+                ["live dot", LIVE, 3],
+              ] as const) {
+                const ratio = contrast(ink, brightest);
+                if (ratio < least) {
+                  failures.push(`${width}×${height} ${slot} ${light} ${what}: ${ratio.toFixed(2)}`);
+                }
+              }
+            }
+          }
+        });
+      }
+      expect(failures).toEqual([]);
+    });
+  }
+
+  it("keep their readings over an open inspector, whose shade reaches up to them", () => {
+    const river = readFileSync(join(ROOT, "src/components/graph-journey/river.css"), "utf8");
+    const pill = readToken(CSS, "river-pill");
+    expect(rule(".place-flag[data-shaded] .place-words::before")).toMatch(
+      /var\(--river-scrim\)[^;]*var\(--river-scrim-strong\)/,
+    );
+    // A reading's line ends this far over the flag's foot.
+    const foot = number('.place-flag[data-form="compact"] .place-words', /bottom: (\d+)px/);
+    for (const [selector, heights] of [
+      [".journey-water-inspector::before", [130, 206, 231]],
+      ['.journey-water-inspector[data-expanded="true"]::before', [230, 302, 357]],
+    ] as const) {
+      const at = river.indexOf(`\n${selector} {`);
+      const shade = river.slice(at, river.indexOf("\n}", at));
+      const reach = Number(/inset: -(\d+)px 0 0;/.exec(shade)?.[1]);
+      // The gradient's stops, from the inspector's foot up: how much of the pill, and where.
+      const stops = [
+        ...shade.matchAll(
+          /(?:var\(--river-pill\) (\d+)%, (?:black|transparent)\)|(transparent)) (\d+)%/g,
+        ),
+      ].map(([, share, , where]) => ({
+        alpha: share === undefined ? 0 : (pill.alpha * Number(share)) / 100,
+        where: Number(where) / 100,
+      }));
+      expect(stops.length, selector).toBeGreaterThanOrEqual(4);
+      for (const tall of heights) {
+        const here = (tall + overInspector(tall) + foot) / (tall + reach);
+        const i = stops.findIndex(({ where }) => where >= here);
+        const [low, high] = [stops[i - 1], stops[i]];
+        const part = (here - low.where) / (high.where - low.where);
+        const veil = { rgb: pill.rgb, alpha: low.alpha + part * (high.alpha - low.alpha) };
+        // White under both scrims: no art is brighter.
+        const ground = over(over([255, 255, 255], SCRIMS["scrim-strong"]), SCRIMS.scrim);
+        for (const ink of [over(ground, { rgb: INK, alpha: 0.8 }), LANTERN, WARN]) {
+          expect(
+            contrast(over(ink, veil), over(ground, veil)),
+            `${selector} at ${tall}px`,
+          ).toBeGreaterThanOrEqual(FLOOR);
+        }
+      }
+    }
+  });
+
+  it("light the banner the person stands at, and none of its words", () => {
+    const glow = rule(".place-flag[data-here]::before");
+    const from = /left: calc\(var\(--staff\) - var\(--flag-h\) \* ([\d.]+)\)/.exec(glow);
+    const wide = /width: calc\(var\(--flag-h\) \* ([\d.]+)\)/.exec(glow);
+    const words = number(".place-words", /--flag-h\) \* ([\d.]+)\)/);
+    expect(Number(wide?.[1]) - Number(from?.[1])).toBeLessThanOrEqual(words + 1e-9);
+  });
+
+  it("keep each icon at 3:1 on its cloth, in the cloth's own light", () => {
+    // The lightest the folds are where the icon is (`cloth.tsx`), with no hour's light over it.
+    const lit: Rgba = { rgb: readToken(CSS, "place-fold-lit").rgb, alpha: 0.07 };
+    for (const cloth of ["red", "blue", "green", "amber", "jade", "plum"]) {
+      const dyed = over(readToken(CSS, `place-${cloth}`).rgb, lit);
+      expect(contrast(INK, dyed), cloth).toBeGreaterThanOrEqual(3);
+    }
+  });
+
+  it("keep a phone's marks at 3:1 on the row's own ground, over the water they stand on", () => {
+    const pill = readToken(CSS, "river-pill");
+    const share = number(".place-tray", /var\(--river-pill\) (\d+)%, transparent/) / 100;
+    for (const id of Object.keys(LANDSCAPES) as LandscapeId[]) {
+      const { brightest } = sampleLabel(
+        {
+          landscape: art(LANDSCAPES[id].art),
+          light: null,
+          scrim: { ...pill, alpha: pill.alpha * share },
+          // The middle of the river at its foot, as a tall narrow map crops it.
+          label: { left: px(25), top: py(72), width: px(50), height: py(28) },
+        },
+        INK,
+      );
+      // Each mark has a ring of the pill's own colour around it, over the row's.
+      const around = over(brightest, pill);
+      for (const ink of [LIVE, WARN, LANTERN]) {
+        expect(contrast(ink, around), id).toBeGreaterThanOrEqual(3);
+      }
+    }
+  });
 });

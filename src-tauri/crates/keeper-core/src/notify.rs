@@ -492,6 +492,21 @@ pub fn notify_recording_warning(platform: &dyn Platform, message: &str) {
     }
 }
 
+/// Post the native notification for a warning that left the session **paused**: its
+/// microphone is gone and there is no other one (Linux's recorder).
+///
+/// Its own entry for [`notify_recording_stopped`]'s reason: the warning copy asserts
+/// "the recording is still running". Same suppression policy and failure posture.
+pub fn notify_recording_paused(platform: &dyn Platform, reason: &str) {
+    if let Err(e) = platform.notify("Recording paused", reason, &NotifyTarget::None) {
+        // Best-effort: a notifier failure never blocks the recording driver.
+        tracing::warn!(
+            error = %e,
+            "notify: could not post recording-paused notification; swallowing"
+        );
+    }
+}
+
 /// Post the Story 18.5 recording-**stopped** native notification for the live
 /// disk guard's graceful hard-floor stop (`free < RECORDING_MIN_FREE_BYTES`).
 ///

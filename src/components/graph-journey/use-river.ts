@@ -17,7 +17,7 @@ import type {
   GraphWatchOutput,
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
-import { Atlas, type AtlasFrame, driveKey, notHere } from "./atlas";
+import { Atlas, type AtlasFrame, driveKey, isGone, notHere } from "./atlas";
 import { pageSizeFor } from "./layout";
 
 declare global {
@@ -172,8 +172,21 @@ export interface River extends RiverState {
   reveal(): void;
   /** Draw `id`'s incoming links on the map, or none (`null`). */
   showIncoming(id: string | null): void;
+  /**
+   * Back to a map as it was asked (epic-journey-places, JP/AD-5), its right bank scrolled as it was:
+   * `gone` when its stone is not there any more, and the map stays where it is.
+   */
+  revisit(request: RiverRequest, bankOffset: number): Promise<Revisited>;
+  /** Nothing is being read for the person: the frame on screen is where they asked to be. */
+  settled(): boolean;
+  /** Give up what is on its way: the person went to something that is no stone of the map. */
+  stay(): void;
+  /** How many stones the right bank draws: flags beside it may leave room for fewer than a page. */
+  setBankShown(count: number): void;
   retry(): void;
 }
+
+export type Revisited = "landed" | "gone" | "failed";
 
 const INITIAL: RiverState = {
   status: "loading",
@@ -233,84 +246,106 @@ export function useRiver(start?: RiverFocus): River {
   const bankKey = useRef("");
   /** Pages currently being fetched for smooth scrolling so we never duplicate in-flight reads. */
   const bankFetching = useRef(new Set<number>());
+  /** A step back that is looking its stone up, and has not asked for its frame yet. */
+  const recalling = useRef(0);
+  /** The most stones the bank draws at once. */
+  const bankShown = useRef(Number.POSITIVE_INFINITY);
 
-  const load = useCallback(async (atlas: Atlas, request: RiverRequest, step: boolean) => {
-    seq.current += 1;
-    const mine = seq.current;
-    if (step) {
-      stepIds.current += 1;
-      stepMark("journey.step.start", stepIds.current);
-      pending.current = { request, step: stepIds.current };
-    }
-    // A watch re-read that overtakes a step reads the step's input and paints for it.
-    const stepId = pending.current?.step ?? null;
-    // A re-read of what is asked already changes nothing: no render for it.
-    setState((s) => (s.asked === request ? s : { ...s, asked: request }));
-    try {
-      let settled = request;
-      let frame = await frameOf(atlas, settled);
-      // Every frame says its own depth: keep it, so a later page size is right. A frame whose landscape holds another page size than the one asked is asked once
-      // more (E02-REQ-47) — a cold open below the root.
-      const depth = Math.max(frame.path.length, 1);
-      if (depth !== settled.depth) {
-        const resized = pageSizeFor(depth) !== pageSizeFor(settled.depth);
-        settled = { ...settled, depth };
-        if (resized && mine === seq.current) frame = await frameOf(atlas, settled);
+  /** Read `request` and draw it; what became of it, `null` when another overtook it. */
+  const load = useCallback(
+    async (
+      atlas: Atlas,
+      request: RiverRequest,
+      step: boolean,
+      at?: number,
+    ): Promise<Revisited | null> => {
+      seq.current += 1;
+      const mine = seq.current;
+      if (step) {
+        stepIds.current += 1;
+        stepMark("journey.step.start", stepIds.current);
+        pending.current = { request, step: stepIds.current };
       }
-      if (mine !== seq.current) return;
-      pending.current = null;
-      const nextBankKey = bankKeyOf(frame, settled.hidden);
-      const prevBankKey = bankKey.current;
-      if (prevBankKey !== nextBankKey) {
-        bankKey.current = nextBankKey;
-        bankFetching.current.clear();
-      }
-      const ownBank = frame.banks.find((b) => b.owner === frame.focus);
-      setState((s) => {
-        const cache = mergeBankFromFrame(s.bankKey, s.bankCache, frame, nextBankKey);
-        // Watch re-reads (`!step`) on the same focus/drives/priority preserve the person's
-        // right-bank scroll position instead of snapping back to the top.
-        const sameView =
-          !step &&
-          s.frame !== null &&
-          s.shown.hidden === settled.hidden &&
-          s.frame.focus === frame.focus &&
-          s.frame.min_priority === frame.min_priority &&
-          settled.page === s.shown.page;
-        const reachable =
-          ownBank === undefined ? 0 : Math.max(0, ownBank.total - ownBank.below_priority);
-        const perPage = Math.max(1, pageSizeFor(settled.depth));
-        const maxOffset = Math.max(0, reachable - perPage);
-        const nextOffset = sameView
-          ? Math.max(0, Math.min(maxOffset, s.bankOffset))
-          : (ownBank?.first ?? 0);
-        return {
-          ...s,
-          status: "ready",
-          frame,
-          shown: settled,
-          asked: settled,
-          error: missingSentence(frame.failed),
-          bankOffset: nextOffset,
-          bankKey: nextBankKey,
-          bankCache: cache,
-        };
-      });
-      if (stepId !== null) {
-        toPaint.current.push(stepId);
-        setSettled((n) => n + 1);
-      }
-    } catch (error) {
-      if (mine !== seq.current) return;
-      pending.current = null;
-      setState((s) => {
-        if (s.frame === null && notHere(error)) {
-          return { ...s, status: "unavailable", error: null };
+      // A watch re-read that overtakes a step reads the step's input and paints for it.
+      const stepId = pending.current?.step ?? null;
+      // A re-read of what is asked already changes nothing: no render for it.
+      setState((s) => (s.asked === request ? s : { ...s, asked: request }));
+      try {
+        let settled = request;
+        let frame = await frameOf(atlas, settled);
+        // Every frame says its own depth: keep it, so a later page size is right. A frame whose landscape holds another page size than the one asked is asked once
+        // more (E02-REQ-47) — a cold open below the root.
+        const depth = Math.max(frame.path.length, 1);
+        if (depth !== settled.depth) {
+          const resized = pageSizeFor(depth) !== pageSizeFor(settled.depth);
+          settled = { ...settled, depth };
+          if (resized && mine === seq.current) frame = await frameOf(atlas, settled);
         }
-        return { ...s, status: s.frame === null ? "failed" : "ready", error: sentence(error) };
-      });
-    }
-  }, []);
+        if (mine !== seq.current) return null;
+        pending.current = null;
+        const nextBankKey = bankKeyOf(frame, settled.hidden);
+        const prevBankKey = bankKey.current;
+        if (prevBankKey !== nextBankKey) {
+          bankKey.current = nextBankKey;
+          bankFetching.current.clear();
+        }
+        const ownBank = frame.banks.find((b) => b.owner === frame.focus);
+        // What is asked next in the same breath, before React has drawn this, goes on from here.
+        latest.current = { ...latest.current, frame, shown: settled, asked: settled };
+        setState((s) => {
+          const cache = mergeBankFromFrame(s.bankKey, s.bankCache, frame, nextBankKey);
+          // Watch re-reads (`!step`) on the same focus/drives/priority preserve the person's
+          // right-bank scroll position instead of snapping back to the top.
+          const sameView =
+            !step &&
+            s.frame !== null &&
+            s.shown.hidden === settled.hidden &&
+            s.frame.focus === frame.focus &&
+            s.frame.min_priority === frame.min_priority &&
+            settled.page === s.shown.page;
+          const reachable =
+            ownBank === undefined ? 0 : Math.max(0, ownBank.total - ownBank.below_priority);
+          const perPage = Math.max(1, Math.min(pageSizeFor(settled.depth), bankShown.current));
+          const maxOffset = Math.max(0, reachable - perPage);
+          const wanted = at ?? (sameView ? s.bankOffset : null);
+          const nextOffset =
+            wanted === null ? (ownBank?.first ?? 0) : Math.max(0, Math.min(maxOffset, wanted));
+          return {
+            ...s,
+            status: "ready",
+            frame,
+            shown: settled,
+            asked: settled,
+            error: missingSentence(frame.failed),
+            bankOffset: nextOffset,
+            bankKey: nextBankKey,
+            bankCache: cache,
+          };
+        });
+        if (stepId !== null) {
+          toPaint.current.push(stepId);
+          setSettled((n) => n + 1);
+        }
+        return "landed";
+      } catch (error) {
+        if (mine !== seq.current) return null;
+        pending.current = null;
+        if (at !== undefined && isGone(error)) {
+          // A step back to a stone that is gone: whoever asked goes one further, or says so.
+          setState((s) => ({ ...s, asked: s.shown }));
+          return "gone";
+        }
+        setState((s) => {
+          if (s.frame === null && notHere(error)) {
+            return { ...s, status: "unavailable", error: null };
+          }
+          return { ...s, status: s.frame === null ? "failed" : "ready", error: sentence(error) };
+        });
+        return "failed";
+      }
+    },
+    [],
+  );
 
   // The drives, then the wanted focus's frame, else the root's. A failed `app.domains` is asked again
   // by Retry.
@@ -510,7 +545,7 @@ export function useRiver(start?: RiverFocus): River {
         ? bank.stones.length
         : pageSizeFor(now.shown.depth),
     );
-    const maxOffset = Math.max(0, reachable - perPage);
+    const maxOffset = Math.max(0, reachable - Math.min(perPage, bankShown.current));
     const clamped = Math.max(0, Math.min(maxOffset, Math.round(offset)));
     const firstPage = Math.floor(clamped / perPage);
     const lastPage = Math.floor(Math.min(reachable - 1, clamped + perPage - 1) / perPage);
@@ -674,6 +709,37 @@ export function useRiver(start?: RiverFocus): River {
       },
       [step],
     ),
+    revisit: useCallback(
+      async (request, bankOffset) => {
+        const { atlas } = latest.current;
+        if (atlas === null) return "failed";
+        const { focus } = request;
+        // Its turn begins now: what is pressed while it is looked up overtakes it, and what was being
+        // read is overtaken.
+        seq.current += 1;
+        const mine = seq.current;
+        pending.current = null;
+        recalling.current = mine;
+        // A window opened anew has not met this stone yet.
+        const gone = focus !== null && (await atlas.hasLost(focus));
+        if (recalling.current === mine) recalling.current = 0;
+        if (mine !== seq.current) return "failed";
+        if (gone) return "gone";
+        return (await load(atlas, { ...request, selected: null }, true, bankOffset)) ?? "failed";
+      },
+      [load],
+    ),
+    settled: useCallback(() => pending.current === null && recalling.current === 0, []),
+    stay: useCallback(() => {
+      if (pending.current === null && recalling.current === 0) return;
+      seq.current += 1;
+      pending.current = null;
+      recalling.current = 0;
+      setState((s) => (s.asked === s.shown ? s : { ...s, asked: s.shown }));
+    }, []),
+    setBankShown: useCallback((count) => {
+      bankShown.current = count;
+    }, []),
     retry: useCallback(() => {
       const now = latest.current;
       if (now.atlas === null || now.absent !== null) {

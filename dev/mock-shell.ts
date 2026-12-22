@@ -52,7 +52,6 @@ import {
   TRIAGE_SURFACE_ID,
   TRIAGE_TITLE,
 } from "@/components/a2ui/fixtures";
-import { IDLE_RECORDING_STATUS } from "@/hooks/use-recording-session";
 import { CATALOGUE_DIGEST, type CoreFrame } from "@/lib/core";
 import type { Cypher } from "@/lib/core/gen/operations";
 import type {
@@ -206,6 +205,8 @@ import {
   MOCK_NIX,
 } from "./mock-desktop";
 import { graphMockHandlers } from "./mock-graph";
+import { mockWindowOpened, placesMockHandlers } from "./mock-places";
+import { RECORDING_MOCK_PROFILES, recordingMockHandlers } from "./recording-fixture";
 import { stopped } from "./river-cypher-fixture";
 import { RIVER_DOMAIN, RIVER_DRIVES, riverLeafText } from "./river-fixture";
 import { growSearch } from "./river-search-fixture";
@@ -8753,7 +8754,8 @@ function mockDrivesSync(): DrivesSyncVm {
                   total: uploadTotal,
                   sentence: "Uploading.",
                 },
-                conflicts: [],
+                // On the map (`?river=drives`) a file of it has two versions, to be followed there.
+                conflicts: riverParam === "drives" ? [MOCK_SURVEY_COPY] : [],
               },
             },
           },
@@ -8913,7 +8915,19 @@ const MOCK_READ_ONLY_WRITE =
       };
 type MockReadOnlyEntry = Omit<ReadOnlyListingVm["entries"][number], "local" | "node" | "tags">;
 const MOCK_Q4_ENTRY = "01JGENTRY0000000000000000Q4";
+/** A file of the river's fixture, here so a conflict can lead to its stone. */
+const MOCK_SURVEY = "Work/Survey brief.md";
+const MOCK_SURVEY_COPY = "Work/Survey brief.sync-conflict-20261221-101500-nas.md";
 const MOCK_READ_ONLY_TREE: Record<string, MockReadOnlyEntry[]> = {
+  Work: [MOCK_SURVEY, MOCK_SURVEY_COPY].map((path) => ({
+    id: path === MOCK_SURVEY ? "ro-survey" : "ro-survey-copy",
+    name: path.slice("Work/".length),
+    path,
+    kind: "file",
+    size: 4_200,
+    mediaType: "text/markdown",
+    mtimeMs: 1_764_000_000_000,
+  })),
   "": [
     {
       id: "ro-photos",
@@ -9030,15 +9044,23 @@ function mockReadOnlyEntries(path: string): ReadOnlyListingVm["entries"] {
             lifecycle: "active",
             titleGenerated: true,
           }
-        : entry.id === MOCK_Q4_ENTRY
+        : entry.id === "ro-survey"
           ? {
-              id: "n-q4",
+              id: "f-survey",
               kind: "Resource",
-              title: "Q4 report.md",
+              title: "Survey brief",
               lifecycle: "active",
               titleGenerated: false,
             }
-          : null,
+          : entry.id === MOCK_Q4_ENTRY
+            ? {
+                id: "n-q4",
+                kind: "Resource",
+                title: "Q4 report.md",
+                lifecycle: "active",
+                titleGenerated: false,
+              }
+            : null,
     tags: entry.id === "ro-plan" ? ["planning", "2026"] : [],
   }));
 }
@@ -10386,6 +10408,7 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     const link = String(payload.link ?? "");
     const mode = payload.mode === "file" ? "&mode=file" : "";
     window.open(`/journey.html?link=${encodeURIComponent(link)}${mode}`, "_blank", "noopener");
+    mockWindowOpened(link, String(payload.title ?? ""), payload.mode === "file");
     return "opened";
   },
   files_readonly_text: (payload) => {
@@ -10514,6 +10537,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   ...wireHandlers,
   ...a2uiHandlers,
   ...graphMockHandlers(),
+  ...placesMockHandlers(),
   ...sessionHandlers,
   ...peopleHandlers,
   ...instanceHandlers,
@@ -10773,10 +10797,10 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     active: false,
     conflict: null,
   }),
-  // Nothing records in the browser. Without an answer the session hook adopted
-  // `null` and every surface that reads the snapshot — a note's New recording
-  // widget among them — threw on `status.outputPath`.
-  recording_status: () => IDLE_RECORDING_STATUS,
+  // No microphone is opened in the browser: an audio recording is played, with its pause
+  // (`?audio=`). Without an answer to `recording_status` the session hook adopted `null` and
+  // every surface that reads the snapshot threw on `status.outputPath`.
+  ...recordingMockHandlers(),
   // Granted, so the browser shows the setup a person with permissions sees.
   recording_permission: () => ({
     screenRecording: "granted",
@@ -11054,7 +11078,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   // role (119.4), keyed by its `files-<hex>` id.
   recording_destination_profiles: (): RecordingProfileVm[] =>
     MOCK_OPEN_FOLDER.folder === null
-      ? []
+      ? RECORDING_MOCK_PROFILES
       : [
           {
             id: MOCK_OPEN_DRIVE_ID,
@@ -11062,6 +11086,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
             recordingsRoot: `${MOCK_OPEN_FOLDER.folder}/recordings`,
             subfolder: "recordings",
           },
+          ...RECORDING_MOCK_PROFILES,
         ],
   // Two sessions, two shapes: a table would answer the flat one for both and
   // the folder-shaped row would render as something it is not.

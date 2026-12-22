@@ -281,6 +281,30 @@
   --river-on-lantern: #14211c;
   --river-lantern-pane: #ffe9b0;
   --river-shadow: rgba(0, 0, 0, 0.5);
+  /* The places on the river (epic-journey-places): the dyes of the banners, the staff's cedar and
+     brass by day and at dusk, and what a reading says in beyond the map's own ink. */
+  --place-red: #a44634;
+  --place-blue: #2e6679;
+  --place-green: #536846;
+  --place-amber: #a96c26;
+  --place-jade: #316b5d;
+  --place-plum: #775670;
+  --place-ink: #21130b;
+  --place-wood: #c4935a;
+  --place-wood-lit: #f3d79c;
+  --place-brass: #f3c677;
+  --place-moss: #7d8a3a;
+  --place-dusk-wood: #a67a4d;
+  --place-dusk-wood-lit: #dcbf88;
+  --place-dusk-brass: #e9b765;
+  --place-dusk-moss: #66753a;
+  --place-gleam: #fff6dc;
+  --place-fold: #1b0d06;
+  --place-fold-lit: #fff0c4;
+  --place-dye: #120a06;
+  --place-live: #ff8d75;
+  --place-warn: #ffd1a3;
+  --place-dark: #0e1815;
 }
 
 .dark {
@@ -390,6 +414,30 @@
   --river-on-lantern: #14211c;
   --river-lantern-pane: #ffe9b0;
   --river-shadow: rgba(0, 0, 0, 0.5);
+  /* The places on the river (epic-journey-places): the dyes of the banners, the staff's cedar and
+     brass by day and at dusk, and what a reading says in beyond the map's own ink. */
+  --place-red: #a44634;
+  --place-blue: #2e6679;
+  --place-green: #536846;
+  --place-amber: #a96c26;
+  --place-jade: #316b5d;
+  --place-plum: #775670;
+  --place-ink: #21130b;
+  --place-wood: #c4935a;
+  --place-wood-lit: #f3d79c;
+  --place-brass: #f3c677;
+  --place-moss: #7d8a3a;
+  --place-dusk-wood: #a67a4d;
+  --place-dusk-wood-lit: #dcbf88;
+  --place-dusk-brass: #e9b765;
+  --place-dusk-moss: #66753a;
+  --place-gleam: #fff6dc;
+  --place-fold: #1b0d06;
+  --place-fold-lit: #fff0c4;
+  --place-dye: #120a06;
+  --place-live: #ff8d75;
+  --place-warn: #ffd1a3;
+  --place-dark: #0e1815;
 }
 
 /* Long-press / swipe targets (Story 13.6): suppress the native iOS callout and

@@ -9,14 +9,15 @@
  *
  * - **Paths, both of them.** `relative_path` is what the index stores and what
  *   the surface prints as inert text where there is no file manager to reveal
- *   into; `absolute_path` is the same session folder joined onto the EFFECTIVE
- *   destination root by the command. No frontend surface ever joins a root and
- *   a subfolder itself (AD-65) — Rust composes the destination in one place, so
+ *   into; `absolute_path` is the same session folder joined onto the recordings
+ *   root it was recorded under by the command. No frontend surface ever joins a
+ *   root and a subfolder itself (AD-65) — Rust composes the path in one place, so
  *   Reveal cannot open a folder the recorder would not have written to.
- * - **Duration and size**, because the row shows them. `duration_ms` is derived
- *   from the two stamps and `total_bytes` is summed from the session's
- *   `recording_segments` rows; neither is a column on the session row, and
- *   neither is worth a second copy that could go stale.
+ * - **Duration and size**, because the row shows them. `duration_ms` is what the
+ *   session's `recording_segments` rows say was recorded, or the span of the two
+ *   stamps where they do not say, and `total_bytes` is their sum; neither is a
+ *   column on the session row, and neither is worth a second copy that could go
+ *   stale.
  * - **Tags decoded.** The engine hands back the stored JSON text (the column is
  *   the truth, Story 42.1); a chip list is `string[]`, and decoding it once in
  *   Rust means the frontend never parses a database column.
@@ -38,10 +39,13 @@ sessionId: string,
  */
 relativePath: string, 
 /**
- * The absolute session folder — [`Self::relative_path`] resolved against
- * the effective recordings destination by the command, and the Reveal
+ * The absolute session folder — [`Self::relative_path`] resolved by the
+ * command against the recordings root the session is under (the drive it was
+ * recorded into, whichever one recordings go into now), and the Reveal
  * target. Current by construction: Story 42.1's row follows the session
- * through a retitle, so this is where the folder is NOW.
+ * through a retitle, so this is where the folder is NOW. A session of a drive
+ * that is not on this device now has only its relative path here, which
+ * reveals nothing.
  */
 absolutePath: string, 
 /**
@@ -60,7 +64,8 @@ startedTs: number | null,
  */
 endedTs: number | null, 
 /**
- * How long the session ran, in milliseconds — `ended_ts - started_ts`, and
+ * How long the session is, in milliseconds: what was recorded, its pauses left
+ * out, where every segment says its length, else `ended_ts - started_ts`; and
  * `null` unless BOTH stamps are present. A session that has no end has no
  * duration yet, and "now minus the start" would be a different fact
  * (elapsed time) wearing this one's name, computed against a clock
@@ -92,8 +97,8 @@ tags: Array<string>,
  * session's first screen segment, or its first segment of any track when
  * it captured no screen (an audio-only session still has something to
  * play). `null` when the session has no segment row at all — nothing was
- * written, so there is nothing to play, and the surface omits the action
- * rather than opening the folder and calling that playback.
+ * written, so there is nothing to play — and when its drive is not on this
+ * device now; the surface omits the action rather than opening the folder and calling that playback.
  */
 playablePath: string | null, 
 /**

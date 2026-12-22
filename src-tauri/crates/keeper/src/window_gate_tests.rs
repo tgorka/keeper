@@ -149,6 +149,27 @@ fn a_journey_window_invokes_only_its_allowlist() {
     assert!(!admits(&journey, "files_readonly_list"));
 }
 
+/// Every window that draws the map shows and changes the same flags (JP/AD-2);
+/// what the device uses and which windows are open is keeper's app window's
+/// alone (JP/AD-7).
+#[test]
+fn a_journey_window_has_the_flags_and_not_the_device() {
+    let journey = crate::journey_window::journey_label("keeper://d/tgdrive/node/n");
+    for name in ["journey_places_get", "journey_places_change"] {
+        assert!(admits("main", name), "{name}");
+        assert!(admits(&journey, name), "{name}");
+        assert!(!admits("quick-capture", name), "{name}");
+    }
+    let all = registered();
+    for name in ["device_facts", "keeper_windows", "keeper_window_show"] {
+        assert!(all.iter().any(|n| n == name), "{name} is registered");
+        assert!(admits("main", name), "{name}");
+        for label in [&journey, "quick-capture", "voice", "print-a1"] {
+            assert!(!admits(label, name), "{label} {name}");
+        }
+    }
+}
+
 /// The gate is the handler: `lib.rs` wraps the one registration with it.
 #[test]
 fn the_one_registration_passes_the_gate() {

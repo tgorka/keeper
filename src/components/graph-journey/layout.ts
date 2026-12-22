@@ -14,6 +14,7 @@ import type {
   GraphRiverStoneVm,
 } from "@/lib/core/gen/operations";
 import { usePlatformStore } from "@/lib/stores/platform";
+import type { Room } from "./places/slots";
 import SLOTS from "./slots.json";
 
 /** The stage the art and the slots share: the landscapes' own size (1672×941). */
@@ -231,21 +232,105 @@ export function journeyPlacement(frame: GraphRiverOutput, landscape: Landscape):
   return placed;
 }
 
-/** Actual bounds on the visible Journey map in CSS pixels. The landscape can still crop
- * behind this plane, but neither a cropped bank nor the waterline inspector can hide a control. */
+/** Two boxes share a point: touching sides do not count. */
+const meets = (a: Rect, b: Rect) =>
+  a.left < b.left + b.width &&
+  b.left < a.left + a.width &&
+  a.top < b.top + b.height &&
+  b.top < a.top + a.height;
+
+/** Air between two stones of one bank that the flags pushed together. */
+const STONE_GAP = 6;
+/** What the parent still says its name and its count in. */
+const PARENT_MIN = 56;
+/** Under this the current stone rather gives width to a source above it than height. */
+const RIVER_MIN = 200;
+
+/**
+ * The left bank between `top` and `bottom`: the first source, the parent, the second source, each
+ * where it was when that is free. What does not fit is taken from the parent first, which has the
+ * most, then from all alike.
+ */
+function settleLeft(
+  column: readonly { box: Rect; parent: boolean }[],
+  { top, bottom }: Room["left"],
+): void {
+  const free = bottom - top - STONE_GAP * (column.length - 1);
+  const tall = () => column.reduce((sum, { box }) => sum + box.height, 0);
+  const parent = column.find((one) => one.parent)?.box;
+  if (parent !== undefined && tall() > free) {
+    parent.height = Math.max(PARENT_MIN, parent.height - (tall() - free));
+  }
+  const share = Math.min(1, free / tall());
+  let head = top;
+  for (const { box } of column) {
+    // Shrunk about its own middle, so a stone keeps its spot while there is room for it.
+    const middle = box.top + box.height / 2;
+    box.height *= share;
+    box.top = Math.max(head, middle - box.height / 2);
+    head = box.top + box.height + STONE_GAP;
+  }
+  let foot = bottom;
+  for (const { box } of [...column].reverse()) {
+    box.top = Math.min(box.top, foot - box.height);
+    foot = box.top - STONE_GAP;
+  }
+}
+
+/**
+ * The right bank between `top` and `bottom`: where the landscape has its stones when they all fit
+ * there, else evenly spread, each as tall as it may be.
+ */
+function settleRight(column: readonly Rect[], { top, bottom }: Room["right"]): void {
+  let end = top;
+  const fits = column.every((box) => {
+    const free = box.top >= end && box.top + box.height <= bottom;
+    end = box.top + box.height;
+    return free;
+  });
+  if (fits) return;
+  const free = bottom - top - STONE_GAP * (column.length - 1);
+  for (const box of column) box.height = Math.min(box.height, free / column.length);
+  const spare = column.reduce((left, box) => left - box.height, free) / (column.length + 1);
+  let head = top + spare;
+  for (const box of column) {
+    box.top = head;
+    head += box.height + STONE_GAP + spare;
+  }
+}
+
+/** The current stone between `top` and `bottom`: moved while it fits, then shortened. */
+function settleRiver(box: Rect, { top, bottom }: Room["river"]): void {
+  box.height = Math.min(box.height, bottom - top);
+  box.top = Math.max(top, Math.min(box.top, bottom - box.height));
+}
+
+/**
+ * Actual bounds on the visible Journey map in CSS pixels. The landscape can still crop
+ * behind this plane, but neither a cropped bank nor the waterline inspector can hide a control.
+ *
+ * `room` is what the pinned places' flags leave (`placesLayout`): every stone keeps inside it, and a
+ * child past `room.right.slots` has no box at all, so the caller draws no more than that. With
+ * `null` the map is as it is without flags.
+ */
 export function journeyBounds(
   placed: readonly PlacedStone[],
   width: number,
   height: number,
   expanded: boolean,
   bottomReserve = 0,
+  room: Room | null = null,
 ): Map<string, Rect> {
   const phone = width <= 630;
   const tight = width <= 1020;
   const usableHeight = phone ? height : Math.max(280, height - bottomReserve);
-  const children = placed.filter((p) => p.place === "right");
+  const children = placed
+    .filter((p) => p.place === "right")
+    .slice(0, room?.right.slots ?? Number.POSITIVE_INFINITY);
   const sources = placed.filter((p) => p.place === "source");
-  const mixed = children.length > 0;
+  // A tight map's lone stone is wide enough to reach the flags on both banks: with flags up it keeps
+  // the column it has beside children.
+  const mixed = children.length > 0 || (room !== null && tight);
   const boxes = new Map<string, Rect>();
   const put = (p: PlacedStone, x: number, y: number, w: number, h: number) => {
     boxes.set(p.stone.node.id, { left: x - w / 2, top: y - h / 2, width: w, height: h });
@@ -266,6 +351,7 @@ export function journeyBounds(
       );
     } else if (place === "right") {
       const i = children.indexOf(p);
+      if (i < 0) continue;
       const size = phone ? Math.min(110, width * 0.222) : tight ? width * 0.193 : w;
       if (phone) {
         put(
@@ -312,15 +398,34 @@ export function journeyBounds(
       }
     }
   }
+  if (room !== null && !phone) {
+    const boxOf = (p: PlacedStone | undefined) => p && boxes.get(p.stone.node.id);
+    const parent = boxOf(placed.find((p) => p.place === "parent"));
+    const [above, below] = [boxOf(sources[0]), boxOf(sources[1])];
+    settleLeft(
+      [
+        { box: above, parent: false },
+        { box: parent, parent: true },
+        { box: below, parent: false },
+      ].filter((one): one is { box: Rect; parent: boolean } => one.box !== undefined),
+      room.left,
+    );
+    settleRight(
+      children.flatMap((p) => boxOf(p) ?? []),
+      room.right,
+    );
+  }
   const current = placed.find((p) => p.place === "river");
   if (!current) return boxes;
   if (phone) {
-    const room = height - (sources.length ? 348 : 277);
-    const h = expanded ? Math.min(455, room) : Math.min(220, room);
+    // Over the bottom bar, or over the flags that stand on it.
+    const foot = room === null ? 58 : height - room.river.bottom;
+    const free = height - ((sources.length ? 290 : 219) + foot);
+    const h = expanded ? Math.min(455, free) : Math.min(220, free);
     put(
       current,
       width / 2,
-      height - 58 - room / 2 + (expanded ? (room - h) / 2 : 0),
+      height - foot - free / 2 + (expanded ? (free - h) / 2 : 0),
       Math.min(width * (expanded ? 0.99 : 0.63), expanded ? 475 : 290),
       h,
     );
@@ -330,6 +435,8 @@ export function journeyBounds(
   if (!expanded) {
     const w = Math.min((width * slot.scale) / 100, usableHeight * 0.65);
     put(current, (width * slot.x) / 100, (usableHeight * slot.y) / 100, w, w * 0.8);
+    const box = boxes.get(current.stone.node.id);
+    if (room !== null && box !== undefined) settleRiver(box, room.river);
     return boxes;
   }
   const w = Math.min(
@@ -348,6 +455,40 @@ export function journeyBounds(
     width * (bottomReserve > 0 ? 0.52 : 0.55),
   );
   const x = tight ? width * (mixed ? 0.493 : 0.523) : (width * slot.x) / 100;
+  if (room !== null) {
+    const middle = (usableHeight * (bottomReserve > 0 ? Math.min(slot.y, 58) : slot.y)) / 100;
+    const box = { left: x - w / 2, top: middle - h / 2, width: w, height: h };
+    settleRiver(box, room.river);
+    const bank = Math.min(
+      width * 0.747,
+      ...children.map((p) => boxes.get(p.stone.node.id)?.left ?? width),
+    );
+    for (const [i, source] of sources.entries()) {
+      const beside = boxes.get(source.stone.node.id);
+      if (beside === undefined) continue;
+      if (i === 2) beside.left = Math.min(beside.left, bank - 4 - beside.width);
+      if (!meets(box, beside)) continue;
+      if (i < 2) {
+        const left = beside.left + beside.width + 4;
+        box.width -= left - box.left;
+        box.left = left;
+        continue;
+      }
+      // The third source hangs under the search field. It stands over the current stone while that
+      // leaves it its height, else beside it, as far toward the right bank as that bank lets it.
+      beside.top = Math.min(beside.top, room.river.top);
+      const top = beside.top + beside.height + 4;
+      if (box.top + box.height - top >= RIVER_MIN) {
+        box.height -= top - box.top;
+        box.top = top;
+        continue;
+      }
+      beside.left = bank - 4 - beside.width;
+      box.width = Math.min(box.width, beside.left - 4 - box.left);
+    }
+    boxes.set(current.stone.node.id, box);
+    return boxes;
+  }
   const y =
     bottomReserve > 0
       ? Math.min(usableHeight - h / 2 - 8, (usableHeight * Math.min(slot.y, 58)) / 100)
@@ -492,7 +633,16 @@ export function edgePath(from: Point, to: Point): string {
   return `M ${from.x} ${from.y} C ${from.x + dx} ${from.y}, ${to.x - dx} ${to.y}, ${to.x} ${to.y}`;
 }
 
-/** The point at the middle of {@link edgePath} (t = 0.5 of the cubic). */
+/**
+ * {@link edgePath} between what stands one over the other: it leaves and arrives upright, so its
+ * arrow points up or down as the line goes, not aside.
+ */
+export function uprightPath(from: Point, to: Point): string {
+  const dy = (to.y - from.y) * 0.5;
+  return `M ${from.x} ${from.y} C ${from.x} ${from.y + dy}, ${to.x} ${to.y - dy}, ${to.x} ${to.y}`;
+}
+
+/** The point at the middle of {@link edgePath} and {@link uprightPath} (t = 0.5 of the cubic). */
 export function edgeMiddle(from: Point, to: Point): Point {
   return { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 };
 }

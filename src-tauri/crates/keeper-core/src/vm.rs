@@ -3113,7 +3113,7 @@ pub enum RecordingUiState {
     Idle,
     /// The sidecar is pre-flighting (permission / source checks).
     Preflight,
-    /// Capture is live.
+    /// Capture is live, or paused: [`RecordingStatusVm::clock`] stands still then.
     Recording,
     /// A segment rotation is in progress (Epic 17; unreachable in 16.6).
     Rotating,
@@ -3249,7 +3249,8 @@ impl RecordingDurabilityVm {
 /// why it needs no new command and no new stream — the surface that asks
 /// "would what I have recorded survive?" is already asking this snapshot
 /// everything else it shows.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+// (No `Eq`: the clock carries a level.)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct RecordingStatusVm {
@@ -3271,7 +3272,8 @@ pub struct RecordingStatusVm {
     /// unplugged mid-recording. Set on the first sidecar `warning` event
     /// (last-write-wins message, NOT gated on any state — the session stays
     /// live) and never cleared for the rest of the session; it resets to
-    /// `None` only when a new session starts. Drives the tray's
+    /// `None` only when a new session starts, or, when it says why the session
+    /// is paused, once it goes on. Drives the tray's
     /// warning-marked status line and the banner's amber variant.
     pub warning: Option<String>,
     /// Total on-disk bytes of this session's `screen-####.mp4` segments (Story
@@ -3303,6 +3305,81 @@ pub struct RecordingStatusVm {
     /// session with no destination profile, and the idle snapshot, both read
     /// [`RecordingDurabilityVm::local`].
     pub durability: RecordingDurabilityVm,
+    /// Recorded time without the pauses, from the moment capture began. Absent before
+    /// that and with no session; once the session has ended it says what was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub clock: Option<RecordingClockVm>,
+}
+
+/// Recorded time, pauses left out: `recordedMs` before the current run, which began at
+/// `runningSinceEpochMs` (`null` while paused).
+// (No `Eq`: the level is a float.)
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RecordingClockVm {
+    #[ts(type = "number")]
+    pub recorded_ms: u64,
+    #[ts(type = "number | null")]
+    pub running_since_epoch_ms: Option<u64>,
+    /// Whether this session can be paused on this device.
+    pub can_pause: bool,
+    /// How loud the recording is now, from 0 (the room at its quietest) to 1 (as loud as
+    /// a file can hold), in even steps of loudness, so that speech is around the middle.
+    /// Read with the snapshot, never kept: `null` while paused, after the end, and where
+    /// the recorder does not say (a Mac's).
+    #[serde(default)]
+    #[ts(optional = nullable, type = "number | null")]
+    pub level: Option<f64>,
+}
+
+/// A microphone this device can record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RecordingAudioSourceVm {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// A drive that can keep recordings: `folder` is its recordings folder, drive-relative.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RecordingAudioDestinationVm {
+    pub profile_id: String,
+    pub domain: String,
+    pub drive: String,
+    pub name: String,
+    pub folder: String,
+}
+
+/// What an audio recording can be made of here. `sentence` says why not, when `available` is false.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RecordingAudioSetupVm {
+    pub available: bool,
+    pub sentence: Option<String>,
+    /// Whether the computer's own sound can be recorded beside the microphone.
+    pub system_audio: bool,
+    pub sources: Vec<RecordingAudioSourceVm>,
+    pub destinations: Vec<RecordingAudioDestinationVm>,
+    /// The destination recorded into last, when it is still there.
+    pub last_profile_id: Option<String>,
+}
+
+/// An audio recording to start. `sourceId` `null` is the default microphone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RecordingAudioStartVm {
+    pub profile_id: String,
+    pub title: Option<String>,
+    pub source_id: Option<String>,
+    pub system_audio: bool,
 }
 
 /// The read-only end-of-session summary the completion / recovery cards render
@@ -3441,6 +3518,7 @@ impl RecordingStatusVm {
             current_segment_bytes: 0,
             segment_cap_mb: 0,
             durability: RecordingDurabilityVm::local(),
+            clock: None,
         }
     }
 }
@@ -3782,14 +3860,15 @@ pub struct RecordingFilterVm {
 ///
 /// - **Paths, both of them.** `relative_path` is what the index stores and what
 ///   the surface prints as inert text where there is no file manager to reveal
-///   into; `absolute_path` is the same session folder joined onto the EFFECTIVE
-///   destination root by the command. No frontend surface ever joins a root and
-///   a subfolder itself (AD-65) — Rust composes the destination in one place, so
+///   into; `absolute_path` is the same session folder joined onto the recordings
+///   root it was recorded under by the command. No frontend surface ever joins a
+///   root and a subfolder itself (AD-65) — Rust composes the path in one place, so
 ///   Reveal cannot open a folder the recorder would not have written to.
-/// - **Duration and size**, because the row shows them. `duration_ms` is derived
-///   from the two stamps and `total_bytes` is summed from the session's
-///   `recording_segments` rows; neither is a column on the session row, and
-///   neither is worth a second copy that could go stale.
+/// - **Duration and size**, because the row shows them. `duration_ms` is what the
+///   session's `recording_segments` rows say was recorded, or the span of the two
+///   stamps where they do not say, and `total_bytes` is their sum; neither is a
+///   column on the session row, and neither is worth a second copy that could go
+///   stale.
 /// - **Tags decoded.** The engine hands back the stored JSON text (the column is
 ///   the truth, Story 42.1); a chip list is `string[]`, and decoding it once in
 ///   Rust means the frontend never parses a database column.
@@ -3808,10 +3887,13 @@ pub struct RecordingHitVm {
     /// The session folder relative to the destination root, `/`-joined. What
     /// the row prints when there is no file manager to reveal into.
     pub relative_path: String,
-    /// The absolute session folder — [`Self::relative_path`] resolved against
-    /// the effective recordings destination by the command, and the Reveal
+    /// The absolute session folder — [`Self::relative_path`] resolved by the
+    /// command against the recordings root the session is under (the drive it was
+    /// recorded into, whichever one recordings go into now), and the Reveal
     /// target. Current by construction: Story 42.1's row follows the session
-    /// through a retitle, so this is where the folder is NOW.
+    /// through a retitle, so this is where the folder is NOW. A session of a drive
+    /// that is not on this device now has only its relative path here, which
+    /// reveals nothing.
     pub absolute_path: String,
     /// The user's title for the session, or `null` for an untitled one (the row
     /// then leads with its date and folder, never a blank line).
@@ -3824,7 +3906,8 @@ pub struct RecordingHitVm {
     /// when it was interrupted.
     #[ts(type = "number | null")]
     pub ended_ts: Option<i64>,
-    /// How long the session ran, in milliseconds — `ended_ts - started_ts`, and
+    /// How long the session is, in milliseconds: what was recorded, its pauses left
+    /// out, where every segment says its length, else `ended_ts - started_ts`; and
     /// `null` unless BOTH stamps are present. A session that has no end has no
     /// duration yet, and "now minus the start" would be a different fact
     /// (elapsed time) wearing this one's name, computed against a clock
@@ -3850,8 +3933,8 @@ pub struct RecordingHitVm {
     /// session's first screen segment, or its first segment of any track when
     /// it captured no screen (an audio-only session still has something to
     /// play). `null` when the session has no segment row at all — nothing was
-    /// written, so there is nothing to play, and the surface omits the action
-    /// rather than opening the folder and calling that playback.
+    /// written, so there is nothing to play — and when its drive is not on this
+    /// device now; the surface omits the action rather than opening the folder and calling that playback.
     pub playable_path: Option<String>,
     /// The absolute path of the session's `transcript.json`, when one has
     /// been written — the row's Show transcript.

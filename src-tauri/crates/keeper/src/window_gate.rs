@@ -14,7 +14,9 @@
 //!     [`JOURNEY_COMMANDS`], the Core API, its own window opener, the leaf
 //!     viewer's three reads of the files cache (`files_readonly_get`,
 //!     `files_readonly_text`, `files_readonly_bytes`), the publishing of a
-//!     settings file saved there and the error report;
+//!     settings file saved there, the map's own flags and kept searches on
+//!     this device (`journey_places_get`, `journey_places_change`) and the
+//!     error report;
 //!   - the print window (`print-*`): [`PRINT_COMMANDS`];
 //!   - the voice pill (`voice`): [`VOICE_COMMANDS`], none;
 //!   - a quick-capture window (`keeper_core::capture::is_capture_label`):
@@ -54,6 +56,8 @@ pub(crate) const JOURNEY_COMMANDS: &[&str] = &[
     "files_readonly_bytes",
     "settings_publish",
     "settings_publication",
+    "journey_places_get",
+    "journey_places_change",
     "frontend_error_report",
 ];
 

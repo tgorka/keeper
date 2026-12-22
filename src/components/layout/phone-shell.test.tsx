@@ -147,6 +147,7 @@ import {
   SETTINGS_BACK_LABEL,
   SETTINGS_CATEGORIES_LABEL,
 } from "@/components/settings/settings-categories";
+import { useInboxSubscription } from "@/hooks/use-inbox-subscription";
 import { isChatWindowView, phoneRoutesView } from "@/lib/phone-surfaces";
 import { homeStore } from "@/lib/stores/home";
 import { resetSessionsListStoreForTest } from "@/lib/stores/sessions-list";
@@ -233,6 +234,12 @@ function mockViewportWidth(width: number, { reducedMotion = true, height = 844 }
   };
 }
 
+/** The stack as the shell mounts it: beside the one inbox subscription its list reads (JP/AD-8). */
+function Phone() {
+  useInboxSubscription();
+  return <PhoneShell />;
+}
+
 /** Render the stack and stream a set of inbox rows through the captured emitter. */
 async function renderWithRooms(rooms: Array<{ roomId: string; displayName: string }>) {
   const captured: { onInbox: ((b: InboxBatch) => void) | null } = { onInbox: null };
@@ -241,7 +248,7 @@ async function renderWithRooms(rooms: Array<{ roomId: string; displayName: strin
     return Promise.resolve(1);
   });
   accountsStore.getState().addAccount(account);
-  const view = render(<PhoneShell />);
+  const view = render(<Phone />);
   act(() => {
     captured.onInbox?.({
       ops: [{ op: "reset", rooms: rooms.map((r) => inboxRoom(r.roomId, r.displayName)) }],
@@ -310,7 +317,7 @@ afterEach(() => {
 
 describe("PhoneShell", () => {
   it("renders only the Inbox at level 0", () => {
-    render(<PhoneShell />);
+    render(<Phone />);
     // No account → the chat list sits in its loading state; the Room and Detail
     // levels are unmounted and no back control exists at the stack root.
     expect(screen.getByLabelText("Loading conversations")).toBeInTheDocument();
@@ -320,7 +327,7 @@ describe("PhoneShell", () => {
   });
 
   it("pushes the Room level over the still-mounted Inbox when a room is selected", async () => {
-    render(<PhoneShell />);
+    render(<Phone />);
     act(() => {
       roomsStore.getState().selectRoom(selection);
     });
@@ -334,7 +341,7 @@ describe("PhoneShell", () => {
   });
 
   it("pushes the Detail level over the Room when detail opens", async () => {
-    render(<PhoneShell />);
+    render(<Phone />);
     act(() => {
       roomsStore.getState().selectRoom(selection);
     });
@@ -355,7 +362,7 @@ describe("PhoneShell", () => {
   });
 
   it("back pops exactly one level: Detail -> Room -> Inbox", async () => {
-    render(<PhoneShell />);
+    render(<Phone />);
     act(() => {
       roomsStore.getState().selectRoom(selection);
     });
@@ -411,7 +418,7 @@ describe("PhoneShell", () => {
   });
 
   it("deep-links via requestFocus to the Room level with back returning to the Inbox", async () => {
-    render(<PhoneShell />);
+    render(<Phone />);
     act(() => {
       roomsStore.getState().requestFocus({
         accountId: account.accountId,
@@ -491,7 +498,7 @@ describe("PhoneShell", () => {
 
   it("slides a push in with the level beneath shifted back 25% when motion is allowed", async () => {
     mockViewportWidth(390, { reducedMotion: false });
-    render(<PhoneShell />);
+    render(<Phone />);
     act(() => {
       roomsStore.getState().selectRoom(selection);
     });
@@ -510,7 +517,7 @@ describe("PhoneShell", () => {
   });
 
   it("renders pushes as instant cuts (duration-0) under prefers-reduced-motion", async () => {
-    render(<PhoneShell />);
+    render(<Phone />);
     act(() => {
       roomsStore.getState().selectRoom(selection);
     });
@@ -523,7 +530,7 @@ describe("PhoneShell", () => {
 
   it("keeps a popped level mounted until its slide-out transition ends", async () => {
     mockViewportWidth(390, { reducedMotion: false });
-    render(<PhoneShell />);
+    render(<Phone />);
     act(() => {
       roomsStore.getState().selectRoom(selection);
     });
@@ -628,7 +635,7 @@ describe("PhoneShell", () => {
 
   it("commits back when an edge-swipe crosses half the width", async () => {
     mockRectWidth(390);
-    render(<PhoneShell />);
+    render(<Phone />);
     act(() => {
       roomsStore.getState().selectRoom(selection);
     });
@@ -653,7 +660,7 @@ describe("PhoneShell", () => {
 
   it("snaps back without popping when the edge-swipe releases below the threshold", async () => {
     mockRectWidth(390);
-    render(<PhoneShell />);
+    render(<Phone />);
     act(() => {
       roomsStore.getState().selectRoom(selection);
     });
@@ -674,7 +681,7 @@ describe("PhoneShell", () => {
 
   it("commits back on a fast flick even below half the width", async () => {
     mockRectWidth(390);
-    render(<PhoneShell />);
+    render(<Phone />);
     act(() => {
       roomsStore.getState().selectRoom(selection);
     });
@@ -693,7 +700,7 @@ describe("PhoneShell", () => {
 
   it("pops from the Detail level too when the edge-swipe commits", async () => {
     mockRectWidth(390);
-    render(<PhoneShell />);
+    render(<Phone />);
     act(() => {
       roomsStore.getState().selectRoom(selection);
     });
@@ -718,7 +725,7 @@ describe("PhoneShell", () => {
   });
 
   it("reserves level 0's leading edge (no back gesture) for the drawer", () => {
-    render(<PhoneShell />);
+    render(<Phone />);
     // The edge-swipe-BACK hit zone exists only on the active overlay at level >= 1;
     // level 0's leading edge carries the drawer-OPEN zone instead.
     expect(screen.queryByTestId("edge-swipe-back")).not.toBeInTheDocument();
@@ -726,7 +733,7 @@ describe("PhoneShell", () => {
   });
 
   it("shows exactly one Inbox header with the status cluster and no bottom tab bar at level 0", () => {
-    render(<PhoneShell />);
+    render(<Phone />);
     // Exactly one header bar (the Inbox header) at level 0.
     expect(screen.getAllByRole("banner")).toHaveLength(1);
     const header = screen.getByRole("banner");
@@ -753,7 +760,7 @@ describe("PhoneShell", () => {
     ]);
     encryptionStatusStore.getState().setStatus("a", "unverified");
     try {
-      render(<PhoneShell />);
+      render(<Phone />);
       const header = screen.getByRole("banner");
       const banner = screen.getByText(VERIFY_BANNER_TEXT);
       expect(
@@ -766,7 +773,7 @@ describe("PhoneShell", () => {
   });
 
   it("opens the leading drawer from the Inbox header avatar and renders the reused sidebar", async () => {
-    render(<PhoneShell />);
+    render(<Phone />);
     fireEvent.click(screen.getByRole("button", { name: "Open navigation" }));
     // The reused SidebarPane nav mounts inside the drawer.
     const nav = await screen.findByRole("navigation", { name: "Views" });
@@ -775,7 +782,7 @@ describe("PhoneShell", () => {
   });
 
   it("keeps the drawer-open swipe zone below the header so it never shadows the avatar button", () => {
-    render(<PhoneShell />);
+    render(<Phone />);
     const zone = screen.getByTestId("edge-swipe-open");
     // The zone must start below the header — safe-top + 52px since Story 13.5,
     // never `inset-y-0` — so a tap on the avatar drawer button's leading edge
@@ -786,7 +793,7 @@ describe("PhoneShell", () => {
 
   it("opens the drawer via a level-0 leading-edge swipe past the threshold", () => {
     mockRectWidth(390);
-    render(<PhoneShell />);
+    render(<Phone />);
     const zone = screen.getByTestId("edge-swipe-open");
     fireEvent.pointerDown(zone, { pointerId: 1, clientX: 5 });
     fireEvent.pointerUp(zone, { pointerId: 1, clientX: 250 });
@@ -795,7 +802,7 @@ describe("PhoneShell", () => {
 
   it("does not open the drawer when the level-0 edge swipe releases below the threshold", () => {
     mockRectWidth(390);
-    render(<PhoneShell />);
+    render(<Phone />);
     const zone = screen.getByTestId("edge-swipe-open");
     fireEvent.pointerDown(zone, { pointerId: 1, clientX: 5 });
     fireEvent.pointerUp(zone, { pointerId: 1, clientX: 30 });
@@ -804,7 +811,7 @@ describe("PhoneShell", () => {
 
   it("keeps the level >= 1 edge-swipe popping (13.2 non-regression) with no drawer-open zone", async () => {
     mockRectWidth(390);
-    render(<PhoneShell />);
+    render(<Phone />);
     act(() => {
       roomsStore.getState().selectRoom(selection);
     });
@@ -822,7 +829,7 @@ describe("PhoneShell", () => {
   });
 
   it("closes the drawer and returns focus to the avatar button when a row/view is selected", async () => {
-    render(<PhoneShell />);
+    render(<Phone />);
     const avatar = screen.getByRole("button", { name: "Open navigation" });
     act(() => {
       avatar.focus();
@@ -843,7 +850,7 @@ describe("PhoneShell", () => {
   });
 
   it("closes the drawer on Escape and restores focus to the avatar button", async () => {
-    render(<PhoneShell />);
+    render(<Phone />);
     const avatar = screen.getByRole("button", { name: "Open navigation" });
     act(() => {
       avatar.focus();
@@ -861,14 +868,14 @@ describe("PhoneShell", () => {
   });
 
   it("renders the drawer content with the reduced-motion cut class", async () => {
-    render(<PhoneShell />);
+    render(<Phone />);
     fireEvent.click(screen.getByRole("button", { name: "Open navigation" }));
     const content = await screen.findByTestId("leading-drawer-content");
     expect(content.className).toContain("motion-reduce:animate-none");
   });
 
   it("mounts the merged Search surface (closed) alongside the drawer at level 0", () => {
-    render(<PhoneShell />);
+    render(<Phone />);
     // Always mounted, store-driven, and closed by default (no surface content).
     expect(searchSurfaceStore.getState().isOpen).toBe(false);
     expect(screen.queryByTestId("phone-search-surface")).not.toBeInTheDocument();
@@ -876,7 +883,7 @@ describe("PhoneShell", () => {
 
   it("opens Search via a level-0 pull-down past the reveal threshold (list at top)", () => {
     mockRectWidth(390);
-    render(<PhoneShell />);
+    render(<Phone />);
     // No account → loading state, no ScrollArea viewport, so the list counts as
     // at-top and the pull arms.
     const zone = screen.getByTestId("pull-down-search");
@@ -887,7 +894,7 @@ describe("PhoneShell", () => {
 
   it("does not open Search when the level-0 pull releases below the threshold", () => {
     mockRectWidth(390);
-    render(<PhoneShell />);
+    render(<Phone />);
     const zone = screen.getByTestId("pull-down-search");
     fireEvent.pointerDown(zone, { pointerId: 1, clientY: 5 });
     fireEvent.pointerUp(zone, { pointerId: 1, clientY: 30 });
@@ -933,7 +940,7 @@ describe("PhoneShell", () => {
 
   it("keeps the 13.2 back-swipe and 13.3 drawer gestures unregressed with the surface mounted", async () => {
     mockRectWidth(390);
-    render(<PhoneShell />);
+    render(<Phone />);
     // Drawer-open swipe still works at level 0.
     const openZone = screen.getByTestId("edge-swipe-open");
     fireEvent.pointerDown(openZone, { pointerId: 1, clientX: 5 });
@@ -989,7 +996,7 @@ describe("PhoneShell", () => {
 describe("PhoneShell pull-to-refresh (Story 13.6)", () => {
   it("switches the pull affordance from Release-to-search to the refresh spinner across the threshold", () => {
     mockRectWidth(390);
-    render(<PhoneShell />);
+    render(<Phone />);
     const zone = screen.getByTestId("pull-down-search");
 
     fireEvent.pointerDown(zone, { pointerId: 1, clientY: 5 });
@@ -1009,7 +1016,7 @@ describe("PhoneShell pull-to-refresh (Story 13.6)", () => {
 
   it("kicks the sync loop (not Search) when released past the refresh threshold", () => {
     mockRectWidth(390);
-    render(<PhoneShell />);
+    render(<Phone />);
     const zone = screen.getByTestId("pull-down-search");
 
     fireEvent.pointerDown(zone, { pointerId: 1, clientY: 5 });
@@ -1024,7 +1031,7 @@ describe("PhoneShell pull-to-refresh (Story 13.6)", () => {
 
   it("still opens Search when released inside the [reveal, refresh) band (13.4 preserved)", () => {
     mockRectWidth(390);
-    render(<PhoneShell />);
+    render(<Phone />);
     const zone = screen.getByTestId("pull-down-search");
 
     fireEvent.pointerDown(zone, { pointerId: 1, clientY: 5 });
@@ -1036,7 +1043,7 @@ describe("PhoneShell pull-to-refresh (Story 13.6)", () => {
   it("clears the refresh spinner on the next connection-status tick", async () => {
     mockRectWidth(390);
     accountsStore.getState().addAccount(account);
-    render(<PhoneShell />);
+    render(<Phone />);
     const zone = screen.getByTestId("pull-down-search");
 
     fireEvent.pointerDown(zone, { pointerId: 1, clientY: 5 });
@@ -1058,7 +1065,7 @@ describe("PhoneShell pull-to-refresh (Story 13.6)", () => {
     act(() => {
       accountStatusStore.getState().setStatus(account.accountId, "offline");
     });
-    render(<PhoneShell />);
+    render(<Phone />);
     const zone = screen.getByTestId("pull-down-search");
 
     fireEvent.pointerDown(zone, { pointerId: 1, clientY: 5 });
@@ -1079,7 +1086,7 @@ describe("PhoneShell pull-to-refresh (Story 13.6)", () => {
   it("swallows a sync_now IpcError: the spinner clears with no toast", async () => {
     mockRectWidth(390);
     syncNow.mockRejectedValue({ code: "internal", message: "boom", retriable: false });
-    render(<PhoneShell />);
+    render(<Phone />);
     const zone = screen.getByTestId("pull-down-search");
 
     fireEvent.pointerDown(zone, { pointerId: 1, clientY: 5 });
@@ -1114,7 +1121,7 @@ describe("PhoneShell pull-to-refresh (Story 13.6)", () => {
 describe("PhoneShell stale-resume pill (Story 14.4)", () => {
   it("renders the quiet Connecting… pill under the Inbox header while connecting", () => {
     staleResumePill.connecting = true;
-    render(<PhoneShell />);
+    render(<Phone />);
 
     const pill = screen.getByTestId("stale-resume-pill");
     expect(pill).toHaveTextContent("Connecting…");
@@ -1122,13 +1129,13 @@ describe("PhoneShell stale-resume pill (Story 14.4)", () => {
   });
 
   it("is absent when not connecting", () => {
-    render(<PhoneShell />);
+    render(<Phone />);
     expect(screen.queryByTestId("stale-resume-pill")).not.toBeInTheDocument();
   });
 
   it("is absent at level ≥ 1 (the pill is an Inbox-header surface)", async () => {
     staleResumePill.connecting = true;
-    render(<PhoneShell />);
+    render(<Phone />);
     act(() => {
       roomsStore.getState().selectRoom(selection);
     });
@@ -1142,7 +1149,7 @@ describe("PhoneShell stale-resume pill (Story 14.4)", () => {
     mockRectWidth(390);
     staleResumePill.connecting = true;
     accountsStore.getState().addAccount(account);
-    render(<PhoneShell />);
+    render(<Phone />);
     expect(screen.getByTestId("stale-resume-pill")).toBeInTheDocument();
 
     // A released pull past the refresh threshold puts a real spinner in flight —
@@ -1168,7 +1175,7 @@ describe("PhoneShell stale-resume pill (Story 14.4)", () => {
   it("yields to the pull affordance during an active reveal drag, then returns", () => {
     mockRectWidth(390);
     staleResumePill.connecting = true;
-    render(<PhoneShell />);
+    render(<Phone />);
 
     // Drag into the Search reveal band [reveal, refresh) without releasing: the
     // reveal affordance and the pill share this exact absolute slot, so during an
@@ -1188,7 +1195,7 @@ describe("PhoneShell stale-resume pill (Story 14.4)", () => {
   it("stays hidden while genuinely offline (Connecting… would be dishonest)", () => {
     staleResumePill.connecting = true;
     accountsStore.getState().addAccount(account);
-    render(<PhoneShell />);
+    render(<Phone />);
     // Pill is up while connectivity is unknown/online…
     expect(screen.getByTestId("stale-resume-pill")).toBeInTheDocument();
     // …but the moment every account is offline, "Connecting…" is untrue — the
@@ -1235,7 +1242,7 @@ describe("PhoneShell persistent offline pill (Story 14.6)", () => {
   it("shows the persistent pill while every account is offline, with no toast", () => {
     arrangeReducedTier();
     arrangeOfflineAccount();
-    render(<PhoneShell />);
+    render(<Phone />);
 
     const pill = screen.getByTestId("offline-pill");
     expect(pill).toHaveTextContent(
@@ -1250,7 +1257,7 @@ describe("PhoneShell persistent offline pill (Story 14.6)", () => {
   it("clears the pill on reconnect (status back to online)", () => {
     arrangeReducedTier();
     arrangeOfflineAccount();
-    render(<PhoneShell />);
+    render(<Phone />);
     expect(screen.getByTestId("offline-pill")).toBeInTheDocument();
 
     act(() => {
@@ -1263,7 +1270,7 @@ describe("PhoneShell persistent offline pill (Story 14.6)", () => {
     staleResumePill.connecting = true;
     arrangeReducedTier();
     arrangeOfflineAccount();
-    render(<PhoneShell />);
+    render(<Phone />);
 
     // Offline within the post-resume window: the offline pill — never a
     // dishonest "Connecting…" — and never both at once.
@@ -1275,7 +1282,7 @@ describe("PhoneShell persistent offline pill (Story 14.6)", () => {
     mockRectWidth(390);
     arrangeReducedTier();
     arrangeOfflineAccount();
-    render(<PhoneShell />);
+    render(<Phone />);
     expect(screen.getByTestId("offline-pill")).toBeInTheDocument();
 
     // An armed drag (even below the reveal band) owns the shared slot.
@@ -1293,7 +1300,7 @@ describe("PhoneShell persistent offline pill (Story 14.6)", () => {
     mockRectWidth(390);
     arrangeReducedTier();
     arrangeOfflineAccount();
-    render(<PhoneShell />);
+    render(<Phone />);
 
     // A released pull past the refresh threshold puts a refresh in flight: the
     // pull-offline pill owns the slot — exactly one connectivity indicator.
@@ -1308,7 +1315,7 @@ describe("PhoneShell persistent offline pill (Story 14.6)", () => {
   it("never renders on the desktop tier, even when every account is offline", () => {
     capabilitiesStore.getState().applySnapshot(DESKTOP_CAPABILITIES);
     arrangeOfflineAccount();
-    render(<PhoneShell />);
+    render(<Phone />);
     expect(screen.queryByTestId("offline-pill")).not.toBeInTheDocument();
   });
 
@@ -1316,7 +1323,7 @@ describe("PhoneShell persistent offline pill (Story 14.6)", () => {
     // beforeEach leaves the mirror un-hydrated: all-false DEFAULT_CAPABILITIES
     // with hydrated=false is the desktop-safe default, not the reduced tier.
     arrangeOfflineAccount();
-    render(<PhoneShell />);
+    render(<Phone />);
     expect(screen.queryByTestId("offline-pill")).not.toBeInTheDocument();
   });
 });
@@ -1332,7 +1339,7 @@ describe("PhoneShell organisation account line (Epic 82, UX-DR116 (4))", () => {
   it("speaks on a narrow desktop window, where this shell replaces the sidebar", () => {
     // beforeEach leaves the desktop-safe default: this is not the phone tier.
     accountStore.getState().setVm(accountVm({ state: "blocked", sentence: BLOCKED }));
-    render(<PhoneShell />);
+    render(<Phone />);
 
     expect(screen.getByText(BLOCKED).closest("[role=status]")).not.toBeNull();
   });
@@ -1349,7 +1356,7 @@ describe("PhoneShell organisation account line (Epic 82, UX-DR116 (4))", () => {
         sentence: "Sign in again to keep your settings in sync.",
       }),
     );
-    render(<PhoneShell />);
+    render(<Phone />);
 
     expect(screen.getByTestId("offline-pill")).toBeInTheDocument();
     expect(
@@ -1360,7 +1367,7 @@ describe("PhoneShell organisation account line (Epic 82, UX-DR116 (4))", () => {
   it("yields the header slot to a pull gesture, then returns", () => {
     mockRectWidth(390);
     accountStore.getState().setVm(accountVm({ state: "blocked", sentence: BLOCKED }));
-    render(<PhoneShell />);
+    render(<Phone />);
     expect(screen.getByText(BLOCKED)).toBeInTheDocument();
 
     const zone = screen.getByTestId("pull-down-search");
@@ -1374,7 +1381,7 @@ describe("PhoneShell organisation account line (Epic 82, UX-DR116 (4))", () => {
 
   it("is silent while the account is up to date", () => {
     accountStore.getState().setVm(accountVm());
-    render(<PhoneShell />);
+    render(<Phone />);
     expect(screen.queryByText("Up to date.")).not.toBeInTheDocument();
   });
 });
@@ -1415,7 +1422,7 @@ describe("PhoneShell keyboard inset (Story 13.5)", () => {
     });
     const viewport = new MockVisualViewport(700);
     installVisualViewport(viewport);
-    render(<PhoneShell />);
+    render(<Phone />);
 
     // Keyboard closed: the visual viewport fills the layout viewport.
     expect(document.documentElement.style.getPropertyValue("--kb-inset")).toBe("0px");
@@ -1442,7 +1449,7 @@ describe("PhoneShell keyboard inset (Story 13.5)", () => {
     const viewport = new MockVisualViewport(700);
     installVisualViewport(viewport);
     const addSpy = vi.spyOn(viewport, "addEventListener");
-    render(<PhoneShell />);
+    render(<Phone />);
 
     expect(addSpy).not.toHaveBeenCalled();
     // A keyboard-sized viewport change moves nothing: the var stays at its idle
@@ -1489,7 +1496,7 @@ describe("PhoneShell view surfaces (Story 66.1, AD-197)", () => {
     };
     listPendingDrafts.mockResolvedValue([draft, second]);
     accountsStore.getState().addAccount(account);
-    render(<PhoneShell />);
+    render(<Phone />);
     expect(document.querySelector('[data-level="1"]')).toBeNull();
 
     await tapDrawerRow(/^Approvals/);
@@ -1541,7 +1548,7 @@ describe("PhoneShell view surfaces (Story 66.1, AD-197)", () => {
     });
     // A Beeper account is the one that could run its own bridge on a Mac.
     accountsStore.getState().addAccount({ ...account, provider: "beeper" });
-    render(<PhoneShell />);
+    render(<Phone />);
 
     await tapDrawerRow(/^Bridges/);
     expect(primaryViewStore.getState().view).toBe("bridges");
@@ -1556,7 +1563,7 @@ describe("PhoneShell view surfaces (Story 66.1, AD-197)", () => {
 
   it("routes the palette's open-approval / open-bridges and ⌘3 / ⌘4 to the same levels", async () => {
     capabilitiesStore.getState().applySnapshot(PHONE_WITH_FOLDER);
-    render(<PhoneShell />);
+    render(<Phone />);
     await act(async () => {
       await dispatchPaletteAction("open-bridges", null);
     });
@@ -1579,7 +1586,7 @@ describe("PhoneShell view surfaces (Story 66.1, AD-197)", () => {
     // back returns to the Inbox. The list draws no second back of its own.
     mockRectWidth(390);
     capabilitiesStore.getState().applySnapshot(PHONE_WITH_FOLDER);
-    render(<PhoneShell />);
+    render(<Phone />);
     act(() => {
       primaryViewStore.getState().setView("settings");
     });
@@ -1647,7 +1654,7 @@ describe("PhoneShell view surfaces (Story 66.1, AD-197)", () => {
     // level with no back control; a row the shell cannot route is filtered
     // out of the drawer by the same table, so the count is asserted too.
     capabilitiesStore.getState().applySnapshot(PHONE_WITH_FOLDER);
-    render(<PhoneShell />);
+    render(<Phone />);
     fireEvent.click(screen.getByRole("button", { name: "Open navigation" }));
     const nav = await screen.findByRole("navigation", { name: "Views" });
     const list = nav.querySelector<HTMLElement>("#sidebar-views");
@@ -1701,7 +1708,7 @@ describe("PhoneShell Home (makidrive home, E01-REQ-04)", () => {
   it("draws Home as a window with the drawer and the search, over an Inbox that stays the root", () => {
     capabilitiesStore.getState().applySnapshot(PHONE);
     homeStore.getState().applyHome(homeVm());
-    render(<PhoneShell />);
+    render(<Phone />);
     act(() => primaryViewStore.getState().setView("home"));
     expect(screen.getByRole("region", { name: "Home" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Open navigation" })).toBeInTheDocument();
@@ -1714,7 +1721,7 @@ describe("PhoneShell Home (makidrive home, E01-REQ-04)", () => {
   it("is the root where Chats is hidden: every surface goes back to Home, and names it", async () => {
     capabilitiesStore.getState().applySnapshot({ ...PHONE, notes: true, sessions: true });
     hideChats();
-    render(<PhoneShell />);
+    render(<Phone />);
     expect(primaryViewStore.getState().view).toBe("home");
     expect(screen.queryByLabelText("Loading conversations")).toBeNull();
     for (const view of [
@@ -1743,7 +1750,7 @@ describe("PhoneShell Home (makidrive home, E01-REQ-04)", () => {
     accountStatusStore.getState().setStatus(account.accountId, "offline");
     hideChats();
     try {
-      render(<PhoneShell />);
+      render(<Phone />);
       expect(screen.getByRole("region", { name: "Home" })).toBeInTheDocument();
       expect(screen.getByTestId("offline-pill")).toBeInTheDocument();
       expect(screen.getByText(VERIFY_BANNER_TEXT)).toBeInTheDocument();
@@ -1767,7 +1774,7 @@ describe("PhoneShell Home (makidrive home, E01-REQ-04)", () => {
   it("opens no room where Chats is hidden, now or over the next surface", async () => {
     capabilitiesStore.getState().applySnapshot(PHONE);
     hideChats();
-    render(<PhoneShell />);
+    render(<Phone />);
     // As a notification does it.
     act(() => {
       primaryViewStore.getState().setView("inbox");
@@ -1866,7 +1873,7 @@ describe("PhoneShell sessions board (98.2 #5, UX-DR145)", () => {
   it("a session that names an agent's old room offers no way into it (108.2)", async () => {
     sessionsDetail.mockResolvedValue(detail(SESSION_ROOM));
     capabilitiesStore.getState().applySnapshot(PHONE_WITH_ZONE);
-    render(<PhoneShell />);
+    render(<Phone />);
     act(() => {
       primaryViewStore.getState().setView("sessions");
     });
@@ -1896,7 +1903,7 @@ describe("PhoneShell on an Android tablet", () => {
     mockViewportWidth(1280, { height: 800 });
     onDevice(true);
     homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox", "archive"] }));
-    render(<PhoneShell />);
+    render(<Phone />);
     expect(screen.getByRole("region", { name: "Home" })).toBeInTheDocument();
     expect(screen.queryByText(TABLET_NO_ROOM_SENTENCE)).toBeNull();
   });
@@ -1970,7 +1977,7 @@ describe("PhoneShell on an Android tablet", () => {
 });
 
 it("closes the navigation drawer when entering the database Agents window", async () => {
-  render(<PhoneShell />);
+  render(<Phone />);
   fireEvent.click(screen.getByRole("button", { name: "Open navigation" }));
   const navigation = await screen.findByRole("dialog", { name: "Navigation" });
   fireEvent.click(within(navigation).getByRole("button", { name: "Agents" }));

@@ -1,0 +1,265 @@
+/**
+ * Places: what a feature of keeper is on the river map (epic-journey-places, JP/AD-1).
+ *
+ * A feature has no menu. It lives on a stone: its folder's where it has one (Recordings on
+ * `recordings`, Settings on `settings`), else a stone of its own (Messages, Notifications, Sync…).
+ * A feature is *data*: it publishes a {@link PlaceVm} and the map draws it. Nothing here holds a
+ * component, a store or a shell command, so the journey chunk bundles no feature's code and a new
+ * feature adds a feed (`src/lib/places/feeds.tsx`), never an edit to the map.
+ *
+ * What a person pins keeps its flag on the bank wherever they walk. A pin is a shortcut: it opens
+ * nothing by itself, and taking it down leaves what it leads to alone.
+ */
+import type { SearchQuestion } from "../search-question";
+
+// ── What keeper keeps for the person on this device ──────────────────────────────────────────
+
+/** A slot keeps its place when another empties. */
+export { PIN_SLOTS } from "@/lib/places/pin-slots";
+
+export type Pin =
+  /** A feature, by {@link PlaceVm.id}. */
+  | { kind: "place"; id: string }
+  /** A folder or a file, by its `keeper://d/…/node/…` link; `title` as it was when pinned. */
+  | { kind: "node"; link: string; title: string; folder: boolean }
+  /** A saved search, by its id. */
+  | { kind: "search"; id: string };
+
+export interface SavedSearch {
+  id: string;
+  name: string;
+  question: SearchQuestion;
+  savedAtMs: number;
+  /**
+   * The links it held when it was last looked at: what is not among them is new. `null` until it was
+   * looked at once, and never moved by an answer that failed or was cut short.
+   */
+  known: string[] | null;
+}
+
+/** Kept in one device-private setting; every window of keeper on this device reads the same. */
+export interface PlacesDoc {
+  pins: (Pin | null)[];
+  searches: SavedSearch[];
+  /** Notices acknowledged, by id, and when. Acknowledging never resolves the cause. */
+  seen: Record<string, number>;
+}
+
+/** One change, so two windows changing different things never overwrite each other. */
+export type PlacesChange =
+  | { kind: "pin"; slot: number; pin: Pin }
+  | { kind: "unpin"; slot: number }
+  /** Adds it, or replaces the one of its id. */
+  | { kind: "keepSearch"; search: SavedSearch }
+  /** Forgets it, and takes its flag down. */
+  | { kind: "forgetSearch"; id: string }
+  | { kind: "see"; notices: string[]; atMs: number };
+
+// ── What a feature publishes ─────────────────────────────────────────────────────────────────
+
+/**
+ * How a reading stands: `quiet` nothing to say, `live` something runs now, `fresh` something is new,
+ * `warn` something needs the person. Never by colour alone: the words say it too.
+ */
+export type PlaceTone = "quiet" | "live" | "fresh" | "warn";
+
+/** The flag's cloth. */
+export type PlaceCloth = "red" | "blue" | "green" | "amber" | "jade" | "plum";
+
+/** The map's own icons for places, by name: `places/icons.tsx` draws them. */
+export type PlaceIcon =
+  | "agent"
+  | "arrow"
+  | "bell"
+  | "bookmark"
+  | "check"
+  | "clock"
+  | "computer"
+  | "conflict"
+  | "disk"
+  | "download"
+  | "drive"
+  | "file"
+  | "folder"
+  | "gear"
+  | "job"
+  | "mail"
+  | "memory"
+  | "mic"
+  | "moon"
+  | "motion"
+  | "pause"
+  | "person"
+  | "pin"
+  | "play"
+  | "plus"
+  | "pulse"
+  | "search"
+  | "speaker"
+  | "stop"
+  | "sun"
+  | "sync"
+  | "upload"
+  | "warning"
+  | "window";
+
+/** Where a row, a link or a tie leads. */
+export type PlaceTarget =
+  /** A folder or a file on the map: the map travels there, and Back returns. */
+  | { to: "node"; link: string }
+  | { to: "place"; id: string }
+  | { to: "search"; id: string }
+  /** Somewhere the map does not draw: a chat, a settings section, another window. */
+  | { to: "elsewhere"; run(): void };
+
+/** Something a stone can do. */
+export interface PlaceAct {
+  id: string;
+  label: string;
+  icon?: PlaceIcon;
+  /** The stone's main action: one at most. */
+  main?: boolean;
+  /** Why it cannot be done now, as one sentence; the control is drawn disabled with it. */
+  off?: string | null;
+  /** Do it. A sentence is a refusal to show; nothing is success. */
+  run(): Promise<string | null | undefined> | string | null | undefined;
+}
+
+/** Recorded time that stops while paused: `baseMs` before the current run, which began at `sinceMs`. */
+export interface PlaceClock {
+  baseMs: number;
+  /** `null` while paused. */
+  sinceMs: number | null;
+}
+
+/** The one line beside a flag, true at a glance. */
+export interface PlaceReading {
+  tone: PlaceTone;
+  text: string;
+  icon?: PlaceIcon;
+  /** Drawn in place of `text`, which stays its spoken name. */
+  clock?: PlaceClock;
+  /** What can be done from the flag without going there: safe and undoable only. */
+  act?: PlaceAct;
+  /** Opens the stone on its fresh rows alone. */
+  onlyFresh?: boolean;
+}
+
+export interface PlaceRow {
+  id: string;
+  title: string;
+  detail?: string | null;
+  icon?: PlaceIcon;
+  tone?: PlaceTone;
+  /** The drive it is in, by domain and server: the map draws its mark. */
+  drive?: { domain: string; server?: string | null } | null;
+  atMs?: number | null;
+  /** New since the person last looked. */
+  fresh?: boolean;
+  /** It belongs to the row above it that is not inset: a file under its drive. */
+  inset?: boolean;
+  target?: PlaceTarget;
+  acts?: PlaceAct[];
+}
+
+/** One choice of a few, on the stone (which drive keeps the audio). */
+export interface PlaceChoice {
+  id: string;
+  label: string;
+  value: string | null;
+  options: {
+    id: string;
+    label: string;
+    drive?: { domain: string; server?: string | null } | null;
+    /** Why it cannot be chosen now. */
+    off?: string | null;
+  }[];
+  choose(id: string): void;
+}
+
+/** A short text the person may give (what a recording is called). Never required. */
+export interface PlaceField {
+  id: string;
+  label: string;
+  value: string;
+  placeholder?: string;
+  change(value: string): void;
+}
+
+/** A neighbour: drawn as a stone on the right bank, its edge named by `verb`. */
+export interface PlaceLink {
+  id: string;
+  verb: string;
+  /** The arrow ends on this stone, not on the neighbour. */
+  inward?: boolean;
+  title: string;
+  detail?: string | null;
+  icon: PlaceIcon;
+  drive?: { domain: string; server?: string | null } | null;
+  target: PlaceTarget;
+}
+
+/** What the stone says and does when the person stands on it. */
+export interface PlaceFace {
+  /** One sentence under the title, or nothing. */
+  lead?: string | null;
+  fields?: PlaceField[];
+  choices?: PlaceChoice[];
+  acts: PlaceAct[];
+  /** While something is asked in place: Escape takes the question back before it leaves the stone. */
+  cancel?: () => void;
+  /** How loud it is now, 0 to 1, beside the running clock; absent when nobody can say. */
+  level?: number | null;
+  rows: PlaceRow[];
+  /** What stands where the rows would when there are none. */
+  empty: string;
+  links: PlaceLink[];
+  /** A quiet sentence at the foot: how old a reading is, what is not known. */
+  note?: string | null;
+}
+
+/** Something true between a place and a node of the map now: it draws an edge from its flag. */
+export interface PlaceTie {
+  /** The node's link: the stone or the row the edge ends on. */
+  link: string;
+  verb: string;
+  inward?: boolean;
+  /** Go there: what the menu of that stone offers. */
+  run?(): void;
+}
+
+export interface PlaceVm {
+  id: string;
+  title: string;
+  icon: PlaceIcon;
+  cloth: PlaceCloth;
+  /** The folders it lives in, by link: its flag leads there. Empty: a stone of its own. */
+  folders: string[];
+  reading: PlaceReading;
+  face: PlaceFace;
+  ties: PlaceTie[];
+}
+
+// ── What keeper's shell gives the map ────────────────────────────────────────────────────────
+
+/** A value and who hears when it changes (`useSyncExternalStore`'s shape). */
+export interface Live<T> {
+  get(): T;
+  subscribe(changed: () => void): () => void;
+}
+
+export interface PlacesPort {
+  /** What is kept, or `null` until it was read (or where it cannot be). */
+  doc: Live<PlacesDoc | null>;
+  /** Change what is kept. Rejects when keeper refused it; the doc then stays as it was. */
+  change(change: PlacesChange): Promise<void>;
+  /** Every feature this window can show, in the order the map offers them. */
+  feeds: Live<readonly PlaceVm[]>;
+  /**
+   * The places a person can see now, by a flag or by standing there: a feed that measures something
+   * does so only while its own is among them.
+   */
+  showing?(ids: readonly string[]): void;
+}
+
+export const NO_DOC: PlacesDoc = { pins: [null, null, null, null, null], searches: [], seen: {} };

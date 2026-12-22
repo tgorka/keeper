@@ -1,0 +1,61 @@
+# The River: places, flags and the way back
+
+The River is one map of every drive on this device. Folders are stones, files are rows on them, and what keeper *does* has
+a place there too: a feature stands on a stone, and what a person uses most stands on the bank as a flag.
+
+## For whoever uses it
+
+**A stone owns what can be done there. A flag keeps a stone in reach. Back remembers where you were.** Three separate
+things: pinning opens nothing, opening pins nothing, and Back works without a pin.
+
+| Place | Lives on | On its flag | On its stone |
+| --- | --- | --- | --- |
+| Recordings | the drives' recordings folder, when they are one stone | the running time, with pause and resume; else how many are saved | choose the drive, start, pause, finish; what was recorded |
+| Messages | a stone of its own | unread, or who needs an answer | chats and agent conversations; each opens where it is read |
+| Settings | the home drive's `settings` folder | the map's light, changed in place | light, motion, the pinned places, every section of Settings |
+| Notifications | a stone of its own | how many are new | what needs you or just happened, each leading to its cause |
+| Sync | a stone of its own | up to date, working, conflicts, offline | each drive; a file in two versions leads to the file |
+| Activity | a stone of its own | agents at work, a failed job | agents, jobs, and what this device and keeper use |
+| Windows | a stone of its own | how many are open | keeper's windows; pressing one brings it forward |
+| Searches | a stone of its own | (each kept search has its own flag) | kept searches, and the last ones asked |
+
+- **Pin** what stands in the river with the control at its head or `P`, a file from its menu. Five flags fit. A slot keeps
+  its place when another empties; right click a flag to move it or take it down.
+- **Back and Forward** are the arrows before the path, `Alt ←` and `Alt →`, `[` and `]`, or the mouse's own buttons. They
+  bring back the filter, the row and the place in the list. Pausing, marking seen or changing the light is no step.
+- `Alt 1` … `Alt 5` go to a flag, `Home` to All drives.
+- **Marking a notice seen** is about you: what caused it stays until it is settled.
+- **Keep a search** at the head of its answer. Its flag says how many of its results are new since you last looked.
+- **An edge's name is a button.** It says what the relationship is, and offers questions about it that can be kept too.
+
+Pins, kept searches and seen notices are private to this device and shared by every window of keeper on it
+(`ui.journey_places`). A node's own window shows the flags of folders, files and kept searches; features have theirs in
+keeper's main window. The web page has no flags; Back, Forward and relationships work there.
+
+A recording can be paused on Linux. On a Mac it cannot be yet.
+
+## For whoever adds a feature to it
+
+A feature is **data**, never a component on the map. To add one:
+
+1. Write `src/lib/places/<name>.tsx`: a component that renders nothing, reads the feature's own hooks and stores, and calls
+   `publishPlace("<id>", vm)` in an effect, `null` when the feature is not on this device. Put the making of the `PlaceVm`
+   in a pure function and test that over every state.
+2. Add it to `PLACE_FEEDS` (`feeds.tsx`) and its id to `PLACE_ORDER` (`published.ts`).
+
+The map draws it: flag, stone, strip on its folder, neighbours with named edges. `PlaceVm` is
+`src/components/graph-journey/places/contract.ts`. Before writing one, answer five questions:
+
+| Question | Where the answer goes |
+| --- | --- |
+| Which folder does it live in, if any? | `folders`: its flag leads there, and it says and does the same above the list |
+| What is true now, in three words? | `reading`; `warn` only when the person has to do something |
+| What may be done from the flag? | `reading.act`: safe and undoable. Whatever asks a question belongs on the stone |
+| What is it really connected to? | `face.links` for its neighbours, `ties` for what stands in the river now. Never "it is pinned" |
+| What does it say when it could not be read? | that, in words: never zero, never "up to date" |
+
+Rules the tests hold: `src/lib/places` imports only types from the map (keeper's first chunk holds no module of it); a
+feed measures only while `showingStore` has its id; nothing polls while the window is hidden; and no approval is given from
+a place, only the way to where its content can be read.
+
+How it is built, and why: `epic-journey-places` in keeper-hq's planning tree (JP/AD-1 … JP/AD-11).

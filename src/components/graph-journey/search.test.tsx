@@ -1091,6 +1091,7 @@ describe("acting on a row (E05-REQ-17)", () => {
     const panel = () => screen.getByRole("complementary", { name: "Inspector" });
     row("f-harbor-review").focus();
     fireEvent.keyDown(row("f-harbor-review"), { key: "i" });
+    await waitFor(panel);
     expect(await within(panel()).findByText("Harbor review")).toBeInTheDocument();
     expect(within(panel()).getByText("Selected file")).toBeInTheDocument();
     expect(row("f-harbor-review")).toHaveFocus();

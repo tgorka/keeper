@@ -1,0 +1,168 @@
+/* Keep, pin and forget at the head of the search stone (epic-journey-places, story 8): beside the
+ * pin control of `places.css`, in its look. */
+.keep-search {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px 2px;
+  max-width: 100%;
+  color: var(--journey-ink);
+  font-size: 13px;
+  line-height: 1.3;
+  pointer-events: auto;
+}
+
+/* A question stands beside the kicker while there is room for both, else on a line of its own; what
+ * was refused is a sentence, and always is. */
+.journey-face-topbar:has(> .keep-search[data-asks], > .keep-search > .keep-search-said) {
+  flex-wrap: wrap;
+}
+
+.keep-search[data-asks] {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.keep-search:has(> .keep-search-said) {
+  flex-basis: 100%;
+  flex-wrap: wrap;
+}
+
+/* Quieter than the pin beside it: it is rarely what the person came for. */
+.keep-search-quiet {
+  flex: none;
+  min-height: 28px;
+  border-radius: 7px;
+  padding: 0 0.6em;
+  color: color-mix(in srgb, var(--journey-ink) 78%, transparent);
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.keep-search-quiet:hover {
+  background: color-mix(in srgb, var(--journey-ink) 13%, transparent);
+  color: var(--journey-ink);
+}
+
+/* The button that was pressed, grown into a line to write on. */
+.keep-search-name {
+  display: flex;
+  flex: 1 1 17em;
+  align-items: center;
+  min-width: 0;
+  max-width: 24em;
+  height: 28px;
+  border-radius: 7px;
+  padding-inline: 0.7em 2px;
+  background: color-mix(in srgb, var(--river-pill) 70%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--river-lantern) 62%, transparent);
+}
+
+.keep-search-name:has(> input:focus-visible) {
+  box-shadow: inset 0 0 0 2px var(--river-lantern);
+}
+
+/* The line is the field: the map's ring is drawn around it, not inside it. */
+.journey-map .keep-search-name > input:focus-visible {
+  outline: none;
+}
+
+.keep-search-name > svg {
+  flex: none;
+  width: 1.15em;
+  height: 1.15em;
+  color: var(--river-lantern);
+}
+
+.keep-search-name > input {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  padding-inline: 0.45em;
+  background: transparent;
+  color: inherit;
+  font-weight: 560;
+  text-overflow: ellipsis;
+}
+
+.keep-search-name > input::placeholder {
+  color: color-mix(in srgb, var(--journey-ink) 55%, transparent);
+}
+
+.keep-search-name > input::selection {
+  background: color-mix(in srgb, var(--river-lantern) 38%, transparent);
+  color: inherit;
+}
+
+.keep-search-name > button {
+  display: grid;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  place-items: center;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.keep-search-name > button > svg {
+  width: 15px;
+  height: 15px;
+}
+
+.keep-search-name > button[type="submit"] {
+  color: var(--river-lantern);
+}
+
+.keep-search-name > button:hover {
+  background: color-mix(in srgb, var(--journey-ink) 16%, transparent);
+}
+
+.keep-search-forget {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px 2px;
+  min-width: 0;
+}
+
+.keep-search-forget > p {
+  margin: 0 0.5em 0 0;
+}
+
+.keep-search-said {
+  flex: 1 0 100%;
+  margin: 0;
+  color: var(--place-warn);
+  text-align: end;
+  overflow-wrap: anywhere;
+}
+
+/* On a narrow stone the count beside it needs the room more. */
+@container (max-width: 380px) {
+  .keep-search-whole {
+    display: none;
+  }
+
+  .keep-search-forget > p {
+    flex: 1 0 100%;
+    margin: 0;
+    text-align: end;
+  }
+}
+
+/* A thumb needs more than a line's height. */
+@media (pointer: coarse) {
+  .keep-search .place-pin,
+  .keep-search-quiet,
+  .keep-search-name {
+    min-height: 40px;
+  }
+
+  .keep-search-name > button {
+    width: 36px;
+    height: 36px;
+  }
+}

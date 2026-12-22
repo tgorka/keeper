@@ -1,0 +1,195 @@
+/* A relationship (epic-journey-places, E06-REQ-32): an edge's name as a button, and the note it
+ * opens. The pill is the river's own (`river.css`); the button is a larger place to press around it. */
+
+/* ── The names ───────────────────────────────────────────────────────────────────────────── */
+
+/* Tab reaches the names after the stones, so they stand after them in the page. The lines are drawn
+ * under the stones all the same, which takes a stage that is a stacking context of its own. */
+.journey-plane:has(> .journey-edge-layer[data-under]) {
+  isolation: isolate;
+}
+
+.journey-edge-layer[data-under] {
+  z-index: -1;
+}
+
+/* Over the large stone, under the flags: it ends on the water the stone's own picture carries. */
+.journey-edge-layer[data-over] {
+  z-index: 3;
+}
+
+/* Over the large stone too: a link ends on a row inside it, so half its names would be under it. */
+.journey-edge-names {
+  z-index: 3;
+}
+
+.journey-edge-name {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  min-width: 24px;
+  min-height: 26px;
+  padding-inline: 4px;
+  transform: translate(-50%, -50%);
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.journey-edge-name .journey-pill {
+  position: static;
+  transform: none;
+}
+
+.journey-edge-name:is(:hover, :focus-visible) .journey-pill {
+  background:
+    linear-gradient(
+      color-mix(in srgb, currentcolor 20%, transparent),
+      color-mix(in srgb, currentcolor 20%, transparent)
+    ),
+    var(--river-pill);
+}
+
+.journey-map .journey-edge-name:focus-visible {
+  outline: none;
+}
+
+.journey-edge-name:focus-visible .journey-pill {
+  outline: 2px solid var(--river-lantern);
+  outline-offset: 2px;
+}
+
+/* A small map draws no names (`river.css`): there is nothing to press either. */
+@container (max-width: 1020px) {
+  .journey-plane .journey-edge-name {
+    display: none;
+  }
+}
+
+/* ── The note ────────────────────────────────────────────────────────────────────────────── */
+
+.journey-relation {
+  --relation-ink: var(--river-edge-contains);
+  position: absolute;
+  z-index: 8;
+  isolation: isolate;
+  box-sizing: border-box;
+  width: min(316px, calc(100% - 24px));
+  padding: 8px 4px 10px;
+  color: var(--river-edge-contains);
+  font-size: 14px;
+  line-height: 1.35;
+}
+
+.journey-relation[data-links] {
+  --relation-ink: var(--river-edge-links-to);
+}
+
+.journey-view[data-motion="full"] .journey-relation {
+  animation: journey-unfold 160ms ease-out;
+  --unfold-from: -6px;
+}
+
+/* The veil: dark enough over a stone's words that none shows through, and gone before it has an
+ * edge. */
+.journey-relation::before {
+  position: absolute;
+  z-index: -1;
+  inset: -22px -30px;
+  background: linear-gradient(var(--river-pill), var(--river-pill)), var(--river-pill);
+  mask-image:
+    linear-gradient(90deg, transparent, black 30px calc(100% - 30px), transparent),
+    linear-gradient(0deg, transparent, black 22px calc(100% - 22px), transparent);
+  mask-composite: intersect;
+  -webkit-mask-composite: source-in;
+  content: "";
+  pointer-events: none;
+}
+
+/* One column of marks, one of words, all the way down. */
+.journey-relation button,
+.journey-relation-name,
+.journey-relation-drive {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  gap: 10px;
+  align-items: center;
+  width: 100%;
+  padding-inline: 8px;
+  text-align: start;
+}
+
+.journey-relation button {
+  min-height: 32px;
+  border-radius: 7px;
+  padding-block: 5px;
+  color: inherit;
+  cursor: pointer;
+}
+
+.journey-relation button:hover {
+  background: var(--river-row-selected);
+}
+
+.journey-relation button:focus-visible {
+  outline: 2px solid var(--river-lantern);
+  outline-offset: -2px;
+}
+
+.journey-relation :is(button, p) > svg {
+  width: 16px;
+  height: 100%;
+  max-height: 26px;
+}
+
+.journey-relation button > span {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+}
+
+.journey-relation-end {
+  font-size: 15.5px;
+  font-weight: 640;
+  letter-spacing: -0.01em;
+}
+
+/* The edge itself, from one end to the other. */
+.journey-relation-name {
+  height: 26px;
+  color: var(--relation-ink);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.journey-relation-line {
+  fill: none;
+  stroke: var(--relation-ink);
+  stroke-width: 2;
+}
+
+.journey-relation[data-links] .journey-relation-line {
+  stroke-dasharray: 5 4;
+}
+
+.journey-relation-tip {
+  fill: var(--relation-ink);
+}
+
+.journey-relation-drive {
+  padding-block: 4px 2px;
+  color: color-mix(in srgb, var(--river-edge-contains) 82%, var(--river-jade));
+  font-size: 12.5px;
+}
+
+.journey-relation-questions {
+  margin: 6px 0 0;
+  border-top: 1px solid color-mix(in srgb, var(--river-edge-contains) 16%, transparent);
+  padding: 6px 0 0;
+  list-style: none;
+}
+
+.journey-relation-questions button > svg {
+  color: var(--river-lantern);
+}

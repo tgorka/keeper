@@ -4,13 +4,16 @@
  * stage, with its name on a pill at the middle — solid cream "Contains", dashed amber "Links to" —
  * and an arrowhead at the target only. A search's answer is joined to where it was found by "Found
  * in", drawn as "Contains" is. An edge to a node with no drawn stone is skipped. The layer
- * is decorative for assistive technology: the stones and rows carry the structure.
+ * is decorative for assistive technology: the stones and rows carry the structure. Where a name can
+ * be asked about ({@link RiverEdgesProps.onName}) it is a button that says the whole relation, and
+ * the lines stay decorative.
  *
  * A "Links to" edge ends on its target row's near edge (E02-REQ-26, riverlight 05): the left edge
  * for a source left of the row's centre, the right edge otherwise (`data-end`), and leaves its
  * source row's edge facing it. Rows are measured from the DOM; without a measure (no layout yet,
  * or jsdom) an end falls back to its stone's box.
  */
+import "./places/relation.css";
 import { type RefObject, useCallback, useEffect, useLayoutEffect, useState } from "react";
 import type { GraphRiverEdgeVm } from "@/lib/core/gen/operations";
 import { edgeAnchors, edgeMiddle, edgePath, type Point, STAGE } from "./layout";
@@ -45,12 +48,24 @@ export interface RowBox {
 export interface DrawnEdge {
   id: string;
   name: string;
+  /** What it joins, stones or rows; absent for an edge that joins no two nodes of the map. */
+  from?: string;
+  to?: string;
   links: boolean;
+  /** Drawn on the stones, not under them: it ends in front of one. */
+  over?: boolean;
   path: string;
   middle: Point;
   /** A "Links to" edge: which edge of its target it ends on. */
   end?: "left" | "right";
 }
+
+/** A relation's name inside a sentence: "links to". */
+export const verbOf = (name: string): string => `${name.charAt(0).toLowerCase()}${name.slice(1)}`;
+
+/** A relation said whole: "Harbor plan links to Harbor project brief". */
+export const relationSentence = (from: string, name: string, to: string): string =>
+  `${from} ${verbOf(name)} ${to}`.replace(/\s+/g, " ").trim();
 
 /** The edges `boxes` can draw, in stage units; `rows` are the rows measured on the stage. */
 export function drawnEdges(
@@ -94,6 +109,8 @@ export function drawnEdges(
     out.push({
       id: edge.id,
       name,
+      from: edge.from,
+      to: edge.to,
       links,
       path: edgePath(start, end),
       middle: edgeMiddle(start, end),
@@ -166,63 +183,129 @@ export function useRowBoxes(
   return [rows, measure];
 }
 
-export function RiverEdges({ edges }: { edges: readonly DrawnEdge[] }) {
+/** Where an edge's name stands on the stage. */
+const nameAt = ({ middle }: DrawnEdge) => ({
+  left: `${(middle.x / STAGE.width) * 100}%`,
+  top: `${(middle.y / STAGE.height) * 100}%`,
+});
+
+export interface RiverEdgesProps {
+  edges: readonly DrawnEdge[];
+  /**
+   * An edge's name was pressed. With it the names are buttons, drawn over the stones and the lines
+   * under them wherever this stands among the stage's children: put it after the stones, and Tab
+   * reaches the names after them.
+   */
+  onName?(edge: DrawnEdge, button: HTMLElement): void;
+  /** The title of a stone or a row, for what a name says aloud. */
+  titleOf?(id: string): string | undefined;
+}
+
+/** The curves, each with its arrow. */
+function Lines({ edges }: { edges: readonly DrawnEdge[] }) {
   return (
-    <div className="journey-edge-layer" aria-hidden>
-      <svg
-        aria-hidden="true"
-        className="journey-edges"
-        viewBox={`0 0 ${STAGE.width} ${STAGE.height}`}
-        preserveAspectRatio="none"
-      >
-        <defs>
-          <marker
-            id="journey-arrow-contains"
-            viewBox="0 0 10 10"
-            refX="9"
-            refY="5"
-            markerWidth="7"
-            markerHeight="7"
-            orient="auto-start-reverse"
-          >
-            <path d="M0 0 L10 5 L0 10 Z" className="journey-arrow-contains" />
-          </marker>
-          <marker
-            id="journey-arrow-links"
-            viewBox="0 0 10 10"
-            refX="9"
-            refY="5"
-            markerWidth="7"
-            markerHeight="7"
-            orient="auto-start-reverse"
-          >
-            <path d="M0 0 L10 5 L0 10 Z" className="journey-arrow-links" />
-          </marker>
-        </defs>
-        {edges.map((edge) => (
-          <path
-            key={edge.id}
-            d={edge.path}
-            data-edge={edge.id}
-            data-end={edge.end}
-            className={edge.links ? "journey-edge-links" : "journey-edge-contains"}
-            markerEnd={`url(#${edge.links ? "journey-arrow-links" : "journey-arrow-contains"})`}
-          />
-        ))}
-      </svg>
-      {edges.map((edge) => (
-        <span
-          key={edge.id}
-          className="journey-pill"
-          data-links={edge.links ? "" : undefined}
-          style={{
-            left: `${(edge.middle.x / STAGE.width) * 100}%`,
-            top: `${(edge.middle.y / STAGE.height) * 100}%`,
-          }}
+    <svg
+      aria-hidden="true"
+      className="journey-edges"
+      viewBox={`0 0 ${STAGE.width} ${STAGE.height}`}
+      preserveAspectRatio="none"
+    >
+      <defs>
+        <marker
+          id="journey-arrow-contains"
+          viewBox="0 0 10 10"
+          refX="9"
+          refY="5"
+          markerWidth="7"
+          markerHeight="7"
+          orient="auto-start-reverse"
         >
-          {edge.name}
-        </span>
+          <path d="M0 0 L10 5 L0 10 Z" className="journey-arrow-contains" />
+        </marker>
+        <marker
+          id="journey-arrow-links"
+          viewBox="0 0 10 10"
+          refX="9"
+          refY="5"
+          markerWidth="7"
+          markerHeight="7"
+          orient="auto-start-reverse"
+        >
+          <path d="M0 0 L10 5 L0 10 Z" className="journey-arrow-links" />
+        </marker>
+      </defs>
+      {edges.map((edge) => (
+        <path
+          key={edge.id}
+          d={edge.path}
+          data-edge={edge.id}
+          data-end={edge.end}
+          className={edge.links ? "journey-edge-links" : "journey-edge-contains"}
+          markerEnd={`url(#${edge.links ? "journey-arrow-links" : "journey-arrow-contains"})`}
+        />
       ))}
-    </div>
+    </svg>
+  );
+}
+
+export function RiverEdges({ edges, onName, titleOf }: RiverEdgesProps) {
+  const spoken = ({ from, name, to }: DrawnEdge): string | undefined => {
+    const source = from === undefined ? undefined : titleOf?.(from);
+    const target = to === undefined ? undefined : titleOf?.(to);
+    return source === undefined || target === undefined
+      ? undefined
+      : relationSentence(source, name, target);
+  };
+  return (
+    <>
+      <div
+        className="journey-edge-layer"
+        data-under={onName === undefined ? undefined : ""}
+        aria-hidden
+      >
+        <Lines edges={edges.filter((edge) => !edge.over)} />
+        {onName === undefined &&
+          edges.map((edge) => (
+            <span
+              key={edge.id}
+              className="journey-pill"
+              data-links={edge.links ? "" : undefined}
+              style={nameAt(edge)}
+            >
+              {edge.name}
+            </span>
+          ))}
+      </div>
+      {edges.some((edge) => edge.over) && (
+        <div className="journey-edge-layer" data-over="" aria-hidden>
+          <Lines edges={edges.filter((edge) => edge.over)} />
+        </div>
+      )}
+      {onName !== undefined && edges.length > 0 && (
+        // biome-ignore lint/a11y/useSemanticElements: names on a map, not a form's fieldset.
+        <div
+          role="group"
+          aria-label="Relationships"
+          className="journey-edge-layer journey-edge-names"
+        >
+          {edges.map((edge) => (
+            <button
+              key={edge.id}
+              type="button"
+              className="journey-edge-name"
+              data-edge-name={edge.id}
+              aria-haspopup="dialog"
+              aria-label={spoken(edge)}
+              style={nameAt(edge)}
+              onClick={(event) => onName(edge, event.currentTarget)}
+            >
+              <span className="journey-pill" data-links={edge.links ? "" : undefined}>
+                {edge.name}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </>
   );
 }

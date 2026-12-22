@@ -347,7 +347,7 @@ interface Asking extends AtlasAsk {
 const logPart = logFailure("journey.atlas");
 
 /** Whether the graph module says a node, or the drive it was asked of, is not there. */
-const isGone = (error: unknown): boolean => isCoreError(error) && error.code === "NOT_FOUND";
+export const isGone = (error: unknown): boolean => isCoreError(error) && error.code === "NOT_FOUND";
 
 /** Why a drive's graph is not on this device, as the Core API answers it. */
 export function notHere(error: unknown): boolean {
@@ -1535,6 +1535,15 @@ export class Atlas {
       }
     }
     return out;
+  }
+
+  /**
+   * Whether every drive stone `id` can be in says it is gone. One that is away or cannot say leaves
+   * it standing: going there tells the person which it is.
+   */
+  async hasLost(id: string): Promise<boolean> {
+    const { places, away, failed } = await this.recall({ id }, false);
+    return places.length + away.size + failed.size === 0;
   }
 
   /** A question asked of whole drives: those it names, or every one on the map. */

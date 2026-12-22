@@ -32,6 +32,7 @@ import type {
   GraphValueInput,
   GraphViewNodeOutput,
 } from "@/lib/core/gen/operations";
+import { sentenceOf } from "./core-sentence";
 import type { RiverTick } from "./use-river";
 
 /** The keys the inspector shows as its fixed rows, never again among the other properties. */
@@ -346,12 +347,6 @@ export function verdictOf(answer: unknown): Verdict {
   );
 }
 
-/** The sentence a failed read or call shows. */
-export function sentenceOf(error: unknown, fallback: string): string {
-  if (isCoreError(error) && error.message.trim() !== "") return error.message;
-  return fallback;
-}
-
 /** A saved field shown over the accepted value until it is no longer pending. */
 interface Saved {
   value: FieldValue;
@@ -476,6 +471,10 @@ export function useInspector(
     touchedSince.current = false;
     setState(node === null ? IDLE : { ...IDLE, node, status: "loading" });
     void read(false, of);
+    return () => {
+      // The panel closed: what it was still saving stops with it, as on another node.
+      generation.current = { node: null };
+    };
   }, [node, read]);
 
   // Every watch tick re-reads in place; an edit in progress keeps its draft. A tick touches this

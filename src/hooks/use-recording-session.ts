@@ -9,8 +9,9 @@
  * state (finalized / recovered / failed) — the terminal snapshot stays rendered
  * (the honest outcome, including a failure message) until the next start.
  *
- * The ticking elapsed line is client-computed from the host-reported
- * `startedAtEpochMs` on a 1 s interval — a slow poll never freezes the clock.
+ * The ticking elapsed line is client-computed on a 1 s interval from the session's
+ * clock — what is recorded, a pause left out — or, while Rust reports none, from
+ * `startedAtEpochMs`: a slow poll never freezes the clock.
  *
  * Error-safe by design: a failed `start()` surfaces as a failed snapshot (never
  * a crash); a failed poll keeps the previous snapshot (transient IPC noise must
@@ -66,6 +67,19 @@ export const IDLE_RECORDING_STATUS: RecordingStatusVm = Object.freeze({
 /** Whether a snapshot represents a live (pollable, stoppable) session. */
 export function isLiveRecording(status: RecordingStatusVm): boolean {
   return LIVE_STATES.includes(status.state);
+}
+
+/**
+ * How much of the session is recorded at `now`, its pauses left out: `null` before capture
+ * began. A snapshot without a clock counts from its start.
+ */
+export function recordedMsAt(status: RecordingStatusVm, now: number): number | null {
+  const { clock, startedAtEpochMs } = status;
+  if (clock !== undefined) {
+    const { recordedMs, runningSinceEpochMs: since } = clock;
+    return recordedMs + (since === null ? 0 : Math.max(0, now - since));
+  }
+  return startedAtEpochMs === null ? null : now - Number(startedAtEpochMs);
 }
 
 /** Format elapsed milliseconds as `H:MM:SS` / `M:SS` (mono elapsed line, UX-DR30). */
@@ -148,8 +162,11 @@ export interface UseRecordingSession {
   adoptRetitled: (summary: RecordingSummaryVm) => void;
 }
 
-/** The recording session. `idlePollMs`: ask this often while none runs, too. */
-export function useRecordingSession(idlePollMs?: number): UseRecordingSession {
+/**
+ * The recording session. `idlePollMs`: ask this often while none runs, too. `watched` is whether
+ * anybody looks: while not, only the first question is asked, and one at once when somebody does.
+ */
+export function useRecordingSession(idlePollMs?: number, watched = true): UseRecordingSession {
   const [status, setStatus] = useState<RecordingStatusVm>(IDLE_RECORDING_STATUS);
   const [elapsed, setElapsed] = useState<string | null>(null);
   const mounted = useRef(true);
@@ -197,11 +214,13 @@ export function useRecordingSession(idlePollMs?: number): UseRecordingSession {
   const live = isLiveRecording(status);
   const pollInFlight = useRef(false);
   const pollMs = live ? 1000 : idlePollMs;
+  const unwatched = useRef(false);
   useEffect(() => {
-    if (pollMs === undefined) {
+    if (!watched) {
+      unwatched.current = true;
       return;
     }
-    const interval = setInterval(() => {
+    const ask = () => {
       if (pollInFlight.current) {
         return;
       }
@@ -212,28 +231,36 @@ export function useRecordingSession(idlePollMs?: number): UseRecordingSession {
         .finally(() => {
           pollInFlight.current = false;
         });
-    }, pollMs);
+    };
+    if (unwatched.current) {
+      unwatched.current = false;
+      ask();
+    }
+    if (pollMs === undefined) {
+      return;
+    }
+    const interval = setInterval(ask, pollMs);
     return () => {
       clearInterval(interval);
     };
-  }, [pollMs, adopt]);
+  }, [pollMs, watched, adopt]);
 
-  // The ticking elapsed line, client-computed from the host start instant.
-  const startedAt = status.startedAtEpochMs;
+  // The ticking elapsed line, client-computed from the host's clock. Each snapshot starts it
+  // anew, so a pause stands still at once and a slow poll leaves it ticking.
   useEffect(() => {
-    if (startedAt === null || !live) {
-      setElapsed(startedAt === null ? null : formatElapsed(Date.now() - Number(startedAt)));
-      return;
-    }
     const tick = () => {
-      setElapsed(formatElapsed(Date.now() - Number(startedAt)));
+      const recorded = recordedMsAt(status, Date.now());
+      setElapsed(recorded === null ? null : formatElapsed(recorded));
     };
     tick();
+    if (!live || !watched) {
+      return;
+    }
     const interval = setInterval(tick, 1000);
     return () => {
       clearInterval(interval);
     };
-  }, [startedAt, live]);
+  }, [status, live, watched]);
 
   const start = useCallback(
     async (
