@@ -52,6 +52,7 @@ pub use budget::{Budget, LONGEST};
 pub use functions::{functions, Word};
 pub use graph::{Graph, GraphBuilder};
 pub use lexer::{name_literal, text_literal};
+pub use names::NameOf;
 pub use problem::{utf16, Cause, Problem, Span};
 pub use procedures::{Column, NoProcedures, Procedure, Procedures, Refusal};
 pub use run::Table;

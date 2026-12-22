@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::ast::Dir;
 use crate::budget::{heap, Meter, Weight};
-use crate::names::{fold, Names};
+use crate::names::{fold, NameOf, Names};
 use crate::plan::Naming;
 use crate::problem::{Fallible, Span};
 use crate::value::{Key, NodeId, Path, RelId, Text, Value};
@@ -165,6 +165,20 @@ impl Graph {
             Naming::Kind => &self.kinds,
             Naming::Relation => &self.sorts,
         }
+    }
+
+    /// `name`, one of this graph's, as a query of it writes it: without its
+    /// namespace where that finds it and nothing else, in backticks where it
+    /// needs them.
+    #[must_use]
+    pub fn written(&self, of: NameOf, name: &str) -> String {
+        match of {
+            NameOf::Kind => &self.kinds,
+            NameOf::Relation => &self.sorts,
+            NameOf::NodeKey => &self.node_keys,
+            NameOf::RelationKey => &self.relation_keys,
+        }
+        .literal(name)
     }
 
     /// How many nodes there are.
