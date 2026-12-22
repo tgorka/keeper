@@ -273,9 +273,7 @@ describe("pinning (E06-REQ-03, 04)", () => {
       target: { value: "harbor" },
     });
     fireEvent.click(await screen.findByRole("button", { name: /^Pin harbor/ }));
-    expect(
-      await screen.findByRole("button", { name: "Replace Sync" }, { timeout: 5_000 }),
-    ).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Replace Sync" })).toBeInTheDocument();
     fireEvent.click(back());
     await screen.findByRole("list", { name: "All drives entries" });
     expect(screen.queryByRole("button", { name: /^Replace/ })).toBeNull();
