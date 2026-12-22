@@ -51,7 +51,8 @@ error: string | null,
  * unplugged mid-recording. Set on the first sidecar `warning` event
  * (last-write-wins message, NOT gated on any state — the session stays
  * live) and never cleared for the rest of the session; it resets to
- * `None` only when a new session starts. Drives the tray's
+ * `None` only when a new session starts, or, when it says why the session
+ * is paused, once it goes on. Drives the tray's
  * warning-marked status line and the banner's amber variant.
  */
 warning: string | null, 

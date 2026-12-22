@@ -868,7 +868,7 @@ pub fn search_recording_vms(
             .map_err(|e| {
                 ArchiveError::Sqlite(format!("could not read a session's first segment: {e}"))
             })?;
-        let root = root_of(&hit, roots);
+        let root = root_of(roots, &hit.root_kind, hit.profile_id.as_deref());
         let mut vm = recording_hit_vm(
             hit,
             root,
@@ -890,15 +890,16 @@ pub fn search_recording_vms(
 }
 
 /// The root a session is under, of those the archive follows now: the one its row
-/// names. A plain folder's session whose folder is no longer the destination is read
-/// under the present destination, as it always was. A drive's session is under that
-/// drive or nowhere: two drives share one path template, so the same relative path in
-/// another drive may well be another recording.
-fn root_of<'a>(hit: &RecordingHit, roots: &'a [KnownRoot]) -> Option<&'a Path> {
+/// names, or none. Every root shares one path template, so the same relative path under
+/// another one may well be another recording.
+fn root_of<'a>(
+    roots: &'a [KnownRoot],
+    root_kind: &str,
+    profile_id: Option<&str>,
+) -> Option<&'a Path> {
     roots
         .iter()
-        .find(|root| root.is(&hit.root_kind, hit.profile_id.as_deref()))
-        .or_else(|| roots.first().filter(|_| hit.root_kind == "folder"))
+        .find(|root| root.is(root_kind, profile_id))
         .map(|root| root.root.as_path())
 }
 
@@ -1010,30 +1011,34 @@ pub(crate) fn recordings_indexed(conn: &Connection) -> Result<bool, ArchiveError
 /// recording is — and the surface answers all three the same way: the note's
 /// own text, and no action that would open nothing.
 ///
-/// `destination_root` is the EFFECTIVE recordings destination, resolved by the
-/// shell and passed in for [`search_recording_vms`]' reason: this crate reads
-/// no registry and knows no platform, and the join happens exactly once
-/// (AD-65).
+/// `roots` is every recordings root the archive follows now, resolved by the shell
+/// and passed in for [`search_recording_vms`]' reason: this crate reads no registry
+/// and knows no platform, and the join happens exactly once (AD-65), under the root
+/// the session's row names. A session whose root is not followed is one this machine
+/// cannot reach.
 pub fn session_note_targets(
     conn: &Connection,
     session_id: &str,
-    destination_root: &Path,
+    roots: &[KnownRoot],
 ) -> Result<Option<Vec<RecordingNoteTargetVm>>, ArchiveError> {
     if !recordings_indexed(conn)? {
         return Ok(None);
     }
-    let indexed_folder: Option<String> = conn
+    let indexed: Option<(String, String, Option<String>)> = conn
         .query_row(
-            "SELECT relative_path FROM recordings WHERE session_id = ?1",
+            "SELECT relative_path, root_kind, profile_id FROM recordings WHERE session_id = ?1",
             rusqlite::params![session_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(|e| ArchiveError::Sqlite(format!("could not look up a session's folder: {e}")))?;
-    let Some(relative_folder) = indexed_folder else {
+    let Some((relative_folder, root_kind, profile_id)) = indexed else {
         return Ok(None);
     };
-    let folder = join_relative(destination_root, &relative_folder);
+    let Some(root) = root_of(roots, &root_kind, profile_id.as_deref()) else {
+        return Ok(None);
+    };
+    let folder = join_relative(root, &relative_folder);
     // A folder that cannot be listed is a folder nothing can be opened inside
     // of — moved outside keeper, on a volume that is not mounted, or behind a
     // permission this process does not have. All of those are "keeper cannot
@@ -2553,8 +2558,9 @@ mod tests {
     }
 
     /// Each session is where it was recorded: in the drive its row names, whichever drive
-    /// recordings go into now. Two drives share a path template, so a session of a drive
-    /// that is not here is nowhere rather than at the same path of another one.
+    /// recordings go into now. Every root shares one path template, so a session of a
+    /// drive that is not here, or of a plain folder no longer followed, is nowhere rather
+    /// than at the same path of another one.
     #[test]
     fn every_row_is_under_the_root_it_was_recorded_into() {
         let conn = memory_db();
@@ -2601,8 +2607,7 @@ mod tests {
                 under("/drives/here/recordings"),
                 under("/drives/there/media/recordings"),
                 ("2026/call".to_owned(), None),
-                // No plain folder is followed: read under the destination, as ever.
-                under("/drives/here/recordings"),
+                ("2026/call".to_owned(), None),
             ]
         );
     }
@@ -2857,7 +2862,7 @@ mod tests {
         row.relative_path = "2026/2026-08-08 15.52 test".to_owned();
         upsert_recording(&conn, &row).expect("index the session");
 
-        let targets = session_note_targets(&conn, "01DEVICE-01SESSION", &root)
+        let targets = session_note_targets(&conn, "01DEVICE-01SESSION", &[plain(&root)])
             .expect("a known session resolves")
             .expect("a session on disk has targets");
 
@@ -3004,7 +3009,7 @@ mod tests {
         move_session(&conn, "01DEVICE-01MOVED", "2026/2026-08-08 1552 standup")
             .expect("retitle the session");
 
-        let targets = session_note_targets(&conn, "01DEVICE-01MOVED", &root)
+        let targets = session_note_targets(&conn, "01DEVICE-01MOVED", &[plain(&root)])
             .expect("a retitled session resolves")
             .expect("its folder is on disk under the new name");
 
@@ -3028,19 +3033,19 @@ mod tests {
         upsert_recording(&conn, &row).expect("index the session");
 
         assert_eq!(
-            session_note_targets(&conn, "01DEVICE-01UNKNOWN", &root).expect("no error"),
+            session_note_targets(&conn, "01DEVICE-01UNKNOWN", &[plain(&root)]).expect("no error"),
             None,
             "a session this archive has never seen"
         );
         assert_eq!(
-            session_note_targets(&conn, "01DEVICE-01GONE", &root).expect("no error"),
+            session_note_targets(&conn, "01DEVICE-01GONE", &[plain(&root)]).expect("no error"),
             None,
             "a session whose folder is not on this machine"
         );
 
         let bare = Connection::open_in_memory().expect("open in-memory archive");
         assert_eq!(
-            session_note_targets(&bare, "01DEVICE-01GONE", &root).expect("no error"),
+            session_note_targets(&bare, "01DEVICE-01GONE", &[plain(&root)]).expect("no error"),
             None,
             "an archive that predates the recordings table"
         );

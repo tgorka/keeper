@@ -17,7 +17,7 @@ use keeper_core::recording::{
 use tokio::sync::oneshot;
 
 use super::{Format, LinuxAudioRecorder, Microphone, Sound, SoundServer};
-use crate::recording_audio::PauseControl;
+use crate::recording_audio::{Loudness, PauseControl};
 
 /// A room with tones in it. `first` breaks after so many buffers of ten milliseconds,
 /// and is then gone from the list, as an unplugged microphone is.
@@ -27,6 +27,8 @@ struct Room {
     /// Buffers it gives before it says nothing at all, still in the list: a device that
     /// hangs. Opened again it works.
     first_hangs_after: Option<u32>,
+    /// The same, and its own thread hangs in it, as one does whose sound server hangs.
+    first_sticks_after: Option<u32>,
     has_second: bool,
     opened: AtomicU32,
 }
@@ -45,8 +47,9 @@ fn tone_at(pitch: u32, chain: &str) -> Result<gst::Element, String> {
     Ok(bin.upcast())
 }
 
-/// A tone that stops coming after `buffers`, with no error and no end.
-fn hanging_tone(buffers: u32) -> Result<gst::Element, String> {
+/// A tone that stops coming after `buffers`, with no error and no end; its thread hangs
+/// for so long too.
+fn hanging_tone(buffers: u32, sticks: Duration) -> Result<gst::Element, String> {
     let element = tone("! identity name=hangs")?;
     let given = AtomicU32::new(0);
     element
@@ -58,6 +61,7 @@ fn hanging_tone(buffers: u32) -> Result<gst::Element, String> {
             if given.fetch_add(1, Ordering::Relaxed) < buffers {
                 gst::PadProbeReturn::Ok
             } else {
+                std::thread::sleep(sticks);
                 gst::PadProbeReturn::Drop
             }
         });
@@ -91,9 +95,12 @@ impl SoundServer for Room {
 
     fn microphone(&self, id: &str) -> Result<gst::Element, String> {
         let opened_before = self.opened.fetch_add(1, Ordering::SeqCst) > 0;
+        if let (false, Some(buffers)) = (opened_before, self.first_sticks_after) {
+            return hanging_tone(buffers, Duration::from_secs(10));
+        }
         match (id, self.first_breaks_after, self.first_hangs_after) {
             ("first", Some(buffers), _) => tone(&format!("! identity error-after={buffers}")),
-            ("first", _, Some(buffers)) if !opened_before => hanging_tone(buffers),
+            ("first", _, Some(buffers)) if !opened_before => hanging_tone(buffers, Duration::ZERO),
             _ => tone(""),
         }
     }
@@ -101,6 +108,10 @@ impl SoundServer for Room {
     /// Another pitch than the microphone's, so the two can never cancel out.
     fn computer(&self) -> Result<gst::Element, String> {
         tone_at(997, "")
+    }
+
+    fn listens_to(&self, _microphone: &gst::Element) -> Option<String> {
+        None
     }
 }
 
@@ -600,6 +611,26 @@ async fn a_microphone_that_stops_sending_is_opened_again() {
     done.agree_on(1.0 + ran);
 }
 
+/// And one whose thread hangs passes nothing on, not even the end: what it gave until then
+/// is less than a fragment, so it is in the file only because the file was finished.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_stuck_microphone_gave_is_kept() {
+    let Some(format) = format_here() else { return };
+    let place = tempfile::tempdir().expect("place");
+    let room = Room {
+        first_sticks_after: Some(100),
+        ..Room::default()
+    };
+    let live = Live::start(room, params(&place.path().join("s"), format), format);
+    live.until_so("a warning", |live| live.warning().is_some())
+        .await;
+    let ran = seconds(1.0).await;
+    let done = live.finish().await;
+    assert_eq!(done.state, SessionState::Finalized);
+    assert_eq!(done.manifest.segments.len(), 2, "{:?}", done.events);
+    done.agree_on(1.0 + ran);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_with_no_microphone_says_so() {
     struct Silent;
@@ -612,6 +643,9 @@ async fn a_machine_with_no_microphone_says_so() {
         }
         fn computer(&self) -> Result<gst::Element, String> {
             Err("nothing to open".to_owned())
+        }
+        fn listens_to(&self, _microphone: &gst::Element) -> Option<String> {
+            None
         }
     }
     let Some(format) = format_here() else { return };
@@ -713,21 +747,35 @@ async fn every_aac_encoder_here_records() {
     }
 }
 
-/// The process that is killed by the test below; alone it has nothing to do.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "run by a_killed_recording_is_recovered_as_a_macs_is, as a process of its own"]
-async fn records_until_it_is_killed() {
-    let (Some(folder), Some(extension)) = (
-        std::env::var_os("KEEPER_TEST_RECORD_INTO"),
-        std::env::var_os("KEEPER_TEST_RECORD_AS"),
-    ) else {
-        return;
-    };
+/// This machine's own format, and Opus where it can be written too.
+fn formats_here() -> Vec<Format> {
+    let mut formats = Vec::from_iter(format_here());
+    if matches!(formats[..], [Format::Aac(_)]) && gst::ElementFactory::find("opusenc").is_some() {
+        formats.push(Format::Opus);
+    }
+    formats
+}
+
+/// Where a test process that was started by another one records into, and as what; `None`
+/// in a run of every ignored test, where nobody asked.
+fn asked_by_a_parent() -> Option<(PathBuf, Format)> {
+    let folder = PathBuf::from(std::env::var_os("KEEPER_TEST_RECORD_INTO")?);
+    let extension = std::env::var_os("KEEPER_TEST_RECORD_AS")?;
     let format = match Format::here().expect("the parent asked") {
         _ if extension == "ogg" => Format::Opus,
         format => format,
     };
-    let _live = Live::start(Room::default(), params(Path::new(&folder), format), format);
+    Some((folder, format))
+}
+
+/// The process that is killed by the test below; alone it has nothing to do.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run by a_killed_recording_is_recovered_as_a_macs_is, as a process of its own"]
+async fn records_until_it_is_killed() {
+    let Some((folder, format)) = asked_by_a_parent() else {
+        return;
+    };
+    let _live = Live::start(Room::default(), params(&folder, format), format);
     seconds(60.0).await;
 }
 
@@ -761,12 +809,7 @@ fn kill_while_recording(folder: &Path, format: Format, after: Duration) {
 
 #[test]
 fn a_killed_recording_is_recovered_as_a_macs_is() {
-    let Some(format) = format_here() else { return };
-    let mut formats = vec![format];
-    if format != Format::Opus && gst::ElementFactory::find("opusenc").is_some() {
-        formats.push(Format::Opus);
-    }
-    for format in formats {
+    for format in formats_here() {
         let place = tempfile::tempdir().expect("place");
         let folder = place.path().join("2026/call");
         kill_while_recording(&folder, format, Duration::from_millis(5_000));
@@ -810,44 +853,395 @@ fn a_recording_killed_before_its_first_sound_was_kept_leaves_no_file() {
     assert_eq!(left, ["manifest.json"]);
 }
 
-/// By hand: this machine's own microphone, and what it plays when
-/// `KEEPER_TEST_COMPUTER=1`, ten seconds with a pause of three in the middle, into the
-/// folder `KEEPER_TEST_ROOM` names. What it recorded is somebody's room: measure it and
-/// delete it.
+/// A good microphone; what the computer plays breaks 0.6 s after each time it is opened.
+struct Flapping;
+
+impl SoundServer for Flapping {
+    fn here(&self) -> Result<Sound, String> {
+        Room::default().here()
+    }
+
+    fn microphone(&self, _id: &str) -> Result<gst::Element, String> {
+        tone("")
+    }
+
+    fn computer(&self) -> Result<gst::Element, String> {
+        tone_at(997, "! identity error-after=60")
+    }
+
+    fn listens_to(&self, _microphone: &gst::Element) -> Option<String> {
+        None
+    }
+}
+
+/// The computer's sound comes and goes: it is given up, and the microphone, which never
+/// failed, is not paused for it. Going on after a pause asks for both again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_good_microphone_outlives_the_computers_sound() {
+    let Some(format) = format_here() else { return };
+    let place = tempfile::tempdir().expect("place");
+    let mut params = params(&place.path().join("s"), format);
+    params.system_audio = true;
+    let live = Live::start(Flapping, params, format);
+    let alone = "The computer's sound went away, recording goes on from First microphone alone";
+    live.until_so("on the microphone alone", |live| {
+        live.warning().as_deref() == Some(alone)
+    })
+    .await;
+    seconds(1.5).await;
+    assert_eq!(live.state(), SessionState::Recording);
+    assert_eq!(live.warning().as_deref(), Some(alone));
+    live.control.pause().await.expect("paused");
+    live.control.resume().await.expect("goes on");
+    live.until_so("the computer's sound lost again", |live| {
+        live.warning().is_some_and(|said| !said.ends_with("alone"))
+    })
+    .await;
+    let done = live.finish().await;
+    assert_eq!(done.state, SessionState::Finalized);
+    let (ledger, clock, _) = done.seconds();
+    assert!((ledger - clock).abs() < 0.02, "{ledger} and {clock}");
+}
+
+/// A sound server that hangs: every question after the first is answered too late, and so
+/// is what it is asked of a microphone that it still sends from.
+struct Hanging {
+    asked: AtomicU32,
+    /// How many questions are answered at once, and how long the others take.
+    answers: u32,
+    takes: Duration,
+    /// What the first microphone does after its tone began.
+    microphone: &'static str,
+}
+
+impl SoundServer for Hanging {
+    fn here(&self) -> Result<Sound, String> {
+        if self.asked.fetch_add(1, Ordering::SeqCst) >= self.answers {
+            std::thread::sleep(self.takes);
+        }
+        Room::default().here()
+    }
+
+    fn microphone(&self, _id: &str) -> Result<gst::Element, String> {
+        tone(self.microphone)
+    }
+
+    fn computer(&self) -> Result<gst::Element, String> {
+        tone_at(997, "")
+    }
+
+    fn listens_to(&self, _microphone: &gst::Element) -> Option<String> {
+        std::thread::sleep(self.takes);
+        Some("first".to_owned())
+    }
+}
+
+/// On a runtime of one worker, everything else in keeper stands still when that one waits
+/// for the sound server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_sound_server_that_hangs_does_not_hold_the_runtime() {
+    let Some(format) = format_here() else { return };
+    let place = tempfile::tempdir().expect("place");
+    let room = Hanging {
+        asked: AtomicU32::new(0),
+        answers: u32::MAX,
+        takes: Duration::from_secs(5),
+        microphone: "",
+    };
+    let live = Live::start(room, params(&place.path().join("s"), format), format);
+    live.until(SessionState::Recording).await;
+    let longest = Arc::new(AtomicU64::new(0));
+    let beat = tokio::spawn({
+        let longest = Arc::clone(&longest);
+        async move {
+            loop {
+                let from = Instant::now();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let took = u64::try_from(from.elapsed().as_millis()).unwrap_or(u64::MAX);
+                longest.fetch_max(took, Ordering::Relaxed);
+            }
+        }
+    });
+    live.until_so("a warning", |live| live.warning().is_some())
+        .await;
+    beat.abort();
+    let longest = longest.load(Ordering::Relaxed);
+    assert!(longest < 1_500, "the runtime stood still for {longest} ms");
+    assert_eq!(
+        live.warning().as_deref(),
+        Some("The microphone stopped sending sound, recording goes on from First microphone")
+    );
+    let done = live.finish().await;
+    assert_eq!(done.state, SessionState::Finalized);
+}
+
+/// The microphone fails, and the next one is looked for on a server that does not answer:
+/// a stop is heard at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_is_heard_while_the_next_microphone_is_looked_for() {
+    let Some(format) = format_here() else { return };
+    let place = tempfile::tempdir().expect("place");
+    let room = Hanging {
+        asked: AtomicU32::new(0),
+        answers: 1,
+        takes: Duration::from_millis(1_900),
+        microphone: "! identity error-after=50",
+    };
+    let live = Live::start(room, params(&place.path().join("s"), format), format);
+    live.until(SessionState::Paused).await;
+    let from = Instant::now();
+    let done = live.finish().await;
+    let took = from.elapsed();
+    assert!(took < Duration::from_millis(1_000), "{took:?}");
+    assert_eq!(done.state, SessionState::Finalized);
+    assert_eq!(done.manifest.segments.len(), 1);
+}
+
+/// The same before anything was recorded at all, and while a person goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_is_heard_while_the_first_microphone_is_opened() {
+    let Some(format) = format_here() else { return };
+    let place = tempfile::tempdir().expect("place");
+    let folder = place.path().join("s");
+    let room = Hanging {
+        asked: AtomicU32::new(0),
+        answers: 0,
+        takes: Duration::from_millis(1_900),
+        microphone: "",
+    };
+    let live = Live::start(room, params(&folder, format), format);
+    live.until(SessionState::Preflight).await;
+    let from = Instant::now();
+    let done = live.finish().await;
+    let took = from.elapsed();
+    assert!(took < Duration::from_millis(1_000), "{took:?}");
+    assert!(matches!(
+        done.events.last(),
+        Some(RecordingEvent::Failed { message }) if message == "Stopped before anything was recorded"
+    ));
+
+    let room = Hanging {
+        asked: AtomicU32::new(0),
+        answers: 1,
+        takes: Duration::from_millis(1_900),
+        microphone: "",
+    };
+    let live = Live::start(room, params(&place.path().join("t"), format), format);
+    live.until(SessionState::Recording).await;
+    live.control.pause().await.expect("paused");
+    let control = live.control.clone();
+    let goes_on = tokio::spawn(async move { control.resume().await });
+    seconds(0.2).await;
+    let from = Instant::now();
+    live.finish().await;
+    let took = from.elapsed();
+    assert!(took < Duration::from_millis(1_000), "{took:?}");
+    assert_eq!(
+        goes_on.await.expect("answered"),
+        Err("This recording has ended".to_owned())
+    );
+}
+
+/// A run whose opening took too long comes to life after the next one began: it has no
+/// file of this session to write into.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_nobody_waits_for_writes_into_no_segment() {
+    let Some(format) = format_here() else { return };
+    let place = tempfile::tempdir().expect("place");
+    let (waits, wanted) = super::Wanted::new();
+    drop(waits);
+    let plan = super::Plan {
+        folder: place.path().to_path_buf(),
+        format,
+        first: 0,
+        segment_bytes: 500_000_000,
+        segment_nanos: 0,
+        microphone: Some(Microphone {
+            id: "first".to_owned(),
+            name: "First microphone".to_owned(),
+            is_default: true,
+        }),
+        computer: false,
+        wanted: Arc::clone(&wanted),
+    };
+    let opened = super::Run::open(&Room::default(), &plan, Loudness::default());
+    assert!(opened.is_err());
+    seconds(0.5).await;
+    let left: Vec<_> = std::fs::read_dir(place.path())
+        .expect("folder")
+        .flatten()
+        .map(|one| one.file_name())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// The segment is written and cannot take its own name: something else has it. What was
+/// recorded is there, and what is said names the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recording_that_cannot_be_named_says_where_it_is() {
+    let Some(format) = format_here() else { return };
+    let place = tempfile::tempdir().expect("place");
+    let folder = place.path().join("s");
+    let live = Live::start(Room::default(), params(&folder, format), format);
+    live.until(SessionState::Recording).await;
+    let name = format!("audio-0000.{}", format.extension());
+    std::fs::create_dir_all(folder.join(&name).join("x")).expect("in the way");
+    seconds(3.0).await;
+    let done = live.finish().await;
+    assert!(
+        matches!(
+            done.events.last(),
+            Some(RecordingEvent::Failed { message }) if *message == format!(
+                "{name} could not be saved, what was recorded is in {name}.partial"
+            )
+        ),
+        "{:?}",
+        done.events.last()
+    );
+    assert_eq!(
+        done.warning,
+        Some(format!(
+            "{name} could not be saved, it is kept as {name}.partial"
+        ))
+    );
+    let kept = place.path().join(&name);
+    std::fs::copy(folder.join(format!("{name}.partial")), &kept).expect("it is there");
+    assert!(heard(&kept).0 > 2.5, "{:?}", heard(&kept));
+}
+
+/// A process of its own whose files may hold 64 KiB, about four seconds: every write after
+/// that fails, as on a disk that is full. Run by the test below; by hand on a real one, a
+/// tmpfs of that size.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run by what_was_recorded_survives_a_write_that_fails, with a limit on its files"]
+async fn records_onto_a_full_disk() {
+    let Some((folder, format)) = asked_by_a_parent() else {
+        return;
+    };
+    let live = Live::start(Room::default(), params(&folder, format), format);
+    live.until_so("over", |live| {
+        matches!(
+            live.state(),
+            SessionState::Failed | SessionState::Finalized | SessionState::Paused
+        )
+    })
+    .await;
+    let done = live.finish().await;
+    let what = format!("{format:?}: {:?}", done.events);
+    println!("{what}");
+    assert_eq!(done.state, SessionState::Failed, "{what}");
+    let first = done.manifest.segments.first().expect("what was recorded");
+    assert_eq!(first.index, 0, "{what}");
+    let (held, loud) = heard(&done.files()[0]);
+    assert!(held > 1.5 && loud > 0.1, "{held} s, {loud}, {what}");
+    // What was not flushed yet is lost, a fragment at most.
+    let written = first.pts_end.expect("end") - first.pts_start.expect("start");
+    assert!((written - held).abs() < 2.5, "{written} and {held}, {what}");
+    let (ledger, clock, _) = done.seconds();
+    assert!(
+        (ledger - clock).abs() < 0.02,
+        "{ledger} and {clock}, {what}"
+    );
+}
+
+/// A write that fails is reported as a segment that ends where it began. It holds what was
+/// recorded until then, and is kept by the rule a crash's is.
+#[test]
+fn what_was_recorded_survives_a_write_that_fails() {
+    for format in formats_here() {
+        let place = tempfile::tempdir().expect("place");
+        // `trap` leaves the signal ignored in what is run, so the write fails with an error.
+        let done = std::process::Command::new("bash")
+            .args(["-c", "trap '' XFSZ; ulimit -f 64; exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().expect("this test"))
+            .args([
+                "--exact",
+                "recorder_linux::tests::records_onto_a_full_disk",
+                "--ignored",
+            ])
+            .env("KEEPER_TEST_RECORD_INTO", place.path().join("s"))
+            .env("KEEPER_TEST_RECORD_AS", format.extension())
+            .output()
+            .expect("another process");
+        assert!(
+            done.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&done.stdout),
+            String::from_utf8_lossy(&done.stderr)
+        );
+    }
+}
+
+/// By hand, against the sound server `PULSE_SERVER` names (this machine's when it names
+/// none): `KEEPER_TEST_STEPS`, separated by `;`, are `wait <seconds>`, `pause`, `resume`
+/// and `sh <command>`; without them ten seconds with a pause of three in the middle. It
+/// records into the folder `KEEPER_TEST_ROOM` names, the computer's sound too with
+/// `KEEPER_TEST_COMPUTER=1`, from `KEEPER_TEST_MICROPHONE`. What it recorded is somebody's
+/// room: measure it and delete it.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "by hand: records this machine's microphone (KEEPER_TEST_ROOM=<folder>)"]
 async fn this_room_by_hand() {
     let Some(place) = std::env::var_os("KEEPER_TEST_ROOM") else {
         return;
     };
+    let steps = std::env::var("KEEPER_TEST_STEPS")
+        .unwrap_or_else(|_| "wait 5; pause; wait 3; resume; wait 5".to_owned());
     let format = Format::here().expect("a format");
-    println!(
-        "{format:?}, {:?}",
-        super::Pulse.here().expect("a sound server")
-    );
+    println!("{format:?}, {:?}", super::Pulse.here());
     let mut params = params(&PathBuf::from(place), format);
     params.system_audio = std::env::var_os("KEEPER_TEST_COMPUTER").is_some();
     params.microphone = Some(MicSelection {
         device_id: std::env::var("KEEPER_TEST_MICROPHONE").ok(),
         echo_cancellation: false,
     });
+    let zero = Instant::now();
     let live = Live::start(super::Pulse, params, format);
-    live.until(SessionState::Recording).await;
-    for _ in 0..10 {
-        seconds(0.5).await;
-        println!("level {:?}", live.control.loudness().now());
+    let told = std::cell::Cell::new(0);
+    let say = |live: &Live, what: &str| {
+        let kept = live.kept.lock().expect("kept");
+        for event in &kept.events[told.replace(kept.events.len())..] {
+            println!("         {event:?}");
+        }
+        println!(
+            "[{:6.2}] {what}: {:?} {:?} level {:?}",
+            zero.elapsed().as_secs_f64(),
+            kept.machine.state(),
+            kept.clock,
+            live.control.loudness().now()
+        );
+    };
+    live.until_so("begun", |live| {
+        !matches!(live.state(), SessionState::Idle | SessionState::Preflight)
+    })
+    .await;
+    say(&live, "begun");
+    for step in steps.split(';').map(str::trim) {
+        let (verb, rest) = step.split_once(' ').unwrap_or((step, ""));
+        match verb {
+            "wait" => {
+                seconds(rest.parse().expect("seconds")).await;
+            }
+            "sh" => {
+                let done = std::process::Command::new("sh").args(["-c", rest]).status();
+                println!("         {done:?}");
+            }
+            "pause" => println!("         {:?}", live.control.pause().await),
+            "resume" => println!("         {:?}", live.control.resume().await),
+            other => panic!("{other} is no step"),
+        }
+        say(&live, step);
     }
-    live.control.pause().await.expect("paused");
-    seconds(3.0).await;
-    live.control.resume().await.expect("goes on");
-    seconds(5.0).await;
+    let from = Instant::now();
     let done = live.finish().await;
-    for event in &done.events {
-        println!("{event:?}");
-    }
-    let (ledger, clock, files) = done.seconds();
-    println!("manifest {ledger:.3} s, clock {clock:.3} s, files {files:.3} s");
-    for file in done.files() {
-        println!("{} {:?} (seconds, loudest)", file.display(), heard(&file));
+    println!(
+        "stopped after {:?}: {:?} {:?}, {:?}",
+        from.elapsed(),
+        done.state,
+        done.warning,
+        done.clock
+    );
+    for one in &done.manifest.segments {
+        let file = done.manifest.folder().join(&one.file);
+        println!("{one:?} {:?} (seconds, loudest)", heard(&file));
     }
 }

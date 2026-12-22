@@ -211,7 +211,11 @@ export function recordingMockHandlers(
     },
     recording_resume: () => {
       const live = pausable();
-      live.since ??= Date.now();
+      if (live.since === null) {
+        live.since = Date.now();
+        // "The recording is paused" is over.
+        live.warning = null;
+      }
       return status();
     },
     recording_status: status,

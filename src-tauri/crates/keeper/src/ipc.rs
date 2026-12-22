@@ -211,6 +211,9 @@ pub struct RecordingRun {
     durability: Option<Arc<RecordingDurabilityReader>>,
     /// How this session is paused, or `None` when its recorder cannot.
     pause: Option<PauseControl>,
+    /// The session's recorded time, the sink's own: read with each snapshot, because the
+    /// computer may have slept since the last event.
+    clock: SessionClock,
 }
 
 /// Lock an optional-slot mutex, recovering a poisoned lock instead of propagating —
@@ -2786,7 +2789,7 @@ pub fn search_recordings(
 
 /// Every recordings root keeper follows right now ([`recordings_roots`]), the effective
 /// destination's first: where a listed recording may be, and what may be opened.
-fn followed_recordings_roots(
+pub(crate) fn followed_recordings_roots(
     data_dir: &Path,
     platform: &Arc<dyn Platform>,
 ) -> Vec<keeper_core::archive::KnownRoot> {
@@ -2831,7 +2834,7 @@ fn search_recordings_in(
 /// syncs between machines. That leaves the reader holding text that names a
 /// recording and cannot open it, and AD-65 forbids the surface from making it
 /// openable by joining a root onto it. This command is that join, composed
-/// here from the EFFECTIVE recordings destination (Story 41.2) exactly as
+/// here from the recordings root the session is under exactly as
 /// [`search_recordings`] composes a row's, so the two surfaces can never
 /// disagree about where a session is.
 ///
@@ -2852,8 +2855,8 @@ pub fn recording_note_targets(
     session_id: String,
 ) -> Result<Option<Vec<RecordingNoteTargetVm>>, IpcError> {
     let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
-    let destination_root = effective_destination_dir(&data_dir, &state.platform);
-    recording_note_targets_in(&data_dir, &destination_root, &session_id)
+    let roots = followed_recordings_roots(&data_dir, &state.platform);
+    recording_note_targets_in(&data_dir, &roots, &session_id)
 }
 
 /// The whole of [`recording_note_targets`] except the two answers only the app
@@ -2867,7 +2870,7 @@ pub fn recording_note_targets(
 /// and its embedded player would drift apart after a Story 40.4 retitle.
 pub(crate) fn recording_note_targets_in(
     data_dir: &Path,
-    destination_root: &Path,
+    roots: &[keeper_core::archive::KnownRoot],
     session_id: &str,
 ) -> Result<Option<Vec<RecordingNoteTargetVm>>, IpcError> {
     if !keeper_core::archive::db::db_path(data_dir).exists() {
@@ -2876,7 +2879,7 @@ pub(crate) fn recording_note_targets_in(
     let conn = keeper_core::archive::db::open_readonly_archive_db(data_dir)
         .map_err(CoreError::from)
         .map_err(to_ipc_error)?;
-    keeper_core::archive::recordings_fts::session_note_targets(&conn, session_id, destination_root)
+    keeper_core::archive::recordings_fts::session_note_targets(&conn, session_id, roots)
         .map_err(CoreError::from)
         .map_err(to_ipc_error)
 }
@@ -5520,7 +5523,8 @@ pub(crate) fn status_lock(
 /// Onset detection happens under the snapshot lock (compare-then-set): the
 /// notification fires only when `error` / `warning` transitions `None → Some`.
 /// A sticky warning that repeats (last-write-wins message update, Story 19.4)
-/// updates the text but never re-fires. The `platform.notify` call itself runs
+/// updates the text but never re-fires, unless it says that the session is paused:
+/// nothing is recorded until somebody comes. The `platform.notify` call itself runs
 /// AFTER the lock is released — a slow/blocking notifier must never stall the
 /// snapshot readers (tray tick, status poll, quit finalize).
 fn fold_recording_event(
@@ -5542,9 +5546,16 @@ fn fold_recording_event(
         _ => None,
     };
     let started = matches!(event, RecordingEvent::CaptureStarted);
+    let warned = machine.warning().map(str::to_owned);
     if machine.apply(event).is_err() {
         return false;
     }
+    // Going on ends the warning that said why the session waited: the snapshot's goes
+    // with it, unless it is another one's by now (the disk guard's).
+    let settled = warned.filter(|_| machine.warning().is_none());
+    // A session that waits for the person has to say so whatever it said before; one
+    // that goes on says its first warning and keeps the rest on the snapshot.
+    let waits = machine.state() == SessionState::Paused;
     let (fault_onset, warning_onset) = {
         let mut snapshot = status_lock(status);
         snapshot.state = recording_ui_state(machine.state());
@@ -5557,8 +5568,11 @@ fn fold_recording_event(
             snapshot.error = Some(message.clone());
             onset.then_some(message)
         });
+        if settled.is_some() && snapshot.warning == settled {
+            snapshot.warning = None;
+        }
         let warning_onset = warning.and_then(|message| {
-            let onset = snapshot.warning.is_none();
+            let onset = snapshot.warning.is_none() || waits;
             snapshot.warning = Some(message.clone());
             onset.then_some(message)
         });
@@ -5571,7 +5585,7 @@ fn fold_recording_event(
         keeper_core::notify::notify_recording_fault(platform, &reason);
     }
     if let Some(message) = warning_onset {
-        if machine.state() == SessionState::Paused {
+        if waits {
             keeper_core::notify::notify_recording_paused(platform, &message);
         } else {
             keeper_core::notify::notify_recording_warning(platform, &message);
@@ -7685,6 +7699,7 @@ pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
         crate::note_recording_ipc::started(note, session_id);
     }
     let clock = SessionClock::new(pause.is_some());
+    let task_clock = clock.clone();
     // The handle is stored into the run slot below (Story 18.2): aborting it is
     // the quit kill-timeout's force-kill lever (see `RecordingRun::driver`).
     let driver = tauri::async_runtime::spawn(async move {
@@ -7700,7 +7715,7 @@ pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
             archive: task_archive,
             mic_lost: Box::new(move |cause| task_telemetry.capture_mic_lost(cause)),
             mic_lost_reported: [false; 3],
-            clock,
+            clock: task_clock,
         };
         let sink = Box::new(move |event: RecordingEvent| sink_state.handle(event))
             as Box<dyn FnMut(RecordingEvent) + Send>;
@@ -7810,6 +7825,7 @@ pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
         // folder, which never asks the engine anything.
         durability,
         pause,
+        clock,
     });
     Ok(snapshot)
 }
@@ -7896,6 +7912,7 @@ fn live_snapshot(
     // Bind the clone first so the transient `status` MutexGuard drops before
     // `guard` (both released as this returns).
     let mut snapshot = status_lock(&run.status).clone();
+    run.clock.read(&mut snapshot);
     if let (Some(clock), Some(pause)) = (snapshot.clock.as_mut(), run.pause.as_ref()) {
         pause.read_level(clock);
     }
@@ -13456,6 +13473,7 @@ mod tests {
             // `local`, and no engine is ever asked (Story 41.6).
             durability: None,
             pause: None,
+            clock: SessionClock::default(),
         }))
     }
 
@@ -17139,6 +17157,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(folder.parent().expect("temp"));
     }
 
+    /// A USB microphone goes and recording goes on from the laptop's, which is said once;
+    /// later that one goes too, and the recording waits. Nobody asked for that, so it is
+    /// said whatever was said before, every time, and is over once it goes on.
+    #[test]
+    fn a_pause_nobody_asked_for_is_said_whatever_was_said_before() {
+        let folder = scan_temp_dir("rec-paused-again").join("session");
+        let mut sink = recording_sink_in(&folder, None);
+        let platform = Arc::new(CapturingPlatform::new());
+        sink.platform = platform.clone();
+        sink.clock = SessionClock::new(true);
+        let warn = |message: &str| RecordingEvent::Warning {
+            code: "micLost".to_owned(),
+            message: message.to_owned(),
+        };
+        let shown = |sink: &RecordingSink| status_lock(&sink.status).warning.clone();
+        const PAUSED: &str = "The microphone was disconnected, the recording is paused";
+        const ELSEWHERE: &str = "The microphone was disconnected, recording goes on from Laptop";
+        sink.handle(RecordingEvent::PreflightStarted);
+        sink.handle(RecordingEvent::CaptureStarted);
+        close_segment(&mut sink, 0);
+        sink.handle(RecordingEvent::Paused);
+        sink.handle(RecordingEvent::CaptureStarted);
+        sink.handle(warn(ELSEWHERE));
+        for index in [1, 2] {
+            close_segment(&mut sink, index);
+            sink.handle(RecordingEvent::Paused);
+            sink.handle(warn(PAUSED));
+            assert_eq!(shown(&sink).as_deref(), Some(PAUSED));
+            sink.handle(RecordingEvent::CaptureStarted);
+            assert_eq!(shown(&sink), None, "it is not paused any more");
+        }
+        let said: Vec<String> = platform.calls().into_iter().map(|one| one.0).collect();
+        assert_eq!(
+            said,
+            ["Recording warning", "Recording paused", "Recording paused"]
+        );
+
+        // What is wrong while it records stays said when it is paused and goes on.
+        sink.handle(warn(ELSEWHERE));
+        close_segment(&mut sink, 3);
+        sink.handle(RecordingEvent::Paused);
+        sink.handle(RecordingEvent::CaptureStarted);
+        assert_eq!(shown(&sink).as_deref(), Some(ELSEWHERE));
+        // And the disk guard's own warning is not the microphone's to clear.
+        close_segment(&mut sink, 4);
+        sink.handle(RecordingEvent::Paused);
+        sink.handle(warn(PAUSED));
+        status_lock(&sink.status).warning = Some("Low disk space".to_owned());
+        sink.handle(RecordingEvent::CaptureStarted);
+        assert_eq!(shown(&sink).as_deref(), Some("Low disk space"));
+        let _ = std::fs::remove_dir_all(folder.parent().expect("temp"));
+    }
+
     /// The AC's counters in one session (FR-137, FR-146): 48 rotations produce 48
     /// ledger lines and 48 assertions, ONE `.gitattributes` write and ONE
     /// `manifest.json` write — the metadata of a live session is not rewritten
@@ -17455,6 +17526,7 @@ mod tests {
                 archive,
             ))),
             pause: None,
+            clock: SessionClock::default(),
         }))
     }
 
@@ -17576,6 +17648,7 @@ mod tests {
             destination_dir: folder.clone(),
             durability: None,
             pause: None,
+            clock: SessionClock::default(),
         }));
 
         for _ in 0..3 {
@@ -19011,7 +19084,26 @@ mod tests {
     /// `archive.db` under `data_dir`.
     fn index_browsable_session(data_dir: &Path, session_id: &str, title: &str) {
         let conn = keeper_core::archive::db::open_archive_db(data_dir).expect("open the archive");
-        let row = keeper_core::archive::RecordingRow {
+        let row = browsable_row(session_id, title);
+        keeper_core::archive::recordings::upsert_recording(&conn, &row).expect("index the session");
+        keeper_core::archive::recordings::upsert_segment(
+            &conn,
+            &keeper_core::archive::RecordingSegmentRow {
+                session_id: session_id.to_owned(),
+                index: 0,
+                track: "screen".to_owned(),
+                relative_path: format!("2026/{title}/screen-0000.mov"),
+                bytes: 4_096,
+                pts_start: None,
+                pts_end: None,
+                closed_ts: None,
+            },
+        )
+        .expect("index the segment");
+    }
+
+    fn browsable_row(session_id: &str, title: &str) -> keeper_core::archive::RecordingRow {
+        keeper_core::archive::RecordingRow {
             session_id: session_id.to_owned(),
             device_id: None,
             relative_path: format!("2026/{title}"),
@@ -19030,22 +19122,7 @@ mod tests {
             fps: None,
             durability: "local".to_owned(),
             manifest_version: 1,
-        };
-        keeper_core::archive::recordings::upsert_recording(&conn, &row).expect("index the session");
-        keeper_core::archive::recordings::upsert_segment(
-            &conn,
-            &keeper_core::archive::RecordingSegmentRow {
-                session_id: session_id.to_owned(),
-                index: 0,
-                track: "screen".to_owned(),
-                relative_path: format!("2026/{title}/screen-0000.mov"),
-                bytes: 4_096,
-                pts_start: None,
-                pts_end: None,
-                closed_ts: None,
-            },
-        )
-        .expect("index the segment");
+        }
     }
 
     /// A plain folder as the one root keeper follows.
@@ -19167,9 +19244,13 @@ mod tests {
             std::fs::write(folder.join(name), b"bytes").expect("a session file");
         }
 
-        let targets = recording_note_targets_in(&data_dir, &destination_root, "01DEVICE-01STANDUP")
-            .expect("a known session resolves")
-            .expect("a session on disk has targets");
+        let targets = recording_note_targets_in(
+            &data_dir,
+            &only_folder(&destination_root),
+            "01DEVICE-01STANDUP",
+        )
+        .expect("a known session resolves")
+        .expect("a session on disk has targets");
 
         assert_eq!(
             targets
@@ -19201,9 +19282,12 @@ mod tests {
     fn a_recording_note_on_a_machine_with_no_archive_has_no_targets_and_no_error() {
         let data_dir = scan_temp_dir("rec-42-4-no-archive");
 
-        let targets =
-            recording_note_targets_in(&data_dir, &data_dir.join("Movies"), "01DEVICE-01STANDUP")
-                .expect("an absent archive is an empty answer, never an error");
+        let targets = recording_note_targets_in(
+            &data_dir,
+            &only_folder(&data_dir.join("Movies")),
+            "01DEVICE-01STANDUP",
+        )
+        .expect("an absent archive is an empty answer, never an error");
 
         assert_eq!(targets, None);
         let _ = std::fs::remove_dir_all(&data_dir);
@@ -19279,6 +19363,128 @@ mod tests {
 
         assert_eq!(refusal.code, IpcErrorCode::Internal);
         assert!(!refusal.retriable);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A recording is made into one drive and the next one into another, which makes that
+    /// the destination. The note of the first still plays it, by the same answer the list
+    /// gives, and a session of a root that is not followed is nowhere.
+    #[test]
+    fn a_notes_player_finds_a_recording_of_another_drive() {
+        let base = scan_temp_dir("rec-note-other-drive");
+        let data = base.join("data");
+        let (monday, tuesday) = (base.join("tg/rec"), base.join("neura/rec"));
+        for folder in [&data, &tuesday.join("2026/call"), &monday.join("2026/call")] {
+            std::fs::create_dir_all(folder).expect("folder");
+        }
+        let segment = monday.join("2026/call/screen-0000.mov");
+        std::fs::write(&segment, b"sound").expect("a segment");
+        index_browsable_session(&data, "01DEVICE-01CALL", "call");
+        let conn = keeper_core::archive::db::open_archive_db(&data).expect("archive");
+        let mut row = keeper_core::archive::RecordingRow {
+            root_kind: "profile".to_owned(),
+            profile_id: Some("files-tg".to_owned()),
+            ..browsable_row("01DEVICE-01CALL", "call")
+        };
+        keeper_core::archive::recordings::upsert_recording(&conn, &row).expect("a drive's");
+        let roots = [
+            profile_plan("files-neura", &tuesday.to_string_lossy()).known(),
+            profile_plan("files-tg", &monday.to_string_lossy()).known(),
+        ];
+        let targets = |session: &str| {
+            recording_note_targets_in(&data, &roots, session)
+                .expect("asked")
+                .map(|targets| {
+                    targets
+                        .into_iter()
+                        .map(|target| PathBuf::from(target.absolute_path))
+                        .collect::<Vec<_>>()
+                })
+        };
+        assert_eq!(
+            targets("01DEVICE-01CALL"),
+            Some(vec![monday.join("2026/call"), segment.clone()])
+        );
+
+        // A plain folder that is not followed any more: the same path in the drive the
+        // recordings go into now is another recording.
+        row.root_kind = "folder".to_owned();
+        row.profile_id = None;
+        keeper_core::archive::recordings::upsert_recording(&conn, &row).expect("a folder's");
+        assert_eq!(targets("01DEVICE-01CALL"), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// What a page could name to get out of the followed roots, and the few spellings of
+    /// a recording that are one.
+    #[cfg(all(desktop, unix))]
+    #[test]
+    fn nothing_a_page_names_leads_out_of_the_followed_roots() {
+        use std::os::unix::fs::symlink;
+        let base = scan_temp_dir("rec-confined");
+        let (here, private) = (base.join("drive/recordings"), base.join("private"));
+        for folder in [
+            &here.join("2026"),
+            &private,
+            &base.join("drive/recordings-old"),
+        ] {
+            std::fs::create_dir_all(folder).expect("folder");
+        }
+        for file in [
+            here.join("2026/a.m4a"),
+            private.join("key"),
+            base.join("drive/recordings-old/a.m4a"),
+            base.join("drive/secret"),
+        ] {
+            std::fs::write(file, b"x").expect("file");
+        }
+        symlink(&private, here.join("folder")).expect("link");
+        symlink(here.join("folder"), here.join("chain")).expect("link");
+        symlink("../secret", here.join("up")).expect("link");
+        symlink(here.join("nowhere"), here.join("dangling")).expect("link");
+        symlink(here.join("2026/a.m4a"), here.join("inside")).expect("link");
+        let roots = [profile_plan("d", &here.to_string_lossy()).known()];
+        let root = here.to_string_lossy().into_owned();
+        for named in [
+            format!("{root}/folder/key"),
+            format!("{root}/folder"),
+            format!("{root}/chain/key"),
+            format!("{root}/up"),
+            format!("{root}/dangling"),
+            format!("{root}/../secret"),
+            format!("{root}/2026/../../secret"),
+            format!("{root}/2026/../2026/a.m4a"),
+            format!("{root}-old/a.m4a"),
+            format!("{root}/"),
+            format!("{root}/."),
+            root.clone(),
+            format!("file://{root}/2026/a.m4a"),
+            format!("{root}/2026/a.m4a\0/../../../secret"),
+            "2026/a.m4a".to_owned(),
+            "../secret".to_owned(),
+            String::new(),
+            "/".to_owned(),
+            private.join("key").to_string_lossy().into_owned(),
+        ] {
+            assert!(
+                contained_recording_path(&roots, &named).is_err(),
+                "{named:?} was opened"
+            );
+        }
+        for named in [
+            format!("{root}/2026/a.m4a"),
+            format!("{root}//2026/./a.m4a"),
+            format!("{root}/inside"),
+        ] {
+            let opened = contained_recording_path(&roots, &named).expect("a recording");
+            assert!(opened.ends_with("2026/a.m4a"), "{opened:?}");
+        }
+        // A root that is itself a link is a drive this device's person put elsewhere.
+        let linked = base.join("linked");
+        symlink(&here, &linked).expect("link");
+        let roots = [profile_plan("l", &linked.to_string_lossy()).known()];
+        let named = linked.join("2026/a.m4a");
+        assert!(contained_recording_path(&roots, &named.to_string_lossy()).is_ok());
         let _ = std::fs::remove_dir_all(&base);
     }
 
