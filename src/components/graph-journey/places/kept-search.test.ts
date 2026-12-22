@@ -26,6 +26,7 @@ import { growSearch, searchNodes } from "../../../../dev/river-search-fixture";
 import { Atlas, driveKey } from "../atlas";
 import { NO_QUESTION, type SearchQuestion } from "../search-question";
 import type { RiverTick } from "../use-river";
+import type { SearchAnswer } from "../use-search";
 import type { SavedSearch } from "./contract";
 import {
   type KeptAnswer,
@@ -34,6 +35,7 @@ import {
   lookedAt,
   nameOf,
   newSearch,
+  readOnStone,
   UNREAD,
   useKeptSearches,
 } from "./kept-search";
@@ -224,6 +226,35 @@ describe("asking", () => {
     expect(hook.answer().silent).toEqual(["tgdrive"]);
   });
 
+  it("asks the drives it names though they are off the map, and follows them", async () => {
+    const { atlas, take } = open();
+    const only = search(words("berth", { drives: [driveKey(TG)] }));
+    const hook = kept({ atlas, searches: [only], hidden: [driveKey(TG)] });
+    await pass(1000);
+    expect(take()).toEqual(["berth tgdrive"]);
+    expect(hook.answer()).toMatchObject({ status: "ready", silent: [] });
+    expect(hook.answer().count).toBeGreaterThan(0);
+    await pass(MINUTE);
+    hook.tick("tgdrive", "r1");
+    await pass(50);
+    expect(take()).toEqual(["berth tgdrive"]);
+  });
+
+  it("asks one that was forgotten anew when it is kept again", async () => {
+    const { atlas, take } = open();
+    const one = search(words("bosman"));
+    const hook = kept({ atlas, searches: [one] });
+    await pass(1000);
+    take();
+    hook.change({ searches: [] });
+    await pass(MINUTE);
+    hook.change({ searches: [one] });
+    expect(hook.answer()).toBe(UNREAD);
+    await pass(1000);
+    expect(take()).toHaveLength(3);
+    expect(hook.answer().status).toBe("ready");
+  });
+
   it("asks one whose question changed, and forgets one that is gone", async () => {
     const { atlas, take } = open();
     const first = search(words("bosman"));
@@ -400,13 +431,51 @@ describe("an answer that is not whole", () => {
     expect(hook.answer().silent).toEqual([]);
   });
 
-  it("is one that only drives off the map could give: they are not asked in others' place", async () => {
-    const { atlas, take } = open();
-    const only = search(words("berth", { drives: [driveKey(TG)] }));
-    const hook = kept({ atlas, searches: [only], hidden: [driveKey(TG)] });
+  it("is one that only a drive not here yet could give, until it comes", async () => {
+    const away = [NEURA.domain];
+    const { atlas } = open(undefined, away);
+    const only = search(words("berth", { drives: [driveKey(NEURA)] }), []);
+    const hook = kept({ atlas, searches: [only] });
     await pass(1000);
-    expect(take()).toEqual([]);
     expect(hook.answer().status).toBe("partial");
+    away.length = 0;
+    await pass(MINUTE);
+    expect(hook.answer().status).toBe("ready");
+  });
+
+  it("is everywhere's, in the place of a folder that is gone, until that comes back", async () => {
+    let there = true;
+    const { atlas, take } = open((operation, input) => {
+      if (operation === "graph.view_node" || input.collection !== undefined) {
+        if (there) return searchNodes({ ...input, text: "berth", collection: undefined });
+        throw { code: "NOT_FOUND", reason: "node_not_found", message: "no", retryable: false };
+      }
+      return undefined;
+    });
+    const under = { id: "n-plans", title: "Harbor plans", drives: [driveKey(TG)] };
+    const one = search(words("berth", { under }), []);
+    const hook = kept({ atlas, searches: [one] });
+    await pass(1000);
+    const whole = hook.answer();
+    expect(whole.status).toBe("ready");
+
+    there = false;
+    hook.tick("tgdrive", "r1");
+    await pass(MINUTE);
+    expect(hook.answer()).toEqual({ ...whole, status: "gone" });
+    expect(keptReading(hook.answer())).toMatchObject({
+      tone: "quiet",
+      text: "Its folder is gone",
+    });
+    expect(lookedAt(one, hook.answer())).toBeNull();
+    // Only its drive can bring it back: nothing is asked until that moves.
+    take();
+    await pass(30 * MINUTE);
+    expect(take()).toEqual([]);
+    there = true;
+    hook.tick("tgdrive", "r2");
+    await pass(50);
+    expect(hook.answer()).toEqual(whole);
   });
 
   it("is a query with a mistake in it, which waiting does not mend", async () => {
@@ -463,6 +532,51 @@ describe("lookedAt", () => {
     ]);
     const known = Array.from({ length: 400 }, (_, i) => link("tgdrive", `old${i}`));
     expect(lookedAt(one(known), answer([a], { more: true }))?.known).toHaveLength(400);
+  });
+});
+
+describe("what stands on the search stone", () => {
+  const { atlas } = open();
+  const plain: SearchAnswer = {
+    question: words("harbor"),
+    gone: null,
+    status: "ready",
+    hits: [],
+    count: 0,
+    drives: [],
+    table: null,
+    index: null,
+    truncated: false,
+    problem: null,
+    error: null,
+    partial: null,
+    away: [],
+    nowhere: false,
+    more: false,
+    rest: false,
+  };
+  const known = [link("tgdrive", "a"), link("neuradrive", "n")];
+  const left = (more: Partial<SearchAnswer>, hidden: string[] = []) => {
+    const read = readOnStone(atlas, { ...plain, ...more }, hidden);
+    return read === null ? null : lookedAt(search(words("harbor"), known), read)?.known;
+  };
+
+  it("makes known what it holds, less what could not be heard", () => {
+    expect(left({})).toEqual([]);
+    expect(left({ away: ["neuradrive"] })).toEqual([known[1]]);
+    expect(left({}, [driveKey(TG)])).toEqual([known[0]]);
+    // Named, it is asked though it is off the map.
+    expect(left({ question: words("harbor", { drives: [driveKey(TG)] }) }, [driveKey(TG)])).toEqual(
+      [],
+    );
+  });
+
+  it("moves nothing while it is not the whole answer to what was kept", () => {
+    const building = { words: "building", meaning: "absent", indexed: 1, total: 9 } as const;
+    expect(left({ index: building })).toBeNull();
+    expect(left({ nowhere: true, away: ["tgdrive"] })).toBeNull();
+    expect(left({ partial: "keeper could not read tgdrive here." })).toBeNull();
+    expect(left({ gone: { id: "n-plans", title: "Harbor plans" } })).toBeUndefined();
   });
 });
 

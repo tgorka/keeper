@@ -134,16 +134,18 @@ import { canOpenWindow, openFileWindow, openNodeWindow } from "./new-window";
 import { Pager } from "./pager";
 import type { Pin, PlaceTarget, PlaceVm, SavedSearch } from "./places/contract";
 import { type Flag, PinButton, PlaceFlags, ReplaceFlag } from "./places/flags";
-import { FreshSwitch, linkOf, useFreshHits } from "./places/fresh-hits";
+import { FreshSwitch, useFreshHits } from "./places/fresh-hits";
 import { PlaceGlyph } from "./places/icons";
 import { useInspectorHeight } from "./places/inspector-height";
 import { KeepSearch } from "./places/keep-search";
 import {
+  askedFor,
   type KeptAnswer,
   keptOf,
   keptReading,
   lookedAt,
   newSearch,
+  readOnStone,
   UNREAD,
   useKeptSearches,
 } from "./places/kept-search";
@@ -1480,7 +1482,7 @@ export default function RiverView({
     active: frame !== null,
   });
   /** The kept search whose answer stands. */
-  const keptHere = answered === null ? null : keptOf(kept, answered.question);
+  const keptHere = answered === null ? null : keptOf(kept, askedFor(answered));
   const wantsFresh = useRef(false);
   const fresh = useFreshHits(answered, keptHere, answers, search.loadMore, wantsFresh);
   /** What the search stone shows: all of the answer, or what is new in it. */
@@ -1708,7 +1710,7 @@ export default function RiverView({
         found === null
           ? null
           : {
-              question: found.question,
+              question: askedFor(found),
               title: answerTitle(found),
               saved: keptHere?.id ?? null,
               picked: pickedId,
@@ -1912,19 +1914,11 @@ export default function RiverView({
   const keptId = keptHere?.id ?? null;
   /** What stands on the stone, as its own reading: newer than the last check of it may be. */
   const onStone = useRef<KeptAnswer | null>(null);
-  if (keptId !== null && answered !== null) {
-    onStone.current =
-      answered.status === "ready" && answered.partial === null && answered.problem === null
-        ? {
-            status: "ready",
-            count: answered.count,
-            more: answered.rest || answered.truncated,
-            links: answered.hits.flatMap((hit) => linkOf(hit) ?? []),
-            fresh: [],
-          }
-        : null;
+  if (keptId !== null && answered !== null && atlas !== null) {
+    onStone.current = readOnStone(atlas, answered, shown.hidden);
   }
-  // One just kept was looked at a moment ago: all of it is known, as soon as all of it was read.
+  // One just kept, for the first time or again, was looked at a moment ago: all of it is known, as
+  // soon as all of it was read. These are the ones being told so.
   const firstKnown = useRef(new Set<string>());
   useEffect(() => {
     for (const search of kept) {
@@ -1934,7 +1928,10 @@ export default function RiverView({
       firstKnown.current.add(search.id);
       const known = lookedAt(search, answer);
       if (known !== null) {
-        port?.change({ kind: "keepSearch", search: known }).catch(logRiverFailure);
+        port
+          ?.change({ kind: "keepSearch", search: known })
+          .catch(logRiverFailure)
+          .finally(() => firstKnown.current.delete(search.id));
       }
     }
   }, [kept, answers, port]);
@@ -1945,6 +1942,8 @@ export default function RiverView({
       const checked = answersNow.current[keptId] ?? UNREAD;
       const stood = onStone.current;
       onStone.current = null;
+      // Everywhere was on the stone, not what the search finds: nothing of that was looked at.
+      if (stood?.status === "gone") return;
       // The stone may hold newer ones than the last check, and the check more than the page read.
       const seen =
         checked.status === "ready"
