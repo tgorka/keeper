@@ -26,7 +26,7 @@ export interface SettingsState {
   /** The categories present on this device, each with its sections. */
   categories: readonly RegistryCategoryVm[];
   /** The device's home; `null` until it answered, and where there is none. */
-  home: Pick<HomeVm, "drives" | "faults"> | null;
+  home: Pick<HomeVm, "faults"> | null;
   /** `settings` in the organisation's drive. */
   folders: readonly DriveFolder[];
   /** The Home view is here: it lists the settings that could not be used. */
@@ -110,27 +110,17 @@ function categoryRow({ id, title, sections }: RegistryCategoryVm, go: SettingsGo
  * and in the strip over the `settings` folder, whose list is the folder's files. The reading beside
  * it already says how many.
  */
-function faultsLead(faults: HomeVm["faults"], nameOf: (domain: string) => string | null): string {
-  if (faults.length === 1) {
-    const [{ domain, sentence }] = faults;
-    const name = nameOf(domain);
-    return name === null ? sentence : `${name}: ${sentence}`;
-  }
-  const names = [...new Set(faults.map(({ domain }) => nameOf(domain)))].filter(
-    (name) => name !== null,
-  );
-  const from =
-    names.length === 0
-      ? ""
-      : `From ${names.length === 1 ? names[0] : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`}. `;
-  return `${from}Settings lists each of them.`;
+function faultsLead(faults: HomeVm["faults"]): string {
+  if (faults.length === 1) return `${faults[0].domain}: ${faults[0].sentence}`;
+  const from = [...new Set(faults.map(({ domain }) => domain))];
+  const last = from[from.length - 1];
+  const names = from.length === 1 ? last : `${from.slice(0, -1).join(", ")} and ${last}`;
+  return `From ${names}. Settings lists each of them.`;
 }
 
 /** What Settings is on the map now. */
 export function settingsVm({ categories, home, folders, homeView, go }: SettingsState): PlaceVm {
   const faults = home?.faults ?? [];
-  const nameOf = (domain: string) =>
-    home?.drives.find((drive) => drive.domain === domain)?.displayName ?? null;
   const settingsFolder = (domain: string) =>
     folders.find((folder) => folder.domain === domain)?.link ?? null;
 
@@ -139,7 +129,7 @@ export function settingsVm({ categories, home, folders, homeView, go }: Settings
     return {
       // One document can have several faults, told apart by what they say.
       id: `fault:${domain}/${key}/${sentence}`,
-      title: nameOf(domain) ?? "A shared setting",
+      title: domain,
       detail: sentence,
       icon: "warning",
       tone: "warn",
@@ -168,7 +158,7 @@ export function settingsVm({ categories, home, folders, homeView, go }: Settings
           }
         : { tone: "quiet", text: "This device", icon: "gear" },
     face: {
-      lead: faults.length > 0 ? faultsLead(faults, nameOf) : "Your choices apply here.",
+      lead: faults.length > 0 ? faultsLead(faults) : "Your choices apply here.",
       acts: [{ id: "all", label: "Open Settings", icon: "arrow", run: go.settings }],
       rows: [
         ...broken,
@@ -212,7 +202,7 @@ function SettingsHere() {
   // The organisation's own domain is where its settings are.
   const general = home?.drives.find(({ kind }) => kind === "general")?.domain ?? null;
   const find = useCallback(() => findSettingsFolder(general ?? ""), [general]);
-  const folders = useDriveFolders(general === null ? null : find);
+  const { folders } = useDriveFolders(general === null ? null : find);
   const vm = useMemo(
     () =>
       settingsVm({

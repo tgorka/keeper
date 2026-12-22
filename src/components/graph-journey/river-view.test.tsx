@@ -249,7 +249,8 @@ describe("open (E02-REQ-09, E02-REQ-16)", () => {
     expect(screen.queryByRole("combobox", { name: "Drive" })).toBeNull();
     expect(screen.queryByRole("group", { name: "Drives" })).toBeNull();
     expect(document.querySelector(".journey-drive-mark")).toBeNull();
-    expect(fake.watches).toHaveLength(1);
+    // It listens once the first frame stands.
+    await waitFor(() => expect(fake.watches).toHaveLength(1));
   });
 
   it("says the drive is not on this device when the graph is not here yet", async () => {

@@ -18,6 +18,7 @@
  * the same keys that move it (`←`/`→`, `Home` to go back to fitted) are the ones
  * every other slider in the app answers to.
  */
+
 import { type CSSProperties, type KeyboardEvent, type PointerEvent, useRef, useState } from "react";
 import {
   COLUMN_KEY_STEP,
@@ -30,6 +31,7 @@ import {
   readColumnWidths,
 } from "@/lib/column-widths";
 import { cn } from "@/lib/utils";
+import { readCookies, writeCookie } from "./cookie-writer";
 
 /** What the surface needs to render a two-column grid with a draggable seam. */
 export interface ResizableColumn {
@@ -138,7 +140,7 @@ export const COLUMN_GRID_CLASS =
  */
 export function useResizableColumn(id: string, label: string): ResizableColumn {
   const [width, setWidth] = useState<number | null>(
-    () => readColumnWidths(document.cookie)[id] ?? null,
+    () => readColumnWidths(readCookies())[id] ?? null,
   );
   const container = useRef<HTMLElement | null>(null);
 
@@ -147,7 +149,7 @@ export function useResizableColumn(id: string, label: string): ResizableColumn {
     // the shared 72px. Clamped here as well as in the cookie so the number on
     // screen during a drag is the number that will be remembered after it.
     setWidth(next === null ? null : clampColumnWidth(next, columnMinWidth(id)));
-    document.cookie = columnWidthCookie(document.cookie, id, next);
+    writeCookie(columnWidthCookie(readCookies(), id, next));
   };
 
   return {

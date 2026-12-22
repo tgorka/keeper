@@ -19,7 +19,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { writeCookie } from "@/components/ui/cookie-writer";
+import { readCookies, writeCookie } from "@/components/ui/cookie-writer";
 import { useReducedMotion } from "@/hooks/use-reduced-motion";
 import {
   ambienceCookie,
@@ -92,9 +92,7 @@ export function useAmbience(scene: SceneId | null, focus: string | null): Ambien
   const kept = useRef<StoredAmbience | null>(null);
   if (kept.current === null) {
     kept.current =
-      typeof document === "undefined"
-        ? { light: null, motion: null }
-        : readAmbience(document.cookie);
+      typeof document === "undefined" ? { light: null, motion: null } : readAmbience(readCookies());
   }
   const [light, showLight] = useState<Light>(() => kept.current?.light ?? "soft-shade");
   // The person's toggle this session; until then the start rule (E02-REQ-41, E02-REQ-43).

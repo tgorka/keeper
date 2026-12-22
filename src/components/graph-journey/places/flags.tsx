@@ -329,13 +329,6 @@ function PlaceFlag({
       }}
       {...press}
     >
-      {!phone && (
-        <Art
-          name={box.form === "compact" && floor !== null ? LOW_ROCK : rock}
-          className="place-rock"
-        />
-      )}
-      {!phone && floor !== null && <Art name={floor} className="place-floor" />}
       <button
         type="button"
         className="place-go"
@@ -354,6 +347,14 @@ function PlaceFlag({
           </span>
         )}
       </button>
+      {/* After the button, whose state lights them (places.css); what lies on what is the z-index's. */}
+      {!phone && (
+        <Art
+          name={box.form === "compact" && floor !== null ? LOW_ROCK : rock}
+          className="place-rock"
+        />
+      )}
+      {!phone && floor !== null && <Art name={floor} className="place-floor" />}
       {phone && (
         <span id={says} className="sr-only">
           {reading.text}

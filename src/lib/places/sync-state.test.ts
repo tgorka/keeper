@@ -34,7 +34,7 @@ const problem = (path: string, kind: "failed" | "waitingForNetwork" | "unlistabl
 });
 
 describe("the state of a drive", () => {
-  const conflicted = driveFixture("tgdrive", { conflicts: [COPY] });
+  const conflicted = driveFixture("main", { conflicts: [COPY] });
 
   it.each<[string, Partial<DomainSyncVm>, string]>([
     ["a connected drive with nothing under way", {}, "Up to date"],
@@ -42,7 +42,7 @@ describe("the state of a drive", () => {
     ["a lost link", { link: "offline" }, "Offline"],
     [
       "a lost link with changes and a file waiting",
-      { link: "offline", outbox: 3, queue: queueFixture(putFixture("tgdrive", "a.pdf")) },
+      { link: "offline", outbox: 3, queue: queueFixture(putFixture("main", "a.pdf")) },
       "Offline, 4 changes wait",
     ],
     [
@@ -58,23 +58,23 @@ describe("the state of a drive", () => {
     ["changes the server has not taken", { outbox: 1 }, "Sending 1 change"],
     [
       "rows still arriving",
-      { drives: [driveFixture("tgdrive", {}, { arriving: "Still arriving from the server." })] },
+      { drives: [driveFixture("main", {}, { arriving: "Still arriving from the server." })] },
       "Receiving",
     ],
     [
       "a refused put",
-      { queue: queueFixture(putFixture("tgdrive", "plan.pdf", true)) },
+      { queue: queueFixture(putFixture("main", "plan.pdf", true)) },
       "1 file not sent",
     ],
     ["a file in two versions", { drives: [conflicted] }, "1 conflict"],
     [
       "a folder whose disk is away",
-      { drives: [driveFixture("tgdrive", { warning: "The disk is not here." })] },
+      { drives: [driveFixture("main", { warning: "The disk is not here." })] },
       "Not checked. The disk is not here.",
     ],
     [
       "a folder keeper cannot look into",
-      { drives: [driveFixture("tgdrive", { problems: [problem("Private", "unlistable")] })] },
+      { drives: [driveFixture("main", { problems: [problem("Private", "unlistable")] })] },
       "Not checked. why Private",
     ],
   ])("says %s", (_, over, words) => {
@@ -86,7 +86,7 @@ describe("the state of a drive", () => {
       error: "Not read.",
       link: "offline",
       outbox: 2,
-      queue: queueFixture(putFixture("tgdrive", "plan.pdf", true), putFixture("tgdrive", "a.md")),
+      queue: queueFixture(putFixture("main", "plan.pdf", true), putFixture("main", "a.md")),
       drives: [conflicted],
     });
     const { error: _error, ...read } = everything;
@@ -94,9 +94,9 @@ describe("the state of a drive", () => {
     expect(said(everything)).toBe("Not checked. Not read.");
     expect(said(at)).toBe("Offline, 3 changes wait");
     expect(said({ ...at, link: "connected" })).toBe("1 conflict");
-    const settled = { ...at, link: "connected" as const, drives: [driveFixture("tgdrive")] };
+    const settled = { ...at, link: "connected" as const, drives: [driveFixture("main")] };
     expect(said(settled)).toBe("1 file not sent");
-    expect(said({ ...settled, queue: queueFixture(putFixture("tgdrive", "a.md")) })).toBe(
+    expect(said({ ...settled, queue: queueFixture(putFixture("main", "a.md")) })).toBe(
       "Sending 1 file",
     );
   });
@@ -114,17 +114,17 @@ describe("the state of a drive", () => {
       { settling: ["notes/today.md"], problems: [problem("notes/b.md", "waitingForNetwork")] },
       { upload },
     );
-    const queue = queueFixture(putFixture("tgdrive", "walk.mov"), putFixture("other", "x.md"));
+    const queue = queueFixture(putFixture("main", "walk.mov"), putFixture("other", "x.md"));
     expect(said(domainFixture("tgdrive", { drives: [drive], queue }))).toBe(
       "Sending 3 files: walk.mov, 41%",
     );
   });
 
   it("names a refused file once, though its folder's card names it too", () => {
-    const drive = driveFixture("tgdrive", {
+    const drive = driveFixture("main", {
       problems: [problem("docs/plan.pdf", "failed"), problem("docs/two.pdf", "failed")],
     });
-    const queue = queueFixture(putFixture("tgdrive", "plan.pdf", true));
+    const queue = queueFixture(putFixture("main", "plan.pdf", true));
     expect(said(domainFixture("tgdrive", { drives: [drive], queue }))).toBe("2 files not sent");
   });
 });
@@ -152,7 +152,7 @@ describe("the reading of every drive", () => {
 
   it("adds up conflicts and files over the drives", () => {
     const one = domainFixture("tgdrive", {
-      drives: [driveFixture("tgdrive", { conflicts: [COPY] })],
+      drives: [driveFixture("main", { conflicts: [COPY] })],
     });
     expect(reading(one, { ...one, domain: "b" })).toMatchObject({
       tone: "warn",
@@ -160,7 +160,7 @@ describe("the reading of every drive", () => {
     });
     const sending = (domain: string, ...names: string[]) =>
       domainFixture(domain, {
-        queue: queueFixture(...names.map((name) => putFixture(domain, name))),
+        queue: queueFixture(...names.map((name) => putFixture("main", name))),
       });
     expect(reading(sending("a", "1", "2"), sending("b", "3"))).toMatchObject({
       tone: "live",
@@ -193,7 +193,7 @@ describe("a conflict copy's name", () => {
     const older = "a.sync-conflict-20261101-120000-nas.md";
     const conflicts = conflictsOf(
       "tgdrive",
-      driveFixture("tgdrive", { conflicts: [older, COPY, later] }),
+      driveFixture("main", { conflicts: [older, COPY, later] }),
     );
     expect(conflicts.map(({ path, copies }) => [path, copies.length])).toEqual([
       ["10-projects/brief.md", 2],

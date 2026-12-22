@@ -168,6 +168,9 @@
 .place-flag {
   /* Where the staff stands on its rock. */
   --staff: 2.5%;
+  /* The glow's reach with nothing in it. Rock and growth keep it at rest: where a filter shrinks as
+   * the pointer goes, WebKit leaves a line of the glow outside the smaller one. */
+  --place-unlit: drop-shadow(0 0 3px transparent) drop-shadow(0 0 11px transparent);
   position: absolute;
   isolation: isolate;
   font-size: clamp(12px, 1cqw, 15px);
@@ -200,11 +203,11 @@
   width: 100%;
   height: 100%;
   object-fit: fill;
-  filter: brightness(0.86) saturate(0.88);
+  filter: var(--place-unlit) brightness(0.86) saturate(0.88);
 }
 
 .journey-view[data-light="dusk"] :is(.place-rock, .place-floor) img {
-  filter: brightness(0.74) saturate(0.84);
+  filter: var(--place-unlit) brightness(0.74) saturate(0.84);
 }
 
 /* The whole flag is where it is pressed, as with a stone; its reading lies over it. */
@@ -224,7 +227,9 @@
   transform-origin: 14% 96%;
 }
 
-.place-flag:has(.place-go:is(:hover, :focus-visible)) :is(.place-rock, .place-floor) img {
+/* By the button's own state, so what it lights comes after it: WebKit leaves a rule on
+ * `:has(:hover)` in force when the pointer has gone. */
+.place-go:is(:hover, :focus-visible) ~ :is(.place-rock, .place-floor) img {
   filter: drop-shadow(0 0 3px var(--river-edge-contains))
     drop-shadow(0 0 11px color-mix(in srgb, var(--river-lantern) 64%, transparent)) brightness(0.98);
 }
@@ -353,7 +358,8 @@
   color: var(--place-warn);
 }
 
-:is(.place-reading:hover, .place-timed:has(> .place-reading:hover)) .place-text {
+/* Beside a clock too: of that line only its button takes the pointer. */
+:is(.place-reading, .place-timed):hover .place-text {
   text-decoration: underline;
   text-decoration-thickness: 1px;
   text-underline-offset: 0.22em;
@@ -616,7 +622,7 @@
   background: var(--river-lantern);
 }
 
-.place-flag:has(.place-go:is(:hover, :focus-visible)) .place-name {
+.place-go:is(:hover, :focus-visible) ~ .place-words .place-name {
   color: var(--river-lantern);
 }
 
@@ -1349,9 +1355,11 @@
   gap: 0.8em;
 }
 
+/* `57 sec` is short and says all or nothing: the title gives way to it, never the other way round.
+ * What is too long for that stands under the title (`rowLines`). */
 .place-rows[data-lines="1"] .place-row-detail {
-  flex: 0 1 auto;
-  max-width: 55%;
+  flex: none;
+  max-width: 80%;
   margin-left: auto;
 }
 

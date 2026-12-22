@@ -9,6 +9,8 @@
  * jsdom lays nothing out: the setup's shim answers every element's rect as 1024×768 at the origin,
  * so a point of the art at stage percent (x, y) is client pixel (10.24 x, 7.68 y) here.
  */
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import {
   act,
   fireEvent,
@@ -179,6 +181,26 @@ describe("light (E02-REQ-36)", () => {
     expect(next.current.light).toBe("soft-shade");
   });
 
+  it("is kept with Motion where the page has no cookies, as keeper's own on Linux", async () => {
+    const kept = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => kept.get(key) ?? null,
+      setItem: (key: string, value: string) => void kept.set(key, value),
+    });
+    Object.defineProperty(document, "cookie", { configurable: true, get: () => "", set() {} });
+    const { unmount } = await opened();
+    key(button(RIVER_IDS.root), "l");
+    key(button(RIVER_IDS.root), "m");
+    unmount();
+    resetCoreClientForTest();
+    await opened();
+    expect(view()).toHaveAttribute("data-light", "original");
+    expect(view()).toHaveAttribute("data-motion", "reduce");
+    // The document's own again, from the prototype.
+    Reflect.deleteProperty(document, "cookie");
+    vi.unstubAllGlobals();
+  });
+
   it("falls back to Soft shade on a bad cookie", async () => {
     writeCookie(`${AMBIENCE_COOKIE}=light%3Anoon; path=/`);
     await opened();
@@ -337,6 +359,15 @@ describe("lanterns (E02-REQ-38)", () => {
     fireEvent.click(plane(), at(lantern.x, lantern.y));
     await travel(RIVER_IDS.notes);
     expect(lanterns().some((el) => el.hasAttribute("data-lit"))).toBe(false);
+  });
+});
+
+describe("the current stone's glow", () => {
+  it("is its button's to light: the rock comes after it", async () => {
+    const { container } = await opened();
+    const css = readFileSync(resolve(__dirname, "river.css"), "utf8");
+    const lit = /\.journey-expanded-hit:is\(:hover, :focus-visible\)( ~ [^{]+?) \{/.exec(css)?.[1];
+    expect(container.querySelector(`.journey-expanded-hit${lit}`)).not.toBeNull();
   });
 });
 

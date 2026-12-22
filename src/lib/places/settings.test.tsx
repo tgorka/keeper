@@ -113,7 +113,7 @@ describe("what Settings says", () => {
 
   it("says what was not applied, first, and leads to where it is", () => {
     const does = go();
-    const faults = [FAULT, { ...FAULT, domain: "elsewhere", key: "config_values" }];
+    const faults = [FAULT, { ...FAULT, domain: "neuradrive", key: "config_values" }];
     const place = here({ home: homeVm({ drives: DRIVES, faults }), go: does });
     expect(place.reading).toEqual({
       tone: "warn",
@@ -123,11 +123,10 @@ describe("what Settings says", () => {
     expect(
       place.face.rows.slice(0, 2).map(({ title, detail, tone }) => [title, detail, tone]),
     ).toEqual([
-      ["Makispace", FAULT.sentence, "warn"],
-      // A domain's id is never shown in place of its name.
-      ["A shared setting", FAULT.sentence, "warn"],
+      ["makidrive", FAULT.sentence, "warn"],
+      ["neuradrive", FAULT.sentence, "warn"],
     ]);
-    expect(place.face.lead).toBe("From Makispace. Settings lists each of them.");
+    expect(place.face.lead).toBe("From makidrive and neuradrive. Settings lists each of them.");
     const [first] = place.face.rows;
     if (first.target?.to === "elsewhere") first.target.run();
     expect(does.home).toHaveBeenCalled();
@@ -140,7 +139,7 @@ describe("what Settings says", () => {
     });
     expect(onMap.reading.text).toBe("1 setting not applied");
     // Over the folder's own files, too, it says what it is and points at no list below it.
-    expect(onMap.face.lead).toBe(`Makispace: ${FAULT.sentence}`);
+    expect(onMap.face.lead).toBe(`makidrive: ${FAULT.sentence}`);
     expect(onMap.folders).toEqual([LINK]);
     expect(onMap.face.rows[0].target).toEqual({ to: "node", link: LINK });
     expect(
@@ -189,8 +188,8 @@ describe("the Settings feed", () => {
       watch: () => ({ started: Promise.resolve(), stop() {} }),
     } as unknown as CoreClient);
     files.filesReadonlyRoots.mockReset().mockResolvedValue([
-      { domain: "tgdrive", drive: "tgdrive" },
-      { domain: "makidrive", drive: "makidrive" },
+      { domain: "tgdrive", drive: "main" },
+      { domain: "makidrive", drive: "main" },
     ]);
     files.filesReadonlyList.mockReset().mockResolvedValue({
       editId: null,
@@ -211,7 +210,7 @@ describe("the Settings feed", () => {
     render(<SettingsPlace />);
     await waitFor(() => expect(place()?.folders).toEqual([LINK]));
     // The person's own drives are not asked for it.
-    expect(files.filesReadonlyList.mock.calls).toEqual([["makidrive", "makidrive", ""]]);
+    expect(files.filesReadonlyList.mock.calls).toEqual([["makidrive", "main", ""]]);
 
     const row = place()?.face.rows.find(({ title }) => title === "Sync & drives");
     act(() => row?.target?.to === "elsewhere" && row.target.run());

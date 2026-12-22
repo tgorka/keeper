@@ -38,13 +38,13 @@ import { SAID_MS, SyncPlace, syncVm } from "./sync";
 import { NOT_READ, type SyncRead } from "./sync-state";
 
 const BRIEF = "10-projects/harbor/brief.sync-conflict-20261221-101500-mac2.md";
-const BRIEF_KEY = "neuradrive/neuradrive/10-projects/harbor/brief.md";
+const BRIEF_KEY = "neuradrive/main/10-projects/harbor/brief.md";
 const BRIEF_NODE = "keeper://d/neuradrive/node/n-brief";
 
 const conflicted = (...conflicts: string[]) =>
   overviewFixture(
     domainFixture("tgdrive"),
-    domainFixture("neuradrive", { drives: [driveFixture("neuradrive", { conflicts })] }),
+    domainFixture("neuradrive", { drives: [driveFixture("main", { conflicts })] }),
   );
 
 const place = (): PlaceVm | undefined =>
@@ -96,6 +96,28 @@ describe("syncVm", () => {
     });
   });
 
+  it("tells drives that are all called main apart, and adds that name where a domain has two", () => {
+    const sent = "The server took none of it.";
+    const upload = { path: "a.md", done: 1, total: 2, percent: 50, sentence: sent };
+    const vm = vmOf({
+      vm: overviewFixture(
+        domainFixture("tgdrive", {
+          drives: [driveFixture("main"), driveFixture("archive", {}, { upload })],
+        }),
+        domainFixture("neuradrive", { link: "offline", linkSentence: "No answer." }),
+        domainFixture("makidrive", { drives: [], error: "The store is locked." }),
+      ),
+    });
+    expect(vm?.face.rows.map(({ title }) => title)).toEqual([
+      "tgdrive, main",
+      "tgdrive, archive",
+      "neuradrive",
+      // What could not be opened stands for its drives, by the same name.
+      "makidrive",
+    ]);
+    expect(vm?.reading.text).toBe("makidrive not checked");
+  });
+
   it("leads to the folder where the file has no node, and draws no edge to it", () => {
     const folderLink = "keeper://d/neuradrive/node/n-harbor";
     const original = { title: "brief.md", link: null, folderLink, entry: null };
@@ -106,7 +128,7 @@ describe("syncVm", () => {
 
   it("lists a refused file with its reason, and the first twenty of many", () => {
     const queue = queueFixture(
-      ...Array.from({ length: 23 }, (_, at) => putFixture("tgdrive", `scan-${at}.pdf`, true)),
+      ...Array.from({ length: 23 }, (_, at) => putFixture("main", `scan-${at}.pdf`, true)),
     );
     const vm = vmOf({ vm: overviewFixture(domainFixture("tgdrive", { queue })) });
     expect(vm?.reading.text).toBe("23 files not sent");
@@ -310,14 +332,14 @@ describe("SyncPlace", () => {
     expect(primaryViewStore.getState().view).toBe("files");
     expect(filesTargetStore.getState().target).toMatchObject({
       domain: "neuradrive",
-      drive: "neuradrive",
+      drive: "main",
       folder: "",
       entryId: "e:a.md",
     });
   });
 
   it("syncs every drive now, says what was sent, and answers a refusal", async () => {
-    const drive: DriveSyncVm = driveFixture("tgdrive");
+    const drive: DriveSyncVm = driveFixture("main");
     vi.mocked(filesSyncOverview).mockResolvedValue(
       overviewFixture(
         domainFixture("tgdrive", { drives: [drive] }),
@@ -351,7 +373,7 @@ describe("SyncPlace", () => {
     vi.mocked(filesSyncOverview).mockImplementation(async () => {
       sent += 7;
       const upload = { path: "walk.mov", done: sent, total: 100, percent: sent, sentence: "" };
-      const drives = [driveFixture("tgdrive", {}, { upload })];
+      const drives = [driveFixture("main", {}, { upload })];
       return overviewFixture(domainFixture("tgdrive", { drives }));
     });
     const before = place();

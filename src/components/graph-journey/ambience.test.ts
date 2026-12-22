@@ -2,10 +2,11 @@
  * The river map's ambience, pure (journey E02 S5): the light order and its cookie (E02-REQ-36), the
  * Motion start rule (E02-REQ-41, E02-REQ-43), the hit-tests (E02-REQ-37, E02-REQ-38), the leaves'
  * bound (E02-REQ-39), the calico's poses (E02-REQ-40) and place — clear of every stone, floor strip
- * and label at both fits and two window sizes — and the keyframes river.css adds animating only
- * `transform` and `opacity` (E02-REQ-39).
+ * and label at both fits and two window sizes — the keyframes river.css adds animating only
+ * `transform` and `opacity` (E02-REQ-39), and no rule of the map asking for the pointer inside a
+ * `:has()`.
  */
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import ASSETS from "@/assets/graph-journey/assets.json";
@@ -320,6 +321,29 @@ describe("the keyframes the map's CSS adds (E02-REQ-39)", () => {
     const css = readFileSync(resolve(__dirname, "../../index.css"), "utf8");
     for (const token of ["--river-shade", "--river-dusk", "--river-leaf", "--river-ripple"]) {
       expect(css.split(`${token}:`).length - 1, token).toBe(2);
+    }
+  });
+});
+
+describe("what lights under the pointer", () => {
+  // WebKit applies `:has(:hover)` when the pointer comes and leaves it applied when it has gone: a
+  // flag or a stone stayed lit until something else repainted it.
+  it.each(
+    readdirSync(__dirname, { recursive: true, encoding: "utf8" }).filter((file) =>
+      file.endsWith(".css"),
+    ),
+  )("is never asked through :has() in %s", (file) => {
+    const css = readFileSync(resolve(__dirname, file), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    const asked = css.split(":has(").slice(1);
+    for (const rest of asked) {
+      // What stands in this `:has()`: up to the parenthesis that closes it.
+      let depth = 1;
+      let end = 0;
+      for (; end < rest.length && depth > 0; end += 1) {
+        if (rest[end] === "(") depth += 1;
+        if (rest[end] === ")") depth -= 1;
+      }
+      expect(rest.slice(0, end - 1)).not.toContain(":hover");
     }
   });
 });
