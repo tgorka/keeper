@@ -139,11 +139,11 @@ async function press(session: Session, key: string): Promise<void> {
   await session.send("Input.dispatchKeyEvent", { type: "keyUp", key });
 }
 
-async function setLight(session: Session, label: string): Promise<void> {
+async function setLight(session: Session, light: string): Promise<void> {
   for (let i = 0; i < 3; i += 1) {
-    const now = await session.evaluate<string>(`${q('[data-testid="journey-light"]')}.textContent`);
-    if (now.includes(label)) return;
-    await session.evaluate(`${q('[data-testid="journey-light"]')}.click()`);
+    if ((await session.evaluate<string>(`${q(".journey-view")}.dataset.light`)) === light) return;
+    await session.evaluate(`${q("[data-stone-button]")}.focus()`);
+    await press(session, "l");
     await sleep(SETTLE_MS);
   }
 }
@@ -210,7 +210,7 @@ interface Animations {
   motion: string | null;
 }
 
-/** Scenes 01–10 at one size; at 1280 a scene with no panel of its own docks the inspector. */
+/** Scenes 01–10 at one size; at 1280 a scene opens the inspector. */
 async function scenes(session: Session, width: number, height: number): Promise<string[]> {
   const shots: string[] = [];
   const name = (n: string) => `cdp-${n}-${width}`;
@@ -218,11 +218,7 @@ async function scenes(session: Session, width: number, height: number): Promise<
     if (width >= 1920) return;
     await session.evaluate(`${q("[data-stone-button]")}.focus()`);
     await press(session, "i");
-    await waitFor(
-      session,
-      "the inspector",
-      q('aside[aria-label="Inspector"], .journey-panel-left'),
-    );
+    await waitFor(session, "the inspector", q(".journey-water-inspector"));
   };
   const undock = async () => {
     if (width >= 1920) return;
@@ -230,18 +226,18 @@ async function scenes(session: Session, width: number, height: number): Promise<
     await sleep(SETTLE_MS);
   };
   await openRiver(session, width, height);
-  await setLight(session, "Soft shade");
+  await setLight(session, "soft-shade");
   await dock();
   shots.push(await shoot(session, name("07")));
   await undock();
   await travel(session, "n-notes");
   await dock();
   shots.push(await shoot(session, name("01")));
-  await setLight(session, "Original");
+  await setLight(session, "original");
   shots.push(await shoot(session, name("09")));
-  await setLight(session, "Dusk");
+  await setLight(session, "dusk");
   shots.push(await shoot(session, name("10")));
-  await setLight(session, "Soft shade");
+  await setLight(session, "soft-shade");
   await undock();
   await travel(session, "n-journal");
   await dock();
@@ -271,17 +267,18 @@ async function scenes(session: Session, width: number, height: number): Promise<
   await waitFor(session, "first file after scroll", row);
   await session.evaluate(`${row}.click()`);
   await waitFor(session, "the selected file", `${row}.getAttribute("aria-current") === "true"`);
-  if (await session.evaluate(`${q(".journey-panel-left, .journey-panel-right")} !== null`)) {
-    throw new Error("Selecting a row opened a panel");
+  if (await session.evaluate(`${q(".journey-water-inspector")} !== null`)) {
+    throw new Error("Selecting a row opened the inspector");
   }
-  await clickButton(session, "Unfold inspector");
-  await waitFor(session, "the inspector", q(".journey-panel-left"));
+  await session.evaluate(`${row}.focus()`);
+  await press(session, "i");
+  await waitFor(session, "its links in the inspector", q(".journey-water-link-toggle"));
   shots.push(await shoot(session, name("04")));
-  await clickButton(session, "3 incoming");
+  await session.evaluate(`${q(".journey-water-link-toggle")}.click()`);
   await waitFor(session, "the sources", q('[data-place="source"]'));
   shots.push(await shoot(session, name("05")));
   // In the desktop fixture, the app's standalone file window is a separate browser tab.
-  const open = q('[role="group"][aria-label="Open"] button[title="Open"]:not(:disabled)');
+  const open = q('[aria-label="Open Harbor walk in window"]');
   if (await session.evaluate<boolean>(`Boolean(${open})`)) {
     await session.send("Runtime.evaluate", { expression: `${open}.click()`, userGesture: true });
     let tab: Target | undefined;
@@ -313,7 +310,7 @@ async function scenes(session: Session, width: number, height: number): Promise<
   } else {
     console.log(`scene 06 at ${width}: not drawn (no Open: the shell's leaf viewer is not here)`);
   }
-  await clickButton(session, "Hide incoming");
+  await session.evaluate(`${q(".journey-water-link-toggle")}.click()`);
   await clickButton(session, "Close inspector");
   // Typed as React hears it: the native setter, then an input event.
   await session.evaluate(`(() => {
@@ -323,9 +320,6 @@ async function scenes(session: Session, width: number, height: number): Promise<
     field.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
   await waitFor(session, "filtered results on the stone", q(".journey-face [data-row] mark"));
-  if (await session.evaluate(`Boolean(${q(".journey-panel-right")})`)) {
-    throw new Error("Journey duplicated its results in the side panel");
-  }
   shots.push(await shoot(session, name("08")));
   return shots;
 }

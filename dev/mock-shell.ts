@@ -205,7 +205,7 @@ import {
   MOCK_NIX,
 } from "./mock-desktop";
 import { graphMockHandlers } from "./mock-graph";
-import { RIVER_DOMAIN, riverLeafText } from "./river-fixture";
+import { RIVER_DOMAIN, RIVER_DRIVES, riverLeafText } from "./river-fixture";
 import { riverTransport } from "./river-transport";
 import { transcriptionMockHandlers } from "./transcription-fixture";
 import UNIFIEDPUSH_FIXTURE from "./unifiedpush-fixture.json";
@@ -10214,7 +10214,7 @@ const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
  * the Vite dev server walks Flows A–E with no Rust: `app.domains`, `graph.river`,
  * `graph.view_node`, `graph.find`, `graph.edit` and the `graph.watch` stream. An edit kept in the
  * queue is accepted 1.5 s later with a watch tick, as the server's answer would land.
- * `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
+ * `?river=drives` holds its three drives, one map of them; `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
  * this device does; `?door=web` answers every edit as a proposal (E02-REQ-31).
  */
 const riverParam = new URLSearchParams(window.location.search).get("river");
@@ -10228,7 +10228,8 @@ const RIVER_OPERATIONS = [
 const riverFake = riverTransport({
   door: new URLSearchParams(window.location.search).get("door") === "web" ? "web" : "local",
   acceptAfterMs: 1500,
-  domains: riverParam === "none" ? [] : [RIVER_DOMAIN],
+  domains:
+    riverParam === "none" ? [] : riverParam === "drives" ? [...RIVER_DRIVES] : [RIVER_DOMAIN],
 });
 function riverCall(operation: string, input: unknown): Promise<unknown> {
   if (operation === "link.resolve") {

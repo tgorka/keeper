@@ -6,6 +6,7 @@
  */
 import type { ComponentType } from "react";
 import type { DeletePlanVm } from "@/lib/ipc/gen/DeletePlanVm";
+import type { DrivePictures } from "./drive-icons";
 import type { LeafViewerProps } from "./leaf-viewer";
 
 /**
@@ -33,6 +34,8 @@ export interface JourneyShell {
   canOpenFileWindow?(): boolean;
   /** Desktop drive-organise bridges (subtree delete, Rust delete plans, validated rename). */
   files?: JourneyFilesShell;
+  /** The drives' own pictures (`drive-icons.ts`), from the device's files. */
+  pictures?: DrivePictures;
   /** The leaf viewer component (used by standalone file windows, mobile fallback and tests). */
   LeafViewer: ComponentType<LeafViewerProps>;
 }

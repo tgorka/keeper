@@ -9,7 +9,11 @@
  *   14 px top/bottom scroll masks and a custom 3 px scrollbar);
  * - **Filter / Search results mode:** active search queries and filter chips scoped by default to
  *   `parent === current stone`, rendered inside the exact same rock face with amber match
- *   highlighting, inline filter chips, scope pill, sort selector, count and one-click Clear.
+ *   highlighting, inline filter chips, scope pill, sort selector, count and one-click Clear. The
+ *   words themselves are typed in the map's one search field.
+ *
+ * On a map of several drives each row is marked with its drive, and the root, a stone of several
+ * drives and an open filter list every drive, to take off the map or put back.
  */
 import {
   ArrowRight,
@@ -33,12 +37,16 @@ import {
   useRef,
   useState,
 } from "react";
+import type { NodeRefResolver } from "@/components/a2ui/node-ref-context";
 import type { DomainVm, GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
+import { JOURNEY_FINDER_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
 import { cn } from "@/lib/utils";
 import { VIEWER_ICON } from "@/lib/viewers/icons";
 import { extensionOf, FILE_FORMATS, UNKNOWN_ENTRY } from "@/lib/viewers/registry";
+import { AgentSlot } from "./agent-slot";
 import { artSources } from "./art";
-import { MAX_TEXT } from "./find-rules";
+import { ALL_DRIVES, type Atlas } from "./atlas";
+import { DriveToggles, NodeDrives } from "./drive-marks";
 import { Filters, Highlighted } from "./finder";
 import { type Rect, shortDate } from "./layout";
 import { LocationFlag } from "./stone";
@@ -220,11 +228,10 @@ function FaceList({ finder, label, filtering, savedTop, measure, renderRow }: Fa
 }
 
 export interface RiverStoneFaceProps {
-  domain: DomainVm | null;
+  atlas: Atlas | null;
   stone: GraphRiverStoneVm;
   bounds: Rect;
   measure(): void;
-  filterRef: RefObject<HTMLInputElement | null>;
   cutout: string;
   root: boolean;
   hasChildren: boolean;
@@ -232,6 +239,9 @@ export interface RiverStoneFaceProps {
   finder: Finder;
   filterOpen: boolean;
   onToggleFilter(open: boolean): void;
+  onToggleDrive(drive: DomainVm): void;
+  /** keeper's resolver for an agent surface in the slot under a search's results (RJ/AD-7). */
+  agentResolver?: NodeRefResolver;
 
   windowsOpen: "desktop" | "mobile" | false;
   onInspectStone(stone: GraphRiverStoneVm): void;
@@ -244,11 +254,10 @@ export interface RiverStoneFaceProps {
 }
 
 export function RiverStoneFace({
-  domain,
+  atlas,
   stone,
   bounds,
   measure,
-  filterRef,
   cutout,
   root,
   hasChildren,
@@ -256,6 +265,8 @@ export function RiverStoneFace({
   finder,
   filterOpen,
   onToggleFilter,
+  onToggleDrive,
+  agentResolver,
 
   windowsOpen,
   onInspectStone,
@@ -281,9 +292,13 @@ export function RiverStoneFace({
   const sources = artSources(cutout);
   const clear = () => onToggleFilter(false);
 
+  const several = atlas?.several ?? false;
+  const shared = several && (root || (atlas?.drivesOf(stone.node.id).length ?? 0) > 1);
   const scopeLabel =
     finder.scope === "drive"
-      ? (domain?.domain ?? "drive")
+      ? several
+        ? ALL_DRIVES
+        : (atlas?.drives[0]?.domain ?? "drive")
       : finder.scope === "subtree"
         ? `Under ${stone.node.title}`
         : `In ${stone.node.title}`;
@@ -345,7 +360,7 @@ export function RiverStoneFace({
           <div className="journey-face-topbar">
             <p className="journey-face-kicker">
               <MapPin className="size-3" aria-hidden />
-              <span>{root ? "Drive root" : "Current"}</span>
+              <span>{root ? (several ? "Root" : "Drive root") : "Current"}</span>
               <span aria-hidden>·</span>
               <span className="journey-face-total">{countLabel}</span>
             </p>
@@ -417,8 +432,16 @@ export function RiverStoneFace({
               <span className="journey-face-title-button truncate" title={stone.node.title}>
                 {stone.node.title}
               </span>
+              {!shared && <NodeDrives id={stone.node.id} />}
             </h3>
           </div>
+          {(shared || (several && showFilterBar)) && (
+            <DriveToggles
+              id={stone.node.id}
+              every={root || showFilterBar}
+              onToggle={onToggleDrive}
+            />
+          )}
         </div>
 
         {showFilterBar && (
@@ -432,20 +455,14 @@ export function RiverStoneFace({
               >
                 {scopeLabel}
               </button>
-              <input
-                ref={filterRef}
-                type="search"
-                maxLength={MAX_TEXT}
-                aria-label={`Filter inside ${stone.node.title}`}
-                placeholder="Filter here"
-                value={finder.text}
-                onChange={(event) => finder.setText(event.target.value)}
-              />
+              <span className="journey-face-asked">
+                {finder.text.trim() === "" ? "Type in the search field" : `“${finder.text.trim()}”`}
+              </span>
               <button type="button" aria-label="Clear filter" onClick={clear}>
                 <X className="size-3.5" aria-hidden />
               </button>
             </div>
-            <Filters finder={finder} inline />
+            <Filters finder={finder} />
             {finder.notice !== null && (
               <p className="journey-face-notice" role="status">
                 {finder.notice}
@@ -453,9 +470,9 @@ export function RiverStoneFace({
             )}
           </div>
         )}
-        {results.status === "failed" && (
+        {(results.status === "failed" || results.partial !== null) && (
           <div className="journey-face-notice" role="alert">
-            <span>{results.error}</span>
+            <span>{results.error ?? results.partial}</span>
             <button type="button" className="journey-face-clear" onClick={finder.retry}>
               Retry
             </button>
@@ -545,6 +562,7 @@ export function RiverStoneFace({
                         <span className="journey-face-subpath">{subpath}</span>
                       )}
                     </span>
+                    <NodeDrives id={node.id} />
                     {date !== null && (
                       <>
                         <span className="sr-only">, </span>
@@ -587,6 +605,11 @@ export function RiverStoneFace({
               );
             }}
           />
+        )}
+        {showFilterBar && agentResolver !== undefined && (
+          <div className="journey-agent-slot" data-slot={JOURNEY_FINDER_AGENT_SLOT}>
+            <AgentSlot slot={JOURNEY_FINDER_AGENT_SLOT} resolver={agentResolver} />
+          </div>
         )}
       </div>
     </li>

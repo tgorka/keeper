@@ -1,7 +1,6 @@
 /**
  * The river map's pure layout (journey E02 S2): landscape by depth (E02-REQ-16), page size
- * (E02-REQ-47), the pager's copy (E02-REQ-14), Chart's slot keeping (E02-REQ-18) and zoom stops
- * (E02-REQ-19), and the keyboard map (E02-REQ-20).
+ * (E02-REQ-47), the pager's copy (E02-REQ-14), and the keyboard map (E02-REQ-20).
  */
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -10,11 +9,6 @@ import ASSETS from "@/assets/graph-journey/assets.json";
 import type { GraphRiverBankVm } from "@/lib/core/gen/operations";
 import { RIVER_DOMAIN, RIVER_IDS, riverFrame } from "../../../dev/river-fixture";
 import {
-  bothPanelsFit,
-  CENTRE,
-  CHART,
-  chartBudget,
-  chartPlacement,
   countsLine,
   edgeAnchors,
   isTyping,
@@ -26,12 +20,8 @@ import {
   LABEL_MAX_WIDTH,
   LANDSCAPES,
   landscapeFor,
-  levelTitle,
-  MIN_MAP_WIDTH,
-  PANELS,
   pagerCopy,
   pageSizeFor,
-  panelWidths,
   pathTo,
   type Rect,
   rowOf,
@@ -40,7 +30,6 @@ import {
   stoneDepth,
   stoneOfRow,
   stoneRect,
-  ZOOM_STOPS,
 } from "./layout";
 
 const target = { server: RIVER_DOMAIN.server, domain: RIVER_DOMAIN.domain };
@@ -61,12 +50,6 @@ function bank(over: Partial<GraphRiverBankVm>): GraphRiverBankVm {
 describe("landscapes and pages (E02-REQ-16, E02-REQ-47)", () => {
   it("shows the bend to depth 2, the bridge at 3 and the falls deeper", () => {
     expect([1, 2, 3, 4, 7].map(landscapeFor)).toEqual(["bend", "bend", "bridge", "falls", "falls"]);
-    expect([1, 2, 3, 4].map(levelTitle)).toEqual([
-      "Drive root",
-      "River bend",
-      "Red bridge",
-      "Headwaters",
-    ]);
   });
 
   it("pages as many children as the landscape's right bank has slots: 4, 5, 4", () => {
@@ -100,11 +83,11 @@ describe("landscapes and pages (E02-REQ-16, E02-REQ-47)", () => {
 });
 
 describe("the pager's copy (E02-REQ-14)", () => {
-  it("reads '1–4 of 11 collections' / '7 hidden by priority' and turns only where it can", () => {
+  it("reads '1–4 of 11 collections' / '4 hidden by priority' and turns only where it can", () => {
     const first = pagerCopy(bank({}));
     expect(first).toMatchObject({
       range: "1–4 of 11 collections",
-      hidden: "7 hidden by priority",
+      hidden: "4 hidden by priority",
       canPrevious: false,
       canNext: true,
       belowPriority: 4,
@@ -119,49 +102,6 @@ describe("the pager's copy (E02-REQ-14)", () => {
       bank({ stones: ["a", "b", "c", "d", "e"], total: 5, hidden_nodes: 0, below_priority: 0 }),
     );
     expect(all).toMatchObject({ range: "All 5 collections", hidden: null, canNext: false });
-  });
-});
-
-describe("Chart (E02-REQ-17, E02-REQ-18, E02-REQ-19)", () => {
-  it("budgets 9 stones with a panel open and 16 with both folded", () => {
-    expect(chartBudget(true)).toBe(9);
-    expect(chartBudget(false)).toBe(16);
-    expect(CHART.grids.grid9).toHaveLength(8);
-    expect(CHART.grids.grid16).toHaveLength(16);
-  });
-
-  it("keeps every stone's slot when a branch unfolds, and gives new stones free slots", () => {
-    const grid = CHART.grids.grid16;
-    const folded = riverFrame({ target, layout: "chart", budget: 16 });
-    const before = chartPlacement(folded, grid);
-    expect(before.get(folded.focus)).toBe(CENTRE);
-    const unfolded = riverFrame({
-      target,
-      layout: "chart",
-      budget: 16,
-      unfold: [RIVER_IDS.notes, RIVER_IDS.agents],
-    });
-    expect(unfolded.stones.length).toBeLessThanOrEqual(16);
-    const after = chartPlacement(unfolded, grid, before);
-    for (const [id, slot] of after) {
-      if (before.has(id)) expect(slot, id).toBe(before.get(id));
-    }
-    const slots = [...after.values()].filter((slot) => slot !== CENTRE);
-    expect(new Set(slots).size).toBe(slots.length);
-    // Notes' own children sit on Notes' side.
-    const notesSide = grid[after.get(RIVER_IDS.notes) ?? 0].side;
-    const journal = after.get(RIVER_IDS.journal);
-    expect(journal).toBeDefined();
-    expect(grid[journal ?? 0].side).toBe(notesSide);
-  });
-
-  it("sets a display mode and rows per stone for each zoom stop", () => {
-    expect(ZOOM_STOPS.map((stop) => [stop.label, stop.mode, stop.rows])).toEqual([
-      ["Drive", "title", 1],
-      ["Groups", "names", 2],
-      ["Items", "names", 3],
-      ["Detail", "records", 4],
-    ]);
   });
 });
 
@@ -219,24 +159,23 @@ describe("copy and geometry", () => {
 describe("the keyboard map (E02-REQ-20)", () => {
   const none = { ctrl: false, meta: false, alt: false };
 
-  it("maps the arrows, Enter, Escape and U", () => {
-    expect(keyAction("ArrowLeft", none, "journey")).toEqual({ type: "parent" });
-    expect(keyAction("ArrowRight", none, "journey")).toEqual({ type: "first-child" });
-    expect(keyAction("ArrowUp", none, "journey")).toEqual({ type: "move", delta: -1 });
-    expect(keyAction("ArrowDown", none, "journey")).toEqual({ type: "move", delta: 1 });
-    expect(keyAction("Enter", none, "journey")).toEqual({ type: "open" });
-    expect(keyAction("Escape", none, "journey")).toEqual({ type: "deselect" });
-    expect(keyAction("u", none, "chart")).toEqual({ type: "unfold" });
-    expect(keyAction("u", none, "journey")).toBeNull();
+  it("maps the arrows, Enter and Escape", () => {
+    expect(keyAction("ArrowLeft", none)).toEqual({ type: "parent" });
+    expect(keyAction("ArrowRight", none)).toEqual({ type: "first-child" });
+    expect(keyAction("ArrowUp", none)).toEqual({ type: "move", delta: -1 });
+    expect(keyAction("ArrowDown", none)).toEqual({ type: "move", delta: 1 });
+    expect(keyAction("Enter", none)).toEqual({ type: "open" });
+    expect(keyAction("Escape", none)).toEqual({ type: "deselect" });
+    expect(keyAction("u", none)).toBeNull();
   });
 
   it("leaves chords to the shell and ignores keys typed in a field", () => {
-    expect(keyAction("ArrowLeft", { ...none, ctrl: true }, "journey")).toBeNull();
+    expect(keyAction("ArrowLeft", { ...none, ctrl: true })).toBeNull();
     // E02-REQ-32: Ctrl Enter (⌘ Enter) is the map's one chord, New window; Alt Enter is not.
-    expect(keyAction("Enter", { ...none, ctrl: true }, "journey")).toEqual({ type: "new-window" });
-    expect(keyAction("Enter", { ...none, meta: true }, "chart")).toEqual({ type: "new-window" });
-    expect(keyAction("Enter", { ...none, alt: true }, "journey")).toBeNull();
-    expect(keyAction("Enter", { ...none, ctrl: true, alt: true }, "journey")).toBeNull();
+    expect(keyAction("Enter", { ...none, ctrl: true })).toEqual({ type: "new-window" });
+    expect(keyAction("Enter", { ...none, meta: true })).toEqual({ type: "new-window" });
+    expect(keyAction("Enter", { ...none, alt: true })).toBeNull();
+    expect(keyAction("Enter", { ...none, ctrl: true, alt: true })).toBeNull();
     const input = document.createElement("input");
     const button = document.createElement("button");
     expect(isTyping(input)).toBe(true);
@@ -296,27 +235,6 @@ describe("every stone and label inside the map, none overlapping (review)", () =
     return value;
   };
 
-  /** The app's sidebar, the view's header (search field wrapped) and bottom bar, as styled. */
-  const SIDEBAR = 156;
-  const HEADER = 81;
-  const BOTTOM = 74;
-
-  /**
-   * The map at `viewport` with the panels `open` asks for, under the view's rule: both stay only
-   * while `bothPanelsFit`; else the one opened last (here the inspector) does, the other a rail.
-   */
-  function mapAt(viewport: { width: number; height: number }, open: "both" | "left" | "right") {
-    const body = viewport.width - SIDEBAR;
-    const { left, right } = panelWidths(viewport.width);
-    const both = open === "both" && bothPanelsFit(body, viewport.width);
-    const shown = open === "both" ? (both ? "both" : "left") : open;
-    const width =
-      body -
-      (shown === "both" || shown === "left" ? left : PANELS.rail) -
-      (shown === "both" || shown === "right" ? right : PANELS.rail);
-    return { width, height: viewport.height - HEADER - BOTTOM, shown };
-  }
-
   type Place = keyof typeof LABEL_MAX_HEIGHT;
   interface Box {
     left: number;
@@ -335,7 +253,7 @@ describe("every stone and label inside the map, none overlapping (review)", () =
   const overlap = (a: Box, b: Box) =>
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
 
-  it("fits the expanded surface and all incoming sources on folded, inspected and stacked maps", () => {
+  it("fits the expanded surface and all incoming sources on wide, narrow and stacked maps", () => {
     const incoming = riverFrame({
       target,
       focus: RIVER_IDS.y2026,
@@ -358,17 +276,7 @@ describe("every stone and label inside the map, none overlapping (review)", () =
           stone: { ...p.stone, node: { ...p.stone.node, id: `source-${i}` } },
         }));
       expect(sources).toHaveLength(3);
-      for (const width of [
-        1672,
-        1360,
-        1360 - panelWidths(1360).left,
-        1020,
-        850,
-        631,
-        630,
-        390,
-        320,
-      ]) {
+      for (const width of [1672, 1360, 1030, 1020, 850, 631, 630, 390, 320]) {
         const height = width <= 630 ? 630 : 800;
         const normal = journeyBounds(placed, width, height, true).get(focus) as Rect;
         const mixed = placed.some((p) => p.place === "right");
@@ -434,16 +342,13 @@ describe("every stone and label inside the map, none overlapping (review)", () =
     return { stone: box(stone), label, floor };
   }
 
-  const cases = [
-    { viewport: { width: 1280, height: 800 }, open: "both" as const, shown: "left" },
-    { viewport: { width: 1280, height: 800 }, open: "right" as const, shown: "right" },
-    { viewport: { width: 1920, height: 1080 }, open: "both" as const, shown: "both" },
-  ];
-  for (const { viewport, open, shown } of cases) {
-    it(`holds at ${viewport.width}×${viewport.height} with ${open} asked (${shown} shown)`, () => {
-      const map = mapAt(viewport, open);
-      expect(map.shown).toBe(shown);
-      expect(map.width).toBeGreaterThanOrEqual(MIN_MAP_WIDTH);
+  // The map is the whole view beside the app's sidebar: no bar above or below it.
+  for (const map of [
+    { width: 912, height: 652 },
+    { width: 1232, height: 800 },
+    { width: 1872, height: 1080 },
+  ]) {
+    it(`holds in a map of ${map.width}×${map.height}`, () => {
       const plane = journeyPlane(map, "contain");
       for (const [id, landscape] of Object.entries(LANDSCAPES)) {
         const drawn: { name: string; label: Box }[] = [];
@@ -482,16 +387,8 @@ describe("every stone and label inside the map, none overlapping (review)", () =
     });
   }
 
-  it("folds the older panel only below a usable map width", () => {
-    expect(bothPanelsFit(1280 - SIDEBAR, 1280)).toBe(false);
-    expect(bothPanelsFit(1920 - SIDEBAR, 1920)).toBe(true);
-    // No layout yet (jsdom, a first render): nothing folds.
-    expect(bothPanelsFit(0, 1280)).toBe(true);
-  });
-
-  it("crops with the cover plane the folded map keeps, which is why a panel switches it", () => {
-    const map = mapAt({ width: 1920, height: 1080 }, "both");
-    const cover = journeyPlane(map, "cover");
+  it("draws the art past the map's edges, which is why the stones have bounds of their own", () => {
+    const cover = journeyPlane({ width: 1000, height: 925 }, "cover");
     const parent = stoneRect(
       cover,
       LANDSCAPES.falls.parent,

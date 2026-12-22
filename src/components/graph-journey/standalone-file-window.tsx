@@ -11,6 +11,7 @@ import { type CoreClient, coreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { journeyOpenWindow } from "@/lib/ipc/client";
+import { withoutDriveFolder } from "./atlas";
 import { LeafViewer } from "./leaf-viewer";
 import { journeyViewLink } from "./new-window";
 
@@ -67,7 +68,7 @@ export default function StandaloneFileWindow({ focus, onTitle }: StandaloneFileW
               page: 0,
               page_size: 1,
             });
-            path = parentFrame.path;
+            path = withoutDriveFolder(parentFrame.path);
           } catch {
             path = [view.parent];
           }

@@ -6,7 +6,7 @@
  * listed pairs: the reach an agent owner has) — on the journey's server when a journey hosts the
  * surface — then one `graph.river` frame focused on the node reads its title, kind and path from the
  * replica. Every failure answers `null`, which every reference renders "Not available" alike
- * (E03-REQ-04). With a `focus`, a node of the journey's own drive is focusable (the journey's slots);
+ * (E03-REQ-04). With a `focus`, a node of a drive on the journey's map is focusable (its slots);
  * without one (the Panel Strip), references are text with keeper's facts.
  *
  * This module imports no `@a2ui/*`: the Panel Strip's chrome, in keeper's first chunk, builds one.
@@ -19,6 +19,8 @@ import type { WireReachVm } from "@/lib/ipc/gen/WireReachVm";
 /** A node a reference resolved to, and where it sits: what a focus travels by. */
 export interface ResolvedNode {
   facts: NodeFacts;
+  /** The drive the node is in. */
+  domain: { server: string; domain: string };
   /** The node, as the replica's frame answered it. */
   node: GraphRiverNodeVm;
   /** From the domain's root to the node's collection, the node itself not included. */
@@ -29,10 +31,11 @@ export interface ResolvedNode {
 export interface NodeRefResolverOptions {
   client: Pick<CoreClient, "call">;
   /**
-   * The journey's drive: a reference then resolves on its server only, and a node of the drive is
-   * focusable. Absent: any server `link.resolve` answers, still under the wire's reach.
+   * The drives on the journey's map: a reference then resolves on their servers only, and a node of
+   * one of them is focusable. Absent: any server `link.resolve` answers, still under the wire's
+   * reach.
    */
-  domain?: { server: string; domain: string } | null;
+  domains?: readonly { server: string; domain: string }[] | null;
   /**
    * The wire's reach on this device, the person's listed pairs, read fresh for every resolution
    * (`readWireReach`); a rejection is a failure, never an empty reach kept.
@@ -50,7 +53,7 @@ export interface NodeRefResolverOptions {
  */
 export function nodeRefResolver(options: NodeRefResolverOptions): NodeRefResolver {
   const { client, reach, focus } = options;
-  const domain = options.domain ?? null;
+  const domains = options.domains ?? null;
   const read = new Map<string, Promise<ResolvedNode | null>>();
   const known = new Map<string, ResolvedNode>();
 
@@ -65,7 +68,7 @@ export function nodeRefResolver(options: NodeRefResolverOptions): NodeRefResolve
       return null;
     }
     const { server, domain: linkDomain, node } = target;
-    if (domain !== null && server !== domain.server) return null;
+    if (domains !== null && !domains.some((one) => one.server === server)) return null;
     const reached = (await reach()).some(
       (pair) => pair.listed && pair.server === server && pair.domain === linkDomain,
     );
@@ -85,13 +88,16 @@ export function nodeRefResolver(options: NodeRefResolverOptions): NodeRefResolve
     if (own === null || own === undefined) return null;
     const path = frame.path.filter((candidate) => candidate.id !== node);
     return {
+      domain: { server, domain: linkDomain },
       node: own,
       path,
       facts: {
         title: own.title,
         kind: own.kind,
         path: path.map((step) => step.title),
-        focusable: focus !== undefined && domain !== null && linkDomain === domain.domain,
+        focusable:
+          focus !== undefined &&
+          (domains ?? []).some((one) => one.server === server && one.domain === linkDomain),
       },
     };
   };

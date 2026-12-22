@@ -1,5 +1,5 @@
 /**
- * The waterline bottom inspector for Journey mode: always visible over the lower water of the map,
+ * The waterline inspector: over the lower water of the map while the person has it open,
  * showing the currently selected file's metadata or the current collection's metadata when no file
  * is selected. Prioritizes filled properties in its compact summary row and expands smoothly into
  * "All properties" (and inline Edit / Save / Cancel, locks, Source, View, Incoming links and
@@ -27,6 +27,7 @@ import {
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import type { NodeRefResolver } from "@/components/a2ui/node-ref-context";
 import type {
+  DomainVm,
   GraphInspectorPropertyVm,
   GraphRiverLinkVm,
   GraphRiverNodeVm,
@@ -38,7 +39,7 @@ import type {
 import { JOURNEY_INSPECTOR_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
 import { cn } from "@/lib/utils";
 import { AgentSlot } from "./agent-slot";
-import { SERVER_LOCK } from "./inspector";
+import { DriveMark } from "./drive-marks";
 import { countsLine, longDate, PRIORITY_LABEL } from "./layout";
 import { LINKS_TO } from "./river-edges";
 import {
@@ -68,6 +69,9 @@ const SORTS = [
 ];
 
 const INTEGRITY_KEY = "okf:integrity";
+
+/** Why a row the server sets carries a lock. */
+const SERVER_LOCK = "Set by the server.";
 
 function capital(text: string): string {
   return text.length === 0 ? text : `${text[0].toUpperCase()}${text.slice(1)}`;
@@ -403,8 +407,13 @@ export interface WaterInspectorProps {
   isSelectedFile: boolean;
   /** Whether the root collection is currently in focus. */
   root: boolean;
+  /** The drives the inspected stone is in, and the one whose part of it is shown. */
+  drives: readonly DomainVm[];
+  drive: DomainVm | null;
+  onPickDrive(drive: DomainVm): void;
   expanded: boolean;
   onSetExpanded(open: boolean): void;
+  onClose(): void;
   incomingShown: boolean;
   onToggleIncoming(): void;
   onOpenLink(link: GraphRiverLinkVm): void;
@@ -510,10 +519,8 @@ export function WaterInspector(props: WaterInspectorProps) {
             inspector.cancel();
             return;
           }
-          if (isExpanded) {
-            event.preventDefault();
-            props.onSetExpanded(false);
-          }
+          event.preventDefault();
+          props.onClose();
           return;
         }
         if (
@@ -524,12 +531,7 @@ export function WaterInspector(props: WaterInspectorProps) {
           !event.altKey
         ) {
           event.preventDefault();
-          if (isExpanded) {
-            if (inspector.editing) inspector.cancel();
-            props.onSetExpanded(false);
-          } else {
-            props.onSetExpanded(true);
-          }
+          props.onClose();
         }
       }}
     >
@@ -543,6 +545,23 @@ export function WaterInspector(props: WaterInspectorProps) {
             </span>
             <span className="journey-water-cat">{category}</span>
           </h2>
+          {props.drives.length > 1 && (
+            // biome-ignore lint/a11y/useSemanticElements: a toolbar's group of toggles.
+            <div role="group" aria-label="Inspect in" className="journey-water-drives">
+              {props.drives.map((drive) => (
+                <button
+                  key={`${drive.server} ${drive.domain}`}
+                  type="button"
+                  aria-pressed={drive === props.drive}
+                  className="journey-water-btn"
+                  onClick={() => props.onPickDrive(drive)}
+                >
+                  <DriveMark drive={drive} />
+                  {drive.domain}
+                </button>
+              ))}
+            </div>
+          )}
           <span className="journey-water-rule" aria-hidden />
           <div className="journey-water-head-actions">
             {!inspector.editing && model !== null && isCollection && (
@@ -603,7 +622,6 @@ export function WaterInspector(props: WaterInspectorProps) {
               type="button"
               className="journey-water-btn"
               data-testid="journey-inspector-toggle"
-              data-fold={isExpanded ? "" : undefined}
               aria-expanded={isExpanded}
               onClick={() => {
                 if (isExpanded) {
@@ -623,6 +641,16 @@ export function WaterInspector(props: WaterInspectorProps) {
                   All properties <ChevronUp className="size-3.5" aria-hidden />
                 </>
               )}
+            </button>
+            <button
+              type="button"
+              className="journey-water-btn"
+              data-fold=""
+              aria-label="Close inspector"
+              title="Close (I)"
+              onClick={props.onClose}
+            >
+              <X className="size-3.5" aria-hidden />
             </button>
           </div>
         </header>

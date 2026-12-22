@@ -1,7 +1,6 @@
 /**
  * The River view against a fake `CoreClient` (journey E02 S2): the plan's I/O matrix — open, travel,
- * page size, rows, pager, edges, Chart, keyboard, marks, error, stale frame — and axe on both
- * layouts (E02-REQ-44). The fake answers `app.domains`, `graph.river` (the fixture drive of
+ * page size, rows, pager, edges, keyboard, marks, error, stale frame — and axe (E02-REQ-44). The fake answers `app.domains`, `graph.river` (the fixture drive of
  * `dev/river-fixture.ts`), `graph.view_node` and `graph.watch`; nothing else reaches the view
  * (INV-18). Journey E02 S4: New window (`Ctrl Enter`, the button), the leaf viewer and the map kept
  * after it closes, a detached window's start focus, and a journey link opened in keeper's window —
@@ -195,7 +194,8 @@ describe("open (E02-REQ-09, E02-REQ-16)", () => {
       expect.stringContaining("Agents"),
     ]);
     expect(landscape()).toBe("bend");
-    expect(screen.getByTestId("journey-level").textContent).toBe("Drive root · Level 1 · tgdrive");
+    // The map has the whole view: nothing above or below it.
+    expect(document.querySelector("header, footer")).toBeNull();
     expect(within(breadcrumb()).getByText("tgdrive")).toHaveAttribute("aria-current", "page");
     expect(fake.rivers[0]).toMatchObject({
       target: { server: RIVER_DOMAIN.server, domain: "tgdrive" },
@@ -244,29 +244,12 @@ describe("open (E02-REQ-09, E02-REQ-16)", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  it("walks the first drive and picks another with the Drive select", async () => {
-    const other = { domain: "neuradrive", server: RIVER_DOMAIN.server };
-    const fake = fakeClient([RIVER_DOMAIN, other]);
-    render(<RiverView />);
-    await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
-    const select = screen.getByRole("combobox", { name: "Drive" });
-    expect(select).toHaveDisplayValue("tgdrive");
-    expect(fake.rivers[0].target).toEqual({ server: RIVER_DOMAIN.server, domain: "tgdrive" });
-    await travel(RIVER_IDS.notes);
-    fireEvent.change(select, { target: { value: `${other.server} neuradrive` } });
-    await waitFor(() =>
-      expect(last(fake.rivers)).toMatchObject({
-        target: { server: other.server, domain: "neuradrive" },
-        focus: null,
-        page_size: 4,
-      }),
-    );
-    await waitFor(() => expect(fake.watches).toHaveLength(2));
-  });
-
-  it("has no Drive select with one drive", async () => {
-    await opened(fakeClient());
+  it("has no choice of drive: several are one root, one drive says nothing of drives", async () => {
+    const fake = await opened(fakeClient());
     expect(screen.queryByRole("combobox", { name: "Drive" })).toBeNull();
+    expect(screen.queryByRole("group", { name: "Drives" })).toBeNull();
+    expect(document.querySelector(".journey-drive-mark")).toBeNull();
+    expect(fake.watches).toHaveLength(1);
   });
 
   it("says the drive is not on this device when the graph is not here yet", async () => {
@@ -335,7 +318,6 @@ describe("travel (E02-REQ-11, E02-REQ-16, E02-REQ-47)", () => {
     expect(fake.rivers).toHaveLength(4);
     expect(fake.rivers[3]).toMatchObject({ focus: RIVER_IDS.y2026, page_size: 4 });
     expect(landscape()).toBe("falls");
-    expect(screen.getByTestId("journey-level").textContent).toBe("Headwaters · Level 4 · 2026");
     expect(
       within(breadcrumb())
         .getAllByRole("listitem")
@@ -419,7 +401,7 @@ describe("the pager (E02-REQ-14)", () => {
     await travel(RIVER_IDS.notes);
     const pager = screen.getByTestId("journey-pager");
     expect(within(pager).getByText("1–4 of 11 collections")).toBeInTheDocument();
-    expect(within(pager).getByText("7 hidden by priority")).toBeInTheDocument();
+    expect(within(pager).getByText("4 hidden by priority")).toBeInTheDocument();
     expect(within(pager).getByRole("button", { name: "Previous collections" })).toBeDisabled();
     fireEvent.click(within(pager).getByRole("button", { name: "Next collections" }));
     await waitFor(() =>
@@ -476,158 +458,8 @@ describe("edges (E02-REQ-15)", () => {
   });
 });
 
-describe("Chart (E02-REQ-17, E02-REQ-18, E02-REQ-19)", () => {
-  const position = (id: string) => {
-    const style = stoneOf(id)?.style;
-    return [style?.getPropertyValue("--x"), style?.getPropertyValue("--y")];
-  };
-
-  it("draws up to 16 stones, unfolds banks in place and zooms every stone's mode", async () => {
-    const fake = await opened(fakeClient());
-    fireEvent.click(screen.getByRole("button", { name: "River chart" }));
-    await waitFor(() => expect(places("chart").length).toBeGreaterThan(5));
-    expect(last(fake.rivers)).toMatchObject({
-      layout: "chart",
-      budget: 16,
-      mode: "names",
-      rows_per_stone: 2,
-    });
-    expect(places("chart").length).toBeLessThanOrEqual(16);
-    const before = new Map(
-      places("chart").map((el) => [el.dataset.stone ?? "", position(el.dataset.stone ?? "")]),
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "Unfold Notes" }));
-    await waitFor(() => expect(stoneOf(RIVER_IDS.journal)).not.toBeNull());
-    fireEvent.click(screen.getByRole("button", { name: "Unfold Agents" }));
-    await waitFor(() =>
-      expect(last(fake.rivers)?.unfold).toEqual([RIVER_IDS.notes, RIVER_IDS.agents]),
-    );
-    await waitFor(() => expect(stoneOf("n-workflows")).not.toBeNull());
-    expect(places("chart").length).toBeLessThanOrEqual(16);
-    for (const el of places("chart")) {
-      const id = el.dataset.stone ?? "";
-      if (before.has(id)) expect(position(id), id).toEqual(before.get(id));
-    }
-    expect(screen.getByRole("button", { name: "Fold Notes" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
-
-    // Hidden by priority counts the collections below the shown priority, not the budget's.
-    const frame = riverFrame(last(fake.rivers) as GraphRiverInput);
-    expect(frame.hidden_nodes).toBeGreaterThan(frame.below_priority);
-    expect(screen.getByTestId("journey-hidden").textContent).toBe(
-      `Hidden by priority: ${frame.below_priority} collections`,
-    );
-
-    // The zoom stops are frame inputs: Rust reads the rows each stop shows (E02-REQ-19).
-    fireEvent.click(screen.getByRole("button", { name: "Detail" }));
-    await waitFor(() =>
-      expect(last(fake.rivers)).toMatchObject({ mode: "records", rows_per_stone: 4 }),
-    );
-    await waitFor(() =>
-      expect(places("chart").every((el) => el.dataset.mode === "records")).toBe(true),
-    );
-    const work = stoneOf(RIVER_IDS.work) as HTMLElement;
-    expect(
-      within(work)
-        .getAllByRole("link")
-        .map((row) => row.textContent),
-    ).toEqual(["Pier schedule, 4 Dec", "Survey brief, 28 Nov"]);
-    // The centre draws the stop too: the drive's own files as rows.
-    const centre = stoneOf(RIVER_IDS.root) as HTMLElement;
-    expect(
-      within(centre)
-        .getAllByRole("link")
-        .map((row) => row.textContent),
-    ).toEqual(["Todo, 10 Dec", "README, 1 Dec", "Keys, 2 Nov"]);
-    fireEvent.click(screen.getByRole("button", { name: "Groups" }));
-    await waitFor(() =>
-      expect(within(stoneOf(RIVER_IDS.root) as HTMLElement).queryAllByRole("link")).toHaveLength(0),
-    );
-    expect(
-      within(stoneOf(RIVER_IDS.root) as HTMLElement).getByText("Notes · Session records"),
-    ).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Drive" }));
-    await waitFor(() => expect(last(fake.rivers)).toMatchObject({ mode: "title" }));
-    await waitFor(() =>
-      expect(places("chart").every((el) => el.dataset.mode === "title")).toBe(true),
-    );
-    expect(within(stoneOf(RIVER_IDS.work) as HTMLElement).queryAllByRole("link")).toHaveLength(0);
-    expect(
-      within(stoneOf(RIVER_IDS.root) as HTMLElement).getByText("12 collections · 3 files"),
-    ).toBeInTheDocument();
-  });
-
-  it("offers Unfold only on the focus's child stones: never the parent or a grandchild", async () => {
-    const fake = await opened(fakeClient());
-    fireEvent.click(screen.getByRole("button", { name: "River chart" }));
-    await waitFor(() => expect(places("chart").length).toBeGreaterThan(5));
-    fireEvent.click(screen.getByRole("button", { name: "Unfold Notes" }));
-    await waitFor(() => expect(stoneOf(RIVER_IDS.journal)).not.toBeNull());
-    // Journal holds collections but sits in Notes' bank: a grandchild.
-    expect(screen.queryByRole("button", { name: "Unfold Journal" })).toBeNull();
-    const asked = fake.rivers.length;
-    button(RIVER_IDS.journal).focus();
-    fireEvent.keyDown(document.activeElement as Element, { key: "u" });
-    expect(fake.rivers).toHaveLength(asked);
-
-    fireEvent.click(button(RIVER_IDS.notes));
-    await waitFor(() => expect(crumbs()).toEqual(["tgdrive", "Notes"]));
-    // tgdrive is the parent here, and holds collections.
-    expect(stoneOf(RIVER_IDS.root)?.dataset.place).toBe("chart");
-    expect(screen.queryByRole("button", { name: "Unfold tgdrive" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Unfold Journal" })).toBeInTheDocument();
-    const before = fake.rivers.length;
-    button(RIVER_IDS.root).focus();
-    fireEvent.keyDown(document.activeElement as Element, { key: "u" });
-    expect(fake.rivers).toHaveLength(before);
-  });
-
-  it("draws each stone's mode as the frame answers it, never relabelled", async () => {
-    const fake = await opened(fakeClient());
-    // A stone whose stored view wins over nothing: the frame says `records` for one stone only.
-    fake.frame = (input) => {
-      const frame = riverFrame(input);
-      return {
-        ...frame,
-        stones: frame.stones.map((stone) =>
-          stone.node.id === RIVER_IDS.notes
-            ? { ...stone, view: { ...stone.view, mode: "records" } }
-            : stone,
-        ),
-      };
-    };
-    fireEvent.click(screen.getByRole("button", { name: "River chart" }));
-    await waitFor(() => expect(places("chart").length).toBeGreaterThan(5));
-    expect(stoneOf(RIVER_IDS.notes)?.dataset.mode).toBe("records");
-    expect(stoneOf("n-sessions")?.dataset.mode).toBe("names");
-  });
-
-  it("knows an unfolded bank's member is two levels down: one read on switching to Journey", async () => {
-    const fake = await opened(fakeClient());
-    fireEvent.click(screen.getByRole("button", { name: "River chart" }));
-    await waitFor(() => expect(places("chart").length).toBeGreaterThan(5));
-    fireEvent.click(screen.getByRole("button", { name: "Unfold Notes" }));
-    await waitFor(() => expect(stoneOf(RIVER_IDS.journal)).not.toBeNull());
-    fireEvent.click(button(RIVER_IDS.journal));
-    await waitFor(() => expect(stoneOf(RIVER_IDS.journal)?.dataset.place).toBe("chart"));
-    await waitFor(() => expect(last(fake.rivers)?.focus).toBe(RIVER_IDS.journal));
-    await waitFor(() =>
-      expect(screen.getByTestId("journey-level").textContent).toBe(
-        "Red bridge · Level 3 · Journal",
-      ),
-    );
-    const before = fake.rivers.length;
-    fireEvent.click(screen.getByRole("button", { name: "One level" }));
-    await waitFor(() => expect(landscape()).toBe("bridge"));
-    expect(fake.rivers.slice(before).map((input) => input.page_size)).toEqual([5]);
-  });
-});
-
 describe("the keyboard (E02-REQ-20)", () => {
-  it("walks with → ↓ Enter ← Esc, and U unfolds in Chart", async () => {
+  it("walks with → ↓ Enter ← Esc", async () => {
     await opened(fakeClient());
     const map = screen.getByRole("navigation", { name: "River map, tgdrive" });
     button(RIVER_IDS.root).focus();
@@ -649,15 +481,9 @@ describe("the keyboard (E02-REQ-20)", () => {
 
     fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
     expect(document.activeElement).toBe(button(RIVER_IDS.root));
-
-    fireEvent.click(screen.getByRole("button", { name: "River chart" }));
-    await waitFor(() => expect(places("chart").length).toBeGreaterThan(0));
-    button(RIVER_IDS.notes).focus();
-    fireEvent.keyDown(document.activeElement as Element, { key: "u" });
-    await waitFor(() => expect(stoneOf(RIVER_IDS.journal)).not.toBeNull());
   });
 
-  it("moves through a stone's rows; Esc closes the open panels, then deselects", async () => {
+  it("moves through a stone's rows; Esc closes the inspector, then deselects", async () => {
     await opened(fakeClient());
     await travel(RIVER_IDS.notes);
     await travel(RIVER_IDS.journal);
@@ -670,18 +496,13 @@ describe("the keyboard (E02-REQ-20)", () => {
     expect(document.activeElement).toBe(rows[1]);
     fireEvent.keyDown(document.activeElement as Element, { key: "Enter" });
     expect(rows[1]).toHaveAttribute("aria-current", "true");
-    // Waterline inspector is always visible in summary mode; I expands it, first Escape collapses
-    // it back to summary while keeping the row selected, second Escape deselects the row.
+    // The inspector is there only when asked for: I opens it, the first Escape closes it and keeps
+    // the row selected, the second deselects the row.
+    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
     fireEvent.keyDown(rows[1], { key: "i" });
-    expect(screen.getByRole("complementary", { name: "Inspector" })).toHaveAttribute(
-      "data-expanded",
-      "true",
-    );
+    expect(screen.getByRole("complementary", { name: "Inspector" })).toBeInTheDocument();
     fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
-    expect(screen.getByRole("complementary", { name: "Inspector" })).toHaveAttribute(
-      "data-expanded",
-      "false",
-    );
+    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
     expect(rows[1]).toHaveAttribute("aria-current", "true");
     fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
     expect(rows[1]).not.toHaveAttribute("aria-current");
@@ -972,7 +793,7 @@ describe("reduced motion (E02-REQ-41, RJ/AD-12)", () => {
 });
 
 describe("axe (E02-REQ-44, OKR-7)", () => {
-  it("finds no moderate, serious or critical violation in Journey or Chart", async () => {
+  it("finds no moderate, serious or critical violation", async () => {
     await opened(fakeClient());
     await travel(RIVER_IDS.notes);
     const view = screen.getByRole("region", { name: "River" });
@@ -980,8 +801,10 @@ describe("axe (E02-REQ-44, OKR-7)", () => {
     await travel(RIVER_IDS.journal);
     await travel(RIVER_IDS.y2026);
     expect(await axeSerious(view)).toEqual([]);
-    fireEvent.click(screen.getByRole("button", { name: "River chart" }));
-    await waitFor(() => expect(places("chart").length).toBeGreaterThan(0));
+    fireEvent.click(screen.getByRole("button", { name: "Options" }));
+    expect(await axeSerious(view)).toEqual([]);
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: /Inspector/ }));
+    await waitFor(() => expect(document.querySelector("[data-edit]")).not.toBeNull());
     expect(await axeSerious(view)).toEqual([]);
   });
 });
@@ -1025,16 +848,13 @@ describe("new window (E02-REQ-32)", () => {
     );
   });
 
-  it("the New window button opens the selected row's stone, else the current stone", async () => {
+  it("Options opens the current stone in its own window", async () => {
     await opened(fakeClient());
     await travel(RIVER_IDS.notes);
-    fireEvent.click(screen.getByRole("button", { name: "New window" }));
+    fireEvent.click(screen.getByRole("button", { name: "Options" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Open current stone in new window/ }));
     await waitFor(() => expect(journeyOpenWindow).toHaveBeenCalledTimes(1));
     expect(vi.mocked(journeyOpenWindow).mock.calls[0]?.[1]).toBe("Notes");
-    // The legend names the chord.
-    expect(screen.getByText("Ctrl Enter").closest("span")?.textContent).toBe(
-      "Ctrl EnterNew window",
-    );
   });
 });
 
@@ -1058,14 +878,18 @@ describe("opening leaves in standalone windows (0.14.2 E04-REQ-01, E02-REQ-34)",
     return within(stoneOf(RIVER_IDS.y2026) as HTMLElement).getAllByRole("link");
   }
 
-  it("Open is offered for a selected row only, and Enter on the selected row opens a standalone file window", async () => {
+  it("Options offers Open for a selected row only, and Enter on the selected row opens a standalone file window", async () => {
     const rows = await atYear(fakeClient());
-    const open = screen.getByRole("button", { name: "Open" });
-    expect(open).toBeDisabled();
+    const options = screen.getByRole("button", { name: "Options" });
+    fireEvent.click(options);
+    expect(screen.queryByRole("menuitem", { name: /^Open Harbor walk/ })).toBeNull();
+    fireEvent.click(options);
     rows[0].focus();
     fireEvent.keyDown(rows[0], { key: "Enter" });
     expect(rows[0]).toHaveAttribute("aria-current", "true");
-    expect(open).toBeEnabled();
+    fireEvent.click(options);
+    expect(screen.getByRole("menuitem", { name: /^Open Harbor walk/ })).toBeEnabled();
+    fireEvent.click(options);
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(journeyOpenWindow).not.toHaveBeenCalled();
     fireEvent.keyDown(rows[0], { key: "Enter" });
@@ -1090,7 +914,8 @@ describe("opening leaves in standalone windows (0.14.2 E04-REQ-01, E02-REQ-34)",
       asked: fake.rivers.length,
       crumbs: crumbs(),
     };
-    fireEvent.click(screen.getByRole("button", { name: "Open" }));
+    fireEvent.click(screen.getByRole("button", { name: "Options" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Open Winter light/ }));
     await waitFor(() => expect(journeyOpenWindow).toHaveBeenCalledTimes(1));
     expect(journeyOpenWindow).toHaveBeenCalledWith(
       expect.stringContaining("keeper://view/journey?focus="),
@@ -1243,49 +1068,30 @@ describe("a journey link opened in keeper's window (D1.3 hand-off)", () => {
   });
 });
 
-describe("panels and incoming during a step in flight (journey E02 S3)", () => {
-  it("re-asks a Chart travel in flight with the new budget when a panel opens, minting no step", async () => {
-    const fake = await opened(fakeClient());
-    fireEvent.click(screen.getByRole("button", { name: "River chart" }));
-    await waitFor(() => expect(places("chart").length).toBeGreaterThan(5));
-    const starts = performance.getEntriesByName("journey.step.start").length;
-    const held = gate();
-    fake.riverGate = held.promise;
-    fireEvent.click(button(RIVER_IDS.notes));
-    await waitFor(() => expect(last(fake.rivers)?.focus).toBe(RIVER_IDS.notes));
-    fireEvent.click(screen.getByRole("button", { name: "Unfold inspector" }));
-    await waitFor(() =>
-      expect(last(fake.rivers)).toMatchObject({ focus: RIVER_IDS.notes, budget: 9 }),
-    );
-    fake.riverGate = null;
-    await act(async () => held.open());
-    await waitFor(() =>
-      expect(
-        screen.getByRole("navigation", { name: "River map, tgdrive › Notes" }),
-      ).toBeInTheDocument(),
-    );
-    expect(places("chart").length).toBeLessThanOrEqual(9);
-    expect(performance.getEntriesByName("journey.step.start")).toHaveLength(starts + 1);
-  });
-
+describe("incoming during a step in flight (journey E02 S3)", () => {
   it("hides incoming links asked while Show's frame is still loading", async () => {
     const fake = await opened(fakeClient());
     await travel(RIVER_IDS.notes);
     await travel(RIVER_IDS.journal);
     await travel(RIVER_IDS.y2026);
     fireEvent.click(document.querySelector(`[data-row="f-2026-0"]`) as HTMLElement);
-    const bar = document.querySelector<HTMLElement>(".journey-bottom") as HTMLElement;
+    const row = () => document.querySelector(`[data-row="f-2026-0"]`) as HTMLElement;
+    const ask = async (name: string) => {
+      fireEvent.contextMenu(row(), { clientX: 200, clientY: 200 });
+      fireEvent.click(await screen.findByRole("menuitem", { name }));
+    };
     const held = gate();
     fake.riverGate = held.promise;
-    fireEvent.click(within(bar).getByRole("button", { name: "3 incoming" }));
+    await ask("Show incoming links");
     await waitFor(() => expect(last(fake.rivers)?.selected).toBe("f-2026-0"));
-    fireEvent.click(within(bar).getByRole("button", { name: "Hide incoming" }));
+    await ask("Hide incoming links");
     await waitFor(() => expect(last(fake.rivers)?.selected).toBeUndefined());
     fake.riverGate = null;
     await act(async () => held.open());
-    await waitFor(() =>
-      expect(within(bar).getByRole("button", { name: "3 incoming" })).toBeInTheDocument(),
-    );
+    fireEvent.contextMenu(row(), { clientX: 200, clientY: 200 });
+    expect(
+      await screen.findByRole("menuitem", { name: "Show incoming links" }),
+    ).toBeInTheDocument();
     expect(places("source")).toHaveLength(0);
   });
 });
