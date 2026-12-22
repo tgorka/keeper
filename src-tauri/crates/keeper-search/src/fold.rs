@@ -104,12 +104,20 @@ pub fn each_word_of(
     count
 }
 
+/// Whether `c` is not seen and parts no word: a soft hyphen, a joiner.
+pub fn silent(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}' | '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}'
+    )
+}
+
 /// What a character past ASCII is to a word.
 #[derive(PartialEq)]
 enum Letter<'a> {
     No,
     Folded(&'a str),
-    /// It stands on the letter before it.
+    /// It stands on the letter before it, or is not seen.
     Mark,
     Other(char),
 }
@@ -130,6 +138,7 @@ fn past_ascii<'a>(text: &str, at: usize, latin: &'a [String]) -> (Letter<'a>, us
         return (Letter::No, 1);
     };
     let letter = match latin.get((c as usize).wrapping_sub(0x80)) {
+        _ if silent(c) => Letter::Mark,
         Some(folded) if folded.is_empty() => Letter::No,
         Some(folded) => Letter::Folded(folded),
         None if is_combining_mark(c) => Letter::Mark,
@@ -185,7 +194,8 @@ mod tests {
         // Written decomposed, it is the same word.
         assert_eq!(folded("Ło\u{301}dz\u{301}"), "lodz");
         assert_eq!(folded("İstanbul ΟΔΟΣ"), "istanbul οδοσ");
-        assert_eq!(folded("  \u{301} … !"), "");
+        assert_eq!(folded("umo\u{ad}wa na\u{200b}jmu"), "umowa najmu");
+        assert_eq!(folded("  \u{301} … ! \u{ad} "), "");
     }
 
     #[test]

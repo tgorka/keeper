@@ -98,6 +98,18 @@ impl Embedder for Ideas {
 
 fn drive() -> World {
     let world = World::new();
+    drive_files(&world);
+    world.node(
+        50,
+        "Piekarnia",
+        "Najlepszy chleb w mieście, codziennie rano",
+        json!({}),
+    );
+    world
+}
+
+/// The drive's files, and how many they are.
+fn drive_files(world: &World) -> u32 {
     let lease = "# Najem\n\nPo zakończeniu umowy zwrot kaucji następuje w ciągu miesiąca.\n";
     world.file(10, ROOT, "umowa.md", lease);
     world.file(
@@ -118,13 +130,7 @@ fn drive() -> World {
         "kod.rs",
         "fn deposit() { refund(deposit, refund) }",
     );
-    world.node(
-        50,
-        "Piekarnia",
-        "Najlepszy chleb w mieście, codziennie rano",
-        json!({}),
-    );
-    world
+    4
 }
 
 #[test]
@@ -271,6 +277,235 @@ fn a_passage_the_model_cannot_take_is_passed_over() {
     let hits = asked.hits(GraphSearchMode::Meaning, "a dog");
     assert_eq!(titles(&hits), ["pies.md"]);
     assert_eq!(asked.words("potrafi"), ["zły.md"], "its words are there");
+}
+
+/// A model another has for a moment: no passage is lost to it, and the index
+/// does not say it is done before it is.
+#[test]
+fn a_busy_model_loses_no_meaning() {
+    struct Shared(Mutex<()>, AtomicBool);
+    impl Embedder for Shared {
+        fn profile(&self) -> &str {
+            "shared"
+        }
+        fn dimensions(&self) -> usize {
+            WIDTH
+        }
+        fn query(&self, text: &str) -> Option<Vec<f32>> {
+            Some(Ideas::vector(text))
+        }
+        fn passage(&self, text: &str) -> Option<Vec<f32>> {
+            let _held = self.0.try_lock().ok()?;
+            std::thread::sleep(Duration::from_millis(5));
+            Some(Ideas::vector(text))
+        }
+    }
+    let model = Arc::new(Shared(Mutex::default(), AtomicBool::new(false)));
+    let other = std::thread::spawn({
+        let model = Arc::clone(&model);
+        move || {
+            while !model.1.load(Ordering::SeqCst) {
+                let held = model.0.lock().expect("the model");
+                std::thread::sleep(Duration::from_millis(40));
+                drop(held);
+                std::thread::sleep(Duration::from_millis(120));
+            }
+        }
+    });
+    let world = World::new();
+    for n in 0..80 {
+        world.file(
+            100 + n,
+            ROOT,
+            &format!("n{n}.md"),
+            format!("Numer {n} mówi, że pies to lubi."),
+        );
+    }
+    let asked = world.follow(Some(model.clone()));
+    until("all are said to be there", || {
+        let ranking = asked.rank(GraphSearchMode::Meaning, "a dog");
+        ranking.index.meaning == GraphSearchState::Ready
+    });
+    model.1.store(true, Ordering::SeqCst);
+    other.join().expect("the other");
+    assert_eq!(asked.hits(GraphSearchMode::Meaning, "a dog").len(), 80);
+}
+
+/// A model that ends in the middle of its work goes on when it is back.
+#[test]
+fn a_model_that_was_away_goes_on_where_it_was() {
+    let world = World::new();
+    for n in 0..40 {
+        world.file(
+            100 + n,
+            ROOT,
+            &format!("n{n}.md"),
+            format!("Numer {n} mówi, że pies to lubi."),
+        );
+    }
+    let ideas = Ideas::new("ideas-1");
+    ideas.slow(Duration::from_millis(5));
+    let asked = world.follow(Some(ideas.clone()));
+    until("some are embedded", || {
+        ideas.passages.load(Ordering::SeqCst) > 6
+    });
+    ideas.refuses.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(1_500));
+    let left = asked.0.drives[0].progress().unsaid;
+    assert!((1..40).contains(&left), "{left}");
+    assert_eq!(asked.index().meaning, GraphSearchState::Building);
+    ideas.refuses.store(false, Ordering::SeqCst);
+    asked.until_built();
+    assert_eq!(asked.hits(GraphSearchMode::Meaning, "a dog").len(), 40);
+}
+
+/// One the model cannot take is remembered, and given to the next model.
+#[test]
+fn a_passage_given_up_is_given_to_another_model() {
+    let world = World::new();
+    let text = "Tego zdania model nie potrafi przeczytać wcale: pies.";
+    world.file(10, ROOT, "zły.md", text);
+    world.file(11, ROOT, "dobry.md", "To zdanie czyta każdy model: pies.");
+    drop(world.built(Some(Ideas::but("ideas-1", "nie potrafi"))));
+    let again = Ideas::but("ideas-1", "nie potrafi");
+    let asked = world.built(Some(again.clone()));
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(again.passages.load(Ordering::SeqCst), 0, "remembered");
+    assert_eq!(asked.hits(GraphSearchMode::Meaning, "a dog").len(), 1);
+    drop(asked);
+    let asked = world.built(Some(Ideas::new("ideas-2")));
+    assert_eq!(asked.hits(GraphSearchMode::Meaning, "a dog").len(), 2);
+}
+
+/// A model that never answers holds nobody up, not even the domain it is
+/// asked for.
+#[test]
+fn nothing_waits_for_a_model_that_hangs() {
+    let (one, two) = (World::new(), World::new());
+    one.file(
+        10,
+        ROOT,
+        "umowa.md",
+        "Tajna kaucja wynosi trzy czynsze w tym roku.",
+    );
+    two.file(10, ROOT, "inny.md", "Cztery słowa o czymś zupełnie innym.");
+    let ideas = Ideas::new("ideas-1");
+    ideas.slow(Duration::from_secs(3_600));
+    let domains = [&one, &two].into_iter().enumerate().map(|(n, world)| {
+        let mut domain = world.domain(Some(ideas.clone()));
+        domain.server = n.to_string();
+        domain
+    });
+    let indexes = Arc::new(Indexes::open(domains.collect()));
+    Arc::clone(&indexes).follow();
+    let found = |server: &str, text: &str| {
+        let question = SearchQuestion {
+            text: text.to_owned(),
+            mode: GraphSearchMode::Words,
+            most: 10,
+        };
+        let ranking = indexes.rank(server, DB, &question).expect("an index");
+        titles(&ranking.ranked)
+    };
+    until("both are read", || {
+        found("0", "kaucja") == ["umowa.md"] && found("1", "slowa") == ["inny.md"]
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    one.delete("files_entries", 10);
+    two.file(11, ROOT, "nowy.md", "Zupełnie nowa latarnia.");
+    until("what went is gone, what came is there", || {
+        found("0", "kaucja").is_empty() && found("1", "latarnia") == ["nowy.md"]
+    });
+    let began = Instant::now();
+    indexes.stop();
+    assert!(
+        began.elapsed() < Duration::from_millis(250),
+        "{:?}",
+        began.elapsed()
+    );
+}
+
+/// A replica that is set back loses its rows and gets them again. What its
+/// texts mean is not embedded twice for it.
+#[test]
+fn a_drive_that_comes_back_is_not_embedded_again() {
+    let world = drive();
+    let ideas = Ideas::new("ideas-1");
+    let asked = world.built(Some(ideas.clone()));
+    let made = ideas.passages.load(Ordering::SeqCst);
+    let rows = [10, 11, 12, 13, ROOT];
+    for n in rows {
+        world.delete("files_entries", n);
+    }
+    asked.until_words("spacer", &[]);
+    let forget = || {
+        // As the writer does after ten minutes.
+        let drive = &asked.0.drives[0];
+        let mut db = crate::store::open(&drive.file).expect("the file");
+        crate::write::forget(drive, &mut db).expect("a look at the vectors")
+    };
+    assert!(!forget(), "the drive is away");
+    world.folder(ROOT, ROOT, "notes");
+    let back = drive_files(&world);
+    asked.until_words("spacer", &["pies.md"]);
+    until("all of it", || asked.index().indexed == back);
+    asked.until_built();
+    assert_eq!(ideas.passages.load(Ordering::SeqCst), made);
+    world.delete("files_entries", 11);
+    asked.until_words("spacer", &[]);
+    assert!(forget(), "one file that went is one that went");
+}
+
+/// JS/AD-3 as amended: `umowę` is about `umowa`, and `best` knows.
+#[test]
+fn best_finds_the_other_forms_of_a_word() {
+    let world = World::new();
+    for (n, form) in (0_u32..).zip([
+        "umowa",
+        "umowy",
+        "umowę",
+        "umowach",
+        "Umowa-zlecenie",
+        "umar",
+    ]) {
+        world.file(
+            100 + n,
+            ROOT,
+            &format!("{n}.md"),
+            format!("To jest {form} tutaj."),
+        );
+    }
+    world.file(200, ROOT, "a.md", "Konto w banku założone dawno temu.");
+    world.file(201, ROOT, "b.md", "Na koncie i z kontem bywa różnie.");
+    world.file(
+        202,
+        ROOT,
+        "Kontrakt kontrolny.md",
+        "Kontrakt, kontrola i kontakt.",
+    );
+    let asked = world.built(None);
+    let hits = asked.hits(GraphSearchMode::Best, "umowę");
+    let mut found = titles(&hits);
+    assert_eq!(found[0], "2.md", "the word itself first");
+    assert!(hits[0].score > hits[1].score * 3 / 2, "{:?}", hits[1].score);
+    found.sort();
+    assert_eq!(found, ["0.md", "1.md", "2.md", "3.md", "4.md"]);
+    let form = hits
+        .iter()
+        .find(|hit| plain(&hit.title) == "3.md")
+        .expect("a form");
+    assert_eq!(marked(&form.passage), ["umowach"], "as it stands there");
+    assert_eq!(asked.words("umowę"), ["2.md"], "the words are exact");
+
+    let hits = asked.hits(GraphSearchMode::Best, "konto");
+    assert_eq!(titles(&hits)[0], "a.md");
+    assert!(hits.iter().skip(1).all(|hit| hit.score < hits[0].score));
+    // With every word there in some form, all of them are there.
+    world.file(203, ROOT, "najem.md", "Umowa najmu mieszkania.");
+    until("it is there", || asked.index().indexed == 10);
+    let hits = asked.hits(GraphSearchMode::Best, "umowę mieszkanie");
+    assert_eq!(titles(&hits), ["najem.md"]);
+    assert_eq!(marked(&hits[0].passage), ["Umowa", "mieszkania"]);
 }
 
 #[test]

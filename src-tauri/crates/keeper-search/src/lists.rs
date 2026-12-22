@@ -20,6 +20,8 @@ const ROWS: usize = 500_000;
 /// A row that has a word.
 pub struct Found {
     pub row: i64,
+    /// It has the word itself, not only another form of it.
+    pub sure: bool,
     /// The word is in the headings over the passage.
     pub heading: bool,
     /// `bm25()` of the two, the greater the better; 0 for a word in too many.
@@ -50,14 +52,18 @@ impl Lists {
 
     /// The rows of `words` that have `unit`, in order.
     pub fn list(&mut self, db: &Connection, unit: &Unit) -> Result<Arc<Vec<Found>>, Trouble> {
-        let expression = unit.expression();
+        let expression = format!(
+            "{} {}",
+            unit.expression(),
+            unit.form_expression().unwrap_or_default()
+        );
         if let Some(at) = self.held.iter().position(|(held, _)| *held == expression) {
             let known = self.held.remove(at);
             let list = Arc::clone(&known.1);
             self.held.push(known);
             return Ok(list);
         }
-        let list = Arc::new(found(db, &expression, unit)?);
+        let list = Arc::new(found(db, unit)?);
         self.held.push((expression, Arc::clone(&list)));
         let mut rows = 0;
         let kept = self.held.iter().rev().take(WORDS).take_while(|(_, list)| {
@@ -70,17 +76,31 @@ impl Lists {
     }
 }
 
-fn found(db: &Connection, expression: &str, unit: &Unit) -> Result<Vec<Found>, Trouble> {
+fn found(db: &Connection, unit: &Unit) -> Result<Vec<Found>, Trouble> {
+    let expression = &unit.expression();
+    let forms = unit.form_expression();
     let mut found = Vec::new();
-    listed(db, "words", expression, |row| {
+    listed(db, "words", forms.as_ref().unwrap_or(expression), |row| {
         found.push(Found {
             row,
+            sure: forms.is_none(),
             heading: false,
             order: 0.0,
         });
     })?;
     // The lists below are parts of this one, in its order.
-    if let Some(expression) = unit.path_expression() {
+    let mut sure = found.len();
+    if forms.is_some() {
+        sure = 0;
+        let mut all = found.iter_mut();
+        listed(db, "words", expression, |row| {
+            if let Some(found) = all.find(|found| found.row == row) {
+                found.sure = true;
+                sure += 1;
+            }
+        })?;
+    }
+    if let Some(expression) = forms.or(unit.path_expression()) {
         let mut all = found.iter_mut();
         listed(db, "headings", &expression, |row| {
             if let Some(found) = all.find(|found| found.row == row) {
@@ -88,7 +108,7 @@ fn found(db: &Connection, expression: &str, unit: &Unit) -> Result<Vec<Found>, T
             }
         })?;
     }
-    if found.len() <= TELLING {
+    if sure <= TELLING {
         let sql = format!("SELECT rowid, {BM25} FROM words WHERE words MATCH ?1");
         let mut statement = db.prepare_cached(&sql)?;
         let mut rows = statement.query([expression])?;

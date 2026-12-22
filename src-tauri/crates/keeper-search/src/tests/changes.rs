@@ -80,7 +80,8 @@ fn a_grant_taken_back_takes_everything_with_it() {
     assert!(asked.hits(GraphSearchMode::Meaning, "latarnia").is_empty());
     assert_eq!((asked.index().indexed, asked.index().total), (0, 0));
     asked.0.stop();
-    // Nor is a word of it left in the file.
+    // No row speaks of it. What is left on the disk is another matter
+    // ([`what_was_taken_back_is_not_left_on_the_disk`]).
     let db = rusqlite::Connection::open(world.index_file()).expect("the file");
     for table in [
         "things", "texts", "passages", "meanings", "folders", "words", "places", "headings",
@@ -89,6 +90,157 @@ fn a_grant_taken_back_takes_everything_with_it() {
         let left: i64 = db.query_row(&sql, [], |row| row.get(0)).expect("a count");
         assert_eq!(left, 0, "{table}");
     }
+}
+
+/// A row that is gone may still lie in the file: in its empty pages, in its
+/// log, and among the words FTS5 only marks as gone.
+#[test]
+fn what_was_taken_back_is_not_left_on_the_disk() {
+    let world = World::new();
+    for n in 0..40 {
+        let text = format!("Numer {n}: TajneSlowo{n} zostaje między nami. ").repeat(20);
+        world.file(100 + n, ROOT, &format!("n{n}.md"), text);
+    }
+    world.file(10, ROOT, "zostaje.md", "Ten zostaje.");
+    let asked = world.built(None);
+    let left = || {
+        let mut found = 0;
+        for suffix in ["", "-wal"] {
+            let mut file = world.index_file().into_os_string();
+            file.push(suffix);
+            let bytes = std::fs::read(file).unwrap_or_default().to_ascii_lowercase();
+            found += bytes
+                .windows(10)
+                .filter(|part| *part == b"tajneslowo")
+                .count();
+        }
+        found
+    };
+    assert!(left() > 40);
+    for n in 0..40 {
+        world.delete("files_entries", 100 + n);
+    }
+    asked.until_words("zostaje", &["zostaje.md"]);
+    until("nothing is left of them", || left() == 0);
+    assert_eq!(asked.words("zostaje"), ["zostaje.md"]);
+    // One stopped before it swept does so at the next start.
+    world.file(11, ROOT, "drugi.md", "TajneSlowo jeszcze raz.");
+    asked.until_words("tajneslowo", &["drugi.md"]);
+    world.delete("files_entries", 11);
+    asked.until_words("tajneslowo", &[]);
+    drop(asked);
+    let _asked = world.follow(None);
+    until("nor of the last one", || left() == 0);
+}
+
+/// Only the rows of the drive and the graph are worth a pass: a talk writes
+/// a row every second.
+#[test]
+fn a_look_tells_whose_rows_moved() {
+    let world = World::new();
+    world.folder(2, ROOT, "Dom");
+    world.file(10, ROOT, "a.md", "jeden");
+    world.file(11, ROOT, "b.md", "dwa");
+    world.node(50, "Młyn", "", json!({}));
+    world.node(51, "Wiatrak", "", json!({}));
+    world.tag(60, "zabytek", 50);
+    world.bind(10, 50);
+    let asked = world.built(None);
+    let look = || crate::write::look(&asked.0.drives[0], &|| Ok(())).expect("a look");
+    let was = std::cell::RefCell::new(look());
+    let moved = |what: &str, files: bool, graph: bool| {
+        let now = look();
+        let halves = now.moved(&was.replace(now.clone()));
+        assert_eq!((halves.files, halves.graph), (files, graph), "{what}");
+    };
+    world.write(vec![row(
+        "messages",
+        json!({"id": "m-1", "session_id": "local.1", "page_key": "local.1/2026-10",
+               "role": "person", "body": "hello", "created_at_ms": 1_792_000_000_000_i64,
+               "author_actor": "", "author_client": ""}),
+    )]);
+    moved("a message", false, false);
+    world.file(10, ROOT, "a.md", "zmieniony");
+    moved("an edit", true, false);
+    world.folder(2, ROOT, "Biuro");
+    moved("a folder's name", true, false);
+    world.delete("files_entries", 11);
+    moved("a file that went", true, false);
+    world.node(50, "Młyn wodny", "", json!({}));
+    moved("a title", false, true);
+    world.bind(10, 51);
+    moved("a file's other node", false, true);
+    world.tag(62, "atrakcja", 51);
+    moved("a tag", false, true);
+    world.delete("kg_node_tags", 63);
+    moved("a tag that went", false, true);
+    moved("nothing", false, false);
+}
+
+/// What changes is asked for soon; what does not, less and less often,
+/// however much else changes.
+#[test]
+fn what_is_missing_is_not_asked_for_with_every_change() {
+    let world = World::new();
+    let far = |n: u32| {
+        let name = format!("daleki {n}.md");
+        world.entry(1_000 + n, ROOT, &name, "file", Some(name.as_bytes()))
+    };
+    world.write((0..300).map(far).collect());
+    let asked = world.follow(None);
+    until("all are missed", || {
+        asked.0.drives[0].progress().missing == 300
+    });
+    let (before, began) = (world.bytes.asked().len(), Instant::now());
+    let mut n = 0;
+    while began.elapsed() < Duration::from_secs(9) {
+        world.file(100, ROOT, "zmienny.md", format!("wersja {n}"));
+        n += 1;
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    // After two seconds and after four more, not at every one of the passes.
+    let far_ones = world.bytes.asked().len() - before;
+    assert!((300..=2 * 300 + 40).contains(&far_ones), "{far_ones}");
+    // The one that changed is asked for at once, and soon again.
+    let bytes = "Nowa wersja o latarni.";
+    world.write(vec![world.entry(
+        1_000,
+        ROOT,
+        "daleki.md",
+        "file",
+        Some(bytes.as_bytes()),
+    )]);
+    until("it is asked for", || {
+        world.bytes.asked().last() == Some(&id(1_000)) || asked.words("daleki").len() == 300
+    });
+    world.hold(bytes.as_bytes());
+    let began = Instant::now();
+    asked.until_words("latarni", &["daleki.md"]);
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
+}
+
+/// A batch that ran out of time does not make its rest ask without pause.
+#[test]
+fn what_there_was_no_time_for_waits_no_less() {
+    let world = World::new();
+    let far = |n: u32| {
+        let name = format!("daleki {n}.md");
+        world.entry(1_000 + n, ROOT, &name, "file", Some(name.as_bytes()))
+    };
+    world.write((0..100).map(far).collect());
+    world.bytes.slow(Duration::from_millis(5));
+    let asked = world.follow(None);
+    until("all are missed", || {
+        asked.0.drives[0].progress().missing == 100
+    });
+    let before = world.bytes.asked().len();
+    std::thread::sleep(Duration::from_secs(9));
+    let far_ones = world.bytes.asked().len() - before;
+    assert!((100..=220).contains(&far_ones), "{far_ones}");
 }
 
 #[test]
@@ -327,8 +479,18 @@ fn a_file_that_cannot_be_opened_is_made_anew() {
     drop(world.built(None));
     let nobody = std::fs::Permissions::from_mode(0o000);
     std::fs::set_permissions(world.index_file(), nobody).expect("the mode");
-    let asked = world.built(None);
-    assert_eq!(asked.words("latarnia"), ["umowa.md"]);
+    let asked = world.follow(None);
+    // SQLite may still open it once, through a file the last index had open:
+    // then the first question finds it shut.
+    let question = SearchQuestion {
+        text: "latarnia".to_owned(),
+        mode: GraphSearchMode::Words,
+        most: 10,
+    };
+    until("it answers", || {
+        let ranking = asked.0.rank(SERVER, DB, &question);
+        ranking.is_some_and(|ranking| ranking.ranked.len() == 1)
+    });
 }
 
 #[test]
@@ -496,6 +658,53 @@ fn what_was_not_here_is_asked_for_while_the_drive_changes() {
         n += 1;
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// The processor's time of the writers' threads.
+#[cfg(target_os = "linux")]
+fn writers() -> Duration {
+    let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+    let tasks = std::fs::read_dir("/proc/self/task").expect("the threads");
+    let times = tasks.flatten().filter_map(|task| {
+        let name = read(task.path().join("comm"));
+        let times = read(task.path().join("schedstat"));
+        (name.trim() == "keeper-search").then(|| times.split(' ').next()?.parse::<u64>().ok())?
+    });
+    Duration::from_nanos(times.sum())
+}
+
+/// Nothing to do is nothing done, whatever it waits for.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_writer_with_nothing_to_do_rests() {
+    let world = World::new();
+    world.file(10, ROOT, "a.md", "Kilka słów, które coś znaczą.");
+    world.write(vec![world.entry(11, ROOT, "b.md", "file", Some(b"far"))]);
+    let idle = |what: &str| {
+        // Past the first of every rest it takes.
+        std::thread::sleep(Duration::from_millis(2_500));
+        let before = writers();
+        std::thread::sleep(Duration::from_millis(2_000));
+        let took = writers() - before;
+        assert!(took < Duration::from_millis(200), "{what}: {took:?}");
+    };
+    let asked = world.follow(None);
+    asked.until_words("znacza", &["a.md"]);
+    idle("without a model");
+    drop(asked);
+    let ideas = Ideas::new("ideas-1");
+    ideas.slow(Duration::from_secs(3_600));
+    let asked = world.follow(Some(ideas));
+    asked.until_words("znacza", &["a.md"]);
+    idle("with one that hangs");
+    world.delete("files_entries", 11);
+    asked.until_words("\"b md\"", &[]);
+    idle("after a sweep it waits for");
+    drop(asked);
+    let ideas = Ideas::new("ideas-2");
+    let asked = world.built(Some(ideas));
+    idle("with one that has made all");
+    drop(asked);
 }
 
 /// The texts of [`a_build_to_kill`]: files on disk, each read slowly and
