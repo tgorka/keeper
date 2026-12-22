@@ -354,13 +354,17 @@ fn the_largest_drive_in_numbers() {
     }
     asked.rank(GraphSearchMode::Best, "warm");
     // As many as one query yields at most; and what asking for more costs,
-    // since more must be read to know which come first.
+    // since more must be read to know which come first; and a filter, with
+    // which every node that is near at all is ranked.
     let mut p95 = Vec::new();
-    for (mode, most) in [
-        (GraphSearchMode::Words, 500),
-        (GraphSearchMode::Best, 500),
-        (GraphSearchMode::Meaning, 500),
-        (GraphSearchMode::Words, 2_000),
+    for (mode, most, filter) in [
+        (GraphSearchMode::Words, 500, false),
+        (GraphSearchMode::Best, 500, false),
+        (GraphSearchMode::Meaning, 500, false),
+        (GraphSearchMode::Words, 2_000, false),
+        (GraphSearchMode::Best, 2_000, false),
+        (GraphSearchMode::Best, 2_000, true),
+        (GraphSearchMode::Meaning, 2_000, true),
     ] {
         let mut hits = 0;
         let mut slowest = (Duration::ZERO, String::new());
@@ -371,7 +375,8 @@ fn the_largest_drive_in_numbers() {
                 let question = SearchQuestion {
                     text: text.clone(),
                     mode,
-                    nodes: false,
+                    nodes: filter,
+                    nearest: (!filter).then_some(NEAREST),
                     most,
                     until: None,
                 };
@@ -387,7 +392,11 @@ fn the_largest_drive_in_numbers() {
             })
             .collect();
         p95.push(spread(
-            &format!("{mode:?} of {most}, {} hits each", hits / typed.len()),
+            &format!(
+                "{mode:?} of {most}{}, {} hits each",
+                if filter { ", filtered" } else { "" },
+                hits / typed.len()
+            ),
             times,
         ));
         spread("  of it the processor's", cost);

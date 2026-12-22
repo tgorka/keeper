@@ -78,7 +78,8 @@ pub struct Entry {
 ///
 /// Asked on a background thread, one file at a time, for files whose name or
 /// type says they are text and that are at most 2 MiB. It may read a disk; it
-/// never downloads.
+/// never downloads. A text that takes the index over ten seconds to cut and
+/// write is put aside, so the others have their turn, and tried twice more.
 pub trait Texts: Send + Sync {
     fn read(&self, entry: &Entry) -> Read;
 }

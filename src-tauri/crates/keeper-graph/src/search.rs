@@ -14,6 +14,10 @@
 //! reserved drive, are nobody's files and never one, and neither are the
 //! graph's `Vocabulary` definitions.
 //!
+//! **The nearest.** What is found by its meaning alone is among the nearest
+//! of all that may be shown ([`nearest`]). An index knows nothing of the
+//! filters, so with one on it ranks everything that is near at all.
+//!
 //! **Pages** are offsets into what was ranked and is still there. An index is
 //! asked for [`MOST`] things at most, so nothing after them is counted.
 
@@ -22,9 +26,9 @@ use std::collections::{HashMap, HashSet};
 use keeper_files_api::rules::is_reserved_drive_key;
 use keeper_files_api::MAX_DEPTH;
 use keeper_graph_api::{
-    Find, GraphPlacedNodeVm, GraphSearchFileVm, GraphSearchHitVm, GraphSearchIndexVm,
-    GraphSearchPartVm, GraphSearchReason, GraphSearchVm, Search, SearchIndex, SearchQuestion,
-    SearchRanked,
+    near_enough, Find, GraphPlacedNodeVm, GraphSearchFileVm, GraphSearchHitVm, GraphSearchIndexVm,
+    GraphSearchMode, GraphSearchPartVm, GraphSearchReason, GraphSearchVm, Search, SearchIndex,
+    SearchQuestion, SearchRanked, NEAREST,
 };
 use keeper_ports::{LinkState, Source};
 use keeper_runtime_api::OpError;
@@ -40,6 +44,10 @@ pub const MAX_TEXT: usize = 512;
 
 /// The most things an index ranks for one question.
 pub const MOST: usize = 2_000;
+
+/// Without a filter an index is asked for this many of the nearest: some are
+/// gone since it read them, and some are the graph's own definitions.
+const NEAREST_ASKED: usize = 2 * NEAREST;
 
 /// How many files one statement is given.
 const BATCH: usize = 500;
@@ -87,6 +95,7 @@ pub fn search(
         most: MOST,
         // A filter only a node can pass: the files off the map take no place.
         nodes: filters.of_nodes(),
+        nearest: (!filters.of_nodes()).then_some(NEAREST_ASKED),
         until: None,
     };
     let ranking =
@@ -99,7 +108,7 @@ pub fn search(
         graph: &graph,
         domain: &source.database,
     };
-    let page = Page::of(&reader, &filters, ranking.ranked).map_err(river_error)?;
+    let page = Page::of(&reader, &filters, input.mode, ranking.ranked).map_err(river_error)?;
     answer.hits = page.hits;
     answer.count = page.count;
     answer.next = page.next;
@@ -151,12 +160,13 @@ impl Page {
     fn of(
         reader: &Reader<'_>,
         filters: &Parsed,
+        mode: GraphSearchMode,
         ranked: Vec<SearchRanked>,
     ) -> Result<Self, RiverError> {
         let scope = find::scope(reader, filters)?;
         let entries: Vec<String> = ranked.iter().filter_map(|r| r.entry.clone()).collect();
         let mut files = files(reader, &entries)?;
-        let there = there(reader, filters, ranked, &files)?;
+        let there = nearest(there(reader, filters, ranked, &files)?, mode);
         let count = river::len(there.len());
         let end = filters.offset.saturating_add(filters.limit);
         let more = there.len() > end;
@@ -243,6 +253,19 @@ fn there(
         }
     }
     Ok(there)
+}
+
+/// `there` without what was ranked for its meaning alone and is not among the
+/// nearest of it: a folder's five are listed whatever is nearer elsewhere.
+fn nearest(mut there: Vec<(Now, SearchRanked)>, mode: GraphSearchMode) -> Vec<(Now, SearchRanked)> {
+    let near = there.iter().filter_map(|(_, ranked)| ranked.near);
+    let enough = near_enough(near.map(|near| near.millionths).collect(), NEAREST, mode);
+    there.retain(|(_, ranked)| {
+        ranked
+            .near
+            .is_none_or(|near| !near.alone || near.millionths >= enough)
+    });
+    there
 }
 
 /// The rows of `sql` for each batch of `ids`, given after the domain as one

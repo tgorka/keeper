@@ -59,6 +59,11 @@ const SWEEP_REST: Duration = Duration::from_secs(60 * 60);
 /// moved is whole again well before.
 const FORGET: Duration = Duration::from_secs(10 * 60);
 
+/// When a text that took too long is tried again, all others read; then twice
+/// as late.
+const SLOW_FIRST: Duration = Duration::from_secs(60);
+const SLOW_LAST: Duration = Duration::from_secs(60 * 60);
+
 /// The rest after a failure; then twice as long.
 const FAILED_FIRST: Duration = Duration::from_secs(2);
 const FAILED_LAST: Duration = Duration::from_secs(5 * 60);
@@ -172,6 +177,8 @@ struct Writer<'a> {
     /// When the next pass may begin.
     pass_at: Instant,
     missing: Waiting,
+    /// Texts were put aside that took too long.
+    slow: Later,
     /// The passages to give the encoder next, and the digests of those it has
     /// or that were made and not written yet.
     line: VecDeque<Due>,
@@ -216,6 +223,7 @@ impl<'a> Writer<'a> {
             whole_at: Instant::now(),
             pass_at: Instant::now(),
             missing: Waiting::new(MISSING_FIRST, MISSING_LAST),
+            slow: Later::new(SLOW_FIRST, SLOW_LAST),
             line: VecDeque::new(),
             given: HashSet::new(),
             made: Vec::new(),
@@ -361,7 +369,9 @@ impl<'a> Writer<'a> {
             for thing in write::all_missing(db)? {
                 self.missing.soon(thing);
             }
-            // What failed before the last stop, and what was not swept yet.
+            // What took too long or failed before the last stop, and what was
+            // not swept yet.
+            self.slow.again();
             if drive.encoder.is_some() {
                 self.failed_passages.again();
             }
@@ -442,6 +452,10 @@ impl<'a> Writer<'a> {
             for thing in took.missing {
                 self.missing.soon(thing);
             }
+            // One of them may have taken too long.
+            if self.slow.at.is_none() {
+                self.slow.again();
+            }
             return Ok(Turn::Again);
         }
         let come = self.missing.come(write::BATCH);
@@ -457,6 +471,17 @@ impl<'a> Writer<'a> {
                 }
             }
             took?;
+            return Ok(Turn::Again);
+        }
+        if self.slow.come() {
+            let took = write::slow(drive, db, &stopping)?;
+            match took.asked {
+                0 => self.slow.never(),
+                _ => self.slow.again(),
+            }
+            for thing in took.missing {
+                self.missing.soon(thing);
+            }
             return Ok(Turn::Again);
         }
         self.feed()?;
@@ -484,6 +509,7 @@ impl<'a> Writer<'a> {
         let next = [
             changed.then_some(self.pass_at),
             self.missing.next(),
+            self.slow.at,
             self.made_at,
             self.refused.at.filter(|_| self.refused.ahead()),
             self.failed_passages.at.filter(|_| self.room()),
