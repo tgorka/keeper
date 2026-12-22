@@ -133,6 +133,11 @@ if bad:
 print(f"    {len(names)} members, no AppleDouble sidecars")
 PY
 
+# The dmg and the payload both hold this .app; the app carries dist compressed
+# inside. T3 Code, the companion's own program, is in neither (docs/companion.md).
+say "checking that no file of T3 Code is in it"
+python3 "$SCRIPT_DIR/check-companion-not-shipped.py" dist "$TARBALL"
+
 say "signing it with the updater key"
 bunx tauri signer sign --private-key "$TAURI_SIGNING_PRIVATE_KEY" \
   --password "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" "$TARBALL" > /dev/null

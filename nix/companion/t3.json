@@ -1,0 +1,14 @@
+{
+  "version": "0.1.17",
+  "orchestrationProtocolVersion": 2,
+  "archives": {
+    "x86_64-linux": {
+      "url": "https://github.com/pingdotgg/t3code/releases/download/v0.1.17/t3-0.1.17-linux-x64.tar.gz",
+      "hash": "sha256-v09ftCfMxE2YD2eIQlL+vI809ZAqwHc0wcrCsrM/My4="
+    },
+    "aarch64-darwin": {
+      "url": "https://github.com/pingdotgg/t3code/releases/download/v0.1.17/t3-0.1.17-darwin-arm64.tar.gz",
+      "hash": "sha256-YC/V53UV4w8EyfGwi34upvShzYoytPN10NZp3QMPjOw="
+    }
+  }
+}
