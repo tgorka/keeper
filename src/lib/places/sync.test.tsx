@@ -1,0 +1,337 @@
+import { act, render } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@/lib/ipc/client", async (original) => ({
+  ...(await original<typeof import("@/lib/ipc/client")>()),
+  filesSyncOverview: vi.fn(),
+  filesSyncNow: vi.fn(),
+  filesReadonlyList: vi.fn(),
+  filesReadonlyRoots: vi.fn(),
+  graphNodeOfEntry: vi.fn(),
+  frontendErrorReport: vi.fn(async () => undefined),
+}));
+
+import type { PlaceVm } from "@/components/graph-journey/places/contract";
+import {
+  filesReadonlyList,
+  filesReadonlyRoots,
+  filesSyncNow,
+  filesSyncOverview,
+  graphNodeOfEntry,
+} from "@/lib/ipc/client";
+import type { DriveSyncVm } from "@/lib/ipc/gen/DriveSyncVm";
+import { filesTargetStore } from "@/lib/stores/files-target";
+import { homeStore } from "@/lib/stores/hidden-views";
+import { primaryViewStore } from "@/lib/stores/primary-view";
+import {
+  domainFixture,
+  driveFixture,
+  overviewFixture,
+  putFixture,
+  queueFixture,
+  SYNC_SERVER,
+} from "@/test/drives-sync-fixture";
+import { homeVm } from "@/test/home-vm";
+import { publishedStore } from "./published";
+import { SYNC_EVERY_MS, syncSignal } from "./signals";
+import { SyncPlace, syncVm } from "./sync";
+import { NOT_READ, type SyncRead } from "./sync-state";
+
+const BRIEF = "10-projects/harbor/brief.sync-conflict-20261221-101500-mac2.md";
+const BRIEF_KEY = "neuradrive/neuradrive/10-projects/harbor/brief.md";
+const BRIEF_NODE = "keeper://d/neuradrive/node/n-brief";
+
+const conflicted = (...conflicts: string[]) =>
+  overviewFixture(
+    domainFixture("tgdrive"),
+    domainFixture("neuradrive", { drives: [driveFixture("neuradrive", { conflicts })] }),
+  );
+
+const place = (): PlaceVm | undefined =>
+  publishedStore.getState().places.find(({ id }) => id === "sync");
+const row = (title: string) => place()?.face.rows.find((one) => one.title === title);
+const later = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+
+describe("syncVm", () => {
+  const idle = { running: false, said: null } as const;
+  const vmOf = (read: Partial<SyncRead>) => syncVm({ ...NOT_READ, ...read }, idle, () => null);
+
+  it("is not on the map before the first answer, nor where no drive is kept in step", () => {
+    expect(vmOf({})).toBeNull();
+    expect(vmOf({ vm: overviewFixture() })).toBeNull();
+  });
+
+  it("says that nothing was checked when the first read failed", () => {
+    const vm = vmOf({ failed: "keeper did not answer." });
+    expect(vm?.reading.text).toBe("Not checked");
+    expect(vm?.face).toMatchObject({ lead: "keeper did not answer.", rows: [] });
+    expect(vm?.face.empty).not.toContain("No drive");
+  });
+
+  it("lists a file in two versions under its drive, leading to it on the map", () => {
+    const original = {
+      title: "Harbor project brief",
+      link: BRIEF_NODE,
+      folderLink: null,
+      entry: null,
+    };
+    const vm = vmOf({ vm: conflicted(BRIEF), originals: { [BRIEF_KEY]: original } });
+    expect(vm?.reading).toMatchObject({ tone: "warn", text: "1 conflict" });
+    expect(vm?.face.rows.map(({ title, detail }) => [title, detail])).toEqual([
+      ["tgdrive", "Up to date"],
+      ["neuradrive", "1 conflict"],
+      ["Harbor project brief", "Two versions, in 10-projects/harbor"],
+    ]);
+    expect(vm?.face.rows[2]).toMatchObject({
+      target: { to: "node", link: BRIEF_NODE },
+      drive: { domain: "neuradrive", server: SYNC_SERVER },
+      atMs: Date.UTC(2026, 11, 21, 10, 15),
+    });
+    expect(vm?.ties).toEqual([{ link: BRIEF_NODE, verb: "Two versions" }]);
+    expect(vm?.face.links[0]).toMatchObject({
+      verb: "Two versions",
+      title: "Harbor project brief",
+    });
+  });
+
+  it("leads to the folder where the file has no node, and draws no edge to it", () => {
+    const folderLink = "keeper://d/neuradrive/node/n-harbor";
+    const original = { title: "brief.md", link: null, folderLink, entry: null };
+    const vm = vmOf({ vm: conflicted(BRIEF), originals: { [BRIEF_KEY]: original } });
+    expect(vm?.face.rows[2].target).toEqual({ to: "node", link: folderLink });
+    expect(vm?.ties).toEqual([]);
+  });
+
+  it("lists a refused file with its reason, and the first twenty of many", () => {
+    const queue = queueFixture(
+      ...Array.from({ length: 23 }, (_, at) => putFixture("tgdrive", `scan-${at}.pdf`, true)),
+    );
+    const vm = vmOf({ vm: overviewFixture(domainFixture("tgdrive", { queue })) });
+    expect(vm?.reading.text).toBe("23 files not sent");
+    expect(vm?.face.rows).toHaveLength(22);
+    expect(vm?.face.rows[1].detail).toContain("The server refused it (too large)");
+    expect(vm?.face.rows[21].title).toBe("3 more files not sent");
+  });
+
+  it("offers no sync where none can run", () => {
+    const stopped = domainFixture("tgdrive", {
+      link: "stopped",
+      linkSentence: "No server is set.",
+    });
+    expect(vmOf({ vm: overviewFixture(stopped) })?.face.acts[0].off).toBe(
+      "No drive can be synced now.",
+    );
+    expect(vmOf({ vm: conflicted() })?.face.acts[0].off).toBeNull();
+  });
+});
+
+describe("SyncPlace", () => {
+  let visibility: DocumentVisibilityState = "visible";
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    visibility = "visible";
+    vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
+    vi.mocked(filesSyncOverview).mockReset().mockResolvedValue(conflicted());
+    vi.mocked(filesSyncNow).mockReset();
+    vi.mocked(filesReadonlyList).mockReset();
+    vi.mocked(filesReadonlyRoots).mockReset();
+    vi.mocked(graphNodeOfEntry).mockReset();
+    publishedStore.setState({ places: [] });
+    primaryViewStore.getState().setView("home");
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  const entry = (path: string, node: { id: string; title: string; lifecycle?: string } | null) => ({
+    id: `e:${path}`,
+    name: path.slice(path.lastIndexOf("/") + 1),
+    path,
+    node: node === null ? null : { lifecycle: "active", kind: "Resource", ...node },
+  });
+  /** The drive's listings, by folder. */
+  const listings = (folders: Record<string, ReturnType<typeof entry>[]>) =>
+    vi
+      .mocked(filesReadonlyList)
+      .mockImplementation(
+        async (_domain, _drive, folder) => ({ entries: folders[folder] }) as never,
+      );
+
+  it("publishes while it is on screen, and takes its place away when it leaves", async () => {
+    const { unmount } = render(<SyncPlace />);
+    expect(place()).toBeUndefined();
+    await later(0);
+    expect(place()?.reading.text).toBe("Up to date");
+    unmount();
+    expect(place()).toBeUndefined();
+    await later(60_000);
+    expect(filesSyncOverview).toHaveBeenCalledTimes(1);
+  });
+
+  it("is not there on a device that hides Sync", async () => {
+    homeStore.setState({ home: homeVm({ hiddenViews: ["home", "sync"] }), settled: true });
+    render(<SyncPlace />);
+    await later(0);
+    expect(place()).toBeUndefined();
+  });
+
+  it("asks once for all who listen, one question at a time, and never while hidden", async () => {
+    const others = [syncSignal.subscribe(() => {}), syncSignal.subscribe(() => {})];
+    render(<SyncPlace />);
+    await later(0);
+    expect(filesSyncOverview).toHaveBeenCalledTimes(1);
+    vi.mocked(filesSyncOverview).mockReturnValueOnce(new Promise(() => {}));
+    await later(SYNC_EVERY_MS * 3);
+    expect(filesSyncOverview).toHaveBeenCalledTimes(2);
+    for (const leave of others) leave();
+  });
+
+  it("goes on for those who still listen when one leaves", async () => {
+    const heard = vi.fn();
+    const leave = syncSignal.subscribe(heard);
+    const { unmount } = render(<SyncPlace />);
+    await later(0);
+    unmount();
+    vi.mocked(filesSyncOverview).mockResolvedValue(conflicted(BRIEF));
+    vi.mocked(filesReadonlyList).mockRejectedValue({ message: "The folder is gone." });
+    heard.mockClear();
+    await later(SYNC_EVERY_MS);
+    expect(heard).toHaveBeenCalled();
+    expect(syncSignal.get().vm?.domains[1].drives[0].card.writeBack?.conflicts).toEqual([BRIEF]);
+    leave();
+    expect(syncSignal.get().vm).toBeNull();
+  });
+
+  it("reads nothing while the window is hidden, and at once when it is shown", async () => {
+    visibility = "hidden";
+    render(<SyncPlace />);
+    await later(SYNC_EVERY_MS * 4);
+    expect(filesSyncOverview).not.toHaveBeenCalled();
+    visibility = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+    await later(0);
+    expect(place()?.reading.text).toBe("Up to date");
+  });
+
+  it("says Not checked after a read that failed or never came back, and keeps the drives", async () => {
+    render(<SyncPlace />);
+    await later(0);
+    vi.mocked(filesSyncOverview).mockRejectedValueOnce({ message: "The store is locked." });
+    await later(SYNC_EVERY_MS);
+    expect(place()?.reading.text).toBe("Not checked");
+    expect(row("tgdrive")?.detail).toBe("Not checked. The store is locked.");
+    await later(SYNC_EVERY_MS);
+    expect(place()?.reading.text).toBe("Up to date");
+    vi.mocked(filesSyncOverview).mockReturnValueOnce(new Promise(() => {}));
+    await later(45_000);
+    expect(place()?.reading.text).toBe("Not checked");
+  });
+
+  it("finds the original of a conflict by the listing's mark", async () => {
+    vi.mocked(filesSyncOverview).mockResolvedValue(conflicted(BRIEF));
+    listings({
+      "10-projects/harbor": [
+        entry("10-projects/harbor/brief.md", { id: "n-brief", title: "Harbor project brief" }),
+        entry(BRIEF, null),
+      ],
+    });
+    render(<SyncPlace />);
+    await later(0);
+    expect(row("Harbor project brief")?.target).toEqual({ to: "node", link: BRIEF_NODE });
+    expect(graphNodeOfEntry).not.toHaveBeenCalled();
+    // The same conflicts are looked up once, however often the overview is read.
+    await later(SYNC_EVERY_MS * 3);
+    expect(filesReadonlyList).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks the graph for a file the listing does not mark, then for its folder", async () => {
+    vi.mocked(filesSyncOverview).mockResolvedValue(
+      conflicted("notes/a.sync-conflict-20261221-101500-nas.md"),
+    );
+    listings({
+      notes: [entry("notes/a.md", null)],
+      "": [entry("notes", null)],
+    });
+    vi.mocked(graphNodeOfEntry).mockImplementation(async (_domain, id) => {
+      const node =
+        id === "e:notes"
+          ? { id: "n-notes", title: "Notes", lifecycle: "active" }
+          : // Archived: it is not on the map.
+            { id: "n-a", title: "A", lifecycle: "archived" };
+      return { node } as never;
+    });
+    render(<SyncPlace />);
+    await later(0);
+    expect(row("a.md")?.target).toEqual({ to: "node", link: "keeper://d/neuradrive/node/n-notes" });
+    expect(place()?.ties).toEqual([]);
+    // It is looked for again after a minute, not with every read: a node may have been made.
+    vi.mocked(graphNodeOfEntry).mockClear();
+    await later(SYNC_EVERY_MS * 5);
+    expect(graphNodeOfEntry).not.toHaveBeenCalled();
+    const node = { id: "n-a", title: "A", lifecycle: "active" };
+    vi.mocked(graphNodeOfEntry).mockResolvedValue({ node } as never);
+    await later(60_000);
+    expect(row("A")?.target).toEqual({ to: "node", link: "keeper://d/neuradrive/node/n-a" });
+  });
+
+  it("shows the file in Files where neither it nor its folder is on the map", async () => {
+    vi.mocked(filesSyncOverview).mockResolvedValue(
+      conflicted("a.sync-conflict-20261221-101500-nas.md"),
+    );
+    listings({ "": [entry("a.md", null)] });
+    vi.mocked(filesReadonlyRoots).mockResolvedValue([]);
+    vi.mocked(graphNodeOfEntry).mockRejectedValue({ code: "unsupported", message: "No graph." });
+    render(<SyncPlace />);
+    await later(0);
+    const target = row("a.md")?.target;
+    if (target?.to !== "elsewhere") throw new Error("expected to leave the map");
+    act(() => target.run());
+    expect(primaryViewStore.getState().view).toBe("files");
+    expect(filesTargetStore.getState().target).toMatchObject({
+      domain: "neuradrive",
+      drive: "neuradrive",
+      folder: "",
+      entryId: "e:a.md",
+    });
+  });
+
+  it("syncs every drive now, says what was sent, and answers a refusal", async () => {
+    const drive: DriveSyncVm = driveFixture("tgdrive");
+    vi.mocked(filesSyncOverview).mockResolvedValue(
+      overviewFixture(
+        domainFixture("tgdrive", { drives: [drive] }),
+        domainFixture("neuradrive"),
+        domainFixture("closed", { error: "Not read." }),
+      ),
+    );
+    render(<SyncPlace />);
+    await later(0);
+    const done = { sent: 2, waiting: 0, refused: 0, dropped: 0, sentence: "" };
+    let finish = () => {};
+    vi.mocked(filesSyncNow).mockImplementation(async (domain) => {
+      if (domain === "neuradrive") throw { message: "The person left this domain." };
+      await new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      return { ...done, domain };
+    });
+    const running = place()?.face.acts[0].run();
+    await later(0);
+    expect(place()?.face.acts[0].off).toBe("Syncing now.");
+    finish();
+    await later(0);
+    expect(await running).toBe("neuradrive: The person left this domain.");
+    expect(vi.mocked(filesSyncNow).mock.calls.flat()).toEqual(["tgdrive", "neuradrive"]);
+    expect(filesSyncOverview).toHaveBeenCalledTimes(2);
+    expect(place()?.face).toMatchObject({ note: "Sent 2 waiting files." });
+    expect(place()?.face.acts[0].off).toBeNull();
+    // What it did is no longer said once something changed.
+    vi.mocked(filesSyncOverview).mockResolvedValue(
+      overviewFixture(domainFixture("tgdrive", { outbox: 1 })),
+    );
+    await later(SYNC_EVERY_MS);
+    expect(place()?.face.note).toBeNull();
+  });
+});

@@ -1,0 +1,62 @@
+/**
+ * The work keeper does for the person, worded (epic-journey-places, story 7): the jobs of their
+ * domains and the agents' conversations, as Activity lists them and the notices tell them. Pure.
+ */
+import type { AgentSessionRowVm, JobsVm, JobVm } from "@/lib/ipc/client";
+
+const DAY_MS = 24 * 60 * 60_000;
+/** The server keeps every job, so a failure of long ago is history, not something to look at. */
+const FAILED_LISTED_MS = 7 * DAY_MS;
+/** Activity's flag speaks of what failed in the last day; its stone lists the rest of the week. */
+export const FAILED_SAID_MS = DAY_MS;
+
+/** What the server's kinds do, as a person would say it. */
+const JOB_NAME: Readonly<Record<string, string>> = {
+  "files.extract": "Reading files",
+  "okf.describe": "Describing documents",
+};
+
+/** A kind this keeper has no name for is said in its own words: `files.import` → `Files import`. */
+export function jobName(kind: string): string {
+  const words = kind.replace(/[._-]+/g, " ").trim();
+  return JOB_NAME[kind] ?? (words === "" ? "Job" : words[0].toUpperCase() + words.slice(1));
+}
+
+export interface ListedJob {
+  domain: string;
+  job: JobVm;
+  /** When it ended, or last moved. */
+  atMs: number;
+  /** The domain is in reach: else this is what the device last heard of the job. */
+  current: boolean;
+}
+
+const newestFirst = (a: ListedJob, b: ListedJob) => b.atMs - a.atMs;
+
+function jobsIn(jobs: JobsVm | null, wanted: (job: JobVm) => boolean): ListedJob[] {
+  return (jobs?.domains ?? [])
+    .flatMap(({ domain, freshness, jobs: all }) =>
+      all.filter(wanted).map((job) => {
+        const atMs = job.endedAtMs ?? job.updatedAtMs;
+        return { domain, job, atMs, current: freshness === "current" };
+      }),
+    )
+    .sort(newestFirst);
+}
+
+export const runningJobs = (jobs: JobsVm | null): ListedJob[] =>
+  jobsIn(jobs, ({ state }) => state === "claimed");
+
+/** The jobs that failed or were given up in the last week, the newest first. */
+export function failedJobs(jobs: JobsVm | null, nowMs: number): ListedJob[] {
+  return jobsIn(jobs, ({ state }) => state === "failed" || state === "dead").filter(
+    ({ atMs }) => nowMs - atMs < FAILED_LISTED_MS,
+  );
+}
+
+/** Why it failed: the worker's sentence, else its code. */
+export const failureWords = ({ failure }: JobVm): string | null =>
+  failure === null ? null : (failure.sentence ?? failure.code);
+
+/** What a conversation is about; one without a title goes by its handle, as in the Agents list. */
+export const sessionName = ({ title, handle }: AgentSessionRowVm): string => title.trim() || handle;
