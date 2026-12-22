@@ -1,4 +1,4 @@
-/* What floats over the scenery: the breadcrumb, the search field and Options along the map's top
+/* What floats over the scenery: the breadcrumb, the search bar and Options along the map's top
  * edge, and the drives' marks. No bar takes room from the map, in either theme. */
 .journey-view[data-layout="journey"] {
   --journey-bar: color-mix(in srgb, var(--river-pill) 89%, var(--river-jade-deep));
@@ -6,14 +6,14 @@
   --journey-line: var(--river-row-selected);
 }
 
-/* The search field keeps the middle whatever the breadcrumb's length. */
+/* The search bar keeps the middle whatever the breadcrumb's length. */
 .journey-topline {
   position: absolute;
   inset: 14px clamp(10px, 1.85%, 28px) auto;
   z-index: 5;
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(180px, 400px) minmax(0, 1fr);
-  align-items: center;
+  align-items: start;
   gap: 12px;
   color: var(--journey-ink);
   font-size: 13px;
@@ -22,6 +22,21 @@
   --foreground: var(--journey-ink);
   --muted-foreground: var(--journey-ink);
   --ring: var(--river-lantern);
+}
+
+/* Asked or answering, it is wide: its place in the row grows with it. */
+@container (min-width: 1021px) {
+  .journey-topline:has(.journey-search:not([data-state="folded"])) {
+    grid-template-columns: minmax(0, 1fr) min(760px, 100% - 420px) minmax(0, 1fr);
+  }
+}
+
+/* A narrower map: the bar has the width between the breadcrumb and Options. */
+@container (max-width: 1020px) {
+  .journey-topline {
+    grid-template-columns: fit-content(34%) minmax(150px, 1fr) auto;
+    gap: 8px;
+  }
 }
 
 .journey-topline > * {
@@ -36,9 +51,12 @@
   border-radius: 9px;
   padding: 5px 10px;
   background: color-mix(in srgb, var(--river-pill) 80%, transparent);
+  /* The veil of an unfolded search passes under them. */
+  z-index: 1;
 }
 
 .journey-topline .journey-breadcrumb {
+  grid-area: 1 / 1;
   justify-self: start;
   max-width: 100%;
   overflow-x: auto;
@@ -59,6 +77,7 @@
 }
 
 .journey-topline .journey-map-options {
+  grid-area: 1 / 3;
   justify-self: end;
 }
 
@@ -66,39 +85,19 @@
   background-color: var(--journey-bar);
 }
 
-/* Blended into the scenery until it is used: the art shows through, the words stay readable. */
+/* Blended into the scenery until it is used: the art shows through, the words stay readable. How it
+ * unfolds is in river-search.css. */
 .journey-topline .journey-search {
-  width: 100%;
-  min-height: 34px;
-  padding-block: 0;
-  border-color: transparent;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--river-pill) 80%, transparent);
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  grid-area: 1 / 2;
+  min-width: 0;
+  isolation: isolate;
   color: var(--journey-ink);
-  transition: background-color 160ms ease-out;
-}
-
-.journey-topline .journey-search:is(:hover, :focus-within) {
-  background: var(--river-pill);
-}
-
-.journey-topline .journey-search :is(svg, input, kbd) {
-  color: inherit;
-  border-color: var(--journey-line);
-}
-
-/* The field around it carries the focus ring. */
-.journey-map .journey-topline .journey-search-input:focus-visible {
-  outline: none;
-}
-
-.journey-topline .journey-search-input::placeholder {
-  color: inherit;
-  opacity: 1;
-}
-
-.journey-topline .journey-search .journey-kbd {
-  margin-right: 4px;
+  --search-ground: color-mix(in srgb, var(--river-pill) 80%, transparent);
+  --search-line: color-mix(in srgb, var(--journey-ink) 20%, transparent);
+  --search-soft: color-mix(in srgb, var(--journey-ink) 84%, var(--river-jade));
 }
 
 .journey-view[data-layout="journey"] [data-testid="journey-pager"] {
@@ -216,15 +215,6 @@
   padding-inline: 8px 4px;
 }
 
-.journey-face-asked {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  color: var(--journey-soft);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 /* Several drives to pick from, or a narrow map: the actions take a line of their own. */
 .journey-water-head {
   flex-wrap: wrap;
@@ -301,21 +291,12 @@
   }
 }
 
-@container (max-width: 900px) {
-  .journey-topline {
-    grid-template-columns: minmax(0, 1fr) minmax(150px, 38cqw) auto;
-    gap: 8px;
-  }
-  .journey-topline .journey-search .journey-kbd {
-    display: none;
-  }
-}
-
 /* A phone: the breadcrumb above the stones, the search field and Options under the thumb. */
 @container (max-width: 630px) {
   .journey-topline {
     inset: 10px;
     grid-template: auto 1fr auto / minmax(0, 1fr) auto;
+    align-items: end;
   }
   .journey-topline .journey-breadcrumb {
     grid-column: 1 / -1;

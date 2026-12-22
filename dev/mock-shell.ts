@@ -206,6 +206,7 @@ import {
 } from "./mock-desktop";
 import { graphMockHandlers } from "./mock-graph";
 import { RIVER_DOMAIN, RIVER_DRIVES, riverLeafText } from "./river-fixture";
+import { growSearch } from "./river-search-fixture";
 import { riverTransport } from "./river-transport";
 import { transcriptionMockHandlers } from "./transcription-fixture";
 import UNIFIEDPUSH_FIXTURE from "./unifiedpush-fixture.json";
@@ -10216,6 +10217,10 @@ const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
  * queue is accepted 1.5 s later with a watch tick, as the server's answer would land.
  * `?river=drives` holds its three drives, one map of them; `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
  * this device does; `?door=web` answers every edit as a proposal (E02-REQ-31).
+ *
+ * The search bar's `graph.search` answers over it too (`dev/river-search-fixture.ts`):
+ * `?search=building` has an index still being built, `?search=words` no meaning model.
+ * `?late=neuradrive` keeps that drive from this device for half a minute.
  */
 const riverParam = new URLSearchParams(window.location.search).get("river");
 const RIVER_OPERATIONS = [
@@ -10228,12 +10233,27 @@ const RIVER_OPERATIONS = [
   "graph.vocabulary",
   "graph.edit",
 ];
+const searchParam = new URLSearchParams(window.location.search).get("search");
+const lateDrive = new URLSearchParams(window.location.search).get("late");
+const LATE_MS = 30_000;
 const riverFake = riverTransport({
+  answer: (_, input) => {
+    const { target } = (input ?? {}) as { target?: { domain: string } };
+    if (lateDrive === null || target?.domain !== lateDrive || performance.now() > LATE_MS) return;
+    throw {
+      code: "UNAVAILABLE",
+      reason: "graph_unavailable",
+      message: "graph_unavailable",
+      retryable: true,
+    };
+  },
+  search: searchParam === "building" || searchParam === "words" ? searchParam : "ready",
   door: new URLSearchParams(window.location.search).get("door") === "web" ? "web" : "local",
   acceptAfterMs: 1500,
   domains:
     riverParam === "none" ? [] : riverParam === "drives" ? [...RIVER_DRIVES] : [RIVER_DOMAIN],
 });
+growSearch();
 function riverCall(operation: string, input: unknown): Promise<unknown> {
   if (operation === "link.resolve") {
     // `link.resolve` stands in for the Rust grammar here: the TypeScript twin of it, plus the

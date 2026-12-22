@@ -104,3 +104,29 @@ export function parsePropertyFilter(
   if (!filterKey(key)) return { ok: false, sentence: `“${key}” is not a property key.` };
   return { ok: true, key, value: pair.slice(at + 1) };
 }
+
+/** A list filter after an entry was added, or as it was and why not. */
+export interface Added {
+  list: string[];
+  notice: string | null;
+}
+
+function added(list: string[], entry: string, noun: string): Added {
+  if (list.includes(entry)) return { list, notice: null };
+  if (list.length >= MAX_FILTERS) return { list, notice: `At most ${MAX_FILTERS} ${noun}.` };
+  return { list: [...list, entry], notice: null };
+}
+
+/** `tags` with `raw` in its canonical form. */
+export function withTag(tags: string[], raw: string): Added {
+  const tag = normaliseTag(raw);
+  if (tag === null) return { list: tags, notice: `“${raw.trim()}” is not a tag.` };
+  return added(tags, tag, "tags");
+}
+
+/** `properties` with `raw`, a `key=value` pair. */
+export function withProperty(properties: string[], raw: string): Added {
+  const parsed = parsePropertyFilter(raw.trim());
+  if (!parsed.ok) return { list: properties, notice: parsed.sentence };
+  return added(properties, `${parsed.key}=${parsed.value}`, "property filters");
+}
