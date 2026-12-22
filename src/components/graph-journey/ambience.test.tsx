@@ -179,6 +179,26 @@ describe("light (E02-REQ-36)", () => {
     expect(next.current.light).toBe("soft-shade");
   });
 
+  it("is kept with Motion where the page has no cookies, as keeper's own on Linux", async () => {
+    const kept = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => kept.get(key) ?? null,
+      setItem: (key: string, value: string) => void kept.set(key, value),
+    });
+    Object.defineProperty(document, "cookie", { configurable: true, get: () => "", set() {} });
+    const { unmount } = await opened();
+    key(button(RIVER_IDS.root), "l");
+    key(button(RIVER_IDS.root), "m");
+    unmount();
+    resetCoreClientForTest();
+    await opened();
+    expect(view()).toHaveAttribute("data-light", "original");
+    expect(view()).toHaveAttribute("data-motion", "reduce");
+    // The document's own again, from the prototype.
+    Reflect.deleteProperty(document, "cookie");
+    vi.unstubAllGlobals();
+  });
+
   it("falls back to Soft shade on a bad cookie", async () => {
     writeCookie(`${AMBIENCE_COOKIE}=light%3Anoon; path=/`);
     await opened();

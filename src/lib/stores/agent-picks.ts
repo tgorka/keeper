@@ -9,6 +9,7 @@
  * applies is Rust's decision: a new session hands it over and Rust writes only what the agent still
  * offers (`keeper_core::hq::settings::initial`).
  */
+import { readCookies } from "@/components/ui/cookie-writer";
 import type { AgentSettingsPick, Effort } from "@/lib/ipc/client";
 import { FOLD_MAX_AGE, persistFold } from "@/lib/stores/fold-cookie";
 
@@ -51,7 +52,7 @@ export function agentPicksCookie(picks: Picks): string {
 }
 
 function held(): Picks {
-  return typeof document === "undefined" ? {} : readAgentPicks(document.cookie);
+  return readAgentPicks(readCookies());
 }
 
 /** This device's last pick for `agent`, or `null` when there is none. */

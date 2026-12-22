@@ -28,6 +28,7 @@
  * second open path. `workspace/` rows carry the write fence's own refusal
  * sentence; the fence in Rust is what enforces it (AD-113).
  */
+
 import { ArrowLeft, Pencil, Pin } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { PromotePanel } from "@/components/sessions/promote-panel";
@@ -39,6 +40,7 @@ import { SessionSpaces } from "@/components/sessions/session-spaces";
 import { SessionTree } from "@/components/sessions/session-tree";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { readCookies } from "@/components/ui/cookie-writer";
 import {
   Dialog,
   DialogContent,
@@ -261,7 +263,7 @@ export function SessionDetail({ rootId, subfolder, sessionId, onBack }: SessionD
     // The fallback the store already holds: this call restores the COOKIE, and
     // the setting arrives on its own below.
     const seeded = sessionSpacesFoldStore.getState().defaultFolded;
-    hydrateSessionSpacesFold(document.cookie, seeded);
+    hydrateSessionSpacesFold(readCookies(), seeded);
     sessionsSpacesFoldedGet().then(
       (folded) => {
         // Still `seeded` means nothing newer has been said about the fallback.
