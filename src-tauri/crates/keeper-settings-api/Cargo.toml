@@ -13,8 +13,12 @@ workspace = true
 # Types and pure rules only: no storage, transport, Syncular, SQLite, Tauri or
 # keeper-core. `bun run check:module-edges` holds it to the contract role.
 [dependencies]
+# The one rule for a plain drive-relative path (`home`: a card's links).
+keeper-paths = { path = "../keeper-paths" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 regex = { workspace = true }
 sha2 = { workspace = true }
 toml = { workspace = true }
+# Bounds a document's nesting before `toml` parses it (`home`).
+toml_parser = { workspace = true }

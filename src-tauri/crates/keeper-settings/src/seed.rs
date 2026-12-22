@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use keeper_ports::Replica;
+use keeper_ports::{Replica, ReplicaError};
 use keeper_settings_api::record::Device;
 use keeper_settings_api::travel::{Settable, TravelClass};
 use serde_json::{Map, Value};
@@ -97,7 +97,14 @@ fn json_column(v: Option<&Value>) -> Value {
     }
 }
 
-fn row_text(general: &dyn Replica, row: &Map<String, Value>) -> Result<String, SettingsError> {
+/// The text of a `config_values` row: its string value, or the blob it names
+/// as `read_blob` reads it. The caller chooses the read, since
+/// [`Replica::fetch_blob`] may use the network and [`Replica::cached_blob`]
+/// never does.
+pub(crate) fn row_text(
+    row: &Map<String, Value>,
+    read_blob: impl FnOnce(&str) -> Result<Vec<u8>, ReplicaError>,
+) -> Result<String, SettingsError> {
     if let Some(Value::String(raw)) = row.get("value") {
         match serde_json::from_str::<Value>(raw) {
             Ok(Value::String(decoded)) => return Ok(decoded),
@@ -107,7 +114,7 @@ fn row_text(general: &dyn Replica, row: &Map<String, Value>) -> Result<String, S
     }
     let blob_ref = json_column(row.get("value_blob"));
     if let Some(blob_id) = blob_ref.get("blobId").and_then(Value::as_str) {
-        let bytes = general.fetch_blob(blob_id)?;
+        let bytes = read_blob(blob_id)?;
         return String::from_utf8(bytes).map_err(|err| SettingsError::Malformed(err.to_string()));
     }
     Err(SettingsError::Malformed(
@@ -127,19 +134,20 @@ pub fn read_seeds(general: &dyn Replica, class: &str) -> Result<Seeds, SettingsE
     let rows = general.query("SELECT key, value, value_blob FROM config_values", &[])?;
     let ck = class_keeper(class);
     let cs = class_settings(class);
+    let text = |row| row_text(row, |blob| general.fetch_blob(blob));
     let mut seeds = Seeds::default();
     for row in &rows {
         let Some(key) = row.get("key").and_then(Value::as_str) else {
             continue;
         };
         if key == KEEPER {
-            seeds.keeper = parse(&row_text(general, row)?)?;
+            seeds.keeper = parse(&text(row)?)?;
         } else if key == SETTINGS {
-            seeds.settings = parse(&row_text(general, row)?)?;
+            seeds.settings = parse(&text(row)?)?;
         } else if key == ck {
-            seeds.class_keeper = parse(&row_text(general, row)?)?;
+            seeds.class_keeper = parse(&text(row)?)?;
         } else if key == cs {
-            seeds.class_settings = parse(&row_text(general, row)?)?;
+            seeds.class_settings = parse(&text(row)?)?;
         }
     }
     Ok(seeds)
