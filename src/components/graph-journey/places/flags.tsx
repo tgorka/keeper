@@ -320,6 +320,8 @@ function PlaceFlag({
           width: box.width,
           height: box.height,
           "--flag-h": `${box.height}px`,
+          // Whose turn the breeze is (places.css).
+          "--slot": slot,
         } as CSSProperties
       }
       onContextMenu={(event) => {

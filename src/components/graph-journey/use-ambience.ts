@@ -1,8 +1,9 @@
 /**
  * The River view's ambience, as state (journey E02 S5; INV-16, RJ/AD-12): the Light and Motion
  * the person chose (kept per device in one cookie), whether ambient motion runs now (Motion on,
- * the document visible, the window focused), the lanterns hot under the pointer and kept lit in
- * this view, the one tap ripple on open water, and the calico's pose.
+ * the document visible, the window focused, the map in sight, nobody typing, and the page not having
+ * to draw every frame of it itself), the lanterns hot under the pointer and kept lit in this view,
+ * the one tap ripple on open water, and the calico's pose.
  *
  * Pointer handlers sit on the map. They hit-test against the backdrop's rect, cached when it is
  * attached, when it or the map resizes (ResizeObserver) or the pointer enters the map, and read
@@ -51,8 +52,89 @@ function toScene(rect: DOMRect | null, x: number, y: number): ScenePoint | null 
 const owns = (target: EventTarget | null, selector: string) =>
   target instanceof Element && target.closest(selector) !== null;
 
-/** Whether ambient animation runs: off (Motion off), paused (hidden or unfocused) or running. */
-export type AmbientState = "off" | "paused" | "running";
+/**
+ * Whether ambient animation runs: off (Motion off), paused (hidden or unfocused), held (the window is
+ * looked at, and the ambience stands so as not to be in the way) or running. What the person's own
+ * press set going, a ripple or a heart, runs while it is held.
+ */
+export type AmbientState = "off" | "paused" | "held" | "running";
+
+/** A person who has not typed for this long has stopped. */
+const TYPED_MS = 1_500;
+
+/**
+ * Whether somebody types, in the map or beside it: each letter is to be on the screen before the next
+ * leaf is.
+ */
+function useTyping(): boolean {
+  const [typing, setTyping] = useState(false);
+  useEffect(() => {
+    let over: number | undefined;
+    const onInput = () => {
+      window.clearTimeout(over);
+      over = window.setTimeout(() => setTyping(false), TYPED_MS);
+      setTyping(true);
+    };
+    document.addEventListener("input", onInput, true);
+    return () => {
+      window.clearTimeout(over);
+      document.removeEventListener("input", onInput, true);
+    };
+  }, []);
+  return typing;
+}
+
+/** The view has come up by then, and what its first frames cost is no longer in them. */
+const SETTLED_MS = 1_200;
+/**
+ * How many frames are timed. The second quickest says it: where the page draws them itself none is
+ * quick, and where it does not, some are, however busy it is with other things.
+ */
+const TIMED = 6;
+/** Half of a frame's time. Moved by a graphics card it takes 0 to 3 ms, drawn by the page 60 to 300. */
+const LIGHT_FRAME_MS = 8;
+
+/**
+ * Whether the page has to draw each frame of the ambience itself: on a virtual screen, or wherever
+ * WebKit does without the graphics card, every moving leaf has the stones, their shadows and their
+ * words under it painted again, 60 times a second, and a letter typed waits for all of it. Nothing
+ * tells the page so; how long its frames hold it does. Asked once, when the ambience has run for a
+ * while, and once more after `again`.
+ */
+function useDrawsItself(running: boolean): { heavy: boolean; again(): void } {
+  const [heavy, setHeavy] = useState<boolean | null>(null);
+  const ask = running && heavy === null;
+  useEffect(() => {
+    if (!ask || typeof MessageChannel === "undefined") return;
+    const { port1, port2 } = new MessageChannel();
+    const held: number[] = [];
+    let frame = 0;
+    let began = 0;
+    const time = () => {
+      began = performance.now();
+      // The first task after the frame: style, layout and paint are behind it.
+      port2.postMessage(null);
+    };
+    port1.onmessage = () => {
+      held.push(performance.now() - began);
+      if (held.length < TIMED) {
+        frame = requestAnimationFrame(time);
+        return;
+      }
+      held.sort((a, b) => a - b);
+      setHeavy(held[1] > LIGHT_FRAME_MS);
+    };
+    const settled = window.setTimeout(() => {
+      frame = requestAnimationFrame(time);
+    }, SETTLED_MS);
+    return () => {
+      window.clearTimeout(settled);
+      cancelAnimationFrame(frame);
+      port1.close();
+    };
+  }, [ask]);
+  return { heavy: heavy === true, again: () => setHeavy(null) };
+}
 
 export interface TapRipple extends ScenePoint {
   id: number;
@@ -86,8 +168,15 @@ export interface Ambience {
   handlers: MapPointerHandlers;
 }
 
-/** The ambience of a view on `scene` (Journey's landscape; `null` in Chart) focused on `focus`. */
-export function useAmbience(scene: SceneId | null, focus: string | null): Ambience {
+/**
+ * The ambience of a view on `scene` (Journey's landscape; `null` in Chart) focused on `focus`, with
+ * the map `covered` or not: under the open search, a menu or a dialog nobody watches the water.
+ */
+export function useAmbience(
+  scene: SceneId | null,
+  focus: string | null,
+  covered = false,
+): Ambience {
   const reduced = useReducedMotion();
   const kept = useRef<StoredAmbience | null>(null);
   if (kept.current === null) {
@@ -123,7 +212,17 @@ export function useAmbience(scene: SceneId | null, focus: string | null): Ambien
       window.removeEventListener("blur", onBlur);
     };
   }, []);
-  const ambient: AmbientState = !motion ? "off" : visible && focused ? "running" : "paused";
+  const typing = useTyping();
+  const watched = motion && visible && focused;
+  const moves = watched && !covered && !typing;
+  const drawn = useDrawsItself(moves);
+  const ambient: AmbientState = !motion
+    ? "off"
+    : !watched
+      ? "paused"
+      : !moves || drawn.heavy
+        ? "held"
+        : "running";
 
   const write = (next: StoredAmbience) => {
     kept.current = next;
@@ -141,6 +240,8 @@ export function useAmbience(scene: SceneId | null, focus: string | null): Ambien
   const toggleMotion = () => {
     const next = !motion;
     setSession(next);
+    // Switched on by hand, it is a wish to see it: it is timed again.
+    drawn.again();
     // A tap ripple belongs to the motion it started in: it never replays when Motion comes back.
     setRipple(null);
     write({ light: kept.current?.light ?? null, motion: next });

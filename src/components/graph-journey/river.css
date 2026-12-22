@@ -991,7 +991,8 @@
   cursor: pointer;
 }
 
-/* Hidden or unfocused: every ambient animation holds where it is (E02-REQ-42, INV-16). */
+/* Hidden or unfocused, or where it would be in the way (`AmbientState`): every ambient animation holds
+ * where it is (E02-REQ-42, INV-16). */
 .journey-view:not([data-ambient="running"])
 :is(
   .journey-lantern-glow,
@@ -1000,10 +1001,14 @@
   .journey-streak,
   .journey-glint,
   .journey-river-ring,
-  .journey-tap-ripple,
-  .journey-spike-heart,
   .journey-lamp-glow
 ) {
+  animation-play-state: paused;
+}
+
+/* A press on the water or on the cat is answered whatever else stands, while the window is looked at. */
+.journey-view:not([data-ambient="running"], [data-ambient="held"])
+:is(.journey-tap-ripple, .journey-spike-heart) {
   animation-play-state: paused;
 }
 
