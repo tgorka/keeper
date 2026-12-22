@@ -274,6 +274,35 @@ both need the webview and, for cold start, a live per-account SDK activation
 (Keychain + network). Those stay on the release checklist. CI also carries no
 telemetry, analytics, or crash-reporting; the gates are pure offline tests.
 
+## The companion against a real T3 Code server (companion E01 S9)
+
+`scripts/companion-e2e.sh` measures as it proves: the real T3 Code 0.1.17 server with a stand-in agent,
+and the real `keeperd` asked through the dispatch keeper's window uses. T3's own times are the start where a
+change is T3's (`createdAt` of a question, `latestRunCompletedAt` of a turn). A run fails when a figure passes its
+bound; the last one's are in `src-tauri/target/companion-e2e/report.json`.
+
+Three runs, 2026-12-22, Linux 7.3 on a 16-thread laptop, **debug** builds with trace logs, load average 22 to 32
+from other builds:
+
+| From | To | Bound | Three runs, ms |
+| --- | --- | --- | --- |
+| *Connect* pressed (T3's command line runs once) | the first live list | 10 s | 671 · 1 066 · 2 136 |
+| a conversation begun in T3 | shown working | 2 s | 153 · 181 · 444 |
+| its question in T3 | shown needing an answer | 2 s | 61 · 65 · 179 |
+| its turn over in T3 | shown idle | 2 s | 31 · 78 · 378 |
+| pin, settle, snooze, archive or one undone, asked in keeper | done in T3 and shown (slowest of eight) | 2 s | 306 · 382 · 510 |
+| a turn's end | its file in the session | 60 s | 5 104 · 5 143 · 5 359 |
+| T3 answering again after a stop | the list whole and live | 60 s | 817 · 979 · 1 410 |
+| T3 answering again after a crash | the list whole and live | 60 s | 353 · 1 215 · 4 221 |
+| `keeperd` started again | the files of what ended meanwhile | 60 s | 437 · 601 · 1 012 |
+| a row chosen, no window open | its conversation shown, signed in | 60 s | 3 765 (one run) |
+| switched off | keeper's last connection to T3 closed | 1 s | 36 · 107 · 157 |
+
+The window's figure is the first start of a WebKitGTK web view with no GPU, T3's own page and sign-in in it. The
+five seconds before a file are keeper's own pause (a conversation is written at most once in 5 s). After
+T3 was away keeper tries again after 1, 2, 4 … 30 s, or at once when the person looks at the companion's status, so
+the two figures after a restart grow with how long T3 was away.
+
 ## The local socket, measured (123.1)
 
 Story 123.1 measures keeper's local socket before 123.3 builds it: gRPC

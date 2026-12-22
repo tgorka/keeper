@@ -459,6 +459,12 @@
     {
       "class": "never",
       "family": false,
+      "key": "companion.enabled",
+      "settable": "never"
+    },
+    {
+      "class": "never",
+      "family": false,
       "key": "wire.enabled",
       "settable": "never"
     },

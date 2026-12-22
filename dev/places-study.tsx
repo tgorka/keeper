@@ -3,12 +3,15 @@
  * stories that draw them: `bun run dev`, then `/dev/places-study.html?stone=messages&scene=bridge`.
  * `stone` names a place of the fixture (`none`: flags alone); `light` is `soft-shade`, `original` or
  * `dusk`; `still` turns Motion off. The real map is the app's own River view.
+ *
+ * `stone=companion` is the companion's own feed over `companion-fixture.ts`; `companion` names its
+ * state (`on`, `down`, `readers`…) and `shelf` its shelf.
  */
 import "@/index.css";
 import "@/components/graph-journey/river.css";
 import "@/components/graph-journey/river-controls.css";
 import "@/components/graph-journey/places/places.css";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { Light } from "@/components/graph-journey/ambience.ts";
 import { LightOverlay } from "@/components/graph-journey/ambience.tsx";
@@ -18,6 +21,11 @@ import { type Flag, PinButton, PlaceFlags } from "@/components/graph-journey/pla
 import { PlaceBank, PlaceStone } from "@/components/graph-journey/places/place-stone";
 import { placesLayout } from "@/components/graph-journey/places/slots";
 import { VisitControls } from "@/components/graph-journey/places/visit-controls";
+import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
+import type { Shelf } from "@/lib/ipc/gen/Shelf";
+import type { ThreadsPageVm } from "@/lib/ipc/gen/ThreadsPageVm";
+import { companionVm } from "@/lib/places/companion";
+import { companionFake } from "./companion-fixture";
 import { placesFixture } from "./river-places-fixture";
 
 const params = new URLSearchParams(window.location.search);
@@ -26,8 +34,66 @@ const light = (params.get("light") ?? "soft-shade") as Light;
 const stoneId = params.get("stone") ?? "messages";
 const motion = !params.has("still");
 
+const companion = companionFake(params.get("companion") ?? "on");
+type Pages = Record<Shelf, ThreadsPageVm>;
+
+/** Companion as its feed makes it, from the shelves of the fixture. */
+function useCompanionPlace() {
+  const [shelf, setShelf] = useState((params.get("shelf") ?? "active") as Shelf);
+  const [read, setRead] = useState<{ status: CompanionStatusVm; pages: Pages } | null>(null);
+  const [asked, setAsked] = useState(0);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `asked` is the ask to read again.
+  useEffect(() => {
+    const page = (one: Shelf) =>
+      companion.call("companion.threads", { shelf: one }) as Promise<ThreadsPageVm>;
+    void (async () => {
+      const [active, settled, archived] = [
+        await page("active"),
+        await page("settled"),
+        await page("archived"),
+      ];
+      const status = (await companion.call("companion.status", {})) as CompanionStatusVm;
+      setRead({ status, pages: { active, settled, archived } });
+    })();
+  }, [asked]);
+  if (read === null) return null;
+  const done = async () => null;
+  return companionVm({
+    on: true,
+    status: read.status,
+    active: read.pages.active,
+    shelf,
+    other: { shelf, page: read.pages[shelf], failed: null },
+    archived: read.pages.archived.counts.archived,
+    acting: [],
+    folders: [],
+    messages: "3 unread",
+    nowMs: Date.now(),
+    go: {
+      open: () => {},
+      start: done,
+      async organize(threadId, change) {
+        await companion.call("companion.organize", { threadId, change });
+        setAsked((n) => n + 1);
+        return null;
+      },
+      async save(threadId) {
+        await companion.call("companion.save", { threadId });
+        setAsked((n) => n + 1);
+        return null;
+      },
+      file: done,
+      shelf: setShelf,
+      more: done,
+      settings: () => null,
+    },
+  });
+}
+
 function Study() {
-  const places = placesFixture();
+  const own = useCompanionPlace();
+  const [recordings, messages, ...others] = placesFixture();
+  const places = [recordings, messages, ...(own === null ? [] : [own]), ...others];
   const shown = places.find((place) => place.id === stoneId);
   const map = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });

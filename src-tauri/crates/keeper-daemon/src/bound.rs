@@ -203,6 +203,7 @@ mod tests {
                 reserved_actions: Vec::new(),
                 a2ui: None,
                 state: None,
+                companion: None,
             })
             .expect("starts"),
         );

@@ -198,11 +198,14 @@ fn a_journey_window_dispatches_only_reads_and_a_persons_edits() {
         .chain(keeper_link_api::OPERATIONS)
         .chain(keeper_graph_api::OPERATIONS)
         .chain(keeper_files_api::catalogue::OPERATIONS)
-        .chain(keeper_a2ui_api::catalogue::OPERATIONS);
+        .chain(keeper_a2ui_api::catalogue::OPERATIONS)
+        .chain(keeper_companion_api::OPERATIONS);
     let mut refused_effects = Vec::new();
     for spec in specs {
-        assert!(
+        // CO/AD-4: the companion window's two are no webview's, `main` included.
+        assert_eq!(
             admit_effect("main", spec.id, Some(spec.effect)).is_ok(),
+            !keeper_companion_api::NATIVE_ONLY.contains(&spec.id),
             "{}",
             spec.id
         );
@@ -215,6 +218,10 @@ fn a_journey_window_dispatches_only_reads_and_a_persons_edits() {
         }
         let module = spec.id.split_once('.').map_or(spec.id, |(m, _)| m);
         let expected = match spec.effect {
+            // CO/AD-4: the detached Atlas reaches the companion by name.
+            _ if module == keeper_companion_api::MODULE => {
+                keeper_companion_api::DETACHED_ATLAS.contains(&spec.id)
+            }
             Effect::Read => {
                 DETACHED_READ_MODULES.contains(&module)
                     || ["files.drives", "files.ls"].contains(&spec.id)
@@ -257,6 +264,74 @@ fn a_journey_window_dispatches_only_reads_and_a_persons_edits() {
         .find(|spec| spec.id == "graph.edit")
         .expect("graph.edit");
     assert!(admit_effect(&journey, edit.id, Some(edit.effect)).is_ok());
+}
+
+/// E01-REQ-02 (story companion E01 S1, CO/AD-4): what the companion window's
+/// native opener asks is refused to `main`, a journey window and an unknown
+/// label alike, before `main`'s exemption, and answers no command; the way
+/// past that leads to nothing else; the detached Atlas dispatches exactly
+/// status, threads, next, organize and save, whatever effect a catalogue lists
+/// for them (or none), and every other companion operation is refused to it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn the_companion_window_is_no_webviews_and_the_atlas_is_admitted_by_name() {
+    use keeper_runtime_api::Effect;
+
+    let journey = "journey-0123456789abcdef";
+    for id in keeper_companion_api::NATIVE_ONLY {
+        for label in ["main", journey, "voice", "print-a1", "companion", "nobody"] {
+            for effect in [
+                Some(Effect::Secret),
+                Some(Effect::Read),
+                Some(Effect::Decide),
+                None,
+            ] {
+                let refused = admit_effect(label, id, effect).expect_err(id);
+                assert_eq!(refused.code, "REFUSED", "{label}");
+                assert_eq!(refused.reason, "core_window_refused", "{label}");
+            }
+        }
+        assert!(admit_person_call(id).is_err(), "{id}");
+        assert!(admit_native_call(id).is_ok(), "{id}");
+    }
+    for spec in keeper_companion_api::OPERATIONS {
+        let native = keeper_companion_api::NATIVE_ONLY.contains(&spec.id);
+        assert_eq!(admit_native_call(spec.id).is_ok(), native, "{}", spec.id);
+    }
+    assert!(admit_native_call("wire.settings_set").is_err());
+    let admitted: Vec<&str> = keeper_companion_api::OPERATIONS
+        .iter()
+        .filter(|spec| admit_effect(journey, spec.id, Some(spec.effect)).is_ok())
+        .map(|spec| spec.id)
+        .collect();
+    assert_eq!(
+        admitted,
+        [
+            "companion.status",
+            "companion.threads",
+            "companion.next",
+            "companion.organize",
+            "companion.save",
+        ]
+    );
+    for id in keeper_companion_api::DETACHED_ATLAS {
+        assert!(admit_effect(journey, id, None).is_ok(), "{id}");
+    }
+    for id in [
+        "companion.connect",
+        "companion.keep",
+        "companion.settings",
+        "companion.nope",
+    ] {
+        assert!(
+            admit_effect(journey, id, Some(Effect::Read)).is_err(),
+            "{id}"
+        );
+        assert!(
+            admit_effect("main", id, Some(Effect::Decide)).is_ok(),
+            "{id}"
+        );
+    }
 }
 
 /// A journey window sends the bytes it holds, never a path of this device for
@@ -341,4 +416,69 @@ fn every_window_but_main_invokes_only_its_allowlist() {
             assert!(!admits(label, name), "{label}: {name}");
         }
     }
+}
+
+/// The companion window (CO/AD-8, E01-REQ-13) shows the companion server's
+/// own page: every command `lib.rs` registers is refused to its label, and no
+/// window class's list is its.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn the_companion_window_invokes_no_command() {
+    let label = crate::companion_window::LABEL;
+    assert!(allowlist(label).is_empty());
+    assert!(!crate::core_ipc::is_core_window(label));
+    let all = registered();
+    assert!(all.len() > 100, "the registration was read: {}", all.len());
+    for name in &all {
+        assert!(!admits(label, name), "{name}");
+    }
+    for id in keeper_companion_api::OPERATIONS.iter().map(|spec| spec.id) {
+        assert!(admit_effect(label, id, None).is_err(), "{id}");
+    }
+}
+
+/// Whether `pattern` (a capability's window or webview glob: `*` any run, `?`
+/// one character) matches `label`.
+fn glob(pattern: &str, label: &str) -> bool {
+    fn at(p: &[u8], l: &[u8]) -> bool {
+        match (p.first(), l.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => at(&p[1..], l) || (!l.is_empty() && at(p, &l[1..])),
+            (Some(b'?'), Some(_)) => at(&p[1..], &l[1..]),
+            (Some(a), Some(b)) if a == b => at(&p[1..], &l[1..]),
+            _ => false,
+        }
+    }
+    at(pattern.as_bytes(), label.as_bytes())
+}
+
+/// No capability file names the companion window, by name or by glob, and
+/// none opens keeper to a remote page (`remote`): Tauri's own permissions
+/// give its page nothing either.
+#[test]
+fn no_capability_reaches_the_companion_window() {
+    assert!(glob("journey-*", "journey-0123"));
+    assert!(glob("*", "companion") && glob("c?mpanion", "companion"));
+    assert!(!glob("journey-*", "companion") && !glob("companion-*", "companion"));
+
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
+    let mut files = 0;
+    for entry in std::fs::read_dir(&dir).expect("capabilities") {
+        let path = entry.expect("an entry").path();
+        let text = std::fs::read_to_string(&path).expect("read");
+        let capability: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+        files += 1;
+        assert!(capability.get("remote").is_none(), "{path:?} has remote");
+        for key in ["windows", "webviews"] {
+            for pattern in capability[key].as_array().into_iter().flatten() {
+                let pattern = pattern.as_str().expect("a label");
+                assert!(!glob(pattern, "companion"), "{path:?}: {pattern}");
+            }
+        }
+        assert!(
+            capability["windows"].is_array(),
+            "{path:?} is window-scoped"
+        );
+    }
+    assert!(files >= 6, "{files}");
 }

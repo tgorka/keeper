@@ -1,0 +1,579 @@
+//! The companion port (CO/AD-3): what keeper's `companion` module asks of
+//! the person's own coding-agent server on this device, and the ports the
+//! module and its provider are lent beside it.
+//!
+//! [`CompanionServer`] is the one trait between the module
+//! (`keeper-companion`) and its provider (`keeper-t3`, which alone knows the
+//! server's wire). A second companion server would be a second provider and
+//! change nothing here. The types are the port's own: the module maps them
+//! to its view models, the provider decodes them from its wire.
+//!
+//! The composition root lends the module [`Switch`], [`Redactor`],
+//! [`Clock`], [`History`] and [`Drives`], and the provider [`Secrets`] and
+//! [`Clock`].
+//!
+//! Every call to the server is asynchronous ([`BoxFuture`], [`BoxStream`])
+//! and none is made while the device switch is off (CO/AD-2). **Dropping a
+//! future or a stream stops its work**: nothing more is read, run or sent for
+//! it. The module drops what it waits for the moment the switch goes off, so
+//! a provider that hands work to a task of its own ties that task to the
+//! future it returned.
+
+use std::future::Future;
+use std::pin::Pin;
+
+mod history;
+mod lent;
+
+pub use history::{
+    Consent, ConsentScope, DriveError, DriveFacts, Drives, History, Reader, SessionFile,
+    StoreError, Written,
+};
+pub use lent::{Clock, Redacted, Redactor, SecretError, Secrets, Switch};
+
+/// A boxed `std` future, as every port method returns.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+/// A boxed stream ([`CompanionServer::watch`]).
+pub type BoxStream<'a, T> = Pin<Box<dyn futures_core::Stream<Item = T> + Send + 'a>>;
+
+/// Why the server did not answer, or refused: a closed list.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CompanionError {
+    /// The server's command line was not found on this device.
+    #[error("the companion's command line was not found")]
+    NoCli,
+    /// No server runs on this device.
+    #[error("no companion server runs on this device")]
+    NotRunning,
+    /// The server that answers is not the person's own.
+    #[error("the companion server is not the person's own")]
+    NotYours,
+    /// The server speaks a protocol version keeper does not read; its
+    /// version as it named it.
+    #[error("the companion server speaks protocol version {0}")]
+    WrongVersion(String),
+    /// keeper holds no credential the server accepts.
+    #[error("keeper holds no credential for the companion server")]
+    NotConnected,
+    /// The person took keeper's credential back.
+    #[error("keeper's credential was revoked")]
+    Revoked,
+    /// No such conversation.
+    #[error("no such conversation")]
+    ThreadNotFound,
+    /// The server refused a command (an archived thread settled, a running
+    /// one archived), or keeper refused what it answered: one sentence.
+    #[error("{0}")]
+    Refused(Refusal),
+    /// An answer keeper could not read.
+    #[error("an answer keeper could not read")]
+    Protocol,
+    /// The connection failed or was lost.
+    #[error("the connection to the companion server failed")]
+    Unreachable,
+}
+
+impl CompanionError {
+    /// Whether nothing but the person can mend it: a watch that is lost for
+    /// it ends, and is not made again until something changes.
+    #[must_use]
+    pub fn ends_watch(&self) -> bool {
+        matches!(
+            self,
+            Self::NoCli
+                | Self::NotYours
+                | Self::WrongVersion(_)
+                | Self::NotConnected
+                | Self::Revoked
+        )
+    }
+}
+
+/// The most characters of a [`Refusal`].
+pub const REFUSAL_MAX: usize = 200;
+
+/// Why something was refused, as one sentence a person reads: made only
+/// through [`Refusal::new`], so what a server wrote is one line, bounded,
+/// with no control or direction character. It is still the server's text: the
+/// module passes it through the redactor before it answers it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal(String);
+
+impl Refusal {
+    /// The first sentence of `text`, on one line, at most [`REFUSAL_MAX`]
+    /// characters; keeper's own words when nothing is left of it.
+    #[must_use]
+    pub fn new(text: &str) -> Self {
+        // A control character parts words (a line break is one); a direction
+        // or zero-width mark parts nothing and shows as something else.
+        let plain: String = text
+            .chars()
+            .filter(|c| !hidden(*c))
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let line = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+        let first = line
+            .match_indices(['.', '!', '?'])
+            .map(|(at, end)| at + end.len())
+            .find(|at| line[*at..].starts_with(' ') || line[*at..].is_empty())
+            .map_or(line.as_str(), |at| &line[..at]);
+        let first = first.trim_end_matches(['.', ' ']);
+        if first.is_empty() {
+            return Self("The companion server refused, and did not say why.".to_owned());
+        }
+        if first.ends_with(['!', '?']) && first.chars().count() <= REFUSAL_MAX {
+            return Self(first.to_owned());
+        }
+        if first.chars().count() < REFUSAL_MAX {
+            return Self(format!("{first}."));
+        }
+        let cut: String = first.chars().take(REFUSAL_MAX - 1).collect();
+        Self(format!("{}…", cut.trim_end()))
+    }
+
+    /// The sentence.
+    #[must_use]
+    pub fn sentence(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A character that is drawn as nothing or turns the text around it: the
+/// zero-width ones, the direction marks and overrides, a byte-order mark.
+fn hidden(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+    )
+}
+
+/// An opaque position in a listing or a transcript: only the provider that
+/// gave it reads it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Cursor(String);
+
+impl Cursor {
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// What the server says of itself (`probe`), before any credential.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerFacts {
+    /// Stable per server home.
+    pub environment_id: String,
+    pub version: String,
+    /// The orchestration protocol it speaks.
+    pub protocol: u32,
+    /// The loopback origin it answers on.
+    pub origin: String,
+    /// The capabilities it declares, by name.
+    pub capabilities: Vec<String>,
+}
+
+/// What a conversation waiting for the person asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pending {
+    Question,
+    Approval,
+}
+
+/// One project, as the server lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectRecord {
+    pub id: String,
+    pub title: String,
+    /// The project's folder on this device.
+    pub workspace_root: Option<String>,
+    pub archived: bool,
+}
+
+/// A run that ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinishedRun {
+    pub id: String,
+    pub ended_at_ms: u64,
+}
+
+/// One conversation, as the server lists it: only what keeper reads
+/// (protocol note §6), missing and null alike.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThreadRecord {
+    pub id: String,
+    pub project_id: String,
+    pub title: String,
+    /// The latest run's status, as the server spells it.
+    pub status: String,
+    /// Whether a run is active (an active run id, or a run status).
+    pub active: bool,
+    pub pending: Option<Pending>,
+    pub last_error: Option<String>,
+    pub archived_at_ms: Option<u64>,
+    /// Settled by hand or by the server (`settledOverride == "settled"`).
+    pub settled: bool,
+    pub settled_at_ms: Option<u64>,
+    pub snoozed_until_ms: Option<u64>,
+    pub pinned_at_ms: Option<u64>,
+    pub updated_at_ms: u64,
+    pub created_at_ms: u64,
+    /// The model it runs on, as the server names it.
+    pub model: Option<String>,
+    /// The latest run, once it ended: a new id here is a run that ended
+    /// since. `None` before the first run and while the latest one waits or
+    /// goes on.
+    pub finished: Option<FinishedRun>,
+    /// The conversation whose subagent this thread is: such a thread is
+    /// counted there and never listed. `None` for a conversation of its own,
+    /// one forked from another included.
+    pub subagent_of: Option<String>,
+}
+
+/// The server's whole active state at one sequence.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    pub sequence: u64,
+    pub projects: Vec<ProjectRecord>,
+    pub threads: Vec<ThreadRecord>,
+    /// How many settled conversations are older than those listed.
+    pub older_settled: u32,
+}
+
+/// The archived conversations at one sequence, with the projects they name:
+/// a project whose conversations are all archived is in no snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Archived {
+    pub sequence: u64,
+    pub projects: Vec<ProjectRecord>,
+    pub threads: Vec<ThreadRecord>,
+}
+
+/// A change to what the server lists, at its sequence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// A row, whole: replace it.
+    Row(Box<ThreadRecord>),
+    /// A row left the active shelf (archived or deleted, not told apart).
+    RowGone(String),
+    /// A project, whole: replace it.
+    Project(ProjectRecord),
+    /// A project was removed.
+    ProjectGone(String),
+}
+
+/// What [`CompanionServer::watch`] sends.
+///
+/// The provider keeps the connection: when it drops, the stream says
+/// [`WatchEvent::Lost`] and goes on, reconnects with growing pauses, resumes
+/// from its own cursor and says [`WatchEvent::Live`] again. The stream **ends**
+/// after a [`WatchEvent::Resync`], and after a `Lost` no reconnecting can mend
+/// ([`CompanionError::ends_watch`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WatchEvent {
+    /// A change. A replay may repeat one: a change older than the last one
+    /// applied changes nothing.
+    Changed { sequence: u64, change: Change },
+    /// Every change up to `sequence` was sent and the connection follows the
+    /// server: the first time, and after each reconnect.
+    Live { sequence: u64 },
+    /// The changes cannot be replayed, and the stream ends: read a snapshot
+    /// and watch from it.
+    Resync,
+    /// The connection is down; why.
+    Lost(CompanionError),
+}
+
+/// One page of a listing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Page {
+    /// The projects its rows name that the snapshot may lack.
+    pub projects: Vec<ProjectRecord>,
+    pub threads: Vec<ThreadRecord>,
+    pub next: Option<Cursor>,
+}
+
+/// Who wrote a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Person,
+    Model,
+}
+
+/// One message of a conversation, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Message {
+    pub id: String,
+    pub role: Role,
+    pub at_ms: u64,
+    pub text: String,
+    /// Inherited from another conversation: left out and named by one line.
+    pub inherited: bool,
+    /// Tool calls made since the message before, counted.
+    pub tool_calls: u32,
+    /// The names of its attachments.
+    pub attachments: Vec<String>,
+}
+
+/// One page of a conversation's transcript.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Transcript {
+    pub thread_id: String,
+    pub title: String,
+    pub messages: Vec<Message>,
+    /// The last item's id this page reached.
+    pub last_id: Option<String>,
+    pub next: Option<Cursor>,
+}
+
+/// What the person does to a conversation (CO/AD-4's `organize`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Organize {
+    Settle,
+    Unsettle,
+    Archive,
+    Unarchive,
+    Pin,
+    Unpin,
+    Snooze { until_ms: u64 },
+    Unsnooze,
+}
+
+/// keeper's session with the server, as `issue` and `check` see it. The
+/// token itself never leaves the provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Grant {
+    pub session_id: String,
+    pub scopes: Vec<String>,
+    pub expires_at_ms: u64,
+}
+
+/// Whether keeper's session still holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GrantState {
+    /// It holds, until then.
+    Valid {
+        expires_at_ms: u64,
+    },
+    Expired,
+    Revoked,
+    /// keeper holds none.
+    None,
+}
+
+/// Where the companion window goes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum WindowTarget {
+    /// The server's own first page.
+    #[default]
+    Home,
+    /// One conversation.
+    Thread(String),
+    /// The server's own new-conversation page, with `prompt` filled in and
+    /// never sent.
+    New {
+        project_id: Option<String>,
+        prompt: Option<String>,
+    },
+}
+
+/// An address the companion window goes to, and the origin it stays on. It
+/// carries no credential.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WindowPlace {
+    pub url: String,
+    pub origin: String,
+}
+
+impl std::fmt::Debug for WindowPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The address may hold what the person wrote (a new conversation's text).
+        f.debug_struct("WindowPlace")
+            .field("origin", &self.origin)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The address that signs the companion window in, once: its fragment holds
+/// a one-time code, so it is printed nowhere.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WindowCode {
+    pub url: String,
+    pub origin: String,
+}
+
+impl std::fmt::Debug for WindowCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowCode")
+            .field("url", &"<one-time code>")
+            .field("origin", &self.origin)
+            .finish()
+    }
+}
+
+/// The companion window's own session with the server, as the provider
+/// remembers the last code it issued (CO/AD-8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowSession {
+    /// No code was issued since keeper last connected.
+    Never,
+    /// It was signed in, and its time has not passed.
+    Holds { expires_at_ms: u64 },
+    /// Its time has passed.
+    Expired,
+}
+
+/// The person's own companion server on this device (CO/AD-1): found, never
+/// started; reached over loopback only.
+///
+/// `probe` and `check` answer within a few seconds whatever the server does:
+/// `companion.status` waits for them, and any door may ask it.
+pub trait CompanionServer: Send + Sync {
+    /// Find the server and say what it is, before any credential.
+    fn probe(&self) -> BoxFuture<'_, Result<ServerFacts, CompanionError>>;
+    /// The active state, whole.
+    fn snapshot(&self) -> BoxFuture<'_, Result<Snapshot, CompanionError>>;
+    /// The changes after `sequence` ([`WatchEvent`] says how it ends).
+    /// Dropping the stream closes its connection.
+    fn watch(&self, sequence: u64) -> BoxStream<'static, WatchEvent>;
+    /// The archived conversations, whole.
+    fn archived(&self) -> BoxFuture<'_, Result<Archived, CompanionError>>;
+    /// The settled conversations older than those of the snapshot, newest
+    /// first, a page at a time.
+    fn older_settled(
+        &self,
+        cursor: Option<Cursor>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<Page, CompanionError>>;
+    /// One conversation's messages, a page at a time.
+    fn transcript(
+        &self,
+        thread_id: &str,
+        cursor: Option<Cursor>,
+    ) -> BoxFuture<'_, Result<Transcript, CompanionError>>;
+    /// Do `change` to one conversation, once: a command retried after a lost
+    /// connection is the same command.
+    fn organize(
+        &self,
+        thread_id: &str,
+        change: Organize,
+    ) -> BoxFuture<'_, Result<(), CompanionError>>;
+    /// Take keeper's credential (CO/AD-5) in place of any it holds, and keep
+    /// it: one the secret store does not keep, or one granted other than
+    /// asked, is given back and refused. The window's session is
+    /// [`WindowSession::Never`] from then on.
+    fn issue(&self) -> BoxFuture<'_, Result<Grant, CompanionError>>;
+    /// Whether keeper's credential still holds, renewing it when it is near
+    /// its end.
+    fn check(&self) -> BoxFuture<'_, Result<GrantState, CompanionError>>;
+    /// Give keeper's credential back. It is forgotten here even when the
+    /// server could not be told; the error then says so.
+    fn revoke(&self) -> BoxFuture<'_, Result<(), CompanionError>>;
+    /// The address of `target` on the server that runs now. Issues no code:
+    /// the window stays signed in by its own web data.
+    fn window_place(
+        &self,
+        target: WindowTarget,
+    ) -> BoxFuture<'_, Result<WindowPlace, CompanionError>>;
+    /// Whether the window was signed in, and whether its 30 days passed.
+    fn window_session(&self) -> BoxFuture<'_, Result<WindowSession, CompanionError>>;
+    /// Issue a one-time code that signs the window in, and remember it as
+    /// the window's session.
+    fn window_code(&self) -> BoxFuture<'_, Result<WindowCode, CompanionError>>;
+    /// End the window's session on the server and forget it here, as
+    /// [`CompanionServer::revoke`] does keeper's.
+    fn window_revoke(&self) -> BoxFuture<'_, Result<(), CompanionError>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A trait object of each port can be made.
+    #[test]
+    fn the_ports_are_object_safe() {
+        fn each(
+            _: Option<&dyn CompanionServer>,
+            _: Option<&dyn Redactor>,
+            _: Option<&dyn History>,
+            _: Option<&dyn Drives>,
+            _: Option<&dyn Secrets>,
+            _: Option<&dyn Clock>,
+            _: Option<&dyn Switch>,
+        ) {
+        }
+        each(None, None, None, None, None, None, None);
+        assert_eq!(Cursor::new("c").as_str(), "c");
+    }
+
+    /// A refusal is one bounded sentence, whatever the server wrote.
+    #[test]
+    fn a_refusal_is_one_plain_sentence() {
+        for (text, sentence) in [
+            ("Thread t1 is archived.", "Thread t1 is archived."),
+            ("Thread t1 is archived", "Thread t1 is archived."),
+            ("Is v0.1.17 yours? Say so.", "Is v0.1.17 yours?"),
+            ("It runs.\nat Object.run (a.js:1)", "It runs."),
+            ("one\u{1b}[31m two\r\n three", "one [31m two three."),
+            ("a\u{202e}b\u{200b}c", "abc."),
+            ("", "The companion server refused, and did not say why."),
+            (" \n.", "The companion server refused, and did not say why."),
+        ] {
+            assert_eq!(Refusal::new(text).sentence(), sentence, "{text:?}");
+        }
+        for long in ["x".repeat(4000), format!("{}!", "é".repeat(4000))] {
+            let cut = Refusal::new(&long);
+            assert_eq!(cut.sentence().chars().count(), REFUSAL_MAX);
+            assert!(cut.sentence().ends_with('…'));
+        }
+        let error = CompanionError::Refused(Refusal::new("It runs"));
+        assert_eq!(error.to_string(), "It runs.");
+    }
+
+    /// What signs the window in, and what the person wrote, print nowhere.
+    #[test]
+    fn a_windows_address_is_not_printed() {
+        let code = WindowCode {
+            url: "http://127.0.0.1:1/pair#token=SENTINEL".to_owned(),
+            origin: "http://127.0.0.1:1".to_owned(),
+        };
+        let place = WindowPlace {
+            url: "http://127.0.0.1:1/new?prompt=SENTINEL".to_owned(),
+            origin: "http://127.0.0.1:1".to_owned(),
+        };
+        for printed in [format!("{code:?}"), format!("{place:?}")] {
+            assert!(!printed.contains("SENTINEL"), "{printed}");
+            assert!(printed.contains("127.0.0.1:1"), "{printed}");
+        }
+    }
+
+    /// Only what the person alone can mend ends a watch.
+    #[test]
+    fn a_dropped_connection_does_not_end_a_watch() {
+        for error in [
+            CompanionError::Unreachable,
+            CompanionError::NotRunning,
+            CompanionError::Protocol,
+        ] {
+            assert!(!error.ends_watch(), "{error}");
+        }
+        for error in [
+            CompanionError::Revoked,
+            CompanionError::NotConnected,
+            CompanionError::WrongVersion("3".to_owned()),
+        ] {
+            assert!(error.ends_watch(), "{error}");
+        }
+    }
+}

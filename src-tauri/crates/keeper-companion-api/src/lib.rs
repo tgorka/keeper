@@ -1,0 +1,755 @@
+//! The companion module's contract (CO/AD-3, CO/AD-4): keeper beside the
+//! person's own coding-agent server on this device.
+//!
+//! keeper finds a server that already runs here and speaks to it over
+//! loopback only, while the person's device switch `companion.enabled` is on
+//! (CO/AD-1, CO/AD-2). This crate holds what every side agrees on: the
+//! operations and their effect classes, the view models, the closed list of
+//! reasons a status or an error names, and which operations the detached
+//! Atlas window may dispatch.
+//!
+//! # Who reaches what (CO/AD-4)
+//!
+//! | Operation | Effect | Detached Atlas |
+//! |---|---|---|
+//! | `companion.status` | read | yes |
+//! | `companion.threads` | secret | yes |
+//! | `companion.next` | secret | yes |
+//! | `companion.organize` | decide | yes |
+//! | `companion.connect`, `companion.disconnect` | decide | no |
+//! | `companion.keep` | decide | no |
+//! | `companion.save` | decide | yes |
+//! | `companion.settings` | secret | no |
+//! | `companion.window`, `companion.window_sign_in` | secret | never, and not the main window either |
+//!
+//! A `secret` or `decide` operation is never reachable from a door (the
+//! command line, MCP, the browser): it answers there as an unknown id does.
+//! The last two are keeper's own native opener's, in its own process
+//! ([`NATIVE_ONLY`]): where the companion window goes, which issues nothing,
+//! and the one-time code that signs it in. No webview ever receives either.
+
+use keeper_runtime_api::{CliHint, Effect, Kind, OperationSpec, ProposalForm, Scope};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+/// The module's id.
+pub const MODULE: &str = "companion";
+
+/// On or off, found, version, connected, history's state, a reason in words.
+pub const STATUS: &str = "companion.status";
+/// The rows of one shelf.
+pub const THREADS: &str = "companion.threads";
+/// A long poll: answers once the index revision passes the one given.
+pub const NEXT: &str = "companion.next";
+/// Settle, unsettle, archive, unarchive, pin, unpin, snooze or unsnooze one
+/// conversation.
+pub const ORGANIZE: &str = "companion.organize";
+/// Take keeper's credential from the companion server.
+pub const CONNECT: &str = "companion.connect";
+/// Give keeper's credential back.
+pub const DISCONNECT: &str = "companion.disconnect";
+/// Which projects' conversations are kept, and in which drive (CO/AD-13). With
+/// no drive it takes a yes back, whatever the server does and with the switch
+/// off.
+pub const KEEP: &str = "companion.keep";
+/// Write one conversation to its session now.
+pub const SAVE: &str = "companion.save";
+/// What Settings shows: what was found, the projects known, what the person
+/// chose to keep, and the drives with their readers.
+pub const SETTINGS: &str = "companion.settings";
+/// Where the companion window goes, with no code: keeper's own native
+/// opener's.
+pub const WINDOW: &str = "companion.window";
+/// The address with the one-time code that signs the companion window in:
+/// keeper's own native opener's.
+pub const WINDOW_SIGN_IN: &str = "companion.window_sign_in";
+
+/// The operations the detached Atlas window (`journey-*`) may dispatch, by
+/// name (CO/AD-4): every other `companion.*` is refused to it.
+pub const DETACHED_ATLAS: &[&str] = &[STATUS, THREADS, NEXT, ORGANIZE, SAVE];
+
+/// The operations no webview may dispatch, keeper's main window included:
+/// their answers stay in keeper's own process (CO/AD-4, CO/AD-8).
+pub const NATIVE_ONLY: &[&str] = &[WINDOW, WINDOW_SIGN_IN];
+
+/// The reason of the refusal of a sign-in the person was not asked about
+/// ([`WINDOW_SIGN_IN`], CO/AD-8): ask, then send `confirmed`.
+pub const ASK_FIRST: &str = "ask_first";
+/// The reason of a command the companion server refused; the message is its
+/// own sentence.
+pub const SERVER_REFUSED: &str = "companion_refused";
+/// The reason of a conversation the companion server does not hold.
+pub const UNKNOWN_THREAD: &str = "unknown_thread";
+
+/// The person's device switch (CO/AD-2): no file and no home document sets
+/// it, and while it is off keeper reads nothing of the companion's.
+pub const ENABLED_KEY: &str = "companion.enabled";
+
+/// Why the companion does not answer, or why a call was refused: one closed
+/// list for `companion.status` and every error (its `reason`), each with one
+/// sentence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum CompanionReason {
+    /// This build composes no companion server.
+    Unavailable,
+    /// The device switch is off.
+    Off,
+    /// The companion's command line was not found.
+    NoCli,
+    /// No companion server runs on this device.
+    NotRunning,
+    /// The server that answers is not the person's own.
+    NotYours,
+    /// The server speaks a protocol version keeper does not read.
+    WrongVersion,
+    /// keeper holds no credential for the server.
+    NotConnected,
+    /// The person took keeper's credential back in the companion.
+    Revoked,
+    /// The person has not said which conversations are kept.
+    NoConsent,
+    /// The drive's readers changed since the person said yes.
+    ReadersChanged,
+    /// The sessions zone is not kept on this device.
+    ZoneNotKept,
+    /// A conversation could not be written to the disk.
+    Disk,
+}
+
+impl CompanionReason {
+    /// Every reason, in the order above.
+    pub const ALL: [Self; 12] = [
+        Self::Unavailable,
+        Self::Off,
+        Self::NoCli,
+        Self::NotRunning,
+        Self::NotYours,
+        Self::WrongVersion,
+        Self::NotConnected,
+        Self::Revoked,
+        Self::NoConsent,
+        Self::ReadersChanged,
+        Self::ZoneNotKept,
+        Self::Disk,
+    ];
+
+    /// Its wire spelling: an error's `reason`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::Off => "off",
+            Self::NoCli => "no_cli",
+            Self::NotRunning => "not_running",
+            Self::NotYours => "not_yours",
+            Self::WrongVersion => "wrong_version",
+            Self::NotConnected => "not_connected",
+            Self::Revoked => "revoked",
+            Self::NoConsent => "no_consent",
+            Self::ReadersChanged => "readers_changed",
+            Self::ZoneNotKept => "zone_not_kept",
+            Self::Disk => "disk",
+        }
+    }
+
+    /// One sentence a person reads: what is the matter and, where there is
+    /// one, what to do.
+    #[must_use]
+    pub const fn sentence(self) -> &'static str {
+        match self {
+            Self::Unavailable => "The companion is not available in this build of keeper.",
+            Self::Off => "The companion is switched off on this device.",
+            Self::NoCli => {
+                "keeper cannot find the companion's command line on this device; if it is not on keeper's own PATH, set KEEPER_COMPANION_CLI to its full path and start keeper again."
+            }
+            Self::NotRunning => "The companion server is not running on this device.",
+            Self::NotYours => {
+                "The companion server on this device is not yours, so keeper does not connect to it."
+            }
+            Self::WrongVersion => {
+                "The companion server speaks a version keeper does not read; update one of them."
+            }
+            Self::NotConnected => "keeper is not connected to the companion server yet.",
+            Self::Revoked => {
+                "You took keeper's access back in the companion; connect again to use it here."
+            }
+            Self::NoConsent => "You have not chosen which conversations keeper keeps.",
+            Self::ReadersChanged => {
+                "The drive's readers changed since you chose it; keeper waits until you choose again."
+            }
+            Self::ZoneNotKept => {
+                "The sessions folder is not kept on this device, so keeper writes no conversation there; keep the drive on this device and pin its sessions folder in Files."
+            }
+            Self::Disk => "keeper could not write a conversation to the disk.",
+        }
+    }
+}
+
+/// What history writing is doing (CO/AD-13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum HistoryState {
+    /// The person has not chosen what is kept.
+    NotChosen,
+    /// Conversations are kept as chosen.
+    Keeping,
+    /// Writing stopped; the status's reason says why.
+    Stopped,
+}
+
+/// `companion.status`'s answer. It names no title, count or project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompanionStatusVm {
+    /// Whether the companion answers rows now.
+    pub available: bool,
+    /// The device switch.
+    pub enabled: bool,
+    /// Whether a server of the person's was found on this device.
+    pub found: bool,
+    /// The server's version, when one was found.
+    pub version: Option<String>,
+    /// Whether keeper holds a credential the server accepts.
+    pub connected: bool,
+    pub history: HistoryState,
+    /// Why it is not available, or what needs the person; `null` when all is
+    /// well.
+    pub reason: Option<CompanionReason>,
+    /// One sentence a person reads.
+    pub sentence: String,
+}
+
+impl CompanionStatusVm {
+    /// The status of a companion that does not answer, for `reason`.
+    #[must_use]
+    pub fn not_available(reason: CompanionReason, enabled: bool) -> Self {
+        Self {
+            available: false,
+            enabled,
+            found: false,
+            version: None,
+            connected: false,
+            history: HistoryState::NotChosen,
+            reason: Some(reason),
+            sentence: reason.sentence().to_owned(),
+        }
+    }
+}
+
+/// An input that names nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CompanionNoInput {}
+
+/// A shelf of conversations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum Shelf {
+    Active,
+    Settled,
+    Archived,
+}
+
+/// The state a conversation is shown in: the first that holds, in this
+/// order (CO/AD-7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ThreadState {
+    Archived,
+    NeedsYou,
+    Working,
+    Snoozed,
+    Settled,
+    Failed,
+    Idle,
+}
+
+/// What a conversation waiting for the person asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ThreadNeeds {
+    Question,
+    Approval,
+}
+
+/// The project a conversation belongs to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ThreadProjectVm {
+    pub id: String,
+    pub title: String,
+    /// The project's folder's last name, when it has one.
+    pub folder: Option<String>,
+}
+
+/// One conversation of a shelf. Every text has passed the redactor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ThreadRowVm {
+    pub id: String,
+    pub title: String,
+    pub project: ThreadProjectVm,
+    pub state: ThreadState,
+    /// What a conversation waiting for the person asks for; `null` otherwise.
+    pub needs: Option<ThreadNeeds>,
+    pub pinned: bool,
+    #[ts(type = "number")]
+    pub updated_at_ms: u64,
+    #[ts(type = "number | null")]
+    pub snoozed_until_ms: Option<u64>,
+    /// Whether a run is going on now.
+    pub working: bool,
+    /// How many subagents of its the server lists: they have no row.
+    pub subagents: u32,
+    /// The model the conversation runs on, as the server names it.
+    pub model: Option<String>,
+    /// The `keeper://` link of the file it is kept in; `null` when unsaved.
+    pub saved: Option<String>,
+    /// The last error's text, when it failed.
+    pub error: Option<String>,
+}
+
+/// How many conversations each shelf holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ShelfCountsVm {
+    pub active: u32,
+    pub settled: u32,
+    pub archived: u32,
+}
+
+/// `companion.threads`'s input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct ThreadsInput {
+    pub shelf: Shelf,
+    /// A page's `nextCursor`, opaque.
+    #[serde(default)]
+    #[ts(optional)]
+    pub cursor: Option<String>,
+    /// At most this many rows.
+    #[serde(default)]
+    #[ts(optional)]
+    pub limit: Option<u32>,
+}
+
+/// One page of a shelf.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ThreadsPageVm {
+    /// The index's revision this page was read at.
+    #[ts(type = "number")]
+    pub revision: u64,
+    pub counts: ShelfCountsVm,
+    pub rows: Vec<ThreadRowVm>,
+    /// The cursor of the next page; `null` on the last.
+    pub next_cursor: Option<String>,
+    #[ts(type = "number")]
+    pub as_of_ms: u64,
+    /// Whether the index follows the server live, or shows what it last saw.
+    pub live: bool,
+}
+
+/// `companion.next`'s input: answer once the index passes `revision`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct NextInput {
+    #[ts(type = "number")]
+    pub revision: u64,
+    pub shelf: Shelf,
+    #[serde(default)]
+    #[ts(optional)]
+    pub limit: Option<u32>,
+}
+
+/// What `companion.organize` does to a conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum OrganizeChange {
+    Settle,
+    Unsettle,
+    Archive,
+    Unarchive,
+    Pin,
+    Unpin,
+    /// Needs `snoozedUntilMs`.
+    Snooze,
+    Unsnooze,
+}
+
+/// `companion.organize`'s input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct OrganizeInput {
+    pub thread_id: String,
+    pub change: OrganizeChange,
+    /// Until when a snooze lasts; only with `snooze`.
+    #[serde(default)]
+    #[ts(optional, type = "number")]
+    pub snoozed_until_ms: Option<u64>,
+}
+
+/// `companion.organize`'s answer: the index's revision that shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OrganizedVm {
+    #[ts(type = "number")]
+    pub revision: u64,
+}
+
+/// Whose conversations a choice of `companion.keep` covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum KeepScope {
+    /// One project's (`projectId`).
+    Project,
+    /// Every project's.
+    All,
+}
+
+/// `companion.keep`'s input (CO/AD-13).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct KeepInput {
+    pub scope: KeepScope,
+    /// The project, with `project`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub project_id: Option<String>,
+    /// The drive conversations are kept in; `null` keeps none.
+    pub drive: Option<String>,
+    /// The drive's readers as keeper named them to the person before the yes.
+    pub readers_seen: Vec<String>,
+}
+
+/// `companion.save`'s input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct SaveInput {
+    pub thread_id: String,
+}
+
+/// `companion.save`'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SavedVm {
+    /// The `keeper://` link of the file the conversation is kept in.
+    pub saved: String,
+}
+
+/// `companion.settings`' answer (E01-REQ-16), for keeper's main window
+/// alone. Every text that came from the server has passed the redactor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompanionSettingsVm {
+    pub status: CompanionStatusVm,
+    /// The server found on this device; `null` while there is none, or the
+    /// switch is off.
+    pub server: Option<CompanionServerVm>,
+    /// The projects the server lists, by title.
+    pub projects: Vec<ThreadProjectVm>,
+    /// What the person chose to keep: for this server's home, and while none
+    /// is found or the switch is off, for every home keeper remembers.
+    pub choices: Vec<CompanionChoiceVm>,
+    /// The drives this device holds, by domain and name.
+    pub drives: Vec<CompanionDriveVm>,
+}
+
+/// The companion server found on this device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompanionServerVm {
+    pub version: String,
+    /// The loopback origin keeper speaks to it on.
+    pub origin: String,
+    /// Until when keeper's access holds unless keeper renews it; `null`
+    /// while keeper holds none.
+    #[ts(type = "number | null")]
+    pub access_ends_at_ms: Option<u64>,
+}
+
+/// One choice of `companion.keep` that stands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompanionChoiceVm {
+    pub scope: KeepScope,
+    /// The project, with `project`.
+    pub project_id: Option<String>,
+    /// The drive's id ([`CompanionDriveVm`]).
+    pub drive: String,
+    /// The ids of the readers the person saw when they chose.
+    pub readers_seen: Vec<String>,
+    /// Conversations begun after this are kept.
+    #[ts(type = "number")]
+    pub since_ms: u64,
+    /// Why nothing is written for this choice now; `null` when it is.
+    pub stopped: Option<CompanionReason>,
+}
+
+/// A drive conversations may be kept in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompanionDriveVm {
+    /// What `companion.keep` names it by.
+    pub id: String,
+    pub domain: String,
+    pub name: String,
+    /// Who reads it, as keeper knows; `null` while it does not, and then it
+    /// cannot be chosen.
+    pub readers: Option<Vec<CompanionReaderVm>>,
+    /// Whether this device keeps a new session of it: else no new conversation
+    /// can be written there.
+    pub sessions_kept: bool,
+}
+
+/// Someone who reads a drive.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompanionReaderVm {
+    pub id: String,
+    pub name: String,
+    pub agent: bool,
+}
+
+/// Where the companion window goes: at most one of the two. Neither shows
+/// the window as it is, or the server's first page.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct WindowInput {
+    /// A conversation to show.
+    #[serde(default)]
+    #[ts(optional)]
+    pub thread_id: Option<String>,
+    /// A new conversation's text, filled in and never sent; empty opens a new
+    /// conversation with none.
+    #[serde(default)]
+    #[ts(optional)]
+    pub prompt: Option<String>,
+}
+
+/// `companion.window`'s answer, in keeper's own process only: the address,
+/// which signs nobody in, the origin the window stays on, and whether the
+/// window is this connection's first.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WindowPlaceVm {
+    pub url: String,
+    pub origin: String,
+    /// No window was signed in since keeper connected: whatever an earlier
+    /// one kept on this device is another connection's, and is not used.
+    pub fresh: bool,
+}
+
+impl std::fmt::Debug for WindowPlaceVm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The address may hold what the person wrote.
+        f.debug_struct("WindowPlaceVm")
+            .field("origin", &self.origin)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `companion.window_sign_in`'s input.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct WindowSignInInput {
+    /// The person said yes in keeper's own dialog. Without it a sign-in that
+    /// is neither the first since connecting nor after the window's 30 days
+    /// is refused [`ASK_FIRST`], and no code is issued.
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+/// `companion.window_sign_in`'s answer, in keeper's own process only: the
+/// address whose fragment holds the one-time code. It prints as neither.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WindowSignInVm {
+    pub url: String,
+    pub origin: String,
+}
+
+impl std::fmt::Debug for WindowSignInVm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowSignInVm")
+            .field("url", &"<one-time code>")
+            .field("origin", &self.origin)
+            .finish()
+    }
+}
+
+fn schema<T: JsonSchema>() -> schemars::Schema {
+    schemars::schema_for!(T)
+}
+
+const fn op(
+    id: &'static str,
+    kind: Kind,
+    effect: Effect,
+    summary: &'static str,
+    input: fn() -> schemars::Schema,
+    output: fn() -> schemars::Schema,
+    words: &'static [&'static str],
+) -> OperationSpec {
+    OperationSpec {
+        id,
+        kind,
+        effect,
+        summary,
+        scope: Scope::App,
+        proposal: ProposalForm::None,
+        input,
+        output,
+        concise: &[],
+        page: None,
+        cli: CliHint {
+            words,
+            positional: &[],
+        },
+        wire_forbid: &[],
+        wire_fix: &[],
+        to_proposal: None,
+        wire_refuse: None,
+        wire_gate: None,
+        vectors: &[],
+    }
+}
+
+/// The `companion` module's catalogue (CO/AD-4). Only `companion.status`
+/// is reachable from a door; every other operation is `secret` or `decide`.
+pub static OPERATIONS: &[OperationSpec] = &[
+    op(
+        STATUS,
+        Kind::Query,
+        Effect::Read,
+        "whether the companion is on, found, its version, connected, and history's state, with \
+         a reason in words; never a title, a count or a project",
+        schema::<CompanionNoInput>,
+        schema::<CompanionStatusVm>,
+        &["companion", "status"],
+    ),
+    op(
+        THREADS,
+        Kind::Query,
+        Effect::Secret,
+        "one shelf's conversations (active, settled or archived), paged by an opaque cursor",
+        schema::<ThreadsInput>,
+        schema::<ThreadsPageVm>,
+        &["companion", "threads"],
+    ),
+    op(
+        NEXT,
+        Kind::Query,
+        Effect::Secret,
+        "a shelf's first page once the index's revision passes the one given",
+        schema::<NextInput>,
+        schema::<ThreadsPageVm>,
+        &["companion", "next"],
+    ),
+    op(
+        ORGANIZE,
+        Kind::Command,
+        Effect::Decide,
+        "settle, unsettle, archive, unarchive, pin, unpin, snooze or unsnooze one conversation",
+        schema::<OrganizeInput>,
+        schema::<OrganizedVm>,
+        &["companion", "organize"],
+    ),
+    op(
+        CONNECT,
+        Kind::Command,
+        Effect::Decide,
+        "take keeper's credential from the companion server on this device",
+        schema::<CompanionNoInput>,
+        schema::<CompanionStatusVm>,
+        &["companion", "connect"],
+    ),
+    op(
+        DISCONNECT,
+        Kind::Command,
+        Effect::Decide,
+        "give keeper's and the companion window's credentials back",
+        schema::<CompanionNoInput>,
+        schema::<CompanionStatusVm>,
+        &["companion", "disconnect"],
+    ),
+    op(
+        KEEP,
+        Kind::Command,
+        Effect::Decide,
+        "which projects' conversations are kept, and in which drive",
+        schema::<KeepInput>,
+        schema::<CompanionStatusVm>,
+        &["companion", "keep"],
+    ),
+    op(
+        SAVE,
+        Kind::Command,
+        Effect::Decide,
+        "write one conversation to its session now",
+        schema::<SaveInput>,
+        schema::<SavedVm>,
+        &["companion", "save"],
+    ),
+    op(
+        SETTINGS,
+        Kind::Query,
+        Effect::Secret,
+        "what Settings shows of the companion: the server found, its projects, what is kept and \
+         where, and the drives with their readers",
+        schema::<CompanionNoInput>,
+        schema::<CompanionSettingsVm>,
+        &["companion", "settings"],
+    ),
+    op(
+        WINDOW,
+        Kind::Query,
+        Effect::Secret,
+        "where the companion window goes, for keeper's own native opener; it issues no code",
+        schema::<WindowInput>,
+        schema::<WindowPlaceVm>,
+        &["companion", "window"],
+    ),
+    op(
+        WINDOW_SIGN_IN,
+        Kind::Command,
+        Effect::Secret,
+        "a one-time code that signs the companion window in, for keeper's own native opener",
+        schema::<WindowSignInInput>,
+        schema::<WindowSignInVm>,
+        &["companion", "window-sign-in"],
+    ),
+];
+
+#[cfg(test)]
+mod tests;

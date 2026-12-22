@@ -1,0 +1,477 @@
+/**
+ * The companion's conversations as a window reads them (companion E01 S6): nothing is asked while
+ * the switch is off, one wait at a time, and only while somebody looks.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@/lib/ipc/client", async (original) => ({
+  ...(await original<typeof import("@/lib/ipc/client")>()),
+  wireSettingsGet: vi.fn(),
+  frontendErrorReport: vi.fn(async () => undefined),
+}));
+
+import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
+import { wireSettingsGet } from "@/lib/ipc/client";
+import type { ThreadsPageVm } from "@/lib/ipc/gen/ThreadsPageVm";
+import { companionPage, companionStatus, companionThread } from "../../../dev/companion-fixture";
+import {
+  AGAIN_MS,
+  BETWEEN_MS,
+  chooseShelf,
+  companionStore,
+  companionSwitched,
+  lookAtCompanion,
+  organizeConversation,
+  resetCompanionForTest,
+  SHELF_STEP,
+  saveConversation,
+  showMoreConversations,
+  watchCompanion,
+} from "./companion";
+
+type Input = Record<string, unknown>;
+const UNAVAILABLE = {
+  code: "UNAVAILABLE",
+  reason: "not_running",
+  message: "The companion server is not running on this device.",
+  retryable: true,
+};
+
+/** Every call in order, and what each operation answers. */
+const calls: [string, Input][] = [];
+const named = (operation: string) => calls.filter(([name]) => name === operation);
+let answers: Record<string, (input: Input) => unknown> = {};
+/** The waits that are open, oldest first. */
+let waits: { answer(page: ThreadsPageVm): void; refuse(error: unknown): void }[] = [];
+
+const switched = (companion: boolean, lockHolder: string | null = null) =>
+  ({ companion, lockHolder }) as Awaited<ReturnType<typeof wireSettingsGet>>;
+const rows = (count: number, name = "t") =>
+  Array.from({ length: count }, (_, at) => companionThread(`${name}${at}`));
+const state = () => companionStore.getState();
+const ids = () => state().active?.rows.map(({ id }) => id);
+const later = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  calls.length = 0;
+  waits = [];
+  answers = {
+    "companion.status": () => companionStatus(null),
+    "companion.threads": () => companionPage(rows(2)),
+    "companion.next": () =>
+      new Promise((resolve, reject) => {
+        waits.push({ answer: resolve, refuse: reject });
+      }),
+    "companion.organize": () => ({ revision: 2 }),
+    "companion.save": () => ({ saved: "keeper://d/harbor/path/a.md" }),
+  };
+  resetCoreClientForTest({
+    call: async (operation: string, input: Input) => {
+      calls.push([operation, input]);
+      return answers[operation](input);
+    },
+  } as unknown as CoreClient);
+  resetCompanionForTest();
+  vi.mocked(wireSettingsGet).mockReset().mockResolvedValue(switched(true));
+});
+
+afterEach(() => {
+  resetCompanionForTest();
+  resetCoreClientForTest();
+  vi.useRealTimers();
+});
+
+describe("the switch", () => {
+  it("asks nothing of the companion while it is off", async () => {
+    vi.mocked(wireSettingsGet).mockResolvedValue(switched(false));
+    await lookAtCompanion();
+    const stop = watchCompanion();
+    await later(60_000);
+    stop();
+    expect(state().on).toBe(false);
+    expect(calls).toEqual([]);
+  });
+
+  it("is off where keeper has no local socket, and asked again after a failure", async () => {
+    vi.mocked(wireSettingsGet).mockRejectedValueOnce({
+      code: "internal",
+      message: "keeper is starting",
+      accountId: null,
+      retriable: true,
+    });
+    await lookAtCompanion();
+    expect([state().on, calls]).toEqual([null, []]);
+    vi.mocked(wireSettingsGet).mockRejectedValueOnce({
+      code: "unsupported",
+      message: "no",
+      accountId: null,
+      retriable: false,
+    });
+    await lookAtCompanion();
+    expect([state().on, calls]).toEqual([false, []]);
+  });
+
+  it("is not taken for off while keeper is still starting, or another keeper holds it", async () => {
+    vi.mocked(wireSettingsGet).mockResolvedValueOnce(switched(false, "lock_pending"));
+    await lookAtCompanion();
+    expect([state().on, calls]).toEqual([null, []]);
+    await lookAtCompanion();
+    expect(state().on).toBe(true);
+    // Turned on where this window did not hear of it: coming to the map asks.
+    companionSwitched(false);
+    await lookAtCompanion();
+    expect(state().on).toBe(true);
+  });
+
+  it("forgets what it read when it goes off, and drops an answer that comes after", async () => {
+    let answer: (page: ThreadsPageVm) => void = () => {};
+    answers["companion.threads"] = () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      });
+    const looking = lookAtCompanion();
+    await later();
+    companionSwitched(false);
+    answer(companionPage(rows(2)));
+    await looking;
+    expect(state()).toMatchObject({ on: false, status: null, active: null });
+  });
+
+  it("asks nothing more once it goes off under an open wait, whichever is heard first", async () => {
+    const OFF = { ...UNAVAILABLE, reason: "off", message: "It is switched off." };
+    // keeper ends the wait before this window hears of the switch.
+    await lookAtCompanion();
+    watchCompanion();
+    await later();
+    calls.length = 0;
+    waits[0].refuse(OFF);
+    await later(120_000);
+    expect(state()).toMatchObject({ on: false, status: null, active: null });
+    expect(calls).toEqual([]);
+
+    // And this window before the wait ends.
+    companionSwitched(true);
+    await lookAtCompanion();
+    watchCompanion();
+    await later();
+    calls.length = 0;
+    companionSwitched(false);
+    waits[1].refuse(UNAVAILABLE);
+    await later(120_000);
+    expect(calls).toEqual([]);
+  });
+
+  it("reads no further page once it goes off", async () => {
+    let answer: (page: ThreadsPageVm) => void = () => {};
+    await lookAtCompanion();
+    answers["companion.threads"] = () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      });
+    chooseShelf("settled");
+    await later();
+    calls.length = 0;
+    companionSwitched(false);
+    answer(companionPage(rows(1), { nextCursor: "1" }));
+    await later();
+    expect(calls).toEqual([]);
+  });
+
+  it("goes off here when keeper says so", async () => {
+    answers["companion.status"] = () => companionStatus("off");
+    await lookAtCompanion();
+    expect(state()).toMatchObject({ on: false, status: null, active: null });
+  });
+});
+
+describe("following", () => {
+  it("waits once at a time, from the revision it has, and shows what changed", async () => {
+    await lookAtCompanion();
+    expect(ids()).toEqual(["t0", "t1"]);
+    const stop = watchCompanion();
+    await later(20_000);
+    expect(named("companion.next")).toEqual([
+      ["companion.next", { revision: 1, shelf: "active", limit: 200 }],
+    ]);
+    waits[0].answer(companionPage(rows(3), { revision: 7 }));
+    await later();
+    expect(ids()).toEqual(["t0", "t1", "t2"]);
+    // A busy agent does not make a wait of every token.
+    await later(BETWEEN_MS - 1);
+    expect(named("companion.next")).toHaveLength(1);
+    await later(1);
+    expect(named("companion.next")[1][1]).toMatchObject({ revision: 7 });
+    stop();
+  });
+
+  it("asks nothing once nobody looks, and joins the open wait when somebody does again", async () => {
+    await lookAtCompanion();
+    watchCompanion()();
+    await later();
+    const first = watchCompanion();
+    await later();
+    first();
+    const second = watchCompanion();
+    await later();
+    expect(named("companion.next")).toHaveLength(1);
+    second();
+    waits[0].answer(companionPage(rows(1), { revision: 2 }));
+    await later(120_000);
+    // What it answered is kept; no other wait is begun.
+    expect(ids()).toEqual(["t0"]);
+    expect(named("companion.next")).toHaveLength(1);
+  });
+
+  it("keeps the last list when a wait fails, says it is not live, and asks ever more rarely", async () => {
+    await lookAtCompanion();
+    const stop = watchCompanion();
+    await later();
+    answers["companion.status"] = () => companionStatus("not_running");
+    answers["companion.threads"] = () => Promise.reject(UNAVAILABLE);
+    calls.length = 0;
+    const asked = () => named("companion.threads").length;
+    waits[0].refuse(UNAVAILABLE);
+    await later();
+    expect(state().active).toMatchObject({ live: false, rows: [{ id: "t0" }, { id: "t1" }] });
+    expect(state().status?.reason).toBe("not_running");
+    for (const [at, ms] of AGAIN_MS.entries()) {
+      await later(ms - 1);
+      expect(asked()).toBe(at);
+      await later(1);
+      expect(asked()).toBe(at + 1);
+    }
+    stop();
+  });
+
+  it("asks for the list itself after a failed wait, and says when it was last heard of", async () => {
+    answers["companion.threads"] = () => companionPage(rows(2), { asOfMs: 1_000 });
+    await lookAtCompanion();
+    const heard = Date.now();
+    const stop = watchCompanion();
+    await later(5_000);
+    waits[0].refuse(UNAVAILABLE);
+    await later();
+    // The page's own time is that of its last change, which may be long ago.
+    expect(state().active).toMatchObject({ live: false, asOfMs: heard });
+    calls.length = 0;
+    // Nothing changed in the meantime: a wait on what is known would be a long one.
+    await later(AGAIN_MS[0]);
+    expect(calls.map(([name]) => name)).toEqual(["companion.threads", "companion.status"]);
+    expect(state().active?.live).toBe(true);
+    await later(BETWEEN_MS);
+    expect(named("companion.next")).toHaveLength(1);
+    stop();
+  });
+
+  it("takes the list of a keeper that started anew, whose revision is lower", async () => {
+    answers["companion.threads"] = () => companionPage(rows(2), { revision: 90 });
+    await lookAtCompanion();
+    const stop = watchCompanion();
+    await later();
+    waits[0].answer(companionPage(rows(1), { revision: 2 }));
+    await later(BETWEEN_MS);
+    expect(ids()).toEqual(["t0"]);
+    expect(named("companion.next")[1][1]).toMatchObject({ revision: 2 });
+    stop();
+  });
+
+  it("keeps an answer that comes while a wait is open", async () => {
+    await lookAtCompanion();
+    const stop = watchCompanion();
+    await later();
+    waits[0].answer(companionPage(rows(2), { revision: 2 }));
+    await later();
+    let answer: (page: ThreadsPageVm) => void = () => {};
+    answers["companion.threads"] = () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      });
+    const act = organizeConversation("t1", "settle");
+    // The next wait begins before that answer comes, and stays open.
+    await later(BETWEEN_MS);
+    expect(waits).toHaveLength(2);
+    answer(companionPage(rows(1), { revision: 2 }));
+    await act;
+    expect(ids()).toEqual(["t0"]);
+    // Nor does the wait take it back, where it answers with what was before.
+    answers["companion.threads"] = () => companionPage(rows(4), { revision: 5 });
+    await saveConversation("t0");
+    waits[1].answer(companionPage(rows(1), { revision: 4 }));
+    await later();
+    expect(ids()).toHaveLength(4);
+    stop();
+  });
+
+  it("asks the companion's own word again when it stops or comes back", async () => {
+    await lookAtCompanion();
+    const stop = watchCompanion();
+    await later();
+    expect(named("companion.status")).toHaveLength(1);
+    waits[0].answer(companionPage(rows(2), { revision: 2, live: false }));
+    await later();
+    expect(named("companion.status")).toHaveLength(2);
+    stop();
+  });
+});
+
+describe("shelves", () => {
+  const shelf = (total: number) => (input: Input) => {
+    const { cursor = "0", limit } = input as { cursor?: string; limit: number };
+    if (input.shelf === "active") return companionPage(rows(1));
+    const from = Number(cursor);
+    // The first page of a shelf may be shorter than what was asked for.
+    const end = Math.min(total, from + (from === 0 ? Math.min(limit, 20) : limit));
+    return companionPage(rows(total, "s").slice(from, end), {
+      nextCursor: end < total ? String(end) : null,
+      counts: { active: 1, settled: total, archived: 0 },
+    });
+  };
+
+  it("reads a chosen shelf in pages, more of it on a press, and again when the list moved", async () => {
+    answers["companion.threads"] = shelf(120);
+    await lookAtCompanion();
+    chooseShelf("settled");
+    expect(state()).toMatchObject({ shelf: "settled", other: null });
+    await later();
+    expect(state().other?.page?.rows).toHaveLength(SHELF_STEP);
+    await showMoreConversations();
+    expect(state().other?.page?.rows).toHaveLength(2 * SHELF_STEP);
+    expect(new Set(state().other?.page?.rows.map(({ id }) => id)).size).toBe(2 * SHELF_STEP);
+
+    const stop = watchCompanion();
+    await later();
+    answers["companion.threads"] = shelf(119);
+    waits[0].answer(companionPage(rows(2), { revision: 2 }));
+    await later();
+    expect(state().other?.page).toMatchObject({ counts: { settled: 119 } });
+    expect(state().other?.page?.rows).toHaveLength(2 * SHELF_STEP);
+    stop();
+  });
+
+  it("keeps the rows it has when a further page, or the shelf itself, cannot be read again", async () => {
+    answers["companion.threads"] = (input) => {
+      if (input.cursor !== undefined) return Promise.reject(UNAVAILABLE);
+      return shelf(120)(input);
+    };
+    await lookAtCompanion();
+    chooseShelf("settled");
+    await later();
+    expect(state().other?.page?.rows).toHaveLength(20);
+    expect(state().other?.failed).toBe(UNAVAILABLE.message);
+    expect(await showMoreConversations()).toBe(UNAVAILABLE.message);
+    answers["companion.threads"] = () => Promise.reject(UNAVAILABLE);
+    await organizeConversation("s1", "unsettle");
+    expect(state().other).toMatchObject({ failed: UNAVAILABLE.message });
+    expect(state().other?.page?.rows).toHaveLength(20);
+  });
+
+  it("counts the archive only once keeper read it", async () => {
+    const counts = { active: 1, settled: 0, archived: 0 };
+    answers["companion.threads"] = ({ shelf }) =>
+      companionPage(rows(1), {
+        counts: { ...counts, archived: shelf === "archived" ? 41 : 0 },
+      });
+    await lookAtCompanion();
+    expect(state().archived).toBeNull();
+    chooseShelf("archived");
+    await later();
+    expect(state().archived).toBe(41);
+    chooseShelf("active");
+    await lookAtCompanion();
+    expect(state().archived).toBe(41);
+  });
+
+  it("reads no further page of a shelf the person left", async () => {
+    await lookAtCompanion();
+    const open: ((page: ThreadsPageVm) => void)[] = [];
+    answers["companion.threads"] = () =>
+      new Promise((resolve) => {
+        open.push(resolve);
+      });
+    chooseShelf("settled");
+    await later();
+    chooseShelf("archived");
+    await later();
+    calls.length = 0;
+    open[0](companionPage(rows(1), { nextCursor: "1" }));
+    await later();
+    expect(calls).toEqual([]);
+  });
+
+  it("says why a shelf could not be read, and forgets the answer of one left meanwhile", async () => {
+    await lookAtCompanion();
+    answers["companion.threads"] = () => Promise.reject(UNAVAILABLE);
+    chooseShelf("archived");
+    await later();
+    expect(state().other).toEqual({ shelf: "archived", page: null, failed: UNAVAILABLE.message });
+
+    let answer: (page: ThreadsPageVm) => void = () => {};
+    answers["companion.threads"] = () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      });
+    chooseShelf("settled");
+    await later();
+    chooseShelf("active");
+    answer(companionPage(rows(1)));
+    await later();
+    expect(state()).toMatchObject({ shelf: "active", other: null });
+  });
+});
+
+describe("what the person does", () => {
+  it("sends the change, then shows both shelves as they now are", async () => {
+    await lookAtCompanion();
+    chooseShelf("settled");
+    await later();
+    calls.length = 0;
+    answers["companion.threads"] = ({ shelf }) =>
+      companionPage(shelf === "active" ? rows(1) : rows(3, "s"), { revision: 2 });
+    await organizeConversation("t1", "settle");
+    expect(calls[0]).toEqual(["companion.organize", { threadId: "t1", change: "settle" }]);
+    expect(ids()).toEqual(["t0"]);
+    expect(state().other?.page?.rows).toHaveLength(3);
+    await saveConversation("t0");
+    expect(named("companion.save")).toEqual([["companion.save", { threadId: "t0" }]]);
+  });
+
+  it("does not show the old rows as they are now when they cannot be read after an act", async () => {
+    await lookAtCompanion();
+    answers["companion.threads"] = () => Promise.reject(UNAVAILABLE);
+    await organizeConversation("t1", "settle");
+    expect(ids()).toEqual(["t0", "t1"]);
+    expect(state().active?.live).toBe(false);
+  });
+
+  it("does one thing with a conversation at a time", async () => {
+    await lookAtCompanion();
+    let done: (answer: unknown) => void = () => {};
+    answers["companion.organize"] = () =>
+      new Promise((resolve) => {
+        done = resolve;
+      });
+    const settle = organizeConversation("t0", "settle");
+    expect(state().acting).toEqual(["t0"]);
+    expect(await organizeConversation("t0", "archive")).toMatch(/is being changed/);
+    expect(await saveConversation("t0")).toMatch(/is being changed/);
+    // Another conversation waits for nobody.
+    expect(await saveConversation("t1")).toBeNull();
+    expect(named("companion.organize")).toHaveLength(1);
+    done({ revision: 2 });
+    expect(await settle).toBeNull();
+    expect(state().acting).toEqual([]);
+    answers["companion.organize"] = () => Promise.reject(UNAVAILABLE);
+    await expect(organizeConversation("t0", "archive")).rejects.toBe(UNAVAILABLE);
+    // One that was refused leaves it free.
+    expect(state().acting).toEqual([]);
+  });
+
+  it("hands on what refused it, and moves nothing", async () => {
+    await lookAtCompanion();
+    const refusal = { code: "REFUSED", reason: "companion_refused", message: "It is running." };
+    answers["companion.organize"] = () => Promise.reject(refusal);
+    await expect(organizeConversation("t1", "settle")).rejects.toBe(refusal);
+    expect(ids()).toEqual(["t0", "t1"]);
+  });
+});

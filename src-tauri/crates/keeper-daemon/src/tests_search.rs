@@ -455,6 +455,7 @@ fn core() -> Core {
         build: "test".to_owned(),
         reserved_actions: Vec::new(),
         a2ui: None,
+        companion: None,
         state: None,
     })
     .expect("starts")

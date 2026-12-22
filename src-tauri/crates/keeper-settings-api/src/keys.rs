@@ -1354,6 +1354,23 @@ pub const KEYS: &[KeySpec] = &[
         summary: "The word that ends a spoken answer, as typed; matched case- and diacritic-insensitively while the answer is read aloud.",
         example: "\"stop\"",
     },
+    // ---- companion -------------------------------------------------------
+    // CO/AD-2 (story companion E01 S1): the person's switch for the
+    // companion; kept in `wire/state.db` beside `wire.enabled`, on only
+    // when it is `1`, surrounding spaces ignored.
+    KeySpec {
+        key: "companion.enabled",
+        family: false,
+        scope: Scope::SessionState,
+        travel: TravelClass::Never,
+        settable: Settable::Never(
+            "keeper's companion is switched on only on this device, by you; no file can switch it on",
+        ),
+        shape: Shape::Flag01,
+        default: "0",
+        summary: "Whether keeper speaks to your own coding-agent server on this device (the companion), over loopback only. While it is off keeper reads nothing of the companion's and opens no connection.",
+        example: "",
+    },
     // ---- wire ------------------------------------------------------------
     KeySpec {
         key: "wire.enabled",

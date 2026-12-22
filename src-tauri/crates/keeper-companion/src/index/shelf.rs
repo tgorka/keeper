@@ -1,0 +1,316 @@
+//! One page of a shelf, read from the listing, and what of the server a page
+//! asks for: the archive, and settled conversations older than the
+//! snapshot's.
+
+use std::cmp::Reverse;
+
+use keeper_companion_api::{CompanionReason, Shelf, ShelfCountsVm, ThreadsPageVm};
+use keeper_ports::companion::{ProjectRecord, ThreadRecord};
+
+use super::place::{Mark, Place};
+use super::state::{rank, row_vm, shelf_of, state, subagent_counts};
+use super::{More, Slot};
+use crate::{Companion, Fault, Listing};
+
+/// The most older settled conversations the server gives in one page.
+const OLDER_PAGE: usize = 50;
+
+/// The settled shelf's groups: what the server lists, then what is older than
+/// its list.
+const LISTED: u8 = 0;
+const OLDER: u8 = 1;
+
+/// One row taken out of the listing, with what it shows beside it.
+struct Taken {
+    row: ThreadRecord,
+    project: Option<ProjectRecord>,
+    subagents: u32,
+}
+
+/// A page taken out of the listing, before its texts are cleaned.
+struct Page {
+    rows: Vec<Taken>,
+    next: Option<Mark>,
+    counts: ShelfCountsVm,
+    as_of_ms: u64,
+    live: bool,
+}
+
+/// What a page is, or what it needs first.
+enum Read {
+    Page(Page),
+    /// So many older settled conversations, asked for from here on.
+    Older {
+        epoch: u64,
+        more: More,
+        missing: usize,
+    },
+}
+
+/// Which page of a shelf.
+struct Asked<'a> {
+    shelf: Shelf,
+    after: Option<&'a Mark>,
+    limit: usize,
+}
+
+/// The fault of a page asked for before any list: why there is none.
+fn unlisted(slot: &Slot) -> Fault {
+    Fault::Unavailable(slot.reason().unwrap_or(CompanionReason::NotConnected))
+}
+
+/// `limit` rows of `shelf` after the row `after` names, or its first.
+pub(super) async fn page(
+    companion: &Companion,
+    shelf: Shelf,
+    after: Option<&Mark>,
+    limit: usize,
+) -> Result<ThreadsPageVm, Fault> {
+    let revision = companion.notices().revision();
+    let slot = companion.index();
+    if companion.listing(|listing| listing.as_of_ms()).is_none() {
+        return Err(unlisted(slot));
+    }
+    if shelf == Shelf::Archived {
+        archive_for(companion, after.is_none()).await?;
+    }
+    let asked = Asked {
+        shelf,
+        after,
+        limit,
+    };
+    let now_ms = companion.now_ms();
+    let mut unanswered = None;
+    let page = loop {
+        let read = companion
+            .listing(|listing| take(slot, listing, &asked, now_ms, unanswered.is_some()))
+            .ok_or_else(|| unlisted(slot))?;
+        match (read, unanswered.take()) {
+            // While the server cannot answer, the rows read before.
+            (Read::Page(page), Some(fault)) if page.rows.is_empty() => return Err(fault),
+            (Read::Page(page), _) => break page,
+            (
+                Read::Older {
+                    epoch,
+                    more,
+                    missing,
+                },
+                _,
+            ) => {
+                if let Err(fault) = read_older(companion, epoch, more, missing).await {
+                    if !unreachable(&fault) {
+                        return Err(fault);
+                    }
+                    unanswered = Some(fault);
+                }
+            }
+        }
+    };
+    let archived = shelf == Shelf::Archived;
+    let rows = page
+        .rows
+        .iter()
+        .map(|taken| {
+            row_vm(
+                companion,
+                &taken.row,
+                taken.project.as_ref(),
+                taken.subagents,
+                now_ms,
+                archived,
+            )
+        })
+        .collect();
+    Ok(ThreadsPageVm {
+        revision,
+        counts: page.counts,
+        rows,
+        next_cursor: page.next.map(|mark| mark.cursor(shelf)),
+        as_of_ms: page.as_of_ms,
+        live: page.live,
+    })
+}
+
+/// A call the server did not answer, the switch still on: a page then shows
+/// what was read before.
+fn unreachable(fault: &Fault) -> bool {
+    matches!(fault, Fault::Unavailable(reason) if *reason != CompanionReason::Off)
+}
+
+/// Have the archive a page shows: read for its `first` page and whenever what
+/// was read may be behind. While the server cannot answer it is the archive as
+/// last read, which one from before the list shown is only while that is not
+/// live either.
+async fn archive_for(companion: &Companion, first: bool) -> Result<(), Fault> {
+    let slot = companion.index();
+    let (read, behind) = slot.archive_read();
+    if !first && read && !behind {
+        return Ok(());
+    }
+    match read_archive(companion).await {
+        Err(fault) if read && unreachable(&fault) => {
+            let live = companion.listing(|listing| listing.live());
+            if behind && live {
+                Err(fault)
+            } else {
+                Ok(())
+            }
+        }
+        answer => answer,
+    }
+}
+
+/// Read the archive, whole, into the slot.
+pub(super) async fn read_archive(companion: &Companion) -> Result<(), Fault> {
+    let slot = companion.index();
+    loop {
+        let epoch = slot.epoch();
+        let archived = companion.ask(|server| server.archived()).await?;
+        let kept = companion.listing(|listing| {
+            let kept = slot.set_archive(epoch, archived.sequence, archived.threads);
+            if kept {
+                add_unknown(listing, archived.projects);
+            }
+            kept
+        });
+        // Else a whole list came meanwhile, and this is of the one before.
+        if kept {
+            return Ok(());
+        }
+    }
+}
+
+/// Read a page of the older settled conversations into the slot, `missing` of
+/// them or as many as the server gives at once. One of a list since replaced,
+/// or that another page read meanwhile, is dropped.
+async fn read_older(
+    companion: &Companion,
+    epoch: u64,
+    more: More,
+    missing: usize,
+) -> Result<(), Fault> {
+    let from = match &more {
+        More::From(cursor) => Some(cursor.clone()),
+        More::Unasked | More::End => None,
+    };
+    let limit = u32::try_from(missing.min(OLDER_PAGE)).unwrap_or(1);
+    let page = companion
+        .ask(|server| server.older_settled(from, limit))
+        .await?;
+    companion.listing(|listing| {
+        if companion
+            .index()
+            .add_older(epoch, &more, page.threads, page.next)
+        {
+            add_unknown(listing, page.projects);
+        }
+    });
+    Ok(())
+}
+
+/// Know the projects of `projects` no list or change named: of those it did,
+/// it has the newer.
+fn add_unknown(listing: &mut Listing, mut projects: Vec<ProjectRecord>) {
+    projects.retain(|project| listing.project(&project.id).is_none());
+    listing.add_projects(projects);
+}
+
+/// The page `asked` for out of the listing, or what it needs of the server
+/// first; `None` while nothing is listed. `unanswered`: the server was asked
+/// and did not answer, so the page is of what there is.
+///
+/// A settled page is filled from the server until it is whole or there is no
+/// more, but for a first page the listing has any row for: that asks nothing.
+fn take(
+    slot: &Slot,
+    listing: &Listing,
+    asked: &Asked<'_>,
+    now_ms: u64,
+    unanswered: bool,
+) -> Option<Read> {
+    let as_of_ms = listing.as_of_ms()?;
+    let cached = slot.cached();
+    let mut active: Vec<(Place<'_>, &ThreadRecord)> = Vec::new();
+    let mut settled: Vec<(Place<'_>, &ThreadRecord)> = Vec::new();
+    for row in listing.threads().filter(|row| row.subagent_of.is_none()) {
+        let state = state(row, now_ms, false);
+        match shelf_of(state) {
+            Shelf::Active => {
+                let place = (rank(row, state), Reverse(Some(row.updated_at_ms)), &*row.id);
+                active.push((place, row));
+            }
+            Shelf::Settled => settled.push(((LISTED, Reverse(row.settled_at_ms), &row.id), row)),
+            Shelf::Archived => {}
+        }
+    }
+    // What is listed is in no other place, whatever was read of it before.
+    let unlisted = |row: &&ThreadRecord| listing.thread(&row.id).is_none();
+    let archive_rows = || cached.archived().iter().filter(unlisted);
+    let archived: Vec<(Place<'_>, &ThreadRecord)> = archive_rows()
+        .filter(|row| row.subagent_of.is_none())
+        .map(|row| ((0, Reverse(row.archived_at_ms), &*row.id), row))
+        .collect();
+    let more_on_server = match &cached.more {
+        More::Unasked => listing.older_settled() > 0,
+        More::From(_) => true,
+        More::End => false,
+    };
+    let any_settled = !settled.is_empty();
+    let listed = settled.len();
+    let older = cached.older.iter().filter(unlisted);
+    settled.extend(older.map(|row| ((OLDER, Reverse(row.settled_at_ms), &*row.id), row)));
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    let counts = ShelfCountsVm {
+        active: count(active.len()),
+        settled: if more_on_server {
+            count(listed).saturating_add(listing.older_settled())
+        } else {
+            count(settled.len())
+        },
+        archived: count(archived.len()),
+    };
+    let mut rows = match asked.shelf {
+        Shelf::Active => active,
+        Shelf::Settled => settled,
+        Shelf::Archived => archived,
+    };
+    if let Some(after) = asked.after {
+        rows.retain(|(place, _)| *place > after.place());
+    }
+    rows.sort_unstable_by_key(|(place, _)| *place);
+    let more_on_server = more_on_server && asked.shelf == Shelf::Settled;
+    let whole = rows.len() >= asked.limit || (asked.after.is_none() && any_settled);
+    if more_on_server && !whole && !unanswered {
+        return Some(Read::Older {
+            epoch: cached.epoch,
+            more: cached.more.clone(),
+            missing: asked.limit - rows.len(),
+        });
+    }
+    let more = rows.len() > asked.limit || more_on_server;
+    rows.truncate(asked.limit);
+    let next = rows
+        .last()
+        .filter(|_| more)
+        .map(|(place, _)| Mark::of(*place));
+    let subagents = if asked.shelf == Shelf::Archived {
+        subagent_counts(listing.threads().chain(archive_rows()))
+    } else {
+        subagent_counts(listing.threads())
+    };
+    let rows = rows
+        .into_iter()
+        .map(|(_, row)| Taken {
+            row: row.clone(),
+            project: listing.project(&row.project_id).cloned(),
+            subagents: subagents.get(&row.id).copied().unwrap_or(0),
+        })
+        .collect();
+    Some(Read::Page(Page {
+        rows,
+        next,
+        counts,
+        as_of_ms,
+        live: listing.live(),
+    }))
+}

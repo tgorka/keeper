@@ -1,0 +1,23 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/api/auth/session",
+    "headers": {}
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "authenticated": false,
+      "auth": {
+        "policy": "loopback-browser",
+        "bootstrapMethods": ["one-time-token"],
+        "sessionMethods": ["browser-session-cookie", "bearer-access-token", "dpop-access-token"],
+        "sessionCookieName": "t3_session_3792_a29d81d75689",
+        "serverUpdateScope": "environment:maintain"
+      }
+    }
+  }
+}

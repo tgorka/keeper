@@ -1,0 +1,37 @@
+[
+  {
+    "dir": "send",
+    "frame": {
+      "_tag": "Request",
+      "id": "10",
+      "tag": "orchestration.dispatchCommand",
+      "payload": {
+        "type": "message.dispatch",
+        "commandId": "10000000-0000-4000-8000-000000000008",
+        "threadId": "00000000-0000-4000-8000-000000000011",
+        "messageId": "00000000-0000-4000-8000-000000001900",
+        "text": "x",
+        "dispatchMode": {
+          "type": "start_immediately"
+        }
+      },
+      "headers": []
+    }
+  },
+  {
+    "dir": "recv",
+    "frame": {
+      "_tag": "Exit",
+      "requestId": "10",
+      "exit": {
+        "_tag": "Failure",
+        "cause": [
+          {
+            "_tag": "Die",
+            "defect": "Missing key\n  at [\"createdBy\"]"
+          }
+        ]
+      }
+    }
+  }
+]

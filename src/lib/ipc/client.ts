@@ -1172,6 +1172,20 @@ export async function journeyOpenWindow(
 }
 
 /**
+ * Open the companion window (CO/AD-4, CO/AD-8) at a conversation (`threadId`), or at a new one with
+ * `prompt` filled in and never sent (empty: a new one with no text), or as it was. For keeper's app
+ * window and the detached Atlas. Answers only whether it is open, never an address: `false` while
+ * the window is not built. Rejects with the Core API's {@link CoreError}, whose `message` says why
+ * nothing opened: a `companion.status` reason (`not_running`, `off`…), `INVALID_ARGUMENT` for both a
+ * conversation and a text, or `UNSUPPORTED` where keeper hosts no companion.
+ */
+export async function companionOpen(
+  target: { threadId?: string; prompt?: string } = {},
+): Promise<boolean> {
+  return await invoke<boolean>("companion_open", target);
+}
+
+/**
  * Said by Rust when a capability that can change while keeper runs has changed
  * — today the phone's `sessions`, when its first sessions zone lands or its
  * last one goes (98.2). Payload-free: ask {@link capabilities} again. Mirrors
@@ -4604,7 +4618,8 @@ export async function wireSettingsGet(): Promise<WireSettingsVm> {
 
 /**
  * Change the wire's settings on this device: `wire.enabled`, `wire.writes`, the reach list as
- * `(server, domain)` pairs, the ticked vaults, `wire.surfaces` and `wire.web`. Rust refuses a
+ * `(server, domain)` pairs, the ticked vaults, `wire.surfaces`, `wire.web` and the companion's
+ * switch, `companion.enabled`. Rust refuses a
  * domain that may not be listed; resolves with the settings after. A change of `wire.web` also
  * writes or removes the browser's host manifests outside a Nix install: when they cannot be
  * written the switch is set all the same and the promise rejects with why.
@@ -4619,6 +4634,8 @@ export async function wireSettingsSet(change: {
   surfaces?: boolean;
   /** Whether keeper's browser extension may use keeper (`wire.web`, KD/AD-6). */
   web?: boolean;
+  /** Whether keeper speaks to the person's own companion server (`companion.enabled`, CO/AD-2). */
+  companion?: boolean;
 }): Promise<WireSettingsVm> {
   return await invoke<WireSettingsVm>("wire_settings_set", { change });
 }

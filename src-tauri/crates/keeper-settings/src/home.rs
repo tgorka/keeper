@@ -10,9 +10,9 @@ use std::collections::BTreeSet;
 
 use keeper_ports::Replica;
 use keeper_settings_api::home::{
-    parse_card, parse_channels, parse_features, resolve, Card, Channel, DeviceFacts, HomeFault,
-    Layer, LayerKind, Origin, OriginKind, ResolvedFeature, Stage, CARD_KEY, CHANNELS_KEY,
-    FEATURES_KEY,
+    device_only_named, parse_card, parse_channels, parse_features, resolve, Card, Channel,
+    DeviceFacts, HomeFault, Layer, LayerKind, Origin, OriginKind, ResolvedFeature, Stage, CARD_KEY,
+    CHANNELS_KEY, FEATURES_KEY,
 };
 use keeper_settings_api::write::DomainKind;
 use serde::{Deserialize, Serialize};
@@ -355,9 +355,22 @@ fn document<T>(
             }
             .to_owned()
         })
-        .and_then(|text| parse(&text).map_err(|refused| refused.to_string()));
+        .and_then(|text| {
+            parse(&text)
+                .map(|document| (document, device_only_named(&text)))
+                .map_err(|refused| refused.to_string())
+        });
     match parsed {
-        Ok(document) => Some(document),
+        // A device switch the document names is ignored, and named (CO/AD-2);
+        // the rest of the document applies.
+        Ok((document, named)) => {
+            faults.extend(
+                named
+                    .into_iter()
+                    .map(|named| fault(source, key, named.to_string())),
+            );
+            Some(document)
+        }
         Err(sentence) => {
             faults.push(fault(source, key, sentence));
             None

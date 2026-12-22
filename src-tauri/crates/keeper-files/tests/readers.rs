@@ -884,6 +884,68 @@ fn s1194_a_role_added_later_gets_its_default_pin_and_a_removed_one_stays_removed
     );
 }
 
+/// Whether this device keeps what will be written somewhere, before it is: a
+/// rule over the path, or a folder above it pinned, that is there or not; the
+/// size floor, which pins small files alone, does not count.
+#[test]
+fn a_path_not_written_yet_is_kept_where_its_zone_is_pinned() {
+    let world = World::new();
+    world.file("60-sessions/active/s1/README.md", b"r\n");
+    let dev = person(&world, "ana.1");
+    let new = "60-sessions/active/s2/conversations/c.md";
+    let keeps = |path| dev.files.keeps_path(DRIVE, path).expect("asked");
+    assert!(!keeps(new), "nothing is pinned");
+    dev.files.set_pin_floor(DRIVE, Some(10_000)).expect("floor");
+    assert!(!keeps(new), "the floor does not keep a zone");
+    dev.files
+        .set_roles_pinned(DRIVE, &roles(), DeviceUse::default())
+        .expect("roles");
+    assert!(keeps(new), "the sessions zone's own rule");
+    assert!(!keeps("elsewhere/c.md"));
+    dev.files.set_pin_rules(DRIVE, &[]).expect("no rule");
+    assert!(!keeps(new));
+    dev.files
+        .pin(
+            &Target::Path {
+                drive: DRIVE.to_owned(),
+                path: "60-sessions/active".to_owned(),
+            },
+            &mut |_| {},
+        )
+        .expect("a pinned folder");
+    assert!(keeps(new), "the folder above it is pinned");
+    assert!(!keeps("60-sessions/archive/2026/s0/conversations/c.md"));
+    dev.files
+        .set_pin_rules(DRIVE, &["60-sessions/active/**".to_owned()])
+        .expect("one rule");
+    assert!(dev
+        .files
+        .keeps_path(DRIVE, "60-sessions/active/../archive/c.md")
+        .is_err());
+}
+
+/// A drive's folder is here while it is the one that was chosen: not before
+/// there is one, not when it is gone, and not when an empty one stands in its
+/// place, as a mount point does without its volume.
+#[test]
+fn a_folder_in_the_place_of_the_drives_is_not_it() {
+    let world = World::new();
+    world.file("a.md", b"a\n");
+    let dev = person(&world, "ana.1");
+    let here = || dev.files.folder_is_here(DRIVE).expect("asked");
+    assert!(here());
+    let folder = dev.path("");
+    let aside = folder.with_file_name("aside");
+    std::fs::rename(&folder, &aside).expect("gone");
+    assert!(!here(), "gone");
+    std::fs::create_dir(&folder).expect("another");
+    assert!(!here(), "an empty one in its place");
+    std::fs::remove_dir(&folder).expect("gone");
+    std::fs::rename(&aside, &folder).expect("back");
+    assert!(here(), "back as it was");
+    assert!(!dev.files.folder_is_here("another").expect("asked"));
+}
+
 /// What this device keeps for its own search index (JS/AD-2): the bytes of a
 /// row from the drive's folder while they are that row's, else from the
 /// cache, else none; and never a request.

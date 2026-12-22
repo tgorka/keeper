@@ -1,0 +1,13 @@
+[Desktop Entry]
+# keeper's companion window runs in a process of its own under the app id
+# dev.tgorka.keeper.companion: this entry gives that window its name and
+# keeper's icon in a dock or a switcher. It is started from keeper, never from
+# a launcher, so it is hidden there and opens keeper.
+Type=Application
+Name=Companion
+Comment=keeper's companion window
+Exec=keeper
+Icon=dev.tgorka.keeper
+Terminal=false
+NoDisplay=true
+StartupWMClass=dev.tgorka.keeper.companion

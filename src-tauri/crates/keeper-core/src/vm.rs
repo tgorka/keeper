@@ -1663,6 +1663,9 @@ pub enum EgressKind {
     /// serves this device. Present only while the setting holds an address
     /// keeper contacts.
     AgentsServer,
+    /// The person's own T3 server on this device (CO/AD-2): loopback only,
+    /// and only while the companion is switched on. Its host and port.
+    Loopback,
 }
 
 /// One network destination keeper contacts, derived from live app state (Story

@@ -6,6 +6,7 @@ import {
   CHANGED_WAIT_MS,
   type DriveFolder,
   findRecordingsFolders,
+  findSessionsFolders,
   useDriveFolders,
 } from "./drive-folders";
 
@@ -95,9 +96,16 @@ describe("a feature's folders", () => {
         profileId: "files-tg",
       },
     ]);
+    // Another role's folder is found the same way.
+    files.filesRoles.mockResolvedValue({ sessions: "40-media/recordings", recordings: "x" });
+    expect((await findSessionsFolders()).folders[0]).toMatchObject({
+      domain: "tgdrive",
+      link: "keeper://d/tgdrive/node/r1",
+    });
+    files.filesReadonlyRoots.mockClear();
     // Read once: nothing polls while nothing changed.
     await pass(120_000);
-    expect(files.filesReadonlyRoots).toHaveBeenCalledTimes(1);
+    expect(files.filesReadonlyRoots).not.toHaveBeenCalled();
   });
 
   it("are read again when a drive's graph moves, a burst once, until the map is left", async () => {

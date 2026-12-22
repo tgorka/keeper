@@ -108,6 +108,13 @@ reason = "keeper's own version and catalogue digest; no person's data"
 sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
+id = "companion.status"
+change = "added"
+reviewer = "companion E01 S1 (keeper-companion-api), Opus 5.5 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "read (CO/AD-4): whether the companion is switched on, found, its version, connected and history's state, with one reason of a closed list in words; never a conversation, title, count or project; composed only by keeperd and the desktop app, with no provider yet, so it answers unavailable; while companion.enabled is off it asks the companion server nothing (CO/AD-2); scope App, nothing written; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
 id = "files.delete"
 change = "added"
 reviewer = "w3-filesmv rung (owner 2026-12-01 \"3. yes\") and its fix rounds 1-2, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"

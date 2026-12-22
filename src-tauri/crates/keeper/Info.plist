@@ -44,5 +44,18 @@
 	-->
 	<key>NSCameraUsageDescription</key>
 	<string>keeper uses your camera only when you turn it on for a recording, scan a setup code, or take a photo for a chat. Recordings and setup scans stay local on this Mac. A photo you take is sent only to the chat you send it in.</string>
+	<!--
+	  Companion E01 S5 (CO/AD-8): the companion window (this app's own
+	  program in a process of its own) shows the companion server's own web
+	  client, which listens on loopback over plain http (127.0.0.1, ::1 or
+	  localhost, never another host: keeper accepts no other server). App Transport Security refuses plain http to a WKWebView
+	  unless local networking is allowed; this key allows loopback and local
+	  names only, and no arbitrary load.
+	-->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 </dict>
 </plist>

@@ -1,0 +1,17 @@
+{
+  "chunksBeforeStall": 8,
+  "chunksAfterOneAck": 9,
+  "kinds": [
+    "snapshot",
+    "snapshot",
+    "synchronized",
+    "thread.updated",
+    "thread.updated",
+    "thread.updated",
+    "thread.updated",
+    "thread.updated",
+    "thread.updated",
+    "thread.updated"
+  ],
+  "lastPinnedAt": null
+}

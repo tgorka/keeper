@@ -10,7 +10,9 @@
 //!
 //! Beside the port: [`Source`], one database a device holds and who it is
 //! in it, and [`server`], the agents server's address grammar every
-//! replica path and request reads the same way.
+//! replica path and request reads the same way. And [`companion`], the
+//! port between keeper's companion module and the person's own
+//! coding-agent server (CO/AD-3).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -19,6 +21,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 use tokio::sync::watch;
 
+pub mod companion;
 pub mod layout;
 pub mod server;
 pub mod transfer;

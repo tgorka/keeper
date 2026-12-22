@@ -468,6 +468,9 @@ async fn serve(data_dir: PathBuf, lock: Arc<DataLock>) {
         }
     };
     bind_domains(&core, data_dir.clone(), watching.clone());
+    // CO/AD-3: the companion is followed while its switch is on, for the rest
+    // of the run.
+    tauri::async_runtime::spawn(Arc::clone(&core).follow_companion(watching.clone()));
     crate::a2ui_store::open(data_dir.clone()).await;
     core.follow_switch(data_dir, lock, crate::daemon_shell::ports(), watching)
         .await;
@@ -1119,6 +1122,7 @@ mod tests {
                 "never in keeper.db"
             );
             assert!(settings.enabled && settings.surfaces);
+            assert!(!settings.companion, "off until the person turns it on");
             assert_eq!(settings.lock_holder, None);
             assert!(
                 until(Duration::from_secs(15), || socket.exists()),

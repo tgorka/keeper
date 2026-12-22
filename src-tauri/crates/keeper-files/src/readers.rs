@@ -269,6 +269,41 @@ impl Files {
         })
     }
 
+    /// Whether this device keeps a file at `path` of `drive`, written there
+    /// yet or not: a pin rule selects its path, or it or a folder above it is
+    /// pinned. The size floor pins small files alone and does not count. A
+    /// path that is not plain is refused, not matched.
+    pub fn keeps_path(&self, drive: &str, path: &str) -> Result<bool, FilesError> {
+        keeper_paths::plain_segments(path)
+            .map_err(|refusal| FilesError::PathRefused(format!("{refusal:?}")))?;
+        if self.rule_pin_of(drive, path, None)? != PinSource::None {
+            return Ok(true);
+        }
+        let mut at = path;
+        loop {
+            match self.resolve_path(drive, at) {
+                // What is above it is asked by `pinned_by`.
+                Ok(entry) => return Ok(self.pinned_by(drive, &entry, at)? != PinSource::None),
+                Err(FilesError::NotFound(_) | FilesError::NotAFolder(_)) => {}
+                Err(other) => return Err(other),
+            }
+            match at.rsplit_once('/') {
+                Some((above, _)) => at = above,
+                None => return Ok(false),
+            }
+        }
+    }
+
+    /// Whether `drive`'s folder on this device is the one it is bound to, now:
+    /// a folder whose volume is not mounted, or that another took the place
+    /// of, is not, and nothing written there would reach the drive.
+    pub fn folder_is_here(&self, drive: &str) -> Result<bool, FilesError> {
+        match self.local.folder_binding(drive)?.folder {
+            Some(folder) => Ok(self.generation_of(drive, &folder)?.is_some()),
+            None => Ok(false),
+        }
+    }
+
     /// Whether `path` of `drive` is a live file or folder of the manifest,
     /// asked of the replica and never of the disk: a file not pinned here
     /// is still in the drive.

@@ -57,6 +57,12 @@ pub const AGENT_KEYS: [&str; 5] = [
     "device.name",
     "ui.default_agent_chooser_dismissed",
 ];
+/// The companion's device switch (CO/AD-2, story companion E01 S1): kept
+/// here, like `wire.enabled`, set by the same `wire.settings_set`, and never
+/// copied from `keeper.db` (no file and no home document sets it, so
+/// `keeper.db` holds none to copy). What the person chose to keep and what was
+/// written stand beside it, in tables of their own (`crate::companion`).
+pub const COMPANION_ENABLED: &str = keeper_companion_api::ENABLED_KEY;
 /// `meta`'s key that says the migration ran.
 pub const MIGRATED: &str = "migrated";
 /// `meta`'s key that says [`AGENT_KEYS`] were copied (story E05 S2).
@@ -159,6 +165,7 @@ impl StateStore {
             "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);",
         )
+        .and_then(|()| conn.execute_batch(crate::companion::TABLES))
         .map_err(sqlite)?;
         let this = Self {
             conn: Mutex::new(conn),
@@ -282,6 +289,15 @@ impl StateStore {
             path: self.path.clone(),
             error,
         }
+    }
+
+    /// Run `f` on the open store: a table beside `settings` whose writes
+    /// change no switch, so nobody following [`Self::changes`] is woken.
+    pub(crate) fn sql<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, StateError> {
+        f(&self.lock()).map_err(|error| self.sqlite(error))
     }
 
     /// Whether the one-time migration has run.
@@ -430,6 +446,14 @@ impl StateStore {
             .read("wire.enabled")
             .is_some_and(|value| value.trim() == "1");
         enabled || keeper_wire::debug_override()
+    }
+
+    /// Whether the companion is switched on (`companion.enabled` is `1`):
+    /// off when unset, unreadable or anything else (CO/AD-2).
+    #[must_use]
+    pub fn companion_on(&self) -> bool {
+        self.read(COMPANION_ENABLED)
+            .is_some_and(|value| value.trim() == "1")
     }
 
     /// This call's policy under [`Listener::Daemon`] (MA/AD-5 step 1).

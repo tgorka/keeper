@@ -1,0 +1,195 @@
+//! The companion module (CO/AD-3): keeper beside the person's own
+//! coding-agent server on this device, through
+//! [`keeper_ports::companion::CompanionServer`].
+//!
+//! [`Companion`] is the module's state. The composition root makes **one** per
+//! data directory and hands it to every composition of the module, so what it
+//! holds — the server's list, the index's and history's own state, whoever
+//! waits for a change — outlives a new binding to this device's domains. It
+//! lends it what [`Lent`] names; with no server composed every operation says
+//! the companion is not available.
+//!
+//! **Closed doors (CO/AD-2).** While the switch is off the module asks the
+//! server nothing, and what it was asking stops at once: everything goes
+//! through [`Companion::ask`], which reads the switch before it asks, drops
+//! the call the moment the switch goes off, and looks again before it answers.
+//!
+//! **The run.** [`Companion::follow`] starts the index and history when the
+//! switch goes on ([`Companion::start`]) and stops them when it goes off
+//! ([`Companion::stop`]). They speak to each other only through [`Notices`]
+//! and the shared [`Listing`].
+//!
+//! One file per concern. [`index`] and [`organize`] are the list's story,
+//! [`history`] the saved conversations'; the rest is the contract both stand
+//! on.
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use keeper_companion_api::CompanionReason;
+use keeper_ports::companion::{
+    Clock, CompanionServer, Drives, History, Redacted, Redactor, ServerFacts, Switch,
+};
+
+mod ask;
+pub mod connect;
+pub mod health;
+pub mod history;
+pub mod index;
+pub mod listing;
+pub mod notices;
+pub mod organize;
+pub mod run;
+pub mod saved;
+pub mod settings;
+pub mod status;
+pub mod window;
+
+#[cfg(feature = "module")]
+pub mod module;
+
+pub use health::Health;
+pub use listing::Listing;
+pub use notices::{Connection, Notice, Notices, Subscriber};
+pub use run::{Running, Stop};
+
+/// What the composition root lends the module.
+#[derive(Clone)]
+pub struct Lent {
+    /// The person's server, or `None` while this build composes none.
+    pub server: Option<Arc<dyn CompanionServer>>,
+    pub switch: Arc<dyn Switch>,
+    pub redactor: Arc<dyn Redactor>,
+    pub clock: Arc<dyn Clock>,
+    pub history: Arc<dyn History>,
+    pub drives: Arc<dyn Drives>,
+}
+
+/// Why a call was not answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// Not available now (`UNAVAILABLE`), for this reason, with its sentence.
+    Unavailable(CompanionReason),
+    /// The server refused it (`REFUSED`), in one sentence that has passed the
+    /// redactor.
+    Refused(String),
+    /// The person must say yes first (`REFUSED`): no code was issued.
+    AskFirst,
+    /// The server holds no such conversation (`NOT_FOUND`).
+    UnknownThread,
+    /// An input the operation cannot take (`INVALID_ARGUMENT`): the field
+    /// and what is wrong with it.
+    Invalid { field: &'static str, detail: String },
+}
+
+/// The module's state, one per data directory.
+pub struct Companion {
+    lent: Lent,
+    /// What the server said of itself last, since the switch went on.
+    facts: Mutex<Option<ServerFacts>>,
+    listing: Mutex<Listing>,
+    notices: Notices,
+    health: Health,
+    index: index::Slot,
+    history: history::Slot,
+}
+
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Companion {
+    #[must_use]
+    pub fn new(lent: Lent) -> Arc<Self> {
+        Arc::new(Self {
+            lent,
+            facts: Mutex::default(),
+            listing: Mutex::default(),
+            notices: Notices::default(),
+            health: Health::default(),
+            index: index::Slot::default(),
+            history: history::Slot::default(),
+        })
+    }
+
+    /// Whether the device switch is on now.
+    #[must_use]
+    pub fn switched_on(&self) -> bool {
+        self.lent.switch.on()
+    }
+
+    /// The home of the server found since the switch went on: what history
+    /// remembers is kept under it.
+    #[must_use]
+    pub fn environment(&self) -> Option<String> {
+        lock(&self.facts)
+            .as_ref()
+            .map(|facts| facts.environment_id.clone())
+    }
+
+    /// `f` over what the server last listed. Never held across an await.
+    pub fn listing<T>(&self, f: impl FnOnce(&mut Listing) -> T) -> T {
+        f(&mut lock(&self.listing))
+    }
+
+    /// Where the index and history tell each other, and the pages waiting,
+    /// what changed.
+    #[must_use]
+    pub fn notices(&self) -> &Notices {
+        &self.notices
+    }
+
+    /// What stops history, by drive.
+    #[must_use]
+    pub fn health(&self) -> &Health {
+        &self.health
+    }
+
+    /// The index's own state.
+    #[must_use]
+    pub fn index(&self) -> &index::Slot {
+        &self.index
+    }
+
+    /// History's own state.
+    #[must_use]
+    pub fn history(&self) -> &history::Slot {
+        &self.history
+    }
+
+    /// History's memory across restarts. It reads this device's store on the
+    /// caller's thread.
+    #[must_use]
+    pub fn remembered(&self) -> Arc<dyn History> {
+        Arc::clone(&self.lent.history)
+    }
+
+    /// The drives a conversation may be kept in. It reads this device's
+    /// stores on the caller's thread: run it with `spawn_blocking`.
+    #[must_use]
+    pub fn drives(&self) -> Arc<dyn Drives> {
+        Arc::clone(&self.lent.drives)
+    }
+
+    /// The time, in milliseconds since the epoch.
+    #[must_use]
+    pub fn now_ms(&self) -> u64 {
+        self.lent.clock.now_ms()
+    }
+
+    /// `text` with every secret the redactor knows taken out, and how many.
+    #[must_use]
+    pub fn redact(&self, text: &str) -> Redacted {
+        self.lent.redactor.redact(text)
+    }
+
+    /// [`Companion::redact`]'s text alone.
+    #[must_use]
+    pub fn clean(&self, text: &str) -> String {
+        self.redact(text).text
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod bench;
+#[cfg(test)]
+mod tests;

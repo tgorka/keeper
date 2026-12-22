@@ -1,0 +1,27 @@
+{
+  "command": [
+    "t3",
+    "auth",
+    "pairing",
+    "create",
+    "--scope",
+    "orchestration:read",
+    "--scope",
+    "orchestration:operate",
+    "--ttl",
+    "5m",
+    "--label",
+    "keeper",
+    "--json",
+    "--base-dir",
+    "<home>/.t3"
+  ],
+  "exitCode": 0,
+  "stdout": {
+    "id": "20000000-0000-4000-8000-000000000003",
+    "credential": "FAKEPAIRCODE",
+    "label": "keeper",
+    "scopes": ["orchestration:read", "orchestration:operate"],
+    "expiresAt": "2026-12-22T11:00:18.298Z"
+  }
+}

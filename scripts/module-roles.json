@@ -7,6 +7,8 @@
   "keeper-app-api": "contract",
   "keeper-agent": "legacy",
   "keeper-cli": "composition-root",
+  "keeper-companion": "implementation",
+  "keeper-companion-api": "contract",
   "keeper-files-api": "contract",
   "keeper-core": "legacy",
   "keeper-graph": "implementation",
@@ -39,6 +41,7 @@
   "keeper-runtime-api": "contract",
   "keeper-settings-api": "contract",
   "keeper-settings": "implementation",
+  "keeper-t3": "provider",
   "keeper-testkit": "provider",
   "keeper-wire": "transport",
   "keeper-wire-api": "transport"

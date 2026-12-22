@@ -4150,12 +4150,15 @@ dependencies = [
  "fs4",
  "futures-core",
  "gstreamer",
+ "gtk",
+ "javascriptcore-rs",
  "keeper-a2ui",
  "keeper-a2ui-api",
  "keeper-accounts",
  "keeper-accounts-api",
  "keeper-agent",
  "keeper-app-api",
+ "keeper-companion-api",
  "keeper-core",
  "keeper-core-adapter",
  "keeper-daemon",
@@ -4180,6 +4183,7 @@ dependencies = [
  "keeper-wire-api",
  "keyring",
  "libc",
+ "muda",
  "objc2",
  "objc2-authentication-services",
  "objc2-avf-audio",
@@ -4192,6 +4196,7 @@ dependencies = [
  "ort",
  "percent-encoding",
  "reqwest",
+ "rfd",
  "rustix",
  "security-framework 3.7.0",
  "serde",
@@ -4220,6 +4225,8 @@ dependencies = [
  "ts-rs",
  "ulid 1.2.1",
  "url",
+ "webkit2gtk",
+ "wry",
  "zbus",
 ]
 
@@ -4333,6 +4340,7 @@ dependencies = [
  "keeper-accounts",
  "keeper-accounts-api",
  "keeper-app-api",
+ "keeper-companion-api",
  "keeper-core",
  "keeper-core-adapter",
  "keeper-daemon-api",
@@ -4369,6 +4377,41 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "keeper-companion"
+version = "0.14.4"
+dependencies = [
+ "chrono",
+ "futures-util",
+ "hex",
+ "keeper-companion-api",
+ "keeper-files-api",
+ "keeper-folder",
+ "keeper-link-api",
+ "keeper-paths",
+ "keeper-ports",
+ "keeper-runtime-api",
+ "keeper-testkit",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "keeper-companion-api"
+version = "0.14.4"
+dependencies = [
+ "keeper-runtime-api",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "ts-rs",
 ]
 
 [[package]]
@@ -4489,6 +4532,8 @@ dependencies = [
  "keeper-accounts",
  "keeper-accounts-api",
  "keeper-app-api",
+ "keeper-companion",
+ "keeper-companion-api",
  "keeper-core",
  "keeper-core-adapter",
  "keeper-daemon-api",
@@ -4508,6 +4553,7 @@ dependencies = [
  "keeper-search",
  "keeper-sessions-api",
  "keeper-settings",
+ "keeper-t3",
  "keeper-testkit",
  "keeper-wire",
  "keeper-wire-api",
@@ -4823,6 +4869,7 @@ name = "keeper-ports"
 version = "0.14.4"
 dependencies = [
  "base64 0.22.1",
+ "futures-core",
  "hex",
  "serde",
  "serde_json",
@@ -4952,10 +4999,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-t3"
+version = "0.14.4"
+dependencies = [
+ "chrono",
+ "futures-core",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "keeper-companion",
+ "keeper-ports",
+ "keeper-testkit",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "tungstenite",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "keeper-testkit"
 version = "0.14.4"
 dependencies = [
  "base64 0.22.1",
+ "futures-core",
  "hex",
  "keeper-accounts-api",
  "keeper-files-api",
@@ -5023,19 +5096,26 @@ dependencies = [
 name = "keeperd"
 version = "0.14.4"
 dependencies = [
+ "chrono",
  "dirs 6.0.0",
+ "keeper-companion-api",
  "keeper-core",
  "keeper-daemon",
  "keeper-ports",
  "keeper-replica",
+ "keeper-runtime",
+ "keeper-runtime-api",
  "keeper-wire-api",
  "rusqlite",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "tungstenite",
  "url",
+ "uuid",
 ]
 
 [[package]]

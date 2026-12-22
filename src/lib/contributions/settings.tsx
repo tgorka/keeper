@@ -19,6 +19,7 @@
  */
 import { type ReactNode, useEffect } from "react";
 import { AlwaysAllowedSection } from "@/components/agents/always-allowed-section";
+import { CompanionSection } from "@/components/companion/companion-section";
 import { CaptureSettingsSection } from "@/components/notes/capture-settings";
 import { SearchSettingsSection } from "@/components/notes/search-settings";
 import { SessionsSettingsSection } from "@/components/sessions/sessions-settings";
@@ -110,6 +111,9 @@ export const SETTINGS_SECTIONS: Readonly<Record<string, SettingsSectionBinding>>
   // The local socket (123.4, UX-DR-E123-1): desktop-only; renders itself away
   // where the wire commands answer `unsupported`.
   "local-api": { render: ({ open }) => <LocalApiSection open={open} /> },
+  // The person's own coding-agent server on this device (companion E01 S6): a desktop's, and gone
+  // where keeper hosts no companion.
+  companion: { render: ({ open }) => <CompanionSection open={open} /> },
   "agent-instances": { render: ({ open }) => <AgentInstancesSection open={open} /> },
   "always-allowed": { render: ({ open }) => <AlwaysAllowedSection open={open} /> },
   "old-agent-rooms": { render: ({ open }) => <OldAgentRoomsSection open={open} /> },

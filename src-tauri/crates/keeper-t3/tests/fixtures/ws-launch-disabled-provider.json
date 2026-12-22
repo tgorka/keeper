@@ -1,0 +1,58 @@
+{
+  "call": [
+    {
+      "dir": "send",
+      "frame": {
+        "_tag": "Request",
+        "id": "9",
+        "tag": "orchestration.launchThread",
+        "payload": {
+          "commandId": "10000000-0000-4000-8000-000000000007",
+          "threadId": "00000000-0000-4000-8000-000000000019",
+          "projectId": "00000000-0000-4000-8000-000000000001",
+          "title": "Disabled provider",
+          "modelSelection": {
+            "instanceId": "codex",
+            "model": "any"
+          },
+          "runtimeMode": "approval-required",
+          "interactionMode": "default",
+          "workspaceStrategy": {
+            "type": "root"
+          },
+          "initialMessage": {
+            "text": "hello",
+            "attachments": []
+          }
+        },
+        "headers": []
+      }
+    },
+    {
+      "dir": "recv",
+      "frame": {
+        "_tag": "Exit",
+        "requestId": "9",
+        "exit": {
+          "_tag": "Failure",
+          "cause": [
+            {
+              "_tag": "Fail",
+              "error": {
+                "_tag": "OrchestrationV2ThreadLaunchError",
+                "commandId": "10000000-0000-4000-8000-000000000007",
+                "projectId": "00000000-0000-4000-8000-000000000001",
+                "message": "Provider instance \"codex\" is disabled for project 00000000-0000-4000-8000-000000000001.",
+                "cause": {
+                  "name": "ThreadManagementProviderInstanceDisabledError",
+                  "message": "Provider instance \"codex\" is disabled for project 00000000-0000-4000-8000-000000000001."
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "shell": []
+}

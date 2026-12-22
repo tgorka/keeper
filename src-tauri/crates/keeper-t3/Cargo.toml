@@ -1,0 +1,49 @@
+[package]
+name = "keeper-t3"
+description = "The companion port's provider for T3 Code (CO/AD-3, CO/AD-5, CO/AD-6): discovery, credentials and the server's wire, behind keeper_ports::companion::CompanionServer"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+# A provider (role `provider`, CO/AD-3): only a composition root may reach it.
+# It alone knows the server's wire. Every dependency below was already in
+# `Cargo.lock`: the provider adds edges, never a crate.
+[dependencies]
+keeper-ports = { path = "../keeper-ports" }
+futures-core = { workspace = true }
+# The watch is a stream made of one async step at a time (no task of its own).
+futures-util = { workspace = true }
+# HTTP reads over loopback, on a connection keeper made and checked itself
+# (`peer`): a client that connects on its own cannot be told to look first.
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+http-body-util = "0.1"
+# The socket: a blocking client on a thread of its own per connection, the
+# handshake only (no TLS: loopback is plain http).
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+url = { workspace = true }
+# A command's id, chosen by the client (protocol note §7).
+uuid = { version = "1", features = ["v4"] }
+tokio = { workspace = true, features = ["net"] }
+tracing = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# Who owns and may write a file, whether a pid lives, who we are.
+rustix = { workspace = true }
+
+[dev-dependencies]
+# The module over the real provider: the switch-off test (INV-2).
+keeper-companion = { path = "../keeper-companion" }
+keeper-testkit = { path = "../keeper-testkit" }
+tempfile = { workspace = true }
+# What the provider logs, captured by the sentinel test (INV-4).
+tracing-subscriber = { workspace = true }
+tokio = { workspace = true }

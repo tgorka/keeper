@@ -21,6 +21,8 @@ keeper-jobs-api = { path = "../keeper-jobs-api" }
 serde_json = { workspace = true }
 serde = { workspace = true }
 tokio = { version = "1", default-features = false, features = ["sync"] }
+# `companion`: the fake companion server's `watch` stream.
+futures-core = { workspace = true }
 rusqlite = { workspace = true }
 # Content addresses of the fake's blob bodies (`sha256:<hex>`).
 sha2 = { workspace = true }
@@ -31,3 +33,6 @@ tempfile = { workspace = true }
 base64 = { workspace = true }
 # The stand-in store's small receive window, so loopback buffers like a real link's.
 socket2 = { version = "0.6", features = ["all"] }
+
+[dev-dependencies]
+tokio = { workspace = true }

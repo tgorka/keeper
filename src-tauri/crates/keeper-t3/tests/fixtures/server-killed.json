@@ -1,0 +1,7 @@
+{
+  "socketClose": {
+    "code": 1006,
+    "reason": ""
+  },
+  "runtimeFileAfterwards": true
+}

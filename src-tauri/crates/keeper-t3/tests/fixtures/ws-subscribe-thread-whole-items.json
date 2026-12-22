@@ -1,0 +1,771 @@
+{
+  "first": [
+    {
+      "kind": "snapshot",
+      "keys": ["kind", "snapshotSequence", "projection"]
+    },
+    {
+      "kind": "synchronized",
+      "keys": ["kind"]
+    }
+  ],
+  "eventTypes": [
+    "provider-thread.updated",
+    "run.created",
+    "run-attempt.created",
+    "node.updated",
+    "checkpoint-scope.created",
+    "message.updated",
+    "turn-item.updated",
+    "provider-session.attached",
+    "context-handoff.updated",
+    "context-transfer.updated",
+    "provider-session.updated",
+    "run.updated",
+    "run-attempt.updated",
+    "provider-turn.updated",
+    "checkpoint.captured"
+  ],
+  "reply": [
+    {
+      "kind": "turn-item.updated",
+      "status": "running",
+      "text": "Part 1 of the answer.\n\n"
+    },
+    {
+      "kind": "turn-item.updated",
+      "status": "running",
+      "text": "Part 1 of the answer.\n\nPart 2 of the answer.\n\n"
+    },
+    {
+      "kind": "turn-item.updated",
+      "status": "running",
+      "text": "Part 1 of the answer.\n\nPart 2 of the answer.\n\nPart 3 of the answer.\n\n"
+    },
+    {
+      "kind": "turn-item.updated",
+      "status": "running",
+      "text": "Part 1 of the answer.\n\nPart 2 of the answer.\n\nPart 3 of the answer.\n\nPart 4 of the answer.\n\n"
+    },
+    {
+      "kind": "turn-item.updated",
+      "status": "running",
+      "text": "Part 1 of the answer.\n\nPart 2 of the answer.\n\nPart 3 of the answer.\n\nPart 4 of the answer.\n\nPart 5 of the answer.\n\n"
+    },
+    {
+      "kind": "turn-item.updated",
+      "status": "running",
+      "text": "Part 1 of the answer.\n\nPart 2 of the answer.\n\nPart 3 of the answer.\n\nPart 4 of the answer.\n\nPart 5 of the answer.\n\nPart 6 of the answer.\n\n"
+    },
+    {
+      "kind": "turn-item.updated",
+      "status": "completed",
+      "text": "Part 1 of the answer.\n\nPart 2 of the answer.\n\nPart 3 of the answer.\n\nPart 4 of the answer.\n\nPart 5 of the answer.\n\nPart 6 of the answer.\n\n"
+    }
+  ],
+  "live": [
+    {
+      "kind": "event",
+      "sequence": 470,
+      "event": {
+        "id": "event:20000000-0000-4000-8000-000000000011",
+        "threadId": "00000000-0000-4000-8000-000000000011",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+        "nodeId": "node:run:Kz_hAFd_M_BNvMmKEXEL26",
+        "providerInstanceId": "stub",
+        "occurredAt": "2026-12-22T10:56:04.515Z",
+        "type": "message.updated",
+        "payload": {
+          "createdBy": "user",
+          "creationSource": "web",
+          "id": "00000000-0000-4000-8000-000000001050",
+          "threadId": "00000000-0000-4000-8000-000000000011",
+          "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+          "nodeId": "node:run:Kz_hAFd_M_BNvMmKEXEL26",
+          "role": "user",
+          "text": "SLOW reply please",
+          "attachments": [],
+          "streaming": false,
+          "createdAt": "2026-12-22T10:56:04.515Z",
+          "updatedAt": "2026-12-22T10:56:04.515Z"
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "sequence": 471,
+      "event": {
+        "id": "event:20000000-0000-4000-8000-000000000012",
+        "threadId": "00000000-0000-4000-8000-000000000011",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+        "nodeId": "node:run:Kz_hAFd_M_BNvMmKEXEL26",
+        "providerInstanceId": "stub",
+        "occurredAt": "2026-12-22T10:56:04.515Z",
+        "type": "turn-item.updated",
+        "payload": {
+          "id": "turn-item:message:00000000-0000-4000-8000-000000001050",
+          "threadId": "00000000-0000-4000-8000-000000000011",
+          "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+          "nodeId": "node:run:Kz_hAFd_M_BNvMmKEXEL26",
+          "providerThreadId": "provider-thread:-zajuVPoHRLoVKjckiH41y",
+          "providerTurnId": null,
+          "nativeItemRef": null,
+          "parentItemId": null,
+          "ordinal": 5000001,
+          "status": "completed",
+          "title": null,
+          "startedAt": "2026-12-22T10:56:04.515Z",
+          "completedAt": "2026-12-22T10:56:04.515Z",
+          "updatedAt": "2026-12-22T10:56:04.515Z",
+          "createdBy": "user",
+          "creationSource": "web",
+          "type": "user_message",
+          "messageId": "00000000-0000-4000-8000-000000001050",
+          "inputIntent": "turn_start",
+          "text": "SLOW reply please",
+          "attachments": []
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "sequence": 478,
+      "event": {
+        "id": "event:20000000-0000-4000-8000-000000000013",
+        "threadId": "00000000-0000-4000-8000-000000000011",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+        "providerInstanceId": "stub",
+        "occurredAt": "2026-12-22T10:56:04.636Z",
+        "type": "turn-item.updated",
+        "payload": {
+          "id": "turn-item:run:run%3Athread%3A00000000-0000-4000-8000-000000000011%3Aordinal%3A5:signal:resume-fallback-handoff",
+          "threadId": "00000000-0000-4000-8000-000000000011",
+          "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+          "nodeId": "node:run:Kz_hAFd_M_BNvMmKEXEL26",
+          "providerThreadId": "provider-thread:-zajuVPoHRLoVKjckiH41y",
+          "providerTurnId": null,
+          "nativeItemRef": null,
+          "parentItemId": null,
+          "ordinal": 5000000,
+          "status": "completed",
+          "title": "Recovered context",
+          "startedAt": "2026-12-22T10:56:04.629Z",
+          "completedAt": "2026-12-22T10:56:04.629Z",
+          "updatedAt": "2026-12-22T10:56:04.629Z",
+          "type": "handoff",
+          "contextHandoffId": "context-handoff:thread:00000000-0000-4000-8000-000000000011:from-provider-instance:stub:to-provider-instance:stub:20000000-0000-4000-8000-000000000014",
+          "fromProviderThreadIds": ["provider-thread:-zajuVPoHRLoVKjckiH41y"],
+          "toProviderThreadId": "provider-thread:-zajuVPoHRLoVKjckiH41y",
+          "fromProviderInstanceIds": ["stub"],
+          "toProviderInstanceId": "stub",
+          "fromModelSelections": [
+            {
+              "instanceId": "stub",
+              "model": "stub-model"
+            }
+          ],
+          "toModel": "stub-model",
+          "strategy": "full_thread_summary"
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "sequence": 479,
+      "event": {
+        "id": "event:20000000-0000-4000-8000-000000000015",
+        "threadId": "00000000-0000-4000-8000-000000000011",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+        "nodeId": "node:run:Kz_hAFd_M_BNvMmKEXEL26",
+        "providerInstanceId": "stub",
+        "occurredAt": "2026-12-22T10:56:04.636Z",
+        "type": "run.updated",
+        "payload": {
+          "id": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+          "threadId": "00000000-0000-4000-8000-000000000011",
+          "ordinal": 5,
+          "providerInstanceId": "stub",
+          "modelSelection": {
+            "instanceId": "stub",
+            "model": "stub-model"
+          },
+          "providerThreadId": "provider-thread:-zajuVPoHRLoVKjckiH41y",
+          "userMessageId": "00000000-0000-4000-8000-000000001050",
+          "rootNodeId": "node:run:Kz_hAFd_M_BNvMmKEXEL26",
+          "activeAttemptId": "run-attempt:Kz_hAFd_M_BNvMmKEXEL26:1",
+          "status": "running",
+          "queuePosition": null,
+          "requestedAt": "2026-12-22T10:56:04.515Z",
+          "startedAt": "2026-12-22T10:56:04.636Z",
+          "completedAt": null,
+          "checkpointId": null,
+          "contextHandoffId": null
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "sequence": 486,
+      "event": {
+        "id": "event:20000000-0000-4000-8000-000000000016",
+        "threadId": "00000000-0000-4000-8000-000000000011",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+        "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+        "driver": "acpRegistry",
+        "providerInstanceId": "stub",
+        "occurredAt": "2026-12-22T10:56:04.681Z",
+        "type": "message.updated",
+        "payload": {
+          "createdBy": "agent",
+          "creationSource": "provider",
+          "id": "message:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "threadId": "00000000-0000-4000-8000-000000000011",
+          "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+          "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "role": "assistant",
+          "text": "Part 1 of the answer.\n\n",
+          "attachments": [],
+          "streaming": true,
+          "createdAt": "2026-12-22T10:56:04.663Z",
+          "updatedAt": "2026-12-22T10:56:04.663Z"
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "sequence": 487,
+      "event": {
+        "id": "event:20000000-0000-4000-8000-000000000017",
+        "threadId": "00000000-0000-4000-8000-000000000011",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+        "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+        "driver": "acpRegistry",
+        "providerInstanceId": "stub",
+        "occurredAt": "2026-12-22T10:56:04.682Z",
+        "type": "turn-item.updated",
+        "payload": {
+          "id": "turn-item:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "threadId": "00000000-0000-4000-8000-000000000011",
+          "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+          "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "providerThreadId": "provider-thread:-zajuVPoHRLoVKjckiH41y",
+          "providerTurnId": "provider-turn:provider:acpRegistry:native-turn:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5",
+          "nativeItemRef": {
+            "driver": "acpRegistry",
+            "nativeId": "stub-session-1-2:turn:5:assistant:0",
+            "strength": "weak"
+          },
+          "parentItemId": null,
+          "ordinal": 5000002,
+          "status": "running",
+          "title": null,
+          "startedAt": "2026-12-22T10:56:04.663Z",
+          "completedAt": null,
+          "updatedAt": "2026-12-22T10:56:04.663Z",
+          "type": "assistant_message",
+          "messageId": "message:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "text": "Part 1 of the answer.\n\n",
+          "streaming": true
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "sequence": 488,
+      "event": {
+        "id": "event:20000000-0000-4000-8000-000000000018",
+        "threadId": "00000000-0000-4000-8000-000000000011",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+        "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+        "driver": "acpRegistry",
+        "providerInstanceId": "stub",
+        "occurredAt": "2026-12-22T10:56:05.113Z",
+        "type": "message.updated",
+        "payload": {
+          "createdBy": "agent",
+          "creationSource": "provider",
+          "id": "message:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "threadId": "00000000-0000-4000-8000-000000000011",
+          "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+          "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "role": "assistant",
+          "text": "Part 1 of the answer.\n\nPart 2 of the answer.\n\n",
+          "attachments": [],
+          "streaming": true,
+          "createdAt": "2026-12-22T10:56:04.663Z",
+          "updatedAt": "2026-12-22T10:56:05.112Z"
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "sequence": 489,
+      "event": {
+        "id": "event:20000000-0000-4000-8000-000000000019",
+        "threadId": "00000000-0000-4000-8000-000000000011",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+        "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+        "driver": "acpRegistry",
+        "providerInstanceId": "stub",
+        "occurredAt": "2026-12-22T10:56:05.114Z",
+        "type": "turn-item.updated",
+        "payload": {
+          "id": "turn-item:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "threadId": "00000000-0000-4000-8000-000000000011",
+          "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+          "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "providerThreadId": "provider-thread:-zajuVPoHRLoVKjckiH41y",
+          "providerTurnId": "provider-turn:provider:acpRegistry:native-turn:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5",
+          "nativeItemRef": {
+            "driver": "acpRegistry",
+            "nativeId": "stub-session-1-2:turn:5:assistant:0",
+            "strength": "weak"
+          },
+          "parentItemId": null,
+          "ordinal": 5000002,
+          "status": "running",
+          "title": null,
+          "startedAt": "2026-12-22T10:56:04.663Z",
+          "completedAt": null,
+          "updatedAt": "2026-12-22T10:56:05.112Z",
+          "type": "assistant_message",
+          "messageId": "message:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "text": "Part 1 of the answer.\n\nPart 2 of the answer.\n\n",
+          "streaming": true
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "sequence": 490,
+      "event": {
+        "id": "event:20000000-0000-4000-8000-000000000020",
+        "threadId": "00000000-0000-4000-8000-000000000011",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+        "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+        "driver": "acpRegistry",
+        "providerInstanceId": "stub",
+        "occurredAt": "2026-12-22T10:56:05.514Z",
+        "type": "message.updated",
+        "payload": {
+          "createdBy": "agent",
+          "creationSource": "provider",
+          "id": "message:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "threadId": "00000000-0000-4000-8000-000000000011",
+          "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+          "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "role": "assistant",
+          "text": "Part 1 of the answer.\n\nPart 2 of the answer.\n\nPart 3 of the answer.\n\n",
+          "attachments": [],
+          "streaming": true,
+          "createdAt": "2026-12-22T10:56:04.663Z",
+          "updatedAt": "2026-12-22T10:56:05.513Z"
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "sequence": 491,
+      "event": {
+        "id": "event:20000000-0000-4000-8000-000000000021",
+        "threadId": "00000000-0000-4000-8000-000000000011",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+        "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+        "driver": "acpRegistry",
+        "providerInstanceId": "stub",
+        "occurredAt": "2026-12-22T10:56:05.515Z",
+        "type": "turn-item.updated",
+        "payload": {
+          "id": "turn-item:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "threadId": "00000000-0000-4000-8000-000000000011",
+          "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+          "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "providerThreadId": "provider-thread:-zajuVPoHRLoVKjckiH41y",
+          "providerTurnId": "provider-turn:provider:acpRegistry:native-turn:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5",
+          "nativeItemRef": {
+            "driver": "acpRegistry",
+            "nativeId": "stub-session-1-2:turn:5:assistant:0",
+            "strength": "weak"
+          },
+          "parentItemId": null,
+          "ordinal": 5000002,
+          "status": "running",
+          "title": null,
+          "startedAt": "2026-12-22T10:56:04.663Z",
+          "completedAt": null,
+          "updatedAt": "2026-12-22T10:56:05.513Z",
+          "type": "assistant_message",
+          "messageId": "message:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "text": "Part 1 of the answer.\n\nPart 2 of the answer.\n\nPart 3 of the answer.\n\n",
+          "streaming": true
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "sequence": 492,
+      "event": {
+        "id": "event:20000000-0000-4000-8000-000000000022",
+        "threadId": "00000000-0000-4000-8000-000000000011",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+        "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+        "driver": "acpRegistry",
+        "providerInstanceId": "stub",
+        "occurredAt": "2026-12-22T10:56:05.914Z",
+        "type": "message.updated",
+        "payload": {
+          "createdBy": "agent",
+          "creationSource": "provider",
+          "id": "message:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "threadId": "00000000-0000-4000-8000-000000000011",
+          "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+          "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "role": "assistant",
+          "text": "Part 1 of the answer.\n\nPart 2 of the answer.\n\nPart 3 of the answer.\n\nPart 4 of the answer.\n\n",
+          "attachments": [],
+          "streaming": true,
+          "createdAt": "2026-12-22T10:56:04.663Z",
+          "updatedAt": "2026-12-22T10:56:05.913Z"
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "sequence": 493,
+      "event": {
+        "id": "event:20000000-0000-4000-8000-000000000023",
+        "threadId": "00000000-0000-4000-8000-000000000011",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+        "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+        "driver": "acpRegistry",
+        "providerInstanceId": "stub",
+        "occurredAt": "2026-12-22T10:56:05.915Z",
+        "type": "turn-item.updated",
+        "payload": {
+          "id": "turn-item:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "threadId": "00000000-0000-4000-8000-000000000011",
+          "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+          "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "providerThreadId": "provider-thread:-zajuVPoHRLoVKjckiH41y",
+          "providerTurnId": "provider-turn:provider:acpRegistry:native-turn:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5",
+          "nativeItemRef": {
+            "driver": "acpRegistry",
+            "nativeId": "stub-session-1-2:turn:5:assistant:0",
+            "strength": "weak"
+          },
+          "parentItemId": null,
+          "ordinal": 5000002,
+          "status": "running",
+          "title": null,
+          "startedAt": "2026-12-22T10:56:04.663Z",
+          "completedAt": null,
+          "updatedAt": "2026-12-22T10:56:05.913Z",
+          "type": "assistant_message",
+          "messageId": "message:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "text": "Part 1 of the answer.\n\nPart 2 of the answer.\n\nPart 3 of the answer.\n\nPart 4 of the answer.\n\n",
+          "streaming": true
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "sequence": 494,
+      "event": {
+        "id": "event:20000000-0000-4000-8000-000000000024",
+        "threadId": "00000000-0000-4000-8000-000000000011",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+        "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+        "driver": "acpRegistry",
+        "providerInstanceId": "stub",
+        "occurredAt": "2026-12-22T10:56:06.315Z",
+        "type": "message.updated",
+        "payload": {
+          "createdBy": "agent",
+          "creationSource": "provider",
+          "id": "message:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "threadId": "00000000-0000-4000-8000-000000000011",
+          "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+          "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "role": "assistant",
+          "text": "Part 1 of the answer.\n\nPart 2 of the answer.\n\nPart 3 of the answer.\n\nPart 4 of the answer.\n\nPart 5 of the answer.\n\n",
+          "attachments": [],
+          "streaming": true,
+          "createdAt": "2026-12-22T10:56:04.663Z",
+          "updatedAt": "2026-12-22T10:56:06.314Z"
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "sequence": 495,
+      "event": {
+        "id": "event:20000000-0000-4000-8000-000000000025",
+        "threadId": "00000000-0000-4000-8000-000000000011",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+        "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+        "driver": "acpRegistry",
+        "providerInstanceId": "stub",
+        "occurredAt": "2026-12-22T10:56:06.316Z",
+        "type": "turn-item.updated",
+        "payload": {
+          "id": "turn-item:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "threadId": "00000000-0000-4000-8000-000000000011",
+          "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+          "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "providerThreadId": "provider-thread:-zajuVPoHRLoVKjckiH41y",
+          "providerTurnId": "provider-turn:provider:acpRegistry:native-turn:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5",
+          "nativeItemRef": {
+            "driver": "acpRegistry",
+            "nativeId": "stub-session-1-2:turn:5:assistant:0",
+            "strength": "weak"
+          },
+          "parentItemId": null,
+          "ordinal": 5000002,
+          "status": "running",
+          "title": null,
+          "startedAt": "2026-12-22T10:56:04.663Z",
+          "completedAt": null,
+          "updatedAt": "2026-12-22T10:56:06.314Z",
+          "type": "assistant_message",
+          "messageId": "message:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "text": "Part 1 of the answer.\n\nPart 2 of the answer.\n\nPart 3 of the answer.\n\nPart 4 of the answer.\n\nPart 5 of the answer.\n\n",
+          "streaming": true
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "sequence": 496,
+      "event": {
+        "id": "event:20000000-0000-4000-8000-000000000026",
+        "threadId": "00000000-0000-4000-8000-000000000011",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+        "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+        "driver": "acpRegistry",
+        "providerInstanceId": "stub",
+        "occurredAt": "2026-12-22T10:56:06.715Z",
+        "type": "message.updated",
+        "payload": {
+          "createdBy": "agent",
+          "creationSource": "provider",
+          "id": "message:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "threadId": "00000000-0000-4000-8000-000000000011",
+          "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+          "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "role": "assistant",
+          "text": "Part 1 of the answer.\n\nPart 2 of the answer.\n\nPart 3 of the answer.\n\nPart 4 of the answer.\n\nPart 5 of the answer.\n\nPart 6 of the answer.\n\n",
+          "attachments": [],
+          "streaming": true,
+          "createdAt": "2026-12-22T10:56:04.663Z",
+          "updatedAt": "2026-12-22T10:56:06.714Z"
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "sequence": 497,
+      "event": {
+        "id": "event:20000000-0000-4000-8000-000000000027",
+        "threadId": "00000000-0000-4000-8000-000000000011",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+        "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+        "driver": "acpRegistry",
+        "providerInstanceId": "stub",
+        "occurredAt": "2026-12-22T10:56:06.716Z",
+        "type": "turn-item.updated",
+        "payload": {
+          "id": "turn-item:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "threadId": "00000000-0000-4000-8000-000000000011",
+          "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+          "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "providerThreadId": "provider-thread:-zajuVPoHRLoVKjckiH41y",
+          "providerTurnId": "provider-turn:provider:acpRegistry:native-turn:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5",
+          "nativeItemRef": {
+            "driver": "acpRegistry",
+            "nativeId": "stub-session-1-2:turn:5:assistant:0",
+            "strength": "weak"
+          },
+          "parentItemId": null,
+          "ordinal": 5000002,
+          "status": "running",
+          "title": null,
+          "startedAt": "2026-12-22T10:56:04.663Z",
+          "completedAt": null,
+          "updatedAt": "2026-12-22T10:56:06.714Z",
+          "type": "assistant_message",
+          "messageId": "message:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "text": "Part 1 of the answer.\n\nPart 2 of the answer.\n\nPart 3 of the answer.\n\nPart 4 of the answer.\n\nPart 5 of the answer.\n\nPart 6 of the answer.\n\n",
+          "streaming": true
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "sequence": 499,
+      "event": {
+        "id": "event:20000000-0000-4000-8000-000000000028",
+        "threadId": "00000000-0000-4000-8000-000000000011",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+        "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+        "driver": "acpRegistry",
+        "providerInstanceId": "stub",
+        "occurredAt": "2026-12-22T10:56:07.069Z",
+        "type": "message.updated",
+        "payload": {
+          "createdBy": "agent",
+          "creationSource": "provider",
+          "id": "message:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "threadId": "00000000-0000-4000-8000-000000000011",
+          "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+          "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "role": "assistant",
+          "text": "Part 1 of the answer.\n\nPart 2 of the answer.\n\nPart 3 of the answer.\n\nPart 4 of the answer.\n\nPart 5 of the answer.\n\nPart 6 of the answer.\n\n",
+          "attachments": [],
+          "streaming": false,
+          "createdAt": "2026-12-22T10:56:04.663Z",
+          "updatedAt": "2026-12-22T10:56:07.065Z"
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "sequence": 500,
+      "event": {
+        "id": "event:20000000-0000-4000-8000-000000000029",
+        "threadId": "00000000-0000-4000-8000-000000000011",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+        "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+        "driver": "acpRegistry",
+        "providerInstanceId": "stub",
+        "occurredAt": "2026-12-22T10:56:07.070Z",
+        "type": "turn-item.updated",
+        "payload": {
+          "id": "turn-item:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "threadId": "00000000-0000-4000-8000-000000000011",
+          "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+          "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "providerThreadId": "provider-thread:-zajuVPoHRLoVKjckiH41y",
+          "providerTurnId": "provider-turn:provider:acpRegistry:native-turn:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5",
+          "nativeItemRef": {
+            "driver": "acpRegistry",
+            "nativeId": "stub-session-1-2:turn:5:assistant:0",
+            "strength": "weak"
+          },
+          "parentItemId": null,
+          "ordinal": 5000002,
+          "status": "completed",
+          "title": null,
+          "startedAt": "2026-12-22T10:56:04.663Z",
+          "completedAt": "2026-12-22T10:56:07.065Z",
+          "updatedAt": "2026-12-22T10:56:07.065Z",
+          "type": "assistant_message",
+          "messageId": "message:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-2%3Aturn%3A5%3Aassistant%3A0",
+          "text": "Part 1 of the answer.\n\nPart 2 of the answer.\n\nPart 3 of the answer.\n\nPart 4 of the answer.\n\nPart 5 of the answer.\n\nPart 6 of the answer.\n\n",
+          "streaming": false
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "sequence": 504,
+      "event": {
+        "id": "event:20000000-0000-4000-8000-000000000030",
+        "threadId": "00000000-0000-4000-8000-000000000011",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+        "nodeId": "node:run:Kz_hAFd_M_BNvMmKEXEL26",
+        "providerInstanceId": "stub",
+        "occurredAt": "2026-12-22T10:56:07.082Z",
+        "type": "run.updated",
+        "payload": {
+          "id": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+          "threadId": "00000000-0000-4000-8000-000000000011",
+          "ordinal": 5,
+          "providerInstanceId": "stub",
+          "modelSelection": {
+            "instanceId": "stub",
+            "model": "stub-model"
+          },
+          "providerThreadId": "provider-thread:-zajuVPoHRLoVKjckiH41y",
+          "userMessageId": "00000000-0000-4000-8000-000000001050",
+          "rootNodeId": "node:run:Kz_hAFd_M_BNvMmKEXEL26",
+          "activeAttemptId": "run-attempt:Kz_hAFd_M_BNvMmKEXEL26:1",
+          "status": "completed",
+          "queuePosition": null,
+          "requestedAt": "2026-12-22T10:56:04.515Z",
+          "startedAt": "2026-12-22T10:56:04.636Z",
+          "completedAt": "2026-12-22T10:56:07.082Z",
+          "checkpointId": null,
+          "contextHandoffId": null
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "sequence": 509,
+      "event": {
+        "id": "event:20000000-0000-4000-8000-000000000031",
+        "threadId": "00000000-0000-4000-8000-000000000011",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+        "nodeId": "node:run:Kz_hAFd_M_BNvMmKEXEL26",
+        "driver": "acpRegistry",
+        "providerInstanceId": "stub",
+        "occurredAt": "2026-12-22T10:56:07.094Z",
+        "type": "turn-item.updated",
+        "payload": {
+          "id": "turn-item:provider:acpRegistry:native-item:checkpoint%3Acheckpoint%3Ascope%3Acheckpoint-scope%253Athread%253A00000000-0000-4000-8000-000000000011%253Aname%253Aroot%3Aname%3A5",
+          "threadId": "00000000-0000-4000-8000-000000000011",
+          "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+          "nodeId": "node:run:Kz_hAFd_M_BNvMmKEXEL26",
+          "providerThreadId": "provider-thread:-zajuVPoHRLoVKjckiH41y",
+          "providerTurnId": null,
+          "nativeItemRef": null,
+          "parentItemId": null,
+          "ordinal": 5000003,
+          "status": "completed",
+          "title": null,
+          "startedAt": "2026-12-22T10:56:07.094Z",
+          "completedAt": "2026-12-22T10:56:07.094Z",
+          "updatedAt": "2026-12-22T10:56:07.094Z",
+          "type": "checkpoint",
+          "checkpointId": "checkpoint:scope:checkpoint-scope%3Athread%3A00000000-0000-4000-8000-000000000011%3Aname%3Aroot:name:5",
+          "scopeId": "checkpoint-scope:thread:00000000-0000-4000-8000-000000000011:name:root",
+          "files": []
+        }
+      }
+    },
+    {
+      "kind": "event",
+      "sequence": 510,
+      "event": {
+        "id": "event:20000000-0000-4000-8000-000000000032",
+        "threadId": "00000000-0000-4000-8000-000000000011",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+        "nodeId": "node:run:Kz_hAFd_M_BNvMmKEXEL26",
+        "providerInstanceId": "stub",
+        "occurredAt": "2026-12-22T10:56:07.094Z",
+        "type": "run.updated",
+        "payload": {
+          "id": "run:thread:00000000-0000-4000-8000-000000000011:ordinal:5",
+          "threadId": "00000000-0000-4000-8000-000000000011",
+          "ordinal": 5,
+          "providerInstanceId": "stub",
+          "modelSelection": {
+            "instanceId": "stub",
+            "model": "stub-model"
+          },
+          "providerThreadId": "provider-thread:-zajuVPoHRLoVKjckiH41y",
+          "userMessageId": "00000000-0000-4000-8000-000000001050",
+          "rootNodeId": "node:run:Kz_hAFd_M_BNvMmKEXEL26",
+          "activeAttemptId": "run-attempt:Kz_hAFd_M_BNvMmKEXEL26:1",
+          "status": "completed",
+          "queuePosition": null,
+          "requestedAt": "2026-12-22T10:56:04.515Z",
+          "startedAt": "2026-12-22T10:56:04.636Z",
+          "completedAt": "2026-12-22T10:56:07.082Z",
+          "checkpointId": "checkpoint:scope:checkpoint-scope%3Athread%3A00000000-0000-4000-8000-000000000011%3Aname%3Aroot:name:5",
+          "contextHandoffId": null
+        }
+      }
+    }
+  ]
+}

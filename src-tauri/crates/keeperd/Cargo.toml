@@ -36,6 +36,16 @@ tempfile = { workspace = true }
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
 keeper-wire-api = { path = "../keeper-wire-api" }
 rusqlite = { workspace = true }
+# `examples/companion_e2e`: the companion on a real T3 Code server
+# (`scripts/companion-e2e.sh`): the window's channel, the operations by their
+# contract, and T3's own socket as the person's client speaks it.
+keeper-companion-api = { path = "../keeper-companion-api" }
+keeper-runtime = { path = "../keeper-runtime" }
+keeper-runtime-api = { path = "../keeper-runtime-api" }
+chrono = { workspace = true }
+sha2 = { workspace = true }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+uuid = { version = "1", features = ["v4"] }
 # Story E05 S1: a paired fixture's replica, made as keeper-core lays it out.
 keeper-core = { path = "../keeper-core" }
 keeper-ports = { path = "../keeper-ports" }

@@ -64,6 +64,12 @@ changes the unit reloads the user manager (`systemctl --user daemon-reload`,
 when the user's bus is reachable); a running `keeperd` keeps its old binary
 until it restarts (`systemctl --user restart keeperd`, or the next login).
 
+**The companion:** `programs.keeper.companion.enable = true;` (default `false`,
+in both modules) installs T3 Code's server beside keeper and runs it at login, for
+a machine without T3 Code; the package `keeper-with-companion` is the same without
+a module. T3 Code is another maker's program under its own licence:
+[companion.md](companion.md).
+
 Without the module: `environment.systemPackages = [ keeper.packages.x86_64-linux.default ];`
 (or `home.packages` under home-manager), or the overlay
 `nixpkgs.overlays = [ keeper.overlays.default ];` and `pkgs.keeper`.
@@ -101,18 +107,29 @@ WebKitGTK 4.1, GTK 3, libsoup 3, GStreamer 1 and D-Bus (Debian/Ubuntu:
 `libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libgstreamer1.0-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev pkg-config`).
 It builds keeper-cli, `keeperd`, the frontend and the app (`tauri build --no-bundle`), and
 packs a deterministic tarball (`bin/keeper`, `bin/keeper-cli`, `bin/keeperd`,
-`lib/systemd/user/keeperd.service`, the desktop entry, icons, NOTICE/LICENSE and
+`lib/systemd/user/keeperd.service`, the desktop entries, icons, NOTICE/LICENSE and
 `build-sha.txt`) with its `.sha256` and the SRI hash Nix pins. `CARGO_BUILD_JOBS=2` keeps it inside a small machine.
+
+It ends by checking that the tarball holds no file of T3 Code
+(`scripts/check-companion-not-shipped.py`, [companion.md](companion.md)).
 
 `scripts/smoke-linux.sh <keeper>` starts a build on a virtual display with a
 fresh home and its own session bus and fails on an early exit or a panic.
+
+**The companion window** is a second process of `bin/keeper` (`docs/local-api.md` § The companion) with an app id
+of its own, `dev.tgorka.keeper.companion` (Wayland's `app_id`, X11's class). Where it has a title bar or a place in a
+dock, the desktop takes its name and keeper's icon from
+`share/applications/dev.tgorka.keeper.companion.desktop`, which no launcher lists; a window rule names it by that id.
+`scripts/companion-window-live.sh [--server <t3>] [--shots <dir>]` runs that window for real, in a sandbox with a
+virtual display, on a page of the test's and, given a T3 Code 0.1.17 server outside `/home`, on that server.
 
 `scripts/test-linux-daemon.sh <tarball>` builds the Nix package from a tarball
 and runs `nix/tests/daemon.nix`, a NixOS VM test of two machines (the NixOS
 module, and home-manager's NixOS module with keeper's home-manager module): at
 login `keeperd` is `active`, `keeper-cli app health` answers with no `keeper`
 process, a held data-directory lock leaves the unit `failed`, and a killed
-`keeperd` is restarted.
+`keeperd` is restarted. `scripts/test-linux-companion.sh` does the same for the
+companion's server and needs no tarball.
 
 The Nix package (`nix/package.nix`) is a binary package over that tarball:
 `autoPatchelfHook` points the executables at nixpkgs' GTK/WebKitGTK/libsoup,
@@ -190,6 +207,26 @@ whose path holds a quote (`"` or `'`), a backslash, a dollar sign, `*`, `?`, `[`
 executable path with `'*?[` even quoted, and expands `$`); a `%` is written
 `%%`. Move
 the unpacked tarball and switch it on again to point the unit at the new place.
+
+### The companion beside it
+
+To connect the companion (Settings › Companion), `keeperd` runs T3 Code's command line, `t3`, once: the
+one `KEEPER_COMPANION_CLI` names, else a `t3` on **its own** `PATH`, else `<T3's home>/bin/t3`. A user
+service's `PATH` is short — systemd's default is `/usr/local/bin:/usr/bin` and the like, not what a shell
+adds — so a `t3` installed under the home is not found, and keeper says so, naming the variable. Name it for
+the unit and start it again:
+
+```sh
+systemctl --user edit keeperd      # [Service] / Environment=KEEPER_COMPANION_CLI=/full/path/to/t3
+systemctl --user restart keeperd
+```
+
+A `t3` that is a script finds its interpreter (`node`) beside it, whatever the unit's `PATH` is, unless
+another user may write that folder. T3's home is `KEEPER_COMPANION_HOME`, else `T3CODE_HOME`, else `~/.t3`.
+
+`scripts/companion-e2e.sh --server /path/to/t3` runs the whole of it in a sandbox: the real T3 Code
+server with a stand-in agent, and the real `keeperd` started as the unit starts it. The person's own T3, keeper
+and home do not exist in there.
 
 ## What is different on Linux
 

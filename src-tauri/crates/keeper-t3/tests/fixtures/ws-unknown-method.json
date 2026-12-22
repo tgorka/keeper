@@ -1,0 +1,28 @@
+[
+  {
+    "dir": "send",
+    "frame": {
+      "_tag": "Request",
+      "id": "77",
+      "tag": "orchestration.noSuchMethod",
+      "payload": {},
+      "headers": []
+    }
+  },
+  {
+    "dir": "recv",
+    "frame": {
+      "_tag": "Exit",
+      "requestId": "77",
+      "exit": {
+        "_tag": "Failure",
+        "cause": [
+          {
+            "_tag": "Die",
+            "defect": "Unknown request tag: orchestration.noSuchMethod"
+          }
+        ]
+      }
+    }
+  }
+]

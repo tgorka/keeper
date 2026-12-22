@@ -1,0 +1,30 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/oauth/token",
+    "headers": {
+      "content-type": "application/x-www-form-urlencoded"
+    },
+    "body": {
+      "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+      "subject_token_type": "urn:t3:params:oauth:token-type:environment-bootstrap",
+      "requested_token_type": "urn:ietf:params:oauth:token-type:access_token",
+      "subject_token": "FAKEPAIRCODE",
+      "scope": "orchestration:read orchestration:operate",
+      "client_label": "keeper"
+    }
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "_tag": "EnvironmentAuthInvalidError",
+      "code": "auth_invalid",
+      "reason": "invalid_credential",
+      "traceId": "0000000000000000000000000000000a"
+    }
+  }
+}

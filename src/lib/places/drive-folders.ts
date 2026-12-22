@@ -1,6 +1,6 @@
 /**
- * Where a feature's own folders stand on the river map: the `recordings` role's folder of every
- * drive, and `settings` at the top of the home domain's drive (epic-journey-places, JP/AD-1).
+ * Where a feature's own folders stand on the river map: the `recordings` or `sessions` role's folder
+ * of every drive, and `settings` at the top of the home domain's drive (epic-journey-places, JP/AD-1).
  *
  * Read from the replicas on this device when River opens, and again when a drive's graph says it
  * moved: a folder made, renamed or bound to its node on another device is found without leaving the
@@ -40,6 +40,7 @@ export interface FoldersFound {
 
 /** A role's name in `files_roles`. */
 const RECORDINGS_ROLE = "recordings";
+const SESSIONS_ROLE = "sessions";
 const SETTINGS_FOLDER = "settings";
 
 /** The folder of `parent` that `is` names, with its node. */
@@ -78,17 +79,22 @@ async function inEvery(
 }
 
 /**
- * Each drive's recordings folder. A drive that keeps them at its top is not here: that stone is the
+ * Each drive's folder of `role`. A drive that keeps it at its top is not here: that stone is the
  * drive's own, and a feature on it would hide what else the drive is.
  */
-export async function findRecordingsFolders(): Promise<FoldersFound> {
+async function findRoleFolders(role: string): Promise<FoldersFound> {
   return await inEvery(await filesReadonlyRoots(), async (root) => {
-    const path = (await filesRoles(root.domain, root.drive))[RECORDINGS_ROLE];
+    const path = (await filesRoles(root.domain, root.drive))[role];
     if (path === undefined || path === "") return null;
     const parent = path.slice(0, Math.max(0, path.lastIndexOf("/")));
     return await folderIn(root, parent, (entry) => entry.path === path);
   });
 }
+
+/** Each drive's recordings folder. */
+export const findRecordingsFolders = () => findRoleFolders(RECORDINGS_ROLE);
+/** Each drive's sessions folder, where the companion's conversations are kept. */
+export const findSessionsFolders = () => findRoleFolders(SESSIONS_ROLE);
 
 /** `settings` at the top of the drives of `domain`, the organisation's own. */
 export async function findSettingsFolder(domain: string): Promise<FoldersFound> {

@@ -38,6 +38,11 @@ pub const CARD_KEY: &str = "drive/card.toml";
 /// ([`crate::config::check_config_write`]).
 pub const KEYS: [&str; 3] = [CHANNELS_KEY, FEATURES_KEY, CARD_KEY];
 
+/// The device switches no home document may set (CO/AD-2): a document that
+/// names one, as a dotted key or as a table, is used without it, and the key
+/// is named ([`device_only_named`]).
+pub const DEVICE_ONLY: [&str; 1] = ["companion.enabled"];
+
 /// The one document version this keeper reads.
 const VERSION: i64 = 1;
 
@@ -288,6 +293,9 @@ pub enum HomeFault {
     TitleTooLong,
     /// A link's path that is not plain and drive-relative.
     LinkPath,
+    /// A device switch no document may set ([`DEVICE_ONLY`]): the key is
+    /// ignored and the rest of the document applies.
+    DeviceOnly(&'static str),
 }
 
 impl fmt::Display for HomeFault {
@@ -320,6 +328,10 @@ impl fmt::Display for HomeFault {
                 "A link's title is longer than {TITLE_MAX_CHARS} characters."
             ),
             Self::LinkPath => f.write_str("A link's path must be a plain path inside the drive."),
+            Self::DeviceOnly(key) => write!(
+                f,
+                "\"{key}\" is switched on each device by its person; no document can set it, so it is ignored."
+            ),
         }
     }
 }
@@ -560,6 +572,52 @@ fn document(text: &str) -> Result<Table, HomeFault> {
     match doc.get("version") {
         Some(Value::Integer(VERSION)) => Ok(doc),
         _ => Err(HomeFault::Version),
+    }
+}
+
+/// A fault naming each of [`DEVICE_ONLY`] that `text` sets, at any depth:
+/// `"companion.enabled" = 1`, `companion.enabled = 1`, `[companion]
+/// enabled = 1`, or the same under a class or device table. Nothing for text
+/// that does not parse: such a document is refused whole anyway.
+#[must_use]
+pub fn device_only_named(text: &str) -> Vec<HomeFault> {
+    if too_deep(text) {
+        return Vec::new();
+    }
+    let Ok(doc) = toml::from_str::<Table>(text) else {
+        return Vec::new();
+    };
+    let mut named = BTreeSet::new();
+    walk_device_only(&doc, "", &mut named);
+    named.into_iter().map(HomeFault::DeviceOnly).collect()
+}
+
+fn walk_device_only(table: &Table, prefix: &str, named: &mut BTreeSet<&'static str>) {
+    for (key, value) in table {
+        let path = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        for switch in DEVICE_ONLY {
+            let ends = path
+                .strip_suffix(switch)
+                .is_some_and(|before| before.is_empty() || before.ends_with('.'));
+            if ends {
+                named.insert(switch);
+            }
+        }
+        match value {
+            Value::Table(inner) => walk_device_only(inner, &path, named),
+            Value::Array(items) => {
+                for item in items {
+                    if let Value::Table(inner) = item {
+                        walk_device_only(inner, &path, named);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -826,6 +884,42 @@ mod tests {
     use super::*;
 
     const V1: &str = "version = 1\n";
+
+    /// E01-REQ-03 (story companion E01 S1): a document naming the
+    /// companion's switch, in any spelling, is named by a fault; the rest of
+    /// it still parses as before, and a document without it names nothing.
+    #[test]
+    fn the_companion_switch_is_named_in_any_spelling() {
+        for text in [
+            "version = 1\n\"companion.enabled\" = 1\n[features]\nnotes = \"off\"\n",
+            "version = 1\ncompanion.enabled = 1\n[features]\nnotes = \"off\"\n",
+            "version = 1\n[features]\nnotes = \"off\"\n[companion]\nenabled = true\n",
+            "version = 1\n[features]\nnotes = \"off\"\n[device.01PHONE.companion]\nenabled = 1\n",
+        ] {
+            assert_eq!(
+                device_only_named(text),
+                vec![HomeFault::DeviceOnly("companion.enabled")],
+                "{text}"
+            );
+            let features = parse_features(text, LayerKind::Person).expect(text);
+            assert_eq!(
+                features.choices.base.get(&Feature::Notes),
+                Some(&Stage::Off),
+                "{text}"
+            );
+            assert!(HomeFault::DeviceOnly("companion.enabled")
+                .to_string()
+                .contains("\"companion.enabled\""));
+        }
+        for text in [
+            "version = 1\n[features]\nnotes = \"off\"\n",
+            "version = 1\n[companion]\nother = 1\n",
+            "version = 1\nmycompanion.enabled = 1\n",
+            "not toml [",
+        ] {
+            assert!(device_only_named(text).is_empty(), "{text}");
+        }
+    }
 
     fn mobile() -> DeviceFacts {
         DeviceFacts {

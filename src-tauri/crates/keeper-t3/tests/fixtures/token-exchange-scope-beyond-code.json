@@ -1,0 +1,30 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/oauth/token",
+    "headers": {
+      "content-type": "application/x-www-form-urlencoded"
+    },
+    "body": {
+      "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+      "subject_token_type": "urn:t3:params:oauth:token-type:environment-bootstrap",
+      "requested_token_type": "urn:ietf:params:oauth:token-type:access_token",
+      "subject_token": "FAKEREADCODE",
+      "scope": "orchestration:read orchestration:operate"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "access_token": "fake-token-narrowed",
+      "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+      "token_type": "Bearer",
+      "expires_in": 2592000,
+      "scope": "orchestration:read"
+    }
+  }
+}

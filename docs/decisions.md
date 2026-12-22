@@ -2601,3 +2601,59 @@ i could alsways come back to what i was looking for".
 - **keeper records audio on Linux**, with a pause, over the session folder a Mac writes. Screen and
   camera recording stay a Mac's; a Mac's recording cannot be paused yet.
 - **Status / owner:** decided and built 2026-12-22; the owner.
+
+## D-50 — T3 Code is keeper's companion: a neighbour on this device, behind a switch and closed doors
+
+keeper owns data, knowledge and the map; T3 Code, the person's own coding-agent server, owns agents,
+conversations and automation. Story companion E01 S1 fixes how the two meet on one device; the
+companion's architecture names these decisions CO/AD-1, 2, 4 and 8.
+
+- **A neighbour, not a part (CO/AD-1).** keeper finds a T3 server that already runs on this device and
+  connects to it. keeper never starts, stops, updates or parents it: T3 holds an exclusive lock per
+  home and keeper's background service restarts on every update, so a child would take its running
+  conversations with it.
+- **Loopback only, only when switched on, only the person's own server (CO/AD-2).**
+  `companion.enabled` is a device setting, off by default, kept in `wire/state.db` beside
+  `wire.enabled` and set by the same `wire.settings_set`; no settings file, synced file, template or
+  home document can set it (a home document that names it is used without it, and the key is named
+  as a fault). While it is off keeper reads nothing of T3's and opens no connection; turned off
+  while something is being asked, what is asked is dropped before anything more is read or sent, and
+  every connection is closed within a second. A server is accepted only when its runtime file
+  belongs to the person and names a live process, its host is `127.0.0.1`, `::1` or `localhost`, and
+  its listening socket belongs to the person's user; where that cannot be checked keeper does not
+  connect. No redirect, no proxy, and keeper opens no listener (D-43 holds: T3's port is T3's).
+  Settings › About lists the connection as a `loopback` row while keeper speaks to it.
+- **Three crates, one port (CO/AD-3).** `keeper-companion-api` (the contract), `keeper-companion`
+  (the module) and `keeper-t3` (the provider, which alone knows T3's wire), with
+  `keeper_ports::companion::CompanionServer` between the last two. keeperd and the desktop app
+  compose the module over one state, made when the core starts and kept by every later binding to
+  this device's domains (`keeper_daemon::companion`); phones and `keeper-cli` never do. Where the
+  provider has no server to offer, `companion.status` answers that the companion is not available
+  and every other operation answers `UNAVAILABLE`.
+- **The person's window alone may act or read conversations (CO/AD-4).** `companion.status` is
+  `read`; `companion.threads`, `companion.next`, `companion.settings`, `companion.window` and
+  `companion.window_sign_in` are `secret`; `companion.organize`, `companion.connect`,
+  `companion.disconnect`, `companion.keep` and `companion.save` are `decide`. So through the command
+  line, MCP and the browser door every operation but `companion.status` answers as an unknown one
+  does, and a door that is off refuses first. `companion.window` answers where the companion window
+  goes and issues nothing; `companion.window_sign_in` issues the one-time code that signs it in,
+  without the person only the first time since keeper connected and once the window's 30 days have
+  passed. Both are refused to every webview, keeper's main window included: only keeper's own native
+  opener asks them, in its own process, and its command (`companion_open`, which the main window and
+  the detached Atlas may invoke) answers only whether the window opened. The detached Atlas window
+  dispatches, by name, `status`, `threads`, `next`, `organize` and `save`, and nothing else of the
+  companion's; what Settings reads, `companion.settings`, is the main window's. Release 1 has no
+  operation that starts a conversation or sends a message: the person does that in the companion
+  window, which is T3 itself.
+- **The companion window is T3's own client (CO/AD-8).** A top-level window on the T3 origin, in a
+  process of its own: keeper's program started as `keeper --companion-window`, which opens one web
+  view and never starts Tauri. Not a window of keeper's process: Tauri 2.11 lets every page of a
+  process, a remote one too, fetch the pending large messages of its other windows
+  (`plugin:__TAURI_CHANNEL__|fetch` is exempt from its access rules), and WebKitGTK keeps a web
+  context and its cookies as long as the process, so there neither "its page can call nothing of
+  keeper's" nor "gone on disconnect" would hold. The two processes speak a closed list of messages
+  over the child's standard input and output. The page stays on that origin; a web address the
+  person clicked goes to the system browser, any other is asked about first. Each connection's web
+  data lives in a directory of its own (mode 0700), so none meets what an earlier one left. It shows every option of T3's web client; what T3 does only in
+  its desktop app stays there.
+- **Status / owner:** decided 2026-12-22 for the companion initiative; the owner.

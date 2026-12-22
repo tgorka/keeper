@@ -46,6 +46,8 @@ pub mod attach;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod bound;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod companion;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod daemon_hq;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod desktop;
@@ -133,6 +135,12 @@ pub struct Start {
     /// attached to `keeperd`, which owns the store.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub state: Option<StateSlot>,
+    /// The person's own companion server (CO/AD-3): [`companion::this_install`]
+    /// in every process that hosts the core, a stand-in or `None` in a test.
+    /// Its module is listed either way, and with `None` says the companion is
+    /// not available.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub companion: Option<Arc<dyn keeper_ports::companion::CompanionServer>>,
 }
 
 /// The binary's information as the runtime answers it (`app.version`,
@@ -162,8 +170,8 @@ type Domains = std::convert::Infallible;
 /// reads the runtime's bound domains, as `app.domains` does); with no domain bound
 /// (the start, and every phone) `files` with no binding, else the bound
 /// modules (`graph`, `accounts`, `jobs`, `files`, `notes`, and with an `Hq`
-/// `sessions`, `agents`, `hq`); then `a2ui` and `wire` when this process
-/// lists them (`extra`).
+/// `sessions`, `agents`, `hq`); then `a2ui`, `companion` (macOS and Linux,
+/// CO/AD-3) and `wire` when this process lists them (`extra`).
 fn modules(domains: Option<Domains>, extra: Vec<Arc<dyn Module>>) -> Vec<Arc<dyn Module>> {
     let mut modules: Vec<Arc<dyn Module>> =
         vec![app_module(domains.as_ref()), keeper_runtime::link_module()];
@@ -293,6 +301,9 @@ pub struct Core {
     a2ui: Option<A2uiSlot>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     state: Option<StateSlot>,
+    /// The companion module's one state, the same for every binding.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    companion: companion::CompanionHost,
     live: RwLock<Live>,
     compositions: AtomicU64,
     /// The wire's host, the same for every binding ([`LiveHost`]).
@@ -332,7 +343,13 @@ impl Core {
     /// reserved. `Err`: a module's declaration is malformed, and keeper must
     /// not open.
     pub fn start(start: Start) -> Result<Self, StartError> {
-        let (extra, wired) = extra_modules(&start);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let companion = companion::CompanionHost::new(start.state, start.companion);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let (extra, wired) = desktop::extra_modules(start.a2ui, start.state, &companion);
+        // A phone composes neither.
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let (extra, wired): (Vec<Arc<dyn Module>>, Wired) = (Vec::new(), Box::new(|_| {}));
         let (runtime, local) = Runtime::build(
             info(
                 start.build.clone(),
@@ -350,6 +367,8 @@ impl Core {
             a2ui: start.a2ui,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             state: start.state,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            companion,
             live: RwLock::new(Live {
                 wire: runtime.wire_dispatcher(Arc::clone(&host) as Arc<dyn WireHost>),
                 runtime,
@@ -460,18 +479,6 @@ impl Core {
 /// What a composition's local dispatcher is handed once it is built (the
 /// `wire` module's decisions run through it).
 type Wired = Box<dyn FnOnce(&LocalDispatcher)>;
-
-/// The `a2ui` module over the store's slot and the `wire` module over the
-/// state's, when `start` names them.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn extra_modules(start: &Start) -> (Vec<Arc<dyn Module>>, Wired) {
-    desktop::extra_modules(start.a2ui, start.state)
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn extra_modules(_: &Start) -> (Vec<Arc<dyn Module>>, Wired) {
-    (Vec::new(), Box::new(|_| {}))
-}
 
 #[cfg(test)]
 mod tests;

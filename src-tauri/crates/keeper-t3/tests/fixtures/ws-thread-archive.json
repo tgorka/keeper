@@ -1,0 +1,39 @@
+{
+  "call": [
+    {
+      "dir": "send",
+      "frame": {
+        "_tag": "Request",
+        "id": "32",
+        "tag": "orchestration.dispatchCommand",
+        "payload": {
+          "commandId": "10000000-0000-4000-8000-000000000029",
+          "threadId": "00000000-0000-4000-8000-000000000011",
+          "type": "thread.archive"
+        },
+        "headers": []
+      }
+    },
+    {
+      "dir": "recv",
+      "frame": {
+        "_tag": "Exit",
+        "requestId": "32",
+        "exit": {
+          "_tag": "Success",
+          "value": {
+            "sequence": 281
+          }
+        }
+      }
+    }
+  ],
+  "shell": [
+    {
+      "kind": "thread.removed",
+      "sequence": 281,
+      "location": "active",
+      "threadId": "00000000-0000-4000-8000-000000000011"
+    }
+  ]
+}

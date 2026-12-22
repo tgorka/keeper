@@ -1,0 +1,7 @@
+{
+  "completed": ["starting", "running", "completed", "running", "completed"],
+  "interrupted": ["starting", "running", "queued", "running", "interrupted"],
+  "approval": ["starting", "running", "completed"],
+  "question": ["starting", "running", "completed"],
+  "failed": ["starting", "failed"]
+}

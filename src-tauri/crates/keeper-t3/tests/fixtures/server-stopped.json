@@ -1,0 +1,8 @@
+{
+  "socketClose": {
+    "code": 1001,
+    "reason": ""
+  },
+  "runtimeFileAfterwards": false,
+  "tookMs": 408
+}

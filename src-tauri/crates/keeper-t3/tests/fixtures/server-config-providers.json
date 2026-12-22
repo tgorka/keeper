@@ -1,0 +1,241 @@
+{
+  "note": "server.getConfig, reduced to the provider fields a model picker needs",
+  "keys": [
+    "environment",
+    "auth",
+    "cwd",
+    "hostname",
+    "homeDirectory",
+    "keybindingsConfigPath",
+    "keybindings",
+    "issues",
+    "providers",
+    "availableEditors",
+    "remoteOpenTargets",
+    "directEndpoints",
+    "observability",
+    "settings",
+    "shellResumeCompletionMarker",
+    "shellThreadFamilies",
+    "threadLinkMetadata",
+    "shellOlderSettled",
+    "threadResumeCompletionMarker",
+    "threadSnapshotPagination",
+    "threadFind",
+    "threadFindProgressive",
+    "threadFindServerSkills",
+    "featureFlags",
+    "secretProviderSettings",
+    "secretReferences",
+    "secretRequestReferences",
+    "pastedSecretFiles",
+    "scratchWorkspaceRoot",
+    "newProjectsRoot",
+    "serverTime"
+  ],
+  "providers": [
+    {
+      "instanceId": "codex",
+      "driver": "codex",
+      "displayName": "Codex",
+      "enabled": false,
+      "installed": false,
+      "status": "disabled",
+      "auth": {
+        "status": "unknown"
+      },
+      "models": []
+    },
+    {
+      "instanceId": "claudeAgent",
+      "driver": "claudeAgent",
+      "displayName": "Claude",
+      "enabled": false,
+      "installed": false,
+      "status": "disabled",
+      "auth": {
+        "status": "unknown"
+      },
+      "models": [
+        {
+          "slug": "claude-opus-5-5",
+          "name": "Claude Opus 5.5",
+          "isDefault": true
+        },
+        {
+          "slug": "claude-sonnet-5-5",
+          "name": "Claude Sonnet 5.5"
+        },
+        {
+          "slug": "claude-fable-5-2",
+          "name": "Claude Fable 5.2"
+        },
+        {
+          "slug": "claude-fable-5-1",
+          "name": "Claude Fable 5.1"
+        },
+        {
+          "slug": "claude-fable-5",
+          "name": "Claude Fable 5"
+        },
+        {
+          "slug": "claude-opus-5",
+          "name": "Claude Opus 5"
+        },
+        {
+          "slug": "claude-opus-4-8",
+          "name": "Claude Opus 4.8"
+        },
+        {
+          "slug": "claude-opus-4-7",
+          "name": "Claude Opus 4.7"
+        },
+        {
+          "slug": "claude-opus-4-6",
+          "name": "Claude Opus 4.6"
+        },
+        {
+          "slug": "claude-opus-4-5",
+          "name": "Claude Opus 4.5"
+        },
+        {
+          "slug": "claude-sonnet-5",
+          "name": "Claude Sonnet 5"
+        },
+        {
+          "slug": "claude-sonnet-4-6",
+          "name": "Claude Sonnet 4.6"
+        },
+        {
+          "slug": "claude-haiku-5-5",
+          "name": "Claude Haiku 5.5"
+        },
+        {
+          "slug": "claude-haiku-4-5",
+          "name": "Claude Haiku 4.5"
+        }
+      ]
+    },
+    {
+      "instanceId": "cursor",
+      "driver": "cursor",
+      "displayName": "Grok Build",
+      "enabled": false,
+      "installed": false,
+      "status": "disabled",
+      "auth": {
+        "status": "unknown",
+        "canLogout": true
+      },
+      "models": []
+    },
+    {
+      "instanceId": "opencode",
+      "driver": "opencode",
+      "displayName": "OpenCode",
+      "enabled": false,
+      "installed": false,
+      "status": "disabled",
+      "auth": {
+        "status": "unknown"
+      },
+      "models": []
+    },
+    {
+      "instanceId": "antigravity",
+      "driver": "antigravity",
+      "displayName": "Antigravity",
+      "enabled": false,
+      "installed": false,
+      "status": "disabled",
+      "auth": {
+        "status": "unknown",
+        "type": "oauth-personal"
+      },
+      "models": []
+    },
+    {
+      "instanceId": "fx",
+      "driver": "fx",
+      "displayName": "fx",
+      "enabled": false,
+      "installed": false,
+      "status": "disabled",
+      "auth": {
+        "status": "unknown"
+      },
+      "models": [
+        {
+          "slug": "default",
+          "name": "Default",
+          "isDefault": true
+        }
+      ]
+    },
+    {
+      "instanceId": "kiro",
+      "driver": "kiro",
+      "displayName": "Kiro",
+      "enabled": false,
+      "installed": false,
+      "status": "disabled",
+      "auth": {
+        "status": "unknown"
+      },
+      "models": [
+        {
+          "slug": "default",
+          "name": "Kiro default"
+        }
+      ]
+    },
+    {
+      "instanceId": "stub",
+      "driver": "acpRegistry",
+      "displayName": "Stub",
+      "enabled": true,
+      "installed": true,
+      "status": "ready",
+      "auth": {
+        "status": "unknown",
+        "canLogout": false
+      },
+      "models": [
+        {
+          "slug": "stub-model",
+          "name": "Stub model",
+          "isDefault": true
+        }
+      ]
+    },
+    {
+      "instanceId": "muse",
+      "driver": "muse",
+      "displayName": "Muse Code",
+      "enabled": false,
+      "installed": false,
+      "status": "disabled",
+      "auth": {
+        "status": "unknown"
+      },
+      "models": []
+    },
+    {
+      "instanceId": "pi",
+      "driver": "pi",
+      "displayName": "Pi",
+      "enabled": false,
+      "installed": false,
+      "status": "disabled",
+      "auth": {
+        "status": "unknown"
+      },
+      "models": [
+        {
+          "slug": "default",
+          "name": "Pi default"
+        }
+      ]
+    }
+  ]
+}

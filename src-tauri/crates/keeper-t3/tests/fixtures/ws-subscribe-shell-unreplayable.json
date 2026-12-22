@@ -1,0 +1,53 @@
+{
+  "plain": ["snapshot", "snapshot", "synchronized"],
+  "withHttpSnapshotFallback": [
+    {
+      "dir": "send",
+      "frame": {
+        "_tag": "Request",
+        "id": "3",
+        "tag": "orchestration.subscribeShell",
+        "payload": {
+          "afterSequence": 9999999,
+          "requestCompletionMarker": true,
+          "httpSnapshotFallback": true
+        },
+        "headers": []
+      }
+    },
+    {
+      "dir": "recv",
+      "frame": {
+        "_tag": "Chunk",
+        "requestId": "3",
+        "values": [
+          {
+            "kind": "snapshot-required"
+          }
+        ]
+      }
+    },
+    {
+      "dir": "send",
+      "frame": {
+        "_tag": "Ack",
+        "requestId": "3"
+      }
+    },
+    {
+      "dir": "recv",
+      "frame": {
+        "_tag": "Exit",
+        "requestId": "3",
+        "exit": {
+          "_tag": "Success",
+          "value": null
+        }
+      }
+    }
+  ],
+  "exit": {
+    "_tag": "Success",
+    "value": null
+  }
+}

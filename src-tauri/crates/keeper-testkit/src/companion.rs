@@ -1,0 +1,1153 @@
+//! Stand-ins for what the companion module and its provider ask of the
+//! world: the person's companion server ([`FakeCompanionServer`]), the device
+//! switch ([`FakeSwitch`]), history's memory ([`MemoryHistory`]), the drives
+//! ([`FixedDrives`]), keeper's secret store ([`MemorySecrets`]), a clock
+//! ([`FakeClock`]) and a server home that records what is read of it
+//! ([`RecordedHome`]).
+//!
+//! The server is a script a test changes as it goes: rows, transcripts in
+//! pages, changes sent to every open watch, a failure for the next call of
+//! one method, a method held until the test lets it answer. It records every
+//! call and every command, so a test proves both what the module answers and
+//! that it asked nothing at all (CO/AD-2).
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
+
+use keeper_ports::companion::{
+    Archived, BoxFuture, BoxStream, Change, Clock, CompanionError, CompanionServer, Consent,
+    ConsentScope, Cursor, DriveError, DriveFacts, Drives, Grant, GrantState, History, Organize,
+    Page, ProjectRecord, Refusal, SecretError, Secrets, ServerFacts, SessionFile, Snapshot,
+    StoreError, Switch, ThreadRecord, Transcript, WatchEvent, WindowCode, WindowPlace,
+    WindowSession, WindowTarget, Written,
+};
+use tokio::sync::{watch, Notify};
+
+/// The fake's home, version and origin.
+pub const ENVIRONMENT: &str = "env-fake";
+pub const VERSION: &str = "0.0.0-fake";
+pub const ORIGIN: &str = "http://127.0.0.1:1";
+/// Until when the fake's sessions hold: past any clock a test runs under.
+pub const HOLDS_UNTIL_MS: u64 = 9_999_999_999_999;
+/// The one-time code of [`FakeCompanionServer`]'s window address: what no
+/// webview, log or `Debug` may show.
+pub const WINDOW_CODE: &str = "SENTINEL-ONE-TIME-CODE";
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the fake answers.
+#[derive(Clone, Debug)]
+pub struct Script {
+    /// What `probe` answers; a protocol-2 server by default.
+    pub facts: Result<ServerFacts, CompanionError>,
+    /// What `check` answers.
+    pub grant: GrantState,
+    pub window: WindowSession,
+    pub projects: Vec<ProjectRecord>,
+    /// The snapshot's rows.
+    pub threads: Vec<ThreadRecord>,
+    /// The settled rows the snapshot leaves out, newest first, paged by the
+    /// limit asked.
+    pub older_settled: Vec<ThreadRecord>,
+    /// Projects only the archive names.
+    pub archived_projects: Vec<ProjectRecord>,
+    pub archived: Vec<ThreadRecord>,
+    /// Each conversation's transcript, page by page.
+    pub transcripts: BTreeMap<String, Vec<Transcript>>,
+    /// Each transcript's last page gives the cursor of its second again, for
+    /// ever.
+    pub transcripts_loop: bool,
+    /// When set, every call answers this error.
+    pub error: Option<CompanionError>,
+}
+
+impl Default for Script {
+    fn default() -> Self {
+        Self {
+            facts: Ok(ServerFacts {
+                environment_id: ENVIRONMENT.to_owned(),
+                version: VERSION.to_owned(),
+                protocol: 2,
+                origin: ORIGIN.to_owned(),
+                capabilities: Vec::new(),
+            }),
+            grant: GrantState::None,
+            window: WindowSession::Never,
+            projects: Vec::new(),
+            threads: Vec::new(),
+            older_settled: Vec::new(),
+            archived_projects: Vec::new(),
+            archived: Vec::new(),
+            transcripts: BTreeMap::new(),
+            transcripts_loop: false,
+            error: None,
+        }
+    }
+}
+
+impl Script {
+    /// A server keeper is connected to.
+    #[must_use]
+    pub fn connected() -> Self {
+        Self {
+            grant: GrantState::Valid {
+                expires_at_ms: HOLDS_UNTIL_MS,
+            },
+            ..Self::default()
+        }
+    }
+}
+
+/// A command the fake received: what changes the server or its sessions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    Organize { thread_id: String, change: Organize },
+    Issue,
+    Revoke,
+    WindowCode,
+    WindowRevoke,
+}
+
+/// What every open watch is sent, in order; a stream reads from where it is.
+#[derive(Default)]
+struct Feed {
+    sent: Vec<WatchEvent>,
+    /// Streams opened before this index end once they reach it.
+    ended_at: usize,
+}
+
+struct Inner {
+    script: Mutex<Script>,
+    calls: Mutex<Vec<&'static str>>,
+    commands: Mutex<Vec<Command>>,
+    failures: Mutex<HashMap<&'static str, VecDeque<CompanionError>>>,
+    held: Mutex<HashMap<&'static str, watch::Sender<bool>>>,
+    feed: Mutex<Feed>,
+    /// Moves with every event sent, so an open stream wakes.
+    moved: watch::Sender<u64>,
+    sequence: AtomicU64,
+    watching: AtomicU64,
+}
+
+/// A companion server a test scripts, and that records what it is asked. A
+/// clone is the same server.
+#[derive(Clone)]
+pub struct FakeCompanionServer(Arc<Inner>, Option<Arc<RecordedHome>>);
+
+impl Default for FakeCompanionServer {
+    fn default() -> Self {
+        Self::new(Script::default())
+    }
+}
+
+impl FakeCompanionServer {
+    /// A server that answers `script`.
+    #[must_use]
+    pub fn new(script: Script) -> Self {
+        Self(
+            Arc::new(Inner {
+                script: Mutex::new(script),
+                calls: Mutex::default(),
+                commands: Mutex::default(),
+                failures: Mutex::default(),
+                held: Mutex::default(),
+                feed: Mutex::default(),
+                moved: watch::Sender::new(0),
+                sequence: AtomicU64::new(1),
+                watching: AtomicU64::new(0),
+            }),
+            None,
+        )
+    }
+
+    /// This server, found through `home` (its files read, recorded, before it answers).
+    #[must_use]
+    pub fn at_home(mut self, home: Arc<RecordedHome>) -> Self {
+        self.1 = Some(home);
+        self
+    }
+
+    /// The methods called, in order.
+    #[must_use]
+    pub fn calls(&self) -> Vec<&'static str> {
+        lock(&self.0.calls).clone()
+    }
+
+    /// The commands received, in order, refused ones included.
+    #[must_use]
+    pub fn commands(&self) -> Vec<Command> {
+        lock(&self.0.commands).clone()
+    }
+
+    /// How many watches are open: `0` once every connection was dropped.
+    #[must_use]
+    pub fn watching(&self) -> u64 {
+        self.0.watching.load(Ordering::SeqCst)
+    }
+
+    /// Change the script; nothing is sent to an open watch.
+    pub fn script(&self, change: impl FnOnce(&mut Script)) {
+        change(&mut lock(&self.0.script));
+    }
+
+    /// The next call of `method` fails with `error`; each call queues one more.
+    pub fn fail_next(&self, method: &'static str, error: CompanionError) {
+        lock(&self.0.failures)
+            .entry(method)
+            .or_default()
+            .push_back(error);
+    }
+
+    /// Calls of `method` wait until the [`Hold`] is released or dropped: how
+    /// a test stands in the middle of one.
+    pub fn hold(&self, method: &'static str) -> Hold {
+        let held = watch::Sender::new(true);
+        lock(&self.0.held).insert(method, held.clone());
+        Hold(held)
+    }
+
+    /// Wait until `method` has been called `times` times.
+    pub async fn called(&self, method: &str, times: usize) {
+        while self.calls().iter().filter(|call| **call == method).count() < times {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Apply `change` to the script's rows and send it to every open watch,
+    /// at the next sequence, which it answers.
+    pub fn send(&self, change: Change) -> u64 {
+        let sequence = self.0.sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        self.script(|script| match &change {
+            Change::Row(row) => put(&mut script.threads, row.as_ref().clone(), |t| &t.id),
+            Change::RowGone(id) => script.threads.retain(|row| row.id != *id),
+            Change::Project(project) => put(&mut script.projects, project.clone(), |p| &p.id),
+            Change::ProjectGone(id) => script.projects.retain(|project| project.id != *id),
+        });
+        self.event(WatchEvent::Changed { sequence, change });
+        sequence
+    }
+
+    /// Send `event` as it is to every open watch.
+    pub fn event(&self, event: WatchEvent) {
+        lock(&self.0.feed).sent.push(event);
+        self.0.moved.send_modify(|n| *n += 1);
+    }
+
+    /// Say `event` on every open watch and end it, as after a
+    /// [`WatchEvent::Resync`]; the next watch reads what is sent after it.
+    pub fn end_watches(&self, event: WatchEvent) {
+        {
+            let mut feed = lock(&self.0.feed);
+            feed.sent.push(event);
+            feed.ended_at = feed.sent.len();
+        }
+        self.0.moved.send_modify(|n| *n += 1);
+    }
+
+    /// `method`'s answer: recorded, held while a test holds it, then a
+    /// queued failure, the script's error, or `ok`.
+    fn answer<T: Send + 'static>(
+        &self,
+        method: &'static str,
+        ok: impl FnOnce(&mut Script) -> Result<T, CompanionError> + Send + 'static,
+    ) -> BoxFuture<'_, Result<T, CompanionError>> {
+        lock(&self.0.calls).push(method);
+        let held = lock(&self.0.held).get(method).map(watch::Sender::subscribe);
+        Box::pin(async move {
+            if let Some(mut held) = held {
+                let _ = held.wait_for(|held| !held).await;
+            }
+            if let Some(error) = lock(&self.0.failures)
+                .get_mut(method)
+                .and_then(VecDeque::pop_front)
+            {
+                return Err(error);
+            }
+            let mut script = lock(&self.0.script);
+            if let Some(error) = &script.error {
+                return Err(error.clone());
+            }
+            ok(&mut script)
+        })
+    }
+
+    fn command(&self, command: Command) {
+        lock(&self.0.commands).push(command);
+    }
+}
+
+/// A method of the fake held by a test ([`FakeCompanionServer::hold`]).
+#[must_use]
+pub struct Hold(watch::Sender<bool>);
+
+impl Hold {
+    /// Let the calls waiting, and those after, answer.
+    pub fn release(self) {}
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
+    }
+}
+
+fn put<T>(rows: &mut Vec<T>, row: T, id: impl Fn(&T) -> &String) {
+    match rows.iter_mut().find(|at| id(at) == id(&row)) {
+        Some(at) => *at = row,
+        None => rows.push(row),
+    }
+}
+
+/// Do `change` to the script's rows as the server does (protocol note §6 and
+/// §7): what it does to the row and whether the row left the active list, or
+/// the server's refusal.
+fn organized(
+    script: &mut Script,
+    thread_id: &str,
+    change: Organize,
+    now_ms: u64,
+) -> Result<Change, CompanionError> {
+    let refused = |why: &str| {
+        Err(CompanionError::Refused(Refusal::new(&format!(
+            "Thread {thread_id} {why}."
+        ))))
+    };
+    if let Some(at) = script.archived.iter().position(|row| row.id == thread_id) {
+        return match change {
+            Organize::Unarchive => {
+                let mut row = script.archived.remove(at);
+                row.archived_at_ms = None;
+                script.threads.push(row.clone());
+                Ok(Change::Row(Box::new(row)))
+            }
+            Organize::Archive => refused("is already archived"),
+            _ => refused("is archived"),
+        };
+    }
+    let Some(at) = script.threads.iter().position(|row| row.id == thread_id) else {
+        return Err(CompanionError::ThreadNotFound);
+    };
+    let row = &mut script.threads[at];
+    match change {
+        Organize::Settle if row.active => return refused("is running"),
+        Organize::Settle => {
+            row.settled = true;
+            row.settled_at_ms = Some(now_ms);
+            row.pinned_at_ms = None;
+        }
+        Organize::Unsettle => {
+            row.settled = false;
+            row.settled_at_ms = None;
+        }
+        Organize::Pin => {
+            row.pinned_at_ms = Some(now_ms);
+            row.settled = false;
+            row.settled_at_ms = None;
+            row.snoozed_until_ms = None;
+        }
+        Organize::Unpin => row.pinned_at_ms = None,
+        Organize::Snooze { until_ms } => row.snoozed_until_ms = Some(until_ms),
+        Organize::Unsnooze => row.snoozed_until_ms = None,
+        Organize::Unarchive => return refused("is not archived"),
+        Organize::Archive => {
+            let mut row = script.threads.remove(at);
+            row.archived_at_ms = Some(now_ms);
+            script.archived.push(row);
+            return Ok(Change::RowGone(thread_id.to_owned()));
+        }
+    }
+    row.updated_at_ms = row.updated_at_ms.saturating_add(1);
+    Ok(Change::Row(Box::new(row.clone())))
+}
+
+/// One open watch: its first event, then what is sent from its opening on.
+struct Watching {
+    inner: Arc<Inner>,
+    first: Option<WatchEvent>,
+    opened: usize,
+    at: usize,
+    waiting: Option<BoxFuture<'static, ()>>,
+}
+
+impl Watching {
+    fn new(inner: &Arc<Inner>, first: WatchEvent) -> Self {
+        inner.watching.fetch_add(1, Ordering::SeqCst);
+        let opened = lock(&inner.feed).sent.len();
+        Self {
+            inner: Arc::clone(inner),
+            first: Some(first),
+            opened,
+            at: opened,
+            waiting: None,
+        }
+    }
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        self.inner.watching.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl futures_core::Stream for Watching {
+    type Item = WatchEvent;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<WatchEvent>> {
+        if let Some(first) = self.first.take() {
+            return Poll::Ready(Some(first));
+        }
+        loop {
+            // Subscribed before the feed is read: an event sent after it wakes.
+            let mut moved = self.inner.moved.subscribe();
+            let (next, ended) = {
+                let feed = lock(&self.inner.feed);
+                (
+                    feed.sent.get(self.at).cloned(),
+                    feed.ended_at > self.opened && self.at >= feed.ended_at,
+                )
+            };
+            if ended {
+                return Poll::Ready(None);
+            }
+            if let Some(event) = next {
+                self.at += 1;
+                self.waiting = None;
+                return Poll::Ready(Some(event));
+            }
+            let waiting = self.waiting.get_or_insert_with(|| {
+                Box::pin(async move {
+                    let _ = moved.changed().await;
+                })
+            });
+            match waiting.as_mut().poll(cx) {
+                Poll::Ready(()) => self.waiting = None,
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+/// A watch that could not be made: why, then its end.
+struct Lost(Option<WatchEvent>);
+
+impl futures_core::Stream for Lost {
+    type Item = WatchEvent;
+
+    fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<WatchEvent>> {
+        Poll::Ready(self.0.take())
+    }
+}
+
+impl CompanionServer for FakeCompanionServer {
+    fn probe(&self) -> BoxFuture<'_, Result<ServerFacts, CompanionError>> {
+        let answer = self.answer("probe", |script| script.facts.clone());
+        let Some(home) = self.1.as_ref() else {
+            return answer;
+        };
+        Box::pin(async move {
+            home.probe().await?;
+            answer.await
+        })
+    }
+
+    fn snapshot(&self) -> BoxFuture<'_, Result<Snapshot, CompanionError>> {
+        let sequence = self.0.sequence.load(Ordering::SeqCst);
+        self.answer("snapshot", move |script| {
+            Ok(Snapshot {
+                sequence,
+                projects: script.projects.clone(),
+                threads: script.threads.clone(),
+                older_settled: u32::try_from(script.older_settled.len()).unwrap_or(u32::MAX),
+            })
+        })
+    }
+
+    /// Says [`WatchEvent::Live`] at once, then every event a test sends; or
+    /// the failure queued for `watch`, or the script's error, and ends.
+    fn watch(&self, sequence: u64) -> BoxStream<'static, WatchEvent> {
+        lock(&self.0.calls).push("watch");
+        let queued = lock(&self.0.failures)
+            .get_mut("watch")
+            .and_then(VecDeque::pop_front);
+        match queued.or_else(|| lock(&self.0.script).error.clone()) {
+            Some(error) => Box::pin(Lost(Some(WatchEvent::Lost(error)))),
+            None => Box::pin(Watching::new(&self.0, WatchEvent::Live { sequence })),
+        }
+    }
+
+    fn archived(&self) -> BoxFuture<'_, Result<Archived, CompanionError>> {
+        let sequence = self.0.sequence.load(Ordering::SeqCst);
+        self.answer("archived", move |script| {
+            let mut projects = script.projects.clone();
+            projects.extend(script.archived_projects.iter().cloned());
+            Ok(Archived {
+                sequence,
+                projects,
+                threads: script.archived.clone(),
+            })
+        })
+    }
+
+    fn older_settled(
+        &self,
+        cursor: Option<Cursor>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<Page, CompanionError>> {
+        self.answer("older_settled", move |script| {
+            let at = offset(cursor.as_ref())?;
+            let rows = &script.older_settled;
+            let to = at.saturating_add(limit as usize).min(rows.len());
+            Ok(Page {
+                projects: Vec::new(),
+                threads: rows.get(at..to).unwrap_or_default().to_vec(),
+                next: (to < rows.len()).then(|| Cursor::new(to.to_string())),
+            })
+        })
+    }
+
+    fn transcript(
+        &self,
+        thread_id: &str,
+        cursor: Option<Cursor>,
+    ) -> BoxFuture<'_, Result<Transcript, CompanionError>> {
+        let thread_id = thread_id.to_owned();
+        self.answer("transcript", move |script| {
+            let pages = script
+                .transcripts
+                .get(&thread_id)
+                .ok_or(CompanionError::ThreadNotFound)?;
+            let at = offset(cursor.as_ref())?;
+            let page = pages.get(at).ok_or(CompanionError::Protocol)?;
+            let next = if at + 1 < pages.len() {
+                Some(at + 1)
+            } else {
+                script.transcripts_loop.then_some(1)
+            };
+            Ok(Transcript {
+                next: next.map(|at| Cursor::new(at.to_string())),
+                ..page.clone()
+            })
+        })
+    }
+
+    /// Changes the script's rows as the server would and sends the change.
+    fn organize(
+        &self,
+        thread_id: &str,
+        change: Organize,
+    ) -> BoxFuture<'_, Result<(), CompanionError>> {
+        let thread_id = thread_id.to_owned();
+        self.command(Command::Organize {
+            thread_id: thread_id.clone(),
+            change,
+        });
+        let answer = self.answer("organize", move |script| {
+            organized(script, &thread_id, change, 1)
+        });
+        Box::pin(async move {
+            let change = answer.await?;
+            let sequence = self.0.sequence.fetch_add(1, Ordering::SeqCst) + 1;
+            self.event(WatchEvent::Changed { sequence, change });
+            Ok(())
+        })
+    }
+
+    fn issue(&self) -> BoxFuture<'_, Result<Grant, CompanionError>> {
+        self.command(Command::Issue);
+        self.answer("issue", |script| {
+            let expires_at_ms = HOLDS_UNTIL_MS;
+            script.grant = GrantState::Valid { expires_at_ms };
+            script.window = WindowSession::Never;
+            Ok(Grant {
+                session_id: "session-fake".to_owned(),
+                scopes: vec![
+                    "orchestration:read".to_owned(),
+                    "orchestration:operate".to_owned(),
+                ],
+                expires_at_ms,
+            })
+        })
+    }
+
+    fn check(&self) -> BoxFuture<'_, Result<GrantState, CompanionError>> {
+        self.answer("check", |script| Ok(script.grant.clone()))
+    }
+
+    fn revoke(&self) -> BoxFuture<'_, Result<(), CompanionError>> {
+        self.command(Command::Revoke);
+        self.answer("revoke", |script| {
+            script.grant = GrantState::None;
+            Ok(())
+        })
+    }
+
+    fn window_place(
+        &self,
+        target: WindowTarget,
+    ) -> BoxFuture<'_, Result<WindowPlace, CompanionError>> {
+        self.answer("window_place", move |script| {
+            let origin = script.facts.clone()?.origin;
+            let path = match target {
+                WindowTarget::Home => String::new(),
+                WindowTarget::Thread(id) => format!("thread/{id}"),
+                WindowTarget::New { prompt, .. } => {
+                    format!("new?prompt={}", prompt.unwrap_or_default())
+                }
+            };
+            Ok(WindowPlace {
+                url: format!("{origin}/{path}"),
+                origin,
+            })
+        })
+    }
+
+    fn window_session(&self) -> BoxFuture<'_, Result<WindowSession, CompanionError>> {
+        self.answer("window_session", |script| Ok(script.window))
+    }
+
+    fn window_code(&self) -> BoxFuture<'_, Result<WindowCode, CompanionError>> {
+        self.command(Command::WindowCode);
+        self.answer("window_code", |script| {
+            let origin = script.facts.clone()?.origin;
+            script.window = WindowSession::Holds {
+                expires_at_ms: HOLDS_UNTIL_MS,
+            };
+            Ok(WindowCode {
+                url: format!("{origin}/pair#token={WINDOW_CODE}"),
+                origin,
+            })
+        })
+    }
+
+    fn window_revoke(&self) -> BoxFuture<'_, Result<(), CompanionError>> {
+        self.command(Command::WindowRevoke);
+        self.answer("window_revoke", |script| {
+            script.window = WindowSession::Never;
+            Ok(())
+        })
+    }
+}
+
+fn offset(cursor: Option<&Cursor>) -> Result<usize, CompanionError> {
+    cursor.map_or(Ok(0), |cursor| {
+        cursor
+            .as_str()
+            .parse()
+            .map_err(|_| CompanionError::Protocol)
+    })
+}
+
+/// The device switch, turned by a test.
+#[derive(Clone)]
+pub struct FakeSwitch(Arc<(AtomicBool, watch::Sender<u64>)>);
+
+impl FakeSwitch {
+    #[must_use]
+    pub fn new(on: bool) -> Self {
+        Self(Arc::new((AtomicBool::new(on), watch::Sender::new(0))))
+    }
+
+    /// Turn it on or off and wake whoever waits for a change.
+    pub fn turn(&self, on: bool) {
+        self.0 .0.store(on, Ordering::SeqCst);
+        self.0 .1.send_modify(|n| *n += 1);
+    }
+}
+
+impl Switch for FakeSwitch {
+    fn on(&self) -> bool {
+        self.0 .0.load(Ordering::SeqCst)
+    }
+
+    fn changed(&self) -> BoxFuture<'static, ()> {
+        let mut writes = self.0 .1.subscribe();
+        Box::pin(async move {
+            if writes.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        })
+    }
+}
+
+/// A clock a test sets.
+#[derive(Clone, Default)]
+pub struct FakeClock(Arc<AtomicU64>);
+
+impl FakeClock {
+    #[must_use]
+    pub fn at(now_ms: u64) -> Self {
+        Self(Arc::new(AtomicU64::new(now_ms)))
+    }
+
+    pub fn set(&self, now_ms: u64) {
+        self.0.store(now_ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for FakeClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// keeper's secret store in memory; `refuse` makes it stop answering.
+#[derive(Default)]
+pub struct MemorySecrets {
+    held: Mutex<BTreeMap<String, String>>,
+    refusing: AtomicBool,
+}
+
+impl MemorySecrets {
+    /// From now on every read and write fails (`true`), or answers again.
+    pub fn refuse(&self, refusing: bool) {
+        self.refusing.store(refusing, Ordering::SeqCst);
+    }
+
+    /// The keys held.
+    #[must_use]
+    pub fn keys(&self) -> Vec<String> {
+        lock(&self.held).keys().cloned().collect()
+    }
+
+    fn answering(&self) -> Result<MutexGuard<'_, BTreeMap<String, String>>, SecretError> {
+        if self.refusing.load(Ordering::SeqCst) {
+            return Err(SecretError("a test's store refuses".to_owned()));
+        }
+        Ok(lock(&self.held))
+    }
+}
+
+impl Secrets for MemorySecrets {
+    fn get(&self, key: &str) -> Result<Option<String>, SecretError> {
+        Ok(self.answering()?.get(key).cloned())
+    }
+    fn set(&self, key: &str, value: &str) -> Result<(), SecretError> {
+        self.answering()?.insert(key.to_owned(), value.to_owned());
+        Ok(())
+    }
+    fn delete(&self, key: &str) -> Result<(), SecretError> {
+        self.answering()?.remove(key);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Remembered {
+    consents: BTreeMap<(String, ConsentScope), Consent>,
+    written: BTreeMap<(String, String), Written>,
+}
+
+/// History's memory, kept for the test's life: hand the same one to a second
+/// module and it is a restart.
+#[derive(Default)]
+pub struct MemoryHistory(Mutex<Remembered>);
+
+impl History for MemoryHistory {
+    fn homes(&self) -> Result<Vec<String>, StoreError> {
+        let mut homes: Vec<String> = lock(&self.0)
+            .consents
+            .keys()
+            .map(|(environment, _)| environment.clone())
+            .collect();
+        homes.dedup();
+        Ok(homes)
+    }
+
+    fn consents(&self, environment: &str) -> Result<Vec<Consent>, StoreError> {
+        Ok(lock(&self.0)
+            .consents
+            .iter()
+            .filter(|((env, _), _)| env == environment)
+            .map(|(_, consent)| consent.clone())
+            .collect())
+    }
+
+    fn set_consent(&self, environment: &str, consent: &Consent) -> Result<(), StoreError> {
+        lock(&self.0).consents.insert(
+            (environment.to_owned(), consent.scope.clone()),
+            consent.clone(),
+        );
+        Ok(())
+    }
+
+    fn remove_consent(&self, environment: &str, scope: &ConsentScope) -> Result<bool, StoreError> {
+        Ok(lock(&self.0)
+            .consents
+            .remove(&(environment.to_owned(), scope.clone()))
+            .is_some())
+    }
+
+    fn written(&self, environment: &str, thread_id: &str) -> Result<Option<Written>, StoreError> {
+        Ok(lock(&self.0)
+            .written
+            .get(&(environment.to_owned(), thread_id.to_owned()))
+            .cloned())
+    }
+
+    fn all_written(&self, environment: &str) -> Result<Vec<(String, Written)>, StoreError> {
+        Ok(lock(&self.0)
+            .written
+            .iter()
+            .filter(|((env, _), _)| env == environment)
+            .map(|((_, thread), written)| (thread.clone(), written.clone()))
+            .collect())
+    }
+
+    fn put_written(
+        &self,
+        environment: &str,
+        thread_id: &str,
+        written: &Written,
+    ) -> Result<(), StoreError> {
+        lock(&self.0).written.insert(
+            (environment.to_owned(), thread_id.to_owned()),
+            written.clone(),
+        );
+        Ok(())
+    }
+
+    fn forget_written(&self, environment: &str, thread_id: &str) -> Result<(), StoreError> {
+        lock(&self.0)
+            .written
+            .remove(&(environment.to_owned(), thread_id.to_owned()));
+        Ok(())
+    }
+}
+
+/// The drives a test says this device holds, and the folders of them it says
+/// this device keeps: none until [`FixedDrives::keep`].
+#[derive(Default)]
+pub struct FixedDrives {
+    drives: Mutex<Vec<DriveFacts>>,
+    kept: Mutex<Vec<(String, String)>>,
+}
+
+impl FixedDrives {
+    /// From now on this device holds `drives`.
+    pub fn set(&self, drives: Vec<DriveFacts>) {
+        *lock(&self.drives) = drives;
+    }
+
+    /// This device keeps what is under `folder` of the drive `id`.
+    pub fn keep(&self, id: &str, folder: &str) {
+        lock(&self.kept).push((id.to_owned(), folder.to_owned()));
+    }
+
+    /// This device keeps nothing of the drive `id` any more.
+    pub fn let_go(&self, id: &str) {
+        lock(&self.kept).retain(|(drive, _)| drive != id);
+    }
+}
+
+impl Drives for FixedDrives {
+    fn drives(&self) -> Vec<DriveFacts> {
+        lock(&self.drives).clone()
+    }
+
+    fn keeps_path(&self, id: &str, path: &str) -> Result<bool, DriveError> {
+        if self.drive(id).is_none() {
+            return Err(DriveError(format!("no drive {id} here")));
+        }
+        Ok(lock(&self.kept)
+            .iter()
+            .any(|(drive, folder)| drive == id && Path::new(path).starts_with(folder)))
+    }
+
+    /// A flat session's skeleton: the contract, the record titled `title`, and
+    /// the two directories.
+    fn session_template(&self, title: &str, _date: &str, _stamp: &str) -> Vec<SessionFile> {
+        let file = |name: &str, content: String| SessionFile {
+            name: name.to_owned(),
+            content: Some(content),
+        };
+        let directory = |name: &str| SessionFile {
+            name: name.to_owned(),
+            content: None,
+        };
+        vec![
+            file("AGENTS.md", "# How to read this session\n".to_owned()),
+            file("README.md", format!("---\ntags: [about]\n---\n# {title}\n")),
+            directory("artifacts"),
+            directory("workspace"),
+        ]
+    }
+}
+
+/// A companion server's home on disk whose reads are recorded
+/// ([`FakeCompanionServer::at_home`]). Its probe reads
+/// `userdata/server-runtime.json`, waits to be let on, and reads
+/// `userdata/identity`: what is not read while the switch is off, or not read
+/// any more once it goes off, is what the record lacks.
+pub struct RecordedHome {
+    dir: tempfile::TempDir,
+    reads: Mutex<Vec<PathBuf>>,
+    /// Told when the first read is done; told by the test to go on.
+    reached: Notify,
+    go_on: Notify,
+}
+
+impl RecordedHome {
+    /// A home holding a server's runtime file.
+    ///
+    /// # Errors
+    /// The scratch directory could not be written.
+    pub fn new() -> std::io::Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let userdata = dir.path().join("userdata");
+        std::fs::create_dir(&userdata)?;
+        for (name, text) in [
+            ("server-runtime.json", "{\"version\":1}"),
+            ("identity", "me"),
+        ] {
+            std::fs::write(userdata.join(name), text)?;
+        }
+        Ok(Self {
+            dir,
+            reads: Mutex::default(),
+            reached: Notify::new(),
+            go_on: Notify::new(),
+        })
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// Read `relative`, recorded.
+    ///
+    /// # Errors
+    /// The file could not be read.
+    pub fn read(&self, relative: &str) -> std::io::Result<Vec<u8>> {
+        lock(&self.reads).push(PathBuf::from(relative));
+        std::fs::read(self.dir.path().join(relative))
+    }
+
+    /// What was read, in order.
+    #[must_use]
+    pub fn reads(&self) -> Vec<PathBuf> {
+        lock(&self.reads).clone()
+    }
+
+    /// Wait until a probe stands between its two reads.
+    pub async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    /// Let that probe go on.
+    pub fn go_on(&self) {
+        self.go_on.notify_one();
+    }
+
+    async fn probe(&self) -> Result<(), CompanionError> {
+        self.read("userdata/server-runtime.json")
+            .map_err(|_| CompanionError::NotRunning)?;
+        self.reached.notify_one();
+        self.go_on.notified().await;
+        self.read("userdata/identity")
+            .map_err(|_| CompanionError::NotRunning)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use std::future::poll_fn;
+
+    use super::*;
+
+    fn row(id: &str) -> ThreadRecord {
+        ThreadRecord {
+            id: id.to_owned(),
+            project_id: "p1".to_owned(),
+            ..ThreadRecord::default()
+        }
+    }
+
+    async fn next(stream: &mut BoxStream<'static, WatchEvent>) -> Option<WatchEvent> {
+        poll_fn(|cx| stream.as_mut().poll_next(cx)).await
+    }
+
+    /// Every call is recorded by name, in order; a queued failure is one
+    /// call's, the script's every call's.
+    #[tokio::test]
+    async fn every_call_is_recorded_and_fails_as_told() {
+        let fake = FakeCompanionServer::new(Script {
+            threads: vec![row("t1")],
+            ..Script::connected()
+        });
+        assert!(fake.calls().is_empty());
+        assert_eq!(fake.snapshot().await.expect("snapshot").threads.len(), 1);
+        fake.fail_next("check", CompanionError::Unreachable);
+        assert_eq!(fake.check().await, Err(CompanionError::Unreachable));
+        assert!(matches!(fake.check().await, Ok(GrantState::Valid { .. })));
+        assert_eq!(fake.calls(), ["snapshot", "check", "check"]);
+        fake.script(|script| script.error = Some(CompanionError::NotRunning));
+        assert_eq!(fake.probe().await, Err(CompanionError::NotRunning));
+        assert!(fake.commands().is_empty());
+    }
+
+    /// A watch says it is live, then each change as it is sent, with rising
+    /// sequences, and ends when told; a dropped one is not counted open.
+    #[tokio::test]
+    async fn a_watch_follows_what_is_sent() {
+        let fake = FakeCompanionServer::default();
+        let mut watch = fake.watch(1);
+        assert_eq!(fake.watching(), 1);
+        assert_eq!(
+            next(&mut watch).await,
+            Some(WatchEvent::Live { sequence: 1 })
+        );
+        let waiting = tokio::spawn(async move {
+            let first = next(&mut watch).await;
+            (first, watch)
+        });
+        tokio::task::yield_now().await;
+        let first = fake.send(Change::Row(Box::new(row("t1"))));
+        let second = fake.send(Change::ProjectGone("p1".to_owned()));
+        assert!(first < second);
+        let (seen, mut watch) = waiting.await.expect("the watch");
+        assert_eq!(
+            seen,
+            Some(WatchEvent::Changed {
+                sequence: first,
+                change: Change::Row(Box::new(row("t1")))
+            })
+        );
+        assert!(matches!(
+            next(&mut watch).await,
+            Some(WatchEvent::Changed {
+                change: Change::ProjectGone(_),
+                ..
+            })
+        ));
+        fake.end_watches(WatchEvent::Resync);
+        assert_eq!(next(&mut watch).await, Some(WatchEvent::Resync));
+        assert_eq!(next(&mut watch).await, None);
+        drop(watch);
+        assert_eq!(fake.watching(), 0);
+        let mut again = fake.watch(second);
+        assert_eq!(
+            next(&mut again).await,
+            Some(WatchEvent::Live { sequence: second })
+        );
+        fake.fail_next("watch", CompanionError::Revoked);
+        let mut refused = fake.watch(second);
+        assert_eq!(
+            next(&mut refused).await,
+            Some(WatchEvent::Lost(CompanionError::Revoked))
+        );
+        assert_eq!(next(&mut refused).await, None);
+    }
+
+    /// `organize` does what the server does to a row, says so on the watch,
+    /// refuses in its words, and records every command.
+    #[tokio::test]
+    async fn organize_moves_the_rows_as_the_server_does() {
+        let fake = FakeCompanionServer::new(Script {
+            threads: vec![
+                row("t1"),
+                ThreadRecord {
+                    active: true,
+                    ..row("busy")
+                },
+            ],
+            ..Script::connected()
+        });
+        let mut watch = fake.watch(1);
+        next(&mut watch).await.expect("live");
+        fake.organize("t1", Organize::Pin).await.expect("pinned");
+        fake.organize("t1", Organize::Settle)
+            .await
+            .expect("settled");
+        for pinned in [true, false] {
+            let Some(WatchEvent::Changed {
+                change: Change::Row(row),
+                ..
+            }) = next(&mut watch).await
+            else {
+                panic!("a row");
+            };
+            assert_eq!(row.pinned_at_ms.is_some(), pinned);
+            assert_eq!(row.settled, !pinned);
+        }
+        fake.organize("t1", Organize::Archive)
+            .await
+            .expect("archived");
+        assert!(matches!(
+            next(&mut watch).await,
+            Some(WatchEvent::Changed {
+                change: Change::RowGone(_),
+                ..
+            })
+        ));
+        assert_eq!(fake.archived().await.expect("archive").threads.len(), 1);
+        for (thread, change, words) in [
+            ("t1", Organize::Archive, "Thread t1 is already archived."),
+            ("t1", Organize::Settle, "Thread t1 is archived."),
+            ("busy", Organize::Settle, "Thread busy is running."),
+        ] {
+            let refused = fake.organize(thread, change).await.expect_err("refused");
+            assert_eq!(refused.to_string(), words);
+        }
+        assert_eq!(fake.commands().len(), 6);
+    }
+
+    /// Transcripts and older rows come in pages by opaque cursors.
+    #[tokio::test]
+    async fn pages_follow_their_cursors() {
+        let page = |last: &str| Transcript {
+            thread_id: "t1".to_owned(),
+            last_id: Some(last.to_owned()),
+            ..Transcript::default()
+        };
+        let fake = FakeCompanionServer::new(Script {
+            transcripts: BTreeMap::from([("t1".to_owned(), vec![page("m1"), page("m2")])]),
+            older_settled: vec![row("a"), row("b"), row("c")],
+            ..Script::connected()
+        });
+        let first = fake.transcript("t1", None).await.expect("page");
+        assert_eq!(first.last_id.as_deref(), Some("m1"));
+        let second = fake.transcript("t1", first.next).await.expect("page");
+        assert_eq!(second.last_id.as_deref(), Some("m2"));
+        assert_eq!(second.next, None);
+        assert_eq!(
+            fake.transcript("t2", None).await,
+            Err(CompanionError::ThreadNotFound)
+        );
+        let rows = fake.older_settled(None, 2).await.expect("rows");
+        assert_eq!(rows.threads.len(), 2);
+        let rest = fake.older_settled(rows.next, 2).await.expect("rows");
+        assert_eq!((rest.threads.len(), rest.next), (1, None));
+    }
+
+    /// A held method answers only once it is let go, and a caller that gives
+    /// up leaves no command half done.
+    #[tokio::test]
+    async fn a_held_call_waits() {
+        let fake = FakeCompanionServer::new(Script::connected());
+        let hold = fake.hold("window_code");
+        let asked = tokio::spawn({
+            let fake = fake.clone();
+            async move { fake.window_code().await }
+        });
+        fake.called("window_code", 1).await;
+        assert!(!asked.is_finished());
+        hold.release();
+        let code = asked.await.expect("the task").expect("a code");
+        assert!(code.url.contains(WINDOW_CODE));
+        assert!(matches!(
+            fake.window_session().await,
+            Ok(WindowSession::Holds { .. })
+        ));
+        drop(fake.hold("probe"));
+        fake.probe().await.expect("not held any more");
+    }
+}

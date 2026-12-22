@@ -1,0 +1,60 @@
+{
+  "first": [
+    {
+      "dir": "send",
+      "frame": {
+        "_tag": "Request",
+        "id": "37",
+        "tag": "orchestration.dispatchCommand",
+        "payload": {
+          "type": "thread.pin",
+          "threadId": "00000000-0000-4000-8000-000000000011",
+          "commandId": "10000000-0000-4000-8000-000000000033"
+        },
+        "headers": []
+      }
+    },
+    {
+      "dir": "recv",
+      "frame": {
+        "_tag": "Exit",
+        "requestId": "37",
+        "exit": {
+          "_tag": "Success",
+          "value": {
+            "sequence": 283
+          }
+        }
+      }
+    }
+  ],
+  "second": [
+    {
+      "dir": "send",
+      "frame": {
+        "_tag": "Request",
+        "id": "38",
+        "tag": "orchestration.dispatchCommand",
+        "payload": {
+          "type": "thread.pin",
+          "threadId": "00000000-0000-4000-8000-000000000011",
+          "commandId": "10000000-0000-4000-8000-000000000033"
+        },
+        "headers": []
+      }
+    },
+    {
+      "dir": "recv",
+      "frame": {
+        "_tag": "Exit",
+        "requestId": "38",
+        "exit": {
+          "_tag": "Success",
+          "value": {
+            "sequence": 283
+          }
+        }
+      }
+    }
+  ]
+}

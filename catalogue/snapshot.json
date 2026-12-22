@@ -2007,6 +2007,1990 @@
     },
     {
       "cli": {
+        "positional": [],
+        "words": [
+          "companion",
+          "connect"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "companion.connect",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "An input that names nothing.",
+        "title": "CompanionNoInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "CompanionReason": {
+            "description": "Why the companion does not answer, or why a call was refused: one closed\nlist for `companion.status` and every error (its `reason`), each with one\nsentence.",
+            "oneOf": [
+              {
+                "const": "unavailable",
+                "description": "This build composes no companion server.",
+                "type": "string"
+              },
+              {
+                "const": "off",
+                "description": "The device switch is off.",
+                "type": "string"
+              },
+              {
+                "const": "no_cli",
+                "description": "The companion's command line was not found.",
+                "type": "string"
+              },
+              {
+                "const": "not_running",
+                "description": "No companion server runs on this device.",
+                "type": "string"
+              },
+              {
+                "const": "not_yours",
+                "description": "The server that answers is not the person's own.",
+                "type": "string"
+              },
+              {
+                "const": "wrong_version",
+                "description": "The server speaks a protocol version keeper does not read.",
+                "type": "string"
+              },
+              {
+                "const": "not_connected",
+                "description": "keeper holds no credential for the server.",
+                "type": "string"
+              },
+              {
+                "const": "revoked",
+                "description": "The person took keeper's credential back in the companion.",
+                "type": "string"
+              },
+              {
+                "const": "no_consent",
+                "description": "The person has not said which conversations are kept.",
+                "type": "string"
+              },
+              {
+                "const": "readers_changed",
+                "description": "The drive's readers changed since the person said yes.",
+                "type": "string"
+              },
+              {
+                "const": "zone_not_kept",
+                "description": "The sessions zone is not kept on this device.",
+                "type": "string"
+              },
+              {
+                "const": "disk",
+                "description": "A conversation could not be written to the disk.",
+                "type": "string"
+              }
+            ]
+          },
+          "HistoryState": {
+            "description": "What history writing is doing (CO/AD-13).",
+            "oneOf": [
+              {
+                "const": "not_chosen",
+                "description": "The person has not chosen what is kept.",
+                "type": "string"
+              },
+              {
+                "const": "keeping",
+                "description": "Conversations are kept as chosen.",
+                "type": "string"
+              },
+              {
+                "const": "stopped",
+                "description": "Writing stopped; the status's reason says why.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.status`'s answer. It names no title, count or project.",
+        "properties": {
+          "available": {
+            "description": "Whether the companion answers rows now.",
+            "type": "boolean"
+          },
+          "connected": {
+            "description": "Whether keeper holds a credential the server accepts.",
+            "type": "boolean"
+          },
+          "enabled": {
+            "description": "The device switch.",
+            "type": "boolean"
+          },
+          "found": {
+            "description": "Whether a server of the person's was found on this device.",
+            "type": "boolean"
+          },
+          "history": {
+            "$ref": "#/$defs/HistoryState"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CompanionReason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why it is not available, or what needs the person; `null` when all is\nwell."
+          },
+          "sentence": {
+            "description": "One sentence a person reads.",
+            "type": "string"
+          },
+          "version": {
+            "description": "The server's version, when one was found.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "available",
+          "enabled",
+          "found",
+          "connected",
+          "history",
+          "sentence"
+        ],
+        "title": "CompanionStatusVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "take keeper's credential from the companion server on this device",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
+          "disconnect"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "companion.disconnect",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "An input that names nothing.",
+        "title": "CompanionNoInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "CompanionReason": {
+            "description": "Why the companion does not answer, or why a call was refused: one closed\nlist for `companion.status` and every error (its `reason`), each with one\nsentence.",
+            "oneOf": [
+              {
+                "const": "unavailable",
+                "description": "This build composes no companion server.",
+                "type": "string"
+              },
+              {
+                "const": "off",
+                "description": "The device switch is off.",
+                "type": "string"
+              },
+              {
+                "const": "no_cli",
+                "description": "The companion's command line was not found.",
+                "type": "string"
+              },
+              {
+                "const": "not_running",
+                "description": "No companion server runs on this device.",
+                "type": "string"
+              },
+              {
+                "const": "not_yours",
+                "description": "The server that answers is not the person's own.",
+                "type": "string"
+              },
+              {
+                "const": "wrong_version",
+                "description": "The server speaks a protocol version keeper does not read.",
+                "type": "string"
+              },
+              {
+                "const": "not_connected",
+                "description": "keeper holds no credential for the server.",
+                "type": "string"
+              },
+              {
+                "const": "revoked",
+                "description": "The person took keeper's credential back in the companion.",
+                "type": "string"
+              },
+              {
+                "const": "no_consent",
+                "description": "The person has not said which conversations are kept.",
+                "type": "string"
+              },
+              {
+                "const": "readers_changed",
+                "description": "The drive's readers changed since the person said yes.",
+                "type": "string"
+              },
+              {
+                "const": "zone_not_kept",
+                "description": "The sessions zone is not kept on this device.",
+                "type": "string"
+              },
+              {
+                "const": "disk",
+                "description": "A conversation could not be written to the disk.",
+                "type": "string"
+              }
+            ]
+          },
+          "HistoryState": {
+            "description": "What history writing is doing (CO/AD-13).",
+            "oneOf": [
+              {
+                "const": "not_chosen",
+                "description": "The person has not chosen what is kept.",
+                "type": "string"
+              },
+              {
+                "const": "keeping",
+                "description": "Conversations are kept as chosen.",
+                "type": "string"
+              },
+              {
+                "const": "stopped",
+                "description": "Writing stopped; the status's reason says why.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.status`'s answer. It names no title, count or project.",
+        "properties": {
+          "available": {
+            "description": "Whether the companion answers rows now.",
+            "type": "boolean"
+          },
+          "connected": {
+            "description": "Whether keeper holds a credential the server accepts.",
+            "type": "boolean"
+          },
+          "enabled": {
+            "description": "The device switch.",
+            "type": "boolean"
+          },
+          "found": {
+            "description": "Whether a server of the person's was found on this device.",
+            "type": "boolean"
+          },
+          "history": {
+            "$ref": "#/$defs/HistoryState"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CompanionReason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why it is not available, or what needs the person; `null` when all is\nwell."
+          },
+          "sentence": {
+            "description": "One sentence a person reads.",
+            "type": "string"
+          },
+          "version": {
+            "description": "The server's version, when one was found.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "available",
+          "enabled",
+          "found",
+          "connected",
+          "history",
+          "sentence"
+        ],
+        "title": "CompanionStatusVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "give keeper's and the companion window's credentials back",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
+          "keep"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "companion.keep",
+      "input": {
+        "$defs": {
+          "KeepScope": {
+            "description": "Whose conversations a choice of `companion.keep` covers.",
+            "oneOf": [
+              {
+                "const": "project",
+                "description": "One project's (`projectId`).",
+                "type": "string"
+              },
+              {
+                "const": "all",
+                "description": "Every project's.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`companion.keep`'s input (CO/AD-13).",
+        "properties": {
+          "drive": {
+            "description": "The drive conversations are kept in; `null` keeps none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "projectId": {
+            "default": null,
+            "description": "The project, with `project`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "readersSeen": {
+            "description": "The drive's readers as keeper named them to the person before the yes.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "scope": {
+            "$ref": "#/$defs/KeepScope"
+          }
+        },
+        "required": [
+          "scope",
+          "readersSeen"
+        ],
+        "title": "KeepInput",
+        "type": "object"
+      },
+      "input_enums": {
+        "/scope": [
+          "project",
+          "all"
+        ]
+      },
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "CompanionReason": {
+            "description": "Why the companion does not answer, or why a call was refused: one closed\nlist for `companion.status` and every error (its `reason`), each with one\nsentence.",
+            "oneOf": [
+              {
+                "const": "unavailable",
+                "description": "This build composes no companion server.",
+                "type": "string"
+              },
+              {
+                "const": "off",
+                "description": "The device switch is off.",
+                "type": "string"
+              },
+              {
+                "const": "no_cli",
+                "description": "The companion's command line was not found.",
+                "type": "string"
+              },
+              {
+                "const": "not_running",
+                "description": "No companion server runs on this device.",
+                "type": "string"
+              },
+              {
+                "const": "not_yours",
+                "description": "The server that answers is not the person's own.",
+                "type": "string"
+              },
+              {
+                "const": "wrong_version",
+                "description": "The server speaks a protocol version keeper does not read.",
+                "type": "string"
+              },
+              {
+                "const": "not_connected",
+                "description": "keeper holds no credential for the server.",
+                "type": "string"
+              },
+              {
+                "const": "revoked",
+                "description": "The person took keeper's credential back in the companion.",
+                "type": "string"
+              },
+              {
+                "const": "no_consent",
+                "description": "The person has not said which conversations are kept.",
+                "type": "string"
+              },
+              {
+                "const": "readers_changed",
+                "description": "The drive's readers changed since the person said yes.",
+                "type": "string"
+              },
+              {
+                "const": "zone_not_kept",
+                "description": "The sessions zone is not kept on this device.",
+                "type": "string"
+              },
+              {
+                "const": "disk",
+                "description": "A conversation could not be written to the disk.",
+                "type": "string"
+              }
+            ]
+          },
+          "HistoryState": {
+            "description": "What history writing is doing (CO/AD-13).",
+            "oneOf": [
+              {
+                "const": "not_chosen",
+                "description": "The person has not chosen what is kept.",
+                "type": "string"
+              },
+              {
+                "const": "keeping",
+                "description": "Conversations are kept as chosen.",
+                "type": "string"
+              },
+              {
+                "const": "stopped",
+                "description": "Writing stopped; the status's reason says why.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.status`'s answer. It names no title, count or project.",
+        "properties": {
+          "available": {
+            "description": "Whether the companion answers rows now.",
+            "type": "boolean"
+          },
+          "connected": {
+            "description": "Whether keeper holds a credential the server accepts.",
+            "type": "boolean"
+          },
+          "enabled": {
+            "description": "The device switch.",
+            "type": "boolean"
+          },
+          "found": {
+            "description": "Whether a server of the person's was found on this device.",
+            "type": "boolean"
+          },
+          "history": {
+            "$ref": "#/$defs/HistoryState"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CompanionReason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why it is not available, or what needs the person; `null` when all is\nwell."
+          },
+          "sentence": {
+            "description": "One sentence a person reads.",
+            "type": "string"
+          },
+          "version": {
+            "description": "The server's version, when one was found.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "available",
+          "enabled",
+          "found",
+          "connected",
+          "history",
+          "sentence"
+        ],
+        "title": "CompanionStatusVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "which projects' conversations are kept, and in which drive",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
+          "next"
+        ]
+      },
+      "concise": [],
+      "effect": "secret",
+      "id": "companion.next",
+      "input": {
+        "$defs": {
+          "Shelf": {
+            "description": "A shelf of conversations.",
+            "enum": [
+              "active",
+              "settled",
+              "archived"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`companion.next`'s input: answer once the index passes `revision`.",
+        "properties": {
+          "limit": {
+            "default": null,
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "shelf": {
+            "$ref": "#/$defs/Shelf"
+          }
+        },
+        "required": [
+          "revision",
+          "shelf"
+        ],
+        "title": "NextInput",
+        "type": "object"
+      },
+      "input_enums": {
+        "/shelf": [
+          "active",
+          "settled",
+          "archived"
+        ]
+      },
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "ShelfCountsVm": {
+            "description": "How many conversations each shelf holds.",
+            "properties": {
+              "active": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "archived": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "settled": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "active",
+              "settled",
+              "archived"
+            ],
+            "type": "object"
+          },
+          "ThreadNeeds": {
+            "description": "What a conversation waiting for the person asks for.",
+            "enum": [
+              "question",
+              "approval"
+            ],
+            "type": "string"
+          },
+          "ThreadProjectVm": {
+            "description": "The project a conversation belongs to.",
+            "properties": {
+              "folder": {
+                "description": "The project's folder's last name, when it has one.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "title"
+            ],
+            "type": "object"
+          },
+          "ThreadRowVm": {
+            "description": "One conversation of a shelf. Every text has passed the redactor.",
+            "properties": {
+              "error": {
+                "description": "The last error's text, when it failed.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "description": "The model the conversation runs on, as the server names it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "needs": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ThreadNeeds"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What a conversation waiting for the person asks for; `null` otherwise."
+              },
+              "pinned": {
+                "type": "boolean"
+              },
+              "project": {
+                "$ref": "#/$defs/ThreadProjectVm"
+              },
+              "saved": {
+                "description": "The `keeper://` link of the file it is kept in; `null` when unsaved.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "snoozedUntilMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "state": {
+                "$ref": "#/$defs/ThreadState"
+              },
+              "subagents": {
+                "description": "How many subagents of its the server lists: they have no row.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              },
+              "updatedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "working": {
+                "description": "Whether a run is going on now.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "project",
+              "state",
+              "pinned",
+              "updatedAtMs",
+              "working",
+              "subagents"
+            ],
+            "type": "object"
+          },
+          "ThreadState": {
+            "description": "The state a conversation is shown in: the first that holds, in this\norder (CO/AD-7).",
+            "enum": [
+              "archived",
+              "needs_you",
+              "working",
+              "snoozed",
+              "settled",
+              "failed",
+              "idle"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "One page of a shelf.",
+        "properties": {
+          "asOfMs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "counts": {
+            "$ref": "#/$defs/ShelfCountsVm"
+          },
+          "live": {
+            "description": "Whether the index follows the server live, or shows what it last saw.",
+            "type": "boolean"
+          },
+          "nextCursor": {
+            "description": "The cursor of the next page; `null` on the last.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "description": "The index's revision this page was read at.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/$defs/ThreadRowVm"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "revision",
+          "counts",
+          "rows",
+          "asOfMs",
+          "live"
+        ],
+        "title": "ThreadsPageVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "a shelf's first page once the index's revision passes the one given",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
+          "organize"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "companion.organize",
+      "input": {
+        "$defs": {
+          "OrganizeChange": {
+            "description": "What `companion.organize` does to a conversation.",
+            "oneOf": [
+              {
+                "enum": [
+                  "settle",
+                  "unsettle",
+                  "archive",
+                  "unarchive",
+                  "pin",
+                  "unpin",
+                  "unsnooze"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "snooze",
+                "description": "Needs `snoozedUntilMs`.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`companion.organize`'s input.",
+        "properties": {
+          "change": {
+            "$ref": "#/$defs/OrganizeChange"
+          },
+          "snoozedUntilMs": {
+            "default": null,
+            "description": "Until when a snooze lasts; only with `snooze`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "threadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "threadId",
+          "change"
+        ],
+        "title": "OrganizeInput",
+        "type": "object"
+      },
+      "input_enums": {
+        "/change": [
+          "settle",
+          "unsettle",
+          "archive",
+          "unarchive",
+          "pin",
+          "unpin",
+          "unsnooze",
+          "snooze"
+        ]
+      },
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.organize`'s answer: the index's revision that shows it.",
+        "properties": {
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "title": "OrganizedVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "settle, unsettle, archive, unarchive, pin, unpin, snooze or unsnooze one conversation",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
+          "save"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "companion.save",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`companion.save`'s input.",
+        "properties": {
+          "threadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "threadId"
+        ],
+        "title": "SaveInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.save`'s answer.",
+        "properties": {
+          "saved": {
+            "description": "The `keeper://` link of the file the conversation is kept in.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "saved"
+        ],
+        "title": "SavedVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "write one conversation to its session now",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
+          "settings"
+        ]
+      },
+      "concise": [],
+      "effect": "secret",
+      "id": "companion.settings",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "An input that names nothing.",
+        "title": "CompanionNoInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "CompanionChoiceVm": {
+            "description": "One choice of `companion.keep` that stands.",
+            "properties": {
+              "drive": {
+                "description": "The drive's id ([`CompanionDriveVm`]).",
+                "type": "string"
+              },
+              "projectId": {
+                "description": "The project, with `project`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "readersSeen": {
+                "description": "The ids of the readers the person saw when they chose.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "scope": {
+                "$ref": "#/$defs/KeepScope"
+              },
+              "sinceMs": {
+                "description": "Conversations begun after this are kept.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "stopped": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CompanionReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Why nothing is written for this choice now; `null` when it is."
+              }
+            },
+            "required": [
+              "scope",
+              "drive",
+              "readersSeen",
+              "sinceMs"
+            ],
+            "type": "object"
+          },
+          "CompanionDriveVm": {
+            "description": "A drive conversations may be kept in.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "id": {
+                "description": "What `companion.keep` names it by.",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "readers": {
+                "description": "Who reads it, as keeper knows; `null` while it does not, and then it\ncannot be chosen.",
+                "items": {
+                  "$ref": "#/$defs/CompanionReaderVm"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "sessionsKept": {
+                "description": "Whether this device keeps a new session of it: else no new conversation\ncan be written there.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "domain",
+              "name",
+              "sessionsKept"
+            ],
+            "type": "object"
+          },
+          "CompanionReaderVm": {
+            "description": "Someone who reads a drive.",
+            "properties": {
+              "agent": {
+                "type": "boolean"
+              },
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "agent"
+            ],
+            "type": "object"
+          },
+          "CompanionReason": {
+            "description": "Why the companion does not answer, or why a call was refused: one closed\nlist for `companion.status` and every error (its `reason`), each with one\nsentence.",
+            "oneOf": [
+              {
+                "const": "unavailable",
+                "description": "This build composes no companion server.",
+                "type": "string"
+              },
+              {
+                "const": "off",
+                "description": "The device switch is off.",
+                "type": "string"
+              },
+              {
+                "const": "no_cli",
+                "description": "The companion's command line was not found.",
+                "type": "string"
+              },
+              {
+                "const": "not_running",
+                "description": "No companion server runs on this device.",
+                "type": "string"
+              },
+              {
+                "const": "not_yours",
+                "description": "The server that answers is not the person's own.",
+                "type": "string"
+              },
+              {
+                "const": "wrong_version",
+                "description": "The server speaks a protocol version keeper does not read.",
+                "type": "string"
+              },
+              {
+                "const": "not_connected",
+                "description": "keeper holds no credential for the server.",
+                "type": "string"
+              },
+              {
+                "const": "revoked",
+                "description": "The person took keeper's credential back in the companion.",
+                "type": "string"
+              },
+              {
+                "const": "no_consent",
+                "description": "The person has not said which conversations are kept.",
+                "type": "string"
+              },
+              {
+                "const": "readers_changed",
+                "description": "The drive's readers changed since the person said yes.",
+                "type": "string"
+              },
+              {
+                "const": "zone_not_kept",
+                "description": "The sessions zone is not kept on this device.",
+                "type": "string"
+              },
+              {
+                "const": "disk",
+                "description": "A conversation could not be written to the disk.",
+                "type": "string"
+              }
+            ]
+          },
+          "CompanionServerVm": {
+            "description": "The companion server found on this device.",
+            "properties": {
+              "accessEndsAtMs": {
+                "description": "Until when keeper's access holds unless keeper renews it; `null`\nwhile keeper holds none.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "origin": {
+                "description": "The loopback origin keeper speaks to it on.",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "version",
+              "origin"
+            ],
+            "type": "object"
+          },
+          "CompanionStatusVm": {
+            "description": "`companion.status`'s answer. It names no title, count or project.",
+            "properties": {
+              "available": {
+                "description": "Whether the companion answers rows now.",
+                "type": "boolean"
+              },
+              "connected": {
+                "description": "Whether keeper holds a credential the server accepts.",
+                "type": "boolean"
+              },
+              "enabled": {
+                "description": "The device switch.",
+                "type": "boolean"
+              },
+              "found": {
+                "description": "Whether a server of the person's was found on this device.",
+                "type": "boolean"
+              },
+              "history": {
+                "$ref": "#/$defs/HistoryState"
+              },
+              "reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/CompanionReason"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Why it is not available, or what needs the person; `null` when all is\nwell."
+              },
+              "sentence": {
+                "description": "One sentence a person reads.",
+                "type": "string"
+              },
+              "version": {
+                "description": "The server's version, when one was found.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "available",
+              "enabled",
+              "found",
+              "connected",
+              "history",
+              "sentence"
+            ],
+            "type": "object"
+          },
+          "HistoryState": {
+            "description": "What history writing is doing (CO/AD-13).",
+            "oneOf": [
+              {
+                "const": "not_chosen",
+                "description": "The person has not chosen what is kept.",
+                "type": "string"
+              },
+              {
+                "const": "keeping",
+                "description": "Conversations are kept as chosen.",
+                "type": "string"
+              },
+              {
+                "const": "stopped",
+                "description": "Writing stopped; the status's reason says why.",
+                "type": "string"
+              }
+            ]
+          },
+          "KeepScope": {
+            "description": "Whose conversations a choice of `companion.keep` covers.",
+            "oneOf": [
+              {
+                "const": "project",
+                "description": "One project's (`projectId`).",
+                "type": "string"
+              },
+              {
+                "const": "all",
+                "description": "Every project's.",
+                "type": "string"
+              }
+            ]
+          },
+          "ThreadProjectVm": {
+            "description": "The project a conversation belongs to.",
+            "properties": {
+              "folder": {
+                "description": "The project's folder's last name, when it has one.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "title"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.settings`' answer (E01-REQ-16), for keeper's main window\nalone. Every text that came from the server has passed the redactor.",
+        "properties": {
+          "choices": {
+            "description": "What the person chose to keep: for this server's home, and while none\nis found or the switch is off, for every home keeper remembers.",
+            "items": {
+              "$ref": "#/$defs/CompanionChoiceVm"
+            },
+            "type": "array"
+          },
+          "drives": {
+            "description": "The drives this device holds, by domain and name.",
+            "items": {
+              "$ref": "#/$defs/CompanionDriveVm"
+            },
+            "type": "array"
+          },
+          "projects": {
+            "description": "The projects the server lists, by title.",
+            "items": {
+              "$ref": "#/$defs/ThreadProjectVm"
+            },
+            "type": "array"
+          },
+          "server": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CompanionServerVm"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The server found on this device; `null` while there is none, or the\nswitch is off."
+          },
+          "status": {
+            "$ref": "#/$defs/CompanionStatusVm"
+          }
+        },
+        "required": [
+          "status",
+          "projects",
+          "choices",
+          "drives"
+        ],
+        "title": "CompanionSettingsVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "what Settings shows of the companion: the server found, its projects, what is kept and where, and the drives with their readers",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
+          "status"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "companion.status",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "An input that names nothing.",
+        "title": "CompanionNoInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "CompanionReason": {
+            "description": "Why the companion does not answer, or why a call was refused: one closed\nlist for `companion.status` and every error (its `reason`), each with one\nsentence.",
+            "oneOf": [
+              {
+                "const": "unavailable",
+                "description": "This build composes no companion server.",
+                "type": "string"
+              },
+              {
+                "const": "off",
+                "description": "The device switch is off.",
+                "type": "string"
+              },
+              {
+                "const": "no_cli",
+                "description": "The companion's command line was not found.",
+                "type": "string"
+              },
+              {
+                "const": "not_running",
+                "description": "No companion server runs on this device.",
+                "type": "string"
+              },
+              {
+                "const": "not_yours",
+                "description": "The server that answers is not the person's own.",
+                "type": "string"
+              },
+              {
+                "const": "wrong_version",
+                "description": "The server speaks a protocol version keeper does not read.",
+                "type": "string"
+              },
+              {
+                "const": "not_connected",
+                "description": "keeper holds no credential for the server.",
+                "type": "string"
+              },
+              {
+                "const": "revoked",
+                "description": "The person took keeper's credential back in the companion.",
+                "type": "string"
+              },
+              {
+                "const": "no_consent",
+                "description": "The person has not said which conversations are kept.",
+                "type": "string"
+              },
+              {
+                "const": "readers_changed",
+                "description": "The drive's readers changed since the person said yes.",
+                "type": "string"
+              },
+              {
+                "const": "zone_not_kept",
+                "description": "The sessions zone is not kept on this device.",
+                "type": "string"
+              },
+              {
+                "const": "disk",
+                "description": "A conversation could not be written to the disk.",
+                "type": "string"
+              }
+            ]
+          },
+          "HistoryState": {
+            "description": "What history writing is doing (CO/AD-13).",
+            "oneOf": [
+              {
+                "const": "not_chosen",
+                "description": "The person has not chosen what is kept.",
+                "type": "string"
+              },
+              {
+                "const": "keeping",
+                "description": "Conversations are kept as chosen.",
+                "type": "string"
+              },
+              {
+                "const": "stopped",
+                "description": "Writing stopped; the status's reason says why.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.status`'s answer. It names no title, count or project.",
+        "properties": {
+          "available": {
+            "description": "Whether the companion answers rows now.",
+            "type": "boolean"
+          },
+          "connected": {
+            "description": "Whether keeper holds a credential the server accepts.",
+            "type": "boolean"
+          },
+          "enabled": {
+            "description": "The device switch.",
+            "type": "boolean"
+          },
+          "found": {
+            "description": "Whether a server of the person's was found on this device.",
+            "type": "boolean"
+          },
+          "history": {
+            "$ref": "#/$defs/HistoryState"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CompanionReason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why it is not available, or what needs the person; `null` when all is\nwell."
+          },
+          "sentence": {
+            "description": "One sentence a person reads.",
+            "type": "string"
+          },
+          "version": {
+            "description": "The server's version, when one was found.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "available",
+          "enabled",
+          "found",
+          "connected",
+          "history",
+          "sentence"
+        ],
+        "title": "CompanionStatusVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "whether the companion is on, found, its version, connected, and history's state, with a reason in words; never a title, a count or a project",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
+          "threads"
+        ]
+      },
+      "concise": [],
+      "effect": "secret",
+      "id": "companion.threads",
+      "input": {
+        "$defs": {
+          "Shelf": {
+            "description": "A shelf of conversations.",
+            "enum": [
+              "active",
+              "settled",
+              "archived"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`companion.threads`'s input.",
+        "properties": {
+          "cursor": {
+            "default": null,
+            "description": "A page's `nextCursor`, opaque.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "default": null,
+            "description": "At most this many rows.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "shelf": {
+            "$ref": "#/$defs/Shelf"
+          }
+        },
+        "required": [
+          "shelf"
+        ],
+        "title": "ThreadsInput",
+        "type": "object"
+      },
+      "input_enums": {
+        "/shelf": [
+          "active",
+          "settled",
+          "archived"
+        ]
+      },
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "ShelfCountsVm": {
+            "description": "How many conversations each shelf holds.",
+            "properties": {
+              "active": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "archived": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "settled": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "active",
+              "settled",
+              "archived"
+            ],
+            "type": "object"
+          },
+          "ThreadNeeds": {
+            "description": "What a conversation waiting for the person asks for.",
+            "enum": [
+              "question",
+              "approval"
+            ],
+            "type": "string"
+          },
+          "ThreadProjectVm": {
+            "description": "The project a conversation belongs to.",
+            "properties": {
+              "folder": {
+                "description": "The project's folder's last name, when it has one.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "title"
+            ],
+            "type": "object"
+          },
+          "ThreadRowVm": {
+            "description": "One conversation of a shelf. Every text has passed the redactor.",
+            "properties": {
+              "error": {
+                "description": "The last error's text, when it failed.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "description": "The model the conversation runs on, as the server names it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "needs": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ThreadNeeds"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What a conversation waiting for the person asks for; `null` otherwise."
+              },
+              "pinned": {
+                "type": "boolean"
+              },
+              "project": {
+                "$ref": "#/$defs/ThreadProjectVm"
+              },
+              "saved": {
+                "description": "The `keeper://` link of the file it is kept in; `null` when unsaved.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "snoozedUntilMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "state": {
+                "$ref": "#/$defs/ThreadState"
+              },
+              "subagents": {
+                "description": "How many subagents of its the server lists: they have no row.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "title": {
+                "type": "string"
+              },
+              "updatedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "working": {
+                "description": "Whether a run is going on now.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "project",
+              "state",
+              "pinned",
+              "updatedAtMs",
+              "working",
+              "subagents"
+            ],
+            "type": "object"
+          },
+          "ThreadState": {
+            "description": "The state a conversation is shown in: the first that holds, in this\norder (CO/AD-7).",
+            "enum": [
+              "archived",
+              "needs_you",
+              "working",
+              "snoozed",
+              "settled",
+              "failed",
+              "idle"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "One page of a shelf.",
+        "properties": {
+          "asOfMs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "counts": {
+            "$ref": "#/$defs/ShelfCountsVm"
+          },
+          "live": {
+            "description": "Whether the index follows the server live, or shows what it last saw.",
+            "type": "boolean"
+          },
+          "nextCursor": {
+            "description": "The cursor of the next page; `null` on the last.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "description": "The index's revision this page was read at.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/$defs/ThreadRowVm"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "revision",
+          "counts",
+          "rows",
+          "asOfMs",
+          "live"
+        ],
+        "title": "ThreadsPageVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "one shelf's conversations (active, settled or archived), paged by an opaque cursor",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
+          "window"
+        ]
+      },
+      "concise": [],
+      "effect": "secret",
+      "id": "companion.window",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Where the companion window goes: at most one of the two. Neither shows\nthe window as it is, or the server's first page.",
+        "properties": {
+          "prompt": {
+            "default": null,
+            "description": "A new conversation's text, filled in and never sent; empty opens a new\nconversation with none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "threadId": {
+            "default": null,
+            "description": "A conversation to show.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "WindowInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.window`'s answer, in keeper's own process only: the address,\nwhich signs nobody in, the origin the window stays on, and whether the\nwindow is this connection's first.",
+        "properties": {
+          "fresh": {
+            "description": "No window was signed in since keeper connected: whatever an earlier\none kept on this device is another connection's, and is not used.",
+            "type": "boolean"
+          },
+          "origin": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "origin",
+          "fresh"
+        ],
+        "title": "WindowPlaceVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "where the companion window goes, for keeper's own native opener; it issues no code",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
+          "window-sign-in"
+        ]
+      },
+      "concise": [],
+      "effect": "secret",
+      "id": "companion.window_sign_in",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`companion.window_sign_in`'s input.",
+        "properties": {
+          "confirmed": {
+            "default": false,
+            "description": "The person said yes in keeper's own dialog. Without it a sign-in that\nis neither the first since connecting nor after the window's 30 days\nis refused [`ASK_FIRST`], and no code is issued.",
+            "type": "boolean"
+          }
+        },
+        "title": "WindowSignInInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.window_sign_in`'s answer, in keeper's own process only: the\naddress whose fragment holds the one-time code. It prints as neither.",
+        "properties": {
+          "origin": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "origin"
+        ],
+        "title": "WindowSignInVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "a one-time code that signs the companion window in, for keeper's own native opener",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
         "positional": [
           "/ids"
         ],
@@ -18531,6 +20515,11 @@
         "additionalProperties": false,
         "description": "`wire.settings`' answer: the switches as `wire/state.db` holds them. A\nvalue that does not parse reads as its closed default.",
         "properties": {
+          "companion": {
+            "default": false,
+            "description": "The companion's switch (`companion.enabled`, CO/AD-2).",
+            "type": "boolean"
+          },
           "daemon_mode": {
             "$ref": "#/$defs/DaemonMode",
             "description": "Which process hosts keeper's core on this device."
@@ -18599,7 +20588,7 @@
       "page": null,
       "proposal": "none",
       "scope": "app",
-      "summary": "the local socket's switches on this device: on or off, the reach list, the write mode, the ticked vaults, surfaces, the Web door and daemon mode",
+      "summary": "the local socket's switches on this device: on or off, the reach list, the write mode, the ticked vaults, surfaces, the Web door and daemon mode; and the companion's",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
@@ -18659,6 +20648,13 @@
         "additionalProperties": false,
         "description": "`wire.settings_set`'s input: a field left out stays as it is.",
         "properties": {
+          "companion": {
+            "description": "The companion's switch (`companion.enabled`, CO/AD-2): the person's\nalone, as the socket's is.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "daemon_mode": {
             "anyOf": [
               {
@@ -18806,6 +20802,11 @@
         "additionalProperties": false,
         "description": "`wire.settings`' answer: the switches as `wire/state.db` holds them. A\nvalue that does not parse reads as its closed default.",
         "properties": {
+          "companion": {
+            "default": false,
+            "description": "The companion's switch (`companion.enabled`, CO/AD-2).",
+            "type": "boolean"
+          },
           "daemon_mode": {
             "$ref": "#/$defs/DaemonMode",
             "description": "Which process hosts keeper's core on this device."
@@ -18874,7 +20875,7 @@
       "page": null,
       "proposal": "none",
       "scope": "app",
-      "summary": "change the local socket's switches on this device; a field left out stays",
+      "summary": "change the local socket's switches, or the companion's, on this device; a field left out stays",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],

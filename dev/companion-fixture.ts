@@ -1,0 +1,409 @@
+/**
+ * The companion without keeper's core (companion E01 S6): view models as `keeper-companion-api`
+ * declares them, and a stand-in that answers the `companion.*` operations from memory. The tests,
+ * the places' study page and `bun run dev`'s mock shell read it; the rules are Rust's.
+ *
+ * The mock shell reads `?companion=`: `off` (the default: switch it on, then connect), `on`
+ * (connected), `none`, `other`, `version`, `revoked`, `taken` (revoked, with a choice that stands),
+ * `down` (it ran, with a choice that stands), `readers`, `zone`, `disk` and `unavailable`, each one state of `companion.status`.
+ */
+import type { CompanionReason } from "@/lib/ipc/gen/CompanionReason";
+import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
+import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
+import type { OrganizeInput } from "@/lib/ipc/gen/OrganizeInput";
+import type { Shelf } from "@/lib/ipc/gen/Shelf";
+import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
+import type { ThreadsPageVm } from "@/lib/ipc/gen/ThreadsPageVm";
+
+/** `CompanionReason::sentence`, word for word (`keeper-companion-api`). */
+export const COMPANION_SENTENCE: Record<CompanionReason, string> = {
+  unavailable: "The companion is not available in this build of keeper.",
+  off: "The companion is switched off on this device.",
+  no_cli:
+    "keeper cannot find the companion's command line on this device; if it is not on keeper's own PATH, set KEEPER_COMPANION_CLI to its full path and start keeper again.",
+  not_running: "The companion server is not running on this device.",
+  not_yours: "The companion server on this device is not yours, so keeper does not connect to it.",
+  wrong_version: "The companion server speaks a version keeper does not read; update one of them.",
+  not_connected: "keeper is not connected to the companion server yet.",
+  revoked: "You took keeper's access back in the companion; connect again to use it here.",
+  no_consent: "You have not chosen which conversations keeper keeps.",
+  readers_changed:
+    "The drive's readers changed since you chose it; keeper waits until you choose again.",
+  zone_not_kept:
+    "The sessions folder is not kept on this device, so keeper writes no conversation there; keep the drive on this device and pin its sessions folder in Files.",
+  disk: "keeper could not write a conversation to the disk.",
+};
+
+const VERSION = "0.1.17";
+/** The server answers, whatever keeps keeper from using it. */
+const FOUND: readonly CompanionReason[] = [
+  "wrong_version",
+  "not_connected",
+  "revoked",
+  "no_consent",
+  "readers_changed",
+  "zone_not_kept",
+  "disk",
+];
+const CONNECTED: readonly CompanionReason[] = [
+  "no_consent",
+  "readers_changed",
+  "zone_not_kept",
+  "disk",
+];
+
+/** The status keeper answers for `reason`; `null` is connected with everything well. */
+export function companionStatus(reason: CompanionReason | null): CompanionStatusVm {
+  const connected = reason === null || CONNECTED.includes(reason);
+  const found = reason === null || FOUND.includes(reason);
+  return {
+    available: connected,
+    enabled: reason !== "off",
+    found,
+    version: found ? VERSION : null,
+    connected,
+    history:
+      !connected || reason === "no_consent"
+        ? "not_chosen"
+        : reason === null
+          ? "keeping"
+          : "stopped",
+    reason,
+    sentence: reason === null ? "" : COMPANION_SENTENCE[reason],
+  };
+}
+
+export const companionThread = (id: string, parts: Partial<ThreadRowVm> = {}): ThreadRowVm => ({
+  id,
+  title: id,
+  project: { id: "harbor", title: "Harbor plan", folder: "harbor-plan" },
+  state: "idle",
+  needs: null,
+  pinned: false,
+  updatedAtMs: 0,
+  snoozedUntilMs: null,
+  working: parts.state === "working",
+  subagents: 0,
+  model: null,
+  saved: null,
+  error: null,
+  ...parts,
+});
+
+export const companionPage = (
+  rows: ThreadRowVm[],
+  parts: Partial<ThreadsPageVm> = {},
+): ThreadsPageVm => ({
+  revision: 1,
+  counts: { active: rows.length, settled: 0, archived: 0 },
+  rows,
+  nextCursor: null,
+  asOfMs: 0,
+  live: true,
+  ...parts,
+});
+
+const FERRY = { id: "ferry", title: "Ferry timetable", folder: "ferry" };
+const MINUTE = 60_000;
+
+/** A person's conversations on every shelf, as of `now`. */
+export function companionThreads(now: number): ThreadRowVm[] {
+  const at = (minutes: number) => now - minutes * MINUTE;
+  return [
+    companionThread("t-dates", {
+      title: "Move the opening dates",
+      state: "needs_you",
+      needs: "question",
+      updatedAtMs: at(2),
+    }),
+    companionThread("t-berths", {
+      title: "Draw the berth map again",
+      state: "working",
+      subagents: 2,
+      pinned: true,
+      updatedAtMs: at(1),
+    }),
+    companionThread("t-prices", {
+      title: "Check the ticket prices",
+      project: FERRY,
+      state: "working",
+      updatedAtMs: at(4),
+    }),
+    companionThread("t-import", {
+      title: "Import last year's sailings",
+      project: FERRY,
+      state: "failed",
+      error: "The file could not be read.",
+      updatedAtMs: at(50),
+    }),
+    companionThread("t-winter", {
+      title: "Winter timetable",
+      project: FERRY,
+      state: "snoozed",
+      snoozedUntilMs: now + 3 * 24 * 60 * MINUTE,
+      updatedAtMs: at(300),
+    }),
+    companionThread("t-signs", {
+      title: "Signs for the north pier",
+      updatedAtMs: at(1_500),
+      saved: "keeper://d/harbor/path/60-sessions/active/harbor-plan/conversations/signs.md",
+    }),
+    ...Array.from({ length: 60 }, (_, index) =>
+      companionThread(`t-settled-${index}`, {
+        title: `Weekly report ${60 - index}`,
+        project: index % 3 === 0 ? FERRY : undefined,
+        state: "settled",
+        updatedAtMs: at(2_000 + index * 1_440),
+      }),
+    ).map((row) => ({ ...row, project: row.project ?? companionThread("").project })),
+    companionThread("t-first", {
+      title: "First sketch of the harbor",
+      state: "archived",
+      updatedAtMs: at(200_000),
+    }),
+  ];
+}
+
+const shelfOf = ({ state }: ThreadRowVm): Shelf =>
+  state === "archived" ? "archived" : state === "settled" ? "settled" : "active";
+const rankOf = ({ state, pinned }: ThreadRowVm) =>
+  state === "needs_you" ? 0 : pinned ? 1 : state === "working" ? 2 : 3;
+
+export function companionSettings(
+  status: CompanionStatusVm,
+  parts: Partial<CompanionSettingsVm> = {},
+): CompanionSettingsVm {
+  const { found, version, connected } = status;
+  const speaks = found && version !== null && status.reason !== "wrong_version";
+  return {
+    status,
+    server: speaks
+      ? {
+          version,
+          origin: "http://127.0.0.1:4100",
+          accessEndsAtMs: connected ? Date.UTC(2027, 0, 21, 12) : null,
+        }
+      : null,
+    projects: connected ? [companionThread("").project, FERRY] : [],
+    choices: [],
+    // keeper's own, whatever the companion does.
+    drives: [
+      {
+        id: "d-harbor",
+        domain: "harbor",
+        name: "harbor",
+        readers: [
+          { id: "ada", name: "Ada", agent: false },
+          { id: "bo", name: "Bo", agent: false },
+          { id: "scout", name: "Scout", agent: true },
+        ],
+        sessionsKept: true,
+      },
+      {
+        id: "d-family",
+        domain: "family",
+        name: "papers",
+        readers: [{ id: "ada", name: "Ada", agent: false }],
+        sessionsKept: false,
+      },
+      { id: "d-club", domain: "club", name: "club", readers: null, sessionsKept: true },
+    ],
+    ...parts,
+  };
+}
+
+const SCENES: Readonly<Record<string, CompanionReason | null>> = {
+  off: "off",
+  on: "no_consent",
+  none: "not_running",
+  command: "no_cli",
+  other: "not_yours",
+  version: "wrong_version",
+  revoked: "revoked",
+  taken: "revoked",
+  down: "not_running",
+  readers: "readers_changed",
+  zone: "zone_not_kept",
+  disk: "disk",
+  unavailable: "unavailable",
+};
+
+const refused = (code: string, reason: string, message: string) => ({
+  code,
+  reason,
+  message,
+  retryable: code === "UNAVAILABLE",
+});
+
+/** The companion in memory: what the mock shell answers `core_call("companion.*")` with. */
+export function companionFake(scene: string, now = Date.now()) {
+  let reason = scene in SCENES ? SCENES[scene] : "off";
+  let rows = companionThreads(now);
+  let revision = 1;
+  let choices: CompanionSettingsVm["choices"] = [];
+  const waiting = new Set<() => void>();
+  /** The archive is counted only once it was asked for, as in Rust (`index/shelf.rs`). */
+  let archiveRead = false;
+  // It ran, and stopped a while ago: keeper still has the list.
+  const down = scene === "down";
+  const stops = reason === "readers_changed" || reason === "zone_not_kept" || reason === "disk";
+  if (stops || down || scene === "taken") {
+    choices = [
+      {
+        scope: "all",
+        projectId: null,
+        drive: "d-harbor",
+        readersSeen: reason === "readers_changed" ? ["ada", "scout"] : ["ada", "bo", "scout"],
+        sinceMs: now - 3 * 24 * 60 * MINUTE,
+        stopped: stops ? reason : null,
+      },
+    ];
+  }
+  const moved = () => {
+    revision += 1;
+    for (const wake of [...waiting]) wake();
+  };
+  const status = () => companionStatus(reason);
+  const need = () => {
+    const { connected, sentence } = status();
+    if (!connected && !down) throw refused("UNAVAILABLE", reason ?? "", sentence);
+  };
+  const page = (shelf: Shelf, cursor = "0", limit = 50): ThreadsPageVm => {
+    need();
+    const count = (one: Shelf) => rows.filter((row) => shelfOf(row) === one).length;
+    const on = rows
+      .filter((row) => shelfOf(row) === shelf)
+      .sort((a, b) => rankOf(a) - rankOf(b) || b.updatedAtMs - a.updatedAtMs);
+    const from = Number(cursor);
+    if (shelf === "archived") archiveRead = true;
+    return {
+      revision,
+      counts: {
+        active: count("active"),
+        settled: count("settled"),
+        archived: archiveRead ? count("archived") : 0,
+      },
+      rows: on.slice(from, from + limit),
+      nextCursor: from + limit < on.length ? String(from + limit) : null,
+      asOfMs: down ? now - 12 * MINUTE : Date.now(),
+      live: !down,
+    };
+  };
+  const organize = ({ threadId, change }: OrganizeInput) => {
+    need();
+    const row = rows.find(({ id }) => id === threadId);
+    if (row === undefined) {
+      throw refused("NOT_FOUND", "unknown_thread", "The companion holds no such conversation.");
+    }
+    if (change === "settle" && row.state === "working") {
+      throw refused("REFUSED", "companion_refused", `“${row.title}” is working. Stop it first.`);
+    }
+    const state = {
+      settle: "settled",
+      unsettle: "idle",
+      archive: "archived",
+      unarchive: "idle",
+      snooze: "snoozed",
+      unsnooze: "idle",
+      pin: row.state,
+      unpin: row.state,
+    } as const satisfies Record<OrganizeInput["change"], ThreadRowVm["state"]>;
+    const pinned = change === "pin" || (change !== "unpin" && row.pinned);
+    rows = rows.map((one) =>
+      one === row ? { ...row, state: state[change], needs: null, pinned } : one,
+    );
+    moved();
+    return { revision };
+  };
+  const answer = (operation: string, input: Record<string, unknown>): unknown => {
+    switch (operation) {
+      case "companion.status":
+        return status();
+      case "companion.settings":
+        return companionSettings(status(), { choices });
+      case "companion.threads":
+        return page(
+          input.shelf as Shelf,
+          input.cursor as string | undefined,
+          input.limit as number | undefined,
+        );
+      case "companion.next": {
+        const { shelf, limit } = input as { shelf: Shelf; limit?: number };
+        need();
+        // Another revision, not only a higher one: keeper's service may have started anew.
+        if (revision !== Number(input.revision)) return page(shelf, "0", limit);
+        return new Promise((resolve, reject) => {
+          const wake = () => {
+            clearTimeout(timer);
+            waiting.delete(wake);
+            // Switched off meanwhile, the wait ends with that.
+            try {
+              resolve(page(shelf, "0", limit));
+            } catch (error: unknown) {
+              reject(error);
+            }
+          };
+          const timer = setTimeout(wake, 25_000);
+          waiting.add(wake);
+        });
+      }
+      case "companion.organize":
+        return organize(input as unknown as OrganizeInput);
+      case "companion.connect":
+        reason = choices.length > 0 ? null : "no_consent";
+        moved();
+        return status();
+      case "companion.disconnect":
+        reason = "not_connected";
+        return status();
+      case "companion.keep": {
+        // What was chosen can be taken back whatever the server does, with the switch off too; a yes
+        // needs the server it is for (`history/consent.rs`).
+        if (input.drive !== null && !status().found) need();
+        const {
+          scope,
+          projectId = null,
+          drive,
+          readersSeen,
+        } = input as {
+          scope: "project" | "all";
+          projectId?: string;
+          drive: string | null;
+          readersSeen: string[];
+        };
+        choices = choices.filter((one) => one.projectId !== projectId);
+        if (drive !== null) {
+          const stopped = drive === "d-family" ? ("zone_not_kept" as const) : null;
+          const sinceMs = Date.now();
+          choices = [...choices, { scope, projectId, drive, readersSeen, sinceMs, stopped }];
+        }
+        if (status().connected) {
+          reason = choices.length === 0 ? "no_consent" : (choices[0].stopped ?? null);
+        }
+        return status();
+      }
+      case "companion.save": {
+        need();
+        const saved = "keeper://d/harbor/path/60-sessions/active/harbor-plan/conversations/now.md";
+        rows = rows.map((row) => (row.id === input.threadId ? { ...row, saved } : row));
+        moved();
+        return { saved };
+      }
+      default:
+        throw refused("NOT_FOUND", "unknown_operation", "no such operation, domain or entity");
+    }
+  };
+  return {
+    /** Whether the switch is on. */
+    on: () => status().enabled,
+    turn(on: boolean) {
+      if (on === status().enabled) return;
+      reason = on ? "not_connected" : "off";
+      for (const wake of [...waiting]) wake();
+    },
+    /** Answer one operation as the core does; it rejects with a `CoreError`. */
+    async call(operation: string, input: unknown): Promise<unknown> {
+      return answer(operation, (input ?? {}) as Record<string, unknown>);
+    },
+  };
+}

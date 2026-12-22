@@ -353,6 +353,7 @@ async fn an_operation_reading_a_binding_waits_for_the_first_one() {
             reserved_actions: Vec::new(),
             a2ui: None,
             state: None,
+            companion: None,
         })
         .expect("the start's list"),
     );
@@ -966,6 +967,20 @@ mod daemon_mode {
             ("files.history", false),
             ("files.propose", false),
             ("graph.no_such_operation", false),
+            // CO/AD-4 (story companion E01 S1): the detached Atlas reaches
+            // the companion by name, keeperd's catalogue listing it; the
+            // window's address is no webview's.
+            ("companion.status", true),
+            ("companion.threads", true),
+            ("companion.next", true),
+            ("companion.organize", true),
+            ("companion.save", true),
+            ("companion.connect", false),
+            ("companion.disconnect", false),
+            ("companion.keep", false),
+            ("companion.settings", false),
+            ("companion.window", false),
+            ("companion.window_sign_in", false),
         ] {
             let effect = listed_effect(&transport, id)
                 .await
@@ -979,8 +994,13 @@ mod daemon_mode {
                     assert_eq!(refused.reason, "core_window_refused", "{id}");
                 }
             }
-            // keeper's own window dispatches all of them, as the person.
-            assert!(admit_effect("main", id, effect).is_ok(), "{id}");
+            // keeper's own window dispatches all of them, as the person,
+            // but the companion window's address (CO/AD-4).
+            assert_eq!(
+                admit_effect("main", id, effect).is_ok(),
+                !keeper_companion_api::NATIVE_ONLY.contains(&id),
+                "{id}"
+            );
         }
         // The effects were keeperd's: the catalogue over the pair named them.
         let effect_of = |id: &str| seen.iter().find(|(i, _)| *i == id).and_then(|(_, e)| *e);
@@ -992,10 +1012,27 @@ mod daemon_mode {
         assert_eq!(effect_of("graph.edit"), Some(Effect::Write));
         assert_eq!(effect_of("a2ui.action_emit"), Some(Effect::Decide));
         assert_eq!(effect_of("a2ui.surface_upsert"), Some(Effect::Present));
+        assert_eq!(effect_of("companion.status"), Some(Effect::Read));
+        assert_eq!(effect_of("companion.threads"), Some(Effect::Secret));
+        assert_eq!(effect_of("companion.save"), Some(Effect::Decide));
+        assert_eq!(effect_of("companion.window"), Some(Effect::Secret));
+        // keeper's window refuses `companion.window` at `person_call`,
+        // before it travels.
+        let refused = crate::core_ipc::person_call("companion.window", serde_json::json!({}))
+            .await
+            .expect_err("no webview's");
+        assert_eq!(refused.code, "REFUSED");
+        assert_eq!(refused.reason, "core_window_refused");
         // A refusal over the pair is logged on the pair's channel, not as embedded.
         assert_eq!(super::super::channel_of(&transport), "shell");
         assert_eq!(effect_of("graph.no_such_operation"), None);
-        drop(transport);
+        // Over the pair itself `companion.window` is not refused by name
+        // (the native opener's path): the module answers, not available.
+        let answer = super::super::call_on(transport, "companion.window", serde_json::json!({}))
+            .await
+            .expect_err("no provider is composed");
+        assert_eq!(answer.code, "UNAVAILABLE");
+        assert_eq!(answer.reason, "unavailable");
         drop(headless.stop().await);
     }
 }

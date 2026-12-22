@@ -52,6 +52,7 @@ export const SECTION_NAME: Record<SettingsSectionId, string> = {
   "default-agent": "Default agent",
   "agents-server": "Agents server",
   "local-api": "Local socket",
+  companion: "Companion",
   "agent-instances": "Answers from",
   "always-allowed": "Always allowed",
   "old-agent-rooms": "Old agent rooms",

@@ -1,0 +1,17 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/oauth/token",
+    "headers": {
+      "content-type": "application/x-www-form-urlencoded"
+    },
+    "body": {
+      "grant_type": "password"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {},
+    "body": ""
+  }
+}

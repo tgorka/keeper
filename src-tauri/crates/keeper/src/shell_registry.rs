@@ -66,6 +66,13 @@ fn start_with() -> Start {
             crate::shell_mode::Hosting::Embedded(host) => Some(crate::wire::state_slot(host)),
             crate::shell_mode::Hosting::Shell => None,
         },
+        // The person's own companion server (CO/AD-3), asked by the process
+        // that hosts the core: `keeperd`'s, when this is its window.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        companion: match crate::shell_mode::hosting() {
+            crate::shell_mode::Hosting::Embedded(_) => keeper_daemon::companion::this_install(),
+            crate::shell_mode::Hosting::Shell => None,
+        },
     }
 }
 
@@ -87,6 +94,16 @@ pub(crate) fn core() -> Result<Arc<Core>, StartError> {
 /// `Err`: a module's declaration is malformed, and keeper must not open.
 pub(crate) fn start() -> Result<(), StartError> {
     core().map(|_| ())
+}
+
+/// Make `core` this test process's: nextest runs each test in a process of
+/// its own, so no other test sees it.
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn serve_for_test(core: Arc<Core>) {
+    assert!(
+        CORE.set(core).is_ok(),
+        "no core has started in this process"
+    );
 }
 
 /// The app's core, when [`start`] has run; never starts it.
@@ -281,6 +298,8 @@ mod tests {
             a2ui: Some(crate::a2ui_store::slot()),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             state: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            companion: None,
         })
         .expect("the app's own list starts");
         let committed: ShellRegistryVm =

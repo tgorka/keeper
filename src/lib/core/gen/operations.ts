@@ -2,15 +2,43 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
+import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
+import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
+import type { KeepInput } from "@/lib/ipc/gen/KeepInput";
 import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
+import type { NextInput } from "@/lib/ipc/gen/NextInput";
+import type { OrganizeInput } from "@/lib/ipc/gen/OrganizeInput";
+import type { OrganizedVm } from "@/lib/ipc/gen/OrganizedVm";
+import type { SaveInput } from "@/lib/ipc/gen/SaveInput";
+import type { SavedVm } from "@/lib/ipc/gen/SavedVm";
+import type { ThreadsInput } from "@/lib/ipc/gen/ThreadsInput";
+import type { ThreadsPageVm } from "@/lib/ipc/gen/ThreadsPageVm";
+import type { WindowInput } from "@/lib/ipc/gen/WindowInput";
+import type { WindowPlaceVm } from "@/lib/ipc/gen/WindowPlaceVm";
+import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
+import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "2b9b11bb6f2046c365f906421f304ac9efae246282b0ac661679fe950f5235d7";
+export const CATALOGUE_DIGEST = "bd2b138817680b03de010c4dba387193dd18de66a1b4e1a94da98c89d018c16e";
 
 export type { A2uiBatchVm };
+export type { CompanionSettingsVm };
+export type { CompanionStatusVm };
+export type { KeepInput };
 export type { LinkResolveInput };
 export type { LinkTargetVm };
+export type { NextInput };
+export type { OrganizeInput };
+export type { OrganizedVm };
+export type { SaveInput };
+export type { SavedVm };
+export type { ThreadsInput };
+export type { ThreadsPageVm };
+export type { WindowInput };
+export type { WindowPlaceVm };
+export type { WindowSignInInput };
+export type { WindowSignInVm };
 
 /**
  * `(server, domain)`: the one domain a caller asks about (SR-7).
@@ -371,6 +399,11 @@ export type CommandStateAnswer = "pending" | "accepted" | "refused";
  * proposal it became.
  */
 export type CommittedOrProposedAnswer = FilesDeleteCommittedAnswer | FilesDeleteProposedAnswer;
+
+/**
+ * An input that names nothing.
+ */
+export type CompanionNoInput = Record<string, never>;
 
 export type ContextCheckAnswer = {
   allowed: boolean;
@@ -4212,6 +4245,10 @@ export type WirePair = {
  */
 export type WireSettingsAnswer = {
   /**
+   * The companion's switch (`companion.enabled`, CO/AD-2).
+   */
+  companion?: boolean;
+  /**
    * Which process hosts keeper's core on this device.
    */
   daemon_mode: DaemonMode;
@@ -4261,6 +4298,11 @@ export type WireSettingsAnswer = {
  * `wire.settings_set`'s input: a field left out stays as it is.
  */
 export type WireSettingsChange = {
+  /**
+   * The companion's switch (`companion.enabled`, CO/AD-2): the person's
+   * alone, as the socket's is.
+   */
+  companion?: boolean | null;
   daemon_mode?: DaemonMode | null;
   domains?: Array<WirePair> | null;
   enabled?: boolean | null;
@@ -4384,6 +4426,72 @@ export interface CoreOperations {
     effect: "read";
     input: AppNoInput;
     output: VersionVm;
+  };
+  "companion.connect": {
+    kind: "command";
+    effect: "decide";
+    input: CompanionNoInput;
+    output: CompanionStatusVm;
+  };
+  "companion.disconnect": {
+    kind: "command";
+    effect: "decide";
+    input: CompanionNoInput;
+    output: CompanionStatusVm;
+  };
+  "companion.keep": {
+    kind: "command";
+    effect: "decide";
+    input: KeepInput;
+    output: CompanionStatusVm;
+  };
+  "companion.next": {
+    kind: "query";
+    effect: "secret";
+    input: NextInput;
+    output: ThreadsPageVm;
+  };
+  "companion.organize": {
+    kind: "command";
+    effect: "decide";
+    input: OrganizeInput;
+    output: OrganizedVm;
+  };
+  "companion.save": {
+    kind: "command";
+    effect: "decide";
+    input: SaveInput;
+    output: SavedVm;
+  };
+  "companion.settings": {
+    kind: "query";
+    effect: "secret";
+    input: CompanionNoInput;
+    output: CompanionSettingsVm;
+  };
+  "companion.status": {
+    kind: "query";
+    effect: "read";
+    input: CompanionNoInput;
+    output: CompanionStatusVm;
+  };
+  "companion.threads": {
+    kind: "query";
+    effect: "secret";
+    input: ThreadsInput;
+    output: ThreadsPageVm;
+  };
+  "companion.window": {
+    kind: "query";
+    effect: "secret";
+    input: WindowInput;
+    output: WindowPlaceVm;
+  };
+  "companion.window_sign_in": {
+    kind: "command";
+    effect: "secret";
+    input: WindowSignInInput;
+    output: WindowSignInVm;
   };
   "files.acknowledge": {
     kind: "command";

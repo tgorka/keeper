@@ -92,4 +92,13 @@ async fn an_error_reply_carries_the_fixed_sentence_not_the_path() {
         error["message"],
         keeper_wire_api::sentence(keeper_wire_api::Code::Unavailable, "storage_unavailable")
     );
+    // Nor does a keeper that answers say of itself that it does not run.
+    let call = id();
+    raw.call(&call, "fx.neighbour", json!({})).await;
+    let reply = raw.terminal(&call, &mut Vec::new()).await;
+    assert_eq!(
+        reply["error"]["message"],
+        keeper_wire_api::sentence(keeper_wire_api::Code::Unavailable, "")
+    );
+    assert!(reply["error"].get("reason").is_none(), "{reply}");
 }
