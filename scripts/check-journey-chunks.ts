@@ -15,15 +15,24 @@
  * It reports, against the spine's OKR-6 lines, and fails only above a Passable line:
  *
  * - the JS that opening the river loads, gzip, against 120 KB Passable and 90 KB Good — the static
- *   closure of the chunk whose facade is `river-view.tsx`, minus every chunk an entry loads
- *   statically. Until `src/components/graph-journey/` exists (journey E02 S2) it prints "no journey
- *   chunk yet"; once it exists, no such chunk fails;
- * - what only a press loads (the Cypher panel, a file's viewer): every other dynamic chunk whose
- *   facade is in that folder, each by name with what it brings beside the river, against 30 KB. A
- *   person who never writes a query does not wait for the panel, and it cannot grow unseen;
+ *   closure of the two chunks keeper asks for then: `river-view.tsx`, and `src/lib/places/feeds.tsx`,
+ *   which says on the map what keeper's features do. Minus every chunk an entry loads statically, and
+ *   what both bring counted once. Until `src/components/graph-journey/` exists (journey E02 S2) it
+ *   prints "no journey chunk yet"; once it exists, either chunk missing fails;
+ * - what only a press loads (the Cypher panel, the inspector, a file's viewer): every other dynamic
+ *   chunk of that folder, each by name with what it brings beside the river, against 30 KB. A person
+ *   who never writes a query does not wait for the panel, and it cannot grow unseen;
+ * - what such a chunk loads by an `import()` of its own from elsewhere, a library or another part of
+ *   keeper: each by name and size, and only what `ELSEWHERE` below allows, with its reason. Anything
+ *   else fails, so no weight leaves the count by moving out of the folder;
  * - the first scene (`FIRST_SCENE` in `scripts/lib/journey-art.ts`), from `assets.json`: AVIF
  *   against 1.2 MB Good, WebP against 2.5 MB, either failing above 2.5 MB;
  * - the derived set without PNG fallbacks against 6 MB.
+ *
+ * What it cannot see: when an `import()` runs. It reads which chunk asks for which, so one the river
+ * made by itself as it opens would be taken for a press's. There is none, and none may be added: what
+ * the river loads without a press belongs in its own chunk, where it is counted. A press's parts are
+ * loaded through `pressed.ts`, whose tests hold it to that.
  *
  * Run: bun run check:journey-chunks
  */
@@ -45,7 +54,6 @@ import {
   type ChunkFacts,
   eagerChunks,
   entryChunk,
-  lazySet,
   type ModuleGraph,
   staticClosure,
   staticMatches,
@@ -55,8 +63,31 @@ import {
 export const JOURNEY_DIR = "src/components/graph-journey";
 export const JOURNEY_MODULE = /\/src\/(components|assets)\/graph-journey\//;
 export const JOURNEY_FACADE = /\/src\/components\/graph-journey\//;
-/** What opening the river asks for. */
+/** What opening the river asks for: the map, and what keeper's features say on it. */
 export const RIVER_FACADE = /\/src\/components\/graph-journey\/river-view\.tsx$/;
+export const FEEDS_FACADE = /\/src\/lib\/places\/feeds\.tsx$/;
+
+/**
+ * What a journey chunk may load from elsewhere, and why it is not held to the journey's own lines.
+ * One an entry has loaded already costs the journey nothing and is not named, as Tauri's is today.
+ */
+export const ELSEWHERE: readonly { name: string; module: RegExp; reason: string }[] = [
+  {
+    name: "CodeMirror",
+    module: /\/node_modules\/@codemirror\//,
+    reason: "the Cypher editor's, shared with the notes' and the files' editors",
+  },
+  {
+    name: "keeper's file viewers",
+    module: /\/src\/(lib|components)\/viewers\//,
+    reason: "a file opened from the map is shown by the viewer the Files view has",
+  },
+  {
+    name: "Tauri's window calls",
+    module: /\/node_modules\/@tauri-apps\/api\/window\.js$/,
+    reason: "a file's own window closes itself; the page of the web has none",
+  },
+];
 
 const KB = 1024;
 const MB = 1024 * 1024;
@@ -94,6 +125,8 @@ export interface JourneyChunkReport {
   lazyLine: string;
   /** What only a press loads, by facade: a line each. */
   pressed: { name: string; gzipBytes: number; line: string }[];
+  /** What those chunks load from outside the journey's folder: a line each, and whether it may. */
+  elsewhere: { name: string; gzipBytes: number; line: string; allowed: boolean }[];
   lazyOk: boolean;
 }
 
@@ -124,16 +157,39 @@ export function analyseJourneyChunks(
     perEntry[entry] = found.size;
   }
 
-  const lazy = lazySet(chunks, RIVER_FACADE);
+  const eager = eagerChunks(chunks);
+  // A dynamic chunk that lost its facade (something else uses an export of it, or one was dropped) is
+  // told by the modules it holds.
+  const holds = ({ facadeModuleId, isDynamicEntry, moduleIds }: ChunkFacts, module: RegExp) =>
+    facadeModuleId === null
+      ? isDynamicEntry && moduleIds.some((id) => module.test(id))
+      : module.test(facadeModuleId);
+  /** What loading `starts` brings, over what an entry has loaded already and `beside`. */
+  const brought = (starts: readonly ChunkFacts[], beside: ReadonlyMap<string, ChunkFacts>) =>
+    new Map(
+      starts
+        .flatMap((start) => staticClosure(start, byFile))
+        .filter(({ fileName }) => !eager.has(fileName) && !beside.has(fileName))
+        .map((chunk) => [chunk.fileName, chunk]),
+    );
+
+  const nothing = new Map<string, ChunkFacts>();
+  const river = chunks.filter((chunk) => holds(chunk, RIVER_FACADE));
+  const feeds = chunks.filter((chunk) => holds(chunk, FEEDS_FACADE));
+  const lazy = brought([...river, ...feeds], nothing);
   const lazyChunks = [...lazy.keys()].sort();
   const lazyGzipBytes = gzipped(lazy.values());
   let lazyLine: string;
   let lazyOk = true;
-  if (lazy.size === 0) {
+  if (river.length === 0) {
     lazyOk = !options.journeyFolder;
     lazyLine = options.journeyFolder
       ? `journey lazy JS: NO JOURNEY CHUNK although ${JOURNEY_DIR}/ exists`
       : `journey lazy JS: no journey chunk yet (${JOURNEY_DIR}/ does not exist)`;
+  } else if (feeds.length === 0 && options.journeyFolder) {
+    lazyOk = false;
+    lazyLine =
+      "journey lazy JS: NO JOURNEY FEEDS chunk, so what opening the river loads is unknown";
   } else {
     const { passable, good } = BUDGETS.lazyJs;
     lazyOk = lazyGzipBytes <= passable;
@@ -141,23 +197,11 @@ export function analyseJourneyChunks(
     lazyLine = `journey lazy JS: ${kb(lazyGzipBytes)} gzip / ${kb(passable)} Passable, ${kb(good)} Good (${verdict})`;
   }
 
-  const eager = eagerChunks(chunks);
-  const pressed = chunks
-    .filter(
-      // What the river imports statically is in its own count, whatever its name. A dynamic chunk
-      // that lost its facade (an export of it was dropped) is told by the modules it holds.
-      ({ facadeModuleId, isDynamicEntry, moduleIds, fileName }) =>
-        !lazy.has(fileName) &&
-        (facadeModuleId === null
-          ? isDynamicEntry && moduleIds.some((id) => JOURNEY_FACADE.test(id))
-          : JOURNEY_FACADE.test(facadeModuleId)),
-    )
+  // What the river imports statically is in its own count, whatever its name.
+  const parts = chunks.filter((chunk) => !lazy.has(chunk.fileName) && holds(chunk, JOURNEY_FACADE));
+  const pressed = parts
     .map((chunk) => {
-      const gzipBytes = gzipped(
-        staticClosure(chunk, byFile).filter(
-          ({ fileName }) => !eager.has(fileName) && !lazy.has(fileName),
-        ),
-      );
+      const gzipBytes = gzipped(brought([chunk], lazy).values());
       const { passable } = BUDGETS.pressedJs;
       const verdict = gzipBytes <= passable ? "OK" : "OVER";
       return {
@@ -169,6 +213,32 @@ export function analyseJourneyChunks(
     .sort((a, b) => b.gzipBytes - a.gzipBytes);
   lazyOk &&= pressed.every(({ gzipBytes }) => gzipBytes <= BUDGETS.pressedJs.passable);
 
+  // Everything the river, the feeds and those parts ask for by an `import()` that is none of them. What
+  // such a chunk loads later is its own part of keeper's.
+  const own = new Map([...lazy, ...brought(parts, lazy)]);
+  const asked = new Map<string, ChunkFacts[]>();
+  for (const fileName of new Set([...own.values()].flatMap((chunk) => chunk.dynamicImports))) {
+    const chunk = byFile.get(fileName);
+    if (chunk === undefined || eager.has(fileName) || own.has(fileName)) continue;
+    const known = ELSEWHERE.find(({ module }) => holds({ ...chunk, isDynamicEntry: true }, module));
+    const name = known?.name ?? chunk.facadeModuleId ?? chunk.name;
+    asked.set(name, [...(asked.get(name) ?? []), chunk]);
+  }
+  const elsewhere = [...asked]
+    .map(([name, starts]) => {
+      const reason = ELSEWHERE.find((one) => one.name === name)?.reason;
+      const gzipBytes = gzipped(brought(starts, own).values());
+      const why = reason === undefined ? "NOT ALLOWED: it is not on ELSEWHERE" : reason;
+      return {
+        name,
+        gzipBytes,
+        allowed: reason !== undefined,
+        line: `loaded from elsewhere, ${name}: ${kb(gzipBytes)} gzip (${why})`,
+      };
+    })
+    .sort((a, b) => b.gzipBytes - a.gzipBytes);
+  lazyOk &&= elsewhere.every(({ allowed }) => allowed);
+
   const ok = violations.length === 0 && missing.length === 0 && lazyOk;
   return {
     ok,
@@ -179,6 +249,7 @@ export function analyseJourneyChunks(
     lazyGzipBytes,
     lazyLine,
     pressed,
+    elsewhere,
     lazyOk,
   };
 }
@@ -396,6 +467,9 @@ async function main(): Promise<number> {
   }
   for (const line of [report.lazyLine, ...report.pressed.map((one) => one.line)]) {
     (line.endsWith("(OVER)") || line.includes("NO JOURNEY") ? console.error : console.log)(line);
+  }
+  for (const { line, allowed } of report.elsewhere) {
+    (allowed ? console.log : console.error)(line.replace(`${root}/`, ""));
   }
   failed ||= !report.ok;
 
