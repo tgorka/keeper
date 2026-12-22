@@ -106,8 +106,13 @@ fn end_near(text: &str, start: usize, least: usize) -> usize {
         let mut rest = text[start..].char_indices();
         rest.nth(count).map_or(text.len(), |(at, _)| start + at)
     };
-    let least = least.min(after(LENGTH + NUDGE));
-    let end = after(LENGTH).max(least);
+    let mut end = after(LENGTH);
+    let least = if least > end {
+        end = least.min(after(LENGTH + NUDGE));
+        end
+    } else {
+        least
+    };
     if end == text.len() || text[end..].starts_with(char::is_whitespace) {
         return end;
     }

@@ -41,67 +41,102 @@ pub fn each_word(text: &str, mut each: impl FnMut(Range<usize>, &str)) {
 /// which word of the text it is, where it stands, and itself folded. How many
 /// words there are in all.
 ///
-/// Folding is most of what reading a word costs, so a word nobody looks for
-/// is only passed over.
+/// A ranking reads megabytes for a question of three words, so what is ASCII
+/// is told by its byte alone, and a word nobody looks for is passed over
+/// without folding it.
 pub fn each_word_of(
     text: &str,
     begins: &[bool],
     mut each: impl FnMut(usize, Range<usize>, &str),
 ) -> usize {
-    let latin = &*LATIN;
+    let bytes = text.as_bytes();
+    let latin = LATIN.as_slice();
     let mut word = String::with_capacity(LONGEST);
     let mut count = 0;
-    // Where the word begins, and whether it is one looked for.
-    let mut open: Option<(usize, bool)> = None;
-    for (at, c) in text.char_indices() {
-        let code = c as u32;
-        let folding = word.len() < LONGEST && open.is_none_or(|(_, wanted)| wanted);
-        let letter = if c.is_ascii() {
-            if folding && c.is_ascii_alphanumeric() {
-                word.push(c.to_ascii_lowercase());
+    let mut at = 0;
+    while let Some(byte) = bytes.get(at) {
+        let start = at;
+        word.clear();
+        if byte.is_ascii() {
+            at += 1;
+            if !byte.is_ascii_alphanumeric() {
+                continue;
             }
-            c.is_ascii_alphanumeric()
-        } else if code < LATIN_END {
-            let folded = latin.get(code as usize - 0x80).map_or("", String::as_str);
-            if folding {
-                word.push_str(folded);
-            }
-            !folded.is_empty()
-        } else if is_combining_mark(c) {
-            // Part of the word it follows; alone it is nothing.
-            open.is_some()
+            word.push(byte.to_ascii_lowercase() as char);
         } else {
-            if folding && c.is_alphanumeric() {
-                fold(c, &mut word);
-            }
-            c.is_alphanumeric()
-        };
-        match open {
-            None if letter => {
-                let first = word.as_bytes().first();
-                let wanted = first
-                    .and_then(|first| begins.get(usize::from(*first)))
-                    .is_some_and(|wanted| *wanted);
-                open = Some((at, wanted));
-            }
-            Some((start, wanted)) if !letter => {
-                if wanted {
-                    each(count, start..at, &word);
-                }
-                word.clear();
-                count += 1;
-                open = None;
-            }
-            _ => {}
+            let (letter, length) = past_ascii(text, at, latin);
+            at += length;
+            letter.fold_into(&mut word);
         }
-    }
-    if let Some((start, wanted)) = open {
+        let Some(first) = word.as_bytes().first() else {
+            // A sign past ASCII, or a mark with nothing under it.
+            continue;
+        };
+        let wanted = begins
+            .get(usize::from(*first))
+            .is_some_and(|wanted| *wanted);
+        while let Some(byte) = bytes.get(at) {
+            let folding = wanted && word.len() < LONGEST;
+            if byte.is_ascii() {
+                if !byte.is_ascii_alphanumeric() {
+                    break;
+                }
+                at += 1;
+                if folding {
+                    word.push(byte.to_ascii_lowercase() as char);
+                }
+                continue;
+            }
+            let (letter, length) = past_ascii(text, at, latin);
+            if letter == Letter::No {
+                break;
+            }
+            at += length;
+            if folding {
+                letter.fold_into(&mut word);
+            }
+        }
         if wanted {
-            each(count, start..text.len(), &word);
+            each(count, start..at, &word);
         }
         count += 1;
     }
     count
+}
+
+/// What a character past ASCII is to a word.
+#[derive(PartialEq)]
+enum Letter<'a> {
+    No,
+    Folded(&'a str),
+    /// It stands on the letter before it.
+    Mark,
+    Other(char),
+}
+
+impl Letter<'_> {
+    fn fold_into(self, word: &mut String) {
+        match self {
+            Self::Folded(folded) => word.push_str(folded),
+            Self::Other(c) => fold(c, word),
+            Self::No | Self::Mark => {}
+        }
+    }
+}
+
+/// The character at `at`, which is past ASCII, and its bytes.
+fn past_ascii<'a>(text: &str, at: usize, latin: &'a [String]) -> (Letter<'a>, usize) {
+    let Some(c) = text.get(at..).and_then(|rest| rest.chars().next()) else {
+        return (Letter::No, 1);
+    };
+    let letter = match latin.get((c as usize).wrapping_sub(0x80)) {
+        Some(folded) if folded.is_empty() => Letter::No,
+        Some(folded) => Letter::Folded(folded),
+        None if is_combining_mark(c) => Letter::Mark,
+        None if c.is_alphanumeric() => Letter::Other(c),
+        None => Letter::No,
+    };
+    (letter, c.len_utf8())
 }
 
 /// Appends `c`, no ASCII letter, folded.
