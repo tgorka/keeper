@@ -84,6 +84,10 @@ same numbering, so a recording made here opens there.
 - **How loud it is** comes with the clock (`level`, 0 to 1): even steps of loudness from
   the room at its quietest to full scale, so silence is near 0 and speech around the
   middle, also with a microphone turned up until it hisses.
+- **A recording stays where it was made.** When another drive becomes the destination, the
+  earlier ones are listed, played (from their notes too), renamed and removed where they
+  are, in the default plain folder (`~/Videos/keeper`) as in a drive. A plain folder
+  chosen by hand in Settings is followed only while it is the destination.
 - Some laptop microphones (asteria's Realtek codec) give about 0.7 seconds of saturated
   signal when they wake up; keeper records what the device gives and removes nothing.
 
