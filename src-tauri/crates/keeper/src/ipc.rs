@@ -2786,7 +2786,7 @@ pub fn search_recordings(
 
 /// Every recordings root keeper follows right now ([`recordings_roots`]), the effective
 /// destination's first: where a listed recording may be, and what may be opened.
-fn followed_recordings_roots(
+pub(crate) fn followed_recordings_roots(
     data_dir: &Path,
     platform: &Arc<dyn Platform>,
 ) -> Vec<keeper_core::archive::KnownRoot> {
@@ -2831,7 +2831,7 @@ fn search_recordings_in(
 /// syncs between machines. That leaves the reader holding text that names a
 /// recording and cannot open it, and AD-65 forbids the surface from making it
 /// openable by joining a root onto it. This command is that join, composed
-/// here from the EFFECTIVE recordings destination (Story 41.2) exactly as
+/// here from the recordings root the session is under exactly as
 /// [`search_recordings`] composes a row's, so the two surfaces can never
 /// disagree about where a session is.
 ///
@@ -2852,8 +2852,8 @@ pub fn recording_note_targets(
     session_id: String,
 ) -> Result<Option<Vec<RecordingNoteTargetVm>>, IpcError> {
     let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
-    let destination_root = effective_destination_dir(&data_dir, &state.platform);
-    recording_note_targets_in(&data_dir, &destination_root, &session_id)
+    let roots = followed_recordings_roots(&data_dir, &state.platform);
+    recording_note_targets_in(&data_dir, &roots, &session_id)
 }
 
 /// The whole of [`recording_note_targets`] except the two answers only the app
@@ -2867,7 +2867,7 @@ pub fn recording_note_targets(
 /// and its embedded player would drift apart after a Story 40.4 retitle.
 pub(crate) fn recording_note_targets_in(
     data_dir: &Path,
-    destination_root: &Path,
+    roots: &[keeper_core::archive::KnownRoot],
     session_id: &str,
 ) -> Result<Option<Vec<RecordingNoteTargetVm>>, IpcError> {
     if !keeper_core::archive::db::db_path(data_dir).exists() {
@@ -2876,7 +2876,7 @@ pub(crate) fn recording_note_targets_in(
     let conn = keeper_core::archive::db::open_readonly_archive_db(data_dir)
         .map_err(CoreError::from)
         .map_err(to_ipc_error)?;
-    keeper_core::archive::recordings_fts::session_note_targets(&conn, session_id, destination_root)
+    keeper_core::archive::recordings_fts::session_note_targets(&conn, session_id, roots)
         .map_err(CoreError::from)
         .map_err(to_ipc_error)
 }
@@ -19011,7 +19011,26 @@ mod tests {
     /// `archive.db` under `data_dir`.
     fn index_browsable_session(data_dir: &Path, session_id: &str, title: &str) {
         let conn = keeper_core::archive::db::open_archive_db(data_dir).expect("open the archive");
-        let row = keeper_core::archive::RecordingRow {
+        let row = browsable_row(session_id, title);
+        keeper_core::archive::recordings::upsert_recording(&conn, &row).expect("index the session");
+        keeper_core::archive::recordings::upsert_segment(
+            &conn,
+            &keeper_core::archive::RecordingSegmentRow {
+                session_id: session_id.to_owned(),
+                index: 0,
+                track: "screen".to_owned(),
+                relative_path: format!("2026/{title}/screen-0000.mov"),
+                bytes: 4_096,
+                pts_start: None,
+                pts_end: None,
+                closed_ts: None,
+            },
+        )
+        .expect("index the segment");
+    }
+
+    fn browsable_row(session_id: &str, title: &str) -> keeper_core::archive::RecordingRow {
+        keeper_core::archive::RecordingRow {
             session_id: session_id.to_owned(),
             device_id: None,
             relative_path: format!("2026/{title}"),
@@ -19030,22 +19049,7 @@ mod tests {
             fps: None,
             durability: "local".to_owned(),
             manifest_version: 1,
-        };
-        keeper_core::archive::recordings::upsert_recording(&conn, &row).expect("index the session");
-        keeper_core::archive::recordings::upsert_segment(
-            &conn,
-            &keeper_core::archive::RecordingSegmentRow {
-                session_id: session_id.to_owned(),
-                index: 0,
-                track: "screen".to_owned(),
-                relative_path: format!("2026/{title}/screen-0000.mov"),
-                bytes: 4_096,
-                pts_start: None,
-                pts_end: None,
-                closed_ts: None,
-            },
-        )
-        .expect("index the segment");
+        }
     }
 
     /// A plain folder as the one root keeper follows.
@@ -19167,9 +19171,13 @@ mod tests {
             std::fs::write(folder.join(name), b"bytes").expect("a session file");
         }
 
-        let targets = recording_note_targets_in(&data_dir, &destination_root, "01DEVICE-01STANDUP")
-            .expect("a known session resolves")
-            .expect("a session on disk has targets");
+        let targets = recording_note_targets_in(
+            &data_dir,
+            &only_folder(&destination_root),
+            "01DEVICE-01STANDUP",
+        )
+        .expect("a known session resolves")
+        .expect("a session on disk has targets");
 
         assert_eq!(
             targets
@@ -19201,9 +19209,12 @@ mod tests {
     fn a_recording_note_on_a_machine_with_no_archive_has_no_targets_and_no_error() {
         let data_dir = scan_temp_dir("rec-42-4-no-archive");
 
-        let targets =
-            recording_note_targets_in(&data_dir, &data_dir.join("Movies"), "01DEVICE-01STANDUP")
-                .expect("an absent archive is an empty answer, never an error");
+        let targets = recording_note_targets_in(
+            &data_dir,
+            &only_folder(&data_dir.join("Movies")),
+            "01DEVICE-01STANDUP",
+        )
+        .expect("an absent archive is an empty answer, never an error");
 
         assert_eq!(targets, None);
         let _ = std::fs::remove_dir_all(&data_dir);
@@ -19279,6 +19290,128 @@ mod tests {
 
         assert_eq!(refusal.code, IpcErrorCode::Internal);
         assert!(!refusal.retriable);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A recording is made into one drive and the next one into another, which makes that
+    /// the destination. The note of the first still plays it, by the same answer the list
+    /// gives, and a session of a root that is not followed is nowhere.
+    #[test]
+    fn a_notes_player_finds_a_recording_of_another_drive() {
+        let base = scan_temp_dir("rec-note-other-drive");
+        let data = base.join("data");
+        let (monday, tuesday) = (base.join("tg/rec"), base.join("neura/rec"));
+        for folder in [&data, &tuesday.join("2026/call"), &monday.join("2026/call")] {
+            std::fs::create_dir_all(folder).expect("folder");
+        }
+        let segment = monday.join("2026/call/screen-0000.mov");
+        std::fs::write(&segment, b"sound").expect("a segment");
+        index_browsable_session(&data, "01DEVICE-01CALL", "call");
+        let conn = keeper_core::archive::db::open_archive_db(&data).expect("archive");
+        let mut row = keeper_core::archive::RecordingRow {
+            root_kind: "profile".to_owned(),
+            profile_id: Some("files-tg".to_owned()),
+            ..browsable_row("01DEVICE-01CALL", "call")
+        };
+        keeper_core::archive::recordings::upsert_recording(&conn, &row).expect("a drive's");
+        let roots = [
+            profile_plan("files-neura", &tuesday.to_string_lossy()).known(),
+            profile_plan("files-tg", &monday.to_string_lossy()).known(),
+        ];
+        let targets = |session: &str| {
+            recording_note_targets_in(&data, &roots, session)
+                .expect("asked")
+                .map(|targets| {
+                    targets
+                        .into_iter()
+                        .map(|target| PathBuf::from(target.absolute_path))
+                        .collect::<Vec<_>>()
+                })
+        };
+        assert_eq!(
+            targets("01DEVICE-01CALL"),
+            Some(vec![monday.join("2026/call"), segment.clone()])
+        );
+
+        // A plain folder that is not followed any more: the same path in the drive the
+        // recordings go into now is another recording.
+        row.root_kind = "folder".to_owned();
+        row.profile_id = None;
+        keeper_core::archive::recordings::upsert_recording(&conn, &row).expect("a folder's");
+        assert_eq!(targets("01DEVICE-01CALL"), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// What a page could name to get out of the followed roots, and the few spellings of
+    /// a recording that are one.
+    #[cfg(all(desktop, unix))]
+    #[test]
+    fn nothing_a_page_names_leads_out_of_the_followed_roots() {
+        use std::os::unix::fs::symlink;
+        let base = scan_temp_dir("rec-confined");
+        let (here, private) = (base.join("drive/recordings"), base.join("private"));
+        for folder in [
+            &here.join("2026"),
+            &private,
+            &base.join("drive/recordings-old"),
+        ] {
+            std::fs::create_dir_all(folder).expect("folder");
+        }
+        for file in [
+            here.join("2026/a.m4a"),
+            private.join("key"),
+            base.join("drive/recordings-old/a.m4a"),
+            base.join("drive/secret"),
+        ] {
+            std::fs::write(file, b"x").expect("file");
+        }
+        symlink(&private, here.join("folder")).expect("link");
+        symlink(here.join("folder"), here.join("chain")).expect("link");
+        symlink("../secret", here.join("up")).expect("link");
+        symlink(here.join("nowhere"), here.join("dangling")).expect("link");
+        symlink(here.join("2026/a.m4a"), here.join("inside")).expect("link");
+        let roots = [profile_plan("d", &here.to_string_lossy()).known()];
+        let root = here.to_string_lossy().into_owned();
+        for named in [
+            format!("{root}/folder/key"),
+            format!("{root}/folder"),
+            format!("{root}/chain/key"),
+            format!("{root}/up"),
+            format!("{root}/dangling"),
+            format!("{root}/../secret"),
+            format!("{root}/2026/../../secret"),
+            format!("{root}/2026/../2026/a.m4a"),
+            format!("{root}-old/a.m4a"),
+            format!("{root}/"),
+            format!("{root}/."),
+            root.clone(),
+            format!("file://{root}/2026/a.m4a"),
+            format!("{root}/2026/a.m4a\0/../../../secret"),
+            "2026/a.m4a".to_owned(),
+            "../secret".to_owned(),
+            String::new(),
+            "/".to_owned(),
+            private.join("key").to_string_lossy().into_owned(),
+        ] {
+            assert!(
+                contained_recording_path(&roots, &named).is_err(),
+                "{named:?} was opened"
+            );
+        }
+        for named in [
+            format!("{root}/2026/a.m4a"),
+            format!("{root}//2026/./a.m4a"),
+            format!("{root}/inside"),
+        ] {
+            let opened = contained_recording_path(&roots, &named).expect("a recording");
+            assert!(opened.ends_with("2026/a.m4a"), "{opened:?}");
+        }
+        // A root that is itself a link is a drive this device's person put elsewhere.
+        let linked = base.join("linked");
+        symlink(&here, &linked).expect("link");
+        let roots = [profile_plan("l", &linked.to_string_lossy()).known()];
+        let named = linked.join("2026/a.m4a");
+        assert!(contained_recording_path(&roots, &named.to_string_lossy()).is_ok());
         let _ = std::fs::remove_dir_all(&base);
     }
 

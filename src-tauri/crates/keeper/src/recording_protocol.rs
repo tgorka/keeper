@@ -14,8 +14,9 @@
 //! `RecordingsConfig::validate` refuses a recordings root that overlaps a vault,
 //! so a recording file is *provably* outside every vault and widening
 //! `keeper-note://` to reach one would mean deleting the check that makes it
-//! safe. This handler gets the identical treatment with a different fixed root:
-//! the EFFECTIVE recordings destination (Story 41.2).
+//! safe. This handler gets the identical treatment with different fixed roots:
+//! the recordings roots keeper follows ([`crate::ipc::followed_recordings_roots`]),
+//! of which a session is under one.
 //!
 //! **Resolution is by session id, never by joining the URL onto a root.** The
 //! host is the session's immutable identity and the path is one of its targets,
@@ -28,7 +29,7 @@
 //!
 //! Two refusals ride along anyway, because "true by construction" is a claim and
 //! a check is a fact: the resolved path is canonicalized and must still be a
-//! descendant of the canonical destination root — a symlink inside a session
+//! descendant of the canonical root it is under — a symlink inside a session
 //! folder pointing at `~/.ssh` passes every string test and fails here — and
 //! only a regular file is servable.
 //!
@@ -55,6 +56,7 @@
 
 use std::path::{Path, PathBuf};
 
+use keeper_core::archive::KnownRoot;
 use keeper_core::vm::RecordingNoteTargetKind;
 use tauri::http::{header, Request, Response};
 use tauri::{AppHandle, Manager, Runtime, UriSchemeResponder};
@@ -77,8 +79,8 @@ pub const SCHEME: &str = "keeper-recording";
 /// doing it on the webview thread would stall the UI on exactly the media the
 /// user is trying to watch.
 ///
-/// The two values only the app state can give — the data directory and the
-/// effective destination root — are read first, because `State` borrows the app
+/// What only the app state can give — the data directory and the platform the
+/// followed roots are read through — is taken first, because `State` borrows the app
 /// handle and cannot cross into the task.
 pub fn handle<R: Runtime>(
     app: AppHandle<R>,
@@ -104,11 +106,12 @@ pub fn handle<R: Runtime>(
         responder.respond(note_protocol::not_found());
         return;
     };
-    let destination_root = crate::ipc::effective_destination_dir(&data_dir, &state.platform);
+    let platform = std::sync::Arc::clone(&state.platform);
 
     tauri::async_runtime::spawn(async move {
         let response = tokio::task::spawn_blocking(move || {
-            serve(&data_dir, &destination_root, &session_id, &rel, range)
+            let roots = crate::ipc::followed_recordings_roots(&data_dir, &platform);
+            serve(&data_dir, &roots, &session_id, &rel, range)
         })
         .await
         .unwrap_or_else(|error| {
@@ -123,12 +126,12 @@ pub fn handle<R: Runtime>(
 /// the file read itself.
 fn serve(
     data_dir: &Path,
-    destination_root: &Path,
+    roots: &[KnownRoot],
     session_id: &str,
     rel: &str,
     range: Option<String>,
 ) -> Response<Vec<u8>> {
-    let Some(path) = resolve_servable(data_dir, destination_root, session_id, rel) else {
+    let Some(path) = resolve_servable(data_dir, roots, session_id, rel) else {
         // Logged without the path, for `note_protocol`'s reason: a refused
         // request is often a traversal attempt, and echoing it into the log is
         // how a log becomes a reflection surface. The session id is keeper's own
@@ -162,17 +165,17 @@ fn serve(
 /// find itself served because nobody remembered to exclude it.
 fn resolve_servable(
     data_dir: &Path,
-    destination_root: &Path,
+    roots: &[KnownRoot],
     session_id: &str,
     rel: &str,
 ) -> Option<PathBuf> {
-    let targets = crate::ipc::recording_note_targets_in(data_dir, destination_root, session_id)
+    let targets = crate::ipc::recording_note_targets_in(data_dir, roots, session_id)
         .ok()
         .flatten()?;
     let target = targets
         .iter()
         .find(|target| is_servable(target.kind) && target.relative_path == rel)?;
-    contained_read(destination_root, Path::new(&target.absolute_path))
+    contained_read(roots, Path::new(&target.absolute_path))
 }
 
 /// Whether a note renders this kind inline, and therefore whether this scheme
@@ -190,12 +193,18 @@ fn is_servable(kind: RecordingNoteTargetKind) -> bool {
 /// no registration step to canonicalize it at.
 ///
 /// A vault root is canonicalized once when the vault is registered, so
-/// `note_protocol` pays for one `canonicalize` per request. The recordings
-/// destination is resolved per request from settings and may be a symlinked or
-/// newly mounted volume, so both sides are canonicalized here. A root that
+/// `note_protocol` pays for one `canonicalize` per request. The recordings roots are
+/// resolved per request from settings and may be symlinked or newly mounted volumes,
+/// so both sides are canonicalized here: the path, and the one root it is under — a
+/// link may no more lead from one root into another than out of them all. A root that
 /// cannot be canonicalized is not mounted, and nothing under it is servable.
-fn contained_read(destination_root: &Path, absolute: &Path) -> Option<PathBuf> {
-    let root = destination_root.canonicalize().ok()?;
+fn contained_read(roots: &[KnownRoot], absolute: &Path) -> Option<PathBuf> {
+    let root = roots
+        .iter()
+        .find(|known| absolute.starts_with(&known.root))?
+        .root
+        .canonicalize()
+        .ok()?;
     let canonical = absolute.canonicalize().ok()?;
     if !canonical.starts_with(&root) {
         return None;
@@ -250,6 +259,15 @@ fn parse_recording_url(raw: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A plain folder as keeper follows it.
+    fn followed(root: &Path) -> KnownRoot {
+        KnownRoot {
+            root: root.to_path_buf(),
+            root_kind: "folder".to_owned(),
+            profile_id: None,
+        }
+    }
 
     #[test]
     fn a_url_parses_into_a_session_id_and_a_destination_relative_path() {
@@ -326,36 +344,46 @@ mod tests {
         };
 
         assert_eq!(
-            contained_read(&root, &inside_file),
+            contained_read(&[followed(&root)], &inside_file),
             Some(inside_file.canonicalize().expect("a real path")),
             "a regular file under the root is servable"
         );
         assert_eq!(
-            contained_read(&root, &outside_file),
+            contained_read(&[followed(&root)], &outside_file),
             None,
             "a sibling directory is not the destination root"
         );
         assert_eq!(
-            contained_read(&root, &root),
+            contained_read(&[followed(&root)], &root),
             None,
             "a directory is not a servable file"
         );
         assert_eq!(
-            contained_read(&root, &root.join("absent.mov")),
+            contained_read(&[followed(&root)], &root.join("absent.mov")),
             None,
             "a path that is not there cannot be canonicalized, so it is refused"
         );
         assert_eq!(
-            contained_read(&base.join("not-mounted"), &inside_file),
+            contained_read(
+                &[followed(&base.join("not-mounted"))],
+                &base.join("not-mounted/clip.mov")
+            ),
             None,
             "a root that cannot be canonicalized is not mounted, and serves nothing"
         );
         #[cfg(unix)]
         assert_eq!(
-            contained_read(&root, &escape),
+            contained_read(&[followed(&root)], &escape),
             None,
             "a symlink inside the root pointing out of it fails the canonical check"
         );
+
+        // Two roots are followed: a file is under one of them, and a link in it that
+        // leads into the other one leads out of it.
+        let two = [followed(&root), followed(&outside)];
+        assert!(contained_read(&two, &outside_file).is_some());
+        #[cfg(unix)]
+        assert_eq!(contained_read(&two, &escape), None);
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -458,7 +486,8 @@ mod tests {
             .expect("a symlink out of the root");
         index_session(&data_dir, "01DEVICE-01SESSION");
 
-        let resolve = |rel: &str| resolve_servable(&data_dir, &root, "01DEVICE-01SESSION", rel);
+        let resolve =
+            |rel: &str| resolve_servable(&data_dir, &[followed(&root)], "01DEVICE-01SESSION", rel);
 
         assert_eq!(
             resolve("2026/Session/whiteboard.png"),
