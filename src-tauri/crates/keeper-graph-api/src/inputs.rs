@@ -403,7 +403,8 @@ pub struct Cypher {
     pub target: Target,
     /// The query, at most 16 KiB. Clauses that write are refused.
     pub query: String,
-    /// The values of its `$parameters`, as one JSON object in text.
+    /// The values of its `$parameters`, as one JSON object in text, at most
+    /// 256 KiB.
     #[serde(default = "empty_params")]
     pub params: String,
     /// The most rows answered: 1 to 1000.
