@@ -12,8 +12,9 @@ workspace = true
 
 # A leaf (JS/AD-4): no first-party crate, no I/O, no clock of its own.
 [dependencies]
-# Reads the pattern of `=~`; the walk along the text is `src/pattern.rs`'s, so
-# none of the crate's engines is asked for.
+# Read and lay out the pattern of `=~`; the walk along the text is
+# `src/pattern.rs`'s, so none of the crate's engines is asked for.
+regex-syntax = "0.8"
 regex-automata = { version = "0.4", default-features = false, features = [
     "std",
     "syntax",

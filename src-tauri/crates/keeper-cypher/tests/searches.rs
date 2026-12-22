@@ -49,7 +49,6 @@ fn answers(graph: &Graph, query: &str) -> Vec<Vec<String>> {
     // Writing every way out takes its steps.
     let limits = Limits {
         steps: 100_000_000,
-        seconds: 60,
         ..LIMITS
     };
     let table = ask_with(graph, query, &Params::new(), &NoProcedures, &limits)

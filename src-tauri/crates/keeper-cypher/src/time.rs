@@ -5,9 +5,11 @@
 //! A moment keeps the clock it was written by: an hour past midnight in
 //! Warsaw is that day and hour 1, though in UTC it is the day before. Two
 //! moments with their time stand to each other as they happen ([`instant`]),
-//! whatever clock and however many digits each is written with.
+//! whatever clock and however many digits each is written with; a moment
+//! beside a day alone is of the day its own clock shows ([`beside`]).
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::fmt;
 
 /// A length of time. Months and days have no fixed number of seconds, so
@@ -305,19 +307,43 @@ impl Moment {
     }
 }
 
+/// `text` when all of it is a day with its time, joined by a `T` or, where the
+/// minutes are there too, by a blank: a title may begin with a day.
+fn moment(text: &str) -> Option<Moment> {
+    let bytes = text.as_bytes();
+    let formed = (13..=LONGEST).contains(&bytes.len())
+        && (bytes[4], bytes[7]) == (b'-', b'-')
+        && (bytes[10] == b'T' || (bytes[10] == b' ' && bytes[13..].starts_with(b":")));
+    formed.then(|| Moment::parse(text)).flatten()
+}
+
+/// How two texts stand to each other under `<`. Two moments stand as they
+/// happen. Beside anything else, a day alone above all, a moment is what its
+/// own clock shows: half past midnight in Warsaw is of that day, though in
+/// UTC it is the day before.
+pub(crate) fn beside(a: &str, b: &str) -> Ordering {
+    match (moment(a), moment(b)) {
+        (Some(_), Some(_)) => instant(a).cmp(&instant(b)),
+        (Some(a), None) => a.clock_text().as_str().cmp(b),
+        (None, Some(b)) => a.cmp(b.clock_text().as_str()),
+        (None, None) => a.cmp(b),
+    }
+}
+
 /// A moment with its time in the one spelling all of them have here: UTC, to
 /// the millisecond and further only where the text goes further. So two such
 /// stand to each other as they happen, and are one when they are. Any other
 /// text, a day alone among them, is itself.
 pub(crate) fn instant(text: &str) -> Cow<'_, str> {
-    let bytes = text.as_bytes();
-    let formed = (13..=LONGEST).contains(&bytes.len())
-        && (bytes[4], bytes[7], bytes[10]) == (b'-', b'-', b'T');
-    let Some(moment) = formed.then(|| Moment::parse(text)).flatten() else {
+    let Some(moment) = moment(text) else {
         return Cow::Borrowed(text);
     };
+    let bytes = text.as_bytes();
     // Most are written so already.
-    if bytes.len() == 24 && (bytes[19], bytes[23]) == (b'.', b'Z') && bytes[17] < b'6' {
+    if bytes.len() == 24
+        && (bytes[10], bytes[19], bytes[23]) == (b'T', b'.', b'Z')
+        && bytes[17] < b'6'
+    {
         return Cow::Borrowed(&text[..23]);
     }
     let mut out = Moment::at(moment.epoch_ms()).clock_text();
@@ -643,6 +669,7 @@ mod tests {
                 "2026-12-21T23:00:00.000Z",
                 "2026-12-21T23:00:00,0000Z",
                 "2026-12-21T22:59:60Z",
+                "2026-12-22 01:00:00+02:00",
             ],
             [
                 "2026-12-22T10:00:00.1234Z",
@@ -651,6 +678,7 @@ mod tests {
                 "2026-12-22T05:00:00.1234-05",
                 "2026-12-22T10:00:00.1234",
                 "2026-12-22T10:00:00.1234Z ",
+                "2026-12-22 10:00:00.1234",
             ],
         ] {
             for text in same {
@@ -676,7 +704,8 @@ mod tests {
         // What is no moment is itself.
         for other in [
             "2026-12-22",
-            "2026-12-22 10:00:00Z",
+            "2026-12-22 10",
+            "2026-12-22 10:00 Meeting",
             "2026-13-22T10:00:00Z",
             "2026-12-22T10:00+01:00[Europe/Warsaw] and more",
             "",

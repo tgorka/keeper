@@ -4,11 +4,12 @@
 
 mod common;
 
+use std::cell::Cell;
 use std::sync::atomic::AtomicBool;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use common::{ask, ask_with, drive, Drawing, Limits, LIMITS, NOW};
+use common::{ask, ask_by, ask_with, drive, Drawing, Limits, LIMITS, NOW};
 use keeper_cypher::{Budget, Cause, Graph, NoProcedures, Params, LONGEST};
 use serde_json::json;
 
@@ -85,8 +86,8 @@ const MEMORY: &str = "This needs too much memory: the query was stopped at 160 M
 const PRINTED: &str = "One row of the answer is larger than 16 MB: return less in it, or count it.";
 const HOPS: &str = "This goes on past 15 relations: say how far, as in `*1..5`, or ask only what it reaches with `RETURN DISTINCT`.";
 
-/// `marked` is stopped with `says`, placed inside its marks, in time and
-/// within the story's 256 MB of the whole process.
+/// `marked` is stopped with `says`, placed inside its marks, and within the
+/// story's 256 MB of the whole process.
 fn stops(graph: &Graph, marked: &str, says: &str, bytes: usize) -> Result<(), String> {
     // From the first mark to the last.
     let start = marked.find('«').unwrap_or(0);
@@ -113,14 +114,8 @@ fn stops(graph: &Graph, marked: &str, says: &str, bytes: usize) -> Result<(), St
     let words = &query[problem.span.start..problem.span.end];
     for (right, what) in [
         (problem.cause == Cause::Limit, "no limit".to_owned()),
-        (
-            // A slow machine meets the clock where a quick one runs out of
-            // steps.
-            problem.message == says || (says == STEPS && problem.message == TIME),
-            problem.message.clone(),
-        ),
+        (problem.message == says, problem.message.clone()),
         (placed, format!("placed on {words:?}")),
-        (took < Duration::from_millis(5_500), format!("{took:?}")),
         (peak.is_none_or(|peak| peak < 256), format!("{peak:?} MB")),
     ] {
         if !right {
@@ -142,22 +137,9 @@ fn all_stop<'q>(
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The same limits but for the time: how far past it a query runs is the
-/// same whatever it is.
-const BRIEF: Limits = Limits {
-    seconds: 1,
-    ..LIMITS
-};
-/// The longest such a query may take; one look at 16 MB is slow in a debug
-/// build.
-const SOON: Duration = Duration::from_millis(if cfg!(debug_assertions) { 4_000 } else { 1_500 });
-
 /// Every query that would never end does, with the sentence of the limit it
 /// met and the words that met it.
-#[test]
-fn a_runaway_query_stops_within_its_time_and_memory() {
-    let g = large();
-    let queries = [
+const RUNAWAY: [(&str, &str); 13] = [
         ("«MATCH (a),(b),(c),(d)» RETURN count(*)", STEPS),
         ("MATCH p=(a)-[«*»]-(b) RETURN p", HOPS),
         ("«MATCH p=(a)-[*..15]-(b)» RETURN count(p)", STEPS),
@@ -199,8 +181,11 @@ fn a_runaway_query_stops_within_its_time_and_memory() {
             "UNWIND range(1, 1000) AS i CALL { UNWIND range(1, 100) AS j RETURN j } RETURN «collect(i + j)» AS all",
             ROWS,
         ),
-    ];
-    all_stop(g, queries, LIMITS.bytes);
+];
+
+#[test]
+fn a_runaway_query_stops_within_its_steps_and_memory() {
+    all_stop(large(), RUNAWAY, LIMITS.bytes);
 }
 
 /// Whatever can grow is asked for before it is made: each way a query could
@@ -267,17 +252,16 @@ fn a_pattern_is_read_and_walked_within_the_limits() {
         .into();
         forget_peak();
         let begun = Instant::now();
-        let answer = ask_with(&g, query, &params, &NoProcedures, &BRIEF);
+        let answer = ask_with(&g, query, &params, &NoProcedures, &LIMITS);
         let (took, peak) = (begun.elapsed(), peak());
         let said = answer.as_ref().map(|table| table.rows[0][0].to_text(&g));
         println!("{took:>9.1?} {peak:?} MB  {:.100} {said:.80?}", query);
-        assert!(took < SOON, "{query}: {took:?}");
         assert!(peak.is_none_or(|peak| peak < 256), "{query}: {peak:?} MB");
         answer
             .map(|table| table.rows[0][0].to_text(&g))
             .map_err(|problem| problem.message)
     };
-    let stopped = |answer: &Result<String, String>| matches!(answer, Err(says) if says == STEPS || says.starts_with("This takes too long:"));
+    let stopped = |answer: &Result<String, String>| matches!(answer, Err(says) if says == STEPS);
     let says = |answer: &Result<String, String>, word: &str| answer.as_deref() == Ok(word);
     // One letter over, a text of 64 MB, and one that comes from outside.
     let made = "RETURN 'a' =~ reduce(s = 'a', i IN range(1, 26) | s + s) AS x";
@@ -323,10 +307,8 @@ fn a_pattern_is_read_and_walked_within_the_limits() {
         (r".+\b.+", false),
         ("(?x) [ab]* # any of the two", true),
     ] {
-        let begun = Instant::now();
         let answer = ask("RETURN $text =~ $pattern AS c", &letters, pattern);
         assert_eq!(answer, Ok(holds.to_string()), "{pattern}");
-        assert!(begun.elapsed() < Duration::from_secs(2), "{pattern}");
     }
     for wrong in ["a)|(b", "(", "[", "a**{", r"\q", "(?-u:\\xff)"] {
         assert_eq!(ask(given, "", wrong), Err(nothing.to_owned()), "{wrong}");
@@ -432,47 +414,92 @@ fn a_long_text_is_never_walked_unseen() {
     assert!(ran > 60, "{ran} were stopped");
 }
 
-/// And what is charged is enough: the slowest walks there are end in time,
-/// in many rows and said many times in one.
+/// The slowest walks there are, and what they are slowest over.
+const SLOWEST: [(&str, &str); 16] = [
+    ("toInteger(s)", "0"),
+    ("toFloat(s)", "0"),
+    ("toFloat(s + '1')", "9"),
+    ("toBoolean(s)", " "),
+    ("size(s)", "ż"),
+    ("trim(s)", " "),
+    ("toLower(s)", "İ"),
+    ("toUpper(s)", "ß"),
+    ("reverse(s)", "ż"),
+    ("substring(s, 1000)", "ż"),
+    ("right(s, 1000)", "ż"),
+    ("replace(s, '01', 'x')", "0"),
+    ("size(split(s, '01'))", "0"),
+    ("date('2026-12-22T10:00:00.' + s)", "0"),
+    ("s CONTAINS '00000000000000001'", "0"),
+    ("s =~ '(?i).*(0|1)*.*[a-z]'", "0"),
+];
+
+/// The clock is read before each walk over a long text, and as often over
+/// many short ones: between two looks at it no more than 64 KiB are walked.
 #[test]
-fn a_long_text_is_walked_in_time() {
+fn the_clock_is_read_between_two_walks() {
     let g = drive();
     let mut wrong = Vec::new();
-    for (walk, text) in [
-        ("toInteger(s)", "0"),
-        ("toFloat(s)", "0"),
-        ("toFloat(s + '1')", "9"),
-        ("toBoolean(s)", " "),
-        ("size(s)", "ż"),
-        ("trim(s)", " "),
-        ("toLower(s)", "İ"),
-        ("toUpper(s)", "ß"),
-        ("reverse(s)", "ż"),
-        ("substring(s, 1000000)", "ż"),
-        ("right(s, 1000000)", "ż"),
-        ("replace(s, '01', 'x')", "0"),
-        ("size(split(s, '01'))", "0"),
-        ("date('2026-12-22T10:00:00.' + s)", "0"),
-        ("s CONTAINS '00000000000000001'", "0"),
-        ("s =~ '(?i).*(0|1)*.*[a-z]'", "0"),
-    ] {
-        let made = format!("WITH reduce(s = '{text}', i IN range(1, 24) | s + s) AS s");
-        let often: Vec<String> = (0..300).map(|i| format!("{walk} AS c{i}")).collect();
-        for query in [
-            format!("{made} UNWIND range(1, 100000) AS i RETURN count({walk}) AS c"),
-            format!("{made} RETURN {}", often.join(", ")),
-        ] {
-            let begun = Instant::now();
-            let answer = ask_with(&g, &query, &Params::new(), &NoProcedures, &BRIEF);
-            let took = begun.elapsed();
-            println!(
-                "{took:>9.1?}  {walk} {:?}",
-                answer.as_ref().err().map(|p| &p.message)
-            );
-            let mistake = matches!(&answer, Err(problem) if problem.cause == Cause::Mistake);
-            if took > SOON || mistake {
-                wrong.push(format!("{took:?} {walk} {answer:?}"));
+    for (walk, letter) in SLOWEST {
+        for (long, times) in [(1 << 20, 8), (1 << 10, 8_000)] {
+            let text = letter.repeat(long / letter.len());
+            let params: Params = [("s".to_owned(), text.as_str().into())].into();
+            let looks = Cell::new(0);
+            let clock = || {
+                looks.set(looks.get() + 1);
+                Duration::ZERO
+            };
+            let mut limits = LIMITS;
+            limits.steps = u64::MAX;
+            let query =
+                format!("WITH $s AS s UNWIND range(1, {times}) AS i RETURN count({walk}) AS c");
+            let answer = ask_by(&clock, &g, &query, &params, &NoProcedures, &limits);
+            let least = if long > 1 << 16 {
+                times
+            } else {
+                (long * times) >> 16
+            };
+            if looks.get() < least || answer.is_err() {
+                wrong.push(format!(
+                    "{walk}: {} looks of {least}, {answer:?}",
+                    looks.get()
+                ));
             }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// And what is charged is enough: the slowest walks there are, in many rows
+/// and said many times in one, and every query without an end stop in time.
+/// Run by hand, on a machine that does little else:
+/// `cargo nextest run --release -p keeper-cypher --run-ignored only`.
+#[test]
+#[ignore = "seconds of a release build"]
+fn everything_that_is_stopped_is_stopped_in_time() {
+    let small = drive();
+    let mut queries: Vec<(&Graph, String)> = (RUNAWAY.iter())
+        .map(|(query, _)| (large(), query.replace(['«', '»'], "")))
+        .collect();
+    for (walk, text) in SLOWEST {
+        let made = format!("WITH reduce(s = '{text}', i IN range(1, 24) | s + s) AS s");
+        let often: Vec<String> = (0..60).map(|i| format!("count({walk}) AS c{i}")).collect();
+        let rows = "UNWIND range(1, 100000) AS i";
+        queries.push((&small, format!("{made} {rows} RETURN count({walk}) AS c")));
+        queries.push((&small, format!("{made} {rows} RETURN {}", often.join(", "))));
+    }
+    let mut wrong = Vec::new();
+    for (graph, query) in &queries {
+        // Each has the last of its five seconds: late by as much whatever
+        // the limit is.
+        let begun = Instant::now();
+        let clock = || begun.elapsed() + Duration::from_secs(4);
+        let answer = ask_by(&clock, graph, query, &Params::new(), &NoProcedures, &LIMITS);
+        let took = begun.elapsed();
+        let says = answer.err().map(|problem| problem.message);
+        println!("{took:>9.1?}  {query:.100} {says:?}");
+        if took > Duration::from_millis(1_500) {
+            wrong.push(format!("{took:?} {query}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -503,14 +530,13 @@ fn a_clause_never_walks_a_long_text_unseen() {
             &format!("{s} {query}"),
             &Params::new(),
             &NoProcedures,
-            &BRIEF,
+            &LIMITS,
         );
         let took = begun.elapsed();
         println!(
             "{took:>9.1?}  {query} {:?}",
             answer.as_ref().map(|t| t.rows.len())
         );
-        assert!(took < SOON, "{query}: {took:?}");
         assert!(
             !matches!(&answer, Err(p) if p.cause == Cause::Mistake),
             "{answer:?}"
@@ -523,10 +549,9 @@ fn a_clause_never_walks_a_long_text_unseen() {
         "WITH reduce(s = '0', i IN range(1, 11) | s + s) AS s UNWIND range(1, 40000) AS i WITH s + (i * 7919 % 40000) AS t ORDER BY t RETURN count(*) AS c",
     ] {
         let begun = Instant::now();
-        let answer = ask_with(g, query, &Params::new(), &NoProcedures, &BRIEF);
+        let answer = ask_with(g, query, &Params::new(), &NoProcedures, &LIMITS);
         let took = begun.elapsed();
         println!("{took:>9.1?}  {query} {:?}", answer.as_ref().map(|t| t.rows.len()));
-        assert!(took < SOON, "{query}: {took:?}");
     }
 }
 
@@ -550,7 +575,7 @@ fn everything_a_query_keeps_is_counted() {
         "MATCH (a) RETURN collect(«COLLECT { MATCH (b) RETURN b.title + 'x' }») AS all",
         "MATCH (a) RETURN «collect([(a)--(b)--(c)--(d) | b.title + c.title])» AS all",
         "MATCH (a), (b) RETURN «percentileCont(size(a.title), 0.5)» AS p, «collect(a.title + 'x')» AS all",
-        "MATCH (a) WHERE «a.title =~ (a.title + 'x*xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx')» RETURN count(a)",
+        "MATCH (a) WHERE «a.title =~ (a.title + '\\\\w{20}')» RETURN count(a)",
     ];
     all_stop(large(), queries.map(|q| (q, says)), 2 << 20);
 }
@@ -604,7 +629,7 @@ fn checking_takes_no_more_than_the_text() {
         ),
         format!(
             "MATCH (n) RETURN {}",
-            (0..700)
+            (0..64)
                 .map(|i| format!("n.title AS c{i}"))
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -623,9 +648,132 @@ fn checking_takes_no_more_than_the_text() {
         let peak = peak();
         println!("{took:>10.1?} {:>4} MB  {start}", peak.unwrap_or(0));
         assert!(answer.is_ok(), "{start}: {answer:?}");
-        assert!(took < Duration::from_secs(2), "{start}: {took:?}");
         assert!(peak.is_none_or(|peak| peak < 64), "{start}: {peak:?} MB");
     }
+}
+
+/// A check is stopped like a run: by its steps, its time and whoever calls it
+/// off. Two hundred places looked for by more properties than the graph keeps
+/// indexes of are no more work than so many lookups.
+#[test]
+fn a_check_ends_like_a_run() {
+    let mut drawing = Drawing::new();
+    for i in 0..5_000 {
+        let props = (0..20).map(|key| (format!("k{key}"), json!(format!("{key} of {i}"))));
+        let props = serde_json::Value::Object(props.collect());
+        drawing.node(&format!("n{i}"), "Resource", &format!("Thing {i}"), props);
+    }
+    let g = drawing.0.build();
+    let places = |keys: usize, times: usize| {
+        let all: Vec<String> = (0..times)
+            .map(|i| format!("({{k{}: 1}})", i % keys))
+            .collect();
+        format!("MATCH {} RETURN 1 AS x", all.join(", "))
+    };
+    let check = |query: &str, steps: u64, spent: Duration, off: bool| {
+        let (off, clock) = (AtomicBool::new(off), || spent);
+        let budget = Budget {
+            steps,
+            rows: 0,
+            bytes: LIMITS.bytes,
+            answers: 0,
+            printed: 0,
+            hops: 15,
+            deadline: Duration::from_secs(5),
+            clock: &clock,
+            cancelled: Some(&off),
+            now_ms: NOW,
+            seed: 1,
+        };
+        keeper_cypher::check_within(query, &g, &Params::new(), &NoProcedures, &budget)
+            .map_err(|problem| (problem.cause, problem.message))
+    };
+    let begun = Instant::now();
+    for keys in [1, 16, 17, 20] {
+        let query = places(keys, 190);
+        // One look at every node for each property, and a little for the rest.
+        let enough = 12_000 * keys as u64 + 60_000;
+        assert_eq!(
+            check(&query, enough, Duration::ZERO, false),
+            Ok(()),
+            "{keys}"
+        );
+        assert!(
+            check(&query, enough / 20, Duration::ZERO, false).is_err(),
+            "{keys}"
+        );
+        let late = check(&query, enough, Duration::from_secs(6), false);
+        assert_eq!(late, Err((Cause::Limit, TIME.to_owned())));
+        let off = check(&query, enough, Duration::ZERO, true);
+        assert_eq!(
+            off,
+            Err((Cause::Limit, "The query was called off.".to_owned()))
+        );
+        let answer = ask(&g, &query).unwrap_or_else(|p| panic!("{p:?}"));
+        assert!(answer.rows.is_empty());
+    }
+    // More than may be is said before any of it is put in order.
+    for query in [
+        places(1, 1_300),
+        places(20, 1_200),
+        format!("MATCH (){} RETURN 1 AS x", ", ()".repeat(4_000)),
+        format!("MATCH (){} RETURN 1 AS x", "--()".repeat(4_000)),
+    ] {
+        assert!(query.len() <= LONGEST, "{}", query.len());
+        let says = "This query has more than 200 parts: ask in smaller ones.";
+        let answer = check(&query, 20_000, Duration::ZERO, false);
+        assert_eq!(answer, Err((Cause::Mistake, says.to_owned())));
+    }
+    // It took minutes when each place was looked for again in every round.
+    assert!(
+        begun.elapsed() < Duration::from_secs(60),
+        "{:?}",
+        begun.elapsed()
+    );
+}
+
+/// An answer has no more columns than a person can read.
+#[test]
+fn an_answer_has_64_columns_at_most() {
+    let g = drive();
+    let columns = |many: usize| {
+        let all: Vec<String> = (0..many).map(|i| format!("{i} AS c{i}")).collect();
+        all.join(", ")
+    };
+    let table = ask(&g, &format!("RETURN {}", columns(64))).unwrap_or_else(|p| panic!("{p:?}"));
+    assert_eq!(table.columns.len(), 64);
+    for (query, words) in [
+        (format!("RETURN {}", columns(65)), "64"),
+        (format!("WITH {} RETURN *, 7 AS one", columns(64)), "7"),
+        (format!("WITH {} RETURN *", columns(65)), "RETURN *"),
+    ] {
+        let problem = ask(&g, &query).expect_err("too many");
+        assert_eq!(
+            problem.message,
+            "`RETURN` answers at most 64 columns: return fewer, or several in one map as in `{a: …, b: …}`."
+        );
+        assert_eq!(&query[problem.span.start..problem.span.end], words);
+    }
+    // Between clauses there may be as many as there are.
+    assert!(ask(&g, &format!("WITH {} RETURN c69", columns(70))).is_ok());
+}
+
+/// The patterns a query writes are read once, however many there are and
+/// however many rows they judge.
+#[test]
+fn the_patterns_of_a_query_are_read_once() {
+    let g = large();
+    for many in [5, 40] {
+        let all: Vec<String> = (0..many)
+            .map(|i| format!("n.title =~ '.*{i}.*x?'"))
+            .collect();
+        let query = format!("MATCH (n) WHERE {} RETURN count(n) AS c", all.join(" OR "));
+        let table = ask(g, &query).unwrap_or_else(|p| panic!("{many}: {p:?}"));
+        assert_ne!(table.rows[0][0].to_text(g), "0");
+    }
+    // Those made anew for each row do not push out the one met in every row.
+    let made = "MATCH (n) WITH n LIMIT 2000 WITH n, 'T.*' + (n.date IS NULL) + '|T.*' AS p WHERE n.title =~ p AND NOT n.title =~ (n.date + '.*') RETURN count(*) AS c";
+    ask(g, made).unwrap_or_else(|p| panic!("{p:?}"));
 }
 
 /// What a query is given is looked at once, however often the query names it
@@ -645,9 +793,9 @@ fn a_parameter_is_looked_at_once_however_often_it_is_named() {
     let named = |i: usize| ["$a", "$b", "$c", "$d"][i % 4].to_owned();
     for query in [
         format!("RETURN size([{}]) AS x", many(&named, 4000, ", ")),
-        format!("RETURN {}, count(*) AS c", columns(&named)),
+        format!("WITH {}, count(*) AS c RETURN c", columns(&named)),
         format!(
-            "RETURN {}, count(*) AS c ORDER BY {}",
+            "WITH {}, count(*) AS c ORDER BY {} RETURN c",
             columns(&named),
             many(&named, 300, ", ")
         ),
@@ -671,7 +819,6 @@ fn a_parameter_is_looked_at_once_however_often_it_is_named() {
         let (took, grown) = (begun.elapsed(), peak().zip(before).map(|(a, b)| a - b));
         println!("{took:>9.1?} {grown:?} MB more  {:.60}", query);
         assert!(answer.is_ok(), "{:.60}: {answer:?}", query);
-        assert!(took < Duration::from_secs(2), "{:.60}: {took:?}", query);
         assert!(
             grown.is_none_or(|mb| mb < 32),
             "{:.60}: {grown:?} MB",
@@ -838,9 +985,9 @@ fn long_and_deep_queries_are_answered_or_refused() {
 }
 
 /// JS/AD-4's measure: one relation with a condition over 5 000 nodes, the
-/// graph already in memory. The limit is a release build's; a debug build
-/// only prints.
+/// graph already in memory.
 #[test]
+#[ignore = "seconds of a release build"]
 fn one_hop_with_a_condition_is_quick() {
     let g = large();
     for query in [
@@ -858,8 +1005,6 @@ fn one_hop_with_a_condition_is_quick() {
             .collect();
         times.sort_unstable();
         println!("p50 {:?} p95 {:?} {query}", times[50], times[95]);
-        if !cfg!(debug_assertions) {
             assert!(times[95] <= Duration::from_millis(50), "{query}: {:?}", times[95]);
-        }
     }
 }

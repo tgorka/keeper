@@ -9,8 +9,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use crate::ast::{Call, Clause, Expr, Item, Kind, Label, Name, Projection, Quant, Query};
+use crate::budget::Meter;
 use crate::functions;
-use crate::graph::Graph;
+use crate::graph::{Graph, Lookups};
 use crate::lexer::name_literal;
 use crate::names::{closest, fold, Found, Names};
 use crate::plan::{Branch, Ex, Mask, Naming, Op, Plan, Slot, Sum, E};
@@ -20,6 +21,8 @@ use crate::value::Value;
 
 /// The most steps and clauses in one query: each runs inside the one before.
 const PARTS: usize = 200;
+/// The most columns of an answer.
+const COLUMNS: usize = 64;
 
 /// How the text of a query ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,41 +34,14 @@ pub(crate) enum Last {
     Missing,
 }
 
-/// What is known of a text. One that is among the graph's names stays so
-/// under every name a query gives it, and what it is compared with is read as
-/// such a name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Words {
-    Any,
-    /// Always one of these names, as the rows write it.
-    Name(Naming),
-    /// One of them, or a text from elsewhere.
-    Perhaps(Naming),
-}
-
-impl Words {
-    fn or(self, other: Self) -> Self {
-        match (self, other) {
-            (one, other) if one == other => one,
-            (Self::Name(one) | Self::Perhaps(one), Self::Name(other) | Self::Perhaps(other))
-                if one != other =>
-            {
-                Self::Any
-            }
-            (Self::Name(naming) | Self::Perhaps(naming), _)
-            | (_, Self::Name(naming) | Self::Perhaps(naming)) => Self::Perhaps(naming),
-            _ => Self::Any,
-        }
-    }
-}
-
 /// What is known of a value before the query runs.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Type {
     Any,
     Bool,
     Number,
-    Text(Words),
+    /// A text; whose name it is where it can only be one of the graph's.
+    Text(Option<Naming>),
     List(Box<Type>),
     Map,
     Node,
@@ -83,27 +59,18 @@ impl Type {
     fn or(self, other: Self) -> Self {
         match (self, other) {
             (one, other) if one == other => one,
-            (Self::Text(one), Self::Text(other)) => Self::Text(one.or(other)),
+            (Self::Text(_), Self::Text(_)) => Self::Text(None),
             (Self::List(one), Self::List(other)) => Self::list(one.or(*other)),
             _ => Self::Any,
         }
     }
 
-    /// What is known of the text this is, or of those it is a list of.
-    fn text(&self) -> Words {
+    /// Whose name this always is, or each thing of the list it is.
+    fn naming(&self) -> Option<Naming> {
         match self {
-            Self::Text(words) => *words,
-            Self::List(of) => of.text(),
-            _ => Words::Any,
-        }
-    }
-
-    /// Whether it can be a text, or a list with one in it.
-    fn may_name(&self) -> bool {
-        match self {
-            Self::Any | Self::Text(_) => true,
-            Self::List(of) => of.may_name(),
-            _ => false,
+            Self::Text(naming) => *naming,
+            Self::List(of) => of.naming(),
+            _ => None,
         }
     }
 
@@ -112,7 +79,7 @@ impl Type {
             Value::Null => Self::Any,
             Value::Bool(_) => Self::Bool,
             Value::Int(_) | Value::Float(_) => Self::Number,
-            Value::Text(_) => Self::Text(Words::Any),
+            Value::Text(_) => Self::Text(None),
             Value::List(list) => Self::list(
                 list.items()
                     .iter()
@@ -177,7 +144,11 @@ pub(crate) struct Checked {
     pub last: Span,
 }
 
-struct Checker<'a> {
+struct Checker<'a, 'm> {
+    /// What the check uses is the query's own: its steps, its room and its
+    /// time.
+    meter: &'m mut Meter<'a>,
+    lookups: &'m mut Lookups,
     text: &'a str,
     graph: &'a Graph,
     params: &'a BTreeMap<String, Value>,
@@ -203,16 +174,30 @@ struct Checker<'a> {
     whether: bool,
 }
 
-/// `query`, written as `text`, against `graph`.
-pub(crate) fn check(
-    text: &str,
+/// What a query is checked against.
+#[derive(Clone, Copy)]
+pub(crate) struct Against<'a> {
+    pub graph: &'a Graph,
+    pub params: &'a BTreeMap<String, Value>,
+    pub procedures: &'a dyn Procedures,
+}
+
+/// `query`, written as `text`, against what is there.
+pub(crate) fn check<'a>(
+    text: &'a str,
     query: &Query,
-    graph: &Graph,
-    params: &BTreeMap<String, Value>,
-    procedures: &dyn Procedures,
+    against: Against<'a>,
+    (meter, lookups): (&mut Meter<'a>, &mut Lookups),
     last: Last,
 ) -> Fallible<Checked> {
+    let Against {
+        graph,
+        params,
+        procedures,
+    } = against;
     let mut checker = Checker {
+        meter,
+        lookups,
         text,
         graph,
         params,
@@ -231,19 +216,16 @@ pub(crate) fn check(
         whether: false,
     };
     let (plan, _) = checker.query(query, true)?;
+    let width = checker.width;
     let last = match query.parts.last().and_then(|part| part.last()) {
         Some(Clause::Project(p)) => p.span,
         Some(Clause::Call(call)) => call.span,
         _ => Span::default(),
     };
-    Ok(Checked {
-        plan,
-        width: checker.width,
-        last,
-    })
+    Ok(Checked { plan, width, last })
 }
 
-impl Checker<'_> {
+impl Checker<'_, '_> {
     // ── slots and names ────────────────────────────────────────────────
 
     fn slot(&mut self) -> Slot {
@@ -315,6 +297,7 @@ impl Checker<'_> {
     }
 
     fn variable(&mut self, name: &str, span: Span) -> Fallible<(Slot, Type)> {
+        self.meter.step(self.vars.len() / 64, span)?;
         if let Some(var) = self.known(name) {
             let found = (var.slot, var.ty.clone());
             self.touched.push(found.0);
@@ -456,12 +439,13 @@ impl Checker<'_> {
         Problem::mistake(name.span, message)
     }
 
-    fn mask(&self, label: &Label, relation: bool) -> Fallible<Mask> {
+    fn mask(&mut self, label: &Label, relation: bool) -> Fallible<Mask> {
         let names = if relation {
             &self.graph.sorts
         } else {
             &self.graph.kinds
         };
+        self.meter.step(1 + names.len() / 16, Span::default())?;
         Ok(match label {
             Label::Any => vec![true; names.len()].into(),
             Label::Name(name) => {
@@ -478,7 +462,7 @@ impl Checker<'_> {
     }
 
     fn folded(
-        &self,
+        &mut self,
         all: &[Label],
         relation: bool,
         with: fn(bool, bool) -> bool,
@@ -505,6 +489,7 @@ impl Checker<'_> {
         let mut columns: Option<Vec<(String, Type)>> = None;
         let alone = query.parts.len() == 1;
         for part in &query.parts {
+            self.meter.step(1 + self.vars.len() / 4, Span::default())?;
             let vars = self.vars.clone();
             let (mut branch, found) = self.single(part, top && alone)?;
             self.vars = vars;
@@ -597,11 +582,7 @@ impl Checker<'_> {
                     filter,
                     span,
                 } => {
-                    let op = self.matching(*optional, patterns, filter.as_ref(), *span)?;
-                    if let Op::Match { steps, .. } = &op {
-                        self.parts += steps.len();
-                    }
-                    ops.push(op);
+                    ops.push(self.matching(*optional, patterns, filter.as_ref(), *span)?);
                     *span
                 }
                 Clause::Unwind { list, name } => {
@@ -641,18 +622,25 @@ impl Checker<'_> {
                     *span
                 }
             };
-            self.parts += 1;
-            if self.parts > PARTS {
-                return Err(Problem::mistake(
-                    span,
-                    format!("This query has more than {PARTS} parts: ask in smaller ones."),
-                ));
-            }
+            self.part(1, span)?;
         }
         // What was read by name is known only now.
+        self.meter.step(self.touched.len() / 8, Span::default())?;
         let touched: HashSet<Slot> = self.touched.iter().copied().collect();
         crate::order::settle(&mut ops, &touched, self.whether);
         Ok((Branch { ops, out }, columns))
+    }
+
+    /// `more` parts of the query, counted before anything is made of them.
+    fn part(&mut self, more: usize, span: Span) -> Fallible<()> {
+        self.parts += more;
+        if self.parts > PARTS {
+            return Err(Problem::mistake(
+                span,
+                format!("This query has more than {PARTS} parts: ask in smaller ones."),
+            ));
+        }
+        Ok(())
     }
 
     /// `CALL { … }`: a query for each row, seeing only what it takes in.
@@ -829,8 +817,8 @@ impl Checker<'_> {
         let first = self.vars.len();
         for (at, name) in &taken {
             let ty = match (procedure.name, procedure.yields[*at].node) {
-                ("db.labels", _) => Type::Text(Words::Name(Naming::Kind)),
-                ("db.relationshipTypes", _) => Type::Text(Words::Name(Naming::Relation)),
+                ("db.labels", _) => Type::Text(Some(Naming::Kind)),
+                ("db.relationshipTypes", _) => Type::Text(Some(Naming::Relation)),
                 (_, true) => Type::Node,
                 _ => Type::Any,
             };
@@ -873,8 +861,19 @@ impl Checker<'_> {
             sums: bool,
         }
         let mark = self.width;
+        self.meter.step(self.vars.len() / 4, p.span)?;
         let before = self.vars.clone();
         let mut columns: Vec<Column> = Vec::new();
+        let answered = p.items.len() + p.star.map_or(0, |_| before.len());
+        if p.last && answered > COLUMNS {
+            let first = p
+                .items
+                .get(COLUMNS.saturating_sub(answered - p.items.len()));
+            return Err(Problem::mistake(
+                first.map_or(p.span, |item| item.expr.span),
+                format!("`RETURN` answers at most {COLUMNS} columns: return fewer, or several in one map as in `{{a: …, b: …}}`."),
+            ));
+        }
         if let Some(star) = p.star {
             if before.is_empty() {
                 return Err(Problem::mistake(
@@ -898,6 +897,7 @@ impl Checker<'_> {
         self.sums = Ok(Vec::new());
         for Item { expr, name, named } in &p.items {
             let (ex, ty) = self.expr(expr)?;
+            self.meter.step(columns.len() / 16, expr.span)?;
             if !name.text.is_empty() && columns.iter().any(|c| c.name.text == name.text) {
                 let problem = Problem::mistake(
                     name.span,
@@ -962,6 +962,22 @@ impl Checker<'_> {
         while sum_slots.len() < sums.len() {
             let slot = self.slot();
             sum_slots.push(slot);
+        }
+
+        // Every part of each is held against every column.
+        let mut looks = 0_usize;
+        for ex in (columns.iter().map(|c| &c.ex))
+            .chain(by.iter().map(|(ex, _)| ex))
+            .chain(&filter)
+        {
+            ex.look(&mut |_| {
+                looks += 1;
+                true
+            });
+        }
+        if grouped || p.distinct {
+            let held = looks.saturating_mul(columns.len());
+            self.meter.step(held / 16, p.span)?;
         }
 
         // Past a group only its own columns are left to read.
