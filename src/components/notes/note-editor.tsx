@@ -48,7 +48,7 @@ import { NoteGraphPanel, useNoteGraph } from "@/components/graph/note-graph-pane
 import { PaneHeader, type PaneHeaderTitleBar } from "@/components/layout/pane-header";
 import { type PriorityAction, PriorityActions } from "@/components/layout/priority-actions";
 import { Button } from "@/components/ui/button";
-import { writeCookie } from "@/components/ui/cookie-writer";
+import { readCookies, writeCookie } from "@/components/ui/cookie-writer";
 import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
@@ -155,7 +155,7 @@ const NOTE_VIEWS: readonly { mode: ViewMode; icon: ReactNode }[] = [
 
 /** The remembered view, or Note for somebody who never chose. */
 function rememberedNoteView(): ViewMode {
-  return viewModeFor(typeof document === "undefined" ? "" : document.cookie, NOTE_VIEW_FORMAT, {
+  return viewModeFor(readCookies(), NOTE_VIEW_FORMAT, {
     note: true,
   });
 }
@@ -527,7 +527,7 @@ export function NoteEditor({
   noteViewRef.current = noteView;
   const chooseNoteView = useCallback((next: ViewMode) => {
     setNoteView(next);
-    writeCookie(viewModeCookie(document.cookie, NOTE_VIEW_FORMAT, next));
+    writeCookie(viewModeCookie(readCookies(), NOTE_VIEW_FORMAT, next));
   }, []);
   const previewRef = useRef<HTMLDivElement>(null);
   const previewMount = useRef<MarkdownPreview | null>(null);

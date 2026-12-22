@@ -30,7 +30,7 @@ use wry::{
 use super::clicks::{self, Asked, How, Seen, Spent, Verdict};
 use super::guard::{self, Way};
 use super::messages::FromWindow;
-use super::saves::{self, Saves};
+use super::saves::{self, Arriving, Saves};
 use super::{data_store, Out, Refused, Told, Wake};
 
 /// How many windows of the page's may wait for their address, and how long:
@@ -105,8 +105,7 @@ struct Held {
     /// The clicks that opened the browser.
     spent: RefCell<Spent>,
     saves: Saves,
-    /// The files on their way: from where, and where they arrive.
-    arriving: RefCell<Vec<(String, PathBuf)>>,
+    arriving: RefCell<Arriving>,
     /// The person is being asked.
     asking: Cell<bool>,
     refused: RefCell<Refused>,
@@ -142,7 +141,7 @@ impl View {
             .with_devtools(cfg!(debug_assertions))
             .with_navigation_handler(move |to| goes.navigates(&to))
             .with_new_window_req_handler(move |_, features| opens.opens(features))
-            .with_download_started_handler(move |url, to| arrive.arrives(url, to))
+            .with_download_started_handler(move |url, to| arrive.arrives(&url, to))
             .with_download_completed_handler(move |url, _, whole| arrived.arrived(&url, whole))
             .with_on_page_load_handler(move |event, at| match event {
                 PageLoadEvent::Finished if at == EMPTY => {
@@ -336,36 +335,30 @@ impl Held {
     }
 
     /// A file the page saves is on its way from `url`: where it arrives.
-    fn arrives(&self, url: String, to: &mut PathBuf) -> bool {
-        let Some(at) = self.saves.begin(to) else {
-            return false;
-        };
-        to.clone_from(&at);
-        self.arriving.borrow_mut().push((url, at));
-        true
+    fn arrives(&self, url: &str, to: &mut PathBuf) -> bool {
+        let at = self.saves.begin(to);
+        self.arriving.borrow_mut().begin(url, at.clone());
+        at.map(|at| *to = at).is_some()
     }
 
-    /// The file from `url` arrived `whole`, or did not: the person says where
-    /// it goes, or is told ([`Saves`]).
+    /// A file from `url` arrived `whole`, or did not: once none from there is
+    /// on its way, the person says where each goes, or is told ([`Saves`]).
     fn arrived(&self, url: &str, whole: bool) {
-        let at = {
-            let mut arriving = self.arriving.borrow_mut();
-            let first = arriving.iter().position(|(from, _)| from == url);
-            first.map(|first| arriving.remove(first).1)
+        let ended = self.arriving.borrow_mut().end(url, whole);
+        let Some((files, whole)) = ended else {
+            return;
         };
-        let done = match &at {
-            Some(at) if whole => {
+        let mut done = whole;
+        for at in files {
+            if whole {
                 let name = at.file_name().unwrap_or_default().to_string_lossy();
                 let to = rfd::FileDialog::new()
                     .set_title(saves::ASK_TITLE)
                     .set_file_name(name)
                     .save_file();
-                to.is_none_or(|to| saves::put(at, &to).is_ok())
+                done &= to.is_none_or(|to| saves::put(&at, &to).is_ok());
             }
-            _ => false,
-        };
-        if let Some(at) = &at {
-            self.saves.end(at);
+            self.saves.end(&at);
         }
         if !done {
             rfd::MessageDialog::new()

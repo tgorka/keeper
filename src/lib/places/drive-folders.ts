@@ -17,11 +17,10 @@ import {
   type ReadOnlyRootVm,
 } from "@/lib/ipc/client";
 import { nodeLink } from "@/lib/links/keeper-link";
+import type { DriveHere } from "./drive-name";
 
 /** One feature's folder in one drive. */
-export interface DriveFolder {
-  domain: string;
-  drive: string;
+export interface DriveFolder extends DriveHere {
   /** Drive-relative, as the drive lists it. */
   path: string;
   /** Its stone on the map; `null` while the graph holds no node for it. */
@@ -33,6 +32,8 @@ export interface DriveFolder {
 /** What one read found, and whether a drive kept it from finding all. */
 export interface FoldersFound {
   folders: DriveFolder[];
+  /** Every drive asked, whether it has such a folder or not. */
+  drives: DriveHere[];
   /** The domains read, for whose changes to listen. */
   domains: string[];
   whole: boolean;
@@ -73,6 +74,7 @@ async function inEvery(
   }
   return {
     folders,
+    drives: roots.map(({ domain, drive }) => ({ domain, drive })),
     domains: [...new Set(roots.map(({ domain }) => domain))],
     whole: found.every(({ status }) => status === "fulfilled"),
   };
@@ -111,7 +113,7 @@ export const CHANGED_WAIT_MS = 3_000;
 /** What could not be read, or has no node yet, is asked for again after these. */
 const AGAIN_MS = [3_000, 10_000, 30_000, 60_000];
 
-const NONE: readonly DriveFolder[] = [];
+const NONE: Pick<FoldersFound, "folders" | "drives"> = { folders: [], drives: [] };
 
 /**
  * What `find` finds, for as long as the map is on screen. `find` is read again when it is another
@@ -119,7 +121,7 @@ const NONE: readonly DriveFolder[] = [];
  */
 export function useDriveFolders(
   find: (() => Promise<FoldersFound>) | null,
-): readonly DriveFolder[] {
+): Pick<FoldersFound, "folders" | "drives"> {
   const [found, setFound] = useState<FoldersFound | null>(null);
   const again = useRef(0);
   // biome-ignore lint/correctness/useExhaustiveDependencies: another `find` starts from nothing.
@@ -190,5 +192,5 @@ export function useDriveFolders(
     };
   }, [domains]);
 
-  return found?.folders ?? NONE;
+  return found ?? NONE;
 }

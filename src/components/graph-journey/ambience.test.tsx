@@ -9,6 +9,8 @@
  * jsdom lays nothing out: the setup's shim answers every element's rect as 1024×768 at the origin,
  * so a point of the art at stage percent (x, y) is client pixel (10.24 x, 7.68 y) here.
  */
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import {
   act,
   fireEvent,
@@ -179,6 +181,26 @@ describe("light (E02-REQ-36)", () => {
     expect(next.current.light).toBe("soft-shade");
   });
 
+  it("is kept with Motion where the page has no cookies, as keeper's own on Linux", async () => {
+    const kept = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => kept.get(key) ?? null,
+      setItem: (key: string, value: string) => void kept.set(key, value),
+    });
+    Object.defineProperty(document, "cookie", { configurable: true, get: () => "", set() {} });
+    const { unmount } = await opened();
+    key(button(RIVER_IDS.root), "l");
+    key(button(RIVER_IDS.root), "m");
+    unmount();
+    resetCoreClientForTest();
+    await opened();
+    expect(view()).toHaveAttribute("data-light", "original");
+    expect(view()).toHaveAttribute("data-motion", "reduce");
+    // The document's own again, from the prototype.
+    Reflect.deleteProperty(document, "cookie");
+    vi.unstubAllGlobals();
+  });
+
   it("falls back to Soft shade on a bad cookie", async () => {
     writeCookie(`${AMBIENCE_COOKIE}=light%3Anoon; path=/`);
     await opened();
@@ -340,6 +362,15 @@ describe("lanterns (E02-REQ-38)", () => {
   });
 });
 
+describe("the current stone's glow", () => {
+  it("is its button's to light: the rock comes after it", async () => {
+    const { container } = await opened();
+    const css = readFileSync(resolve(__dirname, "river.css"), "utf8");
+    const lit = /\.journey-expanded-hit:is\(:hover, :focus-visible\)( ~ [^{]+?) \{/.exec(css)?.[1];
+    expect(container.querySelector(`.journey-expanded-hit${lit}`)).not.toBeNull();
+  });
+});
+
 describe("ambient water (E02-REQ-39)", () => {
   it("drifts at most twelve leaves, rings the pools and the river stone, streaks the falls", async () => {
     await opened();
@@ -469,6 +500,78 @@ describe("hidden or unfocused (E02-REQ-42)", () => {
     vi.spyOn(document, "hasFocus").mockReturnValue(false);
     await opened();
     expect(view()).toHaveAttribute("data-ambient", "paused");
+  });
+});
+
+describe("held where it would be in the way", () => {
+  it("stands under a menu and the open search, and goes on when they are gone", async () => {
+    await opened();
+    const menu = inOptions(/^Motion$/).closest('[role="menu"]') as HTMLElement;
+    expect(view()).toHaveAttribute("data-ambient", "held");
+    key(menu, "Escape");
+    await waitFor(() => expect(view()).toHaveAttribute("data-ambient", "running"));
+    fireEvent.click(document.querySelector(".journey-search-field") as Element);
+    await waitFor(() => expect(view()).toHaveAttribute("data-ambient", "held"));
+  });
+
+  it("stands while the person types, and a moment longer", async () => {
+    render(<input aria-label="A note beside the map" />);
+    await opened();
+    vi.useFakeTimers();
+    try {
+      const field = screen.getByLabelText("A note beside the map");
+      fireEvent.input(field, { target: { value: "h" } });
+      expect(view()).toHaveAttribute("data-ambient", "held");
+      act(() => vi.advanceTimersByTime(1_000));
+      fireEvent.input(field, { target: { value: "ha" } });
+      act(() => vi.advanceTimersByTime(1_000));
+      expect(view()).toHaveAttribute("data-ambient", "held");
+      act(() => vi.advanceTimersByTime(600));
+      expect(view()).toHaveAttribute("data-ambient", "running");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  /** A page whose every frame takes `ms` of style, layout and paint after its callbacks. */
+  const framesTake = (ms: number) =>
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) =>
+      window.setTimeout(() => {
+        const began = performance.now();
+        callback(began);
+        while (performance.now() - began < ms);
+      }, 1),
+    );
+
+  it("stands where the page has to draw each frame itself, until Motion is switched on again", async () => {
+    framesTake(12);
+    const { result } = renderHook(() => useAmbience("bend", "a"));
+    expect(result.current.ambient).toBe("running");
+    await waitFor(() => expect(result.current.ambient).toBe("held"), { timeout: 4_000 });
+    act(() => result.current.toggleMotion());
+    expect(result.current.ambient).toBe("off");
+    act(() => result.current.toggleMotion());
+    expect(result.current.ambient).toBe("running");
+  });
+
+  it("runs on where a frame costs the page next to nothing", async () => {
+    const frames = framesTake(0);
+    const { result } = renderHook(() => useAmbience("bend", "a"));
+    // Six frames are timed, and then no more are asked for.
+    await waitFor(() => expect(frames).toHaveBeenCalledTimes(6), { timeout: 4_000 });
+    await act(() => new Promise((resolve) => setTimeout(resolve, 30)));
+    expect(frames).toHaveBeenCalledTimes(6);
+    expect(result.current.ambient).toBe("running");
+  });
+
+  it("answers a press on the water all the same", () => {
+    const css = readFileSync(resolve(__dirname, "river.css"), "utf8");
+    const paused = [...css.matchAll(/([^{}]+)\{\s*animation-play-state: paused;/g)].map(
+      ([, s]) => s,
+    );
+    const own = paused.filter((selector) => /tap-ripple|spike-heart/.test(selector));
+    expect(own).toHaveLength(1);
+    expect(own[0]).toContain('[data-ambient="held"]');
   });
 });
 

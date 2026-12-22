@@ -125,6 +125,7 @@
  * form above it" the ordinary way to use this pane — and it destroyed the
  * paragraph, silently, with no prompt.
  */
+
 import { ChevronDown, ChevronRight, FileBadge, SlidersHorizontal } from "lucide-react";
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { FOLD_STRIP } from "@/components/layout/fold-strip";
@@ -132,6 +133,7 @@ import { PaneHeader } from "@/components/layout/pane-header";
 import type { CsvTableOptions } from "@/components/notes/editor/csv-table";
 import { FileProperties, PROPERTIES_LABEL } from "@/components/notes/properties-panel";
 import { Button } from "@/components/ui/button";
+import { readCookies } from "@/components/ui/cookie-writer";
 import { IconHint } from "@/components/ui/tooltip";
 import { logFailure } from "@/lib/failure";
 import { syncExportPdf } from "@/lib/ipc/client";
@@ -491,7 +493,7 @@ export function TextFileFrame({
   // the frame's own suite asserts it over a real cookie and the store's cannot.
   const folds = useFileFrameFold((each) => each.bands);
   useEffect(() => {
-    hydrateFileFrameFold(typeof document === "undefined" ? "" : document.cookie);
+    hydrateFileFrameFold(readCookies());
   }, []);
 
   // Both regions are named by the control that opens them, so the ids have to be

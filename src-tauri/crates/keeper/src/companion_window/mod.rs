@@ -365,7 +365,8 @@ async fn sweep(host: &impl Host, data_dir: &Path, kept: Option<Store>) -> bool {
                 continue;
             }
         }
-        if let Err(error) = blocking(move || data::remove(&at)).await {
+        let within = data_dir.to_owned();
+        if let Err(error) = blocking(move || data::remove(&within, &at)).await {
             tracing::warn!(%error, "companion: a window's old web data could not be removed");
             none = false;
         }

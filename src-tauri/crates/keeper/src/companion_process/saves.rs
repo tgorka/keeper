@@ -69,14 +69,68 @@ pub(crate) fn put(from: &Path, to: &Path) -> io::Result<()> {
     }
     // Another file system: whole beside it first, so that a copy cut short
     // takes the place of nothing.
-    let mut part = to.as_os_str().to_owned();
-    part.push(".part");
-    let part = PathBuf::from(part);
-    let copied = std::fs::copy(from, &part).and_then(|_| std::fs::rename(&part, to));
+    // Under a name nothing has, so that no other file is written or removed.
+    let part = to.with_file_name(format!(".{}.part", ulid::Ulid::new()));
+    let mut new = std::fs::File::create_new(&part)?;
+    let copied = std::fs::File::open(from)
+        .and_then(|mut from| io::copy(&mut from, &mut new))
+        .and_then(|_| std::fs::rename(&part, to));
     if copied.is_err() {
         let _ = std::fs::remove_file(&part);
     }
     copied
+}
+
+/// Files on their way, by the address each comes from: that address is all
+/// WebKit's word on one that ended says on macOS. Two from one address may
+/// end in any order, so they are waited for together.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+pub(crate) struct Arriving(Vec<Batch>);
+
+#[cfg(any(target_os = "macos", test))]
+struct Batch {
+    url: String,
+    files: Vec<PathBuf>,
+    whole: bool,
+    ended: usize,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Arriving {
+    /// A file from `url` is on its way to `at`; `None` for one not taken.
+    pub(crate) fn begin(&mut self, url: &str, at: Option<PathBuf>) {
+        let batch = self.0.iter_mut().find(|batch| batch.url == url);
+        match (batch, at) {
+            (Some(batch), Some(at)) => batch.files.push(at),
+            // Its end may be told too, and is not told apart from theirs.
+            (Some(batch), None) => batch.whole = false,
+            (None, Some(at)) => self.0.push(Batch {
+                url: url.to_owned(),
+                files: vec![at],
+                whole: true,
+                ended: 0,
+            }),
+            (None, None) => {}
+        }
+    }
+
+    /// A file from `url` ended, `whole` or not. Once none from there is on
+    /// its way: all of them, and whether every one is whole. One that was not
+    /// taken is none, and not whole.
+    pub(crate) fn end(&mut self, url: &str, whole: bool) -> Option<(Vec<PathBuf>, bool)> {
+        let Some(at) = self.0.iter().position(|batch| batch.url == url) else {
+            return Some((Vec::new(), false));
+        };
+        let batch = &mut self.0[at];
+        batch.whole &= whole;
+        batch.ended += 1;
+        if batch.ended < batch.files.len() {
+            return None;
+        }
+        let batch = self.0.remove(at);
+        Some((batch.files, batch.whole))
+    }
 }
 
 #[cfg(test)]
@@ -115,6 +169,35 @@ mod tests {
         assert!(saves.begin(to).is_some());
     }
 
+    /// Two files from one address are told apart by waiting for both, in
+    /// whatever order they end; one that failed makes neither certain.
+    #[test]
+    fn two_files_from_one_address_are_not_taken_for_each_other() {
+        let file = |n: usize| PathBuf::from(format!("/saving/{n}/notes.txt"));
+        let (notes, other) = ("http://a/notes", "http://a/other");
+        let mut arriving = Arriving::default();
+        arriving.begin(notes, Some(file(1)));
+        arriving.begin(notes, Some(file(2)));
+        arriving.begin(other, Some(file(3)));
+        assert_eq!(arriving.end(notes, true), None);
+        assert_eq!(arriving.end(other, true), Some((vec![file(3)], true)));
+        let both = arriving.end(notes, true);
+        assert_eq!(both, Some((vec![file(1), file(2)], true)));
+
+        arriving.begin(notes, Some(file(4)));
+        arriving.begin(notes, Some(file(5)));
+        assert_eq!(arriving.end(notes, false), None);
+        let both = arriving.end(notes, true);
+        assert_eq!(both, Some((vec![file(4), file(5)], false)));
+
+        arriving.begin(notes, None);
+        assert_eq!(arriving.end(notes, false), Some((vec![], false)));
+        arriving.begin(notes, Some(file(6)));
+        arriving.begin(notes, None);
+        let one = arriving.end(notes, true);
+        assert_eq!(one, Some((vec![file(6)], false)), "whose end that was");
+    }
+
     /// A place that cannot be written is said, and nothing is left there.
     #[test]
     fn a_place_that_cannot_be_written_is_an_error() {
@@ -125,7 +208,11 @@ mod tests {
         assert!(from.exists());
         let taken = dir.path().join("taken");
         std::fs::create_dir(&taken).expect("made");
+        let theirs = dir.path().join("taken.part");
+        std::fs::write(&theirs, "theirs").expect("written");
         assert!(put(&from, &taken).is_err());
-        assert!(!dir.path().join("taken.part").exists());
+        assert_eq!(std::fs::read_to_string(&theirs).expect("there"), "theirs");
+        let left = std::fs::read_dir(dir.path()).expect("read").count();
+        assert_eq!(left, 3, "nothing of keeper's");
     }
 }

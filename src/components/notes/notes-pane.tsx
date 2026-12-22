@@ -41,6 +41,7 @@
  * cannot, the create still happens and the sentence Rust composed is shown
  * above the list. Nothing here parses a query; the surface sends a space id.
  */
+
 import { FilterX, Folder, Layers, NotebookPen, NotebookText, Search, Tags } from "lucide-react";
 import { Fragment, type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
 import { useStore } from "zustand";
@@ -57,6 +58,7 @@ import { SpaceList } from "@/components/notes/space-list";
 import { SpaceNamePopover } from "@/components/notes/space-name-popover";
 import { TagTree } from "@/components/notes/tag-tree";
 import { VaultSwitcher } from "@/components/notes/vault-switcher";
+import { readCookies } from "@/components/ui/cookie-writer";
 import {
   captureSpaceDraft,
   createNote,
@@ -229,7 +231,7 @@ export function NotesPane({ pairing }: { pairing?: ViewPairing }) {
   // every later remount restore exactly once and never overwrite a fold the
   // user has changed since.
   useEffect(() => {
-    hydrateNotesRailFold(document.cookie);
+    hydrateNotesRailFold(readCookies());
   }, []);
 
   // The list mirror follows the active vault and the chip set; this is the only
