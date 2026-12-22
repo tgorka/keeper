@@ -1,0 +1,192 @@
+//! What is found by its meaning alone (`meaning.rs`).
+
+use keeper_graph_api::GraphSearchReason;
+
+use super::*;
+
+/// Every text says how near it is to every question: `kąt 0.64` is at the
+/// cosine 0.64.
+struct Told;
+
+impl Embedder for Told {
+    fn profile(&self) -> &str {
+        "told"
+    }
+
+    fn dimensions(&self) -> usize {
+        2
+    }
+
+    fn query(&self, _: &str) -> Option<Vec<f32>> {
+        Some(vec![1.0, 0.0])
+    }
+
+    fn passage(&self, text: &str) -> Option<Vec<f32>> {
+        let after = text.split("kąt ").nth(1)?;
+        let cosine: f32 = after.split_whitespace().next()?.parse().ok()?;
+        Some(vec![cosine, (1.0 - cosine * cosine).sqrt()])
+    }
+}
+
+/// A drive with a file `n{at}.md` at each of these cosines.
+fn at(cosines: impl Iterator<Item = f32>) -> World {
+    let world = World::new();
+    for (n, cosine) in (0..).zip(cosines) {
+        world.file(100 + n, ROOT, &format!("n{n}.md"), said(cosine));
+    }
+    world
+}
+
+fn said(cosine: f32) -> String {
+    format!("To jest tekst, a jego kąt {cosine} mówi wszystko.")
+}
+
+fn names(from: usize, to: usize) -> Vec<String> {
+    (from..to).map(|n| format!("n{n}.md")).collect()
+}
+
+fn asked_of(world: &World) -> Asked {
+    world.built(Some(Arc::new(Told)))
+}
+
+fn score_of(hits: &[SearchRanked], entry: u32) -> u32 {
+    let hit = hits
+        .iter()
+        .find(|hit| hit.entry.as_deref() == Some(id(entry).as_str()));
+    hit.map_or(0, |hit| hit.score)
+}
+
+#[test]
+fn the_nearest_are_there_even_when_none_is_near() {
+    // From 0.69 down to 0.32, and then what says nothing at all.
+    let weak = (0..38_u8).map(|n| 0.69 - 0.01 * f32::from(n));
+    let world = at(weak.chain([0.25, 0.1]));
+    let asked = asked_of(&world);
+    let hits = asked.hits(GraphSearchMode::Meaning, "coś całkiem innego");
+    assert_eq!(titles(&hits), names(0, 30));
+    assert!(hits.iter().all(|hit| hit.score < 430), "{hits:?}");
+    // In `best` those far behind the first of them are not: 0.495 is worth a
+    // quarter of what 0.69 is.
+    let hits = asked.hits(GraphSearchMode::Best, "coś całkiem innego");
+    assert_eq!(titles(&hits), names(0, 20));
+    // Copies of one text are as near as one another, so all are there or none.
+    for n in 0..5 {
+        world.file(200 + n, ROOT, &format!("k{n}.md"), said(0.4));
+    }
+    asked.until_built();
+    until("the copies are there", || {
+        asked
+            .hits(GraphSearchMode::Meaning, "coś całkiem innego")
+            .len()
+            == 35
+    });
+}
+
+#[test]
+fn one_that_answers_leaves_the_rest_out_of_best() {
+    let world = at([0.55; 10].into_iter());
+    world.file(
+        50,
+        ROOT,
+        "umowa.md",
+        format!("Zwrot kaucji. {}", said(0.86)),
+    );
+    // One of its words, and a little like it: neither is enough where others
+    // have both.
+    world.file(51, ROOT, "list.md", format!("Zwrot. {}", said(0.45)));
+    let asked = asked_of(&world);
+    for text in ["zwrot kaucji", "oddanie zabezpieczenia"] {
+        let hits = asked.hits(GraphSearchMode::Best, text);
+        assert_eq!(titles(&hits), ["umowa.md"], "{text:?}");
+        let hits = asked.hits(GraphSearchMode::Meaning, text);
+        assert_eq!(hits.len(), 12, "{text:?}");
+    }
+}
+
+#[test]
+fn a_weak_meaning_stands_below_the_words() {
+    // Nothing else is nearer than these two, and both are listed.
+    let world = at([0.72, 0.7].into_iter());
+    world.file(
+        50,
+        ROOT,
+        "list.md",
+        format!("Pisze, że zwrot przyjdzie w maju. {}", said(0.2)),
+    );
+    let asked = asked_of(&world);
+    let hits = asked.hits(GraphSearchMode::Best, "zwrot");
+    assert_eq!(titles(&hits), ["list.md", "n0.md", "n1.md"]);
+    assert_eq!(hits[0].reasons, [GraphSearchReason::Words]);
+    assert_eq!(hits[1].reasons, [GraphSearchReason::Meaning]);
+    // What says the same in other words stands above it.
+    world.file(51, ROOT, "to samo.md", said(0.89));
+    until("it is there", || {
+        titles(&asked.hits(GraphSearchMode::Best, "zwrot"))
+            .first()
+            .is_some_and(|title| title == "to samo.md")
+    });
+}
+
+/// Hits of several domains are merged by score, so it is the same whatever
+/// else a domain holds; that only decides who is listed.
+#[test]
+fn a_score_is_the_same_among_few_and_among_many() {
+    let mine = |world: &World| {
+        world.file(50, ROOT, "a.md", said(0.5));
+        world.file(51, ROOT, "b.md", format!("Zwrot. {}", said(0.6)));
+        world.file(52, ROOT, "c.md", format!("Zwrot. {}", said(0.35)));
+    };
+    let (few, many) = (at([].into_iter()), at([0.62; 40].into_iter()));
+    mine(&few);
+    mine(&many);
+    let (few, many) = (asked_of(&few), asked_of(&many));
+    let (alone, among) = (
+        few.hits(GraphSearchMode::Best, "zwrot"),
+        many.hits(GraphSearchMode::Best, "zwrot"),
+    );
+    assert_eq!((alone.len(), among.len()), (3, 42));
+    assert!(score_of(&alone, 50) > 0);
+    assert_eq!(score_of(&among, 50), 0, "forty are nearer");
+    for entry in [51, 52] {
+        assert_eq!(score_of(&alone, entry), score_of(&among, entry));
+    }
+    // Its meaning counts for one that has the words, listed for it or not.
+    assert!(score_of(&among, 51) > score_of(&among, 52));
+    let reasons = |entry: u32| {
+        let hit = among
+            .iter()
+            .find(|hit| hit.entry.as_deref() == Some(id(entry).as_str()));
+        hit.map(|hit| hit.reasons.clone())
+    };
+    let [words, meaning] = [GraphSearchReason::Words, GraphSearchReason::Meaning];
+    assert_eq!(reasons(51), Some(vec![words, meaning]));
+    assert_eq!(reasons(52), Some(vec![words]), "it hardly counts");
+}
+
+/// What is not asked for takes no place among the nearest.
+#[test]
+fn the_nearest_are_counted_among_what_is_asked_for() {
+    let world = at([0.8; 40].into_iter());
+    for n in 0..3 {
+        world.node(50 + n, &format!("Węzeł {n}"), &said(0.6), json!({}));
+    }
+    let asked = asked_of(&world);
+    let mut question = SearchQuestion {
+        text: "zwrot".to_owned(),
+        mode: GraphSearchMode::Meaning,
+        nodes: false,
+        most: 100,
+    };
+    let rank = |question: &SearchQuestion| {
+        let ranking = asked.0.rank(SERVER, DB, question).expect("an index");
+        titles(&ranking.ranked)
+    };
+    assert_eq!(rank(&question).len(), 40, "the files alone");
+    question.nodes = true;
+    let mut found = rank(&question);
+    found.sort();
+    assert_eq!(found, ["Węzeł 0", "Węzeł 1", "Węzeł 2"]);
+    question.nodes = false;
+    question.text = "zwrot -tekst".to_owned();
+    assert_eq!(rank(&question), Vec::<String>::new());
+}
