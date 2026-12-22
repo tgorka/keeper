@@ -103,6 +103,23 @@ fn one_that_answers_leaves_the_rest_out_of_best() {
     }
 }
 
+/// Two that both say all they can are still told apart, and so are two
+/// passages of one.
+#[test]
+fn the_nearer_of_two_that_answer_is_first() {
+    let world = at([0.97, 0.99, 0.92].into_iter());
+    let text = format!(
+        "# Raz\n\nPierwsza część. {}\n\n# Dwa\n\nDruga część. {}\n",
+        said(0.93),
+        said(0.95)
+    );
+    world.file(50, ROOT, "a.md", text);
+    let asked = asked_of(&world);
+    let hits = asked.hits(GraphSearchMode::Meaning, "coś całkiem innego");
+    assert_eq!(titles(&hits), ["n1.md", "n0.md", "a.md", "n2.md"]);
+    assert!(plain(&hits[2].passage).contains("Druga"), "{hits:?}");
+}
+
 #[test]
 fn a_weak_meaning_stands_below_the_words() {
     // Nothing else is nearer than these two, and both are listed.

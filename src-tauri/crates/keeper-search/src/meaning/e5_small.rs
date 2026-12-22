@@ -1,6 +1,6 @@
 //! What `kce-e5-small-384-v1` puts into every vector, in ten-thousandths: the
-//! means of what it makes of 562 public articles in Polish and the same in
-//! English, and of a few words out of each. Polish and English are the
+//! means of what it makes of the 562 articles of FLORES-200 in Polish and the
+//! same in English, and of a few words out of each. Polish and English are the
 //! languages keeper speaks; a third one's own lean stays.
 //!
 //! Made by `tests::across::what_a_model_takes_for_granted`, never by hand.

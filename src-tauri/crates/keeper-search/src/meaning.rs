@@ -36,6 +36,10 @@ const MOST: usize = 30;
 /// where one thing answers the question, thirty more are only noise.
 const SHARE: f32 = 0.25;
 
+/// The nearness of a passage that says as much as one can. The little that is
+/// left keeps two such in order.
+const ALL: f32 = 0.95;
+
 /// How a profile's vectors are read.
 ///
 /// `kce-e5-small-384-v1`, measured on 22 December 2026 with the installed
@@ -120,7 +124,11 @@ impl Meaning {
     /// How near a passage at `cosine` is to the question: 0 to 1.
     pub fn nearness(&self, cosine: f32) -> f32 {
         let part = (cosine - self.nothing) / (self.all - self.nothing);
-        part.clamp(0.0, 1.0).powi(2)
+        if part < 1.0 {
+            return ALL * part.max(0.0).powi(2);
+        }
+        let past = (cosine - self.all) / (1.0 - self.all);
+        ALL + (1.0 - ALL) * past.min(1.0)
     }
 }
 
@@ -284,7 +292,7 @@ mod tests {
         let near = |cosine| (meaning.nearness(cosine) * 100.0).round();
         assert_eq!(
             [-1.0, 0.3, 0.45, 0.6, 0.75, 0.9, 1.0].map(near),
-            [0.0, 0.0, 6.0, 25.0, 56.0, 100.0, 100.0]
+            [0.0, 0.0, 6.0, 24.0, 53.0, 95.0, 100.0]
         );
     }
 }

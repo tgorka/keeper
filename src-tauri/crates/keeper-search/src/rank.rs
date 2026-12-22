@@ -929,13 +929,15 @@ impl<'a> Judge<'a> {
         }
         let worth = &read.worth;
         let nearness = candidate.near.map_or(0.0, |(nearness, _)| nearness);
+        let named = worth.share(|worth| worth[NAME]);
+        let worded = worth.share(|worth| worth[WORDS]);
         let meant = match BY_MEANING * nearness {
-            meant if meant < SAYS && side.is_some() => 0.0,
+            meant if meant < SAYS && named + worded > 0.0 => 0.0,
             meant => meant,
         };
         let mut reasons = [
-            (GraphSearchReason::Name, worth.share(|worth| worth[NAME])),
-            (GraphSearchReason::Words, worth.share(|worth| worth[WORDS])),
+            (GraphSearchReason::Name, named),
+            (GraphSearchReason::Words, worded),
             (GraphSearchReason::Meaning, meant),
         ];
         reasons.sort_by(|a, b| b.1.total_cmp(&a.1));
