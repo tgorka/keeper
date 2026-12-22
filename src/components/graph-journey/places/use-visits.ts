@@ -1,5 +1,24 @@
-/** This window's visits as state, over `visits.ts` (epic-journey-places, JP/AD-5). Story 3. */
-import type { Visit } from "./visits";
+/**
+ * This window's visits as state, over `visits.ts` (epic-journey-places, JP/AD-5). In memory: a
+ * window opened anew has been nowhere.
+ *
+ * Every action takes `from`, the visit captured from what is on screen when the person acts. The map
+ * reads a frame before it shows it, so a second press may still find the old stone there. Two quick
+ * steps are two: the second goes on from where the first was going. Back before a new stone came
+ * takes that going back. A stone pressed before a step landed is left from the stone they saw.
+ */
+import { useMemo, useRef, useState } from "react";
+import {
+  drop,
+  leave,
+  NO_VISITS,
+  sameStone,
+  sameVisit,
+  step,
+  type Visit,
+  type Visits,
+  type Way,
+} from "./visits";
 
 export interface UseVisits {
   back: Visit | null;
@@ -9,14 +28,100 @@ export interface UseVisits {
   /** Step back from `from`: the visit to restore, or `null` when there is none. */
   goBack(from: Visit): Visit | null;
   goForward(from: Visit): Visit | null;
+  /**
+   * `gone`, which a step just answered, turned out not to be there: the next visit the same way, or
+   * `null` when none is left and the person stays where they are.
+   */
+  passOver(gone: Visit): Visit | null;
+  /** Forget the visits to what the person deleted; they now stand `here`. */
+  drop(gone: (visit: Visit) => boolean, here: Visit): void;
+}
+
+/** Where the map is going, until it lands. */
+interface Walk {
+  /** What the person sees meanwhile. */
+  screen: Visit;
+  /** The visits as they were before it: what stands when it never lands. */
+  before: Visits;
+  /** The last step of it, or `null` when it goes somewhere new. */
+  step: { from: Visit; over: Visits; way: Way; to: Visit } | null;
+}
+
+/** `walk`, unless `from`, what is on screen now, says it has landed. */
+function onItsWay(walk: Walk | null, from: Visit): Walk | null {
+  if (walk === null) return null;
+  const { screen, step: taken } = walk;
+  const waiting =
+    taken === null
+      ? sameVisit(screen, from)
+      : sameStone(screen, from) && !sameStone(screen, taken.to);
+  return waiting ? walk : null;
 }
 
 export function useVisits(): UseVisits {
-  return {
-    back: null,
-    forward: null,
-    leave: () => {},
-    goBack: () => null,
-    goForward: () => null,
-  };
+  const [visits, show] = useState<Visits>(NO_VISITS);
+  // What the actions read and write: two in one tick never see the visits of an old render.
+  const now = useRef<{ visits: Visits; walk: Walk | null }>({ visits: NO_VISITS, walk: null });
+
+  const actions = useMemo(() => {
+    const set = (next: Visits, walk: Walk | null) => {
+      now.current = { visits: next, walk };
+      show(next);
+    };
+    const go = (way: Way, screen: Visit): Visit | null => {
+      const { visits: over, walk } = now.current;
+      const going = onItsWay(walk, screen);
+      if (going !== null && going.step === null && way === "back") {
+        // The new stone has not come: Back is the one they are still looking at.
+        set(going.before, null);
+        return going.screen;
+      }
+      const from = going?.step?.to ?? screen;
+      const { visits: next, to } = step(over, from, way);
+      if (to === null) set(next, going);
+      else set(next, { screen, before: going?.before ?? over, step: { from, over, way, to } });
+      return to;
+    };
+    return {
+      leave: (from: Visit) => {
+        const before = onItsWay(now.current.walk, from)?.before ?? now.current.visits;
+        set(leave(before, from), { screen: from, before, step: null });
+      },
+      goBack: (from: Visit) => go("back", from),
+      goForward: (from: Visit) => go("forward", from),
+      passOver: (gone: Visit): Visit | null => {
+        const { walk } = now.current;
+        // A later step overtook it: that one says where the map goes.
+        if (walk === null || walk.step === null || !sameVisit(walk.step.to, gone)) return null;
+        const { from, way } = walk.step;
+        const isGone = (visit: Visit) => sameStone(visit, gone);
+        const before = drop(walk.before, isGone);
+        const over = drop(walk.step.over, isGone);
+        const { visits: next, to } = step(over, from, way);
+        if (to !== null) {
+          set(next, { ...walk, before, step: { from, over, way, to } });
+          return to;
+        }
+        if (from === walk.screen) {
+          set(next, null);
+          return null;
+        }
+        // Nothing further, but the quick step before this one had not landed either: go there.
+        const first = { from: walk.screen, over: before, way, to: from };
+        set(next, { ...walk, before, step: first });
+        return from;
+      },
+      drop: (gone: (visit: Visit) => boolean, here: Visit) =>
+        set(drop(now.current.visits, gone, here), null),
+    };
+  }, []);
+
+  return useMemo(
+    () => ({
+      back: visits.back[visits.back.length - 1] ?? null,
+      forward: visits.forward[visits.forward.length - 1] ?? null,
+      ...actions,
+    }),
+    [visits, actions],
+  );
 }
