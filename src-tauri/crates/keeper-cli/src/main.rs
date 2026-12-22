@@ -50,6 +50,8 @@ mod grammar;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod graph;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod home;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod jobs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod mcp;

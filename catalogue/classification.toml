@@ -87,6 +87,13 @@ reason = "serving state; a wire caller gets no sentence"
 sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
+id = "app.home"
+change = "added"
+reviewer = "Opus 5.6 implementer; an independent review against the built code is owed (DR-9 a)"
+reason = "read: the channel and the features resolved for this device, from every domain it holds, an unlisted one included; the answer has flags, a count and words of keeper's own closed lists only, so no domain, display name, drive, card or fault text (keeper-app-api AppHomeVm); Scope::App, no argument, proposal \"none\", no wire rule"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
 id = "app.modules"
 change = "added"
 reviewer = "123.2 rung review, Opus 5.5, keeper#651 @3586973c"

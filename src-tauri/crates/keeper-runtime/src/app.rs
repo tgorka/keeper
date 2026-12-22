@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
 use keeper_app_api::{
-    AppCapabilitiesVm, DomainsVm, HealthState, HealthVm, ModuleStatusVm, ModulesVm, NoInput,
-    OperationAvailabilityVm, VersionVm, CONTRIBUTIONS, MODULE, OPERATIONS, REQUIRES,
+    AppCapabilitiesVm, AppHomeVm, DomainsVm, HealthState, HealthVm, ModuleStatusVm, ModulesVm,
+    NoInput, OperationAvailabilityVm, VersionVm, CONTRIBUTIONS, MODULE, OPERATIONS, REQUIRES,
 };
 use keeper_runtime_api::{Bindings, ErrorCode, Manifest, Module, OpError};
 
@@ -49,11 +49,21 @@ struct AppModule {
     /// info does not hold the domains (`keeperd`'s fixed outer runtime, whose
     /// domains are its inner core's live binding, story E05 S2).
     domains: Option<DomainsProvider>,
+    /// What `app.home` answers; `None` where nothing resolves a home.
+    home: Option<HomeProvider>,
 }
 
 /// The domains a runtime's host holds now, read at each local
 /// `app.domains`.
 pub type DomainsProvider = Arc<dyn Fn() -> Vec<keeper_app_api::DomainVm> + Send + Sync>;
+
+/// This device's home as its host resolves it, read at each `app.home` on a
+/// blocking thread; `None` while its domains are being opened. Every caller,
+/// the wire's too, gets the same answer: [`AppHomeVm`] can name no domain.
+pub type HomeProvider = Arc<dyn Fn() -> Option<AppHomeVm> + Send + Sync>;
+
+/// What `app.capabilities` says of `app.home` with no [`HomeProvider`].
+const NO_HOME: &str = "this keeper resolves no home";
 
 impl Drop for AppModule {
     fn drop(&mut self) {
@@ -67,18 +77,30 @@ pub fn app_module() -> Arc<dyn Module> {
     runtime_state_module(|state| AppModule {
         state,
         domains: None,
+        home: None,
     })
 }
 
-/// [`app_module`] whose `app.domains` answers a local caller `domains()`,
+/// [`app_module`] whose `app.home` answers `home()`.
+#[must_use]
+pub fn app_module_with_home(home: HomeProvider) -> Arc<dyn Module> {
+    runtime_state_module(|state| AppModule {
+        state,
+        domains: None,
+        home: Some(home),
+    })
+}
+
+/// [`app_module_with_home`] whose `app.domains` answers a local caller `domains()`,
 /// read at each call, instead of the runtime's info: the host whose domains
 /// change under a fixed runtime (`keeperd`, story E05 S2). A wire caller's
 /// answer is the dispatcher's own (its visible set), as before.
 #[must_use]
-pub fn app_module_with_domains(domains: DomainsProvider) -> Arc<dyn Module> {
+pub fn app_module_with_domains(domains: DomainsProvider, home: HomeProvider) -> Arc<dyn Module> {
     runtime_state_module(|state| AppModule {
         state,
         domains: Some(domains),
+        home: Some(home),
     })
 }
 
@@ -116,6 +138,10 @@ impl Module for AppModule {
             // `catalogue` feature (DR-14); nothing without it.
             contributions: &CONTRIBUTIONS,
         }
+    }
+
+    fn unavailable(&self, id: &str) -> Option<String> {
+        (id == "app.home" && self.home.is_none()).then(|| NO_HOME.to_owned())
     }
 
     fn bind(&self, bindings: &mut Bindings) {
@@ -202,6 +228,32 @@ impl Module for AppModule {
                     Vec::new()
                 };
                 Ok(DomainsVm { domains })
+            }
+        });
+
+        let home = self.home.clone();
+        bindings.read("app.home", move |_ctx, _: NoInput| {
+            let home = home.clone();
+            async move {
+                let home = home.ok_or_else(|| {
+                    OpError::new(ErrorCode::Unavailable, "no_home", NO_HOME).retryable(false)
+                })?;
+                tokio::task::spawn_blocking(move || home())
+                    .await
+                    .map_err(|_| {
+                        OpError::new(
+                            ErrorCode::Internal,
+                            "home_unread",
+                            "the home could not be read",
+                        )
+                    })?
+                    .ok_or_else(|| {
+                        OpError::new(
+                            ErrorCode::Unavailable,
+                            "domains_opening",
+                            "this device's domains are being opened",
+                        )
+                    })
             }
         });
     }

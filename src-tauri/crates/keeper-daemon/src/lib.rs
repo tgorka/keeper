@@ -164,7 +164,7 @@ type Domains = std::convert::Infallible;
 /// lists them (`extra`).
 fn modules(domains: Option<Domains>, extra: Vec<Arc<dyn Module>>) -> Vec<Arc<dyn Module>> {
     let mut modules: Vec<Arc<dyn Module>> =
-        vec![keeper_runtime::app_module(), keeper_runtime::link_module()];
+        vec![app_module(domains.as_ref()), keeper_runtime::link_module()];
     // `map(bound)`, not a call on the bound value: off macOS and Linux
     // `Domains` is uninhabited, and a call on it is unreachable code.
     match domains.map(bound) {
@@ -173,6 +173,18 @@ fn modules(domains: Option<Domains>, extra: Vec<Arc<dyn Module>>) -> Vec<Arc<dyn
     }
     modules.extend(extra);
     modules
+}
+
+/// `app`, whose `app.home` answers from the bound `Hq`, or keeper's built-in
+/// defaults with none; a phone's `app.home` is unavailable.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn app_module(domains: Option<&Domains>) -> Arc<dyn Module> {
+    keeper_runtime::app_module_with_home(desktop::home(domains.and_then(Domains::hq)))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn app_module(_: Option<&Domains>) -> Arc<dyn Module> {
+    keeper_runtime::app_module()
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

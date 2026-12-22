@@ -136,6 +136,54 @@ pub struct HomeFaultVm {
     pub sentence: String,
 }
 
+#[cfg(feature = "module")]
+impl HomeVm {
+    /// This home as `app.home` answers it, to a caller that may read none of
+    /// the domains it was resolved from. No name, drive, card or sentence is
+    /// carried over: only flags, a count and keeper's own closed lists.
+    #[must_use]
+    pub fn answer(&self) -> keeper_app_api::AppHomeVm {
+        use keeper_app_api::{AppHomeChannel, AppHomeFeatureVm, AppHomeLayer, AppHomeStage};
+
+        let layer = |from: &HomeFrom| match from.kind {
+            OriginKind::Default => AppHomeLayer::Default,
+            OriginKind::Organisation => AppHomeLayer::Organisation,
+            OriginKind::Group => AppHomeLayer::Group,
+            OriginKind::You => AppHomeLayer::You,
+            OriginKind::Device => AppHomeLayer::Device,
+        };
+        keeper_app_api::AppHomeVm {
+            organisation: self.organisation.is_some(),
+            channel: match self.channel {
+                Channel::Latest => AppHomeChannel::Latest,
+                Channel::Nightly => AppHomeChannel::Nightly,
+            },
+            channel_from: layer(&self.channel_from),
+            features: self
+                .features
+                .iter()
+                .map(|feature| AppHomeFeatureVm {
+                    id: feature.id.clone(),
+                    stage: match feature.stage {
+                        Stage::Latest => AppHomeStage::Latest,
+                        Stage::Nightly => AppHomeStage::Nightly,
+                        Stage::Off => AppHomeStage::Off,
+                    },
+                    shown: feature.shown,
+                    locked: feature.locked,
+                    from: layer(&feature.from),
+                })
+                .collect(),
+            // Without an organisation no document is used, broken or not.
+            unused_documents: if self.organisation.is_some() {
+                u32::try_from(self.faults.len()).unwrap_or(u32::MAX)
+            } else {
+                0
+            },
+        }
+    }
+}
+
 impl From<Origin> for HomeFrom {
     fn from(origin: Origin) -> Self {
         Self {

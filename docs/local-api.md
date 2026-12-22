@@ -26,6 +26,7 @@ Only the `app` reads and `describe`:
 - `app.health` (no sentence over the socket)
 - `app.capabilities`
 - `app.domains` (empty for a caller on the socket)
+- `app.home` (see [This device's home](#this-devices-home-apphome))
 
 Every other operation answers `NOT_FOUND`.
 
@@ -303,6 +304,52 @@ panels open in keeper's window (`bun run check:web-extension` fails a build that
   key is created in 1Password and `extension-key.txt` and `extension-id` are swapped for its public half and id in
   one commit, `pack:web-extension` refuses by design (`web-extension/README.md`).
 
+## This device's home, `app.home`
+
+`app.home` (`keeper-cli app home`) answers which channel and which features keeper resolved for this device, from the
+documents of the domains it holds, by the rules keeper's window follows. It takes no argument:
+
+```json
+{"organisation":true,"channel":"nightly","channel_from":"organisation",
+ "features":[{"id":"notes","stage":"off","shown":false,"locked":true,"from":"organisation"}],
+ "unused_documents":0}
+```
+
+- `organisation`: whether this device reads an organisation's domain. Without one the answer is keeper's built-in
+  defaults.
+- `channel` is `latest` or `nightly`; a feature's `stage` is `latest`, `nightly` or `off`, and `shown` says whether
+  that stage shows it on this channel; `locked` says the organisation set it for everyone.
+- `channel_from` and `from` name the kind of layer the value comes from: `default`, `organisation`, `group`, `you`
+  or `device`.
+- `unused_documents`: how many documents could not be used. A domain that could not be read at all counts as one.
+
+It is resolved from every domain the device holds, listed or not, so its answer has no place for a domain: no name, no
+drive, no card and no sentence about a fault, only flags, a number and words of keeper's own closed lists. It decides
+what keeper shows and permits nothing. While the domains are being opened, and while the organisation's documents are
+not here or do not read, it answers `UNAVAILABLE`, retryable: the defaults would show what they hide.
+
+`keeper-cli serve` reads the organisation's domain only when told to, with `--home`:
+
+```sh
+keeper-cli serve --state <dir> --url <url> --actor <actor> --client <client> \
+  --database <own> --database <organisation> --domain <own> --home <organisation>
+```
+
+- `--home` names one of the `--database`s, and never a `--domain` (else exit `2`). A person's or a group's domain
+  exits `3`. One that does not open, or whose server does not answer, is said on stderr and `app.home` answers
+  `UNAVAILABLE`; the listed domains are served without waiting for it.
+- That domain is opened and its directory unit followed, no other unit. It is handed to nothing but `app.home`:
+  `app.domains` does not list it, and every other operation answers it as a domain nobody holds.
+- Its kind is read again at each call from the person's list of domains. Once that list no longer has it, or before it
+  is known, `app.home` answers the built-in defaults.
+- Without `--home` the answer is the built-in defaults. A state that had one keeps following that domain while it is a
+  `--database`: to be rid of it drop both, then delete `<dir>/<organisation>.*`.
+
+A document names a device by its id, its name or its class. For a `keeper-cli` state the id is the one kept in
+`<dir>/settings-device-id`, made at the first question; the name is the host name (in a container, the container's);
+the class is `desktop`, as for `keeperd`, because the classes are `desktop`, `tablet` and `mobile`, and a computer
+without a screen is still a computer.
+
 ## Graph rows of an unlisted domain
 
 A domain taken off the list keeps its graph rows until it is revoked: there is no unsubscribe yet.
@@ -357,6 +404,8 @@ The dispatcher enforces these rules on every request arriving over the local soc
 - Reachable domains are `wire.domains` intersected with domains the person holds and domains
   eligible now. A domain is eligible only if its directory names this person and no other,
   re-checked at every call. Any other domain returns `NOT_FOUND` with identical bytes.
+- `app.home` is a fact of this device, not a domain's: it takes every domain the device holds into account, and its
+  answer cannot name one.
 - Each device is capped at 20 open wire-made proposals, 4 MiB of open changes, and 10 writes a
   minute.
 - Wire-made proposals are recorded locally in `<data dir>/wire/proposals.jsonl`. Settings lists

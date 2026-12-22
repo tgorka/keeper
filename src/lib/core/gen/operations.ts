@@ -6,7 +6,7 @@ import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "556a7ce084507f3aebfb492d054bfd12774fefe02f1a0bf814da8ecaeefeb042";
+export const CATALOGUE_DIGEST = "afa461e799ecce78c3037a4c745723856ff194d63e53a277bd25c7e186cfec6c";
 
 export type { A2uiBatchVm };
 export type { LinkResolveInput };
@@ -205,6 +205,58 @@ export type AppCapabilitiesVm = {
    * `std::env::consts::OS`.
    */
   platform: string;
+};
+
+/**
+ * Which keeper a device runs.
+ */
+export type AppHomeChannel = "latest" | "nightly";
+
+export type AppHomeFeatureVm = {
+  from: AppHomeLayer;
+  /**
+   * keeper's own id of the feature.
+   */
+  id: string;
+  /**
+   * The organisation set it for everyone.
+   */
+  locked: boolean;
+  /**
+   * Whether its stage shows it on this device's channel.
+   */
+  shown: boolean;
+  stage: AppHomeStage;
+};
+
+/**
+ * The kind of layer a value comes from; never which domain.
+ */
+export type AppHomeLayer = "default" | "organisation" | "group" | "you" | "device";
+
+/**
+ * Where a feature is shown, the most visible first.
+ */
+export type AppHomeStage = "latest" | "nightly" | "off";
+
+/**
+ * What keeper shows on this device, and why. Visibility only: it grants and
+ * protects nothing. Every field is a flag, a number or a word of keeper's
+ * own closed lists, so a caller learns no domain it may not read.
+ */
+export type AppHomeVm = {
+  channel: AppHomeChannel;
+  channel_from: AppHomeLayer;
+  features: Array<AppHomeFeatureVm>;
+  /**
+   * Whether this device reads an organisation's domain; never its name.
+   */
+  organisation: boolean;
+  /**
+   * How many documents could not be used; a domain that could not be read
+   * at all counts as one.
+   */
+  unused_documents: number;
 };
 
 /**
@@ -4102,6 +4154,12 @@ export interface CoreOperations {
     effect: "read";
     input: AppNoInput;
     output: HealthVm;
+  };
+  "app.home": {
+    kind: "query";
+    effect: "read";
+    input: AppNoInput;
+    output: AppHomeVm;
   };
   "app.modules": {
     kind: "query";

@@ -364,6 +364,7 @@ async fn ac6_serve_follows_the_wire_rule() {
         "app.capabilities".to_owned(),
         "app.domains".to_owned(),
         "app.health".to_owned(),
+        "app.home".to_owned(),
         "app.modules".to_owned(),
         "app.version".to_owned(),
         // Story D1.3 (KD/AD-8): the `link` module's one read.
@@ -788,7 +789,7 @@ mod fresh_state_standin {
     use serde_json::{json, Value};
     use ssp2::decode::WIRE_VERSION;
     use ssp2::model::{Change, Frame, LiveStatus, Message, MsgKind, Op, SubStatus};
-    use ssp2::primitives::Writer;
+    use ssp2::primitives::{RawJson, Writer};
     use ssp2::registration::{registration_digest, unit_id};
     use ssp2::segment::{
         encode_row, encode_rows_segment, Column, ColumnType, ColumnValue, RowsSegment, SegmentRow,
@@ -808,7 +809,8 @@ mod fresh_state_standin {
         kind: String,
         actors: Vec<String>,
         commit_seq: i64,
-        live_commits: Vec<(i64, String)>,
+        live_commits: Vec<(i64, &'static str, Change)>,
+        config: Vec<(String, String)>,
         unit_scopes: HashMap<String, Vec<(String, String)>>,
         seen_units: BTreeSet<Vec<(String, String)>>,
         seen_digests: Vec<[u8; 32]>,
@@ -822,6 +824,7 @@ mod fresh_state_standin {
                 actors: actors.iter().map(|id| (*id).to_owned()).collect(),
                 commit_seq: 1,
                 live_commits: Vec::new(),
+                config: Vec::new(),
                 unit_scopes: HashMap::new(),
                 seen_units: BTreeSet::new(),
                 seen_digests: Vec::new(),
@@ -926,7 +929,24 @@ mod fresh_state_standin {
             domain.commit_seq += 1;
             let seq = domain.commit_seq;
             domain.actors.push(actor_id.to_owned());
-            domain.live_commits.push((seq, actor_id.to_owned()));
+            domain
+                .live_commits
+                .push((seq, "actors", encode_actor_change(db, actor_id, seq)));
+        }
+
+        /// The server writes `db`'s `config_values` row of `key`.
+        fn put_config(&self, db: &str, key: &str, text: &str) {
+            let mut guard = self.shared.lock().unwrap();
+            let domain = guard.domains.get_mut(db).expect("known domain");
+            domain.commit_seq += 1;
+            let seq = domain.commit_seq;
+            domain.config.retain(|(held, _)| held != key);
+            domain.config.push((key.to_owned(), text.to_owned()));
+            domain.live_commits.push((
+                seq,
+                "config_values",
+                encode_config_change(db, key, text, seq),
+            ));
         }
     }
 
@@ -1024,6 +1044,71 @@ mod fresh_state_standin {
         Change {
             table_index: 0,
             row_id: actor_id.to_owned(),
+            op: Op::Upsert,
+            row_version,
+            scopes: vec![("dir".to_owned(), db.to_owned())],
+            row: Some(writer.into_bytes()),
+        }
+    }
+
+    fn config_columns() -> Vec<Column> {
+        [
+            ("key", ColumnType::String, false),
+            ("dir", ColumnType::String, false),
+            ("value", ColumnType::Json, true),
+            ("value_blob", ColumnType::BlobRef, true),
+            ("revision", ColumnType::Integer, false),
+            ("issuer", ColumnType::String, false),
+            ("updated_at_ms", ColumnType::Integer, false),
+            ("author_actor", ColumnType::String, false),
+            ("author_client", ColumnType::String, false),
+        ]
+        .into_iter()
+        .map(|(name, ty, nullable)| Column {
+            name: name.into(),
+            ty,
+            nullable,
+        })
+        .collect()
+    }
+
+    fn config_row(db: &str, key: &str, text: &str) -> Vec<Option<ColumnValue>> {
+        let word = |text: &str| Some(ColumnValue::String(text.to_owned()));
+        vec![
+            word(key),
+            word(db),
+            Some(ColumnValue::Json(RawJson(json!(text).to_string()))),
+            None,
+            Some(ColumnValue::Integer(1)),
+            word("admin"),
+            Some(ColumnValue::Integer(1)),
+            word("server"),
+            word("server"),
+        ]
+    }
+
+    fn encode_config_segment(schema_version: i32, db: &str, rows: &[(String, String)]) -> Vec<u8> {
+        let rows = rows
+            .iter()
+            .map(|(key, text)| SegmentRow {
+                server_version: 1,
+                values: config_row(db, key, text),
+            })
+            .collect();
+        encode_rows_segment(&RowsSegment {
+            table: "config_values".to_owned(),
+            schema_version,
+            columns: config_columns(),
+            blocks: vec![rows],
+        })
+    }
+
+    fn encode_config_change(db: &str, key: &str, text: &str, row_version: i64) -> Change {
+        let mut writer = Writer::new();
+        encode_row(&mut writer, &config_columns(), &config_row(db, key, text));
+        Change {
+            table_index: 0,
+            row_id: key.to_owned(),
             op: Op::Upsert,
             row_version,
             scopes: vec![("dir".to_owned(), db.to_owned())],
@@ -1201,6 +1286,15 @@ mod fresh_state_standin {
                             frames.push(Frame::SegmentInline {
                                 payload: encode_actors_segment(schema_version, db, &domain.actors),
                             });
+                            if !domain.config.is_empty() {
+                                frames.push(Frame::SegmentInline {
+                                    payload: encode_config_segment(
+                                        schema_version,
+                                        db,
+                                        &domain.config,
+                                    ),
+                                });
+                            }
                         }
                         frames.push(Frame::SubEnd {
                             next_cursor: domain.commit_seq,
@@ -1212,14 +1306,14 @@ mod fresh_state_standin {
                         reason_code: String::new(),
                     });
                     if pull_cursor >= 0 {
-                        for (seq, actor_id) in &domain.live_commits {
+                        for (seq, table, change) in &domain.live_commits {
                             if *seq > pull_cursor {
                                 frames.push(Frame::Commit {
                                     commit_seq: *seq,
                                     created_at_ms: 2,
                                     actor_id: "server".to_owned(),
-                                    tables: vec!["actors".to_owned()],
-                                    changes: vec![encode_actor_change(db, actor_id, *seq)],
+                                    tables: vec![(*table).to_owned()],
+                                    changes: vec![change.clone()],
                                 });
                             }
                         }
@@ -1852,5 +1946,306 @@ mod fresh_state_standin {
         drop(client);
         let status = stop(&mut server);
         assert_eq!(status.code(), Some(0), "SIGTERM status: {status}");
+    }
+
+    /// `app.home` as `door` answers it now, or its refusal's code.
+    async fn ask_home(client: &Client, door: keeper_wire_api::Door) -> Result<Value, String> {
+        let options = keeper_wire_api::client::CallOptions {
+            door: Some(door),
+            ..Default::default()
+        };
+        let answer = client.call("app.home", json!({}), options).await;
+        answer.map_err(|refused| {
+            let refused = serde_json::to_value(&refused).expect("an error is JSON");
+            refused["code"].as_str().expect("a code").to_owned()
+        })
+    }
+
+    async fn home_through(client: &Client, door: keeper_wire_api::Door) -> Value {
+        ask_home(client, door).await.expect("app.home")
+    }
+
+    /// [`home_through`] the command line's door, once `ready` accepts it: a
+    /// live row reaches the replica at its next heartbeat (5 s).
+    async fn home_once(client: &Client, ready: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let home = ask_home(client, keeper_wire_api::Door::Cli).await;
+            match &home {
+                Ok(home) if ready(home) => return home.clone(),
+                Ok(_) => {}
+                Err(code) => assert_eq!(code, "UNAVAILABLE"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "app.home did not follow: {home:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    fn feature<'a>(home: &'a Value, id: &str) -> &'a Value {
+        home["features"]
+            .as_array()
+            .and_then(|features| features.iter().find(|feature| feature["id"] == id))
+            .unwrap_or_else(|| panic!("{id} in {home}"))
+    }
+
+    /// Every operation but `app.home`, through both doors, answers `domain`
+    /// with the very answer a domain nobody holds gets, and `app.domains`
+    /// lists `mine` alone.
+    async fn answers_as_an_unknown_one(client: &Client, url: &str, domain: &str) {
+        use keeper_wire_api::{client::CallOptions, Door};
+
+        let unknown = client
+            .call("nope.nothing", json!({}), Default::default())
+            .await
+            .unwrap_err();
+        for door in [Door::Cli, Door::Mcp] {
+            let options = || CallOptions {
+                door: Some(door),
+                ..Default::default()
+            };
+            let mut asked = 0;
+            for spec in keeper_graph_api::OPERATIONS
+                .iter()
+                .chain(keeper_accounts_api::catalogue::OPERATIONS)
+                .chain(keeper_jobs_api::catalogue::OPERATIONS)
+                .chain(keeper_files_api::catalogue::OPERATIONS)
+            {
+                let mut answers = Vec::new();
+                for name in [domain, "nobodys"] {
+                    let input = json!({"target": {"server": url, "domain": name}});
+                    let answer = if spec.kind == keeper_runtime_api::Kind::Stream {
+                        let mut stream = client.watch(spec.id, input, options()).await;
+                        tokio::time::timeout(WAIT_SERVING_TIMEOUT, stream.next())
+                            .await
+                            .expect("the stream answers")
+                            .expect("one item")
+                    } else {
+                        client.call(spec.id, input, options()).await
+                    };
+                    answers.push(answer.expect_err("out of reach"));
+                }
+                assert_eq!(answers[0], answers[1], "{} over {door:?}", spec.id);
+                if spec.effect == keeper_runtime_api::Effect::Read {
+                    assert_eq!(answers[0], unknown, "{} over {door:?}", spec.id);
+                }
+                asked += 1;
+            }
+            assert!(asked > 50, "every module's operations are asked: {asked}");
+            let link = keeper_link_api::node_link(domain, "01JF0000000000000000000001");
+            let resolved = client
+                .call(keeper_link_api::RESOLVE, json!({"link": link}), options())
+                .await;
+            assert_eq!(resolved.unwrap_err(), unknown, "{door:?}");
+            let listed = client
+                .call("app.domains", json!({}), options())
+                .await
+                .unwrap();
+            assert_eq!(
+                listed,
+                json!({"domains": [{"server": url, "domain": "mine"}]})
+            );
+        }
+    }
+
+    /// The home of a node over the real socket: a row of the organisation's
+    /// domain changes `app.home`, which never names that domain; every other
+    /// operation answers it as one nobody holds; and of the domain only its
+    /// directory is followed.
+    #[tokio::test]
+    async fn the_home_domain_changes_app_home_and_nothing_else_reaches_it() {
+        the_home_of_a_node(&[]).await;
+    }
+
+    /// The same on a node that hosts the context engine.
+    #[tokio::test]
+    async fn the_home_of_a_context_node_is_as_private() {
+        the_home_of_a_node(&["--node-context"]).await;
+    }
+
+    async fn the_home_of_a_node(flags: &[&str]) {
+        const ORG: &str = "zorgdrive";
+        let standin = StandInServer::start(&[
+            ("mine", "personal", &["a1"]),
+            (ORG, "general", &["a1", "a2"]),
+        ]);
+        standin.put_config(
+            ORG,
+            "keeper/features.toml",
+            "version = 1\nlocked = [\"notes\"]\n[features]\nnotes = \"off\"\n",
+        );
+        // The form --node-context keeps, and so the one a caller must name.
+        let url = standin.url().trim_end_matches('/').to_owned();
+        let dir = fresh_state_dir();
+        let mut server = Reaped(
+            serve_against(dir.path(), &url, &["mine", ORG], &["mine"])
+                .args(["--home", ORG])
+                .args(flags)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn keeper-cli serve"),
+        );
+        wait_serving(&mut server);
+        let client = Client::connect(dir.path(), "test").await.unwrap();
+
+        // No answer until the directory is here; the first one has it.
+        let first = home_once(&client, |_| true).await;
+        assert_eq!(first["organisation"], true, "{first}");
+        assert_eq!(first["channel"], "latest", "{first}");
+        assert_eq!(first["unused_documents"], 0, "{first}");
+        assert_eq!(
+            *feature(&first, "notes"),
+            json!({"id": "notes", "stage": "off", "shown": false, "locked": true,
+                   "from": "organisation"})
+        );
+        assert_eq!(
+            home_through(&client, keeper_wire_api::Door::Mcp).await,
+            first
+        );
+        answers_as_an_unknown_one(&client, &url, ORG).await;
+
+        standin.put_config(
+            ORG,
+            "keeper/channels.toml",
+            "version = 1\nuse = \"nightly\"\n",
+        );
+        let nightly = home_once(&client, |home| home["channel"] == "nightly").await;
+        assert_eq!(nightly["channel_from"], "organisation", "{nightly}");
+        assert_eq!(nightly["features"], first["features"]);
+
+        // A document that cannot be used is a number, not its sentence.
+        standin.put_config(ORG, "keeper/features.toml", "zorgdrive is not TOML");
+        let broken = home_once(&client, |home| home["unused_documents"] == 1).await;
+        assert_eq!(feature(&broken, "notes")["from"], "default", "{broken}");
+        for home in [&first, &nightly, &broken] {
+            assert!(!home.to_string().contains("zorg"), "{home}");
+        }
+        answers_as_an_unknown_one(&client, &url, ORG).await;
+
+        // The command line's verb over the same socket.
+        let shown = Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
+            .args(["--json", "app", "home", "--state"])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert!(shown.status.success(), "{shown:?}");
+        let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
+        assert_eq!(shown, broken);
+
+        assert_eq!(
+            standin.seen_units(ORG),
+            BTreeSet::from([unit_pairs(&Unit::of("dir", ORG))]),
+            "of the home's domain only the directory is followed"
+        );
+        drop(client);
+        assert_eq!(stop(&mut server).code(), Some(0));
+    }
+
+    /// A home whose file does not open, and one whose rows never came because
+    /// its server never answered, have no answer; the node's own domain is
+    /// served all the same, and at once.
+    #[tokio::test]
+    async fn a_home_that_cannot_be_read_keeps_nothing_else_from_being_served() {
+        const ORG: &str = "zorgdrive";
+        let domains: [(&str, &str, &[&str]); 2] = [
+            ("mine", "personal", &["a1"]),
+            (ORG, "general", &["a1", "a2"]),
+        ];
+        let dir = fresh_state_dir();
+        let start = |url: &str| {
+            let started = Instant::now();
+            let mut server = Reaped(
+                serve_against(dir.path(), url, &["mine", ORG], &["mine"])
+                    .args(["--home", ORG])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn keeper-cli serve"),
+            );
+            wait_serving(&mut server);
+            assert!(started.elapsed() < Duration::from_secs(15), "at once");
+            server
+        };
+        let own = |url: &str| json!({"domains": [{"server": url, "domain": "mine"}]});
+
+        let standin = StandInServer::start(&domains);
+        let url = standin.url();
+        let file = dir.path().join(format!("{ORG}.sqlite"));
+        std::fs::create_dir_all(dir.path()).unwrap();
+        std::fs::write(&file, b"this is no database, whatever its name says").unwrap();
+        let mut server = start(&url);
+        let client = Client::connect(dir.path(), "test").await.unwrap();
+        for door in [keeper_wire_api::Door::Cli, keeper_wire_api::Door::Mcp] {
+            assert_eq!(ask_home(&client, door).await.unwrap_err(), "UNAVAILABLE");
+        }
+        let listed = client.call("app.domains", json!({}), Default::default());
+        assert_eq!(listed.await.unwrap(), own(&url));
+        drop(client);
+        assert_eq!(stop(&mut server).code(), Some(0));
+        assert!(standin.seen_units(ORG).is_empty(), "it never opened");
+    }
+
+    /// An opened organisation's domain that is not the `--home` is not read:
+    /// `app.home` answers keeper's defaults and nothing is subscribed.
+    #[tokio::test]
+    async fn without_a_home_domain_app_home_is_the_defaults() {
+        let standin = StandInServer::start(&[
+            ("mine", "personal", &["a1"]),
+            ("zorgdrive", "general", &["a1", "a2"]),
+        ]);
+        let features = "version = 1\n[features]\nnotes = \"off\"\n";
+        standin.put_config("zorgdrive", "keeper/features.toml", features);
+        standin.put_config("mine", "keeper/features.toml", features);
+        let url = standin.url();
+        let dir = fresh_state_dir();
+        let mut server = spawn_serve_against(dir.path(), &url, &["mine", "zorgdrive"], &["mine"]);
+        wait_serving(&mut server);
+        let client = Client::connect(dir.path(), "test").await.unwrap();
+        assert_eq!(
+            home_through(&client, keeper_wire_api::Door::Mcp).await,
+            serde_json::to_value(keeper_core::hq::home::built_in().answer()).unwrap()
+        );
+        assert!(standin.seen_units("zorgdrive").is_empty());
+        drop(client);
+        assert_eq!(stop(&mut server).code(), Some(0));
+    }
+
+    /// `--home` is one `--database`, never a `--domain` too (exit `2`, the
+    /// state untouched), and the organisation's (exit `3`, nothing served).
+    #[test]
+    fn a_home_that_is_not_the_organisation_s_is_refused() {
+        let standin = StandInServer::start(&[
+            ("mine", "personal", &["a1"]),
+            ("team", "group", &["a1", "a2"]),
+        ]);
+        let url = standin.url();
+        for (home, code, error) in [
+            ("elsewhere", 2, "invalid_home"),
+            ("mine", 2, "invalid_home"),
+            ("team", 3, "home_refused"),
+        ] {
+            let dir = fresh_state_dir();
+            let mut child = Reaped(
+                serve_against(dir.path(), &url, &["mine", "team"], &["mine"])
+                    .args(["--home", home])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn keeper-cli serve"),
+            );
+            let line = read_first_line(&mut child, WAIT_SERVING_TIMEOUT);
+            let status = wait_exit(&mut child, WAIT_EXIT_TIMEOUT);
+            assert_eq!(status.code(), Some(code), "{home}: {line}");
+            let value: Value = serde_json::from_str(line.trim()).expect("one JSON line");
+            assert_eq!(value["error"], error, "{home}: {line}");
+            assert!(!keeper_wire_api::socket_path(dir.path()).exists());
+            if code == 2 {
+                let untouched = std::fs::read_dir(dir.path()).unwrap().next().is_none();
+                assert!(untouched, "{home}: the state was claimed");
+            }
+        }
     }
 }

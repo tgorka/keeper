@@ -182,6 +182,48 @@ async fn dispatch_validates_inputs_counts_calls_and_mints_local_context() {
     assert_eq!(dispatcher.dispatches(), 5);
 }
 
+/// `app.home` is its host's answer: unavailable, and said to be, where the
+/// host resolves none; retryable while its domains are being opened.
+#[tokio::test]
+async fn app_home_answers_what_its_host_resolves() {
+    let (_runtime, none) = Runtime::build(test_info(), vec![app_module()]).expect("builds");
+    let refused = none.call("app.home", json!({})).await.expect_err("no home");
+    assert_eq!(refused.code, ErrorCode::Unavailable);
+    assert!(!refused.retryable);
+    let capabilities = none
+        .call("app.capabilities", json!({}))
+        .await
+        .expect("app.capabilities");
+    let entry = capabilities["operations"]
+        .as_array()
+        .and_then(|operations| operations.iter().find(|op| op["id"] == "app.home"))
+        .expect("present, never silently absent");
+    assert_eq!(entry["available"], false);
+    assert_eq!(entry["reason"], refused.detail);
+
+    let resolved = Arc::new(std::sync::Mutex::new(None));
+    let asked = Arc::clone(&resolved);
+    let home = keeper_runtime::app_module_with_home(Arc::new(move || {
+        asked.lock().expect("not poisoned").clone()
+    }));
+    let (_runtime, dispatcher) = Runtime::build(test_info(), vec![home]).expect("builds");
+    let opening = dispatcher
+        .call("app.home", json!({}))
+        .await
+        .expect_err("being opened");
+    assert_eq!(opening.code, ErrorCode::Unavailable);
+    assert!(opening.retryable);
+    let answer = json!({
+        "organisation": true, "channel": "nightly", "channel_from": "organisation",
+        "features": [{"id": "notes", "stage": "off", "shown": false, "locked": true,
+                      "from": "organisation"}],
+        "unused_documents": 2,
+    });
+    *resolved.lock().expect("not poisoned") =
+        Some(serde_json::from_value(answer.clone()).expect("AppHomeVm"));
+    assert_eq!(dispatcher.call("app.home", json!({})).await, Ok(answer));
+}
+
 #[tokio::test]
 async fn app_module_answers_from_runtime_state() {
     let hits = Arc::new(AtomicU32::new(0));

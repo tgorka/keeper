@@ -11,7 +11,8 @@ use keeper_app_api::DomainVm;
 use keeper_files::module::{FilesBinding, FilesModule};
 use keeper_graph::module::{DomainBinding, GraphConfig, GraphModule};
 use keeper_jobs::module::{JobsBinding, JobsModule};
-use keeper_runtime::{AppInfo, LocalDispatcher, Runtime, StartError, WireDispatcher};
+use keeper_ports::Source;
+use keeper_runtime::{AppInfo, HomeProvider, LocalDispatcher, Runtime, StartError, WireDispatcher};
 use keeper_runtime_api::{Module, WireHost};
 use sha2::{Digest as _, Sha256};
 
@@ -25,10 +26,12 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 /// The modules this binary lists, in order. The accounts module reads the
 /// view kept under the graph's state for `server`; the jobs and files
-/// modules act on the domains `jobs` and `files` opened (story 123.7).
+/// modules act on the domains `jobs` and `files` opened (story 123.7);
+/// `app.home` answers `home()`.
 fn modules(
     config: GraphConfig,
     server: Option<&str>,
+    home: HomeProvider,
     domains: Vec<DomainBinding>,
     jobs: Vec<JobsBinding>,
     files: FilesModule,
@@ -38,7 +41,7 @@ fn modules(
         server: server.map(str::to_owned),
     };
     vec![
-        keeper_runtime::app_module(),
+        keeper_runtime::app_module_with_home(home),
         // `keeper-cli link resolve` (KD/AD-8): over the runtime's bound
         // domains, one per `--database`.
         keeper_runtime::link_module(),
@@ -80,17 +83,30 @@ pub fn build(
     jobs: Vec<JobsBinding>,
     files: Vec<FilesBinding>,
 ) -> Result<(Runtime, LocalDispatcher), StartError> {
+    let home = crate::home::provider(&config.state, server, opened(&domains));
     Runtime::build(
         info(&domains),
-        modules(config, server, domains, jobs, FilesModule::new(files)),
+        modules(config, server, home, domains, jobs, FilesModule::new(files)),
     )
 }
 
+/// The sources of `domains` that opened.
+fn opened(domains: &[DomainBinding]) -> Vec<Source> {
+    domains
+        .iter()
+        .filter_map(|domain| domain.source.as_ref().ok().cloned())
+        .collect()
+}
+
+/// [`build`], for the listener, whose `home` may read a domain that is in no
+/// other list (`serve --home`).
 /// Only the standalone listener can opt in. Keep its local dispatcher private
 /// and the ordinary CLI grammar unchanged.
+#[allow(clippy::too_many_arguments)]
 pub fn serve(
     config: GraphConfig,
     server: &str,
+    home: HomeProvider,
     domains: Vec<DomainBinding>,
     jobs: Vec<JobsBinding>,
     files: Vec<FilesBinding>,
@@ -105,7 +121,7 @@ pub fn serve(
     };
     let (runtime, _) = Runtime::build(
         info(&domains),
-        modules(config, Some(server), domains, jobs, files),
+        modules(config, Some(server), home, domains, jobs, files),
     )?;
     let wire = runtime.wire_dispatcher(host);
     Ok(if node_context {
@@ -135,6 +151,7 @@ pub fn linked() -> Vec<&'static keeper_runtime_api::OperationSpec> {
     modules(
         config,
         None,
+        Arc::new(|| None),
         Vec::new(),
         Vec::new(),
         FilesModule::new(Vec::new()),
@@ -259,8 +276,8 @@ mod tests {
 
     /// AC1: through the dispatcher, `app.modules` lists `app`, `link`,
     /// `graph`, `accounts`, `jobs` and `files` ready; the catalogue holds the
-    /// 1 `link`, 5 `app`, 29 `graph`, 1 `accounts`, 4 `jobs` and 20 `files`
-    /// operations (60) with every field; the eight `decide` operations are `decide`; the snapshot carries
+    /// 1 `link`, 6 `app`, 29 `graph`, 1 `accounts`, 4 `jobs` and 20 `files`
+    /// operations (61) with every field; the eight `decide` operations are `decide`; the snapshot carries
     /// the epic's wire rules.
     #[test]
     fn the_dispatcher_answers_the_catalogue() {
@@ -315,6 +332,7 @@ mod tests {
                 "app.capabilities",
                 "app.domains",
                 "app.health",
+                "app.home",
                 "app.modules",
                 "app.version"
             ]
@@ -484,7 +502,7 @@ mod tests {
                 ("/expires_at_ms", Fixed::ExpiresIn(604_800_000)),
             ]
         );
-        assert_eq!(ids.len(), 60);
+        assert_eq!(ids.len(), 61);
         for spec in &catalogue {
             assert!(!spec.summary.is_empty(), "{}: summary", spec.id);
             assert!(
@@ -634,6 +652,7 @@ mod tests {
         let mut listed = modules(
             config,
             Some("https://hq.example"),
+            Arc::new(|| None),
             domains,
             Vec::new(),
             FilesModule::new(Vec::new()),
@@ -726,6 +745,7 @@ mod tests {
         let mut list = modules(
             config,
             None,
+            Arc::new(|| None),
             domains,
             Vec::new(),
             FilesModule::new(Vec::new()),

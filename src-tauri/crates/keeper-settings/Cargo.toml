@@ -13,7 +13,13 @@ workspace = true
 # An implementation (DF/AD-2/3): contracts, ports and the path leaf only —
 # never keeper-core, keeper-sync or another implementation. `bun run
 # check:module-edges` holds it there.
+[features]
+# `app.home`'s answer (`home::HomeVm::answer`), for the composition roots that
+# serve it.
+module = ["dep:keeper-app-api"]
+
 [dependencies]
+keeper-app-api = { path = "../keeper-app-api", optional = true }
 keeper-settings-api = { path = "../keeper-settings-api" }
 keeper-ports = { path = "../keeper-ports" }
 keeper-paths = { path = "../keeper-paths" }

@@ -39,6 +39,8 @@ sha2 = { workspace = true }
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 keeper-core = { path = "../keeper-core" }
 keeper-core-adapter = { path = "../keeper-core-adapter" }
+# `app.home`'s answer over keeper-core's home.
+keeper-settings = { path = "../keeper-settings", features = ["module"] }
 keeper-a2ui = { path = "../keeper-a2ui", features = ["module"] }
 keeper-accounts = { path = "../keeper-accounts", features = ["module"] }
 keeper-graph = { path = "../keeper-graph", features = ["module"] }

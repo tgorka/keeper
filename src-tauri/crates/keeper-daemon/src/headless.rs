@@ -481,6 +481,7 @@ fn modules(
     manifests: Option<Manifests>,
     view: HostView,
     window: WindowModule,
+    hq: Option<Arc<keeper_core::hq::Hq>>,
 ) -> Result<Vec<Arc<dyn Module>>, HeadlessError> {
     // Story E05 S2 (E05-REQ-09): `app.domains` answers the person the
     // domains keeperd's inner core holds now; a wire caller's answer stays
@@ -497,7 +498,7 @@ fn modules(
             .collect()
     });
     let mut modules: Vec<Arc<dyn Module>> = vec![
-        keeper_runtime::app_module_with_domains(domains),
+        keeper_runtime::app_module_with_domains(domains, crate::desktop::home(hq)),
         Arc::new(
             WireModule::new(
                 StateSource::Open(Arc::clone(store)),
@@ -1087,6 +1088,7 @@ impl Headless {
             manifests,
             view,
             window,
+            hq.as_ref().map(DaemonHq::hq),
         )?;
         let (runtime, local) = Runtime::build(info, composed).map_err(HeadlessError::Start)?;
         let _ = local_slot.set(local.clone());

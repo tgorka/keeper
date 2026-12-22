@@ -45,7 +45,11 @@ keeper-replica = { path = "../keeper-replica" }
 # Since story 123.7 the module (`files.*` on the list; those verbs are generated).
 keeper-files = { path = "../keeper-files", features = ["module"] }
 keeper-files-api = { path = "../keeper-files-api" }
-# Only serve --node-context installs Core's in-process evidence assembler.
+# `app.home` (`home`): the home resolved from the domains opened here.
+keeper-settings = { path = "../keeper-settings", features = ["module"] }
+keeper-settings-api = { path = "../keeper-settings-api" }
+# serve --node-context's in-process evidence assembler, and what a device is
+# called and which class it has (`home`).
 keeper-core = { path = "../keeper-core" }
 # `jobs` (story 122.4): ls, show, submit, cancel through keeper-jobs.
 # Since story 123.7 the module (`jobs.*` on the list; the verbs are generated).
