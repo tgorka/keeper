@@ -1,0 +1,26 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/ws?orchestrationProtocol=2",
+    "headers": {
+      "host": "127.0.0.1:3792",
+      "connection": "Upgrade",
+      "upgrade": "websocket",
+      "sec-websocket-version": "13",
+      "sec-websocket-key": "AAAAAAAAAAAAAAAAAAAAAA=="
+    }
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json",
+      "connection": "keep-alive"
+    },
+    "body": {
+      "_tag": "EnvironmentAuthInvalidError",
+      "code": "auth_invalid",
+      "reason": "missing_credential",
+      "traceId": "0000000000000000000000000000000a"
+    }
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/api/auth/clients/revoke",
+    "headers": {
+      "authorization": "Bearer fake-token-keeper",
+      "content-type": "application/json"
+    },
+    "body": {
+      "sessionId": "20000000-0000-4000-8000-000000000044"
+    }
+  },
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "_tag": "EnvironmentScopeRequiredError",
+      "code": "insufficient_scope",
+      "requiredScope": "access:write",
+      "requiredPermission": "access:write",
+      "traceId": "0000000000000000000000000000000a"
+    }
+  }
+}

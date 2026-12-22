@@ -1,0 +1,22 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/api/auth/clients/revoke",
+    "headers": {
+      "authorization": "Bearer fake-token-admin",
+      "content-type": "application/json"
+    },
+    "body": {
+      "sessionId": "20000000-0000-4000-8000-000000000044"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "revoked": true
+    }
+  }
+}

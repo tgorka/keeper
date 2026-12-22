@@ -1,0 +1,17 @@
+{
+  "command": [
+    "t3",
+    "auth",
+    "session",
+    "revoke",
+    "20000000-0000-4000-8000-000000000043",
+    "--base-dir",
+    "<home>/.t3"
+  ],
+  "exitCode": 0,
+  "stdout": "Revoked session 20000000-0000-4000-8000-000000000043.\n\n",
+  "openSocket": {
+    "code": 1000,
+    "reason": ""
+  }
+}

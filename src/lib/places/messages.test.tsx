@@ -224,6 +224,10 @@ describe("what Messages says", () => {
       expect.objectContaining({ detail: "2 new", target: { to: "place", id: "notifications" } }),
     ]);
     expect(here({ agents: agents([brief]) }).face.links).toEqual([]);
+    // Companion E01 S6: the two lead to each other while the companion is on the map.
+    expect(here({ agents: agents([brief]), companion: "3 working" }).face.links).toEqual([
+      expect.objectContaining({ detail: "3 working", target: { to: "place", id: "companion" } }),
+    ]);
   });
 });
 
@@ -380,8 +384,14 @@ describe("the Messages feed", () => {
       });
       const alerts = placesFixture(NOW).find(({ id }) => id === "notifications");
       publishPlace("notifications", alerts ?? null);
+      if (alerts) publishPlace("companion", { ...alerts, id: "companion", title: "Companion" });
     });
     expect(place()?.reading.text).toBe("All read in Work");
-    expect(place()?.face.links[0].detail).toBe("2 new");
+    expect(place()?.face.links.map(({ title, detail }) => [title, detail])).toEqual([
+      ["Notifications", "2 new"],
+      ["Companion", "2 new"],
+    ]);
+    act(() => publishPlace("companion", null));
+    expect(place()?.face.links).toHaveLength(1);
   });
 });

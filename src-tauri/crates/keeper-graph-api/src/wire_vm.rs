@@ -166,6 +166,10 @@ pub struct WireSettingsVm {
     /// `wire.web`: keeper's browser extension may use keeper on this device
     /// (KD/AD-6).
     pub web: bool,
+    /// `companion.enabled`: keeper may speak to the person's own companion
+    /// server on this device (CO/AD-2). Read here, the companion itself is
+    /// asked nothing.
+    pub companion: bool,
     /// Which process hosts keeper's core now (KD/AD-1, story E02 S3):
     /// `daemon` (keeper's background service), `embedded` (this app), or
     /// `embedded_fallback` (this app, because the background service did not

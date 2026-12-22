@@ -1,0 +1,22 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/api/orchestration/threads/00000000-0000-4000-8000-000000000404/transcript",
+    "headers": {
+      "authorization": "Bearer fake-token-keeper",
+      "x-t3-orchestration-protocol": "2"
+    }
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "_tag": "EnvironmentResourceNotFoundError",
+      "code": "not_found",
+      "reason": "thread_not_found",
+      "traceId": "0000000000000000000000000000000a"
+    }
+  }
+}

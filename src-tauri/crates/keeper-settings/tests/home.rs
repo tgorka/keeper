@@ -347,6 +347,37 @@ fn a_refused_document_is_ignored_whole_and_the_others_apply() {
     assert_eq!(stage(&vm, "chats").0, Stage::Off);
 }
 
+/// E01-REQ-03 (story companion E01 S1, CO/AD-2): a home document that sets
+/// the companion's device switch, as a dotted key or as a table, has that key
+/// ignored and named as a fault; the rest of it still applies.
+#[test]
+fn the_companion_switch_in_a_document_is_ignored_and_named() {
+    for features in [
+        "\"companion.enabled\" = 1\n[features]\nbridges = \"off\"\n",
+        "companion.enabled = 1\n[features]\nbridges = \"off\"\n",
+        "[features]\nbridges = \"off\"\n[companion]\nenabled = 1\n",
+    ] {
+        let (org, ana) = (organisation(), person());
+        ana.put(FEATURES_KEY, features);
+        org.put(CHANNELS_KEY, "use = \"latest\"\ncompanion.enabled = true\n");
+        let vm = home(&[&org, &ana]);
+        assert_eq!(stage(&vm, "bridges").0, Stage::Off, "{features}");
+        assert_eq!(vm.channel, Channel::Latest, "{features}");
+        assert_eq!(
+            faults(&vm),
+            [("makidrive", CHANNELS_KEY), ("anadrive", FEATURES_KEY)],
+            "{features}"
+        );
+        for fault in &vm.faults {
+            assert!(
+                fault.sentence.contains("\"companion.enabled\""),
+                "{}",
+                fault.sentence
+            );
+        }
+    }
+}
+
 #[test]
 fn a_groups_channels_are_never_applied_but_their_fault_is_reported() {
     let (org, team) = (organisation(), team());

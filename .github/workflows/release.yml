@@ -284,6 +284,9 @@ jobs:
       - name: Check packaged keeper-cli executable for privileged credentials
         run: bun scripts/check-client-secrets.ts "src-tauri/keeper-cli-x86_64-unknown-linux-gnu"
 
+      - name: No file of T3 Code in the packaged keeper-cli (docs/companion.md)
+        run: python3 scripts/check-companion-not-shipped.py "src-tauri/keeper-cli-x86_64-unknown-linux-gnu"
+
       - name: Attach to the draft release
         working-directory: src-tauri
         env:

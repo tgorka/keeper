@@ -1,0 +1,66 @@
+[
+  {
+    "dir": "send",
+    "frame": {
+      "_tag": "Request",
+      "id": "2",
+      "tag": "orchestration.subscribeShell",
+      "payload": {
+        "requestCompletionMarker": true,
+        "omitIdleSubagents": true,
+        "omitOlderSettled": true
+      },
+      "headers": []
+    }
+  },
+  {
+    "dir": "recv",
+    "frame": {
+      "_tag": "Chunk",
+      "requestId": "2",
+      "values": [
+        {
+          "kind": "snapshot",
+          "snapshot": {
+            "schemaVersion": 2,
+            "snapshotSequence": 0,
+            "threads": [],
+            "archivedThreads": [],
+            "projects": [],
+            "olderSettled": {
+              "before": "2026-12-22T10:55:24.082Z",
+              "asOfSequence": 0,
+              "counts": []
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "dir": "send",
+    "frame": {
+      "_tag": "Ack",
+      "requestId": "2"
+    }
+  },
+  {
+    "dir": "recv",
+    "frame": {
+      "_tag": "Chunk",
+      "requestId": "2",
+      "values": [
+        {
+          "kind": "synchronized"
+        }
+      ]
+    }
+  },
+  {
+    "dir": "send",
+    "frame": {
+      "_tag": "Ack",
+      "requestId": "2"
+    }
+  }
+]

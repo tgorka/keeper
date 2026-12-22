@@ -155,6 +155,11 @@ fn code(code: ErrorCode) -> Code {
     }
 }
 
+/// The kind a client gives itself when nothing answers at keeper's socket
+/// ("keeper is not running, or its wire is off"). Over a connection that stands
+/// it can only be a module's own word, for something else that does not run.
+const NO_KEEPER: &str = "not_running";
+
 /// A module's error as a wire caller sees it: keeper's fixed sentence for the
 /// code and the error kind. The module's own text is logged, never sent (m1).
 /// On the person's own channel (`person`, keeper's window's pair) the kind
@@ -168,7 +173,9 @@ fn wire_error(person: bool, operation: &str, error: &OpError) -> WireError {
         "a wire call answered an error"
     );
     let wire_code = code(error.code);
-    let mut answer = WireError::fixed(wire_code, &error.reason).retryable(error.retryable);
+    let kind = Some(error.reason.as_str()).filter(|kind| *kind != NO_KEEPER);
+    let mut answer =
+        WireError::fixed(wire_code, kind.unwrap_or_default()).retryable(error.retryable);
     if wire_code == Code::InvalidArgument {
         answer = answer.with_field(pointer(&error.reason));
     }

@@ -1,0 +1,326 @@
+[
+  {
+    "claim": "server-runtime.json names pid, host, port, origin, startedAt and serverVersion",
+    "held": true
+  },
+  {
+    "claim": "the descriptor needs no token and carries environmentId, serverVersion, orchestrationProtocolVersion 2 and capabilities",
+    "held": true
+  },
+  {
+    "claim": "t3 auth pairing create mints a code with exactly the two orchestration scopes",
+    "held": true
+  },
+  {
+    "claim": "a code minted by the CLI beside a running server exchanges at once for a Bearer token",
+    "held": true
+  },
+  {
+    "claim": "the exchanged Bearer token lasts 30 days",
+    "held": true
+  },
+  {
+    "claim": "a used code and an unknown code both answer 401 auth_invalid, indistinguishable",
+    "held": true
+  },
+  {
+    "claim": "an expired code answers the same 401",
+    "held": true
+  },
+  {
+    "claim": "a code lasts 5 minutes by default",
+    "held": true
+  },
+  {
+    "claim": "asking for more scope than the code has is answered with only what the code has",
+    "held": true
+  },
+  {
+    "claim": "a scope the code lacks answers 400 scope_not_granted, an unknown one 400 invalid_scope",
+    "held": true
+  },
+  {
+    "claim": "a refused scope does not spend the code, and no scope parameter grants all of the code's",
+    "held": true
+  },
+  {
+    "claim": "a malformed exchange answers 400",
+    "held": true
+  },
+  {
+    "claim": "t3 auth pairing revoke ends an unused code",
+    "held": true
+  },
+  {
+    "claim": "GET /api/auth/session tells a token's sessionId, permissions and expiresAt",
+    "held": true
+  },
+  {
+    "claim": "HTTP without a token is 401 missing_credential, with a bad one 401 invalid_credential",
+    "held": true
+  },
+  {
+    "claim": "HTTP with an under-scoped token is 403 insufficient_scope",
+    "held": true
+  },
+  {
+    "claim": "HTTP without x-t3-orchestration-protocol: 2 is refused",
+    "held": true
+  },
+  {
+    "claim": "the upgrade is 401 without a token, 426 without the protocol, 101 with both, and never 403",
+    "held": true
+  },
+  {
+    "claim": "an under-scoped call on an open socket ends in an Exit Failure EnvironmentAuthorizationError",
+    "held": true
+  },
+  {
+    "claim": "server.getConfig works with orchestration:read and lists provider instances with models",
+    "held": true
+  },
+  {
+    "claim": "subscribeShell answers snapshot then synchronized",
+    "held": true
+  },
+  {
+    "claim": "projects.mutate project.create needs only orchestration:operate and emits project.updated",
+    "held": true
+  },
+  {
+    "claim": "later 'snapshot' items carry resolvedRepositoryIdentityRoots and no threads: they are not a full replacement",
+    "held": true
+  },
+  {
+    "claim": "a project can also be created over HTTP, with its folder",
+    "held": true
+  },
+  {
+    "claim": "launchThread returns threadId, projection, resumed and sequence, and the run completes",
+    "held": true
+  },
+  {
+    "claim": "the shell stream sends whole rows (thread.updated), not patches, unless acceptShellDeltas is set",
+    "held": true
+  },
+  {
+    "claim": "repeating a launch with its commandId and threadId resumes it, no second message",
+    "held": true
+  },
+  {
+    "claim": "dispatchCommand message.dispatch answers only { sequence }",
+    "held": true
+  },
+  {
+    "claim": "the transcript holds user_message and assistant_message items in order",
+    "held": true
+  },
+  {
+    "claim": "an unknown thread's transcript is 404 thread_not_found",
+    "held": true
+  },
+  {
+    "claim": "launching on a disabled provider is refused with OrchestrationV2ThreadLaunchError and leaves no thread",
+    "held": true
+  },
+  {
+    "claim": "message.dispatch refuses a message without createdBy, creationSource or attachments",
+    "held": true
+  },
+  {
+    "claim": "a message for a busy thread can be queued after the active run",
+    "held": true
+  },
+  {
+    "claim": "while a run is active, start_immediately is accepted but waits in the queue like queue_after_active",
+    "held": true
+  },
+  {
+    "claim": "with messages queued behind an active run, status is 'queued' while activityRunStatus stays 'running'",
+    "held": true
+  },
+  {
+    "claim": "a running thread cannot be settled: Exit Failure OrchestrationV2DispatchCommandError with a readable message",
+    "held": true
+  },
+  {
+    "claim": "a thread waiting for an approval keeps status 'running'; only pendingRuntimeRequest tells",
+    "held": true
+  },
+  {
+    "claim": "runtime-request.respond with a decision ends an approval, whose details are the transcript's approval_request item",
+    "held": true
+  },
+  {
+    "claim": "a question is a pendingRuntimeRequest of kind user_input, also with status 'running'",
+    "held": true
+  },
+  {
+    "claim": "runtime-request.respond with answers keyed by question id ends a question",
+    "held": true
+  },
+  {
+    "claim": "statuses seen: idle, queued, running, completed, interrupted, failed",
+    "held": true
+  },
+  {
+    "claim": "pinned is pinnedAt",
+    "held": true
+  },
+  {
+    "claim": "unpin clears pinnedAt",
+    "held": true
+  },
+  {
+    "claim": "snoozed is snoozedUntil and snoozedAt",
+    "held": true
+  },
+  {
+    "claim": "unsnooze clears both",
+    "held": true
+  },
+  {
+    "claim": "settled is settledOverride 'settled' and settledAt",
+    "held": true
+  },
+  {
+    "claim": "unsettle sets settledOverride 'active', not null, and unsettledAt",
+    "held": true
+  },
+  {
+    "claim": "archive emits only thread.removed from active, exactly as delete does; the archived row is never streamed",
+    "held": true
+  },
+  {
+    "claim": "getArchivedShellSnapshot lists the archived thread with archivedAt",
+    "held": true
+  },
+  {
+    "claim": "the HTTP shell never lists archived threads: archivedThreads is always empty",
+    "held": true
+  },
+  {
+    "claim": "an archived thread's transcript is still readable",
+    "held": true
+  },
+  {
+    "claim": "unarchive emits thread.updated in active",
+    "held": true
+  },
+  {
+    "claim": "repeating a commandId returns the first sequence and changes nothing",
+    "held": true
+  },
+  {
+    "claim": "a message un-settles a settled thread by itself",
+    "held": true
+  },
+  {
+    "claim": "a message to an archived thread is refused",
+    "held": true
+  },
+  {
+    "claim": "latestVisibleMessage is always null in shell rows, so a preview must come from the transcript",
+    "held": true
+  },
+  {
+    "claim": "afterSequence replays the rows changed since, then synchronized with throughSequence",
+    "held": true
+  },
+  {
+    "claim": "a cursor the server cannot replay answers a snapshot, or snapshot-required with httpSnapshotFallback",
+    "held": true
+  },
+  {
+    "claim": "acceptShellDeltas turns a change into thread.patched",
+    "held": true
+  },
+  {
+    "claim": "without Acks the shell stream stalls after 8 chunks (default); one Ack releases the latest row, coalesced",
+    "held": true
+  },
+  {
+    "claim": "without Acks the shell stream stalls after 8 chunks (ackWindow-4); one Ack releases the latest row, coalesced",
+    "held": true
+  },
+  {
+    "claim": "omitOlderSettled keeps the newest 25 settled rows and counts the rest per project",
+    "held": true
+  },
+  {
+    "claim": "getOlderSettledThreads pages the rest, newest first, with a (settledAt, threadId) cursor",
+    "held": true
+  },
+  {
+    "claim": "there is no HTTP route for archived or older settled threads",
+    "held": true
+  },
+  {
+    "claim": "subscribeThread sends the growing reply as whole turn items, and as text-delta items with acceptTextDeltas",
+    "held": true
+  },
+  {
+    "claim": "delete emits the same thread.removed as archive",
+    "held": true
+  },
+  {
+    "claim": "a Ping frame is answered with a Pong frame",
+    "held": true
+  },
+  {
+    "claim": "an unknown method is answered, and the socket stays open",
+    "held": true
+  },
+  {
+    "claim": "an invalid payload ends that request only",
+    "held": true
+  },
+  {
+    "claim": "a request id may be any string, and a Request without headers: [] fails",
+    "held": true
+  },
+  {
+    "claim": "the server sends an unsolicited Pong after about 20 idle seconds",
+    "held": true
+  },
+  {
+    "claim": "t3 auth session issue gives a Bearer token directly, 30 days by default",
+    "held": true
+  },
+  {
+    "claim": "t3 auth session revoke closes that session's open sockets",
+    "held": true
+  },
+  {
+    "claim": "a revoked token answers 401 with credentialFailureReason session_revoked",
+    "held": true
+  },
+  {
+    "claim": "an expired token answers 401 session_expired and its open socket is closed",
+    "held": true
+  },
+  {
+    "claim": "POST /api/auth/clients/revoke needs access:write, so keeper's own token cannot revoke",
+    "held": true
+  },
+  {
+    "claim": "/oauth/mcp/revoke answers 2xx for keeper's token and does not revoke it",
+    "held": true
+  },
+  {
+    "claim": "a killed server leaves a stale server-runtime.json and drops the socket with 1006",
+    "held": true
+  },
+  {
+    "claim": "tokens and cursors survive a server restart",
+    "held": true
+  },
+  {
+    "claim": "after a crash the server continues the cut-off run by itself, as a new run",
+    "held": true
+  },
+  {
+    "claim": "SIGTERM to the server's own pid removes server-runtime.json",
+    "held": true
+  }
+]

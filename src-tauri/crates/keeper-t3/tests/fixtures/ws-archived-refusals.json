@@ -1,0 +1,88 @@
+{
+  "archiveAgain": [
+    {
+      "dir": "send",
+      "frame": {
+        "_tag": "Request",
+        "id": "33",
+        "tag": "orchestration.dispatchCommand",
+        "payload": {
+          "commandId": "10000000-0000-4000-8000-000000000030",
+          "type": "thread.archive",
+          "threadId": "00000000-0000-4000-8000-000000000011"
+        },
+        "headers": []
+      }
+    },
+    {
+      "dir": "recv",
+      "frame": {
+        "_tag": "Exit",
+        "requestId": "33",
+        "exit": {
+          "_tag": "Failure",
+          "cause": [
+            {
+              "_tag": "Fail",
+              "error": {
+                "_tag": "OrchestrationV2DispatchCommandError",
+                "commandId": "10000000-0000-4000-8000-000000000030",
+                "commandType": "thread.archive",
+                "message": "Thread 00000000-0000-4000-8000-000000000011 is already archived.",
+                "detail": "Thread 00000000-0000-4000-8000-000000000011 is already archived.",
+                "cause": {
+                  "name": "OrchestratorDispatchError",
+                  "message": "Failed to dispatch orchestration command thread.archive (10000000-0000-4000-8000-000000000030).",
+                  "cause": "Thread 00000000-0000-4000-8000-000000000011 is already archived."
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "settle": [
+    {
+      "dir": "send",
+      "frame": {
+        "_tag": "Request",
+        "id": "34",
+        "tag": "orchestration.dispatchCommand",
+        "payload": {
+          "commandId": "10000000-0000-4000-8000-000000000031",
+          "type": "thread.settle",
+          "threadId": "00000000-0000-4000-8000-000000000011"
+        },
+        "headers": []
+      }
+    },
+    {
+      "dir": "recv",
+      "frame": {
+        "_tag": "Exit",
+        "requestId": "34",
+        "exit": {
+          "_tag": "Failure",
+          "cause": [
+            {
+              "_tag": "Fail",
+              "error": {
+                "_tag": "OrchestrationV2DispatchCommandError",
+                "commandId": "10000000-0000-4000-8000-000000000031",
+                "commandType": "thread.settle",
+                "message": "Thread 00000000-0000-4000-8000-000000000011 is archived.",
+                "detail": "Thread 00000000-0000-4000-8000-000000000011 is archived.",
+                "cause": {
+                  "name": "OrchestratorDispatchError",
+                  "message": "Failed to dispatch orchestration command thread.settle (10000000-0000-4000-8000-000000000031).",
+                  "cause": "Thread 00000000-0000-4000-8000-000000000011 is archived."
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

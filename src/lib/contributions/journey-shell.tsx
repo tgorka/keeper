@@ -11,6 +11,7 @@ import type { StandaloneFileWindowProps } from "@/components/graph-journey/stand
 import { JourneyView, type JourneyViewProps } from "@/lib/contributions/journey-view";
 import { logFailure } from "@/lib/failure";
 import {
+  companionOpen,
   filesDelete,
   filesDeletePlan,
   filesReadonlyGet,
@@ -74,6 +75,14 @@ async function filesOfTopFolder(name: string): Promise<ListedFile[]> {
     return [];
   });
 }
+
+/**
+ * What a row and the main act of the Conversations place do (CO/AD-10): the companion window, opened
+ * by keeper's own native code, in the app window and in a detached one alike (`window_gate.rs`
+ * grants both `companion_open`). The place's feed takes it from here, so no feed holds a shell
+ * command of its own.
+ */
+export const companionShell = { open: companionOpen };
 
 /** keeper's shell, as the River view asks for it. */
 export const desktopJourneyShell: JourneyShell = {

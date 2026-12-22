@@ -20,6 +20,9 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 
+use keeper_ports::companion::{ProjectRecord, ThreadRecord};
+use keeper_testkit::companion::{FakeCompanionServer, Script};
+
 use crate::headless::{catalogue, owned_stores, Headless};
 use crate::manifest::{self, Hosting, Owner, MODULES, STORES};
 use crate::state::{StateStore, KEYS, MIGRATED, MIGRATED_AGENTS, STATE_DB};
@@ -507,6 +510,7 @@ async fn a_switch_changed_in_the_window_reaches_the_next_service_start() {
                 reserved_actions: Vec::new(),
                 a2ui: None,
                 state: Some(slot),
+                companion: None,
             })
             .expect("the window's core starts");
             core.local()
@@ -1105,6 +1109,13 @@ async fn the_composition_is_the_bound_list_and_wire() {
         // The `window` module (story E05 S2) is keeper's window's own
         // requests over its pair: named for who asks, it opens nothing, and
         // every one of its operations is the person's alone.
+        // The companion window's two (CO/AD-4) answer an address for keeper's
+        // own native opener and open nothing; they are `secret`, and the
+        // shell's window gate refuses them to every webview.
+        if keeper_companion_api::NATIVE_ONLY.contains(&spec.id) {
+            assert_eq!(spec.effect, keeper_runtime_api::Effect::Secret);
+            continue;
+        }
         if let Some(name) = spec.id.strip_prefix("window.") {
             assert!(
                 matches!(
@@ -1593,6 +1604,154 @@ async fn a_settings_write_flips_the_switch_without_polling() {
 }
 
 const WEB_OFF: &str = "keeper's browser door is off: switch it on in keeper's Settings";
+
+/// What the scripted companion server holds that no door may show.
+const TITLE: &str = "SENTINEL-TITLE";
+
+/// A companion server keeper is connected to, holding one conversation of one
+/// project.
+fn companion_server() -> FakeCompanionServer {
+    FakeCompanionServer::new(Script {
+        projects: vec![ProjectRecord {
+            id: "p1".to_owned(),
+            title: TITLE.to_owned(),
+            workspace_root: Some(format!("/work/{TITLE}")),
+            archived: false,
+        }],
+        threads: vec![ThreadRecord {
+            id: "t1".to_owned(),
+            project_id: "p1".to_owned(),
+            title: TITLE.to_owned(),
+            ..ThreadRecord::default()
+        }],
+        ..Script::connected()
+    })
+}
+
+/// E01-REQ-02, OKR-3 (story companion E01 S1): over keeperd's wire, beside a
+/// companion server it is connected to, every operation of the companion's
+/// catalogue through each door that is on: `companion.status` answers, with
+/// no title, project or count in it; every other one is the bytes of an
+/// unknown id, and the server is never asked for it; `describe` lists
+/// `companion.status` alone; and with `wire.web` off every one is `REFUSED`
+/// `web_off` on the Web door, before its effect is looked at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_companion_answers_its_status_alone_through_every_door() {
+    let dir = private_dir();
+    let server = companion_server();
+    let headless = crate::test_support::keeperd_beside(
+        dir.path(),
+        Arc::new(server.clone()),
+        &[("wire.enabled", "1"), ("wire.web", "on")],
+    );
+    let wire = client(dir.path()).await;
+    let unknown = wire
+        .call("companion.nope", json!({}), door(Door::Cli))
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.code, Code::NotFound);
+    for d in [Door::Cli, Door::Mcp, Door::Web] {
+        for spec in keeper_companion_api::OPERATIONS {
+            let before = server.commands();
+            let answer = wire.call(spec.id, json!({}), door(d)).await;
+            if spec.id == keeper_companion_api::STATUS {
+                let status = answer.unwrap_or_else(|e| panic!("status over {d:?}: {e:?}"));
+                assert_eq!(status["connected"], true, "{d:?}");
+                assert_eq!(status["enabled"], true, "{d:?}");
+                assert_eq!(status["reason"], "no_consent", "{d:?}");
+                let said = status.to_string();
+                for kept in [TITLE, "p1", "t1", "env-fake"] {
+                    assert!(!said.contains(kept), "{kept} over {d:?}: {said}");
+                }
+                assert!(
+                    status.as_object().unwrap().values().all(|v| !v.is_number()),
+                    "no count: {said}"
+                );
+            } else {
+                assert_eq!(answer.unwrap_err(), unknown, "{} over {d:?}", spec.id);
+                assert_eq!(server.commands(), before, "{} over {d:?}", spec.id);
+            }
+        }
+        let described = wire
+            .describe(Describe {
+                door: Some(d),
+                detail: Some(Detail::Concise),
+                ..Describe::default()
+            })
+            .await
+            .expect("describe");
+        let companion: Vec<&str> = described
+            .operations
+            .iter()
+            .map(|e| e.id.as_str())
+            .filter(|id| id.starts_with("companion."))
+            .collect();
+        assert_eq!(companion, [keeper_companion_api::STATUS], "{d:?}");
+    }
+    assert!(server.commands().is_empty(), "no door commanded the server");
+
+    headless
+        .local()
+        .call("wire.settings_set", json!({"web": false}))
+        .await
+        .expect("the Web door off");
+    for spec in keeper_companion_api::OPERATIONS {
+        let refused = wire
+            .call(spec.id, json!({}), door(Door::Web))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, Code::Refused, "{}", spec.id);
+        assert_eq!(refused.reason.as_deref(), Some("web_off"), "{}", spec.id);
+        assert_eq!(refused.message, WEB_OFF, "{}", spec.id);
+    }
+    wire.call(keeper_companion_api::STATUS, json!({}), door(Door::Cli))
+        .await
+        .expect("the Cli door still answers");
+    drop(headless.stop().await);
+}
+
+/// E01-REQ-03, E01-REQ-16: the companion is switched where the socket is, by
+/// the person alone (`wire.settings_set`, `decide`), and off is off at once:
+/// nothing is asked of the server any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_companion_is_switched_through_the_settings_setter() {
+    let dir = private_dir();
+    let lock = lock(dir.path());
+    seed(&lock, &[("daemon.mode", "daemon")]);
+    let server = companion_server();
+    let headless = Headless::start_beside(
+        lock,
+        keeper_wire::Limits::default(),
+        Arc::new(server.clone()),
+    )
+    .expect("keeperd starts");
+    let local = headless.local();
+    let status = || local.call(keeper_companion_api::STATUS, json!({}));
+    let switch = |on: bool| local.call("wire.settings_set", json!({"companion": on}));
+    let settings = local.call("wire.settings", json!({})).await.unwrap();
+    assert_eq!(settings["companion"], false, "off by default");
+    assert_eq!(status().await.unwrap()["reason"], "off");
+    assert!(server.calls().is_empty(), "{:?}", server.calls());
+
+    assert_eq!(switch(true).await.unwrap()["companion"], true);
+    let shown = local
+        .call(keeper_companion_api::SETTINGS, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(shown["status"]["connected"], true, "{shown}");
+    assert_eq!(shown["server"]["origin"], "http://127.0.0.1:1", "{shown}");
+
+    assert_eq!(switch(false).await.unwrap()["companion"], false);
+    let asked = server.calls().len();
+    assert_eq!(status().await.unwrap()["reason"], "off");
+    let shown = local
+        .call(keeper_companion_api::SETTINGS, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(shown["server"], Value::Null, "{shown}");
+    assert_eq!(server.calls().len(), asked);
+    drop(headless.stop().await);
+}
 
 /// E04-REQ-02, E04-REQ-06 (story E04 S1): with the wire on and `wire.web`
 /// absent, every Web call — a read, a walled id, an unknown one — and its

@@ -31,6 +31,9 @@ pub enum SecretKind {
     SlackToken,
     /// A JSON Web Token, `eyJ….….…`.
     Jwt,
+    /// The companion server's session credential: base64 JSON claims
+    /// (`{"v":…,"kind":"session",…}`), a dot, then a signature.
+    T3Token,
     /// A PostHog key, `phx_…` or `phc_…`.
     PostHogKey,
     /// The whole text, withheld because the pattern set could not be built.
@@ -49,6 +52,7 @@ impl SecretKind {
             Self::AwsAccessKey => "aws_access_key",
             Self::SlackToken => "slack_token",
             Self::Jwt => "jwt",
+            Self::T3Token => "t3_token",
             Self::PostHogKey => "posthog_key",
             Self::Withheld => "withheld",
         }
@@ -78,7 +82,7 @@ pub struct Redacted {
 /// the longer prefixes before the shorter ones they contain (`sk-ant-` before
 /// `sk-`). Every token pattern starts at a word boundary, so `task-…` is not
 /// an `sk-` key.
-const PATTERNS: [(SecretKind, &str); 9] = [
+const PATTERNS: [(SecretKind, &str); 10] = [
     (
         SecretKind::PrivateKey,
         // A block cut before its END marker (a truncated tool result, a key
@@ -97,6 +101,11 @@ const PATTERNS: [(SecretKind, &str); 9] = [
     (
         SecretKind::Jwt,
         r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
+    ),
+    // After the JWT, whose three parts it would otherwise take as two.
+    (
+        SecretKind::T3Token,
+        r"\beyJ[A-Za-z0-9_\-+/]{16,}={0,2}\.[A-Za-z0-9_\-+/]{16,}={0,2}",
     ),
     (SecretKind::PostHogKey, r"\bph[xc]_[A-Za-z0-9]{20,}"),
 ];
@@ -171,7 +180,7 @@ mod tests {
     #[test]
     fn every_pattern_in_the_set_is_replaced_by_its_marker() {
         let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\nAAAABG5vbmUAAAAEbm9uZQ\n-----END OPENSSH PRIVATE KEY-----";
-        let cases: [(SecretKind, &str); 11] = [
+        let cases: [(SecretKind, &str); 13] = [
             (SecretKind::MatrixToken, "syt_dGdvcmth_yXkQzLmNoPqRsTuVwXy_1a2B3c"),
             (SecretKind::AnthropicKey, "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWx"),
             (SecretKind::OpenAiKey, "sk-proj-AbCdEfGhIjKlMnOpQrStUvWx12"),
@@ -186,6 +195,14 @@ mod tests {
                 "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
             ),
             (SecretKind::PostHogKey, "phx_AbCdEfGhIjKlMnOpQrStUvWx"),
+            (
+                SecretKind::T3Token,
+                "eyJ2IjoxLCJraW5kIjoic2Vzc2lvbiIsInN1YiI6ImZha2UifQ.c2lnbmF0dXJlLW9mLWEtZmFrZS10b2tlbg",
+            ),
+            (
+                SecretKind::T3Token,
+                "eyJ2IjoxLCJraW5kIjoic2Vzc2lvbiJ9+/==.AbCdEfGhIjKlMnOp+/Qr==",
+            ),
         ];
         for (kind, secret) in cases {
             let text = format!("before {secret} after");
@@ -227,6 +244,7 @@ mod tests {
             "ask-me-anything-about-the-release-plan",
             "the sk- prefix alone, sk-short",
             "eyJ is how a JWT starts, but eyJabc.def is not one",
+            "eyJshortclaims.short is not a session token either",
             "AKIA is a prefix; AKIAshort is not a key",
             "-----BEGIN PUBLIC KEY-----\nMFkw\n-----END PUBLIC KEY-----",
             "",

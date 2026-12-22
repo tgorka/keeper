@@ -140,6 +140,17 @@ async fn a_modules_refusal_keeps_its_kind_and_sentence_on_the_channel() {
         "cannot open /home/secret-person/.local/share/keeper.db"
     );
 
+    // A client's own kind for a keeper that does not answer, said by a module
+    // of something else: never keeper's sentence about itself.
+    let neighbour = id();
+    raw.call(&neighbour, "fx.neighbour", json!({})).await;
+    let reply = raw.terminal(&neighbour, &mut Vec::new()).await;
+    assert_eq!(reply["error"]["reason"], "not_running", "{reply}");
+    assert_eq!(
+        reply["error"]["message"], "The neighbour does not run.",
+        "{reply}"
+    );
+
     let unknown = id();
     raw.call(&unknown, "fx.no_such_operation", json!({})).await;
     let reply = raw.terminal(&unknown, &mut Vec::new()).await;

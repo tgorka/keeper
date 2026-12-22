@@ -1,0 +1,28 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/oauth/token",
+    "headers": {
+      "content-type": "application/x-www-form-urlencoded"
+    },
+    "body": {
+      "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+      "subject_token_type": "urn:t3:params:oauth:token-type:environment-bootstrap",
+      "requested_token_type": "urn:ietf:params:oauth:token-type:access_token",
+      "subject_token": "FAKENOSCOPECODE",
+      "scope": "nonsense"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "_tag": "EnvironmentRequestInvalidError",
+      "code": "invalid_request",
+      "reason": "invalid_scope",
+      "traceId": "0000000000000000000000000000000a"
+    }
+  }
+}

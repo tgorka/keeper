@@ -251,6 +251,12 @@ mod link_ipc;
 // A node of the river map in its own keeper window (journey E02 S4, RJ/AD-8):
 // its label, its admission to the Core API and `journey_open_window`.
 mod journey_window;
+// The companion window's native opener (CO/AD-4): `companion_open`, answering
+// only whether it opened, and what keeps the window (CO/AD-8), on macOS and
+// Linux, where keeper's core hosts the companion.
+mod companion_ipc;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod companion_window;
 // What the river map keeps for the person on this device: its flags, kept
 // searches and seen notices (epic-journey-places, JP/AD-2).
 mod journey_places;
@@ -260,6 +266,10 @@ mod journey_places;
 mod device_facts;
 #[cfg(desktop)]
 mod keeper_windows;
+// The window itself: this program in a process of its own, which `main` asks
+// about before anything of keeper's or Tauri's exists.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod companion_process;
 // Which window may invoke which of keeper's commands (journey E02 S4): one
 // check in front of the one handler registration.
 mod window_gate;
@@ -1174,6 +1184,17 @@ pub fn run_with(mode: Mode) {
                 });
             }
 
+            // What earlier connections' companion windows left on disk, where
+            // it could not go when it was to (CO/AD-8): nothing uses it, and it
+            // goes now if it can. The one in use stays.
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    companion_window::tidy(&handle).await;
+                });
+            }
+
             // Startup recovery of orphaned segments (Story 17.3, FR-73, AD-37).
             // A recorder/keeper/power crash leaves a session's `manifest.json`
             // frozen at `status:"recording"`; this best-effort pass reconciles
@@ -1258,6 +1279,10 @@ pub fn run_with(mode: Mode) {
                 // A node of the river map in its own keeper window (journey
                 // E02 S4, RJ/AD-8): every target, `UNSUPPORTED` on a phone.
                 journey_window::journey_open_window,
+                // The companion window's native opener (CO/AD-4): every
+                // target, `UNSUPPORTED` where keeper hosts no companion; it
+                // answers a `bool`, never an address.
+                companion_ipc::companion_open,
                 journey_places::journey_places_get,
                 journey_places::journey_places_change,
                 // Registered on every platform, unlike the rest of the sync

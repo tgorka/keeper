@@ -224,6 +224,7 @@ fn settings(
         vaults: store.ticked_vaults(),
         surfaces: policy.surfaces,
         web: store.web(),
+        companion: store.companion_on(),
         daemon_mode: store.daemon_mode(),
         host,
         panels_local: panels_local(store, host, view),
@@ -277,6 +278,10 @@ fn set(
     }
     if let Some(web) = change.web {
         values.push(("wire.web", on_off(web)));
+    }
+    if let Some(companion) = change.companion {
+        let value = if companion { "1" } else { "0" };
+        values.push((crate::state::COMPANION_ENABLED, value.to_owned()));
     }
     if let Some(mode) = change.daemon_mode {
         values.push(("daemon.mode", mode.as_str().to_owned()));

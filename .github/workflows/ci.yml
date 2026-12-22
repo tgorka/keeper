@@ -221,6 +221,7 @@ jobs:
           ls -l result/bin result/share/applications
           test -x result/bin/keeper-web-host
           grep -q 'x-scheme-handler/keeper' result/share/applications/dev.tgorka.keeper.desktop
+          grep -q '^Icon=dev.tgorka.keeper$' result/share/applications/dev.tgorka.keeper.companion.desktop
       - name: The installed app starts and loads its webview
         run: bash scripts/smoke-linux.sh result/bin/keeper
 

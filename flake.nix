@@ -13,6 +13,19 @@
       keeperFor = pkgs': pkgs'.callPackage ./nix/package.nix { };
       release = pkgs.lib.importJSON ./nix/release.json;
 
+      # T3 Code's server is not free software as a whole (docs/companion.md).
+      # Naming it here is the consent nixpkgs asks for, for these two packages:
+      # a person who builds one of them by name fetches it from its makers.
+      companionPkgs = import nixpkgs {
+        inherit system;
+        config.allowUnfreePredicate =
+          pkg:
+          builtins.elem (nixpkgs.lib.getName pkg) [
+            "t3code-server"
+            "keeper-with-companion"
+          ];
+      };
+
       # A package that cannot be built yet says why when it is built, not when
       # it is evaluated, so `nix flake check` and `nix flake show` still pass
       # over the whole flake. It names keeper's program as the real package
@@ -64,6 +77,17 @@
                 name = "keeper-local.tar.gz";
               };
             };
+
+        # T3 Code's server, the version pinned in nix/companion/t3.json: a
+        # separate program, fetched from its own release page by hash and never
+        # part of a keeper release (docs/companion.md).
+        companion = companionPkgs.callPackage ./nix/companion/package.nix { };
+
+        # keeper and that server with one command, for a machine without T3 Code.
+        keeper-with-companion = self.packages.${system}.companion.withKeeper self.packages.${system}.keeper;
+        keeper-local-with-companion =
+          self.packages.${system}.companion.withKeeper
+            self.packages.${system}.keeper-local;
       };
 
       overlays.default = final: _prev: { keeper = keeperFor final; };
@@ -74,7 +98,7 @@
       # The same options under home-manager, for a host that is not NixOS (or a
       # NixOS that configures keeper per user):
       # `imports = [ keeper.homeManagerModules.default ]; programs.keeper.enable = true;`
-      # (`web.enable` and `daemon.enable` as in the NixOS module, at the user's level).
+      # (`web.enable`, `daemon.enable` and `companion.enable` as in the NixOS module, at the user's level).
       homeManagerModules.default = import ./nix/home-manager.nix self;
 
       # The journey art's encoders (RJ/AD-9): `scripts/journey-art.sh` runs in

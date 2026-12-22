@@ -11,6 +11,7 @@
 #     keeper-<version>/bin/keeper-web-host the browser's native-messaging host
 #     keeper-<version>/lib/systemd/user/keeperd.service   its systemd user unit
 #     keeper-<version>/share/applications/dev.tgorka.keeper.desktop
+#     keeper-<version>/share/applications/dev.tgorka.keeper.companion.desktop
 #     keeper-<version>/share/icons/hicolor/{32x32,128x128,256x256}/apps/dev.tgorka.keeper.png
 #     keeper-<version>/share/doc/keeper/{NOTICE,LICENSE,build-sha.txt}
 #
@@ -94,6 +95,7 @@ install -Dm755 "$WEB_HOST" "$ROOT/bin/keeper-web-host"
 # point it at their own keeperd (docs/linux.md § keeper's background service).
 install -Dm644 deploy/linux/keeperd.service "$ROOT/lib/systemd/user/keeperd.service"
 install -Dm644 deploy/linux/dev.tgorka.keeper.desktop "$ROOT/share/applications/dev.tgorka.keeper.desktop"
+install -Dm644 deploy/linux/dev.tgorka.keeper.companion.desktop "$ROOT/share/applications/dev.tgorka.keeper.companion.desktop"
 ICONS="src-tauri/crates/keeper/icons"
 install -Dm644 "$ICONS/32x32.png" "$ROOT/share/icons/hicolor/32x32/apps/dev.tgorka.keeper.png"
 install -Dm644 "$ICONS/128x128.png" "$ROOT/share/icons/hicolor/128x128/apps/dev.tgorka.keeper.png"
@@ -108,6 +110,10 @@ MTIME="$(git log -1 --format=%ct 2>/dev/null || echo 0)"
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$MTIME" \
   -C "$STAGE" -cf - "$NAME" | gzip -n >"$TARBALL"
 (cd "$OUT_DIR" && sha256sum "$(basename "$TARBALL")" >"$(basename "$TARBALL").sha256")
+
+# No file of T3 Code, the companion's own program, in what keeper ships: the
+# tarball, and the frontend the app carries compressed inside (docs/companion.md).
+python3 "$SCRIPT_DIR/check-companion-not-shipped.py" dist "$TARBALL"
 
 # The hash Nix pins (nix/release.json): SRI form of the tarball's sha256.
 SRI="$(python3 -c 'import base64,hashlib,sys; print("sha256-" + base64.b64encode(hashlib.sha256(open(sys.argv[1], "rb").read()).digest()).decode())' "$TARBALL")"

@@ -14,6 +14,8 @@ workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+# The companion port's stream type (`companion::BoxStream`), without an executor.
+futures-core = { workspace = true }
 tokio = { version = "1", default-features = false, features = ["sync"] }
 # The server address grammar (`server`): parsing, and its replica directory name.
 url = { workspace = true }

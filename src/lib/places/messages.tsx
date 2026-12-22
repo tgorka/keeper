@@ -39,6 +39,7 @@ import { publishedStore, publishPlace } from "./published";
 
 const ID = "messages";
 const ALERTS = "notifications";
+const COMPANION = "companion";
 
 /** Whether a list was read: until it was, nothing is claimed of it. */
 export type ListRead = "reading" | "read" | "failed";
@@ -57,6 +58,8 @@ export interface MessagesState {
   agents: { rows: readonly AgentSessionRowVm[]; read: ListRead } | null;
   /** What Notifications says now; `null` while it is not on the map. */
   alerts: string | null;
+  /** What Companion says now; `null` while it is not on the map. */
+  companion?: string | null;
   go: MessagesGo;
 }
 
@@ -114,7 +117,13 @@ function lead(clauses: readonly string[]): string {
 }
 
 /** What Messages is on the map now; `null` with no chat account and no agent conversation. */
-export function messagesVm({ chats, agents, alerts, go }: MessagesState): PlaceVm | null {
+export function messagesVm({
+  chats,
+  agents,
+  alerts,
+  companion = null,
+  go,
+}: MessagesState): PlaceVm | null {
   // Pins, favourites and the inbox stream one after another: a room on its way from one to the
   // other is in both for a moment.
   const rooms = new Map<string, InboxRoomVm>();
@@ -237,8 +246,8 @@ export function messagesVm({ chats, agents, alerts, go }: MessagesState): PlaceV
             ? "No messages yet."
             : `No chats in ${within}.`
           : "Reading your messages.",
-      links:
-        alerts === null
+      links: [
+        ...(alerts === null
           ? []
           : [
               {
@@ -246,10 +255,23 @@ export function messagesVm({ chats, agents, alerts, go }: MessagesState): PlaceV
                 verb: "Raises",
                 title: "Notifications",
                 detail: alerts,
-                icon: "bell",
-                target: { to: "place", id: ALERTS },
+                icon: "bell" as const,
+                target: { to: "place" as const, id: ALERTS },
               },
-            ],
+            ]),
+        ...(companion === null
+          ? []
+          : [
+              {
+                id: COMPANION,
+                verb: "Coding agents work in",
+                title: "Companion",
+                detail: companion,
+                icon: "agent" as const,
+                target: { to: "place" as const, id: COMPANION },
+              },
+            ]),
+      ],
       note: note.length === 0 ? null : note.join(" "),
     },
     ties: [],
@@ -310,6 +332,10 @@ export function MessagesPlace() {
     publishedStore,
     (s) => s.places.find(({ id }) => id === ALERTS)?.reading.text ?? null,
   );
+  const companion = useStore(
+    publishedStore,
+    (s) => s.places.find(({ id }) => id === COMPANION)?.reading.text ?? null,
+  );
 
   // Coming to the map is asking again, as opening Chats is.
   useEffect(askInboxAgain, []);
@@ -329,6 +355,7 @@ export function MessagesPlace() {
           ? { rows, read: agentsError !== null ? "failed" : agentsLoaded ? "read" : "reading" }
           : null,
         alerts,
+        companion,
         go,
       }),
     [
@@ -346,6 +373,7 @@ export function MessagesPlace() {
       agentsLoaded,
       agentsError,
       alerts,
+      companion,
     ],
   );
   useEffect(() => publishPlace(ID, vm), [vm]);

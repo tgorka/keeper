@@ -11,7 +11,8 @@
 //! - every other window invokes only its own explicit allowlist — a command
 //!   added later is refused there until it is listed:
 //!   - a journey window (`journey_window::is_journey_label`):
-//!     [`JOURNEY_COMMANDS`], the Core API, its own window opener, the leaf
+//!     [`JOURNEY_COMMANDS`], the Core API, its own window opener and the
+//!     companion's, the leaf
 //!     viewer's three reads of the files cache (`files_readonly_get`,
 //!     `files_readonly_text`, `files_readonly_bytes`), the publishing of a
 //!     settings file saved there, the map's own flags and kept searches on
@@ -51,6 +52,7 @@ pub(crate) const JOURNEY_COMMANDS: &[&str] = &[
     "core_cancel",
     "core_describe",
     "journey_open_window",
+    "companion_open",
     "files_readonly_get",
     "files_readonly_text",
     "files_readonly_bytes",
@@ -209,6 +211,50 @@ pub(crate) const DETACHED_WRITES: &[&str] = &[
     "graph.edit",
 ];
 
+/// The companion module's operations as the gate names them (CO/AD-4): its
+/// contract's on macOS and Linux, where it is composed; elsewhere the same
+/// names, which no catalogue there lists, so the rules below still hold.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use keeper_companion_api::{
+    DETACHED_ATLAS as COMPANION_ATLAS, MODULE as COMPANION, NATIVE_ONLY as COMPANION_NATIVE,
+};
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) const COMPANION: &str = "companion";
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) const COMPANION_NATIVE: &[&str] = &["companion.window", "companion.window_sign_in"];
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) const COMPANION_ATLAS: &[&str] = &[];
+
+/// Whether `id` is an operation no webview may dispatch, keeper's app window
+/// included: where the companion window goes and the one-time code that signs
+/// it in are keeper's own native opener's (CO/AD-4, CO/AD-8).
+#[must_use]
+pub(crate) fn never_a_webviews(id: &str) -> bool {
+    COMPANION_NATIVE.contains(&id)
+}
+
+/// Whether `id` may be called as the person through `core_ipc::person_call`,
+/// whose answer reaches a webview: one that is [`never_a_webviews`] never is.
+pub(crate) fn admit_person_call(id: &str) -> Result<(), CoreError> {
+    if never_a_webviews(id) {
+        Err(crate::core_ipc::window_refused())
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether `id` may be called through `core_ipc::native_call`, whose answer
+/// stays in this process: exactly what is [`never_a_webviews`], so the way
+/// past `person_call` leads to nothing else.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn admit_native_call(id: &str) -> Result<(), CoreError> {
+    if never_a_webviews(id) {
+        Ok(())
+    } else {
+        Err(crate::core_ipc::window_refused())
+    }
+}
+
 /// Whether webview `label` may dispatch `id` with `input`: a journey window
 /// shows what other people and agents wrote, so it never names a file of this
 /// device for keeper to read (`files.put`'s `file`), only the bytes it holds.
@@ -234,7 +280,17 @@ pub(crate) fn admit_input(
 /// know (`None`), is refused to every window but `main`: fail closed. The
 /// same rule holds in process and over `keeperd`'s pair — the effect is read
 /// from whichever catalogue the call travels to.
+///
+/// The companion (CO/AD-4) is decided by name, before any effect:
+/// its window's two are refused to every webview, `main` included, before
+/// `main`'s exemption ([`never_a_webviews`]); a journey window — the detached
+/// Atlas — dispatches exactly the companion operations its contract lists
+/// (`DETACHED_ATLAS`: status, threads, next, organize, save), whatever their
+/// effect, and no other.
 pub(crate) fn admit_effect(label: &str, id: &str, effect: Option<Effect>) -> Result<(), CoreError> {
+    if never_a_webviews(id) {
+        return Err(crate::core_ipc::window_refused());
+    }
     if crate::core_ipc::is_main_window(label) {
         return Ok(());
     }
@@ -242,6 +298,13 @@ pub(crate) fn admit_effect(label: &str, id: &str, effect: Option<Effect>) -> Res
         return Err(crate::core_ipc::window_refused());
     }
     let module = id.split_once('.').map_or(id, |(module, _)| module);
+    if module == COMPANION {
+        return if COMPANION_ATLAS.contains(&id) {
+            Ok(())
+        } else {
+            Err(crate::core_ipc::window_refused())
+        };
+    }
     let admitted = match effect {
         Some(Effect::Read) => {
             DETACHED_READ_MODULES.contains(&module) || DETACHED_READS.contains(&id)

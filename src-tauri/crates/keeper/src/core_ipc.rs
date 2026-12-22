@@ -77,6 +77,7 @@ use keeper_runtime_api::{BoxStream, Effect, ErrorCode, Kind, OpError, OperationS
 use serde::Serialize;
 use serde_json::Value;
 use tauri::ipc::Channel;
+use tauri::Manager as _;
 use tokio::task::AbortHandle;
 use tracing::Instrument as _;
 use ts_rs::TS;
@@ -378,44 +379,106 @@ pub async fn core_call(
     operation: String,
     input: Value,
 ) -> Result<Value, CoreError> {
-    if let Err(refused) = admit(webview.label()) {
+    let app = webview.app_handle();
+    let tried = |done| crate::companion_ipc::tried(app, &operation, done);
+    from_webview(webview.label(), &operation, input, tried).await
+}
+
+/// [`core_call`] for the page of webview `label`: the whole of what decides
+/// what the page is answered, so a test asks what a page asks. `tried` runs
+/// once an admitted call was dispatched, told whether it was done: what it
+/// could not do is the answer of a call that was done, and changes nothing of one
+/// that failed. For a refused call it never runs.
+pub(crate) async fn from_webview<F>(
+    label: &str,
+    operation: &str,
+    input: Value,
+    tried: impl FnOnce(bool) -> F,
+) -> Result<Value, CoreError>
+where
+    F: std::future::Future<Output = Result<(), CoreError>>,
+{
+    if let Err(refused) = admit(label) {
         log(
             "core.call",
-            (CHANNEL, hosted(&operation)),
-            &operation,
+            (CHANNEL, hosted(operation)),
+            operation,
             Instant::now(),
             Some(&refused),
         );
         return Err(refused);
     }
-    let transport = ready(&operation).await?;
+    let transport = ready(operation).await?;
     // Which operations a window other than `main` dispatches is `window_gate`'s rule, by the
     // effect the transport's catalogue lists (keeperd's over the pair in daemon mode); this door
     // decides nothing by an operation's name.
-    let effect = listed_effect(&transport, &operation).await?;
-    let admitted = crate::window_gate::admit_effect(webview.label(), &operation, effect)
-        .and_then(|()| crate::window_gate::admit_input(webview.label(), &operation, &input));
+    let effect = listed_effect(&transport, operation).await?;
+    let admitted = crate::window_gate::admit_effect(label, operation, effect)
+        .and_then(|()| crate::window_gate::admit_input(label, operation, &input));
     if let Err(refused) = admitted {
         log(
             "core.call",
-            (channel_of(&transport), hosted(&operation)),
-            &operation,
+            (channel_of(&transport), hosted(operation)),
+            operation,
             Instant::now(),
             Some(&refused),
         );
         return Err(refused);
     }
-    call_on(transport, &operation, input).await
+    let answer = call_on(transport, operation, input).await;
+    let done = tried(answer.is_ok()).await;
+    answer.and_then(|answer| done.map(|()| answer))
 }
 
 /// `operation` once as the person, through this process's transport: what
-/// the webview's `core_call` and Settings' commands do.
+/// the webview's `core_call` and Settings' commands do. The companion
+/// window's two operations are refused here too (CO/AD-4): a command's answer
+/// reaches a webview; keeper's native opener asks for them by [`native_call`].
 pub(crate) async fn person_call(operation: &str, input: Value) -> Result<Value, CoreError> {
+    crate::window_gate::admit_person_call(operation)?;
     match ready(operation).await? {
         Transport::Embedded(local) => call(&local, operation, input).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Transport::Pair(channel) => pair::call(&channel, operation, input).await,
     }
+}
+
+/// What an operation answered keeper's own native code ([`native_call`]). It
+/// is no command's answer: it does not serialize, and it prints as nothing.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) struct NativeAnswer(Value);
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl NativeAnswer {
+    /// The answer as the operation's contract types it.
+    pub(crate) fn read<T: serde::de::DeserializeOwned>(self) -> Result<T, CoreError> {
+        // Never serde's own words: they may quote what was answered.
+        serde_json::from_value(self.0).map_err(|_| {
+            CoreError::from(&OpError::new(
+                ErrorCode::Internal,
+                "native_answer",
+                "keeper could not read its own answer",
+            ))
+        })
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl std::fmt::Debug for NativeAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NativeAnswer(..)")
+    }
+}
+
+/// `operation` once for keeper's own native code, through this process's
+/// transport — in process, or over `keeperd`'s pair in daemon mode — and only
+/// one no webview may dispatch ([`crate::window_gate::admit_native_call`]).
+/// `companion_ipc` is its one caller.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) async fn native_call(operation: &str, input: Value) -> Result<NativeAnswer, CoreError> {
+    crate::window_gate::admit_native_call(operation)?;
+    let transport = ready(operation).await?;
+    call_on(transport, operation, input).await.map(NativeAnswer)
 }
 
 /// `operation` once over `transport`, already made ready.

@@ -1,0 +1,96 @@
+{
+  "queueAfterActive": [
+    {
+      "dir": "send",
+      "frame": {
+        "_tag": "Request",
+        "id": "13",
+        "tag": "orchestration.dispatchCommand",
+        "payload": {
+          "commandId": "10000000-0000-4000-8000-000000000011",
+          "type": "message.dispatch",
+          "createdBy": "user",
+          "creationSource": "web",
+          "threadId": "00000000-0000-4000-8000-000000000013",
+          "messageId": "00000000-0000-4000-8000-000000001002",
+          "text": "Then this",
+          "attachments": [],
+          "dispatchMode": {
+            "type": "queue_after_active"
+          }
+        },
+        "headers": []
+      }
+    },
+    {
+      "dir": "recv",
+      "frame": {
+        "_tag": "Exit",
+        "requestId": "13",
+        "exit": {
+          "_tag": "Success",
+          "value": {
+            "sequence": 93
+          }
+        }
+      }
+    }
+  ],
+  "startImmediately": [
+    {
+      "dir": "send",
+      "frame": {
+        "_tag": "Request",
+        "id": "14",
+        "tag": "orchestration.dispatchCommand",
+        "payload": {
+          "commandId": "10000000-0000-4000-8000-000000000012",
+          "type": "message.dispatch",
+          "createdBy": "user",
+          "creationSource": "web",
+          "threadId": "00000000-0000-4000-8000-000000000013",
+          "messageId": "00000000-0000-4000-8000-000000001003",
+          "text": "and this",
+          "attachments": [],
+          "dispatchMode": {
+            "type": "start_immediately"
+          }
+        },
+        "headers": []
+      }
+    },
+    {
+      "dir": "recv",
+      "frame": {
+        "_tag": "Exit",
+        "requestId": "14",
+        "exit": {
+          "_tag": "Success",
+          "value": {
+            "sequence": 98
+          }
+        }
+      }
+    }
+  ],
+  "runsAfterwards": [
+    {
+      "ordinal": 1,
+      "status": "running",
+      "queuePosition": null,
+      "userMessageId": "message:thread:00000000-0000-4000-8000-000000000013:ordinal:1:20000000-0000-4000-8000-000000000008"
+    },
+    {
+      "ordinal": 2,
+      "status": "queued",
+      "queuePosition": 1,
+      "userMessageId": "00000000-0000-4000-8000-000000001002"
+    },
+    {
+      "ordinal": 3,
+      "status": "queued",
+      "queuePosition": 2,
+      "userMessageId": "00000000-0000-4000-8000-000000001003"
+    }
+  ]
+}

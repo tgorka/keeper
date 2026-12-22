@@ -718,6 +718,14 @@ no framework outside its pinned allowlist, each entry naming its crate):
   `KEEPER_TEST_LOCK_UNSUPPORTED`), skips `PR_SET_DUMPABLE 0` so the end-to-end test can read the
   window's descriptor table; a release build has no such seam. Linux and macOS compile and test
   it; `keeperd` starts a window with one on both.
+- The companion window's page on macOS (companion E01 S5, CO/AD-8): four function-level
+  `#[allow(unsafe_code)]` in `crates/keeper/src/companion_process/view_macos.rs`, each with a
+  `// SAFETY:` comment, in the process that holds nothing of keeper's. `wry` gives a page's scripts
+  no world of their own and answers a view's address by a panic when nothing loaded: `world`
+  (`WKContentWorld worldWithName:`), `watch` (a `WKUserScript` in that world, given to the view's
+  `WKUserContentController`), `ask` (`evaluateJavaScript:inFrame:inContentWorld:completionHandler:`
+  with a block that runs once) and `address` (the view's `URL`). The Linux half,
+  `view_linux.rs`, uses safe bindings only.
 - iOS backup exclusion (`NSURL.setResourceValue(NSURLIsExcludedFromBackupKey)`) via
   objc2-foundation, behind `Platform::exclude_from_backup` — the single function-level
   `#[allow(unsafe_code)]` in `IosPlatform::exclude_from_backup`,

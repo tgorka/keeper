@@ -1,0 +1,228 @@
+# The companion: T3 Code beside keeper
+
+keeper's companion is **T3 Code**, a program in which you talk to AI agents and
+let them work. keeper keeps your knowledge and the map; T3 Code runs the agents
+and holds the conversations. The companion joins them on one computer. This page
+says whose T3 Code is, how to get its server where there is none, and how to
+update and remove it.
+
+## Whose it is
+
+T3 Code is made by **T3 Tools, Inc.** (<https://t3.codes>,
+<https://github.com/pingdotgg/t3code>). **keeper is not affiliated with,
+endorsed by or maintained by T3 Tools, Inc.** The names T3 Code and T3, and their
+logos, belong to T3 Tools, Inc.; keeper uses the names only to say which program
+it talks about.
+
+- T3 Code's own code is under the MIT licence. The archive its makers publish
+  also holds parts under other terms: Anthropic's Claude Agent SDK and Cursor's
+  SDK ("all rights reserved", under their makers' terms) and two LGPL-3.0
+  modules (`lamejs`, `heic-to`). T3 Code lists them all in its Settings › About ›
+  Legal › Open source licenses.
+- For that reason **keeper never ships T3 Code**. keeper's repository names one
+  version, its address and its hash (`nix/companion/t3.json`), and your computer
+  fetches it from T3 Code's own release page. No keeper release and no build
+  cache of keeper's holds a file of it.
+- By installing it you accept T3 Code's terms and those of the agents you use in
+  it. They are between you and their makers.
+
+## What keeper does with it
+
+keeper only connects, and only while the companion is switched on in keeper's
+Settings. It never starts, stops, updates or configures T3 Code: the service
+below is your systemd's, not keeper's.
+
+T3 Code runs agents with your rights on this computer, and it has its own
+connections to the network: to the makers of the models, to `npm` for new
+versions of the agents, and to T3 Code's makers for usage counts. The service
+below switches the usage counts off.
+
+## You already have T3 Code
+
+Then there is nothing to install. keeper finds a T3 Code server that runs on this
+computer under your account with its home in `~/.t3`: the desktop app, or T3's
+own service. Install plain `keeper`, not the package with the companion, so that
+one version of T3 Code works on that home. keeper was tested with the version in
+`nix/companion/t3.json`; it needs T3 Code's orchestration protocol 2 and says so
+when it finds another.
+
+keeper looks for T3's home in `KEEPER_COMPANION_HOME`, then `T3CODE_HOME`, then
+`~/.t3`, and for T3's command in `KEEPER_COMPANION_CLI`, then `t3` on the `PATH`,
+then `bin/t3` in that home.
+
+## Linux with Nix, and no T3 Code yet
+
+x86_64 only. The server is about 520 MiB on disk (a download of about 200 MB).
+
+**One command** installs keeper, the server and its service file:
+
+```sh
+nix profile install github:tgorka/keeper#keeper-with-companion
+```
+
+It takes the place of plain keeper: when that is in your profile, run `nix profile
+remove keeper` first.
+
+Until a Linux release of keeper is pinned the command says so and stops. Build a
+tarball as in [linux.md](linux.md) and install it instead; `nix profile` then knows
+the package as `keeper-local-with-companion`:
+
+```sh
+KEEPER_TARBALL=$PWD/dist-linux/keeper-<v>-x86_64-linux.tar.gz \
+  nix profile install --impure .#keeper-local-with-companion
+```
+
+Nothing runs yet. To start the server now and at every login:
+
+```sh
+mkdir -p ~/.config/systemd/user
+ln -s ~/.nix-profile/share/systemd/user/keeper-companion.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now keeper-companion
+```
+
+Make the link yourself, as above: `systemctl enable` with the file's path would
+link one version in the Nix store, and an update would leave it behind.
+
+**NixOS or home-manager:** with keeper's module ([linux.md](linux.md))
+
+```nix
+programs.keeper.companion.enable = true;
+```
+
+installs the same package and starts the service at login, for every person of
+the machine (NixOS) or for one (home-manager). It is off by default and works
+beside `programs.keeper.daemon.enable`.
+
+Then open T3 Code's page once to set up an agent (Claude Code, Codex, …): from
+the companion in keeper, or in a browser with the link that `t3 pair` prints.
+
+### What the service does
+
+`keeper-companion.service` runs `t3 serve` on **127.0.0.1:3773** with the home
+**`~/.t3`**. Another computer reaches it only when you switch on remote access in
+T3 Code yourself.
+
+- **Its output is discarded**, because T3 Code prints a pairing code there.
+  `journalctl --user -u keeper-companion` shows starts, stops and the reasons
+  below; T3 Code's own logs are in `~/.t3/userdata/logs`.
+- **It leaves another T3 Code alone.** It does not start where T3 Code has a
+  service of its own (`t3code.service`), and not on a `~/.t3` that another T3 Code
+  has used: T3 Code's database only moves forward, and an older T3 Code could not
+  open it afterwards. When another server already runs on that home, this one
+  stops (`status=78`) and is not started again. Each time the journal says why, in
+  one line. Nothing is wrong: keeper connects to the server that runs. Switch this
+  one off.
+- **A home only its owner can open.** The files that agents write in your projects
+  keep their usual rights.
+- **A crash** is started again after 5 seconds, at most five times in five
+  minutes. A port that is already taken ends that way too.
+- **It runs while you are logged in.** `loginctl enable-linger` keeps it
+  running after you log out.
+- It never runs for root or for a login screen's account.
+
+**Another port or home:** in a drop-in, `systemctl --user edit keeper-companion`:
+
+```ini
+[Service]
+Environment=T3CODE_PORT=3774
+Environment=T3CODE_HOME=/path/to/home
+```
+
+On NixOS: `systemd.user.services.keeper-companion.environment.T3CODE_PORT = "3774";`.
+keeper finds the port by itself. A home other than `~/.t3` it must be told: give
+`keeperd` the same `T3CODE_HOME` (`systemctl --user edit keeperd`). Two people on
+one computer need two ports.
+`Environment=T3CODE_TELEMETRY_ENABLED=true` turns T3 Code's usage counts back on.
+
+**To hand over a `~/.t3` that another T3 Code used** (you removed it and want to
+keep the conversations): make sure that T3 Code no longer runs, then
+
+```sh
+mkdir -p ~/.local/state/keeper-companion
+echo ~/.t3 >~/.local/state/keeper-companion/home
+systemctl --user start keeper-companion
+```
+
+The older T3 Code may not open that home again. A home that a newer T3 Code used
+does not work: the server refuses it and changes nothing.
+
+### Update
+
+The server's version comes with keeper's: a keeper update brings the T3 Code that
+keeper was tested with. Update keeper as you installed it: `nix profile upgrade
+keeper-with-companion`, or `nix flake update keeper` and a rebuild. The server that
+runs stays the old one, because a restart interrupts the agents at work. Restart
+it when that suits you, or log in again:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user restart keeper-companion
+```
+
+Do not use `t3 update` or `t3 service install` with this package: both install a
+second T3 Code that Nix does not know of.
+
+### Remove
+
+Disconnect in keeper's Settings first; that takes keeper's access away in T3 Code.
+
+```sh
+systemctl --user disable --now keeper-companion
+nix profile remove keeper-with-companion
+nix profile install github:tgorka/keeper        # keeper alone, if you keep it
+```
+
+With the modules set `companion.enable = false;`, rebuild, and run
+`systemctl --user stop keeper-companion` (or log out). Your conversations and
+T3 Code's settings stay in `~/.t3`. Delete that folder yourself if you no longer
+want them, and `~/.local/state/keeper-companion` with it; what keeper saved in a
+drive is not touched.
+
+## macOS, and Linux without Nix
+
+**Not tested.** keeper's companion has not been tried on a Mac, nor on Linux
+without Nix. keeper packages nothing here: you take T3 Code from its makers, and
+its own service runs it.
+
+Take the version keeper was tested with, and check that it is the same file.
+`nix/companion/t3.json` has its address and its hash, for Apple silicon and for
+x86_64 Linux:
+
+```sh
+curl -fLO <the url for your system>
+openssl dgst -sha256 -binary t3-*.tar.gz | openssl base64 -A   # must be the hash there, after "sha256-"
+mkdir ~/t3-code
+tar -xzf t3-*.tar.gz -C ~/t3-code --strip-components=1
+~/t3-code/t3 install            # the `t3` command, in ~/.local/bin
+~/t3-code/t3 service install    # runs it from login
+```
+
+`t3 service install` fetches the same version once more and checks it against
+T3 Code's own checksums, not against keeper's hash. T3 Code's makers describe other
+ways, their desktop app too: <https://github.com/pingdotgg/t3code/blob/main/docs/user/install.md>.
+
+The service listens on this computer only and has its home in `~/.t3`, where
+keeper finds it. `t3 update` updates it and `t3 service uninstall` removes it.
+There is no such server for Intel Macs, and keeper does not run on them either.
+
+## For maintainers: moving the pin
+
+```sh
+scripts/pin-companion.sh <version>       # t3.json and t3-files.txt, checked against T3 Code's SHA256SUMS
+scripts/test-linux-companion.sh          # two VMs: serves, other T3 Codes, crash, output, updates, modules
+```
+
+Commit both files together, after the test passed: it compares the version and
+the protocol number of the pin with what the server itself answers. When the
+protocol changed, change `orchestrationProtocolVersion` and keeper's client with it.
+
+`scripts/check-companion-not-shipped.py <artefact>` fails when a tarball, a
+bundle or a folder holds a file of T3 Code. `scripts/build-linux.sh`,
+`scripts/release-macos.sh` and the release workflow run it on what they made, and
+`bun run check` runs it on the repository. It compares contents with
+`nix/companion/t3-files.txt`, so a renamed file is found, and so is a program that
+Nix has rewritten or a Mac has signed again. An archive it cannot open is an error. What it cannot see is a
+file inside keeper's own executables; the frontend they carry is checked before
+it goes in. Never upload `companion` or `keeper-with-companion` to a public
+binary cache.

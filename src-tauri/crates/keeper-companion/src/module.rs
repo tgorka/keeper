@@ -1,0 +1,147 @@
+//! The companion module of keeper's runtime (CO/AD-3, CO/AD-4): each of
+//! `keeper-companion-api`'s operations bound to one function of this crate,
+//! with the class CO/AD-4 gives it. A door reaches only `companion.status`:
+//! the runtime keeps every `secret` and `decide` operation from the wire.
+
+use std::future::Future;
+use std::sync::Arc;
+
+use keeper_companion_api::{
+    CompanionNoInput, KeepInput, NextInput, OrganizeInput, SaveInput, ThreadsInput, WindowInput,
+    WindowSignInInput, ASK_FIRST, CONNECT, DISCONNECT, KEEP, MODULE, NEXT, OPERATIONS, ORGANIZE,
+    SAVE, SERVER_REFUSED, SETTINGS, STATUS, THREADS, UNKNOWN_THREAD, WINDOW, WINDOW_SIGN_IN,
+};
+use keeper_runtime_api::{
+    Bindings, CallContext, Contributions, Decide, ErrorCode, Manifest, Module, OpError, Read,
+    Secret,
+};
+use serde::Serialize;
+
+use crate::{connect, history, index, organize, settings, status, window, Companion, Fault};
+
+/// The companion module over the one state its composition root keeps: each
+/// composition makes another module, over the same [`Companion`].
+pub struct CompanionModule {
+    companion: Arc<Companion>,
+}
+
+impl CompanionModule {
+    #[must_use]
+    pub fn new(companion: Arc<Companion>) -> Self {
+        Self { companion }
+    }
+}
+
+/// What a sign-in the person was not asked about answers.
+const ASK_FIRST_SENTENCE: &str =
+    "The companion asks to be signed in again; keeper signs it in once you say so.";
+
+/// A fault as the runtime answers it: the reason's own spelling and sentence.
+#[must_use]
+pub fn op_error(fault: Fault) -> OpError {
+    match fault {
+        Fault::Unavailable(reason) => {
+            OpError::new(ErrorCode::Unavailable, reason.as_str(), reason.sentence())
+        }
+        Fault::Refused(sentence) => OpError::new(ErrorCode::Refused, SERVER_REFUSED, sentence),
+        Fault::AskFirst => OpError::new(ErrorCode::Refused, ASK_FIRST, ASK_FIRST_SENTENCE),
+        Fault::UnknownThread => OpError::new(
+            ErrorCode::NotFound,
+            UNKNOWN_THREAD,
+            "The companion server holds no such conversation.",
+        ),
+        Fault::Invalid { field, detail } => OpError::invalid_argument(field, detail),
+    }
+}
+
+/// `f` over the module's state, its fault answered as an [`OpError`].
+fn run<I, O, F, Fut>(
+    companion: &Arc<Companion>,
+    f: F,
+) -> impl Fn(I) -> std::pin::Pin<Box<dyn Future<Output = Result<O, OpError>> + Send>>
+       + Send
+       + Sync
+       + 'static
+where
+    I: Send + 'static,
+    O: Serialize + Send + 'static,
+    F: Fn(Arc<Companion>, I) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<O, Fault>> + Send + 'static,
+{
+    let companion = Arc::clone(companion);
+    move |input| {
+        let answer = f(Arc::clone(&companion), input);
+        Box::pin(async move { answer.await.map_err(op_error) })
+    }
+}
+
+impl Module for CompanionModule {
+    fn manifest(&self) -> Manifest {
+        Manifest {
+            id: MODULE,
+            requires: &[],
+            operations: OPERATIONS,
+            contributions: &Contributions::NONE,
+        }
+    }
+
+    fn bind(&self, bindings: &mut Bindings) {
+        let companion = Arc::clone(&self.companion);
+        bindings.read(STATUS, move |_: CallContext<Read>, _: CompanionNoInput| {
+            let companion = Arc::clone(&companion);
+            async move { Ok::<_, OpError>(status::status(&companion).await) }
+        });
+
+        let threads = run(&self.companion, |c, input: ThreadsInput| async move {
+            index::threads(&c, input).await
+        });
+        bindings.secret(THREADS, move |_: CallContext<Secret>, input| threads(input));
+
+        let next = run(&self.companion, |c, input: NextInput| async move {
+            index::next(&c, input).await
+        });
+        bindings.secret(NEXT, move |_: CallContext<Secret>, input| next(input));
+
+        let change = run(&self.companion, |c, input: OrganizeInput| async move {
+            organize::organize(&c, input).await
+        });
+        bindings.decide(ORGANIZE, move |_: CallContext<Decide>, input| change(input));
+
+        let take = run(&self.companion, |c, _: CompanionNoInput| async move {
+            connect::connect(&c).await
+        });
+        bindings.decide(CONNECT, move |_: CallContext<Decide>, input| take(input));
+
+        let give = run(&self.companion, |c, _: CompanionNoInput| async move {
+            connect::disconnect(&c).await
+        });
+        bindings.decide(DISCONNECT, move |_: CallContext<Decide>, input| give(input));
+
+        let keep = run(&self.companion, |c, input: KeepInput| async move {
+            history::keep(&c, input).await
+        });
+        bindings.decide(KEEP, move |_: CallContext<Decide>, input| keep(input));
+
+        let save = run(&self.companion, |c, input: SaveInput| async move {
+            history::save(&c, input).await
+        });
+        bindings.decide(SAVE, move |_: CallContext<Decide>, input| save(input));
+
+        let shown = run(&self.companion, |c, _: CompanionNoInput| async move {
+            settings::settings(&c).await
+        });
+        bindings.secret(SETTINGS, move |_: CallContext<Secret>, input| shown(input));
+
+        let open = run(&self.companion, |c, input: WindowInput| async move {
+            window::window(&c, input).await
+        });
+        bindings.secret(WINDOW, move |_: CallContext<Secret>, input| open(input));
+
+        let sign_in = run(&self.companion, |c, input: WindowSignInInput| async move {
+            window::sign_in(&c, input).await
+        });
+        bindings.secret(WINDOW_SIGN_IN, move |_: CallContext<Secret>, input| {
+            sign_in(input)
+        });
+    }
+}

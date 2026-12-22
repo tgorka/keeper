@@ -1,0 +1,14 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/api/orchestration/shell?omitIdleSubagents=1&omitOlderSettled=1",
+    "headers": {
+      "authorization": "Bearer fake-token-keeper"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {},
+    "body": ""
+  }
+}

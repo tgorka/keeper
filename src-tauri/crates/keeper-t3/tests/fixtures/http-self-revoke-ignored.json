@@ -1,0 +1,19 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/oauth/mcp/revoke",
+    "headers": {
+      "content-type": "application/x-www-form-urlencoded"
+    },
+    "body": {
+      "token": "fake-token-keeper"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store"
+    },
+    "body": ""
+  }
+}

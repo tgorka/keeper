@@ -93,6 +93,7 @@ function makeSettings(overrides: Partial<WireSettingsVm> = {}): WireSettingsVm {
     vaults: [],
     surfaces: false,
     web: false,
+    companion: false,
     host: "embedded",
     panelsLocal: false,
     ...overrides,

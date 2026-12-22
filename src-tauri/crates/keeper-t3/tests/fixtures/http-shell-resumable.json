@@ -1,0 +1,19 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/api/orchestration/shell?resumeFrom=281",
+    "headers": {
+      "authorization": "Bearer fake-token-keeper",
+      "x-t3-orchestration-protocol": "2"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "resumable": true
+    }
+  }
+}

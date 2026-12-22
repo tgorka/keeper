@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "pid": 4242,
+  "host": "127.0.0.1",
+  "port": 3792,
+  "origin": "http://127.0.0.1:3792",
+  "startedAt": "2026-12-22T10:55:17.870Z",
+  "serverVersion": "0.1.17",
+  "managedPolicy": null,
+  "ownerId": "20000000-0000-4000-8000-000000000001"
+}

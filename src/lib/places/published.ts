@@ -10,6 +10,7 @@ import type { Live, PlaceVm } from "@/components/graph-journey/places/contract";
 export const PLACE_ORDER = [
   "recordings",
   "messages",
+  "companion",
   "settings",
   "notifications",
   "sync",

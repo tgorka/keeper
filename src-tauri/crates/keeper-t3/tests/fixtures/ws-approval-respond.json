@@ -1,0 +1,211 @@
+{
+  "transcriptItem": {
+    "position": 3,
+    "visibility": "local",
+    "sourceThreadId": "00000000-0000-4000-8000-000000000014",
+    "sourceItemId": "turn-item:runtime-request:runtime-request%3Aprovider%3AacpRegistry%3Aprovider-turn%3Aprovider-turn%253Aprovider%253AacpRegistry%253Anative-turn%253Aprovider-instance%25253Astub%25253Astub-session-1-1%25253Aturn%25253A1%3Anative-request%3Atool-1073741826%3A20000000-0000-4000-8000-000000000009",
+    "item": {
+      "id": "turn-item:runtime-request:runtime-request%3Aprovider%3AacpRegistry%3Aprovider-turn%3Aprovider-turn%253Aprovider%253AacpRegistry%253Anative-turn%253Aprovider-instance%25253Astub%25253Astub-session-1-1%25253Aturn%25253A1%3Anative-request%3Atool-1073741826%3A20000000-0000-4000-8000-000000000009",
+      "threadId": "00000000-0000-4000-8000-000000000014",
+      "runId": "run:thread:00000000-0000-4000-8000-000000000014:ordinal:1",
+      "nodeId": "node:runtime-request:runtime-request%3Aprovider%3AacpRegistry%3Aprovider-turn%3Aprovider-turn%253Aprovider%253AacpRegistry%253Anative-turn%253Aprovider-instance%25253Astub%25253Astub-session-1-1%25253Aturn%25253A1%3Anative-request%3Atool-1073741826%3A20000000-0000-4000-8000-000000000009",
+      "providerThreadId": "provider-thread:ybpMTN7PnGcGwjWjp1XeCH",
+      "providerTurnId": "provider-turn:provider:acpRegistry:native-turn:provider-instance%3Astub%3Astub-session-1-1%3Aturn%3A1",
+      "nativeItemRef": {
+        "driver": "acpRegistry",
+        "nativeId": "tool-1073741826",
+        "strength": "weak"
+      },
+      "parentItemId": null,
+      "ordinal": 1000004,
+      "status": "waiting",
+      "title": null,
+      "startedAt": "2026-12-22T10:55:37.518Z",
+      "completedAt": null,
+      "updatedAt": "2026-12-22T10:55:37.518Z",
+      "type": "approval_request",
+      "requestId": "runtime-request:provider:acpRegistry:provider-turn:provider-turn%3Aprovider%3AacpRegistry%3Anative-turn%3Aprovider-instance%253Astub%253Astub-session-1-1%253Aturn%253A1:native-request:tool-1073741826:20000000-0000-4000-8000-000000000009",
+      "requestKind": "command",
+      "prompt": "ls"
+    }
+  },
+  "call": [
+    {
+      "dir": "send",
+      "frame": {
+        "_tag": "Request",
+        "id": "22",
+        "tag": "orchestration.dispatchCommand",
+        "payload": {
+          "commandId": "10000000-0000-4000-8000-000000000019",
+          "type": "runtime-request.respond",
+          "threadId": "00000000-0000-4000-8000-000000000014",
+          "requestId": "runtime-request:provider:acpRegistry:provider-turn:provider-turn%3Aprovider%3AacpRegistry%3Anative-turn%3Aprovider-instance%253Astub%253Astub-session-1-1%253Aturn%253A1:native-request:tool-1073741826:20000000-0000-4000-8000-000000000009",
+          "decision": "accept"
+        },
+        "headers": []
+      }
+    },
+    {
+      "dir": "recv",
+      "frame": {
+        "_tag": "Exit",
+        "requestId": "22",
+        "exit": {
+          "_tag": "Success",
+          "value": {
+            "sequence": 182
+          }
+        }
+      }
+    }
+  ],
+  "shell": [
+    {
+      "kind": "thread.updated",
+      "sequence": 193,
+      "location": "active",
+      "thread": {
+        "createdBy": "user",
+        "creationSource": "web",
+        "id": "00000000-0000-4000-8000-000000000014",
+        "projectId": "00000000-0000-4000-8000-000000000001",
+        "title": "Waiting thread",
+        "providerInstanceId": "stub",
+        "modelSelection": {
+          "instanceId": "stub",
+          "model": "stub-model"
+        },
+        "runtimeMode": "approval-required",
+        "interactionMode": "default",
+        "branch": null,
+        "worktreePath": null,
+        "pullRequests": [],
+        "lineage": {
+          "parentThreadId": null,
+          "relationshipToParent": null,
+          "rootThreadId": "00000000-0000-4000-8000-000000000014"
+        },
+        "forkedFrom": null,
+        "activeProviderThreadId": "provider-thread:ybpMTN7PnGcGwjWjp1XeCH",
+        "latestRunId": "run:thread:00000000-0000-4000-8000-000000000014:ordinal:1",
+        "latestRunRequestedAt": "2026-12-22T10:55:37.422Z",
+        "latestRunStartedAt": "2026-12-22T10:55:37.501Z",
+        "latestRunCompletedAt": "2026-12-22T10:55:37.628Z",
+        "latestRunStopRequested": false,
+        "latestRunBackgroundWake": false,
+        "latestRunQuiet": false,
+        "activeRunId": null,
+        "activityRunStartedAt": null,
+        "activityRunStatus": null,
+        "blockedOnThreadWait": false,
+        "status": "completed",
+        "lastError": null,
+        "lastErrorClass": null,
+        "lastErrorCode": null,
+        "usageLimitResetAt": null,
+        "pendingRuntimeRequest": null,
+        "pendingGuestMessageCount": 0,
+        "latestVisibleMessage": null,
+        "latestUserMessageAt": "2026-12-22T10:55:37.422Z",
+        "latestUserAuthoredMessageAt": "2026-12-22T10:55:37.422Z",
+        "hasActionableProposedPlan": false,
+        "pendingBackgroundTasks": [],
+        "providerInstanceHistory": ["stub"],
+        "goal": null,
+        "itemCount": 5,
+        "visibleItemCount": 5,
+        "createdAt": "2026-12-22T10:55:37.421Z",
+        "updatedAt": "2026-12-22T10:55:37.628Z",
+        "archivedAt": null,
+        "settledOverride": null,
+        "settledAt": null,
+        "unsettledAt": null,
+        "snoozedUntil": null,
+        "snoozedAt": null,
+        "limitRecovery": null,
+        "pinnedAt": null,
+        "autoSettleDisabledAt": null,
+        "pinOrderKey": null,
+        "lastVisitedAt": "2026-12-22T10:55:37.420Z",
+        "opens": null,
+        "titleRegeneration": null,
+        "lastTitleRegeneration": null,
+        "deletedAt": null
+      }
+    },
+    {
+      "kind": "thread.updated",
+      "sequence": 197,
+      "location": "active",
+      "thread": {
+        "createdBy": "user",
+        "creationSource": "web",
+        "id": "00000000-0000-4000-8000-000000000014",
+        "projectId": "00000000-0000-4000-8000-000000000001",
+        "title": "Waiting thread",
+        "providerInstanceId": "stub",
+        "modelSelection": {
+          "instanceId": "stub",
+          "model": "stub-model"
+        },
+        "runtimeMode": "approval-required",
+        "interactionMode": "default",
+        "branch": null,
+        "worktreePath": null,
+        "pullRequests": [],
+        "lineage": {
+          "parentThreadId": null,
+          "relationshipToParent": null,
+          "rootThreadId": "00000000-0000-4000-8000-000000000014"
+        },
+        "forkedFrom": null,
+        "activeProviderThreadId": "provider-thread:ybpMTN7PnGcGwjWjp1XeCH",
+        "latestRunId": "run:thread:00000000-0000-4000-8000-000000000014:ordinal:1",
+        "latestRunRequestedAt": "2026-12-22T10:55:37.422Z",
+        "latestRunStartedAt": "2026-12-22T10:55:37.501Z",
+        "latestRunCompletedAt": "2026-12-22T10:55:37.628Z",
+        "latestRunStopRequested": false,
+        "latestRunBackgroundWake": false,
+        "latestRunQuiet": false,
+        "activeRunId": null,
+        "activityRunStartedAt": null,
+        "activityRunStatus": null,
+        "blockedOnThreadWait": false,
+        "status": "completed",
+        "lastError": null,
+        "lastErrorClass": null,
+        "lastErrorCode": null,
+        "usageLimitResetAt": null,
+        "pendingRuntimeRequest": null,
+        "pendingGuestMessageCount": 0,
+        "latestVisibleMessage": null,
+        "latestUserMessageAt": "2026-12-22T10:55:37.422Z",
+        "latestUserAuthoredMessageAt": "2026-12-22T10:55:37.422Z",
+        "hasActionableProposedPlan": false,
+        "pendingBackgroundTasks": [],
+        "providerInstanceHistory": ["stub"],
+        "goal": null,
+        "itemCount": 6,
+        "visibleItemCount": 6,
+        "createdAt": "2026-12-22T10:55:37.421Z",
+        "updatedAt": "2026-12-22T10:55:37.639Z",
+        "archivedAt": null,
+        "settledOverride": null,
+        "settledAt": null,
+        "unsettledAt": null,
+        "snoozedUntil": null,
+        "snoozedAt": null,
+        "limitRecovery": null,
+        "pinnedAt": null,
+        "autoSettleDisabledAt": null,
+        "pinOrderKey": null,
+        "lastVisitedAt": "2026-12-22T10:55:37.420Z",
+        "opens": null,
+        "titleRegeneration": null,
+        "lastTitleRegeneration": null,
+        "deletedAt": null
+      }
+    }
+  ]
+}

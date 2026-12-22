@@ -1,0 +1,30 @@
+[
+  {
+    "dir": "send",
+    "frame": {
+      "_tag": "Request",
+      "id": "1",
+      "tag": "orchestration.dispatchCommand",
+      "payload": {
+        "type": "thread.archive"
+      },
+      "headers": []
+    }
+  },
+  {
+    "dir": "recv",
+    "frame": {
+      "_tag": "Exit",
+      "requestId": "1",
+      "exit": {
+        "_tag": "Failure",
+        "cause": [
+          {
+            "_tag": "Die",
+            "defect": "Missing key\n  at [\"commandId\"]"
+          }
+        ]
+      }
+    }
+  }
+]

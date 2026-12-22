@@ -9,6 +9,7 @@
  */
 import type { ComponentType } from "react";
 import { ActivityPlace } from "./activity";
+import { CompanionPlace } from "./companion";
 import { keptPlaces } from "./kept";
 import { MessagesPlace } from "./messages";
 import { NotificationsPlace } from "./notifications";
@@ -26,6 +27,7 @@ function KeptNotificationsPlace() {
 export const PLACE_FEEDS: readonly (readonly [string, ComponentType])[] = [
   ["recordings", RecordingsPlace],
   ["messages", MessagesPlace],
+  ["companion", CompanionPlace],
   ["settings", SettingsPlace],
   ["notifications", KeptNotificationsPlace],
   ["sync", SyncPlace],

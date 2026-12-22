@@ -46,6 +46,8 @@ try {
     throw new Error("Missing LaunchAgent template");
   }
   execute("bun", ["scripts/check-client-secrets.ts", "dist", app, ...executables]);
+  // No file of T3 Code, the companion's own program (docs/companion.md).
+  execute("python3", ["scripts/check-companion-not-shipped.py", "dist", app]);
   console.info(
     "Pre-upload gate passed for frontend assets and uncompressed .app contents, including keeper-rec, keeper-cli, keeper-web-host and keeperd. Compressed DMG/tar archives are not scanned.",
   );

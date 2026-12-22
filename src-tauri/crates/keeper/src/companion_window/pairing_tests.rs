@@ -1,0 +1,271 @@
+//! Signing the window in, through the companion module of a real core beside
+//! a stand-in companion server: how many one-time codes keeper asks the server
+//! for in each case (1, 0, 0, 1), and that a code is loaded only once and only
+//! on the window's origin.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use keeper_companion_api::WindowSignInVm;
+use keeper_daemon::test_support::core_beside;
+use keeper_ports::companion::{GrantState, WindowSession};
+use keeper_testkit::companion::{Command, FakeCompanionServer, Script, WINDOW_CODE};
+use url::Url;
+
+use super::*;
+
+const ORIGIN: &str = "http://127.0.0.1:1";
+
+fn at(path: &str) -> Url {
+    Url::parse(&format!("{ORIGIN}{path}")).expect("an address")
+}
+
+/// The window: where its page stands, every address keeper loaded in it, and
+/// the person's answers, in order.
+#[derive(Default)]
+struct FakePage {
+    now: Mutex<Stands>,
+    loaded: Mutex<Vec<Url>>,
+    answers: Mutex<VecDeque<bool>>,
+    asked: AtomicUsize,
+    /// Where the page goes while the person is asked.
+    meanwhile: Mutex<Option<String>>,
+}
+
+impl FakePage {
+    fn loaded(&self) -> Vec<String> {
+        let loaded = self.loaded.lock().expect("page");
+        loaded.iter().map(|url| url.path().to_owned()).collect()
+    }
+    fn codes_loaded(&self) -> usize {
+        let loaded = self.loaded.lock().expect("page");
+        loaded
+            .iter()
+            .filter(|url| url.as_str().contains(WINDOW_CODE))
+            .count()
+    }
+    fn will(&self, yes: bool) {
+        self.answers.lock().expect("person").push_back(yes);
+    }
+    fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+}
+
+impl Page for FakePage {
+    fn load(&self, url: &Url) {
+        self.loaded.lock().expect("page").push(url.clone());
+    }
+    fn waits(&self) -> bool {
+        self.now.lock().expect("page").is_pair()
+    }
+    async fn ask(&self) -> bool {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        if let Some(path) = self.meanwhile.lock().expect("page").take() {
+            self.now.lock().expect("page").at(path, Instant::now());
+        }
+        self.answers
+            .lock()
+            .expect("person")
+            .pop_front()
+            .expect("the test said what the person answers")
+    }
+}
+
+fn codes(server: &FakeCompanionServer) -> usize {
+    server
+        .commands()
+        .iter()
+        .filter(|command| **command == Command::WindowCode)
+        .count()
+}
+
+/// The page went through `paths`.
+async fn through(pairing: &Mutex<Pairing>, page: &FakePage, paths: &[&str]) {
+    for path in paths {
+        let now = {
+            let mut now = page.now.lock().expect("page");
+            now.at((*path).to_owned(), Instant::now());
+            now.clone()
+        };
+        step(pairing, &now, page).await;
+    }
+}
+
+fn window(place: &str) -> Mutex<Pairing> {
+    Mutex::new(Pairing::new(Url::parse(ORIGIN).expect("o"), at(place)))
+}
+
+/// The first time, a second open with the session held, a restart, and a
+/// session taken back in the server, answered yes and then no.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_window_is_signed_in_once_and_asks_only_when_taken_back() {
+    let dir = tempfile::tempdir().expect("dir");
+    let server = FakeCompanionServer::new(Script::connected());
+    let core = core_beside(dir.path(), Arc::new(server.clone()));
+    crate::shell_registry::serve_for_test(Arc::new(core));
+
+    // The first time after connecting: signed in without asking, once.
+    let (page, pairing) = (FakePage::default(), window("/thread/t1"));
+    through(&pairing, &page, &["/thread/t1", "/pair"]).await;
+    assert_eq!(
+        (codes(&server), page.codes_loaded(), page.asked()),
+        (1, 1, 0)
+    );
+    through(&pairing, &page, &["/", "/thread/t1", "/thread/t3"]).await;
+    assert_eq!(page.loaded(), ["/pair", "/thread/t1"], "the place, once");
+
+    // A second open while the window's session holds: nothing is issued.
+    lock(&pairing).want(at("/thread/t2"));
+    through(&pairing, &page, &["/thread/t2"]).await;
+    assert_eq!((codes(&server), page.asked()), (1, 0));
+
+    // keeper restarts; the window's web data kept its session.
+    let (page, pairing) = (FakePage::default(), window("/thread/t1"));
+    through(&pairing, &page, &["/thread/t1"]).await;
+    assert_eq!((codes(&server), page.asked()), (1, 0));
+    assert!(page.loaded().is_empty());
+
+    // The person took the window's session back in the server: keeper asks,
+    // and the yes signs it in.
+    page.will(true);
+    through(&pairing, &page, &["/pair"]).await;
+    assert_eq!(
+        (codes(&server), page.asked(), page.codes_loaded()),
+        (2, 1, 1)
+    );
+    through(&pairing, &page, &["/", "/thread/t1"]).await;
+    assert_eq!(page.loaded(), ["/pair", "/thread/t1"]);
+
+    // Taken back again, and this time the person says no: nothing is issued,
+    // nobody is asked again until the page leaves and comes back.
+    page.will(false);
+    through(&pairing, &page, &["/pair", "/pair"]).await;
+    assert_eq!((codes(&server), page.asked()), (2, 2));
+    page.will(false);
+    through(&pairing, &page, &["/", "/pair"]).await;
+    assert_eq!((codes(&server), page.asked()), (2, 3));
+
+    // Signed in by hand while the person was being asked: their yes then
+    // issues nothing and takes the page nowhere.
+    page.will(true);
+    *page.meanwhile.lock().expect("page") = Some("/".to_owned());
+    through(&pairing, &page, &["/", "/pair"]).await;
+    assert_eq!((codes(&server), page.asked()), (2, 4));
+    assert_eq!(page.codes_loaded(), 1);
+}
+
+/// keeper is not connected: no code, no dialog, and nothing loaded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disconnected_companion_signs_nothing_in() {
+    let dir = tempfile::tempdir().expect("dir");
+    let server = FakeCompanionServer::new(Script {
+        grant: GrantState::None,
+        window: WindowSession::Never,
+        ..Script::connected()
+    });
+    let core = core_beside(dir.path(), Arc::new(server.clone()));
+    crate::shell_registry::serve_for_test(Arc::new(core));
+    let (page, pairing) = (FakePage::default(), window("/"));
+    through(&pairing, &page, &["/pair", "/pair"]).await;
+    assert_eq!((codes(&server), page.asked()), (0, 0));
+    assert!(page.loaded().is_empty());
+}
+
+/// One sign-in per arrival at `/pair`, and a code off the window's origin is
+/// never loaded.
+#[test]
+fn the_machine_asks_once_per_arrival_and_loads_only_its_origin() {
+    let now = Instant::now();
+    let mut pairing = Pairing::new(Url::parse(ORIGIN).expect("o"), at("/thread/t1"));
+    let mut stands = Stands::default();
+    let mut seen = |pairing: &mut Pairing, path: &str| {
+        stands.at(path.to_owned(), now);
+        pairing.seen(&stands)
+    };
+    assert_eq!(seen(&mut pairing, "/pair"), Step::SignIn);
+    assert_eq!(seen(&mut pairing, "/pair"), Step::Nothing);
+
+    let foreign = WindowSignInVm {
+        url: format!("http://127.0.0.1:2/pair#token={WINDOW_CODE}"),
+        origin: ORIGIN.to_owned(),
+    };
+    assert_eq!(pairing.code(&foreign), None);
+    let lying = WindowSignInVm {
+        url: format!("{ORIGIN}/pair#token={WINDOW_CODE}"),
+        origin: "http://127.0.0.1:2".to_owned(),
+    };
+    assert_eq!(pairing.code(&lying), None);
+    assert_eq!(seen(&mut pairing, "/"), Step::Nothing, "no sign-in");
+
+    assert_eq!(seen(&mut pairing, "/pair"), Step::SignIn, "a new arrival");
+    let good = WindowSignInVm {
+        url: format!("{ORIGIN}/pair#token={WINDOW_CODE}"),
+        origin: ORIGIN.to_owned(),
+    };
+    assert!(pairing.code(&good).is_some());
+    assert_eq!(seen(&mut pairing, "/pair"), Step::Nothing);
+    pairing.want(at("/thread/t9?x=1"));
+    assert_eq!(seen(&mut pairing, "/"), Step::Go(at("/thread/t9?x=1")));
+    assert_eq!(seen(&mut pairing, "/"), Step::Nothing, "once");
+
+    // A sign-in that came to nothing (keeper not yet connected): the page
+    // stays on `/pair` and nothing retries until the person opens it again.
+    assert_eq!(seen(&mut pairing, "/pair"), Step::SignIn);
+    assert_eq!(seen(&mut pairing, "/pair"), Step::Nothing);
+    pairing.want(at("/thread/t1"));
+    assert_eq!(seen(&mut pairing, "/pair"), Step::SignIn, "the next open");
+}
+
+/// Signed in again, the window is where the person was: the conversation
+/// they had gone to, and not one the client only passed through.
+#[test]
+fn a_later_sign_in_goes_back_to_where_the_person_was() {
+    let start = Instant::now();
+    let after = |ms| start + Duration::from_millis(ms);
+    let good = WindowSignInVm {
+        url: format!("{ORIGIN}/pair#token={WINDOW_CODE}"),
+        origin: ORIGIN.to_owned(),
+    };
+    let mut pairing = Pairing::new(Url::parse(ORIGIN).expect("o"), at("/new?prompt=hi"));
+    let mut stands = Stands::default();
+    let mut seen = |pairing: &mut Pairing, path: &str, now| {
+        stands.at(path.to_owned(), now);
+        pairing.seen(&stands)
+    };
+    assert_eq!(seen(&mut pairing, "/new", start), Step::Nothing);
+    assert_eq!(seen(&mut pairing, "/", after(200)), Step::Nothing, "passed");
+    assert_eq!(seen(&mut pairing, "/pair", after(400)), Step::SignIn);
+    assert!(pairing.code(&good).is_some());
+    let asked = Step::Go(at("/new?prompt=hi"));
+    assert_eq!(seen(&mut pairing, "/", after(900)), asked);
+
+    assert_eq!(
+        seen(&mut pairing, "/thread/t7", after(1_000)),
+        Step::Nothing
+    );
+    assert_eq!(seen(&mut pairing, "/pair", after(60_000)), Step::SignIn);
+    assert!(pairing.code(&good).is_some());
+    assert_eq!(
+        seen(&mut pairing, "/", after(61_000)),
+        Step::Go(at("/thread/t7"))
+    );
+}
+
+/// What the page did while the person was asked something is not lost for its
+/// last word being all that is kept: an arrival it made meanwhile is a new
+/// one, and one it did not make is not.
+#[test]
+fn an_arrival_is_counted_however_late_it_is_looked_at() {
+    let now = Instant::now();
+    let mut pairing = Pairing::new(Url::parse(ORIGIN).expect("o"), at("/thread/t1"));
+    let mut stands = Stands::default();
+    stands.at(PAIR.to_owned(), now);
+    assert_eq!(pairing.seen(&stands), Step::SignIn);
+    stands.at(PAIR.to_owned(), now);
+    assert_eq!(pairing.seen(&stands), Step::Nothing);
+    stands.at("/".to_owned(), now);
+    stands.at(PAIR.to_owned(), now);
+    assert_eq!(pairing.seen(&stands), Step::SignIn);
+}

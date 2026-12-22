@@ -1,0 +1,590 @@
+//! The companion port's provider for T3 Code (CO/AD-3): it finds the
+//! person's own T3 server on this device, takes keeper's credential from T3's
+//! own command line (CO/AD-5), and speaks its wire over loopback only
+//! (CO/AD-2, CO/AD-6). It alone knows that wire.
+//!
+//! Every composition root asks [`server`] for it. Making it reads nothing —
+//! no file of T3's home, no socket, no secret: the first question to it does.
+//!
+//! **Discovery runs on every call** ([`discover`]): before anything that
+//! carries keeper's credential, the runtime file, its process, the listening
+//! socket's owner and the loopback origin are checked again, so a restarted
+//! server on a new port is found and a stale file whose port someone else took
+//! is refused. **Every connection is then checked for itself** ([`peer`]): the
+//! token is written only to one whose far end a program of the person's took.
+//!
+//! The pieces, one file each: [`discover`] (where and whose), [`trust`]
+//! (which files are the person's), [`peer`] (whose program took a
+//! connection), [`http`] (the reads), [`socket`] (the WebSocket on a thread
+//! of its own), [`cli`] (T3's command line), [`credential`] (keeper's
+//! credential in its secret store), [`decode`] (the wire's fields keeper
+//! reads, protocol note §6), [`limits`] (the most keeper takes) and
+//! [`watch`] (the shell stream, reconnecting).
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use keeper_ports::companion::{
+    Archived, BoxFuture, BoxStream, Clock, CompanionError, CompanionServer, Cursor, Grant,
+    GrantState, Organize, Page, Refusal, Secrets, ServerFacts, Snapshot, Transcript, WatchEvent,
+    WindowCode, WindowPlace, WindowSession, WindowTarget,
+};
+use serde_json::{json, Value};
+
+mod cli;
+mod credential;
+mod decode;
+mod discover;
+mod http;
+mod limits;
+mod peer;
+mod socket;
+#[cfg(unix)]
+mod trust;
+mod watch;
+
+use credential::Credential;
+use discover::Found;
+use peer::Sockets;
+
+/// The environment variable naming T3's command line; else `t3` on the
+/// `PATH`, else `<home>/bin/t3` (CO/AD-5).
+pub const CLI_VAR: &str = "KEEPER_COMPANION_CLI";
+
+/// The environment variable naming T3's home; else [`T3_HOME_VAR`], else
+/// `~/.t3` (CO/AD-5).
+pub const HOME_VAR: &str = "KEEPER_COMPANION_HOME";
+
+/// T3's own variable for its home.
+pub const T3_HOME_VAR: &str = "T3CODE_HOME";
+
+/// The orchestration protocol keeper speaks (CO/AD-6).
+pub const PROTOCOL: u32 = 2;
+
+/// What of this process's environment says where T3 is. Reading it opens no
+/// file: a test names a home and a command line of its own and never meets
+/// the person's.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Environment {
+    /// [`CLI_VAR`].
+    pub cli: Option<PathBuf>,
+    /// [`HOME_VAR`].
+    pub home: Option<PathBuf>,
+    /// [`T3_HOME_VAR`].
+    pub t3_home: Option<PathBuf>,
+    /// The person's home directory.
+    pub user_home: Option<PathBuf>,
+    /// `PATH`, as it is.
+    pub path: Option<OsString>,
+}
+
+impl Environment {
+    /// This process's, for the person whose home is `user_home`.
+    #[must_use]
+    pub fn of_this_process(user_home: Option<PathBuf>) -> Self {
+        // A variable set to nothing says nothing.
+        let named = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+        Self {
+            cli: named(CLI_VAR).map(PathBuf::from),
+            home: named(HOME_VAR).map(PathBuf::from),
+            t3_home: named(T3_HOME_VAR).map(PathBuf::from),
+            user_home,
+            path: named("PATH"),
+        }
+    }
+
+    /// T3's home: the first one named.
+    #[must_use]
+    pub fn t3(&self) -> Option<PathBuf> {
+        self.home
+            .clone()
+            .or_else(|| self.t3_home.clone())
+            .or_else(|| self.user_home.as_ref().map(|home| home.join(".t3")))
+    }
+}
+
+/// What the provider is lent.
+#[derive(Clone)]
+pub struct Config {
+    pub environment: Environment,
+    /// Where keeper's credential is kept, under `companion/<environment id>`.
+    pub secrets: Arc<dyn Secrets>,
+    pub clock: Arc<dyn Clock>,
+}
+
+/// The person's T3 server as `config` finds it. Reads nothing: the first
+/// question to it does.
+#[must_use]
+pub fn server(config: Config) -> Option<Arc<dyn CompanionServer>> {
+    Some(Arc::new(T3Server::new(config)))
+}
+
+/// How long things may take, and the pauses between them. Fields, so a test
+/// runs the same code in milliseconds.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Timing {
+    /// `probe`, whatever the server does.
+    pub probe: Duration,
+    /// `check`, whatever the server or the command line does.
+    pub check: Duration,
+    /// One HTTP read with the credential, one call on a socket, and a
+    /// subscription's catching up, each whole.
+    pub request: Duration,
+    /// One run of T3's command line.
+    pub cli: Duration,
+    /// A socket's opening, whole: the TCP connect, the check of who took
+    /// it, and the upgrade.
+    pub connect: Duration,
+    /// How long a socket's thread blocks in a read before it looks at what
+    /// it is asked to send, or whether it is still wanted.
+    pub tick: Duration,
+    /// A socket that heard nothing this long sends a `Ping`.
+    pub ping: Duration,
+    /// A socket that heard nothing this long is lost (protocol note §4).
+    pub liveness: Duration,
+    /// The first pause before a watch reconnects; it doubles up to
+    /// `backoff_max`, and starts again after `Live`.
+    pub backoff_first: Duration,
+    pub backoff_max: Duration,
+    /// Within this much of its end, keeper's credential is renewed (CO/AD-5).
+    pub renew_within_ms: u64,
+    /// How long the window's own session is remembered to hold (CO/AD-8).
+    pub window_ms: u64,
+}
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            probe: Duration::from_secs(3),
+            check: Duration::from_secs(10),
+            request: Duration::from_secs(30),
+            cli: Duration::from_secs(8),
+            connect: Duration::from_secs(5),
+            tick: Duration::from_millis(200),
+            ping: Duration::from_secs(20),
+            liveness: Duration::from_secs(45),
+            backoff_first: Duration::from_secs(1),
+            backoff_max: Duration::from_secs(30),
+            renew_within_ms: 3 * DAY_MS,
+            window_ms: 30 * DAY_MS,
+        }
+    }
+}
+
+/// What every call of one provider shares.
+pub(crate) struct Inner {
+    pub config: Config,
+    pub timing: Timing,
+    /// The person's user id: the owner a runtime file and a listening socket
+    /// must have. `None` where it cannot be told, and nothing is accepted.
+    pub uid: Option<u32>,
+    pub sockets: Arc<dyn Sockets>,
+    /// Held around every change of the credential ([`credential`]).
+    pub credentials: Arc<tokio::sync::Mutex<()>>,
+    /// The environment id of the last server found: what `revoke` forgets
+    /// when the server cannot be found. No credential.
+    pub last_environment: std::sync::Mutex<Option<String>>,
+    /// When `check` tries again to end what is owed an end
+    /// ([`credential::Owed`]).
+    owed_at_ms: AtomicU64,
+    /// What is owed an end and the store did not keep, by environment id. No
+    /// credential.
+    unkept: std::sync::Mutex<BTreeMap<String, Vec<credential::Owed>>>,
+}
+
+impl Inner {
+    fn owed_again(&self, at_ms: u64) {
+        self.owed_at_ms.store(at_ms, Ordering::Release);
+    }
+
+    fn owed_due(&self, now_ms: u64) -> bool {
+        self.owed_at_ms.load(Ordering::Acquire) <= now_ms
+    }
+
+    fn unkept(&self) -> MutexGuard<'_, BTreeMap<String, Vec<credential::Owed>>> {
+        self.unkept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `owed`, and nothing else, is what the store did not keep.
+    fn remember(&self, environment_id: &str, owed: Vec<credential::Owed>) {
+        if owed.is_empty() {
+            self.unkept().remove(environment_id);
+        } else {
+            self.unkept().insert(environment_id.to_owned(), owed);
+        }
+    }
+
+    fn remembered(&self, environment_id: &str) -> Vec<credential::Owed> {
+        self.unkept()
+            .get(environment_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+/// The person's T3 server on this device.
+#[derive(Clone)]
+pub struct T3Server {
+    inner: Arc<Inner>,
+}
+
+/// This process's user id. `None` for the one a user namespace shows for
+/// everybody it does not map: it names nobody.
+fn own_uid() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        Some(rustix::process::getuid().as_raw()).filter(|uid| *uid != trust::UNMAPPED)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// `work`, or [`CompanionError::Unreachable`] once `limit` has passed.
+async fn bounded<T>(
+    limit: Duration,
+    work: impl Future<Output = Result<T, CompanionError>>,
+) -> Result<T, CompanionError> {
+    tokio::time::timeout(limit, work)
+        .await
+        .unwrap_or(Err(CompanionError::Unreachable))
+}
+
+impl T3Server {
+    /// The provider, having read nothing.
+    #[must_use]
+    pub fn new(config: Config) -> Self {
+        Self::with(config, Timing::default(), own_uid(), Arc::new(peer::System))
+    }
+
+    pub(crate) fn with(
+        config: Config,
+        timing: Timing,
+        uid: Option<u32>,
+        sockets: Arc<dyn Sockets>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                config,
+                timing,
+                uid,
+                sockets,
+                credentials: Arc::default(),
+                last_environment: std::sync::Mutex::default(),
+                owed_at_ms: AtomicU64::new(0),
+                unkept: std::sync::Mutex::default(),
+            }),
+        }
+    }
+
+    pub(crate) fn inner(&self) -> &Inner {
+        &self.inner
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.inner.config.clock.now_ms()
+    }
+
+    /// The server, found and checked now, within the probe's bound.
+    pub(crate) async fn found(&self) -> Result<Found, CompanionError> {
+        let found = bounded(self.inner.timing.probe, discover::discover(&self.inner)).await?;
+        *self
+            .inner
+            .last_environment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(found.facts.environment_id.clone());
+        Ok(found)
+    }
+
+    /// The environment id of the last server found.
+    pub(crate) fn last_environment(&self) -> Option<String> {
+        self.inner
+            .last_environment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// [`T3Server::found`], when it speaks keeper's protocol; else its
+    /// version, and nothing more is asked of it.
+    pub(crate) async fn speaking(&self) -> Result<Found, CompanionError> {
+        let found = self.found().await?;
+        if found.facts.protocol != PROTOCOL {
+            return Err(CompanionError::WrongVersion(found.facts.version));
+        }
+        Ok(found)
+    }
+
+    /// The server found now, and keeper's credential for it.
+    pub(crate) async fn connected(&self) -> Result<(Found, Credential), CompanionError> {
+        let found = self.speaking().await?;
+        let record = self
+            .load(&found.facts.environment_id)
+            .await?
+            .ok_or(CompanionError::NotConnected)?;
+        if record.revoked {
+            return Err(CompanionError::Revoked);
+        }
+        if record.expires_at_ms <= self.now_ms() {
+            return Err(CompanionError::NotConnected);
+        }
+        let (Some(token), Some(session_id)) = (record.token, record.session_id) else {
+            return Err(CompanionError::NotConnected);
+        };
+        Ok((found, Credential { token, session_id }))
+    }
+
+    /// An HTTP read with the credential, as JSON.
+    async fn read(&self, segments: &[&str], query: Option<&str>) -> Result<Value, CompanionError> {
+        let (found, Credential { token, session_id }) = self.connected().await?;
+        let url = found.base.url(segments, query);
+        let answer = http::get(
+            &self.inner,
+            &url,
+            Some(&token),
+            self.inner.timing.request,
+            limits::LARGE_BODY,
+        )
+        .await;
+        drop(token);
+        let body = self
+            .answered(&found, &session_id, answer.and_then(http::Answer::ok))
+            .await?;
+        serde_json::from_slice(&body).map_err(|_| CompanionError::Protocol)
+    }
+
+    /// A socket opened with the credential, on the server found now.
+    pub(crate) async fn open(&self) -> Result<socket::Socket, CompanionError> {
+        let (found, Credential { token, session_id }) = self.connected().await?;
+        let timing = &self.inner.timing;
+        let opened = bounded(timing.connect, async {
+            let connection = peer::connect(&self.inner, found.base.address()).await?;
+            socket::open(
+                connection,
+                &found.base,
+                &token,
+                &found.facts.version,
+                timing,
+            )
+            .await
+        })
+        .await;
+        drop(token);
+        self.answered(&found, &session_id, opened).await
+    }
+
+    /// One socket call on a connection of its own.
+    pub(crate) async fn call(&self, tag: &str, payload: Value) -> Result<Value, CompanionError> {
+        let mut socket = self.open().await?;
+        socket.call(tag, payload).await
+    }
+
+    /// The active state, from the HTTP shell.
+    async fn shell(&self) -> Result<Value, CompanionError> {
+        self.read(
+            &["api", "orchestration", "shell"],
+            Some("omitIdleSubagents=1&omitOlderSettled=1"),
+        )
+        .await
+    }
+
+    async fn older(&self, cursor: Option<Cursor>, limit: u32) -> Result<Page, CompanionError> {
+        let limit = limit.min(decode::OLDER_MAX);
+        let before = match cursor {
+            Some(cursor) => decode::before(&cursor)?,
+            None => match decode::older_before(&self.shell().await?) {
+                Some(before) => json!({ "settledAt": before }),
+                None => return Ok(Page::default()),
+            },
+        };
+        let value = self
+            .call(
+                "orchestration.getOlderSettledThreads",
+                json!({ "before": before, "limit": limit }),
+            )
+            .await?;
+        decode::older(&value, limit)
+    }
+
+    async fn transcript_of(&self, thread_id: &str) -> Result<Transcript, CompanionError> {
+        if !discover::thread_id(thread_id) {
+            return Err(CompanionError::ThreadNotFound);
+        }
+        let value = self
+            .read(
+                &["api", "orchestration", "threads", thread_id, "transcript"],
+                None,
+            )
+            .await?;
+        decode::transcript(&value)
+    }
+
+    /// `change` as one command: its id is chosen once and sent again, the
+    /// same, after a lost socket (protocol note §7).
+    async fn organize_once(&self, thread_id: &str, change: Organize) -> Result<(), CompanionError> {
+        const ATTEMPTS: u32 = 3;
+        let payload = command(thread_id, change, &uuid::Uuid::new_v4().to_string());
+        let mut attempt = 1;
+        loop {
+            match self
+                .call("orchestration.dispatchCommand", payload.clone())
+                .await
+            {
+                Err(CompanionError::Unreachable | CompanionError::NotRunning)
+                    if attempt < ATTEMPTS =>
+                {
+                    attempt += 1;
+                    tokio::time::sleep(self.inner.timing.backoff_first).await;
+                }
+                answer => return answer.map(drop),
+            }
+        }
+    }
+
+    async fn place(&self, target: WindowTarget) -> Result<WindowPlace, CompanionError> {
+        if matches!(&target, WindowTarget::Thread(id) if !discover::thread_id(id)) {
+            return Err(CompanionError::ThreadNotFound);
+        }
+        let found = self.speaking().await?;
+        let origin = found.base.origin();
+        let url = match target {
+            WindowTarget::Home => format!("{origin}/"),
+            WindowTarget::Thread(id) => found
+                .base
+                .url(&[&found.facts.environment_id, &id], None)
+                .to_string(),
+            WindowTarget::New { prompt, .. } => match prompt.filter(|text| !text.is_empty()) {
+                Some(text) => {
+                    let text: String =
+                        url::form_urlencoded::byte_serialize(text.as_bytes()).collect();
+                    format!("{origin}/new?prompt={text}")
+                }
+                None => format!("{origin}/new"),
+            },
+        };
+        Ok(WindowPlace { url, origin })
+    }
+}
+
+/// The `orchestration.dispatchCommand` payload of `change` (protocol note §7).
+fn command(thread_id: &str, change: Organize, command_id: &str) -> Value {
+    let kind = match change {
+        Organize::Settle => "thread.settle",
+        Organize::Unsettle => "thread.unsettle",
+        Organize::Archive => "thread.archive",
+        Organize::Unarchive => "thread.unarchive",
+        Organize::Pin => "thread.pin",
+        Organize::Unpin => "thread.unpin",
+        Organize::Snooze { .. } => "thread.snooze",
+        Organize::Unsnooze => "thread.unsnooze",
+    };
+    let mut payload = json!({ "type": kind, "commandId": command_id, "threadId": thread_id });
+    match change {
+        Organize::Unsettle | Organize::Unsnooze => payload["reason"] = json!("user"),
+        Organize::Snooze { until_ms } => payload["snoozedUntil"] = json!(decode::iso(until_ms)),
+        _ => {}
+    }
+    payload
+}
+
+/// keeper's own sentence for a refusal of its own making.
+pub(crate) fn refused(sentence: &str) -> CompanionError {
+    CompanionError::Refused(Refusal::new(sentence))
+}
+
+impl CompanionServer for T3Server {
+    fn probe(&self) -> BoxFuture<'_, Result<ServerFacts, CompanionError>> {
+        Box::pin(async move { self.found().await.map(|found| found.facts) })
+    }
+
+    fn snapshot(&self) -> BoxFuture<'_, Result<Snapshot, CompanionError>> {
+        Box::pin(async move { decode::snapshot(&self.shell().await?) })
+    }
+
+    fn watch(&self, sequence: u64) -> BoxStream<'static, WatchEvent> {
+        watch::stream(self.clone(), sequence)
+    }
+
+    fn archived(&self) -> BoxFuture<'_, Result<Archived, CompanionError>> {
+        Box::pin(async move {
+            let value = self
+                .call("orchestration.getArchivedShellSnapshot", json!({}))
+                .await?;
+            decode::archived(&value)
+        })
+    }
+
+    fn older_settled(
+        &self,
+        cursor: Option<Cursor>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<Page, CompanionError>> {
+        Box::pin(self.older(cursor, limit))
+    }
+
+    fn transcript(
+        &self,
+        thread_id: &str,
+        _cursor: Option<Cursor>,
+    ) -> BoxFuture<'_, Result<Transcript, CompanionError>> {
+        // One page: T3 sends a transcript whole.
+        let thread_id = thread_id.to_owned();
+        Box::pin(async move { self.transcript_of(&thread_id).await })
+    }
+
+    fn organize(
+        &self,
+        thread_id: &str,
+        change: Organize,
+    ) -> BoxFuture<'_, Result<(), CompanionError>> {
+        let thread_id = thread_id.to_owned();
+        Box::pin(async move { self.organize_once(&thread_id, change).await })
+    }
+
+    fn issue(&self) -> BoxFuture<'_, Result<Grant, CompanionError>> {
+        Box::pin(self.issue_grant())
+    }
+
+    fn check(&self) -> BoxFuture<'_, Result<GrantState, CompanionError>> {
+        Box::pin(bounded(self.inner.timing.check, self.check_grant()))
+    }
+
+    fn revoke(&self) -> BoxFuture<'_, Result<(), CompanionError>> {
+        Box::pin(self.revoke_grant())
+    }
+
+    fn window_place(
+        &self,
+        target: WindowTarget,
+    ) -> BoxFuture<'_, Result<WindowPlace, CompanionError>> {
+        Box::pin(self.place(target))
+    }
+
+    fn window_session(&self) -> BoxFuture<'_, Result<WindowSession, CompanionError>> {
+        Box::pin(self.window_state())
+    }
+
+    fn window_code(&self) -> BoxFuture<'_, Result<WindowCode, CompanionError>> {
+        Box::pin(self.window_sign_in())
+    }
+
+    fn window_revoke(&self) -> BoxFuture<'_, Result<(), CompanionError>> {
+        Box::pin(self.window_end())
+    }
+}
+
+// The scripted server, the fake command line and the live test stand on
+// Unix: a shell script, file modes, the owner of a file.
+#[cfg(all(test, unix))]
+mod live;
+#[cfg(all(test, unix))]
+mod tests;

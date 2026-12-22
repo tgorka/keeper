@@ -446,7 +446,7 @@ fn the_app_module_starts_and_declares_todays_interface() {
         .iter()
         .map(|category| category.sections.len())
         .sum();
-    assert_eq!(total_sections, 27);
+    assert_eq!(total_sections, 28);
 
     let panel_kind_ids: Vec<&str> = registry
         .panel_kinds

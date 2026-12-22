@@ -99,6 +99,9 @@ pub struct SettingsAnswer {
     pub surfaces: bool,
     /// The browser extension's door (KD/AD-6), on top of `enabled`.
     pub web: bool,
+    /// The companion's switch (`companion.enabled`, CO/AD-2).
+    #[serde(default)]
+    pub companion: bool,
     /// Which process hosts keeper's core on this device.
     pub daemon_mode: DaemonMode,
     /// Which process hosts it now.
@@ -141,6 +144,10 @@ pub struct SettingsChange {
     pub surfaces: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web: Option<bool>,
+    /// The companion's switch (`companion.enabled`, CO/AD-2): the person's
+    /// alone, as the socket's is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_mode: Option<DaemonMode>,
 }
@@ -253,7 +260,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         Kind::Query,
         Effect::Secret,
         "the local socket's switches on this device: on or off, the reach list, the write \
-         mode, the ticked vaults, surfaces, the Web door and daemon mode",
+         mode, the ticked vaults, surfaces, the Web door and daemon mode; and the companion's",
         no_input,
         settings_answer,
         &["wire", "settings"],
@@ -262,7 +269,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
         "wire.settings_set",
         Kind::Command,
         Effect::Decide,
-        "change the local socket's switches on this device; a field left out stays",
+        "change the local socket's switches, or the companion's, on this device; a field left \
+         out stays",
         settings_change,
         settings_answer,
         &["wire", "settings-set"],

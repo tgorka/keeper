@@ -74,6 +74,8 @@ impl Counts {
 /// - `fx.barrier` (query): waits at a `barrier_parties`-party barrier, then answers its input;
 /// - `fx.big` (query): answers `{"s": "<input.bytes x's>"}`;
 /// - `fx.fail_path` (query): fails `UNAVAILABLE` with a detail naming a path;
+/// - `fx.neighbour` (query): fails `UNAVAILABLE` `not_running`, of another
+///   program's;
 /// - `fx.cmd` (command): waits at `gate`, then answers its input;
 /// - `fx.stream` (stream): `input.count` events (none: endless), never pausing,
 ///   each `{"n": i, "pad": "<input.pad x's>"}`;
@@ -121,6 +123,7 @@ const OPS: &[(&str, Kind)] = &[
     ("fx.barrier", Kind::Query),
     ("fx.big", Kind::Query),
     ("fx.fail_path", Kind::Query),
+    ("fx.neighbour", Kind::Query),
     ("fx.cmd", Kind::Command),
     ("fx.stream", Kind::Stream),
     ("fx.stream_held", Kind::Stream),
@@ -174,6 +177,11 @@ impl Dispatch for FixtureDispatch {
                     ErrorCode::Unavailable,
                     "storage_unavailable",
                     "cannot open /home/secret-person/.local/share/keeper.db",
+                )),
+                "fx.neighbour" => Err(OpError::new(
+                    ErrorCode::Unavailable,
+                    "not_running",
+                    "The neighbour does not run.",
                 )),
                 "fx.cmd" => {
                     fx.counts.commands_started.fetch_add(1, Ordering::SeqCst);

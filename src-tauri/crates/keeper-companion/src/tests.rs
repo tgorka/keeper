@@ -1,0 +1,954 @@
+#![allow(clippy::expect_used, clippy::panic)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use keeper_companion_api::{
+    CompanionReason, HistoryState, KeepInput, KeepScope, NextInput, OrganizeChange, OrganizeInput,
+    SaveInput, Shelf, ThreadsInput, WindowInput, WindowSignInInput,
+};
+use keeper_ports::companion::{
+    Change, CompanionError, CompanionServer as _, Consent, ConsentScope, DriveFacts, GrantState,
+    History as _, ProjectRecord, Reader, Refusal, ServerFacts, Snapshot, ThreadRecord,
+    WindowSession, Written,
+};
+use keeper_testkit::companion::{
+    Command, FakeCompanionServer, RecordedHome, Script, ENVIRONMENT, HOLDS_UNTIL_MS, WINDOW_CODE,
+};
+
+use crate::bench::{settle, soon, Bench};
+use crate::health::Stopped;
+use crate::{
+    connect, history, index, organize, settings, status, window, Companion, Connection, Fault,
+    Listing, Notice, Notices,
+};
+
+/// Every operation other than `status` and `settings`, each answered. A yes
+/// taken back is `taking_a_yes_back_needs_no_server`'s.
+async fn every_other(companion: &Companion) -> Vec<(&'static str, Result<(), Fault>)> {
+    let threads = ThreadsInput {
+        shelf: Shelf::Active,
+        cursor: None,
+        limit: None,
+    };
+    let next = NextInput {
+        revision: 0,
+        shelf: Shelf::Active,
+        limit: None,
+    };
+    let change = OrganizeInput {
+        thread_id: "t1".to_owned(),
+        change: OrganizeChange::Pin,
+        snoozed_until_ms: None,
+    };
+    let keep = KeepInput {
+        scope: KeepScope::All,
+        project_id: None,
+        drive: Some(DRIVE.to_owned()),
+        readers_seen: Vec::new(),
+    };
+    let save = SaveInput {
+        thread_id: "t1".to_owned(),
+    };
+    let place = WindowInput::default();
+    let sign_in = WindowSignInInput { confirmed: true };
+    vec![
+        (
+            "threads",
+            index::threads(companion, threads).await.map(drop),
+        ),
+        ("next", index::next(companion, next).await.map(drop)),
+        (
+            "organize",
+            organize::organize(companion, change).await.map(drop),
+        ),
+        ("connect", connect::connect(companion).await.map(drop)),
+        ("disconnect", connect::disconnect(companion).await.map(drop)),
+        ("keep", history::keep(companion, keep).await.map(drop)),
+        ("save", history::save(companion, save).await.map(drop)),
+        ("window", window::window(companion, place).await.map(drop)),
+        (
+            "window_sign_in",
+            window::sign_in(companion, sign_in).await.map(drop),
+        ),
+    ]
+}
+
+fn facts(protocol: u32) -> Result<ServerFacts, CompanionError> {
+    Script::default().facts.map(|facts| ServerFacts {
+        version: "0.1.17".to_owned(),
+        protocol,
+        ..facts
+    })
+}
+
+/// E01-REQ-03: while the switch is off the server is asked nothing, by
+/// `status`, `settings` or any other operation, and the status says `off`.
+#[tokio::test]
+async fn the_switch_off_asks_the_server_nothing() {
+    let bench = Bench::new(Script::connected());
+    bench.switch.turn(false);
+    let answer = status::status(&bench.companion).await;
+    assert!(!answer.available && !answer.enabled && !answer.found);
+    assert_eq!(answer.reason, Some(CompanionReason::Off));
+    assert_eq!(answer.sentence, CompanionReason::Off.sentence());
+    let shown = settings::settings(&bench.companion)
+        .await
+        .expect("settings");
+    assert_eq!(shown.status, answer);
+    assert!(shown.server.is_none() && shown.projects.is_empty() && shown.drives.is_empty());
+    for (op, answer) in every_other(&bench.companion).await {
+        assert_eq!(
+            answer,
+            Err(Fault::Unavailable(CompanionReason::Off)),
+            "{op}"
+        );
+    }
+    assert!(bench.fake.calls().is_empty(), "{:?}", bench.fake.calls());
+}
+
+/// E01-REQ-03: with no server composed, the status says the companion is not
+/// available, switch on or off, and every other operation the same.
+#[tokio::test]
+async fn no_server_answers_unavailable() {
+    let bench = Bench::over(Script::default(), |_| None);
+    for on in [false, true] {
+        bench.switch.turn(on);
+        let answer = status::status(&bench.companion).await;
+        assert!(!answer.available);
+        assert_eq!(answer.enabled, on);
+        assert_eq!(answer.reason, Some(CompanionReason::Unavailable));
+        for (op, answer) in every_other(&bench.companion).await {
+            assert_eq!(
+                answer,
+                Err(Fault::Unavailable(CompanionReason::Unavailable)),
+                "{op}"
+            );
+        }
+    }
+    // Nothing to follow: the run ends at once instead of waiting for a switch.
+    soon(Arc::clone(&bench.companion).follow(std::future::pending())).await;
+}
+
+/// CO/AD-2: a switch turned off while a probe waits drops the probe, asks
+/// the server nothing more, and answers `off`.
+#[tokio::test]
+async fn the_switch_off_in_the_middle_of_a_probe_ends_it() {
+    let bench = Bench::new(Script::connected());
+    let hold = bench.fake.hold("probe");
+    let companion = Arc::clone(&bench.companion);
+    let asked = tokio::spawn(async move { status::status(&companion).await });
+    soon(bench.fake.called("probe", 1)).await;
+    bench.switch.turn(false);
+    let answer = soon(asked).await.expect("the status");
+    assert_eq!(answer.reason, Some(CompanionReason::Off));
+    assert!(!answer.enabled && !answer.found);
+    drop(hold);
+    settle().await;
+    assert_eq!(bench.fake.calls(), ["probe"], "no check after it");
+    assert_eq!(bench.companion.environment(), None);
+}
+
+/// The same on disk: the probe of a server that finds itself through its home
+/// has read one file when the switch goes off, and never reads the second. A
+/// home is not read at all while the switch is off.
+#[tokio::test]
+async fn a_home_is_not_read_any_more_once_the_switch_goes_off() {
+    let home = Arc::new(RecordedHome::new().expect("a home"));
+    let bench = Bench::over(Script::connected(), |fake| {
+        Some(Arc::new(fake.clone().at_home(Arc::clone(&home))))
+    });
+    bench.switch.turn(false);
+    status::status(&bench.companion).await;
+    settings::settings(&bench.companion)
+        .await
+        .expect("settings");
+    every_other(&bench.companion).await;
+    assert!(home.reads().is_empty(), "{:?}", home.reads());
+
+    bench.switch.turn(true);
+    let companion = Arc::clone(&bench.companion);
+    let asked = tokio::spawn(async move { status::status(&companion).await });
+    soon(home.reached()).await;
+    bench.switch.turn(false);
+    let answer = soon(asked).await.expect("the status");
+    assert_eq!(answer.reason, Some(CompanionReason::Off));
+    home.go_on();
+    settle().await;
+    assert_eq!(
+        home.reads(),
+        [std::path::Path::new("userdata/server-runtime.json")]
+    );
+    assert_eq!(bench.fake.calls(), ["probe"]);
+}
+
+/// The same between any two questions of an operation that asks several: the
+/// one waiting is dropped, and the next is never asked.
+#[tokio::test]
+async fn the_switch_off_between_two_questions_asks_no_second() {
+    for (held, before) in [
+        ("check", vec!["check"]),
+        ("window_session", vec!["check", "window_session"]),
+    ] {
+        let bench = Bench::new(Script::connected());
+        let hold = bench.fake.hold(held);
+        let companion = Arc::clone(&bench.companion);
+        let asked =
+            tokio::spawn(
+                async move { window::sign_in(&companion, WindowSignInInput::default()).await },
+            );
+        soon(bench.fake.called(held, 1)).await;
+        bench.switch.turn(false);
+        assert_eq!(
+            soon(asked).await.expect("the task"),
+            Err(Fault::Unavailable(CompanionReason::Off))
+        );
+        drop(hold);
+        settle().await;
+        assert_eq!(bench.fake.calls(), before);
+        assert!(bench.fake.commands().is_empty(), "no code was issued");
+    }
+}
+
+/// An answer that comes together with the switch going off is not used.
+#[tokio::test]
+async fn an_answer_as_the_switch_goes_off_is_off() {
+    let bench = Bench::new(Script::connected());
+    let switch = bench.switch.clone();
+    let answer = bench
+        .companion
+        .until_off(async move {
+            switch.turn(false);
+            "a secret"
+        })
+        .await;
+    assert_eq!(answer, Err(CompanionReason::Off));
+}
+
+/// Every branch of `companion.status` with the switch on, the version always
+/// through the redactor.
+#[tokio::test]
+async fn every_status_branch_answers_its_reason() {
+    use CompanionReason as R;
+    let answered = |facts, grant| Script {
+        facts,
+        grant,
+        ..Script::default()
+    };
+    let valid = GrantState::Valid { expires_at_ms: 9 };
+    let cases = [
+        (
+            answered(Err(CompanionError::NotRunning), valid.clone()),
+            (false, false, R::NotRunning),
+            vec!["probe"],
+        ),
+        (
+            answered(Err(CompanionError::NotYours), valid.clone()),
+            (false, false, R::NotYours),
+            vec!["probe"],
+        ),
+        (
+            answered(facts(1), valid.clone()),
+            (true, false, R::WrongVersion),
+            vec!["probe"],
+        ),
+        (
+            answered(facts(2), valid),
+            (true, true, R::NoConsent),
+            vec!["probe", "check"],
+        ),
+        (
+            answered(facts(2), GrantState::Revoked),
+            (true, false, R::Revoked),
+            vec!["probe", "check"],
+        ),
+        (
+            answered(facts(2), GrantState::Expired),
+            (true, false, R::NotConnected),
+            vec!["probe", "check"],
+        ),
+        (
+            answered(facts(2), GrantState::None),
+            (true, false, R::NotConnected),
+            vec!["probe", "check"],
+        ),
+    ];
+    for (script, (found, connected, reason), calls) in cases {
+        let bench = Bench::new(script);
+        let answer = status::status(&bench.companion).await;
+        assert!(answer.enabled);
+        assert_eq!(answer.found, found, "{reason:?}");
+        assert_eq!(answer.connected, connected, "{reason:?}");
+        assert_eq!(answer.available, connected, "{reason:?}");
+        assert_eq!(answer.reason, Some(reason));
+        assert_eq!(answer.sentence, reason.sentence());
+        assert_eq!(
+            answer.version,
+            found.then(|| "[0.1.17]".to_owned()),
+            "{reason:?}"
+        );
+        assert_eq!(bench.fake.calls(), calls, "{reason:?}");
+    }
+}
+
+fn drive(id: &str) -> DriveFacts {
+    let (_, name) = id.rsplit_once('/').expect("a drive's id");
+    DriveFacts {
+        id: id.to_owned(),
+        domain: "work".to_owned(),
+        name: name.to_owned(),
+        root: Some("/drives/work".into()),
+        readers: Some(vec![
+            Reader {
+                id: "ana".to_owned(),
+                name: "Ana".to_owned(),
+                agent: false,
+            },
+            Reader {
+                id: "scribe".to_owned(),
+                name: "Scribe".to_owned(),
+                agent: true,
+            },
+        ]),
+        sessions: Some("60-sessions".to_owned()),
+    }
+}
+
+const DRIVE: &str = "files:https://hq.example/work/files";
+
+fn choice(scope: ConsentScope) -> Consent {
+    Consent {
+        scope,
+        drive: DRIVE.to_owned(),
+        readers: vec!["ana".to_owned()],
+        since_ms: 7,
+    }
+}
+
+/// What history says reaches `companion.status` as one closed reason, and a
+/// home with choices and nothing against them is well.
+#[tokio::test]
+async fn history_reaches_the_status_as_its_reason() {
+    let bench = Bench::new(Script::connected());
+    let read = || status::status(&bench.companion);
+    assert_eq!(read().await.history, HistoryState::NotChosen);
+    bench
+        .history
+        .set_consent("another-home", &choice(ConsentScope::All))
+        .expect("set");
+    assert_eq!(read().await.reason, Some(CompanionReason::NoConsent));
+    bench
+        .history
+        .set_consent(ENVIRONMENT, &choice(ConsentScope::All))
+        .expect("set");
+    let well = read().await;
+    assert_eq!((well.history, well.reason), (HistoryState::Keeping, None));
+    assert_eq!(well.sentence, "");
+    for (why, reason) in [
+        (Stopped::ReadersChanged, CompanionReason::ReadersChanged),
+        (Stopped::ZoneNotKept, CompanionReason::ZoneNotKept),
+        (Stopped::Disk, CompanionReason::Disk),
+    ] {
+        assert!(bench.companion.health().stopped(DRIVE, why), "news");
+        assert!(!bench.companion.health().stopped(DRIVE, why), "no news");
+        let answer = read().await;
+        assert_eq!(answer.history, HistoryState::Stopped);
+        assert_eq!(answer.reason, Some(reason));
+        assert!(answer.connected, "keeper is connected all the same");
+    }
+    assert!(bench.companion.health().stopped("another", Stopped::Disk));
+    assert!(bench.companion.health().well(DRIVE));
+    assert_eq!(read().await.history, HistoryState::Keeping);
+    // A connection that does not hold is said before what history does.
+    bench
+        .fake
+        .script(|script| script.grant = GrantState::Revoked);
+    bench.companion.health().stopped(DRIVE, Stopped::Disk);
+    assert_eq!(read().await.reason, Some(CompanionReason::Revoked));
+}
+
+/// CO/AD-5: connect finds the server first, then takes one credential, and
+/// says so; a refusal is the server's sentence through the redactor; both
+/// sessions are given back, and one that could not be told of still is not
+/// held.
+#[tokio::test]
+async fn connect_and_disconnect_reach_the_server_and_are_said() {
+    let bench = Bench::new(Script::default());
+    let connection = bench.companion.notices().connection();
+    assert_eq!(*connection.borrow(), Connection::Unsaid);
+    let answer = connect::connect(&bench.companion).await.expect("connected");
+    assert!(answer.connected);
+    assert_eq!(bench.fake.commands(), [Command::Issue]);
+    assert_eq!(bench.fake.calls(), ["probe", "issue", "probe", "check"]);
+    assert_eq!(*connection.borrow(), Connection::Connected);
+
+    bench.fake.fail_next(
+        "window_revoke",
+        CompanionError::Refused(Refusal::new("No such session\nat x")),
+    );
+    let refused = connect::disconnect(&bench.companion)
+        .await
+        .expect_err("half of it failed");
+    assert_eq!(
+        refused,
+        Fault::Refused("[No such session at x.]".to_owned())
+    );
+    assert_eq!(
+        bench.fake.commands()[1..],
+        [Command::WindowRevoke, Command::Revoke]
+    );
+    assert_eq!(*connection.borrow(), Connection::Disconnected);
+    let answer = status::status(&bench.companion).await;
+    assert_eq!(answer.reason, Some(CompanionReason::NotConnected));
+
+    bench
+        .companion
+        .notices()
+        .connection_is(Connection::Connected);
+    bench.switch.turn(false);
+    assert_eq!(
+        connect::disconnect(&bench.companion).await,
+        Err(Fault::Unavailable(CompanionReason::Off))
+    );
+    assert_eq!(
+        *connection.borrow(),
+        Connection::Connected,
+        "nothing was given back"
+    );
+    bench.switch.turn(true);
+
+    bench.fake.script(|script| script.facts = facts(3));
+    assert_eq!(
+        connect::connect(&bench.companion).await,
+        Err(Fault::Unavailable(CompanionReason::WrongVersion))
+    );
+    assert_eq!(bench.fake.commands().len(), 3, "no credential asked for");
+}
+
+/// A switch turned off in the middle of a disconnect leaves it open whether
+/// the credential is gone, and says so rather than either.
+#[tokio::test]
+async fn a_disconnect_cut_short_is_neither_connected_nor_not() {
+    let bench = Bench::new(Script::connected());
+    let notices = bench.companion.notices();
+    notices.connection_is(Connection::Connected);
+    let hold = bench.fake.hold("revoke");
+    let companion = Arc::clone(&bench.companion);
+    let asked = tokio::spawn(async move { connect::disconnect(&companion).await });
+    soon(bench.fake.called("revoke", 1)).await;
+    bench.switch.turn(false);
+    assert_eq!(
+        soon(asked).await.expect("the task"),
+        Err(Fault::Unavailable(CompanionReason::Off))
+    );
+    drop(hold);
+    assert_eq!(*notices.connection().borrow(), Connection::Unsaid);
+}
+
+/// CO/AD-8: going somewhere issues no code, whatever the place; a code is
+/// issued the first time and after the 30 days without the person, and at
+/// any other time only after their yes; and only while keeper is connected.
+#[tokio::test]
+async fn a_place_issues_no_code_and_a_code_is_asked_for_apart() {
+    let bench = Bench::new(Script::connected());
+    let to = |thread_id: Option<&str>, prompt: Option<&str>| WindowInput {
+        thread_id: thread_id.map(str::to_owned),
+        prompt: prompt.map(str::to_owned),
+    };
+    for (input, ends) in [
+        (to(None, None), "/"),
+        (to(Some("t1"), None), "/thread/t1"),
+        (to(None, Some("write it")), "/new?prompt=write it"),
+        (to(None, Some("")), "/new?prompt="),
+    ] {
+        let place = window::window(&bench.companion, input)
+            .await
+            .expect("a place");
+        assert!(place.url.ends_with(ends), "{}", place.url);
+        assert!(!place.url.contains(WINDOW_CODE));
+        assert!(place.fresh);
+    }
+    assert!(bench.fake.commands().is_empty());
+    for (input, field) in [
+        (to(Some("t1"), Some("x")), "threadId"),
+        (to(Some(" "), None), "threadId"),
+        (
+            to(None, Some(&"x".repeat(window::PROMPT_MAX + 1))),
+            "prompt",
+        ),
+    ] {
+        match window::window(&bench.companion, input).await {
+            Err(Fault::Invalid { field: at, .. }) => assert_eq!(at, field),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    let sign_in = |confirmed| window::sign_in(&bench.companion, WindowSignInInput { confirmed });
+    let first = sign_in(false).await.expect("the first time");
+    assert!(first.url.contains(WINDOW_CODE));
+    assert_eq!(sign_in(false).await, Err(Fault::AskFirst));
+    sign_in(true).await.expect("the person said yes");
+    assert_eq!(
+        bench.fake.commands(),
+        [Command::WindowCode, Command::WindowCode]
+    );
+    bench.clock.set(HOLDS_UNTIL_MS);
+    sign_in(false).await.expect("the 30 days have passed");
+    bench
+        .fake
+        .script(|script| script.window = WindowSession::Expired);
+    sign_in(false)
+        .await
+        .expect("so the server's own clock says");
+    bench.fake.script(|script| script.grant = GrantState::None);
+    assert_eq!(
+        sign_in(true).await,
+        Err(Fault::Unavailable(CompanionReason::NotConnected))
+    );
+    assert_eq!(bench.fake.commands().len(), 4);
+}
+
+/// CO/AD-8: a window is its connection's first until one was signed in, and
+/// again once keeper gave the connection back or took another: whatever is
+/// still on the device then is not this connection's. One whose 30 days
+/// passed is not.
+#[tokio::test]
+async fn a_window_is_its_connections_first_until_it_was_signed_in() {
+    let bench = Bench::new(Script::connected());
+    let fresh = || async {
+        let place = window::window(&bench.companion, WindowInput::default()).await;
+        place.expect("a place").fresh
+    };
+    let sign_in = || async {
+        let input = WindowSignInInput { confirmed: true };
+        window::sign_in(&bench.companion, input)
+            .await
+            .expect("a code");
+    };
+    assert!(fresh().await);
+    sign_in().await;
+    assert!(!fresh().await);
+    bench
+        .fake
+        .script(|script| script.window = WindowSession::Expired);
+    assert!(!fresh().await);
+    connect::connect(&bench.companion).await.expect("connected");
+    assert!(fresh().await);
+    sign_in().await;
+    connect::disconnect(&bench.companion).await.expect("gone");
+    assert!(fresh().await);
+}
+
+/// E01-REQ-16: Settings reads what was found, the open projects by title
+/// through the redactor, what was chosen with what stops it, and the drives
+/// with who reads them.
+#[tokio::test]
+async fn settings_shows_what_was_found_chosen_and_who_reads() {
+    let bench = Bench::new(Script::connected());
+    let project = |id: &str, title: &str, archived| ProjectRecord {
+        id: id.to_owned(),
+        title: title.to_owned(),
+        workspace_root: Some(format!("/somewhere/deep/{id}")),
+        archived,
+    };
+    bench.companion.listing(|listing| {
+        listing.add_projects(vec![
+            project("p1", "Zebra", false),
+            project("p2", "Apple", false),
+            project("p3", "Gone", true),
+        ]);
+    });
+    let mut unknown = drive("files:https://hq.example/work/archive");
+    (unknown.readers, unknown.sessions) = (None, None);
+    bench.drives.set(vec![drive(DRIVE), unknown]);
+    bench.drives.keep(DRIVE, "60-sessions/active");
+    bench
+        .history
+        .set_consent(ENVIRONMENT, &choice(ConsentScope::Project("p1".to_owned())))
+        .expect("set");
+    bench
+        .companion
+        .health()
+        .stopped(DRIVE, Stopped::ReadersChanged);
+    let shown = settings::settings(&bench.companion)
+        .await
+        .expect("settings");
+    assert_eq!(shown.status.reason, Some(CompanionReason::ReadersChanged));
+    let server = shown.server.expect("a server");
+    assert_eq!(server.origin, "http://127.0.0.1:1");
+    assert_eq!(server.access_ends_at_ms, Some(HOLDS_UNTIL_MS));
+    let titles: Vec<(&str, Option<&str>)> = shown
+        .projects
+        .iter()
+        .map(|p| (p.title.as_str(), p.folder.as_deref()))
+        .collect();
+    assert_eq!(
+        titles,
+        [("[Apple]", Some("[p2]")), ("[Zebra]", Some("[p1]"))]
+    );
+    let choice = &shown.choices[0];
+    assert_eq!(
+        (choice.scope, choice.project_id.as_deref(), choice.stopped),
+        (
+            KeepScope::Project,
+            Some("p1"),
+            Some(CompanionReason::ReadersChanged)
+        )
+    );
+    assert_eq!(choice.readers_seen, ["ana"]);
+    let readers = shown.drives[0].readers.as_ref().expect("known");
+    assert_eq!(
+        (readers[1].name.as_str(), readers[1].agent),
+        ("Scribe", true)
+    );
+    assert!(shown.drives[0].sessions_kept);
+    assert_eq!(shown.drives[1].readers, None, "not known is not nobody");
+    assert!(!shown.drives[1].sessions_kept);
+
+    bench.drives.let_go(DRIVE);
+    bench.drives.keep(DRIVE, "60-sessions/archive");
+    let shown = settings::settings(&bench.companion)
+        .await
+        .expect("settings");
+    assert!(
+        !shown.drives[0].sessions_kept,
+        "a new session would not be kept"
+    );
+}
+
+/// The status's reason and the choices' scopes and dates `settings` shows.
+async fn told(
+    companion: &Companion,
+) -> (
+    Option<CompanionReason>,
+    Vec<(KeepScope, Option<String>, u64)>,
+) {
+    let shown = settings::settings(companion).await.expect("settings");
+    let choices = shown.choices.into_iter();
+    (
+        shown.status.reason,
+        choices
+            .map(|choice| (choice.scope, choice.project_id, choice.since_ms))
+            .collect(),
+    )
+}
+
+fn take_back(scope: ConsentScope) -> KeepInput {
+    let (scope, project_id) = match scope {
+        ConsentScope::All => (KeepScope::All, None),
+        ConsentScope::Project(id) => (KeepScope::Project, Some(id)),
+    };
+    KeepInput {
+        scope,
+        project_id,
+        drive: None,
+        readers_seen: Vec::new(),
+    }
+}
+
+/// E01-REQ-16, CO/AD-13: what the person chose is told, and a yes taken back,
+/// in every state: with the switch off, no server composed, none running, one
+/// that is not theirs or not of keeper's version, and while keeper holds no
+/// credential or one taken back in the server. The server is asked nothing of
+/// it, and nothing while the switch is off.
+#[tokio::test]
+async fn taking_a_yes_back_needs_no_server() {
+    use CompanionReason as R;
+    let project = || ConsentScope::Project("p1".to_owned());
+    let failing = |error| Script {
+        facts: Err(error),
+        ..Script::connected()
+    };
+    let granted = |grant| Script {
+        grant,
+        ..Script::connected()
+    };
+    let states: Vec<(R, Script, bool, bool)> = vec![
+        (R::Off, Script::connected(), false, true),
+        (R::Unavailable, Script::connected(), true, false),
+        (
+            R::NotRunning,
+            failing(CompanionError::NotRunning),
+            true,
+            true,
+        ),
+        (R::NotYours, failing(CompanionError::NotYours), true, true),
+        (
+            R::WrongVersion,
+            Script {
+                facts: facts(3),
+                ..Script::connected()
+            },
+            true,
+            true,
+        ),
+        (R::NotConnected, granted(GrantState::None), true, true),
+        (R::Revoked, granted(GrantState::Revoked), true, true),
+    ];
+    for (reason, script, on, composed) in states {
+        let bench = Bench::over(script, |fake| {
+            composed.then(|| Arc::new(fake.clone()) as Arc<_>)
+        });
+        bench.switch.turn(on);
+        bench.drives.set(vec![drive(DRIVE)]);
+        for scope in [project(), ConsentScope::All] {
+            bench
+                .history
+                .set_consent(ENVIRONMENT, &choice(scope))
+                .expect("set");
+        }
+        let both = vec![
+            (KeepScope::Project, Some("p1".to_owned()), 7),
+            (KeepScope::All, None, 7),
+        ];
+        assert_eq!(told(&bench.companion).await, (Some(reason), both.clone()));
+        let shown = settings::settings(&bench.companion)
+            .await
+            .expect("settings");
+        assert_eq!(shown.drives[0].id, DRIVE, "{reason:?}: the drive is named");
+        assert!(shown.projects.is_empty(), "{reason:?}");
+
+        let mut heard = bench.companion.notices().subscribe();
+        let status = history::keep(&bench.companion, take_back(project()))
+            .await
+            .expect("taken back");
+        assert_eq!(status.reason, Some(reason));
+        assert_eq!(soon(heard.next()).await, Notice::HistoryChanged);
+        assert_eq!(told(&bench.companion).await.1, both[1..], "{reason:?}");
+        // Taken back already: nothing is left to do.
+        history::keep(&bench.companion, take_back(project()))
+            .await
+            .expect("said again");
+        history::keep(&bench.companion, take_back(ConsentScope::All))
+            .await
+            .expect("taken back");
+        assert_eq!(told(&bench.companion).await, (Some(reason), Vec::new()));
+        assert_eq!(bench.history.consents(ENVIRONMENT), Ok(Vec::new()));
+        if !on {
+            assert!(bench.fake.calls().is_empty(), "{:?}", bench.fake.calls());
+        }
+    }
+}
+
+/// Two homes' choices, and no server to say which is meant: the newer of each
+/// scope is told, and taking it back takes back both. Once a home is found,
+/// only its own is told and taken back.
+#[tokio::test]
+async fn a_yes_is_taken_back_in_every_home_while_none_is_found() {
+    let bench = Bench::new(Script::connected());
+    let all = |since_ms| Consent {
+        since_ms,
+        ..choice(ConsentScope::All)
+    };
+    let set = |home: &str, since_ms| {
+        bench
+            .history
+            .set_consent(home, &all(since_ms))
+            .expect("set");
+    };
+    set("another-home", 9);
+    set(ENVIRONMENT, 7);
+    bench.switch.turn(false);
+    let told_all = |since_ms| vec![(KeepScope::All, None, since_ms)];
+    assert_eq!(told(&bench.companion).await.1, told_all(9));
+    history::keep(&bench.companion, take_back(ConsentScope::All))
+        .await
+        .expect("taken back");
+    assert_eq!(bench.history.homes(), Ok(Vec::new()));
+
+    set("another-home", 9);
+    set(ENVIRONMENT, 7);
+    bench.switch.turn(true);
+    assert_eq!(told(&bench.companion).await.1, told_all(7));
+    // The home stays known while the server does not run.
+    bench
+        .fake
+        .script(|script| script.facts = Err(CompanionError::NotRunning));
+    assert_eq!(told(&bench.companion).await.1, told_all(7));
+    history::keep(&bench.companion, take_back(ConsentScope::All))
+        .await
+        .expect("taken back");
+    assert_eq!(bench.history.homes(), Ok(vec!["another-home".to_owned()]));
+}
+
+fn row(id: &str) -> ThreadRecord {
+    ThreadRecord {
+        id: id.to_owned(),
+        project_id: "p1".to_owned(),
+        ..ThreadRecord::default()
+    }
+}
+
+/// The start and stop hooks: the run follows the switch, a stop is quick,
+/// what was read of the server is forgotten and what history remembers is
+/// not, and a page that waits is told.
+#[tokio::test]
+async fn the_run_starts_and_stops_with_the_switch() {
+    let bench = Bench::new(Script::connected());
+    bench.switch.turn(false);
+    let (quit, told) = tokio::sync::oneshot::channel::<()>();
+    let follower = tokio::spawn(Arc::clone(&bench.companion).follow(async move {
+        let _ = told.await;
+    }));
+    settle().await;
+    assert!(bench.fake.calls().is_empty());
+
+    bench.switch.turn(true);
+    settle().await;
+    let companion = &bench.companion;
+    companion.probe().await.expect("found");
+    companion.listing(|listing| {
+        listing.replace(
+            Snapshot {
+                sequence: 4,
+                threads: vec![row("t1")],
+                ..Snapshot::default()
+            },
+            1_000,
+        );
+        listing.set_live(true, 1_000);
+    });
+    companion.health().stopped(DRIVE, Stopped::Disk);
+    let written = Written {
+        drive: DRIVE.to_owned(),
+        session: "60-sessions/active/2026-12-22-demo".to_owned(),
+        file: "conversations/a b.md".to_owned(),
+        part: 1,
+        sha256: "00".repeat(32),
+        through: "m1".to_owned(),
+        yes_ms: 1,
+    };
+    bench
+        .history
+        .put_written(ENVIRONMENT, "t1", &written)
+        .expect("put");
+    assert_eq!(
+        companion.saved("t1").as_deref(),
+        Some("keeper://d/work/path/60-sessions/active/2026-12-22-demo/conversations/a%20b.md")
+    );
+    assert_eq!(companion.saved("t2"), None);
+
+    let seen = companion.notices().revision();
+    let waiting = Arc::clone(companion);
+    let waiting = tokio::spawn(async move { waiting.notices().passes(seen).await });
+    settle().await;
+    bench.switch.turn(false);
+    soon(waiting).await.expect("told of the stop");
+    assert_eq!(companion.environment(), None);
+    companion.listing(|listing| {
+        assert_eq!(listing.threads().count(), 0);
+        assert!(!listing.live());
+    });
+    assert_eq!(companion.health().of(DRIVE), None);
+    assert!(bench
+        .history
+        .written(ENVIRONMENT, "t1")
+        .expect("read")
+        .is_some());
+
+    bench.switch.turn(true);
+    settle().await;
+    drop(quit);
+    soon(follower).await.expect("the follower ends");
+}
+
+/// A run that does not stop by itself is ended within the second the switch
+/// has.
+#[tokio::test(start_paused = true)]
+async fn a_task_that_does_not_stop_is_ended() {
+    let bench = Bench::new(Script::connected());
+    let mut running = bench.companion.start();
+    let stuck = FakeCompanionServer::default();
+    let watch = stuck.watch(0);
+    running.push(tokio::spawn(async move {
+        let _watch = watch;
+        std::future::pending::<()>().await;
+    }));
+    assert_eq!(stuck.watching(), 1);
+    let from = tokio::time::Instant::now();
+    bench.companion.stop(running).await;
+    assert!(from.elapsed() < Duration::from_secs(1));
+    assert_eq!(stuck.watching(), 0, "its connection was dropped with it");
+}
+
+/// The listing is the server's: a snapshot replaces it, a change is applied
+/// once and never backwards, and projects only the archive names are kept.
+#[test]
+fn the_listing_follows_the_server_and_never_goes_back() {
+    let mut listing = Listing::default();
+    assert_eq!(listing.as_of_ms(), None);
+    listing.replace(
+        Snapshot {
+            sequence: 5,
+            threads: vec![
+                row("t1"),
+                ThreadRecord {
+                    subagent_of: Some("t1".to_owned()),
+                    ..row("s1")
+                },
+            ],
+            older_settled: 3,
+            ..Snapshot::default()
+        },
+        10,
+    );
+    assert_eq!((listing.sequence(), listing.older_settled()), (5, 3));
+    assert_eq!((listing.subagents("t1"), listing.subagents("s1")), (1, 0));
+    let renamed = ThreadRecord {
+        title: "new".to_owned(),
+        ..row("t1")
+    };
+    assert!(listing.apply(6, Change::Row(Box::new(renamed)), 11));
+    assert!(!listing.apply(5, Change::Row(Box::new(row("t1"))), 12));
+    assert_eq!(listing.thread("t1").expect("kept").title, "new");
+    assert!(listing.apply(7, Change::RowGone("s1".to_owned()), 13));
+    assert_eq!(listing.subagents("t1"), 0);
+    listing.add_projects(vec![ProjectRecord {
+        id: "p9".to_owned(),
+        title: "Only in the archive".to_owned(),
+        workspace_root: None,
+        archived: true,
+    }]);
+    assert!(listing.project("p9").is_some());
+    assert!(listing.apply(8, Change::ProjectGone("p9".to_owned()), 14));
+    assert!(listing.project("p9").is_none());
+    listing.set_live(true, 20);
+    listing.set_live(false, 21);
+    listing.set_live(false, 99);
+    assert_eq!(
+        listing.as_of_ms(),
+        Some(21),
+        "its age counts from when it stopped being live"
+    );
+}
+
+/// A listener that fell behind is told to look at everything, and never
+/// misses that the person disconnected; a page waits only for a revision it
+/// has not seen.
+#[tokio::test]
+async fn a_slow_listener_is_told_to_look_again() {
+    let notices = Notices::default();
+    let mut slow = notices.subscribe();
+    let mut connection = notices.connection();
+    notices.connection_is(Connection::Connected);
+    notices.connection_is(Connection::Disconnected);
+    for n in 0..300 {
+        notices.say(Notice::Saved {
+            thread_id: n.to_string(),
+        });
+    }
+    assert_eq!(slow.next().await, Notice::Listed);
+    assert!(matches!(slow.next().await, Notice::Saved { .. }));
+    soon(connection.changed()).await.expect("told");
+    assert_eq!(*connection.borrow_and_update(), Connection::Disconnected);
+    notices.connection_is(Connection::Disconnected);
+    soon(connection.changed())
+        .await
+        .expect("said again is news");
+    let first = notices.moved();
+    assert_eq!(notices.passes(0).await, first);
+    let waiting = notices.passes(first);
+    tokio::pin!(waiting);
+    assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+    assert_eq!(notices.moved(), waiting.await);
+}

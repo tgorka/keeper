@@ -106,6 +106,8 @@ pub enum SettingsSectionId {
     AgentsServer,
     /// Local socket settings section (123.4).
     LocalApi,
+    /// The companion's settings section (CO/AD-10).
+    Companion,
     /// Agent instances settings section.
     AgentInstances,
     /// Always-allowed tools settings section.
@@ -146,7 +148,7 @@ pub enum SettingsSectionId {
 
 impl SettingsSectionId {
     /// All settings sections in declaration order.
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::Account,
         Self::DeviceName,
         Self::Encryption,
@@ -156,6 +158,7 @@ impl SettingsSectionId {
         Self::DefaultAgent,
         Self::AgentsServer,
         Self::LocalApi,
+        Self::Companion,
         Self::AgentInstances,
         Self::AlwaysAllowed,
         Self::OldAgentRooms,
@@ -189,6 +192,7 @@ impl SettingsSectionId {
             Self::DefaultAgent => "default-agent",
             Self::AgentsServer => "agents-server",
             Self::LocalApi => "local-api",
+            Self::Companion => "companion",
             Self::AgentInstances => "agent-instances",
             Self::AlwaysAllowed => "always-allowed",
             Self::OldAgentRooms => "old-agent-rooms",
@@ -507,6 +511,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
                 SettingsSectionId::DefaultAgent.id(),
                 SettingsSectionId::AgentsServer.id(),
                 SettingsSectionId::LocalApi.id(),
+                SettingsSectionId::Companion.id(),
                 SettingsSectionId::AgentInstances.id(),
                 SettingsSectionId::AlwaysAllowed.id(),
                 SettingsSectionId::OldAgentRooms.id(),
@@ -615,6 +620,12 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             category: SettingsCategoryId::Agents.id(),
             component: SettingsSectionId::LocalApi.id(),
             condition: Condition::ALWAYS,
+        },
+        SettingsSectionContribution {
+            id: SettingsSectionId::Companion.id(),
+            category: SettingsCategoryId::Agents.id(),
+            component: SettingsSectionId::Companion.id(),
+            condition: Condition::DESKTOP,
         },
         SettingsSectionContribution {
             id: SettingsSectionId::AgentInstances.id(),
@@ -837,8 +848,8 @@ mod tests {
         assert_eq!(SettingsCategoryId::ALL.len(), 10);
         assert_eq!(CONTRIBUTIONS.category_order.len(), 10);
         assert_eq!(CONTRIBUTIONS.categories.len(), 10);
-        assert_eq!(SettingsSectionId::ALL.len(), 27);
-        assert_eq!(CONTRIBUTIONS.sections.len(), 27);
+        assert_eq!(SettingsSectionId::ALL.len(), 28);
+        assert_eq!(CONTRIBUTIONS.sections.len(), 28);
         assert_eq!(PanelKind::ALL.len(), 3);
         assert_eq!(CONTRIBUTIONS.panel_kinds.len(), 3);
         // Files' header slot is the files module's since 123.7.

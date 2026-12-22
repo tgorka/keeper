@@ -12,6 +12,7 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 | --- | --- | --- | --- |
 | Recordings | the drives' recordings folder, when they are one stone | the running time, with pause and resume; else how many are saved | choose the drive, start, pause, finish; what was recorded |
 | Messages | a stone of its own | unread, or who needs an answer | chats and agent conversations; each opens where it is read |
+| Companion | the drives' sessions folder, when they are one stone | who needs you, else how many work | the person's conversations with their coding agents: active, settled or archived; each opens in the companion window. Only while the companion is on (Settings › Companion) and connected |
 | Settings | the home drive's `settings` folder | the map's light, changed in place | light, motion, the pinned places, every section of Settings |
 | Notifications | a stone of its own | how many are new | what needs you or just happened, each leading to its cause |
 | Sync | a stone of its own | up to date, working, conflicts, offline | each drive; a file in two versions leads to the file |

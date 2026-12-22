@@ -1,0 +1,138 @@
+//! What history remembers across restarts and what it asks of the drives
+//! (CO/AD-13). Both ports read this device's stores on the caller's thread:
+//! an async caller runs them off the runtime's workers.
+
+use std::path::PathBuf;
+
+/// Whose conversations a choice covers.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ConsentScope {
+    /// One project's, by its id.
+    Project(String),
+    /// Every project's that has no choice of its own.
+    All,
+}
+
+/// The person's yes for one scope: where its conversations are kept, the
+/// readers named to them before it, and since when.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Consent {
+    pub scope: ConsentScope,
+    /// The drive, as [`DriveFacts::id`] names it.
+    pub drive: String,
+    /// The ids of the readers the person saw ([`Reader::id`]).
+    pub readers: Vec<String>,
+    pub since_ms: u64,
+}
+
+/// What history last wrote for one conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Written {
+    /// The drive, as [`DriveFacts::id`] names it.
+    pub drive: String,
+    /// The session folder, relative to the drive.
+    pub session: String,
+    /// The file, relative to the session.
+    pub file: String,
+    /// The part (`1` for the first file, `2` for `-2.md`, …).
+    pub part: u32,
+    /// The SHA-256 (hex) of what was written.
+    pub sha256: String,
+    /// The last message id written.
+    pub through: String,
+    /// The yes it was last written under, by when it was given
+    /// ([`Consent::since_ms`]): a later one does not cover it by itself.
+    pub yes_ms: u64,
+}
+
+/// The store behind [`History`] did not open, read or write.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("what keeper remembers of the companion could not be read or written: {0}")]
+pub struct StoreError(pub String);
+
+/// History's memory across restarts. Everything is kept per server home
+/// (`environment`, [`super::ServerFacts::environment_id`]): another home's
+/// projects and conversations are others.
+pub trait History: Send + Sync {
+    /// The homes a choice stands for.
+    fn homes(&self) -> Result<Vec<String>, StoreError>;
+    /// The choices that stand, `All` last.
+    fn consents(&self, environment: &str) -> Result<Vec<Consent>, StoreError>;
+    /// Remember `consent`, in place of the one of its scope.
+    fn set_consent(&self, environment: &str, consent: &Consent) -> Result<(), StoreError>;
+    /// Forget the choice of `scope`; whether there was one.
+    fn remove_consent(&self, environment: &str, scope: &ConsentScope) -> Result<bool, StoreError>;
+    /// What was last written for the conversation `thread_id`, by its full id.
+    fn written(&self, environment: &str, thread_id: &str) -> Result<Option<Written>, StoreError>;
+    /// Every conversation written, with what was last written for it.
+    fn all_written(&self, environment: &str) -> Result<Vec<(String, Written)>, StoreError>;
+    /// Remember `written` for `thread_id`, in place of what stood there.
+    fn put_written(
+        &self,
+        environment: &str,
+        thread_id: &str,
+        written: &Written,
+    ) -> Result<(), StoreError>;
+    /// Forget what was written for `thread_id`: the file itself stays.
+    fn forget_written(&self, environment: &str, thread_id: &str) -> Result<(), StoreError>;
+}
+
+/// Someone who reads a drive: a person or an agent.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Reader {
+    pub id: String,
+    pub name: String,
+    pub agent: bool,
+}
+
+/// A drive on this device did not open or read.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a drive on this device could not be read: {0}")]
+pub struct DriveError(pub String);
+
+/// A drive as it stands on this device now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriveFacts {
+    /// The reference a setting carries for it (`files:<server>/<domain>/<drive>`).
+    pub id: String,
+    pub domain: String,
+    pub name: String,
+    /// Its folder on this device, when it has one.
+    pub root: Option<PathBuf>,
+    /// Who reads it, as keeper knows; `None` while it does not.
+    pub readers: Option<Vec<Reader>>,
+    /// The folder of its sessions zone, when it names one here. Whether this
+    /// device keeps what is written there is [`Drives::keeps_path`]'s to say.
+    pub sessions: Option<String>,
+}
+
+/// The drives a conversation may be kept in.
+pub trait Drives: Send + Sync {
+    /// Every drive this device holds, by domain and name.
+    fn drives(&self) -> Vec<DriveFacts>;
+    /// The drive `id` names, when this device holds it.
+    fn drive(&self, id: &str) -> Option<DriveFacts> {
+        self.drives().into_iter().find(|drive| drive.id == id)
+    }
+    /// Whether this device keeps a file at `path`, relative to the drive `id`
+    /// names, written there yet or not: what is written where it does not
+    /// stays here alone. Ask it for the very file about to be written: a
+    /// device may keep the active sessions and not the archive one was moved
+    /// to, and a drive's folder may not be the drive's now (a mount gone). What
+    /// cannot be answered is an error, never a yes.
+    fn keeps_path(&self, id: &str, path: &str) -> Result<bool, DriveError>;
+    /// keeper's own flat session template, rendered for a new session titled
+    /// `title`: `date` is `YYYY-MM-DD` and `stamp` `YYYY-MM-DD-HHMM`, both in
+    /// local time. History makes a project's session from it when none binds
+    /// the project; the template lives where an implementation crate may not
+    /// reach.
+    fn session_template(&self, title: &str, date: &str, stamp: &str) -> Vec<SessionFile>;
+}
+
+/// One entry of a new session, relative to the session's folder and flat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionFile {
+    pub name: String,
+    /// The file's text; `None` is a directory.
+    pub content: Option<String>,
+}

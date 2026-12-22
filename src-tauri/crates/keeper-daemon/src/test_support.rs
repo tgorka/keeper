@@ -7,18 +7,20 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::missing_panics_doc)]
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use keeper_core::error::CoreError;
 use keeper_core::hq::Hq;
 use keeper_core::platform::Platform;
+use keeper_ports::companion::CompanionServer;
 use keeper_wire_api::DataLock;
 use serde_json::json;
 
 use crate::daemon_hq::DaemonHq;
 use crate::headless::Headless;
 use crate::state::StateStore;
+use crate::{Core, HostState, Start, StateSlot};
 
 /// A device paired as `ana` on `server`: its one keychain item.
 pub struct Paired {
@@ -119,15 +121,45 @@ pub async fn holding_tgdrive_signed_in(
     opener: Arc<dyn keeper_ports::Opener>,
     sign_in: Arc<dyn keeper_core::hq::signin::SignIn>,
 ) -> Arc<Hq> {
+    holding_opened(data_dir, "tgdrive", seed, routes, opener, sign_in).await
+}
+
+/// An `Hq` paired as `ana` holding `domain`, its replica seeded and linked
+/// ([`Discovers::of`]).
+pub async fn holding_linked(
+    data_dir: &Path,
+    domain: &'static str,
+    seed: impl FnOnce(&Path),
+) -> Arc<Hq> {
+    let opener = Arc::new(keeper_replica::SyncularOpener);
+    let nobody = Arc::new(keeper_core::hq::signin::NoAccount);
+    let routes = Discovers::of(domain);
+    let hq = holding_opened(data_dir, domain, seed, routes, opener, nobody).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while hq.domain_link(domain).is_none() {
+        assert!(Instant::now() < deadline, "{domain} was not linked");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    hq
+}
+
+async fn holding_opened(
+    data_dir: &Path,
+    domain: &str,
+    seed: impl FnOnce(&Path),
+    routes: Arc<dyn keeper_core::hq::routes::Routes>,
+    opener: Arc<dyn keeper_ports::Opener>,
+    sign_in: Arc<dyn keeper_core::hq::signin::SignIn>,
+) -> Arc<Hq> {
     use keeper_ports::Replica as _;
     let server = keeper_ports::server::ServerUrl::parse(TEST_SERVER)
         .expect("url")
         .expect("an address");
     keeper_core::registry::set_agents_server_url(data_dir, Some(&server)).expect("server");
-    let path = keeper_core::hq::databases::replica(data_dir, &server, "tgdrive", "ana");
+    let path = keeper_core::hq::databases::replica(data_dir, &server, domain, "ana");
     std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
     let replica = keeper_replica::SyncularReplica::open(keeper_ports::ReplicaSpec {
-        database: "tgdrive".to_owned(),
+        database: domain.to_owned(),
         path,
         client_id: Some("dev1".to_owned()),
         link: None,
@@ -138,7 +170,7 @@ pub async fn holding_tgdrive_signed_in(
     replica.close();
     replica.join();
     seed(&keeper_core::hq::databases::replica(
-        data_dir, &server, "tgdrive", "ana",
+        data_dir, &server, domain, "ana",
     ));
     let device = Paired {
         dir: data_dir.to_path_buf(),
@@ -158,7 +190,7 @@ pub async fn holding_tgdrive_signed_in(
     hq.start().await.expect("starts");
     let deadline = Instant::now() + Duration::from_secs(10);
     while hq.sources().is_empty() {
-        assert!(Instant::now() < deadline, "tgdrive's replica did not open");
+        assert!(Instant::now() < deadline, "{domain}'s replica did not open");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     hq
@@ -215,6 +247,54 @@ pub async fn keeperd_holding_linked(
     keeperd_over(dir, hq, &[]).await
 }
 
+/// `wire/state.db` in `dir` (owner-only), under its lock, holding `values` and
+/// the companion switched on.
+fn companion_on(dir: &Path, values: &[(&str, &str)]) -> (Arc<DataLock>, StateStore) {
+    let lock = Arc::new(DataLock::acquire(dir, "companion test").expect("the lock"));
+    let store = StateStore::open(&lock).expect("the store");
+    let mut all = vec![(crate::state::COMPANION_ENABLED, "1".to_owned())];
+    all.extend(values.iter().map(|(k, v)| (*k, (*v).to_owned())));
+    store.set_many(&all).expect("seeded");
+    (lock, store)
+}
+
+/// The embedded app's core over `dir`, beside the companion server a test
+/// stands in for, the companion switched on; bound to no domain.
+pub fn core_beside(dir: &Path, server: Arc<dyn CompanionServer>) -> Core {
+    let (lock, store) = companion_on(dir, &[]);
+    // Both live as long as the test's process, as the app's do.
+    Box::leak(Box::new(lock));
+    let slot: &'static OnceLock<Arc<StateStore>> = Box::leak(Box::default());
+    let _ = slot.set(Arc::new(store));
+    let core = Core::start(Start {
+        build: "test-build".to_owned(),
+        reserved_actions: Vec::new(),
+        a2ui: None,
+        state: Some(StateSlot {
+            store: slot,
+            host: HostState::Embedded,
+        }),
+        companion: Some(server),
+    })
+    .expect("the core starts");
+    core.no_binding();
+    core
+}
+
+/// keeperd in daemon mode over `dir`, beside the companion server a test
+/// stands in for, the companion switched on, and `values` stored.
+pub fn keeperd_beside(
+    dir: &Path,
+    server: Arc<dyn CompanionServer>,
+    values: &[(&str, &str)],
+) -> Headless {
+    let mut all = vec![("daemon.mode", "daemon")];
+    all.extend_from_slice(values);
+    let (lock, store) = companion_on(dir, &all);
+    drop(store);
+    Headless::start_beside(lock, keeper_wire::Limits::default(), server).expect("keeperd starts")
+}
+
 /// `tgdrive`'s replica (at `path`) as if its files had synced: one drive
 /// `tg` whose root holds `notes/a.md` (in the manifest, not on this
 /// device).
@@ -269,8 +349,8 @@ pub fn seed_a_settings_file(path: &Path) {
     }
 }
 
-/// An agents server whose discovery opens `tgdrive` (so keeperd links it
-/// and `keeper-files` opens it) with the `files_writes` it is set to
+/// An agents server whose discovery opens `tgdrive`, or another domain it is
+/// told of (so keeperd links it and `keeper-files` opens it), with the `files_writes` it is set to
 /// (`open` at first; keeper asks again every 30 s), its card delegated to the
 /// person; every other route is unreachable.
 pub struct Discovers {
@@ -286,7 +366,13 @@ impl Discovers {
     /// Discovery saying `files_writes: open`.
     #[must_use]
     pub fn open() -> Arc<Self> {
-        Self::opening("ana", "dev1", "tgdrive")
+        Self::of("tgdrive")
+    }
+
+    /// [`Discovers::open`], naming `domain`.
+    #[must_use]
+    pub fn of(domain: &str) -> Arc<Self> {
+        Self::opening("ana", "dev1", domain)
     }
 
     /// [`Self::open`] for `actor`'s device `client`, opening `domain`.

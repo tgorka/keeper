@@ -1,0 +1,30 @@
+{
+  "command": [
+    "t3",
+    "auth",
+    "session",
+    "issue",
+    "--scope",
+    "orchestration:read",
+    "--scope",
+    "orchestration:operate",
+    "--label",
+    "revoked-by-cli",
+    "--json",
+    "--base-dir",
+    "<home>/.t3"
+  ],
+  "exitCode": 0,
+  "stdout": {
+    "sessionId": "20000000-0000-4000-8000-000000000043",
+    "token": "fake-token-revoked-by-cli",
+    "method": "bearer-access-token",
+    "scopes": ["orchestration:read", "orchestration:operate"],
+    "subject": "cli-issued-session",
+    "client": {
+      "label": "revoked-by-cli",
+      "deviceType": "bot"
+    },
+    "expiresAt": "2027-01-21T10:56:33.602Z"
+  }
+}

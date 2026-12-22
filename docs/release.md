@@ -252,7 +252,10 @@ build; a value that is not a sha is ignored with a warning rather than believed.
    publication in the seconds between a check and the request after it, so
    **do not publish before they finish**. If the draft came too late, re-run
    the failed jobs. Check they attached (`gh release view v0.10.4 --json
-   assets`) before claiming the assets shipped.
+   assets`) before claiming the assets shipped. Every job and script that
+   makes an asset also refuses one that holds a file of T3 Code, the companion's
+   own program (`scripts/check-companion-not-shipped.py`,
+   [companion.md](companion.md)).
 4. Sync the same tree to hesperia (as above), build and upload the app through
    `release-macos.sh v0.10.4` in its GUI session, and check the actual app,
    updater archive, signature and dmg. Record the manual

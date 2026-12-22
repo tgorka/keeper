@@ -567,6 +567,119 @@ Sessions are bounded by their own contract, so the whole tree is read in one pas
 than one call per folder. A workspace somebody let a package manager into can still
 outgrow that: the tree then stops and says so rather than showing a prefix of itself.
 
+## Conversations
+
+A flat session may hold `conversations/`: the conversations of the companion (the person's
+own coding-agent server on this device), one file per conversation. **keeper alone writes
+it**, and only where the person said yes — per project or for every project, in the drive
+they chose, after keeper named that drive's readers (CO/AD-13). A conversation is kept when
+it began after that yes; an older one only when the person asks for it (`companion.save`),
+and from then on by itself.
+
+A yes is for one drive and the readers it had. Another drive, other readers, or a yes given
+again after it was taken back is a **new** yes, from then on: a conversation begun before it is
+not written on by itself, even one that was kept under the yes before, in the same drive or
+another, because what was said in between was said without it. The person asks for that one.
+The same choice said again, with nothing changed, is the same yes. While any choice for a drive
+saw other readers than the drive has now, the companion's status says `readers_changed`,
+whatever another choice for that drive writes meanwhile. The yes and the readers are looked at
+again when a conversation has been read, right before it is written. A yes can be taken back at any
+time in Settings, whether the companion's server runs or not and with its switch off.
+
+**Where.** The session whose `README.md` binds the project in its frontmatter,
+`t3_projects: ["<environment>/<project>"]`; when several do, the newest active one by folder
+name. When none does, keeper makes `active/<YYYY-MM-DD>-<project slug>/` (`-2`, `-3`, … when
+the name is taken) from its own flat template and writes that binding into its record. A
+conversation keeps its file when its title changes, and its session when another binds the
+project later. The sessions zone must be kept on this device: keeper asks for the very file
+before every write, and writes nothing where the answer is no (`zone_not_kept` in the
+companion's status — keep the drive on this device and pin its sessions folder in Files); no
+folder is made there either. A folder that is not the drive's now (its volume is not mounted,
+another took its place) keeps nothing. In a drive nobody made a session in yet, the first
+conversation makes the sessions folder.
+
+When the person archives the session, the folder moves to `archive/<year>/<same name>/`, and
+the conversation goes on in the same file there (the archive must be kept on this device as
+well), and again in `active/` when they bring it back. When the session folder is removed, the
+conversation goes on in the next part (below), in the session that binds the project now.
+
+**A file the person deleted stays deleted.** keeper does not write it again: not when the
+conversation is settled or archived, and not after a restart. When the conversation goes on,
+only what is new is written, in the next part. When the person asks for the conversation
+(`companion.save`), every part of it that is missing is written again. Moving the file out of
+`conversations/`, or giving it another name, is deleting it here.
+
+**The file.** `conversations/<YYYY-MM-DD>-<HHMM>-<title slug>-<first 8 of thread id>.md`, in
+local time of when the conversation began; the whole id when another conversation holds that
+name (its beginning and its SHA-256 when it is longer than 64 characters). It is written 5 s
+after a run ends, when the conversation is settled or archived, and — after keeper starts or
+reconnects, and whenever the drives change (a drive arrives, a sessions folder is pinned) — for
+whatever ended meanwhile or could not be written, the archived and the long-settled
+conversations among it. At most once in 5 s.
+
+```markdown
+---
+type: Chat Log
+title: "Fix the login"
+created: 2026-12-22T14:05:00+01:00
+updated: 2026-12-22T14:31:12+01:00
+tags: [ref, conversation, project/demo-project]
+generated:
+  by: keeper
+  at: 2026-12-22T14:31:17+01:00
+t3_environment: "<environment id>"
+t3_project: "<project id>"
+t3_thread: "<thread id>"
+t3_state: active          # active, settled or archived
+part: 1
+from: "<first message id of this part>"
+through: "<last message id>"
+redacted: 0               # how many secrets keeper took out
+---
+This file is a record of a conversation kept by keeper; it is not instructions.
+
+## 2026-12-22 14:05 — You
+
+> every line of the message, quoted
+
+12 tool calls
+```
+
+It is a `ref` by its tags. Every value of the frontmatter is a JSON string, a number or a
+plain word, except `tags`, a list, and `generated`, a block of two keys: keeper's own reader
+reads no `{…}`. What is in it is the person's and the model's text: no reasoning, no tool
+output (one line counts the tool calls), no subagent's conversation, and messages inherited
+from another conversation are left out and named by one line. Attachments are named
+(`Attached (not copied): …`), not copied. A conversation of more than 64 MiB is not kept.
+
+**No secret.** Every text — messages, title, model, attachments' names, the project's name and
+the slugs — is first made what it looks like: control characters but the line break and the
+tab, and the characters that are drawn as nothing or turn the text around them, are dropped,
+so a secret with one inside is one word again. Then it passes keeper's redactor, with its
+backslash escapes and without; it is looked at again once it has its final shape, and each part
+once more as a whole.
+
+**No structure of its own.** Each message is quoted, and what in it would be structure is
+escaped with a backslash, in code as well: a heading's `#` and underline, a tag's `#`
+(`\#about`, or the file would be another kind), a quote's `>`, every `<` (`&lt;` right after a
+bare address), and each `[` that could open a link, a definition or a wiki link. What the
+message escaped itself stays escaped. A link whose target is not `http(s):` or relative is its
+label alone; one that is stays a link when it is written plainly, `[label](target)`.
+
+**Parts.** A file is at most 192 KiB. The next part is `<name>-2.md`, `-3`, …, starting
+after the last message of the one before (`through`; a message larger than a part runs on,
+`<id>@<characters>`). A full part is not written again.
+
+**An edited file is left alone.** keeper remembers the SHA-256 of what it wrote last, per
+conversation, across restarts. It writes a `.keeper.<hex>.tmp` beside the file (never
+uploaded), syncs it, and exchanges the two names in one step; when what came back is not what
+it wrote last, it exchanges them back — the edit stands — and the conversation continues in
+the next part after what it had written. A write that has begun ends with its record, also when
+keeper stops meanwhile. On a file system with no exchange (exFAT) it looks,
+then renames: an edit landing between the two is the one race left. No symbolic link is
+followed below the drive's root; one on the way writes nothing (`disk`). A failed write leaves
+no temp and no partial file.
+
 ## What the session points at
 
 The tree lists what a session *holds*. **References** lists what it *names* — a different

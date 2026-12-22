@@ -1,0 +1,50 @@
+# T3 Code's server as a systemd user unit, for a machine without T3 Code
+# (docs/companion.md). keeper never starts or stops it: the person enables it.
+# The package points it at its own `t3` and service.sh.
+[Unit]
+Description=T3 Code server for keeper's companion
+Documentation=https://github.com/tgorka/keeper/blob/main/docs/companion.md
+# T3's own service. Where there is one, this one does not start (service.sh).
+After=t3code.service
+# A person's service: never root's or a login screen's (GDM's accounts have
+# numbers above the system's).
+ConditionUser=!@system
+ConditionGroup=!gdm
+# A server that keeps failing (its port is taken) stops after five starts.
+StartLimitIntervalSec=5min
+StartLimitBurst=5
+# A restart ends the agents at work, so an update waits for the person:
+# home-manager's key, and NixOS's below.
+X-SwitchMethod=keep-old
+
+[Service]
+X-RestartIfChanged=false
+WorkingDirectory=%h
+# keeper looks for T3 in this home. A drop-in changes home or port.
+Environment="T3CODE_HOME=%h/.t3"
+Environment=T3CODE_PORT=3773
+Environment=T3CODE_LAN=false
+Environment=T3CODE_TELEMETRY_ENABLED=false
+# Which home it may use, remembered in ~/.local/state/keeper-companion.
+StateDirectory=keeper-companion
+ExecCondition=/usr/libexec/keeper-companion start
+ExecStart=/usr/bin/t3 serve --base-dir ${T3CODE_HOME} --host 127.0.0.1 --port ${T3CODE_PORT} --no-browser --log-level warn
+# `t3 serve` prints a pairing code: none of its output is kept.
+StandardOutput=null
+StandardError=null
+Restart=on-failure
+RestartSec=5
+# 78: another T3 Code server owns this home. Stay stopped.
+RestartPreventExitStatus=78
+# How the server ends when it is asked to stop.
+SuccessExitStatus=130
+ExecStopPost=-/usr/libexec/keeper-companion stopped
+KillMode=mixed
+# An agent killed for memory does not stop the server.
+OOMPolicy=continue
+SyslogIdentifier=keeper-companion
+# No UMask: the agents would inherit it, and with it every file they write in
+# the person's projects. T3 keeps its own data to its owner by itself.
+
+[Install]
+WantedBy=default.target

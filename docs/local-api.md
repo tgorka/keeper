@@ -19,7 +19,7 @@ The app's socket is switched on in Settings › Agents › Local socket, on macO
 
 ## What it serves
 
-Only the `app` reads and `describe`:
+Only the `app` reads, `companion.status` and `describe`:
 
 - `app.version`
 - `app.modules`
@@ -27,6 +27,7 @@ Only the `app` reads and `describe`:
 - `app.capabilities`
 - `app.domains` (empty for a caller on the socket)
 - `app.home` (see [This device's home](#this-devices-home-apphome))
+- `companion.status`, from keeper's background service and the desktop app only (see [The companion, `companion.status`](#the-companion-companionstatus))
 
 Every other operation answers `NOT_FOUND`.
 
@@ -349,6 +350,71 @@ A document names a device by its id, its name or its class. For a `keeper-cli` s
 `<dir>/settings-device-id`, made at the first question; the name is the host name (in a container, the container's);
 the class is `desktop`, as for `keeperd`, because the classes are `desktop`, `tablet` and `mobile`, and a computer
 without a screen is still a computer.
+
+## The companion, `companion.status`
+
+The companion is the person's own T3 Code server on this device, which keeper finds and speaks to over loopback only,
+while the device switch `companion.enabled` is on (D-50). Of its operations only `companion.status`
+(`keeper-cli companion status` against keeper's background service or the desktop app's socket) reaches a door. It
+takes no argument:
+
+```json
+{"available":false,"enabled":false,"found":false,"version":null,"connected":false,
+ "history":"not_chosen","reason":"unavailable","sentence":"The companion is not available in this build of keeper."}
+```
+
+- `available`: whether the companion answers conversations now. `enabled` is the device switch; `found`, `version` and
+  `connected` say whether keeper found the person's server, which version it is, and whether keeper holds a credential
+  it accepts. `history` is `not_chosen`, `keeping` or `stopped`.
+- `reason` is one of a closed list, and `sentence` says it in words: `unavailable` (this build has no companion
+  server to offer), `off`, `no_cli`, `not_running`, `not_yours`, `wrong_version`, `not_connected`,
+  `revoked`, `no_consent`, `readers_changed`, `zone_not_kept`, `disk`; `null` when all is well. With no server
+  composed the answer is `unavailable` whatever the switch says; with the switch off it is `off`, and keeper has read
+  nothing of the server's.
+- It never names a conversation, a title, a count or a project.
+
+Every other `companion.*` operation is `secret` or `decide`, so through the command line, MCP and the browser door it
+answers the bytes of an unknown one, and `describe` does not list it; a door that is off refuses first. `keeper-cli
+serve` hosts no companion, and a phone has none.
+
+The companion window (`companion_open`, keeper's own windows only) shows T3 Code's own web client in one window titled
+"Companion", on the server's loopback origin. It is not a window of keeper's process but keeper's program started
+again as `keeper --companion-window` (`crates/keeper/src/companion_process/`), which `main` answers before anything of
+keeper's or Tauri's exists: it opens no data directory, store, log or lock, its web view has no message handler, and
+there is no Tauri in it, so its page has nothing of keeper's to call. keeper's window process starts it, keeps one at
+most and starts it again only when asked to open it. They speak over its standard input and output, one JSON object a
+line, in two closed lists (`messages.rs`): to it `go` (an address), `raise`, `theme` and `close`; from it `ready`, `at`
+(a path, never the query or the fragment), `external` (an http(s) address), `geometry` and `closed`. It ends when its
+input does, and keeper ends it when it says anything else or more than keeper reads. No address is ever in its
+arguments or its environment, and no `KEEPER_` variable reaches it.
+
+- **Where it goes.** The page stays on the server's origin (`about:` and same-origin `blob:` too). A web address
+  elsewhere opens in the system's browser: at once when the person clicked a link to it or the page opened a window for
+  their click, one address a click and within ten seconds of it, and otherwise only after the person's yes in a dialog
+  that names the host. A frame in the page opens nothing and asks nothing. What the person did is WebKit's word on the
+  gesture (Linux) joined with the last real click in the page's own document, kept in a script world the page cannot
+  reach (`clicks.js`). A window the page opens is never shown: it waits, four at most and two minutes at most, for the
+  address T3 Code sends it to. Any other scheme goes nowhere, `keeper://` among them.
+- **What it keeps.** Each connection has web data of its own: a directory of mode 0700 with a name made at random under
+  `companion/window` (on macOS the name is its data store's identifier), and `companion/window.current` names the one in
+  use. The first window since keeper connected, which the companion module says (`fresh`), and any after a disconnect
+  gets a new one, so nothing an earlier connection left is met again. `companion.disconnect` ends the window, waits until
+  its process and the browser engine's are known to be over, and removes it; what could not be removed is the error
+  `window_data_left`, and it is tried again when keeper starts and when a window opens. The window's size and place are in
+  `companion/window.json`.
+- **Saving a file.** It arrives in the window's own web data first; then the window asks where it goes, in the desktop's own
+  dialog, and moves it there. One that did not arrive whole or could not be written is said, and nothing of it stays.
+- **What it leaves nobody.** Neither it nor the browser engine's processes leave a core dump, and on Linux no other
+  program of the person's can look into it.
+- **Signing in.** When the page stands on T3 Code's `/pair`, keeper signs it in with a one-time code it loads only on
+  that origin, as a document that loads (T3 Code reads the code only then), once per arrival: without asking the first
+  time after connecting and after the window's 30 days, and otherwise only after the person's yes in keeper's own
+  dialog; then it loads the place the person was at.
+- **Its look** is keeper's: a document-start script stores a `keeper` theme, made from `src/index.css`'s tokens in
+  light and dark (`src/companion-theme/`), among the person's own themes in that window's storage and picks it,
+  following the system's appearance. It replaces only what it wrote: a `keeper` theme the person edited there stays, and
+  so does a list it cannot read. keeper writes nothing into T3 Code's home and changes no theme of any other T3 Code
+  client.
 
 ## Graph rows of an unlisted domain
 

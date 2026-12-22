@@ -45,6 +45,11 @@ keeper-a2ui = { path = "../keeper-a2ui", features = ["module"] }
 keeper-accounts = { path = "../keeper-accounts", features = ["module"] }
 keeper-graph = { path = "../keeper-graph", features = ["module"] }
 keeper-jobs = { path = "../keeper-jobs", features = ["module"] }
+# The companion module and its provider (CO/AD-3, `src/companion.rs`): its
+# switch is `companion.enabled` in `wire/state.db`. Never on a phone.
+keeper-t3 = { path = "../keeper-t3" }
+keeper-companion = { path = "../keeper-companion", features = ["module"] }
+keeper-companion-api = { path = "../keeper-companion-api" }
 keeper-ports = { path = "../keeper-ports" }
 # The OKF reader (`document_facts`): what a saved document says of itself.
 keeper-ported = { path = "../keeper-ported" }

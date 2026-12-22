@@ -81,9 +81,20 @@ pub(crate) mod desktop_tests {
 
     /// The list a switch-on composes with an `Hq`, as `app.modules` sorts it:
     /// one list, the `wire` module included (story E02 S3).
-    pub(crate) const BOUND: [&str; 12] = [
-        "a2ui", "accounts", "agents", "app", "files", "graph", "hq", "jobs", "link", "notes",
-        "sessions", "wire",
+    pub(crate) const BOUND: [&str; 13] = [
+        "a2ui",
+        "accounts",
+        "agents",
+        "app",
+        "companion",
+        "files",
+        "graph",
+        "hq",
+        "jobs",
+        "link",
+        "notes",
+        "sessions",
+        "wire",
     ];
 
     /// A `wire/state.db` slot of its own, empty.
@@ -246,6 +257,7 @@ pub(crate) mod desktop_tests {
             reserved_actions: vec!["fixture-reserved".to_owned()],
             a2ui: Some(slot),
             state: Some(state),
+            companion: None,
         })
         .expect("the list starts")
     }
@@ -265,7 +277,7 @@ pub(crate) mod desktop_tests {
         );
         assert_eq!(
             module_ids(&core.local()).await,
-            ["a2ui", "app", "files", "link", "wire"]
+            ["a2ui", "app", "companion", "files", "link", "wire"]
         );
     }
 
@@ -395,8 +407,17 @@ pub(crate) mod desktop_tests {
     }
 
     /// The bound list without an `Hq`, as `app.modules` sorts it.
-    const BOUND_NO_HQ: [&str; 9] = [
-        "a2ui", "accounts", "app", "files", "graph", "jobs", "link", "notes", "wire",
+    const BOUND_NO_HQ: [&str; 10] = [
+        "a2ui",
+        "accounts",
+        "app",
+        "companion",
+        "files",
+        "graph",
+        "jobs",
+        "link",
+        "notes",
+        "wire",
     ];
 
     /// Poll `done` every 50 ms for up to `within`.
@@ -1270,6 +1291,7 @@ pub(crate) mod desktop_tests {
             reserved_actions: Vec::new(),
             a2ui: Some(slot),
             state: None,
+            companion: None,
         })
         .expect("the window's list starts");
         let shell: Arc<dyn Shell> = Arc::new(Holding(

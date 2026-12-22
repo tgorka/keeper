@@ -12410,11 +12410,17 @@ pub async fn egress_list(
     let mut agents_servers = crate::hq_ipc::contacting();
     agents_servers
         .extend(keeper_core::registry::get_agents_server_url(&data_dir).map_err(to_ipc_error)?);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let loopback = crate::companion_ipc::loopback().await;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let loopback: Option<String> = None;
     let mut destinations = compute_egress(
         &accounts,
         &provider_base_urls,
         &agents_servers,
         &crate::hq_ipc::stores(),
+        // The person's own companion server (CO/AD-2), while keeper speaks to it.
+        loopback.as_deref(),
         // A build without the in-app updater reads the release tag only.
         if cfg!(desktop) && crate::desktop_facts::update_how().is_none() {
             EGRESS_UPDATE_ENDPOINT

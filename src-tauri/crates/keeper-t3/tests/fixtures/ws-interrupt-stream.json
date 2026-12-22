@@ -1,0 +1,25 @@
+[
+  {
+    "dir": "send",
+    "frame": {
+      "_tag": "Interrupt",
+      "requestId": "1"
+    }
+  },
+  {
+    "dir": "recv",
+    "frame": {
+      "_tag": "Exit",
+      "requestId": "1",
+      "exit": {
+        "_tag": "Failure",
+        "cause": [
+          {
+            "_tag": "Interrupt",
+            "fiberId": 10164
+          }
+        ]
+      }
+    }
+  }
+]

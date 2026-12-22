@@ -38,6 +38,9 @@ pub struct WireSettingsChange {
     /// Whether keeper's browser extension may use keeper (`wire.web`,
     /// KD/AD-6): written `on` or `off`.
     pub web: Option<bool>,
+    /// Whether keeper speaks to the person's own companion server
+    /// (`companion.enabled`, CO/AD-2).
+    pub companion: Option<bool>,
 }
 
 /// A `(server, domain)` pair as the section sends it.
@@ -157,6 +160,7 @@ pub(crate) mod linked {
             vaults: Vec::new(),
             surfaces: false,
             web: false,
+            companion: false,
             daemon_mode: keeper_daemon_api::DaemonMode::Embedded,
             host: match crate::shell_mode::hosting() {
                 crate::shell_mode::Hosting::Embedded(host) => host,
@@ -205,6 +209,7 @@ pub(crate) mod linked {
             vaults: vaults(&answer.vaults),
             surfaces: answer.surfaces,
             web: answer.web,
+            companion: answer.companion,
             host: host_name(answer.host).to_owned(),
             panels_local: answer.panels_local,
         })
@@ -348,6 +353,7 @@ pub(crate) mod linked {
             sent.enabled = Some(enabled);
         }
         sent.web = change.web;
+        sent.companion = change.companion;
         let input = serde_json::to_value(&sent).map_err(|e| internal(e.to_string()))?;
         person("wire.settings_set", input)
             .await

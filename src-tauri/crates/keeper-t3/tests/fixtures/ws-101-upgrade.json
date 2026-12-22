@@ -1,0 +1,23 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/ws?orchestrationProtocol=2",
+    "headers": {
+      "host": "127.0.0.1:3792",
+      "connection": "Upgrade",
+      "upgrade": "websocket",
+      "sec-websocket-version": "13",
+      "sec-websocket-key": "AAAAAAAAAAAAAAAAAAAAAA==",
+      "authorization": "Bearer fake-token-keeper"
+    }
+  },
+  "response": {
+    "status": 101,
+    "headers": {
+      "upgrade": "websocket",
+      "connection": "Upgrade",
+      "sec-websocket-accept": "ICX+Yqv66kxgM0FcWaLWlFLwTAI="
+    },
+    "body": null
+  }
+}

@@ -1,0 +1,121 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>page</title>
+<style>
+  body {
+    margin: 0;
+    font: 16px sans-serif;
+  }
+  #all > * {
+    display: block;
+    width: 260px;
+    height: 26px;
+    margin: 3px;
+    border: 1px solid;
+  }
+</style>
+<div id="all"></div>
+<script>
+  // The live test's stand-in for T3 Code's web client. It does what that
+  // client does where the window depends on it: one document for every path,
+  // the sign-in page reached by its own router, the one-time code read once,
+  // when the sign-in page is drawn, and taken out of the address; and a web
+  // link opened as an empty window that is sent on afterwards.
+  const ELSE = "__ELSEWHERE__";
+  const said = [];
+  window.said = said;
+  let drawn = "";
+
+  const go = (path, how = "pushState") => {
+    history[how](null, "", path);
+    draw();
+  };
+
+  async function draw() {
+    const path = location.pathname;
+    if (drawn === path) return;
+    drawn = path;
+    said.push(path);
+    const { held } = await (await fetch("/session")).json();
+    if (!held && path !== "/pair") return go("/pair", "replaceState");
+    if (held && path === "/pair") return go("/", "replaceState");
+    if (path === "/pair") return pair();
+    if (path.startsWith("/thread/")) thread();
+  }
+
+  async function pair() {
+    const token = new URLSearchParams(location.hash.slice(1)).get("token");
+    document.title = "sign in";
+    if (!token) return;
+    history.replaceState(null, "", "/pair");
+    const answer = await fetch("/session", { method: "POST", body: token });
+    if (answer.ok) go("/");
+  }
+
+  const make = (tag, id, more) => {
+    const element = Object.assign(document.createElement(tag), { id, textContent: id, ...more });
+    document.querySelector("#all").append(element);
+    return element;
+  };
+
+  function thread() {
+    document.title = "conversation";
+    document.querySelector("#all").replaceChildren();
+    make("a", "link", { href: `${ELSE}/link` });
+    make("a", "blank", { href: `${ELSE}/blank`, target: "_blank" });
+    // T3 Code's `shell.openExternal`.
+    make("button", "external").onclick = () => {
+      const opened = window.open("", "_blank");
+      window.opened = opened;
+      if (!opened) return;
+      opened.opener = null;
+      const link = opened.document.createElement("a");
+      link.href = `${ELSE}/external`;
+      link.rel = "noreferrer";
+      opened.document.body.append(link);
+      link.click();
+    };
+    // T3 Code's provider sign-in: the window first, its address after the
+    // server agreed.
+    make("button", "consent").onclick = () => {
+      const pending = window.open("", "_blank");
+      if (!pending) return;
+      pending.opener = null;
+      setTimeout(() => {
+        pending.location.href = `${ELSE}/consent`;
+      }, 4000);
+    };
+    make("button", "twice").onclick = () => {
+      window.open(`${ELSE}/first`, "_blank");
+      window.open("http://twice.invalid/second", "_blank");
+    };
+    // Windows sent on much later, or when the test says so.
+    make("button", "late").onclick = () => {
+      const late = window.open("", "_blank");
+      setTimeout(() => {
+        late.location.href = "http://late.invalid/";
+      }, 11000);
+    };
+    make("button", "slow").onclick = async () => {
+      await fetch("/slow");
+      window.open(`${ELSE}/slow`, "_blank");
+    };
+    make("button", "both").onclick = () => {
+      window.both = [window.open("", "_blank"), window.open("", "_blank")];
+    };
+    make("a", "save", { href: "/notes", download: "notes.txt" });
+    make("a", "broken", { href: "/broken", download: "broken.txt" });
+    make("div", "unrelated").onclick = () => {
+      location.href = "http://unrelated.invalid/";
+    };
+    make("a", "other", { href: "/thread/other" }).onclick = (event) => {
+      event.preventDefault();
+      window.open("http://other.invalid/", "_blank");
+    };
+    make("a", "redirect", { href: "/away" });
+    make("div", "nothing");
+    make("iframe", "frame", { src: "/frame" });
+  }
+
+  draw();
+</script>

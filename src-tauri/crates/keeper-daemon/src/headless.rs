@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use keeper_daemon_api::{DaemonMode, HeldDomain, HostState};
+use keeper_ports::companion::CompanionServer;
 use keeper_runtime::{LocalDispatcher, Runtime, StartError, WireDispatcher};
 use keeper_runtime_api::{
     BoxFuture, Contributions, DomainRef, Facts, Listener, Module, OpError, OpenProposals,
@@ -94,6 +95,7 @@ pub fn catalogue(module: &str) -> Option<&'static [OperationSpec]> {
         "agents" => keeper_sessions_api::catalogue::AGENTS_OPERATIONS,
         "hq" => keeper_sessions_api::catalogue::HQ_OPERATIONS,
         keeper_link_api::MODULE => keeper_link_api::OPERATIONS,
+        keeper_companion_api::MODULE => keeper_companion_api::OPERATIONS,
         keeper_daemon_api::window::WINDOW_MODULE => keeper_daemon_api::window::WINDOW_OPERATIONS,
         _ => return None,
     })
@@ -781,6 +783,9 @@ fn open_a2ui(
 struct Owned {
     require_mode: bool,
     hq: Option<DaemonHq>,
+    /// The person's own companion server (CO/AD-3): none, unless `keeperd`'s
+    /// own start or a test names one.
+    companion: Option<Arc<dyn CompanionServer>>,
 }
 
 impl Owned {
@@ -788,6 +793,7 @@ impl Owned {
         Self {
             require_mode: true,
             hq,
+            companion: None,
         }
     }
 
@@ -795,7 +801,13 @@ impl Owned {
         Self {
             require_mode: false,
             hq,
+            companion: None,
         }
+    }
+
+    fn with_companion(mut self, companion: Option<Arc<dyn CompanionServer>>) -> Self {
+        self.companion = companion;
+        self
     }
 }
 
@@ -863,7 +875,7 @@ impl Headless {
             installed_starter(),
             START_WITHIN,
             Manifests::this_install(),
-            Owned::daemon_mode(hq),
+            Owned::daemon_mode(hq).with_companion(crate::companion::this_install()),
         )
     }
 
@@ -901,6 +913,23 @@ impl Headless {
             START_WITHIN,
             None,
             Owned::daemon_mode(Some(hq)),
+        )
+    }
+
+    /// [`Self::start_with`] over a companion server a test stands in for.
+    pub fn start_beside(
+        lock: Arc<DataLock>,
+        limits: Limits,
+        companion: Arc<dyn CompanionServer>,
+    ) -> Result<Self, HeadlessError> {
+        Self::start_inner(
+            lock,
+            "test-build".into(),
+            limits,
+            None,
+            START_WITHIN,
+            None,
+            Owned::daemon_mode(None).with_companion(Some(companion)),
         )
     }
 
@@ -956,7 +985,15 @@ impl Headless {
         build: String,
         hq: Option<DaemonHq>,
     ) -> Result<Self, HeadlessError> {
-        Self::start_service_with(lock, build, Limits::default(), installed_starter(), hq)
+        Self::start_inner(
+            lock,
+            build,
+            Limits::default(),
+            installed_starter(),
+            START_WITHIN,
+            Manifests::this_install(),
+            Owned::service(hq).with_companion(crate::companion::this_install()),
+        )
     }
 
     /// [`Self::start_service`] with the envelope's `limits` and the
@@ -988,7 +1025,11 @@ impl Headless {
         manifests: Option<Manifests>,
         owned: Owned,
     ) -> Result<Self, HeadlessError> {
-        let Owned { require_mode, hq } = owned;
+        let Owned {
+            require_mode,
+            hq,
+            companion,
+        } = owned;
         let data_dir = lock.data_dir().to_path_buf();
         // A refused start creates nothing and leaves the one-time migration
         // to the first start in daemon mode or the first `--service` start
@@ -1033,6 +1074,7 @@ impl Headless {
                     store: state_slot,
                     host: HostState::Daemon,
                 }),
+                companion,
             })
             .map_err(HeadlessError::Start)?,
         );
@@ -1193,6 +1235,11 @@ impl Headless {
         );
         inner_tasks.push(tokio::spawn(
             Arc::clone(&subscriptions).reap_until(inner_quit.subscribe()),
+        ));
+        // CO/AD-3: the companion is followed while its switch is on, window
+        // or none.
+        inner_tasks.push(tokio::spawn(
+            Arc::clone(&inner).follow_companion(inner_quit.subscribe()),
         ));
         // OKR-2: the drives' drivers run over keeperd's `Hq`, window or none.
         if let Some(hq) = &hq {

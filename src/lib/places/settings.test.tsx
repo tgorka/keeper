@@ -5,6 +5,7 @@
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ALWAYS_ALLOWED_TITLE } from "@/components/agents/always-allowed-section";
+import { COMPANION_TITLE } from "@/components/companion/companion-words";
 import type { PlaceVm } from "@/components/graph-journey/places/contract";
 import { CAPTURE_SECTION_TITLE } from "@/components/notes/capture-settings";
 import { NOTES_SEARCH_SETTINGS_TITLE } from "@/components/notes/search-settings";
@@ -153,6 +154,7 @@ describe("what Settings says", () => {
       "default-agent": DEFAULT_AGENT_TITLE,
       "agents-server": AGENTS_SERVER_TITLE,
       "local-api": WIRE_TITLE,
+      companion: COMPANION_TITLE,
       "agent-instances": AGENT_INSTANCES_TITLE,
       "always-allowed": ALWAYS_ALLOWED_TITLE,
       "old-agent-rooms": OLD_AGENT_ROOMS_TITLE,

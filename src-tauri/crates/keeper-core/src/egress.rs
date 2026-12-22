@@ -189,6 +189,7 @@ pub fn compute_egress(
     provider_base_urls: &[String],
     agents_servers: &[String],
     object_stores: &[String],
+    loopback: Option<&str>,
     update_endpoint: &str,
 ) -> Vec<EgressEndpointVm> {
     let mut endpoints: Vec<EgressEndpointVm> = Vec::new();
@@ -306,6 +307,16 @@ pub fn compute_egress(
         });
     }
 
+    // The person's own T3 server (CO/AD-2): one row, only while the
+    // companion is on and keeper speaks to it; only a loopback host.
+    if let Some(origin) = loopback.and_then(loopback_host) {
+        endpoints.push(EgressEndpointVm {
+            url: origin,
+            kind: EgressKind::Loopback,
+            label: LOOPBACK_LABEL.to_owned(),
+        });
+    }
+
     // The update row is always present — keeper checks it regardless of
     // whether any account is signed in: the signed updater's endpoint on a
     // desktop, the release check on a build without an in-app updater.
@@ -316,6 +327,25 @@ pub fn compute_egress(
     });
 
     endpoints
+}
+
+/// The row an egress list carries for your own T3 server.
+pub const LOOPBACK_LABEL: &str =
+    "Your own T3 server on this device — loopback only, only while the companion is on";
+
+/// `origin`'s host and port when its host is a loopback name
+/// (`127.0.0.1`, `::1`, `localhost`); `None` for anything else, which keeper
+/// never contacts as the companion.
+fn loopback_host(origin: &str) -> Option<String> {
+    let parsed = url::Url::parse(origin.trim()).ok()?;
+    let host = parsed.host_str()?;
+    if !matches!(host, "127.0.0.1" | "[::1]" | "localhost") {
+        return None;
+    }
+    Some(match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    })
 }
 
 /// The row an egress list carries for the agents server.
@@ -489,7 +519,7 @@ mod tests {
     /// Matrix row 1 — No accounts: exactly one entry, the update endpoint.
     #[test]
     fn no_accounts_yields_only_the_update_endpoint() {
-        let out = compute_egress(&[], NO_PROVIDERS, &[], &[], UPDATE);
+        let out = compute_egress(&[], NO_PROVIDERS, &[], &[], None, UPDATE);
         assert_eq!(shape(&out), vec![(EgressKind::Update, UPDATE)]);
     }
 
@@ -504,7 +534,7 @@ mod tests {
             vec!["agents.example.org".to_owned()],
             vec!["https://me:pw@a.example.org".to_owned()],
         ] {
-            let out = compute_egress(&[], NO_PROVIDERS, &stored, &[], UPDATE);
+            let out = compute_egress(&[], NO_PROVIDERS, &stored, &[], None, UPDATE);
             assert_eq!(
                 shape(&out),
                 vec![(EgressKind::Update, UPDATE)],
@@ -520,6 +550,7 @@ mod tests {
                 "http://100.64.0.7:8790/old".to_owned(),
             ],
             &[],
+            None,
             UPDATE,
         );
         assert_eq!(
@@ -542,7 +573,7 @@ mod tests {
             "   ".to_owned(),
             "file:///tmp/bucket".to_owned(),
         ];
-        let out = compute_egress(&[], NO_PROVIDERS, &[], &stores, UPDATE);
+        let out = compute_egress(&[], NO_PROVIDERS, &[], &stores, None, UPDATE);
         let store_rows: Vec<&EgressEndpointVm> = out
             .iter()
             .filter(|e| e.label == OBJECT_STORE_LABEL)
@@ -561,6 +592,7 @@ mod tests {
                 "http://s.example.org:9000".to_owned(),
                 "https://media.example.net".to_owned(),
             ],
+            None,
             UPDATE,
         );
         let two_rows: Vec<&str> = two
@@ -575,6 +607,7 @@ mod tests {
             NO_PROVIDERS,
             &["http://s.example.org:9000/hq".to_owned()],
             &["http://s.example.org:9000/bucket".to_owned()],
+            None,
             UPDATE,
         );
         assert!(
@@ -582,7 +615,7 @@ mod tests {
             "object store sharing host:port with an agents server must be skipped"
         );
 
-        let none = compute_egress(&[], NO_PROVIDERS, &[], &[], UPDATE);
+        let none = compute_egress(&[], NO_PROVIDERS, &[], &[], None, UPDATE);
         assert!(!none.iter().any(|e| e.label == OBJECT_STORE_LABEL));
     }
 
@@ -590,7 +623,7 @@ mod tests {
     #[test]
     fn one_non_beeper_account_has_homeserver_and_update_only() {
         let accounts = vec![("https://matrix.example.org".to_owned(), Provider::Password)];
-        let out = compute_egress(&accounts, NO_PROVIDERS, &[], &[], UPDATE);
+        let out = compute_egress(&accounts, NO_PROVIDERS, &[], &[], None, UPDATE);
         assert_eq!(
             shape(&out),
             vec![
@@ -608,7 +641,7 @@ mod tests {
     #[test]
     fn one_beeper_account_by_provider_adds_beeper_api() {
         let accounts = vec![("https://matrix.beeper.com".to_owned(), Provider::Beeper)];
-        let out = compute_egress(&accounts, NO_PROVIDERS, &[], &[], UPDATE);
+        let out = compute_egress(&accounts, NO_PROVIDERS, &[], &[], None, UPDATE);
         assert_eq!(
             shape(&out),
             vec![
@@ -628,7 +661,7 @@ mod tests {
             // Deliberately not the Beeper provider tag — host detection must win.
             Provider::Password,
         )];
-        let out = compute_egress(&accounts, NO_PROVIDERS, &[], &[], UPDATE);
+        let out = compute_egress(&accounts, NO_PROVIDERS, &[], &[], None, UPDATE);
         assert_eq!(
             shape(&out),
             vec![
@@ -646,7 +679,7 @@ mod tests {
             ("https://matrix.example.org".to_owned(), Provider::Password),
             ("https://matrix.example.org".to_owned(), Provider::Oidc),
         ];
-        let out = compute_egress(&accounts, NO_PROVIDERS, &[], &[], UPDATE);
+        let out = compute_egress(&accounts, NO_PROVIDERS, &[], &[], None, UPDATE);
         assert_eq!(
             shape(&out),
             vec![
@@ -670,7 +703,7 @@ mod tests {
             ("https://matrix.beeper.com".to_owned(), Provider::Beeper),
             ("https://matrix.beeper.com".to_owned(), Provider::Beeper),
         ];
-        let out = compute_egress(&accounts, NO_PROVIDERS, &[], &[], UPDATE);
+        let out = compute_egress(&accounts, NO_PROVIDERS, &[], &[], None, UPDATE);
         assert_eq!(
             out.iter().filter(|e| e.kind == EgressKind::Beeper).count(),
             1,
@@ -692,7 +725,7 @@ mod tests {
     #[test]
     fn malformed_homeserver_url_is_shown_verbatim_and_not_beeper() {
         let accounts = vec![("not a url".to_owned(), Provider::Password)];
-        let out = compute_egress(&accounts, NO_PROVIDERS, &[], &[], UPDATE);
+        let out = compute_egress(&accounts, NO_PROVIDERS, &[], &[], None, UPDATE);
         assert_eq!(
             shape(&out),
             vec![
@@ -712,7 +745,7 @@ mod tests {
     #[test]
     fn malformed_url_with_beeper_provider_still_adds_beeper_api() {
         let accounts = vec![("::::garbage".to_owned(), Provider::Beeper)];
-        let out = compute_egress(&accounts, NO_PROVIDERS, &[], &[], UPDATE);
+        let out = compute_egress(&accounts, NO_PROVIDERS, &[], &[], None, UPDATE);
         assert_eq!(
             shape(&out),
             vec![
@@ -732,7 +765,7 @@ mod tests {
             ("https://matrix.example.org".to_owned(), Provider::Password),
             ("https://matrix.beeper.com".to_owned(), Provider::Beeper),
         ];
-        let out = compute_egress(&accounts, NO_PROVIDERS, &[], &[], UPDATE);
+        let out = compute_egress(&accounts, NO_PROVIDERS, &[], &[], None, UPDATE);
         assert_eq!(
             shape(&out),
             vec![
@@ -761,7 +794,7 @@ mod tests {
     #[test]
     fn a_provider_is_disclosed_as_a_host_and_never_as_a_url() {
         let providers = vec!["https://oauth2:ghp_live@gw.example.org/v1".to_owned()];
-        let out = compute_egress(&one_account(), &providers, &[], &[], UPDATE);
+        let out = compute_egress(&one_account(), &providers, &[], &[], None, UPDATE);
 
         assert_eq!(
             shape(&out),
@@ -802,7 +835,7 @@ mod tests {
             "/srv/models".to_owned(),
             "   ".to_owned(),
         ];
-        let out = compute_egress(&one_account(), &providers, &[], &[], UPDATE);
+        let out = compute_egress(&one_account(), &providers, &[], &[], None, UPDATE);
 
         assert_eq!(
             out.iter()
@@ -822,7 +855,7 @@ mod tests {
         let accounts = one_account();
         let providers = vec!["http://127.0.0.1:8642".to_owned()];
 
-        let with_provider = compute_egress(&accounts, &providers, &[], &[], UPDATE);
+        let with_provider = compute_egress(&accounts, &providers, &[], &[], None, UPDATE);
         assert_eq!(
             shape(&with_provider),
             vec![
@@ -833,7 +866,7 @@ mod tests {
             "providers disclose before the update endpoint"
         );
 
-        let without_provider = compute_egress(&accounts, NO_PROVIDERS, &[], &[], UPDATE);
+        let without_provider = compute_egress(&accounts, NO_PROVIDERS, &[], &[], None, UPDATE);
         assert!(
             !without_provider
                 .iter()
@@ -866,8 +899,8 @@ mod tests {
             created_ms: 1,
         };
         let accounts = one_account();
-        let without = compute_egress(&accounts, NO_PROVIDERS, &[], &[], UPDATE);
-        let with = compute_egress(&accounts, &[provider.base_url], &[], &[], UPDATE);
+        let without = compute_egress(&accounts, NO_PROVIDERS, &[], &[], None, UPDATE);
+        let with = compute_egress(&accounts, &[provider.base_url], &[], &[], None, UPDATE);
 
         let providers: Vec<(&str, &str)> = with
             .iter()
@@ -884,6 +917,35 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(rest, without, "nothing but the provider's row is added");
+    }
+
+    /// CO/AD-2 (story companion E01 S1): the person's own T3 server is one
+    /// row by host and port, only for a loopback origin, and none without one.
+    #[test]
+    fn the_companion_server_is_one_loopback_row_or_none() {
+        for (origin, row) in [
+            (Some("http://127.0.0.1:41773"), Some("127.0.0.1:41773")),
+            (Some("http://[::1]:41773/"), Some("[::1]:41773")),
+            (Some("http://localhost:41773/pair"), Some("localhost:41773")),
+            (Some("http://192.168.1.4:41773"), None),
+            (Some("https://example.org"), None),
+            (Some("not a url"), None),
+            (None, None),
+        ] {
+            let out = compute_egress(&[], NO_PROVIDERS, &[], &[], origin, UPDATE);
+            let rows: Vec<&EgressEndpointVm> = out
+                .iter()
+                .filter(|e| e.kind == EgressKind::Loopback)
+                .collect();
+            match row {
+                Some(url) => {
+                    assert_eq!(rows.len(), 1, "{origin:?}");
+                    assert_eq!(rows[0].url, url);
+                    assert_eq!(rows[0].label, LOOPBACK_LABEL);
+                }
+                None => assert!(rows.is_empty(), "{origin:?}"),
+            }
+        }
     }
 
     /// NFR-11 exhaustiveness gate: every [`EgressKind`] this build can name is
@@ -910,6 +972,7 @@ mod tests {
             EgressKind::Account,
             EgressKind::PushGateway,
             EgressKind::AgentsServer,
+            EgressKind::Loopback,
         ];
 
         // Wildcard-free exhaustive match: a new `EgressKind` variant makes this
@@ -924,6 +987,7 @@ mod tests {
                 EgressKind::Account => {}
                 EgressKind::PushGateway => {}
                 EgressKind::AgentsServer => {}
+                EgressKind::Loopback => {}
             }
         }
 
@@ -936,6 +1000,7 @@ mod tests {
             &providers,
             &["https://agents.example.org".to_owned()],
             &[],
+            Some("http://127.0.0.1:41773"),
             UPDATE,
         );
         let telemetry = crate::telemetry::Telemetry::open(
@@ -1136,7 +1201,7 @@ mod tests {
     /// #2, R464).
     #[test]
     fn the_update_row_names_what_this_build_contacts() {
-        let phone = compute_egress(&[], &[], &[], &[], EGRESS_RELEASE_CHECK_ENDPOINT);
+        let phone = compute_egress(&[], &[], &[], &[], None, EGRESS_RELEASE_CHECK_ENDPOINT);
         let row = phone.last().expect("the update row");
         assert_eq!(row.kind, EgressKind::Update);
         assert_eq!(
@@ -1147,7 +1212,7 @@ mod tests {
             row.label,
             "Release check (reads the latest version, downloads nothing)"
         );
-        let desktop = compute_egress(&[], &[], &[], &[], EGRESS_UPDATE_ENDPOINT);
+        let desktop = compute_egress(&[], &[], &[], &[], None, EGRESS_UPDATE_ENDPOINT);
         assert_eq!(
             desktop.last().map(|row| row.label.as_str()),
             Some("Signed app updates")

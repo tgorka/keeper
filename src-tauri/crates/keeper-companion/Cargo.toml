@@ -1,0 +1,56 @@
+[package]
+name = "keeper-companion"
+description = "The companion module (CO/AD-3): keeper beside the person's own coding-agent server, through the companion port, behind the device switch"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+# An implementation (role `implementation`, CO/AD-3): the companion contract,
+# the contracts a saved file's drive and link are named by, the ports and the
+# path leaf only (`bun run check:module-edges`). It never names the provider
+# (`keeper-t3`) or keeper-core: the composition root lends it the server, the
+# switch, the redactor, history's memory and the drives.
+[dependencies]
+keeper-companion-api = { path = "../keeper-companion-api" }
+keeper-ports = { path = "../keeper-ports" }
+# A saved conversation's drive reference and `keeper://` link.
+keeper-files-api = { path = "../keeper-files-api" }
+keeper-link-api = { path = "../keeper-link-api" }
+tokio = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true, optional = true }
+# The module's handlers: only the `module` feature links keeper's runtime
+# contract's binding side.
+keeper-runtime-api = { path = "../keeper-runtime-api", optional = true }
+
+# What the index and history are built with (stories companion E01 S3, S4),
+# declared with the contract so neither edits this file: the server's change
+# stream, a path below a session (AD-65), a saved file's digest and local time,
+# and the exchange of two names in one step.
+futures-util = { workspace = true }
+keeper-paths = { path = "../keeper-paths" }
+sha2 = { workspace = true }
+hex = { workspace = true }
+chrono = { workspace = true }
+serde_json = { workspace = true }
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
+[features]
+# The companion module of keeper's runtime: the `companion.*` operations, each
+# bound to one function. Off by default; keeper-daemon turns it on.
+module = ["dep:keeper-runtime-api", "dep:serde"]
+
+[dev-dependencies]
+keeper-testkit = { path = "../keeper-testkit" }
+keeper-runtime-api = { path = "../keeper-runtime-api" }
+tempfile = { workspace = true }
+# The temp file's name is one the drive never uploads.
+keeper-folder = { path = "../keeper-folder" }
+# A paused clock for the pauses history keeps between two writes.
+tokio = { workspace = true, features = ["test-util"] }

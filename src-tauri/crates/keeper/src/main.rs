@@ -2,7 +2,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    // First, before anything spawns a thread (story E02 S3, KD/AD-7): the
+    // The companion window's process (CO/AD-8) is this program and nothing
+    // of keeper: before keeper adopts, opens, locks or logs anything.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(code) = keeper_lib::companion_process::run_if_asked() {
+        std::process::exit(code);
+    }
+    // Then, before anything spawns a thread (story E02 S3, KD/AD-7): the
     // pair end keeperd handed this process, if it did.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let mode = match keeper_lib::shell_fd::adopt() {

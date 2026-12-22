@@ -298,6 +298,15 @@
           }
         },
         {
+          "id": "companion",
+          "module": "app",
+          "component": "companion",
+          "condition": {
+            "capability": null,
+            "tier": "desktop"
+          }
+        },
+        {
           "id": "agent-instances",
           "module": "app",
           "component": "agent-instances",

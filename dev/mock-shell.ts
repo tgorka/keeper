@@ -186,6 +186,7 @@ import SHELL_REGISTRY_SNAPSHOT from "../catalogue/shell-registry.json";
 // docs rather than holding a third copy.
 import ANDROID_DOC from "../docs/android.md?raw";
 import IOS_DOC from "../docs/ios.md?raw";
+import { companionFake } from "./companion-fixture";
 import photoFixture from "./fixtures/agent-photo.png";
 import photoThumbnail from "./fixtures/agent-photo-thumbnail.png";
 // Nixi's picture (story 100.4): an SVG from her home, served by Vite here as
@@ -9939,6 +9940,13 @@ const hqHandlers: Record<string, (payload: Record<string, unknown>) => unknown> 
 const wireParam = new URLSearchParams(window.location.search).get("wire") ?? "off";
 const wireDecideParam = new URLSearchParams(window.location.search).get("decide");
 const WIRE_SERVER = "https://agents.example.org";
+/**
+ * The person's coding-agent server (`companion-fixture.ts`): `?companion=on` is connected, `off` (the
+ * default) waits for the switch and then for Connect. A viewing aid; it never looks for a real one.
+ */
+const companion = companionFake(
+  new URLSearchParams(window.location.search).get("companion") ?? "off",
+);
 const wireSettings: WireSettingsVm = {
   enabled: wireParam !== "off",
   writes: new URLSearchParams(window.location.search).get("writes") ?? "refuse",
@@ -9965,6 +9973,7 @@ const wireSettings: WireSettingsVm = {
   surfaces: false,
   // E04 (KD/AD-6): the browser extension's switch, off by default.
   web: false,
+  companion: companion.on(),
   // Daemon E02 S3: which process hosts keeper's core (`&host=daemon` or
   // `embedded_fallback`), and agent panels kept local (`&panels=local`).
   host: new URLSearchParams(window.location.search).get("host") ?? "embedded",
@@ -10149,7 +10158,14 @@ const wireUnsupported = () =>
     retriable: false,
   });
 
+/** keeper's background service: without an answer Settings does not open here at all. */
+const daemonService = { on: false, setBy: null, note: null };
 const wireHandlers: Record<string, (payload: Record<string, unknown>) => unknown> = {
+  daemon_service_get: () => ({ ...daemonService }),
+  daemon_service_set: (payload) => {
+    daemonService.on = payload.on === true;
+    return { ...daemonService };
+  },
   wire_settings_get: () => (wireParam === "unsupported" ? wireUnsupported() : { ...wireSettings }),
   wire_settings_set: (payload) => {
     if (wireParam === "unsupported") return wireUnsupported();
@@ -10160,7 +10176,12 @@ const wireHandlers: Record<string, (payload: Record<string, unknown>) => unknown
       vaults?: string[];
       surfaces?: boolean;
       web?: boolean;
+      companion?: boolean;
     };
+    if (change.companion !== undefined) {
+      companion.turn(change.companion);
+      wireSettings.companion = change.companion;
+    }
     if (change.enabled !== undefined) wireSettings.enabled = change.enabled;
     if (change.surfaces !== undefined) wireSettings.surfaces = change.surfaces;
     if (change.web !== undefined) wireSettings.web = change.web;
@@ -10325,11 +10346,27 @@ const unknownOperation = () => ({
   message: "no such operation, domain or entity",
   retryable: false,
 });
+/** The companion's operations (CO/AD-4), answered by the fixture in the state `?companion=` names. */
+function companionCall(operation: string, input: unknown): Promise<unknown> {
+  // CO/AD-4: the window's address and code are no webview's, keeper's main window included.
+  if (operation === "companion.window" || operation === "companion.window_sign_in") {
+    return Promise.reject({
+      code: "REFUSED",
+      reason: "core_window_refused",
+      message: "this window does not reach keeper's Core API",
+      retryable: false,
+    });
+  }
+  return companion.call(operation, input);
+}
 const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown> = {
   core_call: (payload) => {
     const operation = String(payload.operation);
     if (RIVER_OPERATIONS.includes(operation) || operation === "link.resolve") {
       return riverCall(operation, payload.input);
+    }
+    if (operation.startsWith("companion.")) {
+      return companionCall(operation, payload.input);
     }
     if (!["a2ui.action_emit", "a2ui.state_get", "a2ui.surface_delete"].includes(operation)) {
       return Promise.reject(unknownOperation());
@@ -10410,6 +10447,19 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     window.open(`/journey.html?link=${encodeURIComponent(link)}${mode}`, "_blank", "noopener");
     mockWindowOpened(link, String(payload.title ?? ""), payload.mode === "file");
     return "opened";
+  },
+  // CO/AD-4 (story companion E01 S1): the browser rig has no companion window; it says it opened.
+  companion_open: (payload) => {
+    if (payload.threadId != null && payload.prompt != null) {
+      return Promise.reject({
+        code: "INVALID_ARGUMENT",
+        reason: "threadId",
+        message: "open the companion at a conversation or with a new one's text, not both",
+        retryable: false,
+      });
+    }
+    console.info("[mock-shell] the companion window opens at", payload);
+    return true;
   },
   files_readonly_text: (payload) => {
     const text = riverLeafText(String(payload.entryId ?? ""));

@@ -1,0 +1,43 @@
+[
+  {
+    "dir": "send",
+    "frame": {
+      "_tag": "Request",
+      "id": "16",
+      "tag": "orchestration.dispatchCommand",
+      "payload": {
+        "commandId": "10000000-0000-4000-8000-000000000013",
+        "type": "thread.settle",
+        "threadId": "00000000-0000-4000-8000-000000000013"
+      },
+      "headers": []
+    }
+  },
+  {
+    "dir": "recv",
+    "frame": {
+      "_tag": "Exit",
+      "requestId": "16",
+      "exit": {
+        "_tag": "Failure",
+        "cause": [
+          {
+            "_tag": "Fail",
+            "error": {
+              "_tag": "OrchestrationV2DispatchCommandError",
+              "commandId": "10000000-0000-4000-8000-000000000013",
+              "commandType": "thread.settle",
+              "message": "Thread 00000000-0000-4000-8000-000000000013 is still running. Stop it before settling.",
+              "detail": "Thread 00000000-0000-4000-8000-000000000013 is still running. Stop it before settling.",
+              "cause": {
+                "name": "OrchestratorDispatchError",
+                "message": "Failed to dispatch orchestration command thread.settle (10000000-0000-4000-8000-000000000013).",
+                "cause": "Thread 00000000-0000-4000-8000-000000000013 is still running. Stop it before settling."
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+]
