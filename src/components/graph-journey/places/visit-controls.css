@@ -1,0 +1,71 @@
+/* Back and Forward at the head of the map (epic-journey-places, story 3), in the look of the
+ * topline's other parts (`river-controls.css`). */
+.journey-topline {
+  --journey-visit-width: 31px;
+}
+
+.journey-visits {
+  display: inline-flex;
+  flex: none;
+  box-sizing: border-box;
+  width: calc(2 * var(--journey-visit-width) + 8px);
+  height: 34px;
+  border-radius: 9px;
+  padding: 3px 4px;
+  background: color-mix(in srgb, var(--river-pill) 80%, transparent);
+  color: var(--journey-ink);
+}
+
+.journey-visit {
+  display: grid;
+  flex: 1;
+  place-items: center;
+  border-radius: 7px;
+  color: inherit;
+}
+
+.journey-visit:enabled:hover {
+  background: color-mix(in srgb, var(--journey-ink) 16%, transparent);
+}
+
+.journey-visit:disabled {
+  opacity: 0.38;
+}
+
+/* Right before the breadcrumb the two are one pill in the grid's first column, so the search field
+ * and Options stay in theirs. The path scrolls by itself; the arrows never leave with it. */
+.journey-topline > .journey-visits {
+  grid-area: 1 / 1;
+  justify-self: start;
+}
+
+.journey-topline > .journey-visits:has(+ .journey-breadcrumb) {
+  position: relative;
+  border-start-end-radius: 0;
+  border-end-end-radius: 0;
+}
+
+.journey-topline > .journey-visits:has(+ .journey-breadcrumb)::after {
+  position: absolute;
+  inset: 9px 0 9px auto;
+  width: 1px;
+  background: color-mix(in srgb, var(--journey-ink) 26%, transparent);
+  content: "";
+}
+
+.journey-topline > .journey-visits + .journey-breadcrumb {
+  --journey-visits-width: calc(2 * var(--journey-visit-width) + 8px);
+  grid-row: 1;
+  grid-column-start: 1;
+  max-width: calc(100% - var(--journey-visits-width));
+  margin-inline-start: var(--journey-visits-width);
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+}
+
+/* A thumb needs more than an arrow's width. */
+@media (pointer: coarse) {
+  .journey-topline {
+    --journey-visit-width: 42px;
+  }
+}
