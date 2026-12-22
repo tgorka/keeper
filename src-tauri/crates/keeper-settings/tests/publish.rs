@@ -44,6 +44,7 @@ impl Device {
             kind: DomainKind::Group,
             delegated: &[CARD_KEY.to_owned()],
             domains: &["own", "crew", "makidrive"],
+            removed: false,
             waiting: self.waiting.path(),
         })
     }
@@ -62,6 +63,16 @@ impl Device {
     fn online(&self, on: bool) {
         self.replica.set_online(on);
         Replica::sync_now(self.replica.as_ref());
+    }
+
+    /// A Save whose commit is on its way when the link drops: sent, and not
+    /// answered yet.
+    fn save_on_the_way(&self, text: &str) {
+        self.replica.set_held(true);
+        assert_eq!(self.save(CARD_KEY, text).sentence, "Publishing…");
+        assert_eq!(self.replica.outbox_len(), 1);
+        self.replica.set_online(false);
+        self.replica.set_held(false);
     }
 
     fn send(&self) {
@@ -403,4 +414,89 @@ fn a_file_changed_without_a_save_is_only_said() {
     assert!(said.again);
     device.send();
     assert!(hub.rows(TABLE).is_empty());
+}
+
+/// A card saved while an earlier one is on its way waits for that one's
+/// outcome, then replaces it: neither is lost, whichever way it ends.
+#[test]
+fn a_card_saved_over_one_on_its_way_is_the_one_published() {
+    let hub = Hub::new();
+    let device = Device::new(&hub, "ana.1");
+    device.save_on_the_way(OTHER);
+    assert_eq!(device.save(CARD_KEY, CARD).state, State::Waiting);
+    assert_eq!(device.replica.outbox_len(), 1, "nothing more is committed");
+    // The link is back and the earlier commit still unanswered.
+    device.replica.set_held(true);
+    device.replica.set_online(true);
+    send_waiting(&device.source, device.waiting.path(), 8).expect("asked");
+    assert_eq!(waits(device.waiting.path()), 1, "it still waits");
+    assert_eq!(device.state(CARD_KEY, CARD).sentence, "Publishing…");
+    device.replica.set_held(false);
+    device.online(true);
+    assert_eq!(card(&hub), Some((OTHER.to_owned(), 1)));
+    device.send();
+    assert_eq!(card(&hub), Some((CARD.to_owned(), 2)));
+    assert_eq!(waits(device.waiting.path()), 0);
+}
+
+/// E04-REQ-14: the operator's first publish, made while a first card of the
+/// person's is on its way and a second one waits, stays.
+#[test]
+fn an_operators_first_card_is_not_overwritten_by_a_second_save() {
+    let hub = Hub::new();
+    let device = Device::new(&hub, "ana.1");
+    device.save_on_the_way(OTHER);
+    device.save(CARD_KEY, CARD);
+    let theirs = "version = 1\norder = 9\n";
+    operator(&hub, theirs, 1);
+    device.online(true);
+    device.send();
+    device.send();
+    assert_eq!(card(&hub), Some((theirs.to_owned(), 1)));
+    assert_eq!(
+        device.state(CARD_KEY, CARD),
+        not(NotPublished::ChangedElsewhere)
+    );
+}
+
+/// The same, the operator publishing after the first card was taken.
+#[test]
+fn an_operators_card_over_the_first_one_stays_too() {
+    let hub = Hub::new();
+    let device = Device::new(&hub, "ana.1");
+    device.save_on_the_way(OTHER);
+    device.save(CARD_KEY, CARD);
+    device.online(true);
+    let theirs = "version = 1\norder = 9\n";
+    operator(&hub, theirs, 2);
+    device.online(true);
+    device.send();
+    assert_eq!(card(&hub), Some((theirs.to_owned(), 2)));
+    assert_eq!(
+        device.state(CARD_KEY, CARD),
+        not(NotPublished::ChangedElsewhere)
+    );
+}
+
+/// Only the text that waits is said to wait: the file may have been changed
+/// since by an agent or another device.
+#[test]
+fn a_file_changed_while_its_card_waits_is_not_said_to_wait() {
+    let hub = Hub::new();
+    operator(&hub, "version = 1\n", 1);
+    let device = Device::new(&hub, "ana.1");
+    device.online(false);
+    device.save(CARD_KEY, CARD);
+    assert_eq!(device.state(CARD_KEY, CARD).state, State::Waiting);
+    for other in [OTHER, "version = 1\n"] {
+        assert_eq!(device.state(CARD_KEY, other), not(NotPublished::NotSaved));
+    }
+    let broken = device.state(CARD_KEY, "version = 1\npurpose = \n");
+    assert!(broken.sentence.contains("line 2"), "{broken:?}");
+    // One on its way is told from any other text too.
+    device.online(true);
+    device.send();
+    device.save_on_the_way(OTHER);
+    assert_eq!(device.state(CARD_KEY, OTHER).state, State::Waiting);
+    assert_eq!(device.state(CARD_KEY, CARD), not(NotPublished::NotSaved));
 }

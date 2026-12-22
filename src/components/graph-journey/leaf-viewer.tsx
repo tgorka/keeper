@@ -48,6 +48,7 @@ import { type CoreClient, coreClient, isCoreError } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import {
+  type EditedFile,
   filesDelete,
   filesDeletePlan,
   filesReadonlyBytes,
@@ -695,13 +696,20 @@ export function LeafViewer({
   dirtyRef.current = dirty;
   // A settings document is a whole TOML file; Rust says whether this one is. Saving is offered
   // while one may still be published, though nothing changed.
-  const { publication, saved } = useSettingsPublication(
-    savable && shown.entry.language === "toml"
-      ? { domain: domain.domain, entryId: shown.openedId }
-      : null,
-    savedText,
-    displayNameOverride,
+  const settingsEntry = savable && shown.entry.language === "toml" ? shown.openedId : null;
+  const edited = useMemo<EditedFile | null>(
+    () =>
+      settingsEntry === null
+        ? null
+        : {
+            server: domain.server,
+            domain: domain.domain,
+            entryId: settingsEntry,
+            name: displayNameOverride ?? undefined,
+          },
+    [settingsEntry, domain.server, domain.domain, displayNameOverride],
   );
+  const { publication, saved } = useSettingsPublication(edited, savedText);
   const canSave = dirty || (savable && publication?.again === true);
 
   // In standalone OS windows, intercept the window close button / Cmd+W while edits are unsaved, and
@@ -782,9 +790,7 @@ export function LeafViewer({
         if (res.notice !== undefined) setSaveError(res.notice);
         // The one place here a document is published: the person's Save wrote the file. A
         // proposal wrote nothing yet, and accepting it later publishes nothing either.
-        if (shown.entry.language === "toml" && res.outcome !== "proposed") {
-          await saved({ domain: domain.domain, entryId: shown.openedId }, nextText);
-        }
+        if (edited !== null && res.outcome !== "proposed") await saved(edited, nextText);
         return true;
       } catch (error: unknown) {
         if (loadGenRef.current !== gen) return false;
@@ -796,7 +802,7 @@ export function LeafViewer({
         setSaving(false);
       }
     },
-    [client, domain, shown, savable, savedText, saved],
+    [client, domain, shown, savable, savedText, edited, saved],
   );
 
   const runNav = useCallback(

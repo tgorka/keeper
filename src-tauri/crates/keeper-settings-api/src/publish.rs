@@ -28,6 +28,16 @@ pub fn document_at(path: &str) -> Option<(&str, &'static str)> {
     Some((domain, key))
 }
 
+/// `path` once its file is called `name`: only ever compared
+/// ([`document_at`]), never opened.
+#[must_use]
+pub fn renamed(path: &str, name: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((folder, _)) => format!("{folder}/{name}"),
+        None => name.to_owned(),
+    }
+}
+
 /// Whether `text` reads as the document of `key` in a domain of `kind`.
 ///
 /// # Errors
@@ -78,6 +88,12 @@ mod tests {
         ] {
             assert_eq!(document_at(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn a_renamed_file_stays_in_its_folder() {
+        assert_eq!(renamed("settings/a.toml", "b.toml"), "settings/b.toml");
+        assert_eq!(renamed("a.toml", "b.toml"), "b.toml");
     }
 
     #[test]

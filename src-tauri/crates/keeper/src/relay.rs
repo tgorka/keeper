@@ -61,10 +61,14 @@ pub(crate) async fn answer(
     command: &str,
     args: Value,
 ) -> Result<Result<Value, WindowError>, IpcError> {
-    let answer =
-        crate::core_ipc::person_call("window.call", json!({"command": command, "args": args}))
-            .await
-            .map_err(|error| from_core(&error))?;
+    crate::core_ipc::person_call("window.call", json!({"command": command, "args": args}))
+        .await
+        .map_err(|error| from_core(&error))
+        .and_then(called)
+}
+
+/// What a `window.call` answered.
+pub(crate) fn called(answer: Value) -> Result<Result<Value, WindowError>, IpcError> {
     let called: WindowCalled = serde_json::from_value(answer).map_err(|error| IpcError {
         code: IpcErrorCode::Internal,
         message: format!(

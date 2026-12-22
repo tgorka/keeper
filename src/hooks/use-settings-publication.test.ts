@@ -3,7 +3,11 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EditedFile, SettingsPublicationVm } from "@/lib/ipc/client";
 import { settingsPublication, settingsPublish } from "@/lib/ipc/client";
-import { PUBLICATION_POLL_MS, useSettingsPublication } from "./use-settings-publication";
+import {
+  NOT_HANDED_OVER,
+  PUBLICATION_POLL_MS,
+  useSettingsPublication,
+} from "./use-settings-publication";
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
@@ -20,9 +24,9 @@ const vm = (
   sentence: string = state,
 ): SettingsPublicationVm => ({ state, sentence, again: false });
 
-type Props = { file: EditedFile | null; text: string; name?: string };
+type Props = { file: EditedFile | null; text: string };
 const mount = (props: Props) =>
-  renderHook(({ file, text, name }: Props) => useSettingsPublication(file, text, name), {
+  renderHook(({ file, text }: Props) => useSettingsPublication(file, text), {
     initialProps: props,
   });
 
@@ -35,7 +39,7 @@ afterEach(() => {
 });
 
 describe("useSettingsPublication", () => {
-  it("only asks when a file opens, changes or is renamed, and never for none", async () => {
+  it("only asks when a file opens or changes, and never for none", async () => {
     ask.mockResolvedValue(vm("notPublished"));
     const hook = mount({ file: null, text: "" });
     expect(ask).not.toHaveBeenCalled();
@@ -45,8 +49,7 @@ describe("useSettingsPublication", () => {
     hook.rerender({ file: { ...FILE }, text: "a" });
     expect(ask).toHaveBeenCalledTimes(1);
     hook.rerender({ file: FILE, text: "b" });
-    hook.rerender({ file: FILE, text: "b", name: "other.toml" });
-    expect(ask).toHaveBeenCalledTimes(3);
+    expect(ask).toHaveBeenCalledTimes(2);
     hook.rerender({ file: null, text: "" });
     expect(hook.result.current.publication).toBeNull();
     expect(publish).not.toHaveBeenCalled();
@@ -85,14 +88,63 @@ describe("useSettingsPublication", () => {
     expect(publish).toHaveBeenCalledTimes(1);
   });
 
-  it("says a document it could not hand over is not published", async () => {
-    publish.mockRejectedValue({ message: "The background service did not answer." });
-    const hook = mount({ file: FILE, text: "a" });
-    await act(async () => hook.result.current.saved(FILE, "a"));
-    expect(hook.result.current.publication).toEqual({
-      state: "notPublished",
-      sentence: "Not published. The background service did not answer.",
-      again: true,
+  it("asks about the new name of a renamed file, also after it was saved unchanged", async () => {
+    const entry = { server: "s", domain: "own", entryId: "e1" };
+    ask.mockResolvedValue(vm("notPublished"));
+    const hook = mount({ file: entry, text: "a" });
+    await act(async () => hook.result.current.saved(entry, "a"));
+    expect(hook.result.current.publication).toEqual(vm("published"));
+    const renamed = { ...entry, name: "notes.toml" };
+    ask.mockClear().mockResolvedValue(null);
+    await act(async () => hook.rerender({ file: renamed, text: "a" }));
+    expect(ask).toHaveBeenCalledExactlyOnceWith(renamed, "a");
+    expect(hook.result.current.publication).toBeNull();
+  });
+
+  describe("when nothing answers a Save", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+      publish.mockRejectedValue({ message: "no such operation, domain or entity" });
+    });
+    const poll = () => act(async () => vi.advanceTimersByTimeAsync(PUBLICATION_POLL_MS));
+
+    it("says a settings document is saved and not published, then what is true", async () => {
+      ask.mockResolvedValue(vm("notPublished"));
+      const hook = mount({ file: FILE, text: "a" });
+      await act(async () => {});
+      await act(async () => hook.result.current.saved(FILE, "a"));
+      expect(hook.result.current.publication).toEqual({
+        state: "notPublished",
+        sentence: NOT_HANDED_OVER,
+        again: true,
+      });
+      ask.mockRejectedValueOnce(new Error("still away")).mockResolvedValue(vm("waiting"));
+      await poll();
+      expect(hook.result.current.publication?.sentence).toBe(NOT_HANDED_OVER);
+      await poll();
+      expect(hook.result.current.publication).toEqual(vm("waiting"));
+    });
+
+    it("says nothing of an ordinary file, ever", async () => {
+      const hook = mount({ file: FILE, text: "a" });
+      await act(async () => {});
+      await act(async () => hook.result.current.saved(FILE, "a"));
+      expect(hook.result.current.publication).toBeNull();
+      await poll();
+      expect(hook.result.current.publication).toBeNull();
+      ask.mockClear();
+      await poll();
+      expect(ask, "answered: not asked again").not.toHaveBeenCalled();
+    });
+
+    it("says nothing of a file nobody could say anything about, until somebody can", async () => {
+      ask.mockRejectedValueOnce(new Error("away")).mockResolvedValue(vm("notPublished"));
+      const hook = mount({ file: FILE, text: "a" });
+      await act(async () => {});
+      await act(async () => hook.result.current.saved(FILE, "a"));
+      expect(hook.result.current.publication).toBeNull();
+      await poll();
+      expect(hook.result.current.publication).toEqual(vm("notPublished"));
     });
   });
 });

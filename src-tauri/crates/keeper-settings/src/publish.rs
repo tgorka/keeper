@@ -6,14 +6,16 @@
 //! stands, for the line beside the file. The server is the authority and may
 //! still refuse what passes here.
 //!
-//! **Waiting.** While the replica has no live link the document is a file
-//! beside it, one per key, and not yet a commit: a commit in the outbox
-//! cannot be taken back, and a later Save must replace the document, not
-//! follow it. [`send_waiting`] commits it once the link is live.
+//! **Waiting.** While the replica has no live link, or an earlier commit of
+//! the same row is still on its way, the document is a file beside the
+//! replica, one per key, and not yet a commit: a commit in the outbox cannot
+//! be taken back, and a later Save must replace the document, not follow it.
+//! [`send_waiting`] commits it once the link is live and the row is free.
 //!
 //! **The base.** A commit names the version of the row as it was at the Save,
 //! so a document published elsewhere in the meantime is a conflict, never
-//! silently replaced.
+//! silently replaced. After an earlier commit of this device's own it names
+//! the version that commit made.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -63,6 +65,8 @@ pub enum NotPublished {
     /// The file names no domain the person is in. One sentence for a domain
     /// that exists and for one that does not.
     NoSuchDrive,
+    /// The server no longer accepts this device: nothing of it syncs.
+    DeviceRemoved,
     /// The device opens several personal domains and cannot tell whose is
     /// whose, as [`crate::home::read`] cannot.
     SeveralPersonal,
@@ -86,6 +90,8 @@ pub enum NotPublished {
     NotSaved,
     /// The device could not write it.
     Failed,
+    /// keeper's background service does not know how to publish.
+    OlderService,
 }
 
 impl NotPublished {
@@ -96,6 +102,9 @@ impl NotPublished {
                  are in."
                     .to_owned()
             }
+            Self::DeviceRemoved => "Not published. This device was removed from the server and no \
+                                    longer syncs."
+                .to_owned(),
             Self::SeveralPersonal => "Not published. This device opens more than one personal \
                                       drive, so keeper cannot tell which is yours."
                 .to_owned(),
@@ -130,6 +139,9 @@ impl NotPublished {
             Self::Failed => {
                 "Not published. keeper could not write it on this device. Save again.".to_owned()
             }
+            Self::OlderService => "Saved, but not published. keeper's background service is older \
+                                   than this window. Restart it, then save again."
+                .to_owned(),
         }
     }
 
@@ -167,6 +179,8 @@ pub struct Target<'a> {
     pub delegated: &'a [String],
     /// Every domain the person is in.
     pub domains: &'a [&'a str],
+    /// Whether the server removed this device.
+    pub removed: bool,
     /// Where a document waits ([`send_waiting`]): the replica's own place.
     pub waiting: &'a Path,
 }
@@ -180,6 +194,10 @@ pub fn refusal(target: &Target<'_>, key: &'static str, text: &str) -> Option<Not
         DomainKind::Group => LayerKind::Group,
         DomainKind::Personal => LayerKind::Person,
     };
+    // What was delegated is not known any more either.
+    if target.removed {
+        return Some(NotPublished::DeviceRemoved);
+    }
     // The contract's own rule, as a member: discovery listed the domain.
     let writer = ConfigWriter::Person {
         role: None,
@@ -224,12 +242,8 @@ pub fn save(
         return Ok(());
     }
     let sent = target.source.replica.row_writes(TABLE, key, None)?.pending;
-    // A commit of the row already on its way cannot be taken back: this one
-    // follows it.
-    if connected(target.source) || !sent.is_empty() {
-        // Over a row only that commit wrote there is no version to name.
-        let base = (row.version > 0 || sent.is_empty()).then_some(row.version);
-        match commit(target.source, key, text, base, now_ms) {
+    if connected(target.source) && sent.is_empty() {
+        match commit(target.source, key, text, row.version, now_ms) {
             Ok(()) => return Ok(()),
             // The replica may be closing to open again: the next one sends it.
             Err(error) => tracing::warn!(
@@ -244,13 +258,15 @@ pub fn save(
             key: key.to_owned(),
             text: text.to_owned(),
             base_version: row.version,
+            // The row as this device sees it is the commit on its way.
+            after: row.text.filter(|_| !sent.is_empty()),
         },
     )
 }
 
 /// Commit the documents waiting in `waiting` for `source`'s domain, once its
-/// link is live. Each goes once: one a crash left behind its own commit is
-/// only dropped.
+/// link is live and no earlier commit of the row is on its way. Each goes
+/// once: one a crash left behind its own commit is only dropped.
 ///
 /// # Errors
 ///
@@ -263,10 +279,30 @@ pub fn send_waiting(source: &Source, waiting: &Path, now_ms: i64) -> Result<(), 
         let Some(held) = held(waiting, key)? else {
             continue;
         };
-        let sent = source.replica.row_writes(TABLE, key, None)?.pending;
-        let there = Row::read(source, key)?.text;
-        if sent.is_empty() && there.as_deref() != Some(held.text.as_str()) {
-            commit(source, key, &held.text, Some(held.base_version), now_ms)?;
+        // Neither replaced nor followed while it may still be refused: the
+        // replica's next change asks again.
+        if !source
+            .replica
+            .row_writes(TABLE, key, None)?
+            .pending
+            .is_empty()
+        {
+            continue;
+        }
+        let row = Row::read(source, key)?;
+        if row.text.as_deref() != Some(held.text.as_str()) {
+            let mut base = held.base_version;
+            // The earlier commit was taken, and its row is what this one was
+            // saved over. Any other text there is somebody else's, or the one
+            // the earlier commit did not replace: the base of the Save judges.
+            if held.after.is_some() && held.after == row.text {
+                if row.version <= base {
+                    // Taken, and its version has not come back yet.
+                    continue;
+                }
+                base = row.version;
+            }
+            commit(source, key, &held.text, base, now_ms)?;
         }
         withdraw(waiting, key)?;
     }
@@ -284,8 +320,21 @@ pub fn publication(
     text: &str,
 ) -> Result<SettingsPublicationVm, SettingsError> {
     let source = target.source;
+    let row = Row::read(source, key)?;
     let sent = source.replica.row_writes(TABLE, key, None)?.pending;
-    if !sent.is_empty() || held(target.waiting, key)?.is_some() {
+    // What the last Save left to be published, if it is not yet.
+    let due = match held(target.waiting, key)? {
+        Some(held) => Some(held.text),
+        None if !sent.is_empty() => row.text.clone(),
+        None => None,
+    };
+    if let Some(due) = due {
+        // Of any other text the file holds, neither that it waits nor that it
+        // is published would stay true.
+        if due != text || target.removed {
+            let why = refusal(target, key, text).unwrap_or(NotPublished::NotSaved);
+            return Ok(why.into());
+        }
         return Ok(SettingsPublicationVm {
             state: SettingsPublicationState::Waiting,
             sentence: if connected(source) {
@@ -297,7 +346,7 @@ pub fn publication(
             again: false,
         });
     }
-    if Row::read(source, key)?.text.as_deref() == Some(text) {
+    if row.text.as_deref() == Some(text) {
         return Ok(SettingsPublicationVm {
             state: SettingsPublicationState::Published,
             sentence: "Published.".to_owned(),
@@ -379,12 +428,14 @@ fn commit(
     source: &Source,
     key: &str,
     text: &str,
-    base_version: Option<i64>,
+    base_version: i64,
     now_ms: i64,
 ) -> Result<(), SettingsError> {
-    let writes = source.replica.row_writes(TABLE, key, None)?;
-    let mut earlier = writes.pending;
-    earlier.extend(writes.refused.into_iter().map(|refused| refused.commit_id));
+    let refused = source.replica.row_writes(TABLE, key, None)?.refused;
+    let earlier = refused
+        .into_iter()
+        .map(|refused| refused.commit_id)
+        .collect();
     let revision = Row::read(source, key)?.revision + 1;
     let values = Map::from_iter([
         ("key".to_owned(), json!(key)),
@@ -401,7 +452,7 @@ fn commit(
     let op = RowOp::Upsert {
         table: TABLE.to_owned(),
         values,
-        base_version,
+        base_version: Some(base_version),
     };
     source.replica.mutate_superseding(vec![op], earlier)?;
     source.replica.sync_now();
@@ -416,6 +467,9 @@ struct Waiting {
     text: String,
     /// The row's version at the Save ([`Row::version`]).
     base_version: i64,
+    /// The text of this device's own commit that was on its way at the Save.
+    #[serde(default)]
+    after: Option<String>,
 }
 
 fn waiting_file(dir: &Path, key: &str) -> PathBuf {

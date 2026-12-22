@@ -22,7 +22,7 @@ use keeper_settings::publish::{
     publication, save, send_waiting, NotPublished, SettingsPublicationVm, Target,
 };
 use keeper_settings::SettingsError;
-use keeper_settings_api::publish::document_at;
+use keeper_settings_api::publish::{document_at, renamed};
 use serde::{Deserialize, Serialize};
 
 use crate::hq::home::kind;
@@ -36,6 +36,9 @@ pub enum DriveFile {
     Path(String),
     /// Its entry in the domain's manifest.
     Entry(String),
+    /// Its entry, and the name the person has just given it, which may reach
+    /// this device's manifest later.
+    Renamed { entry: String, name: String },
 }
 
 /// Where a settings file goes: a domain the person is in and this device holds.
@@ -45,6 +48,7 @@ struct Destination {
     kind: DomainKind,
     delegated: Vec<String>,
     domains: Vec<String>,
+    removed: bool,
     waiting: PathBuf,
 }
 
@@ -93,6 +97,7 @@ impl Hq {
             kind: kind(to.kind),
             delegated: &to.delegated,
             domains: &domains,
+            removed: to.removed,
             waiting: &to.waiting,
         };
         let _one = lock(&self.publishing);
@@ -115,13 +120,14 @@ impl Hq {
         let path = match file {
             DriveFile::Path(path) => path.clone(),
             DriveFile::Entry(id) => self.entry_path(domain, id)?,
+            DriveFile::Renamed { entry, name } => renamed(&self.entry_path(domain, entry)?, name),
         };
         let (named, key) = document_at(&path)?;
         Some(self.destination_of(named, key))
     }
 
     fn destination_of(&self, named: &str, key: &'static str) -> Result<Destination, NotPublished> {
-        let (kind, domains, delegated) = {
+        let (kind, domains, delegated, removed) = {
             let inner = lock(&self.inner);
             let listed = &inner.domains.domains;
             let personal = listed.iter().filter(|to| to.kind == DomainKind::Personal);
@@ -132,7 +138,8 @@ impl Hq {
             let kind = to.ok_or(NotPublished::NoSuchDrive)?.kind;
             let domains = listed.iter().map(|to| to.name.clone()).collect();
             let delegated = inner.authorization.delegated.get(named).cloned();
-            (kind, domains, delegated.unwrap_or_default())
+            let removed = inner.authorization.removed;
+            (kind, domains, delegated.unwrap_or_default(), removed)
         };
         let (source, waiting) = self.held_domain(named).ok_or(NotPublished::NotHere)?;
         // Before the domain's directory unit, which holds its documents, was
@@ -147,6 +154,7 @@ impl Hq {
             kind,
             delegated,
             domains,
+            removed,
             waiting,
         })
     }
@@ -198,13 +206,18 @@ impl Hq {
         }
     }
 
-    /// Forget what waits in `waiting`.
+    /// Forget what waits in `waiting`, and the domain's directory if nothing
+    /// else is in it: its name is not this person's to keep.
     pub(super) fn drop_waiting_settings(&self, waiting: &Path) {
         let _one = lock(&self.publishing);
         if let Err(error) = std::fs::remove_dir_all(waiting) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(%error, "a left domain's waiting settings could not be deleted");
             }
+        }
+        if let Some(directory) = waiting.parent() {
+            // A copy that is kept, or another actor's, is still there.
+            let _ = std::fs::remove_dir(directory);
         }
     }
 }

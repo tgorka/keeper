@@ -8255,11 +8255,12 @@ export async function homeUnsubscribe(subscriptionId: string): Promise<void> {
 }
 
 /**
- * A file open in one of keeper's two editors: the stone's by its domain and entry, the Files
- * viewer's by its drive on this device and its path there, each as Rust listed it.
+ * A file open in one of keeper's two editors: the stone's by its domain and entry (and the name
+ * it was given there since, if any), the Files viewer's by its drive on this device and its path
+ * there, each as Rust listed it.
  */
 export type EditedFile =
-  | { domain: string; entryId: string }
+  | { server: string; domain: string; entryId: string; name?: string }
   | { profileId: string; subpath: string };
 
 /**

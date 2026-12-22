@@ -4676,6 +4676,16 @@ async fn a_saved_settings_file_is_published_by_the_servers_rule() {
     assert_eq!(settled(&one, card(), &third).await.state, Published);
     wait_card(&two, &group, &third, 4).await;
 
+    // Two Saves, the second while the first is on its way: the second one is
+    // what stands, over the first and over nobody else's.
+    let quick = a_card("The quick sentence.");
+    let quicker = a_card("The quicker sentence.");
+    save_settings(&one, card(), &quick).await;
+    save_settings(&one, card(), &quicker).await;
+    let said = settled(&one, card(), &quicker).await;
+    assert_eq!(said.state, Published, "{said:?}");
+    wait_card(&two, &group, &quicker, 6).await;
+
     // The delegation withdrawn while a card waits: refused, the published
     // one stays.
     relay.cut();
@@ -4709,7 +4719,7 @@ async fn a_saved_settings_file_is_published_by_the_servers_rule() {
         .expect("reads");
     assert_eq!(refused[0].rejection.code, "config.not_delegated");
     tokio::time::sleep(Duration::from_secs(2)).await;
-    wait_card(&two, &group, &third, 4).await;
+    wait_card(&two, &group, &quicker, 6).await;
     one.shutdown().await;
     two.shutdown().await;
 }

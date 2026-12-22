@@ -9,7 +9,7 @@ use keeper_accounts_api::discovery::DomainEntry;
 use keeper_accounts_api::DomainKind::{General, Group, Personal};
 use keeper_settings::publish::{SettingsPublicationState as State, SettingsPublicationVm};
 use keeper_settings_api::home::{CARD_KEY, FEATURES_KEY};
-use keeper_testkit::hub::Hub;
+use keeper_testkit::hub::{Hub, HubReplica};
 
 use super::*;
 use crate::hq::publish::DriveFile;
@@ -20,6 +20,10 @@ const CARD: &str = "version = 1\npurpose = \"Where it starts.\"\n";
 struct Server {
     hubs: BTreeMap<&'static str, Hub>,
     online: AtomicBool,
+    /// A domain whose directory unit was never pulled on this device.
+    not_pulled: Mutex<Option<&'static str>>,
+    /// The replicas opened last, by domain.
+    open: Mutex<BTreeMap<String, Arc<HubReplica>>>,
 }
 
 impl Server {
@@ -27,6 +31,8 @@ impl Server {
         Arc::new(Server {
             hubs: domains.iter().map(|name| (*name, Hub::new())).collect(),
             online: AtomicBool::new(true),
+            not_pulled: Mutex::default(),
+            open: Mutex::default(),
         })
     }
 
@@ -55,13 +61,16 @@ impl Opener for Server {
         let replica = hub
             .unwrap_or_default()
             .replica(spec.client_id.as_deref().unwrap_or("local"));
-        replica.subscribe(Unit::of("dir", &spec.database))?;
+        if *lock(&self.not_pulled) != Some(spec.database.as_str()) {
+            replica.subscribe(Unit::of("dir", &spec.database))?;
+        }
         replica.sync_now();
         replica.set_online(spec.link.is_some() && self.online.load(Ordering::SeqCst));
+        lock(&self.open).insert(spec.database, Arc::clone(&replica));
         Ok(replica)
     }
-    fn remove(&self, _: &std::path::Path) -> std::io::Result<()> {
-        Ok(())
+    fn remove(&self, replica: &std::path::Path) -> std::io::Result<()> {
+        std::fs::remove_file(replica)
     }
 }
 
@@ -252,6 +261,14 @@ async fn what_waits_for_a_left_domain_is_forgotten() {
     until("crew is left", || left_shown(&left, "crew")).await;
     let said = left.settings_publication("own", &at("settings/crew-card.toml"), CARD);
     assert!(sentence(said).contains("does not start with the name of a drive you are in"));
+    let address = ServerUrl::parse("https://hq.example.org")
+        .expect("parses")
+        .expect("an address");
+    let kept = databases::server_dir(&world.data_dir(), &address);
+    until("nothing is named after it on disk", || {
+        dirs_of(&kept) == ["makidrive", "own"]
+    })
+    .await;
     left.shutdown().await;
 
     let again = device(&world, &server, Some(hers())).await;
@@ -293,6 +310,70 @@ async fn an_unknown_row_or_an_unknown_owner_publishes_nothing() {
     assert!(sentence(said).contains("cannot tell which is yours"));
     hq.shutdown().await;
     assert!(server.documents().iter().all(|(_, rows)| *rows == 0));
+}
+
+/// A domain whose documents this device never pulled, though it holds its
+/// copy: what a write would replace is not known, so nothing is written.
+#[tokio::test]
+async fn before_its_documents_were_pulled_nothing_is_published() {
+    let world = World::new();
+    let server = Server::of(&["own", "crew", "makidrive"]);
+    world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+    *lock(&server.not_pulled) = Some("crew");
+    let hq = device(&world, &server, Some(hers())).await;
+    until("crew links", || linked(&hq, "crew")).await;
+    let said = save(&hq, "settings/crew-card.toml", CARD);
+    assert!(sentence(said).contains("not on this device yet"));
+    assert_eq!(server.card("crew"), None);
+    hq.shutdown().await;
+}
+
+/// E04-REQ-13: what waits goes out when the link returns to a keeper that
+/// kept running.
+#[tokio::test]
+async fn a_waiting_card_goes_out_when_the_link_returns() {
+    let world = World::new();
+    let server = Server::of(&["own", "crew", "makidrive"]);
+    world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+    let hq = device(&world, &server, Some(hers())).await;
+    until("crew links", || linked(&hq, "crew")).await;
+    let crew = lock(&server.open)["crew"].clone();
+    crew.set_online(false);
+    let said = save(&hq, "settings/crew-card.toml", CARD);
+    assert_eq!(said.expect("a settings file").state, State::Waiting);
+    // Whatever the start of the watch had to send is long sent.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    crew.set_online(true);
+    until("the card is written", || server.card("crew").is_some()).await;
+    hq.shutdown().await;
+}
+
+/// A device the server answers 401 to is told so, not that the person may
+/// not change the card; and what waited is replaced by nothing.
+#[tokio::test]
+async fn a_removed_device_is_told_that_it_was_removed() {
+    let world = World::new();
+    let server = Server::of(&["own", "crew", "makidrive"]);
+    world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+    let hq = device(&world, &server, Some(hers())).await;
+    until("crew links", || linked(&hq, "crew")).await;
+    lock(&server.open)["crew"].set_online(false);
+    save(&hq, "settings/crew-card.toml", CARD);
+    server.online.store(false, Ordering::SeqCst);
+    hq.apply_discovery(generation(&hq), Err(RouteError::Unauthorized))
+        .await
+        .expect("applies");
+    let removed = "Not published. This device was removed from the server and no longer syncs.";
+    let asked = hq.settings_publication("own", &at("settings/crew-card.toml"), CARD);
+    assert_eq!(sentence(asked), removed);
+    let said = save(&hq, "settings/crew-card.toml", "version = 1\norder = 3\n");
+    assert_eq!(sentence(said), removed);
+    let address = ServerUrl::parse("https://hq.example.org")
+        .expect("parses")
+        .expect("an address");
+    let waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+    assert!(files_of(&waiting).is_empty(), "the later Save withdrew it");
+    hq.shutdown().await;
 }
 
 /// E04-REQ-13, Save alone: outside this module and its tests, the two

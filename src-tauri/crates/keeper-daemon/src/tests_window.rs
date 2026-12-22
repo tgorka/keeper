@@ -1222,26 +1222,10 @@ async fn with_no_agents_server_the_home_is_the_default() {
 
 // ── epic makidrive-home, story 4.3: a settings file saved in the window ──
 
-/// [`with_a_drive`], its drive holding `settings/tgdrive-card.toml` too.
+/// [`with_an_agent`], and the drive of [`crate::test_support::seed_a_settings_file`].
 fn with_a_settings_file(path: &Path) {
-    with_a_drive(path);
-    let conn = rusqlite::Connection::open(path).expect("the replica");
-    for (id, parent, name, kind) in [
-        ("dir2", "root1", "settings", "dir"),
-        ("card1", "dir2", "tgdrive-card.toml", "file"),
-    ] {
-        conn.execute(
-            "INSERT INTO files_entries (id, domain, drive_key, parent_id, name, name_fold, kind, \
-             content_id, size, media_type, mtime_ms, mode, revision, lifecycle, \
-             created_event_id, updated_event_id, updated_seq, author_actor, author_client, \
-             _syncular_version) \
-             VALUES (?1, 'tgdrive', 'tgdrive/tg', ?2, ?3, ?3, ?4, \
-             CASE ?4 WHEN 'file' THEN 'c1' END, CASE ?4 WHEN 'file' THEN 3 END, NULL, 1, \
-             'normal', 'r1', 'live', 'e1', 'e1', '1', 'ana', 'dev1', 1)",
-            rusqlite::params![id, parent, name, kind],
-        )
-        .expect("an entry");
-    }
+    with_an_agent(path);
+    crate::test_support::seed_a_settings_file(path);
 }
 
 /// E04-REQ-13: in daemon mode the window's Save of a settings file, named by
@@ -1326,6 +1310,66 @@ async fn only_the_windows_save_publishes_a_settings_file() {
     let other = json!({"domain": "tgdrive", "file": {"entry": "file1"}, "text": CARD});
     let said = call(&channel, "settings_publish", other).await;
     assert_eq!(said, Ok(Value::Null), "no settings file");
+    drop(channel);
+    drop(headless.stop().await);
+}
+
+/// Replicas of one in-memory server's domain, connected once they are linked.
+struct Connected(keeper_testkit::hub::Hub);
+
+impl keeper_ports::Opener for Connected {
+    fn open(
+        &self,
+        spec: keeper_ports::ReplicaSpec,
+    ) -> Result<Arc<dyn keeper_ports::Replica>, keeper_ports::ReplicaError> {
+        use keeper_ports::Replica as _;
+        let replica = self.0.replica("dev1");
+        replica.subscribe(keeper_ports::Unit::of("dir", &spec.database))?;
+        replica.sync_now();
+        replica.set_online(spec.link.is_some());
+        Ok(replica)
+    }
+    fn remove(&self, _: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// E04-REQ-13 in daemon mode, to its end: the window's Save writes the row
+/// through keeperd's replica, as the person, and the window is told so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_windows_save_is_published_through_keeperd() {
+    const CARD: &str = "version = 1\r\npurpose = \"Where it starts.\"\n";
+    let dir = crate::tests_replicas::private_dir();
+    let hub = keeper_testkit::hub::Hub::new();
+    let hq = crate::test_support::holding_tgdrive_opened(
+        dir.path(),
+        |_| (),
+        crate::test_support::Discovers::open(),
+        Arc::new(Connected(hub.clone())),
+    )
+    .await;
+    let headless = crate::test_support::keeperd_over(dir.path(), Arc::clone(&hq), &[]).await;
+    let channel = attach(&headless, report()).await;
+    assert!(
+        eventually(Duration::from_secs(10), || hq
+            .domain_link("tgdrive")
+            .is_some())
+        .await,
+        "keeperd links tgdrive"
+    );
+    let args = json!({
+        "domain": "tgdrive", "file": {"path": "settings/tgdrive-card.toml"}, "text": CARD,
+    });
+    let published = json!({"state": "published", "sentence": "Published.", "again": false});
+    let said = call(&channel, "settings_publish", args.clone()).await;
+    assert_eq!(said.expect("answers"), published);
+    let rows = hub.rows("config_values");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["key"], "drive/card.toml");
+    assert_eq!(rows[0]["value"], json!(json!(CARD).to_string()));
+    assert_eq!(rows[0]["issuer"], "ana");
+    let asked = call(&channel, "settings_publication", args).await;
+    assert_eq!(asked.expect("answers"), published);
     drop(channel);
     drop(headless.stop().await);
 }

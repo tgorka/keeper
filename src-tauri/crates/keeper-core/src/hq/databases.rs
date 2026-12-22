@@ -143,19 +143,20 @@ pub fn settings_waiting(
 }
 
 /// What else of one database's copy for `actor` lies beside its replica:
-/// the graph's query projection and intent queue, and the jobs state
-/// directory. The replica's own files are the opener's
+/// the graph's query projection and intent queue, the jobs state directory
+/// and the settings waiting to be published. The replica's own files are the opener's
 /// ([`keeper_ports::Opener::remove`]).
 pub fn beside_replica(
     data_dir: &Path,
     server: &ServerUrl,
     database: &str,
     actor: &str,
-) -> [PathBuf; 3] {
+) -> [PathBuf; 4] {
     [
         projection(data_dir, server, database, actor),
         graph_queue(data_dir, server, database, actor),
         jobs_state(data_dir, server, database, actor),
+        settings_waiting(data_dir, server, database, actor),
     ]
 }
 

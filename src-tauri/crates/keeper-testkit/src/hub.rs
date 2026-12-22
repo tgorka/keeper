@@ -171,6 +171,7 @@ impl Hub {
     pub fn replica(&self, client: &str) -> Arc<HubReplica> {
         let local = Local {
             online: true,
+            held: false,
             closed: false,
             directory: 0,
             pulled: BTreeMap::new(),
@@ -257,6 +258,8 @@ impl Hub {
 
 struct Local {
     online: bool,
+    /// Its commits stay on their way ([`HubReplica::set_held`]).
+    held: bool,
     closed: bool,
     directory: u64,
     pulled: BTreeMap<(String, String), (Map<String, Value>, i64)>,
@@ -309,6 +312,13 @@ impl HubReplica {
             local.snapshot()
         };
         self.watch_tx.send_replace(state);
+    }
+
+    /// While `on`, no round runs though the replica is connected: its commits
+    /// stay on their way, sent and unanswered.
+    pub fn set_held(&self, on: bool) {
+        let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        local.held = on;
     }
 
     /// Returns whether this replica is currently online.
@@ -786,7 +796,7 @@ impl Replica for HubReplica {
     fn sync_now(&self) {
         let state = {
             let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
-            if !local.online {
+            if !local.online || local.held {
                 return;
             }
             let mut server = self.server.lock().unwrap_or_else(PoisonError::into_inner);
