@@ -136,6 +136,7 @@ import type { Pin, PlaceTarget, PlaceVm, SavedSearch } from "./places/contract";
 import { type Flag, PinButton, PlaceFlags, ReplaceFlag } from "./places/flags";
 import { FreshSwitch, linkOf, useFreshHits } from "./places/fresh-hits";
 import { PlaceGlyph } from "./places/icons";
+import { useInspectorHeight } from "./places/inspector-height";
 import { KeepSearch } from "./places/keep-search";
 import {
   type KeptAnswer,
@@ -396,7 +397,6 @@ function JourneyMap(
       onScrollBank(delta: number): void;
       onSetBankOffset(offset: number): void;
       onReveal(): void;
-      inspector: "closed" | "summary" | "full";
     },
 ) {
   const {
@@ -426,7 +426,6 @@ function JourneyMap(
     onScrollBank,
     onSetBankOffset,
     onReveal,
-    inspector,
     found,
     search,
     flags,
@@ -456,13 +455,8 @@ function JourneyMap(
     return () => observer.disconnect();
   }, []);
 
-  // Room at the foot of the map for the waterline inspector, while it is open.
-  const bottomReserve =
-    size.width <= 630 || inspector === "closed"
-      ? 0
-      : inspector === "full"
-        ? Math.min(310, Math.round(size.height * 0.42))
-        : Math.min(168, Math.round(size.height * 0.24));
+  // What the waterline inspector covers of the map's foot, while it is open: as tall as it stands.
+  const bottomReserve = useInspectorHeight(stage, size.width > 630);
 
   // The flags stand first: what room they leave is the stones' (JP/AD-4).
   const sources =
@@ -3740,13 +3734,6 @@ export default function RiverView({
                   onScrollBank={river.scrollBank}
                   onSetBankOffset={river.setBankOffset}
                   onReveal={river.reveal}
-                  inspector={
-                    !inspectorOpen || placeHere !== null
-                      ? "closed"
-                      : inspectorFull || inspector.editing
-                        ? "full"
-                        : "summary"
-                  }
                 />
               )}
             </nav>
