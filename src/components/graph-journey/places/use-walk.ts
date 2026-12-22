@@ -325,6 +325,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
         const { standing, view } = now.current;
         if (view.answer === null && standing?.id === id) {
           setStanding({ id, onlyFresh });
+          view.focusRiver("place");
           return;
         }
         leave(through);
