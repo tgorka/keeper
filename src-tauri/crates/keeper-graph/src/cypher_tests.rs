@@ -396,7 +396,7 @@ async fn every_node_stands_where_the_search_finds_it() {
 
 /// What a node has, by the coordinator's decisions and `graph.vocabulary`'s
 /// counts: definitions and archived nodes are not there, a node without
-/// tags has no `tags`, a tag has its id and text.
+/// tags has an empty list of them, a tag has its id and text.
 #[tokio::test(flavor = "current_thread")]
 async fn a_node_has_its_fields_its_properties_and_what_the_river_shows() {
     let w = World::of(harbour());
@@ -408,8 +408,15 @@ async fn a_node_has_its_fields_its_properties_and_what_the_river_shows() {
          json!([["Collection"], ["Concept"], ["Resource"], ["Tag"]])),
         ("MATCH ()-[r]->() RETURN type(r) AS t, count(*) AS c ORDER BY t",
          json!([["HAS_TAG", 3], ["contains", 6], ["okf:about", 1], ["okf:links_to", 3]])),
-        ("MATCH (n) WHERE n.tags IS NOT NULL RETURN n.title, n.tags ORDER BY n.title",
+        ("MATCH (n) WHERE size(n.tags) > 0 RETURN n.title, n.tags ORDER BY n.title",
          json!([["Pilot station", ["sea"]], ["Tide table", ["sea", "work/harbour"]]])),
+        ("MATCH (n:File) WHERE NOT 'sea' IN n.tags RETURN n.title, n.tags",
+         json!([["Jetty repairs", []]])),
+        ("MATCH (n:Folder) WHERE none(t IN n.tags WHERE t = 'sea') RETURN count(n) AS c", json!([[3]])),
+        // A kind and a relation's type are read as a query writes them under
+        // whatever name they go.
+        ("MATCH (n)-[r]->() WITH n.kind AS k, type(r) AS t WHERE k = 'File' AND t = 'links_to' RETURN k, t, count(*) AS c",
+         json!([["Resource", "okf:links_to", 3]])),
         ("MATCH (t:Tag)<-[:HAS_TAG]-(n) RETURN t.text, count(n) AS c ORDER BY c DESC",
          json!([["sea", 2], ["work/harbour", 1]])),
         ("MATCH (t:Tag {text: 'sea'}) RETURN properties(t) AS p",
@@ -421,7 +428,7 @@ async fn a_node_has_its_fields_its_properties_and_what_the_river_shows() {
         ("MATCH (n {title: 'Tide table'}) RETURN n.priority, n.importance, n.date, n.extension, n.description, n.extra.mood",
          json!([["low", 10, "2026-12-18", "md", "When the water turns.", "calm"]])),
         ("MATCH (n {title: 'Jetty repairs'}) RETURN keys(n) AS k, n.lifecycle AS l, n.revision AS r",
-         json!([[["id", "kind", "my:reviewed", "name", "okf:type", "path", "priority", "title"], "active", "1"]])),
+         json!([[["id", "kind", "my:reviewed", "name", "okf:type", "path", "priority", "tags", "title"], "active", "1"]])),
         ("MATCH ()-[r {predicate: 'see'}]->() RETURN keys(r) AS k, r.predicate AS p", json!([[["okf:predicate"], "see"]])),
     ] {
         assert_eq!(w.rows(query).await, expected, "{query}");
@@ -644,6 +651,10 @@ async fn an_input_out_of_its_bounds_is_refused_at_its_member() {
         (json!({"limit": 1001}), "/limit"),
         (json!({"params": "[1]"}), "/params"),
         (json!({"params": "{"}), "/params"),
+        (
+            json!({"params": json!({"x": "x".repeat(256 << 10)}).to_string()}),
+            "/params",
+        ),
     ] {
         let mut input = more;
         input["query"] = json!("RETURN 1 AS x");
@@ -703,46 +714,214 @@ async fn a_graph_not_on_this_device_is_an_error() {
     assert_eq!(error.detail, crate::ui::NOT_HERE);
 }
 
-/// An answer draws at most so many nodes: what is past them is said to be
-/// there, and one row alone past them is a mistake with a way out.
+/// A closed drive takes its graph with it, at the next question of any other.
 #[tokio::test(flavor = "current_thread")]
-async fn an_answer_draws_no_more_nodes_than_it_can_carry() {
+async fn a_closed_drive_s_graph_is_let_go_of() {
+    let (one, other) = (World::of(harbour()), World::of(harbour()));
+    let of_one = {
+        let source = one.source();
+        Arc::downgrade(&drawn(&source, source.replica.state().rows).expect("a graph"))
+    };
+    assert_eq!(other.rows("RETURN 1 AS x").await, json!([[1]]));
+    assert!(of_one.upgrade().is_some(), "its drive is open");
+    drop(one);
+    // Not a new graph, and not even a query that runs.
+    let check = json!({"query": "RETURN 1 AS x", "check": true});
+    other.call(check).await.expect("an answer");
+    assert!(of_one.upgrade().is_none(), "its drive is closed");
+}
+
+/// So many queries run at once and no more; one that waits is told so in
+/// good time, and a check waits for none of them.
+#[tokio::test(flavor = "current_thread")]
+async fn no_more_queries_run_at_once_than_there_is_memory_for() {
+    let w = World::of(harbour());
+    w.rows("RETURN 1 AS x").await;
+    let mut running: Vec<_> = std::iter::from_fn(|| RUNS.enter(Duration::ZERO)).collect();
+    assert_eq!(running.len(), 3);
+
+    let begun = Instant::now();
+    let query = "MATCH (n {title: 'Żółć'}) RETURN n";
+    let answer = w.ask(query).await;
+    let took = begun.elapsed();
+    assert!(took >= TURN && took < Duration::from_secs(4), "{took:?}");
+    let problem = answer.problem.expect("no turn");
+    assert_eq!(
+        problem.message,
+        "Other queries are still running. Try again in a moment."
+    );
+    assert_eq!((problem.start, problem.end), (34, 34));
+    assert!(!problem.unfinished && answer.rows.is_empty());
+
+    let begun = Instant::now();
+    let check = json!({"query": query, "check": true});
+    assert_eq!(w.call(check).await.expect("an answer").problem, None);
+    assert!(begun.elapsed() < TURN / 2, "a check waits for no query");
+
+    // One that ends lets the next in.
+    let leaves = std::thread::spawn({
+        let one = running.pop();
+        move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(one);
+        }
+    });
+    assert_eq!(w.rows("RETURN 1 AS x").await, json!([[1]]));
+    leaves.join().expect("left");
+}
+
+/// A drive of folders in folders, as large as the largest there is.
+fn nested(files: u32) -> Vec<RowOp> {
     let mut s = Seed::new();
     s.node(1, "Collection", "Root", json!({"okf:profile_version": 2}));
-    for i in 0..3_000u32 {
+    for i in 2..=files {
+        let folder = i <= files / 10;
+        let holder = if folder {
+            i / 3 + 1
+        } else {
+            1 + i % (files / 10)
+        };
+        let kind = if folder { "Collection" } else { "Resource" };
         s.member(
-            1,
-            10 + i,
-            "Resource",
-            &format!("Entry {i}"),
+            holder,
+            i,
+            kind,
+            &format!("Entry number {i}"),
             json!({}),
             None,
         );
     }
+    s.ops
+}
+
+/// What an answer comes to when it is sent: it must fit a line of the wire.
+fn sent(answer: &GraphCypherVm) -> usize {
+    serde_json::to_vec(answer).expect("JSON").len()
+}
+
+/// A cell draws its first nodes and says how many there are, so the lists a
+/// person asks for fit an answer; every id is still there.
+#[tokio::test(flavor = "current_thread")]
+async fn a_long_list_draws_its_first_nodes_and_says_how_many() {
+    let w = World::of(nested(1_100));
+    let all = w
+        .ask(
+            "MATCH (f:Folder)-[:contains*]->(n) RETURN f.title, collect(n) AS all ORDER BY f.title",
+        )
+        .await;
+    assert_eq!((all.problem.as_ref(), all.truncated), (None, false));
+    assert_eq!(all.rows.len(), 110);
+    assert!(sent(&all) < DRAWN, "{} bytes", sent(&all));
+    let root = &(all.rows.iter())
+        .find(|row| row[0].text == "Root")
+        .expect("the root")[1];
+    assert_eq!(root.nodes.len(), 20);
+    assert_eq!(root.value.as_array().map(Vec::len), Some(1_099));
+    assert!(root.text.ends_with(", … (1099 nodes)"), "{}", root.text);
+    let drawn: Vec<&str> = root.nodes.iter().map(|n| n.node.title.as_str()).collect();
+    assert_eq!(root.text, format!("{}, … (1099 nodes)", drawn.join(", ")));
+
+    let cell = |query: &'static str| {
+        let w = &w;
+        async move { w.ask(query).await.rows.remove(0).remove(0) }
+    };
+    for (query, nodes, relations, ends) in [
+        (
+            "MATCH (n:File) RETURN collect(n) AS x",
+            20,
+            0,
+            ", … (990 files)",
+        ),
+        (
+            "MATCH (n:Folder) RETURN collect(n) AS x",
+            20,
+            0,
+            ", … (110 folders)",
+        ),
+        (
+            "MATCH (n:File) WITH n LIMIT 21 RETURN {all: collect(n)} AS x",
+            20,
+            0,
+            ", … (21 files)",
+        ),
+        (
+            "MATCH ()-[r]->() RETURN collect(r) AS x",
+            0,
+            20,
+            "contains, … (1099 relations)",
+        ),
+        (
+            "MATCH (n:File) WITH n LIMIT 20 RETURN collect(n) AS x",
+            20,
+            0,
+            "",
+        ),
+    ] {
+        let cell = cell(query).await;
+        assert_eq!(
+            (cell.nodes.len(), cell.relations.len()),
+            (nodes, relations),
+            "{query}"
+        );
+        assert!(cell.text.ends_with(ends), "{query}: {}", cell.text);
+        assert_eq!(
+            cell.text.contains('…'),
+            !ends.is_empty(),
+            "{query}: {}",
+            cell.text
+        );
+    }
+}
+
+/// So does a path: it goes on as it began.
+#[tokio::test(flavor = "current_thread")]
+async fn a_long_path_draws_its_beginning() {
+    let mut s = Seed::new();
+    s.node(1, "Collection", "In 1", json!({"okf:profile_version": 2}));
+    for i in 2..=30 {
+        s.member(i - 1, i, "Collection", &format!("In {i}"), json!({}), None);
+    }
     let w = World::of(s.ops);
+    let answer = w
+        .ask("MATCH p = (a {title: 'In 1'})-[*..29]->(b {title: 'In 30'}) RETURN p, size(nodes(p)) AS n")
+        .await;
+    assert_eq!(answer.problem, None);
+    let cell = &answer.rows[0][0];
+    assert_eq!((cell.nodes.len(), cell.relations.len()), (20, 20));
+    assert!(cell.text.starts_with("In 1 → In 2 → "), "{}", cell.text);
+    assert!(
+        cell.text.ends_with("In 20 → … (30 folders)"),
+        "{}",
+        cell.text
+    );
+    assert_eq!(cell.value.as_array().map(Vec::len), Some(59));
+}
+
+/// Rows that would not fit are said to be there, and one row alone that
+/// would not is a mistake with a way out.
+#[tokio::test(flavor = "current_thread")]
+async fn an_answer_fits_a_line_of_the_wire() {
+    let w = World::of(nested(5_000));
+    let query = "MATCH (n:File), (m:File) RETURN n, m, [n, m] AS both";
     let many = w
-        .ask("MATCH (n:File) WITH collect(n) AS all UNWIND [1, 2, 3] AS x RETURN x, all")
-        .await;
-    assert_eq!(
-        (many.rows.len(), many.truncated, many.problem),
-        (3, false, None)
-    );
-    let more = w
-        .ask("MATCH (n:File) WITH collect(n) AS all UNWIND [1, 2, 3, 4] AS x RETURN x, all")
-        .await;
-    assert_eq!(
-        (more.rows.len(), more.truncated, more.problem),
-        (3, true, None)
-    );
+        .call(json!({"query": query, "limit": 1000}))
+        .await
+        .expect("an answer");
+    assert_eq!((many.problem.as_ref(), many.truncated), (None, true));
+    assert_eq!(many.columns, ["n", "m", "both"]);
+    assert!(!many.rows.is_empty() && many.rows.len() < 1000);
+    let size = sent(&many);
+    assert!((2 << 20..(3 << 20) + 4096).contains(&size), "{size} bytes");
+
     let one = w
-        .ask("MATCH (n:File) WITH collect(n) AS all RETURN [all, all, all, all] AS all")
+        .ask("RETURN reduce(s = 'x', i IN range(1, 21) | s + s) AS s")
         .await;
-    let problem = one.problem.expect("too many");
+    let problem = one.problem.expect("too large");
     assert_eq!(
         problem.message,
-        "One row holds more than 10 000 nodes and relations: return fewer, or count them."
+        "One row of the answer is larger than 3 MB: return less in it, or count it."
     );
-    assert!(one.rows.is_empty() && !one.truncated);
+    assert!(one.rows.is_empty() && one.columns.is_empty() && !one.truncated);
 }
 
 /// JS/AD-4 and OKR-5 at the size of the largest drive and beyond: how long
