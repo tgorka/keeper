@@ -1,6 +1,6 @@
 //! The owner's largest drive, in numbers (OKR-5): 150 000 files, 5 000 of
 //! them texts of 40 MB together, 55 000 vectors. Run by hand, alone:
-//! `cargo nextest run --release -p keeper-search --run-ignored only --no-capture`.
+//! `cargo nextest run --release -p keeper-search --run-ignored only --no-capture timed`.
 
 use std::sync::atomic::Ordering;
 

@@ -4849,11 +4849,13 @@ name = "keeper-search"
 version = "0.14.4"
 dependencies = [
  "keeper-graph-api",
+ "keeper-kce",
  "keeper-ports",
  "keeper-replica",
  "keeper-testkit",
  "rusqlite",
  "rustix",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",

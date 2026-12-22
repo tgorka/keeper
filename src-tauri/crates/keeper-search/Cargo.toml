@@ -35,3 +35,8 @@ keeper-testkit = { path = "../keeper-testkit" }
 tempfile = { workspace = true }
 # What a question costs the processor, whatever else the machine does (`timed`).
 rustix = { workspace = true, features = ["time"] }
+serde = { workspace = true }
+
+# The installed model, for the ignored test that asks across languages.
+[target.'cfg(unix)'.dev-dependencies]
+keeper-kce = { path = "../keeper-kce" }

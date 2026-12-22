@@ -2,9 +2,12 @@
 //! round writes them. What reads the texts and what embeds them are the
 //! composition's, so here they are the tests' own.
 
+#[cfg(unix)]
+mod across;
 mod answers;
 mod changes;
 mod meanings;
+mod nearest;
 mod order;
 mod timed;
 
