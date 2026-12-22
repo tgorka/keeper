@@ -555,11 +555,6 @@ export function PlaceBank({
   });
 }
 
-/** An edge between a feature's stone and a neighbour: `river-edges.tsx`'s, with its own name. */
-export interface NamedEdge extends DrawnEdge {
-  verb: string;
-}
-
 /** How much of a rock's width its words take: an edge ends where they begin. */
 const FACE = 0.89;
 const LABEL = 0.8;
@@ -574,7 +569,7 @@ export function bankEdges(
   links: readonly PlaceLink[],
   boxes: readonly Rect[],
   stoneBox: Rect,
-): NamedEdge[] {
+): DrawnEdge[] {
   const stone: Point = {
     x: stoneBox.left + stoneBox.width / 2,
     y: stoneBox.top + stoneBox.height / 2,
@@ -605,7 +600,7 @@ export function bankEdges(
     return {
       id: `place:${link.id}`,
       links: true,
-      verb: link.verb,
+      name: link.verb,
       path: edgePath(start, end),
       middle: edgeMiddle(start, end),
     };
