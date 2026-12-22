@@ -13,7 +13,7 @@ use crate::functions;
 use crate::graph::Graph;
 use crate::lexer::name_literal;
 use crate::names::{closest, fold, Found, Names};
-use crate::plan::{Branch, Ex, Mask, Op, Plan, Slot, Sum, E};
+use crate::plan::{Branch, Ex, Mask, Naming, Op, Plan, Slot, Sum, E};
 use crate::problem::{Cause, Fallible, Problem, Span};
 use crate::procedures::{Procedure, Procedures, DATABASE};
 use crate::value::Value;
@@ -31,13 +31,41 @@ pub(crate) enum Last {
     Missing,
 }
 
+/// What is known of a text. One that is among the graph's names stays so
+/// under every name a query gives it, and what it is compared with is read as
+/// such a name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Words {
+    Any,
+    /// Always one of these names, as the rows write it.
+    Name(Naming),
+    /// One of them, or a text from elsewhere.
+    Perhaps(Naming),
+}
+
+impl Words {
+    fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (one, other) if one == other => one,
+            (Self::Name(one) | Self::Perhaps(one), Self::Name(other) | Self::Perhaps(other))
+                if one != other =>
+            {
+                Self::Any
+            }
+            (Self::Name(naming) | Self::Perhaps(naming), _)
+            | (_, Self::Name(naming) | Self::Perhaps(naming)) => Self::Perhaps(naming),
+            _ => Self::Any,
+        }
+    }
+}
+
 /// What is known of a value before the query runs.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Type {
     Any,
     Bool,
     Number,
-    Text,
+    Text(Words),
     List(Box<Type>),
     Map,
     Node,
@@ -53,10 +81,29 @@ impl Type {
 
     /// The type of what is one or the other.
     fn or(self, other: Self) -> Self {
-        if self == other {
-            self
-        } else {
-            Self::Any
+        match (self, other) {
+            (one, other) if one == other => one,
+            (Self::Text(one), Self::Text(other)) => Self::Text(one.or(other)),
+            (Self::List(one), Self::List(other)) => Self::list(one.or(*other)),
+            _ => Self::Any,
+        }
+    }
+
+    /// What is known of the text this is, or of those it is a list of.
+    fn text(&self) -> Words {
+        match self {
+            Self::Text(words) => *words,
+            Self::List(of) => of.text(),
+            _ => Words::Any,
+        }
+    }
+
+    /// Whether it can be a text, or a list with one in it.
+    fn may_name(&self) -> bool {
+        match self {
+            Self::Any | Self::Text(_) => true,
+            Self::List(of) => of.may_name(),
+            _ => false,
         }
     }
 
@@ -65,7 +112,7 @@ impl Type {
             Value::Null => Self::Any,
             Value::Bool(_) => Self::Bool,
             Value::Int(_) | Value::Float(_) => Self::Number,
-            Value::Text(_) => Self::Text,
+            Value::Text(_) => Self::Text(Words::Any),
             Value::List(list) => Self::list(
                 list.items()
                     .iter()
@@ -86,7 +133,7 @@ impl Type {
             Self::Any => "a value",
             Self::Bool => "a yes or no",
             Self::Number => "a number",
-            Self::Text => "a text",
+            Self::Text(_) => "a text",
             Self::List(_) => "a list",
             Self::Map => "a map",
             Self::Node => "a node",
@@ -134,6 +181,11 @@ struct Checker<'a> {
     text: &'a str,
     graph: &'a Graph,
     params: &'a BTreeMap<String, Value>,
+    /// What is known of each parameter asked for so far, and each list of
+    /// texts read as names: both are as long as whoever asks made them, and
+    /// a query may name them a thousand times.
+    given: BTreeMap<String, Type>,
+    renamed: Vec<(Naming, Value, Value)>,
     procedures: &'a dyn Procedures,
     last: Last,
     vars: Vec<Var>,
@@ -164,6 +216,8 @@ pub(crate) fn check(
         text,
         graph,
         params,
+        given: BTreeMap::new(),
+        renamed: Vec::new(),
         procedures,
         last,
         vars: Vec::new(),
@@ -774,10 +828,11 @@ impl Checker<'_> {
         let mut yields = Vec::new();
         let first = self.vars.len();
         for (at, name) in &taken {
-            let ty = if procedure.yields[*at].node {
-                Type::Node
-            } else {
-                Type::Any
+            let ty = match (procedure.name, procedure.yields[*at].node) {
+                ("db.labels", _) => Type::Text(Words::Name(Naming::Kind)),
+                ("db.relationshipTypes", _) => Type::Text(Words::Name(Naming::Relation)),
+                (_, true) => Type::Node,
+                _ => Type::Any,
             };
             yields.push((*at, self.declare(name, ty)?));
         }

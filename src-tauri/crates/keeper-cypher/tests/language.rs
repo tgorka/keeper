@@ -312,15 +312,62 @@ fn functions_of_one_value() {
         ("date('20261222')", json!("2026-12-22")),
         ("date({year: 2026, month: 2, day: 3})", json!("2026-02-03")),
         ("date('2026-12-22T09:00:00Z')", json!("2026-12-22")),
-        ("datetime()", json!("2026-12-22T10:00:00Z")),
-        ("datetime('2026-12-22')", json!("2026-12-22T00:00:00Z")),
+        ("datetime()", json!("2026-12-22T10:00:00.000Z")),
+        ("datetime('2026-12-22')", json!("2026-12-22T00:00:00.000Z")),
         (
             "datetime('2026-12-22T09:30:00+01:00')",
-            json!("2026-12-22T08:30:00Z"),
+            json!("2026-12-22T09:30:00.000+01:00"),
         ),
         (
             "datetime({year: 2026, month: 12, day: 22, hour: 1, timezone: '+02:00'})",
-            json!("2026-12-21T23:00:00Z"),
+            json!("2026-12-22T01:00:00.000+02:00"),
+        ),
+        (
+            "datetime('2026-12-22T01:00:00+02:00') + duration('P1D')",
+            json!("2026-12-23T01:00:00.000+02:00"),
+        ),
+        // A moment is the day and the hour of the clock it is written by.
+        ("date('2026-12-22T01:00:00+02:00')", json!("2026-12-22")),
+        ("datetime('2026-12-22T01:00:00+02:00').hour", json!(1)),
+        ("'2026-12-22T01:00:00+02:00'.hour", json!(1)),
+        ("datetime('2026-12-22T01:00:00+02:00').day", json!(22)),
+        (
+            "datetime('2026-12-22T01:00:00+02:00').epochMillis",
+            json!(1_797_894_000_000_i64),
+        ),
+        // Two stand to each other as they happen, however many digits and
+        // whatever clock each has.
+        (
+            "datetime('2026-12-22T10:00:00Z') < datetime('2026-12-22T10:00:00.5Z')",
+            json!(true),
+        ),
+        (
+            "'2026-12-22T10:00:00Z' < datetime('2026-12-22T10:00:00.001Z')",
+            json!(true),
+        ),
+        (
+            "'2026-12-22T10:00:00Z' = datetime('2026-12-22T10:00:00Z')",
+            json!(true),
+        ),
+        (
+            "'2026-12-22T10:00:00Z' >= datetime('2026-12-22T10:00:00Z')",
+            json!(true),
+        ),
+        (
+            "datetime('2026-12-22T01:00:00+02:00') < datetime('2026-12-21T23:30:00Z')",
+            json!(true),
+        ),
+        (
+            "datetime('2026-12-22T01:00:00+02:00') = datetime('2026-12-21T23:00:00Z')",
+            json!(true),
+        ),
+        (
+            "'2026-12-22T01:00:00+02:00' IN ['2026-12-21T23:00Z']",
+            json!(true),
+        ),
+        (
+            "duration.between('2026-12-22T01:00:00+02:00', '2026-12-21T23:30:00Z')",
+            json!("PT30M"),
         ),
         ("date({year: 2026, month: 2, day: 30})", json!(null)),
         (
@@ -349,6 +396,122 @@ fn functions_of_one_value() {
         s.value(&g, expression, expected);
     }
     s.done(75);
+}
+
+/// Moments written in many ways are put in order, grouped and found as the
+/// moments they are.
+#[test]
+fn moments_are_sorted_grouped_and_found_as_they_happen() {
+    let g = drive();
+    let mut s = Suite::default();
+    let all = "UNWIND ['2026-12-22T10:00:00.5Z', '2026-12-22T01:00:00+02:00', '2026-12-22T10:00:00Z', '2026-12-21T23:30Z', '2026-12-22', '2026-12-21T23:00:00.000Z', '2026-12-22T09:59:59.999Z'] AS t";
+    s.is(
+        &g,
+        &format!("{all} RETURN t ORDER BY t, 1"),
+        "t",
+        json!([
+            ["2026-12-22T01:00:00+02:00"],
+            ["2026-12-21T23:00:00.000Z"],
+            ["2026-12-21T23:30Z"],
+            ["2026-12-22"],
+            ["2026-12-22T09:59:59.999Z"],
+            ["2026-12-22T10:00:00Z"],
+            ["2026-12-22T10:00:00.5Z"]
+        ]),
+    );
+    s.is(
+        &g,
+        &format!("{all} RETURN count(DISTINCT t) AS c, min(t) AS first, max(t) AS last"),
+        "c, first, last",
+        json!([[6, "2026-12-22T01:00:00+02:00", "2026-12-22T10:00:00.5Z"]]),
+    );
+    // Found by its value and by looking at every node alike.
+    let mut d = common::Drawing::new();
+    d.node("a", "Resource", "A", json!({"at": "2026-12-22T10:00:00Z"}));
+    d.node(
+        "b",
+        "Resource",
+        "B",
+        json!({"at": "2026-12-22T12:00:00.000+02:00"}),
+    );
+    d.node(
+        "c",
+        "Resource",
+        "C",
+        json!({"at": "2026-12-22T10:00:00.250Z"}),
+    );
+    let g = d.0.build();
+    for query in [
+        "MATCH (n) WHERE n.at = datetime('2026-12-22T10:00:00Z') RETURN n.title AS t ORDER BY t",
+        "MATCH (n {at: '2026-12-22T05:00:00-05:00'}) RETURN n.title AS t ORDER BY t",
+        "MATCH (n) WHERE NOT n.at <> datetime('2026-12-22T10:00:00Z') RETURN n.title AS t ORDER BY t",
+        "MATCH (n) WHERE n.at < datetime('2026-12-22T10:00:00.001Z') RETURN n.title AS t ORDER BY t",
+        "MATCH (n) WITH n ORDER BY n.at, n.title RETURN n.title AS t LIMIT 2",
+    ] {
+        s.is(&g, query, "t", json!([["A"], ["B"]]));
+    }
+    s.done(7);
+}
+
+/// A kind and a relation's type stay names under whatever name a query gives
+/// them: what they are compared with is read as a query writes such names.
+/// Each query is asked twice, with the short words and with the whole ones.
+#[test]
+fn a_name_stays_one_under_any_other() {
+    let g = drive();
+    let mut wrong = Vec::new();
+    for query in [
+        "MATCH (n) WITH n.kind AS k WHERE k = 'Folder' RETURN count(*) AS c",
+        "MATCH (n) WITH labels(n) AS all WHERE all = ['Folder'] RETURN count(*) AS c",
+        "MATCH (n) WITH labels(n)[0] AS k WITH k AS j WHERE 'Folder' = j RETURN count(*) AS c",
+        "MATCH (n) WHERE any(k IN labels(n) WHERE k = 'Folder') RETURN count(*) AS c",
+        "MATCH (n) WHERE [k IN labels(n) WHERE k <> 'Folder'] = [] RETURN count(*) AS c",
+        "MATCH (n) UNWIND labels(n) AS k WITH k WHERE k IN ['Folder', 'File'] RETURN count(*) AS c",
+        "MATCH ()-[r]->() WITH type(r) AS t WHERE t = 'links_to' RETURN count(*) AS c",
+        "MATCH ()-[r]->() WITH DISTINCT type(r) AS t WHERE t <> 'links_to' RETURN collect(t) AS c",
+        "MATCH ()-[r]->() WITH collect(type(r)) AS all WHERE 'links_to' IN all RETURN size(all) AS c",
+        "MATCH p = (:File)-[*2]->() WHERE all(t IN [r IN relationships(p) | type(r)] WHERE t = 'links_to') RETURN count(*) AS c",
+        "MATCH p = (:Folder)-->() WHERE nodes(p)[1].kind = 'File' RETURN count(*) AS c",
+        "MATCH (n) WITH n.kind AS k RETURN sum(CASE k WHEN 'Folder' THEN 1 ELSE 0 END) AS c",
+        "MATCH (n) WITH n.kind AS k, count(*) AS c ORDER BY k = 'Folder' DESC LIMIT 1 RETURN c",
+        "MATCH (n) WITH coalesce(n.kind, 'x') AS k WHERE k = 'Folder' RETURN count(*) AS c",
+        "MATCH (n) WITH CASE WHEN n:Folder THEN 'Folder' ELSE n.kind END AS k WHERE k = 'Folder' RETURN count(*) AS c",
+        "MATCH (n) WITH n.kind AS k WHERE k IN ['Folder', n.title] RETURN count(*) AS c",
+        "MATCH (n) WITH head(labels(n)) AS k WHERE k IN ['Folder'] RETURN count(*) AS c",
+        "MATCH (n) WITH max(n.kind) AS k WHERE k >= 'Folder' RETURN k AS c",
+        "CALL { MATCH (n) RETURN n.kind AS k } WITH k WHERE k = 'Folder' RETURN count(*) AS c",
+        "CALL db.labels() YIELD label WHERE label = 'Folder' RETURN count(*) AS c",
+        "CALL db.relationshipTypes() YIELD relationshipType AS t WHERE t = 'links_to' RETURN count(*) AS c",
+        // What it is compared with may come from anywhere too.
+        "UNWIND ['Folder', 'File'] AS k MATCH (n) WHERE n.kind = k RETURN k = n.kind AS same, count(*) AS c",
+        "UNWIND ['Folder', 'File'] AS k MATCH (n {kind: k}) RETURN count(*) AS c",
+        "WITH 'links_to' AS t MATCH ()-[r]->() WHERE type(r) = t RETURN count(*) AS c",
+        "WITH ['Folder', 'Tag'] AS all MATCH (n) WHERE n.kind IN all RETURN count(*) AS c",
+        "WITH 'Tag' AS one MATCH (n) WHERE n.kind IN ['Folder', one] RETURN count(*) AS c",
+        "WITH {k: 'Folder'} AS m MATCH (n) WHERE m.k = n.kind RETURN count(*) AS c",
+        "WITH 'Folder' AS k RETURN COUNT { MATCH (n) WHERE k IN labels(n) } AS c",
+    ] {
+        let whole = query
+            .replace("'Folder'", "'Collection'")
+            .replace("'File'", "'Resource'")
+            .replace("'links_to'", "'okf:links_to'");
+        assert_ne!(query, whole);
+        let answer = |query: &str| {
+            let table = ask(&g, query).unwrap_or_else(|p| panic!("{query}: {p:?}"));
+            rows(&g, &table)
+        };
+        let (short, whole) = (answer(query), answer(&whole));
+        let nothing = short.is_empty() || short == [json!([0])];
+        if short != whole || nothing {
+            wrong.push(format!("{query}\n  {short:?}\n  {whole:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // A text that is only spelt so is itself.
+    let mut s = Suite::default();
+    s.value(&g, "'Folder' = 'Collection'", json!(false));
+    s.is(&g, "MATCH (n {title: 'Plan'}) RETURN {kind: 'Folder'}.kind = 'Folder' AS a, 'x' + n.kind = 'xResource' AS b, reverse(n.kind) = 'File' AS c", "a, b, c", json!([[true, true, false]]));
+    s.done(2);
 }
 
 #[test]
@@ -741,6 +904,11 @@ fn patterns_and_their_conditions() {
     );
     s.is(&g, "MATCH p = shortestPath((a {title: 'Diary'})-[*]-(b {title: 'Report'})) WHERE none(n IN nodes(p) WHERE n:Tag) AND length(p) > 1 RETURN length(p) AS l", "l", json!([[2]]));
     s.is(&g, "MATCH p = shortestPath((a {title: 'Plan'})-[*]-(b {title: 'Report'})) WHERE none(r IN relationships(p) WHERE type(r) = 'links_to') RETURN [n IN nodes(p) | n.title] AS t", "t", json!([[["Plan", "work", "Report"]]]));
+    // No way meets it, however far one may go: that is an answer.
+    for length in ["*..1000000", "*..20", "*2..4000000000"] {
+        s.is(&g, &format!("MATCH p = shortestPath((a {{title: 'Plan'}})-[:links_to{length}]->(b {{title: 'Diary'}})) WHERE length(p) > 50 RETURN p"), "p", json!([]));
+        s.is(&g, &format!("MATCH p = allShortestPaths((a {{title: 'Drive'}})-[:contains{length}]-(b {{title: 'Old'}})) WHERE any(n IN nodes(p) WHERE n:Tag) RETURN p"), "p", json!([]));
+    }
     s.is(&g, "MATCH p = shortestPath((a {title: 'Plan'})-[*..6]-(b {title: 'Report'})) WHERE size([n IN nodes(p) WHERE n:Folder]) > 1 RETURN length(p) AS l", "l", json!([[4]]));
     s.is(&g, "MATCH p = shortestPath((a {title: 'Plan'})-[*]-(b)) WHERE b.title IN ['Old', 'Diary'] RETURN b.title AS b, length(p) AS l ORDER BY b", "b, l", json!([["Diary", 1], ["Old", 4]]));
     s.is(&g, "MATCH p = allShortestPaths((a {title: 'Diary'})-[*]-(b {title: 'Łódź'})) RETURN count(p) AS c, min(length(p)) AS l", "c, l", json!([[2, 2]]));
@@ -1268,6 +1436,14 @@ fn real_questions() {
         json!([["Old"]]),
     );
     s.is(&g, "MATCH (n:File) WHERE n.date >= date() - duration('P30D') RETURN n.title AS t ORDER BY n.date DESC", "t", json!([["Plan"], ["Łódź"]]));
+    // A node without tags has none: that is no reason to leave it out.
+    s.is(
+        &g,
+        "MATCH (n:File) WHERE NOT 'work' IN n.tags RETURN n.title AS t ORDER BY t",
+        "t",
+        json!([["Diary"], ["Old"], ["Łódź"]]),
+    );
+    s.is(&g, "MATCH (n:Folder) WHERE none(t IN n.tags WHERE t = 'work') AND size(n.tags) = 0 AND isEmpty(n.tags) RETURN count(n) AS c", "c", json!([[5]]));
     s.is(&g, "MATCH (n:File) WHERE n.date IS NOT NULL RETURN date(n.date).year AS year, count(*) AS files ORDER BY year", "year, files", json!([[2019, 1], [2026, 3]]));
     s.is(
         &g,

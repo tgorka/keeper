@@ -30,6 +30,7 @@ mod lexer;
 mod names;
 mod order;
 mod parser;
+mod pattern;
 mod plan;
 mod problem;
 mod procedures;
@@ -37,6 +38,8 @@ mod run;
 mod search;
 mod time;
 mod value;
+#[cfg(test)]
+mod weighed;
 
 use std::collections::BTreeMap;
 
@@ -116,5 +119,11 @@ pub fn run(
     budget: &Budget<'_>,
 ) -> Result<Table, Box<Problem>> {
     let checked = ready(text, graph, params, procedures)?;
-    run::answer(&mut eval::Run::new(graph, procedures, budget), &checked)
+    let mut run = eval::Run::new(graph, procedures, budget);
+    // The values it is given are part of what it holds.
+    let given = params.values().map(Value::weight);
+    let _given = run
+        .meter
+        .take(given.fold(0, usize::saturating_add), checked.last)?;
+    run::answer(&mut run, &checked)
 }

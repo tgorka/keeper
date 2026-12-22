@@ -1,39 +1,26 @@
 //! The value of an expression in one row.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use regex::{Regex, RegexBuilder};
-
 use crate::ast::{Ask, Cmp, Op as Sign, Quant, TextOp};
-use crate::budget::{Budget, Filling, Meter, Weight};
-use crate::calls::too_large;
+use crate::budget::{Budget, Filling, Meter, LONGEST};
+use crate::calls::{too_large, LONGEST_DATE};
 use crate::check::capital;
 use crate::graph::Graph;
 use crate::names::Found;
-use crate::plan::{passes, Ex, PropKey, Taken, E};
+use crate::pattern::Pattern;
+use crate::plan::{passes, Ex, Naming, PropKey, Taken, E};
 use crate::problem::{Fallible, Problem, Span};
 use crate::procedures::Procedures;
 use crate::search::Reached;
 use crate::time::{Duration, Moment};
-use crate::value::{compare, equals, Text, Value};
+use crate::value::{compare, equals, map_weight, Text, Value};
 
-/// Compiled patterns kept.
-const PATTERNS: usize = 16;
-/// How large a pattern may become, the first that is enough, in KiB.
-const PATTERN_SIZES: [usize; 4] = [16, 64, 128, 256];
-/// The most `=~` may have to do at once, in letters times KiB of pattern: at
-/// worst every part of a pattern is tried at every letter, and nothing can
-/// stop it before its end. This much is under half a second.
-const PATTERN_WORK: usize = 64 * 1024 * 64;
-
-/// A compiled pattern, its size in KiB, and what it takes.
-struct Pattern {
-    regex: Regex,
-    size: usize,
-    _weight: Weight,
-}
+/// Patterns kept between rows: a query writes few, and one made anew for
+/// each row is not met again.
+const PATTERNS: usize = 4;
 
 /// One run of a query.
 pub(crate) struct Run<'a> {
@@ -112,11 +99,11 @@ impl<'a> Run<'a> {
                 self.filled(items, span)?
             }
             E::Map(all) => {
-                let mut map = BTreeMap::new();
+                let mut map = Vec::with_capacity(all.len());
                 for (key, e) in all {
-                    map.insert(key.clone(), self.eval(e, row)?);
+                    map.push((key.clone(), self.eval(e, row)?));
                 }
-                self.mapped(map, span)?
+                self.mapped(map.len(), span, map.into_iter())?
             }
             E::Prop(of, key) => {
                 let of = match &of.op {
@@ -146,13 +133,17 @@ impl<'a> Run<'a> {
                 }
                 _ => Value::Null,
             },
+            E::Named(naming, of) => {
+                let value = self.eval(of, row)?;
+                self.named(*naming, value, span)?
+            }
             E::Not(of) => maybe(self.truth(of, row)?.map(|b| !b)),
             E::Neg(of) => match self.eval(of, row)? {
                 Value::Null => Value::Null,
                 Value::Int(n) => Value::Int(n.checked_neg().ok_or_else(|| too_large(span))?),
                 Value::Float(n) => Value::Float(0.0 - n),
                 Value::Duration(d) => {
-                    Value::Duration(Arc::new(d.times(-1).ok_or_else(|| too_large(span))?))
+                    self.lasting(d.times(-1).ok_or_else(|| too_large(span))?, span)?
                 }
                 other => {
                     return Err(Problem::mistake(
@@ -211,7 +202,10 @@ impl<'a> Run<'a> {
                 let (Value::Text(left), Value::Text(right)) = (&left, &right) else {
                     return Ok(Value::Null);
                 };
-                self.meter.step(left.len() / 256, span)?;
+                // A pattern charges for itself.
+                if *op != TextOp::Matches {
+                    self.meter.walk(left.len() + right.len(), span)?;
+                }
                 Value::Bool(match op {
                     TextOp::StartsWith => left.starts_with(&**right),
                     TextOp::EndsWith => left.ends_with(&**right),
@@ -224,9 +218,10 @@ impl<'a> Run<'a> {
                 let Value::List(list) = self.list(b, row)? else {
                     return Ok(Value::Null);
                 };
-                self.compared(&value, &Value::List(Arc::clone(&list)), span)?;
                 let mut known = Some(false);
+                self.meter.step(list.items().len() / 4, span)?;
                 for item in list.items() {
+                    self.compared(&value, item, span)?;
                     match equals(&value, item) {
                         Some(true) => return Ok(Value::Bool(true)),
                         Some(false) => {}
@@ -386,25 +381,51 @@ impl<'a> Run<'a> {
         if of.is_null() {
             return Ok(Value::Null);
         }
-        let mut map = BTreeMap::new();
+        let graph = self.graph;
+        let mut map = Vec::new();
+        let mut room = self.meter.take(0, span)?;
         for item in items {
             match item {
-                Taken::All => map.extend(self.props(&of)),
+                Taken::All => {
+                    let (size, props) = graph.props(&of);
+                    self.meter.more(&mut room, 2 * map_weight(size), span)?;
+                    map.extend(props);
+                }
                 Taken::Key(key) => {
-                    map.insert(key.name.clone(), self.prop(&of, key, span)?);
+                    map.push((key.name.clone(), self.prop(&of, key, span)?));
                 }
                 Taken::Value(name, e) => {
-                    map.insert(name.clone(), self.eval(e, row)?);
+                    map.push((name.clone(), self.eval(e, row)?));
                 }
             }
         }
-        self.mapped(map, span)
+        self.mapped(map.len(), span, map.into_iter())
     }
 
-    /// Two values are about to be compared, with everything in them.
-    fn compared(&mut self, a: &Value, b: &Value, span: Span) -> Fallible<()> {
-        self.meter
-            .step(a.reading().saturating_add(b.reading()), span)
+    /// Two values are about to be compared, with everything in them: no
+    /// further than the shorter goes, and eight times as fast as a text is
+    /// walked for anything else.
+    pub(crate) fn compared(&mut self, a: &Value, b: &Value, span: Span) -> Fallible<()> {
+        self.meter.walk(a.reading().min(b.reading()) / 8, span)
+    }
+
+    /// A text that names a kind or a relation the way a query writes it, as
+    /// its rows write it: what is compared with a name is read as one.
+    fn named(&mut self, naming: Naming, value: Value, span: Span) -> Fallible<Value> {
+        let names = self.graph.names(naming);
+        match &value {
+            Value::Text(text) => {
+                self.meter.walk(text.len().min(LONGEST), span)?;
+                Ok(names.full(&value))
+            }
+            Value::List(list) => {
+                let items = list.items();
+                let text = items.iter().map(|item| item.as_text().len().min(LONGEST));
+                self.meter.walk(text.sum(), span)?;
+                self.gathered(items.len(), span, items.iter().map(|item| names.full(item)))
+            }
+            _ => Ok(value),
+        }
     }
 
     /// `EXISTS { … }` and its like: a query of its own over this row.
@@ -434,7 +455,7 @@ impl<'a> Run<'a> {
         }
     }
 
-    fn prop(&self, of: &Value, key: &PropKey, span: Span) -> Fallible<Value> {
+    fn prop(&mut self, of: &Value, key: &PropKey, span: Span) -> Fallible<Value> {
         let value = match of {
             Value::Null => None,
             Value::Node(id) => key.node.and_then(|key| self.graph.node_value(*id, key)),
@@ -451,6 +472,7 @@ impl<'a> Run<'a> {
                         format!("A text has no property `{}`.", key.name),
                     ));
                 }
+                self.meter.walk(text.len(), span)?;
                 let part = Moment::parse(text).and_then(|m| m.part(&part));
                 return Ok(part.map_or(Value::Null, Value::Int));
             }
@@ -476,7 +498,8 @@ impl<'a> Run<'a> {
         Ok(value.cloned().unwrap_or(Value::Null))
     }
 
-    fn index(&self, of: &Value, at: &Value, span: Span) -> Fallible<Value> {
+    fn index(&mut self, of: &Value, at: &Value, span: Span) -> Fallible<Value> {
+        self.meter.walk(at.as_text().len().min(LONGEST), span)?;
         let wrong = |says: &str| {
             Err(Problem::mistake(
                 span,
@@ -566,54 +589,19 @@ impl<'a> Run<'a> {
 
     /// `text =~ pattern`, which holds for the whole text, as in Neo4j.
     fn matches(&mut self, text: &Text, pattern: &Text, span: Span, at: Span) -> Fallible<Value> {
+        Pattern::may_be(pattern, at)?;
+        self.meter.walk(pattern.len(), span)?;
         if !self.patterns.contains_key(pattern) {
-            self.meter.step(1000, span)?;
             if self.patterns.len() >= PATTERNS {
                 self.patterns.clear();
             }
-            let compiled = self.compiled(pattern, at)?;
-            self.patterns.insert(pattern.clone(), compiled);
+            let read = Pattern::new(pattern, &mut self.meter, at)?;
+            self.patterns.insert(pattern.clone(), read);
         }
-        let Some(Pattern { regex, size, .. }) = self.patterns.get(pattern) else {
-            return Ok(Value::Null);
-        };
-        let work = text.len().saturating_mul(*size);
-        if work > PATTERN_WORK {
-            return Err(Problem::limit(
-                span,
-                format!(
-                    "This text is too long for this pattern: `=~` looks at {} KB of it at most. `CONTAINS` has no such limit.",
-                    PATTERN_WORK / size / 1024
-                ),
-            ));
+        match self.patterns.get_mut(pattern) {
+            Some(read) => Ok(Value::Bool(read.fits(text, &mut self.meter, span)?)),
+            None => Ok(Value::Null),
         }
-        self.meter.step(1 + work / 256, span)?;
-        Ok(Value::Bool(regex.is_match(text)))
-    }
-
-    fn compiled(&self, pattern: &Text, at: Span) -> Fallible<Pattern> {
-        for size in PATTERN_SIZES {
-            let bytes = size * 1024;
-            let _weight = self.meter.take(2 * bytes, at)?;
-            let regex = RegexBuilder::new(&format!("^(?:{pattern})$"))
-                .size_limit(bytes)
-                .dfa_size_limit(bytes)
-                .build();
-            match regex {
-                Ok(regex) => {
-                    return Ok(Pattern {
-                        regex,
-                        size,
-                        _weight,
-                    })
-                }
-                Err(regex::Error::CompiledTooBig(_)) => {}
-                Err(_) => {
-                    return Err(Problem::mistake(at, "This is not a pattern `=~` can read."));
-                }
-            }
-        }
-        Err(Problem::limit(at, "This pattern is too large for `=~`."))
     }
 
     fn arith(&mut self, sign: Sign, a: &Value, b: &Value, span: Span) -> Fallible<Value> {
@@ -662,14 +650,14 @@ impl<'a> Run<'a> {
                 let b = if sign == Sign::Sub {
                     b.times(-1)
                 } else {
-                    Some(**b)
+                    Some(***b)
                 };
                 let sum = b.and_then(|b| a.plus(b)).ok_or_else(|| too_large(span))?;
-                Value::Duration(Arc::new(sum))
+                self.lasting(sum, span)?
             }
             (Sign::Mul, Value::Duration(d), Value::Int(n))
             | (Sign::Mul, Value::Int(n), Value::Duration(d)) => {
-                Value::Duration(Arc::new(d.times(*n).ok_or_else(|| too_large(span))?))
+                self.lasting(d.times(*n).ok_or_else(|| too_large(span))?, span)?
             }
             (Sign::Add, Value::Int(a), Value::Int(b)) => whole(a.checked_add(*b))?,
             (Sign::Sub, Value::Int(a), Value::Int(b)) => whole(a.checked_sub(*b))?,
@@ -708,6 +696,7 @@ impl<'a> Run<'a> {
     /// A date moved by a length of time; a text that is no date moves
     /// nowhere.
     fn moved(&mut self, text: &str, by: &Duration, sign: Sign, span: Span) -> Fallible<Value> {
+        self.meter.walk(text.len(), span)?;
         let times = if sign == Sign::Sub { -1 } else { 1 };
         let Some(moment) = Moment::parse(text) else {
             return Ok(Value::Null);
@@ -715,7 +704,7 @@ impl<'a> Run<'a> {
         let moved = moment
             .shift(*by, times)
             .ok_or_else(|| Problem::mistake(span, "This date is past the years 0 to 9999."))?;
-        self.text(24, span, || moved.text())
+        self.text(LONGEST_DATE, span, || moved.text())
     }
 }
 

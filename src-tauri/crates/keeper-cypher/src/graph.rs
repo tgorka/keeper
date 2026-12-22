@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::ast::Dir;
 use crate::names::{fold, Names};
+use crate::plan::Naming;
 use crate::value::{Key, NodeId, Path, RelId, Text, Value};
 
 /// The property holding a node's or a relation's own id.
@@ -74,6 +75,13 @@ impl Graph {
     #[must_use]
     pub fn builder() -> GraphBuilder {
         GraphBuilder::default()
+    }
+
+    pub(crate) fn names(&self, naming: Naming) -> &Names {
+        match naming {
+            Naming::Kind => &self.kinds,
+            Naming::Relation => &self.sorts,
+        }
     }
 
     /// How many nodes there are.
@@ -145,6 +153,32 @@ impl Graph {
             .iter()
             .map(|(key, value)| (self.relation_keys.get(*key), value))
             .filter(|(key, _)| !self.quiet[1].contains(key))
+    }
+
+    /// All properties of a node, a relation or a map, but for the quiet
+    /// ones, and how many those are at most.
+    pub(crate) fn props<'v>(
+        &'v self,
+        of: &'v Value,
+    ) -> (usize, Box<dyn Iterator<Item = (Text, Value)> + 'v>) {
+        fn own((key, value): (Text, &Value)) -> (Text, Value) {
+            (key, value.clone())
+        }
+        match of {
+            Value::Node(id) => (
+                self.nodes[id.0 as usize].props.len(),
+                Box::new(self.node_props(*id).map(own)),
+            ),
+            Value::Relation(id) => (
+                self.relations[id.0 as usize].props.len(),
+                Box::new(self.relation_props(*id).map(own)),
+            ),
+            Value::Map(map) => (
+                map.len(),
+                Box::new(map.iter().map(|(key, value)| (key.clone(), value.clone()))),
+            ),
+            _ => (0, Box::new(std::iter::empty())),
+        }
     }
 
     /// A node's own id.
@@ -220,8 +254,10 @@ impl Graph {
         path.relations.push(id);
     }
 
-    /// The nodes whose property `key` is `value`.
-    pub(crate) fn having(&self, key: u32, value: &Value) -> (Arc<Index>, Key) {
+    /// The nodes whose property `key` is `value`, and how much text was
+    /// walked to find out where they are, when no query had asked yet.
+    pub(crate) fn having(&self, key: u32, value: &Value) -> (Arc<Index>, Key, usize) {
+        let mut walked = 0;
         let mut indexes = self.indexes.lock().unwrap_or_else(PoisonError::into_inner);
         if indexes.len() >= INDEXES && !indexes.contains_key(&key) {
             indexes.clear();
@@ -229,7 +265,9 @@ impl Graph {
         let index = indexes.entry(key).or_insert_with(|| {
             let mut index = Index::new();
             for (i, node) in self.nodes.iter().enumerate() {
+                walked += 256;
                 if let Some(value) = of(&node.props, key) {
+                    walked += value.reading();
                     index
                         .entry(Key(vec![value.clone()]))
                         .or_default()
@@ -238,7 +276,7 @@ impl Graph {
             }
             Arc::new(index)
         });
-        (Arc::clone(index), Key(vec![value.clone()]))
+        (Arc::clone(index), Key(vec![value.clone()]), walked)
     }
 
     /// The map property that holds `key`, as a query writes the way to it.

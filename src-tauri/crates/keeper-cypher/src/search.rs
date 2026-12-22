@@ -10,7 +10,7 @@ use crate::eval::{not_a_node, Run};
 use crate::plan::{passes, Act, By, Each, Ex, Mask, Op, Slot, Step, Way};
 use crate::problem::{Cause, Fallible, Problem, Span};
 use crate::run::Pipe;
-use crate::value::{NodeId, Path, RelId, Value, PATH};
+use crate::value::{path_weight, NodeId, Path, RelId, Value};
 
 /// Farther than any node is, and the farthest a way without an end goes.
 const FAR: u32 = u32::MAX;
@@ -82,7 +82,8 @@ struct Walk<'w> {
     most: u32,
     /// How far each node is from the goal: a way too far from it is left.
     near: Option<&'w [u32]>,
-    /// A way that could go on past `most` ends the query.
+    /// A way that could go on past `most` ends the query. Where it does not,
+    /// it is asked whether there was one.
     stops: bool,
 }
 
@@ -215,7 +216,9 @@ impl<'a> Run<'a> {
                     if value.is_null() {
                         return Ok(true);
                     }
-                    let (index, value) = self.graph.having(*key, &value);
+                    self.meter.walk(value.reading(), hunt.span)?;
+                    let (index, value, walked) = self.graph.having(*key, &value);
+                    self.meter.walk(walked, hunt.span)?;
                     let all = index.get(&value).into_iter().flatten().copied();
                     self.scan(hunt, k, row, unsure, (*node, kinds), all)
                 }
@@ -378,9 +381,7 @@ impl<'a> Run<'a> {
     /// A path of `long` relations to come, at its first node.
     fn path(&mut self, first: NodeId, long: usize, span: Span) -> Fallible<Path> {
         self.meter.step(1 + long / 64, span)?;
-        let weight = self
-            .meter
-            .take(PATH + long * size_of::<(NodeId, RelId)>(), span)?;
+        let weight = self.meter.take(path_weight(long), span)?;
         let mut nodes = Vec::with_capacity(long + 1);
         nodes.push(first);
         Ok(Path {
@@ -461,7 +462,9 @@ impl<'a> Run<'a> {
                 stack.push((end, 0));
                 continue;
             }
-            if way.max.is_none() && self.goes_on(hunt, way, end, row)? {
+            // Past the length a query gives itself there is nothing to miss.
+            let asked = way.max.is_none() || !walk.stops;
+            if asked && !left && self.goes_on(hunt, way, end, row)? {
                 left = true;
                 if walk.stops {
                     return Err(self.too_far(way));
@@ -836,8 +839,9 @@ impl<'a> Run<'a> {
             return Ok(true);
         }
         let most = way.max.unwrap_or(self.meter.budget.hops);
-        let mut left = near.away(from) > most;
-        for hops in near.away(from).max(way.min)..=most {
+        let first = near.away(from).max(way.min);
+        let mut left = first > most;
+        for hops in first..=most {
             let base = hunt.used.len();
             let walk = Walk {
                 way,
@@ -861,6 +865,10 @@ impl<'a> Run<'a> {
                 return Ok(more);
             }
             left = open;
+            // No way goes on: none is as long as the next length.
+            if !open {
+                break;
+            }
         }
         if left && way.max.is_none() {
             return Err(Problem::limit(

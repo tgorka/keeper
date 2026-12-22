@@ -3,11 +3,11 @@
 
 use std::sync::Arc;
 
-use super::{begun_values, capital, Checker, Last, NoSums, Type};
+use super::{begun_values, capital, Checker, Last, NoSums, Type, Words};
 use crate::ast::{Ask, Cmp, Expr, Kind, Name, Op as Sign, Projected, Query};
 use crate::functions::{self, Agg, Func};
 use crate::names::{closest, fold, Found, Names};
-use crate::plan::{Ex, NoSpan, PropKey, Same, Slot, Sub, Sum, Taken, E};
+use crate::plan::{Ex, Naming, NoSpan, PropKey, Same, Slot, Sub, Sum, Taken, E};
 use crate::problem::{Fallible, Problem, Span};
 use crate::time::{Duration, Moment};
 use crate::value::{Text, Value};
@@ -40,7 +40,6 @@ impl Checker<'_> {
             name: Text::from(name.text.as_str()),
             node: None,
             relation: None,
-            of_node: *ty == Type::Node,
         };
         let one = |names: &Names| match names.find(&name.text) {
             Found::One(id) => Some(id),
@@ -52,7 +51,7 @@ impl Checker<'_> {
             Type::Relation => {
                 key.relation = self.named(&graph.relation_keys, "property of a relation", name)?;
             }
-            Type::Any | Type::Map | Type::Text | Type::Time => {
+            Type::Any | Type::Map | Type::Text(_) | Type::Time => {
                 key.node = one(&graph.node_keys);
                 key.relation = one(&graph.relation_keys);
             }
@@ -106,7 +105,7 @@ impl Checker<'_> {
             Kind::Bool(b) => (E::Const(Value::Bool(*b)), Type::Bool),
             Kind::Int(n) => (E::Const(Value::Int(*n)), Type::Number),
             Kind::Float(n) => (E::Const(Value::Float(*n)), Type::Number),
-            Kind::Text(text) => (E::Const(Value::from(text.as_str())), Type::Text),
+            Kind::Text(text) => (E::Const(Value::from(text.as_str())), Type::Text(Words::Any)),
             Kind::Param(name) => {
                 let Some(value) = self.params.get(name) else {
                     if self.typing(span) && self.params.keys().any(|k| k.starts_with(name)) {
@@ -117,7 +116,15 @@ impl Checker<'_> {
                         format!("No value was given for `${name}`."),
                     ));
                 };
-                (E::Const(value.clone()), Type::of(value))
+                let ty = match self.given.get(name) {
+                    Some(ty) => ty.clone(),
+                    None => {
+                        let ty = Type::of(value);
+                        self.given.insert(name.clone(), ty.clone());
+                        ty
+                    }
+                };
+                (E::Const(value.clone()), ty)
             }
             Kind::Var(name) => {
                 let (slot, ty) = self.variable(&name.text, name.span)?;
@@ -153,7 +160,8 @@ impl Checker<'_> {
                 self.half_a_function(of, name, span)?;
                 let (of, ty) = self.expr(of)?;
                 let key = self.key(&ty, name)?;
-                (E::Prop(Box::new(of), key), Type::Any)
+                let ty = self.kept_in(&ty, &key);
+                (E::Prop(Box::new(of), key), ty)
             }
             Kind::Index(of, at) => {
                 let (of, ty) = self.expr(of)?;
@@ -196,22 +204,23 @@ impl Checker<'_> {
             Kind::Or(all) => (E::Or(self.conditions(all)?), Type::Bool),
             Kind::Xor(all) => (E::Xor(self.conditions(all)?), Type::Bool),
             Kind::Compare(first, rest) => {
-                let mut first = self.boxed(first)?;
+                let (mut first, mut of_left) = self.expr(first)?;
                 let mut out: Vec<(Cmp, Ex)> = Vec::new();
                 for (cmp, right) in rest {
-                    let mut right = self.expr(right)?.0;
-                    let left = out.last_mut().map_or(&mut *first, |(_, e)| e);
-                    self.same_names(left, &mut right);
+                    let (mut right, of_right) = self.expr(right)?;
+                    let left = out.last_mut().map_or(&mut first, |(_, e)| e);
+                    self.same_names((left, &of_left), (&mut right, &of_right));
                     out.push((*cmp, right));
+                    of_left = of_right;
                 }
-                (E::Compare(first, out), Type::Bool)
+                (E::Compare(Box::new(first), out), Type::Bool)
             }
             Kind::TextOp(op, a, b) => {
                 let (a, b) = (self.boxed(a)?, self.boxed(b)?);
                 (E::TextOp(*op, a, b), Type::Bool)
             }
             Kind::In(a, b) => {
-                let mut a = self.boxed(a)?;
+                let (mut a, of_a) = self.expr(a)?;
                 let (mut b, ty) = self.expr(b)?;
                 if !matches!(ty, Type::List(_) | Type::Any) {
                     return Err(self.open(
@@ -222,8 +231,8 @@ impl Checker<'_> {
                         ),
                     ));
                 }
-                self.same_names(&mut a, &mut b);
-                (E::In(a, Box::new(b)), Type::Bool)
+                self.same_names((&mut a, &of_a), (&mut b, &ty));
+                (E::In(Box::new(a), Box::new(b)), Type::Bool)
             }
             Kind::IsNull(of, not) => (E::IsNull(self.boxed(of)?, *not), Type::Bool),
             Kind::Arith(first, rest) => {
@@ -257,14 +266,14 @@ impl Checker<'_> {
         arms: &[(Expr, Expr)],
         other: Option<&Expr>,
     ) -> Fallible<(E, Type)> {
-        let mut of = self.maybe(of)?.map(|(e, _)| e);
+        let mut of = self.maybe(of)?;
         let mut out = Vec::new();
         let mut ty: Option<Type> = None;
         for (when, then) in arms {
             let when = match &mut of {
-                Some(of) => {
-                    let mut when = self.expr(when)?.0;
-                    self.same_names(of, &mut when);
+                Some((of, of_ty)) => {
+                    let (mut when, ty) = self.expr(when)?;
+                    self.same_names((of, of_ty), (&mut when, &ty));
                     when
                 }
                 None => self.condition(when)?,
@@ -278,7 +287,7 @@ impl Checker<'_> {
         let ty = other.as_ref().map_or(ty.clone(), |(_, o)| ty.or(o.clone()));
         Ok((
             E::Case {
-                of,
+                of: of.map(|(of, _)| of),
                 arms: out,
                 other: other.map(|(e, _)| e),
             },
@@ -595,9 +604,10 @@ impl Checker<'_> {
         dated(entry.func, &values)?;
         let first = types.first().cloned().unwrap_or(Type::Any);
         let ty = match entry.func {
-            Func::Labels | Func::Keys | Func::Split => Type::list(Type::Text),
-            Func::Type
-            | Func::ToLower
+            Func::Labels => Type::list(Type::Text(Words::Name(Naming::Kind))),
+            Func::Keys | Func::Split => Type::list(Type::Text(Words::Any)),
+            Func::Type => Type::Text(Words::Name(Naming::Relation)),
+            Func::ToLower
             | Func::ToUpper
             | Func::Trim
             | Func::LTrim
@@ -609,13 +619,18 @@ impl Checker<'_> {
             | Func::ToText
             | Func::Id
             | Func::Date
-            | Func::DateTime => Type::Text,
+            | Func::DateTime => Type::Text(Words::Any),
             Func::Properties => Type::Map,
             Func::StartNode | Func::EndNode => Type::Node,
             Func::Nodes => Type::list(Type::Node),
             Func::Relationships => Type::list(Type::Relation),
             Func::Head | Func::Last => first.item(),
-            Func::Tail | Func::Reverse => first,
+            Func::Tail => first,
+            // A name read backwards is none.
+            Func::Reverse => match first {
+                Type::Text(_) => Type::Text(Words::Any),
+                list => list,
+            },
             Func::Range => Type::list(Type::Number),
             Func::Exists | Func::IsEmpty | Func::ToBoolean => Type::Bool,
             Func::Coalesce => types.into_iter().reduce(Type::or).unwrap_or(Type::Any),
@@ -657,7 +672,7 @@ impl Checker<'_> {
             Func::Length | Func::Nodes | Func::Relationships => matches!(ty, Type::Path),
             Func::Properties | Func::Keys => matches!(ty, Type::Node | Type::Relation | Type::Map),
             Func::Head | Func::Last | Func::Tail => matches!(ty, Type::List(_)),
-            Func::Size => matches!(ty, Type::List(_) | Type::Text),
+            Func::Size => matches!(ty, Type::List(_) | Type::Text(_)),
             _ => true,
         };
         if fits || *ty == Type::Any {
@@ -666,7 +681,7 @@ impl Checker<'_> {
         let other = match (func, ty) {
             (Func::Labels, Type::Relation) => Some("type"),
             (Func::Type, Type::Node) => Some("labels"),
-            (Func::Length, Type::List(_) | Type::Text) => Some("size"),
+            (Func::Length, Type::List(_) | Type::Text(_)) => Some("size"),
             (Func::Size, Type::Path) => Some("length"),
             _ => None,
         };
@@ -692,42 +707,66 @@ impl Checker<'_> {
         })
     }
 
+    /// What is known of a value kept as `key` in a thing of type `ty`: only
+    /// where a kind and a relation's type are kept too.
+    pub(super) fn kept_in(&self, ty: &Type, key: &PropKey) -> Type {
+        let is = |names: &Names, id: Option<u32>, field: &str| {
+            id.is_some_and(|id| &*names.get(id) == field)
+        };
+        let graph = self.graph;
+        match ty {
+            Type::Node if is(&graph.node_keys, key.node, "kind") => {
+                Type::Text(Words::Name(Naming::Kind))
+            }
+            Type::Relation if is(&graph.relation_keys, key.relation, "type") => {
+                Type::Text(Words::Name(Naming::Relation))
+            }
+            _ => Type::Any,
+        }
+    }
+
     /// Names a graph uses are compared as a query writes them: beside
     /// `type(r)`, `'links_to'` is `okf:links_to`, and beside `labels(n)`,
-    /// `'Folder'` is `Collection`.
-    pub(super) fn same_names(&self, a: &mut Ex, b: &mut Ex) {
-        self.canonical(a, b);
-        self.canonical(b, a);
-    }
-
-    fn canonical(&self, of: &Ex, other: &mut Ex) {
-        let Some(names) = self.names_of(of) else {
+    /// `'Folder'` is `Collection`, whatever name either has been given since.
+    pub(super) fn same_names(&mut self, a: (&mut Ex, &Type), b: (&mut Ex, &Type)) {
+        let (Words::Name(naming) | Words::Perhaps(naming)) = a.1.text().or(b.1.text()) else {
             return;
         };
-        let full = |value: &Value| match value {
-            Value::Text(text) => match names.find(text) {
-                Found::One(id) => Value::Text(names.get(id)),
-                _ => value.clone(),
-            },
-            _ => value.clone(),
-        };
-        if let E::Const(value) = &mut other.op {
-            *value = match &*value {
-                Value::List(list) => Value::from(list.items().iter().map(full).collect::<Vec<_>>()),
-                value => full(value),
-            };
+        for (ex, ty) in [a, b] {
+            if ty.text() != Words::Name(naming) {
+                self.canonical(naming, (ex, ty));
+            }
         }
     }
 
-    fn names_of(&self, ex: &Ex) -> Option<&Names> {
-        match &ex.op {
-            E::Call(Func::Type, _) => Some(&self.graph.sorts),
-            E::Call(Func::Labels, _) => Some(&self.graph.kinds),
-            E::Index(of, _) => self.names_of(of).filter(|_| matches!(of.op, E::Call(..))),
-            E::Call(Func::Head | Func::Last, of) => of.first().and_then(|of| self.names_of(of)),
-            E::Prop(_, key) if key.of_node && &*key.name == "kind" => Some(&self.graph.kinds),
-            _ => None,
+    fn canonical(&mut self, naming: Naming, (ex, ty): (&mut Ex, &Type)) {
+        if !ty.may_name() {
+            return;
         }
+        let names = self.graph.names(naming);
+        ex.op = match std::mem::replace(&mut ex.op, E::Const(Value::Null)) {
+            // Known now, it is read once: a node may be found by it.
+            E::Const(value) => E::Const(match &value {
+                Value::List(list) => {
+                    let before = self
+                        .renamed
+                        .iter()
+                        .find(|(of, list, _)| *of == naming && list.is(&value));
+                    match before {
+                        Some((_, _, whole)) => whole.clone(),
+                        None => {
+                            let all: Vec<Value> =
+                                list.items().iter().map(|item| names.full(item)).collect();
+                            let whole = Value::from(all);
+                            self.renamed.push((naming, value.clone(), whole.clone()));
+                            whole
+                        }
+                    }
+                }
+                value => names.full(value),
+            }),
+            op => E::Named(naming, Box::new(Ex::new(op, ex.span))),
+        };
     }
 }
 
@@ -766,8 +805,8 @@ fn sum_type(sign: Sign, a: &Type, b: &Type) -> Type {
         (Sign::Add | Sign::Join, Type::List(a), Type::List(b)) => {
             Type::list((**a).clone().or((**b).clone()))
         }
-        (Sign::Add | Sign::Join, Type::Text, Type::Text | Type::Number)
-        | (Sign::Add, Type::Number, Type::Text) => Type::Text,
+        (Sign::Add | Sign::Join, Type::Text(_), Type::Text(_) | Type::Number)
+        | (Sign::Add, Type::Number, Type::Text(_)) => Type::Text(Words::Any),
         _ => Type::Any,
     }
 }

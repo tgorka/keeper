@@ -1,7 +1,13 @@
 //! Dates as this graph holds them: text in ISO form, which compares as such
 //! (JS/AD-4). `date` and `datetime` write that form; a [`Duration`] moves
 //! it, so “the last thirty days” can be asked for.
+//!
+//! A moment keeps the clock it was written by: an hour past midnight in
+//! Warsaw is that day and hour 1, though in UTC it is the day before. Two
+//! moments with their time stand to each other as they happen ([`instant`]),
+//! whatever clock and however many digits each is written with.
 
+use std::borrow::Cow;
 use std::fmt;
 
 /// A length of time. Months and days have no fixed number of seconds, so
@@ -16,13 +22,19 @@ pub struct Duration {
 /// A day, and a time of it when the text had one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Moment {
-    /// Days since 1970-01-01.
+    /// Days since 1970-01-01, by its own clock.
     pub day: i64,
-    /// Milliseconds of the day, in UTC.
+    /// Milliseconds of that day, by its own clock.
     pub ms: Option<i64>,
+    /// How many minutes that clock is ahead of UTC.
+    pub zone: i64,
 }
 
 const DAY_MS: i64 = 86_400_000;
+const MINUTE_MS: i64 = 60_000;
+/// No date and no length of time is written longer, its zone's name
+/// included.
+const LONGEST: usize = 80;
 /// Year 9999 and back as far: outside it no ISO text is written.
 const FARTHEST: i64 = 2_932_896;
 
@@ -82,15 +94,38 @@ impl Moment {
         .then(|| Self {
             day: day_of(year, month, day),
             ms,
+            zone: 0,
         })
     }
 
+    /// `ms` milliseconds after 1970 began, in UTC.
     pub fn at(ms: i64) -> Self {
+        Self::by_clock(ms, 0)
+    }
+
+    /// The same, by a clock `zone` minutes ahead and as it shows it.
+    fn by_clock(ms: i64, zone: i64) -> Self {
         Self {
             day: ms.div_euclid(DAY_MS),
             ms: Some(ms.rem_euclid(DAY_MS)),
+            zone,
         }
         .near()
+    }
+
+    /// This moment by the clock `zone` minutes ahead. A day alone is that
+    /// day by every clock.
+    fn seen_from(self, zone: i64) -> Self {
+        match self.ms {
+            Some(_) => Self::by_clock(self.epoch_ms() + zone * MINUTE_MS, zone),
+            None => Self { zone, ..self },
+        }
+    }
+
+    /// Both by one clock: that of the first with a time.
+    fn together(self, other: Self) -> (Self, Self) {
+        let zone = if self.ms.is_some() { self } else { other }.zone;
+        (self.seen_from(zone), other.seen_from(zone))
     }
 
     /// Kept where an ISO text can say it.
@@ -102,13 +137,16 @@ impl Moment {
     }
 
     pub fn epoch_ms(self) -> i64 {
-        self.day * DAY_MS + self.ms.unwrap_or(0)
+        self.day * DAY_MS + self.ms.unwrap_or(0) - self.zone * MINUTE_MS
     }
 
     /// `2026`, `2026-12`, `2026-12-22` or `20261222`, and after a `T` or a
     /// blank a time with its zone.
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
+        if text.len() > LONGEST {
+            return None;
+        }
         let (year, rest) = digits(text, 4)?;
         if rest.is_empty() {
             return Self::new(year, 1, 1, None);
@@ -131,9 +169,8 @@ impl Moment {
         if rest.is_empty() {
             return Some(date);
         }
-        let ms = time_ms(rest.strip_prefix(['T', 't', ' '])?)?;
-        let ms = date.day * DAY_MS + ms;
-        Some(Self::at(ms))
+        let (ms, zone) = clock_ms(rest.strip_prefix(['T', 't', ' '])?)?;
+        Some(Self::by_clock(date.day * DAY_MS + ms, zone))
     }
 
     pub fn date_text(self) -> String {
@@ -141,23 +178,32 @@ impl Moment {
         format!("{year:04}-{month:02}-{day:02}")
     }
 
-    pub fn text(self) -> String {
-        let Some(ms) = self.ms else {
-            return self.date_text();
-        };
-        let (seconds, rest) = (ms / 1000, ms % 1000);
-        let mut out = format!(
-            "{}T{:02}:{:02}:{:02}",
+    /// The day and what its clock shows, always to the millisecond: with
+    /// fewer digits some moments would stand before earlier ones.
+    fn clock_text(self) -> String {
+        let ms = self.ms.unwrap_or(0);
+        let seconds = ms / 1000;
+        format!(
+            "{}T{:02}:{:02}:{:02}.{:03}",
             self.date_text(),
             seconds / 3600,
             seconds / 60 % 60,
-            seconds % 60
-        );
-        if rest > 0 {
-            out.push_str(&format!(".{rest:03}"));
+            seconds % 60,
+            ms % 1000
+        )
+    }
+
+    pub fn text(self) -> String {
+        if self.ms.is_none() {
+            return self.date_text();
         }
-        out.push('Z');
-        out
+        let (sign, ahead) = (if self.zone < 0 { '-' } else { '+' }, self.zone.abs());
+        let clock = self.clock_text();
+        if ahead == 0 {
+            format!("{clock}Z")
+        } else {
+            format!("{clock}{sign}{:02}:{:02}", ahead / 60, ahead % 60)
+        }
     }
 
     /// One part of it by name.
@@ -201,7 +247,7 @@ impl Moment {
         let day = day.checked_add(duration.days.checked_mul(times)?)?;
         let seconds = duration.seconds.checked_mul(times)?;
         let moved = if seconds == 0 {
-            Self { day, ms: self.ms }
+            Self { day, ..self }
         } else {
             let ms = day
                 .checked_mul(DAY_MS)?
@@ -210,6 +256,7 @@ impl Moment {
             Self {
                 day: ms.div_euclid(DAY_MS),
                 ms: Some(ms.rem_euclid(DAY_MS)),
+                ..self
             }
         };
         (moved.near() == moved).then_some(moved)
@@ -217,10 +264,11 @@ impl Moment {
 
     /// From this moment to `other`, in months, days and seconds.
     pub fn until(self, other: Self) -> Duration {
-        let (from, to, times) = if self.epoch_ms() <= other.epoch_ms() {
-            (self, other, 1)
+        let (one, two) = self.together(other);
+        let (from, to, times) = if one.epoch_ms() <= two.epoch_ms() {
+            (one, two, 1)
         } else {
-            (other, self, -1)
+            (two, one, -1)
         };
         let (y1, m1, d1) = date_of(from.day);
         let (y2, m2, d2) = date_of(to.day);
@@ -246,10 +294,44 @@ impl Moment {
             seconds: left % DAY_MS / 1000 * times,
         }
     }
+
+    /// The same in whole days alone.
+    pub fn days_until(self, other: Self) -> Duration {
+        let (from, to) = self.together(other);
+        Duration {
+            days: (to.epoch_ms() - from.epoch_ms()) / DAY_MS,
+            ..Duration::default()
+        }
+    }
 }
 
-/// `10:20:30.5+02:00` as milliseconds of the day, in UTC.
-fn time_ms(text: &str) -> Option<i64> {
+/// A moment with its time in the one spelling all of them have here: UTC, to
+/// the millisecond and further only where the text goes further. So two such
+/// stand to each other as they happen, and are one when they are. Any other
+/// text, a day alone among them, is itself.
+pub(crate) fn instant(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let formed = (13..=LONGEST).contains(&bytes.len())
+        && (bytes[4], bytes[7], bytes[10]) == (b'-', b'-', b'T');
+    let Some(moment) = formed.then(|| Moment::parse(text)).flatten() else {
+        return Cow::Borrowed(text);
+    };
+    // Most are written so already.
+    if bytes.len() == 24 && (bytes[19], bytes[23]) == (b'.', b'Z') && bytes[17] < b'6' {
+        return Cow::Borrowed(&text[..23]);
+    }
+    let mut out = Moment::at(moment.epoch_ms()).clock_text();
+    if let Some((_, fraction)) = text.split_once(['.', ',']) {
+        let end = fraction.find(|c: char| !c.is_ascii_digit());
+        let finer = fraction[..end.unwrap_or(fraction.len())].get(3..);
+        out.push_str(finer.unwrap_or_default().trim_end_matches('0'));
+    }
+    Cow::Owned(out)
+}
+
+/// `10:20:30.5+02:00` as milliseconds of the day by its own clock, and how
+/// many minutes that is ahead of UTC.
+fn clock_ms(text: &str) -> Option<(i64, i64)> {
     let (clock, zone) = match text.find(['Z', 'z', '+', '-']) {
         Some(at) => text.split_at(at),
         None => (text, ""),
@@ -275,20 +357,29 @@ fn time_ms(text: &str) -> Option<i64> {
     }
     let ms = match fraction.strip_prefix(['.', ',']) {
         Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
-            format!("{digits:0<3}").get(..3)?.parse::<i64>().ok()?
+            let of = |b: u8| i64::from(b - b'0');
+            let three = digits.bytes().chain(std::iter::repeat(b'0')).take(3);
+            three.fold(0, |ms, b| ms * 10 + of(b))
         }
         None if fraction.is_empty() => 0,
         _ => return None,
     };
-    let zone = zone_minutes(zone)?;
-    Some(((hour * 60 + minute - zone) * 60 + second) * 1000 + ms)
+    let clock = ((hour * 60 + minute) * 60 + second) * 1000 + ms;
+    Some((clock, zone_minutes(zone)?))
 }
 
 /// `Z`, `+02:00`, `-0800` or nothing, in minutes ahead of UTC. A zone by its
 /// name (`Europe/Warsaw`) needs a calendar nobody has here.
 pub(crate) fn zone_minutes(text: &str) -> Option<i64> {
     // `+02:00[Europe/Warsaw]` says both.
-    let text = text.split('[').next().unwrap_or(text);
+    let text = match text.split_once('[') {
+        Some((offset, name)) => {
+            name.strip_suffix(']')
+                .filter(|name| !name.contains([' ', '[', ']']))?;
+            offset
+        }
+        None => text,
+    };
     let Some(offset) = text.strip_prefix(['+', '-']) else {
         return ["", "Z", "z"].contains(&text).then_some(0);
     };
@@ -311,6 +402,9 @@ impl Duration {
     /// `P1Y2M10DT2H30M`, `P2W`.
     pub(crate) fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
+        if text.len() > LONGEST {
+            return None;
+        }
         let (times, text) = match text.strip_prefix('-') {
             Some(text) => (-1, text),
             None => (1, text),
@@ -470,15 +564,15 @@ mod tests {
         assert_eq!(text("2026").as_deref(), Some("2026-01-01"));
         assert_eq!(
             text("2026-12-22T01:30:05.25+02:00").as_deref(),
-            Some("2026-12-21T23:30:05.250Z")
+            Some("2026-12-22T01:30:05.250+02:00")
         );
         assert_eq!(
             text("2026-12-22 08:05").as_deref(),
-            Some("2026-12-22T08:05:00Z")
+            Some("2026-12-22T08:05:00.000Z")
         );
         assert_eq!(
             text("2026-12-22T10:00:00.5-0130[America/X]").as_deref(),
-            Some("2026-12-22T11:30:00.500Z")
+            Some("2026-12-22T10:00:00.500-01:30")
         );
         for wrong in [
             "2026-12-22T10:00Zulu",
@@ -501,7 +595,11 @@ mod tests {
         assert_eq!(moved("2024-02-29", "P1Y", 1), "2025-02-28");
         assert_eq!(
             moved("2026-12-22T10:00:00Z", "PT36H", 1),
-            "2026-12-23T22:00:00Z"
+            "2026-12-23T22:00:00.000Z"
+        );
+        assert_eq!(
+            moved("2026-12-22T01:00:00+02:00", "P1D", -1),
+            "2026-12-21T01:00:00.000+02:00"
         );
         assert_eq!(moved("9999-12-31", "P1D", 1), "none");
         assert_eq!(
@@ -525,6 +623,66 @@ mod tests {
         assert_eq!(between("2026-01-15", "2026-03-20"), "P2M5D");
         assert_eq!(between("2026-01-31", "2026-02-28"), "P28D");
         assert_eq!(between("2026-03-20", "2026-01-15"), "P-2M-5D");
+        // By the clock of the first that has one.
+        assert_eq!(
+            between("2026-12-22T01:00:00+02:00", "2026-12-21T23:30:00Z"),
+            "PT30M"
+        );
+        assert_eq!(between("2026-12-22", "2026-12-22T01:00:00+02:00"), "PT1H");
+    }
+
+    /// A moment is one however it is written, and stands before another when
+    /// it happens before.
+    #[test]
+    fn moments_stand_as_they_happen() {
+        for same in [
+            [
+                "2026-12-22T01:00:00+02:00",
+                "2026-12-21T23:00:00Z",
+                "2026-12-21T23:00",
+                "2026-12-21T23:00:00.000Z",
+                "2026-12-21T23:00:00,0000Z",
+                "2026-12-21T22:59:60Z",
+            ],
+            [
+                "2026-12-22T10:00:00.1234Z",
+                "2026-12-22T10:00:00.123400Z",
+                "2026-12-22T12:00:00.1234+02:00",
+                "2026-12-22T05:00:00.1234-05",
+                "2026-12-22T10:00:00.1234",
+                "2026-12-22T10:00:00.1234Z ",
+            ],
+        ] {
+            for text in same {
+                assert_eq!(instant(text), instant(same[0]), "{text}");
+            }
+        }
+        let in_turn = [
+            "2026-12-21",
+            "2026-12-22T01:00:00+02:00",
+            "2026-12-21T23:59:59.999Z",
+            "2026-12-22",
+            "2026-12-22T09:59:59Z",
+            "2026-12-22T10:00:00Z",
+            "2026-12-22T10:00:00.001Z",
+            "2026-12-22T10:00:00.001001Z",
+            "2026-12-22T10:00:00.002Z",
+            "2026-12-22T10:00:01Z",
+            "2026-13-22T10:00:00Z",
+        ];
+        for two in in_turn.windows(2) {
+            assert!(instant(two[0]) < instant(two[1]), "{two:?}");
+        }
+        // What is no moment is itself.
+        for other in [
+            "2026-12-22",
+            "2026-12-22 10:00:00Z",
+            "2026-13-22T10:00:00Z",
+            "2026-12-22T10:00+01:00[Europe/Warsaw] and more",
+            "",
+        ] {
+            assert_eq!(instant(other), other);
+        }
     }
 
     #[test]
@@ -535,5 +693,10 @@ mod tests {
         assert_eq!(day.part("week"), Some(53));
         assert_eq!(day.part("quarter"), Some(1));
         assert_eq!(day.part("colour"), None);
+        // By the clock it is written with.
+        let night = Moment::parse("2026-12-22T01:00:00+02:00").expect("a moment");
+        assert_eq!((night.part("day"), night.part("hour")), (Some(22), Some(1)));
+        assert_eq!(night.date_text(), "2026-12-22");
+        assert_eq!(night.part("epochmillis"), Some(1_797_894_000_000));
     }
 }

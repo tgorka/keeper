@@ -1,16 +1,22 @@
 //! What each function makes of its values. Nothing in gives nothing back;
 //! a value a function cannot work with is a mistake with its range.
+//!
+//! **What each is charged.** A function that walks a text says how long it is
+//! before it does ([`Meter::walk`](crate::budget::Meter::walk)), one that goes
+//! through a list or a map takes a step for each thing in it
+//! ([`Run::gathered`], [`Run::mapped`]), and the others look at one value
+//! whatever its size.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
-
-use crate::budget::Filling;
+use crate::budget::{heap, Filling};
 use crate::eval::Run;
 use crate::functions::Func;
 use crate::plan::Ex;
 use crate::problem::{Fallible, Problem, Span};
 use crate::time::{zone_minutes, Duration, Moment};
-use crate::value::{Text, Value, ENTRY, LIST, MAP, TEXT, VALUE};
+use crate::value::{map_weight, Text, Value, LASTING, LIST, TEXT, VALUE};
+
+/// The longest a date is written here, its clock's offset included.
+pub(crate) const LONGEST_DATE: usize = 32;
 
 /// What a date can be made from.
 const DATE_PARTS: [&str; 10] = [
@@ -103,11 +109,16 @@ impl Run<'_> {
         span: Span,
         make: impl FnOnce() -> String,
     ) -> Fallible<Value> {
-        let mut weight = self.meter.take(TEXT.saturating_add(room), span)?;
-        self.meter.step(room / 1024, span)?;
+        let mut weight = self.meter.take(TEXT.saturating_add(heap(room)), span)?;
+        self.meter.walk(room, span)?;
         let text = make().into_boxed_str();
-        self.meter.less(&mut weight, TEXT + text.len());
+        self.meter.less(&mut weight, TEXT + heap(text.len()));
         Ok(Value::Text(Text::new(text, weight)))
+    }
+
+    /// A length of time.
+    pub(crate) fn lasting(&self, duration: Duration, span: Span) -> Fallible<Value> {
+        Ok(Value::duration(duration, self.meter.take(LASTING, span)?))
     }
 
     /// `size` things in a list.
@@ -117,7 +128,7 @@ impl Run<'_> {
         span: Span,
         items: impl Iterator<Item = Value>,
     ) -> Fallible<Value> {
-        let room = size.saturating_mul(VALUE).saturating_add(LIST);
+        let room = heap(size.saturating_mul(VALUE)).saturating_add(LIST);
         let weight = self.meter.take(room, span)?;
         self.meter.step(size, span)?;
         let mut all = Vec::with_capacity(size);
@@ -132,10 +143,18 @@ impl Run<'_> {
         self.made(Value::list(items, weight), span)
     }
 
-    pub(crate) fn mapped(&mut self, map: BTreeMap<Text, Value>, span: Span) -> Fallible<Value> {
-        self.meter.step(map.len(), span)?;
-        let weight = self.meter.take(MAP + map.len() * ENTRY, span)?;
-        self.made(Value::map(map, weight), span)
+    /// A map of `size` entries at most.
+    pub(crate) fn mapped(
+        &mut self,
+        size: usize,
+        span: Span,
+        entries: impl Iterator<Item = (Text, Value)>,
+    ) -> Fallible<Value> {
+        let weight = self.meter.take(map_weight(size), span)?;
+        self.meter.step(size, span)?;
+        let mut all = Vec::with_capacity(size);
+        all.extend(entries.take(size));
+        self.made(Value::map(all, weight), span)
     }
 
     /// `value`, unless it goes too deep to be taken apart again, or would be
@@ -208,7 +227,11 @@ impl Run<'_> {
             | Func::Between
             | Func::InDays => self.of_times(func, &given, span),
             Func::Rand => Ok(Value::Float(self.chance())),
-            _ => of_numbers(func, &given, span),
+            _ => {
+                // A number or a yes or no may be written in a text.
+                self.meter.walk(given.get(0).as_text().len(), span)?;
+                of_numbers(func, &given, span)
+            }
         }
     }
 
@@ -236,12 +259,16 @@ impl Run<'_> {
             }
             (Func::Properties, Value::Map(_)) => first.clone(),
             (Func::Properties, Value::Node(_) | Value::Relation(_)) => {
-                let map = self.props(first);
-                self.mapped(map, span)?
+                let (size, props) = graph.props(first);
+                self.mapped(size, span, props)?
             }
             (Func::Keys, Value::Node(_) | Value::Relation(_) | Value::Map(_)) => {
-                let keys = self.props(first);
-                self.gathered(keys.len(), span, keys.into_keys().map(Value::Text))?
+                let (size, props) = graph.props(first);
+                let _room = self.meter.take(heap(size * size_of::<Text>()), span)?;
+                self.meter.step(size, span)?;
+                let mut keys: Vec<Text> = props.map(|(key, _)| key).collect();
+                keys.sort();
+                self.gathered(keys.len(), span, keys.into_iter().map(Value::Text))?
             }
             (Func::Properties | Func::Keys, _) => {
                 return Err(given.wrong(0, "Only a node, a relation or a map has properties"));
@@ -266,19 +293,21 @@ impl Run<'_> {
     fn of_lists(&mut self, func: Func, given: &Given<'_>, span: Span) -> Fallible<Value> {
         let first = given.get(0);
         Ok(match func {
-            Func::Size | Func::IsEmpty => {
-                let size = match first {
-                    Value::List(list) => list.items().len(),
-                    Value::Text(text) => text.chars().count(),
-                    Value::Map(map) => map.len(),
-                    _ => return Err(given.wrong(0, "This counts a list or a text")),
-                };
-                if func == Func::Size {
-                    count(size)
-                } else {
-                    Value::Bool(size == 0)
+            Func::Size => match first {
+                Value::List(list) => count(list.items().len()),
+                Value::Text(text) => {
+                    self.meter.walk(text.len(), span)?;
+                    count(text.chars().count())
                 }
-            }
+                Value::Map(map) => count(map.len()),
+                _ => return Err(given.wrong(0, "This counts a list or a text")),
+            },
+            Func::IsEmpty => Value::Bool(match first {
+                Value::List(list) => list.items().is_empty(),
+                Value::Text(text) => text.is_empty(),
+                Value::Map(map) => map.len() == 0,
+                _ => return Err(given.wrong(0, "This counts a list or a text")),
+            }),
             Func::Head => given.list()?.first().cloned().unwrap_or(Value::Null),
             Func::Last => given.list()?.last().cloned().unwrap_or(Value::Null),
             Func::Tail => {
@@ -290,14 +319,17 @@ impl Run<'_> {
                     let items = list.items();
                     self.gathered(items.len(), span, items.iter().rev().cloned())?
                 }
-                Value::Text(text) => {
-                    self.text(text.len(), span, || text.chars().rev().collect())?
-                }
+                Value::Text(text) => self.text(text.len(), span, || {
+                    let mut back = String::with_capacity(text.len());
+                    back.extend(text.chars().rev());
+                    back
+                })?,
                 _ => return Err(given.wrong(0, "This takes a list or a text")),
             },
             Func::Range => self.range(given, span)?,
             _ => {
                 let (of, by) = (given.text(0)?, given.text(1)?);
+                self.meter.walk(of.len().saturating_add(by.len()), span)?;
                 let mut parts = Filling::default();
                 let mut piece = [0; 4];
                 if by.is_empty() {
@@ -331,11 +363,15 @@ impl Run<'_> {
             };
         }
         let of = given.text(0)?;
-        let part = |skip: usize, take: usize| of.chars().skip(skip).take(take).collect::<String>();
+        // What it makes may be nothing, but all of it is walked.
+        self.meter.walk(of.len(), span)?;
+        // The bytes `skip` letters come to, and those after them.
+        let from = |skip: usize| of.char_indices().nth(skip).map_or(of.len(), |(at, _)| at);
         match func {
-            // A letter in another case may take up to three times its bytes.
-            Func::ToLower => self.text(of.len() * 3, span, || of.to_lowercase()),
-            Func::ToUpper => self.text(of.len() * 3, span, || of.to_uppercase()),
+            // A letter in another case may take up to three times its bytes,
+            // and a text grows by doubling.
+            Func::ToLower => self.text(of.len() * 4, span, || of.to_lowercase()),
+            Func::ToUpper => self.text(of.len() * 4, span, || of.to_uppercase()),
             Func::Trim => self.text(of.len(), span, || of.trim().to_owned()),
             Func::LTrim => self.text(of.len(), span, || of.trim_start().to_owned()),
             Func::RTrim => self.text(of.len(), span, || of.trim_end().to_owned()),
@@ -344,27 +380,32 @@ impl Run<'_> {
                 if search.is_empty() {
                     return Ok(given.get(0).clone());
                 }
+                self.meter.walk(search.len(), span)?;
                 let times = of.matches(search).count();
                 let room = times.saturating_mul(with.len()).saturating_add(of.len());
                 self.text(room, span, || of.replace(search, with))
             }
             Func::Substring => {
-                let skip = given.letters(1)?;
-                let take = if given.values.len() > 2 {
-                    given.letters(2)?
+                let start = from(given.letters(1)?);
+                let end = if given.values.len() > 2 {
+                    from(given.letters(1)?.saturating_add(given.letters(2)?))
                 } else {
-                    usize::MAX
+                    of.len()
                 };
-                self.text(of.len(), span, || part(skip, take))
+                self.text(end - start, span, || of[start..end].to_owned())
             }
             Func::Left => {
-                let take = given.letters(1)?;
-                self.text(of.len(), span, || part(0, take))
+                let end = from(given.letters(1)?);
+                self.text(end, span, || of[..end].to_owned())
             }
             _ => {
-                let take = given.letters(1)?;
-                let skip = of.chars().count().saturating_sub(take);
-                self.text(of.len(), span, || part(skip, usize::MAX))
+                let start = match given.letters(1)? {
+                    0 => of.len(),
+                    take => (of.char_indices().rev())
+                        .nth(take - 1)
+                        .map_or(0, |(at, _)| at),
+                };
+                self.text(of.len() - start, span, || of[start..].to_owned())
             }
         }
     }
@@ -372,25 +413,30 @@ impl Run<'_> {
     #[inline(never)]
     fn of_times(&mut self, func: Func, given: &Given<'_>, span: Span) -> Fallible<Value> {
         let first = given.get(0);
-        let length = |duration| Value::Duration(Arc::new(duration));
-        Ok(match func {
-            Func::Timestamp => Value::Int(self.meter.budget.now_ms),
+        for value in given.values {
+            self.meter.walk(value.as_text().len(), span)?;
+        }
+        let length = match func {
+            Func::Timestamp => return Ok(Value::Int(self.meter.budget.now_ms)),
             Func::Date | Func::DateTime => {
                 let Some(moment) = self.moment(given)? else {
                     return Ok(Value::Null);
                 };
-                self.text(24, span, || {
+                return self.text(LONGEST_DATE, span, || {
                     if func == Func::Date {
                         moment.date_text()
                     } else {
                         let ms = moment.ms.or(Some(0));
                         Moment { ms, ..moment }.text()
                     }
-                })?
+                });
             }
             Func::Duration => match first {
-                Value::Duration(_) => first.clone(),
-                Value::Text(text) => Duration::parse(text).map_or(Value::Null, length),
+                Value::Duration(_) => return Ok(first.clone()),
+                Value::Text(text) => match Duration::parse(text) {
+                    Some(duration) => duration,
+                    None => return Ok(Value::Null),
+                },
                 Value::Map(map) => {
                     let mut sum = Duration::default();
                     for (unit, value) in map.iter().filter(|(_, v)| !v.is_null()) {
@@ -409,7 +455,7 @@ impl Run<'_> {
                             )
                         })?;
                     }
-                    length(sum)
+                    sum
                 }
                 _ => return Err(given.wrong(0, "This takes a text such as `'P30D'` or a map")),
             },
@@ -418,29 +464,14 @@ impl Run<'_> {
                 let (Some(from), Some(to)) = ends else {
                     return Ok(Value::Null);
                 };
-                length(if func == Func::Between {
+                if func == Func::Between {
                     from.until(to)
                 } else {
-                    Duration {
-                        days: (to.epoch_ms() - from.epoch_ms()) / 86_400_000,
-                        ..Duration::default()
-                    }
-                })
+                    from.days_until(to)
+                }
             }
-        })
-    }
-
-    /// All properties of a node, a relation or a map.
-    pub(crate) fn props(&self, of: &Value) -> BTreeMap<Text, Value> {
-        let graph = self.graph;
-        match of {
-            Value::Node(id) => (graph.node_props(*id).map(|(k, v)| (k, v.clone()))).collect(),
-            Value::Relation(id) => {
-                (graph.relation_props(*id).map(|(k, v)| (k, v.clone()))).collect()
-            }
-            Value::Map(map) => (map.iter().map(|(k, v)| (k.clone(), v.clone()))).collect(),
-            _ => BTreeMap::new(),
-        }
+        };
+        self.lasting(length, span)
     }
 
     fn range(&mut self, given: &Given<'_>, span: Span) -> Fallible<Value> {
@@ -528,7 +559,7 @@ impl Run<'_> {
         let ms = seconds * 1000 + part("millisecond")?.unwrap_or(0).clamp(0, 999);
         let (month, day) = (part("month")?.unwrap_or(1), part("day")?.unwrap_or(1));
         let moment = Moment::new(year, month, day, Some(ms));
-        Ok(moment.map(|m| Moment::at(m.epoch_ms() - zone * 60_000)))
+        Ok(moment.map(|moment| Moment { zone, ..moment }))
     }
 }
 

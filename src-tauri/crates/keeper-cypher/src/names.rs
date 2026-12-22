@@ -6,8 +6,9 @@ use std::collections::HashMap;
 
 use unicode_normalization::UnicodeNormalization;
 
+use crate::budget::LONGEST;
 use crate::lexer::name_literal;
-use crate::value::Text;
+use crate::value::{Text, Value};
 
 /// `name` as names are compared: composed, in lower case.
 pub(crate) fn fold(name: &str) -> String {
@@ -84,6 +85,10 @@ impl Names {
     }
 
     pub(crate) fn find(&self, word: &str) -> Found {
+        // No query can write one longer, and a value may be of any length.
+        if word.len() > LONGEST {
+            return Found::None;
+        }
         if let Some(id) = self.ids.get(word) {
             return Found::One(*id);
         }
@@ -108,6 +113,17 @@ impl Names {
         match (ids, mine.as_slice()) {
             ([id], _) | (_, [id]) => Found::One(*id),
             _ => Found::Many(ids.to_vec()),
+        }
+    }
+
+    /// `value`, whole when it is a text that names one of these.
+    pub(crate) fn full(&self, value: &Value) -> Value {
+        match value {
+            Value::Text(text) => match self.find(text) {
+                Found::One(id) => Value::Text(self.get(id)),
+                _ => value.clone(),
+            },
+            _ => value.clone(),
         }
     }
 

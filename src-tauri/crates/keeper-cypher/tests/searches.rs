@@ -111,6 +111,10 @@ fn the_shortest_way_is_no_longer_than_any_other() {
                 ("*", "WHERE none(n IN nodes(p) WHERE n.n = 1)"),
                 ("*", "WHERE all(r IN relationships(p) WHERE r.k < 2)"),
                 ("*..9", "WHERE size([n IN nodes(p) WHERE n.n = 0]) = 1"),
+                (
+                    "*..1000000",
+                    "WHERE size([n IN nodes(p) WHERE n.n = 0]) = 2",
+                ),
             ] {
                 let every = length.replace('*', if length.contains("..") { "*1" } else { "*1..9" });
                 let slow = format!("MATCH p = (a){left}[{every}]{right}(b) {filter} WITH a, b, p WHERE a <> b RETURN a.n, b.n, length(p), count(*)");

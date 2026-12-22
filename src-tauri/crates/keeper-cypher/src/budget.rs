@@ -8,7 +8,8 @@
 //! its [`Weight`]: when it goes, its bytes are given back. So the count is
 //! what the query holds now, however much it has made and let go, and a
 //! query that would hold too much is stopped before it does. The bytes are
-//! an estimate, rounded up.
+//! what the allocator hands out, its own share included (`weighed.rs`
+//! measures them).
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -20,7 +21,24 @@ use crate::value::{Value, VALUE};
 /// The longest query, in bytes.
 pub const LONGEST: usize = 16 * 1024;
 /// How many steps pass between two looks at the clock.
-const LOOK: u64 = 256;
+pub(crate) const LOOK: usize = 256;
+/// How many bytes of text are walked for one step.
+const WALKED: usize = 256;
+
+/// What the allocator hands out for `bytes`: its own eight beside them,
+/// rounded up to sixteen, and no less than thirty-two.
+pub(crate) const fn heap(bytes: usize) -> usize {
+    match bytes {
+        0 => 0,
+        1..=24 => 32,
+        _ => bytes.saturating_add(23) & !15,
+    }
+}
+
+/// The same for a `T` that is shared: its two counts stand before it.
+pub(crate) const fn shared<T>() -> usize {
+    heap(size_of::<T>() + 2 * size_of::<usize>())
+}
 
 /// The limits of one run.
 pub struct Budget<'a> {
@@ -33,7 +51,8 @@ pub struct Budget<'a> {
     pub bytes: usize,
     /// The most rows answered; one more makes the answer `truncated`.
     pub answers: usize,
-    /// Bytes of the answer, with everything in it written out.
+    /// Bytes of the answer, with everything in it written out: the rows past
+    /// them are left out like those past `answers`.
     pub printed: usize,
     /// How far a pattern without an end is followed.
     pub hops: u32,
@@ -53,6 +72,9 @@ pub struct Budget<'a> {
 struct Load {
     bytes: AtomicUsize,
     rows: AtomicUsize,
+    /// The most bytes there have been.
+    #[cfg(test)]
+    most: AtomicUsize,
 }
 
 /// Bytes and rows taken of a query's budget, given back when this goes.
@@ -78,6 +100,8 @@ pub(crate) struct Meter<'a> {
     pub budget: &'a Budget<'a>,
     steps: u64,
     look: u64,
+    /// Bytes walked that are not a whole step yet.
+    walked: usize,
     load: Arc<Load>,
 }
 
@@ -87,6 +111,7 @@ impl<'a> Meter<'a> {
             budget,
             steps: 0,
             look: 0,
+            walked: 0,
             load: Arc::default(),
         }
     }
@@ -97,7 +122,7 @@ impl<'a> Meter<'a> {
         if self.steps < self.look {
             return Ok(());
         }
-        self.look = self.steps + LOOK;
+        self.look = self.steps + LOOK as u64;
         if self
             .budget
             .cancelled
@@ -126,6 +151,20 @@ impl<'a> Meter<'a> {
         Ok(())
     }
 
+    /// `bytes` of text are about to be walked: counted, looked through, read
+    /// as a number or a date, compared or written anew. Every function that
+    /// does so says it here first, so the clock is read however few rows
+    /// there are.
+    pub fn walk(&mut self, bytes: usize, span: Span) -> Fallible<()> {
+        self.walked = self.walked.saturating_add(bytes);
+        if self.walked < WALKED {
+            return Ok(());
+        }
+        let steps = self.walked / WALKED;
+        self.walked %= WALKED;
+        self.step(steps, span)
+    }
+
     /// Ask for `bytes` before they are used.
     pub fn take(&self, bytes: usize, span: Span) -> Fallible<Weight> {
         let mut weight = Weight {
@@ -144,9 +183,18 @@ impl<'a> Meter<'a> {
             return Err(self.too_much(span));
         }
         held.store(now, Ordering::Relaxed);
+        #[cfg(test)]
+        self.load.most.fetch_max(now, Ordering::Relaxed);
         weight.of.get_or_insert_with(|| Arc::clone(&self.load));
         weight.bytes += bytes;
         Ok(())
+    }
+
+    /// The bytes held now, and the most there have been.
+    #[cfg(test)]
+    pub fn held(&self) -> (usize, usize) {
+        let load = |of: &AtomicUsize| of.load(Ordering::Relaxed);
+        (load(&self.load.bytes), load(&self.load.most))
     }
 
     pub fn too_much(&self, span: Span) -> Box<Problem> {
@@ -163,7 +211,7 @@ impl<'a> Meter<'a> {
         Problem::limit(
             span,
             format!(
-                "The answer is larger than {} MB: ask for fewer rows, or for less in each.",
+                "One row of the answer is larger than {} MB: return less in it, or count it.",
                 self.budget.printed / (1024 * 1024)
             ),
         )
@@ -213,7 +261,7 @@ impl Filling {
         if self.items.len() == self.items.capacity() {
             // Both the old and the new room are there while it moves.
             let room = (self.items.capacity() * 2).max(4);
-            let next = meter.take(room * VALUE, span)?;
+            let next = meter.take(heap(room * VALUE), span)?;
             self.items.reserve_exact(room - self.items.len());
             self.weight = next;
         }

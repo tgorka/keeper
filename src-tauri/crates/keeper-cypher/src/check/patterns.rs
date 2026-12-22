@@ -137,11 +137,11 @@ impl Checker<'_> {
     /// `{key: value}` as a condition on the thing in `slot`.
     fn has(&mut self, slot: Slot, ty: &Type, key: &Name, value: &Expr) -> Fallible<Ex> {
         let prop = self.key(ty, key)?;
-        let (value, _) = self.expr(value)?;
+        let of_prop = self.kept_in(ty, &prop);
+        let (mut right, of_value) = self.expr(value)?;
         let of = Ex::new(E::Slot(slot), key.span);
         let mut left = Ex::new(E::Prop(Box::new(of), prop), key.span);
-        let mut right = value;
-        self.same_names(&mut left, &mut right);
+        self.same_names((&mut left, &of_prop), (&mut right, &of_value));
         let span = key.span.to(right.span);
         Ok(Ex::new(
             E::Compare(Box::new(left), vec![(Cmp::Eq, right)]),

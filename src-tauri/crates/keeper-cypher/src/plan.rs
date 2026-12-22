@@ -19,6 +19,13 @@ pub(crate) fn passes(mask: &Option<Mask>, id: u32) -> bool {
         .is_none_or(|mask| mask.get(id as usize).copied().unwrap_or(false))
 }
 
+/// Whose names a text is one of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Naming {
+    Kind,
+    Relation,
+}
+
 /// An expression with its range. Two are equal when they say the same,
 /// wherever they stand.
 #[derive(Clone, Debug)]
@@ -56,8 +63,6 @@ pub(crate) struct PropKey {
     pub name: Text,
     pub node: Option<u32>,
     pub relation: Option<u32>,
-    /// It is a node's: a map may have a key spelt as one.
-    pub of_node: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -80,6 +85,9 @@ pub(crate) enum E {
     Slice(Box<Ex>, Option<Box<Ex>>, Option<Box<Ex>>),
     IsKind(Box<Ex>, Mask),
     IsSort(Box<Ex>, Mask),
+    /// A text, or the texts of a list, read as such names: `Folder` as
+    /// `Collection`.
+    Named(Naming, Box<Ex>),
     Not(Box<Ex>),
     Neg(Box<Ex>),
     And(Vec<Ex>),
@@ -134,6 +142,7 @@ macro_rules! parts {
             E::Prop(of, _)
             | E::IsKind(of, _)
             | E::IsSort(of, _)
+            | E::Named(_, of)
             | E::Not(of)
             | E::Neg(of)
             | E::IsNull(of, _) => $see(of),
@@ -416,8 +425,15 @@ pub(crate) struct Plan {
     pub columns: Vec<String>,
 }
 
+/// Whether two values written in a plan say the same. A long one says what
+/// another does only when it is that one: every expression is held against
+/// every column, and a parameter may be of any length.
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
-        crate::value::same(self, other)
+        if self.size().min(other.size()) > 4 * 1024 {
+            self.is(other)
+        } else {
+            crate::value::same(self, other)
+        }
     }
 }

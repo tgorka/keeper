@@ -381,7 +381,7 @@ impl Order<'_> {
                 }
                 let size = match &value.op {
                     E::Const(value) => {
-                        let (index, key) = self.graph.having(key, value);
+                        let (index, key, _) = self.graph.having(key, value);
                         index.get(&key).map_or(0, Vec::len)
                     }
                     _ => all / 100 + 1,

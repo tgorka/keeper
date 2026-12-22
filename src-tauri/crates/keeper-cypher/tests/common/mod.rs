@@ -38,6 +38,10 @@ impl Drawing {
     pub fn node(&mut self, id: &str, kind: &str, title: &str, more: Json) {
         let mut all = properties(json!({"id": id, "kind": kind, "title": title, "name": title}));
         all.extend(properties(more));
+        // A node without tags has an empty list of them; a tag has none.
+        if kind != "Tag" && !all.iter().any(|(key, _)| key == "tags") {
+            all.extend(properties(json!({"tags": []})));
+        }
         let node = self.0.node(
             kind,
             all.iter().map(|(key, value)| (key.as_str(), value.clone())),
@@ -89,19 +93,19 @@ pub fn drive() -> Graph {
         "lodz",
         "Resource",
         "Łódź",
-        json!({"extension": "md", "date": "2026-12-01", "tags": []}),
+        json!({"extension": "md", "date": "2026-12-01"}),
     );
     d.node(
         "diary",
         "Resource",
         "Diary",
-        json!({"okf:status": "draft", "extension": "md", "tags": []}),
+        json!({"okf:status": "draft", "extension": "md"}),
     );
     d.node(
         "old",
         "Resource",
         "Old",
-        json!({"extension": "txt", "date": "2019-01-31", "tags": []}),
+        json!({"extension": "txt", "date": "2019-01-31"}),
     );
     d.node("harbor", "Concept", "Harbor", json!({"okf:importance": 50}));
     d.node("t-work", "Tag", "work", json!({"text": "work"}));

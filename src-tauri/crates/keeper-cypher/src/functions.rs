@@ -185,7 +185,7 @@ pub(crate) const TABLE: &[Entry] = table![
     Func::Atan2, "scalar", "atan2(y, x)", 2, 2, "The angle of a point.";
     Func::Rand, "scalar", "rand()", 0, 0, "A number by chance, from 0 up to 1.";
     Func::Date, "scalar", "date([value])", 0, 1, "Today, or the day of a text or a map, as `2026-12-22`.";
-    Func::DateTime, "scalar", "datetime([value])", 0, 1, "Now, or the moment of a text or a map, as `2026-12-22T10:00:00Z`.";
+    Func::DateTime, "scalar", "datetime([value])", 0, 1, "Now, or the moment of a text or a map, as `2026-12-22T10:00:00.000Z`.";
     Func::Timestamp, "scalar", "timestamp()", 0, 0, "Now, in milliseconds since 1970.";
     Func::Duration, "scalar", "duration(value)", 1, 1, "A length of time from `'P30D'` or `{days: 30}`, to add to a date or take from it.";
     Func::Between, "scalar", "duration.between(from, to)", 2, 2, "The time between two dates, in months, days and seconds.";

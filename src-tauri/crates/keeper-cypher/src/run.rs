@@ -6,7 +6,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use crate::budget::{Filling, Weight};
+use crate::budget::{Filling, Weight, LOOK};
 use crate::check::Checked;
 use crate::eval::Run;
 use crate::functions::Agg;
@@ -24,8 +24,9 @@ pub(crate) type Answers<'s> =
 /// About what a kept row takes beside its values: its place in a table that
 /// is never full, and the list of them.
 const ROW: usize = 160;
-/// About what an aggregate takes in each group.
-const TOTAL: usize = 6 * VALUE;
+/// About what an aggregate takes in each group: a list of them is never
+/// full either, and one that counts each value once holds another.
+const TOTAL: usize = 2 * size_of::<Total>();
 
 /// What a clause keeps between rows, and what that takes.
 struct Held {
@@ -61,7 +62,7 @@ pub struct Table {
     pub columns: Vec<String>,
     /// One value a column in every row.
     pub rows: Vec<Vec<Value>>,
-    /// There are more rows than the budget lets out.
+    /// There are more rows than the budget lets out, or larger ones.
     pub truncated: bool,
 }
 
@@ -82,7 +83,11 @@ pub(crate) fn answer(run: &mut Run<'_>, checked: &Checked) -> Fallible<Table> {
         let size = out.iter().map(Value::size).fold(ROW, usize::saturating_add);
         printed = printed.saturating_add(size);
         if printed > run.meter.budget.printed {
-            return Err(run.meter.too_large(last));
+            if rows.is_empty() {
+                return Err(run.meter.too_large(last));
+            }
+            truncated = true;
+            return Ok(false);
         }
         rows.push(out);
         Ok(true)
@@ -251,6 +256,9 @@ impl Run<'_> {
                 for value in values {
                     given.push(self.eval(value, row)?);
                 }
+                // The clock is read before each: what a procedure does is its
+                // own, and the graph's names are looked for in all of it.
+                self.meter.step(LOOK + self.graph.len(), *span)?;
                 let rows = match database(name, self.graph) {
                     Some(rows) => rows,
                     None => self
@@ -314,10 +322,8 @@ impl Run<'_> {
                     }
                 }
             }
-            (Op::Sort { by, keep, span, .. }, Kept::Rows(mut rows, most)) => {
-                put_in_order(&mut rows, by);
-                rows.truncate(most.unwrap_or(usize::MAX));
-                for sorted in rows {
+            (Op::Sort { by, keep, span, .. }, Kept::Rows(rows, most)) => {
+                for sorted in self.in_order(rows, by, most, *span)? {
                     self.meter.step(1, *span)?;
                     for (slot, value) in keep.iter().zip(sorted.kept) {
                         row[*slot] = value;
@@ -386,9 +392,65 @@ impl Run<'_> {
     /// told apart.
     fn read_whole(&mut self, values: &[Value]) -> Fallible<()> {
         let reading = values.iter().map(Value::reading);
-        let steps = reading.fold(1, usize::saturating_add);
         // Not this clause's doing, but that of the one the rows come from.
-        self.meter.step(steps, Span::default())
+        self.meter.step(1, Span::default())?;
+        self.meter
+            .walk(reading.fold(0, usize::saturating_add), Span::default())
+    }
+
+    /// The rows by their place in the order `by` asks for, the first `most`
+    /// of them; those that stand alike stay as they came. The sort is the
+    /// crate's own (by merging) because every look at two rows is charged,
+    /// and one of the library's cannot be stopped.
+    fn in_order(
+        &mut self,
+        rows: Vec<Sorted>,
+        by: &[(Ex, bool)],
+        most: Option<usize>,
+        span: Span,
+    ) -> Fallible<Vec<Sorted>> {
+        // Two lists of places, and the rows are moved to a new one.
+        let room = 2 * size_of::<usize>() + size_of::<Sorted>();
+        let _room = self.meter.take(rows.len() * room, span)?;
+        let mut places: Vec<usize> = (0..rows.len()).collect();
+        let mut merged: Vec<usize> = Vec::with_capacity(rows.len());
+        let mut run = 1;
+        while run < rows.len() {
+            merged.clear();
+            for two in places.chunks(2 * run) {
+                let (mut left, mut right) = two.split_at(run.min(two.len()));
+                while let ([a, after_a @ ..], [b, after_b @ ..]) = (left, right) {
+                    if self.before(&rows[*b], &rows[*a], by, span)? {
+                        merged.push(*b);
+                        right = after_b;
+                    } else {
+                        merged.push(*a);
+                        left = after_a;
+                    }
+                }
+                merged.extend(left);
+                merged.extend(right);
+            }
+            std::mem::swap(&mut places, &mut merged);
+            run *= 2;
+        }
+        places.truncate(most.unwrap_or(usize::MAX));
+        let mut rows: Vec<Option<Sorted>> = rows.into_iter().map(Some).collect();
+        Ok(places.iter().filter_map(|at| rows[*at].take()).collect())
+    }
+
+    /// Whether row `a` stands before row `b`.
+    fn before(&mut self, a: &Sorted, b: &Sorted, by: &[(Ex, bool)], span: Span) -> Fallible<bool> {
+        for ((x, y), (_, down)) in a.by.iter().zip(&b.by).zip(by) {
+            // Sixteen looks at two numbers are a step.
+            self.meter.walk(16, span)?;
+            self.compared(x, y, span)?;
+            match order(x, y) {
+                Ordering::Equal => {}
+                turn => return Ok((turn == Ordering::Less) != *down),
+            }
+        }
+        Ok(false)
     }
 
     fn group(
@@ -502,6 +564,9 @@ impl Run<'_> {
                 } else {
                     Ordering::Greater
                 };
+                if let Some(best) = best {
+                    self.compared(&value, best, span)?;
+                }
                 if best.as_ref().is_none_or(|b| order(&value, b) == better) {
                     *best = Some(value);
                 }
@@ -547,6 +612,9 @@ impl Run<'_> {
             },
             Total::Best(best) => best.unwrap_or(Value::Null),
             Total::Share(mut all, share) => {
+                // Numbers alone, and no more of them than rows may be kept.
+                let looks = all.items.len() * (all.items.len().max(1).ilog2() as usize + 1);
+                self.meter.step(looks / 16, sum.span.0)?;
                 all.items.sort_by(order);
                 share_of(&all.items, share.unwrap_or(0.0), sum)?
             }
@@ -587,7 +655,6 @@ impl Run<'_> {
         for (ex, _) in by {
             values.push(self.eval(ex, row)?);
         }
-        self.read_whole(&values)?;
         let size = ROW + (by.len() + keep.len()) * VALUE;
         self.meter.keep(&mut held.weight, size, span)?;
         rows.push(Sorted {
@@ -597,28 +664,13 @@ impl Run<'_> {
         if let Some(need) = *need {
             // Twice what is needed and some, so sorting is rare.
             if rows.len() > need.saturating_mul(2).saturating_add(256) {
-                put_in_order(rows, by);
-                rows.truncate(need);
+                *rows = self.in_order(std::mem::take(rows), by, Some(need), span)?;
                 self.meter.less(&mut held.weight, need * size);
                 self.meter.fewer(&mut held.weight, need);
             }
         }
         Ok(())
     }
-}
-
-fn put_in_order(rows: &mut [Sorted], by: &[(Ex, bool)]) {
-    rows.sort_by(|a, b| {
-        for ((x, y), (_, down)) in a.by.iter().zip(&b.by).zip(by) {
-            let turn = match order(x, y) {
-                Ordering::Equal => continue,
-                turn if *down => turn.reverse(),
-                turn => turn,
-            };
-            return turn;
-        }
-        Ordering::Equal
-    });
 }
 
 #[allow(clippy::cast_precision_loss)]

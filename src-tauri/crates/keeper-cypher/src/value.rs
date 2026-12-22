@@ -3,6 +3,7 @@
 //! and grouping, where two unknowns are one) and order (`ORDER BY`, `min`,
 //! where everything has a place).
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
@@ -10,9 +11,9 @@ use std::sync::Arc;
 
 use serde_json::{json, Value as Json};
 
-use crate::budget::Weight;
+use crate::budget::{heap, shared, Weight};
 use crate::graph::Graph;
-use crate::time::Duration;
+use crate::time::{instant, Duration};
 
 /// A node of a [`Graph`], by its place in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -25,14 +26,23 @@ pub struct RelId(pub u32);
 /// The deepest lists and maps stand in one another.
 pub(crate) const DEEPEST: u16 = 100;
 
-/// About how many bytes a value takes in a row or a list, and what a text,
-/// a list, a map, one entry of a map and a path take beside what is in them.
+/// How many bytes a value takes in a row or a list, and what a text, a list,
+/// a map and a length of time take beside what is in them. `weighed.rs`
+/// holds each against the allocator.
 pub(crate) const VALUE: usize = size_of::<Value>();
-pub(crate) const TEXT: usize = 80;
-pub(crate) const LIST: usize = 96;
-pub(crate) const MAP: usize = 96;
-pub(crate) const ENTRY: usize = 80;
-pub(crate) const PATH: usize = 128;
+pub(crate) const TEXT: usize = shared::<Body>();
+pub(crate) const LIST: usize = shared::<List>();
+pub(crate) const LASTING: usize = shared::<Lasting>();
+
+/// What a map of `entries` takes.
+pub(crate) const fn map_weight(entries: usize) -> usize {
+    shared::<Map>() + heap(entries.saturating_mul(size_of::<(Text, Value)>()))
+}
+
+/// What a path of `long` relations takes.
+pub(crate) const fn path_weight(long: usize) -> usize {
+    shared::<Path>() + heap((long + 1) * size_of::<NodeId>()) + heap(long * size_of::<RelId>())
+}
 
 /// A text, shared by everything that holds it.
 #[derive(Clone, Debug)]
@@ -109,9 +119,25 @@ pub struct List {
 /// A map.
 #[derive(Debug, Default)]
 pub struct Map {
-    entries: BTreeMap<Text, Value>,
+    /// In the order of their keys.
+    entries: Box<[(Text, Value)]>,
     extent: Extent,
     _weight: Weight,
+}
+
+/// A length of time in a row.
+#[derive(Debug, Default)]
+pub struct Lasting {
+    duration: Duration,
+    _weight: Weight,
+}
+
+impl std::ops::Deref for Lasting {
+    type Target = Duration;
+
+    fn deref(&self) -> &Duration {
+        &self.duration
+    }
 }
 
 /// One value. Whatever it holds is shared, so a copy takes no more than the
@@ -128,7 +154,7 @@ pub enum Value {
     Node(NodeId),
     Relation(RelId),
     Path(Arc<Path>),
-    Duration(Arc<Duration>),
+    Duration(Arc<Lasting>),
 }
 
 /// The extent of what holds `items`.
@@ -155,11 +181,22 @@ impl List {
 impl Map {
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&Value> {
-        self.entries.get(key)
+        let at = self.entries.binary_search_by(|(k, _)| (**k).cmp(key));
+        at.ok()
+            .and_then(|at| self.entries.get(at))
+            .map(|(_, value)| value)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&Text, &Value)> {
-        self.entries.iter()
+        self.entries.iter().map(|(key, value)| (key, value))
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &Text> {
+        self.entries.iter().map(|(key, _)| key)
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Value> {
+        self.entries.iter().map(|(_, value)| value)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -175,7 +212,7 @@ impl std::borrow::Borrow<str> for Text {
 
 impl PartialEq for Text {
     fn eq(&self, other: &Self) -> bool {
-        **self == **other
+        Arc::ptr_eq(&self.0, &other.0) || **self == **other
     }
 }
 
@@ -222,7 +259,7 @@ impl From<Vec<Value>> for Value {
 
 impl From<BTreeMap<Text, Value>> for Value {
     fn from(entries: BTreeMap<Text, Value>) -> Self {
-        Self::map(entries, Weight::default())
+        Self::map(entries.into_iter().collect(), Weight::default())
     }
 }
 
@@ -236,13 +273,29 @@ impl Value {
         }))
     }
 
-    pub(crate) fn map(entries: BTreeMap<Text, Value>, weight: Weight) -> Self {
-        let mut extent = around(entries.values());
-        let keys = entries.keys().map(|key| VALUE + key.len());
+    /// A map of `entries`, of which the last counts where two have one key.
+    pub(crate) fn map(mut entries: Vec<(Text, Value)>, weight: Weight) -> Self {
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries.dedup_by(|later, before| {
+            let same = later.0 == before.0;
+            if same {
+                std::mem::swap(later, before);
+            }
+            same
+        });
+        let mut extent = around(entries.iter().map(|(_, value)| value));
+        let keys = entries.iter().map(|(key, _)| VALUE + key.len());
         extent.size = keys.fold(extent.size, usize::saturating_add);
         Self::Map(Arc::new(Map {
-            entries,
+            entries: entries.into_boxed_slice(),
             extent,
+            _weight: weight,
+        }))
+    }
+
+    pub(crate) fn duration(duration: Duration, weight: Weight) -> Self {
+        Self::Duration(Arc::new(Lasting {
+            duration,
             _weight: weight,
         }))
     }
@@ -262,6 +315,38 @@ impl Value {
         self.extent().depth > DEEPEST
     }
 
+    /// What it takes beside its own two words, when nothing in it is shared.
+    pub(crate) fn weight(&self) -> usize {
+        let text = |text: &Text| TEXT + heap(text.len());
+        match self {
+            Self::Text(words) => text(words),
+            Self::List(list) => {
+                let items = list.items.iter().map(Self::weight);
+                items.fold(
+                    LIST + heap(list.items.capacity() * VALUE),
+                    usize::saturating_add,
+                )
+            }
+            Self::Map(map) => {
+                let entries = map.iter().map(|(key, value)| text(key) + value.weight());
+                entries.fold(map_weight(map.len()), usize::saturating_add)
+            }
+            Self::Path(path) => path_weight(path.relations.len()),
+            Self::Duration(_) => LASTING,
+            _ => 0,
+        }
+    }
+
+    /// Whether both are one thing, held twice.
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Text(a), Self::Text(b)) => Arc::ptr_eq(&a.0, &b.0),
+            (Self::List(a), Self::List(b)) => Arc::ptr_eq(a, b),
+            (Self::Map(a), Self::Map(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     /// A text's words; nothing of anything else.
     pub(crate) fn as_text(&self) -> &str {
         match self {
@@ -270,12 +355,14 @@ impl Value {
         }
     }
 
-    /// How many steps it takes to read all of it, to compare or to sort it: a
-    /// text goes by quickly, a list a thing at a time.
+    /// How much text it is as long as to read all of it, to compare or to
+    /// sort it: a text goes by quickly, a list a thing at a time, four of
+    /// them a step.
     pub(crate) fn reading(&self) -> usize {
         match self {
-            Self::Text(text) => text.len() / 1024,
-            other => other.size() / 64,
+            Self::Text(text) => text.len(),
+            Self::List(_) | Self::Map(_) | Self::Path(_) => self.size().saturating_mul(4),
+            _ => 0,
         }
     }
 
@@ -330,8 +417,7 @@ impl Value {
             Self::Text(text) => json!(**text),
             Self::List(list) => list.items.iter().map(|v| v.to_json(graph)).collect(),
             Self::Map(map) => Json::Object(
-                map.entries
-                    .iter()
+                map.iter()
                     .map(|(key, v)| ((**key).to_owned(), v.to_json(graph)))
                     .collect(),
             ),
@@ -347,7 +433,7 @@ impl Value {
                 }
                 Json::Array(ids)
             }
-            Self::Duration(duration) => json!(duration.to_string()),
+            Self::Duration(lasting) => json!(lasting.duration.to_string()),
         }
     }
 
@@ -355,12 +441,26 @@ impl Value {
     /// titles with arrows between.
     #[must_use]
     pub fn to_text(&self, graph: &Graph) -> String {
+        self.to_text_until(graph, usize::MAX)
+    }
+
+    /// The same up to the `most` first nodes and as many relations: what
+    /// comes after them is left out, from where the next would stand.
+    #[must_use]
+    pub fn to_text_until(&self, graph: &Graph, most: usize) -> String {
         let mut out = String::new();
-        self.write(graph, &mut out);
+        self.write(graph, &mut [most; 2], &mut out);
         out
     }
 
-    fn write(&self, graph: &Graph, out: &mut String) {
+    /// Whether all of it is written: `left` counts the nodes and the
+    /// relations that still may be.
+    fn write(&self, graph: &Graph, left: &mut [usize; 2], out: &mut String) -> bool {
+        let mut may = |of: usize| {
+            let may = left[of] > 0;
+            left[of] = left[of].saturating_sub(1);
+            may
+        };
         match self {
             Self::Null => {}
             Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -372,21 +472,35 @@ impl Value {
                     if i > 0 {
                         out.push_str(", ");
                     }
-                    item.write(graph, out);
+                    if !item.write(graph, left, out) {
+                        return false;
+                    }
                 }
             }
             Self::Map(map) => {
-                for (i, (key, item)) in map.entries.iter().enumerate() {
+                for (i, (key, item)) in map.iter().enumerate() {
                     if i > 0 {
                         out.push_str(", ");
                     }
                     out.push_str(key);
                     out.push_str(": ");
-                    item.write(graph, out);
+                    if !item.write(graph, left, out) {
+                        return false;
+                    }
                 }
             }
-            Self::Node(id) => out.push_str(&graph.title(*id)),
-            Self::Relation(id) => out.push_str(&graph.relation_words(*id)),
+            Self::Node(id) => {
+                if !may(0) {
+                    return false;
+                }
+                out.push_str(&graph.title(*id));
+            }
+            Self::Relation(id) => {
+                if !may(1) {
+                    return false;
+                }
+                out.push_str(&graph.relation_words(*id));
+            }
             Self::Path(path) => {
                 for (i, node) in path.nodes.iter().enumerate() {
                     if let Some(relation) = i.checked_sub(1).and_then(|i| path.relations.get(i)) {
@@ -394,11 +508,15 @@ impl Value {
                         let forward = graph.ends(*relation).1 == *node;
                         out.push_str(if forward { " → " } else { " ← " });
                     }
+                    if !may(0) {
+                        return false;
+                    }
                     out.push_str(&graph.title(*node));
                 }
             }
-            Self::Duration(duration) => out.push_str(&duration.to_string()),
+            Self::Duration(lasting) => out.push_str(&lasting.duration.to_string()),
         }
+        true
     }
 
     /// What this is, in words, for a sentence about a mistake.
@@ -480,10 +598,10 @@ pub(crate) fn equals(a: &Value, b: &Value) -> Option<bool> {
             all_equal(a.items.iter().zip(&b.items))
         }
         (Value::Map(a), Value::Map(b)) => {
-            if !a.entries.keys().eq(b.entries.keys()) {
+            if !a.keys().eq(b.keys()) {
                 return Some(false);
             }
-            all_equal(a.entries.values().zip(b.entries.values()))
+            all_equal(a.values().zip(b.values()))
         }
         _ => Some(same(a, b)),
     }
@@ -508,7 +626,7 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Option<Option<Ordering>> {
         return Some(order);
     }
     match (a, b) {
-        (Value::Text(a), Value::Text(b)) => Some(Some(a.cmp(b))),
+        (Value::Text(a), Value::Text(b)) => Some(Some(texts(a, b))),
         (Value::Bool(a), Value::Bool(b)) => Some(Some(a.cmp(b))),
         (Value::List(a), Value::List(b)) => {
             for (a, b) in a.items.iter().zip(&b.items) {
@@ -523,17 +641,27 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Option<Option<Ordering>> {
     }
 }
 
+/// How two texts stand to each other: as they are written, but for a moment
+/// with its time, which is the same however it is written ([`instant`]).
+fn texts(a: &Text, b: &Text) -> Ordering {
+    match (instant(a), instant(b)) {
+        // One text is not walked to find that it is itself.
+        (Cow::Borrowed(_), Cow::Borrowed(_)) if Arc::ptr_eq(&a.0, &b.0) => Ordering::Equal,
+        (a, b) => a.cmp(&b),
+    }
+}
+
 /// Whether `a` and `b` are one value to `DISTINCT` and to a group.
 pub(crate) fn same(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Null, Value::Null) => true,
         (Value::Float(a), Value::Float(b)) if a.is_nan() && b.is_nan() => true,
         (Value::Bool(a), Value::Bool(b)) => a == b,
-        (Value::Text(a), Value::Text(b)) => a == b,
+        (Value::Text(a), Value::Text(b)) => a == b || instant(a) == instant(b),
         (Value::Node(a), Value::Node(b)) => a == b,
         (Value::Relation(a), Value::Relation(b)) => a == b,
         (Value::Path(a), Value::Path(b)) => a == b,
-        (Value::Duration(a), Value::Duration(b)) => a == b,
+        (Value::Duration(a), Value::Duration(b)) => a.duration == b.duration,
         (Value::List(a), Value::List(b)) => {
             Arc::ptr_eq(a, b)
                 || (a.items.len() == b.items.len()
@@ -541,10 +669,9 @@ pub(crate) fn same(a: &Value, b: &Value) -> bool {
         }
         (Value::Map(a), Value::Map(b)) if Arc::ptr_eq(a, b) => true,
         (Value::Map(a), Value::Map(b)) => {
-            a.entries.len() == b.entries.len()
-                && a.entries
-                    .iter()
-                    .zip(&b.entries)
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
                     .all(|((k, a), (l, b))| k == l && same(a, b))
         }
         _ => matches!(numbers(a, b), Some(Some(Ordering::Equal))),
@@ -574,10 +701,9 @@ pub(crate) fn order(a: &Value, b: &Value) -> Ordering {
         (Value::Map(a), Value::Map(b)) if Arc::ptr_eq(a, b) => Ordering::Equal,
         (Value::List(a), Value::List(b)) if Arc::ptr_eq(a, b) => Ordering::Equal,
         (Value::Map(a), Value::Map(b)) => a
-            .entries
             .keys()
-            .cmp(b.entries.keys())
-            .then_with(|| in_turn(a.entries.values(), b.entries.values())),
+            .cmp(b.keys())
+            .then_with(|| in_turn(a.values(), b.values())),
         (Value::Node(a), Value::Node(b)) => a.cmp(b),
         (Value::Relation(a), Value::Relation(b)) => a.cmp(b),
         (Value::List(a), Value::List(b)) => in_turn(a.items.iter(), b.items.iter()),
@@ -593,7 +719,7 @@ pub(crate) fn order(a: &Value, b: &Value) -> Ordering {
             ids(a).cmp(&ids(b))
         }
         (Value::Duration(a), Value::Duration(b)) => a.about().cmp(&b.about()),
-        (Value::Text(a), Value::Text(b)) => a.cmp(b),
+        (Value::Text(a), Value::Text(b)) => texts(a, b),
         (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
         _ => match numbers(a, b) {
             Some(Some(order)) => order,
@@ -663,10 +789,10 @@ fn hash<H: Hasher>(value: &Value, state: &mut H) {
                 n.to_bits().hash(state);
             }
         }
-        Value::Text(text) => text.hash(state),
+        Value::Text(text) => instant(text).hash(state),
         Value::List(list) => list.items.iter().for_each(|v| hash(v, state)),
         Value::Map(map) => {
-            for (key, v) in &map.entries {
+            for (key, v) in map.iter() {
                 key.hash(state);
                 hash(v, state);
             }
@@ -677,7 +803,7 @@ fn hash<H: Hasher>(value: &Value, state: &mut H) {
             path.nodes.hash(state);
             path.relations.hash(state);
         }
-        Value::Duration(duration) => duration.hash(state),
+        Value::Duration(lasting) => lasting.duration.hash(state),
     }
 }
 
