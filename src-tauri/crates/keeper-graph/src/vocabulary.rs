@@ -8,7 +8,9 @@
 //! something. A tag is a node of kind `Tag` joined by `HAS_TAG`, as a query
 //! sees it.
 //!
-//! **Names** are printed as a query writes them ([`written`]).
+//! **Names** are printed as a query writes them, by the engine's own rule
+//! (JS/AD-4): without a namespace where that is enough, whole and in
+//! backticks where another name ends so ([`Tally::names`]).
 //!
 //! **The last answer** of each domain is kept until the replica's rows
 //! change, so completion asks as often as it likes ([`answer`]).
@@ -17,6 +19,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
+use keeper_cypher::{name_literal, NameOf};
 use keeper_graph_api::{
     GraphRiverPriority, GraphVocabularyFunctionVm, GraphVocabularyJoinVm, GraphVocabularyNameVm,
     GraphVocabularyPropertyVm, GraphVocabularyTagVm, GraphVocabularyVm,
@@ -26,19 +29,14 @@ use keeper_runtime_api::OpError;
 use serde_json::{json, Map, Value};
 
 use crate::cypher::SEARCHES;
+use crate::find::extension_of;
 use crate::module::river_error;
-use crate::protocol::okf::{Of, Profile};
-use crate::protocol::vocabulary::{
-    EDGE_FIELDS, NODE_FIELDS, RESERVED_KINDS, RESERVED_RELATIONS, TAG_FIELDS,
-};
 use crate::river::{self, len, text, RiverError, ACTIVE};
 use crate::ui::{Graph, ReadError};
 
 /// The kind a tag is read as, and the relation that joins a node to it.
 const TAG: &str = "Tag";
 const HAS_TAG: &str = "HAS_TAG";
-/// The kinds a query may also call a `Collection` and a `Resource`.
-const ALIASES: [&str; 2] = ["Folder", "File"];
 /// What a query can read of a node beside its stored keys, in the order
 /// they are listed at the same count.
 const FIELDS: [&str; 10] = [
@@ -264,9 +262,8 @@ fn object(column: Option<&Value>) -> Map<String, Value> {
     }
 }
 
-/// `find.rs`'s rule (`file_extensions`) over the whole domain: the suffix of
-/// a `Resource`'s first live file by entry id, 1 to 12 ASCII letters or
-/// digits after a stem, in lowercase. A replica of the graph alone holds no
+/// The extension of every `Resource`'s first live file by entry id, by the
+/// node ([`extension_of`] over the whole domain). A replica of the graph alone holds no
 /// files and has none. The join is `CROSS` so that SQLite walks the graph's
 /// few bindings and looks each file up, never the drive's many files.
 fn extensions(graph: &Graph<'_>, domain: &[Value]) -> Result<HashMap<String, String>, RiverError> {
@@ -288,11 +285,8 @@ fn extensions(graph: &Graph<'_>, domain: &[Value]) -> Result<HashMap<String, Str
     Ok(rows
         .iter()
         .filter_map(|row| {
-            let (stem, suffix) = row.get("name")?.as_str()?.rsplit_once('.')?;
-            let format = !stem.is_empty()
-                && (1..=12).contains(&suffix.len())
-                && suffix.bytes().all(|b| b.is_ascii_alphanumeric());
-            format.then_some((text(row, "node")?, suffix.to_ascii_lowercase()))
+            let extension = extension_of(row.get("name")?.as_str()?)?;
+            Some((text(row, "node")?, extension))
         })
         .collect())
 }
@@ -498,28 +492,28 @@ impl<'r> Tally<'r> {
     /// The counts as the answer gives them.
     fn print(self, domain: &str, revision: u64) -> GraphVocabularyVm {
         let names = self.names();
-        let named = |counts: BTreeMap<&str, usize>, ends: &Ends| {
+        let named = |counts: BTreeMap<&str, usize>, of: NameOf| {
             most_used(counts)
                 .into_iter()
                 .map(|(name, count)| GraphVocabularyNameVm {
-                    name: written(name, ends),
+                    name: names.written(of, name),
                     label: label(name),
                     count: len(count),
                 })
                 .collect()
         };
-        let owners = |owners: &BTreeMap<&str, usize>, ends: &Ends| {
+        let owners = |owners: &BTreeMap<&str, usize>, of: NameOf| {
             most_used(owners.iter().map(|(name, count)| (*name, *count)))
                 .into_iter()
-                .map(|(name, _)| written(name, ends))
+                .map(|(name, _)| names.written(of, name))
                 .collect()
         };
         let joins = most_used(self.joins)
             .into_iter()
             .map(|((relation, from, to), count)| GraphVocabularyJoinVm {
-                relation: written(relation, &names.relations),
-                from: written(from, &names.kinds),
-                to: written(to, &names.kinds),
+                relation: names.written(NameOf::Relation, relation),
+                from: names.written(NameOf::Kind, from),
+                to: names.written(NameOf::Kind, to),
                 count: len(count),
             })
             .collect();
@@ -530,15 +524,15 @@ impl<'r> Tally<'r> {
         let properties = most_used(properties)
             .into_iter()
             .map(|(((place, key), property), count)| {
-                let (key_ends, kinds, relations) = if place == EDGE_KEY {
-                    let relations = owners(&property.owners, &names.relations);
-                    (&names.edge_keys, Vec::new(), relations)
+                let (of, kinds, relations) = if place == EDGE_KEY {
+                    let relations = owners(&property.owners, NameOf::Relation);
+                    (NameOf::RelationKey, Vec::new(), relations)
                 } else {
-                    let kinds = owners(&property.owners, &names.kinds);
-                    (&names.node_keys, kinds, Vec::new())
+                    let kinds = owners(&property.owners, NameOf::Kind);
+                    (NameOf::NodeKey, kinds, Vec::new())
                 };
                 GraphVocabularyPropertyVm {
-                    key: written(key, key_ends),
+                    key: names.written(of, key),
                     label: label(key),
                     kinds,
                     relations,
@@ -552,8 +546,8 @@ impl<'r> Tally<'r> {
             ok: true,
             domain: domain.to_owned(),
             revision: revision.to_string(),
-            kinds: named(self.kinds, &names.kinds),
-            relations: named(self.relations, &names.relations),
+            kinds: named(self.kinds, NameOf::Kind),
+            relations: named(self.relations, NameOf::Relation),
             joins,
             properties,
             tags: most_used(self.tags)
@@ -568,37 +562,24 @@ impl<'r> Tally<'r> {
         }
     }
 
-    /// How the names of each sort end: the ones in use here and the ones
-    /// that always mean something, used or not: the reserved ones, a node's
-    /// and a relation's fields and the `okf` profile's. A node's keys and a
-    /// relation's are one sort, since `x.key` does not say which `x` is.
-    ///
-    /// `type` alone differs: it is a relation's field and no node's, so
-    /// `n.type` can only mean a stored key (`okf:type`), while a relation's
-    /// key that ends so is written whole.
-    fn names(&self) -> Names {
-        // The profile is part of the build: it always reads.
-        let profile = Profile::pinned().map_or_else(|_| Vec::new(), |profile| profile.names);
-        let profiled = |of: Of| {
-            let names = profile.iter().filter(move |name| name.of == of);
-            names.map(|name| name.name.as_str())
-        };
-        let keys = || {
-            let fields = NODE_FIELDS.into_iter().chain(EDGE_FIELDS);
-            let fields = fields.chain(TAG_FIELDS).chain(FIELDS);
-            let fields = fields.chain(profiled(Of::Property));
-            fields.chain(self.properties.keys().map(|(_, key)| *key))
-        };
-        let kinds = RESERVED_KINDS.into_iter().chain(ALIASES);
-        let kinds = kinds.chain(profiled(Of::Kind));
-        let relations = RESERVED_RELATIONS.into_iter();
-        let relations = relations.chain(profiled(Of::Relation));
-        Names {
-            kinds: ends(kinds.chain(self.kinds.keys().copied())),
-            relations: ends(relations.chain(self.relations.keys().copied())),
-            node_keys: ends(keys().filter(|key| *key != "type")),
-            edge_keys: ends(keys()),
+    /// A graph of no nodes that knows every name a query of this domain finds:
+    /// the ones in use here, and the ones that always mean something.
+    fn names(&self) -> keeper_cypher::Graph {
+        let mut names = crate::cypher::vocabulary();
+        for kind in self.kinds.keys() {
+            names = names.knows_kind(kind);
         }
+        for relation in self.relations.keys() {
+            names = names.knows_relation(relation);
+        }
+        for (place, key) in self.properties.keys() {
+            names = if *place == EDGE_KEY {
+                names.knows_relation_key(key)
+            } else {
+                names.knows_node_key(key)
+            };
+        }
+        names.build()
     }
 }
 
@@ -611,59 +592,12 @@ fn most_used<T>(counts: impl IntoIterator<Item = (T, usize)>) -> Vec<(T, usize)>
 
 // ── names ──────────────────────────────────────────────────────────────
 
-/// How many names of one sort a word can stand for, by the word in lowercase:
-/// a name whole, or a name by its end.
-type Ends = HashMap<String, usize>;
-
-struct Names {
-    kinds: Ends,
-    relations: Ends,
-    node_keys: Ends,
-    edge_keys: Ends,
-}
-
-/// The words for `names`, each name counted once however often it is given.
-fn ends<'n>(names: impl IntoIterator<Item = &'n str>) -> Ends {
-    let names: HashSet<&str> = names.into_iter().collect();
-    let mut ends = Ends::new();
-    for name in names {
-        let end = end(name);
-        *ends.entry(end.to_lowercase()).or_default() += 1;
-        if end != name {
-            *ends.entry(name.to_lowercase()).or_default() += 1;
-        }
-    }
-    ends
-}
-
 /// A name without its namespace, which ends at the first `:` as the
 /// contract's does (`is_custom_name`); the whole name when it has none.
 fn end(name: &str) -> &str {
     match name.split_once(':') {
         Some((_, end)) if !end.is_empty() => end,
         _ => name,
-    }
-}
-
-/// The rule for names (JS/AD-4): `name` as a query writes it, among the names
-/// of its sort that `ends` counts. Without its namespace when no other name
-/// ends so or is so, whatever the case (`okf:links_to` is `links_to`), else
-/// whole. A name with no namespace is thereby always itself, and is found,
-/// because a whole name wins over one that only ends so.
-fn written(name: &str, ends: &Ends) -> String {
-    let end = end(name);
-    let alone = ends.get(&end.to_lowercase()).is_none_or(|n| *n < 2);
-    ticked(if alone { end } else { name })
-}
-
-/// `name` in backticks, one inside it doubled, unless it is a plain word.
-/// Plain is ASCII only: backticks are right for any reader.
-fn ticked(name: &str) -> String {
-    let letter = |c: char| c.is_ascii_alphabetic() || c == '_';
-    if name.starts_with(letter) && name.chars().all(|c| letter(c) || c.is_ascii_digit()) {
-        name.to_owned()
-    } else {
-        format!("`{}`", name.replace('`', "``"))
     }
 }
 
@@ -719,7 +653,7 @@ fn literal(value: &Value) -> String {
         Value::Object(members) => {
             let members: Vec<String> = members
                 .iter()
-                .map(|(key, value)| format!("{}: {}", ticked(key), literal(value)))
+                .map(|(key, value)| format!("{}: {}", name_literal(key), literal(value)))
                 .collect();
             format!("{{{}}}", members.join(", "))
         }
@@ -808,85 +742,20 @@ fn iso_time(text: &str) -> bool {
 
 // ── the language's words ───────────────────────────────────────────────
 
-/// A function's name, how it is called, what it answers and its class.
-type Function = (&'static str, &'static str, &'static str, &'static str);
-
-#[rustfmt::skip]
-const FUNCTIONS: [Function; 61] = [
-    ("id", "id(thing)", "The id of a node or a relation.", "scalar"),
-    ("labels", "labels(node)", "A node's kind, in a list.", "list"),
-    ("type", "type(relation)", "A relation's type.", "scalar"),
-    ("properties", "properties(thing)", "All that a node or a relation holds, as a map.", "scalar"),
-    ("keys", "keys(thing)", "The names of all that a node, a relation or a map holds.", "list"),
-    ("startNode", "startNode(relation)", "The node a relation starts from.", "scalar"),
-    ("endNode", "endNode(relation)", "The node a relation ends on.", "scalar"),
-    ("nodes", "nodes(path)", "The nodes along a path.", "list"),
-    ("relationships", "relationships(path)", "The relations along a path.", "list"),
-    ("length", "length(path)", "How many relations a path has.", "scalar"),
-    ("size", "size(value)", "How many items a list has, or characters a text.", "list"),
-    ("head", "head(list)", "The first item of a list.", "list"),
-    ("last", "last(list)", "The last item of a list.", "list"),
-    ("tail", "tail(list)", "A list without its first item.", "list"),
-    ("reverse", "reverse(value)", "A list or a text from its end to its start.", "list"),
-    ("range", "range(first, last [, step])", "The whole numbers from the first to the last.", "list"),
-    ("coalesce", "coalesce(value, ...)", "The first of the values that is not null.", "scalar"),
-    ("exists", "exists(value)", "Whether a property has a value.", "scalar"),
-    ("toLower", "toLower(text)", "A text in small letters.", "scalar"),
-    ("toUpper", "toUpper(text)", "A text in capital letters.", "scalar"),
-    ("trim", "trim(text)", "A text without the spaces around it.", "scalar"),
-    ("lTrim", "lTrim(text)", "A text without the spaces before it.", "scalar"),
-    ("rTrim", "rTrim(text)", "A text without the spaces after it.", "scalar"),
-    ("replace", "replace(text, part, new)", "A text with every such part changed to the new one.", "scalar"),
-    ("split", "split(text, separator)", "The parts of a text between the separators, in a list.", "list"),
-    ("substring", "substring(text, start [, length])", "A part of a text, its first character counted as 0.", "scalar"),
-    ("left", "left(text, length)", "The first characters of a text.", "scalar"),
-    ("right", "right(text, length)", "The last characters of a text.", "scalar"),
-    ("toString", "toString(value)", "A value as text.", "scalar"),
-    ("toInteger", "toInteger(value)", "A value as a whole number, or null.", "scalar"),
-    ("toFloat", "toFloat(value)", "A value as a decimal number, or null.", "scalar"),
-    ("toBoolean", "toBoolean(value)", "A value as true or false, or null.", "scalar"),
-    ("abs", "abs(number)", "A number without its sign.", "scalar"),
-    ("ceil", "ceil(number)", "The nearest whole number not below it.", "scalar"),
-    ("floor", "floor(number)", "The nearest whole number not above it.", "scalar"),
-    ("round", "round(number)", "The nearest whole number.", "scalar"),
-    ("sign", "sign(number)", "-1, 0 or 1: whether a number is below, at or above zero.", "scalar"),
-    ("sqrt", "sqrt(number)", "The square root of a number.", "scalar"),
-    ("rand", "rand()", "A random number from 0 up to 1.", "scalar"),
-    ("date", "date([text])", "Today, or the day a text holds, as 2026-12-18.", "scalar"),
-    ("datetime", "datetime([text])", "Now, or the moment a text holds, in ISO form.", "scalar"),
-    ("timestamp", "timestamp()", "Now, in milliseconds since 1970.", "scalar"),
-    ("count", "count(value)", "How many values are not null; count(*) counts the rows.", "aggregate"),
-    ("collect", "collect(value)", "The values that are not null, in a list.", "aggregate"),
-    ("sum", "sum(number)", "The sum of the numbers.", "aggregate"),
-    ("avg", "avg(number)", "The average of the numbers.", "aggregate"),
-    ("min", "min(value)", "The smallest value.", "aggregate"),
-    ("max", "max(value)", "The greatest value.", "aggregate"),
-    ("stDev", "stDev(number)", "The standard deviation of the numbers, as a sample.", "aggregate"),
-    ("percentileCont", "percentileCont(number, share)", "The number that share of them, 0 to 1, lies below.", "aggregate"),
-    ("all", "all(item IN list WHERE test)", "Whether every item passes the test.", "list"),
-    ("any", "any(item IN list WHERE test)", "Whether at least one item passes the test.", "list"),
-    ("none", "none(item IN list WHERE test)", "Whether no item passes the test.", "list"),
-    ("single", "single(item IN list WHERE test)", "Whether exactly one item passes the test.", "list"),
-    ("reduce", "reduce(total = start, item IN list | step)", "One value made from a list, item by item.", "list"),
-    ("db.labels", "db.labels() YIELD label", "Every kind the graph uses.", "procedure"),
-    ("db.relationshipTypes", "db.relationshipTypes() YIELD relationshipType", "Every relation type the graph uses.", "procedure"),
-    ("db.propertyKeys", "db.propertyKeys() YIELD propertyKey", "Every property key the graph uses.", "procedure"),
-    (SEARCHES[0].name, SEARCHES[0].signature, SEARCHES[0].summary, "procedure"),
-    (SEARCHES[1].name, SEARCHES[1].signature, SEARCHES[1].summary, "procedure"),
-    (SEARCHES[2].name, SEARCHES[2].signature, SEARCHES[2].summary, "procedure"),
-];
-
-/// The language's functions and procedures. The list is story 5.1's; story
-/// 5.8 reads it from `keeper-cypher`, which will hold the one table.
+/// The language's functions and procedures, as the engine lists its own, and
+/// the ones `graph.cypher` adds to them.
 fn functions() -> Vec<GraphVocabularyFunctionVm> {
-    FUNCTIONS
-        .iter()
+    let own = keeper_cypher::functions()
+        .map(|word| (word.name, word.signature, word.summary, word.class));
+    let searches = (SEARCHES.iter())
+        .map(|search| (search.name, search.signature, search.summary, "procedure"));
+    own.chain(searches)
         .map(
             |(name, signature, summary, class)| GraphVocabularyFunctionVm {
-                name: (*name).to_owned(),
-                signature: (*signature).to_owned(),
-                summary: (*summary).to_owned(),
-                class: (*class).to_owned(),
+                name: name.to_owned(),
+                signature: signature.to_owned(),
+                summary: summary.to_owned(),
+                class: class.to_owned(),
             },
         )
         .collect()
