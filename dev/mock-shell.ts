@@ -205,6 +205,7 @@ import {
   MOCK_NIX,
 } from "./mock-desktop";
 import { graphMockHandlers } from "./mock-graph";
+import { mockWindowOpened, placesMockHandlers } from "./mock-places";
 import { RIVER_DOMAIN, RIVER_DRIVES, riverLeafText } from "./river-fixture";
 import { riverTransport } from "./river-transport";
 import { transcriptionMockHandlers } from "./transcription-fixture";
@@ -10356,6 +10357,7 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     const link = String(payload.link ?? "");
     const mode = payload.mode === "file" ? "&mode=file" : "";
     window.open(`/journey.html?link=${encodeURIComponent(link)}${mode}`, "_blank", "noopener");
+    mockWindowOpened(link, String(payload.title ?? ""), payload.mode === "file");
     return "opened";
   },
   files_readonly_text: (payload) => {
@@ -10484,6 +10486,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   ...wireHandlers,
   ...a2uiHandlers,
   ...graphMockHandlers(),
+  ...placesMockHandlers(),
   ...sessionHandlers,
   ...peopleHandlers,
   ...instanceHandlers,
