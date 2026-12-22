@@ -3104,7 +3104,7 @@ pub enum RecordingUiState {
     Idle,
     /// The sidecar is pre-flighting (permission / source checks).
     Preflight,
-    /// Capture is live.
+    /// Capture is live, or paused: [`RecordingStatusVm::clock`] stands still then.
     Recording,
     /// A segment rotation is in progress (Epic 17; unreachable in 16.6).
     Rotating,
@@ -3294,6 +3294,73 @@ pub struct RecordingStatusVm {
     /// session with no destination profile, and the idle snapshot, both read
     /// [`RecordingDurabilityVm::local`].
     pub durability: RecordingDurabilityVm,
+    /// Recorded time without the pauses, from the moment capture began. Absent before
+    /// that and with no session; once the session has ended it says what was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub clock: Option<RecordingClockVm>,
+}
+
+/// Recorded time, pauses left out: `recordedMs` before the current run, which began at
+/// `runningSinceEpochMs` (`null` while paused).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RecordingClockVm {
+    #[ts(type = "number")]
+    pub recorded_ms: u64,
+    #[ts(type = "number | null")]
+    pub running_since_epoch_ms: Option<u64>,
+    /// Whether this session can be paused on this device.
+    pub can_pause: bool,
+}
+
+/// A microphone this device can record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RecordingAudioSourceVm {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// A drive that can keep recordings: `folder` is its recordings folder, drive-relative.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RecordingAudioDestinationVm {
+    pub profile_id: String,
+    pub domain: String,
+    pub drive: String,
+    pub name: String,
+    pub folder: String,
+}
+
+/// What an audio recording can be made of here. `sentence` says why not, when `available` is false.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RecordingAudioSetupVm {
+    pub available: bool,
+    pub sentence: Option<String>,
+    /// Whether the computer's own sound can be recorded beside the microphone.
+    pub system_audio: bool,
+    pub sources: Vec<RecordingAudioSourceVm>,
+    pub destinations: Vec<RecordingAudioDestinationVm>,
+    /// The destination recorded into last, when it is still there.
+    pub last_profile_id: Option<String>,
+}
+
+/// An audio recording to start. `sourceId` `null` is the default microphone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RecordingAudioStartVm {
+    pub profile_id: String,
+    pub title: Option<String>,
+    pub source_id: Option<String>,
+    pub system_audio: bool,
 }
 
 /// The read-only end-of-session summary the completion / recovery cards render
@@ -3432,6 +3499,7 @@ impl RecordingStatusVm {
             current_segment_bytes: 0,
             segment_cap_mb: 0,
             durability: RecordingDurabilityVm::local(),
+            clock: None,
         }
     }
 }

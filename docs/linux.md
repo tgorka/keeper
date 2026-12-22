@@ -97,8 +97,8 @@ nix profile install --impure .#keeper-local    # or install it into your profile
 
 `scripts/build-linux.sh [out-dir]` on an x86_64 Linux host with Rust (the
 version `rust-toolchain.toml` names), bun, and the development files of
-WebKitGTK 4.1, GTK 3, libsoup 3 and D-Bus (Debian/Ubuntu:
-`libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev pkg-config`).
+WebKitGTK 4.1, GTK 3, libsoup 3, GStreamer 1 and D-Bus (Debian/Ubuntu:
+`libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libgstreamer1.0-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev pkg-config`).
 It builds keeper-cli, `keeperd`, the frontend and the app (`tauri build --no-bundle`), and
 packs a deterministic tarball (`bin/keeper`, `bin/keeper-cli`, `bin/keeperd`,
 `lib/systemd/user/keeperd.service`, the desktop entry, icons, NOTICE/LICENSE and
@@ -118,9 +118,13 @@ The Nix package (`nix/package.nix`) is a binary package over that tarball:
 `autoPatchelfHook` points the executables at nixpkgs' GTK/WebKitGTK/libsoup,
 `wrapGAppsHook3` supplies GIO modules (TLS through glib-networking), GStreamer
 plugins (base, good, bad, ugly and libav, so the `.mp4`/`.m4a` recordings a Mac
-syncs play in the app) and schemas, and the tray's dlopened
+syncs play in the app and keeper can [record audio](recording.md#on-linux-audio-only))
+and schemas, and the tray's dlopened
 `libayatana-appindicator` is put on the RPATH. A tarball run outside Nix plays
-only what the distribution's GStreamer plugins decode. A source build inside
+and records only what the distribution's GStreamer plugins can: recording needs
+the base and good plugins, and libav for `.m4a` (Debian/Ubuntu:
+`gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav`; the
+AAC encoder of the bad plugins is used when it is there). A source build inside
 Nix is not offered: the frontend's bun
 dependencies would need a fixed-output derivation of `node_modules` that
 changes with every lockfile bump, and the Rust build pulls a vendored Swift
@@ -238,8 +242,12 @@ the unpacked tarball and switch it on again to point the unit at the new place.
 - **Reveal** is "Show in file manager": the freedesktop `FileManager1`
   `ShowItems` call (Nautilus, Dolphin…), falling back to the OpenURI portal on
   the folder. Open uses the default app through xdg-open / the portal.
-- **No screen recording, no transcription, no graph worker** (macOS-only
-  engines; the graph worker runs only inside keeper-hq's agent image).
+- **No screen or camera recording, no transcription, no graph worker**
+  (macOS-only engines; the graph worker runs only inside keeper-hq's agent
+  image). **Audio is recorded**, from the river map's Recordings place, with a
+  pause: `docs/recording.md` § *On Linux: audio only*. It needs PipeWire with
+  its PulseAudio service (`pipewire-pulse`, on NixOS
+  `services.pipewire.pulse.enable`) or PulseAudio.
 - **Updater**: none on Linux. The Linux release carries no updater artifacts,
   so neither a Nix install nor the tarball downloads updates itself; Settings ›
   About says how that copy is updated, and *Check for updates* tells you when

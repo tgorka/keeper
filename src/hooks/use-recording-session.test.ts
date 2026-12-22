@@ -171,3 +171,21 @@ describe("useRecordingSession (Story 70.1 in-flight guard)", () => {
     }
   });
 });
+
+describe("useRecordingSession's elapsed line", () => {
+  it("says what is recorded, and stands still while the session is paused", async () => {
+    const paused: RecordingStatusVm = {
+      ...RECORDING,
+      clock: { recordedMs: 754_000, runningSinceEpochMs: null, canPause: true },
+    };
+    mockStatus.mockResolvedValue(paused);
+    const { result } = renderHook(() => useRecordingSession());
+    await waitFor(() => expect(result.current.elapsed).toBe("12:34"));
+    // The person goes on: the run adds to what was there.
+    mockStatus.mockResolvedValue({
+      ...paused,
+      clock: { recordedMs: 754_000, runningSinceEpochMs: Date.now() - 60_000, canPause: true },
+    });
+    await waitFor(() => expect(result.current.elapsed).toMatch(/^13:3/), { timeout: 3000 });
+  });
+});

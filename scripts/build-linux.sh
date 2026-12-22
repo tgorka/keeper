@@ -36,7 +36,7 @@ fi
 for tool in bun cargo rustc pkg-config tar sha256sum python3; do
   command -v "$tool" >/dev/null || { echo "error: $tool is required" >&2; exit 1; }
 done
-for lib in webkit2gtk-4.1 gtk+-3.0 libsoup-3.0 dbus-1; do
+for lib in webkit2gtk-4.1 gtk+-3.0 libsoup-3.0 gstreamer-1.0 dbus-1; do
   pkg-config --exists "$lib" || { echo "error: development files for $lib are missing (see docs/linux.md)" >&2; exit 1; }
 done
 

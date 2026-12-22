@@ -69,6 +69,8 @@ use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::State;
 
+use crate::recording_audio::{PauseControl, SessionClock};
+
 /// The build-target [`Recorder`] impl behind the recording IPC commands (Story
 /// 16.5). The `Recorder` trait is not object-safe (its async methods are RPITIT),
 /// so the concrete type is selected at compile time per target rather than held
@@ -207,6 +209,8 @@ pub struct RecordingRun {
     /// then releases the lock — the slot is never held across the read, exactly
     /// as it is never held across the `read_dir`/`stat` half.
     durability: Option<Arc<RecordingDurabilityReader>>,
+    /// How this session is paused, or `None` when its recorder cannot.
+    pause: Option<PauseControl>,
 }
 
 /// Lock an optional-slot mutex, recovering a poisoned lock instead of propagating —
@@ -5458,7 +5462,10 @@ fn recording_ui_state(state: SessionState) -> RecordingUiState {
     match state {
         SessionState::Idle => RecordingUiState::Idle,
         SessionState::Preflight => RecordingUiState::Preflight,
-        SessionState::Recording => RecordingUiState::Recording,
+        // A paused session is a live one whose clock stands still
+        // (`RecordingStatusVm::clock`): every surface that offers Stop, warns at a
+        // quit or keeps the tray goes on doing so.
+        SessionState::Recording | SessionState::Paused => RecordingUiState::Recording,
         SessionState::Rotating => RecordingUiState::Rotating,
         SessionState::Stopping => RecordingUiState::Stopping,
         SessionState::Finalized => RecordingUiState::Finalized,
@@ -5469,7 +5476,9 @@ fn recording_ui_state(state: SessionState) -> RecordingUiState {
 
 /// Lock a shared recording-status snapshot, recovering a poisoned lock (plain
 /// data, no invariant a mid-write panic could break — never panic the app).
-fn status_lock(status: &Mutex<RecordingStatusVm>) -> std::sync::MutexGuard<'_, RecordingStatusVm> {
+pub(crate) fn status_lock(
+    status: &Mutex<RecordingStatusVm>,
+) -> std::sync::MutexGuard<'_, RecordingStatusVm> {
     status
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -5539,7 +5548,11 @@ fn fold_recording_event(
         keeper_core::notify::notify_recording_fault(platform, &reason);
     }
     if let Some(message) = warning_onset {
-        keeper_core::notify::notify_recording_warning(platform, &message);
+        if machine.state() == SessionState::Paused {
+            keeper_core::notify::notify_recording_paused(platform, &message);
+        } else {
+            keeper_core::notify::notify_recording_warning(platform, &message);
+        }
     }
     true
 }
@@ -5566,6 +5579,13 @@ fn fail_recording_snapshot(
             snapshot.state = RecordingUiState::Failed;
             let onset = snapshot.error.is_none();
             snapshot.error = Some(message.clone());
+            // No event says when this run ended, so its clock ends here.
+            if let Some(clock) = snapshot.clock.as_mut() {
+                if let Some(since) = clock.running_since_epoch_ms.take() {
+                    clock.recorded_ms += epoch_ms_now().saturating_sub(since);
+                }
+                clock.can_pause = false;
+            }
             onset.then_some(message)
         } else {
             None
@@ -6505,11 +6525,11 @@ pub(crate) fn segment_durability_for_test(
 /// from the name it is seeded with, so the extension every segment of this
 /// session carries is that name's — and a rule written for any other extension
 /// would cover nothing that exists.
-fn session_media_seed(audio_only: bool) -> (&'static str, &'static str) {
+fn session_media_seed(audio_only: bool, audio_extension: &'static str) -> (String, &'static str) {
     if audio_only {
-        ("audio-0000.m4a", "m4a")
+        (format!("audio-0000.{audio_extension}"), audio_extension)
     } else {
-        ("screen-0000.mov", "mov")
+        ("screen-0000.mov".to_owned(), "mov")
     }
 }
 
@@ -6593,6 +6613,8 @@ struct RecordingSink {
     /// silence and loss re-arm when audio returns — and the count is of
     /// sessions that lost the microphone for a cause, not of warning lines.
     mic_lost_reported: [bool; 3],
+    /// The recorded time the snapshot carries, pauses left out.
+    clock: SessionClock,
 }
 
 impl RecordingSink {
@@ -6615,6 +6637,7 @@ impl RecordingSink {
             RecordingEvent::Warning { code, .. } => MicLossCause::from_warning_code(code),
             _ => None,
         };
+        let said = event.clone();
         // Machine + snapshot fold, plus the Story 18.4 onset-deduped fault/
         // warning notification (see `fold_recording_event`).
         if !fold_recording_event(
@@ -6625,6 +6648,7 @@ impl RecordingSink {
         ) {
             return;
         }
+        self.clock.fold(&said, &self.status);
         // Only a warning the machine accepted counts: one before capture
         // started or after the session settled is not a recording's loss.
         let first = mic_loss.filter(|&cause| !self.mic_lost_reported[cause as usize]);
@@ -7186,6 +7210,75 @@ pub async fn recording_start(
     // block names the session itself, from the webview, once this answers.
     note: Option<keeper_core::recording::LinkedNote>,
 ) -> Result<RecordingStatusVm, IpcError> {
+    let start = SessionStart {
+        target,
+        system_audio,
+        microphone_enabled,
+        microphone_device_id,
+        camera_enabled,
+        camera_device_id,
+        meta_title,
+        meta_participants,
+        meta_note,
+        meta_tags,
+        meta_custom,
+        note,
+        destination: None,
+        audio_extension: "m4a",
+        pause: None,
+    };
+    let recorder = Arc::clone(&state.recorder);
+    start_recording_session(app, &state, telemetry.inner(), start, recorder)
+}
+
+/// What one start asks for: [`recording_start`]'s arguments, and what only an audio
+/// recording into a chosen drive says (`recording_audio.rs`).
+pub(crate) struct SessionStart {
+    pub target: Option<RecordingTargetVm>,
+    pub system_audio: Option<bool>,
+    pub microphone_enabled: Option<bool>,
+    pub microphone_device_id: Option<String>,
+    pub camera_enabled: Option<bool>,
+    pub camera_device_id: Option<String>,
+    pub meta_title: Option<String>,
+    pub meta_participants: Option<String>,
+    pub meta_note: Option<String>,
+    pub meta_tags: Option<String>,
+    pub meta_custom: Option<Vec<keeper_core::recording::SessionMetaField>>,
+    pub note: Option<keeper_core::recording::LinkedNote>,
+    /// Where this one session goes; `None` is the destination in force.
+    pub destination: Option<RecordingDestination>,
+    /// The container an audio-only session's recorder writes.
+    pub audio_extension: &'static str,
+    /// How it is paused, when its recorder can.
+    pub pause: Option<PauseControl>,
+}
+
+/// The whole start, for whichever recorder records it ([`recording_start`]'s contract).
+pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
+    app: tauri::AppHandle,
+    state: &AppState,
+    telemetry: &Arc<keeper_core::telemetry::Telemetry>,
+    start: SessionStart,
+    recorder: Arc<R>,
+) -> Result<RecordingStatusVm, IpcError> {
+    let SessionStart {
+        target,
+        system_audio,
+        microphone_enabled,
+        microphone_device_id,
+        camera_enabled,
+        camera_device_id,
+        meta_title,
+        meta_participants,
+        meta_note,
+        meta_tags,
+        meta_custom,
+        note,
+        destination,
+        audio_extension,
+        pause,
+    } = start;
     // Tags a crash or a failed stop left behind go first, while nothing that
     // could be tagged is recording; a live session keeps its own.
     crate::note_recording_ipc::sweep_stale_tags(Duration::ZERO);
@@ -7217,8 +7310,9 @@ pub async fn recording_start(
     // renders under, what the disk guard probes — and the profile half is what
     // the driver task commits into. Re-resolving either per segment would let a
     // settings edit repoint a running session (AD-25).
-    let destination =
-        effective_recording_destination(&data_dir, &|| destination_profile_table(&state.platform));
+    let destination = destination.unwrap_or_else(|| {
+        effective_recording_destination(&data_dir, &|| destination_profile_table(&state.platform))
+    });
     let directory = destination.root.clone();
     // Best-effort pre-record recovery of any session a prior crash left stale
     // (Story 17.3, FR-73, AD-37): reconcile every orphaned `recording` manifest
@@ -7447,7 +7541,7 @@ pub async fn recording_start(
     // session keeps `screen-0000.mov` (17.1's `nextSegmentPath` then numbers
     // rotations either way). The extension beside it is this session's media
     // extension — the one the LFS rule has to cover.
-    let (seed_name, media_extension) = session_media_seed(audio_only);
+    let (seed_name, media_extension) = session_media_seed(audio_only, audio_extension);
     // Story 41.5: open this session's sync half — destination profile, push
     // policy, LFS rule — BEFORE any sidecar exists, so the one working-tree
     // change it makes happens while nothing is recording (FR-137). `None` for a
@@ -7466,7 +7560,7 @@ pub async fn recording_start(
     // `codec` is cloned rather than read back off `params` below because the row
     // must be sent before the driver task and the durability reader are built,
     // and both of them take the archive half.
-    let archive = recording_archive_port(&state).map(|port| {
+    let archive = recording_archive_port(state).map(|port| {
         let archive = Arc::new(RecordingArchiveSession::open(
             port,
             session_id.clone(),
@@ -7540,10 +7634,11 @@ pub async fn recording_start(
         // stored snapshot carries the on-this-Mac reading and `with_disk_figures`
         // replaces it with the engine's answer on each poll.
         durability: RecordingDurabilityVm::local(),
+        // Capture has not begun; the sink writes it from the first sound or frame.
+        clock: None,
     }));
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
 
-    let recorder = state.recorder.clone();
     let task_status = status.clone();
     // The platform port rides into the driver task for the Story 18.4 triad's
     // native-notification leg: the sink and the run-failure fallback both
@@ -7556,16 +7651,17 @@ pub async fn recording_start(
     let task_archive = archive;
     // A content-free count of microphone losses, gated by diagnostics consent
     // inside telemetry; the sink decides only which losses are new.
-    let task_telemetry = Arc::clone(telemetry.inner());
+    let task_telemetry = Arc::clone(telemetry);
     // What the driver task needs to run a recordings-index refresh that a
     // trigger deferred while this session recorded (the archive follows every
     // recordings root) — cloned out now, because the task outlives this call.
-    let index_handles = RecordingsIndexHandles::of(state.inner());
+    let index_handles = RecordingsIndexHandles::of(state);
     // Story 88.9: nothing below can fail the start, and the driver's finalize
     // clears what this holds, so the note is linked before the driver exists.
     if let Some(note) = note {
         crate::note_recording_ipc::started(note, session_id);
     }
+    let clock = SessionClock::new(pause.is_some());
     // The handle is stored into the run slot below (Story 18.2): aborting it is
     // the quit kill-timeout's force-kill lever (see `RecordingRun::driver`).
     let driver = tauri::async_runtime::spawn(async move {
@@ -7581,6 +7677,7 @@ pub async fn recording_start(
             archive: task_archive,
             mic_lost: Box::new(move |cause| task_telemetry.capture_mic_lost(cause)),
             mic_lost_reported: [false; 3],
+            clock,
         };
         let sink = Box::new(move |event: RecordingEvent| sink_state.handle(event))
             as Box<dyn FnMut(RecordingEvent) + Send>;
@@ -7689,8 +7786,18 @@ pub async fn recording_start(
         // The session's durability reading (Story 41.6) — `None` for a plain
         // folder, which never asks the engine anything.
         durability,
+        pause,
     });
     Ok(snapshot)
+}
+
+/// How the live session is paused: `None` with nothing live, `Some(None)` when its
+/// recorder cannot. The control is cloned out, so the slot is not held while it is asked.
+pub(crate) fn live_pause_control(state: &AppState) -> Option<Option<PauseControl>> {
+    let guard = slot_lock(&state.recording_run);
+    let run = guard.as_ref()?;
+    let live = status_lock(&run.status).state.is_live();
+    live.then(|| run.pause.clone())
 }
 
 /// Fire the graceful stop trigger of the live recording session, if any (Story
@@ -7731,7 +7838,9 @@ pub(crate) fn recording_snapshot(state: &AppState) -> RecordingStatusVm {
 /// `startDragging`) nor holds a runtime worker. Since Story 41.6 the durability
 /// read rides the same pool hop, for the same reason: it is a local index read,
 /// but it is still a read.
-async fn recording_snapshot_off_runtime(state: &AppState) -> Result<RecordingStatusVm, IpcError> {
+pub(crate) async fn recording_snapshot_off_runtime(
+    state: &AppState,
+) -> Result<RecordingStatusVm, IpcError> {
     let Some((snapshot, segment_cap_mb, durability)) = live_snapshot(&state.recording_run) else {
         return Ok(RecordingStatusVm::idle());
     };
@@ -8163,9 +8272,9 @@ type DestinationProfileTable = Result<Vec<DestinationProfileRow>, String>;
 /// itself: `recording_start`, the recovery scans, the palette's reveal and the
 /// settings card all read the same answer, and none of them can disagree with
 /// where the recorder actually writes.
-struct RecordingDestination {
+pub(crate) struct RecordingDestination {
     /// The absolute root recordings land under, whichever choice is in force.
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     /// Which choice produced [`Self::root`].
     kind: RecordingDestinationKind,
     /// The chosen profile's id, under [`RecordingDestinationKind::Profile`] only.
@@ -8421,6 +8530,29 @@ fn files_destination_row(held: &crate::files_drives::HeldDrive) -> Option<Destin
         recordings: Some(RecordingsPlace { root, subfolder }),
         enabled: true,
     })
+}
+
+/// One held drive as the destination of a single session (`recording_audio.rs`), or
+/// `None` when it has no recordings folder.
+#[cfg(desktop)]
+pub(crate) fn drive_destination(
+    held: &crate::files_drives::HeldDrive,
+) -> Option<RecordingDestination> {
+    let row = files_destination_row(held)?;
+    Some(RecordingDestination {
+        root: row.recordings?.root,
+        kind: RecordingDestinationKind::Profile,
+        profile_id: Some(row.id),
+        profile_name: Some(row.name),
+    })
+}
+
+/// The drive a recording started now would go to when nobody says where, if it is one.
+pub(crate) fn effective_destination_profile(
+    data_dir: &Path,
+    platform: &Arc<dyn Platform>,
+) -> Option<String> {
+    effective_recording_destination(data_dir, &|| destination_profile_table(platform)).profile_id
 }
 
 /// iOS has no folder sync at all (`keeper-sync` is not even linked there), so
@@ -13297,6 +13429,7 @@ mod tests {
             // A settled/synthetic session with no destination profile behind it:
             // `local`, and no engine is ever asked (Story 41.6).
             durability: None,
+            pause: None,
         }))
     }
 
@@ -16876,6 +17009,7 @@ mod tests {
             archive,
             mic_lost: Box::new(|_: MicLossCause| {}),
             mic_lost_reported: [false; 3],
+            clock: SessionClock::default(),
         }
     }
 
@@ -16908,6 +17042,47 @@ mod tests {
         }
         sink.handle(RecordingEvent::Stopping);
         sink.handle(RecordingEvent::Finalized);
+    }
+
+    /// A paused session is live for everything that asks (a quit warns, Stop is there)
+    /// and its clock stands; a pause that was no choice says so in its own words, and the
+    /// manifest it ends with is an ordinary finished one.
+    #[test]
+    fn a_paused_session_stays_live_and_its_clock_stands_still() {
+        let folder = scan_temp_dir("rec-paused").join("session");
+        let mut sink = recording_sink_in(&folder, None);
+        let platform = Arc::new(CapturingPlatform::new());
+        sink.platform = platform.clone();
+        sink.clock = SessionClock::new(true);
+        sink.handle(RecordingEvent::PreflightStarted);
+        sink.handle(RecordingEvent::CaptureStarted);
+        close_segment(&mut sink, 0);
+        sink.handle(RecordingEvent::Paused);
+        sink.handle(RecordingEvent::Warning {
+            code: "micLost".to_owned(),
+            message: "The microphone was disconnected, the recording is paused".to_owned(),
+        });
+        let paused = status_lock(&sink.status).clone();
+        assert!(paused.state.is_live());
+        let clock = paused.clock.expect("a clock");
+        assert_eq!(clock.running_since_epoch_ms, None);
+        assert_eq!(clock.recorded_ms, 1_000, "the segment's own second");
+        assert!(clock.can_pause);
+        let said = platform.calls();
+        assert_eq!(said.len(), 1);
+        assert_eq!(said[0].0, "Recording paused", "not \"still running\"");
+
+        sink.handle(RecordingEvent::Stopping);
+        sink.handle(RecordingEvent::Finalized);
+        let done = status_lock(&sink.status).clone();
+        assert_eq!(done.state, RecordingUiState::Finalized);
+        let clock = done.clock.expect("what was recorded");
+        assert_eq!((clock.recorded_ms, clock.can_pause), (1_000, false));
+        assert_eq!(
+            SessionManifest::load(&folder).expect("manifest").status,
+            ManifestStatus::Finalized
+        );
+        let _ = std::fs::remove_dir_all(folder.parent().expect("temp"));
     }
 
     /// The AC's counters in one session (FR-137, FR-146): 48 rotations produce 48
@@ -17165,9 +17340,9 @@ mod tests {
     #[test]
     fn the_session_seed_name_carries_the_extension_its_lfs_rule_names() {
         for audio_only in [false, true] {
-            let (name, extension) = session_media_seed(audio_only);
+            let (name, extension) = session_media_seed(audio_only, "m4a");
             assert_eq!(
-                Path::new(name).extension().and_then(|ext| ext.to_str()),
+                Path::new(&name).extension().and_then(|ext| ext.to_str()),
                 Some(extension),
                 "{name} does not carry .{extension}"
             );
@@ -17225,6 +17400,7 @@ mod tests {
                 port,
                 archive,
             ))),
+            pause: None,
         }))
     }
 
@@ -17345,6 +17521,7 @@ mod tests {
             segment_cap_mb: 500,
             destination_dir: folder.clone(),
             durability: None,
+            pause: None,
         }));
 
         for _ in 0..3 {
@@ -17966,6 +18143,7 @@ mod tests {
             archive: None,
             mic_lost: Box::new(|_: MicLossCause| {}),
             mic_lost_reported: [false; 3],
+            clock: SessionClock::default(),
         }
     }
 

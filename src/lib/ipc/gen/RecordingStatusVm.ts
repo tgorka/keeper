@@ -91,6 +91,7 @@ segmentCapMb: number,
  */
 durability: RecordingDurabilityVm, 
 /**
- * Recorded time without the pauses, while a session is live. Absent with none.
+ * Recorded time without the pauses, from the moment capture began. Absent before
+ * that and with no session; once the session has ended it says what was recorded.
  */
 clock?: RecordingClockVm, };
