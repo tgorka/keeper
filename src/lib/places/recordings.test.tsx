@@ -13,7 +13,7 @@ import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabiliti
 import { homeStore } from "@/lib/stores/hidden-views";
 import { homeVm } from "@/test/home-vm";
 import type { DriveFolder } from "./drive-folders";
-import { publishedStore } from "./published";
+import { publishedStore, showPlaces } from "./published";
 import {
   IDLE_POLL_MS,
   lengthOf,
@@ -125,7 +125,7 @@ const hit = (id: string, parts: Partial<SavedRecording> = {}): SavedRecording =>
 const deeds = () => ({
   ask: vi.fn(() => null),
   change: vi.fn(),
-  cancel: vi.fn(() => null),
+  cancel: vi.fn(),
   start: vi.fn(async () => null),
   pause: vi.fn(async () => null),
   resume: vi.fn(async () => null),
@@ -215,7 +215,8 @@ describe("what Recordings says", () => {
       ["microphone", "mic-1"],
       ["computer-sound", "no"],
     ]);
-    expect(acts(place)).toEqual(["start*", "cancel"]);
+    // Taking it back is `cancel`: the stone draws that button itself.
+    expect(acts(place)).toEqual(["start*"]);
     expect(place.face).toMatchObject({ rows: [], empty: "", links: [] });
     // The flag still says what it said: nothing runs yet.
     expect(place.reading.text).toBe("New");
@@ -315,6 +316,17 @@ describe("what Recordings says", () => {
     expect(place.face.note).toBe("Into a folder of this device, not into a drive");
     expect(place.reading.tone).toBe("live");
     expect(place.ties).toEqual([]);
+  });
+
+  it("says no more of where it goes than is known", () => {
+    const lead = (profiles: RecordingsState["profiles"], title: string | null = null) =>
+      here({ status: LIVE, profiles, title }).face.lead;
+    expect(lead("failed")).toBe("The drive it goes into is not known");
+    expect(lead("failed", "Harbor call")).toBe("Harbor call, the drive it goes into is not known");
+    // No drive at all is also what Rust answers when it could not read them.
+    expect(lead([])).toBe("Into a folder of this device");
+    expect(lead(null)).toBeNull();
+    expect(here({ status: LIVE, profiles: "failed" }).ties).toEqual([]);
   });
 
   it("warns when it stands and nobody paused it", () => {
@@ -487,7 +499,8 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...device,
 }));
 
-const place = () => publishedStore.getState().places.find(({ id }) => id === "recordings");
+const ID = "recordings";
+const place = () => publishedStore.getState().places.find(({ id }) => id === ID);
 const press = async (id: string) => {
   const found = place()?.face.acts.find((one) => one.id === id);
   if (found === undefined) throw new Error(`no act ${id}`);
@@ -524,9 +537,12 @@ describe("the Recordings feed", () => {
     device.listenRecordingsReconciled.mockResolvedValue(() => {});
     device.listenRecordingRemoved.mockResolvedValue(() => {});
     device.filesReadonlyRoots.mockResolvedValue([]);
+    showPlaces([ID]);
   });
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
+    showPlaces([]);
     resetCoreClientForTest();
     vi.useRealTimers();
   });
@@ -661,8 +677,54 @@ describe("the Recordings feed", () => {
     device.recordingAudioStart.mockRejectedValue({ message: "the microphone is in use" });
     expect(await press("start")).toBe("The microphone is in use.");
     expect(place()?.face.choices).toHaveLength(3);
-    await press("cancel");
+    await act(async () => place()?.face.cancel?.());
     expect(place()?.face.choices).toBeUndefined();
+  });
+
+  it("asks only while a person can see it: once for whether it is there, at once when they look", async () => {
+    let hidden = false;
+    vi.spyOn(document, "visibilityState", "get").mockImplementation(() =>
+      hidden ? "hidden" : "visible",
+    );
+    const look = (away: boolean) =>
+      act(async () => {
+        hidden = away;
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+    const asked = () => device.recordingStatus.mock.calls.length;
+    showPlaces(["messages"]);
+    session = LIVE;
+    render(<RecordingsPlace />);
+    await pass(0);
+    // No flag of it is up, and the place is known to be there.
+    expect(place()?.reading.tone).toBe("live");
+    for (let second = 0; second < 12; second += 1) await pass(1_000);
+    expect(asked()).toBe(1);
+
+    act(() => showPlaces([ID]));
+    expect(asked()).toBe(2);
+    for (let second = 0; second < 3; second += 1) await pass(1_000);
+    expect(asked()).toBe(5);
+
+    await look(true);
+    session = status({ ...LIVE, state: "finalized", clock: undefined });
+    for (let second = 0; second < 12; second += 1) await pass(1_000);
+    expect(asked()).toBe(5);
+    await look(false);
+    expect(asked()).toBe(6);
+    expect(place()?.reading.text).toBe("1 saved");
+  });
+
+  it("reads again what could not be read when somebody looks again", async () => {
+    device.recordingDestinationProfiles.mockRejectedValueOnce(new Error("locked"));
+    session = LIVE;
+    render(<RecordingsPlace />);
+    await pass(0);
+    expect(place()?.face.lead).toBe("The drive it goes into is not known");
+    act(() => showPlaces([]));
+    act(() => showPlaces([ID]));
+    await pass(0);
+    expect(place()?.face.lead).toBe("Into tgdrive › 40-media › recordings");
   });
 
   it("is said again only for what a person sees: not for a second, a byte or a silent room", async () => {

@@ -54,7 +54,7 @@ import { REVEAL_LABEL } from "@/lib/stores/platform";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { type DriveFolder, findRecordingsFolders, useDriveFolders } from "./drive-folders";
 import { publishPlace } from "./published";
-import { useViewsHere } from "./views-here";
+import { useSeen, useViewsHere } from "./views-here";
 
 const ID = "recordings";
 
@@ -102,7 +102,7 @@ export interface RecordingAsk {
 export interface RecordingsDo {
   ask(): null;
   change(part: Partial<RecordingAsk>): void;
-  cancel(): null;
+  cancel(): void;
   start(): Promise<string | null>;
   pause(): Promise<string | null>;
   resume(): Promise<string | null>;
@@ -123,8 +123,11 @@ export interface RecordingsState {
   warning: { text: string; stands: boolean } | null;
   /** The session's title, where it has one. */
   title: string | null;
-  /** The drives that keep recordings, with their roots on this device; `null` until read. */
-  profiles: readonly RecordingProfileVm[] | null;
+  /**
+   * The drives that keep recordings, with their roots on this device; `null` until read, `failed`
+   * when they could not be.
+   */
+  profiles: readonly RecordingProfileVm[] | "failed" | null;
   folders: readonly DriveFolder[];
   /** What this device can record; `null` until it answered. */
   setup: RecordingAudioSetupVm | null;
@@ -206,7 +209,7 @@ function domainOf({ folders, setup }: RecordingsState, id: string | null): strin
 /** Where the session on this device goes, by the root that holds it; `null` for a plain folder. */
 function destinationOf(state: RecordingsState): Destination | null {
   const { outputPath } = state.status;
-  if (outputPath === null || state.profiles === null) return null;
+  if (outputPath === null || state.profiles === null || state.profiles === "failed") return null;
   const profile = state.profiles
     .filter(({ recordingsRoot }) => isIn(recordingsRoot, outputPath))
     .sort((a, b) => b.recordingsRoot.length - a.recordingsRoot.length)[0];
@@ -217,6 +220,16 @@ function destinationOf(state: RecordingsState): Destination | null {
     domain: domainOf(state, profile.id),
     link: state.folders.find(({ profileId }) => profileId === profile.id)?.link ?? null,
   };
+}
+
+/** What is true of where a session goes when no drive that was read holds its folder. */
+function inNoDrive(profiles: RecordingsState["profiles"]): string {
+  if (profiles === null) return "";
+  if (profiles === "failed") return "the drive it goes into is not known";
+  // Rust answers no drive at all, too, when it could not read them: only what is sure is said.
+  return profiles.length === 0
+    ? "into a folder of this device"
+    : "into a folder of this device, not into a drive";
 }
 
 /** `tgdrive › 40-media › recordings` */
@@ -298,7 +311,7 @@ function rowsOf(state: RecordingsState): { rows: PlaceRow[]; total: number } {
   return { rows: [just, ...others], total: total + 1 };
 }
 
-/** The start's choices, and the one act that needs them. */
+/** The start's choices, and the one act that needs them. Taking it back is the stone's to offer. */
 function asking(
   state: RecordingsState,
   ask: RecordingAsk,
@@ -372,7 +385,6 @@ function asking(
         off: off(setup),
         run: state.do.start,
       },
-      { id: "cancel", label: "Cancel", run: state.do.cancel },
     ],
   };
 }
@@ -540,11 +552,7 @@ function session(
 } {
   const name = title?.trim() ?? "";
   const where =
-    into !== null
-      ? `into ${trail(into)}`
-      : profiles !== null && status.outputPath !== null
-        ? "into a folder of this device, not into a drive"
-        : "";
+    into !== null ? `into ${trail(into)}` : status.outputPath !== null ? inNoDrive(profiles) : "";
   const said = [name, where].filter(Boolean).join(", ");
   const whither = said === "" ? null : said[0].toUpperCase() + said.slice(1);
   if (status.state === "preflight" || recordedMs === null || status.state === "stopping") {
@@ -749,7 +757,9 @@ function RecordingsHere() {
     const timer = setTimeout(() => setPresses(0), PRESSED_MS);
     return () => clearTimeout(timer);
   }, [presses]);
-  const polled = useRecordingSession(presses > 0 ? 1_000 : IDLE_POLL_MS).status;
+  // Nobody sees the flag or the stone: nothing is asked but once, for whether there is a place.
+  const seen = useSeen(ID);
+  const polled = useRecordingSession(presses > 0 ? 1_000 : IDLE_POLL_MS, seen).status;
   const polledNow = useRef(polled);
   polledNow.current = polled;
   useEffect(() => {
@@ -762,7 +772,7 @@ function RecordingsHere() {
   const live = isLiveRecording(status);
 
   const [setup, setSetup] = useState<RecordingAudioSetupVm | null>(null);
-  const [profiles, setProfiles] = useState<readonly RecordingProfileVm[] | null>(null);
+  const [profiles, setProfiles] = useState<RecordingsState["profiles"]>(null);
   const [saved, setSaved] = useState<RecordingsState["saved"]>(null);
   const [title, setTitle] = useState<{ of: string; title: string | null } | null>(null);
   const [ask, setAsk] = useState<RecordingAsk | null>(null);
@@ -808,12 +818,19 @@ function RecordingsHere() {
     const turn = reading.current;
     const current = () => mounted.current && turn === reading.current;
     recordingDestinationProfiles()
-      .catch((raw: unknown) => {
-        logFailure("places.recordings.profiles")(raw);
-        return [] as RecordingProfileVm[];
-      })
+      .then(
+        (next) => {
+          if (current()) setProfiles(next);
+          return next;
+        },
+        (raw: unknown) => {
+          logFailure("places.recordings.profiles")(raw);
+          // Those read before still keep recordings; without any, which drive it is is not known.
+          if (current()) setProfiles((now) => now ?? "failed");
+          return [];
+        },
+      )
       .then(async (next) => {
-        if (current()) setProfiles(next);
         const read = await readSaved(next);
         if (current()) setSaved(read);
       })
@@ -843,6 +860,18 @@ function RecordingsHere() {
       for (const stop of stops) stop();
     };
   }, [readSetup, readArchive]);
+
+  // Somebody looks again: what could not be read, or could not record, may be there by now.
+  const amiss = useRef({ setup: false, archive: false });
+  amiss.current = {
+    setup: setup !== null && off(setup) !== null,
+    archive: profiles === "failed" || saved === "failed",
+  };
+  useEffect(() => {
+    if (!seen) return;
+    if (amiss.current.setup) readSetup();
+    if (amiss.current.archive) readArchive();
+  }, [seen, readSetup, readArchive]);
 
   // A session that ended is in the archive a moment later.
   const { outputPath } = status;
@@ -907,10 +936,7 @@ function RecordingsHere() {
         return null;
       },
       change: (part) => setAsk((now) => (now === null ? now : { ...now, ...part })),
-      cancel() {
-        setAsk(null);
-        return null;
-      },
+      cancel: () => setAsk(null),
       async start() {
         const [choice, can] = [asked.current, setupNow.current];
         if (choice === null || can === null) return null;

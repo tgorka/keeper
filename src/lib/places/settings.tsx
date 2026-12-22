@@ -104,6 +104,27 @@ function categoryRow({ id, title, sections }: RegistryCategoryVm, go: SettingsGo
   };
 }
 
+/**
+ * What could not be used, true wherever it is read: on this place's own stone, whose rows list each,
+ * and in the strip over the `settings` folder, whose list is the folder's files. The reading beside
+ * it already says how many.
+ */
+function faultsLead(faults: HomeVm["faults"], nameOf: (domain: string) => string | null): string {
+  if (faults.length === 1) {
+    const [{ domain, sentence }] = faults;
+    const name = nameOf(domain);
+    return name === null ? sentence : `${name}: ${sentence}`;
+  }
+  const names = [...new Set(faults.map(({ domain }) => nameOf(domain)))].filter(
+    (name) => name !== null,
+  );
+  const from =
+    names.length === 0
+      ? ""
+      : `From ${names.length === 1 ? names[0] : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`}. `;
+  return `${from}Settings lists each of them.`;
+}
+
 /** What Settings is on the map now. */
 export function settingsVm({ categories, home, folders, homeView, go }: SettingsState): PlaceVm {
   const faults = home?.faults ?? [];
@@ -146,10 +167,7 @@ export function settingsVm({ categories, home, folders, homeView, go }: Settings
           }
         : { tone: "quiet", text: "This device", icon: "gear" },
     face: {
-      lead:
-        faults.length > 0
-          ? "Your choices apply here. What could not be used is first below."
-          : "Your choices apply here.",
+      lead: faults.length > 0 ? faultsLead(faults, nameOf) : "Your choices apply here.",
       acts: [{ id: "all", label: "Open Settings", icon: "arrow", run: go.settings }],
       rows: [
         ...broken,
