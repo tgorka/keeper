@@ -40,6 +40,9 @@ fn specific(code: Code, kind: &str) -> Option<&'static str> {
         (Code::ResourceExhausted, "present_rate") => {
             "too many surface changes this minute; try again shortly"
         }
+        (Code::ResourceExhausted, "searches_running") => {
+            "Other searches are still running. Try again in a moment."
+        }
         (Code::ResourceExhausted, "too_large") => "the answer is too large; ask for a page",
         (Code::ResourceExhausted, "fell_behind") => "you fell behind; open the stream again",
         (Code::ResourceExhausted, "line_too_long") => "the line is longer than the limit",
@@ -137,5 +140,23 @@ impl WireError {
         Self::fixed(Code::Unavailable, "connection_ended")
             .retryable(true)
             .with_request_id(call_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Who asks on the socket is told that others are searching, and that the
+    /// same call may do later: not that it has too many of its own.
+    #[test]
+    fn a_search_that_found_no_place_says_so() {
+        let error = WireError::fixed(Code::ResourceExhausted, "searches_running");
+        assert_eq!(
+            error.message,
+            "Other searches are still running. Try again in a moment."
+        );
+        assert_eq!(error.reason.as_deref(), Some("searches_running"));
+        assert!(error.retryable);
     }
 }

@@ -6,7 +6,7 @@ import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "95ea21b0d17d872fdf421f0966f9a824478bccaa36b980f10d7b7161c1b836fe";
+export const CATALOGUE_DIGEST = "2b9b11bb6f2046c365f906421f304ac9efae246282b0ac661679fe950f5235d7";
 
 export type { A2uiBatchVm };
 export type { LinkResolveInput };
@@ -1418,6 +1418,7 @@ export type GraphCypherOutput = {
   columns: Array<string>;
   domain: string;
   elapsed_ms: number;
+  note?: string | null;
   ok: boolean;
   problem?: GraphCypherProblemVm | null;
   revision: string;

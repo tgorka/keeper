@@ -8070,6 +8070,12 @@
           "elapsed_ms": {
             "type": "integer"
           },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "ok": {
             "type": "boolean"
           },

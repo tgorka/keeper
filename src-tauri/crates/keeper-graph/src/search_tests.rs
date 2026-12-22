@@ -3,7 +3,9 @@
 //! that answers what it is told to, so that what is shown is this module's
 //! doing. The fixture is fictional.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use keeper_graph_api::{GraphSearchMode, GraphSearchState, SearchRanking};
 use keeper_ports::{Replica, RowOp};
@@ -13,7 +15,9 @@ use keeper_runtime_api::{ErrorCode, OpError};
 use serde_json::{json, Value};
 use tempfile::{tempdir, TempDir};
 
+use super::asked::PLACES;
 use super::*;
+use crate::cypher::asked::TURN;
 use crate::journey_tests::Recording;
 use crate::module::{DomainBinding, GraphConfig, GraphModule};
 use crate::river_tests::{edge, id, node, open, target, unknown, upsert, DB, SERVER};
@@ -621,4 +625,206 @@ async fn a_text_or_a_page_out_of_bounds_is_refused() {
     // Longer than a name is looked for, and still a question.
     let long = json!({"text": "x".repeat(MAX_TEXT)});
     assert_eq!(w.search(long).await.count, 0);
+}
+
+// ── who searches, and how many at once ─────────────────────────────────
+
+/// An index that works on every question until it is let go of: by the
+/// question itself where it looks (`looks`), else by the test alone.
+struct Busy {
+    looks: bool,
+    done: AtomicBool,
+    now: AtomicUsize,
+    most: AtomicUsize,
+}
+
+impl Busy {
+    fn new(looks: bool) -> Arc<Self> {
+        Arc::new(Self {
+            looks,
+            done: AtomicBool::new(false),
+            now: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
+        })
+    }
+
+    /// Wait until `n` questions are worked on.
+    async fn until(&self, n: usize) {
+        let begun = Instant::now();
+        while self.now.load(Ordering::SeqCst) != n {
+            let now = self.now.load(Ordering::SeqCst);
+            assert!(begun.elapsed() < Duration::from_secs(20), "{now}, not {n}");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+}
+
+impl SearchIndex for Busy {
+    fn rank(&self, _: &str, _: &str, question: &SearchQuestion) -> Option<SearchRanking> {
+        let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(now, Ordering::SeqCst);
+        let over = || self.looks && question.until.as_ref().is_some_and(Until::over);
+        while !self.done.load(Ordering::SeqCst) && !over() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.now.fetch_sub(1, Ordering::SeqCst);
+        None
+    }
+}
+
+impl World {
+    fn source(&self) -> Source {
+        Source {
+            database: DB.to_owned(),
+            replica: Arc::clone(&self.replica) as Arc<dyn Replica>,
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        }
+    }
+
+    /// A search for a caller at this device (`local`) or on the socket.
+    fn asked(
+        &self,
+        index: &Arc<impl SearchIndex + 'static>,
+        local: bool,
+    ) -> tokio::task::JoinHandle<Result<Value, OpError>> {
+        let input = json!({"target": target(), "text": "tide"});
+        let input = serde_json::from_value(input).expect("an input");
+        let index = Arc::clone(index) as Arc<dyn SearchIndex>;
+        tokio::spawn(super::asked(self.source(), input, Some(index), local))
+    }
+}
+
+/// Agents fill every place but the person's: they are told so in good time,
+/// wait without a thread, and never keep the person out.
+#[tokio::test(start_paused = true)]
+async fn agents_never_take_the_person_s_search() {
+    let w = World::new();
+    let mut agents = Vec::new();
+    while let Some(place) = PLACES.enter(false, Duration::ZERO).await {
+        agents.push(place);
+    }
+    assert_eq!(agents.len(), 3);
+
+    let begun = tokio::time::Instant::now();
+    let refused = w.asked(&w.told, false).await.expect("no panic");
+    let refused = refused.expect_err("no place");
+    assert!(begun.elapsed() >= TURN && begun.elapsed() < 2 * TURN);
+    assert_eq!(refused.code, ErrorCode::ResourceExhausted);
+    assert_eq!(refused.reason, "searches_running");
+    assert!(refused.retryable);
+    assert_eq!(
+        refused.detail,
+        "Other searches are still running. Try again in a moment."
+    );
+    assert!(w.told.asked().is_empty());
+
+    // Many more wait in line, and the person passes them every time.
+    let waiting: Vec<_> = (0..100).map(|_| w.asked(&w.told, false)).collect();
+    tokio::task::yield_now().await;
+    let begun = tokio::time::Instant::now();
+    for asked in 1..=20 {
+        w.search(json!({"text": "tide"})).await;
+        assert_eq!(w.told.asked().len(), asked, "nobody else's");
+    }
+    assert!(begun.elapsed() < TURN, "{:?}", begun.elapsed());
+    waiting.iter().for_each(tokio::task::JoinHandle::abort);
+
+    // One that ends lets the next in, and the person may have every place.
+    let next = w.asked(&w.told, false);
+    tokio::task::yield_now().await;
+    agents.pop();
+    assert!(next.await.expect("no panic").is_ok());
+    drop(agents);
+    let mut persons = Vec::new();
+    while let Some(place) = PLACES.enter(true, Duration::ZERO).await {
+        persons.push(place);
+    }
+    assert_eq!(persons.len(), 4);
+}
+
+/// Who types lets go of a question with every letter. The newest is searched
+/// at once, even where those before it are still at work and agents have all
+/// the other places.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_person_s_newest_question_waits_for_none_before_it() {
+    let w = World::new();
+    let mut agents = Vec::new();
+    while let Some(place) = PLACES.enter(false, Duration::ZERO).await {
+        agents.push(place);
+    }
+    let busy = Busy::new(false);
+    for typed in 1..=12 {
+        let one = w.asked(&busy, true);
+        busy.until(typed).await;
+        one.abort();
+        assert!(one.await.expect_err("let go of").is_cancelled());
+    }
+    let answer = tokio::time::timeout(TURN / 2, w.search(json!({"text": "tide"}))).await;
+    assert!(answer.is_ok(), "it waited for those before it");
+    busy.done.store(true, Ordering::SeqCst);
+    busy.until(0).await;
+}
+
+/// A search nobody waits for ends, and the places of those on the socket are
+/// free only then: however many they let go of, no more run than there are
+/// places for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_search_let_go_of_ends_and_then_frees_its_place() {
+    let w = World::new();
+    let looks = Busy::new(true);
+    for _ in 0..12 {
+        let one = w.asked(&looks, false);
+        looks.until(1).await;
+        one.abort();
+        looks.until(0).await;
+    }
+    // Before it begins, too.
+    let one = w.asked(&looks, true);
+    looks.until(1).await;
+    one.abort();
+    looks.until(0).await;
+
+    let busy = Busy::new(false);
+    let mut calls = Vec::new();
+    for _ in 0..3 {
+        calls.push(w.asked(&busy, false));
+    }
+    busy.until(3).await;
+    calls.iter().for_each(tokio::task::JoinHandle::abort);
+    let more: Vec<_> = (0..20).map(|_| w.asked(&busy, false)).collect();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(busy.most.load(Ordering::SeqCst), 3);
+    busy.done.store(true, Ordering::SeqCst);
+    for one in more {
+        assert!(one.await.expect("no panic").is_ok());
+    }
+    assert!(busy.most.load(Ordering::SeqCst) <= 3);
+}
+
+/// The index is told until when its answer is wanted, and one that gave up
+/// then is no index that is not there: half an answer is no answer.
+#[tokio::test]
+async fn a_search_has_so_long_and_no_longer() {
+    let w = World::new();
+    let begun = Instant::now();
+    w.search(json!({"text": "tide"})).await;
+    let after = begun.elapsed();
+    let (_, _, question) = w.told.asked().remove(0);
+    let until = question.until.expect("a time");
+    let given = until.at.duration_since(begun);
+    assert!(given >= Duration::from_secs(5) && given <= Duration::from_secs(5) + after);
+
+    let input = json!({"target": target(), "text": "tide"});
+    let input = serde_json::from_value(input).expect("an input");
+    let search = |until: &Until| search(&w.source(), &input, Some(&*w.told), Some(until));
+    let past = search(&Instant::now().into()).expect_err("no time");
+    assert_eq!(past.code, ErrorCode::DeadlineExceeded);
+    assert_eq!(past.reason, "search_too_long");
+    assert_eq!(
+        past.detail,
+        "This search takes too long: it was stopped after 5 seconds. Say more of what you look for."
+    );
+    let hour = Until::from(Instant::now() + Duration::from_secs(3_600));
+    assert!(search(&hour).is_ok());
 }

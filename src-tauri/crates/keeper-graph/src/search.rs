@@ -24,7 +24,7 @@ use keeper_files_api::MAX_DEPTH;
 use keeper_graph_api::{
     Find, GraphPlacedNodeVm, GraphSearchFileVm, GraphSearchHitVm, GraphSearchIndexVm,
     GraphSearchPartVm, GraphSearchReason, GraphSearchVm, Search, SearchIndex, SearchQuestion,
-    SearchRanked,
+    SearchRanked, Until,
 };
 use keeper_ports::{LinkState, Source};
 use keeper_runtime_api::OpError;
@@ -34,6 +34,10 @@ use crate::find::{self, Parsed};
 use crate::module::river_error;
 use crate::river::{self, Reader, RiverError, ACTIVE};
 use crate::ui::{Graph, ReadError};
+
+mod asked;
+
+pub(crate) use asked::asked;
 
 /// The longest text searched for, in characters, once trimmed.
 pub const MAX_TEXT: usize = 512;
@@ -49,11 +53,12 @@ const BATCH: usize = 500;
 /// # Errors
 ///
 /// `/text`, `/limit`, `/after` or a filter out of its bounds; an unknown
-/// collection; rows not on this device.
+/// collection; rows not on this device; `until` came before the answer.
 pub fn search(
     source: &Source,
     input: &Search,
     index: Option<&dyn SearchIndex>,
+    until: Option<&Until>,
 ) -> Result<GraphSearchVm, OpError> {
     let text = input.text.trim();
     if !(1..=MAX_TEXT).contains(&text.chars().count()) {
@@ -87,10 +92,14 @@ pub fn search(
         most: MOST,
         // A filter only a node can pass: the files off the map take no place.
         nodes: filters.of_nodes(),
-        until: None,
+        until: until.cloned(),
     };
     let ranking =
         index.and_then(|index| index.rank(&input.target.server, &source.database, &question));
+    // An index stops then and answers nothing, which is no index missing.
+    if until.is_some_and(Until::over) {
+        return Err(asked::too_long());
+    }
     let Some(ranking) = ranking else {
         return by_name(source, input, text);
     };

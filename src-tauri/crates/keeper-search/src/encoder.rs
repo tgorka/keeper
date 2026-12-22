@@ -9,6 +9,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use keeper_graph_api::Until;
 use tokio::sync::Notify;
 
 use crate::drive::lock;
@@ -18,6 +19,9 @@ use crate::Embedder;
 
 /// The longest a question waits for its vector.
 pub const PATIENCE: Duration = Duration::from_millis(400);
+
+/// How often a question that waits looks whether anybody still does.
+const LOOK: Duration = Duration::from_millis(20);
 
 /// The questions whose vectors are kept: a page further, or a word taken
 /// back, asks nothing again.
@@ -203,7 +207,7 @@ impl Encoder {
         &self,
         text: &str,
         since: Instant,
-        until: Option<Instant>,
+        until: Option<&Until>,
     ) -> Option<Arc<Vec<i8>>> {
         let mut questions = self.questions();
         loop {
@@ -212,7 +216,10 @@ impl Encoder {
             }
             let mut left = PATIENCE.checked_sub(since.elapsed())?;
             if let Some(until) = until {
-                left = left.min(until.checked_duration_since(Instant::now())?);
+                if until.over() {
+                    return None;
+                }
+                left = left.min(LOOK);
             }
             questions = self
                 .answered

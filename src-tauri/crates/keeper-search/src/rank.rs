@@ -33,7 +33,7 @@ use std::time::Instant;
 
 use keeper_graph_api::{
     GraphSearchMode, GraphSearchPartVm, GraphSearchReason, GraphSearchState, SearchQuestion,
-    SearchRanked, SearchRanking,
+    SearchRanked, SearchRanking, Until,
 };
 use rusqlite::{params, CachedStatement, Connection, OptionalExtension, Row};
 
@@ -90,9 +90,10 @@ pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, T
     }
     let mut late = false;
     let since = Instant::now();
-    let in_time = || match question.until {
-        Some(until) if Instant::now() >= until => Err(Trouble::TimeUp),
-        _ => Ok(()),
+    let until = question.until.as_ref();
+    let in_time = || match until.is_some_and(Until::over) {
+        true => Err(Trouble::TimeUp),
+        false => Ok(()),
     };
     in_time()?;
     let encoder = drive
@@ -106,7 +107,7 @@ pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, T
         // One look at the file, whatever is written meanwhile.
         let snapshot = db.unchecked_transaction()?;
         lists.renew(&snapshot)?;
-        let shut = shut_out(drive, db, &asked)?;
+        let shut = shut_out(drive, db, &asked, &in_time)?;
         let wanted = Wanted {
             shut: &shut,
             nodes: question.nodes,
@@ -119,7 +120,7 @@ pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, T
         };
         let near = match encoder {
             None => Near::default(),
-            Some(encoder) => match encoder.answer(&asked.meant, since, question.until) {
+            Some(encoder) => match encoder.answer(&asked.meant, since, until) {
                 Some(vector) => near(drive, question.mode, &vector, &wanted),
                 None => {
                     // The vector is kept when it comes, so asking again finds
@@ -170,9 +171,15 @@ impl Wanted<'_> {
 }
 
 /// The things that have what the question shuts out, in a folder's path too.
-fn shut_out(drive: &Drive, db: &Connection, asked: &Question) -> Result<HashSet<i64>, Trouble> {
+pub(crate) fn shut_out(
+    drive: &Drive,
+    db: &Connection,
+    asked: &Question,
+    in_time: InTime<'_>,
+) -> Result<HashSet<i64>, Trouble> {
     let mut rows = Vec::new();
     for unit in &asked.without {
+        in_time()?;
         listed(db, "words", &unit.expression(), |row| rows.push(row))?;
     }
     let folders: HashSet<i64> = folders(db, &asked.without)?.into_keys().collect();
