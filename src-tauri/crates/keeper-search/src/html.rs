@@ -4,6 +4,8 @@
 
 use unicode_normalization::UnicodeNormalization;
 
+use crate::fold::silent;
+
 /// The elements nothing is read from.
 const SILENT: [&str; 6] = ["script", "style", "svg", "template", "noscript", "iframe"];
 
@@ -39,45 +41,93 @@ const BLOCKS: [&str; 22] = [
 pub fn text(html: &str) -> String {
     let mut out = String::with_capacity(html.len() / 2);
     let mut rest = html;
+    // No tag ends past the last `>`, and an element that is never closed is
+    // not looked for again: a page of beginnings is read once, not once each.
+    let ends = html.rfind('>').map_or(0, |at| at + 1);
+    let mut never_closed: Vec<String> = Vec::new();
+    // A line broken inside a heading does not end it.
+    let mut in_heading = false;
     while let Some(open) = rest.find('<') {
         words(&rest[..open], &mut out);
         rest = &rest[open..];
         if let Some(after) = rest.strip_prefix("<!--") {
-            rest = after.split_once("-->").map_or("", |(_, rest)| rest);
+            // `<!-->` is a whole comment too.
+            let short = ["->", ">"].iter().find_map(|end| after.strip_prefix(end));
+            let long = || after.split_once("-->").map(|(_, rest)| rest);
+            rest = short.or_else(long).unwrap_or_default();
             continue;
         }
-        let closing = rest.starts_with("</");
-        let name_at = if closing { 2 } else { 1 };
-        let name: String = rest[name_at..]
-            .chars()
-            .take_while(char::is_ascii_alphanumeric)
-            .map(|c| c.to_ascii_lowercase())
-            .collect();
-        if name.is_empty() && !rest[name_at..].starts_with(['!', '?']) {
-            // `a < b`: a sign, not a tag.
+        if html.len() - rest.len() >= ends {
+            break;
+        }
+        let Some((name, closing)) = tag(rest) else {
+            // `a < b`, `I <3 you`: a sign, not a tag.
             out.push('<');
             rest = &rest[1..];
             continue;
-        }
-        rest = &rest[tag_end(rest)..];
-        if SILENT.contains(&name.as_str()) && !closing {
-            rest = after_element(rest, &name);
+        };
+        let Some(end) = tag_end(rest) else {
+            // It never ends, so it was none.
+            out.push('<');
+            rest = &rest[1..];
+            continue;
+        };
+        let empty = rest[..end].ends_with("/>");
+        rest = &rest[end..];
+        if SILENT.contains(&name.as_str()) {
+            // `<script src="a.js"/>` holds nothing; what is said after it is
+            // the page's.
+            if closing || empty || never_closed.contains(&name) {
+                continue;
+            }
+            match after_element(rest, &name) {
+                Some(after) => rest = after,
+                // As a browser reads it: never closed, it holds the rest.
+                None if matches!(name.as_str(), "script" | "style") => rest = "",
+                None => never_closed.push(name),
+            }
         } else if let Some(level) = heading(&name) {
             break_line(&mut out, 2);
+            in_heading = !closing;
             if !closing {
                 out.extend(std::iter::repeat_n('#', level));
                 out.push(' ');
             }
         } else if BLOCKS.contains(&name.as_str()) {
+            in_heading = false;
             break_line(&mut out, 2);
         } else if LINES.contains(&name.as_str()) {
-            break_line(&mut out, 1);
+            match in_heading {
+                true => space(&mut out),
+                false => break_line(&mut out, 1),
+            }
         } else if matches!(name.as_str(), "td" | "th") {
             space(&mut out);
         }
     }
     words(rest, &mut out);
     out
+}
+
+/// The name of the tag `text` begins with, and whether it closes one. A tag
+/// begins with a letter; a declaration has no name.
+fn tag(text: &str) -> Option<(String, bool)> {
+    let after = text.strip_prefix('<')?;
+    let (after, closing) = match after.strip_prefix('/') {
+        Some(after) => (after, true),
+        None => (after, false),
+    };
+    let name = |text: &str| {
+        text.chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    match after.bytes().next()? {
+        b'a'..=b'z' | b'A'..=b'Z' => Some((name(after), closing)),
+        b'!' | b'?' if !closing => Some((String::new(), false)),
+        _ => None,
+    }
 }
 
 fn heading(name: &str) -> Option<usize> {
@@ -87,32 +137,38 @@ fn heading(name: &str) -> Option<usize> {
     }
 }
 
-/// The bytes of the tag `text` begins with, a `>` inside quotes passed over.
-fn tag_end(text: &str) -> usize {
+/// The bytes of the tag `text` begins with, a `>` inside a quoted value
+/// passed over; `None` when it never ends. A quote opens a value only where
+/// one begins: `<p title=it's>` has none.
+fn tag_end(text: &str) -> Option<usize> {
     let mut quote = None;
+    let mut value = false;
     for (at, byte) in text.bytes().enumerate() {
         match (quote, byte) {
-            (None, b'>') => return at + 1,
-            (None, b'"' | b'\'') => quote = Some(byte),
+            (None, b'>') => return Some(at + 1),
+            (None, b'"' | b'\'') if value => quote = Some(byte),
             (Some(open), byte) if open == byte => quote = None,
             _ => {}
         }
+        value = byte == b'=' || value && byte.is_ascii_whitespace();
     }
-    text.len()
+    // A quote that is never closed took the rest: then it was no quote.
+    quote.and_then(|_| text.find('>')).map(|at| at + 1)
 }
 
 /// What follows the end of the element `name`, whose text `rest` begins with.
-fn after_element<'a>(rest: &'a str, name: &str) -> &'a str {
+fn after_element<'a>(rest: &'a str, name: &str) -> Option<&'a str> {
     let mut from = 0;
     while let Some(at) = rest[from..].find("</") {
         let tag = from + at;
         let named = rest.as_bytes().get(tag + 2..tag + 2 + name.len());
         if named.is_some_and(|found| found.eq_ignore_ascii_case(name.as_bytes())) {
-            return &rest[tag + tag_end(&rest[tag..])..];
+            let end = tag_end(&rest[tag..]).unwrap_or(rest.len() - tag);
+            return Some(&rest[tag + end..]);
         }
         from = tag + 2;
     }
-    ""
+    None
 }
 
 fn break_line(out: &mut String, lines: usize) {
@@ -139,12 +195,12 @@ fn words(text: &str, out: &mut String) {
         } else if let Some((read, length)) = (c == '&').then(|| entity(rest)).flatten() {
             if read.is_whitespace() {
                 space(out);
-            } else {
+            } else if !silent(read) {
                 out.push(read);
             }
             rest = &rest[length..];
             continue;
-        } else {
+        } else if !silent(c) {
             out.push(c);
         }
         rest = &rest[c.len_utf8()..];
@@ -175,6 +231,7 @@ fn named(name: &str) -> Option<char> {
         "quot" | "ldquo" | "rdquo" | "bdquo" => '"',
         "apos" | "lsquo" | "rsquo" => '\'',
         "nbsp" | "ensp" | "emsp" | "thinsp" => ' ',
+        "shy" | "zwnj" | "zwj" => '\u{ad}',
         "ndash" | "mdash" => '–',
         "hellip" => '…',
         "euro" => '€',
@@ -227,11 +284,52 @@ mod tests {
 
     #[test]
     fn what_is_broken_is_read_as_far_as_it_can_be() {
-        assert_eq!(text("a < b & c &unknown; <b"), "a < b & c &unknown; ");
+        assert_eq!(text("a < b & c &unknown; <b"), "a < b & c &unknown; <b");
         assert_eq!(text("<script>never closed"), "");
         assert_eq!(text("<!-- never closed"), "");
-        assert_eq!(text("Łódź</scr"), "Łódź");
+        assert_eq!(text("Łódź</scr"), "Łódź</scr");
         assert_eq!(text("&#x110000; &#0"), "&#x110000; &#0");
         assert_eq!(text(""), "");
+    }
+
+    /// Each lost the text after it before.
+    #[test]
+    fn no_page_loses_its_text() {
+        for (page, read) in [
+            (
+                "<?xml version=\"1.0\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"><head>\
+                 <title>Umowa</title><script src=\"a.js\"/></head><body><p>Kaucja</p></body></html>",
+                "Umowa\n\nKaucja",
+            ),
+            ("<svg class=\"i\"/><p>Kaucja</p>", "Kaucja"),
+            ("<svg><p>Kaucja</p>", "Kaucja"),
+            (
+                "<p>I <3 kaucja and it's fine</p><p>dalej</p>",
+                "I <3 kaucja and it's fine\n\ndalej",
+            ),
+            (
+                "<p>jeśli x <5 to kaucja</p><p>dalej</p>",
+                "jeśli x <5 to kaucja\n\ndalej",
+            ),
+            ("<p title=it's>kaucja</p><p>dalej</p>", "kaucja\n\ndalej"),
+            ("<p title=\"it>kaucja</p><p>dalej</p>", "kaucja\n\ndalej"),
+            ("<p>umo&shy;wa i umo\u{ad}wa</p>", "umowa i umowa"),
+            ("<!-->kaucja<!-- x --><p>dalej</p>", "kaucja\n\ndalej"),
+            ("<h1>Cennik<br>usług</h1><p>treść</p>", "# Cennik usług\n\ntreść"),
+        ] {
+            assert_eq!(text(page).trim(), read, "{page}");
+        }
+    }
+
+    /// Nothing in a page makes it slow to read.
+    #[test]
+    fn a_page_of_nothing_but_beginnings_is_read_at_once() {
+        let began = std::time::Instant::now();
+        for part in [
+            "<", "<a", "<a b=\"", "<script>", "</", "<!--", "&", "<svg>", "<p x='>",
+        ] {
+            text(&part.repeat(256 * 1024 / part.len()));
+        }
+        assert!(began.elapsed().as_secs() < 20, "{:?}", began.elapsed());
     }
 }

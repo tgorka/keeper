@@ -23,8 +23,9 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 unicode-normalization = { workspace = true }
 
-# The background thread's own priority (`nice`), a safe binding.
-[target.'cfg(target_os = "linux")'.dependencies]
+# The background threads' own priority (`nice`, Linux) and whether the index's
+# file may be opened (`access`): safe bindings.
+[target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }
 
 [dev-dependencies]

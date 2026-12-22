@@ -4,7 +4,8 @@
 //! description and properties, its text, or its folder's path. What it is
 //! worth is the share of the question's words it has, each by the best place
 //! it stands in, and more when they stand near one another. When a thing has
-//! them all, those that lack one are left out.
+//! them all, those that lack one are left out. `best` takes a word's other
+//! forms for it too, at half its worth.
 //!
 //! **Meaning.** The nearest of its passages to the question, between the
 //! cosine at which everything is near everything and the one at which two
@@ -29,7 +30,7 @@ use rusqlite::{params, CachedStatement, Connection, OptionalExtension, Row};
 use crate::drive::Drive;
 use crate::excerpt;
 use crate::lists::{listed, Lists};
-use crate::question::{nearness, Mark, Question, Unit, Words};
+use crate::question::{nearness, How, Mark, Question, Unit, Words};
 use crate::store::{names_row, rows_of, thing_of, Trouble};
 
 /// The things judged at least, however few are asked for: what chooses them
@@ -47,8 +48,9 @@ const TEXT: f32 = 0.55;
 /// In another passage than the one shown.
 const ELSEWHERE: f32 = 0.45;
 const FOLDER: f32 = 0.3;
-/// The beginning of a longer word, of a whole one.
+/// The beginning of a longer word, of a whole one; and another form of it.
 const BEGINNING: f32 = 0.9;
+const FORM: f32 = 0.5;
 
 /// How much of what is missing the words' nearness makes up for, and their
 /// standing in several passages.
@@ -78,7 +80,10 @@ fn band(profile: &str) -> (f32, f32) {
 
 pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, Trouble> {
     let mut index = drive.index();
-    let asked = Question::of(&question.text);
+    let mut asked = Question::of(&question.text);
+    if question.mode == GraphSearchMode::Best {
+        asked = asked.with_forms();
+    }
     if asked.units.is_empty() || question.most == 0 {
         return Ok(SearchRanking {
             ranked: Vec::new(),
@@ -163,8 +168,8 @@ fn shut_out(drive: &Drive, db: &Connection, asked: &Question) -> Result<HashSet<
 #[derive(Clone, Copy, Default)]
 struct Side {
     home: i64,
-    names: u32,
-    text: u32,
+    names: Has,
+    text: Has,
     folder: u32,
     /// The passages with any of them.
     passages: u32,
@@ -176,9 +181,34 @@ struct Side {
     best_weight: (f32, f32),
 }
 
+/// The words had, and those of them had as they were asked for.
+#[derive(Clone, Copy, Default)]
+struct Has {
+    any: u32,
+    sure: u32,
+}
+
+impl Has {
+    fn add(&mut self, other: Self) {
+        self.any |= other.any;
+        self.sure |= other.sure;
+    }
+
+    fn but(self, others: u32) -> Self {
+        Self {
+            any: self.any & !others,
+            sure: self.sure & !others,
+        }
+    }
+
+    fn weight(self, asked: &Question) -> f32 {
+        asked.weight(self.sure) + FORM * asked.weight(self.any & !self.sure)
+    }
+}
+
 impl Side {
     fn all(&self) -> u32 {
-        self.names | self.text | self.folder
+        self.names.any | self.text.any | self.folder
     }
 }
 
@@ -213,10 +243,11 @@ impl Worded {
             .filter_map(|(list, next)| list.get(*next).map(|found| found.row))
             .min()
         {
-            let (mut bits, mut headings, mut order) = (0_u32, 0_u32, 0.0_f32);
+            let (mut has, mut headings, mut order) = (Has::default(), 0_u32, 0.0_f32);
             for (unit, (list, next)) in found.iter_mut().enumerate() {
                 if let Some(found) = list.get(*next).filter(|found| found.row == row) {
-                    bits |= 1 << unit;
+                    has.any |= 1 << unit;
+                    has.sure |= u32::from(found.sure) << unit;
                     headings |= u32::from(found.heading) << unit;
                     order += found.order;
                     *next += 1;
@@ -242,12 +273,12 @@ impl Worded {
                 .copied()
                 .unwrap_or_default();
             if names_row(row) {
-                side.names |= bits;
+                side.names.add(has);
                 continue;
             }
-            side.text |= bits;
+            side.text.add(has);
             side.passages += 1;
-            let weight = (asked.weight(bits), asked.weight(headings));
+            let weight = (has.weight(asked), has.but(!headings).weight(asked));
             if side.best == 0 || weight > side.best_weight {
                 (side.best, side.best_weight) = (row, weight);
             }
@@ -335,10 +366,11 @@ fn candidates(
 fn eligible(asked: &Question, worded: Option<&Worded>, near: &Near) -> Vec<Candidate> {
     let total = asked.weight(u32::MAX).max(f32::MIN_POSITIVE);
     let guess = |side: &Side| {
-        let names = side.names;
-        let text = side.text & !names;
-        let folder = side.folder & !names & !text;
-        (TITLE * asked.weight(names) + TEXT * asked.weight(text) + FOLDER * asked.weight(folder))
+        let text = side.text.but(side.names.any);
+        let folder = side.folder & !side.names.any & !side.text.any;
+        (TITLE * side.names.weight(asked)
+            + TEXT * text.weight(asked)
+            + FOLDER * asked.weight(folder))
             / total
     };
     let Some(worded) = worded else {
@@ -456,8 +488,12 @@ impl<'a> Worth<'a> {
 
     fn add(&mut self, marks: &[Mark], worth: f32, as_what: usize) {
         for mark in marks {
-            let beginning = if mark.exact { 1.0 } else { BEGINNING };
-            self.unit(mark.unit, worth * beginning, as_what);
+            let how = match mark.how {
+                How::Whole => 1.0,
+                How::Begun => BEGINNING,
+                How::Form => FORM,
+            };
+            self.unit(mark.unit, worth * how, as_what);
         }
         self.near = self.near.max(nearness(marks, self.asked.units.len()));
     }
@@ -513,9 +549,9 @@ impl<'a> Judge<'a> {
             ))?,
             passage: db.prepare_cached("SELECT heading, text FROM passages WHERE id = ?1")?,
             meaning: db.prepare_cached(
-                "SELECT m.start - p.start, p.text FROM meanings m JOIN passages p \
-                 ON p.id BETWEEN ?2 AND ?3 AND p.start <= m.start \
-                 WHERE m.id = ?1 ORDER BY p.id DESC LIMIT 1",
+                "SELECT max(m.start - p.start, 0), p.text FROM meanings m JOIN passages p \
+                 ON p.id BETWEEN ?2 AND ?3 AND p.start + octet_length(p.text) > m.start \
+                 WHERE m.id = ?1 ORDER BY p.id LIMIT 1",
             )?,
         })
     }
@@ -636,7 +672,8 @@ impl<'a> Judge<'a> {
         side: &Side,
         worth: &mut Worth<'_>,
     ) -> Result<Vec<GraphSearchPartVm>, Trouble> {
-        worth.bits(side.text, ELSEWHERE, WORDS);
+        worth.bits(side.text.any, ELSEWHERE * FORM, WORDS);
+        worth.bits(side.text.sure, ELSEWHERE, WORDS);
         let mut rows = self.passage.query([side.best])?;
         let Some(row) = rows.next()? else {
             return Ok(Vec::new());
@@ -657,6 +694,8 @@ impl<'a> Judge<'a> {
         if names_row(row) {
             return Ok(excerpt::opening(&shown.about));
         }
+        // The passage it begins in, or the next: ranges somebody else cut may
+        // begin in the white space between two of ours.
         let range = rows_of(thing_of(row));
         let passage: Option<(i64, String)> = self
             .meaning

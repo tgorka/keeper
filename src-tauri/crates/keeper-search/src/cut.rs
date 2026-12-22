@@ -1,12 +1,18 @@
 //! Cutting a text into passages (story 5.3): by its headings, then by its
 //! paragraphs, about [`TARGET`] characters each and never over [`MOST`].
-//! The passages follow one another without a gap, so the text is kept once,
-//! as they are.
+//! The passages follow one another with nothing but white space between them,
+//! so the text is kept once, as they are.
 
+use unicode_normalization::char::is_combining_mark;
+
+use crate::fold::silent;
 use crate::kind::Kind;
 
 pub const TARGET: usize = 1_200;
 pub const MOST: usize = 4_000;
+
+/// The white space that may stand between two blocks of one passage.
+const BLANK: usize = 64;
 
 /// A longer line is a paragraph that happens to begin like a heading.
 const HEADING_MOST: usize = 300;
@@ -60,7 +66,19 @@ struct Cutter<'a> {
 
 impl Cutter<'_> {
     fn add(&mut self, block: &Block, end: usize) {
-        let length = self.text[block.start..end].chars().count();
+        let whole = &self.text[block.start..end];
+        let held = whole.trim_end();
+        let blank = whole.len() - held.len();
+        self.gather(block, end - blank, blank.min(BLANK));
+        if blank > BLANK {
+            // A page of nothing parts what is on either side of it.
+            self.close(end);
+        }
+    }
+
+    /// Takes in the block up to `end`, and `blank` characters after it.
+    fn gather(&mut self, block: &Block, end: usize, blank: usize) {
+        let length = self.text[block.start..end].chars().count() + blank;
         if let Some((level, title)) = &block.heading {
             // Headings with nothing between them stay together, so a passage
             // never holds a title alone.
@@ -88,17 +106,16 @@ impl Cutter<'_> {
     }
 
     fn close(&mut self, end: usize) {
-        let blank = self.text[self.start..end].trim().is_empty();
-        match self.out.last_mut() {
-            _ if self.start == end => {}
-            // White space alone goes with what stands before it.
-            Some(last) if blank => last.end = end,
-            _ if blank => return,
-            _ => self.out.push(Piece {
-                start: self.start,
-                end,
+        // White space is looked at once: a page of it is part of no passage.
+        let open = &self.text[self.start..end];
+        let held = open.trim();
+        if !held.is_empty() {
+            let start = self.start + (open.len() - open.trim_start().len());
+            self.out.push(Piece {
+                start,
+                end: start + held.len(),
                 heading: self.path(),
-            }),
+            });
         }
         self.start = end;
         self.held = 0;
@@ -118,8 +135,9 @@ impl Cutter<'_> {
 }
 
 /// Where to cut `text` at most `budget` characters past `from`: after a
-/// line, else a sentence, else a word, in the budget's second half, else
-/// wherever the budget ends.
+/// line, else a sentence, else white space, in the budget's second half, else
+/// after the last sign that is part of no word (a table on one line has no
+/// other), and inside a word only when it is longer than the budget.
 fn cut_at(text: &str, from: usize, budget: usize) -> usize {
     let rest = &text[from..];
     let end = rest
@@ -134,12 +152,18 @@ fn cut_at(text: &str, from: usize, budget: usize) -> usize {
         .char_indices()
         .rfind(|(_, c)| c.is_whitespace())
         .map(|(at, c)| at + c.len_utf8());
-    let cut = [line, sentence, word]
-        .into_iter()
-        .flatten()
-        .find(|at| *at > half)
-        .unwrap_or(end);
-    from + cut
+    let good = [line, sentence, word].into_iter().flatten();
+    let cut = good.clone().find(|at| *at > half).or_else(|| {
+        let signs = part.char_indices().rev();
+        let mut signs = signs.filter(|(_, c)| !in_words(*c));
+        signs.next().map(|(at, c)| at + c.len_utf8())
+    });
+    from + cut.unwrap_or(end)
+}
+
+/// Whether `c` is part of the word it stands in, as [`crate::fold`] reads it.
+fn in_words(c: char) -> bool {
+    c.is_alphanumeric() || is_combining_mark(c) || silent(c)
 }
 
 fn blocks(text: &str, kind: Kind) -> Vec<Block> {
@@ -259,21 +283,21 @@ fn underline_of(line: &str, kind: Kind) -> Option<char> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use crate::tests::processor;
 
-    /// Every byte of `text` is in one piece, and none is over the most.
-    fn whole(text: &str, pieces: &[Piece]) {
-        let mut at = pieces.first().map_or(0, |piece| piece.start);
-        assert!(text[..at].trim().is_empty());
+    /// Every word of `text` is in one piece, and none is over the most.
+    pub fn whole(text: &str, pieces: &[Piece]) {
+        let mut at = 0;
         for piece in pieces {
-            assert_eq!(piece.start, at);
+            assert!(text[at..piece.start].trim().is_empty(), "{text:.80}");
             let part = &text[piece.start..piece.end];
-            assert!(!part.trim().is_empty());
-            assert!(part.trim().chars().count() <= MOST, "{}", part.len());
+            assert!(!part.is_empty() && part == part.trim());
+            assert!(part.chars().count() <= MOST, "{}", part.len());
             at = piece.end;
         }
-        assert_eq!(at, text.len());
+        assert!(text[at..].trim().is_empty());
     }
 
     fn headings(pieces: &[Piece]) -> Vec<&str> {
@@ -314,6 +338,44 @@ mod tests {
 
         let text = "ł".repeat(10_000);
         whole(&text, &pieces(&text, Kind::Plain));
+    }
+
+    #[test]
+    fn a_line_without_spaces_is_cut_between_its_words() {
+        for between in [";", "\",\"", "\u{301};"] {
+            let names: Vec<String> = (0..5_000).map(|n| format!("nazwisko{n:05}")).collect();
+            let text = names.join(between);
+            let cut = pieces(&text, Kind::Other);
+            whole(&text, &cut);
+            assert!(cut.len() > 40);
+            for piece in &cut {
+                let part = &text[piece.start..piece.end];
+                let mut words = part.split(|c: char| !c.is_alphanumeric());
+                assert!(words.all(|w| w.is_empty() || w.len() == 13), "{part:.40}");
+            }
+        }
+    }
+
+    /// Before, every cut looked at all of them again, and they were one passage.
+    #[test]
+    fn a_page_of_white_space_is_no_passage_and_takes_no_time() {
+        let cut_all = |size: usize| {
+            let began = processor();
+            for blank in [" ", "\n", "\t \n"] {
+                let blank = blank.repeat(size / blank.len());
+                let text = format!("{blank}umowa\n\n# Kaucja{blank}zwrot{blank}");
+                for kind in [Kind::Plain, Kind::Markdown, Kind::Other] {
+                    let cut = pieces(&text, kind);
+                    whole(&text, &cut);
+                    assert!(cut.len() <= 5, "{}", cut.len());
+                    assert!(cut.iter().all(|p| p.end - p.start < 30));
+                }
+            }
+            processor() - began
+        };
+        // Eight times the text takes some eight times as long, not sixty-four.
+        let (little, much) = (cut_all(64 * 1024), cut_all(512 * 1024));
+        assert!(much < little * 24, "{little:?}, then {much:?}");
     }
 
     #[test]

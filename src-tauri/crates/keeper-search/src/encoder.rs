@@ -1,16 +1,19 @@
 //! One encoder, shared: every domain embeds through it, and the context
-//! engine may hold it too (JS/AD-8). A question goes before the passages
-//! and waits for it so long and no longer; passages are embedded one at a
-//! time, whichever domain they are of.
+//! engine may hold it too (JS/AD-8). It works on threads of its own, one for
+//! questions and one for passages, so nobody who gives it work stands still
+//! with it: a question waits for its answer so long and no longer, and a
+//! writer goes on with its drive and finds what was made in its [`Mail`].
 
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::store::Trouble;
+use tokio::sync::Notify;
+
+use crate::drive::lock;
+use crate::follow::behind_others;
 use crate::vectors::quantised;
-use crate::write::Stopping;
 use crate::Embedder;
 
 /// The longest a question waits for its vector.
@@ -24,16 +27,64 @@ const KEPT: usize = 64;
 /// the older ones.
 const WAITING: usize = 4;
 
-/// How often a passage that waits looks for a stop.
-const LOOK: Duration = Duration::from_millis(20);
-
 /// How long a question the encoder refused is not put to it again.
 const REFUSED: Duration = Duration::from_secs(2);
+
+/// Words any encoder takes, to tell one that cannot now from a passage it
+/// cannot take.
+const PLAIN: &str = "a few plain words";
 
 pub struct Encoder {
     embedder: Arc<dyn Embedder>,
     questions: Mutex<Questions>,
     answered: Condvar,
+    passages: Mutex<Passages>,
+}
+
+#[derive(Default)]
+struct Passages {
+    line: VecDeque<Passage>,
+    /// A thread is embedding them.
+    embedding: bool,
+    /// Nobody is there any more to take what is made.
+    closed: bool,
+}
+
+/// A passage to embed, and for whom.
+pub struct Passage {
+    pub digest: Vec<u8>,
+    pub words: String,
+    pub mail: Arc<Mail>,
+}
+
+/// What became of a passage.
+#[derive(Debug)]
+pub enum Embedded {
+    Made(Vec<i8>),
+    /// The encoder cannot now.
+    Refused,
+    /// The encoder takes other words and not these.
+    Cannot,
+}
+
+/// Where a writer finds what was made for it, and what wakes it.
+#[derive(Default)]
+pub struct Mail {
+    made: Mutex<Vec<(Vec<u8>, Embedded)>>,
+    /// Something was made, a stop is asked for, or a question found the file
+    /// damaged.
+    pub wake: Notify,
+}
+
+impl Mail {
+    fn put(&self, digest: Vec<u8>, embedded: Embedded) {
+        lock(&self.made).push((digest, embedded));
+        self.wake.notify_one();
+    }
+
+    pub fn take(&self) -> Vec<(Vec<u8>, Embedded)> {
+        std::mem::take(&mut *lock(&self.made))
+    }
 }
 
 #[derive(Default)]
@@ -44,8 +95,6 @@ struct Questions {
     begun: Option<String>,
     /// A thread is answering them.
     answering: bool,
-    /// The encoder has a passage.
-    embedding: bool,
     /// The newest last.
     known: VecDeque<Known>,
 }
@@ -70,6 +119,7 @@ impl Encoder {
             embedder,
             questions: Mutex::default(),
             answered: Condvar::new(),
+            passages: Mutex::default(),
         })
     }
 
@@ -163,27 +213,90 @@ impl Encoder {
         }
     }
 
-    /// The vector of a passage. One passage at a time, whichever domain it is
-    /// of, and none while a question waits.
-    pub fn passage(&self, text: &str, stopping: Stopping<'_>) -> Result<Option<Vec<i8>>, Trouble> {
-        let began = Instant::now();
-        let mut questions = self.questions();
-        // Bounded: an encoder that never answers is no reason to stand still.
-        while questions.embedding || questions.answering && began.elapsed() < PATIENCE {
-            stopping()?;
-            questions = self
-                .answered
-                .wait_timeout(questions, LOOK)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+    /// Has `passage` embedded when its turn comes. What becomes of it is put
+    /// in its mail.
+    pub fn give(self: &Arc<Self>, passage: Passage) {
+        let mut passages = lock(&self.passages);
+        if passages.closed {
+            return;
         }
-        stopping()?;
-        questions.embedding = true;
-        drop(questions);
-        let vector = self.embedded(|embedder| embedder.passage(text));
-        self.questions().embedding = false;
-        self.answered.notify_all();
-        Ok(vector)
+        passages.line.push_back(passage);
+        if passages.embedding {
+            return;
+        }
+        let encoder = Arc::clone(self);
+        let thread = std::thread::Builder::new().name("keeper-search-embed".to_owned());
+        let started = thread.spawn(move || {
+            behind_others();
+            encoder.embed_all();
+        });
+        match started {
+            Ok(_) => passages.embedding = true,
+            Err(error) => {
+                tracing::warn!(%error, "search: nothing is embedded now");
+                refuse(passages.line.drain(..));
+            }
+        }
+    }
+
+    /// No passage is begun any more. One the encoder has is let go of.
+    pub fn close(&self) {
+        let mut passages = lock(&self.passages);
+        passages.closed = true;
+        passages.line.clear();
+    }
+
+    fn embed_all(&self) {
+        loop {
+            let Passage {
+                digest,
+                words,
+                mail,
+            } = {
+                let mut passages = lock(&self.passages);
+                match passages.line.pop_front() {
+                    Some(passage) => passage,
+                    None => {
+                        passages.embedding = false;
+                        return;
+                    }
+                }
+            };
+            let embedded = self.embed(&words);
+            if matches!(embedded, Embedded::Refused) {
+                // It would refuse the rest as well: they are asked for again
+                // when their writers have waited a while.
+                refuse(lock(&self.passages).line.drain(..));
+            }
+            mail.put(digest, embedded);
+        }
+    }
+
+    fn embed(&self, words: &str) -> Embedded {
+        let ask = |words: &str| {
+            // Questions first. Bounded: one that is never answered is no
+            // reason to stand still.
+            let waited =
+                self.answered
+                    .wait_timeout_while(self.questions(), PATIENCE, |questions| {
+                        questions.answering
+                    });
+            drop(waited);
+            self.embedded(|embedder| embedder.passage(words))
+        };
+        if let Some(vector) = ask(words) {
+            return Embedded::Made(vector);
+        }
+        // It, or the encoder? Only one that takes other words before and
+        // after has nothing against us.
+        if ask(PLAIN).is_none() {
+            return Embedded::Refused;
+        }
+        match ask(words) {
+            Some(vector) => Embedded::Made(vector),
+            None if ask(PLAIN).is_none() => Embedded::Refused,
+            None => Embedded::Cannot,
+        }
     }
 
     /// What `embed` answers, when it is a vector. An embedder that panics has
@@ -200,5 +313,11 @@ impl Encoder {
         (vector.len() == self.width())
             .then(|| quantised(vector))
             .flatten()
+    }
+}
+
+fn refuse(passages: impl Iterator<Item = Passage>) {
+    for passage in passages {
+        passage.mail.put(passage.digest, Embedded::Refused);
     }
 }

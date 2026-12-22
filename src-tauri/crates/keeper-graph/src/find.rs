@@ -536,18 +536,20 @@ fn file_extensions(
     Ok(rows
         .iter()
         .filter_map(|row| {
-            let name = row.get("name")?.as_str()?;
-            let (stem, ext) = name.rsplit_once('.')?;
-            // A hidden basename or an arbitrary suffix is not a format hint.
-            if stem.is_empty()
-                || !(1..=12).contains(&ext.len())
-                || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
-            {
-                return None;
-            }
-            Some((river::text(row, "node_id")?, ext.to_ascii_lowercase()))
+            let extension = extension_of(row.get("name")?.as_str()?)?;
+            Some((river::text(row, "node_id")?, extension))
         })
         .collect())
+}
+
+/// The lowercase extension of a file called `name`. A hidden basename or an
+/// arbitrary suffix is not a format hint.
+pub(crate) fn extension_of(name: &str) -> Option<String> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    (!stem.is_empty()
+        && (1..=12).contains(&ext.len())
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+    .then(|| ext.to_ascii_lowercase())
 }
 
 /// Each of `ids`' holder inside the scope `with` defines (the collection

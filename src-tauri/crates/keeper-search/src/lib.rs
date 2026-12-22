@@ -27,6 +27,7 @@ mod fold;
 mod follow;
 mod html;
 mod kind;
+mod later;
 mod lists;
 mod question;
 mod rank;
@@ -91,8 +92,9 @@ pub enum Read {
         /// cuts its own and has them embedded.
         passages: Vec<Passage>,
     },
-    /// Its bytes are not on this device. It is asked for again after a
-    /// change, and then less and less often.
+    /// Its bytes are not on this device. It is asked for again two seconds
+    /// later, then less and less often, at last every five minutes; and soon
+    /// again when its own row changes.
     NotHere,
     /// Its bytes are no text: asked for again when they change.
     NotText,
@@ -131,7 +133,10 @@ pub trait Embedder: Send + Sync {
     fn dimensions(&self) -> usize;
     /// `None` when it cannot now.
     fn query(&self, text: &str) -> Option<Vec<f32>>;
-    /// `None` when it cannot now: asked again later. At most some 5 000
+    /// `None` when it cannot now: asked again shortly, then less and less
+    /// often. To tell that from a passage it can never take, a few plain
+    /// words are asked for as well; one it refuses five times while it takes
+    /// those is given up, until another profile comes. At most some 5 000
     /// characters, headings included, and under 20 KiB.
     fn passage(&self, text: &str) -> Option<Vec<f32>>;
 }
@@ -193,7 +198,8 @@ impl Indexes {
     }
 
     /// Ends the background work, for good, and waits for it at most 200 ms.
-    /// What was read is kept, and the next start goes on from there. A
+    /// What was read is kept, and the next start goes on from there. A call
+    /// the embedder is in is not waited for, and what comes of it is let go. A
     /// question is still answered.
     pub fn stop(&self) {
         self.work.stop(&self.drives);

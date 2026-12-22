@@ -99,6 +99,76 @@ fn a_phrase_stands_as_it_is_and_a_word_is_shut_out() {
     assert_eq!(asked.words("gdansk lodz nigdzie")[0], "lista.csv");
 }
 
+/// A long log has every small word; it must not push out what is asked for.
+#[test]
+fn small_words_neither_find_nor_leave_out() {
+    let world = World::new();
+    world.file(
+        10,
+        ROOT,
+        "Umowa najmu.md",
+        "# Umowa najmu\n\nPodpisana w maju.",
+    );
+    world.file(11, ROOT, "Sekrety.md", "Trzymamy je w jednym miejscu.");
+    world.file(12, ROOT, "pytania.md", "Gdzie są klucze? Gdzie jest rower?");
+    let filler = "Nikt o to nie pytał ani razu. ".repeat(100);
+    world.file(
+        13,
+        ROOT,
+        "serwer.log",
+        format!("gdzie\n\n{filler}\n\njest\n\n{filler} umowa {filler}\n\nnajmu"),
+    );
+    let asked = world.built(None);
+    let found = asked.words("gdzie jest umowa najmu");
+    assert_eq!(found[0], "Umowa najmu.md", "{found:?}");
+    assert_eq!(asked.words("gdzie sa sekrety"), ["Sekrety.md"]);
+    // Nothing else is asked for: then they are what is.
+    assert_eq!(asked.words("gdzie jest rower -umowa"), ["pytania.md"]);
+    assert_eq!(asked.words("gdzie są"), ["pytania.md"]);
+}
+
+#[test]
+fn a_path_is_found_as_its_steps() {
+    let world = World::new();
+    world.folder(2, ROOT, "Projekty");
+    world.folder(3, 2, "docs");
+    world.file(10, 3, "e2e.md", "Nic o sobie nie mówi.");
+    world.file(11, 3, "umowa najmu.md", "Nic o sobie nie mówi.");
+    world.file(12, ROOT, "opis.md", "Zobacz docs/umowa.txt obok.");
+    let asked = world.built(None);
+    assert_eq!(asked.words("docs/e2e.md"), ["e2e.md"]);
+    assert_eq!(
+        asked.words("Projekty/docs/umowa najmu.md"),
+        ["umowa najmu.md"]
+    );
+    let mut found = asked.words("docs/umowa");
+    found.sort();
+    assert_eq!(found, ["opis.md", "umowa najmu.md"]);
+    assert_eq!(
+        asked.words("\"docs/umowa\""),
+        ["opis.md"],
+        "as it is written"
+    );
+}
+
+#[test]
+fn every_word_of_a_line_without_spaces_is_found() {
+    let world = World::new();
+    let names: Vec<String> = (0..1_000).map(|n| format!("nazwisko{n:05}")).collect();
+    world.file(10, ROOT, "linia.csv", names.join(";"));
+    world.file(
+        11,
+        ROOT,
+        "linia.json",
+        format!("[\"{}\"]", names.join("\",\"")),
+    );
+    let asked = world.built(None);
+    for name in &names {
+        let found = asked.words(&format!("\"{name}\""));
+        assert_eq!(found.len(), 2, "{name}: {found:?}");
+    }
+}
+
 #[test]
 fn what_tools_put_in_a_drive_is_not_there() {
     let world = World::new();
@@ -398,10 +468,16 @@ fn nothing_is_answered_where_the_server_refused_this_device() {
     let asked = Asked(Arc::new(Indexes::open(vec![domain])));
     assert_eq!(asked.words("kaucja").len(), 1);
     fake.set(LinkState::Refused);
-    assert_eq!(
-        asked.rank(GraphSearchMode::Words, "kaucja"),
-        SearchRanking::default()
-    );
+    let nothing = || {
+        assert_eq!(
+            asked.rank(GraphSearchMode::Words, "kaucja"),
+            SearchRanking::default()
+        );
+    };
+    nothing();
+    // Its owner closes it then, and it no longer says that it was refused.
+    fake.set(LinkState::Closed);
+    nothing();
 }
 
 #[test]
@@ -469,13 +545,7 @@ fn no_text_and_no_question_is_too_odd_to_read() {
             Kind::Plain,
             Kind::Other,
         ] {
-            let mut at = None;
-            for piece in cut::pieces(&text, kind) {
-                assert!(at.is_none_or(|at| at == piece.start), "{text:?}");
-                assert!(!text[piece.start..piece.end].trim().is_empty(), "{text:?}");
-                at = Some(piece.end);
-            }
-            assert!(at.is_none_or(|at| at == text.len()), "{text:?}");
+            cut::tests::whole(&text, &cut::pieces(&text, kind));
         }
         cut::pieces(&html::text(&text), Kind::Html);
         let bytes: Vec<u8> = (0..below(40)).map(|_| below(256) as u8).collect();

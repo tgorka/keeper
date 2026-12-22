@@ -4,7 +4,8 @@
 //! question in the middle of a build answers from what is there, and a build
 //! that was killed goes on from its last batch.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
 
@@ -35,17 +36,25 @@ const TEXT_TIME: Duration = Duration::from_millis(100);
 /// The bytes looked at for a NUL.
 const HEAD: usize = 8 * 1024;
 
-/// The passages of one batch: a commit every second or so.
-const PASSAGES: i64 = 16;
+/// The passages looked up at once to be embedded.
+const PASSAGES: usize = 32;
+
+/// How often a passage the encoder cannot take is given to it again before
+/// it is given up, each time after a longer rest.
+const TRIES: i64 = 5;
+
+/// The rows of one page of a look ([`look`]).
+const LOOK: usize = 16 * 1024;
+
+/// The pages of the word index one step of [`sweep`] writes, and the time
+/// one call takes.
+const SWEPT: i64 = 64;
+const SWEEP_TIME: Duration = Duration::from_millis(50);
 
 /// The words a passage of a text needs to mean anything. A title alone stands near
 /// every question: measured, `## Corrections` was among the nearest of 4 000
 /// passages to a third of the questions that had nothing to do with any.
 const MEANT: usize = 4;
-
-/// Words any encoder takes, to tell one that refuses from a passage it
-/// cannot take.
-const PLAIN: &str = "a few plain words";
 
 /// The bytes of a node's text properties that are kept.
 const PROPERTIES: usize = 8 * 1024;
@@ -102,7 +111,8 @@ pub fn profile(drive: &Drive, db: &mut Connection) -> Result<(), Trouble> {
         return Ok(());
     }
     batch(drive, db, |tx, _| {
-        tx.execute_batch("DELETE FROM vectors; UPDATE meanings SET due = 1 WHERE due = 0;")?;
+        // What one encoder could not take another may.
+        tx.execute_batch("DELETE FROM vectors; UPDATE meanings SET due = 1 WHERE due <> 1;")?;
         tx.execute(
             "UPDATE texts SET state = ?1 WHERE state = ?2 AND EXISTS (SELECT 1 FROM meanings m \
              WHERE m.id > texts.thing << 16 AND m.id < (texts.thing + 1) << 16)",
@@ -114,27 +124,137 @@ pub fn profile(drive: &Drive, db: &mut Connection) -> Result<(), Trouble> {
 
 // ── The pass ──────────────────────────────────────────────────────────────
 
+/// How the replica's own rows stand, for a pass to be made only when those
+/// of the drive or the graph moved: a replica also holds talks, settings and
+/// jobs, and any row of theirs says that something changed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Looked {
+    /// Sums over every file's row: revisions and sequences only grow, and a
+    /// row that comes or goes moves the count or the sum of their numbers.
+    files: [i64; 4],
+    /// A digest of what the graph's rows are told apart by.
+    graph: u64,
+}
+
+/// Both halves of a pass, or the one whose rows moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Halves {
+    pub files: bool,
+    pub graph: bool,
+}
+
+impl Looked {
+    pub fn moved(&self, was: &Self) -> Halves {
+        Halves {
+            files: self.files != was.files,
+            graph: self.graph != was.graph,
+        }
+    }
+}
+
+pub fn look(drive: &Drive, stopping: Stopping<'_>) -> Result<Looked, Trouble> {
+    const SUMS: [&str; 3] = [
+        "at",
+        "CAST(revision AS INTEGER) % 1000000007",
+        "CAST(updated_seq AS INTEGER) % 1000000007",
+    ];
+    const GRAPH: [(&str, &str); 4] = [
+        (
+            "kg_nodes",
+            "id || revision || '.' || lifecycle_revision || lifecycle || coalesce(merged_into_id, '')",
+        ),
+        ("kg_tags", "id || revision"),
+        ("kg_node_tags", "id || node_id || tag_id"),
+        ("kg_file_refs", "entry_id || node_id"),
+    ];
+    let mut looked = Looked::default();
+    let sql = format!(
+        "SELECT count(*) AS n, max(at) AS last, sum({}) AS a, sum({}) AS b, sum({}) AS c FROM \
+         (SELECT rowid AS at, revision, updated_seq FROM files_entries WHERE rowid > ?1 \
+          ORDER BY rowid LIMIT ?2)",
+        SUMS[0], SUMS[1], SUMS[2]
+    );
+    pages(&drive.source, &sql, LOOK, stopping, |page| {
+        for (sum, key) in looked.files.iter_mut().zip(["n", "a", "b", "c"]) {
+            *sum = sum.wrapping_add(number(page, key).unwrap_or_default());
+        }
+    })?;
+    let mut digest = DefaultHasher::new();
+    for (table, record) in GRAPH {
+        let sql = format!(
+            "SELECT count(*) AS n, max(at) AS last, group_concat(record, ' ') AS page FROM \
+             (SELECT rowid AS at, {record} AS record FROM {table} WHERE rowid > ?1 \
+              ORDER BY rowid LIMIT ?2)"
+        );
+        pages(&drive.source, &sql, PAGE, stopping, |page| {
+            text(page, "page").hash(&mut digest);
+        })?;
+        table.hash(&mut digest);
+    }
+    looked.graph = digest.finish();
+    Ok(looked)
+}
+
+/// Every page of `sql`, which reads at most `?2` rows after row `?1` and
+/// says how many they were (`n`) and which was the last (`last`).
+fn pages(
+    source: &Source,
+    sql: &str,
+    size: usize,
+    stopping: Stopping<'_>,
+    mut each: impl FnMut(&Map<String, Value>),
+) -> Result<(), Trouble> {
+    let mut after = 0;
+    loop {
+        stopping()?;
+        let found = rows(source, sql, &[json!(after), json!(size)])?;
+        let Some(page) = found.first() else {
+            return Ok(());
+        };
+        each(page);
+        match number(page, "last") {
+            Some(last) if number(page, "n") == Some(size as i64) => after = last,
+            _ => return Ok(()),
+        }
+    }
+}
+
 /// What a pass found changed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Moved {
     pub any: bool,
-    pub files: bool,
+    /// Things went, and what they said must go from the disk.
+    pub gone: bool,
 }
 
-/// Compares every row of the domain with what is held and takes only what
+impl Moved {
+    fn add(&mut self, other: Self) {
+        self.any |= other.any;
+        self.gone |= other.gone;
+    }
+}
+
+/// Compares every row of `halves` with what is held and takes only what
 /// differs.
-pub fn pass(drive: &Drive, db: &mut Connection, stopping: Stopping<'_>) -> Result<Moved, Trouble> {
-    let nodes = nodes(drive, db, stopping)?;
-    let folders = folders(drive, db, stopping)?;
-    let files = files(drive, db, &folders, stopping)?;
-    let homes = homes(drive, db, stopping)?;
+pub fn pass(
+    drive: &Drive,
+    db: &mut Connection,
+    halves: Halves,
+    stopping: Stopping<'_>,
+) -> Result<Moved, Trouble> {
+    let mut moved = Moved::default();
+    if halves.graph {
+        moved.add(nodes(drive, db, stopping)?);
+    }
+    if halves.files {
+        let folders = folders(drive, db, stopping)?;
+        moved.add(files(drive, db, &folders, stopping)?);
+    }
+    moved.any |= homes(drive, db, stopping)?;
     if store::get(db, "whole")?.is_none() {
         batch(drive, db, |tx, _| store::set(tx, "whole", "1"))?;
     }
-    Ok(Moved {
-        any: nodes || files || homes,
-        files,
-    })
+    Ok(moved)
 }
 
 /// Rows of the replica. A table it has not is one with no rows; any other
@@ -201,7 +321,7 @@ const TAGS: &str = "(SELECT group_concat(t.text || CASE WHEN t.label IS NULL OR 
      FROM kg_node_tags nt JOIN kg_tags t ON t.id = nt.tag_id \
      WHERE nt.graph = n.graph AND nt.node_id = n.id)";
 
-fn nodes(drive: &Drive, db: &mut Connection, stopping: Stopping<'_>) -> Result<bool, Trouble> {
+fn nodes(drive: &Drive, db: &mut Connection, stopping: Stopping<'_>) -> Result<Moved, Trouble> {
     let source = &drive.source;
     let mut held: HashMap<String, (i64, String)> = HashMap::new();
     {
@@ -264,7 +384,10 @@ fn nodes(drive: &Drive, db: &mut Connection, stopping: Stopping<'_>) -> Result<b
             Ok(())
         })?;
     }
-    Ok(!gone.is_empty() || !changed.is_empty())
+    Ok(Moved {
+        any: !gone.is_empty() || !changed.is_empty(),
+        gone: !gone.is_empty(),
+    })
 }
 
 fn take_node(
@@ -487,7 +610,7 @@ fn files(
     db: &mut Connection,
     folders: &Folders,
     stopping: Stopping<'_>,
-) -> Result<bool, Trouble> {
+) -> Result<Moved, Trouble> {
     let mut changed: Vec<String> = Vec::new();
     let mut gone: Vec<i64> = Vec::new();
     {
@@ -581,7 +704,10 @@ fn files(
             Ok(())
         })?;
     }
-    Ok(!gone.is_empty() || !changed.is_empty())
+    Ok(Moved {
+        any: !gone.is_empty() || !changed.is_empty(),
+        gone: !gone.is_empty(),
+    })
 }
 
 fn take_file(
@@ -745,6 +871,7 @@ fn drop_things(
     for part in gone.chunks(ROWS) {
         stopping()?;
         batch(drive, db, |tx, changes| {
+            store::set(tx, SWEEP, "1")?;
             for thing in part {
                 drop_text(tx, *thing, changes)?;
                 unsay(tx, *thing, true, changes)?;
@@ -775,37 +902,49 @@ struct Wanted {
     state: State,
 }
 
+/// What one batch of texts came to.
+#[derive(Debug, Default)]
+pub struct Took {
+    /// The things whose text was asked for.
+    pub asked: usize,
+    /// Those of them whose bytes are not on this device.
+    pub missing: Vec<i64>,
+    /// Those there was no time for.
+    pub left: Vec<i64>,
+}
+
 /// Reads one batch of the texts that are due, the most recently changed
-/// first. Whether there were any.
-pub fn texts(drive: &Drive, db: &mut Connection, stopping: Stopping<'_>) -> Result<bool, Trouble> {
+/// first.
+pub fn texts(drive: &Drive, db: &mut Connection, stopping: Stopping<'_>) -> Result<Took, Trouble> {
     let wanted = wanted(
         db,
         "x.state = ?1 ORDER BY x.changed DESC LIMIT ?2",
         [State::Due as i64, TEXTS],
     )?;
-    let any = !wanted.is_empty();
-    take(drive, db, wanted, stopping)?;
-    Ok(any)
+    take(drive, db, wanted, stopping)
 }
 
-/// Asks again for one batch of the texts that were not on this device,
-/// after the thing `after`: the last one asked for, `None` past the end.
+/// Asks again for the texts of `things`, those of them that are missing
+/// still.
 pub fn missing(
     drive: &Drive,
     db: &mut Connection,
-    after: i64,
+    things: &[i64],
     stopping: Stopping<'_>,
-) -> Result<Option<i64>, Trouble> {
+) -> Result<Took, Trouble> {
     let wanted = wanted(
         db,
-        "x.state = ?1 AND x.thing > ?2 ORDER BY x.thing LIMIT ?3",
-        [State::Missing as i64, after, TEXTS],
+        "x.state = ?1 AND x.thing IN (SELECT value FROM json_each(?2)) ORDER BY x.thing",
+        params![State::Missing as i64, json!(things).to_string()],
     )?;
-    if wanted.is_empty() {
-        return Ok(None);
-    }
-    let last = take(drive, db, wanted, stopping)?;
-    Ok(last)
+    take(drive, db, wanted, stopping)
+}
+
+/// Every thing whose text is missing.
+pub fn all_missing(db: &Connection) -> Result<Vec<i64>, Trouble> {
+    let mut things = db.prepare_cached("SELECT thing FROM texts WHERE state = ?1")?;
+    let rows = things.query_map([State::Missing as i64], |row| row.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 fn wanted(
@@ -834,41 +973,48 @@ fn wanted(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Reads as many of `wanted` as one batch takes and writes what came. The
-/// last thing asked for.
+/// The texts read at once.
+pub const BATCH: usize = TEXTS as usize;
+
+/// Reads as many of `wanted` as one batch takes and writes what came.
 fn take(
     drive: &Drive,
     db: &mut Connection,
     wanted: Vec<Wanted>,
     stopping: Stopping<'_>,
-) -> Result<Option<i64>, Trouble> {
+) -> Result<Took, Trouble> {
     let began = Instant::now();
     let mut read: Vec<(Wanted, Read)> = Vec::new();
     let mut bytes = 0;
-    let mut last = None;
+    let mut took = Took::default();
     // Read before the commit begins: a slow disk holds no lock.
     for wanted in wanted {
         stopping()?;
+        if bytes >= TEXT_BYTES || took.asked > 0 && began.elapsed() >= TEXT_TIME {
+            took.left.push(wanted.thing);
+            continue;
+        }
         // A reader that panics over one file is not the end of the index.
         let read_it = AssertUnwindSafe(|| drive.texts.read(&wanted.entry));
         let answer = catch_unwind(read_it).unwrap_or_else(|_| {
             tracing::warn!(entry = %wanted.entry.id, "search: a text could not be read");
             Read::NotText
         });
-        last = Some(wanted.thing);
-        if let Read::Text { text, .. } = &answer {
-            bytes += text.len();
+        took.asked += 1;
+        match &answer {
+            Read::Text { text, .. } => bytes += text.len(),
+            Read::NotHere if wanted.held.as_ref() != Some(&wanted.entry.content_id) => {
+                took.missing.push(wanted.thing);
+            }
+            _ => {}
         }
         // Still not here: nothing to write, however many they are.
         if answer != Read::NotHere || wanted.state != State::Missing {
             read.push((wanted, answer));
         }
-        if bytes >= TEXT_BYTES || began.elapsed() >= TEXT_TIME {
-            break;
-        }
     }
     if read.is_empty() {
-        return Ok(last);
+        return Ok(took);
     }
     batch(drive, db, |tx, changes| {
         for (wanted, answer) in read {
@@ -877,7 +1023,7 @@ fn take(
         }
         Ok(())
     })?;
-    Ok(last)
+    Ok(took)
 }
 
 fn take_text(
@@ -971,8 +1117,8 @@ fn take_text(
 }
 
 fn heading_at(pieces: &[Piece], at: usize) -> &str {
-    let after = pieces.partition_point(|piece| piece.start <= at);
-    match pieces.get(after.saturating_sub(1)) {
+    // The piece it is in, or the next: white space between two is of neither.
+    match pieces.get(pieces.partition_point(|piece| piece.end <= at)) {
         Some(piece) => &piece.heading,
         None => "",
     }
@@ -1123,102 +1269,98 @@ fn unsay(
     Ok(())
 }
 
-/// What one batch of embedding came to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Embedded {
-    /// There was nothing to embed.
-    Nothing,
-    Some,
-    /// The encoder cannot now.
-    Refused,
+/// A passage to be embedded.
+pub struct Due {
+    row: i64,
+    start: usize,
+    stop: usize,
+    pub digest: Vec<u8>,
+    /// The encoder could not take it before.
+    pub failed: bool,
 }
 
-/// Embeds a few passages, those of the most recently changed things first.
-/// It breaks off as soon as something is more `urgent`.
-pub fn embed(
+impl Due {
+    /// The words the encoder is given.
+    pub fn words(&self, db: &Connection) -> Result<String, Trouble> {
+        words_of(db, self.row, self.start, self.stop)
+    }
+}
+
+/// Some of the passages to be embedded, those of the most recently changed
+/// things first and those that failed before last, if `again`. Those whose
+/// digest `known` names are left out.
+pub fn due(db: &Connection, again: bool, known: &HashSet<Vec<u8>>) -> Result<Vec<Due>, Trouble> {
+    let mut due = db.prepare_cached(
+        "SELECT m.id, m.start, m.stop, m.digest, m.due FROM meanings m \
+         JOIN things t ON t.id = m.id >> 16 \
+         WHERE m.due > 0 AND m.due <= ?1 ORDER BY m.due, t.changed DESC, m.id LIMIT ?2",
+    )?;
+    let tries = if again { TRIES } else { 1 };
+    let most = i64::try_from(PASSAGES + known.len()).unwrap_or(i64::MAX);
+    let rows = due.query_map([tries, most], |row| {
+        Ok(Due {
+            row: row.get(0)?,
+            start: place(row.get(1)?),
+            stop: place(row.get(2)?),
+            digest: row.get(3)?,
+            failed: row.get::<_, i64>(4)? > 1,
+        })
+    })?;
+    let mut seen = HashSet::new();
+    let mut found = Vec::new();
+    for due in rows {
+        let due = due?;
+        if !known.contains(&due.digest) && seen.insert(due.digest.clone()) {
+            found.push(due);
+        }
+    }
+    Ok(found)
+}
+
+/// Records what the encoder made of passages, by their digests: a vector, or
+/// that it could not take it. One it never can is no longer waited for, and
+/// is remembered as such until another encoder comes.
+pub fn embedded(
     drive: &Drive,
     db: &mut Connection,
-    stopping: Stopping<'_>,
-    urgent: &dyn Fn() -> bool,
-) -> Result<Embedded, Trouble> {
-    let Some(encoder) = &drive.encoder else {
-        return Ok(Embedded::Nothing);
-    };
-    let due: Vec<(i64, usize, usize, Vec<u8>)> = {
-        let mut due = db.prepare_cached(
-            "SELECT m.id, m.start, m.stop, m.digest FROM meanings m \
-             JOIN things t ON t.id = m.id >> 16 \
-             WHERE m.due = 1 ORDER BY t.changed DESC, m.id LIMIT ?1",
-        )?;
-        let rows = due.query_map([PASSAGES], |row| {
-            Ok((
-                row.get(0)?,
-                place(row.get(1)?),
-                place(row.get(2)?),
-                row.get(3)?,
-            ))
-        })?;
-        rows.collect::<Result<_, _>>()?
-    };
-    if due.is_empty() {
-        return Ok(Embedded::Nothing);
-    }
-    let mut made: Vec<(Vec<u8>, Vec<i8>)> = Vec::new();
-    let mut hopeless: Vec<Vec<u8>> = Vec::new();
-    let mut refused = false;
-    for (row, start, stop, digest) in due {
-        stopping()?;
-        if !made.is_empty() && urgent() {
-            break;
-        }
-        if made.iter().any(|(made, _)| *made == digest) || hopeless.contains(&digest) {
-            continue;
-        }
-        let words = words_of(db, row, start, stop)?;
-        let mut vector = encoder.passage(&words, stopping)?;
-        if vector.is_none() {
-            // It, or the encoder? One that takes other words now is asked
-            // once more, and this passage is then none it can take: it would
-            // stand before all the others for ever.
-            if made.is_empty() && encoder.passage(PLAIN, stopping)?.is_none() {
-                refused = true;
-                break;
-            }
-            vector = encoder.passage(&words, stopping)?;
-        }
-        match vector {
-            Some(vector) => made.push((digest, vector)),
-            None => {
-                tracing::warn!(row, "search: a passage could not be embedded");
-                hopeless.push(digest);
-            }
-        }
-    }
-    stopping()?;
+    made: Vec<(Vec<u8>, Option<Vec<i8>>)>,
+) -> Result<(), Trouble> {
     batch(drive, db, |tx, changes| {
-        for digest in hopeless {
-            tx.prepare_cached("DELETE FROM meanings WHERE digest = ?1 AND due = 1")?
-                .execute([digest])?;
-        }
         for (digest, vector) in made {
+            let Some(vector) = vector else {
+                let given_up = tx
+                    .prepare_cached(
+                        "UPDATE meanings SET due = CASE WHEN due >= ?2 THEN -1 ELSE due + 1 END \
+                         WHERE digest = ?1 AND due > 0 RETURNING due = -1",
+                    )?
+                    .query_map(params![digest, TRIES], |row| row.get(0))?
+                    .collect::<Result<Vec<bool>, _>>()?;
+                if given_up.contains(&true) {
+                    tracing::warn!(
+                        passages = given_up.len(),
+                        "search: a passage is one the model cannot take"
+                    );
+                }
+                continue;
+            };
+            let said: Vec<i64> = tx
+                .prepare_cached(
+                    "UPDATE meanings SET due = 0 WHERE digest = ?1 AND due <> 0 RETURNING id",
+                )?
+                .query_map([&digest], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            // Nobody means it any more: it was changed while it was made.
+            if said.is_empty() {
+                continue;
+            }
             tx.prepare_cached("INSERT OR REPLACE INTO vectors (digest, vector) VALUES (?1, ?2)")?
                 .execute(params![digest, unsigned(&vector)])?;
-            let mut said = tx.prepare_cached(
-                "UPDATE meanings SET due = 0 WHERE digest = ?1 AND due = 1 RETURNING id",
-            )?;
-            let mut rows = said.query([&digest])?;
-            while let Some(row) = rows.next()? {
-                changes.push(Change::Said {
-                    row: row.get(0)?,
-                    vector: vector.clone(),
-                });
-            }
+            changes.extend(said.into_iter().map(|row| Change::Said {
+                row,
+                vector: vector.clone(),
+            }));
         }
         Ok(())
-    })?;
-    Ok(match refused {
-        true => Embedded::Refused,
-        false => Embedded::Some,
     })
 }
 
@@ -1256,8 +1398,19 @@ fn words_of(db: &Connection, row: i64, start: usize, stop: usize) -> Result<Stri
     Ok(meant(heading.as_deref().unwrap_or_default(), &text))
 }
 
-/// Drops the vectors no passage has any more.
-pub fn forget(drive: &Drive, db: &mut Connection) -> Result<(), Trouble> {
+/// Drops the vectors no passage has any more, unless the drive is only gone
+/// for now: a replica that is set back loses its rows and gets them again,
+/// and what is still to be read may need the vectors it had. Whether it did.
+pub fn forget(drive: &Drive, db: &mut Connection) -> Result<bool, Trouble> {
+    let away: bool = db
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM texts WHERE state = ?1) \
+             OR NOT EXISTS (SELECT 1 FROM things WHERE entry IS NOT NULL)",
+        )?
+        .query_row([State::Due as i64], |row| row.get(0))?;
+    if away {
+        return Ok(false);
+    }
     batch(drive, db, |tx, _| {
         tx.execute(
             "DELETE FROM vectors WHERE NOT EXISTS \
@@ -1265,5 +1418,42 @@ pub fn forget(drive: &Drive, db: &mut Connection) -> Result<(), Trouble> {
             [],
         )?;
         Ok(())
-    })
+    })?;
+    Ok(true)
+}
+
+/// Set while words of things that went may be left in the word index.
+pub const SWEEP: &str = "sweep";
+
+/// Rewrites the word index without the words of what was deleted, a little
+/// at a time: FTS5 only marks a row as gone, and its words, with their
+/// places, stay on the disk until the piece they are in is merged. `begin`
+/// takes every piece in, later calls go on; `more` keeps it to be done again.
+/// Whether it is done.
+pub fn sweep(db: &Connection, begin: bool, more: bool) -> Result<bool, Trouble> {
+    let began = Instant::now();
+    let merge = |pages: i64| -> Result<bool, Trouble> {
+        let before = db.total_changes();
+        db.prepare_cached("INSERT INTO words (words, rank) VALUES ('merge', ?1)")?
+            .execute([pages])?;
+        // As FTS5 tells it: under two changes, there was nothing to merge.
+        Ok(db.total_changes() - before < 2)
+    };
+    if begin {
+        merge(-SWEPT)?;
+    }
+    while !merge(SWEPT)? {
+        if began.elapsed() >= SWEEP_TIME {
+            return Ok(false);
+        }
+    }
+    db.execute_batch(
+        "INSERT INTO headings (headings) VALUES ('optimize');
+         INSERT INTO places (places) VALUES ('optimize');",
+    )?;
+    if !more {
+        db.prepare_cached("DELETE FROM meta WHERE key = ?1")?
+            .execute([SWEEP])?;
+    }
+    Ok(true)
 }

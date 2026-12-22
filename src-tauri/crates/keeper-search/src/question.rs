@@ -6,7 +6,12 @@
 //! - `-kaucja` — not where this stands.
 //!
 //! A word with a mark inside (`keeper-hq`, `2026-12-22`) is its parts side
-//! by side.
+//! by side; a path (`docs/umowa`) is a word for each of its steps, since a
+//! folder's name and a file's stand apart.
+//!
+//! The words that only hold a question together (`gdzie`, `jest`, `where`)
+//! and single letters are left out while there is another word: a thing that
+//! has nothing else is no answer, and one that lacks them is.
 
 use std::ops::Range;
 
@@ -32,6 +37,9 @@ pub struct Question {
     pub meant: String,
     /// Whether a word of the units begins with each byte.
     begins: Vec<bool>,
+    /// What the other forms of each of the units' words begin with; empty
+    /// for a word looked for as it is.
+    forms: Vec<String>,
 }
 
 /// One word, or several side by side.
@@ -42,6 +50,8 @@ pub struct Unit {
     before: usize,
     /// The last word is a beginning.
     open: bool,
+    /// What the word's other forms begin with ([`Question::with_forms`]).
+    form: Option<String>,
     /// In quotes: always looked for as it stands.
     pub quoted: bool,
     /// How much it says of what is asked.
@@ -62,26 +72,30 @@ struct Found {
     /// Which of the text's words it is, and where it stands.
     word: usize,
     place: Range<usize>,
-    /// A bit for each word of the question it is, or begins with.
+    /// A bit for each word of the question it is, begins with, or may be
+    /// another form of.
     exact: u64,
     begun: u64,
+    formed: u64,
 }
 
 impl Words {
     pub fn read(&mut self, text: &str, question: &Question) {
         self.found.clear();
         self.count = each_word_of(text, &question.begins, |count, place, word| {
-            let (mut exact, mut begun) = (0, 0);
-            for (at, asked) in question.words().enumerate() {
+            let (mut exact, mut begun, mut formed) = (0, 0, 0);
+            for (at, (asked, form)) in question.words().zip(&question.forms).enumerate() {
                 exact |= u64::from(asked == word) << at;
                 begun |= u64::from(word.starts_with(asked)) << at;
+                formed |= u64::from(!form.is_empty() && word.starts_with(form.as_str())) << at;
             }
-            if begun != 0 {
+            if begun | formed != 0 {
                 self.found.push(Found {
                     word: count,
                     place,
                     exact,
                     begun,
+                    formed,
                 });
             }
         });
@@ -90,6 +104,16 @@ impl Words {
     pub fn len(&self) -> usize {
         self.count
     }
+}
+
+/// How a word of a text is the one looked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum How {
+    Whole,
+    /// It goes on where the question's is only begun.
+    Begun,
+    /// It is another form of it, or a word that begins as one would.
+    Form,
 }
 
 /// Where a unit stands in a text: its first and last word.
@@ -101,8 +125,7 @@ pub struct Mark {
     /// Where its first word begins and its last one ends.
     pub start: usize,
     pub end: usize,
-    /// Whole words, not a beginning of a longer one.
-    pub exact: bool,
+    pub how: How,
 }
 
 impl Question {
@@ -128,37 +151,26 @@ impl Question {
                 }
             };
             rest = after.trim_start();
-            let mut words = Vec::new();
-            each_word(part, |_, word| words.push(word.to_owned()));
-            if words.is_empty() {
-                continue;
-            }
-            let whole = words.len() <= PHRASE;
-            words.truncate(PHRASE);
-            let unit = Unit {
-                weight: words.iter().map(|word| weight(word)).sum(),
-                open: false,
-                quoted,
-                before: 0,
-                words,
-            };
             if shut.is_some() {
                 if question.without.len() < MOST_WITHOUT {
-                    question.without.push(unit);
+                    question.without.extend(Unit::of(part, quoted));
                 }
                 continue;
             }
-            if !question.meant.is_empty() {
-                question.meant.push(' ');
+            let steps: &[char] = if quoted { &[] } else { &['/', '\\'] };
+            let units: Vec<Unit> = part
+                .split(steps)
+                .filter_map(|step| Unit::of(step, quoted))
+                .collect();
+            if let Some(unit) = units.last() {
+                last = Some((unit.words.clone(), !closed && unit.words.len() < PHRASE));
+                if !question.meant.is_empty() {
+                    question.meant.push(' ');
+                }
+                question.meant.push_str(part.trim());
             }
-            question.meant.push_str(part.trim());
-            last = Some((unit.words.clone(), !closed && whole));
-            if let Some(same) = question.units.iter_mut().find(|u| u.words == unit.words) {
-                same.quoted |= unit.quoted;
-            } else if question.units.len() < MOST
-                && question.words().count() + unit.words.len() <= WORDS
-            {
-                question.units.push(unit);
+            for unit in units {
+                question.look_for(unit);
             }
         }
         // What is shut out after it does not end it: `umow -aneks`.
@@ -166,23 +178,60 @@ impl Question {
             let last = question.units.iter_mut().find(|unit| unit.words == words);
             last.into_iter().for_each(|unit| unit.open = true);
         }
-        // A letter beside other words (`w`, `z`, `a`, or a word just begun)
-        // stands in every text and in few names: it finds nothing and would
-        // leave out what the others found.
-        if question.units.iter().any(|unit| !unit.letter()) {
-            question.units.retain(|unit| !unit.letter());
+        // A letter alone (or a word just begun) stands in every text and in
+        // few names; a word that holds a question together, in every one.
+        for idle in [Unit::letter, Unit::little] {
+            if question.units.iter().any(|unit| !idle(unit)) {
+                question.units.retain(|unit| !idle(unit));
+            }
         }
+        question.settle();
+        question
+    }
+
+    /// The question asked for its words' other forms too: `umowę` for
+    /// `umowa`, `umowy` and `umowach`. A word of five letters or more is one
+    /// of all that share it but its last two letters, at least four of them.
+    /// Polish and English end their words so; what else begins the same
+    /// (`kontrakt` for `konto`) is worth no more than a guess.
+    pub fn with_forms(mut self) -> Self {
+        for unit in &mut self.units {
+            unit.form = match unit.words.as_slice() {
+                [word] if !unit.quoted && word.chars().all(char::is_alphabetic) => {
+                    let letters = word.chars().count();
+                    let kept = letters.saturating_sub(2).max(4);
+                    (letters >= 5).then(|| word.chars().take(kept).collect())
+                }
+                _ => None,
+            };
+        }
+        self.settle();
+        self
+    }
+
+    /// What the reader of a text needs at hand, from the units as they are.
+    fn settle(&mut self) {
         let mut before = 0;
-        for unit in &mut question.units {
+        self.forms.clear();
+        self.begins = vec![false; 256];
+        for unit in &mut self.units {
             unit.before = before;
             before += unit.words.len();
+            for word in &unit.words {
+                if let Some(first) = word.as_bytes().first() {
+                    self.begins[usize::from(*first)] = true;
+                }
+                self.forms.push(unit.form.clone().unwrap_or_default());
+            }
         }
-        let mut begins = vec![false; 256];
-        for first in question.words().filter_map(|word| word.as_bytes().first()) {
-            begins[usize::from(*first)] = true;
+    }
+
+    fn look_for(&mut self, unit: Unit) {
+        if let Some(same) = self.units.iter_mut().find(|u| u.words == unit.words) {
+            same.quoted |= unit.quoted;
+        } else if self.units.len() < MOST && self.words().count() + unit.words.len() <= WORDS {
+            self.units.push(unit);
         }
-        question.begins = begins;
-        question
     }
 
     /// The words of every unit, one after another.
@@ -223,14 +272,14 @@ impl Question {
         let mut marks = Vec::new();
         for (at, found) in words.found.iter().enumerate() {
             for (unit, asked) in self.units.iter().enumerate() {
-                if let Some((last, exact)) = asked.stands(&words.found[at..]) {
+                if let Some((last, how)) = asked.stands(&words.found[at..]) {
                     marks.push(Mark {
                         unit,
                         first: found.word,
                         last: last.word,
                         start: found.place.start,
                         end: last.place.end,
-                        exact,
+                        how,
                     });
                 }
             }
@@ -240,8 +289,7 @@ impl Question {
 }
 
 /// The words a question is held together by, in the languages its writers
-/// ask in. They are looked for as any other and say little of what is asked:
-/// `where do secrets live` is about secrets.
+/// ask in: `where do secrets live` is about secrets.
 const LITTLE: &str =
     " a about an and any are as at be but by can could did do does for from had has \
     have how if in into is it its may my not of on or our should that the their there these they \
@@ -255,9 +303,6 @@ fn weight(word: &str) -> f32 {
     if word.contains(|c: char| c.is_numeric()) {
         return 1.0;
     }
-    if LITTLE.split(' ').any(|little| little == word) {
-        return 0.15;
-    }
     match word.chars().count() {
         1 | 2 => 0.4,
         3 => 0.7,
@@ -266,6 +311,27 @@ fn weight(word: &str) -> f32 {
 }
 
 impl Unit {
+    /// The words of `text` side by side; none when it has none.
+    fn of(text: &str, quoted: bool) -> Option<Self> {
+        let mut words = Vec::new();
+        each_word(text, |_, word| words.push(word.to_owned()));
+        words.truncate(PHRASE);
+        (!words.is_empty()).then(|| Self {
+            weight: words.iter().map(|word| weight(word)).sum(),
+            words,
+            before: 0,
+            open: false,
+            form: None,
+            quoted,
+        })
+    }
+
+    /// A word that only holds a question together.
+    fn little(&self) -> bool {
+        let words = self.words.as_slice();
+        !self.quoted && matches!(words, [word] if LITTLE.split(' ').any(|little| little == word))
+    }
+
     /// A single letter: looked for in titles and file names alone.
     fn letter(&self) -> bool {
         let mut letters = self.words.iter().flat_map(|word| word.chars());
@@ -287,20 +353,31 @@ impl Unit {
         (!self.letter()).then(|| self.expression())
     }
 
-    /// Where the unit ends when it begins with the first of `found`, and
-    /// whether it stands there as whole words.
-    fn stands<'a>(&self, found: &'a [Found]) -> Option<(&'a Found, bool)> {
+    /// The word's other forms as FTS5 is asked for them. The word itself, and
+    /// what it is a beginning of, are among them.
+    pub fn form_expression(&self) -> Option<String> {
+        self.form.as_ref().map(|form| format!("\"{form}\" *"))
+    }
+
+    /// Where the unit ends when it begins with the first of `found`, and how
+    /// it stands there.
+    fn stands<'a>(&self, found: &'a [Found]) -> Option<(&'a Found, How)> {
         let first = found.first()?.word;
         let last = self.words.len() - 1;
         for at in 0..=last {
             let found = found.get(at).filter(|found| found.word == first + at)?;
             let bit = 1_u64 << (self.before + at);
-            let whole = found.exact & bit != 0;
-            if at == last && (whole || self.open && found.begun & bit != 0) {
-                return Some((found, whole));
-            }
-            if !whole {
+            let how = if found.exact & bit != 0 {
+                How::Whole
+            } else if at == last && self.open && found.begun & bit != 0 {
+                How::Begun
+            } else if found.formed & bit != 0 {
+                How::Form
+            } else {
                 return None;
+            };
+            if at == last {
+                return Some((found, how));
             }
         }
         None
@@ -386,16 +463,72 @@ mod tests {
     }
 
     #[test]
-    fn what_holds_a_question_together_says_little_of_it() {
-        let question = Question::of("Gdzie są hasła");
-        let weights: Vec<f32> = question.units.iter().map(|unit| unit.weight).collect();
-        assert_eq!(weights, [0.15, 0.15, 1.0]);
-        assert_eq!(Question::of("AI").units[0].weight, 0.4);
-        assert_eq!(Question::of("v2").units[0].weight, 1.0);
+    fn what_only_holds_a_question_together_is_not_looked_for() {
+        let words = |text: &str| expressions(&Question::of(text).units);
+        assert_eq!(words("Gdzie są hasła"), ["\"hasla\" *"]);
+        assert_eq!(
+            words("where do secrets live"),
+            ["\"secrets\"", "\"live\" *"]
+        );
+        assert_eq!(words("umowa do"), ["\"umowa\""]);
+        // Until there is nothing else, or it is asked for in quotes.
+        assert_eq!(words("do it"), ["\"do\"", "\"it\" *"]);
+        assert_eq!(words("co w"), ["\"co\""]);
+        assert_eq!(words("\"to\" umowa"), ["\"to\"", "\"umowa\" *"]);
+        // The encoder is asked for all of it.
+        assert_eq!(Question::of("gdzie są hasła").meant, "gdzie są hasła");
         // Every one of them is written as it is read.
         assert!(LITTLE
             .split_whitespace()
             .all(|word| crate::fold::folded(word) == word));
+    }
+
+    #[test]
+    fn a_path_is_a_word_for_each_of_its_steps() {
+        let words = |text: &str| expressions(&Question::of(text).units);
+        assert_eq!(words("docs/umow"), ["\"docs\"", "\"umow\" *"]);
+        assert_eq!(
+            words("Projekty\\docs\\e2e.md x7"),
+            ["\"projekty\"", "\"docs\"", "\"e2e md\"", "\"x7\" *"]
+        );
+        assert_eq!(words("/docs/"), ["\"docs\" *"]);
+        assert_eq!(Question::of("docs/umowa").meant, "docs/umowa");
+        assert_eq!(words("\"docs/umowa\""), ["\"docs umowa\""]);
+        assert_eq!(
+            expressions(&Question::of("x7 -a7/b7").without),
+            ["\"a7 b7\""]
+        );
+    }
+
+    #[test]
+    fn a_word_s_other_forms_begin_as_it_does() {
+        let forms = |text: &str| -> Vec<Option<String>> {
+            let question = Question::of(text).with_forms();
+            question.units.iter().map(Unit::form_expression).collect()
+        };
+        assert_eq!(forms("umowę"), [Some("\"umow\" *".to_owned())]);
+        assert_eq!(forms("mieszkania"), [Some("\"mieszkan\" *".to_owned())]);
+        // Too short, a number in it, more than a word, or in quotes.
+        assert_eq!(
+            forms("dom2026 auto keeper-hq \"umowa\""),
+            [None, None, None, None]
+        );
+        assert_eq!(Question::of("umowę").units[0].form_expression(), None);
+
+        let question = Question::of("umowę najmu").with_forms();
+        let mut words = Words::default();
+        words.read("umowa, umowach i umowe; umo, najmem", &question);
+        let marks = question.marks(&words);
+        let marks: Vec<_> = marks.iter().map(|m| (m.unit, m.first, m.how)).collect();
+        assert_eq!(
+            marks,
+            [
+                (0, 0, How::Form),
+                (0, 1, How::Form),
+                (0, 3, How::Whole),
+                (1, 5, How::Form)
+            ]
+        );
     }
 
     #[test]
@@ -482,7 +615,7 @@ mod tests {
         assert_eq!(near("umowa, umowa"), 0.0);
         words.read("Najmu umowa", &question);
         let marks = question.marks(&words);
-        let marks: Vec<_> = marks.iter().map(|m| (m.unit, m.first, m.exact)).collect();
-        assert_eq!(marks, [(1, 0, false), (0, 1, true)]);
+        let marks: Vec<_> = marks.iter().map(|m| (m.unit, m.first, m.how)).collect();
+        assert_eq!(marks, [(1, 0, How::Begun), (0, 1, How::Whole)]);
     }
 }

@@ -217,20 +217,20 @@ fn spread(what: &str, mut times: Vec<Duration>) -> Duration {
     times.sort();
     let at = |part: usize| times[(times.len() * part / 100).min(times.len() - 1)];
     println!(
-        "{what:<34} p50 {:>6.1?}  p95 {:>6.1?}  max {:>6.1?}  ({} questions)",
+        "{what:<34} p50 {:>6.1?}  p95 {:>6.1?}  max {:>6.1?}  ({} questions, {})",
         at(50),
         at(95),
         at(100),
-        times.len()
+        times.len(),
+        load()
     );
     at(95)
 }
 
-/// The processor's time this thread has taken: what a question costs, where
-/// the clock also counts what the rest of the machine does.
-fn processor() -> Duration {
-    let time = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
-    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+/// How busy the machine is: a number of this test means little without it.
+fn load() -> String {
+    let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    format!("load {}", load.split(' ').next().unwrap_or("unknown"))
 }
 
 fn memory() -> String {
@@ -292,9 +292,10 @@ fn the_largest_drive_in_numbers() {
         std::thread::sleep(Duration::from_millis(50));
     }
     println!(
-        "first build {:.1?}, names within {:.1?}",
+        "first build {:.1?}, names within {:.1?} ({})",
         began.elapsed(),
-        names
+        names,
+        load()
     );
     let size = |suffix: &str| {
         let mut file = world.index_file().into_os_string();
@@ -313,12 +314,21 @@ fn the_largest_drive_in_numbers() {
         let opened = began.elapsed();
         let drive = &indexes.drives[0];
         let mut db = store::open(&drive.file).expect("the file");
-        let moved = write::pass(drive, &mut db, &|| Ok::<_, Trouble>(())).expect("a pass");
+        let go_on = || Ok::<_, Trouble>(());
+        let both = write::Halves {
+            files: true,
+            graph: true,
+        };
+        let moved = write::pass(drive, &mut db, both, &go_on).expect("a pass");
         assert!(!moved.any);
+        let looking = Instant::now();
+        write::look(drive, &go_on).expect("a look");
+        let looked = looking.elapsed();
         starts.push(began.elapsed());
         println!(
-            "no-change start {:.2?}, of it opening {opened:.2?}",
-            began.elapsed()
+            "no-change start {:.2?}, of it opening {opened:.2?} and a look {looked:.2?} ({})",
+            began.elapsed(),
+            load()
         );
     }
 
@@ -373,6 +383,26 @@ fn the_largest_drive_in_numbers() {
         println!("  the slowest: {:?} {:.1?}", slowest.1, slowest.0);
     }
     println!("asked: {}", memory());
+
+    // What a revoked file costs: the word index written anew, a step at a
+    // time.
+    let db = store::open(&world.index_file()).expect("the file");
+    let (began, mut longest, mut begin) = (Instant::now(), Duration::ZERO, true);
+    loop {
+        let step = Instant::now();
+        let done = write::sweep(&db, begin, false).expect("a sweep");
+        longest = longest.max(step.elapsed());
+        begin = false;
+        if done {
+            break;
+        }
+    }
+    println!(
+        "a sweep takes {:.1?}, a step of it {longest:.0?} at most ({})",
+        began.elapsed(),
+        load()
+    );
+    drop(db);
 
     assert!(
         starts.iter().max() <= Some(&Duration::from_secs(3)),

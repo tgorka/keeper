@@ -11,12 +11,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
 
 use crate::lists::Lists;
 
 /// Raised with every change to what the file holds or how it was read.
-const VERSION: &str = "1";
+const VERSION: &str = "2";
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -74,10 +75,12 @@ CREATE TABLE meanings (
   start INTEGER NOT NULL,
   stop INTEGER NOT NULL,
   digest BLOB NOT NULL,
+  -- 0: it has its vector. 1: it is to be embedded; more, one less than the
+  -- times the encoder could not take it. -1: it never could.
   due INTEGER NOT NULL
 );
 CREATE INDEX meanings_digest ON meanings (digest);
-CREATE INDEX meanings_due ON meanings (id) WHERE due = 1;
+CREATE INDEX meanings_due ON meanings (id) WHERE due > 0;
 CREATE TABLE vectors (digest BLOB PRIMARY KEY, vector BLOB NOT NULL) WITHOUT ROWID;
 
 CREATE VIRTUAL TABLE words USING fts5 (
@@ -165,24 +168,30 @@ pub fn open(path: &Path) -> Result<Connection, Trouble> {
         Err(Trouble::Damaged(error)) => {
             tracing::warn!(%error, "search: a damaged index is made anew");
         }
-        // Not ours to read or to write: made anew beside a full disk or a
-        // busy writer it would be no better.
+        // Beside a full disk, a busy writer or too many open files it would be
+        // no better made anew.
         Err(Trouble::Storage(error))
-            if matches!(
-                error.sqlite_error_code(),
-                Some(
-                    ErrorCode::CannotOpen
-                        | ErrorCode::PermissionDenied
-                        | ErrorCode::ReadOnly
-                        | ErrorCode::SystemIoFailure
-                )
-            ) =>
+            if denied(path) || error.sqlite_error_code() == Some(ErrorCode::SystemIoFailure) =>
         {
             tracing::warn!(%error, "search: an index that cannot be opened is made anew");
         }
         Err(trouble) => return Err(trouble),
     }
     make(path)
+}
+
+/// Whether the file at `path` is not there, or not this process's to read and
+/// write. Asked of the system, never by opening it: closing a file lets go of
+/// every lock this process has on it, SQLite's too.
+pub fn denied(path: &Path) -> bool {
+    #[cfg(unix)]
+    return rustix::fs::access(
+        path,
+        rustix::fs::Access::READ_OK | rustix::fs::Access::WRITE_OK,
+    )
+    .is_err();
+    #[cfg(not(unix))]
+    return !path.exists();
 }
 
 fn existing(path: &Path) -> Result<Option<Connection>, Trouble> {
@@ -223,16 +232,35 @@ pub fn make(path: &Path) -> Result<Connection, Trouble> {
     Ok(db)
 }
 
+/// How long the writer waits for another process that writes.
+const BUSY: Duration = Duration::from_secs(5);
+
 fn settle(db: &Connection) -> Result<(), Trouble> {
-    db.busy_timeout(Duration::from_secs(5))?;
+    db.busy_timeout(BUSY)?;
     db.pragma_update(None, "journal_mode", "WAL")?;
     // A cache: a power cut may take the last commits, never the file.
     db.pragma_update(None, "synchronous", "NORMAL")?;
     db.pragma_update(None, "journal_size_limit", 16 * 1024 * 1024)?;
     db.pragma_update(None, "cache_size", -16 * 1024)?;
     db.pragma_update(None, "temp_store", "MEMORY")?;
+    // What a person may no longer read is not left in the file's empty pages.
+    db.pragma_update(None, "secure_delete", "ON")?;
+    // SQLite empties the log as the last connection closes and deletes it by
+    // its name, which may be the log of a file made anew meanwhile.
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     db.set_prepared_statement_cache_capacity(64);
     Ok(())
+}
+
+/// Moves the log into the file and leaves it empty, so what was deleted is in
+/// neither. `false` while a question still reads from it.
+pub fn empty_log(db: &Connection) -> Result<bool, Trouble> {
+    db.busy_timeout(Duration::from_millis(50))?;
+    let busy = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        row.get::<_, i64>(0)
+    });
+    db.busy_timeout(BUSY)?;
+    Ok(busy? == 0)
 }
 
 /// Whether the file is of this version. One with no `meta` at all, left by

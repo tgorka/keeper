@@ -339,3 +339,10 @@ pub fn marked(parts: &[GraphSearchPartVm]) -> Vec<&str> {
 pub fn titles(hits: &[SearchRanked]) -> Vec<String> {
     hits.iter().map(|hit| plain(&hit.title)).collect()
 }
+
+/// The processor's time this thread has taken: what a question costs, where
+/// the clock also counts what the rest of the machine does.
+pub fn processor() -> Duration {
+    let time = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}

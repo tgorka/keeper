@@ -8,9 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use keeper_graph_api::{GraphSearchIndexVm, GraphSearchState, SearchQuestion, SearchRanking};
 use keeper_ports::{LinkState, Source};
 use rusqlite::{Connection, InterruptHandle};
-use tokio::sync::Notify;
 
-use crate::encoder::Encoder;
+use crate::encoder::{Encoder, Mail};
 use crate::store::{self, Readers, Trouble};
 use crate::vectors::Vectors;
 use crate::write::State;
@@ -25,9 +24,10 @@ pub struct Drive {
     /// This process writes the index.
     pub keep: bool,
     pub readers: Readers,
-    /// Wakes the writer: a stop, or a question that found the file damaged.
-    pub wake: Notify,
+    pub mail: Arc<Mail>,
     pub damaged: AtomicBool,
+    /// The server refused this device, whatever became of the replica since.
+    refused: AtomicBool,
     /// Stops what the writer's connection is doing.
     pub interrupt: Mutex<Option<InterruptHandle>>,
     /// The writer's connection, until its thread takes it.
@@ -192,7 +192,7 @@ impl Progress {
         progress.due -= again.min(progress.due);
         progress.held += again;
         progress.unsaid = db
-            .prepare_cached("SELECT count(*) FROM meanings WHERE due = 1")?
+            .prepare_cached("SELECT count(*) FROM meanings WHERE due > 0")?
             .query_row([], |row| row.get(0))?;
         Ok(progress)
     }
@@ -208,7 +208,8 @@ impl Drive {
             texts: domain.texts,
             encoder,
             keep,
-            wake: Notify::new(),
+            mail: Arc::default(),
+            refused: AtomicBool::new(false),
             damaged: AtomicBool::new(false),
             interrupt: Mutex::default(),
             writer: Mutex::default(),
@@ -344,8 +345,17 @@ impl Drive {
         }
     }
 
-    pub fn rank(&self, question: &SearchQuestion) -> Option<SearchRanking> {
+    /// Whether the server refused this device. Its owner closes a refused
+    /// replica, which then no longer says so: it is remembered.
+    pub fn refused(&self) -> bool {
         if self.source.replica.state().link == LinkState::Refused {
+            self.refused.store(true, Ordering::Release);
+        }
+        self.refused.load(Ordering::Acquire)
+    }
+
+    pub fn rank(&self, question: &SearchQuestion) -> Option<SearchRanking> {
+        if self.refused() {
             return Some(SearchRanking::default());
         }
         if !self.ready.load(Ordering::Acquire) {
@@ -359,10 +369,10 @@ impl Drive {
                     domain = %self.source.database, %error,
                     "search: a question could not be answered from the index"
                 );
-                // Taken away under us is as good as damaged.
-                if matches!(error, Trouble::Damaged(_)) || !self.file.exists() {
+                // Taken away or shut under us is as good as damaged.
+                if matches!(error, Trouble::Damaged(_)) || self.keep && store::denied(&self.file) {
                     self.damaged.store(true, Ordering::Release);
-                    self.wake.notify_one();
+                    self.mail.wake.notify_one();
                 }
                 None
             }

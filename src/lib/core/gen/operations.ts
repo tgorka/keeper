@@ -6,7 +6,7 @@ import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "708422b2bcb34f58c039b9e1756def0214718bc209f1962994a8e4ec2e6e1e92";
+export const CATALOGUE_DIGEST = "95ea21b0d17d872fdf421f0966f9a824478bccaa36b980f10d7b7161c1b836fe";
 
 export type { A2uiBatchVm };
 export type { LinkResolveInput };
@@ -545,7 +545,8 @@ export type Cypher = {
    */
   limit?: number;
   /**
-   * The values of its `$parameters`, as one JSON object in text.
+   * The values of its `$parameters`, as one JSON object in text, at most
+   * 256 KiB.
    */
   params?: string;
   /**
