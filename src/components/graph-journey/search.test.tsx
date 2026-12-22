@@ -702,7 +702,7 @@ describe("the search stone (E05-REQ-16)", () => {
     const review = row("f-harbor-review");
     expect(review).toHaveAccessibleName("Harbor review");
     expect(review).toHaveAccessibleDescription(
-      /so we agreed to keep the berth.*Session records.*matched by words/,
+      /so we agreed to keep the berth.*Matched by words.*Session records.*, in tgdrive$/,
     );
     expect([...review.querySelectorAll("mark")].map((mark) => mark.textContent)).toEqual([
       "Harbor",
@@ -720,7 +720,7 @@ describe("the search stone (E05-REQ-16)", () => {
     expect(contract.querySelector(".journey-found-path")).toHaveTextContent(
       "clients/marina/contracts — not on the map",
     );
-    expect(contract).toHaveAccessibleDescription(/in neuradrive/);
+    expect(contract).toHaveAccessibleDescription(/— not on the map, in neuradrive$/);
     fireEvent.keyDown(review, { key: "End" });
     await waitFor(() => expect(rows().slice(-1)[0]).toHaveAttribute("aria-posinset", "28"));
     expect(document.querySelector(".journey-face img[src='x']")).toBeNull();
@@ -777,6 +777,69 @@ describe("the search stone (E05-REQ-16)", () => {
     const [first, asked] = [said().textContent, searches(t).length];
     await waitFor(() => expect(searches(t).length).toBeGreaterThan(asked), { timeout: 4000 });
     await waitFor(() => expect(said().textContent).not.toBe(first));
+  });
+
+  it("says aloud once that the index is built, and once that it was", async () => {
+    let done = false;
+    const heard: string[] = [];
+    rig({
+      search: "building",
+      answer: (operation, input) => {
+        if (!done || operation !== "graph.search") return undefined;
+        return searchNodes(input as GraphSearchInput);
+      },
+    });
+    await opened();
+    await ask();
+    const found = within(stone() as HTMLElement);
+    const regions = () => found.getAllByRole("status").map((one) => one.textContent);
+    const listen = new MutationObserver(() => {
+      const now = regions().filter((said) => said !== "");
+      if (now.join() !== heard[heard.length - 1]) heard.push(now.join());
+    });
+    listen.observe(stone() as HTMLElement, { subtree: true, childList: true, characterData: true });
+    const progress = () => found.queryByText(/^Reading the files: /);
+    await waitFor(() => expect(regions().join()).toMatch(/still reading the files/));
+    // The line itself counts on, and is no live region.
+    expect(progress()).not.toHaveAttribute("role");
+    expect(progress()?.closest("[aria-live], [role='status'], [role='alert']")).toBeNull();
+    const first = progress()?.textContent;
+    await waitFor(() => expect(progress()?.textContent).not.toBe(first), { timeout: 4000 });
+    done = true;
+    await waitFor(() => expect(progress()).toBeNull(), { timeout: 4000 });
+    await waitFor(() => expect(regions().join()).toMatch(/All files are read/));
+    listen.disconnect();
+    expect(heard).toEqual([
+      "keeper is still reading the files. Results grow as it goes.",
+      "All files are read.",
+    ]);
+  });
+
+  it("says the drives of a result once and last, whatever its place says already", async () => {
+    rig({
+      answer: (operation, input) => {
+        if (operation !== "graph.search") return undefined;
+        const output = searchNodes(input as GraphSearchInput);
+        for (const { placed, file } of output.hits) {
+          // At the top of their drive: the place of both is the drive itself.
+          if (placed?.node.id === "f-search-costs") placed.path = placed.path.slice(0, 1);
+          if (file?.entry === "e-marina-contract") file.folder = "";
+        }
+        return output;
+      },
+    });
+    await opened();
+    await answered("session");
+    // Several drives' folders of one name are one result, at the top of them all.
+    const sessions = within(results()).getByRole("link", { name: "Session records" });
+    expect(sessions).toHaveAccessibleDescription(/tgdrive, and in neuradrive$/);
+    expect(sessions).not.toHaveAccessibleDescription(/tgdrive.*tgdrive/);
+    await answered();
+    await waitFor(() => row("f-search-costs"));
+    expect(row("f-search-costs")).toHaveAccessibleDescription(/Matched by .*\. ?tgdrive$/);
+    expect(row(`file ${driveKey(NEURA)} e-marina-contract`)).toHaveAccessibleDescription(
+      /Matched by .*\. ?neuradrive — not on the map$/,
+    );
   });
 
   it("says when this device has no meaning model, unless words are what was asked", async () => {
