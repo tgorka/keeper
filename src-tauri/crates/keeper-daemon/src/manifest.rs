@@ -169,6 +169,8 @@ pub static MODULES: &[(&str, Hosting)] = &[
     // CO/AD-3 (story companion E01 S1): the companion module runs in
     // keeperd's inner core, beside the switch it reads.
     (keeper_companion_api::MODULE, Hosting::Daemon),
+    // D-52: a program's drafts wait beside the socket they came through.
+    (keeper_messages_api::MODULE, Hosting::Daemon),
     // Story E05 S2 (D-1): the window's Hq-backed features over its pair,
     // keeperd's alone (`crate::window`).
     (keeper_daemon_api::window::WINDOW_MODULE, Hosting::Daemon),

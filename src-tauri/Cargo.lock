@@ -4171,6 +4171,7 @@ dependencies = [
  "keeper-jobs",
  "keeper-link-api",
  "keeper-logfile",
+ "keeper-messages-api",
  "keeper-notes-api",
  "keeper-paths",
  "keeper-ports",
@@ -4351,6 +4352,7 @@ dependencies = [
  "keeper-jobs",
  "keeper-jobs-api",
  "keeper-link-api",
+ "keeper-messages-api",
  "keeper-notes-api",
  "keeper-ports",
  "keeper-replica",
@@ -4544,6 +4546,8 @@ dependencies = [
  "keeper-jobs",
  "keeper-jobs-api",
  "keeper-link-api",
+ "keeper-messages",
+ "keeper-messages-api",
  "keeper-notes-api",
  "keeper-ported",
  "keeper-ports",
@@ -4813,6 +4817,28 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "keeper-messages"
+version = "0.14.4"
+dependencies = [
+ "keeper-messages-api",
+ "keeper-runtime-api",
+ "tokio",
+ "tracing",
+ "ulid 1.2.1",
+]
+
+[[package]]
+name = "keeper-messages-api"
+version = "0.14.4"
+dependencies = [
+ "keeper-runtime-api",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "ts-rs",
 ]
 
 [[package]]

@@ -33,7 +33,7 @@ use matrix_sdk::Client;
 use matrix_sdk_ui::eyeball_im::{Vector, VectorDiff};
 use matrix_sdk_ui::room_list_service::RoomListService;
 use matrix_sdk_ui::timeline::{
-    EventSendState, MsgLikeKind, TimelineBuilder, TimelineDetails, TimelineItem,
+    EventSendState, MsgLikeKind, TimelineBuilder, TimelineDetails, TimelineFocus, TimelineItem,
     TimelineItemContent, TimelineItemKind, TimelineReadReceiptTracking,
 };
 use matrix_sdk_ui::Timeline;
@@ -88,7 +88,9 @@ fn uint_to_u32(value: matrix_sdk::ruma::UInt) -> u32 {
 /// carrying only opaque `keeper-media://` URLs + display metadata (Story 3.6,
 /// FR-13, AD-4, NFR-9). Pure — no `MediaSource`, key, `mxc`, or event id ever
 /// enters the returned VM; the URLs are built from the opaque
-/// `account_id`/`room_id`/`item_key` coordinates by [`media::media_url`].
+/// `account_id`/`room_id`/`view`/`item_key` coordinates by [`media::media_url`]:
+/// the view is named, so a second view of the room never shows another
+/// message's picture (D-52).
 ///
 /// A text/notice/emote/other msgtype yields `None`. `thumbnail_url` is set only
 /// for image/video (where a bubble thumbnail is renderable); audio/file get a
@@ -100,10 +102,12 @@ pub fn media_vm(
     msgtype: &MessageType,
     account_id: &str,
     room_id: &str,
+    view: u64,
     item_key: &str,
 ) -> Option<MediaVm> {
-    let full_url = media::media_url(account_id, room_id, item_key, MediaVariant::Full);
-    let thumb_url = || media::media_url(account_id, room_id, item_key, MediaVariant::Thumbnail);
+    let url = |variant| media::media_url(account_id, room_id, view, item_key, variant);
+    let full_url = url(MediaVariant::Full);
+    let thumb_url = || url(MediaVariant::Thumbnail);
 
     match msgtype {
         MessageType::Image(c) => {
@@ -365,6 +369,7 @@ pub fn item_to_vm(
     own_user_id: &UserId,
     account_id: &str,
     room_id: &str,
+    view: u64,
 ) -> TimelineItemVm {
     let key = item.unique_id().0.clone();
     let TimelineItemKind::Event(ev) = item.kind() else {
@@ -382,7 +387,7 @@ pub fn item_to_vm(
     match &msg_like.kind {
         MsgLikeKind::Message(message) => {
             let msgtype = message.msgtype();
-            let media = media_vm(msgtype, account_id, room_id, &key);
+            let media = media_vm(msgtype, account_id, room_id, view, &key);
             // The body is the text body for a text message, or the media caption
             // (which may be empty) for a media message. A non-text, non-media
             // msgtype with no media VM (e.g. location) stays an `Other`.
@@ -496,6 +501,7 @@ fn map_diff_indexing(
     own_user_id: &UserId,
     account_id: &str,
     room_id: &str,
+    view: u64,
 ) -> VectorDiff<TimelineItemVm> {
     match &diff {
         VectorDiff::Clear => index.clear(),
@@ -525,7 +531,7 @@ fn map_diff_indexing(
     diff.map(|item| {
         missed.correct(
             &item,
-            item_to_vm(&item, index, own_user_id, account_id, room_id),
+            item_to_vm(&item, index, own_user_id, account_id, room_id, view),
         )
     })
 }
@@ -544,6 +550,9 @@ type TimelineDiffStream = Pin<Box<dyn Stream<Item = Vec<VectorDiff<Arc<TimelineI
 /// stable within one `Timeline`, so send/retry MUST operate on the instance that
 /// produced the subscribed items (AD-19).
 pub struct OpenTimeline {
+    /// The view this timeline is: its subscription id, named in every
+    /// picture's address and at the head of every render key (D-52).
+    view: u64,
     timeline: Arc<Timeline>,
     initial: Vector<Arc<TimelineItem>>,
     stream: TimelineDiffStream,
@@ -598,7 +607,36 @@ impl HistoryAsks {
     }
 }
 
-/// Build a room's timeline and open its snapshot-then-diff subscription.
+/// What of a room a view shows (D-52): the whole of it, or one thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Shows {
+    /// The room's live timeline, its threads' messages among the others.
+    Room,
+    /// One thread, by the event at its root: what is sent through this view
+    /// lands in the thread, so nothing but its own acts may use it.
+    Thread(OwnedEventId),
+}
+
+impl Shows {
+    fn focus(&self) -> TimelineFocus {
+        match self {
+            Self::Room => TimelineFocus::Live {
+                hide_threaded_events: false,
+            },
+            Self::Thread(root) => TimelineFocus::Thread {
+                root_event_id: root.clone(),
+            },
+        }
+    }
+}
+
+/// Build the timeline of a room's view `view` — the subscription id it will be
+/// registered under — and open its snapshot-then-diff subscription.
+///
+/// Every render key begins with the view's id: the SDK numbers the items of
+/// each `Timeline` from zero, so without it one key would name different
+/// messages in two views of a room, and an act of one could meet the message
+/// of the other (D-52).
 ///
 /// This is deliberately **synchronous** with respect to the subscribe command:
 /// a missing room or a build failure returns a [`TimelineError`] to the caller
@@ -610,6 +648,8 @@ pub async fn open_timeline(
     client: &Client,
     room_id: &RoomId,
     account_id: &str,
+    view: u64,
+    shows: &Shows,
 ) -> Result<OpenTimeline, TimelineError> {
     let room = client
         .get_room(room_id)
@@ -628,6 +668,8 @@ pub async fn open_timeline(
     // the `readers` field of its latest-read message. Everything else about the
     // build (subscribe snapshot-then-diff, the shared `Arc<Timeline>`) is preserved.
     let timeline = TimelineBuilder::new(&room)
+        .with_focus(shows.focus())
+        .with_internal_id_prefix(format!("v{view}-"))
         .track_read_marker_and_receipts(TimelineReadReceiptTracking::MessageLikeEvents)
         .build()
         .await
@@ -635,6 +677,7 @@ pub async fn open_timeline(
     let watch = missed::Watch::open(room.send_queue()).await;
     let (initial, stream) = timeline.subscribe().await;
     Ok(OpenTimeline {
+        view,
         timeline: Arc::new(timeline),
         initial,
         stream: Box::pin(stream),
@@ -668,6 +711,7 @@ pub async fn open_timeline(
 /// drawn as failed, so Retry and Cancel are offered.
 pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: TimelineSink) {
     let OpenTimeline {
+        view,
         timeline,
         initial,
         mut stream,
@@ -695,7 +739,7 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
             .map(|i| {
                 watch.missed.correct(
                     i,
-                    item_to_vm(i, &index, &own_user_id, &account_id, &room_id_str),
+                    item_to_vm(i, &index, &own_user_id, &account_id, &room_id_str, view),
                 )
             })
             .collect(),
@@ -761,6 +805,7 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
                             &own_user_id,
                             &account_id,
                             &room_id_str,
+                            view,
                         ))
                     })
                     .collect();
@@ -810,7 +855,7 @@ pub async fn forward_timeline(open: OpenTimeline, room_id: OwnedRoomId, sink: Ti
                 let draw = |item: &Arc<TimelineItem>| {
                     watch.missed.correct(
                         item,
-                        item_to_vm(item, &index, &own_user_id, &account_id, &room_id_str),
+                        item_to_vm(item, &index, &own_user_id, &account_id, &room_id_str, view),
                     )
                 };
                 let ops = match change {
@@ -1276,7 +1321,7 @@ mod tests {
 
     #[test]
     fn media_vm_maps_image_with_dims_and_thumbnail() {
-        let vm = media_vm(&image_msgtype(), "acct", "!room:h", "unique-1")
+        let vm = media_vm(&image_msgtype(), "acct", "!room:h", 7, "unique-1")
             .expect("image maps to a media vm");
         assert_eq!(vm.kind, MediaKindVm::Image);
         assert_eq!(vm.filename, "photo.png");
@@ -1307,7 +1352,7 @@ mod tests {
             })),
         )
         .expect("construct video msgtype");
-        let vm = media_vm(&mt, "acct", "!room:h", "k").expect("video maps");
+        let vm = media_vm(&mt, "acct", "!room:h", 7, "k").expect("video maps");
         assert_eq!(vm.kind, MediaKindVm::Video);
         assert_eq!(vm.width, Some(1280));
         assert_eq!(vm.height, Some(720));
@@ -1325,7 +1370,7 @@ mod tests {
             })),
         )
         .expect("construct audio msgtype");
-        let vm = media_vm(&mt, "acct", "!room:h", "k").expect("audio maps");
+        let vm = media_vm(&mt, "acct", "!room:h", 7, "k").expect("audio maps");
         assert_eq!(vm.kind, MediaKindVm::Audio);
         assert_eq!(vm.mimetype.as_deref(), Some("audio/ogg"));
         assert_eq!(vm.size, Some(4096));
@@ -1346,7 +1391,7 @@ mod tests {
             })),
         )
         .expect("construct file msgtype");
-        let vm = media_vm(&mt, "acct", "!room:h", "k").expect("file maps");
+        let vm = media_vm(&mt, "acct", "!room:h", 7, "k").expect("file maps");
         assert_eq!(vm.kind, MediaKindVm::File);
         assert_eq!(vm.filename, "report.pdf");
         assert_eq!(vm.mimetype.as_deref(), Some("application/pdf"));
@@ -1357,7 +1402,7 @@ mod tests {
     #[test]
     fn media_vm_returns_none_for_text() {
         let mt = MessageType::Text(TextMessageEventContent::plain("hello"));
-        assert_eq!(media_vm(&mt, "a", "r", "k"), None);
+        assert_eq!(media_vm(&mt, "a", "r", 7, "k"), None);
     }
 
     #[test]
@@ -1369,7 +1414,7 @@ mod tests {
             json_object(serde_json::json!({ "url": "mxc://example.org/x" })),
         )
         .expect("construct image msgtype");
-        let vm = media_vm(&mt, "a", "r", "k").expect("image maps");
+        let vm = media_vm(&mt, "a", "r", 7, "k").expect("image maps");
         assert_eq!(vm.filename, "the body caption");
         // No `info` → no dimensions / mimetype / size.
         assert_eq!(vm.mimetype, None);

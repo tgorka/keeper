@@ -128,6 +128,13 @@ interface ComposerProps {
   /** Database sessions do not use Matrix drafts or room state. */
   transport?: "matrix" | "session";
   /**
+   * Whether the text in the field is the room's draft: restored, saved and mirrored by
+   * account and room. A Matrix composer's is; a thread's is not (D-52), so its text never
+   * replaces the room's and lives as long as the thread is open ({@link onDraftChange}).
+   * Read once, when the composer mounts.
+   */
+  keepsDraft?: boolean;
+  /**
    * The open conversation's owning account id (Story 7.1). Keys the persistent
    * per-chat draft together with {@link roomId}.
    */
@@ -300,6 +307,7 @@ function batchLabel(files: readonly File[], fallback: string): string {
 
 export function Composer({
   transport = "matrix",
+  keepsDraft = transport === "matrix",
   accountId,
   roomId,
   onSend,
@@ -468,7 +476,7 @@ export function Composer({
   accountIdRef.current = accountId;
   const roomIdRef = useRef(roomId);
   roomIdRef.current = roomId;
-  const matrixDrafts = useRef(transport === "matrix");
+  const matrixDrafts = useRef(keepsDraft);
   const draftSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingDraft = useRef<string | null>(null);
   // The latest draft write per `account\0room`: a save or deletion that

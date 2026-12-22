@@ -12,8 +12,10 @@
 //! 2. a `decide` or `secret` operation does not exist: `NOT_FOUND`, the
 //!    bytes of an unknown id; then the browser door reaches no `a2ui.*`
 //!    operation, read, stream or `present` alike: `REFUSED`
-//!    (`surfaces_refused`, KD/AD-6, KD/AD-10), and `describe` through it
-//!    lists none;
+//!    (`surfaces_refused`, KD/AD-6, KD/AD-10), and no `messages.*` one:
+//!    `NOT_FOUND`, the bytes of an unknown id (D-52); `describe` through it
+//!    lists none of either, and what `app.capabilities` and `app.modules` answer
+//!    a door names no `messages.*` it does not reach;
 //! 3. (123.3's allow-list is replaced by this rule;)
 //! 4. a `write` follows the write mode, the MCP and Web doors capped at
 //!    `propose` (at `refuse` on serve, except its explicit opt-in to
@@ -170,6 +172,13 @@ pub mod reason {
 
 /// `app.domains`: the one operation whose answer lists domains.
 const APP_DOMAINS: &str = "app.domains";
+
+/// The operations whose answers name what keeper is made of: the list in the
+/// answer, and whether it names modules rather than their operations.
+const NAMING: [(&str, &str, bool); 2] = [
+    ("app.capabilities", "operations", false),
+    ("app.modules", "modules", true),
+];
 
 /// `link.resolve`: the one operation whose answer names domains it was not
 /// asked with as a `{server, domain}` pair (`Scope::App`), so its reach is
@@ -648,24 +657,27 @@ impl WireDispatcher {
     /// Whether `door` reaches operation `id` at all: every door every
     /// reachable operation, except the browser door, which reaches no
     /// `a2ui.*` operation (KD/AD-6: agent surfaces live in keeper's window
-    /// only). `describe` through a door lists only what it reaches.
+    /// only) and no `messages.*` one (D-52: a web page leaves no draft).
+    /// `describe` through a door lists only what it reaches.
     #[must_use]
     pub fn door_reaches(door: Door, id: &str) -> bool {
-        let module = id.split_once('.').map_or(id, |(module, _)| module);
-        !(door == Door::Web && module == crate::PRESENT_MODULE)
+        Self::door_reach(door, id).is_ok()
     }
 
-    /// [`Self::door_reaches`] as the answer a transport gives: `REFUSED`
-    /// (`surfaces_refused`) for an operation `door` does not reach, the same
-    /// refusal [`Self::call`] and [`Self::watch`] give it. A transport asks
-    /// it after the id is known to exist and before it checks the frame's
-    /// kind against the operation's, so a mismatched frame for a hidden
-    /// operation says no more than a matching one.
+    /// [`Self::door_reaches`] as the answer a transport gives for an
+    /// operation `door` does not reach: `REFUSED` (`surfaces_refused`) for
+    /// `a2ui.*`, and for `messages.*` the `NOT_FOUND` of an unknown id, so a
+    /// web page does not learn that it exists. [`Self::call`] and
+    /// [`Self::watch`] answer the same. A transport asks it after the id is
+    /// known to exist and before it checks the frame's kind against the
+    /// operation's, so a mismatched frame for a hidden operation says no more
+    /// than a matching one.
     pub fn door_reach(door: Door, id: &str) -> Result<(), OpError> {
-        if Self::door_reaches(door, id) {
-            Ok(())
-        } else {
-            Err(refused(reason::SURFACES_REFUSED))
+        let module = id.split_once('.').map_or(id, |(module, _)| module);
+        match (door, module) {
+            (Door::Web, crate::PRESENT_MODULE) => Err(refused(reason::SURFACES_REFUSED)),
+            (Door::Web, crate::MESSAGES_MODULE) => Err(not_found(reason::UNKNOWN_OPERATION)),
+            _ => Ok(()),
         }
     }
 
@@ -777,10 +789,9 @@ impl WireDispatcher {
         let Some(spec) = self.reachable(id) else {
             return Err(not_found(reason::UNKNOWN_OPERATION));
         };
-        // 2 (last part). The browser door reaches no agent surface.
-        if !Self::door_reaches(door, spec.id) {
-            return Err(refused(reason::SURFACES_REFUSED));
-        }
+        // 2 (last part). The browser door reaches no agent surface and no
+        // draft.
+        Self::door_reach(door, spec.id)?;
         // 5 (first part). What a wire caller may not set, in every mode.
         if let Some(pointer) = spec.wire_forbid.iter().find(|p| input.pointer(p).is_some()) {
             return Err(OpError::invalid_argument(
@@ -1097,6 +1108,13 @@ impl WireDispatcher {
         if spec.id == APP_DOMAINS {
             return answer.map(|_| self.domains_answer(policy));
         }
+        if let Some((list, whole)) = NAMING
+            .iter()
+            .find(|(id, ..)| *id == spec.id)
+            .map(|n| (n.1, n.2))
+        {
+            return answer.map(|value| self.without_hidden_messages(made.door, value, list, whole));
+        }
         if spec.id == LINK_RESOLVE {
             return self.link_answer(policy, answer);
         }
@@ -1140,6 +1158,28 @@ impl WireDispatcher {
             })
             .collect();
         serde_json::to_value(DomainsVm { domains }).unwrap_or(Value::Null)
+    }
+
+    /// `answer` without the `messages.*` names `door` does not reach (D-52): what
+    /// answers as an unknown id is named to nobody who asks what there is. `list`
+    /// is its list of `{id, …}`; `modules` when those are modules, of which only
+    /// the browser, which reaches nothing of this one, is not told.
+    fn without_hidden_messages(
+        &self,
+        door: Door,
+        mut answer: Value,
+        list: &str,
+        modules: bool,
+    ) -> Value {
+        if let Some(entries) = answer.get_mut(list).and_then(Value::as_array_mut) {
+            entries.retain(|entry| {
+                let id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
+                let module = id.split_once('.').map_or(id, |(module, _)| module);
+                module != crate::MESSAGES_MODULE
+                    || (Self::door_reaches(door, id) && (modules || self.reachable(id).is_some()))
+            });
+        }
+        answer
     }
 
     /// `link.resolve` for a wire caller (KD/AD-8, E01-REQ-12): the target's
@@ -1211,8 +1251,8 @@ impl WireDispatcher {
             Some(spec) if spec.kind == Kind::Stream => spec,
             _ => return stream_error(not_found(reason::UNKNOWN_OPERATION)),
         };
-        if !Self::door_reaches(door, spec.id) {
-            return stream_error(refused(reason::SURFACES_REFUSED));
+        if let Err(error) = Self::door_reach(door, spec.id) {
+            return stream_error(error);
         }
         if let Some(pointer) = spec.wire_forbid.iter().find(|p| input.pointer(p).is_some()) {
             return stream_error(OpError::invalid_argument(

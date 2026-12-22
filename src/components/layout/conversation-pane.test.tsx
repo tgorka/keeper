@@ -38,7 +38,8 @@ const subscribeTyping = vi.fn();
 const unsubscribeTyping = vi.fn();
 const RESTORED_NOTHING: HeldRestoreVm = { line: "", reply: null, attachment: null };
 const cancelHeldSend = vi.fn(
-  async (_a: string, _r: string, _id: string): Promise<HeldRestoreVm> => RESTORED_NOTHING,
+  async (_a: string, _r: string, _id: string, _v?: number | null): Promise<HeldRestoreVm> =>
+    RESTORED_NOTHING,
 );
 const chatCommandPreview = vi.fn();
 const roomLeave = vi.fn();
@@ -54,50 +55,69 @@ vi.mock("@/lib/ipc/client", () => ({
   subscribeTimeline: (accountId: string, roomId: string, onBatch: (b: TimelineBatch) => void) =>
     subscribeTimeline(accountId, roomId, onBatch),
   unsubscribeTimeline: (accountId: string, id: number) => unsubscribeTimeline(accountId, id),
-  markRoomRead: (accountId: string, roomId: string) => markRoomRead(accountId, roomId),
-  releaseReceipt: (accountId: string, roomId: string) => releaseReceipt(accountId, roomId),
+  markRoomRead: (accountId: string, roomId: string, view?: number | null) =>
+    markRoomRead(accountId, roomId, view),
+  releaseReceipt: (accountId: string, roomId: string, view?: number | null) =>
+    releaseReceipt(accountId, roomId, view),
   couplingCaveats: () => couplingCaveats(),
   incognitoSetChat: (accountId: string, roomId: string, enabled: boolean | null) =>
     incognitoSetChat(accountId, roomId, enabled),
   setTyping: (accountId: string, roomId: string, typing: boolean) =>
     setTyping(accountId, roomId, typing),
-  paginateBackwards: (accountId: string, roomId: string, numEvents: number) =>
-    paginateBackwards(accountId, roomId, numEvents),
-  loadEarlierMessages: (accountId: string, roomId: string) =>
-    loadEarlierMessages(accountId, roomId),
+  paginateBackwards: (accountId: string, roomId: string, view: number, numEvents: number) =>
+    paginateBackwards(accountId, roomId, view, numEvents),
+  loadEarlierMessages: (accountId: string, roomId: string, view: number) =>
+    loadEarlierMessages(accountId, roomId, view),
   subscribeTyping: (accountId: string, roomId: string, onBatch: (b: unknown) => void) =>
     subscribeTyping(accountId, roomId, onBatch),
   unsubscribeTyping: (accountId: string, id: number) => unsubscribeTyping(accountId, id),
-  sendText: (accountId: string, roomId: string, body: string) => sendText(accountId, roomId, body),
-  sendReply: (accountId: string, roomId: string, inReplyToKey: string, body: string) =>
-    sendReply(accountId, roomId, inReplyToKey, body),
-  sendReplyToEvent: (accountId: string, roomId: string, eventId: string, body: string) =>
-    sendReplyToEvent(accountId, roomId, eventId, body),
-  editMessage: (accountId: string, roomId: string, itemKey: string, body: string) =>
-    editMessage(accountId, roomId, itemKey, body),
-  retrySend: (accountId: string, roomId: string, itemKey: string) =>
-    retrySend(accountId, roomId, itemKey),
-  sendAttachmentPath: (accountId: string, roomId: string, path: string, caption?: string) =>
-    sendAttachmentPath(accountId, roomId, path, caption),
+  sendText: (accountId: string, roomId: string, view: number, body: string) =>
+    sendText(accountId, roomId, view, body),
+  sendReply: (
+    accountId: string,
+    roomId: string,
+    view: number,
+    inReplyToKey: string,
+    body: string,
+  ) => sendReply(accountId, roomId, view, inReplyToKey, body),
+  sendReplyToEvent: (
+    accountId: string,
+    roomId: string,
+    view: number,
+    eventId: string,
+    body: string,
+  ) => sendReplyToEvent(accountId, roomId, view, eventId, body),
+  editMessage: (accountId: string, roomId: string, view: number, itemKey: string, body: string) =>
+    editMessage(accountId, roomId, view, itemKey, body),
+  retrySend: (accountId: string, roomId: string, view: number, itemKey: string) =>
+    retrySend(accountId, roomId, view, itemKey),
+  sendAttachmentPath: (
+    accountId: string,
+    roomId: string,
+    view: number,
+    path: string,
+    caption?: string,
+  ) => sendAttachmentPath(accountId, roomId, view, path, caption),
   sendAttachmentBytes: (
     accountId: string,
     roomId: string,
+    view: number,
     bytes: ArrayBuffer,
     filename: string,
     mime: string,
     caption?: string,
-  ) => sendAttachmentBytes(accountId, roomId, bytes, filename, mime, caption),
-  cancelSend: (accountId: string, roomId: string, itemKey: string) =>
-    cancelSend(accountId, roomId, itemKey),
-  deleteMessage: (accountId: string, roomId: string, itemKey: string) =>
-    deleteMessage(accountId, roomId, itemKey),
+  ) => sendAttachmentBytes(accountId, roomId, view, bytes, filename, mime, caption),
+  cancelSend: (accountId: string, roomId: string, view: number, itemKey: string) =>
+    cancelSend(accountId, roomId, view, itemKey),
+  deleteMessage: (accountId: string, roomId: string, view: number, itemKey: string) =>
+    deleteMessage(accountId, roomId, view, itemKey),
   roomNetworkLabel: (accountId: string, roomId: string) => roomNetworkLabel(accountId, roomId),
   // Undo-Send held-send subscription (Story 8.3): no held sends; subscribe returns a
   // stub id and never emits, unsubscribe is a no-op.
   subscribeOutbox: vi.fn(async (): Promise<number> => 1),
   unsubscribeOutbox: vi.fn(async (): Promise<void> => {}),
-  cancelHeldSend: (accountId: string, roomId: string, id: string) =>
-    cancelHeldSend(accountId, roomId, id),
+  cancelHeldSend: (accountId: string, roomId: string, id: string, view?: number | null) =>
+    cancelHeldSend(accountId, roomId, id, view),
   // Story 100.5's slash path, for the `/leave` lifetime test (R393).
   chatCommandPreview: (accountId: string, roomId: string, draft: string, replying: boolean) =>
     chatCommandPreview(accountId, roomId, draft, replying),
@@ -626,7 +646,12 @@ describe("ConversationPane", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
 
     await waitFor(() => {
-      expect(sendText).toHaveBeenCalledWith(account.accountId, "!room:example.org", "hello there");
+      expect(sendText).toHaveBeenCalledWith(
+        account.accountId,
+        "!room:example.org",
+        1,
+        "hello there",
+      );
     });
   });
 
@@ -767,7 +792,7 @@ describe("ConversationPane", () => {
     await waitFor(() => expect(field.value).toBe("my message"));
     await releaseAll();
     await waitFor(() =>
-      expect(sendText).toHaveBeenCalledWith(account.accountId, room, "replacement"),
+      expect(sendText).toHaveBeenCalledWith(account.accountId, room, 1, "replacement"),
     );
     expect(editMessage).not.toHaveBeenCalled();
     expect(screen.getByText("Editing your message")).toBeInTheDocument();
@@ -784,7 +809,9 @@ describe("ConversationPane", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "Reply" })[0] as HTMLElement);
     expect(screen.getByText(/Replying to/)).toBeInTheDocument();
     await releaseAll();
-    await waitFor(() => expect(sendText).toHaveBeenCalledWith(account.accountId, room, "second"));
+    await waitFor(() =>
+      expect(sendText).toHaveBeenCalledWith(account.accountId, room, 1, "second"),
+    );
     expect(sendReply).not.toHaveBeenCalled();
     expect(screen.getByText(/Replying to/)).toBeInTheDocument();
 
@@ -857,7 +884,7 @@ describe("ConversationPane", () => {
       }
     });
     await waitFor(() =>
-      expect(sendText).toHaveBeenCalledWith(account.accountId, room, "replacement"),
+      expect(sendText).toHaveBeenCalledWith(account.accountId, room, 1, "replacement"),
     );
     await waitFor(() => expect(mirrorDraft).toHaveBeenCalled());
     expect(vi.mocked(saveDraft).mock.calls.map((call) => call[2])).toEqual(["/plain replacement"]);
@@ -979,7 +1006,7 @@ describe("ConversationPane", () => {
     const cancel = await screen.findByRole("button", { name: "Cancel upload" });
     fireEvent.click(cancel);
     await waitFor(() => {
-      expect(cancelSend).toHaveBeenCalledWith(account.accountId, "!room:example.org", "media-1");
+      expect(cancelSend).toHaveBeenCalledWith(account.accountId, "!room:example.org", 1, "media-1");
     });
   });
 
@@ -1021,7 +1048,12 @@ describe("ConversationPane", () => {
     fireEvent.click(retry);
 
     await waitFor(() => {
-      expect(retrySend).toHaveBeenCalledWith(account.accountId, "!room:example.org", "outgoing-1");
+      expect(retrySend).toHaveBeenCalledWith(
+        account.accountId,
+        "!room:example.org",
+        1,
+        "outgoing-1",
+      );
     });
   });
 
@@ -1091,6 +1123,7 @@ describe("ConversationPane", () => {
       expect(sendReply).toHaveBeenCalledWith(
         account.accountId,
         "!room:example.org",
+        1,
         "orig-1",
         "my reply",
       );
@@ -1146,6 +1179,7 @@ describe("ConversationPane", () => {
       expect(editMessage).toHaveBeenCalledWith(
         account.accountId,
         "!room:example.org",
+        1,
         "own-1",
         "my edited message",
       );
@@ -1390,9 +1424,9 @@ describe("ConversationPane", () => {
     await waitFor(() => expect(screen.getByText("Not deleted")).toBeInTheDocument());
     expect(screen.queryByText("Message deleted")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(retrySend).toHaveBeenCalledWith(account.accountId, "!room:example.org", "r1");
+    expect(retrySend).toHaveBeenCalledWith(account.accountId, "!room:example.org", 1, "r1");
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(cancelSend).toHaveBeenCalledWith(account.accountId, "!room:example.org", "r1");
+    expect(cancelSend).toHaveBeenCalledWith(account.accountId, "!room:example.org", 1, "r1");
   });
 
   it("`⌫` on a selected own message opens the delete confirmation; a non-own does not", async () => {
@@ -1535,7 +1569,12 @@ describe("ConversationPane — held-aware Delete (Story 8.4)", () => {
     fireEvent.click(deleteBtn);
 
     await waitFor(() =>
-      expect(cancelHeldSend).toHaveBeenCalledWith(account.accountId, "!room:example.org", "held-1"),
+      expect(cancelHeldSend).toHaveBeenCalledWith(
+        account.accountId,
+        "!room:example.org",
+        "held-1",
+        1,
+      ),
     );
     // The held id must NEVER reach the redaction path.
     expect(deleteMessage).not.toHaveBeenCalled();
@@ -1574,7 +1613,12 @@ describe("ConversationPane — held-aware Delete (Story 8.4)", () => {
     fireEvent.keyDown(list, { key: "Backspace" });
 
     await waitFor(() =>
-      expect(cancelHeldSend).toHaveBeenCalledWith(account.accountId, "!room:example.org", "held-1"),
+      expect(cancelHeldSend).toHaveBeenCalledWith(
+        account.accountId,
+        "!room:example.org",
+        "held-1",
+        1,
+      ),
     );
     expect(deleteMessage).not.toHaveBeenCalled();
     expect(
@@ -1702,7 +1746,7 @@ describe("ConversationPane — receipts, typing, pagination (Story 3.9)", () => 
         "!room:example.org",
         expect.any(Function),
       );
-      expect(markRoomRead).toHaveBeenCalledWith(account.accountId, "!room:example.org");
+      expect(markRoomRead).toHaveBeenCalledWith(account.accountId, "!room:example.org", 1);
     });
   });
 
@@ -1755,6 +1799,7 @@ describe("ConversationPane — receipts, typing, pagination (Story 3.9)", () => 
       expect(paginateBackwards).toHaveBeenCalledWith(
         account.accountId,
         "!room:example.org",
+        1,
         expect.any(Number),
       ),
     );
@@ -1775,7 +1820,7 @@ describe("ConversationPane — receipts, typing, pagination (Story 3.9)", () => 
     expect(paginateBackwards).not.toHaveBeenCalled();
     expect(loadEarlierMessages).not.toHaveBeenCalled();
     fireEvent.click(more);
-    expect(loadEarlierMessages).toHaveBeenCalledWith(account.accountId, "!room:example.org");
+    expect(loadEarlierMessages).toHaveBeenCalledWith(account.accountId, "!room:example.org", 1);
   });
 
   // A phone showing a few short items cannot scroll, so neither a scroll nor
@@ -1789,7 +1834,7 @@ describe("ConversationPane — receipts, typing, pagination (Story 3.9)", () => 
     });
     const more = await screen.findByRole("button", { name: "Load earlier messages" });
     fireEvent.click(more);
-    expect(loadEarlierMessages).toHaveBeenCalledWith(account.accountId, "!room:example.org");
+    expect(loadEarlierMessages).toHaveBeenCalledWith(account.accountId, "!room:example.org", 1);
     expect(paginateBackwards).not.toHaveBeenCalled();
 
     const scroll = (await screen.findByLabelText("Messages")).parentElement as HTMLElement;
@@ -1880,7 +1925,7 @@ describe("ConversationPane — receipts, typing, pagination (Story 3.9)", () => 
       expect(more).toHaveFocus();
       expect(scrollTop).toBe(rows + 48);
       fireEvent.click(more);
-      expect(loadEarlierMessages).toHaveBeenCalledWith(account.accountId, "!room:example.org");
+      expect(loadEarlierMessages).toHaveBeenCalledWith(account.accountId, "!room:example.org", 1);
 
       // The window shrinks below the rows: it scrolls, and the button goes.
       viewport = 360;
@@ -1923,6 +1968,7 @@ describe("ConversationPane — receipts, typing, pagination (Story 3.9)", () => 
       expect(paginateBackwards).toHaveBeenCalledWith(
         account.accountId,
         "!room:example.org",
+        1,
         expect.any(Number),
       ),
     );
@@ -1941,7 +1987,7 @@ describe("ConversationPane — receipts, typing, pagination (Story 3.9)", () => 
     expect(screen.getByText("Couldn't load older messages.")).toBeInTheDocument();
     // The Retry goes to Rust's fill, which pages on from its failure (R509).
     fireEvent.click(retry);
-    expect(loadEarlierMessages).toHaveBeenCalledWith(account.accountId, "!room:example.org");
+    expect(loadEarlierMessages).toHaveBeenCalledWith(account.accountId, "!room:example.org", 1);
     expect(paginateBackwards).not.toHaveBeenCalled();
     expect(screen.queryByText("Couldn't load older messages.")).not.toBeInTheDocument();
   });
@@ -2287,7 +2333,7 @@ describe("ConversationPane — Incognito control (Story 8.2)", () => {
     const release = await screen.findByRole("button", { name: "Mark read publicly" });
     fireEvent.click(release);
     await waitFor(() =>
-      expect(releaseReceipt).toHaveBeenCalledWith(account.accountId, "!room:example.org"),
+      expect(releaseReceipt).toHaveBeenCalledWith(account.accountId, "!room:example.org", 1),
     );
     // Fired exactly once — the release action closes the popover so a stale re-click
     // can't double-fire.
@@ -2535,7 +2581,7 @@ describe("ConversationPane — an Undo lands in the room it was held in (R447)",
     hold(roomA, "plan.pdf");
     fireEvent.click(await screen.findByTestId("held-delete-button"));
     await waitFor(() =>
-      expect(cancelHeldSend).toHaveBeenCalledWith(account.accountId, roomA, "held-1"),
+      expect(cancelHeldSend).toHaveBeenCalledWith(account.accountId, roomA, "held-1", 1),
     );
 
     // B is opened before the cancel resolves.
@@ -2551,7 +2597,9 @@ describe("ConversationPane — an Undo lands in the room it was held in (R447)",
     expect(inB.value).toBe("");
     fireEvent.change(inB, { target: { value: "hello B" } });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
-    await waitFor(() => expect(sendText).toHaveBeenCalledWith(account.accountId, roomB, "hello B"));
+    await waitFor(() =>
+      expect(sendText).toHaveBeenCalledWith(account.accountId, roomB, 2, "hello B"),
+    );
     expect(sendAttachmentPath).not.toHaveBeenCalled();
 
     // Back in A, the line and the file are where they were held.
@@ -2565,6 +2613,7 @@ describe("ConversationPane — an Undo lands in the room it was held in (R447)",
       expect(sendAttachmentPath).toHaveBeenCalledWith(
         account.accountId,
         roomA,
+        3,
         "/data/outbox-files/held-1/plan.pdf",
         "for A",
       ),
@@ -2594,6 +2643,7 @@ describe("ConversationPane — an Undo lands in the room it was held in (R447)",
       expect(sendReplyToEvent).toHaveBeenCalledWith(
         account.accountId,
         roomA,
+        1,
         "$gone:example.org",
         "for A",
       ),

@@ -226,7 +226,7 @@ describe("undoHeldSend (shared undo effect, Story 8.4)", () => {
   it("cancels the held send and restores a non-empty returned body to the composer", async () => {
     mockCancel.mockResolvedValue(restored({ line: "restored body" }));
     await undoHeldSend("acctA", "!r1", "id1", STORES);
-    expect(mockCancel).toHaveBeenCalledWith("acctA", "!r1", "id1");
+    expect(mockCancel).toHaveBeenCalledWith("acctA", "!r1", "id1", null);
     expect(composerStore.getState().restoreBody).toBe("restored body");
     // The restore is scoped to the originating chat (never lands in another room).
     expect(composerStore.getState().restoreTarget).toEqual({ accountId: "acctA", roomId: "!r1" });
@@ -235,7 +235,7 @@ describe("undoHeldSend (shared undo effect, Story 8.4)", () => {
   it("does not restore when the cancel returns an empty body (already dispatched)", async () => {
     mockCancel.mockResolvedValue(restored());
     await undoHeldSend("acctA", "!r1", "id1", STORES);
-    expect(mockCancel).toHaveBeenCalledWith("acctA", "!r1", "id1");
+    expect(mockCancel).toHaveBeenCalledWith("acctA", "!r1", "id1", null);
     expect(composerStore.getState().restoreBody).toBeNull();
   });
 

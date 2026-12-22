@@ -1473,6 +1473,7 @@ pub(crate) fn to_ipc_error(err: CoreError) -> IpcError {
         CoreError::Platform(PlatformError::Unsupported(_)) | CoreError::Unsupported(_) => {
             (IpcErrorCode::Unsupported, false)
         }
+        CoreError::NotBuilt(_) => (IpcErrorCode::Unsupported, false),
         CoreError::Platform(PlatformError::DirUnavailable(_)) => (IpcErrorCode::Internal, false),
         CoreError::Platform(PlatformError::Keychain(_)) => (IpcErrorCode::Internal, false),
         // Story 14.7: backup exclusion is best-effort hardening — keeper-core logs and
@@ -2531,11 +2532,12 @@ pub async fn edit_history_get(
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
+    view: u64,
     item_key: String,
 ) -> Result<Vec<EditVersionVm>, IpcError> {
     state
         .accounts
-        .edit_history(&state.platform, &account_id, &room_id, &item_key)
+        .edit_history(&state.platform, &account_id, &room_id, view, &item_key)
         .await
         .map_err(to_ipc_error)
 }
@@ -3551,6 +3553,9 @@ pub async fn timeline_unsubscribe(
 /// over the existing timeline subscription (no echo is synthesized). An
 /// enqueue-time failure funnels through [`to_ipc_error`] to `SendFailed`.
 ///
+/// `view` is the view the message was written in: its timeline subscription's
+/// id, which every act of an open room names (D-52). A closed view is refused.
+///
 /// `line` is the composer line the person typed when it differs from `body` —
 /// `//etc` sent as `/etc`, `/plain …` (Story 100.5): a held send keeps it so
 /// Undo restores exactly that (R393). Absent, the body is the line.
@@ -3559,6 +3564,7 @@ pub async fn send_text(
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
+    view: u64,
     body: String,
     line: Option<String>,
 ) -> Result<(), IpcError> {
@@ -3568,6 +3574,7 @@ pub async fn send_text(
             &state.platform,
             &account_id,
             &room_id,
+            view,
             &body,
             keeper_core::send::MessageKind::Text,
             line.as_deref().unwrap_or(&body),
@@ -3586,6 +3593,7 @@ pub async fn send_emote(
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
+    view: u64,
     body: String,
     line: String,
 ) -> Result<(), IpcError> {
@@ -3595,6 +3603,7 @@ pub async fn send_emote(
             &state.platform,
             &account_id,
             &room_id,
+            view,
             &body,
             keeper_core::send::MessageKind::Emote,
             &line,
@@ -4201,6 +4210,7 @@ pub fn recording_reveal_folder() -> Result<(), IpcError> {
 /// Cancel a held send by its `id` (Story 8.3): delete the `outbox` row, persist its
 /// body as the Chat's Draft, and return what the composer restores — the line, the
 /// message a held reply answered, a held attachment's staged file (Story 101.3).
+/// `view` is the view the Undo was pressed in: a reply comes back with that view's key.
 /// Performs **zero** network dispatch. Cancel of an already-dispatched/absent row
 /// is an idempotent no-op that resolves with an empty line. Failures funnel through
 /// [`to_ipc_error`]. The body is never logged.
@@ -4209,11 +4219,12 @@ pub async fn cancel_held_send(
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
+    view: Option<u64>,
     id: String,
 ) -> Result<keeper_core::vm::HeldRestoreVm, IpcError> {
     state
         .accounts
-        .cancel_held_send(&state.platform, &account_id, &room_id, &id)
+        .cancel_held_send(&state.platform, &account_id, &room_id, view, &id)
         .await
         .map_err(to_ipc_error)
 }
@@ -4265,6 +4276,7 @@ pub async fn send_reply(
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
+    view: u64,
     in_reply_to_key: String,
     body: String,
 ) -> Result<(), IpcError> {
@@ -4274,6 +4286,7 @@ pub async fn send_reply(
             &state.platform,
             &account_id,
             &room_id,
+            view,
             &in_reply_to_key,
             &body,
         )
@@ -4291,12 +4304,20 @@ pub async fn send_reply_to_event(
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
+    view: u64,
     event_id: String,
     body: String,
 ) -> Result<(), IpcError> {
     state
         .accounts
-        .send_reply_to_event(&state.platform, &account_id, &room_id, &event_id, &body)
+        .send_reply_to_event(
+            &state.platform,
+            &account_id,
+            &room_id,
+            view,
+            &event_id,
+            &body,
+        )
         .await
         .map_err(to_ipc_error)
 }
@@ -4313,12 +4334,13 @@ pub async fn edit_message(
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
+    view: u64,
     item_key: String,
     body: String,
 ) -> Result<(), IpcError> {
     state
         .accounts
-        .edit_message(&account_id, &room_id, &item_key, &body)
+        .edit_message(&account_id, &room_id, view, &item_key, &body)
         .await
         .map_err(to_ipc_error)
 }
@@ -4337,12 +4359,13 @@ pub async fn toggle_reaction(
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
+    view: u64,
     item_key: String,
     emoji: String,
 ) -> Result<(), IpcError> {
     state
         .accounts
-        .toggle_reaction(&account_id, &room_id, &item_key, &emoji)
+        .toggle_reaction(&account_id, &room_id, view, &item_key, &emoji)
         .await
         .map_err(to_ipc_error)
 }
@@ -4364,11 +4387,12 @@ pub async fn resolve_timeline_event_key(
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
+    view: u64,
     event_id: String,
 ) -> Result<Option<String>, IpcError> {
     state
         .accounts
-        .resolve_timeline_event_key(&account_id, &room_id, &event_id)
+        .resolve_timeline_event_key(&account_id, &room_id, view, &event_id)
         .await
         .map_err(to_ipc_error)
 }
@@ -4386,11 +4410,12 @@ pub async fn delete_message(
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
+    view: u64,
     item_key: String,
 ) -> Result<(), IpcError> {
     state
         .accounts
-        .redact_message(&account_id, &room_id, &item_key, None)
+        .redact_message(&account_id, &room_id, view, &item_key, None)
         .await
         .map_err(to_ipc_error)
 }
@@ -4778,11 +4803,12 @@ pub async fn send_retry(
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
+    view: u64,
     item_key: String,
 ) -> Result<(), IpcError> {
     state
         .accounts
-        .retry_send(&account_id, &room_id, &item_key)
+        .retry_send(&account_id, &room_id, view, &item_key)
         .await
         .map_err(to_ipc_error)
 }
@@ -4799,6 +4825,7 @@ pub async fn send_attachment_path(
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
+    view: u64,
     path: String,
     caption: Option<String>,
 ) -> Result<(), IpcError> {
@@ -4808,6 +4835,7 @@ pub async fn send_attachment_path(
             &state.platform,
             &account_id,
             &room_id,
+            view,
             std::path::Path::new(&path),
             caption.as_deref(),
         )
@@ -4818,7 +4846,7 @@ pub async fn send_attachment_path(
 /// Send a path-less pasted clipboard image through the single dispatch gate (FR-13,
 /// FR-41, AD-4, AD-13, Story 3.7). The image **bytes** ride as a **raw binary IPC
 /// body** (`InvokeBody::Raw`, ~1× size, never base64/JSON) — the sanctioned
-/// exception for pastes with no OS path — with `accountId`/`roomId`/`filename`/
+/// exception for pastes with no OS path — with `accountId`/`roomId`/`view`/`filename`/
 /// `mime`/`caption` carried in **request headers** (filename + caption are
 /// percent-encoded so non-ASCII survives an ASCII-only header). Rust reads the raw
 /// body, decodes the headers, and enqueues the attachment; the local echo +
@@ -4839,6 +4867,9 @@ pub async fn send_attachment_bytes(
     let headers = request.headers();
     let account_id = required_header(headers, "x-account-id")?;
     let room_id = required_header(headers, "x-room-id")?;
+    let view = required_header(headers, "x-view")?
+        .parse::<u64>()
+        .map_err(|_| to_ipc_error(CoreError::Send(SendError::NoOpenTimeline)))?;
     // Filename + caption are percent-encoded by the caller so non-ASCII survives an
     // ASCII-only header value.
     let filename =
@@ -4851,6 +4882,7 @@ pub async fn send_attachment_bytes(
             &state.platform,
             &account_id,
             &room_id,
+            view,
             bytes,
             &filename,
             &mime,
@@ -4870,11 +4902,12 @@ pub async fn cancel_send(
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
+    view: u64,
     item_key: String,
 ) -> Result<(), IpcError> {
     state
         .accounts
-        .cancel_send(&account_id, &room_id, &item_key)
+        .cancel_send(&account_id, &room_id, view, &item_key)
         .await
         .map_err(to_ipc_error)
 }
@@ -4883,7 +4916,8 @@ pub async fn cancel_send(
 /// which dispatches a public `m.read` receipt on the room's latest event through
 /// the receipt/typing signals seam — other Matrix clients observe the advance — and
 /// clears any manual `m.marked_unread` flag. Works for any inbox row whether or not
-/// its timeline is open. Best-effort: a dispatch failure is logged and swallowed in
+/// its timeline is open: a row names no `view`, an open room its own, refused once
+/// it is closed (D-52). Best-effort: a dispatch failure is logged and swallowed in
 /// the core (no UI error), so this resolves `Ok` even then. A room-not-found /
 /// inactive account funnels through [`to_ipc_error`] to `TimelineUnavailable`.
 #[tauri::command]
@@ -4891,10 +4925,11 @@ pub async fn mark_room_read(
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
+    view: Option<u64>,
 ) -> Result<(), IpcError> {
     state
         .accounts
-        .mark_room_read(&state.platform, &account_id, &room_id)
+        .mark_room_read(&state.platform, &account_id, &room_id, view)
         .await
         .map_err(to_ipc_error)
 }
@@ -12250,10 +12285,11 @@ pub async fn release_receipt(
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
+    view: Option<u64>,
 ) -> Result<(), IpcError> {
     state
         .accounts
-        .release_receipt(&account_id, &room_id)
+        .release_receipt(&account_id, &room_id, view)
         .await
         .map_err(to_ipc_error)
 }
@@ -12281,11 +12317,12 @@ pub async fn paginate_backwards(
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
+    view: u64,
     num_events: u16,
 ) -> Result<bool, IpcError> {
     state
         .accounts
-        .paginate_backwards(&account_id, &room_id, num_events)
+        .paginate_backwards(&account_id, &room_id, view, num_events)
         .await
         .map_err(to_ipc_error)
 }
@@ -12300,10 +12337,11 @@ pub async fn load_earlier_messages(
     state: State<'_, AppState>,
     account_id: String,
     room_id: String,
+    view: u64,
 ) -> Result<(), IpcError> {
     state
         .accounts
-        .load_earlier_messages(&account_id, &room_id)
+        .load_earlier_messages(&account_id, &room_id, view)
         .await
         .map_err(to_ipc_error)
 }

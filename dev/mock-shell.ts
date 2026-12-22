@@ -198,6 +198,8 @@ import {
   markFreshTranscribed,
   mediaBlockMockHandlers,
 } from "./media-block-fixture";
+import { messagesCall, messengerHandlers } from "./messenger";
+import { roomsAtFake } from "./messenger/addresses";
 import {
   MOCK_ACTIONS,
   MOCK_LINUX,
@@ -10368,6 +10370,9 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     if (operation.startsWith("companion.")) {
       return companionCall(operation, payload.input);
     }
+    if (operation.startsWith("messages.")) {
+      return messagesCall(operation, payload.input) ?? Promise.reject(unknownOperation());
+    }
     if (!["a2ui.action_emit", "a2ui.state_get", "a2ui.surface_delete"].includes(operation)) {
       return Promise.reject(unknownOperation());
     }
@@ -10590,6 +10595,8 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   ...placesMockHandlers(),
   ...sessionHandlers,
   ...peopleHandlers,
+  ...messengerHandlers,
+  rooms_at: ({ addresses }) => roomsAtFake(CHAT_ROWS, addresses as string[]),
   ...instanceHandlers,
   git_retirement_notice: () => mockGitRetirementNotice,
   git_retirement_dismiss: () => {

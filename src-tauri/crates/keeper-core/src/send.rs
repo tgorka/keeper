@@ -31,11 +31,15 @@
 //!   ([`submit`] is `pub` so the two triggers can call it — the guard is that every
 //!   dispatch carries a caller-supplied user-initiated trigger, not that the function
 //!   is private.)
-//! - **Agents may *propose*; only the *user* approves.** A future agent contributes
-//!   by *writing a draft* (`dev.keeper.draft` account data) — a proposal is a stored
-//!   draft, never a dispatch. Turning a proposal into a sent message always passes
-//!   through the user pressing approve in the pane ([`SendTrigger::ApprovalPaneApprove`]).
-//!   Writing a draft never reaches this gate.
+//! - **Agents may *propose*; only the *user* approves.** An agent contributes by
+//!   leaving a draft through keeper's own door (`messages.draft`, D-52) — a proposal
+//!   is a stored draft, never a dispatch. It is kept on this device, apart from the
+//!   person's own unsent text, and never as `dev.keeper.draft` account data: that
+//!   lies unencrypted on the homeserver and would overwrite the person's draft.
+//!   Turning a proposal into a sent message always passes through the user: pressing
+//!   approve in the pane ([`SendTrigger::ApprovalPaneApprove`]), or taking the text
+//!   into the composer and sending it there ([`SendTrigger::ComposerSend`]).
+//!   Leaving a draft never reaches this gate.
 //! - **Adding a trigger or any unattended send path is a new planning-level
 //!   decision, not merely a code change.** A third [`SendTrigger`] variant, a third
 //!   [`submit`] caller, or any background/scheduled/automated/bulk send path is an
@@ -58,8 +62,9 @@
 //! send verbs each stay one call site), `exactly_two_legal_dispatch_triggers` (the
 //! wildcard-free exhaustiveness gate — a third variant fails to compile), and
 //! `submit_has_exactly_the_two_user_initiated_callers` (a source scan of production
-//! `account.rs` — a third or background [`submit`] caller fails the count, and so
-//! does any `.send_raw(`: since 108.2 keeper sends no event of its own type).
+//! `account.rs` and of every file under `account/` — a third or background
+//! [`submit`] caller in any of them fails the count, and so does any `.send_raw(`:
+//! since 108.2 keeper sends no event of its own type).
 //!
 //! Secret containment (NFR-9): neither the message body, a txn id, an event id,
 //! nor a token ever reaches `tracing` — logs carry the opaque room id only, via
@@ -600,24 +605,32 @@ mod tests {
         );
     }
 
-    /// AD-13 caller gate: `send::submit` has exactly the two user-initiated callers —
-    /// `send_text` (`ComposerSend`) and `send_approval` (`ApprovalPaneApprove`) — and
-    /// no third, background, scheduled, or bulk caller, and no other public API
-    /// dispatches. Scans the PRODUCTION slice of `account.rs` (everything before its
-    /// sole `#[cfg(test)]` marker) so this guard's own literals never self-match.
-    ///
-    /// A future third `send::submit(` call site (or a background/bulk dispatcher)
-    /// changes the count and fails this test, surfacing the change as an invariant
-    /// breach needing a planning decision.
-    #[test]
-    fn submit_has_exactly_the_two_user_initiated_callers() {
-        let full = include_str!("account.rs");
+    /// `account.rs` and every file under `account/`, by name, as the caller gate
+    /// reads them: `account.rs` up to its one `#[cfg(test)]`, every other file
+    /// whole. Left out is `account/tests/`, which `account.rs`'s test module alone
+    /// declares. Reading the directory makes the gate fail closed: a file added
+    /// tomorrow is read without anybody listing it (E05-REQ-11).
+    fn account_sources() -> Vec<(String, String)> {
+        use std::path::Path;
+
+        fn collect(dir: &Path, out: &mut Vec<(String, String)>) {
+            for entry in std::fs::read_dir(dir).expect("read account/") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    collect(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let source = std::fs::read_to_string(&path).expect("read a source");
+                    out.push((path.display().to_string(), source));
+                }
+            }
+        }
 
         // The scan splits production off the test module on the sole `#[cfg(test)]`
         // marker; assert there is exactly one, so a future second `#[cfg(test)]`
-        // block (which would make `.split(..).next()` silently truncate the scanned
-        // slice and could hide a `send::submit` caller after it) fails loudly here
-        // instead of passing on a partial scan.
+        // block (which would silently truncate the scanned slice and could hide a
+        // `send::submit` caller after it) fails loudly here instead of passing on a
+        // partial scan.
+        let full = include_str!("account.rs");
         let markers = full.matches("#[cfg(test)]").count();
         assert_eq!(
             markers, 1,
@@ -626,72 +639,153 @@ mod tests {
              and could hide a `send::submit` caller — the scan must be updated before \
              it can be trusted."
         );
-        let source = full
+        let production = full
             .split("#[cfg(test)]")
             .next()
-            .expect("production source precedes the test module");
+            .expect("production source");
+        let mut sources = vec![("account.rs".to_owned(), production.to_owned())];
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/account");
+        collect(&dir, &mut sources);
+        let tests = dir.join("tests").display().to_string();
+        sources.retain(|(name, _)| !name.starts_with(&tests));
+        sources
+    }
 
+    /// What is wrong with who calls the send gate in `sources`, or nothing.
+    ///
+    /// `send::submit` has exactly the two user-initiated callers — `send_text`
+    /// (`ComposerSend`) and `send_approval` (`ApprovalPaneApprove`) — and no
+    /// third, background, scheduled, or bulk caller. The sibling gates keep the
+    /// callers they have, and nothing here reaches past `send.rs` to the SDK. It
+    /// reads text, not types: it stops a slip, not somebody who hides a send.
+    fn caller_faults(sources: &[(String, String)]) -> Vec<String> {
         // Whitespace-normalize before counting so a rustfmt-reformatted or multi-line
         // call site (`send::submit(\n    &tl, ..)`, `SendTrigger::ComposerSend)\n .await`)
         // still counts — the guard must not be defeated by mere reformatting. A
         // `crate::send::submit(` prefix still matches `send::submit(` as a substring.
-        let normalized: String = source.split_whitespace().collect();
+        // Rustdoc names the gates in brackets, with no `(` and no `).await`.
+        let normalized: Vec<(&str, String)> = sources
+            .iter()
+            .map(|(name, source)| (name.as_str(), source.split_whitespace().collect()))
+            .collect();
+        let mut faults = Vec::new();
+        for (what, call, allowed) in [
+            // Composer + approval; a third is a planning decision, not an edit.
+            ("callers of the gate", "send::submit(", 2),
+            ("composer sends", "SendTrigger::ComposerSend).await", 1),
+            ("approvals", "SendTrigger::ApprovalPaneApprove).await", 1),
+            // The deferred completion (Story 8.3): besides `submit`, in send.rs, the
+            // SDK-enqueue primitive's only caller is the outbox scheduler.
+            ("callers of the enqueue primitive", "send::dispatch(", 1),
+            // The sibling gates, each with the callers it has: a reply by key and by
+            // event, held and at once; a file by path, by bytes and held.
+            ("replies by key", "send::submit_reply(", 1),
+            ("replies by event", "send::submit_reply_to(", 2),
+            ("files", "send::submit_attachment(", 3),
+            ("edits", "send::submit_edit(", 1),
+            // Any event type at all: until the agents left Matrix (108.2) their
+            // events went out through one; now it would be an open door.
+            ("raw events", ".send_raw(", 0),
+            // The SDK's own sends stay in send.rs, and so does what they are given.
+            ("the SDK's replies", ".send_reply(", 0),
+            ("the SDK's files", ".send_attachment(", 0),
+            ("the SDK's sends", "timeline.send(", 0),
+            ("message contents", "RoomMessageEventContent", 0),
+            ("event contents", "AnyMessageLikeEventContent", 0),
+        ] {
+            let found: Vec<&str> = normalized
+                .iter()
+                .flat_map(|(name, source)| source.matches(call).map(move |_| *name))
+                .collect();
+            if found.len() != allowed {
+                faults.push(format!("{what}: {allowed} allowed, found in {found:?}"));
+            }
+        }
+        // A gate brought in by its bare name would be called as `submit(…)`, which
+        // the counts above cannot see: it is always named through `send::`.
+        for (name, source) in &normalized {
+            for gate in ["submit", "dispatch"] {
+                let bare = [format!("send::{gate};"), format!("send::{gate}as")];
+                let listed = source.split("send::{").skip(1).any(|list| {
+                    let list = list.split('}').next().unwrap_or_default();
+                    list.split(',').any(|item| {
+                        item == gate
+                            || item
+                                .strip_prefix(gate)
+                                .is_some_and(|rest| rest.starts_with("as"))
+                    })
+                });
+                if listed || bare.iter().any(|form| source.contains(form)) {
+                    faults.push(format!("{name} brings in `{gate}` by its bare name"));
+                }
+            }
+            if source.contains("send::*") {
+                faults.push(format!("{name} brings in everything of `send`"));
+            }
+            if source.contains("crate::sendas") || source.contains("send::{selfas") {
+                faults.push(format!("{name} calls `send` by another name"));
+            }
+        }
+        faults
+    }
 
-        // The gate must have exactly two call sites. The prose reference in rustdoc
-        // is `[`send::submit`]` (no `(`), so it does not match.
-        let submit_calls = normalized.matches("send::submit(").count();
-        assert_eq!(
-            submit_calls, 2,
-            "AD-13: `send::submit(` must have exactly two production callers \
-             (composer + approval); found {submit_calls}. A third or background caller \
-             is an invariant breach requiring a planning decision."
-        );
+    /// AD-13 caller gate, over `account.rs` and every file under `account/`: see
+    /// [`caller_faults`]. A failure here surfaces an invariant breach that needs a
+    /// planning decision.
+    #[test]
+    fn submit_has_exactly_the_two_user_initiated_callers() {
+        let sources = account_sources();
+        for name in [
+            "open_views.rs",
+            "rooms.rs",
+            "threads.rs",
+            "people.rs",
+            "one_room.rs",
+        ] {
+            assert!(
+                sources.iter().any(|(path, _)| path.ends_with(name)),
+                "account/{name} is read"
+            );
+        }
+        let faults = caller_faults(&sources);
+        assert!(faults.is_empty(), "AD-13: {faults:#?}");
+    }
 
-        // Call forms (with `).await`) dodge the bracketed `[`SendTrigger::…`]` rustdoc
-        // reference at account.rs:2172. Each user-initiated trigger appears exactly
-        // once at a real call site.
-        let composer_calls = normalized
-            .matches("SendTrigger::ComposerSend).await")
-            .count();
-        assert_eq!(
-            composer_calls, 1,
-            "AD-13: exactly one `ComposerSend` dispatch call site expected; found {composer_calls}."
-        );
-        let approval_calls = normalized
-            .matches("SendTrigger::ApprovalPaneApprove).await")
-            .count();
-        assert_eq!(
-            approval_calls, 1,
-            "AD-13: exactly one `ApprovalPaneApprove` dispatch call site expected; found {approval_calls}."
-        );
-
-        // AD-13 (Story 8.3): the deferred completion path. `send::dispatch(` is the
-        // SDK-enqueue primitive; besides `submit` (which lives in send.rs, not
-        // account.rs) its ONLY caller is the outbox scheduler in account.rs. Exactly
-        // one `send::dispatch(` call site may appear in production `account.rs` — the
-        // scheduler. A second one (a new background/bulk drainer) changes this count
-        // and fails the guard, surfacing it as an invariant breach needing a planning
-        // decision. The rustdoc references in this file are `[`send::dispatch`]`
-        // (no `(`), so they don't match.
-        let dispatch_calls = normalized.matches("send::dispatch(").count();
-        assert_eq!(
-            dispatch_calls, 1,
-            "AD-13: `send::dispatch(` must have exactly one non-`submit` production \
-             caller in account.rs (the outbox scheduler); found {dispatch_calls}. A \
-             second caller is an invariant breach requiring a planning decision."
-        );
-
-        // `Room::send_raw` takes any event type. The person's agent events
-        // (stories 91.2, 93.3) went out through one, until the agents left
-        // Matrix (108.2): what keeper tells an agent is now a row on the agents
-        // server, so a `send_raw` here would be an open door for a
-        // `dev.keeper.agent.*` event nobody reads any more.
-        let raw_calls = normalized.matches(".send_raw(").count();
-        assert_eq!(
-            raw_calls, 0,
-            "AD-13: keeper sends no raw Matrix event since 108.2; found {raw_calls} \
-             `.send_raw(` call sites in account.rs."
-        );
+    /// The gate's own test (E05-REQ-11): a third caller fails it, wherever under
+    /// `account/` it stands and however it names the gate.
+    #[test]
+    fn a_third_caller_under_account_fails_the_gate() {
+        for third in [
+            "async fn f() { send::submit(&timeline, body, kind, trigger).await; }",
+            "crate::send::submit(\n    &timeline,\n    body,\n)",
+            "send::dispatch(&timeline, body, kind).await?;",
+            "room.send_raw(\"m.room.message\", content).await?;",
+            "use crate::send::submit;",
+            "use crate::send::submit as go;",
+            "use crate::send::{self, submit};",
+            "use crate::send::{submit as go, SendTrigger};",
+            "use crate::send::{MessageKind, dispatch, SendTrigger};",
+            "use crate::send::*;",
+            "use crate::send as gate;",
+            "use crate::send::{self as gate, MessageKind};",
+            "timeline.send(content).await?;",
+            "view.timeline.send(content.into()).await?;",
+            "open.send(RoomMessageEventContent::text_plain(body).into()).await?;",
+            "timeline.send_reply(content, event).await?;",
+            "timeline.send_attachment(source, mime, config).await?;",
+            "send::submit_reply(&timeline, key, body).await?;",
+            "send::submit_reply_to(&timeline, event, body).await?;",
+            "send::submit_attachment(&timeline, bytes, name, mime, None).await?;",
+        ] {
+            let mut sources = account_sources();
+            assert!(caller_faults(&sources).is_empty());
+            let rooms = sources
+                .iter_mut()
+                .find(|(path, _)| path.ends_with("account/rooms.rs"))
+                .expect("account/rooms.rs");
+            rooms.1.push_str(third);
+            assert!(!caller_faults(&sources).is_empty(), "{third}");
+        }
     }
 
     /// FR-41 / AD-13 single-dispatch-gate guard: the SDK content-send call

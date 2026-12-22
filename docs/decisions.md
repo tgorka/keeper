@@ -2657,3 +2657,52 @@ companion's architecture names these decisions CO/AD-1, 2, 4 and 8.
   data lives in a directory of its own (mode 0700), so none meets what an earlier one left. It shows every option of T3's web client; what T3 does only in
   its desktop app stays there.
 - **Status / owner:** decided 2026-12-22 for the companion initiative; the owner.
+
+## D-52 — People stay in keeper's messenger, beside the companion
+
+The companion (D-50) is where a person works with coding agents. People are talked to in keeper's own
+messenger, in a window beside it. Companion E05 S1 fixes how; the architecture names it CO/AD-15.
+What each part is and where it lives: [messages.md](messages.md).
+
+- **No automated send.** An agent drafts, the person sends. The two send triggers of `send.rs` stay
+  two: the composer and Approvals. The test that counts their callers reads every file under
+  `keeper-core/src/account/`, so a new file is no way round it.
+- **The view decides.** A room may be open in more than one view: the main window's, the messages
+  window's, a thread's. A message's key counts up in each view on its own, so every act of an open
+  room — send, reply, edit, react, delete, retry, page, mark read — and the address of every picture
+  name the view they belong to. keeper looks the message up in that view and in no other; when it is
+  not there, or the view is closed, keeper refuses and changes nothing, Undo Send's hold included. An
+  act made in no view (Approvals, the outbox, a chat row) uses the newest view of the whole room, or a
+  timeline of its own, and never a thread's: what is sent through that lands in the thread.
+- **One messages window, one room at a time, no chat list.** Rust keeps one inbox and one bridge health
+  subscription a process, and a second window's would stop the main window's. The list stays in Chats
+  and on the Messages place. The window reaches the commands and operations `window_gate` names for it
+  and no other; sending text, otherwise the main window's alone, is its one named exception. "From the
+  companion" means the Companion place and its sessions' rooms: the companion window is T3 Code's page
+  and can call nothing of keeper's (CO/AD-8).
+- **A program may leave a draft and learns nothing.** `messages.draft` is `write`, itself the proposal,
+  through the command line and MCP only. It is refused while the person refuses writes, and waits even
+  where writes are applied: no new switch. Its answer is an id and "waiting", whether or not the room
+  exists. `messages.drafts` and `messages.next` are `secret` and `messages.settle` is `decide`, for the
+  main and the messages window; through every door they are an unknown id, and through the browser's so
+  is `messages.draft`; what lists operations and modules names them to no door that does not reach them.
+  No window may dispatch `messages.draft`, and the detached Atlas none of the four.
+- **A program's draft stays on this device** until the person sends or uses it, apart from the person's
+  own unsent text. It is not written as `dev.keeper.draft` account data, as `send.rs` once foresaw:
+  that would put it unencrypted on a server and over the person's own draft.
+- **Threads:** an answer in a thread stays in the room's timeline too, marked, so nothing is hidden and
+  unread counts and receipts work as before. No view model gains an event id: a thread's root is named
+  by its key in a view.
+- **A group room** is a private, encrypted Matrix room on one account. A group on Slack or Discord is
+  made there, and its bridge brings it here.
+- **A contact is a note** of `type: person` with `handles:`, of one drive; the same person's notes in
+  two drives are two people. The forms of an address are `matrix:u/ana:example.org`,
+  `mailto:ana@example.org`, `slack:<team>/<user>` and `discord:<user>`; a bare Matrix id or mail address
+  is read as well. A room is `matrix:roomid/<id>`, as the Matrix URI scheme writes it. Their rooms are
+  the direct chats with them and the rooms of at most 20 people they are in. A note can be wrong, so
+  keeper shows the address beside the name.
+- **A session names its rooms and people** in its README: `rooms:` holds Matrix URIs, `people:` paths of
+  notes from the drive's root, so it can name nobody in another drive. A list gives nobody a right. Both
+  are read from the graph on this device: no new index and no change of a contract.
+- **Status / owner:** decided 2026-12-22 for the companion initiative; the owner. The contract is built;
+  each part says that it is not available until its own story lands.

@@ -11,32 +11,19 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use matrix_sdk::config::SyncSettings;
-use matrix_sdk::ruma::OwnedRoomId;
-use matrix_sdk::Client;
 use serde_json::{json, Value};
 
 use crate::account::lifetime::Pause;
-use crate::account::AccountManager;
-use crate::forges::testing::{self, FakePlatform, Reply, Seen as Request};
+use crate::account::tests::homeserver::{state, sync_once, Homeserver, Person, ME};
 use crate::vm::{InboxBatch, InboxOp, NetworksSnapshot, SpacesSnapshot};
 
-const ME: &str = "@tgorka:h";
 /// The account the tests sign in first, and a second one added after it.
 const LIVE: &str = "acct-live";
 const SECOND: &str = "acct-second";
 /// How many rooms the first sync brings.
 const ROOMS: usize = 30;
 
-type Syncs = Arc<Mutex<std::collections::VecDeque<Value>>>;
 type Batches = Arc<Mutex<Vec<InboxBatch>>>;
-
-fn state(kind: &str, key: &str, sender: &str, content: Value, n: u64) -> Value {
-    json!({
-        "type": kind, "state_key": key, "sender": sender, "content": content,
-        "event_id": format!("$s{n}:h"), "origin_server_ts": 1_000 + n,
-    })
-}
 
 /// The first sync: `ROOMS` group chats of the person's.
 fn first_sync() -> Value {
@@ -58,43 +45,12 @@ fn first_sync() -> Value {
     json!({ "next_batch": "s1", "rooms": { "join": join } })
 }
 
-/// A homeserver that answers the queued `/sync`s in order, then nothing new,
-/// and refuses the sliding sync an account's sync service asks for: these
-/// tests sync by hand.
-fn homeserver() -> (testing::Fake, Syncs) {
-    let syncs: Syncs = Arc::new(Mutex::new(std::collections::VecDeque::from([first_sync()])));
-    let queued = Arc::clone(&syncs);
-    let fake = testing::serve(move |seen: &Request| {
-        let path = seen.path.as_str();
-        if path.contains("msc3575") {
-            return Reply::json(404, r#"{"errcode":"M_UNRECOGNIZED","error":"no"}"#);
-        }
-        if path.ends_with("/sync") {
-            let next = queued.lock().expect("syncs").pop_front();
-            return Reply::json(
-                200,
-                &next
-                    .unwrap_or_else(|| json!({"next_batch": "idle"}))
-                    .to_string(),
-            );
-        }
-        if path.ends_with("/versions") {
-            return Reply::json(200, r#"{"versions":["v1.1","v1.11","v1.12"]}"#);
-        }
-        if path.ends_with("/keys/upload") {
-            return Reply::json(200, r#"{"one_time_key_counts":{"signed_curve25519":50}}"#);
-        }
-        if path.ends_with("/keys/query") {
-            return Reply::json(200, r#"{"device_keys":{},"failures":{}}"#);
-        }
-        Reply::json(404, r#"{"errcode":"M_NOT_FOUND","error":"no"}"#)
-    });
-    (fake, syncs)
-}
-
-/// The person's session as keeper keeps it in the keychain.
-fn session_blob() -> String {
-    format!(r#"{{"kind":"Password","user_id":"{ME}","device_id":"MAC","access_token":"t"}}"#)
+/// The homeserver, its first sync queued. It refuses the sliding sync an
+/// account's sync service asks for: these tests sync by hand.
+fn homeserver() -> Homeserver {
+    let server = Homeserver::new();
+    server.queue_sync(first_sync());
+    server
 }
 
 /// Wait up to `bound` for `ready` to resolve true.
@@ -113,43 +69,7 @@ where
     ready().await
 }
 
-/// An account manager on a scratch platform, as the shell holds one.
-struct Signed {
-    platform: Arc<FakePlatform>,
-    manager: AccountManager,
-}
-
-impl Signed {
-    fn new() -> Signed {
-        let platform = Arc::new(FakePlatform::default());
-        let manager = AccountManager::new(platform.as_ref(), &platform.data_dir);
-        Signed { platform, manager }
-    }
-
-    fn platform(&self) -> Arc<dyn crate::platform::Platform> {
-        self.platform.clone()
-    }
-
-    /// Sign `account` in as the person against `homeserver`, added at
-    /// `created`: accounts are started in the order they were added.
-    fn sign_in_at(&self, account: &str, homeserver: &str, created: i64) {
-        use crate::platform::Platform;
-        crate::registry::insert_account(
-            &self.platform.data_dir,
-            account,
-            ME,
-            homeserver,
-            "MAC",
-            created,
-            0,
-            "password",
-        )
-        .expect("registry");
-        self.platform
-            .keychain_set(&crate::auth::session_keychain_key(account), &session_blob())
-            .expect("keychain");
-    }
-
+impl Person {
     /// Inbox producer tasks of `account` running now, whichever
     /// subscription started them.
     fn running(&self, account: &str) -> usize {
@@ -169,32 +89,6 @@ impl Signed {
             .await
             .as_ref()
             .map(|handle| handle.subscription_id)
-    }
-
-    /// What one `/sync` of `homeserver` brings, already in `account`'s
-    /// store, as a launch finds it.
-    async fn warm(&self, account: &str, homeserver: &str) {
-        let sdk = self
-            .platform
-            .data_dir
-            .join("accounts")
-            .join(account)
-            .join("sdk");
-        let client = Client::builder()
-            .homeserver_url(homeserver)
-            .sqlite_store(&sdk, None)
-            .build()
-            .await
-            .expect("client");
-        let session: matrix_sdk::authentication::matrix::MatrixSession = serde_json::from_value(
-            json!({ "user_id": ME, "device_id": "MAC", "access_token": "t" }),
-        )
-        .expect("session");
-        client.restore_session(session).await.expect("restore");
-        client
-            .sync_once(SyncSettings::default().timeout(Duration::ZERO))
-            .await
-            .expect("sync");
     }
 
     /// Subscribe the merged inbox, as the Chats view does, its Inbox window
@@ -217,22 +111,10 @@ impl Signed {
             .await
             .expect("subscribed")
     }
-
-    /// `account`'s live client, its sync service stopped: these tests sync
-    /// by hand.
-    async fn live(&self, account: &str) -> Client {
-        let (client, sync) = {
-            let accounts = self.manager.accounts.lock().await;
-            let handle = accounts.get(account).expect("live");
-            (handle.client.clone(), Arc::clone(&handle.sync))
-        };
-        sync.stop().await;
-        client
-    }
 }
 
 /// Subscribe the merged inbox on its own task.
-fn subscribing(signed: &Arc<Signed>, inbox: &Batches) -> tokio::task::JoinHandle<u64> {
+fn subscribing(signed: &Arc<Person>, inbox: &Batches) -> tokio::task::JoinHandle<u64> {
     let (signed, inbox) = (Arc::clone(signed), Arc::clone(inbox));
     tokio::spawn(async move { signed.subscribe(&inbox).await })
 }
@@ -252,7 +134,7 @@ fn drawn(inbox: &Batches, account: &str) -> bool {
 
 /// What a subscription registered of `account` once published: whether any
 /// producer of it is registered or runs.
-fn producing(signed: &Signed, account: &str) -> bool {
+fn producing(signed: &Person, account: &str) -> bool {
     signed.manager.inbox_owners.registered(account) > 0 || signed.running(account) > 0
 }
 
@@ -261,9 +143,9 @@ fn producing(signed: &Signed, account: &str) -> bool {
 /// producer and draws none of its rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_subscription_that_resumes_after_a_sign_out_registers_nothing_of_it() {
-    let (fake, _) = homeserver();
-    let signed = Arc::new(Signed::new());
-    signed.sign_in_at(LIVE, &fake.base, 1);
+    let server = homeserver();
+    let signed = Arc::new(Person::new());
+    signed.sign_in_at(LIVE, server.base(), 1);
     let paused = signed
         .manager
         .lifetimes
@@ -295,9 +177,9 @@ async fn a_subscription_that_resumes_after_a_sign_out_registers_nothing_of_it() 
 /// them as it publishes: none runs, none of the rows is drawn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_subscription_that_publishes_after_a_sign_out_stops_what_it_built() {
-    let (fake, _) = homeserver();
-    let signed = Arc::new(Signed::new());
-    signed.sign_in_at(LIVE, &fake.base, 1);
+    let server = homeserver();
+    let signed = Arc::new(Person::new());
+    signed.sign_in_at(LIVE, server.base(), 1);
     let paused = signed.manager.lifetimes.pause_at(Pause::Publishing);
     let inbox = Batches::default();
     let subscription = subscribing(&signed, &inbox);
@@ -333,11 +215,11 @@ async fn a_subscription_that_publishes_after_a_sign_out_stops_what_it_built() {
 /// account runs or comes back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sign_out_while_the_inbox_waits_on_another_account_stops_every_producer_of_it() {
-    let (fake, _) = homeserver();
-    let signed = Arc::new(Signed::new());
-    signed.sign_in_at(LIVE, &fake.base, 1);
-    signed.sign_in_at(SECOND, &fake.base, 2);
-    signed.warm(LIVE, &fake.base).await;
+    let server = homeserver();
+    let signed = Arc::new(Person::new());
+    signed.sign_in_at(LIVE, server.base(), 1);
+    signed.sign_in_at(SECOND, server.base(), 2);
+    signed.warm(LIVE, server.base()).await;
     let waiting = signed
         .manager
         .lifetimes
@@ -396,11 +278,11 @@ async fn a_sign_out_while_the_inbox_waits_on_another_account_stops_every_produce
 /// every producer there is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_older_inbox_subscription_finishing_last_leaves_the_newer_one_in_charge() {
-    let (fake, _) = homeserver();
-    let signed = Arc::new(Signed::new());
-    signed.sign_in_at(LIVE, &fake.base, 1);
-    signed.sign_in_at(SECOND, &fake.base, 2);
-    signed.warm(LIVE, &fake.base).await;
+    let server = homeserver();
+    let signed = Arc::new(Person::new());
+    signed.sign_in_at(LIVE, server.base(), 1);
+    signed.sign_in_at(SECOND, server.base(), 2);
+    signed.warm(LIVE, server.base()).await;
     let waiting = signed
         .manager
         .lifetimes
@@ -468,10 +350,10 @@ async fn an_older_inbox_subscription_finishing_last_leaves_the_newer_one_in_char
 /// inbox, its producers and the palette.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_old_subscription_finishing_after_a_new_activation_leaves_the_new_one_intact() {
-    let (fake, _) = homeserver();
-    let signed = Arc::new(Signed::new());
-    signed.sign_in_at(LIVE, &fake.base, 1);
-    signed.warm(LIVE, &fake.base).await;
+    let server = homeserver();
+    let signed = Arc::new(Person::new());
+    signed.sign_in_at(LIVE, server.base(), 1);
+    signed.warm(LIVE, server.base()).await;
     let paused = signed.manager.lifetimes.pause_at(Pause::Publishing);
     let (old_inbox, fresh_inbox) = (Batches::default(), Batches::default());
     let old = subscribing(&signed, &old_inbox);
@@ -507,10 +389,10 @@ async fn an_old_subscription_finishing_after_a_new_activation_leaves_the_new_one
 /// of an account that is going.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_producer_has_no_effect_once_its_account_began_closing() {
-    let (fake, syncs) = homeserver();
-    let signed = Arc::new(Signed::new());
-    signed.sign_in_at(LIVE, &fake.base, 1);
-    signed.warm(LIVE, &fake.base).await;
+    let server = homeserver();
+    let signed = Arc::new(Person::new());
+    signed.sign_in_at(LIVE, server.base(), 1);
+    signed.warm(LIVE, server.base()).await;
     let inbox = Batches::default();
     let _chats = signed.subscribe(&inbox).await;
     assert!(
@@ -531,7 +413,7 @@ async fn a_producer_has_no_effect_once_its_account_began_closing() {
         .reached
         .await
         .expect("the teardown began, its producers not stopped yet");
-    syncs.lock().expect("syncs").push_back(json!({
+    server.queue_sync(json!({
         "next_batch": "s2",
         "rooms": { "join": { "!new:h": {
             "state": { "events": [
@@ -541,12 +423,8 @@ async fn a_producer_has_no_effect_once_its_account_began_closing() {
             "timeline": { "events": [], "limited": false },
         }}},
     }));
-    client
-        .sync_once(SyncSettings::default().timeout(Duration::ZERO))
-        .await
-        .expect("a new room");
-    let new_room = OwnedRoomId::try_from("!new:h").expect("room id");
-    assert!(client.get_room(&new_room).is_some(), "the room came");
+    sync_once(&client).await;
+    assert!(Person::holds(&client, "!new:h"), "the room came");
     assert!(
         eventually(Duration::from_secs(5), || async {
             signed.running(LIVE) <= 1

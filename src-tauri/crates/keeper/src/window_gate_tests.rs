@@ -80,6 +80,9 @@ fn every_sensitive_command_is_main_only() {
         ] {
             assert!(!admits(label, name), "{label} {name}");
         }
+        // D-52: the messages window is keeper's messenger, so it sends text;
+        // that one command is the whole of the exception.
+        assert_eq!(admits("messages", name), name == "send_text", "{name}");
     }
 }
 
@@ -199,13 +202,16 @@ fn a_journey_window_dispatches_only_reads_and_a_persons_edits() {
         .chain(keeper_graph_api::OPERATIONS)
         .chain(keeper_files_api::catalogue::OPERATIONS)
         .chain(keeper_a2ui_api::catalogue::OPERATIONS)
-        .chain(keeper_companion_api::OPERATIONS);
+        .chain(keeper_companion_api::OPERATIONS)
+        .chain(keeper_messages_api::OPERATIONS);
     let mut refused_effects = Vec::new();
     for spec in specs {
-        // CO/AD-4: the companion window's two are no webview's, `main` included.
+        // CO/AD-4, D-52: the companion window's two and a program's draft are no
+        // webview's, `main` included.
         assert_eq!(
             admit_effect("main", spec.id, Some(spec.effect)).is_ok(),
-            !keeper_companion_api::NATIVE_ONLY.contains(&spec.id),
+            !keeper_companion_api::NATIVE_ONLY.contains(&spec.id)
+                && spec.id != keeper_messages_api::DRAFT,
             "{}",
             spec.id
         );
@@ -334,6 +340,130 @@ fn the_companion_window_is_no_webviews_and_the_atlas_is_admitted_by_name() {
     }
 }
 
+/// E05-REQ-08 (Companion E05 S1, D-52): each messages operation, and the four
+/// reads, from each window. A program's draft is no window's, whatever effect a
+/// catalogue lists for it; the person's three are the main and the messages
+/// window's; the detached Atlas, quick capture and a label keeper does not build
+/// reach none.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn the_messages_operations_are_the_persons_two_windows() {
+    use keeper_messages_api::{DRAFT, DRAFTS, NEXT, SETTLE};
+    use keeper_runtime_api::Effect;
+
+    const LABELS: [&str; 7] = [
+        "main",
+        "messages",
+        "journey-0123456789abcdef",
+        "quick-capture",
+        "voice",
+        "print-a1",
+        "nobody",
+    ];
+    let effects = [
+        Some(Effect::Read),
+        Some(Effect::Write),
+        Some(Effect::Decide),
+        Some(Effect::Secret),
+        None,
+    ];
+    for label in LABELS {
+        let persons = ["main", "messages"].contains(&label);
+        for effect in effects {
+            for id in [DRAFTS, NEXT, SETTLE] {
+                assert_eq!(
+                    admit_effect(label, id, effect).is_ok(),
+                    persons,
+                    "{label} {id}"
+                );
+            }
+            for id in [DRAFT, "messages.nope", "messages"] {
+                let refused = admit_effect(label, id, effect).expect_err(id);
+                assert_eq!(refused.reason, "core_window_refused", "{label} {id}");
+            }
+        }
+    }
+    // Of every other module the messages window dispatches four reads.
+    let specs = keeper_app_api::OPERATIONS
+        .iter()
+        .chain(keeper_link_api::OPERATIONS)
+        .chain(keeper_graph_api::OPERATIONS)
+        .chain(keeper_files_api::catalogue::OPERATIONS)
+        .chain(keeper_a2ui_api::catalogue::OPERATIONS)
+        .chain(keeper_companion_api::OPERATIONS)
+        .chain(keeper_messages_api::OPERATIONS);
+    let mut admitted: Vec<&str> = specs
+        .filter(|spec| admit_effect("messages", spec.id, Some(spec.effect)).is_ok())
+        .map(|spec| spec.id)
+        .collect();
+    admitted.sort_unstable();
+    assert_eq!(
+        admitted,
+        [
+            "app.domains",
+            "files.ls",
+            "graph.cypher",
+            "graph.view_node",
+            DRAFTS,
+            NEXT,
+            SETTLE,
+        ]
+    );
+    // A read that became anything else is refused, and so is one no catalogue lists.
+    for id in MESSAGES_OPERATIONS {
+        assert!(
+            admit_effect("messages", id, Some(Effect::Write)).is_err(),
+            "{id}"
+        );
+        assert!(admit_effect("messages", id, None).is_err(), "{id}");
+    }
+}
+
+/// E05-REQ-08: the messenger's commands beside the companion, from each window:
+/// opening the messages window, a person's rooms and a session's links are the
+/// main window's; a room, its thread and its people both windows'; the detached
+/// Atlas has none.
+#[test]
+fn the_messengers_commands_are_the_windows_the_contract_names() {
+    let all = registered();
+    let both = [
+        "rooms_at",
+        "conversation_room",
+        "thread_subscribe",
+        "room_create",
+        "room_people",
+        "room_person_remove",
+        "room_rename",
+    ];
+    let mains = ["messages_open", "people_rooms", "session_links_edit"];
+    for name in both.iter().chain(&mains) {
+        assert!(all.iter().any(|n| n == name), "{name} is registered");
+        assert!(admits("main", name), "{name}");
+        assert_eq!(admits("messages", name), both.contains(name), "{name}");
+        for label in [
+            "journey-0123456789abcdef",
+            "quick-capture",
+            "voice",
+            "nobody",
+        ] {
+            assert!(!admits(label, name), "{label} {name}");
+        }
+    }
+    // What the main window keeps one of, and what is not a chat's.
+    for name in [
+        "inbox_subscribe",
+        "bridge_subscribe_health",
+        "sign_out",
+        "approve_draft",
+        "list_pending_drafts",
+        "files_readonly_get",
+        "notes_open",
+    ] {
+        assert!(all.iter().any(|n| n == name), "{name} is registered");
+        assert!(!admits("messages", name), "{name}");
+    }
+}
+
 /// A journey window sends the bytes it holds, never a path of this device for
 /// keeper to read; keeper's own window may name one.
 #[test]
@@ -373,8 +503,9 @@ fn an_unlisted_operation_is_refused_to_every_window_but_main() {
 #[test]
 fn every_window_but_main_invokes_only_its_allowlist() {
     let all = registered();
-    let lists: [(&str, &[&str]); 4] = [
+    let lists: [(&str, &[&str]); 5] = [
         ("journey-0123456789abcdef", JOURNEY_COMMANDS),
+        ("messages", MESSAGES_COMMANDS),
         ("print-a1b2", PRINT_COMMANDS),
         ("voice", VOICE_COMMANDS),
         ("quick-capture", CAPTURE_COMMANDS),
@@ -392,7 +523,8 @@ fn every_window_but_main_invokes_only_its_allowlist() {
                 all.iter().any(|n| n == name),
                 "{label}: {name} is registered"
             );
-            assert!(!main_only(name), "{label}: {name}");
+            let excepted = label == "messages" && *name == MESSAGES_SENDS;
+            assert_eq!(main_only(name), excepted, "{label}: {name}");
             assert!(admits(label, name), "{label}: {name}");
         }
         for name in all.iter().filter(|n| !list.contains(&n.as_str())) {
@@ -410,6 +542,9 @@ fn every_window_but_main_invokes_only_its_allowlist() {
         "journey-xyz",
         "voice-2",
         "printer",
+        "messages-2",
+        "Messages",
+        "messages ",
     ] {
         assert!(allowlist(label).is_empty(), "{label}");
         for name in &all {

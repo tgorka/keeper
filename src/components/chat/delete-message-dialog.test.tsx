@@ -6,22 +6,26 @@ import type { IpcError } from "@/lib/ipc/client";
 const deleteMessage = vi.fn();
 const roomNetworkLabel = vi.fn();
 vi.mock("@/lib/ipc/client", () => ({
-  deleteMessage: (accountId: string, roomId: string, itemKey: string) =>
-    deleteMessage(accountId, roomId, itemKey),
+  deleteMessage: (accountId: string, roomId: string, view: number, itemKey: string) =>
+    deleteMessage(accountId, roomId, view, itemKey),
   roomNetworkLabel: (accountId: string, roomId: string) => roomNetworkLabel(accountId, roomId),
 }));
 
 import { DeleteMessageDialog } from "@/components/chat/delete-message-dialog";
+import { timelineStore } from "@/lib/stores/timeline";
 
 const ACCOUNT = "acct-1";
 const ROOM = "!room:example.org";
 const ITEM = "item-7";
+/** The view the dialog's conversation is open in. */
+const VIEW = 41;
 
 function ipcError(retriable: boolean): IpcError {
   return { code: "sendFailed", message: "Network dropped mid-delete.", accountId: null, retriable };
 }
 
 beforeEach(() => {
+  timelineStore.getState().opened(VIEW);
   deleteMessage.mockReset();
   deleteMessage.mockResolvedValue(undefined);
   roomNetworkLabel.mockReset();
@@ -30,6 +34,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.clearAllMocks();
+  timelineStore.getState().clear();
 });
 
 describe("DeleteMessageDialog", () => {
@@ -70,7 +75,7 @@ describe("DeleteMessageDialog", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Delete for everyone" }));
 
-    await waitFor(() => expect(deleteMessage).toHaveBeenCalledWith(ACCOUNT, ROOM, ITEM));
+    await waitFor(() => expect(deleteMessage).toHaveBeenCalledWith(ACCOUNT, ROOM, VIEW, ITEM));
     await waitFor(() => expect(onClose).toHaveBeenCalled());
   });
 

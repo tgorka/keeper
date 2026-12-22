@@ -257,6 +257,15 @@ mod journey_window;
 mod companion_ipc;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod companion_window;
+// The messenger beside the companion (D-52): its window, a room's threads, a
+// group's people, a person's rooms and a session's links, on every target; the
+// window's own command answers that there is none where there cannot be.
+mod addresses_ipc;
+mod messages_window;
+mod people_ipc;
+mod rooms_ipc;
+mod session_links_ipc;
+mod threads_ipc;
 // What the river map keeps for the person on this device: its flags, kept
 // searches and seen notices (epic-journey-places, JP/AD-2).
 mod journey_places;
@@ -1283,6 +1292,17 @@ pub fn run_with(mode: Mode) {
                 // target, `UNSUPPORTED` where keeper hosts no companion; it
                 // answers a `bool`, never an address.
                 companion_ipc::companion_open,
+                // D-52: the messenger beside the companion.
+                addresses_ipc::rooms_at,
+                messages_window::messages_open,
+                messages_window::conversation_room,
+                threads_ipc::thread_subscribe,
+                rooms_ipc::room_create,
+                rooms_ipc::room_people,
+                rooms_ipc::room_person_remove,
+                rooms_ipc::room_rename,
+                people_ipc::people_rooms,
+                session_links_ipc::session_links_edit,
                 journey_places::journey_places_get,
                 journey_places::journey_places_change,
                 // Registered on every platform, unlike the rest of the sync

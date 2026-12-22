@@ -1498,9 +1498,10 @@ export async function encryptionPosture(): Promise<boolean | null> {
 export async function getEditHistory(
   accountId: string,
   roomId: string,
+  view: number,
   itemKey: string,
 ): Promise<EditVersionVm[]> {
-  return await invoke<EditVersionVm[]>("edit_history_get", { accountId, roomId, itemKey });
+  return await invoke<EditVersionVm[]>("edit_history_get", { accountId, roomId, view, itemKey });
 }
 
 /**
@@ -1982,9 +1983,13 @@ export async function unsubscribeBridgeHealth(id: number): Promise<void> {
 /**
  * Subscribe to a room's timeline (FR-8, FR-9, AD-4/AD-8). Opens a `Channel`,
  * forwards each {@link TimelineBatch} to `onBatch` in arrival order (a `Reset`
- * snapshot before any diff), and resolves with the subscription id. Rejects with
- * the {@link IpcError} envelope (`code: "timelineUnavailable"`) if the room's
- * timeline cannot be opened.
+ * snapshot before any diff), and resolves with the subscription id: the **view**.
+ *
+ * Every act of an open room names the view it was made in (D-52): a message's
+ * `key` counts up in each view on its own, so the same key in another view of the
+ * room would be another message. An act of a closed view, or with a key that view
+ * does not show, is refused and changes nothing. Rejects with the {@link IpcError}
+ * envelope (`code: "timelineUnavailable"`) if the room's timeline cannot be opened.
  */
 export async function subscribeTimeline(
   accountId: string,
@@ -2232,6 +2237,8 @@ export async function backupSavedRecoveryKey(accountId: string): Promise<string 
  * here). Resolves on successful enqueue; rejects with the {@link IpcError}
  * envelope (`code: "sendFailed"`, `retriable: true`) on an enqueue-time failure.
  *
+ * `view` is the view the text was written in ({@link subscribeTimeline}).
+ *
  * `line` is the composer line the person typed when it is not the body — `//etc`
  * sent as `/etc`, `/plain …` (Story 100.5): a held send keeps it, so Undo puts back
  * exactly that line (R393). Omitted, the body is the line.
@@ -2239,10 +2246,11 @@ export async function backupSavedRecoveryKey(accountId: string): Promise<string 
 export async function sendText(
   accountId: string,
   roomId: string,
+  view: number,
   body: string,
   line?: string,
 ): Promise<void> {
-  await invoke<void>("send_text", { accountId, roomId, body, line: line ?? null });
+  await invoke<void>("send_text", { accountId, roomId, view, body, line: line ?? null });
 }
 
 /**
@@ -2254,10 +2262,11 @@ export async function sendText(
 export async function sendEmote(
   accountId: string,
   roomId: string,
+  view: number,
   body: string,
   line: string,
 ): Promise<void> {
-  await invoke<void>("send_emote", { accountId, roomId, body, line });
+  await invoke<void>("send_emote", { accountId, roomId, view, body, line });
 }
 
 /**
@@ -2469,13 +2478,21 @@ export async function recordingRevealFolder(): Promise<void> {
  * restores — the line, the message a held reply answered and a held attachment's
  * staged file (Story 101.3, R432). Performs **zero** network dispatch. Cancel of an
  * already-dispatched/absent row is an idempotent no-op resolving with an empty line.
+ * `view` is the view the Undo was pressed in: a held reply comes back with the key
+ * its original has there.
  */
 export async function cancelHeldSend(
   accountId: string,
   roomId: string,
   id: string,
+  view?: number | null,
 ): Promise<HeldRestoreVm> {
-  return await invoke<HeldRestoreVm>("cancel_held_send", { accountId, roomId, id });
+  return await invoke<HeldRestoreVm>("cancel_held_send", {
+    accountId,
+    roomId,
+    id,
+    view: view ?? null,
+  });
 }
 
 /**
@@ -2513,10 +2530,11 @@ export async function unsubscribeOutbox(accountId: string, id: number): Promise<
 export async function sendReply(
   accountId: string,
   roomId: string,
+  view: number,
   inReplyToKey: string,
   body: string,
 ): Promise<void> {
-  await invoke<void>("send_reply", { accountId, roomId, inReplyToKey, body });
+  await invoke<void>("send_reply", { accountId, roomId, view, inReplyToKey, body });
 }
 
 /**
@@ -2528,10 +2546,11 @@ export async function sendReply(
 export async function sendReplyToEvent(
   accountId: string,
   roomId: string,
+  view: number,
   eventId: string,
   body: string,
 ): Promise<void> {
-  await invoke<void>("send_reply_to_event", { accountId, roomId, eventId, body });
+  await invoke<void>("send_reply_to_event", { accountId, roomId, view, eventId, body });
 }
 
 /**
@@ -2547,10 +2566,11 @@ export async function sendReplyToEvent(
 export async function editMessage(
   accountId: string,
   roomId: string,
+  view: number,
   itemKey: string,
   body: string,
 ): Promise<void> {
-  await invoke<void>("edit_message", { accountId, roomId, itemKey, body });
+  await invoke<void>("edit_message", { accountId, roomId, view, itemKey, body });
 }
 
 /**
@@ -2567,10 +2587,11 @@ export async function editMessage(
 export async function toggleReaction(
   accountId: string,
   roomId: string,
+  view: number,
   itemKey: string,
   emoji: string,
 ): Promise<void> {
-  await invoke<void>("toggle_reaction", { accountId, roomId, itemKey, emoji });
+  await invoke<void>("toggle_reaction", { accountId, roomId, view, itemKey, emoji });
 }
 
 /**
@@ -2588,11 +2609,13 @@ export async function toggleReaction(
 export async function resolveTimelineEventKey(
   accountId: string,
   roomId: string,
+  view: number,
   eventId: string,
 ): Promise<string | null> {
   return await invoke<string | null>("resolve_timeline_event_key", {
     accountId,
     roomId,
+    view,
     eventId,
   });
 }
@@ -2603,8 +2626,13 @@ export async function resolveTimelineEventKey(
  * item's opaque `key` (`unique_id`). Rejects with the {@link IpcError} envelope
  * (`code: "sendFailed"`) if the echo is gone or the room has no open timeline.
  */
-export async function retrySend(accountId: string, roomId: string, itemKey: string): Promise<void> {
-  await invoke<void>("send_retry", { accountId, roomId, itemKey });
+export async function retrySend(
+  accountId: string,
+  roomId: string,
+  view: number,
+  itemKey: string,
+): Promise<void> {
+  await invoke<void>("send_retry", { accountId, roomId, view, itemKey });
 }
 
 /**
@@ -2621,9 +2649,10 @@ export async function retrySend(accountId: string, roomId: string, itemKey: stri
 export async function deleteMessage(
   accountId: string,
   roomId: string,
+  view: number,
   itemKey: string,
 ): Promise<void> {
-  await invoke<void>("delete_message", { accountId, roomId, itemKey });
+  await invoke<void>("delete_message", { accountId, roomId, view, itemKey });
 }
 
 /**
@@ -2651,12 +2680,14 @@ export async function roomNetworkLabel(accountId: string, roomId: string): Promi
 export async function sendAttachmentPath(
   accountId: string,
   roomId: string,
+  view: number,
   path: string,
   caption?: string,
 ): Promise<void> {
   await invoke<void>("send_attachment_path", {
     accountId,
     roomId,
+    view,
     path,
     caption: caption ?? null,
   });
@@ -2676,6 +2707,7 @@ export async function sendAttachmentPath(
 export async function sendAttachmentBytes(
   accountId: string,
   roomId: string,
+  view: number,
   bytes: ArrayBuffer,
   filename: string,
   mime: string,
@@ -2684,6 +2716,7 @@ export async function sendAttachmentBytes(
   const headers: Record<string, string> = {
     "x-account-id": accountId,
     "x-room-id": roomId,
+    "x-view": String(view),
     // Percent-encode text that may contain non-ASCII (filename/caption); the Rust
     // side percent-decodes. ASCII-safe values (ids/mime) ride verbatim.
     "x-filename": encodeURIComponent(filename),
@@ -2721,9 +2754,10 @@ export async function sendAttachmentBytes(
 export async function cancelSend(
   accountId: string,
   roomId: string,
+  view: number,
   itemKey: string,
 ): Promise<void> {
-  await invoke<void>("cancel_send", { accountId, roomId, itemKey });
+  await invoke<void>("cancel_send", { accountId, roomId, view, itemKey });
 }
 
 /**
@@ -2734,10 +2768,17 @@ export async function cancelSend(
  * open. Best-effort: a dispatch failure is swallowed in the core (never a UI error),
  * so this resolves even then. Callers may fire-and-forget and swallow rejections.
  * Rejects with the {@link IpcError} envelope (`code: "timelineUnavailable"`) only on
- * an unknown room/inactive account.
+ * an unknown room/inactive account, or once `view` is closed.
+ *
+ * `view` is the open room's own ({@link subscribeTimeline}); a chat row, which marks
+ * a room it does not show, gives none.
  */
-export async function markRoomRead(accountId: string, roomId: string): Promise<void> {
-  await invoke<void>("mark_room_read", { accountId, roomId });
+export async function markRoomRead(
+  accountId: string,
+  roomId: string,
+  view?: number | null,
+): Promise<void> {
+  await invoke<void>("mark_room_read", { accountId, roomId, view: view ?? null });
 }
 
 /**
@@ -2781,8 +2822,12 @@ export async function appLifecycleChanged(phase: LifecyclePhase): Promise<void> 
  * Rejects with the {@link IpcError} envelope (`code: "timelineUnavailable"`) only on
  * an unknown room/inactive account.
  */
-export async function releaseReceipt(accountId: string, roomId: string): Promise<void> {
-  await invoke<void>("release_receipt", { accountId, roomId });
+export async function releaseReceipt(
+  accountId: string,
+  roomId: string,
+  view?: number | null,
+): Promise<void> {
+  await invoke<void>("release_receipt", { accountId, roomId, view: view ?? null });
 }
 
 /**
@@ -4019,9 +4064,10 @@ export async function setTyping(accountId: string, roomId: string, typing: boole
 export async function paginateBackwards(
   accountId: string,
   roomId: string,
+  view: number,
   numEvents: number,
 ): Promise<boolean> {
-  return await invoke<boolean>("paginate_backwards", { accountId, roomId, numEvents });
+  return await invoke<boolean>("paginate_backwards", { accountId, roomId, view, numEvents });
 }
 
 /**
@@ -4032,8 +4078,12 @@ export async function paginateBackwards(
  * `pagination` status. Rejects with the {@link IpcError} envelope when the room has
  * no open view.
  */
-export async function loadEarlierMessages(accountId: string, roomId: string): Promise<void> {
-  await invoke<void>("load_earlier_messages", { accountId, roomId });
+export async function loadEarlierMessages(
+  accountId: string,
+  roomId: string,
+  view: number,
+): Promise<void> {
+  await invoke<void>("load_earlier_messages", { accountId, roomId, view });
 }
 
 /**

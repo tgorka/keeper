@@ -13,6 +13,7 @@ import { CompanionPlace } from "./companion";
 import { keptPlaces } from "./kept";
 import { MessagesPlace } from "./messages";
 import { NotificationsPlace } from "./notifications";
+import { PeoplePlace } from "./people";
 import { RecordingsPlace } from "./recordings";
 import { SettingsPlace } from "./settings";
 import { SyncPlace } from "./sync";
@@ -28,6 +29,7 @@ export const PLACE_FEEDS: readonly (readonly [string, ComponentType])[] = [
   ["recordings", RecordingsPlace],
   ["messages", MessagesPlace],
   ["companion", CompanionPlace],
+  ["people", PeoplePlace],
   ["settings", SettingsPlace],
   ["notifications", KeptNotificationsPlace],
   ["sync", SyncPlace],

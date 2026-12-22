@@ -30,6 +30,13 @@ function applyOp(items: TimelineItemVm[], op: TimelineOp): TimelineItemVm[] {
 export interface TimelineState {
   /** The ordered timeline, exactly as Rust streamed it. */
   items: TimelineItemVm[];
+  /**
+   * The view these items are drawn in: its timeline subscription's id, which every
+   * act on them names (D-52), or `null` while none is open.
+   */
+  view: number | null;
+  /** The view was opened: its subscription answered `view`. */
+  opened: (view: number) => void;
   /** Apply one streamed batch (its ops in sequence). */
   applyBatch: (batch: TimelineBatch) => void;
   /** Reset to the empty state (on room change / unsubscribe). */
@@ -40,11 +47,13 @@ export interface TimelineState {
 export function createTimelineStore(): StoreApi<TimelineState> {
   return createStore<TimelineState>()((set) => ({
     items: [],
+    view: null,
+    opened: (view) => set({ view }),
     applyBatch: (batch) =>
       set((state) => ({
         items: batch.ops.reduce(applyOp, state.items),
       })),
-    clear: () => set({ items: [] }),
+    clear: () => set({ items: [], view: null }),
   }));
 }
 

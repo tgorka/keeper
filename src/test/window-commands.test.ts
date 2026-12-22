@@ -8,9 +8,12 @@
  * - print and voice: the list is exactly what the page can invoke;
  * - quick capture and a journey window: the list is an explicit subset of what the page can reach
  *   — the shared note editor and viewers reach more, and those are refused there by design;
- * - no list holds a main-only family (`window_gate::main_only`, mirrored below).
+ * - the messages window (D-52), whose page is not built yet: the list is what an open chat's own
+ *   wrappers can invoke;
+ * - no list holds a main-only family (`window_gate::main_only`, mirrored below), but for the messages
+ *   window's one named exception, sending text.
  */
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { windowCommands } from "../../scripts/window-commands";
@@ -120,6 +123,38 @@ describe("each window's allowlist", () => {
     for (const command of granted) {
       expect(page.has(command), command).toBe(true);
       expect(mainOnly(command), command).toBe(false);
+    }
+  });
+
+  it("the messages window: wrappers that exist, and of the main-only families sending text alone", () => {
+    const except = /pub\(crate\) const MESSAGES_SENDS: &str = "([a-z_]+)";/.exec(GATE)?.[1];
+    expect(except).toBe("send_text");
+    // Until its page is there to walk, every wrapper keeper's pages have.
+    const probe = resolve(ROOT, "src/__messages_window_probe.ts");
+    const messenger = readdirSync(resolve(ROOT, "src/lib/ipc/messenger")).map((name) =>
+      name.replace(/\.ts$/, ""),
+    );
+    writeFileSync(
+      probe,
+      messenger.map((name) => `import "@/lib/ipc/messenger/${name}";\n`).join(""),
+    );
+    try {
+      const own = windowCommands("src/__messages_window_probe.ts");
+      expect(own.unresolved).toEqual([]);
+      const granted = list("MESSAGES_COMMANDS");
+      expect(granted).toEqual([...new Set(granted)].sort());
+      for (const command of granted) {
+        const wrapped = own.commands.has(command) || CLIENT.includes(`"${command}"`);
+        expect(wrapped, command).toBe(true);
+        expect(mainOnly(command), command).toBe(command === except);
+      }
+      // The three of the main window's alone are wrapped, and not granted.
+      for (const command of ["messages_open", "people_rooms", "session_links_edit"]) {
+        expect(own.commands.has(command), command).toBe(true);
+        expect(granted, command).not.toContain(command);
+      }
+    } finally {
+      rmSync(probe, { force: true });
     }
   });
 

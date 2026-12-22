@@ -166,6 +166,7 @@ impl StateStore {
              CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);",
         )
         .and_then(|()| conn.execute_batch(crate::companion::TABLES))
+        .and_then(|()| conn.execute_batch(crate::messages::TABLES))
         .map_err(sqlite)?;
         let this = Self {
             conn: Mutex::new(conn),

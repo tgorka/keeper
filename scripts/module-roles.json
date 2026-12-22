@@ -28,6 +28,8 @@
   "keeper-daemon-api": "contract",
   "keeperd": "composition-root",
   "keeper-web-host": "composition-root",
+  "keeper-messages": "implementation",
+  "keeper-messages-api": "contract",
   "keeper-notes-api": "contract",
   "keeper-sessions-api": "contract",
   "keeper-llm": "legacy",

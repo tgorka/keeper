@@ -1,0 +1,27 @@
+[package]
+name = "keeper-messages"
+description = "The messages module (D-52): the drafts programs on this computer leave for the person, kept until the person decides"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+# An implementation (role `implementation`): the messages contract and keeper's
+# runtime contract only (`bun run check:module-edges`). It never names
+# keeper-core: the composition root (`keeper-daemon/src/messages.rs`) lends it
+# its store, its clock and the redactor.
+[dependencies]
+keeper-messages-api = { path = "../keeper-messages-api" }
+keeper-runtime-api = { path = "../keeper-runtime-api" }
+
+# What the drafts are built with (Companion E05 S5), declared with the contract
+# so that story edits neither the lock nor the workspace: who waits for a change,
+# a line without a word of a draft's, and a draft's id.
+tokio = { workspace = true }
+tracing = { workspace = true }
+ulid = { workspace = true }
+

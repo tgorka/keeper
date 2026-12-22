@@ -1,0 +1,690 @@
+//! The one loopback homeserver keeper-core's tests of rooms stand on: `/sync`s
+//! queued by the test, a room's older pages, its members, bridge state, threads
+//! and pictures, creating, inviting and removing, and a refusal of any of it on
+//! demand. Beside it a person signed in to it ([`Person`]) and what a view of a
+//! room shows ([`Drawn`]).
+//!
+//! No test here reaches a real server: everything is on a loopback port of the
+//! test's own process ([`testing::serve`]). Sliding sync is refused, so an
+//! account's own sync service rests and a test syncs by hand.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use matrix_sdk::config::SyncSettings;
+use matrix_sdk::ruma::{OwnedRoomId, RoomId};
+use matrix_sdk::Client;
+use serde_json::{json, Value};
+
+use crate::account::AccountManager;
+use crate::forges::testing::{self, FakePlatform, Reply, Seen};
+use crate::platform::Platform;
+use crate::timeline::Shows;
+use crate::vm::{TimelineBatch, TimelineItemVm, TimelineOp};
+
+/// The person every test account is.
+pub(crate) const ME: &str = "@ana:h";
+/// Somebody else in the person's rooms.
+pub(crate) const BEN: &str = "@ben:h";
+
+// ---- What a server says ------------------------------------------------
+
+/// The state event `kind` at `key`, its id made of `n`.
+pub(crate) fn state(kind: &str, key: &str, sender: &str, content: Value, n: u64) -> Value {
+    json!({
+        "type": kind, "state_key": key, "sender": sender, "content": content,
+        "event_id": format!("$s{n}:h"), "origin_server_ts": 1_000 + n,
+    })
+}
+
+/// `by` makes `user`'s membership `membership`.
+pub(crate) fn member(user: &str, by: &str, membership: &str, n: u64) -> Value {
+    state(
+        "m.room.member",
+        user,
+        by,
+        json!({ "membership": membership }),
+        n,
+    )
+}
+
+/// The state of a room `creator` made, with the person in it.
+pub(crate) fn room_state(creator: &str) -> Vec<Value> {
+    vec![
+        state(
+            "m.room.create",
+            "",
+            creator,
+            json!({ "creator": creator, "room_version": "11" }),
+            1,
+        ),
+        member(creator, creator, "join", 3),
+        member(ME, ME, "join", 4),
+    ]
+}
+
+/// The state a bridge for `protocol` (`slack`, `discord`, …) leaves in a room
+/// it made, as `bridge.rs` reads it.
+pub(crate) fn bridge_state(protocol: &str, name: &str, n: u64) -> Value {
+    let bot = format!("@{protocol}bot:h");
+    state(
+        "m.bridge",
+        &format!("dev.keeper.test/{protocol}"),
+        &bot,
+        json!({ "bridgebot": bot, "protocol": { "id": protocol, "displayname": name } }),
+        n,
+    )
+}
+
+/// The message `$m{n}:h` by `sender`.
+pub(crate) fn message(sender: &str, content: Value, n: u64) -> Value {
+    json!({
+        "type": "m.room.message", "sender": sender, "content": content,
+        "event_id": format!("$m{n}:h"), "origin_server_ts": 2_000 + n,
+    })
+}
+
+/// The plain text `body`.
+pub(crate) fn text(body: &str) -> Value {
+    json!({ "msgtype": "m.text", "body": body })
+}
+
+/// A picture whose bytes [`Homeserver::picture`] serves under `name` (letters).
+pub(crate) fn picture(name: &str) -> Value {
+    json!({
+        "msgtype": "m.image", "body": name, "url": format!("mxc://h/{name}"),
+        "info": { "mimetype": "image/png" },
+    })
+}
+
+/// `content` as an answer in the thread that begins at `root`.
+pub(crate) fn in_thread(mut content: Value, root: &str) -> Value {
+    content["m.relates_to"] = json!({
+        "rel_type": "m.thread", "event_id": root,
+        "is_falling_back": true, "m.in_reply_to": { "event_id": root },
+    });
+    content
+}
+
+/// A sync carrying `room`'s `state` and `timeline`; its older pages are asked
+/// for from `p{n}`.
+pub(crate) fn sync(
+    n: u64,
+    room: &str,
+    state: Vec<Value>,
+    timeline: Vec<Value>,
+    limited: bool,
+) -> Value {
+    json!({
+        "next_batch": format!("s{n}"),
+        "rooms": { "join": { room: {
+            "state": { "events": state },
+            "timeline": { "events": timeline, "limited": limited, "prev_batch": format!("p{n}") },
+        }}},
+    })
+}
+
+/// A page of older history: `events` oldest first, continuing at `end`.
+pub(crate) fn page(mut events: Vec<Value>, end: Option<&str>) -> Reply {
+    events.reverse();
+    let mut body = json!({ "chunk": events, "start": "s" });
+    if let Some(end) = end {
+        body["end"] = json!(end);
+    }
+    Reply::json(200, &body.to_string())
+}
+
+// ---- The server --------------------------------------------------------
+
+/// What `/messages` without a `from` is called in [`Homeserver::hold_page`].
+pub(crate) const NEWEST: &str = "";
+
+#[derive(Default)]
+struct Kept {
+    syncs: VecDeque<Value>,
+    /// The older pages, by the `from` they answer; each answers once.
+    pages: HashMap<String, Reply>,
+    /// The pages held unanswered, by their `from`: a request for one waits
+    /// while it is held and is then refused, keeping its page for the next;
+    /// one for [`NEWEST`] waits and is then answered.
+    held: HashSet<String>,
+    /// What is refused: a part of the path, and the answer it gets.
+    refused: Vec<(String, u16, String)>,
+    /// Each room's people, by user id: their membership event.
+    members: HashMap<String, HashMap<String, Value>>,
+    /// Every event the server ever said, by its id.
+    events: HashMap<String, Value>,
+    /// The bytes of each picture, by its name.
+    pictures: HashMap<String, String>,
+    /// How many rooms were made here.
+    made: usize,
+}
+
+impl Kept {
+    /// Remember `event` as one of `room`'s.
+    fn know(&mut self, room: &str, event: &Value) {
+        if let Some(id) = event["event_id"].as_str() {
+            self.events.insert(id.to_owned(), event.clone());
+        }
+        if event["type"] == "m.room.member" {
+            if let Some(user) = event["state_key"].as_str() {
+                let people = self.members.entry(room.to_owned()).or_default();
+                people.insert(user.to_owned(), event.clone());
+            }
+        }
+    }
+
+    /// `by` changed `user`'s membership of `room` through a request.
+    fn move_member(&mut self, room: &str, user: &str, by: &str, membership: &str) {
+        let n = 100_000 + self.events.len() as u64;
+        self.know(room, &member(user, by, membership, n));
+    }
+}
+
+/// The homeserver. It answers until the test binary exits.
+pub(crate) struct Homeserver {
+    kept: Arc<(Mutex<Kept>, Condvar)>,
+    fake: testing::Fake,
+}
+
+impl Homeserver {
+    pub(crate) fn new() -> Self {
+        let kept: Arc<(Mutex<Kept>, Condvar)> = Arc::default();
+        let handler = Arc::clone(&kept);
+        let fake = testing::serve(move |seen| answer(&handler, seen));
+        Self { kept, fake }
+    }
+
+    /// `http://127.0.0.1:<port>`.
+    pub(crate) fn base(&self) -> &str {
+        &self.fake.base
+    }
+
+    fn kept(&self) -> MutexGuard<'_, Kept> {
+        self.kept.0.lock().expect("homeserver")
+    }
+
+    /// Answer the next unanswered `/sync` with `body`; with none queued a sync
+    /// brings nothing. The people its rooms' states name are in them from now on.
+    pub(crate) fn queue_sync(&self, body: Value) {
+        let mut kept = self.kept();
+        for (room, said) in body["rooms"]["join"].as_object().into_iter().flatten() {
+            for part in ["state", "timeline"] {
+                for event in said[part]["events"].as_array().into_iter().flatten() {
+                    kept.know(room, event);
+                }
+            }
+        }
+        kept.syncs.push_back(body);
+    }
+
+    /// Answer the page at `from` with `reply`, once.
+    pub(crate) fn serve_page(&self, from: &str, reply: Reply) {
+        self.kept().pages.insert(from.to_owned(), reply);
+    }
+
+    /// Hold the page at `from` unanswered, or answer it again.
+    pub(crate) fn hold_page(&self, from: &str, held: bool) {
+        if held {
+            self.kept().held.insert(from.to_owned());
+        } else {
+            self.kept().held.remove(from);
+        }
+        self.kept.1.notify_all();
+    }
+
+    /// Refuse every request whose path holds `part`, until [`Self::allow`].
+    pub(crate) fn refuse(&self, part: &str, status: u16, errcode: &str, error: &str) {
+        let said = json!({ "errcode": errcode, "error": error }).to_string();
+        self.kept().refused.push((part.to_owned(), status, said));
+    }
+
+    /// Take back what [`Self::refuse`] refused of `part`.
+    pub(crate) fn allow(&self, part: &str) {
+        self.kept().refused.retain(|(refused, ..)| refused != part);
+    }
+
+    /// Serve `bytes` as the picture `name`.
+    pub(crate) fn picture(&self, name: &str, bytes: &str) {
+        let mut kept = self.kept();
+        kept.pictures.insert(name.to_owned(), bytes.to_owned());
+    }
+
+    /// Every request so far.
+    pub(crate) fn requests(&self) -> Vec<Seen> {
+        self.fake.requests()
+    }
+
+    /// The requests so far whose path holds `part`.
+    pub(crate) fn asked(&self, part: &str) -> Vec<Seen> {
+        let mut seen = self.requests();
+        seen.retain(|seen| seen.path.contains(part));
+        seen
+    }
+
+    /// The requests so far that say something in a room: events, reactions,
+    /// deletions, receipts and state.
+    pub(crate) fn said(&self) -> Vec<Seen> {
+        const SAYS: [&str; 6] = [
+            "/send/",
+            "/redact/",
+            "/receipt/",
+            "/read_markers",
+            "/state/",
+            "/typing/",
+        ];
+        let mut seen = self.requests();
+        seen.retain(|seen| {
+            seen.method != "GET" && SAYS.iter().any(|part| seen.path.contains(part))
+        });
+        seen
+    }
+
+    /// Wait until `count` requests whose path holds `part` came, and answer them.
+    pub(crate) async fn until_asked(&self, part: &str, count: usize) -> Vec<Seen> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let seen = self.asked(part);
+            if seen.len() >= count {
+                return seen;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{count} requests for {part} never came: {seen:#?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+impl Drop for Homeserver {
+    fn drop(&mut self) {
+        // A held page never outlives its test.
+        if let Ok(mut kept) = self.kept.0.lock() {
+            kept.held.clear();
+        }
+        self.kept.1.notify_all();
+    }
+}
+
+fn ok(body: &Value) -> Reply {
+    Reply::json(200, &body.to_string())
+}
+
+fn not_found() -> Reply {
+    Reply::json(404, r#"{"errcode":"M_NOT_FOUND","error":"no"}"#)
+}
+
+pub(crate) fn decoded(segment: &str) -> String {
+    percent_encoding::percent_decode_str(segment)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
+fn answer(shared: &(Mutex<Kept>, Condvar), seen: &Seen) -> Reply {
+    let (lock, wake) = shared;
+    let path = seen.path.as_str();
+    if path.contains("msc3575") {
+        return Reply::json(404, r#"{"errcode":"M_UNRECOGNIZED","error":"no"}"#);
+    }
+    let mut kept = lock.lock().expect("homeserver");
+    // At once, as a server answers that refuses a request before it reads it.
+    if let Some((_, status, said)) = kept.refused.iter().find(|(part, ..)| path.contains(part)) {
+        return Reply::json(*status, said);
+    }
+    if path.ends_with("/sync") {
+        let next = kept.syncs.pop_front();
+        return ok(&next.unwrap_or_else(|| json!({ "next_batch": "idle" })));
+    }
+    if path.ends_with("/versions") {
+        return Reply::json(200, r#"{"versions":["v1.1","v1.11","v1.12"]}"#);
+    }
+    if path.ends_with("/keys/upload") {
+        return Reply::json(200, r#"{"one_time_key_counts":{"signed_curve25519":50}}"#);
+    }
+    if path.ends_with("/keys/query") {
+        return Reply::json(200, r#"{"device_keys":{},"failures":{}}"#);
+    }
+    if path.ends_with("/createRoom") {
+        kept.made += 1;
+        let room = format!("!made{}:h", kept.made);
+        kept.move_member(&room, ME, ME, "join");
+        return ok(&json!({ "room_id": room }));
+    }
+    if path.contains("/media/") {
+        // `…/download/<server>/<name>` and `…/thumbnail/<server>/<name>`.
+        let name = path.rsplit('/').next().unwrap_or_default();
+        return match kept.pictures.get(name) {
+            Some(bytes) => Reply {
+                status: 200,
+                headers: Vec::new(),
+                body: bytes.clone(),
+            },
+            None => not_found(),
+        };
+    }
+    let Some((_, in_room)) = path.split_once("/rooms/") else {
+        return not_found();
+    };
+    let mut parts = in_room.split('/').map(decoded);
+    let room = parts.next().unwrap_or_default();
+    let rest: Vec<String> = parts.collect();
+    let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+    match (seen.method.as_str(), rest.as_slice()) {
+        ("GET", ["messages"]) => {
+            let from = seen.query.get("from").map_or(NEWEST, String::as_str);
+            let was_held = kept.held.contains(from);
+            while kept.held.contains(from) {
+                kept = wake.wait(kept).expect("homeserver");
+            }
+            if was_held && from != NEWEST {
+                return Reply::json(504, r#"{"errcode":"M_UNKNOWN","error":"held"}"#);
+            }
+            kept.pages
+                .remove(from)
+                .unwrap_or_else(|| Reply::json(200, r#"{"chunk":[],"start":"x"}"#))
+        }
+        ("GET", ["members"]) => {
+            let people = kept.members.get(&room);
+            let chunk: Vec<&Value> = people.into_iter().flat_map(HashMap::values).collect();
+            ok(&json!({ "chunk": chunk }))
+        }
+        ("GET", ["event", id]) => kept.events.get(*id).map_or_else(not_found, ok),
+        ("GET", ["relations", root, "m.thread", ..]) => {
+            let mut answers: Vec<&Value> = kept
+                .events
+                .values()
+                .filter(|event| {
+                    let relates = &event["content"]["m.relates_to"];
+                    relates["rel_type"] == "m.thread" && relates["event_id"] == *root
+                })
+                .collect();
+            // Newest first, as `dir=b` asks.
+            answers.sort_by_key(|event| std::cmp::Reverse(event["origin_server_ts"].as_u64()));
+            ok(&json!({ "chunk": answers }))
+        }
+        ("PUT", ["send", _, txn]) => ok(&json!({ "event_id": format!("$sent-{txn}:h") })),
+        ("PUT", ["redact", ..]) => ok(&json!({ "event_id": "$redaction:h" })),
+        ("PUT", ["state", ..]) => ok(&json!({ "event_id": "$state:h" })),
+        ("PUT", ["typing", _]) | ("POST", ["receipt", ..] | ["read_markers"]) => ok(&json!({})),
+        ("POST", ["invite"]) => {
+            let user = seen.json()["user_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            kept.move_member(&room, &user, ME, "invite");
+            ok(&json!({}))
+        }
+        ("POST", ["kick"]) => {
+            let user = seen.json()["user_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            kept.move_member(&room, &user, ME, "leave");
+            ok(&json!({}))
+        }
+        _ => not_found(),
+    }
+}
+
+// ---- The person --------------------------------------------------------
+
+/// The person's session as keeper keeps it in the keychain.
+fn session_blob() -> String {
+    format!(r#"{{"kind":"Password","user_id":"{ME}","device_id":"MAC","access_token":"t"}}"#)
+}
+
+/// `client` signed in as the person.
+pub(crate) async fn restore(client: &Client) {
+    let session: matrix_sdk::authentication::matrix::MatrixSession =
+        serde_json::from_value(json!({ "user_id": ME, "device_id": "MAC", "access_token": "t" }))
+            .expect("session");
+    client.restore_session(session).await.expect("restore");
+}
+
+/// What `client` is brought by the next queued sync.
+pub(crate) async fn sync_once(client: &Client) {
+    client
+        .sync_once(SyncSettings::default().timeout(Duration::ZERO))
+        .await
+        .expect("sync");
+}
+
+/// Bring `client` `body`, a sync of `server`'s, and wait until its event cache
+/// holds what it carries: the cache takes a sync in on a task of its own, after
+/// `sync_once` returned, and a view opened before that draws nothing yet.
+pub(crate) async fn bring(server: &Homeserver, client: &Client, body: Value) {
+    let carried: Vec<(OwnedRoomId, Vec<String>)> = body["rooms"]["join"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(room, said)| {
+            let events = said["timeline"]["events"].as_array();
+            let ids = events.into_iter().flatten();
+            let ids = ids.filter_map(|event| Some(event["event_id"].as_str()?.to_owned()));
+            (RoomId::parse(room).expect("a room id"), ids.collect())
+        })
+        .collect();
+    server.queue_sync(body);
+    sync_once(client).await;
+    for (room, ids) in carried.into_iter().filter(|(_, ids)| !ids.is_empty()) {
+        let room = client.get_room(&room).expect("the synced room");
+        let (cache, _handles) = room.event_cache().await.expect("room cache");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let held = cache.events().await.expect("cached events");
+            let held: HashSet<String> = held
+                .iter()
+                .filter_map(|event| Some(event.event_id()?.to_string()))
+                .collect();
+            if ids.iter().all(|id| held.contains(id)) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the cache never took the sync in"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+/// An account manager on a scratch platform, as the shell holds one.
+pub(crate) struct Person {
+    pub(crate) platform: Arc<FakePlatform>,
+    pub(crate) manager: AccountManager,
+}
+
+impl Person {
+    pub(crate) fn new() -> Self {
+        let platform = Arc::new(FakePlatform::default());
+        let manager = AccountManager::new(platform.as_ref(), &platform.data_dir);
+        Self { platform, manager }
+    }
+
+    pub(crate) fn platform(&self) -> Arc<dyn Platform> {
+        self.platform.clone()
+    }
+
+    /// Sign `account` in as the person against `homeserver`, added at
+    /// `created`: accounts are started in the order they were added.
+    pub(crate) fn sign_in_at(&self, account: &str, homeserver: &str, created: i64) {
+        crate::registry::insert_account(
+            &self.platform.data_dir,
+            account,
+            ME,
+            homeserver,
+            "MAC",
+            created,
+            0,
+            "password",
+        )
+        .expect("registry");
+        self.platform
+            .keychain_set(&crate::auth::session_keychain_key(account), &session_blob())
+            .expect("keychain");
+    }
+
+    /// What one `/sync` of `homeserver` brings, already in `account`'s
+    /// store, as a launch finds it.
+    pub(crate) async fn warm(&self, account: &str, homeserver: &str) {
+        let sdk = self
+            .platform
+            .data_dir
+            .join("accounts")
+            .join(account)
+            .join("sdk");
+        let client = Client::builder()
+            .homeserver_url(homeserver)
+            .sqlite_store(&sdk, None)
+            .build()
+            .await
+            .expect("client");
+        restore(&client).await;
+        sync_once(&client).await;
+    }
+
+    /// `account`'s live client, its sync service stopped: a test syncs by hand.
+    pub(crate) async fn live(&self, account: &str) -> Client {
+        let (client, sync) = {
+            let accounts = self.manager.accounts.lock().await;
+            let handle = accounts.get(account).expect("live");
+            (handle.client.clone(), Arc::clone(&handle.sync))
+        };
+        sync.stop().await;
+        client
+    }
+
+    /// `account` live at `server` and holding what `first` (a sync) brings, with
+    /// Undo Send off, so what is sent leaves at once. Its client syncs by hand.
+    pub(crate) async fn with_rooms(
+        server: &Homeserver,
+        account: &str,
+        first: Value,
+    ) -> (Self, Client) {
+        let person = Self::new();
+        crate::registry::set_undo_send_window(&person.platform.data_dir, 0).expect("no window");
+        person.sign_in_at(account, server.base(), 1);
+        // Held Sends are heard for a room without opening it: that makes the
+        // account live and shows nothing yet.
+        person
+            .manager
+            .subscribe_outbox(&person.platform(), account, "!none:h", Box::new(|_| true))
+            .await
+            .expect("live");
+        let client = person.live(account).await;
+        bring(server, &client, first).await;
+        (person, client)
+    }
+
+    /// Open a view of `room` that shows of it what `shows` says.
+    pub(crate) async fn open(&self, account: &str, room: &str, shows: Shows) -> View {
+        let batches: Arc<Mutex<Vec<TimelineBatch>>> = Arc::default();
+        let sink = Arc::clone(&batches);
+        let id = self
+            .manager
+            .open_view(
+                &self.platform(),
+                account,
+                RoomId::parse(room).expect("a room id"),
+                shows,
+                Box::new(move |batch| {
+                    sink.lock().expect("batches").push(batch);
+                    true
+                }),
+            )
+            .await
+            .expect("a view");
+        View {
+            id,
+            drawn: Drawn { batches },
+        }
+    }
+
+    /// Close `view` of `account`.
+    pub(crate) async fn close(&self, account: &str, view: &View) {
+        self.manager.unsubscribe_timeline(account, view.id).await;
+    }
+
+    /// Whether `client` holds `room`.
+    pub(crate) fn holds(client: &Client, room: &str) -> bool {
+        let room: OwnedRoomId = RoomId::parse(room).expect("a room id");
+        client.get_room(&room).is_some()
+    }
+}
+
+/// One open view of a room, and what it draws.
+pub(crate) struct View {
+    /// What every act of the view names.
+    pub(crate) id: u64,
+    pub(crate) drawn: Drawn,
+}
+
+impl View {
+    /// The render key of the message this view draws with `body`, once it does.
+    pub(crate) async fn key(&self, body: &str) -> String {
+        let what = format!("a message {body:?}");
+        self.drawn
+            .until(&what, |drawn| drawn.key(body).is_some())
+            .await;
+        self.drawn.key(body).expect("just drawn")
+    }
+}
+
+/// What a view's producer sent.
+#[derive(Clone, Default)]
+pub(crate) struct Drawn {
+    pub(crate) batches: Arc<Mutex<Vec<TimelineBatch>>>,
+}
+
+impl Drawn {
+    /// Every batch's ops applied in order, as the frontend's store does.
+    pub(crate) fn items(&self) -> Vec<TimelineItemVm> {
+        let mut items: Vec<TimelineItemVm> = Vec::new();
+        for batch in self.batches.lock().expect("batches").iter() {
+            for op in &batch.ops {
+                match op.clone() {
+                    TimelineOp::Reset { items: all } => items = all,
+                    TimelineOp::Append { items: more } => items.extend(more),
+                    TimelineOp::Clear => items.clear(),
+                    TimelineOp::PushFront { item } => items.insert(0, item),
+                    TimelineOp::PushBack { item } => items.push(item),
+                    TimelineOp::PopFront => {
+                        items.remove(0);
+                    }
+                    TimelineOp::PopBack => {
+                        items.pop();
+                    }
+                    TimelineOp::Insert { index, item } => items.insert(index as usize, item),
+                    TimelineOp::Set { index, item } => items[index as usize] = item,
+                    TimelineOp::Remove { index } => {
+                        items.remove(index as usize);
+                    }
+                    TimelineOp::Truncate { length } => items.truncate(length as usize),
+                }
+            }
+        }
+        items
+    }
+
+    /// The render key of the message drawn with `body`.
+    pub(crate) fn key(&self, body: &str) -> Option<String> {
+        self.items().into_iter().find_map(|item| match item {
+            TimelineItemVm::Message { key, body: b, .. } if b == body => Some(key),
+            _ => None,
+        })
+    }
+
+    pub(crate) async fn until(&self, what: &str, done: impl Fn(&Drawn) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !done(self) {
+            assert!(
+                Instant::now() < deadline,
+                "never: {what}: {:#?}",
+                self.items()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}

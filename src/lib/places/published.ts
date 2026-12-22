@@ -11,6 +11,7 @@ export const PLACE_ORDER = [
   "recordings",
   "messages",
   "companion",
+  "people",
   "settings",
   "notifications",
   "sync",

@@ -20,15 +20,38 @@ use matrix_sdk_ui::timeline::Timeline;
 use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
 
-use crate::timeline::{self, HistoryAsks};
+use crate::timeline::{self, HistoryAsks, Shows};
 
 /// One open view of a room's timeline: the exact `Arc<Timeline>` that
-/// produced its items (send/retry/media reach it by room, AD-19) and where
-/// the person's ask for older history reaches its producer.
+/// produced its items (every act of the view reaches it by the view's id,
+/// AD-19, D-52), what of the room it shows, and where the person's ask for
+/// older history reaches its producer.
 pub(super) struct OpenView {
     pub(super) room: OwnedRoomId,
+    pub(super) shows: Shows,
     pub(super) timeline: Arc<Timeline>,
     pub(super) asks: HistoryAsks,
+}
+
+/// The view `id` while it is open on `room`: what an act of that view acts
+/// on, and never another view of the room (D-52). A render key counts up in
+/// each view on its own, so the same key elsewhere is another message.
+pub(super) fn named<'v>(
+    open: &'v HashMap<u64, OpenView>,
+    id: u64,
+    room: &RoomId,
+) -> Option<&'v OpenView> {
+    open.get(&id).filter(|view| view.room == room)
+}
+
+/// The newest view that shows the whole of `room`: what an act without a view
+/// of its own — Approvals, a chat row's *Mark read* — may borrow. A view of a
+/// thread is never lent: what is sent through it lands in that thread (D-52).
+pub(super) fn whole<'v>(open: &'v HashMap<u64, OpenView>, room: &RoomId) -> Option<&'v OpenView> {
+    open.iter()
+        .filter(|(_, view)| view.room == room && view.shows == Shows::Room)
+        .max_by_key(|(id, _)| **id)
+        .map(|(_, view)| view)
 }
 
 /// Something open on a room.

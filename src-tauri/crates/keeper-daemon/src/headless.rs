@@ -96,6 +96,7 @@ pub fn catalogue(module: &str) -> Option<&'static [OperationSpec]> {
         "hq" => keeper_sessions_api::catalogue::HQ_OPERATIONS,
         keeper_link_api::MODULE => keeper_link_api::OPERATIONS,
         keeper_companion_api::MODULE => keeper_companion_api::OPERATIONS,
+        keeper_messages_api::MODULE => keeper_messages_api::OPERATIONS,
         keeper_daemon_api::window::WINDOW_MODULE => keeper_daemon_api::window::WINDOW_OPERATIONS,
         _ => return None,
     })

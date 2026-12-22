@@ -30,7 +30,9 @@
 //!
 //! The person's authority (`Caller::Local`: `write`, `decide`, `secret`)
 //! reaches the Core API only from keeper's app window and the river map's
-//! detached node windows ([`is_core_window`]): `core_call`, `core_watch` and
+//! detached node windows ([`is_core_window`]), and `core_call` alone from the
+//! messages window, for the operations named to it ([`admit_call`], D-52):
+//! `core_call`, `core_watch` and
 //! `core_describe` from any other webview (print, voice, quick capture)
 //! answer `REFUSED` `core_window_refused`
 //! before anything is dispatched. A destroyed webview's watches end with
@@ -338,7 +340,9 @@ pub(crate) fn is_main_window(label: &str) -> bool {
 /// voice, quick capture). That is `main`, and a node of the river map in
 /// its own window (journey E02 S4), named by its label's own predicate
 /// (`journey_window::is_journey_label`), as
-/// `keeper_core::capture::is_capture_label` names capture windows.
+/// `keeper_core::capture::is_capture_label` names capture windows. The messages
+/// window is none of these: it calls what `window_gate` names for it, one
+/// operation at a time ([`admit_call`]).
 pub(crate) fn is_core_window(label: &str) -> bool {
     is_main_window(label) || crate::journey_window::is_journey_label(label)
 }
@@ -359,6 +363,16 @@ pub(crate) fn admit(label: &str) -> Result<(), CoreError> {
     } else {
         Err(window_refused())
     }
+}
+
+/// Whether webview `label` may ask for one operation, or for a stone's own
+/// window: the windows of [`admit`], and the messages window (D-52). Which
+/// operations each dispatches is `window_gate::admit_effect`'s next question.
+pub(crate) fn admit_call(label: &str) -> Result<(), CoreError> {
+    if label == crate::messages_window::LABEL {
+        return Ok(());
+    }
+    admit(label)
 }
 
 /// Whether webview `label` may do what only keeper's app window does
@@ -398,7 +412,7 @@ pub(crate) async fn from_webview<F>(
 where
     F: std::future::Future<Output = Result<(), CoreError>>,
 {
-    if let Err(refused) = admit(label) {
+    if let Err(refused) = admit_call(label) {
         log(
             "core.call",
             (CHANNEL, hosted(operation)),

@@ -33,14 +33,17 @@ import {
   useState,
   type WheelEvent,
 } from "react";
+import { toast } from "sonner";
 import { chatCommandHost } from "@/components/chat/chat-commands";
 import { Composer, type SendContext } from "@/components/chat/composer";
 import { DeleteMessageDialog } from "@/components/chat/delete-message-dialog";
+import { DraftedLine } from "@/components/chat/drafted/drafted-line";
 import { HistoryBoundary, type HistoryBoundaryState } from "@/components/chat/history-boundary";
 import { LeaveRoomDialog } from "@/components/chat/leave-room-dialog";
 import { MediaPreviewOverlay } from "@/components/chat/media-preview-overlay";
 import { MessageBubble, type MessageVm } from "@/components/chat/message-bubble";
 import { RedactedStub } from "@/components/chat/redacted-stub";
+import { ThreadPanel } from "@/components/chat/thread/thread-panel";
 import { TypingIndicator } from "@/components/chat/typing-indicator";
 import { UndoSendPill } from "@/components/chat/undo-send-pill";
 import { UtdStub } from "@/components/chat/utd-stub";
@@ -89,9 +92,19 @@ import {
   useConversationTimeline,
 } from "@/lib/stores/conversation-stores";
 import { refreshIncognito, useIncognitoPolicyVersion } from "@/lib/stores/incognito";
-import { outboxStore, undoHeldSend, useHeldRestores, useHeldSends } from "@/lib/stores/outbox";
+import {
+  giveBackFiles,
+  outboxStore,
+  undoHeldSend,
+  useHeldRestores,
+  useHeldSends,
+} from "@/lib/stores/outbox";
 import { roomsStore, useRoomsStore } from "@/lib/stores/rooms";
 import { cn } from "@/lib/utils";
+
+/** What the person reads when they left a room before all its files were sent (D-52). */
+export const FILES_NOT_SENT =
+  "Not every file was sent: you left the chat first. The rest waits there for you to send.";
 
 /** Distance from the bottom (px) still counted as "near the bottom" for auto-scroll. */
 const NEAR_BOTTOM_PX = 80;
@@ -252,6 +265,9 @@ export function ConversationBody({
   // render key, scrolled to, and tinted once the target room's timeline is loaded.
   const focusEvent = useRoomsStore((s) => (followsSearch ? s.focusEvent : null));
   const items = useConversationTimeline((s) => s.items);
+  // The view every act below names (D-52): `null` until the subscription answered,
+  // which is a moment after its first batch may have come.
+  const view = useConversationTimeline((s) => s.view);
   const pending = useConversationComposer((s) => s.pending);
   const selectedKey = useConversationComposer((s) => s.selectedKey);
   // The open conversation's account status drives the "Queued" caption. An empty
@@ -397,6 +413,7 @@ export function ConversationBody({
           return;
         }
         subscriptionId = id;
+        timeline.getState().opened(id);
       })
       .catch((raw: unknown) => {
         logFailure("chat.subscribeTimeline")(raw);
@@ -462,10 +479,7 @@ export function ConversationBody({
   // The typing subscription (Story 3.9), opened on room view and torn down on
   // room change / unmount (mirroring the timeline subscription lifecycle). The
   // typing set is a pure Rust-streamed mirror — the frontend renders it, never
-  // derives it; the back-pagination status rides on the timeline stream. Marking
-  // the room read on view emits a read receipt (best-effort) whose type — public
-  // `m.read` or private `m.read.private` — the Rust core picks from the effective
-  // Incognito policy (Story 8.1); the frontend never decides it.
+  // derives it; the back-pagination status rides on the timeline stream.
   useEffect(() => {
     if (accountId === null || roomId === null) {
       return;
@@ -487,9 +501,6 @@ export function ConversationBody({
       })
       .catch(logFailure("conversation.subscribeTyping"));
 
-    // Mark the room read on view (best-effort — a rejection is logged).
-    markRoomRead(accountId, roomId).catch(logFailure("conversation.markRead"));
-
     return () => {
       cancelled = true;
       if (typingSub !== null) {
@@ -497,6 +508,24 @@ export function ConversationBody({
       }
     };
   }, [accountId, roomId]);
+
+  // Mark the room read once its view is open: a read receipt (best-effort — a
+  // rejection is logged) whose type — public `m.read` or private `m.read.private` —
+  // the Rust core picks from the effective Incognito policy (Story 8.1); the
+  // frontend never decides it.
+  useEffect(() => {
+    // On a room switch this runs once more with the last room's view, which the
+    // switch above has just taken out of the store: that one is not this room's.
+    if (
+      accountId === null ||
+      roomId === null ||
+      view === null ||
+      timeline.getState().view !== view
+    ) {
+      return;
+    }
+    markRoomRead(accountId, roomId, view).catch(logFailure("conversation.markRead"));
+  }, [accountId, roomId, view, timeline]);
 
   // Refresh the effective Incognito VM into the mirror store on room open (Story 8.1),
   // so the header chip and composer ring reflect the resolved state for this chat.
@@ -525,7 +554,7 @@ export function ConversationBody({
   // the newest item; best-effort (swallow rejections). The mark-on-view above still
   // handles the initial open promptly.
   useEffect(() => {
-    if (accountId === null || roomId === null || items.length === 0) {
+    if (accountId === null || roomId === null || view === null || items.length === 0) {
       return;
     }
     const newestKey = items[items.length - 1]?.key ?? null;
@@ -534,10 +563,10 @@ export function ConversationBody({
     }
     const timer = setTimeout(() => {
       lastMarkedKey.current = newestKey;
-      markRoomRead(accountId, roomId).catch(logFailure("conversation.markRead"));
+      markRoomRead(accountId, roomId, view).catch(logFailure("conversation.markRead"));
     }, MARK_READ_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [items, accountId, roomId]);
+  }, [items, accountId, roomId, view]);
 
   // Native drag-drop ingestion (Story 3.7): while a room is open, a file dropped
   // anywhere on the window yields OS **paths** (Rust reads the files — no bytes
@@ -631,7 +660,7 @@ export function ConversationBody({
   }, [items]);
 
   const rows = toRenderedRows(items);
-  const roomLoaded = accountId !== null && roomId !== null && loaded && !errored;
+  const roomLoaded = accountId !== null && roomId !== null && view !== null && loaded && !errored;
   const hasRows = rows.length > 0;
 
   // A window that grows or shrinks (a phone rotated, the keyboard shown) may
@@ -728,7 +757,7 @@ export function ConversationBody({
 
   const onSend = useCallback(
     async (body: string, context: SendContext, line?: string) => {
-      if (accountId === null || roomId === null) {
+      if (accountId === null || roomId === null || view === null) {
         return;
       }
       // Route the dispatch by the context it was submitted in — reply / edit /
@@ -738,13 +767,13 @@ export function ConversationBody({
       const { target } = context;
       if (target?.mode === "reply" && target.eventId !== undefined) {
         // A reply an Undo gave back: to its original by event, loaded or not (R447).
-        await sendReplyToEvent(context.accountId, context.roomId, target.eventId, body);
+        await sendReplyToEvent(context.accountId, context.roomId, view, target.eventId, body);
       } else if (target?.mode === "reply") {
-        await sendReply(context.accountId, context.roomId, target.targetKey, body);
+        await sendReply(context.accountId, context.roomId, view, target.targetKey, body);
       } else if (target?.mode === "edit") {
-        await editMessage(context.accountId, context.roomId, target.targetKey, body);
+        await editMessage(context.accountId, context.roomId, view, target.targetKey, body);
       } else {
-        await sendText(context.accountId, context.roomId, body, line);
+        await sendText(context.accountId, context.roomId, view, body, line);
       }
       // Clear only the context we just dispatched: if the user started a *new*
       // reply/edit during the in-flight enqueue, it must survive.
@@ -757,7 +786,7 @@ export function ConversationBody({
         composer.getState().clear();
       }
     },
-    [accountId, roomId, composer],
+    [accountId, roomId, view, composer],
   );
 
   // `/me` (Story 100.5): an action through the same Rust send gate as text, into
@@ -765,12 +794,12 @@ export function ConversationBody({
   // reply is pending.
   const onSendEmote = useCallback(
     async (body: string, context: SendContext, line: string) => {
-      if (accountId === null || roomId === null) {
+      if (accountId === null || roomId === null || view === null) {
         return;
       }
-      await sendEmote(context.accountId, context.roomId, body, line);
+      await sendEmote(context.accountId, context.roomId, view, body, line);
     },
-    [accountId, roomId],
+    [accountId, roomId, view],
   );
 
   // The room's slash commands (Story 100.5): each act through its existing IPC;
@@ -832,11 +861,11 @@ export function ConversationBody({
     // entry point (the near-top scroll trigger and the boundary Retry button) is
     // single-flight, not only the scroll path — a rapid Retry can no longer admit
     // a concurrent fetch.
-    if (accountId === null || roomId === null || paginatingRef.current) {
+    if (accountId === null || roomId === null || view === null || paginatingRef.current) {
       return;
     }
     paginatingRef.current = true;
-    paginateBackwards(accountId, roomId, PAGINATE_BATCH)
+    paginateBackwards(accountId, roomId, view, PAGINATE_BATCH)
       .then((hitStart) => {
         if (hitStart) {
           setPagination((p) => ({ ...p, state: "idle", hitStart: true }));
@@ -852,7 +881,7 @@ export function ConversationBody({
       .finally(() => {
         paginatingRef.current = false;
       });
-  }, [accountId, roomId]);
+  }, [accountId, roomId, view]);
 
   const onScroll = useCallback(() => {
     const el = scrollRef.current;
@@ -891,53 +920,64 @@ export function ConversationBody({
   // pagination status. Guarded on offline so an ask that would immediately fail
   // is not made while disconnected (the boundary shows the offline state).
   const onLoadEarlier = useCallback(() => {
-    if (offline || accountId === null || roomId === null) {
+    if (offline || accountId === null || roomId === null || view === null) {
       return;
     }
     setPaginationError(false);
-    loadEarlierMessages(accountId, roomId).catch((raw: unknown) => {
+    loadEarlierMessages(accountId, roomId, view).catch((raw: unknown) => {
       logFailure("chat.loadEarlier")(raw);
       setPaginationError(true);
     });
-  }, [accountId, roomId, offline]);
+  }, [accountId, roomId, view, offline]);
 
   const onRetry = useCallback(
     (key: string) => {
-      if (accountId === null || roomId === null) {
+      if (accountId === null || roomId === null || view === null) {
         return;
       }
       // A failed retry (e.g. the echo reconciled away → `EchoNotFound`) leaves
       // the persistent `Failed — Retry` caption in place, inviting another
       // attempt; the rejection is said, never an unhandled promise.
-      retrySend(accountId, roomId, key).catch(
+      retrySend(accountId, roomId, view, key).catch(
         sayFailure("conversation.retrySend", "keeper couldn't retry the message."),
       );
     },
-    [accountId, roomId],
+    [accountId, roomId, view],
   );
 
   // Dispatch each pending attachment through the single Rust send gate (Story
   // 3.7): a path attachment via `sendAttachmentPath` (Rust reads the file), a
   // pasted-bytes attachment via `sendAttachmentBytes` (raw binary IPC body). The
   // caption (single-attachment only) rides on the first dispatch. Rejects if any
-  // enqueue fails so the composer keeps the tray for retry.
+  // enqueue fails so the composer keeps the tray for retry — or, when the person
+  // left the room meanwhile and its tray went with it, what was not sent goes back
+  // there and is said: Rust sends nothing from a closed view (D-52).
   const onSendAttachments = useCallback(
     async (toSend: PendingAttachment[], caption?: string) => {
-      if (accountId === null || roomId === null) {
+      if (accountId === null || roomId === null || view === null) {
         return;
       }
-      for (const attachment of toSend) {
-        if (attachment.kind === "path") {
-          await sendAttachmentPath(accountId, roomId, attachment.path, caption);
-        } else {
-          await sendAttachmentBytes(
-            accountId,
-            roomId,
-            attachment.bytes,
-            attachment.filename,
-            attachment.mime,
-            caption,
-          );
+      for (const [at, attachment] of toSend.entries()) {
+        try {
+          if (attachment.kind === "path") {
+            await sendAttachmentPath(accountId, roomId, view, attachment.path, caption);
+          } else {
+            await sendAttachmentBytes(
+              accountId,
+              roomId,
+              view,
+              attachment.bytes,
+              attachment.filename,
+              attachment.mime,
+              caption,
+            );
+          }
+        } catch (raw) {
+          if (timeline.getState().view !== view) {
+            giveBackFiles(accountId, roomId, toSend.slice(at), stores);
+            toast.error(FILES_NOT_SENT);
+          }
+          throw raw;
         }
         // Drop each attachment from the tray the moment it is enqueued so a later
         // failure in this loop (or a failed trailing text send) never re-dispatches
@@ -947,7 +987,7 @@ export function ConversationBody({
         tray.getState().remove(attachment.id);
       }
     },
-    [accountId, roomId, tray],
+    [accountId, roomId, view, tray, timeline, stores],
   );
 
   // Cancel an in-flight outgoing media echo by aborting its queued send (Story
@@ -956,14 +996,14 @@ export function ConversationBody({
   // an unhandled promise.
   const onCancelSend = useCallback(
     (key: string) => {
-      if (accountId === null || roomId === null) {
+      if (accountId === null || roomId === null || view === null) {
         return;
       }
-      cancelSend(accountId, roomId, key).catch(
+      cancelSend(accountId, roomId, view, key).catch(
         sayFailure("conversation.cancelSend", "keeper couldn't cancel the send."),
       );
     },
-    [accountId, roomId],
+    [accountId, roomId, view],
   );
 
   const onReply = useCallback(
@@ -1049,14 +1089,14 @@ export function ConversationBody({
   // said, never an unhandled promise.
   const onToggleReaction = useCallback(
     (key: string, emoji: string) => {
-      if (accountId === null || roomId === null) {
+      if (accountId === null || roomId === null || view === null) {
         return;
       }
-      toggleReaction(accountId, roomId, key, emoji).catch(
+      toggleReaction(accountId, roomId, view, key, emoji).catch(
         sayFailure("conversation.toggleReaction", "keeper couldn't change the reaction."),
       );
     },
-    [accountId, roomId],
+    [accountId, roomId, view],
   );
 
   // Open the Quick-Look preview overlay for a media message (Story 3.6). The
@@ -1113,6 +1153,8 @@ export function ConversationBody({
       focusEvent === null ||
       accountId === null ||
       roomId === null ||
+      view === null ||
+      timeline.getState().view !== view ||
       focusEvent.accountId !== accountId ||
       focusEvent.roomId !== roomId ||
       !loaded
@@ -1144,7 +1186,7 @@ export function ConversationBody({
         }
         let key: string | null;
         try {
-          key = await resolveTimelineEventKey(targetAccount, targetRoom, targetEvent);
+          key = await resolveTimelineEventKey(targetAccount, targetRoom, view, targetEvent);
         } catch (raw) {
           logFailure("chat.deepLinkResolve")(raw);
           // An unparsable id (should not happen for a real hit) — degrade honestly.
@@ -1180,7 +1222,7 @@ export function ConversationBody({
         }
         // Not loaded yet: page older history and retry. Stop early at room start.
         try {
-          const reachedStart = await paginateBackwards(targetAccount, targetRoom, BATCH);
+          const reachedStart = await paginateBackwards(targetAccount, targetRoom, view, BATCH);
           if (reachedStart) {
             break;
           }
@@ -1223,7 +1265,7 @@ export function ConversationBody({
     return () => {
       cancelled = true;
     };
-  }, [focusEvent, accountId, roomId, loaded, jumpToKey]);
+  }, [focusEvent, accountId, roomId, view, loaded, jumpToKey, timeline]);
 
   // Drop the deep-link note whenever the open room changes (a new Chat starts clean).
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset keyed on the room pair, not the note value
@@ -1520,6 +1562,8 @@ export function ConversationBody({
             {/* Typing indicator (Story 3.9): "<name> is typing…" between the
                 timeline and composer; renders an empty live region when idle. */}
             <TypingIndicator typists={typists} />
+            {/* The slot of another program's draft for this room (D-52). */}
+            {accountId !== null && <DraftedLine accountId={accountId} roomId={roomId} />}
             <Composer
               // Key on the full (account, room) identity, not roomId alone: a draft is
               // keyed by (accountId, roomId) and roomId is not unique across accounts
@@ -1543,6 +1587,10 @@ export function ConversationBody({
             />
           </div>
         </div>
+      )}
+      {/* The slot of the room's open thread (D-52), in every window that shows a room. */}
+      {accountId !== null && roomId !== null && (
+        <ThreadPanel accountId={accountId} roomId={roomId} />
       )}
       {/* Quick-Look media preview overlay (Story 3.6). Rendered once; open state
           is driven by the resolved media VM (null closes it). Esc/backdrop close

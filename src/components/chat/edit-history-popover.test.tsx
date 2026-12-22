@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { EditHistoryPopover } from "@/components/chat/edit-history-popover";
 import type { EditVersionVm } from "@/lib/ipc/client";
+import { timelineStore } from "@/lib/stores/timeline";
 
 const getEditHistory = vi.fn();
 
@@ -16,6 +17,7 @@ function version(overrides: Partial<EditVersionVm> = {}): EditVersionVm {
 describe("EditHistoryPopover", () => {
   beforeEach(() => {
     getEditHistory.mockReset();
+    timelineStore.getState().opened(41);
   });
 
   it("fetches on open and lists prior versions (newest→oldest), omitting the current", async () => {
@@ -35,7 +37,7 @@ describe("EditHistoryPopover", () => {
     expect(screen.getByText("v2")).toBeInTheDocument();
     // The current version is not listed as a prior version.
     expect(screen.queryByText("v3")).not.toBeInTheDocument();
-    expect(getEditHistory).toHaveBeenCalledWith("acctA", "!r:e.org", "unique-1");
+    expect(getEditHistory).toHaveBeenCalledWith("acctA", "!r:e.org", 41, "unique-1");
   });
 
   it("shows the empty state when there are no prior versions", async () => {

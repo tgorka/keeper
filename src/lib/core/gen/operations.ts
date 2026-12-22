@@ -7,6 +7,12 @@ import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
 import type { KeepInput } from "@/lib/ipc/gen/KeepInput";
 import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
+import type { MessagesDraftInput } from "@/lib/ipc/gen/MessagesDraftInput";
+import type { MessagesDraftedVm } from "@/lib/ipc/gen/MessagesDraftedVm";
+import type { MessagesDraftsVm } from "@/lib/ipc/gen/MessagesDraftsVm";
+import type { MessagesNextInput } from "@/lib/ipc/gen/MessagesNextInput";
+import type { MessagesSettleInput } from "@/lib/ipc/gen/MessagesSettleInput";
+import type { MessagesSettledVm } from "@/lib/ipc/gen/MessagesSettledVm";
 import type { NextInput } from "@/lib/ipc/gen/NextInput";
 import type { OrganizeInput } from "@/lib/ipc/gen/OrganizeInput";
 import type { OrganizedVm } from "@/lib/ipc/gen/OrganizedVm";
@@ -20,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "bd2b138817680b03de010c4dba387193dd18de66a1b4e1a94da98c89d018c16e";
+export const CATALOGUE_DIGEST = "04b08c5c38210441b86749cee6935154924d1b473b1dc20b6b186e285e0fa572";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -28,6 +34,12 @@ export type { CompanionStatusVm };
 export type { KeepInput };
 export type { LinkResolveInput };
 export type { LinkTargetVm };
+export type { MessagesDraftInput };
+export type { MessagesDraftedVm };
+export type { MessagesDraftsVm };
+export type { MessagesNextInput };
+export type { MessagesSettleInput };
+export type { MessagesSettledVm };
 export type { NextInput };
 export type { OrganizeInput };
 export type { OrganizedVm };
@@ -2630,6 +2642,11 @@ export type MessageAnswer = {
 };
 
 /**
+ * An input that names nothing.
+ */
+export type MessagesNoInput = Record<string, never>;
+
+/**
  * `files.mkdir`' answer: the folder's entry id and drive-relative path;
  * `outcome` is `created`, or `already_exists` when a folder of that name
  * was there and nothing was sent.
@@ -4870,6 +4887,30 @@ export interface CoreOperations {
     effect: "read";
     input: LinkResolveInput;
     output: LinkTargetVm;
+  };
+  "messages.draft": {
+    kind: "command";
+    effect: "write";
+    input: MessagesDraftInput;
+    output: MessagesDraftedVm;
+  };
+  "messages.drafts": {
+    kind: "query";
+    effect: "secret";
+    input: MessagesNoInput;
+    output: MessagesDraftsVm;
+  };
+  "messages.next": {
+    kind: "query";
+    effect: "secret";
+    input: MessagesNextInput;
+    output: MessagesDraftsVm;
+  };
+  "messages.settle": {
+    kind: "command";
+    effect: "decide";
+    input: MessagesSettleInput;
+    output: MessagesSettledVm;
   };
   "notes.create": {
     kind: "command";

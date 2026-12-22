@@ -1,0 +1,23 @@
+[package]
+name = "keeper-messages-api"
+description = "The messages module's contract (D-52): a program's draft for a room, its effect classes, view models and refusals"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+# A contract (role `contract`): types and data only, no I/O, no async runtime.
+# `keeper-messages` implements it. Neither knows a room, an account or a
+# homeserver: the person's messenger does, in keeper-core.
+[dependencies]
+keeper-runtime-api = { path = "../keeper-runtime-api" }
+schemars = { workspace = true }
+serde = { workspace = true }
+ts-rs = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

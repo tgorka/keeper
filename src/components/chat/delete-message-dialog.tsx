@@ -25,6 +25,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { logFailure } from "@/lib/failure";
 import { deleteMessage, type IpcError, roomNetworkLabel } from "@/lib/ipc/client";
+import { useConversationTimeline } from "@/lib/stores/conversation-stores";
 
 interface DeleteMessageDialogProps {
   /** The account whose message is being deleted. */
@@ -47,6 +48,8 @@ export function DeleteMessageDialog({
   onClose,
 }: DeleteMessageDialogProps) {
   const open = itemKey !== null;
+  // The view `itemKey` is a key of: the conversation this dialog is drawn in (D-52).
+  const view = useConversationTimeline((s) => s.view);
   // The resolved bridged Network name, or `null` for a native Matrix Room. Starts
   // `null` and is filled by the on-open probe; a probe failure leaves it `null`
   // (honest generic bridged fallback is folded into the native framing per the
@@ -93,14 +96,14 @@ export function DeleteMessageDialog({
   }, [itemKey, accountId, roomId]);
 
   async function handleConfirm() {
-    if (itemKey === null) {
+    if (itemKey === null || view === null) {
       return;
     }
     setDeleting(true);
     setError(null);
     setErrorRetriable(true);
     try {
-      await deleteMessage(accountId, roomId, itemKey);
+      await deleteMessage(accountId, roomId, view, itemKey);
       // The redaction Set diff arrives over the timeline subscription; close.
       onClose();
     } catch (raw) {

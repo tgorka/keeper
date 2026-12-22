@@ -70,7 +70,7 @@ use crate::platform::Platform;
 use crate::registry;
 use crate::send::{self, MessageKind, SendTrigger};
 use crate::signals;
-use crate::timeline;
+use crate::timeline::{self, Shows};
 use crate::verification::{self, VerificationSink};
 use crate::vm::BridgeLoginInput;
 use crate::vm::{
@@ -82,6 +82,14 @@ use crate::vm::{
 
 mod inbox_owners;
 pub(crate) mod lifetime;
+// D-52: a room by its address, one room without the inbox, a group and its
+// people, a person's rooms, and a room's threads — each a file of its own, over
+// the accounts here.
+pub mod addresses;
+pub mod one_room;
+pub mod people;
+pub mod rooms;
+pub mod threads;
 use inbox_owners::{InboxOwners, Owner};
 use lifetime::{AccountLifetimes, Lifetime};
 
@@ -142,9 +150,9 @@ use open_views::OpenView;
 
 /// Registry of an account's live open room timelines, keyed by the *timeline*
 /// subscription id → its room, the exact `Arc<Timeline>` that produced the
-/// subscribed items (AD-19) and the asks of its producer. Send/retry look it up
-/// by room id; teardown drops the entry; its rooms are the ones the account's
-/// sliding sync subscribes (102.6, R468).
+/// subscribed items (AD-19) and the asks of its producer. An act of a view looks
+/// it up by that id (D-52); teardown drops the entry; its rooms are the ones the
+/// account's sliding sync subscribes (102.6, R468).
 type OpenTimelines = open_views::Views<OpenView>;
 
 /// A live native-bridge-login session (Story 6.3, FR-26, AD-16): the driver task
@@ -238,7 +246,7 @@ struct AccountHandle {
     subscriptions: Arc<Mutex<HashMap<u64, JoinHandle<()>>>>,
     /// Live open room timelines, keyed by the *timeline* subscription id → its
     /// room id and the exact `Arc<Timeline>` that produced the subscribed items.
-    /// Reachable by `send_text`/`retry_send` (looked up by room id) and dropped
+    /// Reachable by the acts of each view (looked up by its id) and dropped
     /// on the same teardown paths as its subscription (unsubscribe + natural
     /// completion), so no `Timeline` (and its SDK tasks) leaks (AD-19). The
     /// room-list subscription registers nothing here.
@@ -1473,7 +1481,7 @@ impl AccountManager {
     /// already live (reusing the same `Client`/`SyncService` as the room list —
     /// never a second one). Spawns a supervised producer that emits a `Reset`
     /// snapshot first, then diff batches, into `sink`. Returns the new
-    /// subscription id.
+    /// subscription id: the view, which every act of it names (D-52).
     pub async fn subscribe_timeline(
         &self,
         platform: &Arc<dyn Platform>,
@@ -1483,7 +1491,19 @@ impl AccountManager {
     ) -> Result<u64, CoreError> {
         let room_id: OwnedRoomId =
             RoomId::parse(room_id).map_err(|_| TimelineError::RoomNotFound)?;
+        self.open_view(platform, account_id, room_id, Shows::Room, sink)
+            .await
+    }
 
+    /// [`Self::subscribe_timeline`], showing of the room what `shows` says.
+    async fn open_view(
+        &self,
+        platform: &Arc<dyn Platform>,
+        account_id: &str,
+        room_id: OwnedRoomId,
+        shows: Shows,
+        sink: TimelineSink,
+    ) -> Result<u64, CoreError> {
         // Reuse the live handle under the manager lock, activating idempotently
         // if needed — never a second Client/SyncService. `did_activate` records
         // whether *this* call brought the account live, so a build failure before
@@ -1551,7 +1571,11 @@ impl AccountManager {
         // surfaces to the caller as `TimelineUnavailable` — an honest inline
         // error, not a silent spinner (AC-4) — rather than being buried in the
         // spawned task. Only the diff-forwarding loop runs in the background.
-        let open = match timeline::open_timeline(&client, &room_id, account_id).await {
+        // The view's id comes first: its render keys and picture addresses name it.
+        let subscription_id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
+        let opened =
+            timeline::open_timeline(&client, &room_id, account_id, subscription_id, &shows).await;
+        let open = match opened {
             Ok(open) => open,
             Err(e) => {
                 // Don't leave a partial live account running (AD-21). If this call
@@ -1582,12 +1606,12 @@ impl AccountManager {
             }
         };
 
-        let subscription_id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
         // Share the exact `Arc<Timeline>` that produces the subscribed items with
-        // send/retry — `unique_id`s are only stable within this one instance —
-        // and the asks that reach its producer's fill (R509).
+        // the acts of this view — `unique_id`s are only stable within this one
+        // instance — and the asks that reach its producer's fill (R509).
         let view = OpenView {
             room: room_id.clone(),
+            shows,
             timeline: open.timeline(),
             asks: open.asks(),
         };
@@ -3012,29 +3036,35 @@ impl AccountManager {
     /// Send a plain-text message — `m.text`, or the `m.emote` a `/me` line is
     /// (`kind`, Story 100.5) — to `room_id` on `account_id` through the single
     /// dispatch gate (FR-41, AD-13). Resolves the live `AccountHandle` and the
-    /// room's open `Arc<Timeline>`, then delegates to [`send::submit`]. The local
+    /// view's `Arc<Timeline>`, then delegates to [`send::submit`]. The local
     /// echo and every send-state transition arrive through the room's existing
     /// timeline subscription — this call synthesizes nothing.
     /// `line` is the composer line the person typed (`/me waves`, `//etc`): a
     /// held send keeps it, so an Undo puts back exactly that line rather than
     /// one rebuilt from the body (R393). For prose it is the body itself.
     ///
-    /// Errors: an unparsable/unknown room id → [`SendError::RoomNotFound`]; a room
-    /// with no open timeline subscription → [`SendError::NoOpenTimeline`]; an SDK
-    /// enqueue failure → [`SendError::Dispatch`]. An action that fails here is
+    /// `view` is the view it was written in (its timeline subscription id): the
+    /// message goes out through that view's timeline and no other (D-52).
+    ///
+    /// Errors: an unparsable/unknown room id → [`SendError::RoomNotFound`]; a
+    /// view that is closed → [`SendError::NoOpenTimeline`], and nothing is held; an
+    /// SDK enqueue failure → [`SendError::Dispatch`]. An action that fails here is
     /// logged at WARN (R381): the composer's sentence is the person's half, this
     /// is `keeper.log`'s.
+    // One argument per fact of the message and where it was written.
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_text(
         &self,
         platform: &Arc<dyn Platform>,
         account_id: &str,
         room_id: &str,
+        view: u64,
         body: &str,
         kind: MessageKind,
         line: &str,
     ) -> Result<(), CoreError> {
         let sent = self
-            .send_composed(platform, account_id, room_id, body, kind, line)
+            .send_composed(platform, account_id, room_id, view, body, kind, line)
             .await;
         if let (Err(error), MessageKind::Emote) = (&sent, kind) {
             tracing::warn!(account_id = %account_id, room_id = %room_id, error = %error, "slash command: the action was not sent");
@@ -3043,11 +3073,14 @@ impl AccountManager {
     }
 
     /// [`Self::send_text`]'s body, so its one failure log sees every way out.
+    // As `send_text`.
+    #[allow(clippy::too_many_arguments)]
     async fn send_composed(
         &self,
         platform: &Arc<dyn Platform>,
         account_id: &str,
         room_id: &str,
+        view: u64,
         body: &str,
         kind: MessageKind,
         line: &str,
@@ -3061,22 +3094,14 @@ impl AccountManager {
         if body.trim().is_empty() {
             return Ok(());
         }
-        let data_dir = platform.data_dir()?;
-        let window = self.undo_window(&data_dir, account_id, &room_id).await?;
-        if window > 0 {
-            self.hold_send(
-                &data_dir,
-                account_id,
-                room_id.as_str(),
-                body,
-                kind,
-                line,
-                window,
-            )
-            .await?;
+        // The view it was written in, first: nothing is held for a closed one.
+        let timeline = self.view_of(account_id, &room_id, view).await?;
+        if self
+            .hold_text(platform, account_id, &room_id, body, kind, line)
+            .await?
+        {
             return Ok(());
         }
-        let timeline = self.open_timeline_for(account_id, &room_id).await?;
         send::submit(&timeline, body, kind, SendTrigger::ComposerSend).await?;
         tracing::info!(account_id = %account_id, room_id = %room_id, "message dispatched");
         Ok(())
@@ -3099,45 +3124,33 @@ impl AccountManager {
         registry::undo_send_window_for(data_dir, room)
     }
 
-    /// Hold an approved send in the durable `outbox` (Story 8.3): insert a row with
-    /// `dispatch_at_ts = now + window*1000`, then notify the account's outbox
-    /// broadcast so every live subscriber re-snapshots. Called by `send_text` /
-    /// `send_approval` when the Undo-Send window is positive; the row is completed by
-    /// the scheduler when its window elapses, or deleted by `cancel_held_send`. The
-    /// row id is a fresh `TransactionId` so many holds may coexist in one room. The
-    /// body is never logged. An insert failure surfaces to the caller as a send error
-    /// (the held message is never silently dropped). `line` is what the person typed,
-    /// kept for Undo (R393).
-    // One argument per column of the held row, as `registry::insert_outbox`.
-    #[allow(clippy::too_many_arguments)]
-    async fn hold_send(
+    /// Hold an approved send in the durable `outbox` for the room kind's Undo-Send
+    /// window (Story 8.3); `false` — send it now — when the window is zero. The row
+    /// has `dispatch_at_ts = now + window*1000`; it is completed by the scheduler
+    /// when the window elapses, or deleted by `cancel_held_send`. Its id is a fresh
+    /// `TransactionId`, so many holds may coexist in one room. The body is never
+    /// logged. An insert failure surfaces to the caller as a send error (the held
+    /// message is never silently dropped). `line` is what the person typed, kept
+    /// for Undo (R393).
+    async fn hold_text(
         &self,
-        data_dir: &Path,
+        platform: &Arc<dyn Platform>,
         account_id: &str,
-        room_id: &str,
+        room_id: &RoomId,
         body: &str,
         kind: MessageKind,
         line: &str,
-        window_secs: u16,
-    ) -> Result<(), CoreError> {
-        let id = matrix_sdk::ruma::TransactionId::new().to_string();
-        let held_at = now_ms();
-        self.hold_row(
-            data_dir,
-            &registry::OutboxRow {
-                id,
-                account_id: account_id.to_owned(),
-                room_id: room_id.to_owned(),
-                body: body.to_owned(),
-                held_at_ts: held_at,
-                dispatch_at_ts: held_at.saturating_add(i64::from(window_secs) * 1000),
-                kind,
-                line: Some(line.to_owned()),
-                reply_to: None,
-                attachment: None,
-            },
-        )
-        .await
+    ) -> Result<bool, CoreError> {
+        let data_dir = platform.data_dir()?;
+        let window = self.undo_window(&data_dir, account_id, room_id).await?;
+        if window == 0 {
+            return Ok(false);
+        }
+        let mut row = Self::held_row(account_id, room_id.as_str(), body, window);
+        row.kind = kind;
+        row.line = Some(line.to_owned());
+        self.hold_row(&data_dir, &row).await?;
+        Ok(true)
     }
 
     /// Hold `row` in the durable `outbox` whole (Stories 8.3, 101.3) and notify
@@ -3221,6 +3234,7 @@ impl AccountManager {
         platform: &Arc<dyn Platform>,
         account_id: &str,
         room_id: &str,
+        view: Option<u64>,
         id: &str,
     ) -> Result<crate::vm::HeldRestoreVm, CoreError> {
         let data_dir = platform.data_dir()?;
@@ -3260,17 +3274,18 @@ impl AccountManager {
         self.notify_outbox(account_id).await;
         tracing::info!(account_id = %account_id, room_id = %row.room_id, "held send cancelled; body restored as draft");
         // A held reply comes back replying (Story 101.3, R432, R447): to its
-        // event, whether or not the room's open timeline still shows the
+        // event, whether or not the view the Undo was pressed in still shows the
         // original — with that item's key and what it says when it does, else
         // with the sender and body kept when the reply was held.
         let reply = match row.reply_to {
             Some(held) => {
                 let shown = match (
+                    view,
                     OwnedEventId::try_from(held.event_id.as_str()),
                     RoomId::parse(&row.room_id),
                 ) {
-                    (Ok(event), Ok(room)) => {
-                        match self.open_timeline_for(account_id, &room).await {
+                    (Some(view), Ok(event), Ok(room)) => {
+                        match self.view_of(account_id, &room, view).await {
                             Ok(timeline) => shown_reply(&timeline, &event).await,
                             Err(_) => None,
                         }
@@ -3520,7 +3535,7 @@ impl AccountManager {
     /// new dispatch path or public send API is introduced.
     ///
     /// The Approval Pane is a standalone primary view where the target room's
-    /// conversation is NOT open, so [`open_timeline_for`] (open-conversation-only)
+    /// conversation is NOT open, so a view of it (open-conversation-only)
     /// alone would return [`SendError::NoOpenTimeline`] for essentially every draft.
     /// This therefore acquires the `Timeline` with the same "reuse-open-else-transient
     /// -build" pattern [`mark_room_read`] (Story 4.1) uses: reuse an already-open
@@ -3560,30 +3575,29 @@ impl AccountManager {
         // instead of enqueuing it now; a zero window preserves the immediate path
         // exactly. The approval trigger was already the user pressing approve — the
         // scheduler mints no new trigger (AD-13).
-        let data_dir = platform.data_dir()?;
-        let window = self.undo_window(&data_dir, account_id, &room_id).await?;
-        if window > 0 {
-            self.hold_send(
-                &data_dir,
+        // An approved draft's line is its body: nothing was typed as a command.
+        if self
+            .hold_text(
+                platform,
                 account_id,
-                room_id.as_str(),
+                &room_id,
                 body,
                 MessageKind::Text,
-                // An approved draft's line is its body: nothing was typed as a command.
                 body,
-                window,
             )
-            .await?;
+            .await?
+        {
             return Ok(());
         }
         let room = self.room_for(account_id, &room_id).await?;
 
-        // Acquire the dispatch `Timeline`. Reuse an already-open conversation timeline
-        // when present; otherwise build a transient one — the Approval Pane opens no
+        // Acquire the dispatch `Timeline`. Reuse an already-open view of the whole
+        // room when present — never a thread's, whose sends land in the thread
+        // (D-52); otherwise build a transient one — the Approval Pane opens no
         // conversation, so this is the normal path (mirrors `mark_room_read`).
-        let timeline = match self.open_timeline_for(account_id, &room_id).await {
-            Ok(timeline) => timeline,
-            Err(_) => Arc::new(
+        let timeline = match self.whole_view_of(account_id, &room_id).await {
+            Some(timeline) => timeline,
+            None => Arc::new(
                 TimelineBuilder::new(&room)
                     .build()
                     .await
@@ -3613,11 +3627,12 @@ impl AccountManager {
         platform: &Arc<dyn Platform>,
         account_id: &str,
         room_id: &str,
+        view: u64,
         in_reply_to_key: &str,
         body: &str,
     ) -> Result<(), CoreError> {
         let room_id: OwnedRoomId = RoomId::parse(room_id).map_err(|_| SendError::RoomNotFound)?;
-        let timeline = self.open_timeline_for(account_id, &room_id).await?;
+        let timeline = self.view_of(account_id, &room_id, view).await?;
         // The room kind's Undo-Send window holds a reply as it holds text
         // (Story 101.3, R432), naming its original by event.
         let data_dir = platform.data_dir()?;
@@ -3650,12 +3665,13 @@ impl AccountManager {
         platform: &Arc<dyn Platform>,
         account_id: &str,
         room_id: &str,
+        view: u64,
         event_id: &str,
         body: &str,
     ) -> Result<(), CoreError> {
         let event = OwnedEventId::try_from(event_id).map_err(|_| SendError::TargetNotFound)?;
         let room_id: OwnedRoomId = RoomId::parse(room_id).map_err(|_| SendError::RoomNotFound)?;
-        let timeline = self.open_timeline_for(account_id, &room_id).await?;
+        let timeline = self.view_of(account_id, &room_id, view).await?;
         let data_dir = platform.data_dir()?;
         let window = self.undo_window(&data_dir, account_id, &room_id).await?;
         if window > 0 && !body.trim().is_empty() {
@@ -3702,11 +3718,12 @@ impl AccountManager {
         &self,
         account_id: &str,
         room_id: &str,
+        view: u64,
         item_key: &str,
         body: &str,
     ) -> Result<(), CoreError> {
         let room_id: OwnedRoomId = RoomId::parse(room_id).map_err(|_| SendError::RoomNotFound)?;
-        let timeline = self.open_timeline_for(account_id, &room_id).await?;
+        let timeline = self.view_of(account_id, &room_id, view).await?;
         send::submit_edit(&timeline, item_key, body).await?;
         tracing::info!(account_id = %account_id, room_id = %room_id, "message edit dispatched");
         Ok(())
@@ -3730,6 +3747,7 @@ impl AccountManager {
         platform: &Arc<dyn Platform>,
         account_id: &str,
         room_id: &str,
+        view: u64,
         item_key: &str,
     ) -> Result<Vec<EditVersionVm>, CoreError> {
         let Ok(room_id) = RoomId::parse(room_id) else {
@@ -3738,7 +3756,7 @@ impl AccountManager {
         // Resolve item_key → the original event id via the live timeline. A missing
         // room / timeline / unresolvable item is simply "no history".
         let event_id = {
-            let Ok(timeline) = self.open_timeline_for(account_id, &room_id).await else {
+            let Ok(timeline) = self.view_of(account_id, &room_id, view).await else {
                 return Ok(Vec::new());
             };
             let items = timeline.items().await;
@@ -3787,6 +3805,7 @@ impl AccountManager {
         &self,
         account_id: &str,
         room_id: &str,
+        view: u64,
         event_id: &str,
     ) -> Result<Option<String>, CoreError> {
         let room_id: OwnedRoomId =
@@ -3796,7 +3815,7 @@ impl AccountManager {
         let event_id = EventId::parse(event_id).map_err(|_| TimelineError::RoomNotFound)?;
         // The timeline may not be open yet (the Chat is still mounting): that is a
         // transient "not loaded", so surface `None` rather than an error.
-        let Ok(timeline) = self.open_timeline_for(account_id, &room_id).await else {
+        let Ok(timeline) = self.view_of(account_id, &room_id, view).await else {
             return Ok(None);
         };
         let items = timeline.items().await;
@@ -3831,11 +3850,12 @@ impl AccountManager {
         &self,
         account_id: &str,
         room_id: &str,
+        view: u64,
         item_key: &str,
         reason: Option<&str>,
     ) -> Result<(), CoreError> {
         let room_id: OwnedRoomId = RoomId::parse(room_id).map_err(|_| SendError::RoomNotFound)?;
-        let timeline = self.open_timeline_for(account_id, &room_id).await?;
+        let timeline = self.view_of(account_id, &room_id, view).await?;
         send::redact(&timeline, item_key, reason).await?;
         tracing::info!(account_id = %account_id, room_id = %room_id, "message redaction queued");
         Ok(())
@@ -3887,11 +3907,12 @@ impl AccountManager {
         &self,
         account_id: &str,
         room_id: &str,
+        view: u64,
         item_key: &str,
         emoji: &str,
     ) -> Result<(), CoreError> {
         let room_id: OwnedRoomId = RoomId::parse(room_id).map_err(|_| SendError::RoomNotFound)?;
-        let timeline = self.open_timeline_for(account_id, &room_id).await?;
+        let timeline = self.view_of(account_id, &room_id, view).await?;
         send::toggle_reaction(&timeline, item_key, emoji).await?;
         tracing::info!(account_id = %account_id, room_id = %room_id, "reaction toggled");
         Ok(())
@@ -3910,10 +3931,11 @@ impl AccountManager {
         &self,
         account_id: &str,
         room_id: &str,
+        view: u64,
         item_key: &str,
     ) -> Result<(), CoreError> {
         let room_id: OwnedRoomId = RoomId::parse(room_id).map_err(|_| SendError::RoomNotFound)?;
-        let timeline = self.open_timeline_for(account_id, &room_id).await?;
+        let timeline = self.view_of(account_id, &room_id, view).await?;
         send::retry(&timeline, item_key).await?;
         tracing::info!(account_id = %account_id, room_id = %room_id, "outgoing message retry re-driven");
         Ok(())
@@ -3939,10 +3961,13 @@ impl AccountManager {
         platform: &Arc<dyn Platform>,
         account_id: &str,
         room_id: &str,
+        view: u64,
         path: &Path,
         caption: Option<&str>,
     ) -> Result<(), CoreError> {
         let room_id: OwnedRoomId = RoomId::parse(room_id).map_err(|_| SendError::RoomNotFound)?;
+        // The view it was attached in, first: nothing is read or held for a closed one.
+        let timeline = self.view_of(account_id, &room_id, view).await?;
         let bytes = tokio::fs::read(path)
             .await
             .map_err(|e| SendError::Upload(format!("could not read the attached file: {e}")))?;
@@ -3961,7 +3986,6 @@ impl AccountManager {
         {
             return Ok(());
         }
-        let timeline = self.open_timeline_for(account_id, &room_id).await?;
         send::submit_attachment(&timeline, bytes, &filename, mime.clone(), caption).await?;
         tracing::info!(
             account_id = %account_id,
@@ -3995,12 +4019,14 @@ impl AccountManager {
         platform: &Arc<dyn Platform>,
         account_id: &str,
         room_id: &str,
+        view: u64,
         bytes: Vec<u8>,
         filename: &str,
         mime_str: &str,
         caption: Option<&str>,
     ) -> Result<(), CoreError> {
         let room_id: OwnedRoomId = RoomId::parse(room_id).map_err(|_| SendError::RoomNotFound)?;
+        let timeline = self.view_of(account_id, &room_id, view).await?;
         let mime = mime::Mime::from_str(mime_str).unwrap_or(mime::APPLICATION_OCTET_STREAM);
         let size = bytes.len();
         // Defense-in-depth: the paste filename is frontend-supplied, so reduce it to
@@ -4019,7 +4045,6 @@ impl AccountManager {
         {
             return Ok(());
         }
-        let timeline = self.open_timeline_for(account_id, &room_id).await?;
         send::submit_attachment(&timeline, bytes, safe_name, mime.clone(), caption).await?;
         tracing::info!(
             account_id = %account_id,
@@ -4076,10 +4101,11 @@ impl AccountManager {
         &self,
         account_id: &str,
         room_id: &str,
+        view: u64,
         item_key: &str,
     ) -> Result<(), CoreError> {
         let room_id: OwnedRoomId = RoomId::parse(room_id).map_err(|_| SendError::RoomNotFound)?;
-        let timeline = self.open_timeline_for(account_id, &room_id).await?;
+        let timeline = self.view_of(account_id, &room_id, view).await?;
         send::cancel(&timeline, item_key).await?;
         tracing::info!(account_id = %account_id, room_id = %room_id, "outgoing send cancel requested");
         Ok(())
@@ -4109,10 +4135,12 @@ impl AccountManager {
         platform: &Arc<dyn Platform>,
         account_id: &str,
         room_id: &str,
+        view: Option<u64>,
     ) -> Result<(), CoreError> {
         let room_id: OwnedRoomId =
             RoomId::parse(room_id).map_err(|_| TimelineError::RoomNotFound)?;
         let room = self.room_for(account_id, &room_id).await?;
+        let timeline = self.receipt_timeline(account_id, &room, view).await?;
 
         // Resolve the effective Incognito policy at emission time (Story 8.1, AD-14):
         // read the three scope values from the registry and let the `signals` resolver
@@ -4133,19 +4161,7 @@ impl AccountManager {
             }
         };
 
-        // Advance the read receipt through the signals seam (AD-14). Reuse an
-        // already-open timeline when present; otherwise build a transient one just
-        // to dispatch the receipt — the mark-as-read call stays in signals.rs.
-        let timeline = match self.open_timeline_for(account_id, &room_id).await {
-            Ok(timeline) => Some(timeline),
-            Err(_) => match TimelineBuilder::new(&room).build().await {
-                Ok(timeline) => Some(Arc::new(timeline)),
-                Err(e) => {
-                    tracing::debug!(account_id = %account_id, room_id = %room_id, error = %e, "transient timeline build for mark-read failed (best-effort)");
-                    None
-                }
-            },
-        };
+        // Advance the read receipt through the signals seam (AD-14).
         // Only dispatch when the policy is known (fail-closed above). A `None` policy
         // means the scope read failed, so we deliberately emit nothing this pass.
         if let (Some(timeline), Some(policy)) = (timeline, policy) {
@@ -4977,23 +4993,17 @@ impl AccountManager {
     /// Errors: an unparsable/unknown room id, or an account that isn't live →
     /// [`TimelineError::RoomNotFound`]. A best-effort receipt-dispatch failure is NOT
     /// an error — it is logged and swallowed.
-    pub async fn release_receipt(&self, account_id: &str, room_id: &str) -> Result<(), CoreError> {
+    pub async fn release_receipt(
+        &self,
+        account_id: &str,
+        room_id: &str,
+        view: Option<u64>,
+    ) -> Result<(), CoreError> {
         let room_id: OwnedRoomId =
             RoomId::parse(room_id).map_err(|_| TimelineError::RoomNotFound)?;
         let room = self.room_for(account_id, &room_id).await?;
 
-        // Reuse an already-open timeline when present; otherwise build a transient one
-        // just to dispatch the receipt — the mark-as-read call stays inside signals.rs.
-        let timeline = match self.open_timeline_for(account_id, &room_id).await {
-            Ok(timeline) => Some(timeline),
-            Err(_) => match TimelineBuilder::new(&room).build().await {
-                Ok(timeline) => Some(Arc::new(timeline)),
-                Err(e) => {
-                    tracing::debug!(account_id = %account_id, room_id = %room_id, error = %e, "transient timeline build for release-receipt failed (best-effort)");
-                    None
-                }
-            },
-        };
+        let timeline = self.receipt_timeline(account_id, &room, view).await?;
         if let Some(timeline) = timeline {
             match signals::release_receipt(&timeline).await {
                 Ok(released) => {
@@ -5023,6 +5033,7 @@ impl AccountManager {
         &self,
         account_id: &str,
         room_id: &str,
+        view: u64,
         num_events: u16,
     ) -> Result<bool, CoreError> {
         // The webview is the trust boundary (AD-4): clamp the caller-provided count
@@ -5032,7 +5043,7 @@ impl AccountManager {
         let room_id: OwnedRoomId =
             RoomId::parse(room_id).map_err(|_| TimelineError::RoomNotFound)?;
         let timeline = self
-            .open_timeline_for(account_id, &room_id)
+            .view_of(account_id, &room_id, view)
             .await
             .map_err(|_| TimelineError::RoomNotFound)?;
         let hit_start = timeline::paginate_backwards(&timeline, num_events).await?;
@@ -5042,18 +5053,19 @@ impl AccountManager {
 
     /// The person asks for the room's older history — the boundary's Retry, or
     /// "Load earlier messages" where the window cannot scroll (102.6, R509).
-    /// The ask goes to the producer of the room's newest open view, which owns
+    /// The ask goes to the producer of the view the person asked in, which owns
     /// its fill: a failed fill is tried again and it pages on until something
     /// older shows, the start is reached, a page fails or its budget is spent,
     /// each said on the timeline stream's pagination status. A one-page SDK call
     /// would leave that fill failed for good.
     ///
-    /// Errors: an unparsable room id, or no open view of the room on a live
+    /// Errors: an unparsable room id, or a view that is closed, or no live
     /// account → [`TimelineError::RoomNotFound`].
     pub async fn load_earlier_messages(
         &self,
         account_id: &str,
         room_id: &str,
+        view: u64,
     ) -> Result<(), CoreError> {
         let room_id: OwnedRoomId =
             RoomId::parse(room_id).map_err(|_| TimelineError::RoomNotFound)?;
@@ -5062,13 +5074,9 @@ impl AccountManager {
             .get(account_id)
             .ok_or(TimelineError::RoomNotFound)?;
         let timelines = handle.timelines.lock().await;
-        let view = timelines
-            .iter()
-            .filter(|(_, view)| view.room == room_id)
-            .max_by_key(|(subscription_id, _)| **subscription_id)
-            .map(|(_, view)| view)
-            .ok_or(TimelineError::RoomNotFound)?;
-        view.asks.ask();
+        let open =
+            open_views::named(&timelines, view, &room_id).ok_or(TimelineError::RoomNotFound)?;
+        open.asks.ask();
         tracing::debug!(account_id = %account_id, room_id = %room_id, "older history asked for");
         Ok(())
     }
@@ -5279,7 +5287,7 @@ impl AccountManager {
 
     /// Resolve a `keeper-media://` handle to its decrypted bytes for the
     /// custom-protocol handler (Story 3.6, FR-13, AD-4). Resolves the account's
-    /// live `Client` and the room's open `Arc<Timeline>`, then delegates to
+    /// live `Client` and the named view's `Arc<Timeline>`, then delegates to
     /// [`media::fetch_media`] — the sole `get_media_content` gate, which downloads
     /// and (for E2EE) decrypts the attachment from the SDK media cache.
     ///
@@ -5288,13 +5296,14 @@ impl AccountManager {
     /// carry the opaque room id only — never a URL, key, or `mxc`.
     ///
     /// Errors: an unparsable/unknown room id, an account that isn't live, or a
-    /// room with no open timeline → [`MediaError::NotFound`]; an unresolvable item
+    /// view that is closed → [`MediaError::NotFound`]; an unresolvable item
     /// / non-media item → [`MediaError::NotFound`]; an SDK fetch/decrypt failure →
     /// [`MediaError::Fetch`].
     pub async fn fetch_media(
         &self,
         account_id: &str,
         room_id: &str,
+        view: u64,
         item_key: &str,
         variant: MediaVariant,
     ) -> Result<MediaBytes, CoreError> {
@@ -5303,20 +5312,17 @@ impl AccountManager {
             let accounts = self.accounts.lock().await;
             let handle = accounts.get(account_id).ok_or(MediaError::NotFound)?;
             let timelines = handle.timelines.lock().await;
-            // Pick the newest timeline instance for the room (a StrictMode remount
-            // can transiently register two) — `unique_id`s are only stable within
-            // one instance, mirroring `open_timeline_for`.
-            let timeline = timelines
-                .iter()
-                .filter(|(_, view)| view.room == room_id)
-                .max_by_key(|(subscription_id, _)| **subscription_id)
-                .map(|(_, view)| view.timeline.clone())
+            // The view the address names, never another one of the room: a render
+            // key names a message in one view only (D-52).
+            let timeline = open_views::named(&timelines, view, &room_id)
+                .map(|open| open.timeline.clone())
                 .ok_or(MediaError::NotFound)?;
             (handle.client.clone(), timeline)
         };
         let handle = MediaHandle {
             account_id: account_id.to_owned(),
             room_id: room_id.to_string(),
+            view,
             item_key: item_key.to_owned(),
             variant,
         };
@@ -5325,30 +5331,56 @@ impl AccountManager {
         Ok(bytes)
     }
 
-    /// Resolve the exact open `Arc<Timeline>` for `room_id` on the live account,
-    /// or a typed [`SendError::NoOpenTimeline`] if the account isn't live or no
-    /// timeline for the room is subscribed.
-    async fn open_timeline_for(
+    /// The exact open `Arc<Timeline>` of view `view` on `room_id`, for an act
+    /// made in that view, or a typed [`SendError::NoOpenTimeline`] if the account
+    /// isn't live or the view is closed or shows another room. Never another view
+    /// of the room: a render key names a message in one view only (D-52).
+    async fn view_of(
         &self,
         account_id: &str,
         room_id: &RoomId,
+        view: u64,
     ) -> Result<Arc<Timeline>, CoreError> {
         let accounts = self.accounts.lock().await;
         let handle = accounts.get(account_id).ok_or(SendError::NoOpenTimeline)?;
         let timelines = handle.timelines.lock().await;
-        // A room can be transiently registered under two subscription ids (a
-        // StrictMode remount, or a re-subscribe before the previous producer's
-        // reaper runs). Pick the newest (highest subscription id) so send/retry
-        // always target the timeline instance currently feeding the UI —
-        // `unique_id`s are only stable within one instance, so a stale one would
-        // fail the retry item lookup.
-        let timeline = timelines
-            .iter()
-            .filter(|(_, view)| &*view.room == room_id)
-            .max_by_key(|(subscription_id, _)| **subscription_id)
-            .map(|(_, view)| view.timeline.clone())
-            .ok_or(SendError::NoOpenTimeline)?;
-        Ok(timeline)
+        let open = open_views::named(&timelines, view, room_id).ok_or(SendError::NoOpenTimeline)?;
+        Ok(open.timeline.clone())
+    }
+
+    /// The timeline of the newest view that shows the whole of `room_id`, for an
+    /// act made in no view (Approvals, a chat row's *Mark read*), or `None`. A
+    /// thread's view is never borrowed (D-52).
+    async fn whole_view_of(&self, account_id: &str, room_id: &RoomId) -> Option<Arc<Timeline>> {
+        let accounts = self.accounts.lock().await;
+        let timelines = accounts.get(account_id)?.timelines.lock().await;
+        open_views::whole(&timelines, room_id).map(|open| open.timeline.clone())
+    }
+
+    /// The timeline a receipt goes through: `view`'s own when the act was made in
+    /// one, refused once it is closed; else the room's newest whole view, or one
+    /// built for this. `None` when that one cannot be built (best-effort).
+    async fn receipt_timeline(
+        &self,
+        account_id: &str,
+        room: &Room,
+        view: Option<u64>,
+    ) -> Result<Option<Arc<Timeline>>, CoreError> {
+        let room_id = room.room_id();
+        if let Some(view) = view {
+            let timeline = self.view_of(account_id, room_id, view).await;
+            return Ok(Some(timeline.map_err(|_| TimelineError::RoomNotFound)?));
+        }
+        if let Some(timeline) = self.whole_view_of(account_id, room_id).await {
+            return Ok(Some(timeline));
+        }
+        match TimelineBuilder::new(room).build().await {
+            Ok(timeline) => Ok(Some(Arc::new(timeline))),
+            Err(e) => {
+                tracing::debug!(account_id = %account_id, room_id = %room_id, error = %e, "transient timeline build for a read receipt failed (best-effort)");
+                Ok(None)
+            }
+        }
     }
 
     /// A lifetime of `account_id` begun now, for an activation under the
@@ -7025,7 +7057,11 @@ pub fn vector_diff_to_op(diff: VectorDiff<RoomVm>) -> RoomListOp {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    // The loopback homeserver the tests of rooms, threads and people share.
+    pub(crate) mod homeserver;
+    // D-52: an act meets the message of the view it was made in.
+    mod views;
     // R516, R519: the inbox producers against a sign-out, a shutdown and a
     // newer subscription, over a loopback homeserver, in their own file.
     mod inbox_lifetime;
@@ -7035,6 +7071,11 @@ mod tests {
     use crate::platform::SecretCache;
     use matrix_sdk_ui::eyeball_im::Vector;
     use std::path::PathBuf;
+
+    /// Room id `raw`, parsed.
+    fn room_id(raw: &str) -> OwnedRoomId {
+        RoomId::parse(raw).expect("a room id")
+    }
 
     /// Fake platform with a fixed data dir, an in-memory keychain (so `activate`
     /// can read back a stored session), a **spy recorder** of every key passed to
@@ -7918,7 +7959,7 @@ mod tests {
         // An unparsable room id is an honest typed error (→ TimelineUnavailable),
         // never a panic.
         let bad_room = manager
-            .resolve_timeline_event_key("acct", "not-a-room-id", "$evt:example.org")
+            .resolve_timeline_event_key("acct", "not-a-room-id", 1, "$evt:example.org")
             .await;
         assert!(matches!(
             bad_room,
@@ -7928,7 +7969,7 @@ mod tests {
         // A well-formed room id but a malformed event id is likewise a typed error,
         // never a silent miss and never a panic.
         let bad_event = manager
-            .resolve_timeline_event_key("acct", "!room:example.org", "not-an-event-id")
+            .resolve_timeline_event_key("acct", "!room:example.org", 1, "not-an-event-id")
             .await;
         assert!(matches!(
             bad_event,
@@ -7938,7 +7979,7 @@ mod tests {
         // Well-formed ids but no live timeline for the room ⇒ transient "not loaded"
         // (`Ok(None)`), so the caller retries rather than erroring.
         let no_timeline = manager
-            .resolve_timeline_event_key("acct", "!room:example.org", "$evt:example.org")
+            .resolve_timeline_event_key("acct", "!room:example.org", 1, "$evt:example.org")
             .await
             .expect("well-formed ids with no open timeline resolve to Ok(None)");
         assert_eq!(no_timeline, None);
@@ -8026,7 +8067,7 @@ mod tests {
     /// -build pattern (like `mark_room_read`) so it works from the pane where NO
     /// conversation is open. Crucially it must NOT short-circuit on `NoOpenTimeline`:
     /// with a resolvable-but-not-live account the code path proceeds past
-    /// `open_timeline_for` and `room_for` yields `RoomNotFound` (there is no live
+    /// `whole_view_of` and `room_for` yields `RoomNotFound` (there is no live
     /// homeserver in a unit test to build a transient timeline against) — never the
     /// old `NoOpenTimeline` that baked in the defect.
     #[tokio::test]
@@ -8141,6 +8182,7 @@ mod tests {
                 &platform,
                 "acctA",
                 "not-a-room-id",
+                1,
                 "hi",
                 MessageKind::Text,
                 "hi",
@@ -8159,6 +8201,7 @@ mod tests {
                 &platform,
                 "acctA",
                 "!room:example.org",
+                1,
                 "hi",
                 MessageKind::Text,
                 "hi",
@@ -8185,11 +8228,6 @@ mod tests {
         dir
     }
 
-    /// Story 8.3: with a positive Undo-Send window, `send_text` HOLDS the message in
-    /// the durable `outbox` rather than reaching the send gate — a row is inserted with
-    /// `dispatch_at_ts ≈ now + window*1000` and NO dispatch occurs (proven by the
-    /// non-live account NOT returning `NoOpenTimeline`: the code never touched the
-    /// gate). The body is preserved verbatim for later dispatch/undo.
     /// Story 101.3 (R418): an old agent session room is held for the agent
     /// window; a chat, a space or a control room for the chats' window.
     #[test]
@@ -8206,8 +8244,12 @@ mod tests {
         assert_eq!(undo_room_of(None), registry::UndoRoom::Chat);
     }
 
+    /// Story 8.3: a positive Undo-Send window HOLDS the text in the durable `outbox`
+    /// — a row is inserted with `dispatch_at_ts ≈ now + window*1000` — and says so,
+    /// so `send_text` and `send_approval` never reach the gate. The body is
+    /// preserved verbatim for later dispatch/undo. `views` sends through a view.
     #[tokio::test]
-    async fn send_text_with_positive_window_holds_instead_of_dispatching() {
+    async fn a_positive_window_holds_text_instead_of_dispatching() {
         let data_dir = outbox_test_dir("hold");
         let platform: Arc<dyn Platform> = Arc::new(FakePlatform::new(data_dir.clone()));
         registry::set_undo_send_window(&data_dir, 10).expect("set window 10");
@@ -8216,17 +8258,18 @@ mod tests {
         let before = now_ms();
         // A non-live account: with window 0 this would be `NoOpenTimeline`; with a
         // positive window it returns Ok because the send is held, never dispatched.
-        manager
-            .send_text(
+        let held = manager
+            .hold_text(
                 &platform,
                 "acctA",
-                "!room:example.org",
+                &room_id("!room:example.org"),
                 "held message",
                 MessageKind::Text,
                 "held message",
             )
             .await
-            .expect("held send returns Ok without dispatching");
+            .expect("held without dispatching");
+        assert!(held, "a positive window holds");
 
         let rows = registry::list_outbox_rows_for_account(&data_dir, "acctA").expect("list outbox");
         assert_eq!(rows.len(), 1, "exactly one held row inserted");
@@ -8325,10 +8368,10 @@ mod tests {
         let manager = AccountManager::new(&FakePlatform::new(data_dir.clone()), &data_dir);
 
         manager
-            .send_text(
+            .hold_text(
                 &platform,
                 "acctA",
-                "!room:example.org",
+                &room_id("!room:example.org"),
                 "undo me",
                 MessageKind::Text,
                 "undo me",
@@ -8340,7 +8383,7 @@ mod tests {
         let id = rows[0].id.clone();
 
         let restored = manager
-            .cancel_held_send(&platform, "acctA", "!room:example.org", &id)
+            .cancel_held_send(&platform, "acctA", "!room:example.org", None, &id)
             .await
             .expect("cancel");
         assert_eq!(restored.line, "undo me", "cancel returns the held body");
@@ -8358,7 +8401,7 @@ mod tests {
 
         // Cancelling again (row gone) is an idempotent no-op returning an empty body.
         let again = manager
-            .cancel_held_send(&platform, "acctA", "!room:example.org", &id)
+            .cancel_held_send(&platform, "acctA", "!room:example.org", None, &id)
             .await
             .expect("idempotent cancel");
         assert_eq!(again.line, "", "cancel of an absent row returns empty");
@@ -8377,13 +8420,13 @@ mod tests {
         let manager = AccountManager::new(&FakePlatform::new(data_dir.clone()), &data_dir);
         let room = "!room:example.org";
         manager
-            .send_attachment_bytes(
+            .hold_attachment(
                 &platform,
                 "acctA",
-                room,
-                b"PNG bytes".to_vec(),
-                "../photo.png",
-                "image/png",
+                &room_id(room),
+                b"PNG bytes",
+                "photo.png",
+                &mime::IMAGE_PNG,
                 Some("the view"),
             )
             .await
@@ -8399,7 +8442,7 @@ mod tests {
         assert_eq!(held[0].filename.as_deref(), Some("photo.png"));
 
         let restored = manager
-            .cancel_held_send(&platform, "acctA", room, &rows[0].id)
+            .cancel_held_send(&platform, "acctA", room, None, &rows[0].id)
             .await
             .expect("cancel");
         assert_eq!(restored.line, "the view");
@@ -8431,7 +8474,7 @@ mod tests {
         registry::insert_held(&data_dir, &row).expect("hold the reply");
 
         let restored = manager
-            .cancel_held_send(&platform, "acctA", room, &row.id)
+            .cancel_held_send(&platform, "acctA", room, Some(1), &row.id)
             .await
             .expect("cancel");
         assert_eq!(restored.line, "Tatry first");
@@ -8469,7 +8512,7 @@ mod tests {
         ];
         for (line, body, kind) in typed {
             manager
-                .send_text(&platform, "acctA", room, body, kind, line)
+                .hold_text(&platform, "acctA", &room_id(room), body, kind, line)
                 .await
                 .expect("hold send");
             let rows = registry::list_outbox_rows_for_account(&data_dir, "acctA").expect("list");
@@ -8480,7 +8523,7 @@ mod tests {
                 "the held bubble reads the typed line"
             );
             let restored = manager
-                .cancel_held_send(&platform, "acctA", room, &rows[0].id)
+                .cancel_held_send(&platform, "acctA", room, None, &rows[0].id)
                 .await
                 .expect("cancel");
             assert_eq!(restored.line, line, "undo restores exactly what was typed");

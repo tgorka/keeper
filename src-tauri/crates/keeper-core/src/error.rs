@@ -711,6 +711,11 @@ pub enum CoreError {
     #[error("unsupported: {0}")]
     Unsupported(String),
 
+    /// A part of keeper that is named and not built yet: the sentence that says
+    /// so, whole, as a person reads it.
+    #[error("{0}")]
+    NotBuilt(&'static str),
+
     /// An unexpected internal invariant violation.
     #[error("internal error: {0}")]
     Internal(String),

@@ -17,7 +17,7 @@ import { createStore } from "zustand/vanilla";
 import { logFailure } from "@/lib/failure";
 import type { HeldRestoreVm, HeldSendVm } from "@/lib/ipc/client";
 import { cancelHeldSend } from "@/lib/ipc/client";
-import { attachmentId } from "@/lib/stores/attachments";
+import { attachmentId, type PendingAttachment } from "@/lib/stores/attachments";
 import { replyPreviewOf } from "@/lib/stores/composer";
 import type { ConversationStores } from "@/lib/stores/conversation-stores";
 
@@ -109,11 +109,12 @@ export const outboxStore = createStore<OutboxState>()((set) => ({
 type RestoreStores = Pick<ConversationStores, "composer" | "timeline" | "attachments">;
 
 /**
- * Undo restores waiting for their room to be shown again (Story 101.3, R447),
- * keyed by `` `${accountId} ${roomId}` ``: a cancel that resolves after the
- * person left the room it was pressed in.
+ * What waits for its room to be shown again (Story 101.3, R447), keyed by
+ * `` `${accountId} ${roomId}` ``: each puts back into the conversation it is given
+ * what a cancel, or a send that was refused, handed over after the person left the
+ * room it was made in.
  */
-const waiting = new Map<string, HeldRestoreVm[]>();
+const waiting = new Map<string, ((stores: RestoreStores) => void)[]>();
 /** The room each open conversation shows, by its stores: not state anyone renders. */
 const showing = new Map<RestoreStores, string>();
 /** Each shown conversation's take of the restores waiting for its room. */
@@ -178,7 +179,12 @@ export async function undoHeldSend(
   id: string,
   stores: RestoreStores,
 ): Promise<void> {
-  const restored = await cancelHeldSend(accountId, roomId, id).catch((raw: unknown) => {
+  const restored = await cancelHeldSend(
+    accountId,
+    roomId,
+    id,
+    stores.timeline.getState().view,
+  ).catch((raw: unknown) => {
     logFailure("outbox.cancelHeldSend")(raw);
     return null;
   });
@@ -188,15 +194,43 @@ export async function undoHeldSend(
   ) {
     return;
   }
+  giveBack(accountId, roomId, stores, (shown) => putBack(accountId, roomId, restored, shown));
+}
+
+/**
+ * Run `put` on `stores` while they show the room, else on the next conversation that
+ * does.
+ */
+function giveBack(
+  accountId: string,
+  roomId: string,
+  stores: RestoreStores,
+  put: (stores: RestoreStores) => void,
+): void {
   const key = roomKey(accountId, roomId);
   if (showing.get(stores) === key) {
-    putBack(accountId, roomId, restored, stores);
+    put(stores);
     return;
   }
-  waiting.set(key, [...(waiting.get(key) ?? []), restored]);
+  waiting.set(key, [...(waiting.get(key) ?? []), put]);
   for (const drain of [...drains]) {
     drain();
   }
+}
+
+/**
+ * Put `files`, which were not sent, back into the tray of the room they were
+ * attached in (D-52): the person left it while the ones before them were going out,
+ * its view closed, and keeper sends nothing from a closed view. They wait there for
+ * the person's Send, and never land in the room now open.
+ */
+export function giveBackFiles(
+  accountId: string,
+  roomId: string,
+  files: PendingAttachment[],
+  stores: RestoreStores,
+): void {
+  giveBack(accountId, roomId, stores, (shown) => shown.attachments.getState().addMany(files));
 }
 
 /**
@@ -223,8 +257,8 @@ export function useHeldRestores(
         return;
       }
       waiting.delete(key);
-      for (const restored of restores) {
-        putBack(accountId, roomId, restored, stores);
+      for (const put of restores) {
+        put(stores);
       }
     };
     drain();

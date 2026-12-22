@@ -22,6 +22,9 @@
 //!   - the voice pill (`voice`): [`VOICE_COMMANDS`], none;
 //!   - a quick-capture window (`keeper_core::capture::is_capture_label`):
 //!     [`CAPTURE_COMMANDS`], the capture flow only;
+//!   - the messages window (`messages_window::LABEL`): [`MESSAGES_COMMANDS`],
+//!     what an open chat does, [`MESSAGES_SENDS`] of a main-only family among
+//!     them (D-52);
 //!   - any other label: nothing.
 //!
 //! Each list must be a subset of what that window's page can invoke —
@@ -106,7 +109,81 @@ pub(crate) const CAPTURE_COMMANDS: &[&str] = &[
     "notes_vaults",
 ];
 
-/// Whether `command` is one only keeper's app window may invoke.
+/// The commands the messages window (`messages.html`) invokes (D-52): what an
+/// open chat does — read, write, send, mark read, its threads and its people — a
+/// session's stone on the map, the messages operations by name
+/// ([`MESSAGES_OPERATIONS`]) and the error report. Not among them: the inbox and
+/// the bridges' health (Rust keeps one subscription of each, the main window's),
+/// signing out, backups, the local socket, accounts, settings, approvals, files,
+/// and what only the map does (a person's rooms, a session's links).
+pub(crate) const MESSAGES_COMMANDS: &[&str] = &[
+    "cancel_held_send",
+    "cancel_send",
+    "chat_command_preview",
+    "chat_inline_preview",
+    "clear_draft_mirror",
+    "conversation_room",
+    "core_call",
+    "coupling_caveats",
+    "delete_draft",
+    "delete_message",
+    "draft_mirror_subscribe",
+    "draft_mirror_unsubscribe",
+    "edit_history_get",
+    "edit_message",
+    "frontend_error_report",
+    "get_draft",
+    "incognito_get",
+    "incognito_set_chat",
+    "journey_open_window",
+    "load_earlier_messages",
+    "load_remote_draft",
+    "mark_room_read",
+    "mirror_draft",
+    "paginate_backwards",
+    "palette_query",
+    "release_receipt",
+    "resolve_timeline_event_key",
+    "room_create",
+    "room_invite",
+    "room_leave",
+    "room_network_label",
+    "room_people",
+    "room_person_remove",
+    "room_rename",
+    "room_set_topic",
+    "rooms_at",
+    "send_attachment_bytes",
+    "send_attachment_path",
+    "send_emote",
+    "send_reply",
+    "send_reply_to_event",
+    "send_retry",
+    "send_text",
+    "set_draft",
+    "set_typing",
+    "subscribe_outbox",
+    "thread_subscribe",
+    "timeline_subscribe",
+    "timeline_unsubscribe",
+    "toggle_reaction",
+    "typing_subscribe",
+    "typing_unsubscribe",
+    "unsubscribe_outbox",
+];
+
+/// The one main-only command another window invokes: the messages window is
+/// keeper's own messenger, where the person writes and presses Send (D-52).
+/// Every other window stays refused.
+pub(crate) const MESSAGES_SENDS: &str = "send_text";
+
+/// Whether webview `label` may invoke `command` though it is [`main_only`].
+fn excepted(label: &str, command: &str) -> bool {
+    label == crate::messages_window::LABEL && command == MESSAGES_SENDS
+}
+
+/// Whether `command` is one only keeper's app window may invoke, but for the
+/// messages window's [`MESSAGES_SENDS`].
 #[must_use]
 pub(crate) fn main_only(command: &str) -> bool {
     const PREFIXES: &[&str] = &["wire_", "backup_", "account_", "provider_", "sync_write"];
@@ -140,19 +217,22 @@ pub(crate) fn allowlist(label: &str) -> &'static [&'static str] {
         VOICE_COMMANDS
     } else if keeper_core::capture::is_capture_label(label) {
         CAPTURE_COMMANDS
+    } else if label == crate::messages_window::LABEL {
+        MESSAGES_COMMANDS
     } else {
         &[]
     }
 }
 
 /// Whether webview `label` may invoke `command`: `main` everything, any other
-/// window its [`allowlist`], never a [`main_only`] family.
+/// window its [`allowlist`], never a [`main_only`] family but for the one named
+/// exception ([`MESSAGES_SENDS`]).
 #[must_use]
 pub(crate) fn admits(label: &str, command: &str) -> bool {
     if crate::core_ipc::is_main_window(label) {
         return true;
     }
-    !main_only(command) && allowlist(label).contains(&command)
+    (!main_only(command) || excepted(label, command)) && allowlist(label).contains(&command)
 }
 
 /// The rejection a refused invoke answers.
@@ -225,6 +305,28 @@ pub(crate) const COMPANION_NATIVE: &[&str] = &["companion.window", "companion.wi
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) const COMPANION_ATLAS: &[&str] = &[];
 
+/// The messages module's id and its person's operations as the gate names them
+/// (D-52), as the companion's above.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use keeper_messages_api::{MODULE as MESSAGES, PERSONS_WINDOWS as MESSAGES_PERSONS};
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) const MESSAGES: &str = "messages";
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) const MESSAGES_PERSONS: &[&str] = &[];
+
+/// The reads of other modules the messages window dispatches, by name: the
+/// sessions that list its room, and where their notes are on a drive.
+pub(crate) const MESSAGES_OPERATIONS: &[&str] =
+    &["app.domains", "files.ls", "graph.cypher", "graph.view_node"];
+
+/// Whether the messages window may dispatch `id` listed as `effect` (D-52): what
+/// waits for the person and what they did with it, by name whatever the effect,
+/// and [`MESSAGES_OPERATIONS`] while the catalogue lists them as reads.
+fn messages_window_dispatches(id: &str, effect: Option<Effect>) -> bool {
+    MESSAGES_PERSONS.contains(&id)
+        || (effect == Some(Effect::Read) && MESSAGES_OPERATIONS.contains(&id))
+}
+
 /// Whether `id` is an operation no webview may dispatch, keeper's app window
 /// included: where the companion window goes and the one-time code that signs
 /// it in are keeper's own native opener's (CO/AD-4, CO/AD-8).
@@ -287,17 +389,30 @@ pub(crate) fn admit_input(
 /// Atlas — dispatches exactly the companion operations its contract lists
 /// (`DETACHED_ATLAS`: status, threads, next, organize, save), whatever their
 /// effect, and no other.
+///
+/// So are the messages (D-52): a program's own operation, `messages.draft`, is
+/// refused to every window, `main` included — a page that could leave a draft
+/// could forge a program's — the other three are the main and the messages
+/// window's, and a journey window dispatches none. The messages window dispatches
+/// those three and [`MESSAGES_OPERATIONS`], and nothing else.
 pub(crate) fn admit_effect(label: &str, id: &str, effect: Option<Effect>) -> Result<(), CoreError> {
-    if never_a_webviews(id) {
+    let module = id.split_once('.').map_or(id, |(module, _)| module);
+    if never_a_webviews(id) || (module == MESSAGES && !MESSAGES_PERSONS.contains(&id)) {
         return Err(crate::core_ipc::window_refused());
     }
     if crate::core_ipc::is_main_window(label) {
         return Ok(());
     }
-    if !crate::core_ipc::is_core_window(label) {
+    if label == crate::messages_window::LABEL {
+        return if messages_window_dispatches(id, effect) {
+            Ok(())
+        } else {
+            Err(crate::core_ipc::window_refused())
+        };
+    }
+    if !crate::core_ipc::is_core_window(label) || module == MESSAGES {
         return Err(crate::core_ipc::window_refused());
     }
-    let module = id.split_once('.').map_or(id, |(module, _)| module);
     if module == COMPANION {
         return if COMPANION_ATLAS.contains(&id) {
             Ok(())
