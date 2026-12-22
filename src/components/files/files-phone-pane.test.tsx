@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReadOnlyListingVm, ReadOnlyRootVm } from "@/lib/ipc/client";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
+import { filesTargetStore, showEntryInFiles } from "@/lib/stores/files-target";
 
 const filesReadonlyRoots = vi.fn(async (): Promise<ReadOnlyRootVm[]> => []);
 const filesReadonlyList = vi.fn(
@@ -172,6 +173,21 @@ describe("Files on the phone — a fenced drive's read-only root (118.4, AC6)", 
       screen.queryByRole("button", { name: /rename|move|delete|upload|save|new|create|edit/i }),
     ).toBeNull();
     expect(syncBrowse).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: `Back to ${FILES_PANE_TITLE}` }));
+    expect(
+      await screen.findByTestId(`${FILES_PHONE_READ_ONLY_ROW_TESTID}-fixture-docs`),
+    ).toBeInTheDocument();
+  });
+
+  it("opens the drive a waiting target names, at its folder with the entry focused", async () => {
+    capabilitiesStore.getState().applySnapshot(PHONE);
+    seedRoot();
+    showEntryInFiles({ domain: "fixture", drive: "docs", folder: "Photos", entryId: "e-beach" });
+    render(<FilesPhonePane />);
+    expect(await screen.findByRole("heading", { name: ROOT.label })).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId("files-read-only-row-e-beach")).toHaveFocus());
+    expect(filesTargetStore.getState().target).toBeNull();
+    // Taken once: Back shows the drives, and stays there.
     fireEvent.click(screen.getByRole("button", { name: `Back to ${FILES_PANE_TITLE}` }));
     expect(
       await screen.findByTestId(`${FILES_PHONE_READ_ONLY_ROW_TESTID}-fixture-docs`),

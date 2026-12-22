@@ -20,6 +20,7 @@ import { type ComponentType, useEffect } from "react";
 import { AgentsWindow } from "@/components/agents/agents-window";
 import { ApprovalPane } from "@/components/approval/approval-pane";
 import { GraphPane } from "@/components/graph/graph-pane";
+import { HomePane } from "@/components/home/home-pane";
 import { BridgesPane } from "@/components/layout/bridges-pane";
 import { FilesPane } from "@/components/layout/files-pane";
 import { RecordingPane } from "@/components/layout/recording-pane";
@@ -33,6 +34,7 @@ import { logFailure } from "@/lib/failure";
 
 /** View component id → its pane. */
 export const VIEWS: Readonly<Record<string, ComponentType>> = {
+  home: HomePane,
   agents: AgentsWindow,
   approval: ApprovalPane,
   bridges: BridgesPane,

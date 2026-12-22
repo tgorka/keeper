@@ -5,8 +5,10 @@ import type { AgentDefaultSessionVm } from "@/lib/ipc/client";
 import { agentSessionsStore } from "@/lib/stores/agent-sessions";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { defaultAgentStore } from "@/lib/stores/default-agent";
+import { homeStore } from "@/lib/stores/home";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { roomsStore } from "@/lib/stores/rooms";
+import { homeVm } from "@/test/home-vm";
 
 const launch = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/ipc/client", () => ({ agentSessionDefault: launch }));
@@ -25,6 +27,7 @@ beforeEach(() => {
   });
   defaultAgentStore.setState({ navRestore: "nothing" });
   agentSessionsStore.setState({ selected: null, newSession: null });
+  homeStore.getState().reset();
   primaryViewStore.getState().setView("inbox");
   roomsStore.getState().selectRoom(null);
 });
@@ -52,6 +55,19 @@ describe("database default-agent launch", () => {
     await act(async () => resolve(target));
     expect(primaryViewStore.getState().view).toBe("settings");
     expect(agentSessionsStore.getState().selected).toBeNull();
+  });
+  it("still launches when keeper itself left a hidden Chats while the answer was pending", async () => {
+    let resolve: (value: AgentDefaultSessionVm) => void = () => {};
+    launch.mockReturnValue(
+      new Promise<AgentDefaultSessionVm>((done) => {
+        resolve = done;
+      }),
+    );
+    renderHook(() => useLaunchIntoAgents());
+    act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox", "archive"] })));
+    expect(primaryViewStore.getState().view).toBe("home");
+    await act(async () => resolve(target));
+    expect(primaryViewStore.getState().view).toBe("agents");
   });
   it("restores a phone's navigation instead of launching over it", async () => {
     capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES });

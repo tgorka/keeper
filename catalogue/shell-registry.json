@@ -1,6 +1,19 @@
 {
   "views": [
     {
+      "id": "home",
+      "module": "app",
+      "title": "Home",
+      "icon": "house",
+      "component": "home",
+      "documentArea": "none",
+      "condition": {
+        "capability": null,
+        "tier": null
+      },
+      "web": false
+    },
+    {
       "id": "inbox",
       "module": "app",
       "title": "Chats",

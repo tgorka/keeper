@@ -8,10 +8,18 @@
  * cold launch does not drop it. Every target is kept in {@link openedLinkStore}, so the view that
  * reads a focus (the journey, J2.4) finds the one opened last. Nothing here writes, presents or
  * decides (INV-10).
+ *
+ * {@link openKeeperLink} is the way in for a link a person presses inside keeper: it resolves the
+ * link itself, and shows a drive's file in Files. A `path` link the OS opened still changes no view.
  */
 import { createStore } from "zustand/vanilla";
+import { coreClient } from "@/lib/core";
+import { logFailure } from "@/lib/failure";
+import { filesReadonlyList, filesReadonlyRoots } from "@/lib/ipc/client";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
+import { type FilesTarget, showEntryInFiles } from "@/lib/stores/files-target";
+import { hiddenViews } from "@/lib/stores/home";
 import { type PrimaryView, primaryViewStore } from "@/lib/stores/primary-view";
 import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 
@@ -39,10 +47,18 @@ function hydrated(): boolean {
   return shellRegistryStore.getState().registry !== null && capabilitiesStore.getState().hydrated;
 }
 
+/** The present, not hidden view with this id. */
+function presentView(id: string | undefined) {
+  return presentViews(
+    shellRegistryStore.getState().registry,
+    capabilitiesStore.getState(),
+    hiddenViews(),
+  ).find((candidate) => candidate.id === id);
+}
+
 /** Show `target`'s view when the registry presents it; else log, naming nothing of the link. */
 function show(target: LinkTargetVm): boolean {
-  const views = presentViews(shellRegistryStore.getState().registry, capabilitiesStore.getState());
-  const view = views.find((candidate) => candidate.id === target.view);
+  const view = presentView(target.view);
   if (view === undefined) {
     console.info("keeper: a link opened a view this keeper does not show");
     return false;
@@ -88,4 +104,59 @@ export function openLinkTarget(target: LinkTargetVm): boolean {
     return false;
   }
   return show(target);
+}
+
+/**
+ * Where `path` lies in one of `domain`'s own drives, as that drive's listing names it; `null` when
+ * none holds it. Another domain's drive is never listed. A drive that cannot list the folder is
+ * logged and passed over.
+ */
+async function findInDrives(
+  domain: string,
+  path: string,
+): Promise<Omit<FilesTarget, "seq"> | null> {
+  const folder = path.slice(0, Math.max(path.lastIndexOf("/"), 0));
+  for (const root of await filesReadonlyRoots()) {
+    if (root.domain !== domain) {
+      continue;
+    }
+    try {
+      const listing = await filesReadonlyList(domain, root.drive, folder);
+      const entry = listing.entries.find((candidate) => candidate.path === path);
+      if (entry !== undefined) {
+        return { domain, drive: root.drive, folder: listing.path, entryId: entry.id };
+      }
+    } catch (raw: unknown) {
+      logFailure("link.listFolder")(raw);
+    }
+  }
+  return null;
+}
+
+/**
+ * Open a `keeper://` link pressed inside keeper: resolve it as the person, show a `path` target in
+ * Files with its entry selected, and hand any other target to {@link openLinkTarget}. Answers
+ * whether it opened; a refused link, a path no drive of its domain holds, or a person who went
+ * elsewhere meanwhile changes no view.
+ */
+export async function openKeeperLink(link: string): Promise<boolean> {
+  const from = primaryViewStore.getState().view;
+  try {
+    const target = await coreClient().call("link.resolve", { link });
+    if (target.kind !== "path") {
+      return openLinkTarget(target);
+    }
+    if (target.domain === undefined || target.path === undefined || !presentView("files")) {
+      return false;
+    }
+    const place = await findInDrives(target.domain, target.path);
+    if (place === null || primaryViewStore.getState().view !== from) {
+      return false;
+    }
+    showEntryInFiles(place);
+    return true;
+  } catch (raw: unknown) {
+    logFailure("link.open")(raw);
+    return false;
+  }
 }

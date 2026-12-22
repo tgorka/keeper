@@ -15,6 +15,7 @@ import {
   FolderSync,
   FolderTree,
   Hexagon,
+  House,
   type LucideIcon,
   MessageSquare,
   MonitorDot,
@@ -29,6 +30,7 @@ import { logFailure } from "@/lib/failure";
 
 /** Icon id (the lucide name) → its component. */
 export const ICONS: Readonly<Record<string, LucideIcon>> = {
+  house: House,
   "message-square": MessageSquare,
   archive: Archive,
   // `Hexagon` because an agent is drawn in the identity's hexagonal cell

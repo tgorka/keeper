@@ -12,6 +12,8 @@ use ts_rs::TS;
 #[serde(rename_all = "kebab-case")]
 #[ts(export)]
 pub enum PrimaryView {
+    /// Home: the drives this person may open, and where to start in each.
+    Home,
     /// Active chats inbox.
     Inbox,
     /// Archived chats view.
@@ -42,7 +44,8 @@ pub enum PrimaryView {
 
 impl PrimaryView {
     /// All primary views in declaration order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
+        Self::Home,
         Self::Inbox,
         Self::Archive,
         Self::Agents,
@@ -62,6 +65,7 @@ impl PrimaryView {
     #[must_use]
     pub const fn id(self) -> &'static str {
         match self {
+            Self::Home => "home",
             Self::Inbox => "inbox",
             Self::Archive => "archive",
             Self::Agents => "agents",
@@ -319,6 +323,7 @@ pub static REQUIRES: &[Requirement] = &[Requirement {
 /// The app module's contributions: today's interface, declared on behalf of features that are not modules (MA/AD-10).
 pub static CONTRIBUTIONS: Contributions = Contributions {
     view_order: &[
+        PrimaryView::Home.id(),
         PrimaryView::Inbox.id(),
         PrimaryView::Archive.id(),
         PrimaryView::Agents.id(),
@@ -349,6 +354,15 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
         SettingsCategoryId::Advanced.id(),
     ],
     views: &[
+        ViewContribution {
+            id: PrimaryView::Home.id(),
+            title: "Home",
+            icon: "house",
+            component: Some(PrimaryView::Home.id()),
+            document_area: DocumentArea::None,
+            condition: Condition::ALWAYS,
+            web: false,
+        },
         ViewContribution {
             id: PrimaryView::Inbox.id(),
             title: "Chats",
@@ -816,10 +830,10 @@ mod tests {
 
     #[test]
     fn contribution_counts_match_expected_totals() {
-        assert_eq!(PrimaryView::ALL.len(), 13);
-        // The app's thirteen and the graph module's River view.
-        assert_eq!(CONTRIBUTIONS.view_order.len(), 14);
-        assert_eq!(CONTRIBUTIONS.views.len(), 13);
+        assert_eq!(PrimaryView::ALL.len(), 14);
+        // The app's fourteen and the graph module's River view.
+        assert_eq!(CONTRIBUTIONS.view_order.len(), 15);
+        assert_eq!(CONTRIBUTIONS.views.len(), 14);
         assert_eq!(SettingsCategoryId::ALL.len(), 10);
         assert_eq!(CONTRIBUTIONS.category_order.len(), 10);
         assert_eq!(CONTRIBUTIONS.categories.len(), 10);

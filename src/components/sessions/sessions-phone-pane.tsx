@@ -58,11 +58,7 @@
  * watches a folder there (`sessions_root::phone_synced`).
  */
 import { type Ref, useEffect, useLayoutEffect, useRef, useState } from "react";
-import {
-  PHONE_BACK_TO_INBOX,
-  PHONE_INBOX_TITLE,
-  PhoneBackBar,
-} from "@/components/layout/phone-header";
+import { PhoneBackBar, usePhoneRootTitle } from "@/components/layout/phone-header";
 import { BoardCardAgent } from "@/components/notes/board-card-agent";
 import {
   BOARD_COLUMNS,
@@ -141,6 +137,7 @@ export function SessionsPhoneList({
   /** Push the board of this session of this root. */
   onOpen: (target: { rootId: string; sessionId: string }) => void;
 }) {
+  const rootTitle = usePhoneRootTitle();
   const roots = useSessionsRootsStore((s) => s.roots);
   const activeRoot = useActiveSessionsRoot();
   const setActiveRootId = useSessionsRootsStore((s) => s.setActiveRootId);
@@ -167,8 +164,8 @@ export function SessionsPhoneList({
       className="flex min-h-0 min-w-0 flex-1 flex-col bg-background"
     >
       <PhoneBackBar
-        backLabel={PHONE_BACK_TO_INBOX}
-        backTitle={PHONE_INBOX_TITLE}
+        backLabel={`Back to ${rootTitle}`}
+        backTitle={rootTitle}
         backRef={backRef}
         onBack={onBack}
       >

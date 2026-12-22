@@ -13,9 +13,11 @@ import {
   type ReactNode,
   type PointerEvent as ReactPointerEvent,
   useCallback,
+  useEffect,
   useRef,
   useState,
 } from "react";
+import { useStore } from "zustand";
 import { ReadOnlyRootBrowser, useReadOnlyRoots } from "@/components/files/read-only-root";
 import {
   FILES_NO_PROFILES_SENTENCE,
@@ -31,6 +33,7 @@ import type { ReadOnlyRootVm } from "@/lib/ipc/client";
 import { filesPhoneRound } from "@/lib/ipc/client";
 import { useShellOffline } from "@/lib/stores/account-status";
 import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
+import { filesTargetStore } from "@/lib/stores/files-target";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { cn } from "@/lib/utils";
 
@@ -90,6 +93,19 @@ export function FilesPhonePane() {
   /** Rust's sentence for the last thing that went wrong: one sink, one line. */
   const [notice, setNotice] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+
+  // "Open in Files" from another view: open the drive the waiting target names; its browser takes
+  // the target and goes to the folder.
+  const target = useStore(filesTargetStore, (s) => s.target);
+  useEffect(() => {
+    const root = readOnlyRoots?.find(
+      (candidate) => candidate.domain === target?.domain && candidate.drive === target?.drive,
+    );
+    if (root !== undefined) {
+      setNotice(null);
+      setReadOnly(root);
+    }
+  }, [target, readOnlyRoots]);
 
   const title = readOnly !== null ? readOnly.label : FILES_PANE_TITLE;
   const beneath = readOnly !== null ? FILES_PANE_TITLE : null;
@@ -183,6 +199,7 @@ export function FilesPhonePane() {
         )}
         <div ref={scrollRef} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
           <ReadOnlyRootBrowser
+            key={`${readOnly.domain}/${readOnly.drive}`}
             root={readOnly}
             titled={false}
             phone

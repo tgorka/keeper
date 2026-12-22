@@ -53,9 +53,13 @@ primaryViewStore.subscribe((state) => {
   }
 });
 
-/** Show `target` in the Files view: switch to it and ask the drive's browser to go there. */
+/**
+ * Show `target` in the Files view: switch to it and ask the drive's browser to go there. Where
+ * Files is hidden the switch lands elsewhere (`home.ts`), and no target is left waiting.
+ */
 export function showEntryInFiles(target: Omit<FilesTarget, "seq">): void {
   primaryViewStore.getState().setView("files");
+  if (primaryViewStore.getState().view !== "files") return;
   filesTargetStore.getState().show(target);
 }
 

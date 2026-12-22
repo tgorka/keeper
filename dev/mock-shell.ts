@@ -112,6 +112,7 @@ import type {
   GitRetirementNoticeVm,
   HeldRestoreVm,
   HeldSendVm,
+  HomeVm,
   HotkeyVm,
   HqPairCodeVm,
   HqStatusVm,
@@ -10367,8 +10368,115 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
   },
 };
 
+/**
+ * This device's home (makidrive home, AD-7), over the drives `files_readonly_roots` holds, so a
+ * link opens in Files. `?home=none` has no organisation; `?home=hidden` hides Chats and Recordings;
+ * `?home=fault` has a document keeper ignored and a link whose file is gone. The default is an
+ * organisation with everything shown. A viewing aid: Rust resolves the layers.
+ */
+const homeParam = new URLSearchParams(window.location.search).get("home");
+function mockHome(): HomeVm {
+  const organisation = homeParam === "none" ? null : "Makispace";
+  const byOrganisation = { kind: "organisation", domain: "makidrive" } as const;
+  const byDefault = { kind: "default", domain: null } as const;
+  const hidden: Record<string, string[]> =
+    homeParam === "hidden"
+      ? { chats: ["inbox", "archive"], recordings: ["recording", "recordings"] }
+      : {};
+  const feature = (id: string, title: string): HomeVm["features"][number] => {
+    const off = id === "admin" || id === "messages" || id in hidden;
+    return {
+      id,
+      title,
+      stage: off ? "off" : "latest",
+      shown: !off,
+      locked: false,
+      from: id in hidden ? byOrganisation : byDefault,
+    };
+  };
+  return {
+    organisation,
+    channel: homeParam === "hidden" ? "nightly" : "latest",
+    channelFrom:
+      organisation === null
+        ? byDefault
+        : homeParam === "hidden"
+          ? { kind: "device", domain: "tgdrive" }
+          : byOrganisation,
+    channelsAllowed: ["latest", "nightly"],
+    features: [
+      feature("chats", "Chats"),
+      feature("agents", "Agents"),
+      feature("bridges", "Bridges"),
+      feature("recordings", "Recordings"),
+      feature("sync", "Sync"),
+      feature("files", "Files"),
+      feature("notes", "Notes"),
+      feature("graph", "Graph"),
+      feature("river", "River"),
+      feature("sessions", "Sessions"),
+      feature("settings", "Settings"),
+      feature("admin", "Admin"),
+      feature("messages", "Messages"),
+    ],
+    hiddenViews: organisation === null ? ["home"] : Object.values(hidden).flat(),
+    drives:
+      organisation === null
+        ? []
+        : [
+            {
+              domain: "tgdrive",
+              displayName: "Tomasz",
+              kind: "personal",
+              purpose: "Your own files, on every device you use.",
+              links: [
+                { title: "The plan", path: "plan.pdf" },
+                { title: "Q4 report", path: "reports/Q4 report.md" },
+              ],
+            },
+            {
+              domain: "neuradrive",
+              displayName: "Makispace Board",
+              kind: "group",
+              purpose: "Decisions and budgets of the board.",
+              links: [
+                { title: "Start here", path: "notes.md" },
+                ...(homeParam === "fault"
+                  ? [{ title: "Last year's budget", path: "old/budget.xlsx" }]
+                  : []),
+              ],
+            },
+            {
+              domain: "makidrive",
+              displayName: "Makispace",
+              kind: "general",
+              purpose: null,
+              links: [],
+            },
+          ],
+    faults:
+      homeParam === "fault"
+        ? [
+            {
+              domain: "neuradrive",
+              key: "keeper/features.toml",
+              sentence: "The list of features could not be read, so it was ignored.",
+            },
+          ]
+        : [],
+  };
+}
+const homeHandlers: Record<string, (payload: Record<string, unknown>) => unknown> = {
+  home_subscribe: (payload) => {
+    (payload.channel as MockChannel<HomeVm>).onmessage?.(mockHome());
+    return "home-subscription";
+  },
+  home_unsubscribe: () => null,
+};
+
 const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = {
   ...hqHandlers,
+  ...homeHandlers,
   ...wireHandlers,
   ...a2uiHandlers,
   ...graphMockHandlers(),

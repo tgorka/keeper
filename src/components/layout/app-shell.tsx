@@ -24,6 +24,7 @@ import { useCheatSheetShortcut } from "@/hooks/use-cheat-sheet-shortcut";
 import { useCommandPaletteShortcut } from "@/hooks/use-command-palette-shortcut";
 import { useEncryptionStatuses } from "@/hooks/use-encryption-statuses";
 import { useGlobalHotkey } from "@/hooks/use-global-hotkey";
+import { useHomeSubscription } from "@/hooks/use-home";
 import { useKeyBackupStatuses } from "@/hooks/use-key-backup-statuses";
 import { useMenuActions } from "@/hooks/use-menu-actions";
 import { useNewChatShortcut } from "@/hooks/use-new-chat-shortcut";
@@ -42,6 +43,7 @@ import { isReducedCapabilityPlatform, useCapabilitiesStore } from "@/lib/stores/
 import { hydrateColumnFold } from "@/lib/stores/column-fold";
 import { useDetailStore } from "@/lib/stores/detail-ui";
 import { hydrateFilesTree } from "@/lib/stores/files-tree";
+import { useHiddenViews } from "@/lib/stores/home";
 import { hydratePanels, usePanelsStore } from "@/lib/stores/panels";
 import { usePrimaryView } from "@/lib/stores/primary-view";
 import { presentViews, useShellRegistry } from "@/lib/stores/shell-registry";
@@ -71,6 +73,9 @@ export function AppShell() {
   // store: the card dot + state word, the sidebar roll-up, the affected chat-row dot,
   // and the in-conversation re-link banner are pure projections of that map (Story 6.5).
   useBridgeHealthSubscription();
+  // Stream this device's home into the home store: the Home view, and the views every
+  // reader of the registry leaves out, are pure projections of it.
+  useHomeSubscription();
   // Wire the search entry points (⌘⇧F global, ⌘F in-chat) to the search surface.
   useSearchShortcuts();
   // Wire ⌘N to the new-chat dialog (Story 6.6).
@@ -186,11 +191,13 @@ export function AppShell() {
   // to its component (MA/AD-9). A view whose condition fails is not present, so
   // a stale "recording" primary view on a build that cannot record shows the
   // chat windows, never a dead pane; Chats and Archive name no component and
-  // are the chat windows themselves.
+  // are the chat windows themselves. A view this device's home hides is never
+  // the primary view: `home.ts` moves the shell off it in the same step.
   const primaryView = usePrimaryView();
   const capabilityState = useCapabilitiesStore((s) => s);
   const shellRegistry = useShellRegistry((s) => s.registry);
-  const view = presentViews(shellRegistry, capabilityState).find(
+  const hidden = useHiddenViews();
+  const view = presentViews(shellRegistry, capabilityState, hidden).find(
     (entry) => entry.id === primaryView && entry.component !== null,
   );
   // Whether ANY panel is holding something (Story 59.13).

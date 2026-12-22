@@ -20,6 +20,7 @@ import {
   nodeKey,
   resetFilesTreeForTest,
 } from "@/lib/stores/files-tree";
+import { homeStore } from "@/lib/stores/home";
 import {
   PANELS_COOKIE,
   panelsCookie,
@@ -36,6 +37,7 @@ import {
   sidebarFoldStore,
   unfolded,
 } from "@/lib/stores/sidebar-fold";
+import { homeVm } from "@/test/home-vm";
 
 const beginTitleBarDrag = vi.fn();
 
@@ -86,6 +88,7 @@ afterEach(() => {
   // restore then finds the latch set and reads nothing.
   cleanup();
   window.matchMedia = originalMatchMedia;
+  homeStore.getState().reset();
   detailStore.setState({ open: false });
   roomsStore.getState().selectRoom(null);
   primaryViewStore.getState().setView("inbox");
@@ -129,6 +132,28 @@ describe("AppShell", () => {
     expect(screen.getByLabelText("Loading conversations")).toBeInTheDocument();
     expect(screen.getByText("Select a conversation to start reading.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Chats" })).toBeInTheDocument();
+  });
+
+  it("starts on Chats, with a Home row in an organisation, and draws Home once Chats is hidden (E01-REQ-04)", () => {
+    render(<AppShell />);
+    expect(screen.queryByRole("button", { name: "Home" })).toBeNull();
+    act(() => homeStore.getState().applyHome(homeVm()));
+    expect(screen.getByRole("button", { name: "Chats" })).toHaveAttribute("aria-current", "page");
+    fireEvent.click(screen.getByRole("button", { name: "Home" }));
+    expect(screen.getByRole("region", { name: "Home" })).toBeInTheDocument();
+    expect(screen.queryByRole("main")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Chats" }));
+    expect(screen.getByRole("main")).toBeInTheDocument();
+
+    act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox", "archive"] })));
+    expect(screen.queryByRole("main")).toBeNull();
+    expect(screen.queryByLabelText("Loading conversations")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Chats" })).toBeNull();
+    expect(screen.getByRole("region", { name: "Home" })).toBeInTheDocument();
+    // ⌘5 on a build that cannot record: Home, never the chat windows.
+    act(() => primaryViewStore.getState().setView("recording"));
+    expect(screen.queryByRole("main")).toBeNull();
+    expect(screen.getByRole("button", { name: "Home" })).toHaveAttribute("aria-current", "page");
   });
 
   it("opens and closes the detail panel via the toggle control", () => {

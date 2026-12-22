@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { filesTargetStore, showEntryInFiles } from "@/lib/stores/files-target";
+import { homeStore } from "@/lib/stores/home";
 import { primaryViewStore } from "@/lib/stores/primary-view";
+import { homeVm } from "@/test/home-vm";
 
 const PLACE = { domain: "tgdrive", drive: "tgdrive", folder: "reports", entryId: "E1" };
 
@@ -23,5 +25,13 @@ describe("an Open in Files target", () => {
     // Coming back to Files later moves no browser.
     primaryViewStore.getState().setView("files");
     expect(filesTargetStore.getState().target).toBeNull();
+  });
+
+  it("leaves nothing waiting where Files is hidden", () => {
+    homeStore.getState().applyHome(homeVm({ hiddenViews: ["files"] }));
+    showEntryInFiles(PLACE);
+    expect(primaryViewStore.getState().view).toBe("home");
+    expect(filesTargetStore.getState().target).toBeNull();
+    homeStore.getState().reset();
   });
 });

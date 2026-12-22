@@ -3,10 +3,23 @@
  * other target changes no view; every target is kept for the view that reads it (J2.4).
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const ipc = vi.hoisted(() => ({ roots: vi.fn(), list: vi.fn(), call: vi.fn() }));
+vi.mock("@/lib/ipc/client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
+  filesReadonlyRoots: ipc.roots,
+  filesReadonlyList: ipc.list,
+}));
+vi.mock("@/lib/core", () => ({ coreClient: () => ({ call: ipc.call }) }));
+vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
+
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
+import { filesTargetStore } from "@/lib/stores/files-target";
+import { homeStore } from "@/lib/stores/home";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
-import { openedLinkStore, openLinkTarget } from "./open-link";
+import { homeVm } from "@/test/home-vm";
+import { openedLinkStore, openKeeperLink, openLinkTarget } from "./open-link";
 
 describe("openLinkTarget", () => {
   beforeEach(() => {
@@ -33,6 +46,16 @@ describe("openLinkTarget", () => {
     expect(info).toHaveBeenCalledTimes(1);
     expect(String(info.mock.calls[0]?.[0])).not.toContain("nowhere");
     expect(openedLinkStore.getState().latest).toEqual({ kind: "view", view: "nowhere" });
+    info.mockRestore();
+  });
+
+  it("only logs a view this device's home hides", () => {
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    homeStore.getState().applyHome(homeVm({ hiddenViews: ["graph"] }));
+    expect(openLinkTarget({ kind: "view", view: "graph" })).toBe(false);
+    expect(primaryViewStore.getState().view).toBe("inbox");
+    expect(info).toHaveBeenCalledTimes(1);
+    homeStore.getState().reset();
     info.mockRestore();
   });
 
@@ -83,5 +106,80 @@ describe("openLinkTarget", () => {
     } finally {
       shellRegistryStore.setState({ registry });
     }
+  });
+});
+
+describe("openKeeperLink", () => {
+  const LINK = "keeper://d/tgdrive/path/reports/Q4%20report.md";
+  const TARGET = { kind: "path", server: "s", domain: "tgdrive", path: "reports/Q4 report.md" };
+  const listing = (path: string, entries: { id: string; path: string }[]) => ({ path, entries });
+
+  beforeEach(() => {
+    homeStore.getState().applyHome(homeVm());
+    capabilitiesStore.getState().applySnapshot(DEFAULT_CAPABILITIES);
+    primaryViewStore.setState({ view: "home" });
+    filesTargetStore.setState({ target: null });
+    openedLinkStore.setState({ latest: null, count: 0, held: null });
+    ipc.call.mockReset().mockResolvedValue(TARGET);
+    ipc.roots.mockReset().mockResolvedValue([
+      { domain: "neuradrive", drive: "Projects" },
+      { domain: "tgdrive", drive: "attic" },
+      { domain: "tgdrive", drive: "tgdrive" },
+    ]);
+    ipc.list.mockReset().mockImplementation(async (_domain, drive, folder) => {
+      if (drive === "attic") throw { code: "notFound", message: "no such folder" };
+      return listing(folder, [{ id: "E1", path: "reports/Q4 report.md" }]);
+    });
+  });
+
+  it("shows a path's folder in Files with its entry, from its own domain's drives only", async () => {
+    expect(await openKeeperLink(LINK)).toBe(true);
+    expect(ipc.call).toHaveBeenCalledExactlyOnceWith("link.resolve", { link: LINK });
+    expect(ipc.list.mock.calls).toEqual([
+      ["tgdrive", "attic", "reports"],
+      ["tgdrive", "tgdrive", "reports"],
+    ]);
+    expect(primaryViewStore.getState().view).toBe("files");
+    expect(filesTargetStore.getState().target).toMatchObject({
+      domain: "tgdrive",
+      drive: "tgdrive",
+      folder: "reports",
+      entryId: "E1",
+    });
+  });
+
+  it("lists the drive's top for a path with no folder", async () => {
+    ipc.call.mockResolvedValue({ ...TARGET, path: "plan.pdf" });
+    ipc.list.mockResolvedValue(listing("", [{ id: "E2", path: "plan.pdf" }]));
+    expect(await openKeeperLink("keeper://d/tgdrive/path/plan.pdf")).toBe(true);
+    expect(ipc.list).toHaveBeenCalledExactlyOnceWith("tgdrive", "attic", "");
+  });
+
+  it.each<[string, () => void]>([
+    ["no drive holds the path", () => ipc.list.mockResolvedValue(listing("reports", []))],
+    ["the link is refused", () => ipc.call.mockRejectedValue({ code: "INVALID_ARGUMENT" })],
+    ["the drives cannot be read", () => ipc.roots.mockRejectedValue(new Error("offline"))],
+    ["Files is hidden", () => homeStore.getState().applyHome(homeVm({ hiddenViews: ["files"] }))],
+  ])("changes no view when %s", async (_, arrange) => {
+    arrange();
+    expect(await openKeeperLink(LINK)).toBe(false);
+    expect(primaryViewStore.getState().view).toBe("home");
+    expect(filesTargetStore.getState().target).toBeNull();
+  });
+
+  it("does not pull back a person who went elsewhere meanwhile", async () => {
+    ipc.roots.mockImplementation(async () => {
+      primaryViewStore.getState().setView("settings");
+      return [{ domain: "tgdrive", drive: "tgdrive" }];
+    });
+    expect(await openKeeperLink(LINK)).toBe(false);
+    expect(primaryViewStore.getState().view).toBe("settings");
+  });
+
+  it("hands any other target to openLinkTarget", async () => {
+    ipc.call.mockResolvedValue({ kind: "view", view: "graph" });
+    expect(await openKeeperLink("keeper://view/graph")).toBe(true);
+    expect(primaryViewStore.getState().view).toBe("graph");
+    expect(ipc.roots).not.toHaveBeenCalled();
   });
 });

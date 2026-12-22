@@ -62,12 +62,19 @@ export function conditionHolds(condition: Condition, capabilities: CapabilitiesS
   return condition.tier === null || !isReducedCapabilityPlatform(capabilities);
 }
 
-/** The views whose condition holds, in host order. */
+/**
+ * The views whose condition holds and which are not among `hidden`
+ * (`HomeVm.hiddenViews`, `home.ts`), in host order. `hidden` is required, so
+ * that no reader draws a view this device's home leaves out.
+ */
 export function presentViews(
   registry: ShellRegistryVm | null,
   capabilities: CapabilitiesState,
+  hidden: readonly string[],
 ): RegistryViewVm[] {
-  return (registry?.views ?? []).filter((view) => conditionHolds(view.condition, capabilities));
+  return (registry?.views ?? []).filter(
+    (view) => !hidden.includes(view.id) && conditionHolds(view.condition, capabilities),
+  );
 }
 
 /**
