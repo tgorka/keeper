@@ -151,7 +151,13 @@ describe("what each cause says, and where it leads", () => {
     const moment = { id: "2026-12-22 call", title: "Tuesday call", sentence: null, atMs: NOW };
     const recordings = [
       { ...moment, saved: true },
-      { id: "x", title: null, saved: false, sentence: "The disk is full.", atMs: NOW - HOUR },
+      {
+        id: "x",
+        title: "The recording",
+        saved: false,
+        sentence: "The disk is full.",
+        atMs: NOW - HOUR,
+      },
     ];
     expect(of({ recordings }).map(({ title, tone, lead }) => [title, tone, lead])).toEqual([
       ["The recording failed", "warn", { to: "place", id: "recordings" }],

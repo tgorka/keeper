@@ -2,7 +2,7 @@
  * What keeper's places read, once for all of them (epic-journey-places, story 7). Two feeds that need
  * the same answer hear one signal: the first to listen starts the read, the last to leave ends it,
  * and a feed is told only when what was read changed. Polls ask no faster than the panes of keeper
- * do, one question at a time, and never while the window is hidden.
+ * do, one question at a time, and only while a person can see a place that shows the answer.
  */
 import { useMemo, useSyncExternalStore } from "react";
 import type { Live } from "@/components/graph-journey/places/contract";
@@ -23,7 +23,7 @@ import {
   jobsUnsubscribe,
   keeperWindows,
   listenKeeperWindowsChanged,
-  recordingSessionSummary,
+  recordingSessionMeta,
   recordingStatus,
   type WireProposalsVm,
   wireProposalsSubscribe,
@@ -38,6 +38,8 @@ import { isIpcError } from "@/lib/panel-kinds";
 import { useAgentSessionsStore, useAgentSessionsSubscription } from "@/lib/stores/agent-sessions";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { syncErrorMessage } from "@/lib/stores/sync";
+import { type PLACE_ORDER, showingStore } from "./published";
+import { titleOf } from "./recordings";
 import {
   type Conflict,
   conflictsOf,
@@ -51,6 +53,8 @@ import {
   originalsOf,
   type SyncRead,
 } from "./sync-state";
+
+type PlaceId = (typeof PLACE_ORDER)[number];
 
 // ── One read, many listeners ─────────────────────────────────────────────────────────────────
 
@@ -140,28 +144,52 @@ function streamed<T>(
 }
 
 /**
- * Ask now, every `everyMs` and as soon as the window is shown again. A question still open when its
- * turn comes is not asked twice: `late` hears of it instead. `ask` handles its own failure.
+ * Ask every `everyMs` while a person can see one of `places` in a window that is not hidden, and at
+ * once when that begins. A question still open when its turn comes is not asked twice: `late` hears
+ * of it instead. `ask` handles its own failure.
  */
-function polled(everyMs: number, ask: () => Promise<void>, late: () => void): () => void {
+function polled(
+  places: readonly PlaceId[],
+  everyMs: number,
+  ask: () => Promise<void>,
+  late: () => void,
+  /** Ask once though nobody sees them: the answer decides whether there is a place at all. */
+  first = false,
+): () => void {
+  let asked = false;
   let asking = false;
+  let timer: ReturnType<typeof setInterval> | null = null;
   const tick = () => {
-    if (document.visibilityState === "hidden") return;
     if (asking) {
       late();
       return;
     }
+    asked = true;
     asking = true;
     void ask().finally(() => {
       asking = false;
     });
   };
-  const timer = setInterval(tick, everyMs);
-  document.addEventListener("visibilitychange", tick);
-  tick();
+  const follow = () => {
+    const shown = document.visibilityState !== "hidden";
+    const seen =
+      shown && showingStore.getState().ids.some((id) => places.some((one) => one === id));
+    if (seen && timer === null) {
+      timer = setInterval(tick, everyMs);
+      tick();
+    } else if (!seen && timer !== null) {
+      clearInterval(timer);
+      timer = null;
+    }
+    if (first && shown && !asked) tick();
+  };
+  const leave = showingStore.subscribe(follow);
+  document.addEventListener("visibilitychange", follow);
+  follow();
   return () => {
-    clearInterval(timer);
-    document.removeEventListener("visibilitychange", tick);
+    leave();
+    document.removeEventListener("visibilitychange", follow);
+    if (timer !== null) clearInterval(timer);
   };
 }
 
@@ -231,11 +259,12 @@ export const syncSignal: Live<SyncRead> = shared<SyncRead>(NOT_READ, (say) => {
     }
   };
   readSync = ask;
-  const stop = polled(SYNC_EVERY_MS, ask, () => {
+  const late = () => {
     if (Date.now() - heardMs < SYNC_LATE_MS) return;
     failed = SYNC_NOT_READ;
     tell();
-  });
+  };
+  const stop = polled(["sync", "notifications"], SYNC_EVERY_MS, ask, late, true);
   return () => {
     stop();
     readSync = null;
@@ -398,6 +427,10 @@ export const deviceSignal = shared<DeviceRead>({ facts: null, failed: false, now
   let facts: DeviceFactsVm | null = null;
   const none = () => say({ facts, failed: true, nowMs: Date.now() });
   const ask = async () => {
+    // Seen again after a while: what is still on the stone is as old as it is, until the answer.
+    if (facts !== null && Date.now() - facts.atMs > DEVICE_EVERY_MS * 2) {
+      say({ facts, failed: false, nowMs: Date.now() });
+    }
     try {
       facts = await deviceFacts();
       say({ facts, failed: false, nowMs: Date.now() });
@@ -406,10 +439,13 @@ export const deviceSignal = shared<DeviceRead>({ facts: null, failed: false, now
       none();
     }
   };
-  return polled(DEVICE_EVERY_MS, ask, none);
+  return polled(["activity"], DEVICE_EVERY_MS, ask, none);
 });
 
 // ── keeper's windows ─────────────────────────────────────────────────────────────────────────
+
+/** A window as the places tell of it. Which one has the focus moves all the time and says nothing. */
+export type OpenWindow = Omit<KeeperWindowVm, "focused">;
 
 let readWindows: (() => Promise<void>) | null = null;
 
@@ -418,42 +454,35 @@ export async function readWindowsAgain(): Promise<void> {
   await readWindows?.();
 }
 
-export const windowsSignal = shared<Heard<KeeperWindowVm[]>>(
-  { value: null, failed: null },
-  (say) => {
-    let on = true;
-    let unlisten: (() => void) | null = null;
-    let asked = 0;
-    const ask = async () => {
-      asked += 1;
-      const turn = asked;
-      try {
-        const value = await keeperWindows();
-        if (turn === asked) say({ value, failed: null });
-      } catch (raw: unknown) {
-        if (turn !== asked) return;
-        // A build without windows of its own (a phone) has none to list.
-        if (isIpcError(raw) && raw.code === "unsupported") {
-          say({ value: [], failed: null });
-          return;
-        }
-        logFailure("places.windows")(raw);
-        say({ value: null, failed: syncErrorMessage(raw, "keeper's windows could not be read.") });
-      }
-    };
-    readWindows = ask;
-    void ask();
-    listenKeeperWindowsChanged(() => void ask()).then((stop) => {
-      if (on) unlisten = stop;
-      else stop();
-    }, logFailure("places.windowsChanged"));
-    return () => {
-      on = false;
-      unlisten?.();
-      readWindows = null;
-    };
-  },
-);
+export const windowsSignal = shared<Heard<OpenWindow[]>>({ value: null, failed: null }, (say) => {
+  let on = true;
+  let unlisten: (() => void) | null = null;
+  let asked = 0;
+  const ask = async () => {
+    asked += 1;
+    const turn = asked;
+    try {
+      const windows = await keeperWindows();
+      const value = windows.map(({ label, kind, title, link }) => ({ label, kind, title, link }));
+      if (turn === asked) say({ value, failed: null });
+    } catch (raw: unknown) {
+      if (turn !== asked) return;
+      logFailure("places.windows")(raw);
+      say({ value: null, failed: syncErrorMessage(raw, "keeper's windows could not be read.") });
+    }
+  };
+  readWindows = ask;
+  void ask();
+  listenKeeperWindowsChanged(() => void ask()).then((stop) => {
+    if (on) unlisten = stop;
+    else stop();
+  }, logFailure("places.windowsChanged"));
+  return () => {
+    on = false;
+    unlisten?.();
+    readWindows = null;
+  };
+});
 
 // ── A recording that ended ───────────────────────────────────────────────────────────────────
 
@@ -465,7 +494,7 @@ const MOMENTS_KEPT = 20;
 export interface RecordingMoment {
   /** The session, by its folder's name. */
   id: string;
-  title: string | null;
+  title: string;
   saved: boolean;
   /** Why it failed. */
   sentence: string | null;
@@ -489,7 +518,8 @@ export const recordingsSignal = shared<readonly RecordingMoment[]>([], (say) => 
       if (moments.some((moment) => moment.id === id)) return;
       const saved = status.state !== "failed";
       const atMs = sawIt ? Date.now() : null;
-      const title = folder === null ? null : await titleOf(folder);
+      const started = status.startedAtEpochMs;
+      const title = folder === null ? "The recording" : await nameOf(folder, started);
       const moment = { id, title, saved, sentence: status.error, atMs };
       moments = [moment, ...moments].slice(0, MOMENTS_KEPT);
       say(moments);
@@ -498,15 +528,14 @@ export const recordingsSignal = shared<readonly RecordingMoment[]>([], (say) => 
     }
   };
   say(moments);
-  return polled(RECORDING_EVERY_MS, ask, none);
+  return polled(["notifications"], RECORDING_EVERY_MS, ask, none);
 });
 
-/** What the person called it; a folder without a readable manifest has no title. */
-async function titleOf(folder: string): Promise<string | null> {
-  try {
-    return (await recordingSessionSummary(folder)).title;
-  } catch (raw: unknown) {
+/** What the Recordings place calls it too. */
+async function nameOf(folder: string, startedMs: number | null): Promise<string> {
+  const meta = await recordingSessionMeta(folder).catch((raw: unknown) => {
     logFailure("places.recordingTitle")(raw);
     return null;
-  }
+  });
+  return titleOf(meta?.title ?? null, startedMs, folder);
 }

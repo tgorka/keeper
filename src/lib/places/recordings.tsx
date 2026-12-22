@@ -176,7 +176,7 @@ function whenLabel(ms: number): string {
 }
 
 /** Its title, else when it was made: an untitled recording is never a blank line. */
-function titleOf(title: string | null, startedMs: number | null, folder: string): string {
+export function titleOf(title: string | null, startedMs: number | null, folder: string): string {
   const said = title?.trim() ?? "";
   if (said !== "") return said;
   if (startedMs !== null) return `Recording of ${whenLabel(startedMs)}`;

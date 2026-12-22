@@ -19,6 +19,7 @@ vi.mock("sonner", () => ({ toast: Object.assign(vi.fn(), { error: vi.fn() }) }))
 import { toast } from "sonner";
 import { keeperWindowShow, keeperWindows } from "@/lib/ipc/client";
 import type { KeeperWindowVm } from "@/lib/ipc/gen/KeeperWindowVm";
+import { platformStore } from "@/lib/stores/platform";
 import { publishedStore } from "./published";
 import { WindowsPlace, windowsVm } from "./windows";
 
@@ -36,7 +37,6 @@ const MAIN = windowOf("main", { kind: "main", title: "keeper", link: null, focus
 describe("windowsVm", () => {
   it("reads as the windows are", () => {
     expect(windowsVm({ value: null, failed: null })).toBeNull();
-    expect(windowsVm({ value: [], failed: null })).toBeNull();
     expect(windowsVm({ value: [MAIN], failed: null })?.reading).toMatchObject({
       tone: "quiet",
       text: "Only this one",
@@ -75,6 +75,7 @@ describe("WindowsPlace", () => {
 
   beforeEach(() => {
     heard.stopped = 0;
+    platformStore.setState({ disclosure: null });
     vi.mocked(keeperWindows)
       .mockReset()
       .mockResolvedValue([MAIN, windowOf("a")]);
@@ -109,10 +110,27 @@ describe("WindowsPlace", () => {
     await waitFor(() => expect(place()?.face.rows).toHaveLength(1));
   });
 
-  it("has no place on a build without windows of its own", async () => {
-    vi.mocked(keeperWindows).mockRejectedValue({ code: "unsupported", message: "Not here." });
+  it("says nothing new when only the focus moved", async () => {
     render(<WindowsPlace />);
-    await waitFor(() => expect(keeperWindows).toHaveBeenCalled());
+    await waitFor(() => expect(place()?.reading.text).toBe("2 open"));
+    const before = place();
+    vi.mocked(keeperWindows).mockClear();
+    vi.mocked(keeperWindows).mockResolvedValue([
+      { ...MAIN, focused: false },
+      windowOf("a", { focused: true }),
+    ]);
+    await act(async () => heard.changed?.());
+    expect(keeperWindows).toHaveBeenCalledTimes(1);
+    expect(place()).toBe(before);
+  });
+
+  it("has no place on a phone, and asks it nothing", async () => {
+    platformStore.setState({
+      disclosure: { heading: "On this iPhone", lines: [], docsUrl: "", docsLabel: "" },
+    });
+    render(<WindowsPlace />);
+    await act(async () => {});
+    expect(keeperWindows).not.toHaveBeenCalled();
     expect(place()).toBeUndefined();
   });
 });

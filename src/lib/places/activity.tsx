@@ -5,6 +5,7 @@
  */
 import { useEffect, useMemo } from "react";
 import type {
+  Live,
   PlaceLink,
   PlaceReading,
   PlaceRow,
@@ -14,6 +15,7 @@ import { countLabel } from "@/lib/count-label";
 import { formatFileSize } from "@/lib/file-size";
 import type { AgentSessionRowVm, JobsVm } from "@/lib/ipc/client";
 import type { DeviceFactsVm } from "@/lib/ipc/gen/DeviceFactsVm";
+import { usePlatformStore } from "@/lib/stores/platform";
 import { leadTo } from "./leads";
 import { publishPlace } from "./published";
 import {
@@ -65,6 +67,8 @@ function jobRow(listed: ListedJob): PlaceRow {
 // ── This device ──────────────────────────────────────────────────────────────────────────────
 
 const NOT_KNOWN = "not known";
+/** For the half second a processor takes to be seen working. */
+const READING = "Reading";
 const MIB = 1024 ** 2;
 const GIB = 1024 ** 3;
 
@@ -80,15 +84,16 @@ const memoryWords = (bytes: number): string =>
 const percent = (value: number): string =>
   value > 0 && value < 1 ? "under 1%" : `${Math.round(value)}%`;
 
-function keeperWords(processes: DeviceFactsVm["keeper"] | undefined): string {
-  if (processes === undefined || processes.length === 0) return NOT_KNOWN;
+/** The app and its background service together; `null` when neither could be found. */
+function keeperWords(processes: DeviceFactsVm["keeper"]): string | null {
+  if (processes.length === 0) return null;
   const cpu = processes.reduce((sum, one) => sum + one.cpuPercent, 0);
   const memory = processes.reduce((sum, one) => sum + one.memoryBytes, 0);
-  const many = processes.length > 1 ? ` in ${processes.length} processes` : "";
-  return `${percent(cpu)} of the processor, ${memoryWords(memory)} of memory${many}`;
+  return `${percent(cpu)} of the processor, ${memoryWords(memory)} of memory`;
 }
 
-function deviceRows(facts: DeviceFactsVm | null): PlaceRow[] {
+function deviceRows({ facts, failed }: DeviceRead): PlaceRow[] {
+  const none = facts === null && !failed ? READING : NOT_KNOWN;
   const {
     cpuPercent = null,
     memoryUsedBytes: used = null,
@@ -99,16 +104,14 @@ function deviceRows(facts: DeviceFactsVm | null): PlaceRow[] {
     {
       id: "device:cpu",
       title: "Processor",
-      detail: cpuPercent === null ? NOT_KNOWN : `${percent(cpuPercent)} in use`,
+      detail: cpuPercent === null ? none : `${percent(cpuPercent)} in use`,
       icon: "pulse",
     },
     {
       id: "device:memory",
       title: "Memory",
       detail:
-        used === null
-          ? NOT_KNOWN
-          : `${gib(used)}${total === null ? "" : ` of ${gib(total)}`} GB in use`,
+        used === null ? none : `${gib(used)}${total === null ? "" : ` of ${gib(total)}`} GB in use`,
       icon: "memory",
     },
     {
@@ -116,11 +119,16 @@ function deviceRows(facts: DeviceFactsVm | null): PlaceRow[] {
       title: "Disk",
       detail:
         free === null
-          ? NOT_KNOWN
+          ? none
           : `${formatFileSize(free)} free${disk === null ? "" : ` of ${formatFileSize(disk)}`}`,
       icon: "disk",
     },
-    { id: "device:keeper", title: "keeper", detail: keeperWords(facts?.keeper), icon: "computer" },
+    {
+      id: "device:keeper",
+      title: "keeper",
+      detail: keeperWords(facts?.keeper ?? []) ?? none,
+      icon: "computer",
+    },
   ];
 }
 
@@ -149,7 +157,8 @@ export function ageWords({ facts, failed, nowMs }: DeviceRead): string | null {
 export interface ActivityRead {
   agents: Heard<readonly AgentSessionRowVm[]>;
   jobs: Heard<JobsVm>;
-  device: DeviceRead;
+  /** `null` where keeper cannot ask: a phone does not say what it uses. */
+  device: DeviceRead | null;
 }
 
 function reading({ agents, jobs }: ActivityRead, working: number, nowMs: number): PlaceReading {
@@ -215,23 +224,26 @@ export function activityVm(read: ActivityRead, nowMs: number): PlaceVm {
         ),
         ...runningJobs(jobs.value).map(jobRow),
         ...failed.map(jobRow),
-        ...deviceRows(device.facts),
+        ...(device === null ? [] : deviceRows(device)),
       ],
       empty: "Nothing runs now.",
       links: [
         ...(working.length > 0 ? [to("Answers in", "messages", "Messages", "mail")] : []),
         ...(failed.length > 0 ? [to("Raises", "notifications", "Notifications", "bell")] : []),
       ],
-      note: ageWords(device),
+      note: device === null ? null : ageWords(device),
     },
     ties: [],
   };
 }
 
+const NO_DEVICE: Live<null> = { get: () => null, subscribe: () => () => {} };
+
 export function ActivityPlace() {
+  const desktop = usePlatformStore((state) => state.disclosure === null);
   const agents = useAgentsRead();
   const jobs = useSignal(jobsSignal);
-  const device = useSignal(deviceSignal);
+  const device = useSignal<DeviceRead | null>(desktop ? deviceSignal : NO_DEVICE);
   const vm = useMemo(
     () => activityVm({ agents, jobs, device }, Date.now()),
     [agents, jobs, device],

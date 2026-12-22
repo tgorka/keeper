@@ -246,11 +246,10 @@ function recordingNotices({ recordings, hidden }: NoticeSignals): Notice[] {
     ? null
     : { to: "place", id: "recordings" };
   return recordings.map(({ id, title, saved, sentence, atMs }): Notice => {
-    const name = title ?? "The recording";
     return {
       id: `recording:${id}`,
       covers: [`recording:${id}`],
-      title: saved ? `${name} was saved` : `${name} failed`,
+      title: saved ? `${title} was saved` : `${title} failed`,
       detail: sentence,
       icon: "mic",
       tone: saved ? "quiet" : "warn",

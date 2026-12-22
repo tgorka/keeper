@@ -8752,7 +8752,8 @@ function mockDrivesSync(): DrivesSyncVm {
                   total: uploadTotal,
                   sentence: "Uploading.",
                 },
-                conflicts: [],
+                // On the map (`?river=drives`) a file of it has two versions, to be followed there.
+                conflicts: riverParam === "drives" ? [MOCK_SURVEY_COPY] : [],
               },
             },
           },
@@ -8912,7 +8913,19 @@ const MOCK_READ_ONLY_WRITE =
       };
 type MockReadOnlyEntry = Omit<ReadOnlyListingVm["entries"][number], "local" | "node" | "tags">;
 const MOCK_Q4_ENTRY = "01JGENTRY0000000000000000Q4";
+/** A file of the river's fixture, here so a conflict can lead to its stone. */
+const MOCK_SURVEY = "Work/Survey brief.md";
+const MOCK_SURVEY_COPY = "Work/Survey brief.sync-conflict-20261221-101500-nas.md";
 const MOCK_READ_ONLY_TREE: Record<string, MockReadOnlyEntry[]> = {
+  Work: [MOCK_SURVEY, MOCK_SURVEY_COPY].map((path) => ({
+    id: path === MOCK_SURVEY ? "ro-survey" : "ro-survey-copy",
+    name: path.slice("Work/".length),
+    path,
+    kind: "file",
+    size: 4_200,
+    mediaType: "text/markdown",
+    mtimeMs: 1_764_000_000_000,
+  })),
   "": [
     {
       id: "ro-photos",
@@ -9029,15 +9042,23 @@ function mockReadOnlyEntries(path: string): ReadOnlyListingVm["entries"] {
             lifecycle: "active",
             titleGenerated: true,
           }
-        : entry.id === MOCK_Q4_ENTRY
+        : entry.id === "ro-survey"
           ? {
-              id: "n-q4",
+              id: "f-survey",
               kind: "Resource",
-              title: "Q4 report.md",
+              title: "Survey brief",
               lifecycle: "active",
               titleGenerated: false,
             }
-          : null,
+          : entry.id === MOCK_Q4_ENTRY
+            ? {
+                id: "n-q4",
+                kind: "Resource",
+                title: "Q4 report.md",
+                lifecycle: "active",
+                titleGenerated: false,
+              }
+            : null,
     tags: entry.id === "ro-plan" ? ["planning", "2026"] : [],
   }));
 }
