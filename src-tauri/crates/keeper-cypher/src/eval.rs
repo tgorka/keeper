@@ -1,25 +1,26 @@
 //! The value of an expression in one row.
 
 use std::cmp::Ordering;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::ast::{Ask, Cmp, Op as Sign, Quant, TextOp};
-use crate::budget::{Budget, Filling, Meter, LONGEST};
+use crate::budget::{Filling, Meter, LONGEST};
 use crate::calls::{too_large, LONGEST_DATE};
 use crate::check::capital;
-use crate::graph::Graph;
+use crate::graph::{Graph, Lookups};
 use crate::names::Found;
 use crate::pattern::Pattern;
-use crate::plan::{passes, Ex, Naming, PropKey, Taken, E};
+use crate::plan::{passes, Ex, PropKey, Taken, E};
 use crate::problem::{Fallible, Problem, Span};
 use crate::procedures::Procedures;
 use crate::search::Reached;
 use crate::time::{Duration, Moment};
 use crate::value::{compare, equals, map_weight, Text, Value};
 
-/// Patterns kept between rows: a query writes few, and one made anew for
-/// each row is not met again.
+/// The most patterns kept that a query puts together as it runs: one made
+/// anew for each row is not met again.
 const PATTERNS: usize = 4;
 
 /// One run of a query.
@@ -27,7 +28,12 @@ pub(crate) struct Run<'a> {
     pub graph: &'a Graph,
     pub procedures: &'a dyn Procedures,
     pub meter: Meter<'a>,
-    patterns: HashMap<Text, Pattern>,
+    /// The indexes it has looked in.
+    pub lookups: Lookups,
+    /// The patterns written in the query, by where; each is read once.
+    written: HashMap<Span, Pattern>,
+    /// Those it made, the last looked for at the end.
+    made: Vec<(Text, Pattern)>,
     seed: u64,
     /// The shortest paths being looked for, by their place in the query:
     /// the next end asked for goes on from where the last one was found.
@@ -35,13 +41,20 @@ pub(crate) struct Run<'a> {
 }
 
 impl<'a> Run<'a> {
-    pub fn new(graph: &'a Graph, procedures: &'a dyn Procedures, budget: &'a Budget<'a>) -> Self {
+    /// A run that goes on with what the check of the query has used.
+    pub fn new(
+        graph: &'a Graph,
+        procedures: &'a dyn Procedures,
+        (meter, lookups): (Meter<'a>, Lookups),
+    ) -> Self {
         Self {
             graph,
             procedures,
-            meter: Meter::new(budget),
-            patterns: HashMap::new(),
-            seed: budget.seed,
+            lookups,
+            written: HashMap::new(),
+            made: Vec::new(),
+            seed: meter.budget.seed,
+            meter,
             reached: HashMap::new(),
         }
     }
@@ -133,10 +146,6 @@ impl<'a> Run<'a> {
                 }
                 _ => Value::Null,
             },
-            E::Named(naming, of) => {
-                let value = self.eval(of, row)?;
-                self.named(*naming, value, span)?
-            }
             E::Not(of) => maybe(self.truth(of, row)?.map(|b| !b)),
             E::Neg(of) => match self.eval(of, row)? {
                 Value::Null => Value::Null,
@@ -188,7 +197,7 @@ impl<'a> Run<'a> {
                 for (cmp, right) in rest {
                     let right = self.eval(right, row)?;
                     self.compared(&left, &right, span)?;
-                    match holds(*cmp, &left, &right) {
+                    match holds(*cmp, &left, &right, self.graph) {
                         Some(false) => return Ok(Value::Bool(false)),
                         Some(true) => {}
                         None => known = None,
@@ -210,7 +219,7 @@ impl<'a> Run<'a> {
                     TextOp::StartsWith => left.starts_with(&**right),
                     TextOp::EndsWith => left.ends_with(&**right),
                     TextOp::Contains => left.contains(&**right),
-                    TextOp::Matches => return self.matches(left, right, span, b.span),
+                    TextOp::Matches => return self.matches(left, (right, b), span),
                 })
             }
             E::In(a, b) => {
@@ -222,7 +231,7 @@ impl<'a> Run<'a> {
                 self.meter.step(list.items().len() / 4, span)?;
                 for item in list.items() {
                     self.compared(&value, item, span)?;
-                    match equals(&value, item) {
+                    match equals(&value, item, self.graph) {
                         Some(true) => return Ok(Value::Bool(true)),
                         Some(false) => {}
                         None => known = None,
@@ -265,7 +274,7 @@ impl<'a> Run<'a> {
                 Some(of) => {
                     let when = self.eval(when, row)?;
                     self.compared(of, &when, span)?;
-                    equals(of, &when)
+                    equals(of, &when, self.graph)
                 }
                 None => self.truth(when, row)?,
             };
@@ -407,25 +416,6 @@ impl<'a> Run<'a> {
     /// walked for anything else.
     pub(crate) fn compared(&mut self, a: &Value, b: &Value, span: Span) -> Fallible<()> {
         self.meter.walk(a.reading().min(b.reading()) / 8, span)
-    }
-
-    /// A text that names a kind or a relation the way a query writes it, as
-    /// its rows write it: what is compared with a name is read as one.
-    fn named(&mut self, naming: Naming, value: Value, span: Span) -> Fallible<Value> {
-        let names = self.graph.names(naming);
-        match &value {
-            Value::Text(text) => {
-                self.meter.walk(text.len().min(LONGEST), span)?;
-                Ok(names.full(&value))
-            }
-            Value::List(list) => {
-                let items = list.items();
-                let text = items.iter().map(|item| item.as_text().len().min(LONGEST));
-                self.meter.walk(text.sum(), span)?;
-                self.gathered(items.len(), span, items.iter().map(|item| names.full(item)))
-            }
-            _ => Ok(value),
-        }
     }
 
     /// `EXISTS { … }` and its like: a query of its own over this row.
@@ -588,20 +578,29 @@ impl<'a> Run<'a> {
     }
 
     /// `text =~ pattern`, which holds for the whole text, as in Neo4j.
-    fn matches(&mut self, text: &Text, pattern: &Text, span: Span, at: Span) -> Fallible<Value> {
-        Pattern::may_be(pattern, at)?;
-        self.meter.walk(pattern.len(), span)?;
-        if !self.patterns.contains_key(pattern) {
-            if self.patterns.len() >= PATTERNS {
-                self.patterns.clear();
+    fn matches(&mut self, text: &Text, (pattern, at): (&Text, &Ex), span: Span) -> Fallible<Value> {
+        let meter = &mut self.meter;
+        let read = if matches!(at.op, E::Const(_)) {
+            match self.written.entry(at.span) {
+                Entry::Occupied(read) => read.into_mut(),
+                Entry::Vacant(place) => place.insert(Pattern::new(pattern, meter, at.span)?),
             }
-            let read = Pattern::new(pattern, &mut self.meter, at)?;
-            self.patterns.insert(pattern.clone(), read);
-        }
-        match self.patterns.get_mut(pattern) {
-            Some(read) => Ok(Value::Bool(read.fits(text, &mut self.meter, span)?)),
-            None => Ok(Value::Null),
-        }
+        } else {
+            meter.walk(pattern.len().min(LONGEST), span)?;
+            let pattern = match self.made.iter().position(|(made, _)| made == pattern) {
+                Some(place) => self.made.remove(place),
+                None => (pattern.clone(), Pattern::new(pattern, meter, at.span)?),
+            };
+            if self.made.len() >= PATTERNS {
+                self.made.remove(0);
+            }
+            self.made.push(pattern);
+            match self.made.last_mut() {
+                Some((_, read)) => read,
+                None => return Ok(Value::Null),
+            }
+        };
+        Ok(Value::Bool(read.fits(text, meter, span)?))
     }
 
     fn arith(&mut self, sign: Sign, a: &Value, b: &Value, span: Span) -> Fallible<Value> {
@@ -731,11 +730,11 @@ fn place(at: i64, size: usize) -> Option<usize> {
     }
 }
 
-fn holds(cmp: Cmp, a: &Value, b: &Value) -> Option<bool> {
-    let ordered = |wants: fn(Ordering) -> bool| compare(a, b).map(|o| o.is_some_and(wants));
+fn holds(cmp: Cmp, a: &Value, b: &Value, graph: &Graph) -> Option<bool> {
+    let ordered = |wants: fn(Ordering) -> bool| compare(a, b, graph).map(|o| o.is_some_and(wants));
     match cmp {
-        Cmp::Eq => equals(a, b),
-        Cmp::Ne => equals(a, b).map(|same| !same),
+        Cmp::Eq => equals(a, b, graph),
+        Cmp::Ne => equals(a, b, graph).map(|same| !same),
         Cmp::Lt => ordered(Ordering::is_lt),
         Cmp::Le => ordered(Ordering::is_le),
         Cmp::Gt => ordered(Ordering::is_gt),

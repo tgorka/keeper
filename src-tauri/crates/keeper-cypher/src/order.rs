@@ -2,15 +2,16 @@
 //! stand, then along its relations, each condition judged as soon as what it
 //! reads is found.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::ast::{Cmp, Dir};
+use crate::budget::Meter;
 use crate::check::every;
 use crate::functions::{Agg, Func};
-use crate::graph::Graph;
+use crate::graph::{Graph, Lookups};
 use crate::plan::{Act, By, Each, Ex, Mask, Op, Slot, Step, Way, E};
-use crate::problem::Span;
+use crate::problem::{Fallible, Span};
 
 /// What one `MATCH` looks for.
 #[derive(Debug, Default)]
@@ -93,8 +94,24 @@ impl Search {
 /// [`Act::Path`] has them.
 type Named = (Slot, Slot, Vec<(Slot, bool, Slot)>);
 
-struct Order<'g> {
-    graph: &'g Graph,
+/// One place a node can be looked for, and about how many stand there; what
+/// its value reads must be found first.
+struct Source {
+    size: usize,
+    by: By,
+    reads: Vec<Slot>,
+}
+
+/// A relation still to be followed, with what choosing one asks each time.
+struct Open {
+    relation: Relation,
+    /// How many there are of its types.
+    many: usize,
+    /// What the conditions on each relation of a way read.
+    reads: Vec<Slot>,
+}
+
+struct Order {
     fresh: HashSet<Slot>,
     bound: HashSet<Slot>,
     waiting: Vec<Condition>,
@@ -102,10 +119,20 @@ struct Order<'g> {
     steps: Vec<Step>,
 }
 
-/// The steps that find `search`; `searches` counts the query's shortest
-/// paths. `None` when the conditions on two of its relations wait for each
-/// other.
-pub(crate) fn arrange(graph: &Graph, search: Search, searches: &mut usize) -> Option<Vec<Step>> {
+/// The steps that find `search`, which stands at `span`; `searches` counts
+/// the query's shortest paths. `None` when the conditions on two of its
+/// relations wait for each other.
+///
+/// Every place a node can be looked for is worked out once, before the first
+/// is chosen, and each choice is charged: there may be as many choices as
+/// parts, among as many places as conditions.
+pub(crate) fn arrange(
+    graph: &Graph,
+    search: Search,
+    searches: &mut usize,
+    (lookups, meter): (&mut Lookups, &mut Meter<'_>),
+    span: Span,
+) -> Fallible<Option<Vec<Step>>> {
     let Search {
         nodes,
         relations,
@@ -113,7 +140,6 @@ pub(crate) fn arrange(graph: &Graph, search: Search, searches: &mut usize) -> Op
         ..
     } = &search;
     let mut order = Order {
-        graph,
         fresh: search.fresh().into_iter().collect(),
         bound: HashSet::new(),
         waiting: Vec::new(),
@@ -145,7 +171,9 @@ pub(crate) fn arrange(graph: &Graph, search: Search, searches: &mut usize) -> Op
         ..
     } = search;
     order.waiting = conditions;
-    let (mut shortest, mut open): (Vec<Relation>, Vec<Relation>) = relations
+    let sources = sources(graph, &nodes, &order.waiting, (lookups, meter), span)?;
+    let places: usize = sources.iter().map(Vec::len).sum();
+    let (mut shortest, open): (Vec<Relation>, Vec<Relation>) = relations
         .into_iter()
         .partition(|r| matches!(r.route, Route::Shortest { .. }));
     let ways: Vec<Slot> = shortest
@@ -164,6 +192,16 @@ pub(crate) fn arrange(graph: &Graph, search: Search, searches: &mut usize) -> Op
             order.bound.insert(relation.slot);
         }
     }
+    let mut open: Vec<Open> = open
+        .into_iter()
+        .map(|relation| Open {
+            many: graph_count(graph, &relation.sorts),
+            reads: (relation.each.iter())
+                .flat_map(|each| each.check.slots())
+                .collect(),
+            relation,
+        })
+        .collect();
     for node in nodes.iter().filter(|n| n.known) {
         order.bound.insert(node.slot);
         order.step(Act::Known {
@@ -172,20 +210,17 @@ pub(crate) fn arrange(graph: &Graph, search: Search, searches: &mut usize) -> Op
         });
     }
     loop {
-        let bound = |order: &Order<'_>, at: usize| order.bound.contains(&nodes[at].slot);
+        let bound = |order: &Order, at: usize| order.bound.contains(&nodes[at].slot);
+        meter.step(1 + (places + open.len() + order.waiting.len()) / 8, span)?;
         let next = open
             .iter()
             .enumerate()
-            .filter(|(_, r)| bound(&order, r.from) || bound(&order, r.to))
+            .filter(|(_, r)| bound(&order, r.relation.from) || bound(&order, r.relation.to))
             // What each relation of a way must meet may read another node.
-            .filter(|(_, r)| {
-                r.each
-                    .iter()
-                    .all(|each| order.readable(&each.check.slots()))
-            })
+            .filter(|(_, r)| order.readable(&r.reads))
             .min_by_key(|(_, r)| {
-                let both = bound(&order, r.from) && bound(&order, r.to);
-                let far = matches!(r.route, Route::Far);
+                let both = bound(&order, r.relation.from) && bound(&order, r.relation.to);
+                let far = matches!(r.relation.route, Route::Far);
                 (
                     match (far, both) {
                         (false, true) => 0,
@@ -193,24 +228,27 @@ pub(crate) fn arrange(graph: &Graph, search: Search, searches: &mut usize) -> Op
                         (true, true) => 2,
                         (true, false) => 3,
                     },
-                    graph_count(graph, &r.sorts),
+                    r.many,
                 )
             })
             .map(|(at, _)| at);
         if let Some(at) = next {
-            let relation = open.remove(at);
+            let relation = open.remove(at).relation;
             order.follow(&nodes, relation);
             continue;
         }
-        let Some((node, by)) = nodes
-            .iter()
-            .filter(|n| !order.bound.contains(&n.slot))
-            .map(|n| (n, order.source(n)))
-            .min_by_key(|(_, (size, _))| *size)
-            .map(|(n, (_, by))| (n, by))
+        let best = |at: usize| {
+            let ready = sources[at].iter().filter(|s| order.readable(&s.reads));
+            ready.min_by_key(|source| source.size)
+        };
+        let Some((node, source)) = (nodes.iter().enumerate())
+            .filter(|(_, n)| !order.bound.contains(&n.slot))
+            .filter_map(|(at, node)| Some((node, best(at)?)))
+            .min_by_key(|(_, source)| source.size)
         else {
             break;
         };
+        let by = source.by.clone();
         order.bound.insert(node.slot);
         order.step(Act::Scan {
             node: node.slot,
@@ -219,7 +257,7 @@ pub(crate) fn arrange(graph: &Graph, search: Search, searches: &mut usize) -> Op
         });
     }
     if !open.is_empty() {
-        return None;
+        return Ok(None);
     }
     for (relation, (on_nodes, judged)) in shortest.into_iter().zip(judged) {
         let Route::Shortest { all, path } = relation.route else {
@@ -238,7 +276,81 @@ pub(crate) fn arrange(graph: &Graph, search: Search, searches: &mut usize) -> Op
             id: *searches - 1,
         });
     }
-    Some(order.steps)
+    Ok(Some(order.steps))
+}
+
+/// Where each of `nodes` can be looked for: by a property a condition gives,
+/// and by its kinds or among all.
+fn sources(
+    graph: &Graph,
+    nodes: &[Node],
+    conditions: &[Condition],
+    (lookups, meter): (&mut Lookups, &mut Meter<'_>),
+    span: Span,
+) -> Fallible<Vec<Vec<Source>>> {
+    let at: HashMap<Slot, usize> = (nodes.iter().enumerate())
+        .map(|(at, node)| (node.slot, at))
+        .collect();
+    let mut sources: Vec<Vec<Source>> = nodes.iter().map(|_| Vec::new()).collect();
+    for condition in conditions {
+        meter.step(1, span)?;
+        let E::Compare(left, rest) = &condition.ex.op else {
+            continue;
+        };
+        let [(Cmp::Eq, right)] = rest.as_slice() else {
+            continue;
+        };
+        for (thing, value) in [(&**left, right), (right, &**left)] {
+            let E::Prop(of, key) = &thing.op else {
+                continue;
+            };
+            let node = match &of.op {
+                E::Slot(slot) => at.get(slot).copied(),
+                _ => None,
+            };
+            let (Some(node), Some(key)) = (node, key.node) else {
+                continue;
+            };
+            let reads = value.slots();
+            if reads.contains(&nodes[node].slot) {
+                continue;
+            }
+            let size = match &value.op {
+                E::Const(value) if !graph.tells(key, value) => continue,
+                E::Const(value) => {
+                    let having = lookups.nodes(graph, (key, value), meter, span)?;
+                    having.nodes().len()
+                }
+                _ => graph.len() / 100 + 1,
+            };
+            sources[node].push(Source {
+                size,
+                by: By::Value(key, value.clone()),
+                reads,
+            });
+        }
+    }
+    for (node, sources) in nodes.iter().zip(&mut sources) {
+        let (size, by) = match &node.kinds {
+            None => (graph.len(), By::All),
+            Some(kinds) => {
+                meter.step(kinds.len() / 16, span)?;
+                let kinds: Vec<u32> = (0u32..)
+                    .zip(kinds.iter())
+                    .filter(|(_, wanted)| **wanted)
+                    .map(|(id, _)| id)
+                    .collect();
+                let size = kinds.iter().map(|id| graph.of_kind(*id).len()).sum();
+                (size, By::Kinds(kinds))
+            }
+        };
+        sources.push(Source {
+            size,
+            by,
+            reads: Vec::new(),
+        });
+    }
+    Ok(sources)
 }
 
 fn graph_count(graph: &Graph, sorts: &Option<Mask>) -> usize {
@@ -291,7 +403,7 @@ fn flip(dir: Dir) -> Dir {
     }
 }
 
-impl Order<'_> {
+impl Order {
     fn step(&mut self, act: Act) {
         self.steps.push(Step {
             act,
@@ -356,49 +468,6 @@ impl Order<'_> {
             Act::Far(way_of(nodes, relation, to_known, backward, reversed))
         };
         self.step(act);
-    }
-
-    /// Where a node is looked for, and about how many that is.
-    fn source(&self, node: &Node) -> (usize, By) {
-        let all = self.graph.len();
-        for condition in &self.waiting {
-            let E::Compare(left, rest) = &condition.ex.op else {
-                continue;
-            };
-            let [(Cmp::Eq, right)] = rest.as_slice() else {
-                continue;
-            };
-            for (thing, value) in [(&**left, right), (right, &**left)] {
-                let E::Prop(of, key) = &thing.op else {
-                    continue;
-                };
-                let Some(key) = key.node.filter(|_| of.op == E::Slot(node.slot)) else {
-                    continue;
-                };
-                let reads = value.slots();
-                if reads.contains(&node.slot) || !self.readable(&reads) {
-                    continue;
-                }
-                let size = match &value.op {
-                    E::Const(value) => {
-                        let (index, key, _) = self.graph.having(key, value);
-                        index.get(&key).map_or(0, Vec::len)
-                    }
-                    _ => all / 100 + 1,
-                };
-                return (size, By::Value(key, value.clone()));
-            }
-        }
-        let Some(kinds) = &node.kinds else {
-            return (all, By::All);
-        };
-        let kinds: Vec<u32> = (0u32..)
-            .zip(kinds.iter())
-            .filter(|(_, wanted)| **wanted)
-            .map(|(id, _)| id)
-            .collect();
-        let size = kinds.iter().map(|id| self.graph.of_kind(*id).len()).sum();
-        (size, By::Kinds(kinds))
     }
 
     /// The conditions only the way of a shortest path can meet, taken from

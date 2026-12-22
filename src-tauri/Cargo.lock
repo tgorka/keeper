@@ -4428,6 +4428,7 @@ name = "keeper-cypher"
 version = "0.14.4"
 dependencies = [
  "regex-automata",
+ "regex-syntax",
  "serde_json",
  "thiserror 2.0.21",
  "unicode-normalization",

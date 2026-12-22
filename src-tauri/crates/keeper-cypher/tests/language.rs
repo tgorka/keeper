@@ -425,6 +425,54 @@ fn moments_are_sorted_grouped_and_found_as_they_happen() {
         "c, first, last",
         json!([[6, "2026-12-22T01:00:00+02:00", "2026-12-22T10:00:00.5Z"]]),
     );
+    // A moment beside a day alone is of the day its own clock shows, and
+    // beside another moment it is where it happens.
+    let written = [
+        "2025-12-31",
+        "2025-12-31T23:30:00Z",
+        "2026-01-01",
+        "2026-01-01T00:30:00+02:00",
+        "2026-01-01T00:00:00Z",
+        "2026-01-01 10:00:00",
+        "2026-01-01T23:59:59.999-08:00",
+        "2026-01-02",
+        "2026-01-02T00:00:00+14:00",
+        "soon",
+    ];
+    let mut d = common::Drawing::new();
+    for (i, date) in written.iter().enumerate() {
+        d.node(&format!("d{i}"), "Resource", date, json!({"at": date}));
+    }
+    let dated = d.0.build();
+    let first = json!(written[2..7].iter().map(|t| [t]).collect::<Vec<_>>());
+    for query in [
+        "MATCH (n) WHERE n.at >= '2026-01-01' AND n.at < '2026-01-02' RETURN n.at AS t",
+        "MATCH (n) WHERE '2026-01-01' <= n.at < '2026-01-02' RETURN n.at AS t",
+        "MATCH (n) WHERE n.at >= date('2026-01-01') AND NOT n.at >= date('2026-01-02') RETURN n.at AS t",
+        "MATCH (n) WHERE [n.at] >= ['2026-01-01'] AND [n.at] < ['2026-01-02'] RETURN n.at AS t",
+    ] {
+        s.is(&dated, query, "t", first.clone());
+    }
+    for (moment, times) in [
+        ("2026-01-01 00:00", 4),
+        ("2025-12-31T22:30:00Z", 6),
+        ("2026-01-01T11:00:00+01:00", 3),
+    ] {
+        s.is(
+            &dated,
+            &format!(
+                "MATCH (n) WHERE n.at CONTAINS ':' AND n.at >= '{moment}' RETURN count(n) AS c"
+            ),
+            "c",
+            json!([[times]]),
+        );
+    }
+    s.value(
+        &dated,
+        "'2026-01-01 10:00' = '2026-01-01T12:00:00+02:00'",
+        json!(true),
+    );
+    s.value(&dated, "date('2026-01-01 10:00:00')", json!("2026-01-01"));
     // Found by its value and by looking at every node alike.
     let mut d = common::Drawing::new();
     d.node("a", "Resource", "A", json!({"at": "2026-12-22T10:00:00Z"}));
@@ -490,6 +538,17 @@ fn a_name_stays_one_under_any_other() {
         "WITH 'Tag' AS one MATCH (n) WHERE n.kind IN ['Folder', one] RETURN count(*) AS c",
         "WITH {k: 'Folder'} AS m MATCH (n) WHERE m.k = n.kind RETURN count(*) AS c",
         "WITH 'Folder' AS k RETURN COUNT { MATCH (n) WHERE k IN labels(n) } AS c",
+        // And it stays one in a map, in a list of many sorts and out of them.
+        "MATCH (n) WITH n {.kind, .title} AS m WHERE m.kind = 'Folder' RETURN count(*) AS c",
+        "MATCH (n) WITH collect(n {.*}) AS all UNWIND all AS m WITH m WHERE m.kind IN ['Folder', 'File'] RETURN count(*) AS c",
+        "MATCH (n) WHERE n['kind'] = 'Folder' RETURN count(*) AS c",
+        "MATCH (n) WHERE properties(n).kind = 'Folder' RETURN count(*) AS c",
+        "MATCH (n) WHERE [n.title, n.kind, 1][1] = 'Folder' RETURN count(*) AS c",
+        "MATCH (n) WHERE [n.kind, 1] = ['Folder', 1] RETURN count(*) AS c",
+        "MATCH (n) WHERE {k: n.kind, l: [n.kind]} = {k: 'Folder', l: ['Folder']} RETURN count(*) AS c",
+        "MATCH (n) WITH reduce(k = '', x IN [n.kind] | x) AS k WHERE 'Folder' = k RETURN count(*) AS c",
+        "MATCH ()-[r]->() WITH {t: type(r)} AS m WHERE m.t = 'links_to' RETURN count(*) AS c",
+        "MATCH ()-[r]->() WITH [type(r), 1] AS l WHERE 'links_to' IN l RETURN count(*) AS c",
     ] {
         let whole = query
             .replace("'Folder'", "'Collection'")
@@ -507,6 +566,22 @@ fn a_name_stays_one_under_any_other() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // However a node is looked for, by its value or among all.
+    let mut d = common::Drawing::new();
+    d.node("a", "Collection", "Folder", json!({}));
+    d.node("b", "Resource", "Collection", json!({}));
+    d.node("c", "Resource", "Other", json!({}));
+    let titled = d.0.build();
+    for query in [
+        "MATCH (a:Folder) MATCH (b) WHERE b.title = a.kind RETURN b.title AS t ORDER BY t",
+        "MATCH (a:Folder) MATCH (b {title: a.kind}) RETURN b.title AS t ORDER BY t",
+        "MATCH (a:Folder), (b) WHERE NOT b.title <> a.kind RETURN b.title AS t ORDER BY t",
+        "MATCH (a:Folder) WITH {k: a.kind} AS m MATCH (b) WHERE b.title = m.k RETURN b.title AS t ORDER BY t",
+    ] {
+        let table = ask(&titled, query).unwrap_or_else(|p| panic!("{query}: {p:?}"));
+        let expected = [json!(["Collection"]), json!(["Folder"])];
+        assert_eq!(rows(&titled, &table), expected, "{query}");
+    }
     // A text that is only spelt so is itself.
     let mut s = Suite::default();
     s.value(&g, "'Folder' = 'Collection'", json!(false));
