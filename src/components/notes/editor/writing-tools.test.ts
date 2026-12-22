@@ -76,6 +76,8 @@ function filesMatching(pattern: RegExp): string[] {
 }
 
 const SHARED = "components/notes/editor/writing-tools.ts";
+/** The river search's query field, the one completion that is not over markdown. */
+const CYPHER = "components/graph-journey/cypher/editor.ts";
 const NOTE_EDITOR = "components/notes/note-editor.tsx";
 const FILE_HOST = "components/viewers/text-editor-host.ts";
 /** The markdown live-preview mount, which Note mode is (Story 52.3). It is the
@@ -153,11 +155,12 @@ describe("one definition of each writing tool", () => {
   it("configures completion over markdown in exactly one place", () => {
     // The wiring, not the sources. Two `autocompletion()` calls is how one
     // surface comes to offer four sources and the other three, with nothing on
-    // screen to say which one you are looking at.
+    // screen to say which one you are looking at. The river's Cypher field is no markdown: it
+    // completes a query from the names in the drives and shares nothing with these sources.
     expect(
       filesMatching(/\bautocompletion\(/),
       `a second surface configures completion of its own. ${EXTEND_INSTEAD} Two calls is how one editor comes to offer four sources and another three, with nothing on screen to say which one you are looking at.`,
-    ).toEqual([SHARED]);
+    ).toEqual([CYPHER, SHARED]);
   });
 
   it("renders one toolbar component, on all three surfaces", () => {
