@@ -212,7 +212,6 @@ function usePages(atlas: Atlas | null, question: AtlasQuestion | null, refresh: 
   }, [ask, key, question, results.key, results.next, results.status]);
 
   const retry = () => {
-    if (results.partial !== null) atlas?.forget();
     if (results.partial !== null && results.status === "ready") {
       reloadFromStart();
       return;

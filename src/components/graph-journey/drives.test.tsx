@@ -306,6 +306,8 @@ describe("a drive taken off the map", () => {
     slow = true;
     fireEvent.click(toggle("tgdrive"));
     fireEvent.click(toggle("neuradrive"));
+    // A third at once would leave nothing: it is not taken.
+    fireEvent.click(toggle("makidrive"));
     await waitFor(() => expect(bank()).toEqual([["settings", ["makidrive"]]]));
     expect(toggle("tgdrive")).toHaveAttribute("aria-pressed", "false");
   });

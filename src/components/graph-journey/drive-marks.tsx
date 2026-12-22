@@ -102,7 +102,9 @@ export function DriveToggles({ id, every, onToggle }: DriveTogglesProps) {
             className={cn("journey-drive-toggle", missing && "journey-drive-missing")}
             title={
               missing
-                ? `${drive.domain} is not on this device`
+                ? atlas.unreadable(drive)
+                  ? `${drive.domain} could not be read`
+                  : `${drive.domain} is not on this device`
                 : off(drive)
                   ? `Show ${drive.domain}`
                   : last

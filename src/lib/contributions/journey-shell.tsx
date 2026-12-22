@@ -9,6 +9,7 @@ import type { ListedFile } from "@/components/graph-journey/drive-icons";
 import type { JourneyShell } from "@/components/graph-journey/shell-port";
 import type { StandaloneFileWindowProps } from "@/components/graph-journey/standalone-file-window";
 import { JourneyView, type JourneyViewProps } from "@/lib/contributions/journey-view";
+import { logFailure } from "@/lib/failure";
 import {
   filesDelete,
   filesDeletePlan,
@@ -37,10 +38,15 @@ async function readFile(domain: string, entryId: string): Promise<string> {
   return (await filesReadonlyText(domain, entryId)).text;
 }
 
-/** The files in the folder `name` at the top of every drive, from the replicas on this device. */
+const logListing = logFailure("journey.driveIcons");
+
+/**
+ * The files in the folder `name` at the top of every drive, from the replicas on this device; a drive
+ * that cannot be listed leaves the others theirs.
+ */
 async function filesOfTopFolder(name: string): Promise<ListedFile[]> {
   const roots = await filesReadonlyRoots();
-  const listed = await Promise.all(
+  const listed = await Promise.allSettled(
     roots.map(async ({ domain, drive }) => {
       const top = await filesReadonlyList(domain, drive, "");
       const folder = top.entries.find(
@@ -53,7 +59,11 @@ async function filesOfTopFolder(name: string): Promise<ListedFile[]> {
         .map(({ id, name, size }) => ({ domain, name, entryId: id, size }));
     }),
   );
-  return listed.flat();
+  return listed.flatMap((one) => {
+    if (one.status === "fulfilled") return one.value;
+    logListing(one.reason);
+    return [];
+  });
 }
 
 /** keeper's shell, as the River view asks for it. */

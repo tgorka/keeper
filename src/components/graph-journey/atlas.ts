@@ -169,7 +169,28 @@ interface Taken {
   /** `null` once everything was given. */
   at: number | null;
   given: string[];
+  /** How many hits the drive counted. */
+  count: number;
 }
+
+/**
+ * Where a search over several drives stands, each by {@link partKey}: a drive that comes or goes
+ * between two pages is no other drive's place.
+ */
+interface Cursor {
+  parts: Record<string, Taken>;
+  /** Hits counted that are no row of their own. */
+  dropped: number;
+}
+
+/** Where a stone's list stands: the drive listed, how far, and the drives passed over. */
+interface ListCursor {
+  at: number;
+  after: number;
+  failed: string[];
+}
+
+const partKey = ({ drive, input }: Part): string => `${driveKey(drive)} ${input.collection ?? ""}`;
 
 /** An ask, and the drives that failed it so far. */
 interface Asking extends AtlasAsk {
@@ -279,6 +300,12 @@ export class Atlas {
   /** The listed drives whose graph could not be read when the root was. */
   get missing(): readonly DomainVm[] {
     return this.drives.filter((drive) => this.absent.has(driveKey(drive)));
+  }
+
+  /** Whether `drive` is missing though its graph is here: it could not be read. */
+  unreadable(drive: DomainVm): boolean {
+    const why = this.absent.get(driveKey(drive));
+    return why !== undefined && !notHere(why);
   }
 
   /** The id this atlas gives node `id` of `drive`. Two drives never share one. */
@@ -724,10 +751,7 @@ export class Atlas {
     const failed = new Set<string>();
     const frame = await this.frame({ ...ask, failed });
     this.path = frame.path;
-    for (const drive of this.drives) {
-      const why = this.absent.get(driveKey(drive));
-      if (why !== undefined && !notHere(why)) failed.add(drive.domain);
-    }
+    for (const drive of this.drives) if (this.unreadable(drive)) failed.add(drive.domain);
     return {
       ...frame,
       revisions: { ...this.revisions(), ...before },
@@ -1009,6 +1033,8 @@ export class Atlas {
   /** One page of a search, or of a stone's members, over the drives not in `hidden`. */
   async search(question: AtlasQuestion): Promise<AtlasAnswer> {
     const { hidden = [], collection, ...input } = question;
+    // What stands beside a hit in another drive: read again when a drive moved since.
+    if (this.several) await this.under(await this.root(), "order", new Set());
     const drives = this.drives.filter((drive) => !hidden.includes(driveKey(drive)));
     let feet: Foot[] | null = null;
     let group: Group | null = null;
@@ -1041,6 +1067,9 @@ export class Atlas {
         failed: [],
       };
     }
+    if (group !== null && !group.root && group.members.length > 1) {
+      await this.under(group, "order", new Set());
+    }
     const listing = group !== null && input.direct === true && !narrowed(input);
     return listing && (input.sort ?? "order") === "order" && group !== null
       ? this.list(group, asks, input, hidden)
@@ -1058,8 +1087,12 @@ export class Atlas {
     hidden: readonly string[],
   ): Promise<AtlasAnswer> {
     const limit = input.limit ?? PAGE;
-    let [at, after] = (input.after ?? "0:0").split(":").map(Number);
-    const failed = new Set<string>();
+    const from: ListCursor =
+      input.after == null
+        ? { at: 0, after: 0, failed: [] }
+        : (JSON.parse(input.after) as ListCursor);
+    let { at, after } = from;
+    const failed = new Set(from.failed);
     const hits: FinderHit[] = [];
     const under = this.seen(await this.under(group, "order", failed), hidden);
     if (input.after == null) {
@@ -1100,7 +1133,10 @@ export class Atlas {
     return {
       hits,
       count: under.length + stones.reduce((sum, stone) => sum + stone.entries, 0),
-      next: at < asks.length ? `${at}:${after}` : null,
+      next:
+        at < asks.length
+          ? JSON.stringify({ at, after, failed: [...failed] } satisfies ListCursor)
+          : null,
       failed: [...failed],
     };
   }
@@ -1116,13 +1152,16 @@ export class Atlas {
   ): Promise<AtlasAnswer> {
     const limit = input.limit ?? PAGE;
     const sort = input.sort ?? "title";
-    const taken: Taken[] =
-      input.after == null
-        ? asks.map(() => ({ at: 0, given: [] }))
-        : (JSON.parse(input.after) as Taken[]);
+    const cursor: Cursor =
+      input.after == null ? { parts: {}, dropped: 0 } : (JSON.parse(input.after) as Cursor);
     const failed = new Set<string>();
     const open = asks
-      .map((ask, index) => ({ ...ask, taken: taken[index] }))
+      .map((ask) => {
+        const key = partKey(ask);
+        const taken = cursor.parts[key] ?? { at: 0, given: [], count: 0 };
+        cursor.parts[key] = taken;
+        return { ...ask, taken };
+      })
       .filter((ask) => ask.taken.at !== null);
     const pages = await each(open, failed, async (ask) => {
       const output = await this.find(ask.drive, {
@@ -1130,6 +1169,7 @@ export class Atlas {
         limit: PAGE,
         after: ask.taken.at === 0 ? undefined : String(ask.taken.at),
       });
+      ask.taken.count = output.count;
       const drawn = this.hitsOf(ask.drive, output);
       const given = new Set(ask.taken.given);
       // `find.rs` groups a page by collection: lay its hits in one order again.
@@ -1142,7 +1182,6 @@ export class Atlas {
     });
     const hits: FinderHit[] = [];
     const seen = new Set<string>();
-    let dropped = 0;
     const spent = (page: (typeof pages)[number]) => page.at >= page.hits.length;
     // A drive whose page ran out has more to say before anything after it can be placed.
     const starved = () => pages.some((page) => spent(page) && page.output.next != null);
@@ -1161,7 +1200,7 @@ export class Atlas {
         own.id === top?.folder?.id ||
         seen.has(hit.node.id)
       ) {
-        dropped += 1;
+        cursor.dropped += 1;
         continue;
       }
       seen.add(hit.node.id);
@@ -1172,11 +1211,11 @@ export class Atlas {
       page.ask.taken.at = page.output.next == null ? null : Number(page.output.next);
       page.ask.taken.given = [];
     }
-    const count = pages.reduce((sum, { output }) => sum + output.count, 0) - dropped;
+    const counted = Object.values(cursor.parts).reduce((sum, part) => sum + part.count, 0);
     return {
       hits,
-      count: Math.max(hits.length, count),
-      next: pages.some(({ ask }) => ask.taken.at !== null) ? JSON.stringify(taken) : null,
+      count: Math.max(hits.length, counted - cursor.dropped),
+      next: pages.some(({ ask }) => ask.taken.at !== null) ? JSON.stringify(cursor) : null,
       failed: [...failed],
     };
   }

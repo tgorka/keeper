@@ -594,6 +594,9 @@ export function useRiver(start?: RiverFocus): River {
         const hidden = base.hidden.includes(key)
           ? base.hidden.filter((other) => other !== key)
           : [...base.hidden, key];
+        // Something stays on the map, however quickly the last two are pressed.
+        const { drives, missing } = now.atlas;
+        if (drives.every((one) => missing.includes(one) || hidden.includes(driveKey(one)))) return;
         void load(now.atlas, { ...base, hidden, page: 0, selected: null }, true);
       },
       [load],

@@ -410,6 +410,49 @@ describe("search", () => {
     expect(new Set(seen).size).toBe(240);
   });
 
+  it("goes on when a drive comes or goes between two pages, and counts all along", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    for (let i = 0; i < 130; i += 1) {
+      growRiver.file(RIVER_IDS.root, `many-t-${i}`, `Page ${i}`);
+      growRiver.file(TEAM_IDS.folder, `many-n-${i}`, `Page ${i}`);
+      growRiver.file(HOME_IDS.folder, `many-h-${i}`, `Page ${i}`);
+    }
+    const broken = ["neuradrive"];
+    const { atlas } = open(RIVER_DRIVES, broken);
+    await atlas.river(ASK);
+    const seen: string[] = [];
+    let after: string | null = null;
+    for (let page = 0; page < 20; page += 1) {
+      const answer = await atlas.search({
+        text: "page",
+        limit: 100,
+        ...(after === null ? {} : { after }),
+      });
+      seen.push(...answer.hits.map((hit) => hit.node.id));
+      // "320 of 300" is no count.
+      expect(answer.count).toBeGreaterThanOrEqual(seen.length);
+      after = answer.next;
+      if (page === 0) {
+        broken.length = 0;
+        atlas.forget();
+        await atlas.river(ASK);
+      }
+      if (after === null) break;
+    }
+    expect(seen).toHaveLength(390);
+    expect(new Set(seen).size).toBe(390);
+  });
+
+  it("knows a folder two drives have after a drive moved, before the map is read again", async () => {
+    const { atlas } = open();
+    await atlas.river(ASK);
+    atlas.forget();
+    const found = await atlas.search({ text: "session records", limit: 100 });
+    expect(found.hits.map((hit) => domains(atlas, hit.node.id))).toEqual([
+      ["tgdrive", "neuradrive"],
+    ]);
+  });
+
   it("answers with the drives that can, and names the one that cannot", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const broken: string[] = [];
@@ -422,6 +465,17 @@ describe("search", () => {
     const listed = await atlas.search({ collection: focus, direct: true, limit: 100 });
     expect(listed.failed).toEqual(["neuradrive"]);
     expect(titles(listed.hits.map((hit) => hit.node))).toContain("README");
+    // The files of the drive passed over are missing from every page of the list, and it says so.
+    for (let i = 0; i < 150; i += 1) growRiver.file(HOME_IDS.folder, `hf-${i}`, `Paper ${i}`);
+    atlas.forget(HOME_DOMAIN);
+    const first = await atlas.search({ collection: focus, direct: true, limit: 60 });
+    const second = await atlas.search({
+      collection: focus,
+      direct: true,
+      limit: 60,
+      after: first.next,
+    });
+    expect([first.failed, second.failed]).toEqual([["neuradrive"], ["neuradrive"]]);
     broken.push("tgdrive", "makidrive");
     await expect(atlas.search({ text: "card", limit: 100 })).rejects.toMatchObject({
       reason: "storage_unavailable",
