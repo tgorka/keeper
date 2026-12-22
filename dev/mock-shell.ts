@@ -205,7 +205,7 @@ import {
 } from "./mock-desktop";
 import { graphMockHandlers } from "./mock-graph";
 import { mockWindowOpened, placesMockHandlers } from "./mock-places";
-import { recordingMockHandlers } from "./recording-fixture";
+import { RECORDING_MOCK_PROFILES, recordingMockHandlers } from "./recording-fixture";
 import { RIVER_DOMAIN, RIVER_DRIVES, riverLeafText } from "./river-fixture";
 import { growSearch } from "./river-search-fixture";
 import { riverTransport } from "./river-transport";
@@ -11034,7 +11034,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   // role (119.4), keyed by its `files-<hex>` id.
   recording_destination_profiles: (): RecordingProfileVm[] =>
     MOCK_OPEN_FOLDER.folder === null
-      ? []
+      ? RECORDING_MOCK_PROFILES
       : [
           {
             id: MOCK_OPEN_DRIVE_ID,
@@ -11042,6 +11042,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
             recordingsRoot: `${MOCK_OPEN_FOLDER.folder}/recordings`,
             subfolder: "recordings",
           },
+          ...RECORDING_MOCK_PROFILES,
         ],
   // Two sessions, two shapes: a table would answer the flat one for both and
   // the folder-shaped row would render as something it is not.

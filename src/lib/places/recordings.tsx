@@ -11,6 +11,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   PlaceAct,
   PlaceChoice,
+  PlaceField,
   PlaceLink,
   PlaceReading,
   PlaceRow,
@@ -18,9 +19,9 @@ import type {
 } from "@/components/graph-journey/places/contract";
 import {
   clearRecordingSessionMove,
-  formatElapsed,
   IDLE_RECORDING_STATUS,
   isLiveRecording,
+  recordedMsAt,
   useRecordingSession,
 } from "@/hooks/use-recording-session";
 import { logFailure, sayFailure } from "@/lib/failure";
@@ -39,11 +40,13 @@ import {
   recordingPause,
   recordingResume,
   recordingSessionMeta,
+  recordingStatus,
   recordingStop,
   revealPath,
   searchRecordings,
 } from "@/lib/ipc/client";
 import type { RecordingAudioSetupVm } from "@/lib/ipc/gen/RecordingAudioSetupVm";
+import type { RecordingClockVm } from "@/lib/ipc/gen/RecordingClockVm";
 import { formatSize } from "@/lib/recording-format";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
@@ -61,6 +64,11 @@ export const IDLE_POLL_MS = 5_000;
 const PRESSED_MS = 10_000;
 /** The newest recordings the stone lists. */
 export const ROWS_READ = 50;
+/**
+ * How far the spoken time may be behind while one runs. The clock drawn in its place ticks by
+ * itself, so the place is not said again for a second that passed.
+ */
+export const SPOKEN_LAG_MS = 15_000;
 /** How long a finished recording is `Just saved`. */
 export const JUST_SAVED_MS = 10 * 60_000;
 /** The index hears of a finished recording a moment after it is saved: asked again after these. */
@@ -81,6 +89,8 @@ export interface SavedRecordings {
 
 /** What the person has chosen so far for the recording they are about to start. */
 export interface RecordingAsk {
+  /** What it is called; it may stay empty. */
+  title: string;
   /** `null`: the one recorded into last. */
   profileId: string | null;
   /** `null`: the default microphone. */
@@ -105,8 +115,12 @@ export interface RecordingsDo {
 
 export interface RecordingsState {
   status: RecordingStatusVm;
-  /** Recorded so far, to the second, pauses left out; `null` before the first sound. */
+  /** Recorded so far, pauses left out; `null` before the first sound. */
   recordedMs: number | null;
+  /** How loud it is now, 0 to 1; `null` when this device does not say. */
+  level: number | null;
+  /** What went wrong while it went on, and whether it stands because of that. */
+  warning: { text: string; stands: boolean } | null;
   /** The session's title, where it has one. */
   title: string | null;
   /** The drives that keep recordings, with their roots on this device; `null` until read. */
@@ -212,6 +226,10 @@ const trail = ({ name, folder }: Pick<Destination, "name" | "folder">): string =
 const driveOf = (domain: string | null | undefined) =>
   domain === null || domain === undefined ? null : { domain };
 
+/** Whether the session stands. Its state stays `recording`; its clock says it, and so it does after the end. */
+const isPaused = ({ state, clock }: RecordingStatusVm): boolean =>
+  (state === "recording" || state === "rotating") && clock?.runningSinceEpochMs === null;
+
 /** Whether the archive's row is the session on this device. */
 const isSession = (hit: RecordingHitVm, status: RecordingStatusVm): boolean =>
   status.outputPath !== null &&
@@ -285,7 +303,13 @@ function asking(
   state: RecordingsState,
   ask: RecordingAsk,
   setup: RecordingAudioSetupVm,
-): { lead: string; choices: PlaceChoice[]; acts: PlaceAct[] } {
+): {
+  lead: string;
+  fields: PlaceField[];
+  choices: PlaceChoice[];
+  acts: PlaceAct[];
+  cancel: () => void;
+} {
   const { change } = state.do;
   const at = chosenDestination(ask, setup);
   const microphone =
@@ -328,7 +352,17 @@ function asking(
   }
   return {
     lead: at === undefined ? "Choose where it goes." : `It goes into ${trail(at)}.`,
+    fields: [
+      {
+        id: "title",
+        label: "Title",
+        value: ask.title,
+        placeholder: "May stay empty",
+        change: (title) => change({ title }),
+      },
+    ],
     choices,
+    cancel: state.do.cancel,
     acts: [
       {
         id: "start",
@@ -416,11 +450,11 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
         : "Nothing recorded yet.";
 
   if (live) {
-    const { reading, lead, acts, note } = session(state, into);
+    const { reading, ...says } = session(state, into);
     return {
       ...place,
       reading,
-      face: { lead, acts, rows, empty, links, note },
+      face: { ...says, rows, empty, links },
       ties: into?.link ? [{ link: into.link, verb: "Records into" }] : [],
     };
   }
@@ -439,7 +473,8 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
     return {
       ...place,
       reading: resting,
-      face: { ...asking(state, state.ask, setup), rows, empty, links },
+      // The question has the stone to itself: what was saved stands there again after it.
+      face: { ...asking(state, state.ask, setup), rows: [], empty: "", links: [] },
       ties: [],
     };
   }
@@ -467,7 +502,10 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
       ]
         .filter((part) => part !== null)
         .join(" ")
-    : null;
+    : // A control that is off says why where it is read, not only when it is pointed at.
+      setup === null
+      ? null
+      : off(setup);
   return {
     ...place,
     reading: resting,
@@ -486,11 +524,20 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
   };
 }
 
-/** The recording that runs now: starting, live, paused or finishing. */
+/**
+ * The recording that runs now: starting, live, paused or finishing. The reading says which, on the
+ * flag and on the stone; the lead says only what it is and where it goes.
+ */
 function session(
-  { status, recordedMs, title, profiles, do: act }: RecordingsState,
+  { status, recordedMs, level, warning, title, profiles, do: act }: RecordingsState,
   into: Destination | null,
-): { reading: PlaceReading; lead: string; acts: PlaceAct[]; note: string | null } {
+): {
+  reading: PlaceReading;
+  lead: string | null;
+  acts: PlaceAct[];
+  level: number | null;
+  note: string | null;
+} {
   const name = title?.trim() ?? "";
   const where =
     into !== null
@@ -498,26 +545,22 @@ function session(
       : profiles !== null && status.outputPath !== null
         ? "into a folder of this device, not into a drive"
         : "";
-  const lead = [name, where].filter(Boolean).join(", ") || "A recording of this device";
-  const said = lead[0].toUpperCase() + lead.slice(1);
-  if (status.state === "preflight" || recordedMs === null) {
+  const said = [name, where].filter(Boolean).join(", ");
+  const whither = said === "" ? null : said[0].toUpperCase() + said.slice(1);
+  if (status.state === "preflight" || recordedMs === null || status.state === "stopping") {
+    // The clock may be there and stand: nothing is paused, it has not begun or it has ended.
+    const text = status.state === "stopping" ? "Saving" : "Starting";
     return {
-      reading: { tone: "live", text: "Starting", icon: "mic" },
-      lead: `Starting. ${said}`,
+      reading: { tone: "live", text, icon: "mic" },
+      lead: whither,
       acts: [],
-      note: null,
-    };
-  }
-  if (status.state === "stopping") {
-    return {
-      reading: { tone: "live", text: "Saving", icon: "mic" },
-      lead: `Saving. ${said}`,
-      acts: [],
+      level: null,
       note: null,
     };
   }
   const { clock } = status;
-  const paused = clock !== undefined && clock.runningSinceEpochMs === null;
+  const paused = isPaused(status);
+  const stands = warning?.stands === true;
   const finish: PlaceAct = {
     id: "finish",
     label: "Finish and save",
@@ -532,19 +575,25 @@ function session(
   const canPause = clock?.canPause === true;
   return {
     reading: {
-      tone: "live",
-      text: `${paused ? "Paused" : "Recording"}, ${spokenTime(recordedMs)}`,
-      icon: paused ? "pause" : "mic",
+      // Nobody paused it: a person who thinks it goes on has to be told that it does not.
+      tone: stands ? "warn" : "live",
+      text: stands
+        ? "Paused by itself"
+        : `${paused ? "Paused" : "Recording"}, ${spokenTime(recordedMs)}`,
+      icon: stands ? "warning" : paused ? "pause" : "mic",
       clock: clock
         ? { baseMs: clock.recordedMs, sinceMs: clock.runningSinceEpochMs }
         : { baseMs: 0, sinceMs: status.startedAtEpochMs },
       act: canPause ? flagAct : undefined,
     },
-    lead: paused ? `Paused at ${formatElapsed(recordedMs)}. ${said}` : said,
+    // What went wrong comes first, and where it goes after it: the strip on a folder's stone shows
+    // the lead alone.
+    lead: warning === null ? whither : sentence(warning.text),
+    level: paused ? null : level,
     acts: canPause ? [{ ...flagAct, label: paused ? "Go on" : "Pause" }, finish] : [finish],
     note:
-      status.warning !== null
-        ? sentence(status.warning)
+      warning !== null
+        ? whither
         : clock !== undefined && !clock.canPause
           ? "A recording cannot be paused on this device yet."
           : null,
@@ -558,13 +607,30 @@ function session(
  * it is said again when it changed and not at every poll.
  */
 function steady(status: RecordingStatusVm): RecordingStatusVm {
+  const { clock } = status;
   return {
     ...status,
     segmentsClosed: Math.sign(status.segmentsClosed),
     onDiskBytes: Math.sign(status.onDiskBytes),
     currentSegmentBytes: 0,
     durability: IDLE_RECORDING_STATUS.durability,
+    clock: clock && {
+      recordedMs: clock.recordedMs,
+      runningSinceEpochMs: clock.runningSinceEpochMs,
+      canPause: clock.canPause,
+    },
   };
+}
+
+/**
+ * How loud it is, in tenths: a bar shows no finer, and a silent room is not said again every second.
+ * `null` where the recorder does not measure it.
+ */
+export function levelOf({ clock }: RecordingStatusVm): number | null {
+  const heard: (RecordingClockVm & { level?: number | null }) | undefined = clock;
+  const level = heard?.level;
+  if (typeof level !== "number" || !Number.isFinite(level)) return null;
+  return Math.round(Math.min(1, Math.max(0, level)) * 10) / 10;
 }
 
 /** `value` as it was while it says the same, so a poll that brought nothing new publishes nothing. */
@@ -572,15 +638,6 @@ function useSame<T>(value: T): T {
   const kept = useRef(value);
   if (JSON.stringify(kept.current) !== JSON.stringify(value)) kept.current = value;
   return kept.current;
-}
-
-/** Recorded until `now`, or `null` before the first sound. */
-export function recordedUntil({ clock, startedAtEpochMs }: RecordingStatusVm, now: number) {
-  if (startedAtEpochMs === null) return null;
-  if (clock === undefined) return now - startedAtEpochMs;
-  return (
-    clock.recordedMs + (clock.runningSinceEpochMs === null ? 0 : now - clock.runningSinceEpochMs)
-  );
 }
 
 /** The newest recordings and which drive each is in: the archive answers that a drive at a time. */
@@ -615,7 +672,63 @@ async function readSaved(profiles: readonly RecordingProfileVm[]): Promise<Saved
   };
 }
 
-const NEW_ASK: RecordingAsk = { profileId: null, sourceId: null, systemAudio: false };
+const NEW_ASK: RecordingAsk = {
+  title: "",
+  profileId: null,
+  sourceId: null,
+  systemAudio: false,
+};
+
+/**
+ * What the person did and was told of the session that runs. Outside the feed, as the session is:
+ * Rust keeps a warning to the session's end, and River may close and open again under it.
+ */
+interface Known {
+  /** The session's folder. */
+  of: string | null;
+  /** The person paused it from here. */
+  paused: boolean;
+  /** The warning it went on after: it is told, and what it says of a pause is over. */
+  told: string | null;
+}
+const NOTHING_KNOWN: Known = { of: null, paused: false, told: null };
+let known = NOTHING_KNOWN;
+
+/** The session's warning, while it still has something to say. */
+function useWarning(status: RecordingStatusVm): {
+  warning: RecordingsState["warning"];
+  /** The person's own pause is on its way, or was refused. */
+  pausing(byPerson: boolean): void;
+} {
+  const [now, setNow] = useState(known);
+  const { outputPath } = status;
+  const paused = isPaused(status);
+  const stood = useRef(false);
+  const know = useCallback((next: Known) => {
+    known = next;
+    setNow(next);
+  }, []);
+  useEffect(() => {
+    // Not asked yet, or none: what is known of the last session waits for its answer.
+    if (outputPath === null) return;
+    if (known.of !== outputPath) {
+      know({ ...NOTHING_KNOWN, of: outputPath });
+    } else if (!paused && (stood.current || known.paused)) {
+      know({ of: outputPath, paused: false, told: status.warning });
+    }
+    stood.current = paused;
+  }, [outputPath, paused, status.warning, know]);
+
+  const mine = now.of === outputPath ? now : NOTHING_KNOWN;
+  const stands = paused && !mine.paused;
+  const { warning: text } = status;
+  const warning = useMemo(
+    () => (text === null || (!stands && text === mine.told) ? null : { text, stands }),
+    [text, stands, mine.told],
+  );
+  const pausing = useCallback((paused: boolean) => know({ ...known, paused }), [know]);
+  return { warning, pausing };
+}
 
 /** Publishes Recordings while the map is on screen. */
 export function RecordingsPlace() {
@@ -642,9 +755,10 @@ function RecordingsHere() {
   useEffect(() => {
     setAnswered((now) => (now !== null && now.over !== polled ? null : now));
   }, [polled]);
-  const status = useSame(
-    steady(answered !== null && answered.over === polled ? answered.status : polled),
-  );
+  const latest = answered !== null && answered.over === polled ? answered.status : polled;
+  const status = useSame(steady(latest));
+  const level = levelOf(latest);
+  const { warning, pausing } = useWarning(status);
   const live = isLiveRecording(status);
 
   const [setup, setSetup] = useState<RecordingAudioSetupVm | null>(null);
@@ -805,7 +919,7 @@ function RecordingsHere() {
         try {
           const next = await recordingAudioStart({
             profileId: at.profileId,
-            title: null,
+            title: choice.title.trim() || null,
             sourceId: choice.sourceId,
             systemAudio: can.systemAudio && choice.systemAudio,
           });
@@ -817,11 +931,14 @@ function RecordingsHere() {
           return refusal("places.recordings.start", "keeper could not start the recording")(raw);
         }
       },
-      pause: () =>
-        recordingPause().then(
-          settle,
-          refusal("places.recordings.pause", "keeper could not pause the recording"),
-        ),
+      pause() {
+        // Said before it is done: a poll may bring the standing clock before the answer comes.
+        pausing(true);
+        return recordingPause().then(settle, (raw: unknown) => {
+          pausing(false);
+          return refusal("places.recordings.pause", "keeper could not pause the recording")(raw);
+        });
+      },
       resume: () =>
         recordingResume().then(
           settle,
@@ -829,7 +946,12 @@ function RecordingsHere() {
         ),
       finish: () =>
         recordingStop().then(
-          () => null,
+          // It ends by itself from here: said at once, not at the next poll.
+          () =>
+            recordingStatus().then(settle, (raw: unknown) => {
+              logFailure("places.recordings.status")(raw);
+              return null;
+            }),
           refusal("places.recordings.finish", "keeper could not stop the recording"),
         ),
       dismiss: () =>
@@ -852,21 +974,22 @@ function RecordingsHere() {
         return null;
       },
     };
-  }, [readSetup]);
+  }, [readSetup, pausing]);
 
   const archive = useViewsHere().has("recordings");
   const canReveal = useCapabilitiesStore((s) => s.capabilities.revealInFileManager);
-  const now = Date.now();
-  // To the second while it runs, to the minute otherwise: a poll that says the same says nothing.
-  const recorded = live ? recordedUntil(status, now) : null;
-  const recordedMs = recorded === null ? null : Math.max(0, Math.floor(recorded / 1000) * 1000);
-  const nowMs = Math.floor(now / 60_000) * 60_000;
+  // What time alone changes: the spoken length of one that runs, and what is no longer just saved.
+  const running = live && status.clock?.runningSinceEpochMs !== null;
+  const beat = Math.floor(Date.now() / (running ? SPOKEN_LAG_MS : 60_000));
   const sessionTitle = title !== null && title.of === outputPath ? title.title : null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `beat` is when the time is read again.
   const vm = useMemo(
     () =>
       recordingsVm({
         status,
-        recordedMs,
+        recordedMs: live ? recordedMsAt(status, Date.now()) : null,
+        level,
+        warning,
         title: sessionTitle,
         profiles,
         folders,
@@ -875,12 +998,15 @@ function RecordingsHere() {
         ask,
         archive,
         canReveal,
-        nowMs,
+        nowMs: Date.now(),
         do: act,
       }),
     [
       status,
-      recordedMs,
+      live,
+      level,
+      warning,
+      beat,
       sessionTitle,
       profiles,
       folders,
@@ -889,7 +1015,6 @@ function RecordingsHere() {
       ask,
       archive,
       canReveal,
-      nowMs,
       act,
     ],
   );
