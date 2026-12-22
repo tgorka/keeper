@@ -1148,24 +1148,27 @@ async fn the_drives_path_locks_a_files_collection() {
 
 /// The replica a wire test runs over: the real one, with a link said to be
 /// `link`, and every server call recorded instead of made.
-struct Recording {
+pub(crate) struct Recording {
     inner: Arc<SyncularReplica>,
-    link: LinkState,
+    pub(crate) link: Mutex<LinkState>,
+    /// What a server does with a command, for a test whose edits are answered.
+    pub(crate) serve: Option<fn(&SyncularReplica, &Value)>,
     commands: Mutex<Vec<(String, Value)>>,
     queries: AtomicUsize,
 }
 
 impl Recording {
-    fn new(inner: Arc<SyncularReplica>, link: LinkState) -> Self {
+    pub(crate) fn new(inner: Arc<SyncularReplica>, link: LinkState) -> Self {
         Self {
             inner,
-            link,
+            link: Mutex::new(link),
+            serve: None,
             commands: Mutex::new(Vec::new()),
             queries: AtomicUsize::new(0),
         }
     }
 
-    fn commands(&self) -> Vec<(String, Value)> {
+    pub(crate) fn commands(&self) -> Vec<(String, Value)> {
         self.commands.lock().expect("lock").clone()
     }
 
@@ -1271,6 +1274,9 @@ impl Replica for Recording {
         request_id: &str,
         params: Value,
     ) -> Result<CommandResult, ReplicaError> {
+        if let Some(serve) = self.serve {
+            serve(&self.inner, &params);
+        }
         self.commands
             .lock()
             .expect("lock")
@@ -1284,7 +1290,7 @@ impl Replica for Recording {
     fn sync_now(&self) {}
     fn state(&self) -> ReplicaState {
         ReplicaState {
-            link: self.link,
+            link: *self.link.lock().expect("lock"),
             ..self.inner.state()
         }
     }
@@ -1555,6 +1561,8 @@ async fn an_undecodable_edit_is_refused_by_to_proposal() {
 #[tokio::test(flavor = "current_thread")]
 async fn the_cli_doors_edit_is_kept() {
     let w = wire();
+    // Offline, so it waits here: with the link up it is sent at once.
+    *w.recording.link.lock().expect("lock") = LinkState::Offline;
     let answer = w
         .wire
         .call(
@@ -1719,6 +1727,8 @@ impl Wire {
 #[tokio::test(flavor = "current_thread")]
 async fn a_wire_edit_never_joins_the_persons_waiting_edit() {
     let w = wire();
+    // Offline, so it waits here: with the link up it is sent at once.
+    *w.recording.link.lock().expect("lock") = LinkState::Offline;
     let persons: GraphEditAnswerVm = serde_json::from_value(
         w.local
             .call(

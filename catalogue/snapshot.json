@@ -8179,6 +8179,68 @@
                   "node_id"
                 ],
                 "type": "object"
+              },
+              {
+                "properties": {
+                  "entry_id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "add_entry",
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "entry_id"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "before": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "sync_document",
+                    "type": "string"
+                  },
+                  "node_id": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "node_id",
+                  "before",
+                  "text"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "archive_tree",
+                    "type": "string"
+                  },
+                  "node_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "node_id"
+                ],
+                "type": "object"
               }
             ]
           },
@@ -8341,7 +8403,10 @@
           "restore_node",
           "create_entry_node",
           "set_priority",
-          "set_view"
+          "set_view",
+          "add_entry",
+          "sync_document",
+          "archive_tree"
         ],
         "/edit/mode": [
           "title",

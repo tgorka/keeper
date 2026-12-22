@@ -50,6 +50,8 @@ pub mod daemon_hq;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod desktop;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod document_facts;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod drives;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod headless;
@@ -462,5 +464,7 @@ mod tests_headless;
 mod tests_pair;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_replicas;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests_river_live;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_window;

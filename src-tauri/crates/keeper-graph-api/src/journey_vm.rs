@@ -71,12 +71,14 @@ pub struct GraphWatchEventVm {
     pub more: bool,
 }
 
-/// What `graph.edit` came to: kept in this device's queue (or proposed),
-/// or refused before anything was kept, with the sentence that says so.
+/// What `graph.edit` came to: kept in this device's queue (or proposed) and,
+/// while the server can be reached, accepted by it; or refused, by this
+/// device or by the server, with the sentence that says so.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(export)]
 pub struct GraphEditAnswerVm {
-    /// `true` exactly when the edit was kept.
+    /// `true` when the edit was kept, or the graph already is as it asks
+    /// (then `kept` is `false` and `sentence` says so).
     pub ok: bool,
     pub kept: bool,
     /// The queue entry that holds it, when kept.

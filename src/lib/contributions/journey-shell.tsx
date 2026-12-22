@@ -8,13 +8,7 @@ import { lazy, type ReactNode, Suspense } from "react";
 import type { JourneyShell } from "@/components/graph-journey/shell-port";
 import type { StandaloneFileWindowProps } from "@/components/graph-journey/standalone-file-window";
 import { JourneyView, type JourneyViewProps } from "@/lib/contributions/journey-view";
-import {
-  filesDelete,
-  filesDeletePlan,
-  filesMakeFolder,
-  filesRename,
-  journeyOpenWindow,
-} from "@/lib/ipc/client";
+import { filesDelete, filesDeletePlan, filesRename, journeyOpenWindow } from "@/lib/ipc/client";
 import { platformStore } from "@/lib/stores/platform";
 
 const LeafViewer = lazy(() =>
@@ -35,7 +29,6 @@ export const desktopJourneyShell: JourneyShell = {
   // 0.14.2 review H1).
   canOpenFileWindow: () => platformStore.getState().disclosure === null,
   files: {
-    makeFolder: filesMakeFolder,
     rename: filesRename,
     deletePlan: filesDeletePlan,
     delete: filesDelete,
@@ -43,9 +36,14 @@ export const desktopJourneyShell: JourneyShell = {
   LeafViewer,
 };
 
+/** A node's detached window's: `window_gate.rs` keeps the organise commands to the app window. */
+const detachedJourneyShell: JourneyShell = { ...desktopJourneyShell, files: undefined };
+
 /** The River view in keeper's own windows: the app window and a node's detached window. */
 export function DesktopJourneyView(props: Omit<JourneyViewProps, "shell">) {
-  return <JourneyView {...props} shell={desktopJourneyShell} />;
+  return (
+    <JourneyView {...props} shell={props.detached ? detachedJourneyShell : desktopJourneyShell} />
+  );
 }
 
 /** A standalone OS file viewer window (`journey.html?link=…&mode=file`, 0.14.2 E04-REQ-01). */

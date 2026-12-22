@@ -42,10 +42,11 @@ mod context;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use keeper_graph_api as api;
+use keeper_graph_api::GraphEditAnswerVm as EditAnswer;
 use keeper_ports::server::ServerUrl;
 use keeper_ports::{LinkState, ReplicaError, Source};
 use keeper_runtime_api::{
@@ -59,7 +60,7 @@ use crate::annotation::{annotate, AnnotateError};
 use crate::client::{subscribed_tables, Applied, GraphClient, GraphClientError, Prepared};
 use crate::lifecycle::{Lifecycle, LifecycleError};
 use crate::outcome::{GraphOutcome, PendingCause};
-use crate::protocol::change::Change;
+use crate::protocol::change::{Change, ChangeOp};
 use crate::protocol::generated::{GENERATOR, GENERATOR_NAME, SOURCE_NAME};
 use crate::protocol::inverse::{PreviewOutcome, Reverse};
 use crate::protocol::review::Target;
@@ -178,6 +179,8 @@ struct Opened {
 struct Inner {
     config: GraphConfig,
     domains: Vec<DomainBinding>,
+    /// What reads a document's own words ([`crate::ui::DocumentFacts`]).
+    documents: Option<crate::ui::DocumentReader>,
 }
 
 /// The facade the graph's handlers are given: one method per verb, each
@@ -185,6 +188,38 @@ struct Inner {
 pub struct GraphFacade {
     inner: Arc<Inner>,
 }
+
+/// Sends the edits kept in the queues of a live composition's domains
+/// ([`Sender::run`]). It holds the composition weakly: once a rebinding let
+/// go of it, the sender ends and the new composition's takes over.
+pub struct Sender {
+    inner: Weak<Inner>,
+}
+
+impl Sender {
+    /// Look at every held domain's queue now and every [`SEND_EVERY`], and
+    /// send what waits while the domain's link is connected: an edit made
+    /// offline, or kept by an earlier run of keeper, goes once it can.
+    pub async fn run(self) {
+        while let Some(inner) = self.inner.upgrade() {
+            GraphFacade { inner }.send_waiting().await;
+            tokio::time::sleep(SEND_EVERY).await;
+        }
+    }
+}
+
+/// How often [`Sender::run`] looks at the queues. An edit made while the
+/// link is up is sent by `graph.edit` itself.
+const SEND_EVERY: Duration = Duration::from_secs(5);
+/// How long `graph.edit` waits for the server's word on the edit it kept,
+/// then for the accepted rows to reach this device.
+const ANSWER_WITHIN: Duration = Duration::from_secs(10);
+const ROWS_WITHIN: Duration = Duration::from_secs(5);
+
+/// Held while a queue's entries are resolved and sent: `graph.edit`'s own
+/// send, [`Sender::run`] and `graph.resume` never send one entry twice at
+/// once.
+static SENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Held while `graph.edit` plans and keeps an edit: two edits of this
 /// process never plan over the same waiting edits.
@@ -204,10 +239,33 @@ pub struct GraphModule {
 impl GraphModule {
     #[must_use]
     pub fn new(config: GraphConfig, domains: Vec<DomainBinding>) -> Self {
+        Self::reading(config, domains, None)
+    }
+
+    /// [`GraphModule::new`] with what reads a document's own words, so
+    /// `graph.edit` keeps a file's metadata on its node.
+    #[must_use]
+    pub fn reading(
+        config: GraphConfig,
+        domains: Vec<DomainBinding>,
+        documents: Option<crate::ui::DocumentReader>,
+    ) -> Self {
         Self {
             facade: Arc::new(GraphFacade {
-                inner: Arc::new(Inner { config, domains }),
+                inner: Arc::new(Inner {
+                    config,
+                    domains,
+                    documents,
+                }),
             }),
+        }
+    }
+
+    /// What sends this composition's waiting edits.
+    #[must_use]
+    pub fn sender(&self) -> Sender {
+        Sender {
+            inner: Arc::downgrade(&self.facade.inner),
         }
     }
 
@@ -334,6 +392,54 @@ fn unknown_domain() -> OpError {
 /// own side does.
 const ENTRY_NODE_ELSEWHERE: &str =
     "A file's or folder's node is made from the file itself, not here.";
+
+/// Whether `edit` names an entry this module cannot place ([`ENTRY_NODE_ELSEWHERE`]).
+fn entry_node(edit: &api::GraphEditVm) -> bool {
+    matches!(edit, api::GraphEditVm::CreateEntryNode { .. })
+}
+
+/// Whether `edit` says what a drive's file did: only the person who made that
+/// change here asks for it, never a door.
+fn of_a_file(edit: &api::GraphEditVm) -> bool {
+    matches!(
+        edit,
+        api::GraphEditVm::AddEntry { .. }
+            | api::GraphEditVm::SyncDocument { .. }
+            | api::GraphEditVm::ArchiveTree { .. }
+    )
+}
+
+/// What one planned change of an edit came to.
+enum Edited {
+    Refused {
+        sentence: String,
+        /// The server said so, not this device.
+        by_server: bool,
+    },
+    Kept {
+        answer: EditAnswer,
+        /// Nothing of the edit is left to plan.
+        last: bool,
+        /// The server took it (it waits in the queue otherwise).
+        settled: bool,
+    },
+}
+
+fn edit_answer(answer: EditAnswer) -> Reply {
+    serde_json::to_value(answer)
+        .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()))
+}
+
+/// An edit refused before anything was kept, for the reason `sentence` says.
+fn refused_edit(sentence: String) -> EditAnswer {
+    EditAnswer {
+        ok: false,
+        kept: false,
+        request_id: None,
+        sentence,
+        created_node: None,
+    }
+}
 
 /// A journey read's refusal as the catalogue answers it.
 fn river_error(error: crate::river::RiverError) -> OpError {
@@ -542,17 +648,114 @@ impl GraphFacade {
             Err(error) => return reply(error),
         };
         wait(&source, Duration::from_secs(30), |_| true).await;
-        if let Some(error) = signals(&lifecycle, &source, None).await {
-            return reply(error);
+        send_all(&lifecycle, &source).await
+    }
+
+    /// One look at every domain's queue: let go of the settled edits, send
+    /// the waiting ones of each connected domain. A domain that never kept
+    /// an edit has no queue file and is skipped without making one.
+    async fn send_waiting(&self) {
+        for binding in &self.inner.domains {
+            let Ok(source) = binding.source.clone() else {
+                continue;
+            };
+            let state = self.inner.config.state.clone();
+            if !crate::ui::queue_file(&state, &source.database).exists() {
+                continue;
+            }
+            let target = api::Target {
+                server: binding.server.clone(),
+                domain: binding.database.clone(),
+            };
+            let Ok(Opened { lifecycle, .. }) = self.open(&target) else {
+                continue;
+            };
+            let keeping = KEEPING.lock().await;
+            let (server, looking, held) = (
+                binding.server.clone(),
+                source.clone(),
+                Arc::clone(&lifecycle),
+            );
+            let due = tokio::task::spawn_blocking(move || {
+                let graph = crate::ui::Graph::new(looking.replica.as_ref(), &looking.database);
+                let overlay = crate::river::overlay(&graph, &looking, &state, &server);
+                if overlay.unreadable.is_some() {
+                    return false;
+                }
+                for request_id in overlay.settled(&graph) {
+                    let _ = held.with_queue(|q| q.acknowledge(&request_id));
+                }
+                crate::ui::should_send(looking.replica.state().link, &overlay)
+            })
+            .await
+            .unwrap_or(false);
+            drop(keeping);
+            if !due {
+                continue;
+            }
+            match send_all(&lifecycle, &source).await {
+                Ok(_) => source.replica.sync_now(),
+                Err(error) => tracing::info!(domain = %binding.database, reason = %error.reason,
+                    "graph: waiting edits not sent this round"),
+            }
         }
-        let client = GraphClient::new(source.clone());
-        let held = Arc::clone(&lifecycle);
-        reply(
-            match tokio::task::spawn_blocking(move || resume(&held, &client)).await {
-                Ok(answer) => answer,
-                Err(e) => fail("storage_unavailable", &e.to_string()),
-            },
-        )
+    }
+
+    /// The edit `request_id` just kept, sent while the domain's link is up:
+    /// what became of it, once `moves`' rows reached this device when it was
+    /// accepted; `None` while it still waits (offline, or no word in
+    /// [`ANSWER_WITHIN`]) — the [`Sender`] goes on with it.
+    async fn settle(
+        &self,
+        target: &api::Target,
+        source: &Source,
+        request_id: &str,
+        moves: &crate::ui::Moves,
+    ) -> Option<(State, String)> {
+        if source.replica.state().link != LinkState::Connected {
+            return None;
+        }
+        let Opened { lifecycle, .. } = self.open(target).ok()?;
+        // Its own task: a caller that stops waiting ends no send.
+        let sending = {
+            let (lifecycle, source) = (Arc::clone(&lifecycle), source.clone());
+            tokio::spawn(async move { send_all(&lifecycle, &source).await })
+        };
+        let _ = tokio::time::timeout(ANSWER_WITHIN, sending).await.ok()?;
+        let intent = lifecycle
+            .with_queue(|q| q.intents())
+            .ok()?
+            .into_iter()
+            .find(|intent| intent.request_id == request_id);
+        match intent {
+            Some(intent) if !intent.state.is_terminal() => None,
+            // Another edit of this node took it along: that one says what
+            // became of both.
+            Some(intent) if intent.state == State::Withdrawn => None,
+            Some(intent) if intent.state != State::Accepted => {
+                // Its caller is told here and now: nothing is left to show.
+                let _ = lifecycle.with_queue(|q| q.acknowledge(request_id));
+                let (_, sentence) =
+                    crate::ui::intent_sentence(intent.state, intent.outcome_code.as_deref());
+                Some((intent.state, sentence))
+            }
+            // Accepted; or let go of already, which only an accepted edit is
+            // (or one taken along) before its caller reads it.
+            _ => {
+                source.replica.sync_now();
+                let started = Instant::now();
+                let here = || {
+                    crate::ui::Graph::new(source.replica.as_ref(), &source.database).holds(moves)
+                };
+                while !here() && started.elapsed() < ROWS_WITHIN {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                (intent.is_some() || here()).then(|| {
+                    let (_, sentence) = crate::ui::intent_sentence(State::Accepted, None);
+                    (State::Accepted, sentence)
+                })
+            }
+        }
     }
 
     pub async fn discard(&self, _: &Decide, input: api::Discard) -> Reply {
@@ -708,7 +911,7 @@ impl GraphFacade {
             }
             let edit = api::GraphEditVm::strict(&edit)
                 .map_err(|detail| OpError::invalid_argument("/edit", detail))?;
-            if matches!(edit, api::GraphEditVm::CreateEntryNode { .. }) {
+            if entry_node(&edit) || of_a_file(&edit) {
                 return reply(fail("invalid_change", ENTRY_NODE_ELSEWHERE));
             }
             let planning = source.clone();
@@ -1096,28 +1299,97 @@ impl GraphFacade {
     /// joins none: its edit of a node with one waiting is refused
     /// ([`WAITING_HERE`]). A plan refused, or an edit not kept, answers
     /// `ok: false` with the sentence of why.
+    ///
+    /// While the domain's link is up the edit is sent at once and its outcome
+    /// is the answer: accepted, its rows are on this device when this
+    /// answers; refused by the server, `ok: false` with the reason. Offline
+    /// it waits in the queue, which [`Sender::run`] empties later.
+    ///
+    /// `archive_tree` may be more than one change: each is kept and sent like
+    /// one edit, until the node itself is archived.
     pub async fn edit(&self, _: &Write, local: bool, input: api::Edit) -> Reply {
+        if entry_node(&input.edit) || (!local && of_a_file(&input.edit)) {
+            return edit_answer(refused_edit(ENTRY_NODE_ELSEWHERE.to_owned()));
+        }
+        let whole = matches!(input.edit, api::GraphEditVm::ArchiveTree { .. });
+        // The drive took it a moment ago; its rows may still be on their way.
+        let (_, source) = self.bound(&input.target)?;
+        let arrived = |source: &Source| {
+            let graph = crate::ui::Graph::new(source.replica.as_ref(), &source.database);
+            match &input.edit {
+                api::GraphEditVm::AddEntry { entry_id, .. } => graph.has_entry(entry_id),
+                api::GraphEditVm::ArchiveTree { node_id } => !graph.folder_is_live(node_id),
+                _ => true,
+            }
+        };
+        let started = Instant::now();
+        while source.replica.state().link == LinkState::Connected
+            && !arrived(&source)
+            && started.elapsed() < ROWS_WITHIN
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // A server that takes no write of a node whose folder is gone, its
+        // archive included, refuses the first change: the folders are let go
+        // of then, once, and the archive is asked for again.
+        let mut freed = false;
+        loop {
+            let answer = match self.edit_once(local, &input, false).await? {
+                Edited::Kept { last: false, .. } if whole => continue,
+                Edited::Kept { answer, .. } => answer,
+                Edited::Refused {
+                    sentence,
+                    by_server,
+                } => {
+                    if whole && by_server && !freed {
+                        freed = true;
+                        if self.free_folders(local, &input).await? {
+                            continue;
+                        }
+                    }
+                    refused_edit(sentence)
+                }
+            };
+            return edit_answer(answer);
+        }
+    }
+
+    /// Let the collections of an `archive_tree` go of the folders the drive no
+    /// longer has: whether any did, all of them accepted.
+    async fn free_folders(&self, local: bool, input: &api::Edit) -> Result<bool, OpError> {
+        let mut any = false;
+        loop {
+            match self.edit_once(local, input, true).await? {
+                Edited::Kept { answer, .. } if !answer.kept => return Ok(any),
+                Edited::Kept { settled: true, .. } => any = true,
+                _ => return Ok(false),
+            }
+        }
+    }
+
+    async fn edit_once(
+        &self,
+        local: bool,
+        input: &api::Edit,
+        freeing: bool,
+    ) -> Result<Edited, OpError> {
         let (binding, source) = self.bound(&input.target)?;
-        let _keeping = KEEPING.lock().await;
+        let keeping = KEEPING.lock().await;
         let state = self.inner.config.state.clone();
         let server = binding.server.clone();
-        let edit = input.edit;
-        let not_kept = |sentence: String| {
-            serde_json::to_value(api::GraphEditAnswerVm {
-                ok: false,
-                kept: false,
-                request_id: None,
-                sentence,
-                created_node: None,
+        let edit = input.edit.clone();
+        let refused = |sentence: &str| {
+            Ok(Edited::Refused {
+                sentence: sentence.to_owned(),
+                by_server: false,
             })
-            .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()))
         };
-        if matches!(edit, api::GraphEditVm::CreateEntryNode { .. }) {
-            return not_kept(ENTRY_NODE_ELSEWHERE.to_owned());
-        }
         let planning = source.clone();
+        let documents = self.inner.documents;
         let (planned, link) = tokio::task::spawn_blocking(move || {
-            let graph = crate::ui::Graph::new(planning.replica.as_ref(), &planning.database);
+            let graph = crate::ui::Graph::new(planning.replica.as_ref(), &planning.database)
+                .reading(documents)
+                .freeing(freeing);
             let overlay = crate::river::overlay(&graph, &planning, &state, &server);
             let mut mint = || ulid::Ulid::new().to_string();
             (
@@ -1129,30 +1401,78 @@ impl GraphFacade {
         .map_err(|e| OpError::new(ErrorCode::Unavailable, "storage_unavailable", e.to_string()))?;
         let planned = match planned {
             Ok(planned) => planned,
-            Err(sentence) => return not_kept(sentence),
+            // The graph is right already: nothing to keep, and no refusal.
+            Err(sentence) if sentence == crate::ui::UNCHANGED => {
+                let answer = EditAnswer {
+                    ok: true,
+                    sentence,
+                    ..refused_edit(String::new())
+                };
+                return Ok(Edited::Kept {
+                    answer,
+                    last: true,
+                    settled: false,
+                });
+            }
+            Err(sentence) => return refused(&sentence),
         };
         if !local && !planned.replaces.is_empty() {
-            return not_kept(WAITING_HERE.to_owned());
+            return refused(WAITING_HERE);
         }
         // Keeping it would lock every edit waiting here (a credential fence).
         if link == LinkState::Refused {
-            return not_kept(crate::ui::REFUSED_DEVICE.to_owned());
+            return refused(crate::ui::REFUSED_DEVICE);
         }
         let kept = self.keep(&input.target, &source, &planned).await;
+        drop(keeping);
         if let Err(OpError { reason, .. }) = &kept {
             if reason == "moved" {
-                return not_kept(crate::ui::SENDING.to_owned());
+                return refused(crate::ui::SENDING);
             }
         }
         let vm = crate::ui::kept(&kept, &planned);
-        serde_json::to_value(api::GraphEditAnswerVm {
+        let mut answer = EditAnswer {
             ok: vm.kept,
             kept: vm.kept,
             request_id: vm.request_id,
             sentence: vm.sentence,
             created_node: vm.created_node,
+        };
+        let mut settled = false;
+        if let (true, Some(request_id)) = (answer.kept, &answer.request_id) {
+            match self
+                .settle(&input.target, &source, request_id, &planned.moves)
+                .await
+            {
+                Some((State::Accepted | State::Proposed, sentence)) => {
+                    settled = true;
+                    answer.sentence = sentence;
+                }
+                Some((_, sentence)) => {
+                    return Ok(Edited::Refused {
+                        sentence,
+                        by_server: true,
+                    })
+                }
+                None => {}
+            }
+        }
+        let last = match &input.edit {
+            api::GraphEditVm::ArchiveTree { node_id } => planned
+                .change
+                .ops()
+                .iter()
+                .any(|op| matches!(op, ChangeOp::ArchiveNode { id, .. } if id == node_id)),
+            _ => true,
+        };
+        if !answer.ok {
+            return refused(&answer.sentence);
+        }
+        Ok(Edited::Kept {
+            answer,
+            last,
+            settled,
         })
-        .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()))
     }
 
     /// Keep `planned` in `target`'s queue in one step with the withdrawal
@@ -2147,6 +2467,23 @@ fn resume_one(
 fn entry(id: &str, state: State, cause: Option<PendingCause>, error: Option<&str>) -> Value {
     json!({"request_id": id, "state": state.as_str(),
                "cause": cause.map(PendingCause::as_str), "error": error})
+}
+
+/// Resolve or send every open entry of the domain's queue ([`resume`]), one
+/// pass at a time in this process ([`SENDING`]).
+async fn send_all(lifecycle: &Arc<Lifecycle>, source: &Source) -> Reply {
+    let _sending = SENDING.lock().await;
+    if let Some(error) = signals(lifecycle, source, None).await {
+        return reply(error);
+    }
+    let client = GraphClient::new(source.clone());
+    let held = Arc::clone(lifecycle);
+    reply(
+        match tokio::task::spawn_blocking(move || resume(&held, &client)).await {
+            Ok(answer) => answer,
+            Err(e) => fail("storage_unavailable", &e.to_string()),
+        },
+    )
 }
 
 fn resume(lifecycle: &Lifecycle, client: &GraphClient) -> Value {

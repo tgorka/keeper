@@ -161,12 +161,14 @@ fn the_one_registration_passes_the_gate() {
 }
 
 /// Security review H2: a journey window dispatches the `read` operations
-/// of `app`, `link` and `graph`, and `graph.edit` among the writes — never
-/// a `decide`, `secret` or `present`, and no other write; `main` dispatches
-/// all of them; print, voice and quick capture none.
+/// of `app`, `link` and `graph` and the two reads of `files` that say where a
+/// file is, and among the writes `graph.edit` and what a person does with the
+/// drive's own files there — never a `decide`, `secret` or `present`, and no
+/// other write; `main` dispatches all of them; print, voice and quick capture
+/// none.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn a_journey_window_dispatches_only_reads_and_the_graph_edit() {
+fn a_journey_window_dispatches_only_reads_and_a_persons_edits() {
     use keeper_runtime_api::Effect;
 
     let journey = crate::journey_window::journey_label(&keeper_link_api::node_link("tgdrive", "n"));
@@ -174,6 +176,7 @@ fn a_journey_window_dispatches_only_reads_and_the_graph_edit() {
         .iter()
         .chain(keeper_link_api::OPERATIONS)
         .chain(keeper_graph_api::OPERATIONS)
+        .chain(keeper_files_api::catalogue::OPERATIONS)
         .chain(keeper_a2ui_api::catalogue::OPERATIONS);
     let mut refused_effects = Vec::new();
     for spec in specs {
@@ -191,8 +194,18 @@ fn a_journey_window_dispatches_only_reads_and_the_graph_edit() {
         }
         let module = spec.id.split_once('.').map_or(spec.id, |(m, _)| m);
         let expected = match spec.effect {
-            Effect::Read => DETACHED_READ_MODULES.contains(&module),
-            Effect::Write => spec.id == "graph.edit",
+            Effect::Read => {
+                DETACHED_READ_MODULES.contains(&module)
+                    || ["files.drives", "files.ls"].contains(&spec.id)
+            }
+            Effect::Write => [
+                "files.delete",
+                "files.mkdir",
+                "files.move",
+                "files.put",
+                "graph.edit",
+            ]
+            .contains(&spec.id),
             _ => false,
         };
         match admit_effect(&journey, spec.id, Some(spec.effect)) {
@@ -205,7 +218,15 @@ fn a_journey_window_dispatches_only_reads_and_the_graph_edit() {
             }
         }
     }
-    assert_eq!(DETACHED_WRITES, ["graph.edit"]);
+    for id in DETACHED_READS.iter().chain(DETACHED_WRITES) {
+        assert!(
+            keeper_graph_api::OPERATIONS
+                .iter()
+                .chain(keeper_files_api::catalogue::OPERATIONS)
+                .any(|spec| spec.id == *id),
+            "{id} is an operation"
+        );
+    }
     // The catalogue holds each kind a journey window must not reach.
     for effect in [Effect::Write, Effect::Decide, Effect::Present] {
         assert!(refused_effects.contains(&effect), "{effect:?}");
@@ -215,6 +236,18 @@ fn a_journey_window_dispatches_only_reads_and_the_graph_edit() {
         .find(|spec| spec.id == "graph.edit")
         .expect("graph.edit");
     assert!(admit_effect(&journey, edit.id, Some(edit.effect)).is_ok());
+}
+
+/// A journey window sends the bytes it holds, never a path of this device for
+/// keeper to read; keeper's own window may name one.
+#[test]
+fn a_journey_window_names_no_file_of_this_device() {
+    let journey = "journey-0123456789abcdef";
+    let inline = serde_json::json!({"entry": "e", "content": "aGk="});
+    let named = serde_json::json!({"entry": "e", "file": "/etc/passwd"});
+    assert!(admit_input(journey, "files.put", &inline).is_ok());
+    assert!(admit_input(journey, "files.put", &named).is_err());
+    assert!(admit_input("main", "files.put", &named).is_ok());
 }
 
 /// An operation no catalogue lists, or one whose effect this build does not
