@@ -83,6 +83,8 @@ export interface AnswerCut {
 export interface SearchAnswer {
   /** What this answers: not always what is in the bar by now. */
   question: SearchQuestion;
+  /** The collection it was asked under, when that is gone: {@link question} was asked instead. */
+  gone: SearchQuestion["under"];
   status: "ready" | "failed";
   /** What was found, or every node in a table's cells: what can be opened, picked and inspected. */
   hits: readonly SearchHit[];
@@ -389,6 +391,8 @@ export function useSearch(
     { ...PAGES, refresh: again },
   );
 
+  /** The collection a question named that is gone, by the question asked in its place. */
+  const [lost, setLost] = useState<{ asked: SearchQuestion; under: SearchQuestion["under"] }>();
   const landed = useMemo<SearchAnswer | null>(() => {
     if (asked === null || (results.status !== "ready" && results.status !== "failed")) return null;
     const { first } = results;
@@ -396,6 +400,7 @@ export function useSearch(
     return {
       // Everywhere was asked when what it was under is gone: that is what this answers.
       question: first?.underGone ? { ...asked, under: null } : asked,
+      gone: first?.underGone ? asked.under : lost?.asked === asked ? lost.under : null,
       status: results.status,
       hits,
       about: first?.about ?? hits,
@@ -413,7 +418,7 @@ export function useSearch(
       more: results.next !== null && (order === "best" || results.hits.length < SORTED_MOST),
       rest: results.next !== null,
     };
-  }, [asked, results, order]);
+  }, [asked, lost, results, order]);
   // What stood before stays until this lands.
   const [stood, setStood] = useState<SearchAnswer | null>(null);
   useEffect(() => {
@@ -553,14 +558,15 @@ export function useSearch(
 
   // The collection searched under is gone: the question says what was asked instead.
   const underGone = results.first?.underGone === true;
-  const gone = asked?.under?.id;
   useEffect(() => {
-    if (!underGone) return;
+    if (!underGone || asked === null || asked.under === null) return;
     const { question } = latest.current;
     // The person may have named another in the meantime.
-    if (question.under?.id === gone) setQuestion({ ...question, under: null });
-    setAsked((now) => (now === null ? now : { ...now, under: null }));
-  }, [underGone, gone, setQuestion]);
+    if (question.under?.id === asked.under.id) setQuestion({ ...question, under: null });
+    const instead = { ...asked, under: null };
+    setLost({ asked: instead, under: asked.under });
+    setAsked((now) => (now === asked ? instead : now));
+  }, [underGone, asked, setQuestion]);
 
   const standing = asked !== null;
   const { seq } = tick;

@@ -8,6 +8,7 @@
 import { EditorView } from "@codemirror/view";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
+import { Anchor } from "lucide-react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import type {
@@ -20,6 +21,8 @@ import { HOME_DOMAIN, RIVER_DOMAIN, RIVER_DRIVES, TEAM_DOMAIN } from "../../../d
 import { growSearch, searchNodes } from "../../../dev/river-search-fixture";
 import { riverTransport } from "../../../dev/river-transport";
 import { withRangeRects } from "../../test/layout";
+import AnswerTable from "./answer-table";
+import type { SearchHit } from "./atlas";
 import RiverView from "./river-view";
 import type { JourneyShell } from "./shell-port";
 
@@ -439,7 +442,7 @@ describe("a name one drive has (E05-REQ-11)", () => {
     await asked();
     await table();
     expect(within(stone()).getByText(/^tgdrive:/)).toHaveTextContent(
-      "tgdrive: depth could be my:depth or yr:depth: write the one you mean in backticks.",
+      "tgdrive: “depth” could be “my:depth” or “yr:depth”: write the one you mean in backticks.",
     );
     expect(
       within(stone()).getByText("This device keeps no search index of makidrive."),
@@ -608,6 +611,60 @@ describe("acting on a node in a cell (E05-REQ-17)", () => {
     expect((document.activeElement as HTMLElement).dataset.at).toBe("199.0.0");
     key("PageUp");
     expect((document.activeElement as HTMLElement).dataset.at).toBe("189.0.0");
+  });
+});
+
+describe("what is new in a kept search", () => {
+  it("is marked in the cell that holds it, and said", async () => {
+    const hit = (title: string): SearchHit => ({
+      id: placed(title).node.id,
+      drive: RIVER_DOMAIN,
+      placed: null,
+      file: null,
+      score: 0,
+      reasons: [],
+      title: [{ text: title, hit: false }],
+      passage: [],
+    });
+    growSearch();
+    const row = (...titles: string[]) =>
+      titles.map((title) => ({ ...node(title), hits: [hit(title)] }));
+    const { container } = render(
+      <AnswerTable
+        parts={[
+          {
+            drive: RIVER_DOMAIN,
+            columns: ["file", "folder"],
+            rows: [row("Winter costs", "Boat"), row("Insurance", "Boat")],
+            elapsedMs: 1,
+          },
+        ]}
+        tools={{
+          of: "journey-search",
+          fileType: () => ({ Icon: Anchor, tone: "unknown", badge: null }),
+          DriveMark: () => <i />,
+          Arrow: Anchor,
+          placeOf: () => "",
+        }}
+        picked={null}
+        canOpen={() => true}
+        onPick={() => {}}
+        onOpen={() => {}}
+        onMenu={() => {}}
+        onLeaveTop={() => {}}
+        reveal={null}
+        onRevealed={() => {}}
+        fresh={new Set([placed("Insurance").node.id])}
+      />,
+    );
+    const names = within(container).getAllByRole("link");
+    expect(names.map((one) => one.textContent)).toEqual([
+      "Winter costs",
+      "Boat",
+      "Insurance, new",
+      "Boat",
+    ]);
+    expect(container.querySelectorAll(".journey-answer-new")).toHaveLength(1);
   });
 });
 

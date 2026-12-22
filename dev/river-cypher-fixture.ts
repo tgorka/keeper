@@ -540,8 +540,8 @@ function runDatabase(names: GraphVocabularyOutput, query: string): Table | null 
 
 /**
  * `MATCH (file:Resource) WHERE file.sprint IS NOT NULL RETURN file, file.path, file.pages AS length
- * ORDER BY file.pages DESC LIMIT 5`, with `-[:contains]->(other)` or not: the columns a hand asks
- * for, of one pattern.
+ * ORDER BY file.pages DESC LIMIT 5`, with `-[:contains]->(other)` or not, and `count(file)` and
+ * `collect(file)` of what the other columns group: the columns a hand asks for, of one pattern.
  */
 function runByHand(graph: Graph, query: string): Table | null {
   const text = query.replace(/\s+/g, " ").trim();
@@ -552,8 +552,9 @@ function runByHand(graph: Graph, query: string): Table | null {
   if (first === undefined) return null;
   const items = returned.split(",").map((item) => {
     const [what, as] = item.trim().split(/ AS /i);
-    const [variable, key] = what.split(".");
-    return { variable, key, column: as ?? what };
+    const [, all, of] = /^(count|collect)\((?:DISTINCT )?(\w+)\)$/i.exec(what) ?? [];
+    const [variable, key] = (of ?? what).split(".");
+    return { variable, key, all: all?.toLowerCase(), column: as ?? what };
   });
   if (items.some(({ variable }) => variable !== first && variable !== second)) return null;
   const found = graph.things.filter((thing) => kind === undefined || sameKind(kind, thing.kind));
@@ -575,14 +576,28 @@ function runByHand(graph: Graph, query: string): Table | null {
       return down === undefined ? less : -less;
     });
   }
+  // What stands beside a count is the group.
+  const groups = new Map<string, Record<string, Thing>[]>();
+  const by = items.filter(({ all }) => all === undefined);
+  for (const [at, row] of rows.entries()) {
+    const key =
+      by.length === items.length
+        ? `${at}`
+        : JSON.stringify(by.map(({ variable, key }) => row[variable].has[key ?? "path"] ?? null));
+    groups.set(key, [...(groups.get(key) ?? []), row]);
+  }
   return {
     columns: items.map(({ column }) => column),
-    rows: rows
+    rows: [...groups.values()]
       .slice(0, most === undefined ? undefined : Number(most))
-      .map((row) =>
-        items.map(({ variable, key }) =>
-          key === undefined ? cell.node(row[variable]) : cell.value(row[variable].has[key] ?? null),
-        ),
+      .map((group) =>
+        items.map(({ variable, key, all }) => {
+          const things = [...new Set(group.map((row) => row[variable]))];
+          if (all === "count") return cell.value(things.length);
+          if (all === "collect") return cell.list(things);
+          const [thing] = things;
+          return key === undefined ? cell.node(thing) : cell.value(thing.has[key] ?? null);
+        }),
       ),
   };
 }

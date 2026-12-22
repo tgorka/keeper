@@ -2058,6 +2058,8 @@ describe("a query's answer, as it is", () => {
     await waitFor(() => expect(stone()).not.toBeNull());
     await waitFor(() => expect(rows()).toHaveLength(2));
     expect(screen.queryByRole("button", { name: "Only under Gone" })).toBeNull();
+    const said = "The folder “Gone” is gone, so everywhere was searched instead.";
+    expect(within(stone() as HTMLElement).getByText(said)).toBeInTheDocument();
   });
 
   it("keeps the cursor in a query that was changed while it ran", async () => {
@@ -2523,6 +2525,13 @@ describe("what others call (JS/AD-7)", () => {
     await waitFor(() => expect(hook.result.current.question.under).toBeNull());
     expect(searches(transport).every((one) => one.collection === undefined)).toBe(true);
     expect(new Set(searches(transport).map((one) => one.target.domain)).size).toBe(3);
+    // The answer keeps the folder's name, until something else is asked.
+    const { answer } = hook.result.current;
+    expect(answer?.question.under).toBeNull();
+    expect(answer?.gone).toEqual({ id: "n-gone", title: "Gone" });
+    act(() => hook.result.current.ask({ ...NO_QUESTION, text: "berth" }));
+    await waitFor(() => expect(hook.result.current.answer?.question.text).toBe("berth"));
+    expect(hook.result.current.answer?.gone).toBeNull();
   });
 
   it("asks everywhere when that collection goes while keeper runs, and only then", async () => {

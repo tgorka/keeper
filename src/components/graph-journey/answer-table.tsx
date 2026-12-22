@@ -51,6 +51,8 @@ const ROOMY = 12;
 const [TEXT, HEAD, DRIVE] = [23, 34, 40];
 /** The air over and under a row's text, at least and at most. */
 const [LEAST_AIR, MOST_AIR] = [5, 11];
+/** Letters of one text that are drawn, in a cell and on a sheet: a drive may hold a book in one. */
+const [IN_CELL, ON_SHEET] = [600, 20_000];
 
 /** What a thing looks like and where it is, as the stone's list has it. */
 export interface AnswerTools {
@@ -79,11 +81,16 @@ export interface AnswerTableProps {
   /** A result to bring into view and focus. */
   reveal: string | null;
   onRevealed(): void;
+  /** Results to mark as new, by their ids: what a kept search has found since it was last looked at. */
+  fresh?: ReadonlySet<string>;
 }
 
 /** What a thing in a cell needs of the table around it. */
 interface Acts
-  extends Pick<AnswerTableProps, "tools" | "picked" | "canOpen" | "onPick" | "onOpen" | "onMenu"> {
+  extends Pick<
+    AnswerTableProps,
+    "tools" | "picked" | "fresh" | "canOpen" | "onPick" | "onOpen" | "onMenu"
+  > {
   /** The one thing Tab goes to; the arrows go to the others. */
   tab: string | null;
 }
@@ -139,6 +146,11 @@ function ThingLink({ thing, at, open }: { thing: Thing; at: string; open?: boole
       >
         <Icon className="journey-face-row-icon" aria-hidden />
         <span className="journey-answer-name">{title}</span>
+        {acts.fresh?.has(hit.id) && (
+          <span className="journey-answer-new">
+            <span className="sr-only">, new</span>
+          </span>
+        )}
       </button>
       {open && picked && !collection && acts.canOpen(hit) && (
         <button
@@ -192,7 +204,10 @@ function Things({ things, more, at }: { things: readonly Thing[]; more: number; 
         >
           {all ? "fewer" : `+${count(rest)}`}
         </button>
-      ) : null}
+      ) : (
+        // As many as came: a row that holds very many things brings few of each cell's.
+        more > 0 && <span className="journey-answer-quiet">+{count(more)}</span>
+      )}
       {all && more > 0 && <span className="journey-answer-quiet">and {count(more)} more</span>}
     </span>
   );
@@ -288,16 +303,19 @@ function CellIn({
       return <Things things={shown.things} more={shown.more} at={at} />;
     case "path":
       return alone ? <PathTrail path={shown} at={at} /> : <PathLine path={shown} at={at} />;
-    case "words":
+    case "words": {
+      const most = alone ? ON_SHEET : IN_CELL;
+      const text = shown.text.length > most ? `${shown.text.slice(0, most)}…` : shown.text;
       return (
-        <span className="journey-answer-text" title={alone ? undefined : shown.text}>
-          {shown.text.split(/(\/)/).map((part, n) =>
+        <span className="journey-answer-text" title={alone ? undefined : text}>
+          {text.split(/(\/)/).map((part, n) =>
             // A path goes over to the next line after a folder, not inside its name.
             // biome-ignore lint/suspicious/noArrayIndexKey: a text's parts never move.
             part === "/" ? <Fragment key={n}>/{<wbr />}</Fragment> : part,
           )}
         </span>
       );
+    }
   }
 }
 
@@ -311,6 +329,13 @@ function gone(el: HTMLElement) {
   el.scrollIntoView?.({ block: "nearest", inline: "nearest" });
 }
 
+/** How much of the top of the rows their heads stand over: the columns' names, and a drive's. */
+const headOf = (el: HTMLElement): number =>
+  [el.querySelector("thead"), el.querySelector<HTMLElement>(".journey-answer-drive")].reduce(
+    (sum, head) => sum + (head?.offsetHeight ?? 0),
+    0,
+  );
+
 /** The rows of every drive as one list, each with its drive's place in the answer. */
 interface Line {
   part: number;
@@ -320,7 +345,7 @@ const acting = ({ cells }: Line): boolean =>
   cells.some(({ hits }) => hits.some((hit) => hit !== null));
 
 export default function AnswerTable(props: AnswerTableProps) {
-  const { parts, tools, picked, canOpen, onPick, onOpen, onMenu, onLeaveTop } = props;
+  const { parts, tools, picked, fresh, canOpen, onPick, onOpen, onMenu, onLeaveTop } = props;
   const { reveal, onRevealed } = props;
   const region = useRef<HTMLElement>(null);
   const columns = useMemo(() => columnsOf(parts), [parts]);
@@ -359,11 +384,15 @@ export default function AnswerTable(props: AnswerTableProps) {
     const el = region.current;
     if (el === null) return;
     const rows = [...el.querySelectorAll<HTMLElement>("[data-index]")];
-    const top = el.scrollTop + (el.querySelector("thead")?.offsetHeight ?? 0);
+    const top = el.scrollTop + headOf(el);
     const bottom = el.scrollTop + el.clientHeight;
     const whole = rows.filter(
       (row) => row.offsetTop >= top - 2 && row.offsetTop + row.offsetHeight <= bottom + 2,
     );
+    // One row can be taller than the stone.
+    if (whole.length === 0) {
+      whole.push(...rows.filter((row) => row.offsetTop + row.offsetHeight > top).slice(0, 1));
+    }
     const row = rows[rows.length - 1]?.offsetHeight ?? 0;
     // Without a layout there is no telling: everything is in view.
     const [from, to] =
@@ -537,8 +566,8 @@ export default function AnswerTable(props: AnswerTableProps) {
   };
 
   const acts = useMemo<Acts>(
-    () => ({ tools, picked, canOpen, onPick, onOpen, onMenu, tab }),
-    [tools, picked, canOpen, onPick, onOpen, onMenu, tab],
+    () => ({ tools, picked, fresh, canOpen, onPick, onOpen, onMenu, tab }),
+    [tools, picked, fresh, canOpen, onPick, onOpen, onMenu, tab],
   );
   /** A right click beside a row's things is on the row: on its first. */
   const rowMenu = (cells: readonly AnswerCell[]) => (event: MouseEvent<HTMLElement>) => {
@@ -670,8 +699,7 @@ export default function AnswerTable(props: AnswerTableProps) {
                   const el = region.current;
                   if (el === null) return;
                   const row = el.querySelector<HTMLElement>(`[data-index="${seen.to}"]`);
-                  const head = el.querySelector("thead")?.offsetHeight ?? 0;
-                  el.scrollTop = onward && row !== null ? row.offsetTop - head : 0;
+                  el.scrollTop = onward && row !== null ? row.offsetTop - headOf(el) : 0;
                 },
               }
         }

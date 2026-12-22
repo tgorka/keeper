@@ -15,7 +15,7 @@ import type {
 } from "@/lib/core/gen/operations";
 import { cn } from "@/lib/utils";
 import type { AnswerCopyProps, AnswerTools } from "./answer-table";
-import type { CypherApart, SearchHit } from "./atlas";
+import { type CypherApart, domainOf, type SearchHit } from "./atlas";
 import type { RiverMenuEntry } from "./context-menu";
 import { DriveMark, NodeDrives } from "./drive-marks";
 import { Chip } from "./finder";
@@ -429,6 +429,10 @@ function toldApart(apart: readonly CypherApart[]): string[] {
   ];
 }
 
+/** Where a question goes that is under no folder. */
+const wholeOf = ({ drives }: SearchQuestion): string =>
+  drives === null ? "everywhere" : `all of ${both(drives.map(domainOf))}`;
+
 /** What the person should know of an answer, each in one sentence. */
 function Notes({
   answer,
@@ -439,8 +443,11 @@ function Notes({
   order: SearchOrder;
   onRetry(): void;
 }) {
-  const { question, index, problem, partial, error, cut, apart, away } = answer;
+  const { question, index, problem, partial, error, cut, apart, away, gone } = answer;
   const said = [
+    ...(gone === null
+      ? []
+      : [`The folder “${gone.title}” is gone, so ${wholeOf(question)} was searched instead.`]),
     ...(problem === null ? [] : [quoted(problem.message)]),
     ...(away.length === 0 ? [] : [awaited(away)]),
     ...(index?.words === "building"

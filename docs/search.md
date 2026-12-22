@@ -223,8 +223,11 @@ RETURN when, count(*) AS files, collect(file.name) AS names
 
 **A date is text**, as `'2026-12-18'`, and texts of that form sort and compare as dates do. `date()`
 is today and `datetime()` is now, as text too; `duration('P30D')` or `duration({days: 30})` is a
-length of time, to add to a date or take from it. A whole moment, with a time and a zone, is compared
-as the instant it is, whatever its zone.
+length of time, to add to a date or take from it.
+
+Two whole moments, each with a time and a zone, compare as the instants they are, whatever their
+zones. A moment beside a day alone goes by its own clock, so `file.date >= '2026-12-18'` holds all
+that was written on that day. `ORDER BY`, `min` and `max` put a moment at its instant in UTC.
 
 ```cypher
 MATCH (file:File)

@@ -205,6 +205,16 @@
   -webkit-line-clamp: 3;
 }
 
+/* New since it was last looked at: a small light beside the name. */
+.journey-answer-new {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-left: 1px;
+  background: var(--river-lantern);
+  rotate: 45deg;
+}
+
 .journey-answer-thing:hover {
   background: color-mix(in srgb, var(--river-edge-contains) 9%, transparent);
 }
