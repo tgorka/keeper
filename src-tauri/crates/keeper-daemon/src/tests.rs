@@ -207,6 +207,9 @@ pub(crate) mod desktop_tests {
         fn open_files_here(&self, _: &Hq, domain: &str) -> Result<Files, String> {
             Err(format!("{domain} is not held here"))
         }
+        fn open_files_to_fetch(&self, _: &Hq, domain: &str) -> Result<Files, String> {
+            Err(format!("{domain} is not held here"))
+        }
         fn vaults(&self) -> Arc<dyn NotesVaults> {
             Arc::new(HeldVaults(Vec::new()))
         }
@@ -856,6 +859,9 @@ pub(crate) mod desktop_tests {
         fn open_files_here(&self, _: &Hq, domain: &str) -> Result<Files, String> {
             Err(format!("{domain} is not held here"))
         }
+        fn open_files_to_fetch(&self, _: &Hq, domain: &str) -> Result<Files, String> {
+            Err(format!("{domain} is not held here"))
+        }
         fn vaults(&self) -> Arc<dyn NotesVaults> {
             Arc::new(HeldVaults(Vec::new()))
         }
@@ -988,6 +994,9 @@ pub(crate) mod desktop_tests {
             Err(format!("{domain} is not held here"))
         }
         fn open_files_here(&self, _: &Hq, domain: &str) -> Result<Files, String> {
+            Err(format!("{domain} is not held here"))
+        }
+        fn open_files_to_fetch(&self, _: &Hq, domain: &str) -> Result<Files, String> {
             Err(format!("{domain} is not held here"))
         }
         fn vaults(&self) -> Arc<dyn NotesVaults> {
@@ -1131,6 +1140,9 @@ pub(crate) mod desktop_tests {
             Err(format!("{domain} is not held here"))
         }
         fn open_files_here(&self, _: &Hq, domain: &str) -> Result<Files, String> {
+            Err(format!("{domain} is not held here"))
+        }
+        fn open_files_to_fetch(&self, _: &Hq, domain: &str) -> Result<Files, String> {
             Err(format!("{domain} is not held here"))
         }
         fn vaults(&self) -> Arc<dyn NotesVaults> {

@@ -1,0 +1,703 @@
+//! The files that are fetched for the search index (JS/AD-2, E05-REQ-19): the
+//! list of them, and the one thread that brings them.
+//!
+//! The index asks for a file's text again and again, and the list has it once.
+//! The thread begins with the first file and ends with the last. It goes in
+//! rounds: each file in its turn, the first asked for first, until a server
+//! that does not answer ends the round. What is left waits half a minute, then
+//! twice as long, ten minutes at most, or until the link is live again. A file
+//! that is refused leaves the list, and [`Refused`] has it.
+//!
+//! Nothing waits for the thread: an end of the binding only marks the list as
+//! closed, and the thread finds it after the transfer it is in.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::{poll_fn, Future as _};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::Duration;
+
+use keeper_files::local::{Probes, SpaceProbe};
+use keeper_ports::{LinkState, ReplicaState};
+use keeper_search::{Clock, Entry};
+use tokio::sync::{watch, Notify};
+
+use super::lock;
+use super::server::Refused;
+
+/// The rest after a round that did not come to its end, then twice as long.
+const FIRST: Duration = Duration::from_secs(30);
+const LAST: Duration = Duration::from_secs(10 * 60);
+
+/// Nothing is fetched for the search where less than this is free.
+const ROOM: u64 = 1_000_000_000;
+
+/// The longest rest without a look at the clock, which a test moves.
+const LOOK: Duration = if cfg!(test) {
+    Duration::from_millis(20)
+} else {
+    LAST
+};
+
+/// A domain whose files are fetched.
+pub(super) trait Drive: Send + Sync {
+    fn domain(&self) -> &str;
+    /// Its replica's states, for the link's.
+    fn states(&self) -> watch::Receiver<ReplicaState>;
+    /// Where the files are put.
+    fn place(&self) -> Option<PathBuf>;
+    /// Brings `entry`, unless it is here by now. Blocking.
+    fn bring(&self, entry: &Entry) -> Brought;
+}
+
+/// What became of a file in its turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Brought {
+    /// It leaves the list: it is here, or was refused, or is wanted no more.
+    /// Whether a server said so.
+    Settled { heard: bool },
+    /// The context engine may be about to bring it.
+    #[cfg_attr(not(feature = "native-kce"), allow(dead_code))]
+    Awaited,
+    /// No server answers: nor would it for the next.
+    Away,
+    /// Something is wrong, with this file or with all: the others go first the
+    /// next time.
+    Stuck,
+    /// The domain is no more this device's to fetch from.
+    Over,
+}
+
+/// What is common to the lists of every binding of this process.
+pub(super) struct Fetching {
+    /// One file is fetched at a time, also while a binding's last one is on
+    /// its way and the next binding begins.
+    turn: Mutex<()>,
+    pub(super) clock: Clock,
+    space: Mutex<SpaceProbe>,
+    pub(super) refused: Mutex<Refused>,
+    /// The threads there are.
+    #[cfg(test)]
+    pub(super) threads: std::sync::atomic::AtomicUsize,
+}
+
+impl Default for Fetching {
+    fn default() -> Self {
+        Self {
+            turn: Mutex::default(),
+            clock: Clock::default(),
+            space: Mutex::new(Probes::default().space),
+            refused: Mutex::default(),
+            #[cfg(test)]
+            threads: std::sync::atomic::AtomicUsize::default(),
+        }
+    }
+}
+
+impl Fetching {
+    /// From now on `free` bytes are free on every disk.
+    #[cfg(test)]
+    pub(super) fn set_free(&self, free: u64) {
+        *lock(&self.space) = Arc::new(move |_| Ok(free));
+    }
+
+    /// Whether the disk `place` is on, or will be, has room.
+    fn has_room(&self, place: &Path) -> bool {
+        let space = Arc::clone(&lock(&self.space));
+        let there = place.ancestors().find(|place| place.is_dir());
+        let free = there.map_or(Ok(0), |place| space(place));
+        free.unwrap_or_else(|error| {
+            tracing::debug!(%error, "search: the free space cannot be told");
+            0
+        }) >= ROOM
+    }
+}
+
+/// The files one binding fetches.
+pub(crate) struct Fetcher {
+    common: Arc<Fetching>,
+    list: Mutex<List>,
+    /// Told of a file and of the end.
+    told: Notify,
+}
+
+/// A file by its domain and its entry.
+type Key = (String, String);
+
+#[derive(Default)]
+struct List {
+    line: VecDeque<Key>,
+    /// Those in the line, and the one that is being brought.
+    wanted: HashMap<Key, (Arc<dyn Drive>, Entry)>,
+    fetching: bool,
+    closed: bool,
+}
+
+impl List {
+    /// `key` is done with, as `brought` was: unless its row says another
+    /// content since, which then has its own turn.
+    fn settle(&mut self, key: Key, brought: &Entry) {
+        match self.wanted.get(&key) {
+            Some((_, now)) if now.content_id != brought.content_id => self.line.push_back(key),
+            _ => drop(self.wanted.remove(&key)),
+        }
+    }
+}
+
+/// How a round ended.
+enum Round {
+    /// The list is empty, or closed: the thread ends.
+    Done,
+    /// Some are left. `away`: no server answers, so more of them change
+    /// nothing.
+    Left { away: bool, heard: bool },
+}
+
+impl Fetcher {
+    pub(super) fn new(common: &Arc<Fetching>) -> Arc<Self> {
+        Arc::new(Self {
+            common: Arc::clone(common),
+            list: Mutex::default(),
+            told: Notify::new(),
+        })
+    }
+
+    pub(super) fn common(&self) -> &Arc<Fetching> {
+        &self.common
+    }
+
+    /// `entry` of `drive` is to be brought. It is called on the index's thread
+    /// and only writes it down.
+    pub(super) fn want(self: &Arc<Self>, drive: &Arc<dyn Drive>, entry: &Entry) {
+        let key = (drive.domain().to_owned(), entry.id.clone());
+        let mut list = lock(&self.list);
+        if list.closed {
+            return;
+        }
+        let known = list
+            .wanted
+            .insert(key.clone(), (Arc::clone(drive), entry.clone()));
+        if known.is_some() {
+            return;
+        }
+        list.line.push_back(key);
+        if list.fetching {
+            self.told.notify_one();
+            return;
+        }
+        let fetcher = Arc::clone(self);
+        #[cfg(test)]
+        let counted = tests::Counted::new(&self.common);
+        let thread = std::thread::Builder::new().name("keeper-search-fetch".to_owned());
+        let spawned = thread.spawn(move || {
+            #[cfg(test)]
+            let _counted = counted;
+            fetcher.run();
+        });
+        match spawned {
+            Ok(_) => list.fetching = true,
+            // The next file tries again.
+            Err(error) => tracing::warn!(%error, "search: nothing is fetched for it"),
+        }
+    }
+
+    /// No further file is fetched. The one on its way is not waited for.
+    pub(super) fn close(&self) {
+        let mut list = lock(&self.list);
+        list.closed = true;
+        list.line.clear();
+        list.wanted.clear();
+        self.told.notify_one();
+    }
+
+    fn run(&self) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build();
+        let runtime = match runtime {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                tracing::warn!(%error, "search: nothing is fetched for it");
+                lock(&self.list).fetching = false;
+                return;
+            }
+        };
+        let mut wait = FIRST;
+        while let Round::Left { away, heard } = self.round() {
+            if heard || !away {
+                wait = FIRST;
+            }
+            runtime.block_on(self.rest(wait, away));
+            wait = (wait * 2).min(LAST);
+        }
+    }
+
+    /// Gives every file of the list its turn.
+    fn round(&self) -> Round {
+        let mut roomy = false;
+        let mut heard = false;
+        let mut away = false;
+        // Out of the line until the end, and then before those whose turn did
+        // not come.
+        let mut kept: Vec<Key> = Vec::new();
+        loop {
+            // Taken before the look at the list: the binding before may have it
+            // for a while, and this one be over by then.
+            let _one_at_a_time = lock(&self.common.turn);
+            let (key, drive, entry) = {
+                let mut list = lock(&self.list);
+                let Some(key) = list.line.pop_front() else {
+                    break;
+                };
+                let Some((drive, entry)) = list.wanted.get(&key).cloned() else {
+                    continue;
+                };
+                (key, drive, entry)
+            };
+            if !roomy {
+                roomy = drive.place().is_some_and(|at| self.common.has_room(&at));
+            }
+            let brought = match roomy {
+                true => drive.bring(&entry),
+                false => Brought::Away,
+            };
+            match brought {
+                Brought::Settled { heard: said } => {
+                    heard |= said;
+                    lock(&self.list).settle(key, &entry);
+                }
+                Brought::Awaited => kept.push(key),
+                Brought::Away => {
+                    kept.push(key);
+                    away = true;
+                    break;
+                }
+                Brought::Stuck => {
+                    lock(&self.list).line.push_back(key);
+                    away = true;
+                    break;
+                }
+                Brought::Over => {
+                    let mut list = lock(&self.list);
+                    list.wanted.retain(|(domain, _), _| *domain != key.0);
+                }
+            }
+        }
+        let mut list = lock(&self.list);
+        for key in kept.into_iter().rev() {
+            // None when it was closed meanwhile.
+            if list.wanted.contains_key(&key) {
+                list.line.push_front(key);
+            }
+        }
+        if list.line.is_empty() {
+            list.fetching = false;
+            return Round::Done;
+        }
+        Round::Left { away, heard }
+    }
+
+    /// Waits for the next round: for `wait`, or until a link is live again, the
+    /// list is closed or, unless no server answers, has a new file.
+    async fn rest(&self, wait: Duration, away: bool) {
+        let until = self.common.clock.now() + wait;
+        let mut links = self.links();
+        loop {
+            if lock(&self.list).closed {
+                return;
+            }
+            let left = until.saturating_duration_since(self.common.clock.now());
+            if left.is_zero() {
+                return;
+            }
+            tokio::select! {
+                () = self.told.notified() => {
+                    if !away {
+                        return;
+                    }
+                }
+                () = live_again(&mut links) => return,
+                () = tokio::time::sleep(left.min(LOOK)) => {}
+            }
+        }
+    }
+
+    /// The links of the domains that have a file in the list, as they are now.
+    fn links(&self) -> Vec<Link> {
+        let list = lock(&self.list);
+        let mut drives: HashMap<&str, &Arc<dyn Drive>> = HashMap::new();
+        for ((domain, _), (drive, _)) in &list.wanted {
+            drives.entry(domain).or_insert(drive);
+        }
+        let links = drives.into_values().map(|drive| {
+            let mut states = drive.states();
+            let live = states.borrow_and_update().link == LinkState::Connected;
+            Link { states, live }
+        });
+        links.collect()
+    }
+}
+
+/// A replica's link, and whether it was live when it was looked at last.
+struct Link {
+    states: watch::Receiver<ReplicaState>,
+    live: bool,
+}
+
+/// Ends when one of `links` that was not live is.
+async fn live_again(links: &mut Vec<Link>) {
+    while !links.is_empty() {
+        let changed = {
+            let changes = links.iter_mut().map(|link| Box::pin(link.states.changed()));
+            let mut changes: Vec<_> = changes.collect();
+            poll_fn(|cx| {
+                let mut ready = changes.iter_mut().enumerate();
+                let ready = ready.find_map(|(at, change)| match change.as_mut().poll(cx) {
+                    Poll::Ready(changed) => Some((at, changed.is_ok())),
+                    Poll::Pending => None,
+                });
+                ready.map_or(Poll::Pending, Poll::Ready)
+            })
+            .await
+        };
+        match changed {
+            (at, true) => {
+                let link = &mut links[at];
+                let live = link.states.borrow_and_update().link == LinkState::Connected;
+                if live && !std::mem::replace(&mut link.live, live) {
+                    return;
+                }
+                link.live = live;
+            }
+            // Its replica is gone: nothing is told of it any more.
+            (at, false) => drop(links.swap_remove(at)),
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    use keeper_ports::{Opener as _, Replica as _, ReplicaSpec};
+    use keeper_testkit::{FakeOpener, FakeReplica};
+
+    use super::*;
+
+    /// One thread that fetches, for as long as it runs.
+    pub(super) struct Counted(Arc<Fetching>);
+
+    impl Counted {
+        pub(super) fn new(common: &Arc<Fetching>) -> Self {
+            common.threads.fetch_add(1, Ordering::SeqCst);
+            Self(Arc::clone(common))
+        }
+    }
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.threads.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A domain that answers for each file as it is told to, and at first that
+    /// it brought it.
+    struct Shop {
+        domain: String,
+        link: Arc<FakeReplica>,
+        answers: Mutex<HashMap<String, Brought>>,
+        asked: Mutex<Vec<String>>,
+        /// While it is set, whoever brings waits.
+        holds: AtomicBool,
+    }
+
+    const HEARD: Brought = Brought::Settled { heard: true };
+
+    impl Shop {
+        fn new(domain: &str) -> Arc<Self> {
+            let opener = FakeOpener::default();
+            let spec = ReplicaSpec {
+                database: domain.to_owned(),
+                path: "none".into(),
+                client_id: None,
+                link: None,
+                units: Vec::new(),
+                watch_presence: None,
+            };
+            opener.open(spec).expect("a replica");
+            Arc::new(Self {
+                domain: domain.to_owned(),
+                link: opener.all().pop().expect("the one opened"),
+                answers: Mutex::default(),
+                asked: Mutex::default(),
+                holds: AtomicBool::new(false),
+            })
+        }
+
+        /// From now on `file` is answered `brought`; every one, for `*`.
+        fn answer(&self, file: &str, brought: Brought) {
+            lock(&self.answers).insert(file.to_owned(), brought);
+        }
+
+        fn asked(&self) -> Vec<String> {
+            lock(&self.asked).clone()
+        }
+    }
+
+    impl Drive for Shop {
+        fn domain(&self) -> &str {
+            &self.domain
+        }
+        fn states(&self) -> watch::Receiver<ReplicaState> {
+            self.link.watch()
+        }
+        fn place(&self) -> Option<PathBuf> {
+            Some(std::env::temp_dir().join("is/not/there"))
+        }
+        fn bring(&self, entry: &Entry) -> Brought {
+            lock(&self.asked).push(entry.id.clone());
+            while self.holds.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let answers = lock(&self.answers);
+            let told = answers.get(&entry.id).or_else(|| answers.get("*"));
+            told.copied().unwrap_or(HEARD)
+        }
+    }
+
+    struct World {
+        common: Arc<Fetching>,
+        fetcher: Arc<Fetcher>,
+        shop: Arc<Shop>,
+    }
+
+    impl World {
+        fn new() -> Self {
+            let common = Arc::<Fetching>::default();
+            common.set_free(ROOM);
+            Self {
+                fetcher: Fetcher::new(&common),
+                common,
+                shop: Shop::new("alpha"),
+            }
+        }
+
+        fn want(&self, files: &[&str]) {
+            for file in files {
+                self.want_of(&self.shop, file, "one");
+            }
+        }
+
+        fn want_of(&self, shop: &Arc<Shop>, file: &str, content: &str) {
+            let drive = Arc::clone(shop) as Arc<dyn Drive>;
+            let entry = Entry {
+                id: file.to_owned(),
+                content_id: content.to_owned(),
+                size: 1,
+                media_type: None,
+                name: format!("{file}.md"),
+            };
+            self.fetcher.want(&drive, &entry);
+        }
+
+        /// Nothing more is asked for: what was, all in all.
+        fn settled(&self) -> Vec<String> {
+            std::thread::sleep(Duration::from_millis(150));
+            self.shop.asked()
+        }
+
+        fn pass(&self, secs: u64) {
+            self.common.clock.skip(Duration::from_secs(secs));
+        }
+
+        fn threads(&self) -> usize {
+            self.common.threads.load(Ordering::SeqCst)
+        }
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let began = Instant::now();
+        while !done() {
+            assert!(began.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Each file has its turn once, in the order it was asked for, however often
+    /// it is; the thread is there for as long as there is one.
+    #[test]
+    fn each_file_is_brought_once_and_the_thread_ends_with_the_last() {
+        let w = World::new();
+        assert_eq!(w.threads(), 0);
+        w.shop.holds.store(true, Ordering::SeqCst);
+        w.want(&["a", "b", "a", "c", "b", "a"]);
+        until("it begins", || w.shop.asked() == ["a"]);
+        w.want(&["a", "b"]);
+        assert_eq!(w.threads(), 1);
+        w.shop.holds.store(false, Ordering::SeqCst);
+        until("it ends", || w.threads() == 0);
+        assert_eq!(w.shop.asked(), ["a", "b", "c"]);
+        // Wanted again after it was settled, it has another turn.
+        w.want(&["b"]);
+        until("another", || w.shop.asked().len() == 4 && w.threads() == 0);
+    }
+
+    /// A file whose row said other bytes while it was on its way is brought once
+    /// more, for those.
+    #[test]
+    fn a_file_that_changed_on_its_way_has_another_turn() {
+        let w = World::new();
+        w.shop.holds.store(true, Ordering::SeqCst);
+        w.want(&["a"]);
+        until("it begins", || w.shop.asked() == ["a"]);
+        w.want_of(&w.shop, "a", "two");
+        w.shop.holds.store(false, Ordering::SeqCst);
+        until("it ends", || w.threads() == 0);
+        assert_eq!(w.shop.asked(), ["a", "a"]);
+    }
+
+    /// A server that does not answer is asked once a round: after half a minute,
+    /// then twice as late, and ten minutes at most. More files, asked for again
+    /// or new, change nothing. Once it answers all of them come, in order, and
+    /// the next time it does not the rounds begin anew.
+    #[test]
+    fn a_server_that_is_away_is_asked_once_a_round() {
+        let w = World::new();
+        w.shop.answer("*", Brought::Away);
+        w.want(&["a", "b", "c"]);
+        assert_eq!(w.settled(), ["a"]);
+        for (at, wait) in [30, 60, 120, 240, 480, 600, 600].into_iter().enumerate() {
+            w.want(&["a", "c", "d"]);
+            w.pass(wait - 1);
+            assert_eq!(w.settled().len(), at + 1, "before {wait} s");
+            w.pass(1);
+            until("a round", || w.shop.asked().len() == at + 2);
+        }
+        assert!(w.settled().iter().all(|file| file == "a"));
+        w.shop.answer("*", HEARD);
+        w.pass(600);
+        until("it ends", || w.threads() == 0);
+        assert_eq!(w.shop.asked()[8..], ["a", "b", "c", "d"]);
+        w.shop.answer("*", Brought::Away);
+        w.want(&["e"]);
+        until("it begins", || w.shop.asked().len() == 13);
+        w.pass(30);
+        until("half a minute", || w.shop.asked().len() == 14);
+        w.fetcher.close();
+        until("it is over", || w.threads() == 0);
+    }
+
+    /// The link that is live again begins a round at once; whatever else a
+    /// replica tells does not, nor does a link that was live all the while.
+    #[test]
+    fn a_link_that_is_live_again_begins_a_round() {
+        let w = World::new();
+        w.shop.link.set(LinkState::Offline);
+        w.shop.answer("*", Brought::Away);
+        w.want(&["a"]);
+        until("it begins", || w.shop.asked().len() == 1);
+        std::thread::sleep(Duration::from_millis(50));
+        w.shop.link.set(LinkState::Connecting);
+        w.shop.link.set_outbox(3);
+        assert_eq!(w.settled().len(), 1);
+        w.shop.link.set(LinkState::Connected);
+        until("at once", || w.shop.asked().len() == 2);
+        std::thread::sleep(Duration::from_millis(50));
+        w.shop.link.set_outbox(4);
+        assert_eq!(w.settled().len(), 2);
+        w.fetcher.close();
+    }
+
+    /// One that is stuck lets the others go first the next time, and one that
+    /// somebody else is to bring keeps nobody.
+    #[test]
+    fn what_is_stuck_or_awaited_does_not_hold_up_the_others() {
+        let w = World::new();
+        w.shop.answer("a", Brought::Stuck);
+        w.shop.answer("b", Brought::Awaited);
+        w.shop.holds.store(true, Ordering::SeqCst);
+        w.want(&["a", "b", "c"]);
+        w.shop.holds.store(false, Ordering::SeqCst);
+        assert_eq!(w.settled(), ["a"]);
+        w.pass(30);
+        until("the next", || w.shop.asked().len() == 4);
+        assert_eq!(w.settled(), ["a", "b", "c", "a"]);
+        // The awaited one alone is looked at every half a minute, no later.
+        w.shop.answer("a", HEARD);
+        w.pass(30);
+        until("the third", || w.shop.asked().len() == 6);
+        assert_eq!(w.settled()[4..], ["b", "a"]);
+        for at in 6..9 {
+            w.pass(30);
+            until("again", || w.shop.asked().len() == at + 1);
+        }
+        // A new file does not wait for it.
+        w.want(&["d"]);
+        until("a new one", || w.shop.asked().contains(&"d".to_owned()));
+        w.shop.answer("b", Brought::Settled { heard: false });
+        w.pass(30);
+        until("it ends", || w.threads() == 0);
+    }
+
+    /// A domain that is over takes its files with it, and no others.
+    #[test]
+    fn a_domain_that_is_over_takes_its_files_with_it() {
+        let w = World::new();
+        let beta = Shop::new("beta");
+        w.shop.answer("*", Brought::Over);
+        w.shop.holds.store(true, Ordering::SeqCst);
+        w.want(&["a", "b"]);
+        w.want_of(&beta, "a", "one");
+        w.want(&["c"]);
+        w.shop.holds.store(false, Ordering::SeqCst);
+        until("it ends", || w.threads() == 0);
+        assert_eq!(w.shop.asked(), ["a"]);
+        assert_eq!(beta.asked(), ["a"]);
+    }
+
+    /// An end does not wait for the file on its way, no other follows it, and
+    /// the next binding's begin when that one has come: one at a time.
+    #[test]
+    fn a_binding_that_ends_fetches_no_more_and_the_next_waits_for_its_last() {
+        let w = World::new();
+        w.shop.holds.store(true, Ordering::SeqCst);
+        w.want(&["a", "b"]);
+        until("it begins", || w.shop.asked() == ["a"]);
+        let began = Instant::now();
+        w.fetcher.close();
+        assert!(began.elapsed() < Duration::from_millis(100));
+        w.want(&["c"]);
+        let next = World {
+            fetcher: Fetcher::new(&w.common),
+            common: Arc::clone(&w.common),
+            shop: Shop::new("alpha"),
+        };
+        next.want(&["a", "b"]);
+        assert_eq!(next.settled(), [""; 0]);
+        w.shop.holds.store(false, Ordering::SeqCst);
+        until("it ends", || w.threads() == 0);
+        assert_eq!(w.shop.asked(), ["a"]);
+        assert_eq!(next.shop.asked(), ["a", "b"]);
+    }
+
+    /// Nothing is fetched onto a disk that is nearly full, and it is looked at
+    /// again before the next round.
+    #[test]
+    fn nothing_is_fetched_where_there_is_little_room() {
+        let w = World::new();
+        w.common.set_free(ROOM - 1);
+        w.want(&["a", "b"]);
+        assert_eq!(w.settled(), [""; 0]);
+        w.pass(30);
+        assert_eq!(w.settled(), [""; 0]);
+        w.common.set_free(ROOM);
+        w.pass(60);
+        until("there is room", || w.threads() == 0);
+        assert_eq!(w.shop.asked(), ["a", "b"]);
+    }
+}

@@ -23,25 +23,25 @@ use crate::test_support::{holding_tgdrive_routed, keeperd_over, Discovers, TEST_
 use crate::tests_replicas::{directory_synced, keep_tgdrive, private_dir};
 use crate::{Core, Start};
 
-const DB: &str = "tgdrive";
+pub(crate) const DB: &str = "tgdrive";
 
 /// A file of the drive: its id, its folder's id, its name and its text.
-type Paper = (&'static str, &'static str, &'static str, &'static str);
+pub(crate) type Paper = (&'static str, &'static str, &'static str, &'static str);
 
-const LEASE: Paper = (
+pub(crate) const LEASE: Paper = (
     "file1",
     "dir1",
     "lease.md",
     "# Terms\n\nThe deposit is two months of rent, and it is paid back within thirty days.",
 );
-const LOOSE: Paper = (
+pub(crate) const LOOSE: Paper = (
     "file2",
     "root1",
     "zapiski #1.txt",
     "Kaucja zwrotna wraca na konto po trzydziestu dniach.",
 );
 
-fn entry(id: &str, parent: &str, name: &str, text: Option<&str>) -> Value {
+pub(crate) fn entry(id: &str, parent: &str, name: &str, text: Option<&str>) -> Value {
     json!({
         "id": id, "domain": DB, "drive_key": "tgdrive/tg", "parent_id": parent, "name": name,
         "name_fold": name.to_lowercase(), "kind": if text.is_some() { "file" } else { "dir" },
@@ -53,7 +53,7 @@ fn entry(id: &str, parent: &str, name: &str, text: Option<&str>) -> Value {
 }
 
 /// Writes `row` into the replica's file, as a sync leaves it there.
-fn insert(replica: &rusqlite::Connection, table: &str, row: &Value) {
+pub(crate) fn insert(replica: &rusqlite::Connection, table: &str, row: &Value) {
     let row = row.as_object().expect("a row");
     let names: Vec<&str> = row.keys().map(String::as_str).collect();
     let marks = vec!["?"; names.len()].join(", ");
@@ -76,7 +76,7 @@ fn insert(replica: &rusqlite::Connection, table: &str, row: &Value) {
 
 /// One drive `tg`: `notes/lease.md`, which has a node under the folder
 /// `Notes` of the graph, and `zapiski #1.txt`, which has none, and `more`.
-fn a_drive(replica: &Path, more: &[Value]) {
+pub(crate) fn a_drive(replica: &Path, more: &[Value]) {
     directory_synced(replica);
     let db = rusqlite::Connection::open(replica).expect("the replica");
     insert(
@@ -241,7 +241,7 @@ async fn until_built(d: &LocalDispatcher) {
 }
 
 /// The titles and names of the hits.
-fn shown(answer: &Value) -> Vec<&str> {
+pub(crate) fn shown(answer: &Value) -> Vec<&str> {
     let hits = answer["hits"].as_array().expect("hits");
     hits.iter()
         .map(|hit| match &hit["file"] {
@@ -420,13 +420,13 @@ async fn a_stop_during_a_build_is_short_and_the_next_start_goes_on() {
 
 /// The ports of a core over `hq`, or over none, as keeper's window in daemon
 /// mode has none.
-struct Ports {
-    hq: Mutex<Option<Arc<Hq>>>,
+pub(crate) struct Ports {
+    pub(crate) hq: Mutex<Option<Arc<Hq>>>,
     opened: Mutex<usize>,
 }
 
 impl Ports {
-    fn over(hq: Option<Arc<Hq>>) -> Arc<Self> {
+    pub(crate) fn over(hq: Option<Arc<Hq>>) -> Arc<Self> {
         Arc::new(Self {
             hq: Mutex::new(hq),
             opened: Mutex::new(0),
@@ -445,12 +445,15 @@ impl Shell for Ports {
         *self.opened.lock().unwrap() += 1;
         crate::ports::open_files_here(hq, domain)
     }
+    fn open_files_to_fetch(&self, hq: &Hq, domain: &str) -> Result<Files, String> {
+        crate::ports::open_files_with(hq, domain, true, false)
+    }
     fn vaults(&self) -> Arc<dyn keeper_core_adapter::notes::NotesVaults> {
         crate::ports::DaemonPorts::new(None, crate::shell::ShellLink::new()).vaults()
     }
 }
 
-fn core() -> Core {
+pub(crate) fn core() -> Core {
     Core::start(Start {
         build: "test".to_owned(),
         reserved_actions: Vec::new(),
@@ -460,7 +463,7 @@ fn core() -> Core {
     .expect("starts")
 }
 
-async fn eventually(mut done: impl FnMut() -> bool) -> bool {
+pub(crate) async fn eventually(mut done: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !done() {
         if Instant::now() > deadline {
@@ -797,7 +800,7 @@ fn an_overtaken_opening_leaves_nothing_open() {
     let (tell, told) = std::sync::mpsc::channel();
     for n in 0..3 {
         let tell = tell.clone();
-        search.bind(move || {
+        search.bind(move |_| {
             tell.send(n).expect("told");
             std::thread::sleep(Duration::from_millis(100));
             crate::search::Wanted::default()
@@ -809,7 +812,7 @@ fn an_overtaken_opening_leaves_nothing_open() {
     search.stop();
     assert!(began.elapsed() < Duration::from_secs(1));
     assert!(!search.is_open());
-    search.bind(|| panic!("nothing opens after a stop"));
+    search.bind(|_| panic!("nothing opens after a stop"));
     std::thread::sleep(Duration::from_millis(50));
     assert!(!search.is_open());
 }
@@ -819,7 +822,7 @@ fn an_overtaken_opening_leaves_nothing_open() {
 /// once that is past.
 #[cfg(feature = "native-kce")]
 #[derive(Default)]
-struct Lender {
+pub(crate) struct Lender {
     texts: Mutex<Vec<(&'static str, &'static str)>>,
     until: std::sync::atomic::AtomicI64,
 }
@@ -831,14 +834,14 @@ fn now_ms() -> i64 {
 
 #[cfg(feature = "native-kce")]
 impl Lender {
-    fn lend(&self, secs: i64, texts: &[(&'static str, &'static str)]) -> i64 {
+    pub(crate) fn lend(&self, secs: i64, texts: &[(&'static str, &'static str)]) -> i64 {
         *self.texts.lock().unwrap() = texts.to_vec();
         let until = now_ms() + secs * 1_000;
         self.until.store(until, std::sync::atomic::Ordering::SeqCst);
         until
     }
 
-    fn answer(&self, params: &Value) -> Option<Value> {
+    pub(crate) fn answer(&self, params: &Value) -> Option<Value> {
         use base64::Engine as _;
         use keeper_core::hq::kce::{DIM, PROFILE};
         let expires = self.until.load(std::sync::atomic::Ordering::SeqCst);
@@ -1087,7 +1090,7 @@ async fn what_is_not_here_costs_an_idle_keeperd_nothing() {
     let dir = private_dir();
     let rows: Vec<Value> = (0..44_000)
         .map(|n| {
-            let (id, name) = (format!("far{n:06}"), format!("far-{n:06}.md"));
+            let (id, name) = (format!("far{n:06}"), format!("far-{n:06}.rs"));
             entry(&id, "dir1", &name, Some(&format!("text {n}")))
         })
         .collect();

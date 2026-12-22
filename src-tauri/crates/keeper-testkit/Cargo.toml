@@ -20,7 +20,7 @@ keeper-settings-api = { path = "../keeper-settings-api" }
 keeper-jobs-api = { path = "../keeper-jobs-api" }
 serde_json = { workspace = true }
 serde = { workspace = true }
-tokio = { version = "1", default-features = false, features = ["sync"] }
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "sync"] }
 rusqlite = { workspace = true }
 # Content addresses of the fake's blob bodies (`sha256:<hex>`).
 sha2 = { workspace = true }
