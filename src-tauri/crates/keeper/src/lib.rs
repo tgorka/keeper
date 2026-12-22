@@ -246,6 +246,15 @@ mod link_ipc;
 // A node of the river map in its own keeper window (journey E02 S4, RJ/AD-8):
 // its label, its admission to the Core API and `journey_open_window`.
 mod journey_window;
+// What the river map keeps for the person on this device: its flags, kept
+// searches and seen notices (epic-journey-places, JP/AD-2).
+mod journey_places;
+// keeper's open windows and what this device uses, for the river map's Windows
+// and Activity places (JP/AD-7): the desktop's, so a phone has neither command.
+#[cfg(desktop)]
+mod device_facts;
+#[cfg(desktop)]
+mod keeper_windows;
 // Which window may invoke which of keeper's commands (journey E02 S4): one
 // check in front of the one handler registration.
 mod window_gate;
@@ -591,6 +600,9 @@ pub fn run_with(mode: Mode) {
     // The Auth Tab a sign-in's authorization page opens in (story 98.3).
     #[cfg(target_os = "android")]
     let builder = builder.plugin(android::auth_tab_plugin());
+    // Says when one of keeper's windows opened, closed or took the focus.
+    #[cfg(desktop)]
+    let builder = builder.plugin(keeper_windows::plugin());
     // This build's platform facts — the URL spelling, the tablet, the
     // disclosure — written into the webview before the bundle runs (story
     // 98.3), so the front never renders a frame without them.
@@ -1241,6 +1253,8 @@ pub fn run_with(mode: Mode) {
                 // A node of the river map in its own keeper window (journey
                 // E02 S4, RJ/AD-8): every target, `UNSUPPORTED` on a phone.
                 journey_window::journey_open_window,
+                journey_places::journey_places_get,
+                journey_places::journey_places_change,
                 // Registered on every platform, unlike the rest of the sync
                 // surface: the report is what tells a desktop user their `git`
                 // is unusable, and a phone gets `unsupported` rather than an
@@ -1887,6 +1901,10 @@ pub fn run_with(mode: Mode) {
         graph_ipc::graph_pending,
         graph_ipc::graph_sync_line,
         graph_ipc::graph_intent_dismiss,
+        // The river map's Activity and Windows places (JP/AD-7).
+        device_facts::device_facts,
+        keeper_windows::keeper_windows,
+        keeper_windows::keeper_window_show,
     );
     // The commands that touch a window or a file manager have `Unsupported`
     // twins so the handler list is identical on every target and

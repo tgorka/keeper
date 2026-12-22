@@ -17,6 +17,8 @@
 //!   `template/…` rows, the device's own values winning.
 //! - [`home`]: the channel, the features and the drives of keeper's home,
 //!   read from the `config_values` rows of every domain this device opens.
+//! - [`journey_places`]: the flags, the kept searches and the seen notices of
+//!   the river map: the one document of them, and every rule of its changes.
 //! - [`publish`]: a home document a person saved in their own drive, written
 //!   to its domain's `config_values` row, or why it is not.
 //! - [`models`]: the organisation's model set, published as `config_values`
@@ -46,6 +48,7 @@ pub mod bridge;
 pub mod device;
 pub mod home;
 pub mod identity;
+pub mod journey_places;
 pub mod models;
 pub mod move_once;
 pub mod moved;

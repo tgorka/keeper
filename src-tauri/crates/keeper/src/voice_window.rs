@@ -382,12 +382,14 @@ fn show(window: &WebviewWindow) {
     if let Err(error) = window.show() {
         tracing::warn!(%error, "voice pill: could not show the window");
     }
+    crate::keeper_windows::announce(window.app_handle());
 }
 
 fn hide(window: &WebviewWindow) {
     if let Err(error) = window.hide() {
         tracing::warn!(%error, "voice pill: could not hide the window");
     }
+    crate::keeper_windows::announce(window.app_handle());
 }
 
 /// Put the pill at the top centre of the screen the main window is on — or

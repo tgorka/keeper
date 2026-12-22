@@ -231,6 +231,7 @@ pub fn hide<R: Runtime>(app: &AppHandle<R>) {
     if let Err(error) = window.hide() {
         tracing::warn!(%error, "notes: could not hide the capture panel");
     }
+    crate::keeper_windows::announce(app);
 }
 
 /// Show the capture window for `target`, creating it if it does not exist
@@ -550,6 +551,8 @@ pub fn announce<R: Runtime>(app: &AppHandle<R>) {
     if let Err(error) = app.emit(CAPTURE_WINDOWS_EVENT, ()) {
         tracing::warn!(%error, "notes: could not emit the capture-windows event");
     }
+    // One of them may have been shown or hidden, which nothing else says.
+    crate::keeper_windows::announce(app);
 }
 
 /// The capture key of the window called `label`, or `None` when this process
