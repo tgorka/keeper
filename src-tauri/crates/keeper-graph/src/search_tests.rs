@@ -823,7 +823,10 @@ impl SearchIndex for Busy {
         // The time alone would end it too, and hide that it was let go of.
         let until = question.until.as_ref().expect("a time");
         let off = || self.looks && until.off.load(Ordering::SeqCst);
-        while !self.done.load(Ordering::SeqCst) && !off() {
+        // A test that failed is not kept for ever by what still runs.
+        let begun = Instant::now();
+        let kept = || begun.elapsed() < Duration::from_secs(25);
+        while !self.done.load(Ordering::SeqCst) && !off() && kept() {
             std::thread::sleep(Duration::from_millis(1));
         }
         self.now.fetch_sub(1, Ordering::SeqCst);
