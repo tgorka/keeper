@@ -86,6 +86,7 @@ import type {
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
+import { nodeLink } from "@/lib/links/keeper-link";
 import { openedLinkStore } from "@/lib/links/open-link";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
@@ -3027,6 +3028,23 @@ export default function RiverView({
       onSelect: () => createIn("create-folder", node),
     },
   ];
+  /** To the window that shows `node` already, in whichever of its drives. */
+  const windowEntry = (node: GraphRiverNodeVm): RiverMenuEntry[] => {
+    const links = new Set(
+      atlas?.placesOf(node.id).map((place) => nodeLink(place.drive.domain, place.id)),
+    );
+    const { run } = windows?.find(({ link, run }) => run !== undefined && links.has(link)) ?? {};
+    if (run === undefined) return [];
+    return [
+      {
+        kind: "item",
+        id: "go-window",
+        label: "Go to its window",
+        icon: <AppWindow className="size-3.5" />,
+        onSelect: run,
+      },
+    ];
+  };
   const changeEntries = (id: string, node: GraphRiverNodeVm): RiverMenuEntry[] =>
     frame?.path[0]?.id === node.id
       ? []
@@ -3083,6 +3101,7 @@ export default function RiverView({
       });
     }
     entries.push(
+      ...windowEntry(stone.node),
       {
         kind: "item",
         id: "filter-here",
@@ -3142,6 +3161,7 @@ export default function RiverView({
       });
     }
     entries.push(
+      ...windowEntry(node),
       {
         kind: "item",
         id: "inspect-row",

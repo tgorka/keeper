@@ -421,6 +421,35 @@ describe("what is really related (E06-REQ-13, 32)", () => {
     expect(document.querySelectorAll('[data-edge^="tie:"]')).toHaveLength(0);
   });
 
+  it("goes to the window that shows a stone or a row, from its menu (E06-REQ-19)", async () => {
+    rig();
+    const run = vi.fn();
+    const [first] = placesFixture(0);
+    const windows: PlaceVm = {
+      ...(first as PlaceVm),
+      id: "windows",
+      title: "Windows",
+      folders: [],
+      ties: [{ link: NOTES, verb: "Open in a window", run }],
+    };
+    await opened({ places: [...placesFixture(0), windows] });
+    const row = (name: string) =>
+      within(screen.getByRole("list", { name: "All drives entries" })).getByText(name);
+    fireEvent.contextMenu(row("Notes"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Go to its window" }));
+    expect(run).toHaveBeenCalledTimes(1);
+    await enter("Notes");
+    fireEvent.contextMenu(river().querySelector("[data-stone-button]") as HTMLElement);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Go to its window" }));
+    expect(run).toHaveBeenCalledTimes(2);
+    // What no window shows has nowhere to go.
+    fireEvent.click(back());
+    await screen.findByRole("list", { name: "All drives entries" });
+    fireEvent.contextMenu(row("Session records"));
+    await screen.findByRole("menuitem", { name: "Inspect" });
+    expect(screen.queryByRole("menuitem", { name: "Go to its window" })).toBeNull();
+  });
+
   it("says what an edge is without moving the map, and asks a question from it", async () => {
     rig();
     await opened();
