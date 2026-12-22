@@ -1115,3 +1115,36 @@ fn a_local_file_in_a_sessions_workspace_is_scratch_not_waiting() {
         EntryStatus::Waiting
     );
 }
+
+/// Two that fetch one file at the same time both have it, whichever ends first:
+/// the search fetches notes by itself, and the person may open the same one.
+#[test]
+fn two_that_fetch_one_file_at_a_time_both_have_it() {
+    let world = World::new();
+    let a = member(&world, "ana.1", DeviceUse::default());
+    let bytes = [b'a'; 4096];
+    let note = world.file("20-other/note.txt", &bytes);
+    a.replica.pull();
+    let state = a._state.path();
+    let other = Files::new(
+        SERVER_URL,
+        a.replica.source(DOMAIN),
+        Some(transfer(&world, state)),
+        &Layout::under(state),
+    )
+    .expect("the same files, opened by another");
+    world.store.silence_next(100, Duration::from_secs(1));
+    let target = Target::Entry(note);
+    let (first, second) = std::thread::scope(|both| {
+        let first = both.spawn(|| a.files.get(&target, &mut |_| {}));
+        while world.store.store_bytes_served() < 100 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let second = other.get(&target, &mut |_| {}).expect("the quicker one");
+        (first.join().expect("no panic"), second)
+    });
+    let first = first.expect("the slower one");
+    assert_eq!((first.fetched, second.fetched), (false, true));
+    assert_eq!(first.file, second.file);
+    assert_eq!(fs::read(first.file).expect("reads"), bytes);
+}

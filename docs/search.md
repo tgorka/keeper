@@ -54,13 +54,21 @@ On this device, and nowhere else:
 
 - every folder and file on the map: its name, description, tags and properties;
 - every other live file of the drive, by its name and folder;
-- the text inside files, where this device holds the file: Markdown, plain text, HTML, Org and
-  reStructuredText; and, by words alone, tables, settings, logs and source code (CSV, JSON, TOML,
-  YAML and so on). A file over 2 MiB is found by its name.
+- the text inside files: Markdown, plain text, HTML, Org and reStructuredText; and, by words alone,
+  tables, settings, logs and source code (CSV, JSON, TOML, YAML and so on). A file over 2 MiB is found
+  by its name.
 
 What lies under a folder called `node_modules`, `.git`, `.svn`, `target` or `__pycache__` is left out
-whole. keeper never downloads a file to search it. Text inside PDF and Office files, pictures and
-sound is not searched yet: such a file is found by its name.
+whole. Text inside PDF and Office files, pictures and sound is not searched yet: such a file is found
+by its name.
+
+**Notes that are only on the server** are searched too. keeper fetches the Markdown, Org,
+reStructuredText and plain text files this device does not have, from your keeper server and as it
+fetches a file you open, and keeps them in the drive's file cache, never in the drive's folder. It does
+so by itself, one file at a time and out of your way, and begins again by itself after you were
+offline. It fetches nothing while less than 1 GB is free on the disk, and nothing the server does not
+let you read. **Everything else stays where it is**: a web page, a table, a settings file, a log or
+source code that is only on the server is found by its name, until you open it.
 
 While keeper reads the files for the first time the stone says how far it is (`Reading the files:
 1,240 of 4,914`), and the results grow by themselves.

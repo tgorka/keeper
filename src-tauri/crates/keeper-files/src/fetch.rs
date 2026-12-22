@@ -145,8 +145,24 @@ impl Files {
             downloaded
         } else {
             transfer.download_file(content_id, reference, size, &file, progress)
-        }
-        .map_err(|error| labelled_or(error, &listed.path))?;
+        };
+        let downloaded = match downloaded {
+            Ok(downloaded) => downloaded,
+            // Two that fetch one body at a time write the same bytes into one
+            // partial download, and the first to end puts it in its place under
+            // the second, which was granted it as well.
+            Err(ReplicaError::Client(_)) if self.cache.valid(content_id, size)?.is_some() => {
+                self.local.note_use(&entry.id, self.now())?;
+                return Ok(Fetched {
+                    entry: listed,
+                    file,
+                    fetched: false,
+                    bytes_fetched: 0,
+                    grants: 1,
+                });
+            }
+            Err(error) => return Err(labelled_or(error, &listed.path)),
+        };
         crate::readers::arrived(&self.at.server, &self.at.domain, &entry.id);
         self.local.note_use(&entry.id, self.now())?;
         Ok(Fetched {

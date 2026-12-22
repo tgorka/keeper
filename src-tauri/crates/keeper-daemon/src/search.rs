@@ -11,7 +11,8 @@
 //! - A file's text comes from what this device already holds of it
 //!   ([`HeldTexts`]): the context engine's snapshot, with the vectors it
 //!   brought and under its lease, then the drive's folder, then the file
-//!   cache. Never the network.
+//!   cache. A note or a plain text that is in none of them is fetched into the
+//!   cache ([`fetch`]), quietly and as any file is; nothing else is.
 //! - Vectors come from the process's one embedding model, where this build
 //!   has it and the person installed it.
 
@@ -27,8 +28,15 @@ use keeper_graph_api::{SearchIndex, SearchQuestion, SearchRanking};
 use keeper_ports::server::ServerUrl;
 use keeper_ports::{LinkState, Source};
 use keeper_search::{Clock, Domain, Embedder, Entry, Indexes, Lease, News, Read, Texts};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 use crate::desktop::Shell;
+
+mod fetch;
+mod server;
+
+use fetch::{Drive, Fetcher, Fetching};
+use server::OnServer;
 
 /// The indexes of a core's live binding, whichever that is.
 #[derive(Default)]
@@ -41,11 +49,15 @@ pub struct Search {
     changing: Mutex<()>,
     /// How long the device has been removed.
     pub(crate) clock: Clock,
+    /// What the bindings' fetchers have in common.
+    fetching: Arc<Fetching>,
 }
 
 #[derive(Default)]
 struct Held {
     indexes: Option<Arc<Indexes>>,
+    /// What brings the files its indexes lack. It ends with the binding.
+    fetcher: Option<Arc<Fetcher>>,
     /// Counts the bindings: an opening another binding overtook is dropped.
     binding: u64,
     /// Since when no binding found the server to know this device.
@@ -100,13 +112,22 @@ impl Held {
     fn wants(&self, binding: u64) -> bool {
         !self.stopped && self.binding == binding
     }
+
+    fn fetch_no_more(&mut self) {
+        if let Some(fetcher) = self.fetcher.take() {
+            fetcher.close();
+        }
+    }
 }
 
 impl Search {
     /// From now on the indexes of what `wanted` answers, in place of those of
     /// the binding before. It returns at once: opening reads the files, tenths
     /// of a second for a large drive, and until then the names answer.
-    pub(crate) fn bind(self: &Arc<Self>, wanted: impl Fn() -> Wanted + Send + 'static) {
+    pub(crate) fn bind(
+        self: &Arc<Self>,
+        wanted: impl Fn(&Arc<Fetcher>) -> Wanted + Send + 'static,
+    ) {
         let Some(binding) = self.next() else {
             return;
         };
@@ -133,6 +154,7 @@ impl Search {
             return None;
         }
         held.binding += 1;
+        held.fetch_no_more();
         self.moved.notify_all();
         Some(held.binding)
     }
@@ -142,7 +164,7 @@ impl Search {
     fn change(
         &self,
         binding: u64,
-        wanted: &dyn Fn() -> Wanted,
+        wanted: &dyn Fn(&Arc<Fetcher>) -> Wanted,
     ) -> (Vec<HeldTexts>, Option<Removed>) {
         let _one_at_a_time = lock(&self.changing);
         let before = {
@@ -151,16 +173,18 @@ impl Search {
             if !held.wants(binding) {
                 return (Vec::new(), None);
             }
+            held.fetch_no_more();
             held.indexes.take()
         };
         if let Some(before) = before {
             before.stop();
         }
+        let fetcher = Fetcher::new(&self.fetching);
         let Wanted {
             domains,
             logs,
             removed,
-        } = wanted();
+        } = wanted(&fetcher);
         {
             let mut held = lock(&self.held);
             // Bindings follow each other while it is removed: it is one removal.
@@ -178,6 +202,7 @@ impl Search {
         if held.wants(binding) {
             Arc::clone(&indexes).follow();
             held.indexes = Some(indexes);
+            held.fetcher = Some(fetcher);
         }
         (logs, None)
     }
@@ -234,11 +259,13 @@ impl Search {
 
     /// Ends the background work for good and waits for it, some tenths of a
     /// second at most; what was read is kept, and the next start goes on from
-    /// there. Blocking. Names answer from then on.
+    /// there. A file that is being fetched is not waited for. Blocking. Names
+    /// answer from then on.
     pub fn stop(&self) {
         let indexes = {
             let mut held = lock(&self.held);
             held.stopped = true;
+            held.fetch_no_more();
             self.moved.notify_all();
             held.indexes.take()
         };
@@ -253,6 +280,27 @@ impl Search {
     #[cfg(test)]
     pub(crate) fn settled(&self) {
         drop(lock(&self.changing));
+    }
+
+    /// For what is fetched, so much more time has passed.
+    #[cfg(test)]
+    pub(crate) fn skip(&self, time: Duration) {
+        self.fetching.clock.skip(time);
+    }
+
+    /// For what is fetched, so many bytes are free on the disk.
+    #[cfg(test)]
+    pub(crate) fn set_free(&self, free: u64) {
+        self.fetching.set_free(free);
+    }
+
+    /// Whether something is fetched, or waits for it.
+    #[cfg(test)]
+    pub(crate) fn fetches(&self) -> bool {
+        self.fetching
+            .threads
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
     }
 
     /// Whether an index is open now.
@@ -280,6 +328,7 @@ pub(crate) fn domains(
     server: &str,
     hq: &Arc<Hq>,
     shell: &Arc<dyn Shell>,
+    fetcher: &Arc<Fetcher>,
 ) -> Wanted {
     let mut wanted = Wanted::default();
     let Ok(Some(address)) = ServerUrl::parse(server) else {
@@ -302,7 +351,7 @@ pub(crate) fn domains(
         if source.replica.state().link == LinkState::Closed {
             continue;
         }
-        let texts = HeldTexts::new(address.as_str(), &source, hq, shell);
+        let texts = HeldTexts::new(address.as_str(), &source, hq, shell, fetcher);
         if texts.logs_alone() {
             wanted.logs.push(texts);
             continue;
@@ -318,10 +367,15 @@ pub(crate) fn domains(
     wanted
 }
 
-/// A domain's texts, as this device holds them.
+/// A domain's texts, as this device holds them, and what is done about the notes
+/// it does not hold.
 struct HeldTexts {
     #[cfg(feature = "native-kce")]
-    snapshot: Option<keeper_core::hq::kce::Snapshot>,
+    snapshot: Option<Arc<keeper_core::hq::kce::Snapshot>>,
+    server: Arc<dyn Drive>,
+    fetcher: Arc<Fetcher>,
+    /// The files the fetcher found here.
+    here: Mutex<UnboundedReceiver<String>>,
     domain: String,
     hq: Arc<Hq>,
     shell: Arc<dyn Shell>,
@@ -332,11 +386,21 @@ struct HeldTexts {
 }
 
 impl HeldTexts {
-    #[cfg_attr(not(feature = "native-kce"), allow(unused_variables))]
-    fn new(server: &str, source: &Source, hq: &Arc<Hq>, shell: &Arc<dyn Shell>) -> Self {
+    fn new(
+        server: &str,
+        source: &Source,
+        hq: &Arc<Hq>,
+        shell: &Arc<dyn Shell>,
+        fetcher: &Arc<Fetcher>,
+    ) -> Self {
+        let (tell, here) = unbounded_channel();
+        let server = OnServer::new(server, source, hq, shell, fetcher.common(), tell);
         Self {
             #[cfg(feature = "native-kce")]
-            snapshot: keeper_core::hq::kce::Snapshot::of(server, source),
+            snapshot: server.snapshot.clone(),
+            server: Arc::new(server),
+            fetcher: Arc::clone(fetcher),
+            here: Mutex::new(here),
             domain: source.database.clone(),
             hq: Arc::clone(hq),
             shell: Arc::clone(shell),
@@ -403,7 +467,13 @@ impl Texts for HeldTexts {
                 Held::No => {}
             }
         }
-        self.bytes(entry).map_or(Read::NotHere, Read::of)
+        if let Some(bytes) = self.bytes(entry) {
+            return Read::of(bytes);
+        }
+        if entry.is_note() {
+            self.fetcher.want(&self.server, entry);
+        }
+        Read::NotHere
     }
 
     fn lease(&self) -> Lease {
@@ -424,6 +494,10 @@ impl Texts for HeldTexts {
         let arrivals = self.arrivals.get();
         if let Some(Poll::Ready(came)) = arrivals.map(|arrivals| lock(arrivals).poll(cx)) {
             news.get_or_insert_default().came = came;
+        }
+        let mut here = lock(&self.here);
+        while let Poll::Ready(Some(entry)) = here.poll_recv(cx) {
+            news.get_or_insert_default().came.push(entry);
         }
         #[cfg(feature = "native-kce")]
         if let Some(Poll::Ready(moved)) = self.snapshot.as_ref().map(|s| s.poll_moved(cx)) {
@@ -504,7 +578,7 @@ mod tests {
     const SERVER: &str = "https://hq.example/";
 
     /// The one domain `name`, its replica and its index under `dir`.
-    fn one(dir: &Path, name: &str) -> impl Fn() -> Wanted + Send + 'static {
+    fn one(dir: &Path, name: &str) -> impl Fn(&Arc<Fetcher>) -> Wanted + Send + 'static {
         let spec = ReplicaSpec {
             database: name.to_owned(),
             path: dir.join(format!("{name}.sqlite")),
@@ -520,7 +594,7 @@ mod tests {
             client: "dev1".to_owned(),
         };
         let file = dir.join(format!("{name}.search"));
-        move || Wanted {
+        move |_| Wanted {
             domains: vec![Domain {
                 server: SERVER.to_owned(),
                 source: source.clone(),
