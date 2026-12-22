@@ -3,7 +3,8 @@
  *
  * A vanilla zustand store created at module load *outside* React. It holds only the
  * Rust-authoritative {@link BridgeSessionHealthVm} for every monitored (logged-in)
- * session, keyed `${accountId}:${networkId}` — never a source of truth. The whole set
+ * session, keyed `${accountId}:${networkId}:${bot}` — never a source of truth. The bot
+ * localpart tells two bridges of one network apart (a hosted and a self-hosted one). The whole set
  * is replaced wholesale on each streamed {@link BridgeHealthSnapshot} (no diff protocol
  * — sessions are few, and Rust already diffs before emitting). A session absent from
  * the map has no live health (not monitored, or Healthy-but-dropped is impossible since
@@ -18,13 +19,13 @@ import { createStore } from "zustand/vanilla";
 import type { BridgeHealth, BridgeHealthSnapshot, BridgeSessionHealthVm } from "@/lib/ipc/client";
 
 /**
- * The keyed-map key for a session, flattening the Rust `(accountId, networkId)` tuple.
- * Both parts are percent-encoded so a `:` in an account id can't alias two distinct
- * sessions (e.g. `("a","b:c")` vs `("a:b","c")`). Build and lookup both route through
- * here, so the encoding stays internally consistent.
+ * The keyed-map key for a session, flattening the Rust `(accountId, networkId, bot)`
+ * tuple. Every part is percent-encoded so a `:` in an account id can't alias two
+ * distinct sessions (e.g. `("a","b:c")` vs `("a:b","c")`). Build and lookup both route
+ * through here, so the encoding stays internally consistent.
  */
-export function healthKey(accountId: string, networkId: string): string {
-  return `${encodeURIComponent(accountId)}:${encodeURIComponent(networkId)}`;
+export function healthKey(accountId: string, networkId: string, bot: string): string {
+  return [accountId, networkId, bot].map(encodeURIComponent).join(":");
 }
 
 /** Worst-state precedence: disconnected beats degraded beats healthy. */
@@ -46,7 +47,7 @@ export function worstOf(healths: readonly BridgeHealth[]): BridgeHealth | null {
 }
 
 export interface BridgeHealthState {
-  /** Every monitored session's live health, keyed `${accountId}:${networkId}`,
+  /** Every monitored session's live health, keyed `${accountId}:${networkId}:${bot}`,
    * exactly as Rust streamed it. Replaced wholesale on each snapshot. */
   sessions: Record<string, BridgeSessionHealthVm>;
   /** Replace the whole keyed map from a streamed snapshot. */
@@ -63,7 +64,7 @@ export const bridgeHealthStore = createStore<BridgeHealthState>()((set) => ({
     set(() => {
       const sessions: Record<string, BridgeSessionHealthVm> = {};
       for (const session of snapshot.sessions) {
-        sessions[healthKey(session.accountId, session.networkId)] = session;
+        sessions[healthKey(session.accountId, session.networkId, session.bot)] = session;
       }
       return { sessions };
     }),
@@ -71,14 +72,43 @@ export const bridgeHealthStore = createStore<BridgeHealthState>()((set) => ({
 }));
 
 /**
- * The live session health for one `(accountId, networkId)`, or `undefined` when the
- * session is not monitored (no snapshot entry). A subscription hook over the store.
+ * The session of `(accountId, networkId)` in the worst health across that network's
+ * bridge instances (the first such session on a tie), or `undefined` when none is
+ * monitored. Returns a session object from the store, so the reference is stable.
+ */
+export function worstNetworkSession(
+  sessions: Record<string, BridgeSessionHealthVm>,
+  accountId: string,
+  networkId: string,
+): BridgeSessionHealthVm | undefined {
+  let worst: BridgeSessionHealthVm | undefined;
+  for (const session of Object.values(sessions)) {
+    if (session.accountId !== accountId || session.networkId !== networkId) {
+      continue;
+    }
+    if (worst === undefined || HEALTH_RANK[session.health] > HEALTH_RANK[worst.health]) {
+      worst = session;
+    }
+  }
+  return worst;
+}
+
+/**
+ * The live session health for one bridge instance `(accountId, networkId, bot)`, or
+ * `undefined` when it is not monitored (no snapshot entry). Without a `bot` — a room
+ * row or a conversation banner, which know the network but not the bridge — the worst
+ * session over that network's instances. A subscription hook over the store.
  */
 export function useBridgeHealth(
   accountId: string,
   networkId: string,
+  bot?: string,
 ): BridgeSessionHealthVm | undefined {
-  return useStore(bridgeHealthStore, (s) => s.sessions[healthKey(accountId, networkId)]);
+  return useStore(bridgeHealthStore, (s) =>
+    bot === undefined
+      ? worstNetworkSession(s.sessions, accountId, networkId)
+      : s.sessions[healthKey(accountId, networkId, bot)],
+  );
 }
 
 /**

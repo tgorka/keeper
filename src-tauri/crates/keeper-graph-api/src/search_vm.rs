@@ -3,6 +3,8 @@
 //! mistake in a query, `graph.vocabulary`'s names, and the port an index is
 //! handed to the graph module through. Data only.
 
+use std::time::Instant;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -287,6 +289,9 @@ pub struct SearchQuestion {
     /// The most things ranked: the best of all there are, in the order they
     /// have among as many as there are.
     pub most: usize,
+    /// When an answer is of no more use to who asks. The index then stops
+    /// looking, and waits for no model, and answers `None`.
+    pub until: Option<Instant>,
 }
 
 /// One thing an index ranked: a node, a file, or a file's node (both).
@@ -317,6 +322,6 @@ pub struct SearchRanking {
 /// graph module reads the rows, applies the filters and pages.
 pub trait SearchIndex: Send + Sync {
     /// The ranking of `question` in `domain` of `server`; `None` when this
-    /// device keeps no index of it.
+    /// device keeps no index of it, or [`SearchQuestion::until`] came first.
     fn rank(&self, server: &str, domain: &str, question: &SearchQuestion) -> Option<SearchRanking>;
 }

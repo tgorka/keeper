@@ -75,6 +75,11 @@ pub struct NetworkEntry {
     pub name: String,
     /// The glyph initials for the card avatar (e.g. `"WA"`).
     pub glyph: String,
+    /// Other `protocol.id`s bridges publish for this network (e.g. `"slackgo"` for
+    /// Slack). Resolved to [`NetworkEntry::id`] by [`canonical_network_id`], the one
+    /// place an alias is read. Absent in the JSON → none.
+    #[serde(default)]
+    pub aliases: Vec<String>,
 }
 
 /// The raw `coupling-caveats.json` document (consumed later by FR-44 / Epic 8).
@@ -354,6 +359,11 @@ const RESOLVE_SUPPORT_JSON: &str = include_str!("../../data/resolve-support.json
 /// The compiled-in `bbctl.json` bytes.
 const BBCTL_JSON: &str = include_str!("../../data/bbctl.json");
 
+/// The localpart prefix a self-hosted bridge's bot carries: `bbctl` requires a
+/// self-hosted bridge's name to start with `sh-` and names its bot `{name}bot`, so
+/// the self-hosted WhatsApp bridge's bot is `sh-whatsappbot`.
+pub const SELF_HOSTED_BOT_PREFIX: &str = "sh-";
+
 /// Process-wide cache for the parsed-and-validated risk tiers.
 static RISK_TIERS: OnceLock<Result<RiskTiersDoc, BridgeError>> = OnceLock::new();
 /// Process-wide cache for the parsed-and-validated coupling caveats.
@@ -464,6 +474,68 @@ pub fn bbctl_doc() -> Result<&'static BbctlDoc, BridgeError> {
         Ok(doc)
     });
     as_ref_result(cached)
+}
+
+impl RiskTiersDoc {
+    /// The catalogue network id `raw` names, either as the id itself or as one of a
+    /// network's `aliases`, or `None` when no network (surfaced or not) knows it.
+    pub fn canonical_id(&self, raw: &str) -> Option<&str> {
+        self.tiers
+            .iter()
+            .flat_map(|tier| tier.networks.iter())
+            .find(|n| n.id == raw || n.aliases.iter().any(|a| a == raw))
+            .map(|n| n.id.as_str())
+    }
+}
+
+/// The catalogue network id a published `protocol.id` stands for: the id itself
+/// when it is a network id, the network's id when it is one of its aliases, else
+/// `None` (an unknown id, or catalogue data that failed to load). Every published
+/// id is resolved here and nowhere else.
+pub fn canonical_network_id(raw: &str) -> Option<&'static str> {
+    risk_tiers().ok()?.canonical_id(raw)
+}
+
+impl KnownBotsDoc {
+    /// The network a bot `localpart` belongs to and whether it is a self-hosted
+    /// bridge's bot: an exact known localpart is the hosted bot (`false`); the
+    /// [`SELF_HOSTED_BOT_PREFIX`] followed by a known localpart is the self-hosted one
+    /// (`true`). Anything else is `None`.
+    pub fn bot_network(&self, localpart: &str) -> Option<(&str, bool)> {
+        let find = |lp: &str| {
+            self.bots
+                .iter()
+                .find(|b| b.localparts.iter().any(|known| known == lp))
+                .map(|b| b.network_id.as_str())
+        };
+        if let Some(network) = find(localpart) {
+            return Some((network, false));
+        }
+        let rest = localpart.strip_prefix(SELF_HOSTED_BOT_PREFIX)?;
+        find(rest).map(|network| (network, true))
+    }
+
+    /// The network's default (hosted) bot localpart — its first listed one — or
+    /// `None` when the network has no known bot.
+    pub fn default_bot(&self, network_id: &str) -> Option<&str> {
+        self.bots
+            .iter()
+            .find(|b| b.network_id == network_id)
+            .and_then(|b| b.localparts.first())
+            .map(String::as_str)
+    }
+}
+
+/// [`KnownBotsDoc::bot_network`] over the embedded registry (`None` if it failed to
+/// load).
+pub fn bot_network(localpart: &str) -> Option<(&'static str, bool)> {
+    known_bots().ok()?.bot_network(localpart)
+}
+
+/// [`KnownBotsDoc::default_bot`] over the embedded registry (`None` if it failed to
+/// load).
+pub fn default_bot(network_id: &str) -> Option<&'static str> {
+    known_bots().ok()?.default_bot(network_id)
 }
 
 impl BbctlDoc {
@@ -746,7 +818,9 @@ fn validate_provisioning(doc: &ProvisioningDoc) -> Result<(), BridgeError> {
 ///   tier) fails loudly here instead of silently dropping risk copy;
 /// - a surfaced tier is non-empty; and
 /// - no network id is repeated across surfaced tiers (the frontend keys a card per
-///   Network × Account, so a duplicate id would collide).
+///   Network × Account, so a duplicate id would collide); and
+/// - no alias is empty, listed twice, or equal to a network id (an alias that names
+///   two networks would make [`canonical_network_id`] order-dependent).
 fn validate_risk_tiers(doc: &RiskTiersDoc) -> Result<(), BridgeError> {
     if doc.version != RISK_TIERS_VERSION {
         return Err(BridgeError::Data(format!(
@@ -799,6 +873,36 @@ fn validate_risk_tiers(doc: &RiskTiersDoc) -> Result<(), BridgeError> {
                 return Err(BridgeError::Data(format!(
                     "risk-tiers.json has a duplicate surfaced network id {:?}",
                     network.id
+                )));
+            }
+        }
+    }
+    validate_aliases(doc)
+}
+
+/// Every alias must be non-empty, appear once across the whole document, and not be
+/// any network's id (surfaced or not).
+fn validate_aliases(doc: &RiskTiersDoc) -> Result<(), BridgeError> {
+    let networks = || doc.tiers.iter().flat_map(|tier| tier.networks.iter());
+    let network_ids: HashSet<&str> = networks().map(|n| n.id.as_str()).collect();
+    let mut aliases: HashSet<&str> = HashSet::new();
+    for network in networks() {
+        for alias in &network.aliases {
+            if alias.trim().is_empty() {
+                return Err(BridgeError::Data(format!(
+                    "risk-tiers.json network {:?} has an empty alias",
+                    network.id
+                )));
+            }
+            if network_ids.contains(alias.as_str()) {
+                return Err(BridgeError::Data(format!(
+                    "risk-tiers.json alias {alias:?} of {:?} is a network id",
+                    network.id
+                )));
+            }
+            if !aliases.insert(alias.as_str()) {
+                return Err(BridgeError::Data(format!(
+                    "risk-tiers.json has a duplicate alias {alias:?}"
                 )));
             }
         }
@@ -1448,6 +1552,7 @@ mod tests {
             id: id.to_owned(),
             name: format!("{id} Name"),
             glyph: "XX".to_owned(),
+            aliases: Vec::new(),
         }
     }
 
@@ -1560,6 +1665,7 @@ mod tests {
             id: "matrix".to_owned(),
             name: "Matrix".to_owned(),
             glyph: "   ".to_owned(),
+            aliases: Vec::new(),
         }];
         let doc = RiskTiersDoc {
             version: RISK_TIERS_VERSION,
@@ -1679,5 +1785,120 @@ mod tests {
             ],
         };
         assert!(err_msg(validate_known_bots(&doc)).contains("duplicate networkId"));
+    }
+
+    // --- Aliases and self-hosted bots (E01-REQ-22) ---------------------------
+
+    #[test]
+    fn published_bridge_ids_resolve_to_their_network() {
+        assert_eq!(canonical_network_id("slackgo"), Some("slack"));
+        assert_eq!(canonical_network_id("discordgo"), Some("discord"));
+        // The hosted ids are network ids and resolve to themselves.
+        assert_eq!(canonical_network_id("slack"), Some("slack"));
+        assert_eq!(canonical_network_id("discord"), Some("discord"));
+        assert_eq!(canonical_network_id("whatsapp"), Some("whatsapp"));
+    }
+
+    #[test]
+    fn an_unknown_id_resolves_to_nothing() {
+        assert_eq!(canonical_network_id("bogusnet"), None);
+        assert_eq!(canonical_network_id(""), None);
+        // Case matters: published ids are machine ids.
+        assert_eq!(canonical_network_id("SlackGo"), None);
+    }
+
+    #[test]
+    fn every_known_bot_resolves_hosted_and_self_hosted() {
+        let doc = known_bots().expect("known bots parse");
+        for bot in &doc.bots {
+            for localpart in &bot.localparts {
+                assert_eq!(
+                    bot_network(localpart),
+                    Some((bot.network_id.as_str(), false)),
+                    "{localpart} is the hosted bot"
+                );
+                let self_hosted = format!("{SELF_HOSTED_BOT_PREFIX}{localpart}");
+                assert_eq!(
+                    bot_network(&self_hosted),
+                    Some((bot.network_id.as_str(), true)),
+                    "{self_hosted} is the self-hosted bot"
+                );
+            }
+        }
+        assert_eq!(bot_network("sh-slackbot"), Some(("slack", true)));
+        assert_eq!(bot_network("sh-discordbot"), Some(("discord", true)));
+    }
+
+    #[test]
+    fn an_unknown_bot_resolves_to_nothing() {
+        assert_eq!(bot_network("sh-bogusbot"), None);
+        assert_eq!(bot_network("bogusbot"), None);
+        assert_eq!(bot_network("sh-"), None);
+        // The prefix is stripped once, never twice.
+        assert_eq!(bot_network("sh-sh-slackbot"), None);
+        // A custom bbctl name carries no known bot name.
+        assert_eq!(bot_network("sh-mydiscordbot"), None);
+    }
+
+    #[test]
+    fn default_bot_is_the_first_localpart() {
+        assert_eq!(default_bot("discord"), Some("discordbot"));
+        assert_eq!(default_bot("slack"), Some("slackbot"));
+        assert_eq!(default_bot("matrix"), None);
+    }
+
+    fn aliased(id: &str, aliases: &[&str]) -> NetworkEntry {
+        NetworkEntry {
+            aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
+            ..network(id)
+        }
+    }
+
+    fn doc_with(networks: Vec<NetworkEntry>) -> RiskTiersDoc {
+        let mut tier = low_tier();
+        tier.networks = networks;
+        RiskTiersDoc {
+            version: RISK_TIERS_VERSION,
+            tiers: vec![tier],
+        }
+    }
+
+    #[test]
+    fn accepts_distinct_aliases() {
+        let doc = doc_with(vec![
+            aliased("slack", &["slackgo"]),
+            aliased("discord", &["discordgo"]),
+        ]);
+        assert!(validate_risk_tiers(&doc).is_ok());
+        assert_eq!(doc.canonical_id("discordgo"), Some("discord"));
+    }
+
+    #[test]
+    fn rejects_an_empty_alias() {
+        let doc = doc_with(vec![aliased("slack", &["  "])]);
+        assert!(err_msg(validate_risk_tiers(&doc)).contains("empty alias"));
+    }
+
+    #[test]
+    fn rejects_a_duplicated_alias() {
+        let doc = doc_with(vec![
+            aliased("slack", &["chatgo"]),
+            aliased("discord", &["chatgo"]),
+        ]);
+        assert!(err_msg(validate_risk_tiers(&doc)).contains("duplicate alias"));
+        let twice = doc_with(vec![aliased("slack", &["slackgo", "slackgo"])]);
+        assert!(err_msg(validate_risk_tiers(&twice)).contains("duplicate alias"));
+    }
+
+    #[test]
+    fn rejects_an_alias_that_is_a_network_id() {
+        let doc = doc_with(vec![
+            aliased("slack", &["discord"]),
+            aliased("discord", &[]),
+        ]);
+        assert!(err_msg(validate_risk_tiers(&doc)).contains("is a network id"));
+        // Its own id too.
+        let own = doc_with(vec![aliased("slack", &["slack"])]);
+        assert!(err_msg(validate_risk_tiers(&own)).contains("is a network id"));
     }
 }

@@ -489,6 +489,7 @@ fn a_file_that_cannot_be_opened_is_made_anew() {
         mode: GraphSearchMode::Words,
         nodes: false,
         most: 10,
+        until: None,
     };
     until("it answers", || {
         let ranking = asked.0.rank(SERVER, DB, &question);
@@ -555,6 +556,7 @@ fn a_file_damaged_while_it_is_open_is_made_anew() {
         mode: GraphSearchMode::Words,
         nodes: false,
         most: 2_000,
+        until: None,
     };
     until("all of it again", || {
         asked
@@ -627,6 +629,7 @@ fn a_file_taken_away_while_it_is_open_is_made_anew() {
         mode: GraphSearchMode::Words,
         nodes: false,
         most: 10,
+        until: None,
     };
     until("it answers again", || {
         let ranking = asked.0.rank(SERVER, DB, &question);
@@ -769,6 +772,7 @@ fn an_index_deleted_with_its_domain_is_not_made_anew() {
         mode: GraphSearchMode::Words,
         nodes: false,
         most: 10,
+        until: None,
     };
     assert!(asked.0.rank(SERVER, DB, &question).is_none());
     let drive = &asked.0.drives[0];

@@ -2,8 +2,8 @@
 import type { BridgeHealth } from "./BridgeHealth";
 
 /**
- * One bridged session's live health, keyed by `(account_id, network_id)` (Story
- * 6.5, FR-28).
+ * One bridged session's live health, keyed by `(account_id, network_id, bot)` (Story
+ * 6.5, FR-28; the bot since E01-REQ-22).
  *
  * Carries **only** non-secret render data: the opaque keeper `account_id`, the stable
  * machine `network_id` (the `protocol.id`, the row/conversation join key — never the
@@ -22,6 +22,11 @@ accountId: string,
  * key — never the display label.
  */
 networkId: string, 
+/**
+ * The bridge instance's bot localpart (as in [`DiscoveredBridgeVm::bot`]), which
+ * tells two bridges of one network apart.
+ */
+bot: string, 
 /**
  * The Network's display name for the card / banner copy (e.g. `"WhatsApp"`).
  */

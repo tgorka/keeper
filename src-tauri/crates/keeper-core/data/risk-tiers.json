@@ -24,8 +24,8 @@
       "networks": [
         { "id": "signal", "name": "Signal", "glyph": "SG" },
         { "id": "whatsapp", "name": "WhatsApp", "glyph": "WA" },
-        { "id": "discord", "name": "Discord", "glyph": "DC" },
-        { "id": "slack", "name": "Slack", "glyph": "SL" }
+        { "id": "discord", "name": "Discord", "glyph": "DC", "aliases": ["discordgo"] },
+        { "id": "slack", "name": "Slack", "glyph": "SL", "aliases": ["slackgo"] }
       ]
     },
     {

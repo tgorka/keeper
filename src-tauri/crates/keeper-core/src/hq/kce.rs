@@ -17,6 +17,7 @@ use std::fs;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -280,6 +281,8 @@ pub struct Snapshot {
     moved: OnceLock<Mutex<UnboundedReceiver<()>>>,
     /// The files it said [`Held::Soon`] of since.
     awaited: Mutex<Vec<String>>,
+    /// It was told that there is none now.
+    gone: AtomicBool,
 }
 
 type Listed = (sync::Stamp, HashMap<String, String>);
@@ -335,6 +338,7 @@ impl Snapshot {
             listed: Mutex::default(),
             moved: OnceLock::new(),
             awaited: Mutex::default(),
+            gone: AtomicBool::new(false),
         })
     }
 
@@ -371,7 +375,13 @@ impl Snapshot {
         let mut awaited = self.awaited.lock().unwrap_or_else(PoisonError::into_inner);
         let mut files = std::mem::take(&mut *awaited);
         drop(awaited);
-        if let Ok(listed) = self.listing() {
+        let listed = self.listing();
+        // A server that does not answer is asked again and again.
+        if self.gone.swap(listed.is_err(), Ordering::Relaxed) && listed.is_err() && files.is_empty()
+        {
+            return Poll::Pending;
+        }
+        if let Ok(listed) = listed {
             files.extend(listed.iter().flat_map(|(_, files)| files.keys().cloned()));
         }
         Poll::Ready(files)
@@ -565,7 +575,9 @@ impl Context {
         };
         let before = sync::stamp(&binding.root);
         let refreshed = sync::refresh(&binding.root, &source.client, &mut query);
-        if sync::stamp(&binding.root) != before {
+        let after = sync::stamp(&binding.root);
+        // Without one, some may have been told to wait for it.
+        if after != before || after.is_none() {
             tell(&binding.root);
         }
         refreshed?;
@@ -944,6 +956,8 @@ mod tests {
         drop(writer);
         tell(&at);
         assert_eq!(moved().as_deref(), Some(&["note".to_owned()][..]));
+        tell(&at);
+        assert_eq!(moved(), None, "still none, and nobody waits");
     }
 
     /// What waits for the first transfer is counted from when it is first

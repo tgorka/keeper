@@ -148,6 +148,9 @@ pub enum Trouble {
     /// Asked to stop, or told that the replica is closed.
     #[error("stopped")]
     Stopped,
+    /// Nobody waits for the answer any more.
+    #[error("the question's time is up")]
+    TimeUp,
 }
 
 impl From<rusqlite::Error> for Trouble {

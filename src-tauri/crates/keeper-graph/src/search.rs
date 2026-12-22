@@ -95,6 +95,7 @@ pub fn search(
         most: MOST + 1,
         // A filter only a node can pass: the files off the map take no place.
         nodes: filters.of_nodes(),
+        until: None,
     };
     let graph = Graph::new(source.replica.as_ref(), &source.database);
     let reader = Reader {
