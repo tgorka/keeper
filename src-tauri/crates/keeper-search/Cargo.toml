@@ -16,15 +16,21 @@ workspace = true
 keeper-graph-api = { path = "../keeper-graph-api" }
 keeper-ports = { path = "../keeper-ports" }
 rusqlite = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
-unicase = { workspace = true }
 unicode-normalization = { workspace = true }
 
+# The background thread's own priority (`nice`), a safe binding.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true }
+
 [dev-dependencies]
+# The tests follow a real replica, on this device alone.
+keeper-replica = { path = "../keeper-replica" }
 keeper-testkit = { path = "../keeper-testkit" }
 tempfile = { workspace = true }
+# What a question costs the processor, whatever else the machine does (`timed`).
+rustix = { workspace = true, features = ["time"] }

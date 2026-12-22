@@ -1,8 +1,220 @@
 //! The search index of the drives this device holds (JS/AD-2, JS/AD-3):
 //! words in FTS5 and meaning in vectors, over every node of a domain's
 //! graph and every live file of its drive, one SQLite file per domain
-//! beside its replica (`<actor>.search`).
+//! beside its replica (`<replica>.search`).
 //!
 //! It reads the replica through [`keeper_ports::Source`]; what reads a
-//! file's text and what embeds a passage are handed in by the composition.
-//! It ranks for `graph.search` through [`keeper_graph_api::SearchIndex`].
+//! file's text ([`Texts`]) and what embeds a passage ([`Embedder`]) are
+//! handed in by the composition. It ranks for `graph.search` through
+//! [`keeper_graph_api::SearchIndex`]. Nothing here opens a network
+//! connection or asks for a download.
+//!
+//! ```text
+//! let indexes = Arc::new(Indexes::open(domains)); // reads the files, on a blocking thread
+//! Arc::clone(&indexes).follow();                  // builds, then follows the replicas
+//! // hand it to the graph module: it answers from what is there, at once
+//! indexes.stop();                                 // before the replicas close
+//! ```
+//!
+//! One process keeps an index: the one that owns the domain's replica. A
+//! process that only asks opens it with [`Indexes::open_existing`].
+
+mod cut;
+mod drive;
+mod encoder;
+mod excerpt;
+mod fold;
+mod follow;
+mod html;
+mod kind;
+mod lists;
+mod question;
+mod rank;
+mod store;
+#[cfg(test)]
+mod tests;
+mod vectors;
+mod write;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use keeper_graph_api::{SearchIndex, SearchQuestion, SearchRanking};
+use keeper_ports::Source;
+
+use drive::Drive;
+use encoder::Encoder;
+use follow::Work;
+
+/// A domain to index.
+pub struct Domain {
+    /// The agents server's address, as [`SearchIndex::rank`] is asked by it.
+    pub server: String,
+    pub source: Source,
+    /// The index's file: `<replica>.search`. Its directory exists.
+    pub file: PathBuf,
+    pub texts: Arc<dyn Texts>,
+    /// `None` where no model is installed: words alone. Domains given one
+    /// embedder share it, a passage at a time.
+    pub embedder: Option<Arc<dyn Embedder>>,
+}
+
+/// A live file whose text belongs in the index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// Its `files_entries` id.
+    pub id: String,
+    /// `sha256:<hex>` of the bytes the text is wanted of. Any others are
+    /// [`Read::NotHere`].
+    pub content_id: String,
+    pub size: u64,
+    pub media_type: Option<String>,
+    pub name: String,
+}
+
+/// Where a file's text comes from, on this device alone.
+///
+/// Asked on a background thread, one file at a time, for files whose name or
+/// type says they are text and that are at most 2 MiB. It may read a disk; it
+/// never downloads.
+pub trait Texts: Send + Sync {
+    fn read(&self, entry: &Entry) -> Read;
+}
+
+/// What a file's text is.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Read {
+    Text {
+        text: String,
+        /// The passages someone already embedded, over `text`'s bytes, their
+        /// vectors of the domain's [`Embedder::profile`]. With none the index
+        /// cuts its own and has them embedded.
+        passages: Vec<Passage>,
+    },
+    /// Its bytes are not on this device. It is asked for again after a
+    /// change, and then less and less often.
+    NotHere,
+    /// Its bytes are no text: asked for again when they change.
+    NotText,
+}
+
+impl Read {
+    /// The text `bytes` hold. A NUL in the first 8 KiB, or much that is no
+    /// UTF-8, is no text; a few letters of an older encoding are, with those
+    /// letters lost.
+    pub fn of(bytes: Vec<u8>) -> Self {
+        write::decoded(bytes).map_or(Self::NotText, |text| Self::Text {
+            text,
+            passages: Vec::new(),
+        })
+    }
+}
+
+/// A range of a text, in bytes, and its vector when it has one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Passage {
+    pub start: usize,
+    pub end: usize,
+    pub vector: Option<Vec<f32>>,
+}
+
+/// What turns words into vectors, on this device alone.
+///
+/// Both calls may take as long as they need, on threads of the index's own:
+/// a question waits at most 400 ms for its vector and is then answered by
+/// words. Calls may overlap: at most one [`Embedder::query`] and one
+/// [`Embedder::passage`] at a time.
+pub trait Embedder: Send + Sync {
+    /// Names the model and how it is used. Vectors of another profile are
+    /// replaced.
+    fn profile(&self) -> &str;
+    fn dimensions(&self) -> usize;
+    /// `None` when it cannot now.
+    fn query(&self, text: &str) -> Option<Vec<f32>>;
+    /// `None` when it cannot now: asked again later. At most some 5 000
+    /// characters, headings included, and under 20 KiB.
+    fn passage(&self, text: &str) -> Option<Vec<f32>>;
+}
+
+/// The indexes of the domains a composition holds.
+pub struct Indexes {
+    drives: Vec<Arc<Drive>>,
+    work: Arc<Work>,
+}
+
+impl Indexes {
+    /// Opens the index of every domain, making those that are missing,
+    /// damaged or of another version. It reads each file's vectors, some
+    /// tenths of a second for a large drive. One that cannot be opened is
+    /// told in the log and tried again by [`Self::follow`].
+    pub fn open(domains: Vec<Domain>) -> Self {
+        Self::with(domains, true)
+    }
+
+    /// Opens the indexes that are there, as they are now, to ask and never to
+    /// write: for a process that asks once beside the one that keeps them.
+    /// [`Self::follow`] does nothing.
+    pub fn open_existing(domains: Vec<Domain>) -> Self {
+        Self::with(domains, false)
+    }
+
+    fn with(domains: Vec<Domain>, keep: bool) -> Self {
+        let mut encoders: Vec<Arc<Encoder>> = Vec::new();
+        let drives = domains
+            .into_iter()
+            .map(|domain| {
+                let encoder = domain.embedder.as_ref().map(|embedder| {
+                    match encoders.iter().find(|encoder| encoder.is(embedder)) {
+                        Some(encoder) => Arc::clone(encoder),
+                        None => {
+                            let encoder = Encoder::new(Arc::clone(embedder));
+                            encoders.push(Arc::clone(&encoder));
+                            encoder
+                        }
+                    }
+                });
+                Arc::new(Drive::open(domain, encoder, keep))
+            })
+            .collect();
+        Self {
+            drives,
+            work: Arc::default(),
+        }
+    }
+
+    /// Builds the indexes and follows the replicas, each domain on a thread
+    /// of its own at low priority, until [`Self::stop`], the last handle is
+    /// dropped or the replica closes. It needs no runtime. A second call
+    /// does nothing.
+    pub fn follow(self: Arc<Self>) {
+        for drive in &self.drives {
+            follow::start(drive, &self.work);
+        }
+    }
+
+    /// Ends the background work, for good, and waits for it at most 200 ms.
+    /// What was read is kept, and the next start goes on from there. A
+    /// question is still answered.
+    pub fn stop(&self) {
+        self.work.stop(&self.drives);
+    }
+}
+
+impl Drop for Indexes {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl SearchIndex for Indexes {
+    /// Blocking: up to 400 ms where a question's meaning is looked for.
+    /// `None` also while the index cannot be read, so its names still answer
+    /// from the replica. Nothing, and no index, where the server refused this
+    /// device.
+    fn rank(&self, server: &str, domain: &str, question: &SearchQuestion) -> Option<SearchRanking> {
+        self.drives
+            .iter()
+            .find(|drive| drive.source.database == domain && drive.server == server)?
+            .rank(question)
+    }
+}
