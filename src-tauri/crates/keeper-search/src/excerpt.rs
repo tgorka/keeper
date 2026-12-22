@@ -127,7 +127,7 @@ fn end_near(text: &str, start: usize, least: usize) -> usize {
 /// `range` cut where a mark begins and ends, none of the pieces empty, and
 /// which of them are marked.
 fn apart(range: Range<usize>, marks: &[Mark]) -> Vec<(Range<usize>, bool)> {
-    let mut pieces: Vec<(Range<usize>, bool)> = Vec::with_capacity(2 * marks.len() + 1);
+    let mut pieces: Vec<(Range<usize>, bool)> = Vec::new();
     let mut at = range.start;
     for mark in marks {
         let hit = mark.start.max(range.start)..mark.end.min(range.end);
@@ -153,9 +153,10 @@ fn apart(range: Range<usize>, marks: &[Mark]) -> Vec<(Range<usize>, bool)> {
 /// `text` in `range` as it is shown: its white space one space, the marks of
 /// a heading left out, and what matched apart from what did not.
 fn parts(text: &str, range: Range<usize>, marks: &[Mark]) -> Vec<GraphSearchPartVm> {
-    let mut parts: Vec<GraphSearchPartVm> = Vec::with_capacity(2 * marks.len() + 1);
+    let pieces = apart(range, marks);
+    let mut parts: Vec<GraphSearchPartVm> = Vec::with_capacity(pieces.len());
     let mut line_start = true;
-    for (piece, hit) in apart(range, marks) {
+    for (piece, hit) in pieces {
         let piece = text.get(piece).unwrap_or_default();
         let mut shown = String::with_capacity(piece.len());
         for word in piece.split_inclusive(char::is_whitespace) {
@@ -262,6 +263,16 @@ mod tests {
         let at = flat.find(&bare).expect("a part of the text");
         assert!(at == 0 || flat[..at].ends_with(' '));
         assert!(flat[at + bare.len()..].starts_with(' '));
+    }
+
+    /// A table of numbers has hundreds of marks, of which a few are shown.
+    #[test]
+    fn no_room_is_taken_for_marks_that_are_not_shown() {
+        let text = "0,".repeat(2_000);
+        let (marks, question) = read(&text, "0");
+        assert_eq!(marks.len(), 2_000);
+        let parts = around(&text, &marks, &question);
+        assert!(parts.len() > 200 && parts.capacity() <= LENGTH + 1);
     }
 
     #[test]

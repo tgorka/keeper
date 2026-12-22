@@ -62,7 +62,13 @@ pub fn each_word_of(
             if !byte.is_ascii_alphanumeric() {
                 continue;
             }
-            word.push(byte.to_ascii_lowercase() as char);
+            let first = byte.to_ascii_lowercase();
+            if !begins.get(usize::from(first)).is_some_and(|wanted| *wanted) {
+                at = end_of_word(text, at, latin);
+                count += 1;
+                continue;
+            }
+            word.push(first as char);
         } else {
             let (letter, length) = past_ascii(text, at, latin);
             at += length;
@@ -75,8 +81,13 @@ pub fn each_word_of(
         let wanted = begins
             .get(usize::from(*first))
             .is_some_and(|wanted| *wanted);
+        if !wanted {
+            at = end_of_word(text, at, latin);
+            count += 1;
+            continue;
+        }
         while let Some(byte) = bytes.get(at) {
-            let folding = wanted && word.len() < LONGEST;
+            let folding = word.len() < LONGEST;
             if byte.is_ascii() {
                 if !byte.is_ascii_alphanumeric() {
                     break;
@@ -96,12 +107,29 @@ pub fn each_word_of(
                 letter.fold_into(&mut word);
             }
         }
-        if wanted {
-            each(count, start..at, &word);
-        }
+        each(count, start..at, &word);
         count += 1;
     }
     count
+}
+
+/// Where the word that goes on at `at` ends.
+fn end_of_word(text: &str, mut at: usize, latin: &[String]) -> usize {
+    while let Some(byte) = text.as_bytes().get(at) {
+        if byte.is_ascii_alphanumeric() {
+            at += 1;
+            continue;
+        }
+        if byte.is_ascii() {
+            break;
+        }
+        let (letter, length) = past_ascii(text, at, latin);
+        if letter == Letter::No {
+            break;
+        }
+        at += length;
+    }
+    at
 }
 
 /// Whether `c` is not seen and parts no word: a soft hyphen, a joiner.
@@ -134,6 +162,16 @@ impl Letter<'_> {
 
 /// The character at `at`, which is past ASCII, and its bytes.
 fn past_ascii<'a>(text: &str, at: usize, latin: &'a [String]) -> (Letter<'a>, usize) {
+    // Two bytes, and one of Europe's letters: nearly all there are.
+    if let Some([first @ 0xc3..=0xc9, second]) = text.as_bytes().get(at..at + 2) {
+        let place = usize::from(first & 0x1f) << 6 | usize::from(second & 0x3f);
+        if let Some(folded) = place.checked_sub(0x80).and_then(|place| latin.get(place)) {
+            return match folded.is_empty() {
+                true => (Letter::No, 2),
+                false => (Letter::Folded(folded), 2),
+            };
+        }
+    }
     let Some(c) = text.get(at..).and_then(|rest| rest.chars().next()) else {
         return (Letter::No, 1);
     };
