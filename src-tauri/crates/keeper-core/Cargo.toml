@@ -29,6 +29,8 @@ keeper-files = { path = "../keeper-files" }
 # The settings-key registry (names, scopes, shapes, defaults, `Settable` and
 # travel class) is the settings contract's data (story 121.1, DF/AD-3).
 keeper-settings-api = { path = "../keeper-settings-api" }
+# keeper's home, resolved from the domains this device holds (`hq::home`).
+keeper-settings = { path = "../keeper-settings" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }

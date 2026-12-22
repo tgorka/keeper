@@ -55,6 +55,7 @@ pub mod databases;
 pub mod default_agent;
 pub mod drives;
 pub mod grants;
+pub mod home;
 pub mod identity;
 pub mod instances;
 #[cfg(all(feature = "native-kce", any(target_os = "linux", target_os = "macos")))]

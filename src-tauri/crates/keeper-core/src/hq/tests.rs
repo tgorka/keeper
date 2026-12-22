@@ -4522,3 +4522,6 @@ async fn discovery_sets_and_updates_store_slots_in_place() {
     assert_eq!(alpha_slot.get(), None);
     hq.shutdown().await;
 }
+
+#[path = "home_tests.rs"]
+mod home_tests;
