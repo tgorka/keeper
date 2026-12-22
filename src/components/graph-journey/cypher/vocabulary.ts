@@ -29,6 +29,17 @@ const isWhole = (written: string): boolean => {
 };
 const ticked = (name: string): string => `\`${name.replace(/`/g, "``")}\``;
 
+/** The names of every node's properties, whole. */
+export const KEYS_OF_NODES = "MATCH (n) UNWIND keys(n) AS key RETURN DISTINCT key";
+
+/** Those of `names`, which are whole, that a query reads `written` as: one, unless several end so. */
+export function called(written: string, names: readonly string[]): string[] {
+  const said = plainName(written.trim());
+  if (names.includes(said)) return [said];
+  const whole = names.filter((one) => fold(one) === fold(said));
+  return whole.length > 0 ? whole : names.filter((one) => fold(end(one)) === fold(said));
+}
+
 type Spell = (written: string) => string;
 const asIs: Spell = (written) => written;
 
@@ -122,7 +133,7 @@ export async function oneVocabulary(drives: readonly DriveNames[]): Promise<Cyph
     spelled(
       drives,
       (names) => names.properties.flatMap((one) => (one.kinds.length > 0 ? one.key : [])),
-      "MATCH (n) UNWIND keys(n) AS key RETURN DISTINCT key",
+      KEYS_OF_NODES,
     ),
     spelled(
       drives,

@@ -20,8 +20,8 @@
   --pill: linear-gradient(color-mix(in srgb, var(--river-pill) 93%, var(--river-jade-deep)) 0 0);
   --ground: var(--pill), var(--pill), var(--pill), var(--pill);
   mask-image:
-    linear-gradient(180deg, #000 calc(100% - var(--fade-below, 0px)), transparent),
-    linear-gradient(90deg, #000 calc(100% - var(--fade-right, 0px)), transparent);
+    linear-gradient(180deg, black calc(100% - var(--fade-below, 0px)), transparent),
+    linear-gradient(90deg, black calc(100% - var(--fade-right, 0px)), transparent);
   mask-composite: intersect;
   -webkit-mask-composite: source-in;
 }

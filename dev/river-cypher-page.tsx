@@ -98,7 +98,8 @@ function Page() {
           onRun={(text, sentence) =>
             setAnswer({ sentence, out: runCypher({ target, query: text }) })
           }
-          running={false}
+          running={null}
+          onEverywhere={() => {}}
           problem={problem}
           vocabulary={names}
           check={async (text) => runCypher({ target, query: text, check: true }).problem ?? null}

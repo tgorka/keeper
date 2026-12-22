@@ -62,7 +62,7 @@ export function Chip({
   );
 }
 
-/** A chip added from a field: `#tag` or `key=value`. */
+/** A chip added from a field: `#tag` or `key=value`. What is not taken stays, to be put right. */
 export function AddChip({
   label,
   placeholder,
@@ -70,7 +70,7 @@ export function AddChip({
 }: {
   label: string;
   placeholder: string;
-  onAdd(value: string): void;
+  onAdd(value: string): boolean | Promise<boolean>;
 }) {
   const [value, setValue] = useState("");
   return (
@@ -84,8 +84,12 @@ export function AddChip({
         if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
         event.preventDefault();
         const next = value.trim();
-        if (next !== "") onAdd(next);
-        setValue("");
+        const then = (taken: boolean) => {
+          if (taken) setValue((now) => (now.trim() === next ? "" : now));
+        };
+        const taken = next === "" || onAdd(next);
+        if (typeof taken === "boolean") then(taken);
+        else void taken.then(then);
       }}
     />
   );
