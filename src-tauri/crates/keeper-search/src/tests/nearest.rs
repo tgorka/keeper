@@ -193,6 +193,7 @@ fn the_nearest_are_counted_among_what_is_asked_for() {
         mode: GraphSearchMode::Meaning,
         nodes: false,
         most: 100,
+        until: None,
     };
     let rank = |question: &SearchQuestion| {
         let ranking = asked.0.rank(SERVER, DB, question).expect("an index");

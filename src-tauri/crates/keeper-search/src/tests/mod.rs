@@ -282,6 +282,7 @@ impl Asked {
             mode,
             nodes: false,
             most: 2_000,
+            until: None,
         };
         self.0.rank(SERVER, DB, &question).expect("an index")
     }

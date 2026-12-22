@@ -4578,6 +4578,7 @@ dependencies = [
  "keeper-replica",
  "keeper-runtime",
  "keeper-runtime-api",
+ "keeper-search",
  "keeper-testkit",
  "landlock",
  "rusqlite",

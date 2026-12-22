@@ -249,6 +249,38 @@ fn a_slow_model_is_waited_for_so_long_and_no_longer() {
     assert!(began.elapsed() < Duration::from_millis(300));
 }
 
+/// Who asks may have less time than the model is given.
+#[test]
+fn nobody_is_kept_past_the_time_they_have() {
+    let world = drive();
+    let ideas = Ideas::new("ideas-1");
+    let asked = world.built(Some(ideas.clone()));
+    ideas.question.store(900, Ordering::SeqCst);
+    let ask = |mode, until| {
+        let question = SearchQuestion {
+            text: "zwrot kaucji".to_owned(),
+            mode,
+            nodes: false,
+            most: 5,
+            until,
+        };
+        asked.0.rank(SERVER, DB, &question)
+    };
+    for mode in [GraphSearchMode::Words, GraphSearchMode::Best] {
+        assert_eq!(ask(mode, Some(Instant::now())), None);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(ideas.questions.load(Ordering::SeqCst), 0, "nor the model");
+    let began = Instant::now();
+    let soon = Some(began + Duration::from_millis(40));
+    assert_eq!(ask(GraphSearchMode::Meaning, soon), None);
+    let took = began.elapsed();
+    assert!(took < crate::encoder::PATIENCE, "{took:?}");
+    let later = Some(Instant::now() + Duration::from_secs(60));
+    assert!(ask(GraphSearchMode::Words, later).is_some_and(|ranking| !ranking.late));
+    assert!(ask(GraphSearchMode::Best, None).is_some());
+}
+
 #[test]
 fn a_model_that_refuses_leaves_the_words() {
     let world = drive();
@@ -412,6 +444,7 @@ fn nothing_waits_for_a_model_that_hangs() {
             mode: GraphSearchMode::Words,
             nodes: false,
             most: 10,
+            until: None,
         };
         let ranking = indexes.rank(server, DB, &question).expect("an index");
         titles(&ranking.ranked)
@@ -667,6 +700,7 @@ fn one_question_of_several_domains_is_one_question_of_the_model() {
             mode: GraphSearchMode::Meaning,
             nodes: false,
             most: 10,
+            until: None,
         };
         indexes
             .rank(&format!("https://{n}"), DB, &question)
@@ -687,6 +721,7 @@ fn one_question_of_several_domains_is_one_question_of_the_model() {
                 mode: GraphSearchMode::Best,
                 nodes: false,
                 most: 10,
+                until: None,
             };
             let ranking = indexes.rank("https://1", DB, &question).expect("an index");
             assert_eq!(titles(&ranking.ranked), ["statek.md"]);
