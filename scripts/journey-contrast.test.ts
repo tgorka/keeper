@@ -3,7 +3,9 @@
  * bridge and the falls — river (on each cut-out it may take), parent, right bank and sources —
  * under Soft shade, Original and Dusk, with the scrim the slot
  * names: the label's cream ink is 4.5:1 or more over the brightest composited pixel under the
- * label's largest box, every lantern lit. So are the words that float over the map's top edge. A slot that fails takes `scrim-strong` in `slots.json`.
+ * label's largest box, every lantern lit. So are the words that float over the map's top edge, and
+ * a pinned place's name and reading beside its flag (epic-journey-places DESIGN.md). A slot that
+ * fails takes `scrim-strong` in `slots.json`.
  *
  * Measured on the COMMITTED derived art (`src/assets/graph-journey/<name>.<w>.png`), the frame the
  * map draws (the stones' plane covers the art one to one).
@@ -20,6 +22,8 @@ import {
   type Slot,
   STAGE,
 } from "../src/components/graph-journey/layout";
+import { GROUND, LOW_ROCK } from "../src/components/graph-journey/places/flags";
+import { type FlagBox, placesLayout } from "../src/components/graph-journey/places/slots";
 import { ASSET_DIR } from "./lib/journey-art";
 import {
   type Box,
@@ -298,5 +302,172 @@ describe("label contrast over the art (E02-REQ-45)", () => {
       }
     }
     expect(failures).toEqual([]);
+  });
+});
+
+describe("the pinned places' flags (epic-journey-places, OKR-7)", () => {
+  const places = readFileSync(join(ROOT, "src/components/graph-journey/places/places.css"), "utf8");
+  const LIVE = readToken(places, "place-live").rgb;
+  const WARN = readToken(places, "place-warn").rgb;
+
+  /** The rule under `selector`, which the geometry below is read from. */
+  const rule = (selector: string) => {
+    const at = places.indexOf(`\n${selector} {`);
+    if (at < 0) throw new Error(`no rule ${selector}`);
+    return places.slice(at, places.indexOf("}", at));
+  };
+  const number = (selector: string, pattern: RegExp) => {
+    const found = pattern.exec(rule(selector));
+    if (found === null) throw new Error(`${selector} has no ${pattern}`);
+    return Number(found[1]);
+  };
+
+  /** A flag's parts in the map's pixels: its rock, what grows at its foot, and its words' box. */
+  function parts(slot: number, { form, left, top, width, height }: FlagBox) {
+    const bottom = top + height;
+    const standing = (share: number, wide: number, from: number): Box => ({
+      left: from,
+      top: bottom - height * share,
+      width: wide,
+      height: height * share,
+    });
+    const growth = number(".place-floor", /height: (\d+)%/) / 100;
+    if (form !== "full") {
+      const low = '.place-flag[data-form="compact"]';
+      const wide = Math.min(width, height * 3.2);
+      const indent =
+        height * number(`${low} .place-words`, /left: calc\(var\(--flag-h\) \* ([\d.]+)/);
+      const foot = bottom - number(`${low} .place-words`, /bottom: (\d+)px/);
+      const lines = height >= 48 ? 14 * 1.25 + 22 : 22;
+      return {
+        rock: standing(number(`${low} .place-rock`, /height: (\d+)%/) / 100, wide, left - 2),
+        floor: standing(growth, wide, left - 2),
+        words: { left: left + indent, top: foot - lines, width: width - indent, height: lines },
+      };
+    }
+    const staff = number(
+      slot === 4 ? '.place-flag[data-slot="4"]' : ".place-flag",
+      /--staff: ([\d.]+)%/,
+    );
+    const indent =
+      (width * staff) / 100 + height * number(".place-words", /--flag-h\) \* ([\d.]+)\)/);
+    const foot = bottom - (height * number(".place-words", /bottom: (\d+)%/)) / 100;
+    const lines = 21 * 1.25 + 28;
+    return {
+      rock: standing(number(".place-rock,\n.place-floor", /height: (\d+)%/) / 100, width, left),
+      floor: standing(growth, width, left),
+      words: { left: left + indent, top: foot - lines, width: width - indent, height: lines },
+    };
+  }
+
+  for (const id of Object.keys(LANDSCAPES) as LandscapeId[]) {
+    it(`keep every name and reading at ${FLOOR}:1 over the ${id}, in every light and size`, () => {
+      const failures: string[] = [];
+      for (const [width, height, sources] of [
+        [1500, 900, false],
+        [1180, 780, false],
+        [1500, 900, true],
+        [900, 700, false],
+        [700, 800, false],
+      ] as const) {
+        // The art covers the map, centred and standing on its foot (`.journey-stage`).
+        const scale = STAGE.width / Math.max(width, (height * STAGE.width) / STAGE.height);
+        const shift = (STAGE.width - width * scale) / 2;
+        const inArt = (box: Box): Box => ({
+          left: box.left * scale + shift,
+          top: STAGE.height - (height - box.top) * scale,
+          width: box.width * scale,
+          height: box.height * scale,
+        });
+        const { flags } = placesLayout({
+          width,
+          height,
+          filled: [true, true, true, true, true],
+          rightSlots: 4,
+          sources,
+          bottomReserve: 0,
+        });
+        flags.forEach((box, slot) => {
+          if (box === null) throw new Error("a flag is missing");
+          const { rock, floor, words } = parts(slot, box);
+          const ground = GROUND[slot];
+          const low = box.form === "compact" && ground.floor !== null;
+          const cutouts = [
+            { png: art(low ? LOW_ROCK : ground.rock), box: inArt(rock) },
+            ...(ground.floor === null ? [] : [{ png: art(ground.floor), box: inArt(floor) }]),
+          ];
+          for (const [light, layer] of lights(SCENES[id])) {
+            // Each cut-out alone over the art: where they overlap, neither is brighter than both.
+            for (const cutout of cutouts) {
+              const { brightest } = sampleLabel(
+                {
+                  landscape: art(LANDSCAPES[id].art),
+                  light: layer,
+                  glows: glowsOf(SCENES[id]),
+                  cutout,
+                  scrim: SCRIMS["scrim-strong"],
+                  label: inArt(words),
+                },
+                INK,
+              );
+              const quiet = over(brightest, { rgb: INK, alpha: 0.8 });
+              // The dot is a shape beside words in the ink: 3:1 is its line.
+              for (const [what, ink, least] of [
+                ["name", INK, FLOOR],
+                ["quiet", quiet, FLOOR],
+                ["fresh", LANTERN, FLOOR],
+                ["warn", WARN, FLOOR],
+                ["live dot", LIVE, 3],
+              ] as const) {
+                const ratio = contrast(ink, brightest);
+                if (ratio < least) {
+                  failures.push(`${width}×${height} ${slot} ${light} ${what}: ${ratio.toFixed(2)}`);
+                }
+              }
+            }
+          }
+        });
+      }
+      expect(failures).toEqual([]);
+    });
+  }
+
+  it("light the banner the person stands at, and none of its words", () => {
+    const glow = rule(".place-flag[data-here]::before");
+    const from = /left: calc\(var\(--staff\) - var\(--flag-h\) \* ([\d.]+)\)/.exec(glow);
+    const wide = /width: calc\(var\(--flag-h\) \* ([\d.]+)\)/.exec(glow);
+    const words = number(".place-words", /--flag-h\) \* ([\d.]+)\)/);
+    expect(Number(wide?.[1]) - Number(from?.[1])).toBeLessThanOrEqual(words + 1e-9);
+  });
+
+  it("keep each icon at 3:1 on its cloth, in the cloth's own light", () => {
+    // The lightest the folds are where the icon is (`cloth.tsx`), with no hour's light over it.
+    const lit: Rgba = { rgb: [0xff, 0xf0, 0xc4], alpha: 0.07 };
+    for (const cloth of ["red", "blue", "green", "amber", "jade", "plum"]) {
+      const dyed = over(readToken(places, `place-${cloth}`).rgb, lit);
+      expect(contrast(INK, dyed), cloth).toBeGreaterThanOrEqual(3);
+    }
+  });
+
+  it("keep a phone's marks at 3:1 on the row's own ground, over the water they stand on", () => {
+    const pill = readToken(CSS, "river-pill");
+    const share = number(".place-tray", /var\(--river-pill\) (\d+)%, transparent/) / 100;
+    for (const id of Object.keys(LANDSCAPES) as LandscapeId[]) {
+      const { brightest } = sampleLabel(
+        {
+          landscape: art(LANDSCAPES[id].art),
+          light: null,
+          scrim: { ...pill, alpha: pill.alpha * share },
+          // The middle of the river at its foot, as a tall narrow map crops it.
+          label: { left: px(25), top: py(72), width: px(50), height: py(28) },
+        },
+        INK,
+      );
+      // Each mark has a ring of the pill's own colour around it, over the row's.
+      const around = over(brightest, pill);
+      for (const ink of [LIVE, WARN, LANTERN]) {
+        expect(contrast(ink, around), id).toBeGreaterThanOrEqual(3);
+      }
+    }
   });
 });

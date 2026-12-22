@@ -11,4 +11,707 @@
 
 /* ── Flags (story 1) ─────────────────────────────────────────────────────────────────────── */
 
+.journey-view {
+  /* The staff and its fittings: weathered cedar and brass, in ink as the landscapes are drawn. */
+  --place-ink: #21130b;
+  --place-wood: #c4935a;
+  --place-wood-lit: #f3d79c;
+  --place-brass: #f3c677;
+  --place-moss: #7d8a3a;
+  /* What the reading says in, beyond the map's own ink. */
+  --place-live: #ff8d75;
+  --place-warn: #ffd1a3;
+  /* The hour's light over a banner. */
+  --place-hour: color-mix(in srgb, var(--river-shade) 62%, transparent);
+}
+
+.journey-view[data-light="original"] {
+  --place-hour: transparent;
+}
+
+.journey-view[data-light="dusk"] {
+  --place-wood: #a67a4d;
+  --place-wood-lit: #dcbf88;
+  --place-brass: #e9b765;
+  --place-moss: #66753a;
+  --place-hour: color-mix(in srgb, var(--river-dusk) 70%, transparent);
+}
+
+/* A cloth takes the height it is given; its width follows. */
+.place-cloth {
+  position: relative;
+  display: inline-block;
+  flex: none;
+  height: 100%;
+  aspect-ratio: 60 / 96;
+}
+
+.place-cloth > svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.place-cloth-field {
+  fill: var(--cloth);
+  stroke: var(--place-ink);
+  stroke-width: 1.4;
+  stroke-linejoin: round;
+}
+
+.place-cloth-tie {
+  fill: none;
+  stroke: var(--place-ink);
+  stroke-width: 3;
+}
+
+.place-cloth-tie-dyed {
+  stroke: color-mix(in srgb, var(--cloth) 82%, var(--place-ink));
+  stroke-width: 1.7;
+}
+
+.place-cloth-staff,
+.place-cloth-ball {
+  fill: var(--place-wood);
+  stroke: var(--place-ink);
+  stroke-width: 1.1;
+}
+
+.place-cloth-ball {
+  fill: var(--place-brass);
+}
+
+.place-cloth-lit,
+.place-cloth-gleam,
+.place-cloth-cord,
+.place-cloth-ink,
+.place-cloth-seam,
+.place-cloth-tail,
+.place-cloth-fold,
+.place-cloth-grass,
+.place-cloth-thread {
+  fill: none;
+  stroke-linecap: round;
+}
+
+.place-cloth-lit {
+  stroke: var(--place-wood-lit);
+  stroke-width: 1.2;
+}
+
+.place-cloth-gleam {
+  stroke: #fff6dc;
+  stroke-width: 1;
+}
+
+.place-cloth-cord {
+  stroke: var(--place-wood-lit);
+  stroke-width: 1.3;
+}
+
+.place-cloth-ink {
+  stroke: var(--place-ink);
+  stroke-width: 0.9;
+}
+
+.place-cloth-foot {
+  fill: var(--place-ink);
+  opacity: 0.6;
+}
+
+.place-cloth-grass {
+  stroke: var(--place-moss);
+  stroke-width: 1.1;
+}
+
+.place-cloth-shadow {
+  fill: var(--place-ink);
+  opacity: 0.3;
+}
+
+.place-cloth-thread {
+  stroke: var(--place-ink);
+  stroke-width: 0.32;
+  opacity: 0.26;
+}
+
+.place-cloth-fold {
+  stroke: var(--place-ink);
+  stroke-width: 1.5;
+  opacity: 0.34;
+}
+
+.place-cloth-seam,
+.place-cloth-tail {
+  stroke: var(--place-wood-lit);
+  stroke-width: 0.75;
+  opacity: 0.72;
+}
+
+.place-cloth-brass {
+  fill: var(--place-brass);
+  stroke: var(--place-ink);
+  stroke-width: 0.7;
+}
+
+.place-cloth-icon {
+  stroke-width: 2.1;
+  color: var(--journey-ink);
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.place-cloth-print {
+  color: var(--place-ink);
+  opacity: 0.5;
+}
+
+.place-cloth-hour {
+  fill: var(--place-hour);
+}
+
+/* The group covers the map and takes nothing of it: only the flags are pressed. Over the pager, which
+ * no flag meets but a sentence at one may. */
+.place-flags {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  pointer-events: none;
+  color: var(--journey-ink);
+}
+
+.place-flag {
+  /* Where the staff stands on its rock. */
+  --staff: 2.5%;
+  position: absolute;
+  isolation: isolate;
+  font-size: clamp(12px, 1cqw, 15px);
+  line-height: 1.25;
+}
+
+/* The near bank's rock is rounder: its shoulder is further in. */
+.place-flag[data-slot="4"] {
+  --staff: 6%;
+}
+
+.place-rock,
+.place-floor {
+  position: absolute;
+  inset: auto 0 0;
+  z-index: -1;
+  height: 80%;
+  pointer-events: none;
+}
+
+/* In front of the staff's foot: it stands in what grows there, not on it. */
+.place-floor {
+  z-index: 1;
+  height: 25%;
+}
+
+.place-rock img,
+.place-floor img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  filter: brightness(0.86) saturate(0.88);
+}
+
+.journey-view[data-light="dusk"] :is(.place-rock, .place-floor) img {
+  filter: brightness(0.74) saturate(0.84);
+}
+
+/* The whole flag is where it is pressed, as with a stone; its reading lies over it. */
+.place-go {
+  position: absolute;
+  inset: 0;
+  border-radius: 14px;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.place-go .place-cloth {
+  position: absolute;
+  bottom: 9%;
+  left: var(--staff);
+  height: 91%;
+  transform-origin: 14% 96%;
+}
+
+.place-flag:has(.place-go:is(:hover, :focus-visible)) :is(.place-rock, .place-floor) img {
+  filter: drop-shadow(0 0 3px var(--river-edge-contains))
+    drop-shadow(0 0 11px color-mix(in srgb, var(--river-lantern) 64%, transparent)) brightness(0.98);
+}
+
+.place-flag .place-go:focus-visible {
+  outline: none;
+}
+
+/* The ring follows the banner; a small flag is ringed whole. */
+.place-flag[data-form="full"] .place-go:focus-visible .place-cloth,
+.place-flag:not([data-form="full"]):has(.place-go:focus-visible) {
+  border-radius: 10px;
+  outline: 2px solid var(--river-lantern);
+  outline-offset: 1px;
+}
+
+/* The words, on the rock's dark face, over the same feathered scrim as every stone's label. */
+.place-words {
+  position: absolute;
+  bottom: 15%;
+  left: calc(var(--staff) + var(--flag-h) * 0.6);
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.1em;
+  max-width: calc(98% - var(--staff) - var(--flag-h) * 0.6);
+  pointer-events: none;
+  text-shadow: 0 1px 3px color-mix(in srgb, var(--river-pill) 70%, transparent);
+}
+
+.place-words::before {
+  content: "";
+  position: absolute;
+  inset: -22px -30px -18px -22px;
+  z-index: -1;
+  background: var(--river-scrim-strong);
+  mask-image:
+    linear-gradient(90deg, transparent, black 22px calc(100% - 30px), transparent),
+    linear-gradient(0deg, transparent, black 18px calc(100% - 22px), transparent);
+  mask-composite: intersect;
+  -webkit-mask-composite: source-in;
+}
+
+.place-name {
+  display: flex;
+  align-items: center;
+  gap: 0.3em;
+  max-width: 100%;
+  font-size: clamp(14px, 1.28cqw, 21px);
+  font-weight: 660;
+  letter-spacing: -0.018em;
+}
+
+.place-name > span,
+.place-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.place-here {
+  flex: none;
+  width: 0.82em;
+  height: 0.82em;
+  color: var(--river-lantern);
+}
+
+.place-reading {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4em;
+  max-width: 100%;
+  min-height: 24px;
+  border-radius: 6px;
+  color: color-mix(in srgb, var(--journey-ink) 80%, transparent);
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+/* A larger place to press than the words. */
+.place-reading::before {
+  content: "";
+  position: absolute;
+  inset: -3px -10px -6px;
+}
+
+.place-flag[data-tone="live"] .place-reading {
+  color: var(--journey-ink);
+}
+
+.place-flag[data-tone="fresh"] .place-reading {
+  color: var(--river-lantern);
+}
+
+.place-flag[data-tone="warn"] .place-reading {
+  color: var(--place-warn);
+}
+
+.place-reading:hover .place-text {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.22em;
+}
+
+.place-glyph {
+  flex: none;
+  width: 1.12em;
+  height: 1.12em;
+}
+
+.place-digits {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.place-dot {
+  flex: none;
+  width: 0.62em;
+  height: 0.62em;
+  border-radius: 50%;
+  background: var(--place-live);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--place-live) 62%, transparent);
+}
+
+.place-act {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 1.7em;
+  height: 1.7em;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--journey-ink) 13%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--journey-ink) 34%, transparent);
+  color: var(--journey-ink);
+}
+
+.place-act > svg {
+  width: 0.95em;
+  height: 0.95em;
+}
+
+.place-act > :is(.lucide-pause, .lucide-play) {
+  fill: currentColor;
+}
+
+.place-reading[aria-disabled="true"] .place-act {
+  opacity: 0.5;
+}
+
+.place-reading:hover .place-act {
+  background: color-mix(in srgb, var(--river-lantern) 32%, transparent);
+  box-shadow: inset 0 0 0 1px var(--river-lantern);
+}
+
+/* The person stands there: the banner is lit as by one of the river's lanterns. The light ends where
+ * the words begin: they keep their contrast. */
+.place-flag[data-here]::before {
+  content: "";
+  position: absolute;
+  top: -14%;
+  left: calc(var(--staff) - var(--flag-h) * 0.2);
+  width: calc(var(--flag-h) * 0.8);
+  height: 110%;
+  background: radial-gradient(
+    ellipse closest-side,
+    color-mix(in srgb, var(--river-lantern) 88%, transparent) 30%,
+    color-mix(in srgb, var(--river-lantern) 36%, transparent) 66%,
+    transparent
+  );
+  pointer-events: none;
+}
+
+.place-flag[data-away] .place-cloth {
+  opacity: 0.62;
+  filter: saturate(0.35);
+}
+
+/* Why a press did nothing, at the flag it was pressed on. */
+.place-said {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 2.5%;
+  z-index: 3;
+  width: max-content;
+  max-width: min(280px, 46cqw);
+  border-radius: 9px;
+  padding: 7px 11px;
+  background: color-mix(in srgb, var(--river-pill) 96%, var(--river-jade-deep));
+  color: var(--journey-ink);
+  font-size: 13px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.place-flag:is([data-slot="2"], [data-slot="3"], [data-slot="4"], [data-form="phone"]) .place-said {
+  top: auto;
+  bottom: calc(100% + 4px);
+}
+
+.place-flag:is([data-slot="1"], [data-slot="3"]) .place-said {
+  right: 0;
+  left: auto;
+}
+
+/* ── Compact: cloth and reading in one row, on a low rock ── */
+
+.place-flag[data-form="compact"] {
+  --staff: 1px;
+  font-size: clamp(12px, 1cqw, 13px);
+}
+
+/* As wide as its height makes it, not as the flag: a rock drawn flat is no rock. */
+.place-flag[data-form="compact"] :is(.place-rock, .place-floor) {
+  right: auto;
+  left: -2px;
+  width: min(100%, calc(var(--flag-h) * 3.2));
+}
+
+.place-flag[data-form="compact"] .place-rock {
+  height: 98%;
+}
+
+/* The staff goes on behind what grows at the rock's foot, so the cloth can be large enough to read. */
+.place-flag:is([data-form="compact"], [data-form="phone"]) .place-go {
+  clip-path: inset(-12px -12px 3px);
+}
+
+.place-flag:is([data-form="compact"], [data-form="phone"]) .place-cloth {
+  top: 0;
+  bottom: auto;
+  height: calc(var(--flag-h) * 1.24);
+  transform-origin: 14% 82%;
+}
+
+.place-flag:is([data-form="compact"], [data-form="phone"]) .place-cloth-icon {
+  transform: scale(1.18);
+}
+
+.place-flag:is([data-form="compact"], [data-form="phone"])
+  :is(.place-cloth-brass, .place-cloth-tail) {
+  display: none;
+}
+
+.place-flag[data-form="compact"] .place-words {
+  bottom: 6px;
+  left: calc(var(--flag-h) * 0.82 + 4px);
+  gap: 0;
+  max-width: calc(100% - var(--flag-h) * 0.82 - 4px);
+}
+
+.place-flag[data-form="compact"] .place-words::before {
+  inset: -12px -22px -8px -14px;
+  mask-image:
+    linear-gradient(90deg, transparent, black 14px calc(100% - 22px), transparent),
+    linear-gradient(0deg, transparent, black 8px calc(100% - 12px), transparent);
+}
+
+.place-flag[data-form="compact"] .place-name {
+  font-size: 14px;
+}
+
+.place-flag[data-form="compact"] .place-reading {
+  min-height: 20px;
+}
+
+/* ── A phone: the cloths alone, in one row ── */
+
+.place-tray {
+  position: absolute;
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--river-pill) 80%, transparent);
+}
+
+.place-flag[data-form="phone"] .place-cloth {
+  left: 50%;
+  margin-left: calc(var(--flag-h) * -0.42);
+}
+
+/* What its reading would say, as a shape: a dot for what runs, a diamond for what is new, the
+ * warning's own sign for what needs the person. */
+.place-mark {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--place-live);
+  box-shadow: 0 0 0 2px var(--river-pill);
+}
+
+.place-flag[data-tone="fresh"] .place-mark {
+  width: 10px;
+  height: 10px;
+  border-radius: 1px;
+  background: var(--river-lantern);
+  transform: rotate(45deg);
+}
+
+.place-flag[data-tone="warn"] .place-mark {
+  display: grid;
+  place-items: center;
+  width: 17px;
+  height: 17px;
+  background: var(--river-pill);
+  box-shadow: none;
+  color: var(--place-warn);
+}
+
+.place-mark > svg {
+  width: 13px;
+  height: 13px;
+}
+
+.place-flag[data-form="phone"][data-here]::after {
+  content: "";
+  position: absolute;
+  right: 12px;
+  bottom: -1px;
+  left: 12px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--river-lantern);
+}
+
+.place-flag:has(.place-go:is(:hover, :focus-visible)) .place-name {
+  color: var(--river-lantern);
+}
+
+/* ── On the current stone: the pin control, and which flag gives its place ── */
+
+.place-pin {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 0.4em;
+  min-height: 28px;
+  border-radius: 7px;
+  padding: 0 0.7em;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--journey-ink) 33%, transparent);
+  color: var(--journey-ink);
+  font-size: 13px;
+  font-weight: 560;
+  line-height: 1;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.place-pin > svg {
+  width: 1.15em;
+  height: 1.15em;
+}
+
+.place-pin:hover {
+  background: color-mix(in srgb, var(--journey-ink) 13%, transparent);
+}
+
+.place-pin[data-pinned] {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--river-lantern) 46%, transparent);
+  color: var(--river-lantern);
+}
+
+.place-pin[data-pinned] > svg {
+  fill: color-mix(in srgb, var(--river-lantern) 34%, transparent);
+  transform: rotate(14deg);
+}
+
+.place-replace {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  color: var(--journey-ink);
+  font-size: 14px;
+  line-height: 1.35;
+  pointer-events: auto;
+}
+
+.place-replace-ask {
+  margin: 0;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+.place-replace ul {
+  display: grid;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.place-replace li + li {
+  border-top: 1px solid color-mix(in srgb, var(--journey-ink) 16%, transparent);
+}
+
+.place-replace li button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  height: 46px;
+  border-radius: 7px;
+  padding: 3px 6px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.place-replace li button:hover {
+  background: color-mix(in srgb, var(--journey-ink) 11%, transparent);
+}
+
+.place-replace li button > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── Motion ── */
+
+.place-flags[data-motion="on"] .place-cloth {
+  animation: place-raise 320ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.place-flags[data-motion="on"] .place-cloth-sway {
+  transform-origin: 15% 14%;
+  animation: place-sway 5.2s ease-in-out infinite alternate;
+}
+
+.place-flags[data-motion="on"] .place-flag:nth-of-type(2n) .place-cloth-sway {
+  animation-duration: 6.1s;
+  animation-delay: -2.3s;
+}
+
+.place-flags[data-motion="on"] .place-dot {
+  animation: place-breathe 1.8s ease-in-out infinite alternate;
+}
+
+/* Hidden or unfocused, they hold where they are, as every ambient motion here (INV-16). */
+.journey-view[data-ambient]:not([data-ambient="running"]) :is(.place-cloth-sway, .place-dot) {
+  animation-play-state: paused;
+}
+
+@keyframes place-sway {
+  from {
+    transform: rotate(-0.8deg) skewX(0.9deg);
+  }
+  to {
+    transform: rotate(0.7deg) skewX(-1.3deg);
+  }
+}
+
+@keyframes place-breathe {
+  to {
+    opacity: 0.5;
+  }
+}
+
+@keyframes place-raise {
+  from {
+    opacity: 0;
+    transform: scaleY(0.05);
+  }
+}
+
 /* ── A feature's stone (story 2) ─────────────────────────────────────────────────────────── */
