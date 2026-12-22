@@ -945,3 +945,46 @@ fn a_files_held_bytes_are_its_rows_and_never_fetched() {
     );
     assert_eq!(world.store.store_gets(), gets, "nothing is downloaded");
 }
+
+/// E01-REQ-21: a file only here under a session's `workspace/` is scratch,
+/// never "waiting to sync"; one beside it, or under a `workspace` folder that
+/// is not a session's, still waits.
+#[test]
+fn a_local_file_in_a_sessions_workspace_is_scratch_not_waiting() {
+    use keeper_files::readers::EntryStatus;
+    let world = World::new();
+    let dev = person(&world, "ana.1");
+    dev.files.set_roles(DRIVE, &roles()).expect("roles");
+    for rel in [
+        "60-sessions/active/s/workspace/a.txt",
+        "60-sessions/archive/2026/s/workspace/deep/b.txt",
+        "60-sessions/active/s/artifacts/c.txt",
+        "other/workspace/d.txt",
+    ] {
+        fs::create_dir_all(dev.path(rel).parent().expect("parent")).expect("folders");
+        fs::write(dev.path(rel), b"x").expect("write");
+    }
+    let status = |rel: &str| dev.files.entry_status(DRIVE, rel, false);
+    assert_eq!(
+        status("60-sessions/active/s/workspace/a.txt"),
+        EntryStatus::Scratch
+    );
+    assert_eq!(
+        status("60-sessions/archive/2026/s/workspace/deep/b.txt"),
+        EntryStatus::Scratch
+    );
+    assert_eq!(
+        status("60-sessions/active/s/artifacts/c.txt"),
+        EntryStatus::Waiting
+    );
+    assert_eq!(status("other/workspace/d.txt"), EntryStatus::Waiting);
+
+    // A drive with no sessions folder: as before.
+    dev.files
+        .set_roles(DRIVE, &DriveRoles::default())
+        .expect("no roles");
+    assert_eq!(
+        status("60-sessions/active/s/workspace/a.txt"),
+        EntryStatus::Waiting
+    );
+}

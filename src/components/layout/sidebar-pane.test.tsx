@@ -103,6 +103,7 @@ function seedSession(networkId: string, health: BridgeHealth) {
       {
         accountId: account.accountId,
         networkId,
+        bot: `${networkId}bot`,
         networkName: networkId,
         health,
         lastCheckedMs: 1,

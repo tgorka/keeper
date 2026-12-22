@@ -2220,7 +2220,9 @@ pub enum BridgeStatus {
 /// Carries only the stable `network_id` (joined to the 6.1 [`BridgeNetworkVm`]
 /// catalog on the frontend for glyph/name/tier badge/ack copy) and the derived
 /// [`BridgeStatus`]. Only catalog-gated Networks appear here — a discovered
-/// protocol with no catalog entry is logged and dropped, never surfaced.
+/// protocol with no catalog entry is logged and dropped, never surfaced. One entry
+/// per bridge instance: a hosted and a self-hosted bridge of one network are two
+/// entries told apart by `bot` (E01-REQ-22).
 /// Serializes camelCase — the frontend wire contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -2229,6 +2231,10 @@ pub struct DiscoveredBridgeVm {
     /// The stable network identifier (e.g. `"whatsapp"`), joined to the 6.1
     /// catalog by the frontend for presentation.
     pub network_id: String,
+    /// The instance's bridge bot localpart (e.g. `"discordbot"`, or `"sh-discordbot"`
+    /// for a self-hosted bridge) — a bridge bot, not a person, and no full MXID. Empty
+    /// when the network has no known bot.
+    pub bot: String,
     /// The Network's derived setup/login status.
     pub status: BridgeStatus,
 }
@@ -2314,8 +2320,8 @@ pub enum BridgeHealth {
     Disconnected,
 }
 
-/// One bridged session's live health, keyed by `(account_id, network_id)` (Story
-/// 6.5, FR-28).
+/// One bridged session's live health, keyed by `(account_id, network_id, bot)` (Story
+/// 6.5, FR-28; the bot since E01-REQ-22).
 ///
 /// Carries **only** non-secret render data: the opaque keeper `account_id`, the stable
 /// machine `network_id` (the `protocol.id`, the row/conversation join key — never the
@@ -2332,6 +2338,9 @@ pub struct BridgeSessionHealthVm {
     /// The stable machine `network_id` (`protocol.id`), the room/conversation join
     /// key — never the display label.
     pub network_id: String,
+    /// The bridge instance's bot localpart (as in [`DiscoveredBridgeVm::bot`]), which
+    /// tells two bridges of one network apart.
+    pub bot: String,
     /// The Network's display name for the card / banner copy (e.g. `"WhatsApp"`).
     pub network_name: String,
     /// The live connection health.
@@ -7196,10 +7205,12 @@ mod tests {
             networks: vec![
                 DiscoveredBridgeVm {
                     network_id: "whatsapp".to_owned(),
+                    bot: "whatsappbot".to_owned(),
                     status: BridgeStatus::LoggedIn,
                 },
                 DiscoveredBridgeVm {
                     network_id: "signal".to_owned(),
+                    bot: "sh-signalbot".to_owned(),
                     status: BridgeStatus::Configured,
                 },
             ],
@@ -7214,6 +7225,10 @@ mod tests {
             "json was: {json}"
         );
         assert!(json.contains("\"status\":\"loggedIn\""), "json was: {json}");
+        assert!(
+            json.contains("\"bot\":\"sh-signalbot\""),
+            "json was: {json}"
+        );
         assert!(
             json.contains("\"status\":\"configured\""),
             "json was: {json}"
@@ -7763,6 +7778,7 @@ mod tests {
                 BridgeSessionHealthVm {
                     account_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
                     network_id: "whatsapp".to_owned(),
+                    bot: "whatsappbot".to_owned(),
                     network_name: "WhatsApp".to_owned(),
                     health: BridgeHealth::Disconnected,
                     last_checked_ms: 1_720_000_000_000,
@@ -7771,6 +7787,7 @@ mod tests {
                 BridgeSessionHealthVm {
                     account_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
                     network_id: "telegram".to_owned(),
+                    bot: "sh-telegrambot".to_owned(),
                     network_name: "Telegram".to_owned(),
                     health: BridgeHealth::Healthy,
                     last_checked_ms: 1_720_000_000_000,
@@ -7792,6 +7809,10 @@ mod tests {
             "json was: {json}"
         );
         assert!(json.contains("\"lastCheckedMs\":"), "json was: {json}");
+        assert!(
+            json.contains("\"bot\":\"sh-telegrambot\""),
+            "json was: {json}"
+        );
         // No bot MXID, token, or session material crosses the wire.
         assert!(!json.contains("@"), "json leaked an mxid: {json}");
         assert!(!json.contains("token"), "json leaked a token field: {json}");
