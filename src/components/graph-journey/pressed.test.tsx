@@ -1,0 +1,371 @@
+/**
+ * What only a press opens comes with that press (`pressed.ts`), over the real River: the map as it is
+ * until the part is here, the focus where it lands when it was here already, a press taken back, and
+ * a part that does not come.
+ */
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { resetCoreClientForTest } from "@/lib/core";
+import { crumbs, enter, flags, goTo, opened, rig, river, settle } from "@/test/river-map-rig";
+import {
+  ACTION_DIALOG,
+  came,
+  FEATURE_STONE,
+  type PressedPart,
+  pressedPart,
+  RELATION_NOTE,
+  WATER_INSPECTOR,
+} from "./pressed";
+
+afterEach(() => {
+  resetCoreClientForTest();
+  vi.restoreAllMocks();
+});
+
+/** `part` as on a slow day: not here until it is told to come, or to fail. */
+function slow(part: PressedPart<unknown>) {
+  const { get, load } = part;
+  let here = false;
+  const heard = new Set<() => void>();
+  let asked: { came(): void; failed(raw: unknown): void }[] = [];
+  vi.spyOn(part, "get").mockImplementation(() => (here ? get() : null));
+  vi.spyOn(part, "subscribe").mockImplementation((changed) => {
+    heard.add(changed);
+    return () => heard.delete(changed);
+  });
+  const loads = vi.spyOn(part, "load").mockImplementation(
+    () =>
+      new Promise<void>((came, failed) => {
+        asked.push({ came, failed });
+      }),
+  );
+  const settled = (how: (one: (typeof asked)[number]) => void) =>
+    act(async () => {
+      const all = asked;
+      asked = [];
+      for (const one of all) how(one);
+    });
+  return {
+    loads,
+    async come() {
+      await load();
+      here = true;
+      await settled((one) => one.came());
+      await act(async () => {
+        for (const changed of heard) changed();
+      });
+      await settle();
+    },
+    fail: () => settled((one) => one.failed(new Error("no such file"))),
+  };
+}
+
+const panel = () => screen.queryByRole("complementary", { name: "Inspector" });
+const option = (name: string | RegExp) => {
+  fireEvent.click(screen.getByRole("button", { name: "Options" }));
+  fireEvent.click(within(screen.getByRole("menu")).getByText(name).closest("button") as Element);
+};
+const pressEscape = () =>
+  fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+const name = () => screen.getByRole("button", { name: "All drives contains Notes" });
+const flag = (slot: number) =>
+  document.querySelector<HTMLElement>(`.place-flag[data-slot="${slot}"]`) as HTMLElement;
+
+describe("a part", () => {
+  it("is asked for once, kept, and asked for again only when it did not come", async () => {
+    let fails = true;
+    const ask = vi.fn(async () => {
+      if (fails) throw new Error("offline");
+      return "the part";
+    });
+    const part = pressedPart("it", ask);
+    const heard = vi.fn();
+    part.subscribe(heard);
+    await expect(Promise.all([part.load(), part.load()])).rejects.toThrow("offline");
+    expect(ask).toHaveBeenCalledOnce();
+    expect(part.get()).toBeNull();
+    fails = false;
+    await Promise.all([part.load(), part.load()]);
+    await part.load();
+    expect(ask).toHaveBeenCalledTimes(2);
+    expect(part.get()).toBe("the part");
+    expect(heard).toHaveBeenCalledOnce();
+  });
+
+  it("says that it did not come to a press that goes somewhere", async () => {
+    const refuse = vi.fn();
+    const part = pressedPart("this feature", () => Promise.reject(new Error("offline")));
+    expect(await came(part, refuse)).toBe(false);
+    expect(refuse).toHaveBeenCalledExactlyOnceWith(
+      "keeper could not open this feature. Try again.",
+    );
+  });
+});
+
+it("loads no part as the river opens, nor as it is walked", async () => {
+  const loads = [WATER_INSPECTOR, ACTION_DIALOG, RELATION_NOTE, FEATURE_STONE].map((part) =>
+    vi.spyOn(part, "load"),
+  );
+  rig();
+  await opened();
+  await enter("Notes");
+  await settle(300);
+  for (const load of loads) expect(load).not.toHaveBeenCalled();
+});
+
+describe("the inspector that comes late", () => {
+  it("takes the focus it was asked for with, and the flags stand over it", async () => {
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.matches(".journey-water-inspector") ? 206 : 0;
+    });
+    rig();
+    await opened();
+    const late = slow(WATER_INSPECTOR);
+    option("Inspector");
+    await settle();
+    // The map is as it was, and may be walked.
+    expect(panel()).toBeNull();
+    expect(flag(2)).toHaveAttribute("data-form", "full");
+    await late.come();
+    expect(panel()).toBeInTheDocument();
+    expect(document.activeElement).toBe(
+      within(panel() as HTMLElement).getByRole("button", { name: "Close inspector" }),
+    );
+    expect(flag(2)).toHaveAttribute("data-form", "compact");
+    const { top, height } = flag(2).style;
+    expect(Number.parseFloat(top) + Number.parseFloat(height)).toBeLessThanOrEqual(941 - 206);
+    // From now on it is there with the press.
+    fireEvent.click(screen.getByRole("button", { name: "Close inspector" }));
+    expect(panel()).toBeNull();
+    fireEvent.keyDown(document.activeElement as Element, { key: "i" });
+    expect(panel()).toBeInTheDocument();
+    expect(late.loads).toHaveBeenCalledOnce();
+  });
+
+  it("does not come when it was closed before, by its key or by Escape", async () => {
+    rig();
+    await opened();
+    const late = slow(WATER_INSPECTOR);
+    const stone = river().querySelector<HTMLElement>("[data-stone-button]") as HTMLElement;
+    stone.focus();
+    fireEvent.keyDown(stone, { key: "i" });
+    fireEvent.keyDown(stone, { key: "i" });
+    option("Inspector");
+    expect(document.body).toHaveFocus();
+    pressEscape();
+    // Where closing it leaves the focus.
+    expect(river()).toContainElement(document.activeElement as HTMLElement);
+    await late.come();
+    expect(panel()).toBeNull();
+    expect(river()).toContainElement(document.activeElement as HTMLElement);
+  });
+
+  it("leaves the focus to a person who went on to write", async () => {
+    rig();
+    await opened();
+    const late = slow(WATER_INSPECTOR);
+    option("Inspector");
+    const field = screen.getByRole("searchbox", { name: /Search/ });
+    act(() => field.focus());
+    await late.come();
+    expect(panel()).toBeInTheDocument();
+    expect(field).toHaveFocus();
+  });
+
+  it("says that it did not come, and the next press asks again", async () => {
+    rig();
+    await opened();
+    const late = slow(WATER_INSPECTOR);
+    option("Inspector");
+    await late.fail();
+    expect(screen.getByRole("alert")).toHaveTextContent("keeper could not open the inspector.");
+    expect(river()).toContainElement(document.activeElement as HTMLElement);
+    fireEvent.click(screen.getByRole("button", { name: "Options" }));
+    expect(screen.getByRole("menuitemcheckbox", { name: /^Inspector/ })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: /^Inspector/ }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    await late.come();
+    expect(panel()).toBeInTheDocument();
+    expect(late.loads).toHaveBeenCalledTimes(2);
+  });
+
+  it("says nothing of one that nobody waits for any more", async () => {
+    rig();
+    await opened();
+    const late = slow(WATER_INSPECTOR);
+    option("Inspector");
+    pressEscape();
+    await late.fail();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("the dialog that comes late", () => {
+  const dialog = () => screen.queryByTestId("journey-action-dialog");
+  const body = () => document.querySelector(".journey-body");
+
+  it("has the focus in its field, and gives it back when it closes", async () => {
+    rig();
+    await opened();
+    await enter("Notes");
+    const late = slow(ACTION_DIALOG);
+    option(/^New folder in Notes/);
+    await settle();
+    // Nothing covers the map yet, so nothing is kept from being pressed.
+    expect(dialog()).toBeNull();
+    expect(body()).not.toHaveAttribute("inert");
+    await late.come();
+    expect(dialog()).toBeInTheDocument();
+    expect(body()).toHaveAttribute("inert");
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Folder name" })).toHaveFocus());
+    pressEscape();
+    expect(dialog()).toBeNull();
+    expect(body()).not.toHaveAttribute("inert");
+    await waitFor(() => expect(river()).toContainElement(document.activeElement as HTMLElement));
+  });
+
+  it("gives the focus back to the control that asked for it", async () => {
+    rig();
+    await opened();
+    await enter("Notes");
+    fireEvent.keyDown(river().querySelector("[data-stone-button]") as Element, { key: "i" });
+    const rename = await screen.findByRole("button", { name: "Rename" });
+    const late = slow(ACTION_DIALOG);
+    rename.focus();
+    fireEvent.click(rename);
+    await late.come();
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "New name" })).toHaveFocus());
+    pressEscape();
+    await waitFor(() => expect(rename).toHaveFocus());
+  });
+
+  it("does not come over what the person went on to", async () => {
+    rig();
+    await opened();
+    await enter("Notes");
+    const late = slow(ACTION_DIALOG);
+    option(/^New folder in Notes/);
+    pressEscape();
+    option(/^New folder in Notes/);
+    fireEvent.pointerDown(river());
+    option(/^New folder in Notes/);
+    act(() => screen.getByRole("searchbox", { name: /Search/ }).focus());
+    await late.come();
+    expect(dialog()).toBeNull();
+  });
+
+  it("says that it did not come", async () => {
+    rig();
+    await opened();
+    await enter("Notes");
+    const late = slow(ACTION_DIALOG);
+    option(/^New folder in Notes/);
+    await late.fail();
+    expect(dialog()).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent("keeper could not open the dialog.");
+  });
+});
+
+describe("the note on a relationship that comes late", () => {
+  const note = () => screen.queryByRole("dialog");
+
+  it("stands at the name with the focus in it, and Escape gives it back to the name", async () => {
+    rig();
+    await opened();
+    const late = slow(RELATION_NOTE);
+    name().focus();
+    fireEvent.click(name());
+    await settle();
+    expect(note()).toBeNull();
+    expect(name()).toHaveFocus();
+    await late.come();
+    expect(note()).toBeInTheDocument();
+    expect(note()).toContainElement(document.activeElement as HTMLElement);
+    pressEscape();
+    expect(note()).toBeNull();
+    expect(name()).toHaveFocus();
+  });
+
+  it("does not come once the name was pressed again, or the person is elsewhere", async () => {
+    rig();
+    await opened();
+    const late = slow(RELATION_NOTE);
+    const press = () => {
+      act(() => name().focus());
+      fireEvent.click(name());
+    };
+    press();
+    press();
+    await settle();
+    press();
+    act(() => river().querySelector<HTMLElement>("[data-stone-button]")?.focus());
+    await settle();
+    press();
+    fireEvent.pointerDown(document.querySelector(".journey-stones") as Element);
+    await settle();
+    press();
+    pressEscape();
+    await late.come();
+    expect(note()).toBeNull();
+    expect(name()).toHaveFocus();
+  });
+
+  it("says that it did not come", async () => {
+    rig();
+    await opened();
+    const late = slow(RELATION_NOTE);
+    fireEvent.click(name());
+    await late.fail();
+    expect(screen.getByRole("alert")).toHaveTextContent("keeper could not open the note");
+  });
+});
+
+describe("a feature's stone that comes late", () => {
+  it("leaves the person where they stand until it is here, then has the focus", async () => {
+    rig();
+    await opened();
+    const late = slow(FEATURE_STONE);
+    goTo("Messages");
+    await settle();
+    expect(crumbs()).toEqual(["All drives"]);
+    expect(within(flags()).getByRole("button", { name: "Go to Messages" })).not.toHaveAttribute(
+      "aria-current",
+    );
+    await late.come();
+    expect(await screen.findByRole("heading", { name: "Messages" })).toBeInTheDocument();
+    expect(crumbs()).toEqual(["All drives", "Messages"]);
+    expect(river()).toContainElement(document.activeElement as HTMLElement);
+  });
+
+  it("moves nobody who went on before it came", async () => {
+    rig();
+    await opened();
+    const late = slow(FEATURE_STONE);
+    goTo("Messages");
+    await settle();
+    await enter("Notes");
+    await late.come();
+    expect(crumbs()).toEqual(["All drives", "Notes"]);
+  });
+
+  it("says that it did not come, and they are where they were", async () => {
+    rig();
+    await opened();
+    const late = slow(FEATURE_STONE);
+    goTo("Messages");
+    await settle();
+    await late.fail();
+    expect(screen.getByRole("alert")).toHaveTextContent("keeper could not open this feature.");
+    expect(crumbs()).toEqual(["All drives"]);
+    goTo("Messages");
+    await settle();
+    expect(screen.queryByRole("alert")).toBeNull();
+    await late.come();
+    expect(await screen.findByRole("heading", { name: "Messages" })).toBeInTheDocument();
+  });
+});

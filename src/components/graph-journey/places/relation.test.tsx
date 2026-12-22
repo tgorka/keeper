@@ -18,14 +18,8 @@ import {
 } from "../../../../dev/river-fixture";
 import { Atlas, type AtlasAsk, driveKey } from "../atlas";
 import { type DrawnEdge, drawnEdges, FOUND_IN, RiverEdges, type StoneBox } from "../river-edges";
-import {
-  nodesOn,
-  PLACE_END,
-  type Relation,
-  RelationNote,
-  relationOf,
-  relationQuestions,
-} from "./relation";
+import { RelationNote, relationQuestions } from "./relation";
+import { nodesOn, PLACE_END, type Relation, relationOf } from "./relation-of";
 
 const [TG, NE] = RIVER_DRIVES;
 const ASK: AtlasAsk = {

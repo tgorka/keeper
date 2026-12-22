@@ -24,7 +24,15 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import {
+  type ReactNode,
+  type RefObject,
+  useEffect,
+  useId,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from "react";
 import type { NodeRefResolver } from "@/components/a2ui/node-ref-context";
 import type {
   DomainVm,
@@ -54,7 +62,9 @@ import {
   propertyOf,
   SAVED_SENTENCE,
   statusLock,
+  useInspector,
 } from "./use-inspector";
+import type { RiverTick } from "./use-river";
 
 const PRIORITIES: GraphRiverPriority[] = ["high", "normal", "low"];
 const MODES: { id: GraphStoneMode; label: string }[] = [
@@ -400,7 +410,11 @@ function SummaryHighlight({
 type FocusWanted = "save" | "edit" | "after-save" | "saving" | null;
 
 export interface WaterInspectorProps {
-  inspector: InspectorModel;
+  /** The inspected node, by its id in `drive`; `null` while there is none. */
+  node: string | null;
+  tick: RiverTick;
+  /** The reading while it stands, for what the map does to it: read it again, leave an edit. */
+  held: RefObject<InspectorModel | null>;
   /** Current focus stone, used to show collection member counts in the identity subtitle. */
   currentStone: GraphRiverStoneVm | null;
   /** Whether a file row (rather than the current collection) is selected. */
@@ -425,7 +439,9 @@ export interface WaterInspectorProps {
 }
 
 export function WaterInspector(props: WaterInspectorProps) {
-  const { inspector, currentStone, isSelectedFile, root, expanded, incomingShown } = props;
+  const { currentStone, isSelectedFile, root, expanded, incomingShown } = props;
+  const inspector = useInspector(props.drive, props.node, props.tick);
+  useImperativeHandle(props.held, () => inspector);
   const { model, shown } = inspector;
   const heading = useId();
   const viewLegend = useId();
