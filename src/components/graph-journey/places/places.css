@@ -1303,6 +1303,13 @@
   transform: rotate(45deg);
 }
 
+/* The same mark on a kept search's result, inside the line of its title. */
+.journey-found-new {
+  display: inline-block;
+  margin-inline: 0.55em 0.2em;
+  vertical-align: 0.12em;
+}
+
 .place-row[data-tone="warn"] :is(.journey-face-row-icon, .place-row-detail) {
   color: var(--place-warn);
 }

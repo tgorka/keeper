@@ -166,6 +166,8 @@ export interface SearchStoneProps {
   onAsk(question: SearchQuestion): void;
   /** What keeps this answer under a name (epic-journey-places). */
   keep?: ReactNode;
+  /** The results that are new in a kept search since it was last looked at, by link. */
+  fresh?: ReadonlySet<string>;
 }
 
 export function SearchStone(props: SearchStoneProps) {
@@ -305,6 +307,7 @@ export function SearchStone(props: SearchStoneProps) {
                 selected={hit.id === selected}
                 windowsOpen={windowsOpen}
                 canOpen={props.canOpen(hit)}
+                fresh={props.fresh?.has(hit.placed?.node.link ?? hit.file?.link ?? "") === true}
                 onPick={() => props.onPick(hit)}
                 onOpen={() => props.onOpen(hit)}
                 onMenu={(event) => props.onMenu(event, hit)}
@@ -384,6 +387,7 @@ function Found({
   selected,
   windowsOpen,
   canOpen,
+  fresh,
   onPick,
   onOpen,
   onMenu,
@@ -393,6 +397,7 @@ function Found({
   selected: boolean;
   windowsOpen: "desktop" | "mobile" | false;
   canOpen: boolean;
+  fresh: boolean;
   onPick(): void;
   onOpen(): void;
   onMenu(event: MouseEvent<HTMLElement>): void;
@@ -430,6 +435,11 @@ function Found({
       <Icon className="journey-face-row-icon" aria-hidden />
       <span id={name} className="journey-found-name">
         <Marked parts={hit.title} />
+        {fresh && (
+          <span className="place-row-new journey-found-new">
+            <span className="sr-only">, new</span>
+          </span>
+        )}
       </span>
       <span className="journey-found-end">
         {reasons.length > 0 && (

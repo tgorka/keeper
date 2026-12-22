@@ -178,9 +178,30 @@ export interface PinsPlaceInput {
    * its own) is taken, and says so instead of that it is empty.
    */
   pins?: PlacesDoc["pins"];
+  /** Every place there is here: the ones with no flag are offered under the slots. */
+  places?: readonly PlaceVm[];
+  /** Put the flag of a place up. */
+  pin?(place: PlaceVm): unknown;
 }
 
-export function pinsPlace({ flags, takeDown, go, pins = [] }: PinsPlaceInput): PlaceVm {
+export function pinsPlace(input: PinsPlaceInput): PlaceVm {
+  const { flags, takeDown, go, pins = [], places = [], pin: putUp } = input;
+  const flown = new Set(pins.map((pin) => (pin?.kind === "place" ? pin.id : null)));
+  const others = places
+    .filter(({ id }) => id !== PINS_PLACE && !flown.has(id))
+    .map(
+      (place): PlaceRow => ({
+        id: `place:${place.id}`,
+        title: place.title,
+        detail: place.reading.text,
+        icon: place.icon,
+        tone: place.reading.tone,
+        target: { to: "place", id: place.id },
+        ...(putUp === undefined
+          ? {}
+          : { acts: [{ id: "pin", label: "Pin", run: does(() => putUp(place)) }] }),
+      }),
+    );
   const rows = Array.from({ length: PIN_SLOTS }, (_, slot): PlaceRow => {
     const id = `slot:${slot}`;
     const where = SLOT_NAME[slot];
@@ -231,7 +252,7 @@ export function pinsPlace({ flags, takeDown, go, pins = [] }: PinsPlaceInput): P
           ? "All five are up. Take one down to pin another."
           : "A pinned stone keeps its flag on the bank.",
       acts: [],
-      rows,
+      rows: [...rows, ...others],
       empty: "",
       links: [],
     },

@@ -293,6 +293,7 @@ export function Stone(props: StoneProps) {
             className="journey-stone-button"
             data-stone-button={stone.node.id}
             aria-current={current || props.here ? "location" : undefined}
+            aria-label={props.eyebrow === undefined ? undefined : `${eyebrow} ${stone.node.title}`}
             onClick={(event) => {
               event.stopPropagation();
               props.onActivate(stone, place);
