@@ -4423,6 +4423,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-cypher"
+version = "0.14.4"
+dependencies = [
+ "serde_json",
+ "thiserror 2.0.21",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "keeper-daemon"
 version = "0.14.4"
 dependencies = [
@@ -4555,6 +4564,7 @@ name = "keeper-graph"
 version = "0.14.4"
 dependencies = [
  "futures-core",
+ "keeper-cypher",
  "keeper-files-api",
  "keeper-graph-api",
  "keeper-graph-protocol",
@@ -4825,6 +4835,25 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "ts-rs",
+]
+
+[[package]]
+name = "keeper-search"
+version = "0.14.4"
+dependencies = [
+ "keeper-graph-api",
+ "keeper-ports",
+ "keeper-testkit",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "unicase",
+ "unicode-normalization",
 ]
 
 [[package]]

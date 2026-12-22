@@ -1,7 +1,8 @@
 //! The graph module's catalogue (story 123.2; A-4): one operation per verb
-//! of `keeper-cli graph` — twenty-nine (113.5's seventeen, 116.5's
+//! of `keeper-cli graph` — thirty-two (113.5's seventeen, 116.5's
 //! `annotate`, 117.5's `outline` and `neighbours`, and the river journey's
-//! `river`, `view-node`, `find`, `watch` and `edit`, RJ/AD-3, plus three
+//! `river`, `view-node`, `find`, `watch` and `edit`, RJ/AD-3, its search's
+//! `search`, `cypher` and `vocabulary`, JS/AD-1, plus three
 //! execution-scoped context reads) — each naming
 //! the `(server, domain)` pair it addresses at `/target`.
 //!
@@ -23,15 +24,16 @@ mod inputs;
 mod journey_vm;
 mod river_vm;
 pub mod schemas;
+mod search_vm;
 mod ui_vm;
 mod wire_vm;
 
 pub use context::*;
 pub use gate::{edit_gate, edit_to_proposal, propose_gate, to_proposal, wire_gate};
 pub use inputs::{
-    Acknowledge, Annotate, Direction, Discard, Edit, Entity, EventId, Find, Inspect, Neighbours,
-    Outline, Page, ProposalRead, Proposals, Query, Reverse, River, Sync, Target, TargetOnly,
-    Targeted, ViewNode, Watch,
+    Acknowledge, Annotate, Cypher, Direction, Discard, Edit, Entity, EventId, Find,
+    GraphSearchMode, Inspect, Neighbours, Outline, Page, ProposalRead, Proposals, Query, Reverse,
+    River, Search, Sync, Target, TargetOnly, Targeted, ViewNode, Vocabulary, Watch,
 };
 pub use journey_vm::{
     GraphEditAnswerVm, GraphFindGroupVm, GraphFindHitVm, GraphFindVm, GraphWatchEventVm,
@@ -42,6 +44,7 @@ pub use river_vm::{
     GraphRiverPriority, GraphRiverRole, GraphRiverRowVm, GraphRiverStoneVm, GraphStoneMode,
     GraphStoneViewVm, GraphViewNodeVm, RiverLimits, RIVER_LIMITS,
 };
+pub use search_vm::*;
 pub use ui_vm::{
     GraphCollectionItemVm, GraphCollectionsVm, GraphConnectionVm, GraphDomainVm, GraphDomainsVm,
     GraphEditResultVm, GraphEditVm, GraphFileVm, GraphIntentVm, GraphNeighbourhoodVm,
@@ -646,6 +649,30 @@ pub static OPERATIONS: &[OperationSpec] = &[
             &[],
         )
     },
+    OperationSpec {
+        page: FOUND,
+        ..read(
+            "graph.search",
+            "the nodes and files that say or mean some words, best first with the passage that matched, from this device's search index",
+            (lean_defs::<Search>, lean::<GraphSearchVm>),
+            &["graph", "search"],
+            &["/text"],
+        )
+    },
+    read(
+        "graph.cypher",
+        "one openCypher query that only reads, over this device's replica: a table, or where the query is wrong",
+        (derived::<Cypher>, lean::<GraphCypherVm>),
+        &["graph", "cypher"],
+        &["/query"],
+    ),
+    read(
+        "graph.vocabulary",
+        "the kinds, relations, properties, tags and functions a Cypher query can name here, with counts",
+        (derived::<Vocabulary>, lean::<GraphVocabularyVm>),
+        &["graph", "vocabulary"],
+        &[],
+    ),
     base(
         "graph.watch",
         Kind::Stream,

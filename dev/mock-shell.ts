@@ -10223,6 +10223,9 @@ const RIVER_OPERATIONS = [
   "graph.river",
   "graph.view_node",
   "graph.find",
+  "graph.search",
+  "graph.cypher",
+  "graph.vocabulary",
   "graph.edit",
 ];
 const riverFake = riverTransport({

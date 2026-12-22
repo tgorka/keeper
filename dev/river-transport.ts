@@ -1,7 +1,7 @@
 /**
  * A `CoreTransport` over the river fixture (journey E02 S3): the operations the River view calls —
- * `app.domains`, `graph.river`, `graph.view_node`, `graph.find`, `graph.edit` and the `graph.watch`
- * stream — answered from `dev/river-fixture.ts`, so the journey's tests run the real
+ * `app.domains`, `graph.river`, `graph.view_node`, `graph.find`, `graph.search`, `graph.cypher`,
+ * `graph.vocabulary`, `graph.edit` and the `graph.watch` stream — answered from `dev/river-fixture.ts`, so the journey's tests run the real
  * `createCoreClient` over it and the browser rig (`dev/mock-shell.ts`) serves the same drive.
  *
  * `door` is the door `graph.edit` arrives through: `local` keeps an edit in this device's queue,
@@ -14,11 +14,15 @@
 import type { CoreFrame, CoreTransport } from "@/lib/core";
 import {
   CATALOGUE_DIGEST,
+  type Cypher,
   type GraphEditInput,
   type GraphFindInput,
   type GraphRiverInput,
+  type GraphSearchInput,
   type ViewNode,
+  type Vocabulary,
 } from "@/lib/core/gen/operations";
+import { readVocabulary, runCypher } from "./river-cypher-fixture";
 import {
   acceptRiverEdits,
   bumpRiverRevision,
@@ -33,6 +37,7 @@ import {
   riverRevision,
   viewNode,
 } from "./river-fixture";
+import { searchNodes } from "./river-search-fixture";
 
 export interface RiverTransportOptions {
   door?: RiverDoor;
@@ -111,6 +116,12 @@ export function riverTransport(options: RiverTransportOptions = {}): RiverTransp
         return viewNode(input as ViewNode);
       case "graph.find":
         return findNodes(input as GraphFindInput);
+      case "graph.search":
+        return searchNodes(input as GraphSearchInput);
+      case "graph.cypher":
+        return runCypher(input as Cypher);
+      case "graph.vocabulary":
+        return readVocabulary(input as Vocabulary);
       case "graph.edit": {
         const out = editNode(input as GraphEditInput, door, options.proposal);
         if (options.acceptAfterMs !== undefined && riverEditsWaiting()) {

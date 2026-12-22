@@ -169,7 +169,7 @@ fn the_propose_schema_accepts_what_the_parser_accepts() {
 /// four decide operations of class decide.
 #[test]
 fn every_operation_is_well_formed() {
-    assert_eq!(OPERATIONS.len(), 29);
+    assert_eq!(OPERATIONS.len(), 32);
     for spec in OPERATIONS {
         assert!(spec.id.starts_with("graph."), "{}", spec.id);
         let input = (spec.input)();
@@ -235,7 +235,12 @@ fn context_operations_are_reads_and_keep_execution_ids_out_of_responses() {
 /// no proposal and no wire rule.
 #[test]
 fn the_river_reads_are_plain_reads() {
-    for id in ["graph.river", "graph.view_node"] {
+    for id in [
+        "graph.river",
+        "graph.view_node",
+        "graph.cypher",
+        "graph.vocabulary",
+    ] {
         let spec = OPERATIONS
             .iter()
             .find(|s| s.id == id)
@@ -269,10 +274,14 @@ fn the_journey_operations_are_classed() {
         (page.cursor, page.limit, page.next),
         ("/after", "/limit", "/next")
     );
+    let search = op("graph.search");
+    assert_eq!((search.kind, search.effect), (Kind::Query, Effect::Read));
+    assert_eq!(search.proposal, ProposalForm::None);
+    assert_eq!(search.page.map(|p| p.next), Some("/next"));
     let watch = op("graph.watch");
     assert_eq!((watch.kind, watch.effect), (Kind::Stream, Effect::Read));
     assert_eq!(watch.proposal, ProposalForm::None);
-    for spec in [find, watch] {
+    for spec in [find, search, watch] {
         assert!(
             spec.wire_gate.is_none() && spec.to_proposal.is_none(),
             "{}",

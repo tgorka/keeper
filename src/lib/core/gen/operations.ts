@@ -6,7 +6,7 @@ import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "afa461e799ecce78c3037a4c745723856ff194d63e53a277bd25c7e186cfec6c";
+export const CATALOGUE_DIGEST = "708422b2bcb34f58c039b9e1756def0214718bc209f1962994a8e4ec2e6e1e92";
 
 export type { A2uiBatchVm };
 export type { LinkResolveInput };
@@ -529,6 +529,30 @@ export type CreateInput = {
    */
   title?: string | null;
   vault: string;
+};
+
+/**
+ * `graph.cypher` (JS/AD-4): one openCypher query that only reads, over the
+ * domain's graph on this device.
+ */
+export type Cypher = {
+  /**
+   * Only check the query: `problem` or nothing, and never a row.
+   */
+  check?: boolean;
+  /**
+   * The most rows answered: 1 to 1000.
+   */
+  limit?: number;
+  /**
+   * The values of its `$parameters`, as one JSON object in text.
+   */
+  params?: string;
+  /**
+   * The query, at most 16 KiB. Clauses that write are refused.
+   */
+  query: string;
+  target: GraphAcknowledgeTarget;
 };
 
 /**
@@ -1379,6 +1403,42 @@ export type GraphContextCheckInput = {
   target: GraphAcknowledgeTarget;
 };
 
+export type GraphCypherCellKind = "null" | "text" | "number" | "boolean" | "node" | "relation" | "path" | "list" | "map";
+
+export type GraphCypherCellVm = {
+  kind: GraphCypherCellKind;
+  nodes: Array<GraphPlacedNodeVm>;
+  relations: Array<GraphCypherRelationVm>;
+  text: string;
+  value: unknown;
+};
+
+export type GraphCypherOutput = {
+  columns: Array<string>;
+  domain: string;
+  elapsed_ms: number;
+  ok: boolean;
+  problem?: GraphCypherProblemVm | null;
+  revision: string;
+  rows: Array<Array<GraphCypherCellVm>>;
+  truncated: boolean;
+};
+
+export type GraphCypherProblemVm = {
+  end: number;
+  message: string;
+  replacement?: string | null;
+  start: number;
+  unfinished: boolean;
+};
+
+export type GraphCypherRelationVm = {
+  from: string;
+  id: string;
+  relation: string;
+  to: string;
+};
+
 export type GraphDecideInput = {
   decision: "approve" | "reject";
   proposal_digest: string;
@@ -1629,6 +1689,14 @@ export type GraphLock = "source" | "derived" | "server" | "none";
 export type GraphPendingOutput = {
   entries?: Array<Record<string, unknown>>;
   ok: boolean;
+};
+
+export type GraphPlacedNodeVm = {
+  collection?: GraphRiverNodeVm | null;
+  file_extension?: string | null;
+  incoming: number;
+  node: GraphRiverNodeVm;
+  path: Array<GraphRiverNodeVm>;
 };
 
 export type GraphPreviewReversalOutput = {
@@ -1921,6 +1989,94 @@ export type GraphRiverStoneVm = {
   view: GraphStoneViewVm;
 };
 
+export type GraphSearchFileVm = {
+  entry: string;
+  folder: string;
+  link: string;
+  name: string;
+};
+
+export type GraphSearchHitVm = {
+  file?: GraphSearchFileVm | null;
+  passage: Array<GraphSearchPartVm>;
+  placed?: GraphPlacedNodeVm | null;
+  reasons: Array<GraphSearchReason>;
+  score: number;
+  title: Array<GraphSearchPartVm>;
+};
+
+export type GraphSearchIndexVm = {
+  indexed: number;
+  meaning: GraphSearchState;
+  total: number;
+  words: GraphSearchState;
+};
+
+/**
+ * `graph.search` (JS/AD-1): the domain's nodes and files that say or mean
+ * some words, best first, from the search index this device keeps beside
+ * the replica.
+ */
+export type GraphSearchInput = {
+  /**
+   * The page cursor the previous page answered (`next`).
+   */
+  after?: string | null;
+  /**
+   * Only what is under this collection, at any depth.
+   */
+  collection?: string | null;
+  /**
+   * Only nodes of this kind.
+   */
+  kind?: string | null;
+  /**
+   * 1 to `graphFindPage`.
+   */
+  limit?: number;
+  mode?: GraphSearchMode;
+  /**
+   * Only nodes in one of these priority bands. One `--priority` per band.
+   */
+  priorities?: Array<GraphRiverPriority>;
+  /**
+   * Only nodes whose property `key` reads `value` as text, each written
+   * `key=value`. One `--property` per pair.
+   */
+  properties?: Array<string>;
+  /**
+   * Only nodes holding every one of these tags. One `--tag` per tag.
+   */
+  tags?: Array<string>;
+  target: GraphEditTarget;
+  /**
+   * 1 to 512 characters once trimmed. `"two words"` is a phrase and
+   * `-word` leaves a word out; case and diacritics never matter.
+   */
+  text: string;
+};
+
+export type GraphSearchMode = "best" | "words" | "meaning";
+
+export type GraphSearchOutput = {
+  count: number;
+  domain: string;
+  hits: Array<GraphSearchHitVm>;
+  index: GraphSearchIndexVm;
+  next?: string | null;
+  ok: boolean;
+  revision: string;
+};
+
+export type GraphSearchPartVm = {
+  hit: boolean;
+  text: string;
+};
+
+export type GraphSearchReason = "name" | "words" | "meaning";
+
+export type GraphSearchState = "ready" | "building" | "absent";
+
 export type GraphStatusOutput = {
   checkpoint?: unknown;
   fence?: unknown;
@@ -1987,6 +2143,53 @@ export type GraphViewNodeOutput = {
   revision: string;
   tags: Array<string>;
   view?: GraphStoneViewVm | null;
+};
+
+export type GraphVocabularyFunctionVm = {
+  class: string;
+  name: string;
+  signature: string;
+  summary: string;
+};
+
+export type GraphVocabularyJoinVm = {
+  count: number;
+  from: string;
+  relation: string;
+  to: string;
+};
+
+export type GraphVocabularyNameVm = {
+  count: number;
+  label: string;
+  name: string;
+};
+
+export type GraphVocabularyOutput = {
+  domain: string;
+  functions: Array<GraphVocabularyFunctionVm>;
+  joins: Array<GraphVocabularyJoinVm>;
+  kinds: Array<GraphVocabularyNameVm>;
+  ok: boolean;
+  properties: Array<GraphVocabularyPropertyVm>;
+  relations: Array<GraphVocabularyNameVm>;
+  revision: string;
+  tags: Array<GraphVocabularyTagVm>;
+};
+
+export type GraphVocabularyPropertyVm = {
+  count: number;
+  key: string;
+  kinds: Array<string>;
+  label: string;
+  relations: Array<string>;
+  samples: Array<string>;
+  value: string;
+};
+
+export type GraphVocabularyTagVm = {
+  count: number;
+  text: string;
 };
 
 export type GraphWatchOutput = {
@@ -3874,6 +4077,13 @@ export type ViewNode = {
 };
 
 /**
+ * `graph.vocabulary` (JS/AD-6): the names the domain's graph uses.
+ */
+export type Vocabulary = {
+  target: GraphAcknowledgeTarget;
+};
+
+/**
  * `graph.watch` (RJ/AD-3, KD/AD-9): a tick after each replica commit that
  * changes the domain's graph rows.
  */
@@ -4359,6 +4569,12 @@ export interface CoreOperations {
     input: ContextQueryInput;
     output: ContextQueryAnswer;
   };
+  "graph.cypher": {
+    kind: "query";
+    effect: "read";
+    input: Cypher;
+    output: GraphCypherOutput;
+  };
   "graph.decide": {
     kind: "command";
     effect: "decide";
@@ -4467,6 +4683,12 @@ export interface CoreOperations {
     input: GraphRiverInput;
     output: GraphRiverOutput;
   };
+  "graph.search": {
+    kind: "query";
+    effect: "read";
+    input: GraphSearchInput;
+    output: GraphSearchOutput;
+  };
   "graph.status": {
     kind: "query";
     effect: "read";
@@ -4490,6 +4712,12 @@ export interface CoreOperations {
     effect: "read";
     input: ViewNode;
     output: GraphViewNodeOutput;
+  };
+  "graph.vocabulary": {
+    kind: "query";
+    effect: "read";
+    input: Vocabulary;
+    output: GraphVocabularyOutput;
   };
   "graph.watch": {
     kind: "stream";

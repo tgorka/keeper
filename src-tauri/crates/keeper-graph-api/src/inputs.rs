@@ -332,6 +332,95 @@ pub struct Find {
     pub after: Option<String>,
 }
 
+/// How `graph.search` looks for words.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, ts_rs::TS,
+)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum GraphSearchMode {
+    /// By words and by meaning, both rankings merged.
+    #[default]
+    Best,
+    /// By the words alone.
+    Words,
+    /// By meaning alone (the embedding model's vectors).
+    Meaning,
+}
+
+fn search_page() -> u32 {
+    30
+}
+
+/// `graph.search` (JS/AD-1): the domain's nodes and files that say or mean
+/// some words, best first, from the search index this device keeps beside
+/// the replica.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Search {
+    pub target: Target,
+    /// 1 to 512 characters once trimmed. `"two words"` is a phrase and
+    /// `-word` leaves a word out; case and diacritics never matter.
+    pub text: String,
+    #[serde(default)]
+    pub mode: GraphSearchMode,
+    /// Only what is under this collection, at any depth.
+    #[serde(default)]
+    pub collection: Option<String>,
+    /// Only nodes of this kind.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// Only nodes holding every one of these tags. One `--tag` per tag.
+    #[serde(default)]
+    #[schemars(extend("x-cli-flag" = "tag"))]
+    pub tags: Vec<String>,
+    /// Only nodes in one of these priority bands. One `--priority` per band.
+    #[serde(default)]
+    #[schemars(extend("x-cli-flag" = "priority"))]
+    pub priorities: Vec<GraphRiverPriority>,
+    /// Only nodes whose property `key` reads `value` as text, each written
+    /// `key=value`. One `--property` per pair.
+    #[serde(default)]
+    #[schemars(extend("x-cli-flag" = "property"))]
+    pub properties: Vec<String>,
+    /// 1 to `graphFindPage`.
+    #[serde(default = "search_page")]
+    pub limit: u32,
+    /// The page cursor the previous page answered (`next`).
+    #[serde(default)]
+    pub after: Option<String>,
+}
+
+fn cypher_rows() -> u32 {
+    200
+}
+
+/// `graph.cypher` (JS/AD-4): one openCypher query that only reads, over the
+/// domain's graph on this device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Cypher {
+    pub target: Target,
+    /// The query, at most 16 KiB. Clauses that write are refused.
+    pub query: String,
+    /// The values of its `$parameters`, as one JSON object in text.
+    #[serde(default = "empty_params")]
+    pub params: String,
+    /// The most rows answered: 1 to 1000.
+    #[serde(default = "cypher_rows")]
+    pub limit: u32,
+    /// Only check the query: `problem` or nothing, and never a row.
+    #[serde(default)]
+    pub check: bool,
+}
+
+/// `graph.vocabulary` (JS/AD-6): the names the domain's graph uses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Vocabulary {
+    pub target: Target,
+}
+
 /// `graph.watch` (RJ/AD-3, KD/AD-9): a tick after each replica commit that
 /// changes the domain's graph rows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
