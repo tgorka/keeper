@@ -34,8 +34,11 @@ export interface CypherPanelProps {
   vocabulary: CypherVocabulary | null;
   /** Check a query without running it: `null` when nothing is wrong. */
   check(query: string): Promise<GraphCypherProblemVm | null>;
-  /** Names in the drives that say `text`, best first, at most ten. */
-  titles(text: string): Promise<CypherTitle[]>;
+  /**
+   * Names in the drives that say `text`, best first, at most ten; with `collection`, of folders
+   * alone or of files alone, so the ten are ones that fit.
+   */
+  titles(text: string, collection?: boolean): Promise<CypherTitle[]>;
   /** Down past the last line, or Escape with nothing of the panel's own left to close. */
   onLeave(to: "answer" | "bar"): void;
 }
