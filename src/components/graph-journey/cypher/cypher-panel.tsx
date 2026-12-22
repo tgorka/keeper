@@ -29,6 +29,7 @@ import {
   templateInWords,
   writeTemplate,
 } from "./templates";
+import { Told } from "./told";
 import { useCheck } from "./use-check";
 import { writeName } from "./write-name";
 import "./cypher.css";
@@ -316,7 +317,9 @@ export default function CypherPanel(props: CypherPanelProps) {
         <div id={line} className="cypher-line" role={problem ? "alert" : "status"}>
           {wrong ? (
             <>
-              <span className="cypher-problem">{wrong.message}</span>
+              <span className="cypher-problem">
+                <Told text={wrong.message} />
+              </span>
               {wrong.replacement != null && (
                 <button type="button" className="cypher-correct" onClick={correct}>
                   Use {wrong.replacement}

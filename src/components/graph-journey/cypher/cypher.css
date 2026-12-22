@@ -224,6 +224,11 @@
   color: color-mix(in srgb, var(--river-code-relation) 26%, var(--ink));
 }
 
+/* A word of a query in a sentence: a kind, a key, a relation. */
+.cypher-told {
+  font: 600 0.94em var(--font-mono);
+}
+
 .cypher-correct {
   border-radius: 999px;
   padding: 0 11px;

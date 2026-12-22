@@ -1,0 +1,356 @@
+# Search
+
+The River has a search bar in the sky. It searches every drive on the map, whatever stone you stand
+on, and shows what it found on a stone of its own, with a lantern on it. Put the lantern out (Escape,
+or the ×) and the river is as you left it.
+
+The first half of this page is for a person. The second, from [Cypher](#cypher), is the language the
+bar also takes; it is the same for agents, who reach all of it through
+[`keeper-cli` and MCP](#for-agents-keeper-cli-and-mcp).
+
+## Searching
+
+Press the bar, or Alt K (⌘ K on a Mac, Ctrl K elsewhere), and type. The answer comes as you type.
+
+| Tab | Finds |
+| --- | --- |
+| Best match | what has your words, and what means the same; start here |
+| Exact words | only what has your words, as you wrote them |
+| Meaning | what means the same, in Polish or in English, whatever its words are |
+| Cypher | what a question about how things are connected finds |
+
+- Capitals and accents never matter: `lodz` finds `Łódź`. The last word may be half written.
+- `"two words"` finds them side by side. `-word` leaves out what has that word.
+- Each result shows the passage that matched, with the matched words marked, and says why it is there:
+  `name`, `words` or `meaning`.
+- **Nothing narrows the search but the chips under the bar**: which drives, only under the stone you
+  are on, folders or files, a priority, a `#tag`, a `key=value`. Each one that is on is named on the
+  stone, and a press takes it off.
+- The stones on the right are the folders that hold most of what was found. Press one to look only
+  under it.
+- The last eight searches that found something are kept under **Recent**, on this device alone.
+
+The magnifier on a stone is another search: it filters that stone's own list and nothing else.
+
+### With a result
+
+| Do | What happens |
+| --- | --- |
+| click or Enter on a folder | go there; the search ends |
+| click a file | pick it; the arrow beside it opens it |
+| double click, or Enter on a file | open it |
+| I | the inspector |
+| right click, Menu or Shift F10 | everything else: Show on the map, Only under this folder, Copy link … |
+
+A file that is `not on the map` has no place in the graph. It opens like any other.
+
+### What is searched
+
+On this device, and nowhere else:
+
+- every folder and file on the map: its name, description, tags and properties;
+- every other live file of the drive, by its name and folder;
+- the text inside files, where this device holds the file: Markdown, plain text, HTML, Org and
+  reStructuredText; and, by words alone, tables, settings, logs and source code (CSV, JSON, TOML,
+  YAML and so on). A file over 2 MiB is found by its name.
+
+What lies under a folder called `node_modules`, `.git`, `.svn`, `target` or `__pycache__` is left out
+whole. keeper never downloads a file to search it. Text inside PDF and Office files, pictures and
+sound is not searched yet: such a file is found by its name.
+
+While keeper reads the files for the first time the stone says how far it is (`Reading the files:
+1,240 of 4,914`), and the results grow by themselves.
+
+**Meaning** needs keeper's embedding model on this device, and the background service `keeperd`,
+which reads with it. Without either the search goes by words and says so in one sentence.
+
+### Where the index is, and how to drop it
+
+Each drive has an index of its own on this device, one SQLite file beside the drive's replica:
+
+```text
+<data directory>/hq/servers/<server>/<drive>/<you>.search
+```
+
+The data directory is `~/Library/Application Support/dev.tgorka.keeper` on a Mac and
+`~/.local/share/dev.tgorka.keeper` on Linux. The file holds the words of your files, so only you can
+read it, and it goes when the drive leaves this device. The index of the largest drive we have takes
+about 185 MB with meanings, 84 MB without.
+
+It is a cache: nothing is lost with it. To drop it, quit keeper (and stop `keeperd`, where that keeps
+your drives), delete the `.search` file with its `.search-wal` and `.search-shm`, and start again.
+keeper builds a new one. One that is damaged, or was made by another version, is rebuilt by itself.
+
+## Asking the graph
+
+Words find what a file says. A question about how things are connected — which folder holds the most
+files, what links to this note, how two things are joined — is a query, and you need not know the
+language to ask one. In the **Cypher** tab:
+
+- **pick a sentence** and fill its blanks: `Files linked from [a note]`, `How [this] and [that] are
+  connected`, `What changed most recently in [a folder]`;
+- **or build one** from choices: `Find [folders] that [contain] [files]`, `show [how many of each]`;
+- **or look a name up** in the list of what your drives use, and press it;
+- **or type**: completion opens by itself, and Ctrl Space opens it anywhere.
+
+All four write text in the bar, so you see the query each choice makes. Run it with Ctrl Enter (⌘
+Enter). A mistake is underlined where it is, with one sentence and, when keeper knows what you meant,
+a button that writes it.
+
+### Reading an answer
+
+- One column of files or folders is a list, like any search.
+- Anything else is a table. What stands in it opens, is inspected and has a menu as a row of a list
+  does; the arrows walk it. A list in a cell shows three things and `+4`: press it to see them. A
+  long table scrolls, a wide one sideways too.
+- One row alone is written out, each column over its value, and a path goes down the stone with what
+  joins its steps.
+- A query runs in each drive on the map by itself and never joins two of them. Their rows stand drive
+  by drive. A drive that has no such name as the query uses is told in one line, and the others'
+  rows are there: it is a mistake only when no drive has it.
+- **Copy** takes every row of the answer, not only those in view, as a Markdown table with links, as
+  CSV, or as JSON. The window asks for 200 rows a drive, so an answer with more is copied as far as
+  that. Of a list longer than 20 things the first 20 are named and the others counted; JSON has the
+  ids of all.
+
+## Cypher
+
+keeper reads [openCypher](https://opencypher.org), the language of Neo4j: the part of it that reads.
+A query draws what it looks for. `(folder:Folder)` is a node of a kind, `-[:contains]->` a relation
+and the way it goes.
+
+```cypher
+MATCH (folder:Folder)-[:contains]->(file:File)
+RETURN folder, count(file) AS files
+ORDER BY files DESC
+LIMIT 25
+```
+
+Every query that stands in a block of its own like this one is run by a test, over a small harbour of
+a drive.
+
+### What is in the graph
+
+**Nodes.** `Folder` (its own name is `Collection`), `File` (`Resource`), other kinds a drive may
+have, such as `Concept`, and one `Tag` for each tag in use. A file that is not on the map is no node:
+[`search.words`](#starting-from-a-search) does not find it, and the bar's own search does.
+
+**Relations.** `contains` joins a folder to what is in it, `links_to` a file to what it links to,
+`HAS_TAG` anything to its tags. A drive may use more.
+
+**Properties.** What was written on the node, and what keeper knows of every one:
+
+| Property | What it is |
+| --- | --- |
+| `name`, `title` | its name; both say the same |
+| `path` | the folders down to it: `Notes/Journal/2026/Harbor walk` |
+| `description` | when it has one |
+| `extension` | a file's, in small letters: `'md'` |
+| `date` | as text: `'2026-12-18'` |
+| `priority` | `'high'`, `'normal'` or `'low'` |
+| `tags` | a list of texts, empty when there are none |
+| `id`, `kind` | its id, and its kind as the drive stores it |
+
+A `Tag` has `text`. A property that is not there is `null`, and a condition on `null` is not met.
+
+```cypher
+MATCH (file:File)
+WHERE file.status = 'draft' AND 'sea' IN file.tags
+RETURN file, file.path, file.date AS changed
+ORDER BY changed DESC
+```
+
+**Your drives' own names** are in the panel's list, and `graph.vocabulary` prints them with counts,
+the kinds a relation joins, and the most frequent values.
+
+### How a name is written
+
+Capitals never matter: `:folder` is `:Folder`. Many names are stored with a namespace, as
+`okf:links_to` and `okf:status`; write what follows the colon, `links_to` and `status`. Only when two
+end alike must you say which, whole and in backticks: `` file.`my:status` ``. A few names keeper knows
+in every drive, used there or not: `status`, `type`, `links_to` and others of its own. So a drive's
+own `my:status` is always written whole.
+A name with a space or another odd sign stands in backticks too.
+
+In several drives a name may be short in one and shared in another. The panel then offers the whole
+one, which all of them read.
+
+### What a query can do
+
+```cypher
+MATCH (:Folder {name: 'Notes'})-[:contains*]->(thing)
+RETURN DISTINCT thing
+ORDER BY thing.name
+```
+
+This is everything in a folder, at any depth. `*1..3` goes on for one to three relations, and `*` for
+as many as there are when only what it reaches is asked, with `RETURN DISTINCT` or in `EXISTS`. Any
+other `*` stops at 15 and says so.
+
+```cypher
+MATCH (one {name: 'Jetty repairs'}), (two {name: 'Tides'}),
+  path = shortestPath((one)-[*..8]-(two))
+RETURN path, length(path) AS steps
+```
+
+```cypher
+MATCH (thing)-[:HAS_TAG]->(:Tag {text: 'sea'})
+OPTIONAL MATCH (thing)-[:links_to]->(other)
+RETURN thing, collect(other) AS links
+ORDER BY size(links) DESC, thing.name
+```
+
+`OPTIONAL MATCH` keeps a thing that links to nothing; `collect` puts what it found in one list.
+
+```cypher
+MATCH (note:File)
+WHERE NOT EXISTS { (note)<-[:links_to]-() }
+RETURN note
+```
+
+```cypher
+MATCH (file:File)
+WHERE toLower(file.name) CONTAINS 'pilot' OR file.name =~ 'Tide.*'
+WITH file, CASE WHEN file.priority = 'low' THEN 'later' ELSE 'soon' END AS when
+RETURN when, count(*) AS files, collect(file.name) AS names
+```
+
+- **Clauses:** `MATCH`, `OPTIONAL MATCH`, `WHERE`, `WITH`, `UNWIND`, `RETURN`, `DISTINCT`,
+  `ORDER BY`, `SKIP`, `LIMIT`, `UNION`, `UNION ALL`, `CALL … YIELD`, `CALL { … }`.
+- **Patterns:** several at once, either way or both (`--`), several types (`[:contains|links_to]`),
+  any number of relations, properties inside (`{name: '…'}`), a name for the whole path,
+  `shortestPath`.
+- **Conditions:** `=`, `<>`, `<`, `>`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~`, `IS NULL`,
+  `AND`, `OR`, `XOR`, `NOT`, `CASE`, `EXISTS { … }`.
+- **Functions:** some seventy, for texts, numbers, lists, dates, paths and groups. The panel lists
+  them as you type, and `graph.vocabulary` prints each with what it does.
+- `CALL db.labels()`, `CALL db.relationshipTypes()` and `CALL db.propertyKeys()` list the names in
+  use, whole.
+
+### Dates
+
+**A date is text**, as `'2026-12-18'`, and texts of that form sort and compare as dates do. `date()`
+is today and `datetime()` is now, as text too; `duration('P30D')` or `duration({days: 30})` is a
+length of time, to add to a date or take from it.
+
+Two whole moments, each with a time and a zone, compare as the instants they are, whatever their
+zones. A moment beside a day alone goes by its own clock, so `file.date >= '2026-12-18'` holds all
+that was written on that day. `ORDER BY`, `min` and `max` put a moment at its instant in UTC.
+
+```cypher
+MATCH (file:File)
+WHERE file.date > date() - duration({days: 30})
+RETURN file, file.date, date(file.date).month AS month
+```
+
+`time()`, `localtime()` and `localdatetime()` are not there: use `datetime()`.
+
+### Starting from a search
+
+A query can start from what the search finds, and go on along the graph:
+
+```cypher
+CALL search.meaning('what a mooring costs', 25) YIELD node, score
+OPTIONAL MATCH (folder:Folder)-[:contains]->(node)
+RETURN node, folder, score
+ORDER BY score DESC
+```
+
+`search.words`, `search.meaning` and `search.best` take the words and, if you like, how many at most
+(50 unless you say, 500 at the most). They yield `node`, `score` from 0 to 1, and `passage`, the text
+that matched. Where there is no index they say so. Where there is no model `search.meaning` says so,
+and `search.best` goes by words.
+
+### What it does not do
+
+- **It only reads.** `CREATE`, `MERGE`, `SET`, `DELETE`, `DETACH DELETE`, `REMOVE`, `DROP`,
+  `LOAD CSV` and `FOREACH` are refused by name. Change things from the map or the inspector.
+- It never joins two drives.
+- SQL's words (`SELECT`, `GROUP BY`, `HAVING`, `LIKE`) are answered with how Cypher says it.
+- `USE`, `EXPLAIN`, `PROFILE` and hints with `USING` have nothing to do here, and it says so.
+
+### Limits
+
+A query over one of these stops, with a sentence that names it:
+
+| | |
+| --- | --- |
+| Time | 5 seconds |
+| Looked at | 5 million steps |
+| Held at once | 50,000 rows, 160 MB |
+| `*` with no upper number | 15 relations, unless only what it reaches is asked; `shortestPath` goes as far as it must, but 15 where a condition is on the whole path |
+| Columns | 64 |
+| The query's text | 16 KiB; a pattern of `=~`, 4 KiB |
+
+An answer over one of these is cut, and says so:
+
+| | |
+| --- | --- |
+| Rows | 200 a drive in the window; 1 to 1,000 for a caller, 200 unless it says |
+| The whole of it | 3 MB, cut after a whole row |
+| Things drawn | the first 20 in a cell, 200 in a row; the count is of all of them |
+
+Three queries run at once in one keeper, and one of these places is kept for the person at this
+device. A query that finds none waits two of its five seconds, then says `Other queries are still
+running. Try again in a moment.`
+
+## For agents: `keeper-cli` and MCP
+
+Three operations, all reads, over what this device holds of one drive. None asks the server for
+anything. They are reached like `graph.find`: through `keeper-cli`, and through keeper's MCP server
+for the drives the person lets agents read ([Local API](local-api.md)).
+
+| Operation | Answers |
+| --- | --- |
+| `graph.search` | what says or means some words, best first: a page of hits, each with its passage and why it matched, and how far the index is |
+| `graph.cypher` | a query's table, or the `problem` with it |
+| `graph.vocabulary` | the names a query can use in this drive, with counts, joins, frequent values, and the functions |
+
+With no keeper running, `keeper-cli` reads a `--state` of its own by itself. `keeper-cli serve` keeps
+an index there, as `<state>/<drive>.search`. Where there is none, `graph.search` goes by names,
+descriptions and properties and says so.
+
+**Ask for the names first.** `graph.vocabulary` prints each as a query writes it, ready to paste.
+
+```sh
+keeper-cli graph --database tgdrive vocabulary
+keeper-cli graph --database tgdrive search 'mooring fee' --mode best --limit 10
+keeper-cli graph --database tgdrive cypher \
+  "MATCH (f:Folder) OPTIONAL MATCH (f)-[:contains]->(n:File) RETURN f.name AS folder, count(n) AS files ORDER BY files DESC"
+```
+
+```text
+folder   files
+-------  -----
+Notes    3
+Harbour  0
+Empty    0
+3 rows.
+```
+
+```sh
+keeper-cli graph --database tgdrive cypher 'MATCH (n {name: $name}) RETURN n.path' --params '{"name": "Notes"}'
+keeper-cli graph --database tgdrive cypher "MATCH (n) RETURN n.titel" --check
+```
+
+```text
+No property of a node is called `titel` here; did you mean `title`? (characters 19 to 24)
+Write title there.
+```
+
+With `--json` a cell says what it is (`kind`), itself in words (`text`), itself as JSON (`value`, where
+a node is its id), and the nodes and relations in it.
+
+- `--limit` is the rows you want, 1 to 1,000. `truncated` says there were more.
+- `--params '{"name": "Notes"}'` gives values to `$name` in the query. Use it for any text you did not
+  write yourself, instead of putting it into the query.
+- `--check` only checks the query and returns no row.
+- **A mistake is an answer, not an error.** `problem` has one sentence, the range of the words at
+  fault (`start` and `end`, in UTF-16 units), what was probably meant (`replacement`), and
+  `unfinished` when the text so far is right and only goes on. Put `replacement` in place of that
+  range and ask again.
+- Over MCP, call the operation by its id with the same fields; `target` names the drive:
+  `{"target": {"server": "…", "domain": "tgdrive"}, "query": "…", "limit": 50}`.
+
+`graph.query` and its `KG-Cypher/1` are another, smaller language for a confined worker. Use
+`graph.cypher`.

@@ -5,7 +5,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CoreClient } from "@/lib/core";
 import type {
+  Cypher,
   DomainVm,
+  GraphCypherOutput,
+  GraphCypherProblemVm,
   GraphFindInput,
   GraphRiverInput,
   GraphRiverNodeVm,
@@ -26,6 +29,7 @@ import {
 } from "../../../dev/river-fixture";
 import {
   ALL_DRIVES,
+  type AskedWhere,
   Atlas,
   type AtlasAsk,
   driveKey,
@@ -608,5 +612,115 @@ describe("what is kept", () => {
     expect(one).not.toBe(other);
     expect(atlas.placesOf(other)).toEqual([{ drive: TEAM_DOMAIN, id: "same" }]);
     expect(atlas.idOf(TEAM_DOMAIN, "same")).toBe(other);
+  });
+});
+
+describe("a query of several drives", () => {
+  const QUERY = "MATCH (b:Berth) WHERE b.depth > 3 RETURN b.name";
+  const at = (word: string, message: string, replacement: string | null = null) => {
+    const start = QUERY.indexOf(word);
+    const problem: GraphCypherProblemVm = {
+      message,
+      start,
+      end: start + word.length,
+      unfinished: false,
+      replacement,
+    };
+    return problem;
+  };
+  const noKind = at("Berth", "No kind is called `Berth` here: there are Collection and Resource.");
+  const noKey = at("depth", "No property of a node is called `depth` here.");
+  const slow = {
+    ...at("MATCH", "This takes too long: the query was stopped after 5 seconds."),
+  };
+  /** The three drives, each answering a query with this problem, or with one row. */
+  const answering = (problems: Record<string, GraphCypherProblemVm | "fails" | null>) => {
+    const call = async (operation: string, input: unknown) => {
+      if (operation !== "graph.cypher") {
+        return operation === "graph.river"
+          ? riverFrame(input as GraphRiverInput)
+          : findNodes(input as GraphFindInput);
+      }
+      const { domain } = (input as Cypher).target;
+      const problem = problems[domain] ?? null;
+      if (problem === "fails") throw new Error("the replica is locked");
+      const cell = { kind: "text" as const, text: domain, value: domain, nodes: [], relations: [] };
+      return {
+        ok: true,
+        domain,
+        revision: "1",
+        columns: problem === null ? ["b.name"] : [],
+        rows: problem === null ? [[cell]] : [],
+        truncated: false,
+        elapsed_ms: 2,
+        problem,
+      } satisfies GraphCypherOutput;
+    };
+    return new Atlas({ call } as unknown as Pick<CoreClient, "call">, RIVER_DRIVES);
+  };
+  const EVERYWHERE: AskedWhere = { drives: null, hidden: [], under: null };
+  const ask = (atlas: Atlas, where = EVERYWHERE) =>
+    atlas.cypherAll({ query: QUERY, ...where, limit: 200, limitUnder: 1000 });
+  const [TG, NEURA, HOME] = [RIVER_DOMAIN, TEAM_DOMAIN, HOME_DOMAIN].map(({ domain }) => domain);
+
+  it("shows the rows of the drives that have the name, and says which have not", async () => {
+    const atlas = answering({ [TG]: noKind, [HOME]: noKind });
+    const answer = await ask(atlas);
+    expect(answer.problem).toBeNull();
+    expect(answer.parts.map(({ drive }) => drive.domain)).toEqual([NEURA]);
+    expect(answer.apart).toEqual([
+      { domain: TG, lacks: "Berth", why: noKind.message, again: false },
+      { domain: HOME, lacks: "Berth", why: noKind.message, again: false },
+    ]);
+    // Written, it is no mistake either.
+    expect(await atlas.checkCypher(QUERY, EVERYWHERE)).toBeNull();
+    // It is one where only drives that have it not are asked.
+    const there = { ...EVERYWHERE, drives: [driveKey(RIVER_DOMAIN), driveKey(HOME_DOMAIN)] };
+    expect(await atlas.checkCypher(QUERY, there)).toEqual(noKind);
+    expect((await ask(atlas, there)).problem).toEqual(noKind);
+  });
+
+  it("is no mistake while a drive that may have the name was not heard", async () => {
+    const atlas = answering({ [TG]: noKind, [NEURA]: "fails", [HOME]: noKind });
+    const { problem, parts, apart, failed } = await ask(atlas);
+    expect([problem, parts, failed]).toEqual([null, [], [NEURA]]);
+    expect(apart.map(({ domain, lacks }) => [domain, lacks])).toEqual([
+      [TG, "Berth"],
+      [HOME, "Berth"],
+    ]);
+    expect(await atlas.checkCypher(QUERY, EVERYWHERE)).toBeNull();
+    // What is no name of a drive's is wrong wherever it is run.
+    const goes = { ...at("name", "The query goes on."), unfinished: true };
+    const written = answering({ [TG]: goes, [NEURA]: "fails", [HOME]: goes });
+    expect((await ask(written)).problem).toEqual(goes);
+  });
+
+  it("says any other trouble of a drive as the drive says it", async () => {
+    const twice = at("depth", "`depth` could be `my:depth` or `yr:depth`: write the one you mean.");
+    const { apart, parts } = await ask(answering({ [NEURA]: slow, [HOME]: twice }));
+    expect(parts).toHaveLength(1);
+    expect(apart).toEqual([
+      { domain: NEURA, lacks: null, why: slow.message, again: true },
+      { domain: HOME, lacks: null, why: twice.message, again: false },
+    ]);
+  });
+
+  it("is a mistake when every drive says so: the one that read furthest, and knows what was meant", async () => {
+    const near = at("Berth", "No kind is called `Berth` here; did you mean `Berths`?", "Berths");
+    const told = async (...three: GraphCypherProblemVm[]) => {
+      const atlas = answering({ [TG]: three[0], [NEURA]: three[1], [HOME]: three[2] });
+      const { problem, parts, apart } = await ask(atlas);
+      expect([parts, apart]).toEqual([[], []]);
+      expect(await atlas.checkCypher(QUERY, EVERYWHERE)).toEqual(problem);
+      return problem;
+    };
+    expect(await told(noKind, noKind, noKind)).toEqual(noKind);
+    expect(await told(noKind, near, noKind)).toEqual(near);
+    // One has the kind, so what it says next is what is wrong.
+    expect(await told(noKind, near, noKey)).toEqual(noKey);
+    expect(await told(noKind, slow, noKey)).toEqual(slow);
+    // It goes on, where the word begins a name.
+    const goes = { ...at("name", "The query goes on."), unfinished: true };
+    expect(await told(noKind, goes, noKind)).toEqual(goes);
   });
 });

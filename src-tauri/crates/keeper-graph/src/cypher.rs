@@ -604,8 +604,9 @@ fn object(column: Option<&Json>) -> Map<String, Json> {
 
 /// A graph that knows every name the contract and the profile give, before
 /// any row is read. No field of a relation is a property of a node, nor the
-/// other way: `n.type` can only mean `okf:type`.
-fn vocabulary() -> keeper_cypher::GraphBuilder {
+/// other way: `n.type` can only mean `okf:type`. `graph.vocabulary` writes
+/// its names by them.
+pub(crate) fn vocabulary() -> keeper_cypher::GraphBuilder {
     // The profile is part of the build: it always reads.
     let profile = Profile::pinned().map_or_else(|_| Vec::new(), |profile| profile.names);
     let mut graph = Graph::builder();
