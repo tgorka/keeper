@@ -124,6 +124,9 @@ jobs:
           tool: cargo-nextest
       - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-runtime -p keeper-runtime-api -p keeper-app-api -p keeper-wire -p keeper-wire-api -p keeper-graph-api -p keeper-cli -p keeper-daemon -p keeperd -p keeper-web-host -p keeper-daemon-api
       - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-graph --features module
+      # The search's two crates: `keeper-cypher` holds a query to its memory by reading
+      # /proc/self/status, which macOS has not, so its bounds are proved in this job alone.
+      - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-cypher -p keeper-search
       # The a2ui module's tests (E02): `cfg(feature = "module")`, so a default
       # build of keeper-a2ui skips them.
       - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-a2ui --features module

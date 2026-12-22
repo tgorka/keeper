@@ -1,6 +1,7 @@
 //! What `CALL` can call: the graph's own names here, and whatever the
 //! caller adds through [`Procedures`] (JS/AD-5's `search.*`).
 
+use crate::budget::{Meter, Weight};
 use crate::graph::Graph;
 use crate::plan::Ex;
 use crate::problem::{Problem, Span};
@@ -52,6 +53,53 @@ impl Refusal {
     }
 }
 
+/// The memory a query may still hold. What a procedure holds of its own is
+/// the query's, so it is asked for before it is used.
+pub struct Room<'m>(&'m Meter<'m>);
+
+/// Memory taken of a [`Room`], given back when this goes.
+#[derive(Debug, Default)]
+pub struct Share {
+    _weight: Weight,
+}
+
+/// There is no room for it: the query is stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoRoom;
+
+impl<'m> Room<'m> {
+    pub(crate) fn of(meter: &'m Meter<'m>) -> Self {
+        Self(meter)
+    }
+
+    /// # Errors
+    ///
+    /// The query may not hold `bytes` more.
+    pub fn take(&self, bytes: usize) -> Result<Share, NoRoom> {
+        let taken = self.0.take(bytes, Span::default());
+        taken.map(|_weight| Share { _weight }).map_err(|_| NoRoom)
+    }
+}
+
+/// Why a call is not answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unanswered {
+    Refused(Refusal),
+    NoRoom,
+}
+
+impl From<Refusal> for Unanswered {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+impl From<NoRoom> for Unanswered {
+    fn from(_: NoRoom) -> Self {
+        Self::NoRoom
+    }
+}
+
 /// The procedures a caller adds to the language's own.
 pub trait Procedures {
     fn list(&self) -> &[Procedure];
@@ -68,13 +116,18 @@ pub trait Procedures {
 
     /// The rows of procedure `name`, each with one value a column it yields:
     /// a text, a number, a yes or no, or a node of `graph`. The time it takes
-    /// is the query's.
+    /// is the query's, and so is the memory, but for the rows it answers.
     ///
     /// # Errors
     ///
     /// Why it cannot answer.
-    fn call(&self, name: &str, values: &[Value], graph: &Graph)
-        -> Result<Vec<Vec<Value>>, Refusal>;
+    fn call(
+        &self,
+        name: &str,
+        values: &[Value],
+        graph: &Graph,
+        room: &Room<'_>,
+    ) -> Result<Vec<Vec<Value>>, Unanswered>;
 }
 
 /// No procedures but the language's own.
@@ -86,12 +139,18 @@ impl Procedures for NoProcedures {
         &[]
     }
 
-    fn call(&self, _: &str, _: &[Value], _: &Graph) -> Result<Vec<Vec<Value>>, Refusal> {
-        Err(Refusal {
+    fn call(
+        &self,
+        _: &str,
+        _: &[Value],
+        _: &Graph,
+        _: &Room<'_>,
+    ) -> Result<Vec<Vec<Value>>, Unanswered> {
+        Err(Unanswered::Refused(Refusal {
             value: None,
             message: "There is no such procedure.".to_owned(),
             replacement: None,
-        })
+        }))
     }
 }
 

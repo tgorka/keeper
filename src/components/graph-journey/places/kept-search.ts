@@ -9,7 +9,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { logFailure } from "@/lib/failure";
-import { type Atlas, type CypherPart, domainOf, driveKey, type SearchHit } from "../atlas";
+import { type Atlas, domainOf, driveKey, type SearchHit } from "../atlas";
 import { NO_QUESTION, type SearchQuestion } from "../search-question";
 import type { RiverTick } from "../use-river";
 import { askable, askCypher, askWords, type SearchAnswer } from "../use-search";
@@ -204,19 +204,15 @@ function reach(atlas: Atlas, { drives, under }: SearchQuestion, hidden: readonly
 export const linkOf = (hit: SearchHit): string | null =>
   hit.placed?.node.link ?? hit.file?.link ?? null;
 
-/** What an answer lists: its results, or a query's rows. */
-type Listed = Pick<SearchAnswer, "hits" | "table">;
+/** What can be new in an answer: its results, or what stands in the cells of a query's table. */
+const linksIn = ({ hits }: Pick<SearchAnswer, "hits">): string[] =>
+  hits.flatMap((hit) => linkOf(hit) ?? []);
 
-/** The nodes named in a row of a query's table: they are what can be new in it. */
-export const linksOfRow = (row: CypherPart["rows"][number]): string[] =>
-  row.flatMap(({ nodes }) => nodes.map(({ node }) => node.link));
-
-function linksIn({ hits, table }: Listed): string[] {
-  return [
-    ...hits.flatMap((hit) => linkOf(hit) ?? []),
-    ...(table ?? []).flatMap(({ rows }) => rows.flatMap(linksOfRow)),
-  ];
-}
+/** Drives that did not answer: what they hold is not known to be gone, or to be new. */
+const mute = ({ away, apart }: Pick<SearchAnswer, "away" | "apart">): string[] => [
+  ...away,
+  ...apart.map(({ domain }) => domain),
+];
 
 /** Whether more is found by asking once more: no drive was here, or the index is still being built. */
 function unfinished({ how }: SearchQuestion, said: Pick<SearchAnswer, "index" | "nowhere">) {
@@ -242,10 +238,10 @@ export function readOnStone(
   return {
     status,
     count,
-    more: answer.rest || answer.truncated,
+    more: answer.rest || answer.cut !== null,
     links: [...new Set(linksIn(answer))],
     fresh: [],
-    silent: [...answer.away, ...reach(atlas, question, hidden).out],
+    silent: [...mute(answer), ...reach(atlas, question, hidden).out],
   };
 }
 
@@ -266,6 +262,7 @@ async function find(
   const links = new Set<string>();
   const hits = new Set<string>();
   const away = new Set<string>();
+  const silent = new Set<string>();
   let after: string | null = null;
   for (;;) {
     const page: Awaited<ReturnType<typeof askWords>> = await (cypher ? askCypher : askWords)(
@@ -280,6 +277,7 @@ async function find(
     }
     // What an index still being built finds more of each time is not new.
     if (page.failed.length > 0 || unfinished(question, page)) return NOT_WHOLE;
+    for (const domain of mute(page)) silent.add(domain);
     for (const domain of page.away) away.add(domain);
     for (const { id } of page.hits) hits.add(id);
     for (const link of linksIn(page)) links.add(link);
@@ -288,9 +286,9 @@ async function find(
         found: {
           status: "ready",
           count: page.rows ?? (page.next === null ? hits.size : page.count),
-          more: page.next !== null || page.truncated || links.size > KEPT_HITS,
+          more: page.next !== null || page.cut !== null || links.size > KEPT_HITS,
           links: [...links].slice(0, KEPT_HITS),
-          silent: [...away, ...reach(atlas, question, hidden).out],
+          silent: [...silent, ...reach(atlas, question, hidden).out],
         },
         again: atlas.drives.some(({ domain }) => away.has(domain)),
       };

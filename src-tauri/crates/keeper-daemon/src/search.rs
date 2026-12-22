@@ -391,6 +391,8 @@ mod tests {
             text: "x".to_owned(),
             mode: GraphSearchMode::Words,
             most: 1,
+            until: None,
+            nodes: false,
         };
         search.rank(SERVER, domain, &question).is_some()
     }

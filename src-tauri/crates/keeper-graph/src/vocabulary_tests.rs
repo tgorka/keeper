@@ -7,13 +7,19 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use keeper_graph_api::{
+    GraphSearchIndexVm, GraphSearchReason, GraphSearchState, SearchIndex, SearchQuestion,
+    SearchRanked, SearchRanking,
+};
 use keeper_ports::{Replica, RowOp};
 use keeper_replica::SyncularReplica;
+use keeper_runtime::LocalDispatcher;
 use keeper_runtime_api::ErrorCode;
 use serde::Serialize;
 use tempfile::{tempdir, TempDir};
 
 use super::*;
+use crate::module::{DomainBinding, GraphConfig, GraphModule};
 use crate::river_tests::{dispatcher, edge, id, node, open, target, upsert, Seed, DB};
 
 // ── fixture ────────────────────────────────────────────────────────────
@@ -544,117 +550,186 @@ fn a_name_that_ends_as_the_profiles_does_is_written_whole() {
     );
 }
 
-/// What `name` finds among `names` by JS/AD-4's rule: the one spelt so, else
-/// the only one that is so in any case, else the only one that is so without
-/// its namespace.
-fn found<'n>(name: &str, names: &[&'n str]) -> Option<&'n str> {
-    let name = match name.strip_prefix('`').and_then(|n| n.strip_suffix('`')) {
-        Some(quoted) => quoted.replace("``", "`"),
-        None => name.to_owned(),
-    };
-    if let Some(exact) = names.iter().find(|n| **n == name) {
-        return Some(exact);
-    }
-    let name = name.to_lowercase();
-    let whole = |n: &str| n.to_lowercase() == name;
-    let short = |n: &str| n.split_once(':').is_some_and(|(_, n)| whole(n));
-    let any = names.iter().any(|n| whole(n));
-    let mut found = names
-        .iter()
-        .filter(|n| if any { whole(n) } else { short(n) });
-    match (found.next(), found.next()) {
-        (Some(only), None) => Some(only),
-        _ => None,
+/// Asks `graph.cypher` for one number, over the same rows.
+async fn counted(d: &LocalDispatcher, query: &str) -> Result<u64, String> {
+    let input = json!({"target": target(), "query": query});
+    let answer = d.call("graph.cypher", input).await.expect("an answer");
+    match answer["problem"]["message"].as_str() {
+        Some(problem) => Err(problem.to_owned()),
+        None => Ok(answer["rows"][0][0]["value"].as_u64().expect("a number")),
     }
 }
 
-/// Each printed name, read back among the names in use and the ones that
-/// always mean something, is the name it was printed for.
-#[test]
-fn every_printed_name_reads_back_as_the_name_it_stands_for() {
-    let mut ops = harbour();
-    ops.push(node(
-        30,
-        "my:folder",
-        "Shelf",
-        json!({"my:status": "new", "okf:title": "x", "my:date": "y", "my:Zażółć": 1, "a:b:c": 1,
-               "q:d:e": 1, "d:e": 1,
-               "a:`t": 1, "my:2nd": 1, "my:weight": 1}),
-    ));
-    ops.push(node(31, "my:place", "Quay", json!({})));
-    ops.push(edge(
-        200,
-        "my:links_to",
-        30,
-        31,
-        json!({"my:weight": 1, "okf:type": "x"}),
-    ));
-    ops.push(edge(201, "my:near to", 30, 31, json!({})));
-    let answer = World::of(ops).names();
-
-    // `printed` with its labels, among `always` and the stored names `used`,
-    // of which exactly `listed` are.
-    let reads = |printed: Vec<(&str, &str)>, always: &str, used: &str, listed: &str| {
-        let split = |names: &str| -> Vec<String> {
-            let names = names.split(' ').filter(|name| !name.is_empty());
-            names.map(|name| name.replace('+', " ")).collect()
-        };
-        let (always, used, mut listed) = (split(always), split(used), split(listed));
-        let names: HashSet<&str> = always.iter().chain(&used).map(String::as_str).collect();
-        let names: Vec<&str> = names.into_iter().collect();
-        let mut read = Vec::new();
-        for (name, words) in printed {
-            let stored = found(name, &names).unwrap_or_else(|| panic!("{name} finds one"));
-            assert_eq!(label(stored), words, "{name} finds {stored}");
-            read.push(stored);
-        }
-        read.sort_unstable();
-        listed.sort_unstable();
-        assert_eq!(read, listed);
-    };
-    let named = |list: &'_ [GraphVocabularyNameVm]| -> Vec<(String, String)> {
-        let list = list.iter();
-        list.map(|n| (n.name.clone(), n.label.clone())).collect()
-    };
-    fn lent(names: &[(String, String)]) -> Vec<(&str, &str)> {
-        let names = names.iter();
-        names.map(|(n, l)| (n.as_str(), l.as_str())).collect()
+/// Every kind, relation, join, property, value and tag listed, written into
+/// a query as it is printed, finds as many things as the list says: the
+/// names are the engine's own (E05-REQ-13).
+async fn every_name_finds_what_it_counts(ops: Vec<RowOp>) {
+    let w = World::of(ops);
+    let state = tempdir().expect("dir");
+    let d = dispatcher(state.path(), &w.replica);
+    let names = w.names();
+    let mut queries: Vec<(String, Option<u32>)> = Vec::new();
+    for kind in &names.kinds {
+        let query = format!("MATCH (n:{}) RETURN count(n)", kind.name);
+        queries.push((query, Some(kind.count)));
     }
-    let kinds = "Concept Collection Resource Tag my:folder my:place";
-    reads(
-        lent(&named(&answer.kinds)),
-        "Concept Collection Resource Tag Guidance Vocabulary Folder File",
-        kinds,
-        kinds,
-    );
-    let relations = "HAS_TAG contains sources okf:links_to okf:about my:links_to my:near+to";
-    reads(
-        lent(&named(&answer.relations)),
-        "HAS_TAG contains guidance_scope sources okf:about okf:related_to okf:links_to",
-        relations,
-        relations,
-    );
-    let of = |relation: bool| -> Vec<(&str, &str)> {
-        let entries = answer.properties.iter();
-        let entries = entries.filter(|p| p.kinds.is_empty() == relation);
-        entries
-            .map(|p| (p.key.as_str(), p.label.as_str()))
-            .collect()
-    };
-    let fields = "id kind title description description_source_id lifecycle lifecycle_revision \
-                  revision merged_into_id from_id to_id text name path extension priority date \
-                  tags okf:type okf:importance okf:status okf:summary okf:model okf:log \
-                  okf:predicate";
-    let on_nodes = "okf:type okf:status okf:importance okf:generated_at okf:extra \
-                    okf:profile_version my:reviewed my:status okf:title my:date my:Zażółć a:b:c \
-                    q:d:e d:e \
-                    a:`t my:2nd my:weight";
-    let on_relations = "order_key okf:predicate okf:source_title my:weight okf:type";
-    let used = format!("{on_nodes} {on_relations}");
-    let own = "id kind title description text name path extension priority date tags";
-    reads(of(false), fields, &used, &format!("{own} {on_nodes}"));
-    // A relation has a `type` of its own.
-    reads(of(true), &format!("{fields} type"), &used, on_relations);
+    for relation in &names.relations {
+        let query = format!("MATCH ()-[r:{}]->() RETURN count(r)", relation.name);
+        queries.push((query, Some(relation.count)));
+    }
+    for join in &names.joins {
+        let query = format!(
+            "MATCH (:{})-[r:{}]->(:{}) RETURN count(r)",
+            join.from, join.relation, join.to
+        );
+        queries.push((query, Some(join.count)));
+    }
+    for property in &names.properties {
+        let key = &property.key;
+        // The kinds, or the relations, that have it: a key is known by them.
+        let pattern = if property.relations.is_empty() {
+            format!("MATCH (x:{})", property.kinds.join("|"))
+        } else {
+            format!("MATCH ()-[x:{}]->()", property.relations.join("|"))
+        };
+        // A node without tags has an empty list of them.
+        let has = match key.as_str() {
+            "tags" => "size(x.tags) > 0".to_owned(),
+            _ => format!("x.{key} IS NOT NULL"),
+        };
+        let query = format!("{pattern} WHERE {has} RETURN count(x)");
+        queries.push((query, Some(property.count)));
+        for sample in &property.samples {
+            queries.push((
+                format!("{pattern} WHERE x.{key} = {sample} RETURN count(x)"),
+                None,
+            ));
+        }
+        if let (false, Some(sample)) = (property.kinds.is_empty(), property.samples.first()) {
+            // Written into the pattern too.
+            let kinds = property.kinds.join("|");
+            let query = format!("MATCH (x:{kinds} {{{key}: {sample}}}) RETURN count(x)");
+            queries.push((query, None));
+        }
+    }
+    for tag in &names.tags {
+        let text = keeper_cypher::text_literal(&tag.text);
+        let query = format!("MATCH (:Tag {{text: {text}}})<-[:HAS_TAG]-(n) RETURN count(n)");
+        queries.push((query, Some(tag.count)));
+    }
+    let mut wrong = Vec::new();
+    for (query, count) in &queries {
+        let found = counted(&d, query).await;
+        let right = match (&found, count) {
+            (Ok(found), Some(count)) => *found == u64::from(*count),
+            (Ok(found), None) => *found > 0,
+            (Err(_), _) => false,
+        };
+        if !right {
+            wrong.push(format!("{query} -> {found:?}, listed {count:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{:#?}", wrong);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn every_name_of_the_harbour_is_found_by_a_query() {
+    every_name_finds_what_it_counts(harbour()).await;
+}
+
+/// Names no one would choose and values no one would type, each a drive may
+/// hold: words of the language, letters in two Unicode forms, two names that
+/// end alike, a name that ends as a field does.
+#[tokio::test(flavor = "current_thread")]
+async fn every_odd_name_and_value_is_found_by_a_query() {
+    let mut ops = harbour();
+    let values = [
+        json!("O'Brien"),
+        json!("a\\b"),
+        json!("a\\"),
+        json!("two\nlines"),
+        json!("tab\tq\"`"),
+        json!("\u{1}\u{85}\u{2028}\u{feff}\u{1f600}"),
+        json!("$x"),
+        json!(1.5),
+        json!(-3),
+        json!(1e-7),
+        json!(-0.5),
+        json!(9_007_199_254_740_991_i64),
+        json!(true),
+        json!([]),
+        json!({}),
+        json!(["a", "b"]),
+        json!(["a", null]),
+        json!({"author": null}),
+        json!({"a b": 1, "order": 2, "x`y": 3}),
+        json!({"": 1}),
+        json!({"null": 1}),
+        json!([[1, -2.5e-9]]),
+        json!(""),
+        json!(" "),
+        json!("//x"),
+        json!("/*x"),
+        json!("2026-12-18"),
+        json!("2026-12-18T10:30:00Z"),
+    ];
+    for (n, value) in (1_000u32..).zip(values) {
+        let key = format!("v{n}:k{n}");
+        ops.push(node(n, "Concept", "Value", json!({key: value})));
+    }
+    let keys = [
+        "my:order",
+        "my:where",
+        "my:null",
+        "my:true",
+        "my:count",
+        "my:in",
+        "my:a b",
+        "my:a`b",
+        "my:2nd",
+        "my:Zażółć",
+        "my:x:y",
+        "my:x-y",
+        "my:x.y",
+        "my:order_key",
+        "my:predicate",
+        "okf:text",
+        "my:Id",
+        "my:EXTENSION",
+        "my:'q'",
+        "my:name",
+        "my:keys",
+        "my:_",
+        "my:end:",
+        "a::b",
+        "my:\u{1f600}",
+        "my: s",
+        "my:s",
+        "my:label",
+        "my:generated_at",
+        "my:status",
+        "yr:colour",
+        "zr:Colour",
+        "a:b:c",
+        "q:d:e",
+        "d:e",
+        "my:Caf\u{e9}",
+        "yr:Cafe\u{301}",
+        "yr:e\u{301}te\u{301}",
+        "my:type",
+        "okf:type",
+    ];
+    for (n, key) in (2_000u32..).zip(keys) {
+        ops.push(node(n, &format!("k{key}"), "Name", json!({key: "v"})));
+        let relation = format!("r{key}");
+        ops.push(edge(3_000 + n, &relation, n, TIDES, json!({key: "w"})));
+    }
+    for (n, kind) in (2_100u32..).zip(["my:file", "my:collection", "my:tag", "my:folder"]) {
+        ops.push(node(n, kind, "Kind", json!({})));
+    }
+    let more = json!({"okf:status": "e", "my:weight": 1});
+    ops.push(edge(9_000, "my:has_tag", 2_100, TIDES, more));
+    every_name_finds_what_it_counts(ops).await;
 }
 
 /// An archived, a merged and a `Vocabulary` node, an archived edge, and the
@@ -952,50 +1027,6 @@ fn a_replica_that_cannot_be_read_says_so() {
 // ── the rules, one table each ──────────────────────────────────────────
 
 #[test]
-fn a_name_is_short_only_when_no_other_ends_so() {
-    let ends = ends([
-        "Collection",
-        "Collection",
-        "okf:links_to",
-        "okf:status",
-        "my:Status",
-        "order_key",
-        "my:order_key",
-        "a:b:c",
-        "q:d:e",
-        "d:e",
-        "okf:near to",
-        "my:Zażółć",
-        "my:2nd",
-        "my:a`b",
-        "my:end:",
-        "my:",
-    ]);
-    for (name, expected) in [
-        ("Collection", "Collection"),
-        ("okf:links_to", "links_to"),
-        ("okf:status", "`okf:status`"),
-        ("my:Status", "`my:Status`"),
-        ("order_key", "order_key"),
-        ("my:order_key", "`my:order_key`"),
-        // The namespace ends at the first `:`.
-        ("a:b:c", "`b:c`"),
-        // What follows it is another name, whole.
-        ("q:d:e", "`q:d:e`"),
-        ("d:e", "e"),
-        ("okf:near to", "`near to`"),
-        ("my:Zażółć", "`Zażółć`"),
-        ("my:2nd", "`2nd`"),
-        ("my:a`b", "`a``b`"),
-        ("my:end:", "`end:`"),
-        // Nothing follows the namespace: there is no shorter name.
-        ("my:", "`my:`"),
-    ] {
-        assert_eq!(written(name, &ends), expected, "{name}");
-    }
-}
-
-#[test]
 fn a_label_is_the_end_in_words() {
     for (name, expected) in [
         ("Collection", "folder"),
@@ -1108,18 +1139,20 @@ fn only_a_real_day_is_a_date() {
     }
 }
 
-/// Story 5.1's list, each name once, each with what completion shows.
+/// The engine's own list and what the graph adds, each name once, each with
+/// what completion shows.
 #[test]
 fn the_languages_functions_are_all_there_once() {
-    let expected = "id labels type properties keys startNode endNode nodes relationships length \
-        size head last tail reverse range coalesce exists toLower toUpper trim lTrim rTrim replace \
-        split substring left right toString toInteger toFloat toBoolean abs ceil floor round sign \
-        sqrt rand date datetime timestamp count collect sum avg min max stDev percentileCont all \
-        any none single reduce db.labels db.relationshipTypes db.propertyKeys search.words \
-        search.meaning search.best";
     let functions = functions();
     let names: Vec<&str> = functions.iter().map(|f| f.name.as_str()).collect();
-    assert_eq!(names, expected.split_whitespace().collect::<Vec<_>>());
+    let own = keeper_cypher::functions().map(|word| word.name);
+    let all: Vec<&str> = own.chain(SEARCHES.iter().map(|s| s.name)).collect();
+    assert_eq!(names, all);
+    let once: HashSet<&str> = names.iter().copied().collect();
+    assert_eq!(once.len(), names.len());
+    for name in ["toLower", "collect", "db.labels", "search.meaning"] {
+        assert!(once.contains(name), "{name}");
+    }
     for function in &functions {
         let GraphVocabularyFunctionVm {
             name,
@@ -1129,7 +1162,9 @@ fn the_languages_functions_are_all_there_once() {
         } = function;
         assert!(signature.starts_with(&format!("{name}(")), "{signature}");
         assert!(
-            summary.ends_with('.') && !summary.contains('\n') && summary.chars().count() <= 80,
+            summary.ends_with(['.', '…'])
+                && !summary.contains('\n')
+                && summary.chars().count() <= 100,
             "{summary}"
         );
         assert!(
@@ -1237,5 +1272,78 @@ async fn a_large_domain_is_counted_in_time() {
     if !cfg!(debug_assertions) {
         assert!(cold <= Duration::from_millis(150), "cold {cold:?}");
         assert!(warm <= Duration::from_millis(5), "warm {warm:?}");
+    }
+}
+
+// ── the guide ──────────────────────────────────────────────────────────
+
+/// An index that finds every node of the harbour, whatever is asked.
+struct Everything;
+
+impl SearchIndex for Everything {
+    fn rank(&self, _: &str, _: &str, _: &SearchQuestion) -> Option<SearchRanking> {
+        let thing = |n: u32| SearchRanked {
+            node: Some(id(n)),
+            entry: None,
+            score: 1000 - n,
+            reasons: vec![GraphSearchReason::Meaning],
+            title: Vec::new(),
+            passage: Vec::new(),
+        };
+        Some(SearchRanking {
+            ranked: [HARBOUR, NOTES, TIDES, PILOT, JETTY].map(thing).into(),
+            index: GraphSearchIndexVm {
+                words: GraphSearchState::Ready,
+                meaning: GraphSearchState::Ready,
+                indexed: 5,
+                total: 5,
+            },
+            late: false,
+        })
+    }
+}
+
+/// Every query `docs/search.md` shows runs, and finds something.
+#[tokio::test(flavor = "current_thread")]
+async fn every_query_of_the_guide_runs() {
+    let w = World::of(harbour());
+    let state = tempdir().expect("dir");
+    let config = GraphConfig {
+        state: state.path().to_owned(),
+        worker: None,
+        macos_evidence: false,
+        worker_sha256: None,
+        ledger: None,
+    };
+    let domain = DomainBinding {
+        server: target()["server"].as_str().expect("a server").to_owned(),
+        database: DB.to_owned(),
+        actor: "ana".to_owned(),
+        client: "dev1".to_owned(),
+        source: Ok(w.source.clone()),
+    };
+    let module = GraphModule::searching(config, vec![domain], None, Some(Arc::new(Everything)));
+    let info = keeper_runtime::AppInfo {
+        version: "test".into(),
+        build: "test".into(),
+        snapshot_digest: String::new(),
+        domains: Vec::new(),
+        reserved_actions: Vec::new(),
+    };
+    let (_, d) = keeper_runtime::Runtime::build(info, vec![Arc::new(module)]).expect("starts");
+    let guide = include_str!("../../../../docs/search.md");
+    let queries: Vec<&str> = (guide.split("```cypher\n").skip(1))
+        .filter_map(|rest| rest.split("```").next())
+        .collect();
+    assert!(queries.len() >= 9, "{}", queries.len());
+    for query in queries {
+        let input = json!({"target": target(), "query": query});
+        let answer = d.call("graph.cypher", input).await.expect("an answer");
+        assert_eq!(answer["problem"], json!(null), "{query}");
+        // Which files are of the last thirty days, the day of the test says.
+        let any = answer["rows"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty());
+        assert!(any || query.contains("duration("), "{query} finds nothing");
     }
 }

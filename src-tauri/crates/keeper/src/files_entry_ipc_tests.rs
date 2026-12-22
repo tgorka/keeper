@@ -243,3 +243,10 @@ fn t2b_held_drive_returns_missing_error_for_unknown_files_id() {
         err.message
     );
 }
+
+#[test]
+fn a_sessions_scratch_file_is_marked_as_staying_here_not_waiting() {
+    let mark = entry_mark(DriveEntryStatus::Scratch, None);
+    assert_eq!(mark.status, FilesSyncStatusVm::Excluded);
+    assert_eq!(mark.detail.as_deref(), Some(SCRATCH_SENTENCE));
+}

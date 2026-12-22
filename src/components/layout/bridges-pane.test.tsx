@@ -43,8 +43,8 @@ const EMPTY_DISCOVERY: BridgeDiscoveryVm = { homeserver: "example.org", networks
 const TWO_NETWORK_DISCOVERY: BridgeDiscoveryVm = {
   homeserver: "example.org",
   networks: [
-    { networkId: "matrix", status: "notLoggedIn" },
-    { networkId: "instagram", status: "notLoggedIn" },
+    { networkId: "matrix", bot: "", status: "notLoggedIn" },
+    { networkId: "instagram", bot: "instagrambot", status: "notLoggedIn" },
   ],
 };
 
@@ -161,12 +161,32 @@ describe("BridgesPane", () => {
     expect(screen.queryByRole("button", { name: /Connect|Set up/ })).not.toBeInTheDocument();
   });
 
+  it("renders a card per bridge instance: hosted and self-hosted side by side", async () => {
+    bridgeDiscover.mockResolvedValue({
+      homeserver: "example.org",
+      networks: [
+        { networkId: "instagram", bot: "instagrambot", status: "notLoggedIn" },
+        { networkId: "instagram", bot: "sh-instagrambot", status: "notLoggedIn" },
+      ],
+    });
+    accountsStore.getState().hydrateAll([alice]);
+    renderPane();
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Set up Instagram" })).toBeInTheDocument();
+    });
+    expect(
+      screen.getByRole("button", { name: "Set up Instagram (self-hosted)" }),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText("Self-hosted")).toHaveLength(1);
+  });
+
   it("drops an uncatalogued discovered network (no card)", async () => {
     bridgeDiscover.mockResolvedValue({
       homeserver: "example.org",
       networks: [
-        { networkId: "matrix", status: "notLoggedIn" },
-        { networkId: "bogusnet", status: "configured" },
+        { networkId: "matrix", bot: "", status: "notLoggedIn" },
+        { networkId: "bogusnet", bot: "", status: "configured" },
       ],
     });
     accountsStore.getState().hydrateAll([alice]);

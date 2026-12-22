@@ -316,6 +316,9 @@ interface FoundProps {
   onPickFound(hit: SearchHit): void;
   onOpenFound(hit: SearchHit): void;
   onFoundMenu(event: MouseEvent<HTMLElement>, hit: SearchHit): void;
+  onButtonMenu(button: HTMLButtonElement, label: string, entries: RiverMenuEntry[]): void;
+  /** The name of the menu that is open. */
+  menuOpen: string | null;
   onAsk(question: SearchQuestion): void;
   onLeaveFound(): void;
   /** A row of the current stone to bring into view and focus, and a result of the search's. */
@@ -499,10 +502,11 @@ function JourneyMap(
 
   const ownBank = bankOf(frame, frame.focus);
   const hits = found?.hits;
+  const about = found?.about;
   const holding = useMemo(
     () =>
-      hits === undefined ? [] : foundIn(hits, frame.focus, (id) => atlas?.isRoot(id) ?? false),
-    [hits, frame.focus, atlas],
+      about === undefined ? [] : foundIn(about, frame.focus, (id) => atlas?.isRoot(id) ?? false),
+    [about, frame.focus, atlas],
   );
   /** The stone in the river. */
   const riverId = found !== null ? SEARCH_STONE : place !== null ? PLACE_STONE : frame.focus;
@@ -1006,6 +1010,8 @@ function JourneyMap(
                 onPick={props.onPickFound}
                 onOpen={props.onOpenFound}
                 onMenu={props.onFoundMenu}
+                onButtonMenu={props.onButtonMenu}
+                menuOpen={props.menuOpen}
                 onMore={search.loadMore}
                 onRetry={search.retry}
                 onLeaveTop={props.onLeaveFound}
@@ -1088,7 +1094,9 @@ function JourneyMap(
                       }
                     : found === null
                       ? {}
-                      : { note: foundNote(holding, stone.node.id, found.rest) })}
+                      : {
+                          note: foundNote(holding, stone.node.id, found.rest || found.cut !== null),
+                        })}
                 onActivate={(s, p) => {
                   if (s.node.id === CAME_FROM) props.onCameFrom();
                   else if (found === null || p !== "right") onActivate(s.node.id, p);
@@ -1306,9 +1314,18 @@ const onScenery = (target: EventTarget): boolean =>
   ) === null;
 
 const logRiverFailure = logFailure("journey.river");
+/**
+ * The row `el` is on: the thing itself, in a list or a table, or the row or the first thing of the
+ * cell whose button it is.
+ */
+const rowAt = (el: Element | null): HTMLElement | null =>
+  el?.closest<HTMLElement>("[data-row]") ??
+  el?.closest(".journey-face-row, td")?.querySelector<HTMLElement>("[data-row]") ??
+  null;
 
 /** The name of the Options menu. */
 const OPTIONS = "Map options";
+const MENU = '[role="menu"]';
 /** The inspector, as focus moves in and out of it. */
 const INSPECTOR = ".journey-water-inspector";
 const INSPECTOR_FOLD = `${INSPECTOR} [data-fold]`;
@@ -1507,7 +1524,7 @@ export default function RiverView({
   const cypher = search.question.how === "cypher";
   // For the query that is written, and for the questions offered before a word is.
   const asking = cypher || search.question.text.trim() === "";
-  const help = useCypherHelp(atlas, shown.hidden, search.unfolded && asking);
+  const help = useCypherHelp(atlas, shown.hidden, search.unfolded && asking, search.question);
   /** The result picked on the search stone: the map's own selection waits for the search to end. */
   const [pickedId, setPickedId] = useState<string | null>(null);
   const picked =
@@ -1610,14 +1627,19 @@ export default function RiverView({
     const answer = mapRef.current?.querySelector<HTMLElement>(FOUND_STONE) ?? null;
     if (answer === null) return false;
     const first = answer.querySelector<HTMLElement>(FIRST_FOUND);
-    if (first === null && top !== null) {
-      // Scrolled away from it: the list goes back to its top first.
+    const list = answer.querySelector<HTMLElement>(".journey-face-scroller");
+    const table = answer.querySelector<HTMLElement>("[data-answer-table]");
+    if (table === null && first === null && top !== null) {
+      // Scrolled away from it: the list goes back to its top first. A table may still be on its way:
+      // the stone has the cursor until it is there.
+      if (list === null) answer.focus({ preventScroll: true });
       setRevealFound(top);
       return true;
     }
-    const list = answer.querySelector(".journey-face-scroller");
-    if (list !== null) list.scrollTop = 0;
-    (first ?? answer).focus({ preventScroll: true });
+    for (const one of [list, table]) if (one !== null) one.scrollTop = 0;
+    // A table's first row may have nothing to go to, and all of it: then it has the cursor itself.
+    const target = first ?? table?.querySelector<HTMLElement>("[data-row]") ?? table ?? answer;
+    target.focus({ preventScroll: true });
     return true;
   };
 
@@ -1641,17 +1663,27 @@ export default function RiverView({
   // the river takes it. Focus a person let go of, by pressing the water, is not brought back, and a
   // row that was scrolled away is not either.
   const held = useRef<Element | null>(null);
+  /** What had it when a menu took it: a menu that only copied something gives it back. */
+  const beforeMenu = useRef<Element | null>(null);
   const lost = () => {
-    if (held.current === null || held.current.isConnected || focusAfter.current !== null) return;
+    const gone = held.current;
+    if (gone === null || gone.isConnected || focusAfter.current !== null) return;
     held.current = null;
     const active = document.activeElement;
     if (active !== null && active !== document.body) return;
+    const back = gone.closest(MENU) === null ? null : beforeMenu.current;
+    if (back instanceof HTMLElement && back.isConnected) {
+      back.focus({ preventScroll: true });
+      return;
+    }
     if (!focusFound()) focusHome();
   };
   // biome-ignore lint/correctness/useExhaustiveDependencies: each of them may have unmounted what had focus.
   useEffect(lost, [found?.question, search.unfolded]);
   useEffect(() => {
-    if (held.current?.closest("[data-index]") === null) lost();
+    // A row that a reading took away is told below, with the one that takes its place.
+    const { current } = held;
+    if (current?.closest("[data-index]") === null && rowAt(current) === null) lost();
   });
 
   // A tick can take the result that has focus out of the answer: the next one has it then, else the
@@ -1659,10 +1691,9 @@ export default function RiverView({
   // it away before this is drawn.
   const listed = useRef({ found, order: search.order });
   /** The result that has focus while this is drawn, before it goes. */
+  const focusedRow = rowAt(document.activeElement);
   const focused =
-    document.activeElement
-      ?.closest("[data-index]")
-      ?.querySelector<HTMLElement>(`[data-row-of="${SEARCH_STONE}"]`)?.dataset.row ?? null;
+    focusedRow?.dataset.rowOf === SEARCH_STONE ? (focusedRow.dataset.row ?? null) : null;
   // biome-ignore lint/correctness/useExhaustiveDependencies: only another reading takes a row away.
   useEffect(() => {
     const { found: was, order } = listed.current;
@@ -2811,8 +2842,7 @@ export default function RiverView({
     }
     // Enter opens the stone or selects the row it is on; on any other control it is that
     // control's own (Options, Retry…).
-    const hitId = target?.closest(".journey-face-row")?.querySelector<HTMLElement>("[data-row]")
-      ?.dataset.row;
+    const hitId = rowAt(target)?.dataset.row;
     if (found !== null && target !== null) {
       const result = found.hits.find((one) => one.id === hitId);
       if (onFoundKey(event, action.type, target, result)) return;
@@ -3346,6 +3376,17 @@ export default function RiverView({
     setContextMenu({ x, y, label: `${node.title} actions`, entries });
   };
 
+  /** The menu of a button on a stone, under it; pressed again, it closes. */
+  const openButtonMenu = (button: HTMLButtonElement, label: string, entries: RiverMenuEntry[]) => {
+    if (contextMenu?.label === label) {
+      setContextMenu(null);
+      button.focus();
+      return;
+    }
+    const { left, bottom } = button.getBoundingClientRect();
+    setContextMenu({ trigger: button, x: left, y: bottom + 4, label, entries });
+  };
+
   const searchChord = useSearchChordLabel();
   /** Options: everything the map can do that is not on a stone. A right click on the water opens it. */
   const openMapContextMenu = (event: MouseEvent<HTMLElement>) => {
@@ -3532,6 +3573,9 @@ export default function RiverView({
           onPlacesKey(step);
         }}
         onFocus={(event) => {
+          if (event.target.closest(MENU) !== null && held.current?.closest(MENU) == null) {
+            beforeMenu.current = held.current;
+          }
           held.current = event.target;
           const wanted = focusAfter.current;
           if (wanted !== null && !event.target.matches(wanted)) focusAfter.current = null;
@@ -3699,6 +3743,8 @@ export default function RiverView({
                   }}
                   onOpenFound={openFound}
                   onFoundMenu={openFoundMenu}
+                  onButtonMenu={openButtonMenu}
+                  menuOpen={contextMenu?.label ?? null}
                   onAsk={askAgain}
                   onLeaveFound={() => searchRef.current?.focus()}
                   reveal={reveal}

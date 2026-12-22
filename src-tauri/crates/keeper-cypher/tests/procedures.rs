@@ -7,10 +7,10 @@ mod common;
 use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
-use common::{ask_with, called_wrong_with, drive, rows, Drawing, Limits, LIMITS};
+use common::{ask_by, ask_with, called_wrong_with, drive, rows, Drawing, Limits, LIMITS};
 use keeper_cypher::{
-    Budget, Cause, Column, Graph, NodeId, Params, Problem, Procedure, Procedures, Refusal, Table,
-    Value,
+    Budget, Cause, Column, Graph, NodeId, Params, Problem, Procedure, Procedures, Refusal, Room,
+    Share, Table, Unanswered, Value,
 };
 use serde_json::json;
 
@@ -45,6 +45,12 @@ struct Near {
     /// The time, of which each call takes `takes`.
     now: Cell<Duration>,
     takes: Duration,
+    /// The memory each call takes while it looks, and what it keeps of it.
+    looks: usize,
+    keeps: usize,
+    kept: RefCell<Vec<Share>>,
+    /// How many bytes each passage has beside its words.
+    wide: usize,
 }
 
 impl Near {
@@ -85,11 +91,14 @@ impl Procedures for Near {
         name: &str,
         values: &[Value],
         graph: &Graph,
-    ) -> Result<Vec<Vec<Value>>, Refusal> {
+        room: &Room<'_>,
+    ) -> Result<Vec<Vec<Value>>, Unanswered> {
         assert_eq!(name, "find.near");
         let given = values.iter().map(|value| value.to_text(graph)).collect();
         self.calls.borrow_mut().push(given);
         self.now.set(self.now.get() + self.takes);
+        let _looking = room.take(self.looks)?;
+        self.kept.borrow_mut().push(room.take(self.keeps)?);
         Self::wrong(&values.iter().map(Some).collect::<Vec<_>>())?;
         let most = match values.get(1) {
             Some(Value::Int(most)) => u32::try_from(*most).expect("few"),
@@ -100,7 +109,7 @@ impl Procedures for Near {
                 vec![
                     Value::Node(NodeId(i)),
                     Value::Float(1.0 - f64::from(i) / 10.0),
-                    Value::from("passage ".repeat(40)),
+                    Value::from("passage ".repeat(40) + &" ".repeat(self.wide)),
                 ]
             })
             .collect())
@@ -285,6 +294,77 @@ fn a_procedure_s_texts_are_counted() {
         problem.message.starts_with("This needs too much memory"),
         "{problem:?}"
     );
+}
+
+/// What a procedure uses while it looks is the query's until it answers, and
+/// what it keeps for the next call as long as it keeps it.
+#[test]
+fn a_procedure_s_own_memory_is_the_query_s() {
+    let g = drive();
+    let ask = |looks: usize, keeps: usize, times: usize| {
+        let near = Near {
+            looks,
+            keeps,
+            ..Near::default()
+        };
+        let query =
+            format!("UNWIND range(1, {times}) AS i CALL find.near('fee', 1) YIELD node RETURN i");
+        let answer = ask_with(&g, &query, &Params::new(), &near, &LIMITS);
+        let calls = near.calls.borrow().len();
+        answer.map(|table| table.rows.len()).map_err(|problem| {
+            let words = query[problem.span.start..problem.span.end].to_owned();
+            (problem.message, problem.cause, words, calls)
+        })
+    };
+    let megabytes = |n: usize| n << 20;
+    let stopped = |calls| {
+        Err((
+            "This needs too much memory: the query was stopped at 160 MB. Ask for fewer rows, or for less in each.".to_owned(),
+            Cause::Limit,
+            "CALL find.near('fee', 1) YIELD node".to_owned(),
+            calls,
+        ))
+    };
+    assert_eq!(ask(megabytes(150), 0, 9), Ok(9), "given back each time");
+    assert_eq!(ask(megabytes(161), 0, 9), stopped(1));
+    assert_eq!(ask(0, megabytes(30), 5), Ok(5));
+    assert_eq!(ask(0, megabytes(30), 9), stopped(6));
+    assert_eq!(ask(megabytes(90), megabytes(30), 9), stopped(3));
+}
+
+/// The rows a call answers are held until all are handed on, and so are the
+/// texts in them, whichever columns the query takes.
+#[test]
+fn the_rows_a_procedure_answers_are_counted_with_their_texts() {
+    let g = drive();
+    let near = Near {
+        wide: 300 << 10,
+        ..Near::default()
+    };
+    let little = Limits {
+        bytes: 2 << 20,
+        ..LIMITS
+    };
+    let ask = |most: usize| {
+        let query = format!("CALL find.near('fee', {most}) YIELD node RETURN count(node) AS c");
+        ask_with(&g, &query, &Params::new(), &near, &little)
+    };
+    assert_eq!(rows(&g, &ask(5).expect("1.5 MB")), [json!([5])]);
+    assert_eq!(ask(9).expect_err("2.7 MB").cause, Cause::Limit);
+}
+
+/// Once the time is up, that is what is said, whatever a call says of itself.
+#[test]
+fn a_call_that_ends_too_late_is_out_of_time() {
+    let g = drive();
+    let near = Near {
+        takes: Duration::from_secs(6),
+        ..Near::default()
+    };
+    let query = "UNWIND ['nowhere'] AS w CALL find.near(w) YIELD node RETURN node";
+    let clock = || near.now.get();
+    let answer = ask_by(&clock, &g, query, &Params::new(), &near, &LIMITS);
+    assert_eq!(answer.expect_err("too late").cause, Cause::Limit);
 }
 
 /// A procedure is not charged for a walk of the graph that it does not make:

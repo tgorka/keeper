@@ -353,11 +353,14 @@ fn the_largest_drive_in_numbers() {
         }
     }
     asked.rank(GraphSearchMode::Best, "warm");
+    // As many as one query yields at most; and what asking for more costs,
+    // since more must be read to know which come first.
     let mut p95 = Vec::new();
-    for mode in [
-        GraphSearchMode::Words,
-        GraphSearchMode::Best,
-        GraphSearchMode::Meaning,
+    for (mode, most) in [
+        (GraphSearchMode::Words, 500),
+        (GraphSearchMode::Best, 500),
+        (GraphSearchMode::Meaning, 500),
+        (GraphSearchMode::Words, 2_000),
     ] {
         let mut hits = 0;
         let mut slowest = (Duration::ZERO, String::new());
@@ -365,8 +368,16 @@ fn the_largest_drive_in_numbers() {
         let times = typed
             .iter()
             .map(|text| {
+                let question = SearchQuestion {
+                    text: text.clone(),
+                    mode,
+                    nodes: false,
+                    most,
+                    until: None,
+                };
                 let (began, before) = (Instant::now(), processor());
-                hits += asked.hits(mode, text).len();
+                let ranking = asked.0.rank(SERVER, DB, &question).expect("an index");
+                hits += ranking.ranked.len();
                 let took = began.elapsed();
                 cost.push(processor() - before);
                 if took > slowest.0 {
@@ -376,7 +387,7 @@ fn the_largest_drive_in_numbers() {
             })
             .collect();
         p95.push(spread(
-            &format!("{mode:?}, {} hits each", hits / typed.len()),
+            &format!("{mode:?} of {most}, {} hits each", hits / typed.len()),
             times,
         ));
         spread("  of it the processor's", cost);

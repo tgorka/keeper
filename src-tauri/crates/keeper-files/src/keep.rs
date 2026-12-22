@@ -314,6 +314,7 @@ impl Files {
         let labelled = self.labelled_entries()?;
         let rules = self.pin_rule_set(drive)?;
         let pins = self.local.pins(drive)?;
+        let scratch = crate::writeback::scratch_scope(&self.local.roles(drive)?);
         for row in self.local.rows(drive)? {
             if let Some(tmp) = row.fetch_tmp.as_deref() {
                 // A download a cut interrupted resumes while its entry is
@@ -419,6 +420,10 @@ impl Files {
                     let selected = pins.contains(&entry.id)
                         || rules.source_of(&path, entry.size) == PinSource::Rule;
                     if !upstream_moved || selected || !settled {
+                        continue;
+                    }
+                    // A session's scratch is the machine's: keeper does not take it out.
+                    if scratch.session_workspace_lock(&path, false) {
                         continue;
                     }
                     let Some(seen) = self.local.seen(&row.entry_id)? else {

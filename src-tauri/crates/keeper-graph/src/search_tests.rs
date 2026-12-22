@@ -151,6 +151,7 @@ impl SearchIndex for Told {
                 indexed: 3,
                 total: 4,
             },
+            late: false,
         })
     }
 }
@@ -550,6 +551,19 @@ async fn without_an_index_the_names_answer() {
         assert_eq!(answer.hits[0].title, [part("Tide table", false)]);
         assert_eq!(answer.hits[0].reasons, [GraphSearchReason::Words]);
     }
+}
+
+/// A filter only a node can pass is told to the index, so files off the map
+/// take no place of the most it ranks.
+#[tokio::test]
+async fn a_filter_of_nodes_asks_the_index_for_nodes_alone() {
+    let w = World::new();
+    w.rank(Vec::new());
+    w.search(json!({"text": "water"})).await;
+    w.search(json!({"text": "water", "kind": "Resource"})).await;
+    w.search(json!({"text": "water", "tags": ["boat"]})).await;
+    let nodes: Vec<bool> = w.told.asked().iter().map(|(.., q)| q.nodes).collect();
+    assert_eq!(nodes, [false, true, true]);
 }
 
 #[test]

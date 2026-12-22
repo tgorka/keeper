@@ -427,7 +427,7 @@ describe("while typing", () => {
   it("underlines a kind there is not and corrects it", async () => {
     await opened();
     await type("MATCH (n:Folders) RETURN n");
-    await waitFor(() => expect(line()).toContain("There is no kind “Folders”."));
+    await waitFor(() => expect(line()).toContain("No kind is called Folders here"));
     expect(document.querySelector(".cypher-wrong")?.textContent).toBe("Folders");
     fireEvent.click(screen.getByRole("button", { name: "Use Collection" }));
     expect(text()).toBe("MATCH (n:Collection) RETURN n");
@@ -444,7 +444,7 @@ describe("while typing", () => {
     await act(async () => {});
     expect(line()).toBe("");
     act(() => editor().dispatch({ selection: { anchor: 0 } }));
-    expect(line()).toContain("There is no kind “Folders”.");
+    expect(line()).toContain("No kind is called Folders here");
   });
 
   it("takes a half-written query for what it is", async () => {
@@ -475,7 +475,7 @@ describe("while typing", () => {
   it("refuses to write in the search's own words", async () => {
     await opened({ start: "MATCH (n) DELETE n" });
     await waitFor(() =>
-      expect(line()).toBe("This search only reads. Change things from the map or the inspector."),
+      expect(line()).toBe("A query here only reads the graph: DELETE would change something."),
     );
   });
 
@@ -607,7 +607,7 @@ describe("leaving, and nothing to help with", () => {
     await act(() => new Promise((done) => setTimeout(done, 50)));
     const field = screen.getByRole("textbox", { name: "Cypher query" });
     fireEvent.change(field, { target: { value: "match (n:Folders) return n" } });
-    await waitFor(() => expect(line()).toContain("There is no kind “Folders”."));
+    await waitFor(() => expect(line()).toContain("No kind is called Folders here"));
     fireEvent.click(screen.getByRole("button", { name: "Use Collection" }));
     expect(field).toHaveValue("match (n:Collection) return n");
     // The button is gone, and the cursor is after what it wrote.
@@ -658,7 +658,9 @@ describe("for everybody", () => {
     const field = screen.getByRole("combobox", { name: "Cypher query" });
     expect(field).toHaveAttribute("aria-expanded", "true");
     expect(field).toHaveAttribute("aria-activedescendant");
-    await waitFor(() => expect(field).toHaveAccessibleDescription(/There is no kind “Folders”/));
+    await waitFor(() =>
+      expect(field).toHaveAccessibleDescription(/No kind is called Folders here/),
+    );
     expect(await violations()).toEqual([]);
   });
 });

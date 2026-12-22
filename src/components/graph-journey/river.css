@@ -2078,24 +2078,24 @@
   color: color-mix(in srgb, var(--river-edge-contains) 78%, var(--river-jade));
 }
 
-.journey-face-row[data-tone="pdf"] .journey-face-row-icon {
+:is(.journey-face-row, .journey-answer-thing)[data-tone="pdf"] .journey-face-row-icon {
   color: color-mix(in srgb, var(--river-flag) 48%, var(--river-edge-contains));
 }
 
-.journey-face-row[data-tone="html"] .journey-face-row-icon {
+:is(.journey-face-row, .journey-answer-thing)[data-tone="html"] .journey-face-row-icon {
   color: color-mix(in srgb, var(--river-edge-links-to) 75%, var(--river-edge-contains));
 }
 
-.journey-face-row[data-tone="image"] .journey-face-row-icon {
+:is(.journey-face-row, .journey-answer-thing)[data-tone="image"] .journey-face-row-icon {
   color: color-mix(in srgb, var(--river-jade) 42%, var(--river-edge-contains));
 }
 
-.journey-face-row[data-tone="audio"] .journey-face-row-icon,
-.journey-face-row[data-tone="video"] .journey-face-row-icon {
+:is(.journey-face-row, .journey-answer-thing)[data-tone="audio"] .journey-face-row-icon,
+:is(.journey-face-row, .journey-answer-thing)[data-tone="video"] .journey-face-row-icon {
   color: color-mix(in srgb, var(--river-edge-contains) 80%, var(--river-dusk));
 }
 
-.journey-face-row[data-tone="collection"] .journey-face-row-icon {
+:is(.journey-face-row, .journey-answer-thing)[data-tone="collection"] .journey-face-row-icon {
   color: var(--river-lantern);
 }
 

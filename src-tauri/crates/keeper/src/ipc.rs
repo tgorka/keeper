@@ -2223,16 +2223,18 @@ pub fn bbctl_run_cancel(state: State<'_, AppState>, session_id: u64) -> Result<(
 /// Bridge Bot chat — the manual escape hatch offered from the card Manage menu and a
 /// login failure. An unknown account funnels through [`to_ipc_error`] (`internal`); an
 /// unresolvable / uncreatable bot DM funnels to `syncUnavailable` (retriable). No bot
-/// MXID or session material crosses IPC — only the non-secret room id.
+/// MXID or session material crosses IPC — only the non-secret room id. `bot` names
+/// the bridge instance's bot localpart; absent, the network's default bot.
 #[tauri::command]
 pub async fn bridge_bot_room(
     state: State<'_, AppState>,
     account_id: String,
     network_id: String,
+    bot: Option<String>,
 ) -> Result<String, IpcError> {
     state
         .accounts
-        .bridge_bot_room(&state.platform, &account_id, &network_id)
+        .bridge_bot_room(&state.platform, &account_id, &network_id, bot.as_deref())
         .await
         .map_err(to_ipc_error)
 }

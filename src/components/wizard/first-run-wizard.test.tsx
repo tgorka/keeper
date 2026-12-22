@@ -126,7 +126,7 @@ describe("FirstRunWizard", () => {
     mockDiscovery.mockReset();
     mockCatalog.mockReturnValue(catalogReady);
     mockDiscovery.mockReturnValue(
-      discoveryReady([{ networkId: "whatsapp", status: "configured" }]),
+      discoveryReady([{ networkId: "whatsapp", bot: "whatsappbot", status: "configured" }]),
     );
     mockSkippedGet.mockReset();
     mockSkippedSet.mockReset();

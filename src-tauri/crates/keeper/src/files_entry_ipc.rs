@@ -42,6 +42,11 @@ pub(crate) fn missing_sentence(held: &HeldDrive, subpath: &str) -> String {
     )
 }
 
+/// Why a file under a session's `workspace/` has no sync mark to wait for
+/// (CO/AD-12, E01-REQ-21).
+pub(crate) const SCRATCH_SENTENCE: &str =
+    "This is a session's scratch on this computer. keeper does not send it to the drive.";
+
 /// Word one entry's sync mark on a `keeper-files` drive.
 pub(crate) fn entry_mark(status: DriveEntryStatus, failure: Option<&str>) -> FilesEntrySyncVm {
     match status {
@@ -55,6 +60,9 @@ pub(crate) fn entry_mark(status: DriveEntryStatus, failure: Option<&str>) -> Fil
             "This file's content is not stored on this computer — only a placeholder is, \
              so it takes up almost no space. The size shown is the content's.",
         ),
+        DriveEntryStatus::Scratch => {
+            FilesEntrySyncVm::explained(FilesSyncStatusVm::Excluded, SCRATCH_SENTENCE)
+        }
         DriveEntryStatus::Unknown => FilesEntrySyncVm::explained(
             FilesSyncStatusVm::Unknown,
             match failure {

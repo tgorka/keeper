@@ -49,6 +49,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use keeper_files_api::roles::{DriveRoles, SESSIONS};
 use keeper_files_api::rows::{Entry, Kind, Lifecycle, Outcome};
 use keeper_files_api::wire::WireOp;
 use keeper_files_api::CHANGE_LIMIT;
@@ -58,6 +59,7 @@ use keeper_folder::stability::{verify_while_reading, FileSample, StabilityGate, 
 use keeper_folder::volume::{self, VolumeMarker};
 use keeper_folder::watch::{FolderWatcher, WatchConfig, WatchEvent};
 use keeper_paths::names::{name_fold, UnspellableName};
+use keeper_paths::WriteScope;
 use keeper_ports::transfer::Progress;
 use serde::Serialize;
 use serde_json::json;
@@ -267,7 +269,7 @@ impl WriteBackReport {
 struct DriveState {
     folder: PathBuf,
     gate: StabilityGate,
-    excludes: ExcludeSet,
+    excludes: Excludes,
     _watcher: Option<FolderWatcher>,
 }
 
@@ -428,7 +430,7 @@ impl WriteBack {
                 DriveState {
                     folder: folder.to_path_buf(),
                     gate: StabilityGate::new(folder, excludes()?, self.settle_ms),
-                    excludes: excludes()?,
+                    excludes: Excludes::new(excludes()?),
                     _watcher: watcher,
                 },
             );
@@ -733,7 +735,7 @@ impl Disk {
         &mut self,
         dir: &DirHandle,
         prefix: &str,
-        excludes: &ExcludeSet,
+        excludes: &Excludes,
         tree: &Tree,
         hidden: &mut Vec<Vec<std::ffi::OsString>>,
     ) -> Below {
@@ -925,6 +927,57 @@ impl Disk {
     }
 }
 
+/// What a walk leaves where it is by name: the built-in excludes, compiled
+/// once per drive, and a session's `workspace/` under the drive's sessions
+/// folder (CO/AD-12, E01-REQ-21) — scratch of this machine, never uploaded.
+///
+/// The workspace is asked of [`WriteScope::session_workspace_lock`], the
+/// fence keeper's writes and the session tree already read, never a copy of
+/// its layout here: one predicate, so the three cannot drift apart.
+pub(crate) struct Excludes {
+    set: ExcludeSet,
+    /// The drive's sessions folder, as a scope that knows nothing else.
+    sessions: WriteScope<'static>,
+}
+
+impl Excludes {
+    fn new(set: ExcludeSet) -> Self {
+        Self {
+            set,
+            sessions: WriteScope::new("", None),
+        }
+    }
+
+    /// Read the drive's sessions folder from its `roles` again; none, and
+    /// nothing is scratch.
+    fn sessions_of(&mut self, roles: &DriveRoles) {
+        self.sessions = scratch_scope(roles);
+    }
+
+    /// Whether `rel` (a folder when `is_dir`) is a session's scratch: the
+    /// `workspace` folder itself, or anything below it.
+    fn is_scratch(&self, rel: &str, is_dir: bool) -> bool {
+        self.sessions.session_workspace_lock(rel, is_dir)
+    }
+
+    /// Whether a walk leaves `rel` alone by its name.
+    fn skips(&self, rel: &str, is_dir: bool) -> bool {
+        let path = Path::new(rel);
+        if is_dir && self.set.is_excluded_directory(path) {
+            return true;
+        }
+        self.set.is_excluded(path) || self.is_scratch(rel, is_dir)
+    }
+}
+
+/// The scope that answers whether a path of a drive with `roles` is a
+/// session's scratch ([`WriteScope::session_workspace_lock`]): it knows the
+/// drive's sessions folder and nothing else. Write-back and the Files pane's
+/// mark ask the same one.
+pub(crate) fn scratch_scope(roles: &DriveRoles) -> WriteScope<'static> {
+    WriteScope::new("", None).with_sessions(roles.get(SESSIONS))
+}
+
 /// What a walk does with one item it listed under a name that is text.
 enum Verdict {
     /// Walked: a file it judges, or a folder it lists.
@@ -944,7 +997,7 @@ fn verdict(
     name: &str,
     kind: ItemKind,
     spellings: usize,
-    excludes: &ExcludeSet,
+    excludes: &Excludes,
     tree: &Tree,
 ) -> Verdict {
     if prefix.is_empty() && crate::folder::is_marker_dir(name) {
@@ -956,13 +1009,7 @@ fn verdict(
         return Verdict::Skip;
     }
     let rel = join(prefix, name);
-    let rel_path = Path::new(&rel);
-    let excluded = if kind == ItemKind::Dir {
-        excludes.is_excluded_directory(rel_path) || excludes.is_excluded(rel_path)
-    } else {
-        excludes.is_excluded(rel_path)
-    };
-    if excluded {
+    if excludes.skips(&rel, kind == ItemKind::Dir) {
         return Verdict::Skip;
     }
     // The spelling the manifest already names keeps its place; every other
@@ -981,7 +1028,7 @@ fn verdict(
 /// tree, and each folder's listing the first time a delete asks about it —
 /// a folder of N files deleted elsewhere is listed once, not N times.
 struct Rules {
-    excludes: ExcludeSet,
+    excludes: Excludes,
     tree: Tree,
     /// By the folder's path and its device and inode.
     listings: HashMap<(String, (u64, u64)), Listing>,
@@ -1040,7 +1087,7 @@ impl Rules {
 /// Walk `folder` — the handle its binding was proven through — never by its
 /// path: every listing below it is relative to the directory it came from,
 /// and at most [`crate::folder::HANDLE_BUDGET`] of them are open at once.
-fn walk(folder: DirHandle, excludes: &ExcludeSet, tree: &Tree) -> Disk {
+fn walk(folder: DirHandle, excludes: &Excludes, tree: &Tree) -> Disk {
     // Without a second handle no file below a skipped item can be told by
     // identity, and without the folder's device no file at all: nothing
     // may then be read as gone.
@@ -1527,7 +1574,7 @@ fn leftover(
     rel: &str,
     gone: &HashMap<String, Seen>,
     held: &HashSet<FolderId>,
-    excludes: &ExcludeSet,
+    excludes: &Excludes,
     tree: &Tree,
     depth: usize,
 ) -> Option<Leftover> {
@@ -1696,6 +1743,9 @@ impl Files {
                 continue;
             }
             let state = wb.state(&row.drive, &folder)?;
+            // The sessions folder is read every pass: a role changed since
+            // the last one counts from this one.
+            state.excludes.sessions_of(&self.local.roles(&row.drive)?);
             let bound = match self.bound_folder(&row.drive, &folder)? {
                 Ok(bound) => bound,
                 Err(why) => {
@@ -1887,8 +1937,11 @@ impl Files {
                         && !waiting.replaces.contains_key(&entry.id)
                     {
                         if rules.is_none() {
-                            let excludes = ExcludeSet::new(&[])
-                                .map_err(|error| FilesError::Storage(error.to_string()))?;
+                            let mut excludes = Excludes::new(
+                                ExcludeSet::new(&[])
+                                    .map_err(|error| FilesError::Storage(error.to_string()))?,
+                            );
+                            excludes.sessions_of(&self.local.roles(&row.drive)?);
                             match self.tree(&row.drive) {
                                 Ok(tree) => {
                                     rules = Some(Rules {
@@ -2029,8 +2082,10 @@ impl Files {
         generation: &str,
         seen: &Seen,
     ) -> Result<TakeOut, FilesError> {
-        let excludes =
-            ExcludeSet::new(&[]).map_err(|error| FilesError::Storage(error.to_string()))?;
+        let mut excludes = Excludes::new(
+            ExcludeSet::new(&[]).map_err(|error| FilesError::Storage(error.to_string()))?,
+        );
+        excludes.sessions_of(&self.local.roles(&seen.drive)?);
         let tree = match self.tree(&seen.drive) {
             Ok(tree) => tree,
             Err(FilesError::NotFound(_)) => return Ok(TakeOut::Stayed),
@@ -2724,7 +2779,7 @@ impl Files {
         tree: Tree,
         mut disk: Disk,
         waiting: &Waiting,
-        excludes: &ExcludeSet,
+        excludes: &Excludes,
     ) -> Result<Scan, FilesError> {
         let mut report = DriveWriteBack {
             drive: drive.clone(),
@@ -2761,6 +2816,7 @@ impl Files {
                 && disk.file_at(&seen.path).is_none()
                 && !disk.incomplete
                 && !disk.is_skipped(&seen.path)
+                && !excludes.is_scratch(&seen.path, false)
             {
                 vanished.push(Vanished { entry, seen });
             }
@@ -3786,7 +3842,9 @@ impl Files {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)]
-    use super::{os_metadata, walk, ExcludeSet, HashMap, Tree, APPLEDOUBLE_MAGIC, DS_STORE_MAGIC};
+    use super::{
+        os_metadata, walk, ExcludeSet, Excludes, HashMap, Tree, APPLEDOUBLE_MAGIC, DS_STORE_MAGIC,
+    };
     use crate::folder::DirHandle;
 
     /// On a case-insensitive disk keeper's own folder may be listed as
@@ -3804,7 +3862,7 @@ mod tests {
             path_of: HashMap::new(),
             children: HashMap::new(),
         };
-        let excludes = ExcludeSet::new(&[]).expect("excludes");
+        let excludes = Excludes::new(ExcludeSet::new(&[]).expect("excludes"));
         let disk = walk(
             DirHandle::open(folder.path()).expect("open"),
             &excludes,
@@ -3893,7 +3951,7 @@ mod tests {
             path_of: HashMap::new(),
             children: HashMap::new(),
         };
-        let excludes = ExcludeSet::new(&[]).expect("excludes");
+        let excludes = Excludes::new(ExcludeSet::new(&[]).expect("excludes"));
         let open = std::fs::read_dir("/proc/self/fd").expect("fds").count();
         let limit = u64::try_from(open + 48).expect("limit");
         setrlimit(

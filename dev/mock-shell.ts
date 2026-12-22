@@ -53,6 +53,7 @@ import {
   TRIAGE_TITLE,
 } from "@/components/a2ui/fixtures";
 import { CATALOGUE_DIGEST, type CoreFrame } from "@/lib/core";
+import type { Cypher } from "@/lib/core/gen/operations";
 import type {
   AccountDeviceVm,
   AccountOffersVm,
@@ -206,6 +207,7 @@ import {
 import { graphMockHandlers } from "./mock-graph";
 import { mockWindowOpened, placesMockHandlers } from "./mock-places";
 import { RECORDING_MOCK_PROFILES, recordingMockHandlers } from "./recording-fixture";
+import { stopped } from "./river-cypher-fixture";
 import { RIVER_DOMAIN, RIVER_DRIVES, riverLeafText } from "./river-fixture";
 import { growSearch } from "./river-search-fixture";
 import { riverTransport } from "./river-transport";
@@ -10242,7 +10244,8 @@ const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
  *
  * The search bar's `graph.search` answers over it too (`dev/river-search-fixture.ts`):
  * `?search=building` has an index still being built, `?search=words` no meaning model.
- * `?late=neuradrive` keeps that drive from this device for half a minute.
+ * `?late=neuradrive` keeps that drive from this device for half a minute; with `?fails=neuradrive`
+ * it answers no search and no query, and with `?stops=neuradrive` every query takes too long there.
  */
 const riverParam = new URLSearchParams(window.location.search).get("river");
 const RIVER_OPERATIONS = [
@@ -10258,9 +10261,16 @@ const RIVER_OPERATIONS = [
 const searchParam = new URLSearchParams(window.location.search).get("search");
 const lateDrive = new URLSearchParams(window.location.search).get("late");
 const LATE_MS = 30_000;
+const failingDrive = new URLSearchParams(window.location.search).get("fails");
+const stoppingDrive = new URLSearchParams(window.location.search).get("stops");
 const riverFake = riverTransport({
-  answer: (_, input) => {
-    const { target } = (input ?? {}) as { target?: { domain: string } };
+  answer: (operation, input) => {
+    const { target, ...asked } = (input ?? {}) as { target?: { domain: string }; check?: boolean };
+    const run = operation === "graph.cypher" && asked.check !== true;
+    if (target?.domain === failingDrive && (run || operation === "graph.search")) {
+      throw { code: "INTERNAL", reason: "graph_failed", message: "graph_failed", retryable: true };
+    }
+    if (target?.domain === stoppingDrive && run) return stopped(input as Cypher);
     if (lateDrive === null || target?.domain !== lateDrive || performance.now() > LATE_MS) return;
     throw {
       code: "UNAVAILABLE",

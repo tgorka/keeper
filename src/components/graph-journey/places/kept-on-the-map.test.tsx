@@ -158,9 +158,12 @@ describe("what is new in a query's table", () => {
     fireEvent.click(within(flag()).getByRole("button", { name: /1 new/ }));
     await stands();
     expect(answer()).toHaveTextContent("New 1");
-    expect(rows()).toHaveLength(1);
-    expect(rows()[0]).toHaveTextContent(ids[2]);
+    // One row alone stands as a sheet, a line for each of its columns.
+    await waitFor(() => expect(answer()).toHaveTextContent(ids[2]));
+    expect(answer()).not.toHaveTextContent(ids[0]);
+    expect(answer()).not.toHaveTextContent(ids[1]);
     fireEvent.click(screen.getByRole("radio", { name: "All 3" }));
+    await waitFor(() => expect(rows()).toHaveLength(3));
     expect(rows().map((row) => within(row).queryAllByText(", new").length)).toEqual([0, 0, 1]);
   });
 

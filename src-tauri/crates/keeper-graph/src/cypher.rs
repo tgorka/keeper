@@ -35,13 +35,13 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use keeper_cypher::{
-    Budget, Cause, Column, Graph, NodeId, Params, Problem, Procedure, Procedures, Refusal, Table,
-    Value,
+    Budget, Cause, Column, Graph, NoRoom, NodeId, Params, Problem, Procedure, Procedures, Refusal,
+    Room, Share, Table, Unanswered, Value,
 };
 use keeper_graph_api::{
     Cypher, GraphCypherCellKind, GraphCypherCellVm, GraphCypherProblemVm, GraphCypherRelationVm,
     GraphCypherVm, GraphPlacedNodeVm, GraphRiverNodeVm, GraphRiverPriority, GraphSearchMode,
-    GraphSearchReason, GraphSearchState, SearchIndex, SearchQuestion, SearchRanked, SearchRanking,
+    GraphSearchState, SearchIndex, SearchQuestion, SearchRanked, SearchRanking,
 };
 use keeper_ports::{LinkState, Replica, Source};
 use keeper_runtime_api::OpError;
@@ -227,11 +227,10 @@ const fn searches(name: &'static str, signature: &'static str, summary: &'static
 /// it can say.
 const YIELDED: usize = 50;
 const MOST_YIELDED: usize = 500;
-/// How many things the index is asked for: five files in six have no node on
-/// the map, so it is asked for more than are wanted, and for more again only
-/// while too few of them are nodes. An index judges the first thousand
-/// anyway; the last take some 16 MB, and nothing after them is looked for.
-const RANKED: [usize; 3] = [1_000, 4_000, 16_000];
+/// About the most that one thing takes while it is ranked: some 280 characters
+/// of a passage, each a part of its own where every other one matches, a title
+/// cut the same way, and what was read to rank it.
+const RANKED: usize = 40 << 10;
 /// What the answers kept for one query come to at most.
 const ANSWERS: usize = 16 << 20;
 
@@ -253,7 +252,8 @@ struct Searches<'a> {
 /// for every row.
 #[derive(Default)]
 struct Answered {
-    rows: HashMap<Asked, Vec<Vec<Value>>>,
+    /// Each with its share of what the query may hold.
+    rows: HashMap<Asked, (Vec<Vec<Value>>, Share)>,
     bytes: usize,
 }
 
@@ -269,17 +269,17 @@ fn refused(value: Option<usize>, message: String, instead: Option<&str>) -> Refu
     }
 }
 
-/// `search.meaning` never answers by the words alone, as an index does that
-/// has no model, or whose model did not answer in time; nor does it answer
-/// nothing while what things mean is still being read.
-fn by_meaning(ranking: &SearchRanking) -> Result<(), Refusal> {
-    let means = |thing: &SearchRanked| thing.reasons.contains(&GraphSearchReason::Meaning);
-    let says = match ranking.index.meaning {
-        GraphSearchState::Absent => "This device has no meaning model.",
-        GraphSearchState::Building if !ranking.ranked.iter().any(means) => {
-            "The search by meaning is not ready yet: try again in a moment."
-        }
-        _ => return Ok(()),
+/// Meaning is never told by the words alone, as an index does that has no
+/// model, or whose model did not answer in time: a table has no place to say
+/// so. `search.best` without a model is by words, as everywhere.
+fn by_meaning(mode: GraphSearchMode, ranking: &SearchRanking) -> Result<(), Refusal> {
+    let absent = ranking.index.meaning == GraphSearchState::Absent;
+    let says = if ranking.late {
+        "The meaning model did not answer in time: try again in a moment."
+    } else if mode == GraphSearchMode::Meaning && absent {
+        "This device has no meaning model."
+    } else {
+        return Ok(());
     };
     Err(refused(None, says.to_owned(), Some("search.words")))
 }
@@ -295,59 +295,69 @@ impl Searches<'_> {
     }
 
     /// The nodes the index ranks best, `most` of them where it has as many.
-    fn find(&self, index: &dyn SearchIndex, asked: &Asked) -> Result<Vec<Vec<Value>>, Refusal> {
-        let (mode, text, most) = asked;
-        let mut found = Vec::new();
-        for ranked in RANKED {
+    fn find(
+        &self,
+        index: &dyn SearchIndex,
+        asked: &Asked,
+        room: &Room<'_>,
+    ) -> Result<Vec<Vec<Value>>, Unanswered> {
+        let (mode, text, wanted) = asked;
+        let until = self.begun + Duration::from_secs(SECONDS);
+        let mut most = *wanted;
+        loop {
+            let _ranking = room.take(most.saturating_mul(RANKED))?;
             let question = SearchQuestion {
                 text: text.clone(),
                 mode: *mode,
-                most: ranked,
+                nodes: true,
+                most,
+                until: Some(until),
             };
+            // None too when the time is up; the query then says that instead.
             let ranking = index
                 .rank(self.server, &self.source.database, &question)
                 .ok_or_else(|| self.no_index())?;
-            if *mode == GraphSearchMode::Meaning {
-                by_meaning(&ranking)?;
-            }
+            by_meaning(*mode, &ranking)?;
             // A few that are missing are not the end: an index leaves out what
-            // went while it judged.
-            let all = ranking.ranked.len() < ranked - ranked / 10;
-            found = self.shown(ranking.ranked, *most);
-            // Past its time the query is stopped as soon as this returns.
-            if all || found.len() >= *most || self.begun.elapsed().as_secs() >= SECONDS {
+            // went while it looked.
+            let all = ranking.ranked.len() < most - most / 10;
+            let found = self.shown(ranking.ranked, *wanted);
+            if all || found.len() >= *wanted {
                 return Ok(found);
             }
+            // Nodes the index still holds and the graph no longer shows took
+            // places of others.
+            most = most.saturating_mul(2);
         }
-        if found.is_empty() {
-            let says = "Too many files that are not on the map fit these words: say more of what you look for.";
-            return Err(refused(Some(0), says.to_owned(), None));
-        }
-        Ok(found)
     }
 
-    /// The first `most` nodes of `ranked` that the graph shows, each once.
-    fn shown(&self, ranked: Vec<SearchRanked>, most: usize) -> Vec<Vec<Value>> {
+    /// The node `thing` is, and whether its words are of what is still there.
+    fn place(&self, thing: &SearchRanked) -> Option<(NodeId, bool)> {
         let at = self.at.get_or_init(|| {
             (self.drawn.places.iter().enumerate())
                 .map(|(i, place)| (place.node.id.as_str(), i))
                 .collect()
         });
-        // The index may be a moment behind: a file it knows alone may have a
-        // node by now.
-        let place = |thing: &SearchRanked| {
-            let node = thing.node.as_deref().and_then(|id| at.get(id));
-            let file = || self.drawn.files.get(thing.entry.as_deref()?);
-            u32::try_from(*node.or_else(file)?).ok().map(NodeId)
+        // It was found by a file that is gone, and may be shown by its words:
+        // nothing of it is, until the index has read the node again.
+        let file = match &thing.entry {
+            Some(entry) => Some(self.drawn.files.get(entry)?),
+            None => None,
         };
+        let node = thing.node.as_deref().and_then(|id| at.get(id));
+        let place = u32::try_from(*node.or(file)?).ok()?;
+        Some((NodeId(place), node.is_some() || thing.node.is_none()))
+    }
+
+    /// The first `most` nodes of `ranked` that the graph shows, each once.
+    fn shown(&self, ranked: Vec<SearchRanked>, most: usize) -> Vec<Vec<Value>> {
         let mut once = HashSet::new();
         ranked
             .into_iter()
             .filter_map(|thing| {
-                let node = place(&thing)?;
-                let passage: String = (thing.passage.iter())
-                    .map(|part| part.text.as_str())
-                    .collect();
+                let (node, its_own) = self.place(&thing)?;
+                let passage = thing.passage.iter().filter(|_| its_own);
+                let passage: String = passage.map(|part| part.text.as_str()).collect();
                 once.insert(node).then(|| {
                     vec![
                         Value::Node(node),
@@ -409,6 +419,9 @@ impl Procedures for Searches<'_> {
 
     /// Whether the index is there for this domain, and has a model, only a
     /// search tells.
+    ///
+    /// Asked before every query that runs too, so words that are wrong as they
+    /// are written never come to a call.
     fn check(&self, _: &str, values: &[Option<&Value>]) -> Result<(), Refusal> {
         if self.index.is_none() {
             return Err(self.no_index());
@@ -422,10 +435,21 @@ impl Procedures for Searches<'_> {
         Ok(())
     }
 
-    fn call(&self, name: &str, values: &[Value], _: &Graph) -> Result<Vec<Vec<Value>>, Refusal> {
+    fn call(
+        &self,
+        name: &str,
+        values: &[Value],
+        _: &Graph,
+        room: &Room<'_>,
+    ) -> Result<Vec<Vec<Value>>, Unanswered> {
         let index = self.index.ok_or_else(|| self.no_index())?;
-        let text = words(values.first().unwrap_or(&Value::Null))?;
         let most = values.get(1).map_or(Ok(YIELDED), most)?;
+        // A row's own text may be blank or as long as a page: like a row with
+        // none, it finds nothing.
+        let text = match values.first().unwrap_or(&Value::Null) {
+            text @ Value::Text(_) => words(text).unwrap_or_default(),
+            value => words(value)?,
+        };
         let Some(text) = text else {
             return Ok(Vec::new());
         };
@@ -440,17 +464,24 @@ impl Procedures for Searches<'_> {
             _ => GraphSearchMode::Best,
         };
         let asked = (mode, text, most);
-        if let Some(rows) = self.answered.borrow().rows.get(&asked) {
+        if let Some((rows, _)) = self.answered.borrow().rows.get(&asked) {
             return Ok(rows.clone());
         }
-        let rows = self.find(index, &asked)?;
-        self.answered.borrow_mut().keep(asked, &rows);
+        let rows = self.find(index, &asked, room)?;
+        let mut answered = self.answered.borrow_mut();
+        answered.keep(asked, &rows, |bytes| room.take(bytes));
         Ok(rows)
     }
 }
 
 impl Answered {
-    fn keep(&mut self, asked: Asked, rows: &[Vec<Value>]) {
+    /// Keeps what was found, where the query has room for it.
+    fn keep(
+        &mut self,
+        asked: Asked,
+        rows: &[Vec<Value>],
+        room: impl FnOnce(usize) -> Result<Share, NoRoom>,
+    ) {
         // A row is its three values and a passage, each with what holds it.
         let row = |row: &Vec<Value>| match row.last() {
             Some(Value::Text(passage)) => 256 + passage.len(),
@@ -460,8 +491,10 @@ impl Answered {
         if self.bytes + bytes > ANSWERS {
             *self = Self::default();
         }
-        self.bytes += bytes;
-        self.rows.insert(asked, rows.to_vec());
+        if let Ok(share) = room(bytes) {
+            self.bytes += bytes;
+            self.rows.insert(asked, (rows.to_vec(), share));
+        }
     }
 }
 
@@ -571,8 +604,9 @@ fn object(column: Option<&Json>) -> Map<String, Json> {
 
 /// A graph that knows every name the contract and the profile give, before
 /// any row is read. No field of a relation is a property of a node, nor the
-/// other way: `n.type` can only mean `okf:type`.
-fn vocabulary() -> keeper_cypher::GraphBuilder {
+/// other way: `n.type` can only mean `okf:type`. `graph.vocabulary` writes
+/// its names by them.
+pub(crate) fn vocabulary() -> keeper_cypher::GraphBuilder {
     // The profile is part of the build: it always reads.
     let profile = Profile::pinned().map_or_else(|_| Vec::new(), |profile| profile.names);
     let mut graph = Graph::builder();

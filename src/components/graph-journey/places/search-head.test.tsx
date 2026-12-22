@@ -21,11 +21,13 @@ function stand(asked: Partial<SearchQuestion> = {}, fresh = 3) {
     question,
     status: "ready",
     hits: [] as readonly SearchHit[],
+    about: [],
     count: 24,
     drives: ["tgdrive"],
     table: null,
     index: null,
-    truncated: false,
+    cut: null,
+    apart: [],
     problem: null,
     error: null,
     partial: null,
@@ -67,6 +69,8 @@ function stand(asked: Partial<SearchQuestion> = {}, fresh = 3) {
         reveal={null}
         onRevealed={nothing}
         onAsk={nothing}
+        onButtonMenu={nothing}
+        menuOpen={null}
         keep={
           <KeepSearch
             question={question}

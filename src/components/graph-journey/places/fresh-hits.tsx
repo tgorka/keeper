@@ -6,9 +6,10 @@
  * mark while a person is still reading.
  */
 import { type RefObject, useEffect, useMemo, useState } from "react";
+import type { SearchHit } from "../atlas";
 import type { SearchAnswer } from "../use-search";
 import type { SavedSearch } from "./contract";
-import { type KeptAnswers, linkOf, linksOfRow } from "./kept-search";
+import { type KeptAnswers, linkOf } from "./kept-search";
 
 export interface FreshHits {
   /** The answer as it is to be shown: whole, or its new results alone. */
@@ -21,6 +22,7 @@ export interface FreshHits {
 }
 
 const NONE: ReadonlySet<string> = new Set();
+const isThere = (hit: SearchHit | null): hit is SearchHit => hit !== null;
 
 interface Held {
   id: string;
@@ -57,15 +59,20 @@ export function useFreshHits(
   const only = held?.only === true;
   const shown = useMemo(() => {
     if (answer === null || !only) return answer;
-    const hits = answer.hits.filter((hit) => links.has(linkOf(hit) ?? ""));
-    // A row of a table is new with any node of it that is.
+    const isNew = (hit: SearchHit | null) => hit !== null && links.has(linkOf(hit) ?? "");
+    // A row of a table is new with any thing in it that is, and all in it can be opened.
     const table = answer.table?.map((part) => ({
       ...part,
-      rows: part.rows.filter((row) => linksOfRow(row).some((link) => links.has(link))),
+      rows: part.rows.filter((row) => row.some((cell) => cell.hits.some(isNew))),
     }));
+    const hits =
+      table === undefined
+        ? answer.hits.filter(isNew)
+        : table.flatMap(({ rows }) => rows.flat().flatMap((cell) => cell.hits.filter(isThere)));
     return {
       ...answer,
       hits,
+      about: table === undefined ? hits : hits.filter(isNew),
       table: table?.filter(({ rows }) => rows.length > 0) ?? null,
       // A table counts its rows, and one new node may stand in several.
       count: table?.reduce((sum, { rows }) => sum + rows.length, 0) ?? links.size,

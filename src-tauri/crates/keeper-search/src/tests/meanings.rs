@@ -211,6 +211,7 @@ fn without_a_model_the_words_answer() {
     for mode in [GraphSearchMode::Best, GraphSearchMode::Meaning] {
         let ranking = asked.rank(mode, "zwrot kaucji");
         assert_eq!(ranking.index.meaning, GraphSearchState::Absent);
+        assert!(!ranking.late, "it is not there, not late");
         assert_eq!(titles(&ranking.ranked), ["umowa.md"]);
         assert_eq!(ranking.ranked[0].reasons, [GraphSearchReason::Words]);
     }
@@ -231,10 +232,12 @@ fn a_slow_model_is_waited_for_so_long_and_no_longer() {
         assert_eq!(titles(&ranking.ranked), ["umowa.md"]);
         assert_eq!(ranking.ranked[0].reasons, [GraphSearchReason::Words]);
         assert_eq!(ranking.index.meaning, GraphSearchState::Building);
+        assert!(ranking.late);
         // The vector came after all, and the same question finds it.
         until("the question's vector", || {
             let ranking = asked.rank(mode, &text);
             ranking.index.meaning == GraphSearchState::Ready
+                && !ranking.late
                 && ranking.ranked[0]
                     .reasons
                     .contains(&GraphSearchReason::Meaning)
@@ -242,8 +245,40 @@ fn a_slow_model_is_waited_for_so_long_and_no_longer() {
     }
     // Words are never kept waiting by it.
     let began = Instant::now();
-    asked.rank(GraphSearchMode::Words, "something new");
+    assert!(!asked.rank(GraphSearchMode::Words, "something new").late);
     assert!(began.elapsed() < Duration::from_millis(300));
+}
+
+/// Who asks may have less time than the model is given.
+#[test]
+fn nobody_is_kept_past_the_time_they_have() {
+    let world = drive();
+    let ideas = Ideas::new("ideas-1");
+    let asked = world.built(Some(ideas.clone()));
+    ideas.question.store(900, Ordering::SeqCst);
+    let ask = |mode, until| {
+        let question = SearchQuestion {
+            text: "zwrot kaucji".to_owned(),
+            mode,
+            nodes: false,
+            most: 5,
+            until,
+        };
+        asked.0.rank(SERVER, DB, &question)
+    };
+    for mode in [GraphSearchMode::Words, GraphSearchMode::Best] {
+        assert_eq!(ask(mode, Some(Instant::now())), None);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(ideas.questions.load(Ordering::SeqCst), 0, "nor the model");
+    let began = Instant::now();
+    let soon = Some(began + Duration::from_millis(40));
+    assert_eq!(ask(GraphSearchMode::Meaning, soon), None);
+    let took = began.elapsed();
+    assert!(took < crate::encoder::PATIENCE, "{took:?}");
+    let later = Some(Instant::now() + Duration::from_secs(60));
+    assert!(ask(GraphSearchMode::Words, later).is_some_and(|ranking| !ranking.late));
+    assert!(ask(GraphSearchMode::Best, None).is_some());
 }
 
 #[test]
@@ -256,6 +291,7 @@ fn a_model_that_refuses_leaves_the_words() {
     let ranking = asked.rank(GraphSearchMode::Best, "zwrot kaucji");
     assert_eq!(ranking.ranked[0].reasons, [GraphSearchReason::Words]);
     assert_eq!(ranking.index.meaning, GraphSearchState::Building);
+    assert!(ranking.late);
     let refused = ideas.passages.load(Ordering::SeqCst);
     assert!(refused <= 2, "once, and once with plain words: {refused}");
 }
@@ -355,6 +391,10 @@ fn a_model_that_was_away_goes_on_where_it_was() {
     assert!((1..40).contains(&left), "{left}");
     assert_eq!(asked.index().meaning, GraphSearchState::Building);
     ideas.refuses.store(false, Ordering::SeqCst);
+    // What waits to be embedded makes no question late.
+    let ranking = asked.rank(GraphSearchMode::Meaning, "the dog");
+    assert_eq!(ranking.index.meaning, GraphSearchState::Building);
+    assert!(!ranking.late && !ranking.ranked.is_empty());
     asked.until_built();
     assert_eq!(asked.hits(GraphSearchMode::Meaning, "a dog").len(), 40);
 }
@@ -402,7 +442,9 @@ fn nothing_waits_for_a_model_that_hangs() {
         let question = SearchQuestion {
             text: text.to_owned(),
             mode: GraphSearchMode::Words,
+            nodes: false,
             most: 10,
+            until: None,
         };
         let ranking = indexes.rank(server, DB, &question).expect("an index");
         titles(&ranking.ranked)
@@ -656,7 +698,9 @@ fn one_question_of_several_domains_is_one_question_of_the_model() {
         let question = SearchQuestion {
             text: "a dog".to_owned(),
             mode: GraphSearchMode::Meaning,
+            nodes: false,
             most: 10,
+            until: None,
         };
         indexes
             .rank(&format!("https://{n}"), DB, &question)
@@ -675,7 +719,9 @@ fn one_question_of_several_domains_is_one_question_of_the_model() {
             let question = SearchQuestion {
                 text: "a ship".to_owned(),
                 mode: GraphSearchMode::Best,
+                nodes: false,
                 most: 10,
+                until: None,
             };
             let ranking = indexes.rank("https://1", DB, &question).expect("an index");
             assert_eq!(titles(&ranking.ranked), ["statek.md"]);
