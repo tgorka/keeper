@@ -151,7 +151,7 @@ import { type PlaceKey, placeKey, pointerStep } from "./places/keys";
 import { linksOf } from "./places/links";
 import { askingFirst, pinsPlace, searchesPlace, withMapSettings } from "./places/own";
 import type { Here } from "./places/pins";
-import { bankEdges, PlaceBank, PlaceStone, PlaceStrip } from "./places/place-stone";
+import { bankEdges, type KeptPlace, PlaceBank, PlaceStone, PlaceStrip } from "./places/place-stone";
 import {
   nodesOn,
   PLACE_END,
@@ -343,6 +343,9 @@ interface PlacesProps {
   place: PlaceVm | null;
   onlyFresh: boolean;
   onOnlyFresh(only: boolean): void;
+  /** How the person had the feature's stone when they left it, and how they have it now. */
+  placeKept: KeptPlace | null;
+  onPlaceKept(kept: KeptPlace): void;
   onTarget(target: PlaceTarget): void;
   /** A neighbour on the bank was pressed: no row of the stone. */
   onNeighbour(target: PlaceTarget): void;
@@ -1008,6 +1011,8 @@ function JourneyMap(
                 cutout={landscape.recordsCutout}
                 onlyFresh={props.onlyFresh}
                 onOnlyFresh={props.onOnlyFresh}
+                kept={props.placeKept}
+                onKept={props.onPlaceKept}
                 pin={props.pin}
                 returnedTo={props.returnedTo}
                 onRow={props.onPlaceRow}
@@ -1683,6 +1688,10 @@ export default function RiverView({
   const askedHere = useRef(false);
   /** The places, for what is asked of them before they are made below. */
   const placesNow = useRef<ReadonlyMap<string, PlaceVm>>(new Map());
+  const placeKept = useRef<KeptPlace | null>(null);
+  const keepPlace = useCallback((kept: KeptPlace) => {
+    placeKept.current = kept;
+  }, []);
 
   const walk = useWalk(
     {
@@ -1692,6 +1701,7 @@ export default function RiverView({
       filterOpen: mapFilterOpen,
       setFilterOpen: setMapFilterOpen,
       tops,
+      placeKept,
       row: selection,
       setRow: (row) => setSelection(row === null ? null : { node: null, ...row }),
       answer:
@@ -1739,8 +1749,9 @@ export default function RiverView({
       scroll: () => {
         // Once the list stands: it is another one, or the same one that was scrolled meanwhile.
         requestAnimationFrame(() => {
+          // A feature's stone keeps its own (`placeKept`).
           const list = mapRef.current?.querySelector<HTMLElement>(
-            '[data-place="river"] .journey-face-scroller',
+            '[data-place="river"]:not([data-place-stone]) .journey-face-scroller',
           );
           const { entries, matches } = tops.current;
           const kept = list?.closest('[data-filtering="true"]') ? matches : entries;
@@ -3657,6 +3668,8 @@ export default function RiverView({
                   place={placeHere}
                   onlyFresh={walk.standing?.onlyFresh ?? false}
                   onOnlyFresh={walk.setOnlyFresh}
+                  placeKept={walk.standing?.kept ?? null}
+                  onPlaceKept={keepPlace}
                   onTarget={(target) => goTarget(target, placeRow.current)}
                   onNeighbour={(target) => goTarget(target)}
                   onPlaceRow={(id) => {

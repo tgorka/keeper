@@ -137,6 +137,38 @@ describe("Back and Forward (E06-REQ-06)", () => {
     expect(row.closest(".journey-face-row")).toHaveClass("journey-face-returned");
   });
 
+  it("brings a feature's stone back as it was: its row and its scroll", async () => {
+    // Without a layout a list has no height, and keeps no scroll.
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(200);
+    rig();
+    await opened();
+    goTo("Messages");
+    await screen.findByRole("heading", { name: "Messages" });
+    const list = () => river().querySelector<HTMLElement>(".journey-face-scroller") as HTMLElement;
+    const rows = () => [...river().querySelectorAll<HTMLElement>("[data-place-row]")];
+    const row = rows()[1];
+    const picked = () => river().querySelector('[data-place-row][aria-current="true"]');
+    fireEvent.click(row);
+    const id = picked()?.getAttribute("data-place-row");
+    expect(id).toBe(row.dataset.placeRow);
+    list().scrollTop = 48;
+    fireEvent.scroll(list());
+    goTo("Notifications");
+    await screen.findByRole("heading", { name: "Notifications" });
+    expect(picked()).toBeNull();
+    fireEvent.click(back());
+    await screen.findByRole("heading", { name: "Messages" });
+    expect(picked()?.getAttribute("data-place-row")).toBe(id);
+    await settle();
+    expect(list().scrollTop).toBe(48);
+    // Reached by its flag it is a new visit, which begins at its top.
+    fireEvent.click(forward());
+    await screen.findByRole("heading", { name: "Notifications" });
+    goTo("Messages");
+    await screen.findByRole("heading", { name: "Messages" });
+    expect(picked()).toBeNull();
+  });
+
   it("steps through a place, an answer and a file, and forgets what was ahead on a new way", async () => {
     rig();
     await opened();

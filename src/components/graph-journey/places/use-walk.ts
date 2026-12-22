@@ -14,6 +14,7 @@ import type { KeptTops } from "../river-stone-face";
 import type { SearchQuestion } from "../search-question";
 import type { Finder } from "../use-finder";
 import type { River } from "../use-river";
+import type { KeptPlace } from "./place-stone";
 import { type UseVisits, useVisits } from "./use-visits";
 import { type KeptRow, leave as leaveFrom, type Stand, type Visit, type Visits } from "./visits";
 
@@ -24,6 +25,8 @@ export interface WalkView {
   filterOpen: boolean;
   setFilterOpen(open: boolean): void;
   tops: RefObject<KeptTops>;
+  /** How the person has the feature's stone that stands: its row and its scroll. */
+  placeKept: RefObject<KeptPlace | null>;
   row: KeptRow | null;
   setRow(row: KeptRow | null): void;
   /** The answer that stands on the search stone, and the result picked on it. */
@@ -61,6 +64,8 @@ const sameFocus = (a: string | null, b: string | null): boolean =>
 export interface Standing {
   id: string;
   onlyFresh: boolean;
+  /** How the person had it, when a step brought them back to it. */
+  kept?: KeptPlace | null;
 }
 
 export interface Walk {
@@ -146,7 +151,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
       answer !== null
         ? { at: "answer", question: answer.question, saved: answer.saved }
         : standing !== null
-          ? { at: "place", ...standing }
+          ? { at: "place", ...standing, kept: view.placeKept.current }
           : { at: "map" };
     const current = frame.path[frame.path.length - 1];
     return {
@@ -193,7 +198,11 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
     view.setFilterOpen(visit.filter?.open ?? false);
     leavingPlace.current = false;
     const { stand } = visit;
-    setStanding(stand.at === "place" ? { id: stand.id, onlyFresh: stand.onlyFresh } : null);
+    if (stand.at === "place") {
+      const { id, onlyFresh, kept = null } = stand;
+      view.placeKept.current = kept;
+      setStanding({ id, onlyFresh, kept });
+    } else setStanding(null);
     if (stand.at === "answer") view.ask(stand.question);
     else if (view.searching) view.endSearch();
     view.setRow(stand.at === "map" ? visit.row : null);
@@ -332,6 +341,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
         leavingPlace.current = false;
         view.setRow(null);
         if (view.searching) view.endSearch();
+        view.placeKept.current = null;
         setStanding({ id, onlyFresh });
         view.focusRiver("place");
       },

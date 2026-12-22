@@ -11,13 +11,14 @@ import type { KeptTops } from "../river-stone-face";
 import type { SearchQuestion } from "../search-question";
 import type { Filters, SearchScope } from "../use-finder";
 import type { RiverRequest } from "../use-river";
+import type { KeptPlace } from "./place-stone";
 
 /** What stands in the river. */
 export type Stand =
   /** The collection of `request.focus`. */
   | { at: "map" }
-  /** A place's own stone. */
-  | { at: "place"; id: string; onlyFresh: boolean }
+  /** A place's own stone, with the row chosen on it and where its list was. */
+  | { at: "place"; id: string; onlyFresh: boolean; kept?: KeptPlace | null }
   /** The search stone, with this question's answer. */
   | { at: "answer"; question: SearchQuestion; saved: string | null };
 
