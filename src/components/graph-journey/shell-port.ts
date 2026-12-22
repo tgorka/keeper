@@ -36,6 +36,12 @@ export interface JourneyShell {
   files?: JourneyFilesShell;
   /** The drives' own pictures (`drive-icons.ts`), from the device's files. */
   pictures?: DrivePictures;
+  /**
+   * Show the drive's file a `keeper://` link names where keeper shows files, for one that is no node
+   * of the map (epic-journey-search, E05-REQ-07): a window opens nodes alone. Answers whether it did.
+   * Absent where there is no such place.
+   */
+  openLink?(link: string): Promise<boolean>;
   /** The leaf viewer component (used by standalone file windows, mobile fallback and tests). */
   LeafViewer: ComponentType<LeafViewerProps>;
 }

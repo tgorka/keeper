@@ -1,0 +1,242 @@
+/**
+ * One question's pages, first to last, for the current stone's list (`use-finder.ts`) and the search
+ * bar's answer (`use-search.ts`): all the two share (JS/AD-7).
+ *
+ * Answers land in order: a first page asked later wins over one asked earlier, and a first page (a
+ * new question, a tick, Retry) drops any next page still in flight. One exception, so that an answer
+ * slower than its drives change still lands: with `quiet`, a tick lets a reading of the same question
+ * finish, and reads again once after it.
+ */
+import { useCallback, useEffect, useRef, useState } from "react";
+import { sentenceOf } from "./use-inspector";
+
+/** One page as an atlas answers it. */
+export interface Page<H> {
+  hits: H[];
+  count: number;
+  next: string | null;
+  /** The drives that could not answer. */
+  failed: readonly string[];
+}
+
+export interface Results<H, P extends Page<H> = Page<H>> {
+  status: "idle" | "loading" | "ready" | "failed";
+  hits: H[];
+  count: number;
+  next: string | null;
+  error: string | null;
+  /** Which drives could not answer, in one sentence, beside the results of the others. */
+  partial: string | null;
+  /** What these results answer: a later answer for another question is dropped. */
+  key: string;
+  /** The first page, whole: what else it said. */
+  first: P | null;
+}
+
+export interface PagesOptions<H> {
+  /** A new number reads the question again. */
+  refresh: number;
+  /** How long to wait before a new question is asked, in milliseconds. */
+  pause: number;
+  /**
+   * Read again behind the results on screen, as many as are loaded, and lay them in at once; after
+   * a reading still in flight, never instead of it.
+   */
+  quiet?: boolean;
+  idOf(hit: H): string;
+  /** What to say of a failure that carries no sentence of its own. */
+  failure: string;
+}
+
+const EMPTY = {
+  status: "idle",
+  hits: [],
+  count: 0,
+  next: null,
+  error: null,
+  partial: null,
+  key: "",
+  first: null,
+} as const satisfies Results<never, never>;
+
+const empty = <H, P extends Page<H>>(): Results<H, P> => ({ ...EMPTY, hits: [] });
+
+/**
+ * A cursor belongs to a specific first page. Switching questions, clearing a filter, or
+ * refreshing the replica retires the entire chain, including an outstanding append.
+ *
+ * `ask` is kept by its caller: a new one is a new source, and reads the question again.
+ */
+export function usePages<H, Q extends { after?: string | null }, P extends Page<H>>(
+  ask: ((question: Q) => Promise<P>) | null,
+  question: Q | null,
+  options: PagesOptions<H>,
+) {
+  const [results, setResults] = useState<Results<H, P>>(empty);
+  const generation = useRef(0);
+  const pending = useRef(false);
+  /** A refresh came while the same question was being read: read it once more after that. */
+  const behind = useRef(false);
+  /** What is read now: a refresh of anything else is a new reading. */
+  const reading = useRef<{ key: string; read: unknown } | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latest = useRef(results);
+  latest.current = results;
+  const given = useRef(options);
+  given.current = options;
+  const key = question === null ? "" : JSON.stringify(question);
+
+  /** Read a page: the next one, or the first with as many after it as hold `held` hits. */
+  const read = useCallback(
+    async (input: Q, page: number, held = 0) => {
+      if (ask === null) return;
+      pending.current = true;
+      try {
+        const first = await ask(input);
+        let output = first;
+        const read = [...first.hits];
+        while (read.length < held && output.next !== null && generation.current === page) {
+          output = await ask({ ...input, after: output.next });
+          read.push(...output.hits);
+        }
+        if (generation.current !== page) return;
+        pending.current = false;
+        setResults((previous) => {
+          if (input.after != null && (previous.key !== key || previous.next !== input.after))
+            return previous;
+          const { idOf } = given.current;
+          const items = input.after == null ? [] : previous.hits;
+          const seen = new Set(items.map(idOf));
+          const merged = [...items];
+          for (const hit of read) {
+            if (seen.has(idOf(hit))) continue;
+            merged.push(hit);
+            seen.add(idOf(hit));
+          }
+          return {
+            status: "ready",
+            hits: merged,
+            count: output.next === null ? merged.length : output.count,
+            next: output.next,
+            error: null,
+            partial:
+              output.failed.length === 0
+                ? null
+                : `keeper could not read ${output.failed.join(", ")} here.`,
+            key,
+            first: input.after == null ? first : previous.first,
+          };
+        });
+      } catch (error) {
+        if (generation.current !== page) return;
+        pending.current = false;
+        const sentence = sentenceOf(error, given.current.failure);
+        setResults((previous) => {
+          // What is on screen still answers the question: say what went wrong beside it.
+          if (input.after == null && previous.key === key && previous.status === "ready")
+            return { ...previous, partial: sentence };
+          return {
+            ...(input.after == null ? empty<H, P>() : previous),
+            status: "failed",
+            error: sentence,
+            key,
+          };
+        });
+      }
+    },
+    [ask, key],
+  );
+
+  const retire = useCallback(() => {
+    generation.current += 1;
+    pending.current = false;
+    behind.current = false;
+    if (timer.current !== null) clearTimeout(timer.current);
+    timer.current = null;
+  }, []);
+
+  // A page of folders is legitimate. A cursor, including one after an empty page, is
+  // authoritative about whether more results can be read.
+  const begin = () => {
+    retire();
+    const page = generation.current;
+    if (question === null) {
+      setResults(empty);
+      return;
+    }
+    const shown = latest.current;
+    const again = given.current.quiet === true && shown.key === key && shown.status === "ready";
+    if (!again) {
+      setResults((previous) => ({
+        ...(previous.key === key ? previous : empty<H, P>()),
+        key,
+        status: "loading",
+        error: null,
+        next: null,
+      }));
+    }
+    const { pause } = given.current;
+    const start = () => void read(question, page, again ? shown.hits.length : 0);
+    if (pause > 0 && !again) timer.current = setTimeout(start, pause);
+    else start();
+  };
+  const start = useRef(begin);
+  start.current = begin;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: key contains every field of question. An entries refresh invalidates its cursor.
+  useEffect(() => {
+    const same = reading.current?.key === key && reading.current.read === read;
+    reading.current = { key, read };
+    if (same && pending.current && given.current.quiet === true) {
+      behind.current = true;
+      return;
+    }
+    start.current();
+  }, [key, options.refresh, read]);
+  useEffect(
+    () => () => {
+      reading.current = null;
+      retire();
+    },
+    [retire],
+  );
+  // Whatever landed, a page more or a failure too, is behind what changed meanwhile.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: every landing is a new `results`.
+  useEffect(() => {
+    if (behind.current && !pending.current) start.current();
+  }, [results]);
+
+  const loadMore = useCallback(() => {
+    if (
+      pending.current ||
+      question === null ||
+      results.key !== key ||
+      results.next === null ||
+      results.status !== "ready"
+    )
+      return;
+    void read({ ...question, after: results.next }, generation.current);
+  }, [read, key, question, results.key, results.next, results.status]);
+
+  const retry = () => {
+    if (results.partial !== null && results.status === "ready") {
+      reloadFromStart();
+      return;
+    }
+    if (pending.current || question === null || results.key !== key) return;
+    setResults({ ...results, status: "loading", error: null });
+    void read(
+      results.next === null ? question : { ...question, after: results.next },
+      generation.current,
+    );
+  };
+  const reloadFromStart = () => {
+    if (question === null) return;
+    retire();
+    setResults({ ...empty<H, P>(), key, status: "loading" });
+    void read(question, generation.current);
+  };
+  // Never paint a previous folder or query while waiting for the effect to run.
+  const current: Results<H, P> =
+    results.key === key ? results : { ...empty<H, P>(), key, status: "loading" };
+  return { results: current, loadMore, retry, refresh: reloadFromStart };
+}

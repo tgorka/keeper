@@ -307,6 +307,8 @@ pub(crate) enum Op {
         values: Vec<Ex>,
         /// The column of the procedure and where it goes.
         yields: Vec<(usize, Slot)>,
+        /// Where its name is written, and all of the call.
+        named: Span,
         span: Span,
     },
     Sub {

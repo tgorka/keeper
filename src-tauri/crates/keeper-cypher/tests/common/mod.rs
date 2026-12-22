@@ -214,10 +214,15 @@ pub fn rows(graph: &Graph, table: &Table) -> Vec<Json> {
 /// is written, each with why. A single letter may be: the story wants
 /// `RETURN m` marked although `max(…)` begins so.
 pub fn called_wrong(graph: &Graph, query: &str) -> Vec<String> {
+    called_wrong_with(graph, query, &NoProcedures)
+}
+
+pub fn called_wrong_with(graph: &Graph, query: &str, procedures: &dyn Procedures) -> Vec<String> {
     let mut wrong = Vec::new();
     for (end, _) in query.char_indices() {
         let begun = &query[..end];
-        let Err(problem) = check(graph, begun) else {
+        let answer = keeper_cypher::check(begun, graph, &Params::new(), procedures);
+        let Err(problem) = answer else {
             continue;
         };
         let words = &begun[problem.span.start..problem.span.end];

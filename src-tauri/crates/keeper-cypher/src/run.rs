@@ -250,28 +250,42 @@ impl Run<'_> {
                 name,
                 values,
                 yields,
+                named,
                 span,
             } => {
                 let mut given = Vec::new();
                 for value in values {
                     given.push(self.eval(value, row)?);
                 }
-                // The clock is read before each: what a procedure does is its
-                // own, and the graph's names are looked for in all of it.
-                self.meter.step(LOOK + self.graph.len(), *span)?;
-                let rows = match database(name, self.graph) {
-                    Some(rows) => rows,
-                    None => self
-                        .procedures
-                        .call(name, &given, self.graph)
-                        .map_err(|says| Problem::mistake(*span, says))?,
+                // The clock is read before each, and after one that is not
+                // the crate's: what it does is its own.
+                self.meter.step(LOOK, *span)?;
+                let (rows, ours) = match database(name, self.graph) {
+                    Some(rows) => {
+                        // The graph's names are looked for in all of it.
+                        self.meter.step(self.graph.len(), *span)?;
+                        (rows, true)
+                    }
+                    None => {
+                        let rows = (self.procedures.call(name, &given, self.graph))
+                            .map_err(|refusal| refusal.placed(*named, values))?;
+                        self.meter.look(*span)?;
+                        (rows, false)
+                    }
                 };
                 let size = ROW + yields.len() * VALUE;
                 let _weight = self.meter.take(rows.len().saturating_mul(size), *span)?;
                 for found in rows {
                     self.meter.step(1, *span)?;
                     for (column, slot) in yields {
-                        row[*slot] = found.get(*column).cloned().unwrap_or(Value::Null);
+                        row[*slot] = match found.get(*column) {
+                            // A name of the graph's is there before the query
+                            // is; another text is the query's to hold.
+                            Some(Value::Text(text)) if !ours => {
+                                self.text(text.len(), *span, || String::from(&**text))?
+                            }
+                            value => value.cloned().unwrap_or(Value::Null),
+                        };
                     }
                     if !self.push(pipe, at + 1, row)? {
                         return Ok(false);

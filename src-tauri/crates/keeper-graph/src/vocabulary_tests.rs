@@ -1115,7 +1115,8 @@ fn the_languages_functions_are_all_there_once() {
         size head last tail reverse range coalesce exists toLower toUpper trim lTrim rTrim replace \
         split substring left right toString toInteger toFloat toBoolean abs ceil floor round sign \
         sqrt rand date datetime timestamp count collect sum avg min max stDev percentileCont all \
-        any none single reduce db.labels db.relationshipTypes db.propertyKeys";
+        any none single reduce db.labels db.relationshipTypes db.propertyKeys search.words \
+        search.meaning search.best";
     let functions = functions();
     let names: Vec<&str> = functions.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(names, expected.split_whitespace().collect::<Vec<_>>());

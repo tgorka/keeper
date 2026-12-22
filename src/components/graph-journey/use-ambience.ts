@@ -39,7 +39,7 @@ import {
 
 /** What the pointer may be over that belongs to the map, not the art behind it. */
 const MAP_OWN =
-  ".journey-stone, .journey-label, .journey-pill, .journey-water-inspector, .journey-bank-pager, .journey-bank-track, .journey-spike, button, a, input, select, textarea, [role='link']";
+  ".journey-search, .journey-stone, .journey-label, .journey-pill, .journey-water-inspector, .journey-bank-pager, .journey-bank-track, .journey-spike, button, a, input, select, textarea, [role='link']";
 const CALICO = ".journey-calico";
 
 /** `(x, y)` client pixels as stage percent of the backdrop's cached `rect`. */

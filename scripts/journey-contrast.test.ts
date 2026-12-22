@@ -3,7 +3,9 @@
  * bridge and the falls — river (on each cut-out it may take), parent, right bank and sources —
  * under Soft shade, Original and Dusk, with the scrim the slot
  * names: the label's cream ink is 4.5:1 or more over the brightest composited pixel under the
- * label's largest box, every lantern lit. So are the words that float over the map's top edge. A slot that fails takes `scrim-strong` in `slots.json`.
+ * label's largest box, every lantern lit. So are the words that float over the map's top edge, those
+ * of the unfolded search over its veil, and a result's on the search stone. A slot that fails takes
+ * `scrim-strong` in `slots.json`.
  *
  * Measured on the COMMITTED derived art (`src/assets/graph-journey/<name>.<w>.png`), the frame the
  * map draws (the stones' plane covers the art one to one).
@@ -299,4 +301,180 @@ describe("label contrast over the art (E02-REQ-45)", () => {
     }
     expect(failures).toEqual([]);
   });
+
+  it(`keeps a result's marked words and why it matched at ${FLOOR}:1 on the search stone`, () => {
+    const css = readFileSync(join(ROOT, SEARCH_CSS), "utf8");
+    // CSS color-mix premultiplies the translucent pill before interpolating.
+    const pill = readToken(CSS, "river-pill");
+    const part = share(css, ".journey-found mark {", "river-lantern");
+    const alpha = part + (1 - part) * pill.alpha;
+    const mark = { rgb: over(pill.rgb, { rgb: LANTERN, alpha: part / alpha }), alpha };
+    const jade = readToken(CSS, "river-jade").rgb;
+    const passage = over(jade, { rgb: INK, alpha: 0.9 });
+    for (const id of Object.keys(LANDSCAPES) as LandscapeId[]) {
+      const landscape = LANDSCAPES[id];
+      const { x, y } = landscape.river;
+      for (const [light, layer] of lights(SCENES[id])) {
+        const box = centred(
+          x,
+          y,
+          STAGE.width * 0.409,
+          STAGE.height * (id === "falls" ? 0.668 : 0.7),
+        );
+        const { brightest } = sampleLabel(
+          {
+            landscape: art(landscape.art),
+            light: layer,
+            glows: glowsOf(SCENES[id]),
+            cutout: { png: art(landscape.recordsCutout), box },
+            scrim: SCRIMS["scrim-strong"],
+            label: {
+              left: box.left + box.width * 0.14,
+              top: box.top + box.height * 0.15,
+              width: box.width * 0.765,
+              height: box.height * 0.72,
+            },
+          },
+          INK,
+        );
+        const picked = over(brightest, readToken(CSS, "river-row-selected"));
+        // The row under the cursor: the lantern's light at its left edge, under the first word.
+        const lit = over(brightest, { rgb: LANTERN, alpha: 0.2 });
+        for (const ground of [brightest, picked, lit]) {
+          expect(contrast(passage, ground), light).toBeGreaterThanOrEqual(FLOOR);
+          expect(contrast(LANTERN, brightest), light).toBeGreaterThanOrEqual(FLOOR);
+          expect(contrast(INK, over(ground, mark)), light).toBeGreaterThanOrEqual(FLOOR);
+        }
+      }
+    }
+  });
+});
+
+const SEARCH_CSS = "src/components/graph-journey/river-search.css";
+
+/** The share of `token`'s colour in the first `color-mix` after `rule`. */
+function share(css: string, rule: string, token: string): number {
+  const at = css.indexOf(rule);
+  const found = new RegExp(`var\\(--${token}\\) (\\d+)%`).exec(css.slice(at));
+  if (at < 0 || found === null) throw new Error(`no ${token} under ${rule}`);
+  return Number(found[1]) / 100;
+}
+
+describe("the unfolded search over its veil (epic-journey-search, OKR-7)", () => {
+  const css = readFileSync(join(ROOT, SEARCH_CSS), "utf8");
+  const pill = readToken(CSS, "river-pill");
+  const jade = readToken(CSS, "river-jade").rgb;
+  const soft = over(jade, { rgb: INK, alpha: 0.84 });
+  /** Sunk stones show through at this much; their words are the brightest thing under the veil. */
+  const SUNK = 0.3;
+
+  interface Veil {
+    /** Its half width, as a share of the bar's width. */
+    half: number;
+    height(bar: number): number;
+    stops: [at: number, share: number][];
+    /** Laid so many times. */
+    times: number;
+    /** It hangs from the bar at the map's foot. */
+    low: boolean;
+    /** How much of the stones' own words shows under it: sunk, or an answer's whole. */
+    through: number;
+  }
+  /** The veil as river-search.css draws it: `from` is where its rule begins. */
+  const veilOf = (from: number, half: number, low: boolean): Veil => {
+    const rule = css.slice(from, css.indexOf("}", from));
+    const size = /--bar-h, 0px\) \* ([\d.]+) \+ (\d+)px/.exec(css);
+    if (size === null) throw new Error("no height of the veil");
+    const stops = [
+      ...rule.matchAll(/var\(--river-pill\) (\d+)%, transparent\) (?:0 )?(\d+)%/g),
+    ].map(([, part, at]): [number, number] => [Number(at) / 100, Number(part) / 100]);
+    expect(stops).toHaveLength(3);
+    return {
+      half,
+      height: (bar) => bar * Number(size[1]) + Number(size[2]),
+      stops: [[0, stops[0][1]], ...stops, [1, 0]],
+      times: 1,
+      low,
+      through: SUNK,
+    };
+  };
+  const first = css.indexOf(".journey-search-veil {");
+  const wide = veilOf(first, 1.25, false);
+  // The phone's is 62 % of the same width, and laid twice over an answer.
+  const phone = veilOf(css.indexOf("--veil: radial-gradient"), 2.5 * 0.62, true);
+  expect(css).toMatch(
+    /\[data-over\] \.journey-search-veil \{\s*background: var\(--veil\), var\(--veil\);/,
+  );
+  const twice: Veil = { ...phone, times: 2, through: 1 };
+
+  const alphaAt = ({ stops, times }: Veil, t: number): number => {
+    const next = stops.findIndex(([at]) => at >= t);
+    if (next < 0) return 0;
+    const [b, y] = stops[next];
+    const [a, x] = stops[Math.max(0, next - 1)];
+    const part = b === a ? y : x + ((y - x) * (t - a)) / (b - a);
+    return 1 - (1 - pill.alpha * part) ** times;
+  };
+
+  // The map's size, the bar's width, and how tall what is unfolded is: before a word is typed, and
+  // with words. A query's panel is taller, and the veil with it.
+  for (const [what, map, bar, heights, veil] of [
+    ["1780×1250", [1624, 1250], 760, [349, 159], wide],
+    ["1280×800", [1124, 800], 662, [349, 159], wide],
+    ["900×800", [900, 800], 867, [349, 159], wide],
+    ["600×900", [600, 900], 580, [450], phone],
+    ["600×900 over an answer", [600, 900], 580, [152], twice],
+    ["390×800", [390, 800], 370, [560], phone],
+    ["390×800 over an answer", [390, 800], 370, [214], twice],
+  ] as [string, [number, number], number, number[], Veil][]) {
+    it(`keeps every word at ${FLOOR}:1 at ${what}`, () => {
+      const [width, height] = map;
+      const scale = Math.max(width / STAGE.width, height / STAGE.height);
+      const left = (width - STAGE.width * scale) / 2;
+      const top = height - STAGE.height * scale;
+      const failures: string[] = [];
+      for (const id of Object.keys(LANDSCAPES) as LandscapeId[]) {
+        const landscape = art(LANDSCAPES[id].art);
+        for (const [light, layer] of lights(SCENES[id])) {
+          for (const tall of heights) {
+            const veilHeight = veil.height(tall);
+            const edge = veil.low ? 10 : 14;
+            // Every word stands between the bar's own insets, in cells as small as a word.
+            for (let y = 0; y < tall; y += 20) {
+              for (let x = 16; x < bar - 16; x += 40) {
+                const far = Math.hypot(
+                  Math.max(Math.abs(x - bar / 2), Math.abs(x + 40 - bar / 2)) / (bar * veil.half),
+                  (y + 20 + 14) / veilHeight,
+                );
+                const from = veil.low ? height - edge - y - 20 : edge + y;
+                const cell = {
+                  left: ((width - bar) / 2 + x - left) / scale,
+                  top: (from - top) / scale,
+                  width: 40 / scale,
+                  height: 20 / scale,
+                };
+                const { brightest } = sampleLabel(
+                  {
+                    landscape,
+                    light: layer,
+                    glows: glowsOf(SCENES[id]),
+                    scrim: { rgb: pill.rgb, alpha: 0 },
+                    label: cell,
+                  },
+                  INK,
+                );
+                // A word under it fills no more than half of the cell it shows through in.
+                const under = over(brightest, { rgb: INK, alpha: veil.through / 2 });
+                const ground = over(under, { rgb: pill.rgb, alpha: alphaAt(veil, far) });
+                const ratio = contrast(soft, ground);
+                if (ratio < FLOOR)
+                  failures.push(`${id} ${light} ${tall} (${x}, ${y}): ${ratio.toFixed(2)}:1`);
+              }
+            }
+          }
+        }
+      }
+      expect(failures.slice(0, 5)).toEqual([]);
+    });
+  }
 });

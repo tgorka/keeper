@@ -1,21 +1,32 @@
 /**
  * The windowed list (journey E02-REQ-29; RJ/AD-11): the whole length for assistive technology, at
  * most `MAX_MOUNTED` rows in the DOM, later rows on scroll, `onNearEnd` only while more exist, and
- * `↑`/`↓` between rows.
+ * `↑`/`↓`, Home, End and the page keys between rows, of one height or each of its own.
  */
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { MAX_MOUNTED, VirtualList } from "./virtual-list";
+import { MAX_MOUNTED, rowsOf, VirtualList } from "./virtual-list";
 
 const ROWS = Array.from({ length: 97 }, (_, i) => ({ id: `r${i}`, title: `Row ${i + 1}` }));
 
-function List(props: { items?: typeof ROWS; total?: number; onNearEnd?: () => void }) {
+function List(props: {
+  items?: typeof ROWS;
+  total?: number;
+  rowHeight?: number | readonly number[];
+  reveal?: number;
+  onNearEnd?: () => void;
+  onLeaveTop?: () => void;
+  onRevealed?: () => void;
+}) {
   const items = props.items ?? ROWS;
   return (
     <VirtualList
       items={items}
       total={props.total ?? items.length}
-      rowHeight={40}
+      rowHeight={props.rowHeight ?? 40}
+      reveal={props.reveal}
+      onRevealed={props.onRevealed}
+      onLeaveTop={props.onLeaveTop}
       label="Rows"
       keyOf={(row) => row.id}
       onNearEnd={props.onNearEnd}
@@ -89,5 +100,54 @@ describe("VirtualList", () => {
     rerender(<List items={ROWS.slice(0, 8)} />);
     expect(within(list).getAllByRole("listitem")).toHaveLength(8);
     expect(within(list).getByText("Row 1")).toBeInTheDocument();
+  });
+
+  it("leaves by the top, and moves to the ends and by a page", async () => {
+    const above = vi.fn();
+    render(<List onLeaveTop={above} />);
+    const press = (key: string) => fireEvent.keyDown(document.activeElement as Element, { key });
+    const at = (name: string) =>
+      waitFor(() => expect(screen.getByRole("button", { name })).toHaveFocus());
+    screen.getByRole("button", { name: "Row 1" }).focus();
+    press("PageDown");
+    // 480 px in view without a layout: twelve rows of 40.
+    await at("Row 13");
+    press("PageUp");
+    await at("Row 2");
+    press("End");
+    await at("Row 97");
+    press("Home");
+    await at("Row 1");
+    expect(above).not.toHaveBeenCalled();
+    press("ArrowUp");
+    expect(above).toHaveBeenCalledTimes(1);
+  });
+
+  it("stands rows of their own height one under the other, and finds the one at a height", async () => {
+    const heights = ROWS.map((_, i) => (i % 2 === 0 ? 60 : 100));
+    render(<List rowHeight={heights} />);
+    const list = screen.getByRole("list", { name: "Rows" });
+    expect(list.style.height).toBe(`${49 * 60 + 48 * 100}px`);
+    const third = within(list).getByText("Row 3").closest("li") as HTMLElement;
+    expect(third.style.transform).toBe("translateY(160px)");
+    expect(third.style.height).toBe("");
+    const scroller = list.parentElement as HTMLElement;
+    scroller.scrollTop = 160 * 40;
+    fireEvent.scroll(scroller);
+    await waitFor(() => expect(within(list).getByText("Row 81")).toBeInTheDocument());
+    expect(within(list).queryByText("Row 3")).toBeNull();
+
+    const rows = rowsOf([60, 100, 60], 3);
+    expect([0, 1, 2, 3].map(rows.top)).toEqual([0, 60, 160, 220]);
+    expect([-5, 0, 59, 60, 159, 160, 900].map(rows.at)).toEqual([0, 0, 0, 1, 1, 2, 2]);
+  });
+
+  it("brings a wanted row into view and focuses it, once", async () => {
+    const revealed = vi.fn();
+    render(<List reveal={70} onRevealed={revealed} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Row 71" })).toHaveFocus());
+    expect(revealed).toHaveBeenCalledTimes(1);
+    const scroller = screen.getByRole("list", { name: "Rows" }).parentElement as HTMLElement;
+    expect(scroller.scrollTop).toBe(70 * 40 + 20 - 240);
   });
 });

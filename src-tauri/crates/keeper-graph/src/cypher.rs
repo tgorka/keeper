@@ -23,17 +23,27 @@
 //! **Placed as the river places it.** The holder, the path from the root and
 //! the incoming links of every node are worked out with the graph, by
 //! [`Reader`]'s rules, so a table of nodes asks the replica nothing.
+//!
+//! **A query can start from what the search finds** (JS/AD-5): `CALL
+//! search.words(…)`, `search.meaning(…)` and `search.best(…)` ask the index
+//! `graph.search` asks. The index ranks, the graph decides: what it no longer
+//! shows, and a file with no node, is passed over ([`Searches`]).
 
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
-use keeper_cypher::{Budget, Cause, Graph, NoProcedures, NodeId, Params, Problem, Table, Value};
+use keeper_cypher::{
+    Budget, Cause, Column, Graph, NodeId, Params, Problem, Procedure, Procedures, Refusal, Table,
+    Value,
+};
 use keeper_graph_api::{
     Cypher, GraphCypherCellKind, GraphCypherCellVm, GraphCypherProblemVm, GraphCypherRelationVm,
-    GraphCypherVm, GraphPlacedNodeVm, GraphRiverNodeVm, GraphRiverPriority, SearchIndex,
+    GraphCypherVm, GraphPlacedNodeVm, GraphRiverNodeVm, GraphRiverPriority, GraphSearchMode,
+    GraphSearchReason, GraphSearchState, SearchIndex, SearchQuestion, SearchRanked, SearchRanking,
 };
-use keeper_ports::{Replica, Source};
+use keeper_ports::{LinkState, Replica, Source};
 use keeper_runtime_api::OpError;
 use serde_json::{json, Map, Value as Json};
 
@@ -91,7 +101,7 @@ pub fn cypher(
     source: &Source,
     asked: &Asked,
     input: &Cypher,
-    _index: Option<&dyn SearchIndex>,
+    index: Option<&dyn SearchIndex>,
 ) -> Result<GraphCypherVm, OpError> {
     let begun = asked.begun;
     let params = params(&input.params)?;
@@ -115,8 +125,15 @@ pub fn cypher(
     let revision = source.replica.state().rows;
     let mut vm = nothing(source, revision);
     let drawn = drawn(source, revision).map_err(river_error)?;
-    // Story 5.7 adds `search.*` here, over the index.
-    let procedures = NoProcedures;
+    let procedures = Searches {
+        index,
+        server: &input.target.server,
+        source,
+        drawn: &drawn,
+        begun,
+        at: OnceCell::new(),
+        answered: RefCell::default(),
+    };
     let answer = if input.check {
         let checked =
             keeper_cypher::check_within(&input.query, &drawn.graph, &params, &procedures, &budget);
@@ -156,6 +173,295 @@ fn mistake(problem: &Problem, query: &str) -> GraphCypherProblemVm {
         end,
         unfinished: problem.cause == Cause::Unfinished,
         replacement: problem.replacement.clone(),
+    }
+}
+
+// ── what the search finds ──────────────────────────────────────────────
+
+/// What `CALL` can start from. `graph.vocabulary` lists them in these words.
+pub(crate) const SEARCHES: [Procedure; 3] = [
+    searches(
+        "search.words",
+        "search.words(text[, most]) YIELD node, score, passage",
+        "What has these words, best first, each with a score from 0 to 1.",
+    ),
+    searches(
+        MEANING,
+        "search.meaning(text[, most]) YIELD node, score, passage",
+        "What means the same, best first, each with a score from 0 to 1.",
+    ),
+    searches(
+        "search.best",
+        "search.best(text[, most]) YIELD node, score, passage",
+        "By words and by meaning, best first, each with a score from 0 to 1.",
+    ),
+];
+const MEANING: &str = "search.meaning";
+const FOUND: [Column; 3] = [
+    Column {
+        name: "node",
+        node: true,
+    },
+    Column {
+        name: "score",
+        node: false,
+    },
+    Column {
+        name: "passage",
+        node: false,
+    },
+];
+
+const fn searches(name: &'static str, signature: &'static str, summary: &'static str) -> Procedure {
+    Procedure {
+        name,
+        takes: &["text", "most"],
+        least: 1,
+        yields: &FOUND,
+        signature,
+        summary,
+    }
+}
+
+/// How many nodes a search yields when the query does not say, and the most
+/// it can say.
+const YIELDED: usize = 50;
+const MOST_YIELDED: usize = 500;
+/// How many things the index is asked for: five files in six have no node on
+/// the map, so it is asked for more than are wanted, and for more again only
+/// while too few of them are nodes. An index judges the first thousand
+/// anyway; the last take some 16 MB, and nothing after them is looked for.
+const RANKED: [usize; 3] = [1_000, 4_000, 16_000];
+/// What the answers kept for one query come to at most.
+const ANSWERS: usize = 16 << 20;
+
+/// `search.*` over a domain's index, for one query.
+struct Searches<'a> {
+    index: Option<&'a dyn SearchIndex>,
+    server: &'a str,
+    source: &'a Source,
+    /// The graph the query reads.
+    drawn: &'a Drawn,
+    /// When the query began: a search is part of its time.
+    begun: Instant,
+    /// Where each node is, by its id, once a search was made.
+    at: OnceCell<HashMap<&'a str, usize>>,
+    answered: RefCell<Answered>,
+}
+
+/// What was found, by what was asked: a call after a `MATCH` asks the same
+/// for every row.
+#[derive(Default)]
+struct Answered {
+    rows: HashMap<Asked, Vec<Vec<Value>>>,
+    bytes: usize,
+}
+
+/// How, for which words, and how many nodes.
+type Asked = (GraphSearchMode, String, usize);
+
+/// A call that is not answered: the value at fault, or the name.
+fn refused(value: Option<usize>, message: String, instead: Option<&str>) -> Refusal {
+    Refusal {
+        value,
+        message,
+        replacement: instead.map(str::to_owned),
+    }
+}
+
+/// `search.meaning` never answers by the words alone, as an index does that
+/// has no model, or whose model did not answer in time; nor does it answer
+/// nothing while what things mean is still being read.
+fn by_meaning(ranking: &SearchRanking) -> Result<(), Refusal> {
+    let means = |thing: &SearchRanked| thing.reasons.contains(&GraphSearchReason::Meaning);
+    let says = match ranking.index.meaning {
+        GraphSearchState::Absent => "This device has no meaning model.",
+        GraphSearchState::Building if !ranking.ranked.iter().any(means) => {
+            "The search by meaning is not ready yet: try again in a moment."
+        }
+        _ => return Ok(()),
+    };
+    Err(refused(None, says.to_owned(), Some("search.words")))
+}
+
+impl Searches<'_> {
+    fn no_index(&self) -> Refusal {
+        let domain = &self.source.database;
+        refused(
+            None,
+            format!("This device keeps no search index of {domain}."),
+            None,
+        )
+    }
+
+    /// The nodes the index ranks best, `most` of them where it has as many.
+    fn find(&self, index: &dyn SearchIndex, asked: &Asked) -> Result<Vec<Vec<Value>>, Refusal> {
+        let (mode, text, most) = asked;
+        let mut found = Vec::new();
+        for ranked in RANKED {
+            let question = SearchQuestion {
+                text: text.clone(),
+                mode: *mode,
+                most: ranked,
+            };
+            let ranking = index
+                .rank(self.server, &self.source.database, &question)
+                .ok_or_else(|| self.no_index())?;
+            if *mode == GraphSearchMode::Meaning {
+                by_meaning(&ranking)?;
+            }
+            // A few that are missing are not the end: an index leaves out what
+            // went while it judged.
+            let all = ranking.ranked.len() < ranked - ranked / 10;
+            found = self.shown(ranking.ranked, *most);
+            // Past its time the query is stopped as soon as this returns.
+            if all || found.len() >= *most || self.begun.elapsed().as_secs() >= SECONDS {
+                return Ok(found);
+            }
+        }
+        if found.is_empty() {
+            let says = "Too many files that are not on the map fit these words: say more of what you look for.";
+            return Err(refused(Some(0), says.to_owned(), None));
+        }
+        Ok(found)
+    }
+
+    /// The first `most` nodes of `ranked` that the graph shows, each once.
+    fn shown(&self, ranked: Vec<SearchRanked>, most: usize) -> Vec<Vec<Value>> {
+        let at = self.at.get_or_init(|| {
+            (self.drawn.places.iter().enumerate())
+                .map(|(i, place)| (place.node.id.as_str(), i))
+                .collect()
+        });
+        // The index may be a moment behind: a file it knows alone may have a
+        // node by now.
+        let place = |thing: &SearchRanked| {
+            let node = thing.node.as_deref().and_then(|id| at.get(id));
+            let file = || self.drawn.files.get(thing.entry.as_deref()?);
+            u32::try_from(*node.or_else(file)?).ok().map(NodeId)
+        };
+        let mut once = HashSet::new();
+        ranked
+            .into_iter()
+            .filter_map(|thing| {
+                let node = place(&thing)?;
+                let passage: String = (thing.passage.iter())
+                    .map(|part| part.text.as_str())
+                    .collect();
+                once.insert(node).then(|| {
+                    vec![
+                        Value::Node(node),
+                        Value::Float(f64::from(thing.score.min(1000)) / 1000.0),
+                        // Only its name matched.
+                        if passage.is_empty() {
+                            Value::Null
+                        } else {
+                            Value::from(passage)
+                        },
+                    ]
+                })
+            })
+            .take(most)
+            .collect()
+    }
+}
+
+/// The words to look for, or that there are none.
+fn words(value: &Value) -> Result<Option<String>, Refusal> {
+    let refusal = |message: String| Err(refused(Some(0), message, None));
+    let longest = crate::search::MAX_TEXT;
+    match value {
+        Value::Null => Ok(None),
+        Value::Text(text) => match text.trim() {
+            "" => refusal("There are no words here to search for.".to_owned()),
+            words if words.chars().count() > longest => refusal(format!(
+                "A search takes at most {longest} characters: `left(…, {longest})` takes the first."
+            )),
+            words => Ok(Some(words.to_owned())),
+        },
+        _ => refusal("The words to search for are a text.".to_owned()),
+    }
+}
+
+/// How many nodes are wanted.
+fn most(value: &Value) -> Result<usize, Refusal> {
+    let nearest = match value {
+        Value::Int(n) => {
+            let nearest = usize::try_from(*n).unwrap_or(0).clamp(1, MOST_YIELDED);
+            if i64::try_from(nearest) == Ok(*n) {
+                return Ok(nearest);
+            }
+            Some(nearest.to_string())
+        }
+        _ => None,
+    };
+    Err(refused(
+        Some(1),
+        format!("`most` is a whole number from 1 to {MOST_YIELDED}."),
+        nearest.as_deref(),
+    ))
+}
+
+impl Procedures for Searches<'_> {
+    fn list(&self) -> &[Procedure] {
+        &SEARCHES
+    }
+
+    /// Whether the index is there for this domain, and has a model, only a
+    /// search tells.
+    fn check(&self, _: &str, values: &[Option<&Value>]) -> Result<(), Refusal> {
+        if self.index.is_none() {
+            return Err(self.no_index());
+        }
+        if let Some(Some(value)) = values.first() {
+            words(value)?;
+        }
+        if let Some(Some(value)) = values.get(1) {
+            most(value)?;
+        }
+        Ok(())
+    }
+
+    fn call(&self, name: &str, values: &[Value], _: &Graph) -> Result<Vec<Vec<Value>>, Refusal> {
+        let index = self.index.ok_or_else(|| self.no_index())?;
+        let text = words(values.first().unwrap_or(&Value::Null))?;
+        let most = values.get(1).map_or(Ok(YIELDED), most)?;
+        let Some(text) = text else {
+            return Ok(Vec::new());
+        };
+        // A device the server refused finds nothing (JS/AD-2).
+        let link = self.source.replica.state().link;
+        if matches!(link, LinkState::Refused | LinkState::Closed) {
+            return Ok(Vec::new());
+        }
+        let mode = match name {
+            "search.words" => GraphSearchMode::Words,
+            MEANING => GraphSearchMode::Meaning,
+            _ => GraphSearchMode::Best,
+        };
+        let asked = (mode, text, most);
+        if let Some(rows) = self.answered.borrow().rows.get(&asked) {
+            return Ok(rows.clone());
+        }
+        let rows = self.find(index, &asked)?;
+        self.answered.borrow_mut().keep(asked, &rows);
+        Ok(rows)
+    }
+}
+
+impl Answered {
+    fn keep(&mut self, asked: Asked, rows: &[Vec<Value>]) {
+        // A row is its three values and a passage, each with what holds it.
+        let row = |row: &Vec<Value>| match row.last() {
+            Some(Value::Text(passage)) => 256 + passage.len(),
+            _ => 128,
+        };
+        let bytes = 256 + asked.1.len() + rows.iter().map(row).sum::<usize>();
+        if self.bytes + bytes > ANSWERS {
+            *self = Self::default();
+        }
+        self.bytes += bytes;
+        self.rows.insert(asked, rows.to_vec());
     }
 }
 
@@ -234,6 +540,8 @@ struct Drawn {
     places: Vec<Place>,
     /// From the root to each collection, both included, by their places.
     paths: HashMap<usize, Vec<usize>>,
+    /// The node of each live file that has one, by the file's entry id.
+    files: HashMap<String, usize>,
 }
 
 /// One node's row, taken apart.
@@ -357,7 +665,10 @@ impl Drawn {
             domain: &source.database,
         };
         let root = reader.root()?.and_then(|root| at.get(root.id()).copied());
-        let extensions = extensions(&rows, &domain)?;
+        let bound = files(&rows, &domain)?;
+        let files = (bound.iter())
+            .filter_map(|row| Some((text(row, "entry")?, *at.get(&text(row, "node")?)?)))
+            .collect();
         let mut shape = Shape::of(&nodes, &edges, root);
         // A definition is no part of the graph a query reads, but a link it
         // makes is one the river counts.
@@ -375,9 +686,11 @@ impl Drawn {
                 shape.incoming[i] += river::count(row, "links");
             }
         }
-        Ok(Self::draw(
-            source, nodes, &at, &edges, &held, extensions, shape,
-        ))
+        let extensions = extensions(bound);
+        Ok(Self {
+            files,
+            ..Self::draw(source, nodes, &at, &edges, &held, extensions, shape)
+        })
     }
 
     #[allow(clippy::too_many_arguments)] // The rows as they were read, each once.
@@ -516,18 +829,18 @@ impl Drawn {
             graph: graph.build(),
             places,
             paths: shape.paths,
+            files: HashMap::new(),
         }
     }
 }
 
-/// The extension of every `Resource`'s first live file by entry id, by the
-/// node (`find.rs`'s `file_extensions`, over the whole domain). A replica of
+/// Every `Resource`'s live files, by the node, then by entry id. A replica of
 /// the graph alone holds no files and has none. The join is `CROSS` so that
 /// SQLite walks the graph's few bindings and looks each file up, never the
 /// drive's many files.
-fn extensions(rows: &Rows<'_>, domain: &[Json]) -> Result<HashMap<String, String>, RiverError> {
-    let mut files = match rows.query(
-        "SELECT r.node_id AS node, f.name AS name \
+fn files(rows: &Rows<'_>, domain: &[Json]) -> Result<Vec<Map<String, Json>>, RiverError> {
+    match rows.query(
+        "SELECT r.node_id AS node, r.entry_id AS entry, f.name AS name \
          FROM kg_file_refs r CROSS JOIN files_entries f \
          WHERE r.graph = ?1 AND r.node_kind = 'Resource' \
            AND f.id = r.entry_id AND f.domain = r.graph \
@@ -535,13 +848,18 @@ fn extensions(rows: &Rows<'_>, domain: &[Json]) -> Result<HashMap<String, String
          ORDER BY r.node_id, r.entry_id",
         domain,
     ) {
-        Ok(files) => files,
-        Err(ReadError::NotHere) => return Ok(HashMap::new()),
-        Err(error) => return Err(error.into()),
-    };
+        Ok(files) => Ok(files),
+        Err(ReadError::NotHere) => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The extension of every node's first file, by the node (`find.rs`'s
+/// `file_extensions`, over the whole domain).
+fn extensions(mut files: Vec<Map<String, Json>>) -> HashMap<String, String> {
     // The first file decides, even when it has no suffix.
     files.dedup_by(|a, b| a.get("node") == b.get("node"));
-    Ok(files
+    files
         .iter()
         .filter_map(|row| {
             Some((
@@ -549,7 +867,7 @@ fn extensions(rows: &Rows<'_>, domain: &[Json]) -> Result<HashMap<String, String
                 extension_of(row.get("name")?.as_str()?)?,
             ))
         })
-        .collect())
+        .collect()
 }
 
 // ── where each node stands ─────────────────────────────────────────────

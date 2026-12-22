@@ -37,7 +37,7 @@ import {
   riverRevision,
   viewNode,
 } from "./river-fixture";
-import { searchNodes } from "./river-search-fixture";
+import { type SearchFixture, searchNodes } from "./river-search-fixture";
 
 export interface RiverTransportOptions {
   door?: RiverDoor;
@@ -52,6 +52,8 @@ export interface RiverTransportOptions {
    * leaves it to the fixture.
    */
   answer?(operation: string, input: unknown): unknown;
+  /** What the search index is like on this device; `ready` by default. */
+  search?: SearchFixture;
   /** Keep the fixture as it is instead of starting from scratch. */
   keep?: boolean;
 }
@@ -117,7 +119,7 @@ export function riverTransport(options: RiverTransportOptions = {}): RiverTransp
       case "graph.find":
         return findNodes(input as GraphFindInput);
       case "graph.search":
-        return searchNodes(input as GraphSearchInput);
+        return searchNodes(input as GraphSearchInput, options.search);
       case "graph.cypher":
         return runCypher(input as Cypher);
       case "graph.vocabulary":

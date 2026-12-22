@@ -1,7 +1,7 @@
 /**
- * Search and entries on the current stone (journey E02 S3) through the real `createCoreClient` over
- * the fixture transport: Ctrl K and the map's search field, `graph.find` with the filter chips and
- * the scope, the empty sentence, travelling to a result, a collection's virtualised entries paged by
+ * The filter and the entries of the current stone (journey E02 S3) through the real
+ * `createCoreClient` over the fixture transport: its own field, `graph.find` with the filter chips
+ * and the scope, the empty sentence, travelling to a result, a collection's virtualised entries paged by
  * `after`, and watch ticks (E02-REQ-27 … E02-REQ-29).
  */
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -31,7 +31,14 @@ const button = (id: string) => {
   return el;
 };
 const filterBar = () => screen.getByTestId("journey-map-filter");
-const field = () => screen.getByRole("searchbox");
+/** The current stone's own filter field, its filter opened first when it is closed. */
+const field = () => {
+  const toggle = document.querySelector<HTMLElement>('[data-filter-toggle][aria-expanded="false"]');
+  if (toggle !== null) fireEvent.click(toggle);
+  return screen.getByRole("textbox", { name: /^Filter (?!by )/ });
+};
+/** The search bar at the top: another search (`search.test.tsx`). */
+const bar = () => screen.getByRole("searchbox");
 const finds = (t: RiverTransport) =>
   t.calls.filter((c) => c.operation === "graph.find").map((c) => c.input as GraphFindInput);
 const rivers = (t: RiverTransport) =>
@@ -67,8 +74,8 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe("search (E02-REQ-27)", () => {
-  it("focuses the field on Ctrl K inside the view, never reaching the shell's palette", async () => {
+describe("the stone's filter (E02-REQ-27, E05-REQ-03)", () => {
+  it("focuses its own field when it opens, and leaves the chord to the bar", async () => {
     rig();
     await opened();
     const palette = vi.fn();
@@ -76,13 +83,17 @@ describe("search (E02-REQ-27)", () => {
     try {
       button(RIVER_IDS.root).focus();
       fireEvent.keyDown(button(RIVER_IDS.root), { key: "k", ctrlKey: true });
-      expect(document.activeElement).toBe(field());
+      expect(bar()).toHaveFocus();
+      // Never the shell's palette, and never the stone's filter.
       expect(palette).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("journey-map-filter")).toBeNull();
     } finally {
       window.removeEventListener("keydown", palette);
     }
-    // The stone shows its filters at once.
+    fireEvent.click(screen.getByRole("button", { name: "Filter in tgdrive" }));
+    expect(screen.getByRole("textbox", { name: "Filter tgdrive" })).toHaveFocus();
     expect(filterBar()).toBeInTheDocument();
+    expect(bar()).toHaveValue("");
   });
 
   it("finds harbor's eight matches with path, match and date, and narrows with the chips", async () => {
@@ -129,8 +140,8 @@ describe("search (E02-REQ-27)", () => {
     expect(await screen.findByText("Nothing matches this filter.")).toBeInTheDocument();
     expect(crumbs()).toEqual(["tgdrive"]);
     fireEvent.click(within(filterBar()).getByRole("button", { name: "Clear filter" }));
-    expect(field()).toHaveValue("");
     expect(await screen.findByRole("list", { name: "tgdrive entries" })).toBeInTheDocument();
+    expect(field()).toHaveValue("");
   });
 
   it("travels from a leaf result to its collection and selects it (E02-REQ-28)", async () => {
@@ -269,9 +280,9 @@ describe("review fixes", () => {
       await opened();
       expect(document.querySelector(".journey-kbd")).toHaveTextContent("Ctrl K");
       fireEvent.keyDown(button(RIVER_IDS.root), { key: "k", altKey: true });
-      expect(document.activeElement).not.toBe(field());
+      expect(bar()).not.toHaveFocus();
       fireEvent.keyDown(button(RIVER_IDS.root), { key: "k", ctrlKey: true });
-      expect(document.activeElement).toBe(field());
+      expect(bar()).toHaveFocus();
     });
 
     it("is Alt K on a Linux-chord build, and Ctrl K is not it", async () => {
@@ -280,9 +291,9 @@ describe("review fixes", () => {
       await opened();
       expect(document.querySelector(".journey-kbd")).toHaveTextContent("Alt K");
       fireEvent.keyDown(button(RIVER_IDS.root), { key: "k", ctrlKey: true });
-      expect(document.activeElement).not.toBe(field());
+      expect(bar()).not.toHaveFocus();
       fireEvent.keyDown(button(RIVER_IDS.root), { key: "k", altKey: true });
-      expect(document.activeElement).toBe(field());
+      expect(bar()).toHaveFocus();
     });
   });
 });

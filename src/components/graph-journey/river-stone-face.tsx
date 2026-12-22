@@ -10,16 +10,14 @@
  * - **Filter / Search results mode:** active search queries and filter chips scoped by default to
  *   `parent === current stone`, rendered inside the exact same rock face with amber match
  *   highlighting, inline filter chips, scope pill, sort selector, count and one-click Clear. The
- *   words themselves are typed in the map's one search field.
+ *   words are typed here, in the stone's own field: the bar at the top is another search
+ *   (epic-journey-search, E05-REQ-03).
  *
  * On a map of several drives each row is marked with its drive, and the root, a stone of several
  * drives and an open filter list every drive, to take off the map or put back.
  */
 import {
-  ArrowRight,
-  ArrowUpRight,
   ChevronDown,
-  ChevronUp,
   Database,
   FilePlus,
   FolderOpen,
@@ -29,29 +27,20 @@ import {
   Star,
   X,
 } from "lucide-react";
-import {
-  type MouseEvent,
-  type RefObject,
-  useCallback,
-  useLayoutEffect,
-  useRef,
-  useState,
-} from "react";
+import { type MouseEvent, type RefObject, useCallback } from "react";
 import type { NodeRefResolver } from "@/components/a2ui/node-ref-context";
 import type { DomainVm, GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import { JOURNEY_FINDER_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
 import { cn } from "@/lib/utils";
-import { VIEWER_ICON } from "@/lib/viewers/icons";
-import { extensionOf, FILE_FORMATS, UNKNOWN_ENTRY } from "@/lib/viewers/registry";
 import { AgentSlot } from "./agent-slot";
-import { artSources } from "./art";
 import { ALL_DRIVES, type Atlas } from "./atlas";
 import { DriveToggles, NodeDrives } from "./drive-marks";
+import { MAX_TEXT } from "./find-rules";
 import { Filters, Highlighted } from "./finder";
 import { type Rect, shortDate } from "./layout";
 import { LocationFlag } from "./stone";
+import { Boulder, FaceList, FaceRow, fileType, type Pitch } from "./stone-face";
 import type { Finder, FinderHit, SearchScope } from "./use-finder";
-import { VirtualList } from "./virtual-list";
 
 const SORT_OPTIONS = [
   { id: "order", label: "Order" },
@@ -64,168 +53,26 @@ const SEARCH_SORT_OPTIONS = [
   { id: "date", label: "Date" },
 ] as const;
 
-const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "avif", "bmp", "heic", "heif"]);
-const VIDEO_EXTS = new Set(["mp4", "webm", "mov", "m4v", "mkv", "ogv"]);
-const AUDIO_EXTS = new Set(["mp3", "wav", "ogg", "m4a", "flac", "aac", "opus"]);
+/** Rows of the stone's own list, and of what its filter finds (a result says where it is). */
+const ENTRY_PITCH: Pitch = { share: 0.077, least: 34, most: 49 };
+const MATCH_PITCH: Pitch = { share: 0.096, least: 44, most: 58 };
+const PAGER = { next: "Next files", first: "Back to first file" };
 
-/** The index hint wins over the display title. A missing extension has no known format. */
-function fileType(hit: FinderHit) {
-  if (hit.node.kind === "Collection") return { Icon: FolderOpen, tone: "collection", badge: null };
-  const ext = hit.fileExtension?.replace(/^\./, "").toLowerCase() || extensionOf(hit.node.title);
-  const format = ext === null ? UNKNOWN_ENTRY : (FILE_FORMATS.get(ext) ?? UNKNOWN_ENTRY);
-  const media =
-    ext === null
-      ? null
-      : IMAGE_EXTS.has(ext)
-        ? "image"
-        : AUDIO_EXTS.has(ext)
-          ? "audio"
-          : VIDEO_EXTS.has(ext)
-            ? "video"
-            : null;
-  const Icon = media === null ? VIEWER_ICON[format.icon] : VIEWER_ICON[`file-${media}`];
-  const known = Boolean(hit.fileExtension) || format !== UNKNOWN_ENTRY || media !== null;
-  const badge = known && ext !== null && /^[a-z0-9]{1,8}$/.test(ext) ? ext.toUpperCase() : null;
-  return { Icon, tone: media ?? format.format, badge };
+const idOf = (hit: FinderHit) => hit.node.id;
+
+/** Where a list was scrolled to, by what it answers: another question starts at its top. */
+export interface KeptTop {
+  key: string;
+  top: number;
 }
 
-interface FaceListProps {
-  finder: Finder;
-  label: string;
-  filtering: boolean;
-  savedTop: RefObject<number>;
-  measure(): void;
-  renderRow(hit: FinderHit): React.ReactNode;
+/** The current stone's two lists, kept while the search stone stands in its place. */
+export interface KeptTops {
+  entries: KeptTop;
+  matches: KeptTop;
 }
 
-/** Fit whole rows inside the two 10px insets. Fades and thumb track only the loaded range. */
-function FaceList({ finder, label, filtering, savedTop, measure, renderRow }: FaceListProps) {
-  const { results } = finder;
-  const scroller = useRef<HTMLDivElement>(null);
-  const [position, setPosition] = useState({ top: 0, height: 0, width: 0, extent: 0 });
-  const { top, height, width, extent } = position;
-  const ideal = filtering
-    ? Math.max(44, Math.min(58, width * 0.096))
-    : Math.max(34, Math.min(49, width * 0.077));
-  const usable = Math.max(0, height - 20);
-  const visible = Math.max(1, Math.round(usable / ideal));
-  const pitch = height === 0 ? ideal : Math.max(32, usable / visible);
-  const onPosition = useCallback(() => {
-    const el = scroller.current;
-    if (el === null) return;
-    const next = {
-      top: el.scrollTop,
-      height: el.clientHeight,
-      width: el.closest<HTMLElement>(".journey-stone")?.clientWidth ?? 0,
-      extent: el.scrollHeight,
-    };
-    setPosition((prev) =>
-      next.top === prev.top &&
-      next.height === prev.height &&
-      next.width === prev.width &&
-      next.extent === prev.extent
-        ? prev
-        : next,
-    );
-    if (!filtering) savedTop.current = el.scrollTop;
-    measure();
-  }, [measure, filtering, savedTop]);
-  useLayoutEffect(() => {
-    if (!scroller.current || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(onPosition);
-    observer.observe(scroller.current);
-    return () => observer.disconnect();
-  }, [onPosition]);
-  const max = Math.max(0, extent - height);
-  const below = top < max - 1;
-  const more = below || results.next !== null;
-  const thumb = Math.min(usable, Math.max(25, (usable * height) / Math.max(1, extent)));
-  const start = Math.min(results.hits.length, 1 + Math.round(top / pitch));
-  const end = Math.min(results.hits.length, start + visible - 1);
-  const grab = useRef(0);
-  const drag = (clientY: number, track: HTMLElement) => {
-    const el = scroller.current;
-    if (el)
-      el.scrollTop =
-        (max * (clientY - track.getBoundingClientRect().top - grab.current)) /
-        Math.max(1, usable - thumb);
-  };
-  return (
-    <>
-      <div
-        className={cn(
-          "journey-face-list",
-          top > 1 && "journey-fade-above",
-          below && "journey-fade-below",
-        )}
-      >
-        <VirtualList
-          items={results.hits}
-          total={results.count}
-          label={label}
-          rowHeight={pitch}
-          keyOf={(hit) => hit.node.id}
-          onNearEnd={finder.loadMore}
-          hasMore={results.next !== null}
-          face={{ scroller, initialScrollTop: filtering ? 0 : savedTop.current, onPosition }}
-          renderRow={renderRow}
-        />
-        {max > 1 && (
-          <div
-            className="journey-face-track"
-            aria-hidden
-            onPointerDown={(event) => {
-              if (event.button !== 0) return;
-              event.preventDefault();
-              const track = event.currentTarget;
-              grab.current =
-                event.target === track
-                  ? thumb / 2
-                  : event.clientY - (event.target as HTMLElement).getBoundingClientRect().top;
-              track.setPointerCapture(event.pointerId);
-              drag(event.clientY, track);
-            }}
-            onPointerMove={(event) => {
-              if (event.currentTarget.hasPointerCapture(event.pointerId))
-                drag(event.clientY, event.currentTarget);
-            }}
-          >
-            <div
-              className="journey-face-thumb"
-              style={{
-                height: thumb,
-                transform: `translateY(${((usable - thumb) * top) / max}px)`,
-              }}
-            />
-          </div>
-        )}
-      </div>
-      {!filtering &&
-        results.hits.length > 0 &&
-        (height === 0 || max > 1 || results.next !== null) && (
-          <button
-            type="button"
-            className="journey-face-more"
-            title={more ? "Next files" : "Back to first file"}
-            onClick={() => {
-              const el = scroller.current;
-              if (!below && results.next !== null) {
-                if (results.status === "failed") finder.retry();
-                else finder.loadMore();
-              } else if (el) el.scrollTop = below ? top + visible * pitch : 0;
-            }}
-          >
-            {start}–{end} of {results.count}{" "}
-            {more ? (
-              <ChevronDown className="size-3.5" aria-hidden />
-            ) : (
-              <ChevronUp className="size-3.5" aria-hidden />
-            )}
-          </button>
-        )}
-    </>
-  );
-}
+export const NO_TOPS: KeptTops = { entries: { key: "", top: 0 }, matches: { key: "", top: 0 } };
 
 export interface RiverStoneFaceProps {
   atlas: Atlas | null;
@@ -238,6 +85,11 @@ export interface RiverStoneFaceProps {
   selectedRow: string | null;
   finder: Finder;
   filterOpen: boolean;
+  /** Where its lists were scrolled to: kept by the map, longer than this stone stands. */
+  tops: RefObject<KeptTops>;
+  /** A row to bring into view and focus (Show on the map). */
+  reveal: string | null;
+  onRevealed(): void;
   onToggleFilter(open: boolean): void;
   onToggleDrive(drive: DomainVm): void;
   /** keeper's resolver for an agent surface in the slot under a search's results (RJ/AD-7). */
@@ -264,6 +116,9 @@ export function RiverStoneFace({
   selectedRow,
   finder,
   filterOpen,
+  tops,
+  reveal,
+  onRevealed,
   onToggleFilter,
   onToggleDrive,
   agentResolver,
@@ -288,8 +143,15 @@ export function RiverStoneFace({
       : stone.collections > 0 && stone.entries === 0
         ? `${total} ${total === 1 ? "collection" : "collections"}`
         : `${total} ${total === 1 ? "file" : "files"}`;
-  const savedTop = useRef(0);
-  const sources = artSources(cutout);
+  const list = filtering ? "matches" : "entries";
+  const { key } = results;
+  const onTop = useCallback(
+    (top: number) => {
+      tops.current = { ...tops.current, [list]: { key, top } };
+    },
+    [tops, list, key],
+  );
+  const kept = tops.current[list];
   const clear = () => onToggleFilter(false);
 
   const several = atlas?.several ?? false;
@@ -336,13 +198,7 @@ export function RiverStoneFace({
         onStoneContextMenu(event, stone);
       }}
     >
-      {sources !== null && (
-        <picture className="journey-expanded-boulder" aria-hidden>
-          <source type="image/avif" srcSet={sources.avif} sizes="44vw" />
-          <source type="image/webp" srcSet={sources.webp} sizes="44vw" />
-          <img src={sources.fallback} alt="" decoding="async" draggable={false} />
-        </picture>
-      )}
+      <Boulder cutout={cutout} />
       <LocationFlag expanded />
 
       {/* Clicking the exposed rock rim inspects the current stone (E04-REQ-04). */}
@@ -376,10 +232,7 @@ export function RiverStoneFace({
                 <select
                   aria-label="Sort files"
                   value={finder.sort}
-                  onChange={(event) => {
-                    if (!filtering) savedTop.current = 0;
-                    finder.setSort(event.target.value);
-                  }}
+                  onChange={(event) => finder.setSort(event.target.value)}
                 >
                   {(filtering ? SEARCH_SORT_OPTIONS : SORT_OPTIONS).map((opt) => (
                     <option key={opt.id} value={opt.id}>
@@ -455,9 +308,16 @@ export function RiverStoneFace({
               >
                 {scopeLabel}
               </button>
-              <span className="journey-face-asked">
-                {finder.text.trim() === "" ? "Type in the search field" : `“${finder.text.trim()}”`}
-              </span>
+              <input
+                type="text"
+                data-filter-field=""
+                aria-label={`Filter ${stone.node.title}`}
+                placeholder={`Filter ${stone.node.title}`}
+                maxLength={MAX_TEXT}
+                spellCheck={false}
+                value={finder.text}
+                onChange={(event) => finder.setText(event.target.value)}
+              />
               <button type="button" aria-label="Clear filter" onClick={clear}>
                 <X className="size-3.5" aria-hidden />
               </button>
@@ -492,17 +352,30 @@ export function RiverStoneFace({
           </p>
         ) : (
           <FaceList
-            key={results.key}
+            key={key}
+            items={results.hits}
+            total={results.count}
+            more={results.next !== null}
+            failed={results.status === "failed"}
             label={filtering ? `${stone.node.title} filter results` : `${stone.node.title} entries`}
-            finder={finder}
-            filtering={filtering}
-            savedTop={savedTop}
+            idOf={idOf}
+            pitch={filtering ? MATCH_PITCH : ENTRY_PITCH}
+            startAt={kept.key === key ? kept.top : 0}
+            onTop={onTop}
+            onMore={finder.loadMore}
+            onRetry={finder.retry}
+            pager={filtering ? null : PAGER}
+            reveal={filtering ? null : reveal}
+            onRevealed={onRevealed}
             measure={measure}
             renderRow={(hit) => {
               const { node } = hit;
-              const selected = node.id === selectedRow;
               const isCollection = node.kind === "Collection";
-              const { Icon, tone, badge } = fileType(hit);
+              const { Icon, tone, badge } = fileType({
+                title: node.title,
+                collection: isCollection,
+                extension: hit.fileExtension,
+              });
               const date = shortDate(node.date);
               const holderId = hit.collection?.id ?? stone.node.id;
               const subpath =
@@ -512,96 +385,66 @@ export function RiverStoneFace({
                       .map((p) => p.title)
                       .join(" › ")
                   : null;
+              const open = () => onOpenRow(node, hit.path);
               return (
-                // biome-ignore lint/a11y/noStaticElementInteractions: the row delegates context menus for both focusable controls.
-                <div
-                  className={cn("journey-face-row", selected && "journey-face-row-selected")}
-                  data-tone={tone}
-                  onContextMenu={(event) => {
-                    event.stopPropagation();
-                    onRowContextMenu?.(event, hit);
-                  }}
+                <FaceRow
+                  id={node.id}
+                  of={stone.node.id}
+                  tone={tone}
+                  selected={node.id === selectedRow}
+                  onPick={() => onPickHit(hit)}
+                  onOpen={!isCollection && windowsOpen ? open : undefined}
+                  onContextMenu={(event) => onRowContextMenu?.(event, hit)}
+                  action={
+                    isCollection
+                      ? {
+                          enter: true,
+                          label: `Enter ${node.title}`,
+                          title: `Enter ${node.title}`,
+                          run: () => onPickHit(hit),
+                        }
+                      : windowsOpen
+                        ? {
+                            enter: false,
+                            label: `Open ${node.title}${windowsOpen === "desktop" ? " in window" : ""}`,
+                            title: `Open ${node.title}`,
+                            run: open,
+                          }
+                        : null
+                  }
                 >
-                  {/* biome-ignore lint/a11y/useSemanticElements: row link matches stone.tsx accessibility pattern */}
-                  <button
-                    type="button"
-                    role="link"
-                    data-vrow
-                    className="journey-face-pick"
-                    data-row={node.id}
-                    data-row-of={stone.node.id}
-                    aria-current={selected ? "true" : undefined}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      onPickHit(hit);
-                    }}
-                    onDoubleClick={(event) => {
-                      event.stopPropagation();
-                      if (!isCollection && windowsOpen) onOpenRow(node, hit.path);
-                    }}
-                  >
-                    <Icon className="journey-face-row-icon" aria-hidden />
-                    <span className="journey-face-item">
-                      <span className="journey-face-line">
-                        <span className="journey-face-name">
-                          {filtering && finder.text.trim() !== "" ? (
-                            <Highlighted title={node.title} text={finder.text} />
-                          ) : (
-                            node.title
-                          )}
-                        </span>
-                        {badge !== null && <span className="journey-face-ext">{badge}</span>}
-                        {node.priority === "high" && (
-                          <span className="journey-face-star" title="High priority">
-                            <Star className="size-3 fill-current" aria-hidden />
-                            <span className="sr-only">High priority</span>
-                          </span>
+                  <Icon className="journey-face-row-icon" aria-hidden />
+                  <span className="journey-face-item">
+                    <span className="journey-face-line">
+                      <span className="journey-face-name">
+                        {filtering && finder.text.trim() !== "" ? (
+                          <Highlighted title={node.title} text={finder.text} />
+                        ) : (
+                          node.title
                         )}
                       </span>
-                      {subpath !== null && subpath !== "" && (
-                        <span className="journey-face-subpath">{subpath}</span>
+                      {badge !== null && <span className="journey-face-ext">{badge}</span>}
+                      {node.priority === "high" && (
+                        <span className="journey-face-star" title="High priority">
+                          <Star className="size-3 fill-current" aria-hidden />
+                          <span className="sr-only">High priority</span>
+                        </span>
                       )}
                     </span>
-                    <NodeDrives id={node.id} />
-                    {date !== null && (
-                      <>
-                        <span className="sr-only">, </span>
-                        <time className="journey-face-date" dateTime={node.date ?? undefined}>
-                          {date}
-                        </time>
-                      </>
+                    {subpath !== null && subpath !== "" && (
+                      <span className="journey-face-subpath">{subpath}</span>
                     )}
-                  </button>
-                  {isCollection ? (
-                    <button
-                      type="button"
-                      className="journey-face-detach"
-                      aria-label={`Enter ${node.title}`}
-                      title={`Enter ${node.title}`}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        onPickHit(hit);
-                      }}
-                    >
-                      <ArrowRight className="size-4" aria-hidden />
-                    </button>
-                  ) : (
-                    windowsOpen && (
-                      <button
-                        type="button"
-                        className="journey-face-detach"
-                        aria-label={`Open ${node.title}${windowsOpen === "desktop" ? " in window" : ""}`}
-                        title={`Open ${node.title}`}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          onOpenRow(node, hit.path);
-                        }}
-                      >
-                        <ArrowUpRight className="size-4" aria-hidden />
-                      </button>
-                    )
+                  </span>
+                  <NodeDrives id={node.id} />
+                  {date !== null && (
+                    <>
+                      <span className="sr-only">, </span>
+                      <time className="journey-face-date" dateTime={node.date ?? undefined}>
+                        {date}
+                      </time>
+                    </>
                   )}
-                </div>
+                </FaceRow>
               );
             }}
           />

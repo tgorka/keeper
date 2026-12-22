@@ -1,79 +1,19 @@
 /**
- * The map's search field (Flow C step 1), blended into the scenery at its top, and the filter chips
- * the current stone shows while it is filtered (journey E02-REQ-27 … E02-REQ-29): Incoming, priority
- * bands, folders or files, `#tag`, `key=value`. Every string a node supplies is React text (INV-12).
+ * The filter chips the current stone shows while it is filtered (journey E02-REQ-27 … E02-REQ-29):
+ * Incoming, priority bands, folders or files, `#tag`, `key=value`; and the chips themselves, which
+ * the search bar shares (`search-bar.tsx`). Every string a node supplies is React text (INV-12).
  */
-import { Search, X } from "lucide-react";
-import { forwardRef, type ReactNode, useState } from "react";
+import { type ReactNode, useState } from "react";
 import type { GraphRiverPriority } from "@/lib/core/gen/operations";
 import { cn } from "@/lib/utils";
-import { MAX_TEXT } from "./find-rules";
-import { PRIORITY_LABEL, useSearchChordLabel } from "./layout";
+import { PRIORITY_LABEL } from "./layout";
 import type { Finder } from "./use-finder";
 
-const BANDS: GraphRiverPriority[] = ["high", "normal", "low"];
-const KINDS = [
+export const BANDS: GraphRiverPriority[] = ["high", "normal", "low"];
+export const KINDS: { id: "Collection" | "Resource"; label: string }[] = [
   { id: "Collection", label: "Folders" },
   { id: "Resource", label: "Files" },
 ];
-
-export interface SearchFieldProps {
-  finder: Finder;
-  /** What is searched, in words: the field's name. */
-  within: string;
-  /** Escape on an empty field: give focus back to the map. */
-  onLeave(): void;
-  /** Ends the search and gives focus back to the current stone; absent while there is none. */
-  onClear?(): void;
-  /** Words typed: the current stone shows its filters. */
-  onSearch(): void;
-}
-
-/** The map's search field: the search chord focuses it. */
-export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(function SearchField(
-  { finder, within, onLeave, onSearch, onClear },
-  ref,
-) {
-  const chord = useSearchChordLabel();
-  return (
-    <div className="journey-search">
-      <Search className="journey-search-icon" aria-hidden />
-      <input
-        ref={ref}
-        type="search"
-        className="journey-search-input"
-        aria-label={`Search ${within}`}
-        placeholder={`Search ${within}`}
-        maxLength={MAX_TEXT}
-        value={finder.text}
-        onChange={(event) => {
-          if (event.target.value.trim() !== "") onSearch();
-          finder.setText(event.target.value);
-        }}
-        onKeyDown={(event) => {
-          if (event.key !== "Escape") return;
-          event.preventDefault();
-          event.stopPropagation();
-          if (onClear) onClear();
-          else if (finder.text !== "") finder.setText("");
-          else onLeave();
-        }}
-      />
-      {finder.text !== "" ? (
-        <button
-          type="button"
-          className="journey-icon-button"
-          aria-label="Clear search"
-          onClick={onClear ?? (() => finder.setText(""))}
-        >
-          <X className="size-3.5" aria-hidden />
-        </button>
-      ) : (
-        <kbd className="journey-kbd">{chord}</kbd>
-      )}
-    </div>
-  );
-});
 
 /** The words a title holds, with every match of `text` marked (React text only, INV-12). */
 export function Highlighted({ title, text }: { title: string; text: string }) {
@@ -91,12 +31,20 @@ export function Highlighted({ title, text }: { title: string; text: string }) {
   return <>{parts}</>;
 }
 
-function Chip({
+/**
+ * A filter that is on or off. One that cannot be pressed now is `aria-disabled`, not `disabled`: a
+ * press on a disabled button reaches nobody, and would take the cursor from the field beside it.
+ */
+export function Chip({
   pressed,
+  disabled = false,
+  title,
   onClick,
   children,
 }: {
   pressed: boolean;
+  disabled?: boolean;
+  title?: string;
   onClick(): void;
   children: ReactNode;
 }) {
@@ -104,8 +52,10 @@ function Chip({
     <button
       type="button"
       aria-pressed={pressed}
+      aria-disabled={disabled || undefined}
+      title={title}
       className={cn("journey-chip-button", pressed && "journey-chip-on")}
-      onClick={onClick}
+      onClick={disabled ? undefined : onClick}
     >
       {children}
     </button>
@@ -113,7 +63,7 @@ function Chip({
 }
 
 /** A chip added from a field: `#tag` or `key=value`. */
-function AddChip({
+export function AddChip({
   label,
   placeholder,
   onAdd,
