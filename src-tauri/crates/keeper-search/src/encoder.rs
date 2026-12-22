@@ -197,14 +197,23 @@ impl Encoder {
 
     /// The vector of `text`, asked for `since`; `None` when the encoder
     /// refused it, or has not answered [`PATIENCE`] after that. It is kept
-    /// when it comes, so asking the same again finds it.
-    pub fn answer(&self, text: &str, since: Instant) -> Option<Arc<Vec<i8>>> {
+    /// when it comes, so asking the same again finds it. Nobody waits past
+    /// `until`.
+    pub fn answer(
+        &self,
+        text: &str,
+        since: Instant,
+        until: Option<Instant>,
+    ) -> Option<Arc<Vec<i8>>> {
         let mut questions = self.questions();
         loop {
             if let Some(known) = questions.known(text) {
                 return known.vector.clone();
             }
-            let left = PATIENCE.checked_sub(since.elapsed())?;
+            let mut left = PATIENCE.checked_sub(since.elapsed())?;
+            if let Some(until) = until {
+                left = left.min(until.checked_duration_since(Instant::now())?);
+            }
             questions = self
                 .answered
                 .wait_timeout(questions, left)
