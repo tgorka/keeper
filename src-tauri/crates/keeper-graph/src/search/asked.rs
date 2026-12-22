@@ -12,8 +12,11 @@ use serde_json::Value;
 
 use crate::cypher::asked::{Places, Wanted, TURN};
 
-/// How many searches run at once in this process, one of them the person's.
-/// The others wait as long as a query does ([`TURN`]).
+/// How many searches run at once for the callers on the socket: these but
+/// one, as [`Places`] keeps one for the person. They wait as long as a query
+/// does ([`TURN`]). The person takes none at all: the window lets go of no
+/// question it no longer needs, so a few letters typed while the model wakes
+/// up would fill any number of places in front of the newest.
 pub(super) static PLACES: Places = Places::of(4);
 /// How long a search takes at most, its wait included.
 const WITHIN: Duration = Duration::from_secs(5);
@@ -32,7 +35,11 @@ pub(crate) async fn asked(
     local: bool,
 ) -> Result<Value, OpError> {
     let begun = Instant::now();
-    let Some(place) = PLACES.enter(local, TURN).await else {
+    let place = if local {
+        None
+    } else if let Some(place) = PLACES.enter(false, TURN).await {
+        Some(place)
+    } else {
         return Err(OpError::new(
             ErrorCode::ResourceExhausted,
             "searches_running",
@@ -45,21 +52,15 @@ pub(crate) async fn asked(
         off: Arc::clone(&wanted.0),
     };
     // A search let go of runs on to the next look at the flag, and keeps its
-    // place so long. Not the person's: who types lets go of a question with
-    // every letter, and the newest never waits for those before it.
-    let (persons, others) = match local {
-        true => (Some(place), None),
-        false => (None, Some(place)),
-    };
+    // place so long.
     let answer = tokio::task::spawn_blocking(move || {
-        let _place = others;
+        let _place = place;
         let answer = super::search(&source, &input, index.as_deref(), Some(&until))?;
         serde_json::to_value(answer)
             .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()))
     });
-    let answer = answer.await;
-    drop(persons);
     answer
+        .await
         .map_err(|e| OpError::new(ErrorCode::Unavailable, "storage_unavailable", e.to_string()))?
 }
 

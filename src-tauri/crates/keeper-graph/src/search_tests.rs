@@ -919,7 +919,7 @@ impl World {
     }
 }
 
-/// Agents fill every place but the person's: they are told so in good time,
+/// Agents fill every place there is for them: they are told so in good time,
 /// wait without a thread, and never keep the person out.
 #[tokio::test(start_paused = true)]
 async fn agents_never_take_the_person_s_search() {
@@ -954,22 +954,16 @@ async fn agents_never_take_the_person_s_search() {
     assert!(begun.elapsed() < TURN, "{:?}", begun.elapsed());
     waiting.iter().for_each(tokio::task::JoinHandle::abort);
 
-    // One that ends lets the next in, and the person may have every place.
+    // One that ends lets the next in.
     let next = w.asked(&w.told, false);
     tokio::task::yield_now().await;
     agents.pop();
     assert!(next.await.expect("no panic").is_ok());
-    drop(agents);
-    let mut persons = Vec::new();
-    while let Some(place) = PLACES.enter(true, Duration::ZERO).await {
-        persons.push(place);
-    }
-    assert_eq!(persons.len(), 4);
 }
 
-/// Who types lets go of a question with every letter. The newest is searched
-/// at once, even where those before it are still at work and agents have all
-/// the other places.
+/// Who types asks with every letter, and the window waits for each answer,
+/// also one it no longer needs. The newest is searched at once, even where
+/// all those before it are still at work and agents have every place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_person_s_newest_question_waits_for_none_before_it() {
     let w = World::new();
@@ -978,16 +972,18 @@ async fn the_person_s_newest_question_waits_for_none_before_it() {
         agents.push(place);
     }
     let busy = Busy::new(false);
-    for typed in 1..=12 {
-        let one = w.asked(&busy, true);
-        busy.until(typed).await;
-        one.abort();
-        assert!(one.await.expect_err("let go of").is_cancelled());
+    let mut typed = Vec::new();
+    for letters in 1..=12 {
+        typed.push(w.asked(&busy, true));
+        busy.until(letters).await;
     }
-    let answer = tokio::time::timeout(TURN / 2, w.search(json!({"text": "tide"}))).await;
-    assert!(answer.is_ok(), "it waited for those before it");
+    let answer = tokio::time::timeout(TURN / 2, w.asked(&w.told, true)).await;
+    let answer = answer.expect("it waited for those before it");
+    assert!(answer.expect("no panic").is_ok(), "none is refused");
     busy.done.store(true, Ordering::SeqCst);
-    busy.until(0).await;
+    for one in typed {
+        assert!(one.await.expect("no panic").is_ok());
+    }
 }
 
 /// A search nobody waits for ends, and the places of those on the socket are
