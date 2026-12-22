@@ -9,8 +9,10 @@
  *
  * Device-wide, not per agent: a model id names the same model whichever agent offers it.
  */
+
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
+import { readCookies } from "@/components/ui/cookie-writer";
 import { FOLD_MAX_AGE, persistFold } from "@/lib/stores/fold-cookie";
 
 export const MODEL_FAVORITES_COOKIE = "keeper_model_favorites";
@@ -51,7 +53,7 @@ const modelFavoritesStore = createStore<ModelFavorites>()(() => ({ ids: null }))
 function held(): string[] {
   const { ids } = modelFavoritesStore.getState();
   if (ids !== null) return ids;
-  const read = typeof document === "undefined" ? [] : readModelFavorites(document.cookie);
+  const read = readModelFavorites(readCookies());
   modelFavoritesStore.setState({ ids: read });
   return read;
 }

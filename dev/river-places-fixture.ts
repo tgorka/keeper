@@ -33,7 +33,7 @@ export function placesFixture(now = Date.now()): PlaceVm[] {
         act: { id: "pause", label: "Pause recording", icon: "pause", run: done },
       },
       face: {
-        lead: "Harbor call, into tgdrive",
+        lead: "Harbor call, into tgdrive › 40-media › recordings",
         acts: [
           { id: "finish", label: "Finish and save", icon: "stop", main: true, run: done },
           { id: "pause", label: "Pause", icon: "pause", run: done },
@@ -61,8 +61,9 @@ export function placesFixture(now = Date.now()): PlaceVm[] {
           {
             id: "into",
             verb: "Records into",
-            title: "tgdrive",
-            icon: "drive",
+            title: "recordings",
+            detail: "tgdrive › 40-media",
+            icon: "folder",
             drive: drive("tgdrive"),
             target: nowhere,
           },

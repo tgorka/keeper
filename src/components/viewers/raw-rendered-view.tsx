@@ -58,7 +58,7 @@ import { renderCsvTableInto } from "@/components/notes/editor/csv-table";
 import type { FormatAction } from "@/components/notes/editor/format-commands";
 import { FormatToolbar } from "@/components/notes/format-toolbar";
 import { readFrontmatter } from "@/components/notes/properties-panel";
-import { writeCookie } from "@/components/ui/cookie-writer";
+import { readCookies, writeCookie } from "@/components/ui/cookie-writer";
 import { useWindowedRows } from "@/components/ui/window-list";
 import { notesCsvSetCell } from "@/lib/ipc/client";
 import { withoutTextSubstitution } from "@/lib/text-entry";
@@ -745,7 +745,7 @@ function MarkdownPane({
 /** The remembered view, in the one durable store the frontend uses for a pane
  *  preference. Defaulted here rather than at every call site. */
 const DOCUMENT_COOKIE = {
-  read: () => (typeof document === "undefined" ? "" : document.cookie),
+  read: readCookies,
   write: (assignment: string) => {
     if (typeof document !== "undefined") {
       writeCookie(assignment);

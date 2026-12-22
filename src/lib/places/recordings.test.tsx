@@ -59,15 +59,15 @@ const SETUP: RecordingAudioSetupVm = {
     {
       profileId: "files-tg",
       domain: "tgdrive",
-      drive: "tgdrive",
-      name: "tgdrive",
+      drive: "main",
+      name: "main",
       folder: "40-media/recordings",
     },
     {
       profileId: "files-ne",
       domain: "neuradrive",
-      drive: "Projects",
-      name: "Projects",
+      drive: "main",
+      name: "main",
       folder: "recordings",
     },
   ],
@@ -83,26 +83,29 @@ const NOTHING: RecordingAudioSetupVm = {
 const PROFILES = [
   {
     id: "files-tg",
-    name: "tgdrive",
+    name: "main",
     recordingsRoot: ROOT,
     subfolder: "40-media/recordings",
   },
   {
     id: "files-ne",
-    name: "Projects",
-    recordingsRoot: "/home/ada/Projects/recordings",
+    name: "main",
+    recordingsRoot: "/home/ada/neuradrive/recordings",
     subfolder: "recordings",
   },
 ];
 const FOLDERS: DriveFolder[] = [
   {
     domain: "tgdrive",
-    drive: "tgdrive",
+    drive: "main",
     path: "40-media/recordings",
     link: LINK,
     profileId: "files-tg",
   },
 ];
+
+/** As on a real device: every drive's own name is `main`, and its domain is what tells it apart. */
+const DRIVES = ["tgdrive", "neuradrive", "makidrive"].map((domain) => ({ domain, drive: "main" }));
 
 const hit = (id: string, parts: Partial<SavedRecording> = {}): SavedRecording => ({
   sessionId: id,
@@ -146,6 +149,7 @@ function vm(parts: Partial<RecordingsState>): PlaceVm | null {
     title: null,
     profiles: PROFILES,
     folders: FOLDERS,
+    drives: DRIVES,
     setup: SETUP,
     saved: { rows: [], total: 0 },
     ask: null,
@@ -183,6 +187,8 @@ describe("what Recordings says", () => {
     expect(some.reading).toEqual({ tone: "quiet", text: "12 saved" });
     expect(acts(some)).toEqual(["new*", "all"]);
     expect(some.face.note).toBe("The 2 newest of 12.");
+    // The stone's own switch counts what is listed: it is told that this is not all.
+    expect(some.face.total).toBe(12);
     // The act that would start one belongs to the stone: a flag starts nothing.
     expect(some.reading.act).toBeUndefined();
   });
@@ -209,7 +215,7 @@ describe("what Recordings says", () => {
       ask: { title: "", profileId: null, sourceId: null, systemAudio: false },
       do: does,
     });
-    expect(place.face.lead).toBe("It goes into Projects › recordings.");
+    expect(place.face.lead).toBe("It goes into neuradrive › recordings.");
     expect(place.face.choices?.map(({ id, value }) => [id, value])).toEqual([
       ["drive", "files-ne"],
       ["microphone", "mic-1"],
@@ -245,6 +251,55 @@ describe("what Recordings says", () => {
     expect(here({}).face.cancel).toBeUndefined();
   });
 
+  it("tells two drives that are both called main apart, wherever it names one", () => {
+    const folders: DriveFolder[] = [
+      ...FOLDERS,
+      {
+        domain: "neuradrive",
+        drive: "main",
+        path: "recordings",
+        link: "keeper://d/neuradrive/node/rec2",
+        profileId: "files-ne",
+      },
+    ];
+    const ask = { title: "", profileId: null, sourceId: null, systemAudio: false };
+    const places = [here({ ask, folders }), here({ folders }), here({ folders, status: LIVE })];
+    expect(places[0].face.choices?.[0].options.map(({ label }) => label)).toEqual([
+      "tgdrive",
+      "neuradrive",
+    ]);
+    expect(places[1].face.links.map(({ title, detail }) => [title, detail])).toEqual([
+      ["recordings", "tgdrive › 40-media"],
+      ["recordings", "neuradrive"],
+    ]);
+    for (const place of places) expect(JSON.stringify(place)).not.toMatch(/\bmain\b(?!":)/);
+
+    // A domain with two drives here: then the drive's own name is what tells them apart.
+    const archive = {
+      ...SETUP.destinations[0],
+      profileId: "files-ar",
+      drive: "archive",
+      name: "archive",
+    };
+    const setup = { ...SETUP, destinations: [...SETUP.destinations, archive] };
+    const both = here({ ask: { ...ask, profileId: "files-ar" }, setup });
+    expect(both.face.choices?.[0].options.map(({ label }) => label)).toEqual([
+      "tgdrive, main",
+      "neuradrive",
+      "tgdrive, archive",
+    ]);
+    expect(both.face.lead).toBe("It goes into tgdrive, archive › 40-media › recordings.");
+    // It is there though nothing is recorded into it.
+    const drives = [...DRIVES, { domain: "tgdrive", drive: "archive" }];
+    expect(here({ status: LIVE, drives }).face.lead).toBe(
+      "Into tgdrive, main › 40-media › recordings",
+    );
+  });
+
+  it("says no drive's name before it is known which it is", () => {
+    expect(here({ status: LIVE, folders: [], setup: null }).face.lead).toBeNull();
+  });
+
   it("is starting until the first sound", () => {
     const place = here({ status: status({ state: "preflight", outputPath: FOLDER }) });
     expect(place.reading).toEqual({ tone: "live", text: "Starting", icon: "mic" });
@@ -267,8 +322,14 @@ describe("what Recordings says", () => {
     expect(place.face.lead).toBe("Harbor call, into tgdrive › 40-media › recordings");
     expect(acts(place)).toEqual(["pause", "finish*"]);
     expect(place.ties).toEqual([{ link: LINK, verb: "Records into" }]);
-    expect(place.face.links).toEqual([
-      expect.objectContaining({ verb: "Records into", target: { to: "node", link: LINK } }),
+    // The neighbour is the folder, and says which drive it is in.
+    expect(place.face.links).toMatchObject([
+      {
+        verb: "Records into",
+        title: "recordings",
+        detail: "tgdrive › 40-media",
+        target: { to: "node", link: LINK },
+      },
     ]);
     place.reading.act?.run();
     expect(does.pause).toHaveBeenCalledOnce();
@@ -445,7 +506,8 @@ describe("what Recordings says", () => {
       do: does,
     });
     const [untitled, empty, plain] = place.face.rows;
-    expect(untitled.title).toMatch(/^Recording of /);
+    // The moment alone, and whole: the words before it would be all a narrow stone shows.
+    expect(untitled.title).toMatch(/^Dec 22, 2026, \d|^Dec 22, \d/);
     expect(untitled.drive).toEqual({ domain: "tgdrive" });
     if (untitled.target?.to === "elsewhere") untitled.target.run();
     expect(does.play).toHaveBeenCalledWith(`${ROOT}/2026/a/audio-0001.m4a`);

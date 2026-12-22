@@ -40,8 +40,12 @@ describe("the rows' height", () => {
   const row = (detail?: string): PlaceRow => ({ id: detail ?? "none", title: "A", detail });
 
   it("is one line while every detail is short, and two for all once one is not", () => {
-    expect(rowLines([row("48 min"), row(), row("6.2 of 16 GB")])).toBe(1);
-    expect(rowLines([row("48 min"), row("Changed here and on another device.")])).toBe(2);
+    expect(rowLines([row("48 min"), row(), row("6.2 of 16 GB")], 551)).toBe(1);
+    expect(rowLines([row("48 min"), row("Changed here and on another device.")], 551)).toBe(2);
+    // On a narrow stone it would leave the title nothing: it stands under it.
+    expect(rowLines([row("48 min"), row("Just saved · 48 min")], 551)).toBe(1);
+    expect(rowLines([row("48 min"), row("Just saved · 48 min")], 305)).toBe(2);
+    expect(rowLines([row("48 min"), row("57 sec"), row("1 h 12 min")], 305)).toBe(1);
     expect(rowHeight(2, 615)).toBeGreaterThan(rowHeight(1, 615));
   });
 

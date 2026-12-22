@@ -53,6 +53,7 @@ import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { REVEAL_LABEL } from "@/lib/stores/platform";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { type DriveFolder, findRecordingsFolders, useDriveFolders } from "./drive-folders";
+import { type DriveHere, driveName } from "./drive-name";
 import { publishPlace } from "./published";
 import { useSeen, useViewsHere } from "./views-here";
 
@@ -129,6 +130,8 @@ export interface RecordingsState {
    */
   profiles: readonly RecordingProfileVm[] | "failed" | null;
   folders: readonly DriveFolder[];
+  /** Every drive on this device: a domain with several here is said with the drive's own name. */
+  drives: readonly DriveHere[];
   /** What this device can record; `null` until it answered. */
   setup: RecordingAudioSetupVm | null;
   /** `null` until it was read; `failed` when it could not be. */
@@ -174,8 +177,16 @@ function sentence(text: string): string {
   return /[.!?]$/.test(capital) ? capital : `${capital}.`;
 }
 
+/** `Dec 18, 2:03 PM`, with its year once that is not this one. */
 function whenLabel(ms: number): string {
-  return new Date(ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+  const at = new Date(ms);
+  return at.toLocaleString(undefined, {
+    year: at.getFullYear() === new Date().getFullYear() ? undefined : "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
 }
 
 /** Its title, else when it was made: an untitled recording is never a blank line. */
@@ -186,25 +197,37 @@ export function titleOf(title: string | null, startedMs: number | null, folder: 
   return folder.split("/").filter(Boolean).pop() ?? "Recording";
 }
 
+/** In the list of them an untitled one is its moment alone: the words before it would be all the
+ * same, and cut the moment off where the stone is narrow. */
+const listedAs = (title: string | null, startedMs: number | null, folder: string): string =>
+  startedMs !== null && !title?.trim() ? whenLabel(startedMs) : titleOf(title, startedMs, folder);
+
 /** Whether `path` is inside `root`. Rust composed both; this only tells which root it is. */
 function isIn(root: string, path: string): boolean {
   return path === root || path.startsWith(root.endsWith("/") ? root : `${root}/`);
 }
 
-/** Where a session is written: the drive's name and folder, and its stone when the map has one. */
+/** Where recordings are kept: the drive as a person knows it, and the folder in it. */
 interface Destination {
-  name: string;
+  /** `null` while which drive it is is still being asked. */
+  name: string | null;
   folder: string;
   domain: string | null;
+  /** Its stone, when the map has one. */
   link: string | null;
 }
 
-/** The domain of the drive keeper keys as `id`, as either list that names both says. */
-function domainOf({ folders, setup }: RecordingsState, id: string | null): string | null {
+/** The drive keeper keys as `id`, as either list that names both says. */
+function driveAt({ folders, setup }: RecordingsState, id: string | null): DriveHere | null {
   if (id === null) return null;
-  const named = [...folders, ...(setup?.destinations ?? [])];
-  return named.find(({ profileId }) => profileId === id)?.domain ?? null;
+  return (
+    [...folders, ...(setup?.destinations ?? [])].find(({ profileId }) => profileId === id) ?? null
+  );
 }
+
+/** What a drive is called here: the device's drives, and those a recording can go to. */
+const called = ({ drives, setup }: RecordingsState, at: DriveHere): string =>
+  driveName(at, [...drives, ...(setup?.destinations ?? [])]);
 
 /** Where the session on this device goes, by the root that holds it; `null` for a plain folder. */
 function destinationOf(state: RecordingsState): Destination | null {
@@ -214,10 +237,13 @@ function destinationOf(state: RecordingsState): Destination | null {
     .filter(({ recordingsRoot }) => isIn(recordingsRoot, outputPath))
     .sort((a, b) => b.recordingsRoot.length - a.recordingsRoot.length)[0];
   if (profile === undefined) return null;
+  const drive = driveAt(state, profile.id);
+  // The profile's own name is the drive's, `main` in all of them: only when nothing else is known.
+  const unnamed = state.setup === null ? null : profile.name;
   return {
-    name: profile.name,
+    name: drive === null ? unnamed : called(state, drive),
     folder: profile.subfolder,
-    domain: domainOf(state, profile.id),
+    domain: drive?.domain ?? null,
     link: state.folders.find(({ profileId }) => profileId === profile.id)?.link ?? null,
   };
 }
@@ -232,9 +258,31 @@ function inNoDrive(profiles: RecordingsState["profiles"]): string {
     : "into a folder of this device, not into a drive";
 }
 
+const steps = (folder: string): string[] => folder.split("/").filter(Boolean);
+
 /** `tgdrive › 40-media › recordings` */
-const trail = ({ name, folder }: Pick<Destination, "name" | "folder">): string =>
-  [name, ...folder.split("/").filter(Boolean)].join(" › ");
+const trail = (name: string, folder: string): string => [name, ...steps(folder)].join(" › ");
+
+/** The folder they are kept in, as a neighbour: called what it is called, with the way to it. */
+function folderLink(
+  { name, folder, domain, link }: Destination,
+  id: string,
+  verb: string,
+): PlaceLink[] {
+  if (link === null) return [];
+  const way = [name, ...steps(folder)].filter((step) => step !== null);
+  return [
+    {
+      id,
+      verb,
+      title: way[way.length - 1],
+      detail: way.slice(0, -1).join(" › "),
+      icon: "folder",
+      drive: driveOf(domain),
+      target: { to: "node", link },
+    },
+  ];
+}
 
 const driveOf = (domain: string | null | undefined) =>
   domain === null || domain === undefined ? null : { domain };
@@ -252,10 +300,10 @@ function savedRow(state: RecordingsState, hit: SavedRecording): PlaceRow {
   const { playablePath } = hit;
   return {
     id: hit.sessionId,
-    title: titleOf(hit.title, hit.startedTs, hit.relativePath),
+    title: listedAs(hit.title, hit.startedTs, hit.relativePath),
     detail: hit.durationMs === null ? formatSize(hit.totalBytes) : lengthOf(hit.durationMs),
     icon: "play",
-    drive: driveOf(domainOf(state, hit.profileId)),
+    drive: driveOf(driveAt(state, hit.profileId)?.domain),
     atMs: hit.startedTs,
     target:
       playablePath === null
@@ -301,7 +349,7 @@ function rowsOf(state: RecordingsState): { rows: PlaceRow[]; total: number } {
   // Saved a moment ago: the archive does not hold it yet, the disk does.
   const just: PlaceRow = {
     id: `session:${status.outputPath}`,
-    title: titleOf(state.title, status.startedAtEpochMs, status.outputPath),
+    title: listedAs(state.title, status.startedAtEpochMs, status.outputPath),
     detail: "Just saved",
     icon: "check",
     drive: driveOf(destinationOf(state)?.domain),
@@ -334,10 +382,10 @@ function asking(
       id: "drive",
       label: "Keep it in",
       value: at?.profileId ?? null,
-      options: setup.destinations.map(({ profileId, name, domain }) => ({
-        id: profileId,
-        label: name,
-        drive: { domain },
+      options: setup.destinations.map((one) => ({
+        id: one.profileId,
+        label: called(state, one),
+        drive: { domain: one.domain },
       })),
       choose: (profileId) => change({ profileId }),
     },
@@ -364,7 +412,10 @@ function asking(
     });
   }
   return {
-    lead: at === undefined ? "Choose where it goes." : `It goes into ${trail(at)}.`,
+    lead:
+      at === undefined
+        ? "Choose where it goes."
+        : `It goes into ${trail(called(state, at), at.folder)}.`,
     fields: [
       {
         id: "title",
@@ -425,34 +476,16 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
     cloth: "red" as const,
     folders: state.folders.flatMap(({ link }) => (link === null ? [] : [link])),
   };
-  const links: PlaceLink[] = live
-    ? into?.link
-      ? [
-          {
-            id: "into",
-            verb: "Records into",
-            title: into.name,
-            detail: into.folder,
-            icon: "folder",
-            drive: driveOf(into.domain),
-            target: { to: "node", link: into.link },
-          },
-        ]
-      : []
-    : state.folders.flatMap(({ link, domain, drive, path }) =>
-        link === null
-          ? []
-          : [
-              {
-                id: link,
-                verb: "Keeps them in",
-                title: drive,
-                detail: path,
-                icon: "folder" as const,
-                drive: { domain },
-                target: { to: "node" as const, link },
-              },
-            ],
+  const links = live
+    ? into === null
+      ? []
+      : folderLink(into, "into", "Records into")
+    : state.folders.flatMap((at) =>
+        folderLink(
+          { name: called(state, at), folder: at.path, domain: at.domain, link: at.link },
+          at.link ?? "",
+          "Keeps them in",
+        ),
       );
   const empty =
     saved === "failed"
@@ -525,6 +558,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
       lead,
       acts,
       rows,
+      total,
       empty,
       links,
       note:
@@ -552,7 +586,13 @@ function session(
 } {
   const name = title?.trim() ?? "";
   const where =
-    into !== null ? `into ${trail(into)}` : status.outputPath !== null ? inNoDrive(profiles) : "";
+    into !== null
+      ? into.name === null
+        ? ""
+        : `into ${trail(into.name, into.folder)}`
+      : status.outputPath !== null
+        ? inNoDrive(profiles)
+        : "";
   const said = [name, where].filter(Boolean).join(", ");
   const whither = said === "" ? null : said[0].toUpperCase() + said.slice(1);
   if (status.state === "preflight" || recordedMs === null || status.state === "stopping") {
@@ -914,7 +954,7 @@ function RecordingsHere() {
     if (live) setAsk(null);
   }, [live]);
 
-  const folders = useDriveFolders(findRecordingsFolders);
+  const { folders, drives } = useDriveFolders(findRecordingsFolders);
 
   const act = useMemo<RecordingsDo>(() => {
     const refusal = (source: string, fallback: string) => (raw: unknown) => {
@@ -1019,6 +1059,7 @@ function RecordingsHere() {
         title: sessionTitle,
         profiles,
         folders,
+        drives,
         setup,
         saved,
         ask,
@@ -1036,6 +1077,7 @@ function RecordingsHere() {
       sessionTitle,
       profiles,
       folders,
+      drives,
       setup,
       saved,
       ask,

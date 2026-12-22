@@ -47,7 +47,7 @@ export interface SyncNow {
 /** Whatever changes meanwhile: an upload alone says something new every few seconds. */
 export const SAID_MS = 20_000;
 
-type Domains = readonly { domain: string; name: string }[];
+type Domains = readonly { domain: string }[];
 
 const WAITING_FILES = { one: "waiting file", many: "waiting files" };
 const FILES = { one: "file", many: "files" };
@@ -61,7 +61,7 @@ export async function syncNow(
   let sent = 0;
   let waiting = 0;
   done.forEach((one, at) => {
-    const { name } = domains[at];
+    const { domain: name } = domains[at];
     if (one.status === "rejected") {
       logFailure("places.syncNow")(one.reason);
       refused.push(`${name}: ${syncErrorMessage(one.reason, "Sync now did not run.")}`);
@@ -172,10 +172,7 @@ export function syncVm(
   const drives = listedDrives(read);
   const able = (vm?.domains ?? [])
     .filter(({ error, link }) => error === null && link !== "stopped")
-    .map(({ domain, displayName, drives: held }) => ({
-      domain,
-      name: held.length === 1 ? held[0].drive : displayName,
-    }));
+    .map(({ domain }) => ({ domain }));
   const off = able.length === 0 ? "No drive can be synced now." : null;
   const conflicts = onTheMap(read, drives);
   return {
