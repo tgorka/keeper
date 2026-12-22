@@ -344,7 +344,14 @@ impl Windows for AppWindows<'_> {
             WindowMode::River => (WINDOW_SIZE, WINDOW_MIN_SIZE),
             WindowMode::File => (FILE_WINDOW_SIZE, FILE_WINDOW_MIN_SIZE),
         };
-        tauri::WebviewWindowBuilder::new(self.0, label, tauri::WebviewUrl::App(url.into()))
+        let builder =
+            tauri::WebviewWindowBuilder::new(self.0, label, tauri::WebviewUrl::App(url.into()));
+        // Under a tiling compositor no window of keeper's carries the toolkit's title bar
+        // (`Session::decorations`): where the compositor draws one, it would be a second, with a
+        // second close button.
+        #[cfg(target_os = "linux")]
+        let builder = builder.decorations(crate::desktop_facts::session().decorations());
+        builder
             .on_navigation(move |to| {
                 let allowed = navigation_allowed(to, APP_ORIGIN, dev.as_ref());
                 if !allowed {

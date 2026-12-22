@@ -4,17 +4,8 @@
  * for: the counts line (*title*), a few names (*names*) or ordered rows (*records*). A leaf is a
  * row, never a stone (INV-13). Everything written on it comes from the frame (INV-12).
  */
-import {
-  ArrowLeft,
-  ArrowUpRight,
-  ChevronsLeft,
-  ChevronsRight,
-  Database,
-  FileText,
-  FolderOpen,
-  MapPin,
-} from "lucide-react";
-import type { CSSProperties, MouseEvent } from "react";
+import { ArrowLeft, ArrowUpRight, Database, FileText, FolderOpen, MapPin } from "lucide-react";
+import { type CSSProperties, type MouseEvent, useContext } from "react";
 import type {
   GraphRiverNodeVm,
   GraphRiverStoneVm,
@@ -22,9 +13,10 @@ import type {
 } from "@/lib/core/gen/operations";
 import { cn } from "@/lib/utils";
 import { artSources } from "./art";
+import { DriveLookContext, NodeDrives } from "./drive-marks";
 import { countsLine, itemCount, itemsLine, type Rect, shortDate } from "./layout";
 
-export type StonePlace = "river" | "parent" | "right" | "source" | "chart";
+export type StonePlace = "river" | "parent" | "right" | "source";
 
 /** The river motif marks the current location on compact and expanded stones. */
 export function LocationFlag({ expanded = false }: { expanded?: boolean }) {
@@ -113,6 +105,7 @@ function StoneBody({
                 >
                   <FileText className="journey-row-icon" aria-hidden />
                   <span className="journey-row-title">{row.node.title}</span>
+                  <NodeDrives id={row.node.id} />
                   {date !== null && (
                     <>
                       <span className="sr-only">, </span>
@@ -183,13 +176,11 @@ export interface StoneProps {
   onRowContextMenu?(event: MouseEvent<HTMLElement>, node: GraphRiverNodeVm, stoneId: string): void;
   onPreview?(stone: GraphRiverStoneVm): void;
   onAllEntries?(stone: GraphRiverStoneVm): void;
-  /** Chart: whether its children are drawn as a bank, and how to change that. */
-  unfold?: { unfolded: boolean; onToggle(): void };
 }
 
 /**
  * Whether a pointer click inside `.journey-stone` landed on a nested interactive control (a leaf
- * row, the unfold toggle, an "All entries" button, or an explicit no-activate region) rather than
+ * row, an "All entries" button, or an explicit no-activate region) rather than
  * on the stone itself (0.14.2 E04-REQ-04).
  */
 function isNestedStoneControl(target: EventTarget | null, stoneEl: HTMLElement): boolean {
@@ -221,11 +212,12 @@ function KindIcon({ root }: { root: boolean }) {
 }
 
 export function Stone(props: StoneProps) {
-  const { stone, place, x, y, scale, cutout, floor, scrim, root, unfold } = props;
-  // Drawn as the frame answers it: a Chart zoom stop is a `graph.river` input, never a relabel.
+  const { stone, place, x, y, scale, cutout, floor, scrim, root } = props;
   const mode = stone.view.mode;
   const current = stone.role === "current";
   const parent = place === "parent";
+  const { atlas } = useContext(DriveLookContext);
+  const marked = !current && (atlas?.several ?? false) && atlas?.isRoot(stone.node.id) === false;
   const eyebrow = current ? (root ? "Drive root" : "Current") : parent ? "Parent" : null;
   const style = { "--x": x, "--y": y, "--w": scale, ...props.bounds } as CSSProperties;
   const sizes = `${Math.ceil(scale)}vw`;
@@ -253,7 +245,7 @@ export function Stone(props: StoneProps) {
     >
       {cutout !== null && <Art name={cutout} className="journey-cutout" sizes={sizes} />}
       {floor !== null && <Art name={floor} className="journey-floor" sizes={sizes} />}
-      {current && place !== "chart" && <LocationFlag />}
+      {current && <LocationFlag />}
       <div className={cn("journey-label", current && "journey-label-current")} data-scrim={scrim}>
         {eyebrow !== null && (
           <p className="journey-eyebrow">
@@ -277,7 +269,10 @@ export function Stone(props: StoneProps) {
             }}
             onFocus={() => props.onPreview?.(stone)}
           >
-            <KindIcon root={current && root} />
+            {/* A bank holds folders alone: on a map of several drives their marks say more. */}
+            {!marked && (
+              <KindIcon root={(root && current) || atlas?.isRoot(stone.node.id) === true} />
+            )}
             <span
               className="journey-title-text"
               // A bank or source title is one line, ellipsed when long: the whole name on hover.
@@ -285,6 +280,7 @@ export function Stone(props: StoneProps) {
             >
               {stone.node.title}
             </span>
+            <NodeDrives id={stone.node.id} />
             {!current && !parent && count > 0 && (
               <span className="journey-chip">
                 <span aria-hidden>{count}</span>
@@ -292,24 +288,6 @@ export function Stone(props: StoneProps) {
               </span>
             )}
           </button>
-          {unfold !== undefined && (
-            <button
-              type="button"
-              className="journey-unfold"
-              aria-pressed={unfold.unfolded}
-              aria-label={`${unfold.unfolded ? "Fold" : "Unfold"} ${stone.node.title}`}
-              onClick={(event) => {
-                event.stopPropagation();
-                unfold.onToggle();
-              }}
-            >
-              {unfold.unfolded ? (
-                <ChevronsLeft className="size-3.5" aria-hidden />
-              ) : (
-                <ChevronsRight className="size-3.5" aria-hidden />
-              )}
-            </button>
-          )}
         </h3>
         {parent ? (
           <p className="journey-counts">{itemsLine(stone)}</p>
@@ -317,15 +295,11 @@ export function Stone(props: StoneProps) {
           <StoneBody
             compact={place === "right" || stone.role === "source"}
             stone={stone}
-            // Journey's current stone says what it holds unless it lists records (riverlight 01,
-            // 03); Chart's centre draws its mode as answered, like every Chart stone. A source
-            // stone shows only its source rows, each a row an incoming link leaves (riverlight 05).
+            // The current stone says what it holds unless it lists records (riverlight 01, 03). A
+            // source stone shows only its source rows, each a row an incoming link leaves
+            // (riverlight 05).
             mode={
-              stone.role === "source"
-                ? "records"
-                : current && place !== "chart" && mode !== "records"
-                  ? "title"
-                  : mode
+              stone.role === "source" ? "records" : current && mode !== "records" ? "title" : mode
             }
             selectedRow={props.selectedRow}
             onSelectRow={props.onSelectRow}

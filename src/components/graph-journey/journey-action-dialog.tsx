@@ -10,6 +10,7 @@ import { FilePlus, FolderPlus, Loader2, Pencil, Trash2, X } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
+import type { Place } from "./atlas";
 import {
   actionErrorSentence,
   type CreatedItem,
@@ -21,13 +22,24 @@ import {
   planDeleteJourneyNode,
   renameJourneyNode,
 } from "./drive-actions";
+import { DriveMark } from "./drive-marks";
 import type { JourneyFilesShell } from "./shell-port";
 
-export type JourneyActionRequest =
-  | { kind: "create-file"; parentId: string; parentTitle: string }
-  | { kind: "create-folder"; parentId: string; parentTitle: string }
-  | { kind: "rename"; node: GraphRiverNodeVm; currentName: string }
-  | { kind: "delete"; node: GraphRiverNodeVm };
+/**
+ * Where an action may be done: the folder something new goes to, or the node renamed or deleted, in
+ * each drive that has it. Without any, the ids of the request are `domain`'s own.
+ */
+interface InDrives {
+  places?: readonly Place[];
+}
+
+export type JourneyActionRequest = InDrives &
+  (
+    | { kind: "create-file"; parentId: string; parentTitle: string }
+    | { kind: "create-folder"; parentId: string; parentTitle: string }
+    | { kind: "rename"; node: GraphRiverNodeVm; currentName: string }
+    | { kind: "delete"; node: GraphRiverNodeVm }
+  );
 
 export type JourneyActionOutcome =
   | { kind: "created"; item: CreatedItem }
@@ -37,6 +49,7 @@ export type JourneyActionOutcome =
 export interface JourneyActionDialogProps {
   request: JourneyActionRequest | null;
   client: CoreClient;
+  /** The drive of a request that names no place. */
   domain: DomainVm;
   filesShell?: JourneyFilesShell;
   onClose(): void;
@@ -46,11 +59,21 @@ export interface JourneyActionDialogProps {
 export function JourneyActionDialog({
   request,
   client,
-  domain,
+  domain: only,
   filesShell,
   onClose,
   onComplete,
 }: JourneyActionDialogProps) {
+  const [picked, setPicked] = useState<{ request: JourneyActionRequest; at: number } | null>(null);
+  const places = request?.places ?? [];
+  const place = places[picked !== null && picked.request === request ? picked.at : 0];
+  const domain = place?.drive ?? only;
+  const target =
+    place?.id ?? (request === null ? "" : "node" in request ? request.node.id : request.parentId);
+  /** The request on screen: another drive picked for it keeps what was typed. */
+  const started = useRef<JourneyActionRequest | null>(null);
+  /** The name the dialog filled in itself: anything else in the field is the person's. */
+  const filled = useRef("");
   const titleId = useId();
   const descId = useId();
   const inputId = useId();
@@ -76,6 +99,8 @@ export function JourneyActionDialog({
   }, [onClose]);
 
   useEffect(() => {
+    const again = started.current === request;
+    started.current = request;
     if (request === null) return;
     if (previousFocusRef.current === null && document.activeElement instanceof HTMLElement) {
       previousFocusRef.current = document.activeElement;
@@ -88,6 +113,7 @@ export function JourneyActionDialog({
     setPlanningDelete(false);
     if (request.kind === "rename") {
       const show = (shown: string) => {
+        filled.current = shown;
         setName(shown);
         requestAnimationFrame(() => {
           const el = inputRef.current;
@@ -98,12 +124,14 @@ export function JourneyActionDialog({
           else el.select();
         });
       };
+      const typed = () => inputRef.current !== null && inputRef.current.value !== filled.current;
+      if (again && typed()) return;
       show(request.currentName);
       // The map's title is not the file's name (`plan.md` is `Plan`): the drive's own is edited.
       let open = true;
-      driveNameOf(client, domain, request.node.id).then(
+      driveNameOf(client, domain, target).then(
         (own) => {
-          if (open && own !== null && inputRef.current?.value === request.currentName) show(own);
+          if (open && own !== null && !typed()) show(own);
         },
         () => undefined,
       );
@@ -112,6 +140,7 @@ export function JourneyActionDialog({
       };
     }
     if (request.kind === "create-file" || request.kind === "create-folder") {
+      if (again) return;
       setName("");
       requestAnimationFrame(() => inputRef.current?.focus());
       return;
@@ -120,8 +149,8 @@ export function JourneyActionDialog({
     // and ask Rust for the exact delete plan.
     let live = true;
     setPlanningDelete(true);
-    requestAnimationFrame(() => cancelRef.current?.focus());
-    void planDeleteJourneyNode(client, domain, request.node, filesShell).then(
+    if (!again) requestAnimationFrame(() => cancelRef.current?.focus());
+    void planDeleteJourneyNode(client, domain, { ...request.node, id: target }, filesShell).then(
       (plan) => {
         if (!live) return;
         setDeletePlan(plan);
@@ -136,7 +165,7 @@ export function JourneyActionDialog({
     return () => {
       live = false;
     };
-  }, [request, client, domain, filesShell]);
+  }, [request, client, domain, target, filesShell]);
 
   // Window-level Escape listener guarantees Escape closes the modal even while delete planning
   // is loading or when the Delete button is disabled by a refusal.
@@ -189,13 +218,19 @@ export function JourneyActionDialog({
     try {
       if (request.kind === "create-file" || request.kind === "create-folder") {
         const create = request.kind === "create-file" ? createDriveFile : createDriveFolder;
-        const item = await create(client, domain, request.parentId, name);
+        const item = await create(client, domain, target, name);
         onComplete({ kind: "created", item });
         finish(item.notice);
         return;
       }
       if (request.kind === "rename") {
-        const renamed = await renameJourneyNode(client, domain, request.node, name, filesShell);
+        const renamed = await renameJourneyNode(
+          client,
+          domain,
+          { ...request.node, id: target },
+          name,
+          filesShell,
+        );
         onComplete({
           kind: "renamed",
           nodeId: request.node.id,
@@ -209,7 +244,7 @@ export function JourneyActionDialog({
       const deleted = await deleteJourneyNode(
         client,
         domain,
-        request.node,
+        { ...request.node, id: target },
         deletePlan as DeleteNodePlan,
         filesShell,
       );
@@ -271,6 +306,23 @@ export function JourneyActionDialog({
         </header>
 
         <form onSubmit={onSubmit} className="journey-action-form">
+          {places.length > 1 && notice === null && (
+            <fieldset className="journey-action-drives" disabled={busy}>
+              <legend className="journey-action-label">Drive</legend>
+              {places.map((one, index) => (
+                <label key={`${one.drive.server} ${one.drive.domain}`}>
+                  <input
+                    type="radio"
+                    name={`${titleId}-drive`}
+                    checked={one === place}
+                    onChange={() => setPicked({ request, at: index })}
+                  />
+                  <DriveMark drive={one.drive} />
+                  {one.drive.domain}
+                </label>
+              ))}
+            </fieldset>
+          )}
           {notice !== null ? (
             <div className="journey-action-body">
               <p className="journey-action-hint" role="status">

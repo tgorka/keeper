@@ -2526,3 +2526,30 @@ than left to discover it.
 
 - **What it supersedes:** D-3, D-16, D-22, D-28, and D-18 for repositories not cut over.
 - **Status / owner:** decided for story 121.4 (DF/OQ-10), 2026-12-09; the owner.
+
+## D-47 — The River is one map of every drive, and no operation crosses a domain for it
+
+Owner, 2026-12-22: "zamiast wyboru drive miej pierwszy root kamien w ktorym sa wszystkie drivy do
+ktorych mam dostep", "jak w roznych drivach sa foldery o tej samej nazwie (jak settings) wyswietl je
+w jednym kamieniu".
+
+- **What it is:** the River's root holds what is at the top of every drive the device lists. Folders
+  of one name at one place in several drives are one stone, all the way down; a file is never merged,
+  and neither are two folders of one drive. A drive's folder that only repeats the drive's name
+  ("tgdrive" in `tgdrive`, "makidrive (dysk)" in `makidrive`) is not a level: its members are at the
+  root.
+- **Where it is made:** in the window (`src/components/graph-journey/atlas.ts`), from each drive's own
+  `graph.river` and `graph.find` answers. The graph module still answers about one domain at a time,
+  with that domain's reach; no operation, row, permission or agent sees two domains together, and the
+  command line and MCP are unchanged.
+- **Writes name one drive.** Something new in a stone of several drives, a rename and a delete ask
+  which drive, and go to that one alone.
+- **A drive can be taken off the map** from the root, from an open filter or from Options. That hides
+  it, and protects nothing.
+- **The drives' pictures are the drives'.** keeper ships none: it draws `<drive>-icon.svg` from a
+  `settings` folder at the top of a drive (the drive's own first, else another's — an organisation
+  keeps them in its general drive), only ever as an image and at most 32 KiB, and two letters
+  otherwise.
+- **What went:** the drive picker, the top and bottom bars, and the River chart (`layout: "chart"`
+  stays an operation's input; no view asks for it). The Inspector opens only when asked for.
+- **Status / owner:** decided and built 2026-12-22; the owner.

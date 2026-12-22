@@ -4,6 +4,7 @@
  * breadcrumbs, map canvas, and standalone file windows). Preserves native browser/OS menus on
  * editable fields and when text is selected.
  */
+import { Check } from "lucide-react";
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 export type RiverMenuEntry =
@@ -14,6 +15,8 @@ export type RiverMenuEntry =
       icon?: ReactNode;
       shortcut?: string;
       disabled?: boolean;
+      /** A choice that is on or off, and which it is. */
+      checked?: boolean;
       onSelect(): void;
     }
   | {
@@ -104,7 +107,7 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
     if (menu === null) return;
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const first = ref.current?.querySelector<HTMLButtonElement>(
-      'button[role="menuitem"]:not(:disabled)',
+      'button[role^="menuitem"]:not(:disabled)',
     );
     first?.focus();
 
@@ -133,7 +136,7 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
       if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
       const items = [
         ...(ref.current?.querySelectorAll<HTMLButtonElement>(
-          'button[role="menuitem"]:not(:disabled)',
+          'button[role^="menuitem"]:not(:disabled)',
         ) ?? []),
       ];
       if (items.length === 0) return;
@@ -180,7 +183,9 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
           <button
             key={entry.id}
             type="button"
-            role="menuitem"
+            {...(entry.checked === undefined
+              ? { role: "menuitem" }
+              : { role: "menuitemcheckbox", "aria-checked": entry.checked })}
             disabled={entry.disabled}
             className="journey-context-item"
             onClick={(event) => {
@@ -197,6 +202,9 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
             <span className="journey-context-label">{entry.label}</span>
             {entry.shortcut !== undefined && (
               <span className="journey-context-shortcut">{entry.shortcut}</span>
+            )}
+            {entry.checked === true && (
+              <Check className="journey-context-check size-3.5" aria-hidden />
             )}
           </button>
         ),

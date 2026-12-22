@@ -5,7 +5,7 @@
  * none; else a loading crumb (the drives are being read, or could not be). Each segment but the last jumps there.
  */
 import { ChevronRight, Database } from "lucide-react";
-import type { MouseEvent } from "react";
+import { type MouseEvent, useLayoutEffect, useRef } from "react";
 import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
 
 export interface BreadcrumbProps {
@@ -39,11 +39,15 @@ export function Breadcrumb({
 }: BreadcrumbProps) {
   const crumbs = row === null ? path : [...path, row];
   const last = crumbs.length - 1;
-  // A domain can contain a folder with its own name. Keep both targets and depths,
-  // using the drive icon alone for the first of the two adjacent labels.
-  const iconRoot = path.length > 1 && path[0]?.title === path[1]?.title;
+  // Longer than its room, the path shows its end: where the map is.
+  const nav = useRef<HTMLElement>(null);
+  const end = crumbs[last]?.id;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new last crumb is what scrolls it.
+  useLayoutEffect(() => {
+    if (nav.current !== null) nav.current.scrollLeft = nav.current.scrollWidth;
+  }, [end]);
   return (
-    <nav aria-label="Breadcrumb" className="journey-breadcrumb min-w-0">
+    <nav ref={nav} aria-label="Breadcrumb" className="journey-breadcrumb min-w-0">
       <ol className="flex min-w-0 items-center gap-1 text-sm">
         {crumbs.length === 0 ? (
           <li className="flex items-center gap-1.5 text-muted-foreground">
@@ -53,7 +57,7 @@ export function Breadcrumb({
         ) : (
           crumbs.map((node, index) => (
             <li key={node.id} className="flex min-w-0 items-center gap-1">
-              {index === 0 && !iconRoot && <Database className="size-4 shrink-0" aria-hidden />}
+              {index === 0 && <Database className="size-4 shrink-0" aria-hidden />}
               {index < last ? (
                 <button
                   type="button"
@@ -72,14 +76,7 @@ export function Breadcrumb({
                     onJump(node, index + 1);
                   }}
                 >
-                  {iconRoot && index === 0 ? (
-                    <>
-                      <Database className="size-4" aria-hidden />
-                      <span className="sr-only">{node.title} drive root</span>
-                    </>
-                  ) : (
-                    node.title
-                  )}
+                  {node.title}
                 </button>
               ) : (
                 // biome-ignore lint/a11y/noStaticElementInteractions: context menu on the current crumb complements the button crumbs beside it (E04-REQ-08).

@@ -1,0 +1,612 @@
+/**
+ * Several drives as one map ({@link Atlas}) over the fixture's three: `tgdrive`, whose graph root
+ * holds its folders itself, and `neuradrive` and `makidrive`, wrapped in a folder of their name.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { CoreClient } from "@/lib/core";
+import type {
+  DomainVm,
+  GraphFindInput,
+  GraphRiverInput,
+  GraphRiverNodeVm,
+} from "@/lib/core/gen/operations";
+import {
+  bumpRiverRevision,
+  findNodes,
+  growRiver,
+  HOME_DOMAIN,
+  HOME_IDS,
+  RIVER_DOMAIN,
+  RIVER_DRIVES,
+  RIVER_IDS,
+  resetRiverFixture,
+  riverFrame,
+  TEAM_DOMAIN,
+  TEAM_IDS,
+} from "../../../dev/river-fixture";
+import {
+  ALL_DRIVES,
+  Atlas,
+  type AtlasAsk,
+  driveKey,
+  isDriveFolder,
+  weave,
+  withoutDriveFolder,
+} from "./atlas";
+
+interface Asked {
+  operation: string;
+  input: GraphRiverInput & GraphFindInput;
+}
+
+function open(
+  drives: readonly DomainVm[] = RIVER_DRIVES,
+  broken: string[] | readonly string[] = [],
+  reason = "graph_unavailable",
+) {
+  const asked: Asked[] = [];
+  const call = async (operation: string, input: unknown) => {
+    asked.push({ operation, input: input as Asked["input"] });
+    const { domain } = (input as GraphRiverInput).target;
+    if (broken.includes(domain)) {
+      throw { code: "UNAVAILABLE", reason, message: "no", retryable: true };
+    }
+    return operation === "graph.river"
+      ? riverFrame(input as GraphRiverInput)
+      : findNodes(input as GraphFindInput);
+  };
+  const client = { call } as unknown as Pick<CoreClient, "call">;
+  return { atlas: new Atlas(client, drives), asked };
+}
+
+const ASK: AtlasAsk = {
+  focus: null,
+  page: 0,
+  pageSize: 4,
+  minPriority: "normal",
+  selected: null,
+  hidden: [],
+};
+const titles = (nodes: readonly GraphRiverNodeVm[]) => nodes.map((node) => node.title);
+const domains = (atlas: Atlas, id: string) => atlas.drivesOf(id).map((drive) => drive.domain);
+
+/** Every stone under `focus`, page by page. */
+async function children(atlas: Atlas, ask: Partial<AtlasAsk> = {}) {
+  const out: GraphRiverNodeVm[] = [];
+  for (let page = 0; page < 10; page += 1) {
+    const frame = await atlas.river({ ...ASK, ...ask, page });
+    const drawn = frame.stones.filter((stone) => stone.role === "child");
+    if (drawn.length === 0) break;
+    out.push(...drawn.map((stone) => stone.node));
+  }
+  return out;
+}
+
+beforeEach(() => resetRiverFixture());
+afterEach(() => vi.restoreAllMocks());
+
+describe("a drive's own folder", () => {
+  const node = (title: string, kind = "Collection") => ({ title, kind }) as GraphRiverNodeVm;
+
+  it("is the one named as the drive, a remark in brackets aside", () => {
+    expect(isDriveFolder(node("tgdrive"), node("tgdrive"))).toBe(true);
+    expect(isDriveFolder(node("makidrive"), node("Makidrive (dysk)"))).toBe(true);
+    expect(isDriveFolder(node("makidrive"), node("settings"))).toBe(false);
+    expect(isDriveFolder(node("makidrive"), node("makidrive-old"))).toBe(false);
+    expect(isDriveFolder(node("makidrive"), node("makidrive", "Concept"))).toBe(false);
+  });
+
+  it("is left out of a path", () => {
+    const path = [node("makidrive"), node("makidrive (dysk)"), node("settings")];
+    expect(titles(withoutDriveFolder(path))).toEqual(["makidrive", "settings"]);
+    expect(titles(withoutDriveFolder(path.slice(2)))).toEqual(["settings"]);
+  });
+});
+
+describe("weave", () => {
+  it("keeps both orders, what only one list has standing before the next they share", () => {
+    expect(weave(["inbox", "notes", "agents", "temp"], ["inbox", "wiki", "agents"])).toEqual([
+      "inbox",
+      "notes",
+      "wiki",
+      "agents",
+      "temp",
+    ]);
+    expect(weave(["a"], ["b", "c"])).toEqual(["a", "b", "c"]);
+    expect(weave(["a", "b"], ["b", "a"])).toEqual(["a", "b"]);
+  });
+});
+
+describe("the root of several drives", () => {
+  it("holds what is at the top of every drive, no folder of a drive's own name, one stone a name", async () => {
+    const { atlas } = open();
+    const frame = await atlas.river(ASK);
+    expect(titles(frame.path)).toEqual([ALL_DRIVES]);
+    expect(frame.parent).toBeNull();
+    expect(atlas.isRoot(frame.focus)).toBe(true);
+    expect(domains(atlas, frame.focus)).toEqual(["tgdrive", "neuradrive", "makidrive"]);
+
+    const all = await children(atlas);
+    expect(titles(all)).toEqual([
+      // High first, in either drive.
+      "Notes",
+      "Session records",
+      "Inbox",
+      "Agents",
+      // Then each drive's own order, the group's folder before the next the two share.
+      "Company wiki",
+      "Own media",
+      "Tasks",
+      "Consumed media",
+      "Professional output",
+      "settings",
+    ]);
+    const at = Object.fromEntries(all.map((node) => [node.title, domains(atlas, node.id)]));
+    expect(at.Notes).toEqual(["tgdrive"]);
+    expect(at["Session records"]).toEqual(["tgdrive", "neuradrive"]);
+    expect(at.Agents).toEqual(["tgdrive", "neuradrive"]);
+    expect(at.settings).toEqual(["neuradrive", "makidrive"]);
+    const bank = frame.banks[0];
+    // Fourteen: the four low ones are counted, not drawn.
+    expect([bank.total, bank.below_priority]).toEqual([14, 4]);
+    const root = frame.stones.find((stone) => stone.role === "current");
+    expect([root?.collections, root?.entries]).toEqual([14, 4]);
+  });
+
+  it("lists its folders once and every drive's files", async () => {
+    const { atlas } = open();
+    const { focus } = await atlas.river(ASK);
+    const page = await atlas.search({ collection: focus, direct: true, sort: "order", limit: 100 });
+    expect(page.next).toBeNull();
+    expect(page.count).toBe(18);
+    expect(page.hits).toHaveLength(18);
+    expect(new Set(page.hits.map((hit) => hit.node.id)).size).toBe(18);
+    expect(titles(page.hits.slice(14).map((hit) => hit.node))).toEqual([
+      "README",
+      "Todo",
+      "Keys",
+      "Working in neuradrive",
+    ]);
+    expect(domains(atlas, page.hits[17].node.id)).toEqual(["neuradrive"]);
+  });
+
+  it("leaves out a drive whose graph is not here, and says which", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { atlas, asked } = open(RIVER_DRIVES, ["neuradrive"]);
+    const frame = await atlas.river(ASK);
+    expect(atlas.missing.map((drive) => drive.domain)).toEqual(["neuradrive"]);
+    expect(domains(atlas, frame.focus)).toEqual(["tgdrive", "makidrive"]);
+    const before = asked.length;
+    await atlas.river(ASK);
+    // Not asked again on every step, but once more after a Retry.
+    expect(asked.slice(before).some(({ input }) => input.target.domain === "neuradrive")).toBe(
+      false,
+    );
+    atlas.forget();
+    await atlas.river(ASK);
+    expect(asked[asked.length - 1]).toBeDefined();
+    expect(asked.filter(({ input }) => input.target.domain === "neuradrive")).toHaveLength(2);
+  });
+
+  it("names a drive that is here and could not be read, and draws the rest", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { atlas } = open(RIVER_DRIVES, ["neuradrive"], "storage_unavailable");
+    const frame = await atlas.river(ASK);
+    expect(frame.failed).toEqual(["neuradrive"]);
+    expect(domains(atlas, frame.focus)).toEqual(["tgdrive", "makidrive"]);
+    // One whose graph is not on this device is missing, which is no failure.
+    const away = await open(RIVER_DRIVES, ["neuradrive"]).atlas.river(ASK);
+    expect(away.failed).toEqual([]);
+  });
+
+  it("fails when no drive answers", async () => {
+    const { atlas } = open(
+      RIVER_DRIVES,
+      RIVER_DRIVES.map((drive) => drive.domain),
+    );
+    await expect(atlas.river(ASK)).rejects.toMatchObject({ reason: "graph_unavailable" });
+  });
+});
+
+describe("a folder of one name in several drives", () => {
+  it("is one stone with everything of both, and its folders of one name are one again", async () => {
+    const { atlas } = open();
+    const root = await children(atlas);
+    const agents = root.find((node) => node.title === "Agents")?.id ?? "";
+    const frame = await atlas.river({ ...ASK, focus: agents });
+    expect(titles(frame.path)).toEqual([ALL_DRIVES, "Agents"]);
+    expect(frame.parent).toBe(frame.path[0].id);
+    const drawn = frame.stones.filter((stone) => stone.role === "child");
+    expect(titles(drawn.map((stone) => stone.node))).toEqual(["Workflows", "Nixi", "Templates"]);
+    expect(domains(atlas, drawn[0].node.id)).toEqual(["tgdrive", "neuradrive"]);
+    expect(domains(atlas, drawn[1].node.id)).toEqual(["tgdrive"]);
+    const contains = frame.edges.map((edge) => [edge.from_stone, edge.to_stone]);
+    expect(contains).toContainEqual([frame.focus, drawn[0].node.id]);
+    expect(contains).toContainEqual([frame.parent, frame.focus]);
+  });
+
+  it("is reached whole from either drive's own node", async () => {
+    const { atlas } = open();
+    const frame = await atlas.river({ ...ASK, focus: atlas.idOf(TEAM_DOMAIN, TEAM_IDS.sessions) });
+    expect(domains(atlas, frame.focus)).toEqual(["tgdrive", "neuradrive"]);
+    const page = await atlas.search({
+      collection: frame.focus,
+      direct: true,
+      sort: "order",
+      limit: 100,
+    });
+    expect(titles(page.hits.map((hit) => hit.node)).sort()).toEqual([
+      "Dawn survey",
+      "Harbor review",
+      "Standup",
+    ]);
+  });
+
+  it("merges a sort the drives can be compared by", async () => {
+    const { atlas } = open();
+    const { focus } = await atlas.river({
+      ...ASK,
+      focus: atlas.idOf(RIVER_DOMAIN, RIVER_IDS.sessions),
+    });
+    const page = await atlas.search({ collection: focus, direct: true, sort: "date", limit: 100 });
+    expect(titles(page.hits.map((hit) => hit.node))).toEqual([
+      "Standup",
+      "Dawn survey",
+      "Harbor review",
+    ]);
+  });
+
+  it("never joins two folders of one drive", async () => {
+    // tgdrive has an Inbox at its top and another in Notes; neither is the other.
+    const { atlas } = open();
+    const focus = atlas.idOf(RIVER_DOMAIN, RIVER_IDS.notes);
+    const notes = await atlas.river({ ...ASK, focus });
+    // Notes is tgdrive's alone, so its ids are its drive's own.
+    expect(notes.focus).toBe(RIVER_IDS.notes);
+    const under = await children(atlas, { focus });
+    expect(under.find((node) => node.title === "Inbox")?.id).toBe("n-notes-inbox");
+  });
+
+  it("stands on what is left when one drive's folder is gone", async () => {
+    const { atlas } = open();
+    const [, sessions] = await children(atlas);
+    const gone = atlas.idOf(RIVER_DOMAIN, "n-gone");
+    const frame = await atlas.river({ ...ASK, focus: `${gone}+${sessions.id.split("+")[1]}` });
+    expect(frame.focus).toBe(sessions.id);
+  });
+});
+
+describe("a drive off the map", () => {
+  const hidden = [driveKey(RIVER_DOMAIN)];
+
+  it("takes its folders and files with it, and leaves every id as it was", async () => {
+    const { atlas } = open();
+    const whole = await children(atlas);
+    const sessions = whole.find((node) => node.title === "Session records");
+    const some = await children(atlas, { hidden });
+    expect(titles(some)).toEqual(["Session records", "agents", "Company wiki", "settings"]);
+    expect(some[0].id).toBe(sessions?.id);
+    const frame = await atlas.river({ ...ASK, focus: sessions?.id ?? null, hidden });
+    const current = frame.stones.find((stone) => stone.role === "current");
+    expect([current?.collections, current?.entries]).toEqual([0, 1]);
+    const found = await atlas.search({ text: "harbor", limit: 100, hidden });
+    expect(found.hits).toEqual([]);
+  });
+
+  it("opens the root when it held the current stone alone", async () => {
+    const { atlas } = open();
+    const frame = await atlas.river({
+      ...ASK,
+      focus: atlas.idOf(RIVER_DOMAIN, RIVER_IDS.notes),
+      hidden,
+    });
+    expect(atlas.isRoot(frame.focus)).toBe(true);
+  });
+});
+
+describe("search", () => {
+  it("asks every drive and lays the answers together, each with its path on the map", async () => {
+    const { atlas } = open();
+    await atlas.river(ASK);
+    const found = await atlas.search({ text: "card", limit: 100, sort: "title" });
+    expect(titles(found.hits.map((hit) => hit.node))).toEqual(["card.toml", "makidrive-card.toml"]);
+    expect(found.count).toBe(2);
+    expect(found.hits.map((hit) => domains(atlas, hit.node.id))).toEqual([
+      ["neuradrive"],
+      ["makidrive"],
+    ]);
+    for (const hit of found.hits) {
+      expect(titles(hit.path)).toEqual([ALL_DRIVES, "settings"]);
+      expect(domains(atlas, hit.collection?.id ?? "")).toEqual(["neuradrive", "makidrive"]);
+    }
+  });
+
+  it("answers a folder two drives have once, and no drive's own folder", async () => {
+    const { atlas } = open();
+    const { focus } = await atlas.river(ASK);
+    const folders = await atlas.search({ text: "session records", limit: 100 });
+    expect(folders.hits).toHaveLength(1);
+    expect(domains(atlas, folders.hits[0].node.id)).toEqual(["tgdrive", "neuradrive"]);
+    const drives = await atlas.search({ text: "makidrive", limit: 100 });
+    expect(titles(drives.hits.map((hit) => hit.node))).toEqual(["makidrive-card.toml"]);
+    // Under the root is every drive whole.
+    const under = await atlas.search({
+      text: "card",
+      collection: focus,
+      direct: false,
+      limit: 100,
+    });
+    expect(under.hits).toHaveLength(2);
+  });
+
+  it("pages through all of them, nothing twice and nothing missed", async () => {
+    const { atlas } = open();
+    await atlas.river(ASK);
+    const seen: string[] = [];
+    let after: string | null = null;
+    let pages = 0;
+    do {
+      const page = await atlas.search({
+        kind: "Resource",
+        sort: "title",
+        limit: 60,
+        ...(after === null ? {} : { after }),
+      });
+      seen.push(...page.hits.map((hit) => hit.node.id));
+      after = page.next;
+      pages += 1;
+    } while (after !== null && pages < 20);
+    const every = RIVER_DRIVES.flatMap((target) => {
+      const out: string[] = [];
+      let next: string | null | undefined;
+      do {
+        const page = findNodes({
+          target,
+          kind: "Resource",
+          sort: "title",
+          limit: 100,
+          ...(next == null ? {} : { after: next }),
+        });
+        out.push(...page.groups.flatMap((group) => group.hits.map((hit) => hit.node.id)));
+        next = page.next;
+      } while (next != null);
+      return out;
+    });
+    expect(pages).toBeGreaterThan(2);
+    expect(seen).toHaveLength(every.length);
+    expect(new Set(seen)).toEqual(new Set(every));
+  });
+
+  it("loses none of many files of one name, whatever order their folders give them in", async () => {
+    // `find.rs` breaks a tie of titles by id, and answers a page grouped by folder.
+    for (const [drive, holder] of [
+      ["a", RIVER_IDS.root],
+      ["b", TEAM_IDS.folder],
+    ]) {
+      for (const half of [1, 0]) {
+        const folder = growRiver.folder(`${drive}-many-${half}`, `Many ${half}`, holder);
+        for (let i = 0; i < 60; i += 1) {
+          const id = `${drive}-${String(i * 2 + half).padStart(3, "0")}`;
+          growRiver.file(folder, id, "Same name");
+        }
+      }
+    }
+    const { atlas } = open();
+    await atlas.river(ASK);
+    const seen: string[] = [];
+    let after: string | null = null;
+    for (let page = 0; page < 20; page += 1) {
+      const answer = await atlas.search({
+        text: "same name",
+        limit: 70,
+        ...(after === null ? {} : { after }),
+      });
+      expect(answer.count).toBeGreaterThanOrEqual(answer.hits.length);
+      seen.push(...answer.hits.map((hit) => hit.node.id));
+      after = answer.next;
+      if (after === null) break;
+    }
+    expect(seen).toHaveLength(240);
+    expect(new Set(seen).size).toBe(240);
+  });
+
+  it("goes on when a drive comes or goes between two pages, and counts all along", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    for (let i = 0; i < 130; i += 1) {
+      growRiver.file(RIVER_IDS.root, `many-t-${i}`, `Page ${i}`);
+      growRiver.file(TEAM_IDS.folder, `many-n-${i}`, `Page ${i}`);
+      growRiver.file(HOME_IDS.folder, `many-h-${i}`, `Page ${i}`);
+    }
+    const broken = ["neuradrive"];
+    const { atlas } = open(RIVER_DRIVES, broken);
+    await atlas.river(ASK);
+    const seen: string[] = [];
+    let after: string | null = null;
+    for (let page = 0; page < 20; page += 1) {
+      const answer = await atlas.search({
+        text: "page",
+        limit: 100,
+        ...(after === null ? {} : { after }),
+      });
+      seen.push(...answer.hits.map((hit) => hit.node.id));
+      // "320 of 300" is no count.
+      expect(answer.count).toBeGreaterThanOrEqual(seen.length);
+      after = answer.next;
+      if (page === 0) {
+        broken.length = 0;
+        atlas.forget();
+        await atlas.river(ASK);
+      }
+      if (after === null) break;
+    }
+    expect(seen).toHaveLength(390);
+    expect(new Set(seen).size).toBe(390);
+  });
+
+  it("knows a folder two drives have after a drive moved, before the map is read again", async () => {
+    const { atlas } = open();
+    await atlas.river(ASK);
+    atlas.forget();
+    const found = await atlas.search({ text: "session records", limit: 100 });
+    expect(found.hits.map((hit) => domains(atlas, hit.node.id))).toEqual([
+      ["tgdrive", "neuradrive"],
+    ]);
+  });
+
+  it("answers with the drives that can, and names the one that cannot", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const broken: string[] = [];
+    const { atlas } = open(RIVER_DRIVES, broken, "storage_unavailable");
+    const { focus } = await atlas.river(ASK);
+    broken.push("neuradrive");
+    const found = await atlas.search({ text: "card", limit: 100 });
+    expect(titles(found.hits.map((hit) => hit.node))).toEqual(["makidrive-card.toml"]);
+    expect([found.failed, found.next]).toEqual([["neuradrive"], null]);
+    const listed = await atlas.search({ collection: focus, direct: true, limit: 100 });
+    expect(listed.failed).toEqual(["neuradrive"]);
+    expect(titles(listed.hits.map((hit) => hit.node))).toContain("README");
+    // The files of the drive passed over are missing from every page of the list, and it says so.
+    for (let i = 0; i < 150; i += 1) growRiver.file(HOME_IDS.folder, `hf-${i}`, `Paper ${i}`);
+    atlas.forget(HOME_DOMAIN);
+    const first = await atlas.search({ collection: focus, direct: true, limit: 60 });
+    const second = await atlas.search({
+      collection: focus,
+      direct: true,
+      limit: 60,
+      after: first.next,
+    });
+    expect([first.failed, second.failed]).toEqual([["neuradrive"], ["neuradrive"]]);
+    broken.push("tgdrive", "makidrive");
+    await expect(atlas.search({ text: "card", limit: 100 })).rejects.toMatchObject({
+      reason: "storage_unavailable",
+    });
+  });
+});
+
+describe("a large stone and a drive's namesake", () => {
+  it("counts and lists every one of six hundred folders", async () => {
+    for (let i = 0; i < 620; i += 1) {
+      growRiver.folder(`w-${i}`, `Folder ${i}`, TEAM_IDS.sessions);
+    }
+    const { atlas } = open();
+    const { focus, banks } = await atlas.river({
+      ...ASK,
+      focus: atlas.idOf(TEAM_DOMAIN, TEAM_IDS.sessions),
+    });
+    expect(banks[0].total).toBe(620);
+    const ask = { collection: focus, direct: true, limit: 100 };
+    const folders = await atlas.search(ask);
+    expect([folders.hits.length, folders.count]).toEqual([620, 623]);
+    const files = await atlas.search({ ...ask, after: folders.next });
+    expect([files.hits.length, files.count, files.next]).toEqual([3, 623, null]);
+  });
+
+  it("opens a folder that only looks like the drive's own as the folder it is", async () => {
+    growRiver.folder("h-old", "makidrive (old)", HOME_IDS.root);
+    growRiver.folder("h-same", "makidrive", HOME_IDS.root);
+    growRiver.file("h-old", "hf-old", "Old plan");
+    const { atlas } = open();
+    // The one named exactly as the drive is the drive's.
+    expect(atlas.foldersOf((await atlas.river(ASK)).focus)[2]).toEqual({
+      drive: HOME_DOMAIN,
+      id: "h-same",
+    });
+    const frame = await atlas.river({ ...ASK, focus: atlas.idOf(HOME_DOMAIN, "h-old") });
+    expect(titles(frame.path)).toEqual([ALL_DRIVES, "makidrive (old)"]);
+  });
+});
+
+describe("incoming links", () => {
+  it("are read in the selected row's drive and drawn from stones or source stones", async () => {
+    const { atlas } = open();
+    const frame = await atlas.river({
+      ...ASK,
+      focus: atlas.idOf(RIVER_DOMAIN, RIVER_IDS.y2026),
+      selected: atlas.idOf(RIVER_DOMAIN, RIVER_IDS.harborWalk),
+    });
+    const sources = frame.stones.filter((stone) => stone.role === "source");
+    expect(titles(sources.map((stone) => stone.node)).sort()).toEqual([
+      "Events",
+      "Session records",
+      "Work",
+    ]);
+    const sessions = sources.find((stone) => stone.node.title === "Session records");
+    // The source stone is the whole stone's, not one drive's folder.
+    expect(domains(atlas, sessions?.node.id ?? "")).toEqual(["tgdrive", "neuradrive"]);
+    expect(frame.edges.filter((edge) => edge.relation === "okf:links_to")).toHaveLength(3);
+  });
+});
+
+describe("where something new goes", () => {
+  it("is each drive's own folder at the root, and the folder itself anywhere else", async () => {
+    const { atlas } = open();
+    const { focus } = await atlas.river(ASK);
+    expect(atlas.foldersOf(focus)).toEqual([
+      { drive: RIVER_DOMAIN, id: RIVER_IDS.root },
+      { drive: TEAM_DOMAIN, id: TEAM_IDS.folder },
+      { drive: HOME_DOMAIN, id: HOME_IDS.folder },
+    ]);
+    const settings = (await children(atlas)).find((node) => node.title === "settings");
+    expect(atlas.foldersOf(settings?.id ?? "")).toEqual([
+      { drive: TEAM_DOMAIN, id: TEAM_IDS.settings },
+      { drive: HOME_DOMAIN, id: HOME_IDS.settings },
+    ]);
+  });
+});
+
+describe("one drive", () => {
+  it("passes through as its drive answered", async () => {
+    const { atlas, asked } = open([RIVER_DOMAIN]);
+    const frame = await atlas.river(ASK);
+    const own = riverFrame(asked[0].input);
+    expect(frame).toEqual({
+      ...own,
+      revisions: { [driveKey(RIVER_DOMAIN)]: own.revision },
+      failed: [],
+    });
+    expect(asked.filter(({ operation }) => operation === "graph.river")).toHaveLength(1);
+    expect(atlas.several).toBe(false);
+  });
+
+  it("opens in its own folder under the drive's name", async () => {
+    const { atlas } = open([HOME_DOMAIN]);
+    const frame = await atlas.river(ASK);
+    expect(titles(frame.path)).toEqual(["makidrive"]);
+    expect(frame.parent).toBeNull();
+    expect(titles(frame.stones.map((stone) => stone.node))).toEqual(["makidrive", "settings"]);
+    expect(frame.edges.map((edge) => [edge.from_stone, edge.to_stone])).toEqual([
+      [frame.focus, HOME_IDS.settings],
+    ]);
+    const below = await atlas.river({ ...ASK, focus: HOME_IDS.settings });
+    expect(titles(below.path)).toEqual(["makidrive", "settings"]);
+    const parent = below.stones.find((stone) => stone.role === "parent");
+    expect(parent?.node).toMatchObject({ title: "makidrive", id: frame.focus });
+    const page = await atlas.search({ collection: frame.focus, direct: true, limit: 100 });
+    expect(titles(page.hits.map((hit) => hit.node))).toEqual(["settings"]);
+  });
+});
+
+describe("what is kept", () => {
+  it("is asked once for a revision, and again when a drive moves", async () => {
+    const { atlas, asked } = open();
+    await atlas.river(ASK);
+    const first = asked.length;
+    await atlas.river(ASK);
+    expect(asked.length).toBe(first);
+    bumpRiverRevision();
+    atlas.forget(TEAM_DOMAIN);
+    await atlas.river(ASK);
+    const again = asked.slice(first).map(({ input }) => input.target.domain);
+    expect(again.length).toBeGreaterThan(0);
+    expect(new Set(again)).toEqual(new Set(["neuradrive"]));
+  });
+
+  it("gives two drives' nodes of one id different ids", () => {
+    const { atlas } = open();
+    const one = atlas.idOf(RIVER_DOMAIN, "same");
+    const other = atlas.idOf(TEAM_DOMAIN, "same");
+    expect(one).not.toBe(other);
+    expect(atlas.placesOf(other)).toEqual([{ drive: TEAM_DOMAIN, id: "same" }]);
+    expect(atlas.idOf(TEAM_DOMAIN, "same")).toBe(other);
+  });
+});

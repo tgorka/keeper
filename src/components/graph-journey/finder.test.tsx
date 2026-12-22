@@ -1,8 +1,8 @@
 /**
- * Chart search & filters beside the river (journey E02 S3) through the real `createCoreClient` over the
- * fixture transport: Ctrl K and the header field, `graph.find` with the filter chips, the empty
- * sentence with Reset, travelling to a result, a collection's virtualised Entries paged by
- * `after`, watch ticks, and the fold rails with Chart's budget (E02-REQ-27 … E02-REQ-30).
+ * Search and entries on the current stone (journey E02 S3) through the real `createCoreClient` over
+ * the fixture transport: Ctrl K and the map's search field, `graph.find` with the filter chips and
+ * the scope, the empty sentence, travelling to a result, a collection's virtualised entries paged by
+ * `after`, and watch ticks (E02-REQ-27 … E02-REQ-29).
  */
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -25,14 +25,13 @@ function rig(options: RiverTransportOptions = {}): RiverTransport {
   return transport;
 }
 
-const stoneOf = (id: string) => document.querySelector<HTMLElement>(`[data-stone="${id}"]`);
 const button = (id: string) => {
   const el = document.querySelector<HTMLElement>(`[data-stone-button="${id}"]`);
   if (el === null) throw new Error(`no stone button ${id}`);
   return el;
 };
-const searchPanel = () => screen.getByRole("complementary", { name: "Search & filters" });
-const field = () => screen.getByRole("searchbox", { name: "Search tgdrive" });
+const filterBar = () => screen.getByTestId("journey-map-filter");
+const field = () => screen.getByRole("searchbox");
 const finds = (t: RiverTransport) =>
   t.calls.filter((c) => c.operation === "graph.find").map((c) => c.input as GraphFindInput);
 const rivers = (t: RiverTransport) =>
@@ -41,15 +40,12 @@ const crumbs = () =>
   within(screen.getByRole("navigation", { name: "Breadcrumb" }))
     .getAllByRole("listitem")
     .map((li) => li.textContent);
-const results = () => within(searchPanel()).getByRole("list", { name: "Results" });
+const results = () => screen.getByRole("list", { name: /filter results$/ });
+const rows = () => within(results()).getAllByRole("listitem");
 
-async function opened(chart = true) {
+async function opened() {
   render(<RiverView />);
   await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
-  if (chart) {
-    fireEvent.click(screen.getByRole("button", { name: "River chart" }));
-    await waitFor(() => expect(stoneOf(RIVER_IDS.root)?.dataset.place).toBe("chart"));
-  }
 }
 
 async function travel(id: string) {
@@ -59,8 +55,12 @@ async function travel(id: string) {
 
 async function search(text: string) {
   fireEvent.change(field(), { target: { value: text } });
-  await waitFor(() => expect(within(searchPanel()).getByText("Results")).toBeInTheDocument());
+  await waitFor(() => expect(results()).toBeInTheDocument());
 }
+
+/** The scope pill walks this stone, what is under it, the drive. */
+const widen = (from: string) =>
+  fireEvent.click(within(filterBar()).getByRole("button", { name: from }));
 
 afterEach(() => {
   resetCoreClientForTest();
@@ -81,86 +81,68 @@ describe("search (E02-REQ-27)", () => {
     } finally {
       window.removeEventListener("keydown", palette);
     }
-    // Folded until a word is typed (cold: both panels folded).
-    expect(screen.queryByRole("complementary", { name: "Search & filters" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Unfold search & filters" })).toBeInTheDocument();
+    // The stone shows its filters at once.
+    expect(filterBar()).toBeInTheDocument();
   });
 
   it("finds harbor's eight matches with path, match and date, and narrows with the chips", async () => {
     const t = rig();
     await opened();
     await search("harbor");
-    await waitFor(() => expect(within(results()).getAllByRole("listitem")).toHaveLength(8));
+    await waitFor(() => expect(rows()).toHaveLength(8));
     expect(finds(t)[finds(t).length - 1]).toEqual({
       target: { server: RIVER_DOMAIN.server, domain: RIVER_DOMAIN.domain },
       text: "harbor",
       limit: 100,
       sort: "title",
     });
-    const heading = within(searchPanel()).getByRole("heading", { name: /Results/ });
-    expect(heading).toHaveTextContent("Results 8");
-    const walk = within(results()).getByRole("button", { name: /Harbor walk/ });
-    expect(walk).toHaveTextContent("Harbor walkNotes › Journal › 202618 Dec");
+    expect(screen.getByText("8 matches")).toBeInTheDocument();
+    const walk = within(results()).getByRole("link", { name: /Harbor walk/ });
+    expect(walk).toHaveTextContent("Harbor walk");
+    expect(walk.querySelector(".journey-face-subpath")).toHaveTextContent("Notes › Journal › 2026");
+    expect(walk.querySelector("time")).toHaveTextContent("18 Dec");
     expect(walk.querySelector("mark")?.textContent).toBe("Harbor");
     // Debounced: one search for the whole word, not one per keystroke.
     expect(finds(t).filter((input) => input.text != null)).toHaveLength(1);
 
-    const chips = within(searchPanel()).getByRole("group", { name: "Filters" });
+    const chips = within(filterBar()).getByRole("group", { name: "Filters" });
     fireEvent.click(within(chips).getByRole("button", { name: "Incoming" }));
     fireEvent.click(within(chips).getByRole("button", { name: "High" }));
     const tag = within(chips).getByRole("textbox", { name: "Filter by tag" });
     fireEvent.change(tag, { target: { value: "#harbor" } });
     fireEvent.keyDown(tag, { key: "Enter" });
-    await waitFor(() => expect(within(results()).getAllByRole("listitem")).toHaveLength(1));
+    await waitFor(() => expect(rows()).toHaveLength(1));
     expect(finds(t)[finds(t).length - 1]).toMatchObject({
       text: "harbor",
       incoming: ["okf:links_to"],
       priorities: ["high"],
       tags: ["harbor"],
     });
-    expect(within(results()).getByRole("button", { name: /Harbor walk/ })).toBeInTheDocument();
-
-    fireEvent.click(within(searchPanel()).getByRole("button", { name: "Reset" }));
-    await waitFor(() => expect(within(results()).getAllByRole("listitem")).toHaveLength(8));
+    expect(within(results()).getByRole("link", { name: /Harbor walk/ })).toBeInTheDocument();
   });
 
-  it("says nothing matches, with Reset, keeping the breadcrumb", async () => {
+  it("says nothing matches, keeping the breadcrumb, and one press clears it all", async () => {
     rig();
     await opened();
     await search("harbor");
-    const chips = within(searchPanel()).getByRole("group", { name: "Filters" });
-    fireEvent.click(within(chips).getByRole("button", { name: "Low" }));
-    await waitFor(() =>
-      expect(
-        within(searchPanel()).getByText("Nothing in tgdrive matches “harbor” with these filters."),
-      ).toBeInTheDocument(),
-    );
+    fireEvent.click(within(filterBar()).getByRole("button", { name: "Low" }));
+    expect(await screen.findByText("Nothing matches this filter.")).toBeInTheDocument();
     expect(crumbs()).toEqual(["tgdrive"]);
-    const empty = within(searchPanel())
-      .getByText(/Nothing in tgdrive/)
-      .closest("div") as HTMLElement;
-    fireEvent.click(within(empty).getByRole("button", { name: "Reset" }));
-    await waitFor(() => expect(within(results()).getAllByRole("listitem")).toHaveLength(8));
+    fireEvent.click(within(filterBar()).getByRole("button", { name: "Clear filter" }));
+    expect(field()).toHaveValue("");
+    expect(await screen.findByRole("list", { name: "tgdrive entries" })).toBeInTheDocument();
   });
 
-  it("travels to a leaf result's collection, selects it and inspects it (E02-REQ-28)", async () => {
+  it("travels from a leaf result to its collection and selects it (E02-REQ-28)", async () => {
     const t = rig();
     await opened();
     await search("harbor lights");
-    const hit = await within(searchPanel()).findByRole("button", { name: /Harbor lights/ });
+    // A file is selected where it is found; its folder is one step from there.
+    const hit = await within(results()).findByRole("link", { name: /Harbor lights/ });
     fireEvent.click(hit);
-    await waitFor(() =>
-      expect(button(RIVER_IDS.y2026)).toHaveAttribute("aria-current", "location"),
-    );
-    expect(rivers(t)[rivers(t).length - 1]).toMatchObject({
-      focus: RIVER_IDS.y2026,
-      layout: "chart",
-    });
-    // Not among 2026's four rows, yet selected: the breadcrumb ends with it and it is inspected.
-    expect(crumbs()).toEqual(["tgdrive", "Notes", "Journal", "2026", "Harbor lights"]);
-    const inspector = await screen.findByRole("complementary", { name: "Inspector" });
-    await waitFor(() => expect(within(inspector).getByText("Harbor lights")).toBeInTheDocument());
     expect(hit).toHaveAttribute("aria-current", "true");
+    expect(button(RIVER_IDS.root)).toHaveAttribute("aria-current", "location");
+    expect(rivers(t)[rivers(t).length - 1].focus).toBeNull();
   });
 
   it("shows markup in a result's title and path as literal text (INV-12)", async () => {
@@ -181,12 +163,12 @@ describe("search (E02-REQ-27)", () => {
     });
     await opened();
     await search("harbor");
-    await waitFor(() => expect(within(results()).getAllByRole("listitem")).toHaveLength(8));
-    const titles = [...results().querySelectorAll(".journey-hit-title")].map((t) => t.textContent);
+    await waitFor(() => expect(rows()).toHaveLength(8));
+    const titles = [...results().querySelectorAll(".journey-face-name")].map((t) => t.textContent);
     expect(titles).toEqual(Array(8).fill(markup));
     expect(results().querySelectorAll("mark")).toHaveLength(8);
-    expect(searchPanel().querySelector("img")).toBeNull();
-    expect(searchPanel().querySelector("a")).toBeNull();
+    expect(results().querySelector("img")).toBeNull();
+    expect(results().querySelector("a")).toBeNull();
   });
 
   it("never shows a collection's entries as search results while the words load", async () => {
@@ -195,36 +177,34 @@ describe("search (E02-REQ-27)", () => {
     await travel(RIVER_IDS.notes);
     await travel(RIVER_IDS.journal);
     await travel(RIVER_IDS.y2026);
-    fireEvent.click(screen.getByRole("button", { name: "Entries" }));
-    await within(searchPanel()).findByRole("list", { name: "2026 entries" });
+    await screen.findByRole("list", { name: "2026 entries" });
     fireEvent.change(field(), { target: { value: "harbor" } });
-    expect(within(searchPanel()).queryByRole("list", { name: "Results" })).toBeNull();
-    expect(within(searchPanel()).queryByText("Winter light")).toBeNull();
+    expect(screen.queryByRole("list", { name: /filter results$/ })).toBeNull();
+    expect(screen.queryByText("Winter light")).toBeNull();
     // 0.14.2 E04-REQ-06: defaults to parent = current stone (2026: Harbor walk + Harbor lights).
-    await waitFor(() => expect(within(results()).getAllByRole("listitem")).toHaveLength(2));
-    // Switching Search in to the whole drive shows all 8 matches across tgdrive.
-    fireEvent.change(within(searchPanel()).getByRole("combobox", { name: "Search in" }), {
-      target: { value: "drive" },
-    });
-    await waitFor(() => expect(within(results()).getAllByRole("listitem")).toHaveLength(8));
+    await waitFor(() => expect(rows()).toHaveLength(2));
+    // Widening it to the whole drive shows all 8 matches across tgdrive.
+    widen("In 2026");
+    widen("Under 2026");
+    await waitFor(() => expect(rows()).toHaveLength(8));
   });
 
   it("travels to a collection result", async () => {
     rig();
     await opened();
     await search("journal");
-    fireEvent.click(await within(searchPanel()).findByRole("button", { name: /^Journal/ }));
+    fireEvent.click(await within(results()).findByRole("link", { name: /^Journal/ }));
     await waitFor(() =>
       expect(button(RIVER_IDS.journal)).toHaveAttribute("aria-current", "location"),
     );
     expect(crumbs()).toEqual(["tgdrive", "Notes", "Journal"]);
   });
 
-  it("searches within the focus collection when Search in names it", async () => {
+  it("searches the current stone, and what is under it when asked", async () => {
     const t = rig();
     await opened();
     await travel(RIVER_IDS.notes);
-    await search("harbor");
+    fireEvent.change(field(), { target: { value: "harbor" } });
     // 0.14.2 E04-REQ-06: defaults to strict parent = current stone (collection: Notes).
     await waitFor(() =>
       expect(finds(t)[finds(t).length - 1]).toMatchObject({
@@ -233,21 +213,20 @@ describe("search (E02-REQ-27)", () => {
       }),
     );
     // Expanding to subfolders under Notes finds the 6 matches below Notes (excluding Session records & Own media).
-    fireEvent.change(within(searchPanel()).getByRole("combobox", { name: "Search in" }), {
-      target: { value: "subtree" },
-    });
-    await waitFor(() => expect(within(results()).getAllByRole("listitem")).toHaveLength(6));
+    widen("In Notes");
+    await waitFor(() => expect(rows()).toHaveLength(6));
   });
 
   it("waits for the next keystroke when a watch tick arrives", async () => {
     const t = rig();
     await opened();
     await search("harbor");
-    await waitFor(() => expect(within(results()).getAllByRole("listitem")).toHaveLength(8));
-    const before = finds(t).length;
+    await waitFor(() => expect(rows()).toHaveLength(8));
+    const searches = () => finds(t).filter((input) => input.text != null).length;
+    const before = searches();
     act(() => t.emit(["f-harbor-log"]));
     await waitFor(() => expect(rivers(t).length).toBeGreaterThan(1));
-    expect(finds(t)).toHaveLength(before);
+    expect(searches()).toBe(before);
   });
 });
 
@@ -256,10 +235,7 @@ describe("review fixes", () => {
     const t = rig();
     await opened();
     await travel(RIVER_IDS.notes);
-    await search("harbor");
-    fireEvent.change(within(searchPanel()).getByRole("combobox", { name: "Search in" }), {
-      target: { value: "collection" },
-    });
+    fireEvent.change(field(), { target: { value: "harbor" } });
     await waitFor(() =>
       expect(finds(t)[finds(t).length - 1]).toMatchObject({ collection: RIVER_IDS.notes }),
     );
@@ -278,7 +254,7 @@ describe("review fixes", () => {
     );
     await waitFor(() => expect(button(RIVER_IDS.root)).toHaveAttribute("aria-current", "location"));
     await waitFor(() => expect(finds(t)[finds(t).length - 1].collection).toBeUndefined());
-    expect(within(searchPanel()).getByRole("combobox", { name: "Search in" })).toHaveValue("drive");
+    expect(within(filterBar()).getByRole("button", { name: "tgdrive" })).toBeInTheDocument();
   });
 
   describe("the search chord follows keeper's chord rules", () => {
@@ -292,7 +268,6 @@ describe("review fixes", () => {
       rig();
       await opened();
       expect(document.querySelector(".journey-kbd")).toHaveTextContent("Ctrl K");
-      expect(document.querySelector(".journey-bottom")).toHaveTextContent("Ctrl KSearch");
       fireEvent.keyDown(button(RIVER_IDS.root), { key: "k", altKey: true });
       expect(document.activeElement).not.toBe(field());
       fireEvent.keyDown(button(RIVER_IDS.root), { key: "k", ctrlKey: true });
@@ -304,7 +279,6 @@ describe("review fixes", () => {
       rig();
       await opened();
       expect(document.querySelector(".journey-kbd")).toHaveTextContent("Alt K");
-      expect(document.querySelector(".journey-bottom")).toHaveTextContent("Alt KSearch");
       fireEvent.keyDown(button(RIVER_IDS.root), { key: "k", ctrlKey: true });
       expect(document.activeElement).not.toBe(field());
       fireEvent.keyDown(button(RIVER_IDS.root), { key: "k", altKey: true });
@@ -320,26 +294,24 @@ describe("Entries (E02-REQ-29)", () => {
     await travel(RIVER_IDS.notes);
     await travel(RIVER_IDS.journal);
     await travel(RIVER_IDS.y2023);
-    fireEvent.click(screen.getByRole("button", { name: "Entries" }));
-    const list = await within(searchPanel()).findByRole("list", { name: "2023 entries" });
+    const list = await screen.findByRole("list", { name: "2023 entries" });
     expect(finds(t)[finds(t).length - 1]).toEqual({
       target: { server: RIVER_DOMAIN.server, domain: RIVER_DOMAIN.domain },
       collection: RIVER_IDS.y2023,
+      direct: true,
       limit: 100,
       sort: "order",
     });
     await waitFor(() => expect(within(list).getAllByRole("listitem").length).toBeGreaterThan(0));
-    const rows = within(list).getAllByRole("listitem");
-    expect(rows.length).toBeLessThanOrEqual(MAX_MOUNTED);
-    expect(rows[0]).toHaveAttribute("aria-setsize", "97");
-    expect(rows[0]).toHaveAttribute("aria-posinset", "1");
-    expect(rows[0]).toHaveTextContent("Night crossing");
-    expect(within(searchPanel()).getByRole("heading", { name: /2023 entries/ })).toHaveTextContent(
-      "2023 entries 97",
-    );
+    const entries = within(list).getAllByRole("listitem");
+    expect(entries.length).toBeLessThanOrEqual(MAX_MOUNTED);
+    expect(entries[0]).toHaveAttribute("aria-setsize", "97");
+    expect(entries[0]).toHaveAttribute("aria-posinset", "1");
+    expect(entries[0]).toHaveTextContent("Night crossing");
+    expect(screen.getByText("97 files")).toBeInTheDocument();
 
     const scroller = list.parentElement as HTMLElement;
-    scroller.scrollTop = 52 * 80;
+    scroller.scrollTop = Number.parseFloat(entries[0].style.height) * 80;
     fireEvent.scroll(scroller);
     await waitFor(() =>
       expect(within(list).getByText("Entry 90").closest("li")).toHaveAttribute(
@@ -362,12 +334,12 @@ describe("Entries (E02-REQ-29)", () => {
     await travel(RIVER_IDS.notes);
     await travel(RIVER_IDS.journal);
     await travel(RIVER_IDS.y2023);
-    fireEvent.click(screen.getByRole("button", { name: "Entries" }));
-    const list = await within(searchPanel()).findByRole("list", { name: "2023 entries" });
+    const list = await screen.findByRole("list", { name: "2023 entries" });
     await waitFor(() => expect(within(list).getAllByRole("listitem").length).toBeGreaterThan(0));
     const scroller = list.parentElement as HTMLElement;
+    const pitch = Number.parseFloat(within(list).getAllByRole("listitem")[0].style.height);
     for (const after of ["30", "60", "90"]) {
-      scroller.scrollTop = Number(after) * 52;
+      scroller.scrollTop = Number(after) * pitch;
       fireEvent.scroll(scroller);
       await waitFor(() => expect(finds(t).map((input) => input.after)).toContain(after));
     }
@@ -375,65 +347,22 @@ describe("Entries (E02-REQ-29)", () => {
     expect(within(list).getByText("Entry 97").closest("li")).toHaveAttribute("aria-posinset", "97");
   });
 
-  it("selects, inspects and refreshes the on-map list without opening a second list", async () => {
+  it("selects and refreshes the on-map list", async () => {
     const t = rig();
-    await opened(false);
+    await opened();
     await travel(RIVER_IDS.notes);
     await travel(RIVER_IDS.journal);
     await travel(RIVER_IDS.y2026);
     const list = await screen.findByRole("list", { name: "2026 entries" });
-    expect(screen.queryByRole("complementary", { name: "Search & filters" })).toBeNull();
     await waitFor(() => expect(within(list).getAllByRole("listitem").length).toBeGreaterThan(0));
     expect(within(list).getAllByRole("listitem")[0]).toHaveAttribute("aria-setsize", "32");
-    // Picking an entry selects it on the map and inspects it.
+    // Picking an entry selects it on the map.
     fireEvent.click(within(list).getByRole("link", { name: /Winter light/ }));
-    fireEvent.click(screen.getByRole("button", { name: "Unfold inspector" }));
     const row = document.querySelector(`[data-row="${RIVER_IDS.winterLight}"]`);
     expect(row).toHaveAttribute("aria-current", "true");
-    await screen.findByRole("complementary", { name: "Inspector" });
     // A watch tick re-reads Entries' first page.
     const before = finds(t).length;
     act(() => t.emit([]));
     await waitFor(() => expect(finds(t).length).toBe(before + 1));
-  });
-});
-
-describe("fold (E02-REQ-30)", () => {
-  it("folds both panels to rails, and Chart asks 16 stones folded, 9 with either open", async () => {
-    const t = rig();
-    await opened();
-    expect(screen.getByRole("button", { name: "Unfold inspector" })).toHaveTextContent("Inspector");
-    expect(screen.getByRole("button", { name: "Unfold search & filters" })).toHaveTextContent(
-      "Search & filters",
-    );
-    await waitFor(() =>
-      expect(rivers(t)[rivers(t).length - 1]).toMatchObject({ layout: "chart", budget: 16 }),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Unfold inspector" }));
-    await waitFor(() => expect(rivers(t)[rivers(t).length - 1]).toMatchObject({ budget: 9 }));
-    await waitFor(() =>
-      expect(document.querySelectorAll('[data-place="chart"]').length).toBeLessThanOrEqual(9),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Unfold search & filters" }));
-    expect(searchPanel()).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Fold inspector" }));
-    // One still open: still 9, no new read.
-    const asked = rivers(t).length;
-    expect(rivers(t)[asked - 1]).toMatchObject({ budget: 9 });
-    fireEvent.click(within(searchPanel()).getByRole("button", { name: "Fold search and filters" }));
-    await waitFor(() => expect(rivers(t)[rivers(t).length - 1]).toMatchObject({ budget: 16 }));
-    expect(screen.getByRole("button", { name: "Unfold inspector" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Unfold search & filters" })).toBeInTheDocument();
-    // The breadcrumb stays through it all (INV-14).
-    expect(crumbs()).toEqual(["tgdrive"]);
-  });
-
-  it("asks no new frame in Journey when a panel opens", async () => {
-    const t = rig();
-    await opened(false);
-    const asked = rivers(t).length;
-    fireEvent.click(screen.getByRole("button", { name: "Unfold inspector" }));
-    await screen.findByRole("complementary", { name: "Inspector" });
-    expect(rivers(t)).toHaveLength(asked);
   });
 });

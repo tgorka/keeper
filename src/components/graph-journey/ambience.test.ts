@@ -28,15 +28,11 @@ import {
   type SceneId,
 } from "./ambience.ts";
 import {
-  bothPanelsFit,
   journeyPlane,
   keyAction,
   LABEL_MAX_HEIGHT,
   LABEL_MAX_WIDTH,
   LANDSCAPES,
-  PANELS,
-  type PlaneFit,
-  panelWidths,
   type Rect,
   type Slot,
   stoneRect,
@@ -56,10 +52,10 @@ describe("light (E02-REQ-36)", () => {
 
   it("answers L and M on the map, never with a modifier", () => {
     const none = { ctrl: false, meta: false, alt: false };
-    expect(keyAction("l", none, "journey")).toEqual({ type: "light" });
-    expect(keyAction("L", none, "chart")).toEqual({ type: "light" });
-    expect(keyAction("m", none, "journey")).toEqual({ type: "motion" });
-    expect(keyAction("m", { ...none, ctrl: true }, "journey")).toBeNull();
+    expect(keyAction("l", none)).toEqual({ type: "light" });
+    expect(keyAction("L", none)).toEqual({ type: "light" });
+    expect(keyAction("m", none)).toEqual({ type: "motion" });
+    expect(keyAction("m", { ...none, ctrl: true })).toBeNull();
   });
 });
 
@@ -170,19 +166,6 @@ describe("the calico (E02-REQ-40)", () => {
     if (value === undefined) throw new Error(`no art ${name}`);
     return value;
   };
-  const SIDEBAR = 156;
-  const HEADER = 81;
-  const BOTTOM = 74;
-
-  /** The map at `viewport`: both panels folded (cover), or the inspector open (contain). */
-  function mapAt(viewport: { width: number; height: number }, fit: PlaneFit) {
-    const body = viewport.width - SIDEBAR;
-    const { left } = panelWidths(viewport.width);
-    expect(bothPanelsFit(0, viewport.width)).toBe(true);
-    const width = body - (fit === "contain" ? left : PANELS.rail) - PANELS.rail;
-    return { width, height: viewport.height - HEADER - BOTTOM };
-  }
-
   interface Box {
     left: number;
     top: number;
@@ -233,12 +216,13 @@ describe("the calico (E02-REQ-40)", () => {
   }
 
   for (const viewport of [
-    { width: 1280, height: 800 },
-    { width: 1920, height: 1080 },
+    { width: 1232, height: 800 },
+    { width: 1872, height: 1080 },
   ]) {
     for (const fit of ["cover", "contain"] as const) {
       it(`sits clear of every stone, floor strip and label at ${viewport.width}×${viewport.height} (${fit})`, () => {
-        const map = mapAt(viewport, fit);
+        // The map is the whole view beside the app's sidebar.
+        const map = viewport;
         const plane = journeyPlane(map, fit);
         for (const id of SCENE_IDS) {
           const landscape = LANDSCAPES[id];

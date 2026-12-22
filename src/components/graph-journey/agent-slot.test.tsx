@@ -88,7 +88,7 @@ function resolverOver(focus = vi.fn()) {
   const core = client();
   const resolver = nodeRefResolver({
     client: core as never,
-    domain: { server: SERVER, domain: "tgdrive" },
+    domains: [{ server: SERVER, domain: "tgdrive" }],
     reach: async () => REACH,
     focus,
   });
@@ -156,7 +156,7 @@ describe("nodeRefResolver: keeper's facts for a node link (E03-REQ-03, E03-REQ-0
     expect(await panel.resolve(NOBODY)).toBeNull();
   });
 
-  it("focuses only a resolved node of the journey's drive, as a search result's pick", async () => {
+  it("focuses only a resolved node of a drive on the map, as a search result's pick", async () => {
     const focus = vi.fn();
     const { resolver } = resolverOver(focus);
     resolver.focus?.(HARBOR);
@@ -168,6 +168,7 @@ describe("nodeRefResolver: keeper's facts for a node link (E03-REQ-03, E03-REQ-0
     expect(focus).toHaveBeenCalledTimes(1);
     const resolved = focus.mock.calls[0]?.[0] as ResolvedNode;
     expect(resolved.node).toEqual(HARBOR_NODE);
+    expect(resolved.domain).toEqual({ server: SERVER, domain: "tgdrive" });
     expect(resolved.path.map((step) => step.title)).toEqual([
       "tgdrive",
       "Notes",

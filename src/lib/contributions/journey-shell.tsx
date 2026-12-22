@@ -5,10 +5,21 @@
  * `JourneyView` without it (`src/web/views.tsx`), so the extension page holds no shell command.
  */
 import { lazy, type ReactNode, Suspense } from "react";
+import type { ListedFile } from "@/components/graph-journey/drive-icons";
 import type { JourneyShell } from "@/components/graph-journey/shell-port";
 import type { StandaloneFileWindowProps } from "@/components/graph-journey/standalone-file-window";
 import { JourneyView, type JourneyViewProps } from "@/lib/contributions/journey-view";
-import { filesDelete, filesDeletePlan, filesRename, journeyOpenWindow } from "@/lib/ipc/client";
+import { logFailure } from "@/lib/failure";
+import {
+  filesDelete,
+  filesDeletePlan,
+  filesReadonlyGet,
+  filesReadonlyList,
+  filesReadonlyRoots,
+  filesReadonlyText,
+  filesRename,
+  journeyOpenWindow,
+} from "@/lib/ipc/client";
 import { platformStore } from "@/lib/stores/platform";
 
 const LeafViewer = lazy(() =>
@@ -20,6 +31,40 @@ const LeafViewer = lazy(() =>
 const LazyStandaloneFileWindow = lazy(
   () => import("@/components/graph-journey/standalone-file-window"),
 );
+
+/** The text of a drive's file, brought to this device first. */
+async function readFile(domain: string, entryId: string): Promise<string> {
+  await filesReadonlyGet(domain, entryId);
+  return (await filesReadonlyText(domain, entryId)).text;
+}
+
+const logListing = logFailure("journey.driveIcons");
+
+/**
+ * The files in the folder `name` at the top of every drive, from the replicas on this device; a drive
+ * that cannot be listed leaves the others theirs.
+ */
+async function filesOfTopFolder(name: string): Promise<ListedFile[]> {
+  const roots = await filesReadonlyRoots();
+  const listed = await Promise.allSettled(
+    roots.map(async ({ domain, drive }) => {
+      const top = await filesReadonlyList(domain, drive, "");
+      const folder = top.entries.find(
+        (entry) => entry.kind === "folder" && entry.name.toLowerCase() === name,
+      );
+      if (folder === undefined) return [];
+      const { entries } = await filesReadonlyList(domain, drive, folder.path);
+      return entries
+        .filter((entry) => entry.kind !== "folder")
+        .map(({ id, name, size }) => ({ domain, name, entryId: id, size }));
+    }),
+  );
+  return listed.flatMap((one) => {
+    if (one.status === "fulfilled") return one.value;
+    logListing(one.reason);
+    return [];
+  });
+}
 
 /** keeper's shell, as the River view asks for it. */
 export const desktopJourneyShell: JourneyShell = {
@@ -33,11 +78,19 @@ export const desktopJourneyShell: JourneyShell = {
     deletePlan: filesDeletePlan,
     delete: filesDelete,
   },
+  pictures: { read: readFile, list: filesOfTopFolder },
   LeafViewer,
 };
 
-/** A node's detached window's: `window_gate.rs` keeps the organise commands to the app window. */
-const detachedJourneyShell: JourneyShell = { ...desktopJourneyShell, files: undefined };
+/**
+ * A node's detached window's: `window_gate.rs` keeps the organise commands and the replica's listing
+ * to the app window.
+ */
+const detachedJourneyShell: JourneyShell = {
+  ...desktopJourneyShell,
+  files: undefined,
+  pictures: { read: readFile },
+};
 
 /** The River view in keeper's own windows: the app window and a node's detached window. */
 export function DesktopJourneyView(props: Omit<JourneyViewProps, "shell">) {

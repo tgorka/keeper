@@ -1,6 +1,7 @@
 /**
- * The river map's data (journey E02 S2; INV-18, RJ/AD-3, KD/AD-9): the domain from `app.domains`,
- * one `graph.river` frame per step and one `graph.watch` per domain, all through `CoreClient` —
+ * The river map's data (journey E02 S2; INV-18, RJ/AD-3, KD/AD-9): the drives from `app.domains`,
+ * laid out as one map by {@link Atlas} (`graph.river` and `graph.find` of each drive), one frame per
+ * step and one `graph.watch` per drive, all through `CoreClient` —
  * nothing else. A watch event re-reads the frame on screen in place (or the step in flight, never a
  * failed one); a failed read keeps the last frame and says why (E02-REQ-22). With `window.__KEEPER_JOURNEY_MARKS__` set (by a test or an e2e
  * driver) a step records `journey.step.start` at activation and `journey.step.paint` once its frame's DOM has
@@ -11,14 +12,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type CoreClient, coreClient, isCoreError } from "@/lib/core";
 import type {
   DomainVm,
-  GraphRiverInput,
-  GraphRiverOutput,
   GraphRiverPriority,
   GraphRiverStoneVm,
   GraphWatchOutput,
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
-import { chartBudget, pageSizeFor, type ZoomId, zoomStop } from "./layout";
+import { Atlas, type AtlasFrame, driveKey, notHere } from "./atlas";
+import { pageSizeFor } from "./layout";
 
 declare global {
   interface Window {
@@ -27,73 +27,39 @@ declare global {
   }
 }
 
-export type RiverLayout = "journey" | "chart";
-
 /** What the person asked the map to show. */
 export interface RiverRequest {
-  /** The collection in the river; `null` is the domain's root. */
+  /** The collection in the river, by its {@link Atlas} id; `null` is the root. */
   focus: string | null;
   /** The focus's depth as far as the view knows it (root = 1): it picks the page size. */
   depth: number;
-  layout: RiverLayout;
   page: number;
   minPriority: GraphRiverPriority;
-  /** Chart: the stones drawn unfolded. */
-  unfold: string[];
-  /** Chart: the semantic zoom stop. */
-  zoom: ZoomId;
   /** The row whose incoming links are drawn (Show incoming, E02-REQ-26), or `null`. */
   selected: string | null;
-  /** Whether a panel is open beside the map: Chart's budget is 9 then, else 16 (E02-REQ-30). */
-  panelsOpen: boolean;
+  /** The drives left out of the map, by `driveKey`. */
+  hidden: readonly string[];
 }
 
 export const FIRST_REQUEST: RiverRequest = {
   focus: null,
   depth: 1,
-  layout: "journey",
   page: 0,
   minPriority: "normal",
-  unfold: [],
-  zoom: "groups",
   selected: null,
-  panelsOpen: false,
+  hidden: [],
 };
 
-/**
- * Journey's frame budget (RJ/AD-2): never more than nine stones — the river, the parent, and the
- * page's children and the selected row's source stones within the seven left (`graph.river`
- * shrinks the child page to make room for sources).
- */
-export const JOURNEY_BUDGET = 9;
-
-/** The `graph.river` input for `request` on `domain`. */
-export function riverInput(domain: DomainVm, request: RiverRequest): GraphRiverInput {
-  const base = {
-    target: { server: domain.server, domain: domain.domain },
+/** The frame `request` asks of the map. */
+function frameOf(atlas: Atlas, request: RiverRequest): Promise<AtlasFrame> {
+  return atlas.river({
     focus: request.focus,
-    layout: request.layout,
-    min_priority: request.minPriority,
-    // Only while Show incoming is on: Rust then draws the sources and shrinks the child page.
-    ...(request.selected === null ? {} : { selected: request.selected }),
-  };
-  if (request.layout === "journey") {
-    return {
-      ...base,
-      budget: JOURNEY_BUDGET,
-      page: request.page,
-      page_size: pageSizeFor(request.depth),
-    };
-  }
-  return {
-    ...base,
-    budget: chartBudget(request.panelsOpen),
-    unfold: request.unfold,
-    // The zoom stop sets every stone's mode and rows in Rust, so the frame reads the rows that
-    // stop shows (E02-REQ-19); the view draws `stone.view.mode` as answered.
-    mode: zoomStop(request.zoom).mode,
-    rows_per_stone: zoomStop(request.zoom).rows,
-  };
+    page: request.page,
+    pageSize: pageSizeFor(request.depth),
+    minPriority: request.minPriority,
+    selected: request.selected,
+    hidden: request.hidden,
+  });
 }
 
 /**
@@ -116,11 +82,6 @@ export function stepMark(name: "journey.step.start" | "journey.step.paint", step
   } catch {
     // A performance timeline that refuses a mark costs the measurement, never the step.
   }
-}
-
-/** Whether two answers of `app.domains` name one domain. */
-export function sameDomain(a: DomainVm, b: DomainVm): boolean {
-  return a.domain === b.domain && a.server === b.server;
 }
 
 /**
@@ -147,26 +108,23 @@ function sentence(error: unknown): string {
   return "keeper could not read this part of the river.";
 }
 
-/** Why a domain is not on this device, as the Core API answers it. */
-function notHere(error: unknown): boolean {
-  return (
-    isCoreError(error) &&
-    (error.reason === "graph_unavailable" || error.reason === "unknown_domain")
-  );
+/** What the error bar says while some of the drives are drawn and `failed` could not be read. */
+function missingSentence(failed: readonly string[]): string | null {
+  return failed.length === 0 ? null : `keeper could not read ${failed.join(", ")} here.`;
 }
 
 export type RiverStatus = "loading" | "ready" | "no-domain" | "unavailable" | "failed";
 
 export interface RiverState {
   status: RiverStatus;
-  /** The domains `app.domains` answered; empty until it has. */
+  /** The drives `app.domains` answered; empty until it has. */
   domains: DomainVm[];
-  /** The domain walked: the first listed until the person picks another. */
-  domain: DomainVm | null;
+  /** Those drives as one map; `null` while there are none. */
+  atlas: Atlas | null;
   /** A focus's domain this device does not list: the map says it is not here. */
   absent: string | null;
   /** The frame on screen: the last one read, kept through a failure. */
-  frame: GraphRiverOutput | null;
+  frame: AtlasFrame | null;
   /** The request the frame on screen answers. */
   shown: RiverRequest;
   /** The last request asked: what Retry asks again. */
@@ -177,7 +135,7 @@ export interface RiverState {
   tick: RiverTick;
   /** Journey right-bank smooth scroll offset (0-based index of the first visible child stone). */
   bankOffset: number;
-  /** Cache key for `bankCache` (`domain|focus|revision|minPriority`) stored in state for purity. */
+  /** Cache key for `bankCache` (focus, revisions, priority, drives) stored in state for purity. */
   bankKey: string;
   /** Cached child stones for the current focus/revision/priority keyed by their bank index. */
   bankCache: ReadonlyMap<number, GraphRiverStoneVm>;
@@ -194,12 +152,16 @@ export interface RiverTick {
   recent: GraphWatchOutput[];
 }
 
+/** How long the map waits before it asks a drive that was not here again, and at most. */
+export const FIRST_WAIT_MS = 5_000;
+const LONGEST_WAIT_MS = 300_000;
+
 /** How many recent watch events a tick keeps. */
 export const TICKS_KEPT = 32;
 
 export interface River extends RiverState {
-  /** Walk another domain from its root. */
-  chooseDomain(domain: DomainVm): void;
+  /** Take a drive off the map, or put it back. */
+  toggleDrive(drive: DomainVm): void;
   /** Travel to `focus`, on its domain (journey E02 S4: a link opened in keeper's window). */
   goTo(focus: RiverFocus): void;
   travel(focus: string, depth: number): void;
@@ -208,20 +170,15 @@ export interface River extends RiverState {
   scrollBank(delta: number): void;
   setBankOffset(offset: number): void;
   reveal(): void;
-  setLayout(layout: RiverLayout): void;
-  toggleUnfold(id: string): void;
-  setZoom(zoom: ZoomId): void;
   /** Draw `id`'s incoming links on the map, or none (`null`). */
   showIncoming(id: string | null): void;
-  /** Tell the map whether a panel is open beside it (Chart's budget). */
-  setPanelsOpen(open: boolean): void;
   retry(): void;
 }
 
 const INITIAL: RiverState = {
   status: "loading",
   domains: [],
-  domain: null,
+  atlas: null,
   absent: null,
   frame: null,
   shown: FIRST_REQUEST,
@@ -233,13 +190,17 @@ const INITIAL: RiverState = {
   bankCache: new Map(),
 };
 
+/** What a frame's bank is read under: anything of it changed is another bank. */
+function bankKeyOf(frame: AtlasFrame, hidden: readonly string[]): string {
+  return JSON.stringify([frame.focus, frame.revisions, frame.min_priority, hidden]);
+}
+
 function mergeBankFromFrame(
   prevKey: string,
   prevCache: ReadonlyMap<number, GraphRiverStoneVm>,
-  frame: GraphRiverOutput,
-  domainId: string,
-): { key: string; cache: Map<number, GraphRiverStoneVm> } {
-  const nextKey = `${domainId}|${frame.focus}|${frame.revision}|${frame.min_priority}`;
+  frame: AtlasFrame,
+  nextKey: string,
+): Map<number, GraphRiverStoneVm> {
   const cache = prevKey === nextKey ? new Map(prevCache) : new Map<number, GraphRiverStoneVm>();
   const bank = frame.banks.find((b) => b.owner === frame.focus);
   if (bank !== undefined) {
@@ -249,7 +210,7 @@ function mergeBankFromFrame(
       if (stone !== undefined) cache.set(bank.first + idx, stone);
     });
   }
-  return { key: nextKey, cache };
+  return cache;
 }
 
 /** The map's data; with `start`, its first frame is that node's on that domain, not the root. */
@@ -268,109 +229,100 @@ export function useRiver(start?: RiverFocus): River {
   const seq = useRef(0);
   /** The step in flight: what a watch event re-reads until it settles. */
   const pending = useRef<{ request: RiverRequest; step: number } | null>(null);
-  /** Whether a panel is open: every step asks with it (Chart's budget). */
-  const panels = useRef(false);
   /** Cache key for `bankCache`: invalidated when focus, revision, minPriority or domain changes. */
   const bankKey = useRef("");
   /** Pages currently being fetched for smooth scrolling so we never duplicate in-flight reads. */
   const bankFetching = useRef(new Set<number>());
 
-  const load = useCallback(
-    async (domain: DomainVm, request: RiverRequest, step: boolean) => {
-      seq.current += 1;
-      const mine = seq.current;
-      if (step) {
-        stepIds.current += 1;
-        stepMark("journey.step.start", stepIds.current);
-        pending.current = { request, step: stepIds.current };
+  const load = useCallback(async (atlas: Atlas, request: RiverRequest, step: boolean) => {
+    seq.current += 1;
+    const mine = seq.current;
+    if (step) {
+      stepIds.current += 1;
+      stepMark("journey.step.start", stepIds.current);
+      pending.current = { request, step: stepIds.current };
+    }
+    // A watch re-read that overtakes a step reads the step's input and paints for it.
+    const stepId = pending.current?.step ?? null;
+    // A re-read of what is asked already changes nothing: no render for it.
+    setState((s) => (s.asked === request ? s : { ...s, asked: request }));
+    try {
+      let settled = request;
+      let frame = await frameOf(atlas, settled);
+      // Every frame says its own depth: keep it, so a later page size is right. A frame whose landscape holds another page size than the one asked is asked once
+      // more (E02-REQ-47) — a cold open below the root.
+      const depth = Math.max(frame.path.length, 1);
+      if (depth !== settled.depth) {
+        const resized = pageSizeFor(depth) !== pageSizeFor(settled.depth);
+        settled = { ...settled, depth };
+        if (resized && mine === seq.current) frame = await frameOf(atlas, settled);
       }
-      // A watch re-read that overtakes a step reads the step's input and paints for it.
-      const stepId = pending.current?.step ?? null;
-      // A re-read of what is asked already changes nothing: no render for it.
-      setState((s) => (s.asked === request ? s : { ...s, asked: request }));
-      try {
-        let settled = request;
-        let frame = await client.call("graph.river", riverInput(domain, settled));
-        // Every frame says its own depth: keep it, so a later page size is right (Chart too). A
-        // Journey frame whose landscape holds another page size than the one asked is asked once
-        // more (E02-REQ-47) — a cold open below the root.
-        const depth = Math.max(frame.path.length, 1);
-        if (depth !== settled.depth) {
-          const resized =
-            settled.layout === "journey" && pageSizeFor(depth) !== pageSizeFor(settled.depth);
-          settled = { ...settled, depth };
-          if (resized && mine === seq.current) {
-            frame = await client.call("graph.river", riverInput(domain, settled));
-          }
-        }
-        if (mine !== seq.current) return;
-        pending.current = null;
-        const domainId = `${domain.server}|${domain.domain}`;
-        const nextBankKey = `${domainId}|${frame.focus}|${frame.revision}|${frame.min_priority}`;
-        const prevBankKey = bankKey.current;
-        if (prevBankKey !== nextBankKey) {
-          bankKey.current = nextBankKey;
-          bankFetching.current.clear();
-        }
-        const ownBank = frame.banks.find((b) => b.owner === frame.focus);
-        setState((s) => {
-          const { key, cache } = mergeBankFromFrame(s.bankKey, s.bankCache, frame, domainId);
-          // Watch re-reads (`!step`) on the same focus/domain/priority preserve the person's
-          // right-bank scroll position instead of snapping back to the top.
-          const sameView =
-            !step &&
-            s.frame !== null &&
-            s.domain !== null &&
-            sameDomain(s.domain, domain) &&
-            s.frame.focus === frame.focus &&
-            s.frame.min_priority === frame.min_priority &&
-            settled.page === s.shown.page;
-          const reachable =
-            ownBank === undefined ? 0 : Math.max(0, ownBank.total - ownBank.below_priority);
-          const perPage = Math.max(1, pageSizeFor(settled.depth));
-          const maxOffset = Math.max(0, reachable - perPage);
-          const nextOffset = sameView
-            ? Math.max(0, Math.min(maxOffset, s.bankOffset))
-            : (ownBank?.first ?? 0);
-          return {
-            ...s,
-            status: "ready",
-            frame,
-            shown: settled,
-            asked: settled,
-            error: null,
-            bankOffset: nextOffset,
-            bankKey: key,
-            bankCache: cache,
-          };
-        });
-        if (stepId !== null) {
-          toPaint.current.push(stepId);
-          setSettled((n) => n + 1);
-        }
-      } catch (error) {
-        if (mine !== seq.current) return;
-        pending.current = null;
-        setState((s) => {
-          if (s.frame === null && notHere(error)) {
-            return { ...s, status: "unavailable", error: null };
-          }
-          return { ...s, status: s.frame === null ? "failed" : "ready", error: sentence(error) };
-        });
+      if (mine !== seq.current) return;
+      pending.current = null;
+      const nextBankKey = bankKeyOf(frame, settled.hidden);
+      const prevBankKey = bankKey.current;
+      if (prevBankKey !== nextBankKey) {
+        bankKey.current = nextBankKey;
+        bankFetching.current.clear();
       }
-    },
-    [client],
-  );
+      const ownBank = frame.banks.find((b) => b.owner === frame.focus);
+      setState((s) => {
+        const cache = mergeBankFromFrame(s.bankKey, s.bankCache, frame, nextBankKey);
+        // Watch re-reads (`!step`) on the same focus/drives/priority preserve the person's
+        // right-bank scroll position instead of snapping back to the top.
+        const sameView =
+          !step &&
+          s.frame !== null &&
+          s.shown.hidden === settled.hidden &&
+          s.frame.focus === frame.focus &&
+          s.frame.min_priority === frame.min_priority &&
+          settled.page === s.shown.page;
+        const reachable =
+          ownBank === undefined ? 0 : Math.max(0, ownBank.total - ownBank.below_priority);
+        const perPage = Math.max(1, pageSizeFor(settled.depth));
+        const maxOffset = Math.max(0, reachable - perPage);
+        const nextOffset = sameView
+          ? Math.max(0, Math.min(maxOffset, s.bankOffset))
+          : (ownBank?.first ?? 0);
+        return {
+          ...s,
+          status: "ready",
+          frame,
+          shown: settled,
+          asked: settled,
+          error: missingSentence(frame.failed),
+          bankOffset: nextOffset,
+          bankKey: nextBankKey,
+          bankCache: cache,
+        };
+      });
+      if (stepId !== null) {
+        toPaint.current.push(stepId);
+        setSettled((n) => n + 1);
+      }
+    } catch (error) {
+      if (mine !== seq.current) return;
+      pending.current = null;
+      setState((s) => {
+        if (s.frame === null && notHere(error)) {
+          return { ...s, status: "unavailable", error: null };
+        }
+        return { ...s, status: s.frame === null ? "failed" : "ready", error: sentence(error) };
+      });
+    }
+  }, []);
 
-  // The domains, then the wanted focus's frame on its domain, else the first one's root frame. A
-  // failed `app.domains` is asked again by Retry.
+  // The drives, then the wanted focus's frame, else the root's. A failed `app.domains` is asked again
+  // by Retry.
   const live = useRef(true);
   const loadDomains = useCallback(() => {
     setState((s) => ({ ...s, status: "loading", error: null }));
     client.call("app.domains", {}).then(
       (answer) => {
         if (!live.current) return;
+        const atlas = new Atlas(client, answer.domains);
         const focus = wanted.current;
+        let request = FIRST_REQUEST;
         if (focus !== null) {
           const domain = domainOf(answer.domains, focus);
           if (domain === undefined) {
@@ -378,28 +330,20 @@ export function useRiver(start?: RiverFocus): River {
               ...s,
               status: "unavailable",
               domains: answer.domains,
-              domain: null,
+              atlas: null,
               absent: focus.domain,
               frame: null,
             }));
             return;
           }
           wanted.current = null;
-          setState((s) => ({ ...s, domains: answer.domains, domain, absent: null }));
-          void load(
-            domain,
-            { ...FIRST_REQUEST, focus: focus.node, panelsOpen: panels.current },
-            false,
-          );
+          request = { ...FIRST_REQUEST, focus: atlas.idOf(domain, focus.node) };
+        } else if (answer.domains.length === 0) {
+          setState((s) => ({ ...s, status: "no-domain", domains: [], atlas: null }));
           return;
         }
-        const domain = answer.domains[0] ?? null;
-        if (domain === null) {
-          setState((s) => ({ ...s, status: "no-domain", domains: [], domain: null }));
-          return;
-        }
-        setState((s) => ({ ...s, domains: answer.domains, domain, absent: null }));
-        void load(domain, { ...FIRST_REQUEST, panelsOpen: panels.current }, false);
+        setState((s) => ({ ...s, domains: answer.domains, atlas, absent: null }));
+        void load(atlas, request, false);
       },
       (error: unknown) => {
         if (!live.current) return;
@@ -417,17 +361,16 @@ export function useRiver(start?: RiverFocus): River {
     };
   }, [loadDomains]);
 
-  // One watch per domain (and per Retry, which reopens it: a watch refused while the graph was not
+  // One watch per drive (and per Retry, which reopens it: a watch refused while the graph was not
   // here stays closed otherwise): an event re-reads the current frame in place; an end reopens it
   // once.
-  const domain = state.domain;
+  const { atlas } = state;
   const [watchEpoch, setWatchEpoch] = useState(0);
   // biome-ignore lint/correctness/useExhaustiveDependencies: `watchEpoch` reopens the watch.
   useEffect(() => {
-    if (domain === null) return;
+    if (atlas === null) return;
     let stopped = false;
-    let reopened = false;
-    let watch: ReturnType<CoreClient["watch"]> | null = null;
+    const watches = new Map<string, ReturnType<CoreClient["watch"]>>();
     // Single flight: one re-read at a time, and at most one more after it for every event that
     // arrived meanwhile (a burst of ticks is two reads, never one per tick).
     let reading = false;
@@ -439,12 +382,15 @@ export function useRiver(start?: RiverFocus): River {
         trailing = false;
         const now = latest.current;
         if (stopped || now.status !== "ready") break;
-        await load(domain, pending.current?.request ?? now.shown, false);
+        await load(atlas, pending.current?.request ?? now.shown, false);
       } while (trailing && !stopped);
       reading = false;
     };
-    const onEvent = (event: GraphWatchOutput) => {
+    const onEvent = (drive: DomainVm, event: GraphWatchOutput) => {
       if (stopped) return;
+      const now = latest.current;
+      const read = now.frame?.revisions[driveKey(drive)];
+      if (event.more || event.revision !== read) atlas.forget(drive);
       // The panels re-read on every tick, whatever the map does with it (journey E02 S3).
       setState((s) => ({
         ...s,
@@ -454,7 +400,6 @@ export function useRiver(start?: RiverFocus): River {
           recent: [...s.tick.recent, event].slice(-TICKS_KEPT),
         },
       }));
-      const now = latest.current;
       if (now.status !== "ready") return;
       // The frame on screen was read at this revision already, unless the tick says more changed
       // than it names, or a step is in flight.
@@ -462,7 +407,7 @@ export function useRiver(start?: RiverFocus): River {
         !event.more &&
         pending.current === null &&
         now.frame !== null &&
-        event.revision === now.frame.revision
+        event.revision === read
       ) {
         return;
       }
@@ -472,30 +417,50 @@ export function useRiver(start?: RiverFocus): River {
       }
       void reread();
     };
-    const open = () => {
-      watch = client.watch(
+    const open = (drive: DomainVm, again: boolean) => {
+      const watch = client.watch(
         "graph.watch",
-        { target: { server: domain.server, domain: domain.domain } },
+        { target: { server: drive.server, domain: drive.domain } },
         {
-          onEvent,
+          onEvent: (event) => onEvent(drive, event),
           onEnd: (error) => {
             if (error !== null) logFailure("journey.watch")(error);
-            if (stopped || reopened) return;
-            reopened = true;
-            open();
+            if (!stopped && !again) open(drive, true);
           },
         },
       );
+      watches.set(driveKey(drive), watch);
       watch.started.catch((error: unknown) => {
         if (!stopped) logFailure("journey.watch")(error);
       });
     };
-    open();
+    for (const drive of atlas.drives) open(drive, false);
     return () => {
       stopped = true;
-      watch?.stop();
+      for (const watch of watches.values()) watch.stop();
     };
-  }, [client, domain, load, watchEpoch]);
+  }, [client, atlas, load, watchEpoch]);
+
+  // A drive whose graph was not here yet (keeper just started) is asked again, ever more rarely: the
+  // map stands on the others meanwhile.
+  const waits = useRef(0);
+  const missing = atlas !== null && state.frame !== null && atlas.missing.length > 0;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each frame that still lacks one waits again.
+  useEffect(() => {
+    if (!missing || atlas === null) {
+      waits.current = 0;
+      return;
+    }
+    const wait = Math.min(FIRST_WAIT_MS * 3 ** waits.current, LONGEST_WAIT_MS);
+    const timer = setTimeout(() => {
+      waits.current += 1;
+      for (const drive of atlas.missing) atlas.forget(drive);
+      setWatchEpoch((n) => n + 1);
+      // A step on its way is read again, never dropped for the frame on screen.
+      void load(atlas, pending.current?.request ?? latest.current.shown, false);
+    }, wait);
+    return () => clearTimeout(timer);
+  }, [missing, atlas, load, state.frame]);
 
   // The paint mark of each settled step, once its frame is in the DOM and the browser has had a
   // frame to draw it. A later step never cancels an earlier one's pending mark; unmount does.
@@ -524,66 +489,65 @@ export function useRiver(start?: RiverFocus): River {
   const step = useCallback(
     (next: (shown: RiverRequest) => RiverRequest) => {
       const now = latest.current;
-      if (now.domain === null) return;
-      void load(now.domain, { ...next(now.shown), panelsOpen: panels.current }, true);
+      if (now.atlas === null) return;
+      // Drives toggled in a step still on its way stay so.
+      const { hidden } = pending.current?.request ?? now.shown;
+      void load(now.atlas, next({ ...now.shown, hidden }), true);
     },
     [load],
   );
 
-  const ensureBankRange = useCallback(
-    (offset: number) => {
-      const now = latest.current;
-      if (now.domain === null || now.frame === null || now.frame.layout !== "journey") return;
-      const bank = now.frame.banks.find((b) => b.owner === now.frame?.focus);
-      if (bank === undefined) return;
-      const reachable = Math.max(0, bank.total - bank.below_priority);
-      const isPartialLast = bank.first + bank.stones.length >= reachable && bank.first > 0;
-      const perPage = Math.max(
-        1,
-        !isPartialLast && bank.stones.length > 0 && bank.stones.length < reachable
-          ? bank.stones.length
-          : pageSizeFor(now.shown.depth),
-      );
-      const maxOffset = Math.max(0, reachable - perPage);
-      const clamped = Math.max(0, Math.min(maxOffset, Math.round(offset)));
-      const firstPage = Math.floor(clamped / perPage);
-      const lastPage = Math.floor(Math.min(reachable - 1, clamped + perPage - 1) / perPage);
-      const key = now.bankKey;
-      const targetDomain = now.domain;
-      const baseReq = now.shown;
-      setState((s) => (s.bankOffset === clamped ? s : { ...s, bankOffset: clamped }));
-      for (let p = firstPage; p <= lastPage; p += 1) {
-        if (p < 0) continue;
-        const startIdx = p * perPage;
-        const endIdx = Math.min(reachable, startIdx + perPage);
-        let missing = false;
-        for (let idx = startIdx; idx < endIdx; idx += 1) {
-          if (!now.bankCache.has(idx)) {
-            missing = true;
-            break;
-          }
+  const ensureBankRange = useCallback((offset: number) => {
+    const now = latest.current;
+    if (now.atlas === null || now.frame === null) return;
+    const bank = now.frame.banks.find((b) => b.owner === now.frame?.focus);
+    if (bank === undefined) return;
+    const reachable = Math.max(0, bank.total - bank.below_priority);
+    const isPartialLast = bank.first + bank.stones.length >= reachable && bank.first > 0;
+    const perPage = Math.max(
+      1,
+      !isPartialLast && bank.stones.length > 0 && bank.stones.length < reachable
+        ? bank.stones.length
+        : pageSizeFor(now.shown.depth),
+    );
+    const maxOffset = Math.max(0, reachable - perPage);
+    const clamped = Math.max(0, Math.min(maxOffset, Math.round(offset)));
+    const firstPage = Math.floor(clamped / perPage);
+    const lastPage = Math.floor(Math.min(reachable - 1, clamped + perPage - 1) / perPage);
+    const key = now.bankKey;
+    const map = now.atlas;
+    const baseReq = now.shown;
+    setState((s) => (s.bankOffset === clamped ? s : { ...s, bankOffset: clamped }));
+    for (let p = firstPage; p <= lastPage; p += 1) {
+      if (p < 0) continue;
+      const startIdx = p * perPage;
+      const endIdx = Math.min(reachable, startIdx + perPage);
+      let missing = false;
+      for (let idx = startIdx; idx < endIdx; idx += 1) {
+        if (!now.bankCache.has(idx)) {
+          missing = true;
+          break;
         }
-        if (!missing || bankFetching.current.has(p)) continue;
-        bankFetching.current.add(p);
-        void client
-          .call("graph.river", riverInput(targetDomain, { ...baseReq, page: p }))
-          .then((pageFrame) => {
-            bankFetching.current.delete(p);
-            if (bankKey.current !== key) return;
-            setState((s) => {
-              if (s.bankKey !== key) return s;
-              const domainId = `${targetDomain.server}|${targetDomain.domain}`;
-              const merged = mergeBankFromFrame(s.bankKey, s.bankCache, pageFrame, domainId);
-              return { ...s, bankCache: merged.cache };
-            });
-          })
-          .catch(() => {
-            bankFetching.current.delete(p);
-          });
       }
-    },
-    [client],
-  );
+      if (!missing || bankFetching.current.has(p)) continue;
+      bankFetching.current.add(p);
+      void frameOf(map, { ...baseReq, page: p })
+        .then((pageFrame) => {
+          bankFetching.current.delete(p);
+          if (bankKey.current !== key) return;
+          setState((s) => {
+            if (s.bankKey !== key) return s;
+            // A drive's revision moves with rows that are not its graph's: the page is still the
+            // bank's. One that did change the graph ticks, and the bank is read again whole.
+            if (pageFrame.focus !== s.frame?.focus) return s;
+            return { ...s, bankCache: mergeBankFromFrame(key, s.bankCache, pageFrame, key) };
+          });
+        })
+        .catch(() => {
+          bankFetching.current.delete(p);
+        });
+    }
+  }, []);
 
   // After a watch re-read refreshes `bankKey` while the right bank is wheel-scrolled away from the
   // frame's own page, ensure any uncached slots in the visible window are fetched cleanly outside
@@ -620,28 +584,20 @@ export function useRiver(start?: RiverFocus): River {
 
   return {
     ...state,
-    chooseDomain: useCallback(
-      (domain) => {
+    toggleDrive: useCallback(
+      (drive) => {
         const now = latest.current;
-        if (now.domain !== null && sameDomain(now.domain, domain)) return;
-        seq.current += 1;
-        pending.current = null;
-        bankKey.current = "";
-        bankFetching.current.clear();
-        setState((s) => ({
-          ...s,
-          status: "loading",
-          domain,
-          absent: null,
-          frame: null,
-          shown: FIRST_REQUEST,
-          asked: FIRST_REQUEST,
-          error: null,
-          bankOffset: 0,
-          bankKey: "",
-          bankCache: new Map(),
-        }));
-        void load(domain, { ...FIRST_REQUEST, panelsOpen: panels.current }, false);
+        if (now.atlas === null) return;
+        // From what was asked last, so two quick presses are two, and a travel goes on.
+        const base = pending.current?.request ?? now.shown;
+        const key = driveKey(drive);
+        const hidden = base.hidden.includes(key)
+          ? base.hidden.filter((other) => other !== key)
+          : [...base.hidden, key];
+        // Something stays on the map, however quickly the last two are pressed.
+        const { drives, missing } = now.atlas;
+        if (drives.every((one) => missing.includes(one) || hidden.includes(driveKey(one)))) return;
+        void load(now.atlas, { ...base, hidden, page: 0, selected: null }, true);
       },
       [load],
     ),
@@ -649,92 +605,58 @@ export function useRiver(start?: RiverFocus): River {
       (focus) => {
         const now = latest.current;
         if (now.domains.length === 0) {
-          // The domains are being read (their answer opens it) or answered none (read again).
+          // The drives are being read (their answer opens it) or answered none (read again).
           wanted.current = focus;
           if (now.status !== "loading") loadDomains();
           return;
         }
-        const domain = domainOf(now.domains, focus);
-        if (domain === undefined && now.domain !== null && now.frame !== null) {
-          // A drive is being walked: it stays on screen, and the error bar says the link's is not here.
+        const drive = domainOf(now.domains, focus);
+        if (drive === undefined && now.frame !== null) {
+          // The map stays on screen, and the error bar says the link's drive is not here.
           setState((s) => ({ ...s, error: `${focus.domain} is not on this device.` }));
           return;
         }
-        seq.current += 1;
-        pending.current = null;
-        if (domain === undefined) {
+        if (drive === undefined || now.atlas === null) {
           wanted.current = focus;
-          bankKey.current = "";
-          bankFetching.current.clear();
-          setState((s) => ({
-            ...s,
-            status: "unavailable",
-            domain: null,
-            absent: focus.domain,
-            frame: null,
-            error: null,
-            bankOffset: 0,
-            bankKey: "",
-            bankCache: new Map(),
-          }));
+          loadDomains();
           return;
         }
         wanted.current = null;
-        if (now.domain !== null && sameDomain(now.domain, domain) && now.frame !== null) {
-          // On the domain walked: a step, from the frame on screen.
-          void load(
-            domain,
-            { ...now.shown, focus: focus.node, page: 0, minPriority: "normal", unfold: [] },
-            true,
-          );
-          return;
-        }
-        bankKey.current = "";
-        bankFetching.current.clear();
-        setState((s) => ({
-          ...s,
-          status: "loading",
-          domain,
-          absent: null,
-          frame: null,
-          shown: FIRST_REQUEST,
-          asked: FIRST_REQUEST,
-          error: null,
-          bankOffset: 0,
-          bankKey: "",
-          bankCache: new Map(),
-        }));
+        const to = now.atlas.idOf(drive, focus.node);
+        // A drive left out of the map comes back with the node a link opens in it.
+        const hidden = now.shown.hidden.includes(driveKey(drive)) ? [] : now.shown.hidden;
         void load(
-          domain,
-          { ...FIRST_REQUEST, focus: focus.node, panelsOpen: panels.current },
-          false,
+          now.atlas,
+          { ...now.shown, focus: to, page: 0, minPriority: "normal", selected: null, hidden },
+          now.frame !== null,
         );
       },
       [load, loadDomains],
     ),
     travel: useCallback(
       (focus, depth) =>
-        step((shown) => ({
-          ...shown,
-          focus,
-          depth,
-          page: 0,
-          minPriority: "normal",
-          unfold: [],
-          selected: null,
-        })),
+        step((shown) => {
+          const drives = latest.current.atlas?.drivesOf(focus) ?? [];
+          // A drive off the map comes back with a node of it alone.
+          const off = drives.every((drive) => shown.hidden.includes(driveKey(drive)));
+          return {
+            ...shown,
+            focus,
+            depth,
+            page: 0,
+            minPriority: "normal",
+            selected: null,
+            hidden: off ? [] : shown.hidden,
+          };
+        }),
       [step],
     ),
     turnPage: useCallback(
       (delta) =>
         step((shown) => {
-          const now = latest.current;
-          if (now.frame?.layout === "journey") {
-            const perPage = Math.max(1, pageSizeFor(shown.depth));
-            const currentPage = Math.floor(now.bankOffset / perPage);
-            return { ...shown, page: Math.max(0, currentPage + delta) };
-          }
-          return { ...shown, page: Math.max(0, shown.page + delta) };
+          const perPage = Math.max(1, pageSizeFor(shown.depth));
+          const currentPage = Math.floor(latest.current.bankOffset / perPage);
+          return { ...shown, page: Math.max(0, currentPage + delta) };
         }),
       [step],
     ),
@@ -744,22 +666,6 @@ export function useRiver(start?: RiverFocus): River {
     ),
     setBankOffset: useCallback((offset) => ensureBankRange(offset), [ensureBankRange]),
     reveal: useCallback(() => step((shown) => ({ ...shown, minPriority: "low" })), [step]),
-    setLayout: useCallback(
-      // A layout switch deselects: no incoming links drawn for a row no longer selected.
-      (layout) => step((shown) => ({ ...shown, layout, page: 0, unfold: [], selected: null })),
-      [step],
-    ),
-    toggleUnfold: useCallback(
-      (id) =>
-        step((shown) => ({
-          ...shown,
-          unfold: shown.unfold.includes(id)
-            ? shown.unfold.filter((other) => other !== id)
-            : [...shown.unfold, id],
-        })),
-      [step],
-    ),
-    setZoom: useCallback((zoom) => step((shown) => ({ ...shown, zoom })), [step]),
     showIncoming: useCallback(
       (selected) => {
         // Against what was last asked: Hide while Show's frame loads is not a no-op.
@@ -768,40 +674,16 @@ export function useRiver(start?: RiverFocus): River {
       },
       [step],
     ),
-    setPanelsOpen: useCallback(
-      (open) => {
-        if (panels.current === open) return;
-        panels.current = open;
-        const now = latest.current;
-        // A step in flight is asked again with the new budget, never dropped for the frame on
-        // screen, and keeps its own step mark (this is no step of its own).
-        const flight = pending.current;
-        const base = flight?.request ?? now.shown;
-        if (flight !== null) {
-          pending.current = { ...flight, request: { ...flight.request, panelsOpen: open } };
-        }
-        // Only Chart's budget reads it: Journey's frame is the same either way.
-        if (now.domain !== null && now.frame !== null && base.layout === "chart") {
-          void load(now.domain, { ...base, panelsOpen: open }, false);
-          return;
-        }
-        setState((s) => ({
-          ...s,
-          shown: { ...s.shown, panelsOpen: open },
-          asked: { ...s.asked, panelsOpen: open },
-        }));
-      },
-      [load],
-    ),
     retry: useCallback(() => {
       const now = latest.current;
-      if (now.domain === null || now.absent !== null) {
+      if (now.atlas === null || now.absent !== null) {
         loadDomains();
         return;
       }
+      now.atlas.forget();
       // A watch that failed or was refused (the graph not here yet) is open again after Retry.
       setWatchEpoch((n) => n + 1);
-      void load(now.domain, now.asked, true);
+      void load(now.atlas, now.asked, true);
     }, [load, loadDomains]),
   };
 }
