@@ -1,0 +1,14 @@
+/* Places on the river: the flags (story 1) and a feature's stone (story 2). Tokens are the river's
+ * (`src/index.css`); the cloths are defined here once. */
+.journey-view {
+  --place-red: #a44634;
+  --place-blue: #2e6679;
+  --place-green: #536846;
+  --place-amber: #a96c26;
+  --place-jade: #316b5d;
+  --place-plum: #775670;
+}
+
+/* ── Flags (story 1) ─────────────────────────────────────────────────────────────────────── */
+
+/* ── A feature's stone (story 2) ─────────────────────────────────────────────────────────── */

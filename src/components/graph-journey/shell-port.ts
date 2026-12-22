@@ -8,6 +8,7 @@ import type { ComponentType } from "react";
 import type { DeletePlanVm } from "@/lib/ipc/gen/DeletePlanVm";
 import type { DrivePictures } from "./drive-icons";
 import type { LeafViewerProps } from "./leaf-viewer";
+import type { PlacesPort } from "./places/contract";
 
 /**
  * keeper's own window's bridges for drive file/folder organisation (`keeper_files::organise`). A
@@ -36,6 +37,11 @@ export interface JourneyShell {
   files?: JourneyFilesShell;
   /** The drives' own pictures (`drive-icons.ts`), from the device's files. */
   pictures?: DrivePictures;
+  /**
+   * The person's pins, saved searches and seen notices, and what each feature of keeper says now
+   * (epic-journey-places). Absent on the web: no flag stands there, Back and Forward still do.
+   */
+  places?: PlacesPort;
   /** The leaf viewer component (used by standalone file windows, mobile fallback and tests). */
   LeafViewer: ComponentType<LeafViewerProps>;
 }
