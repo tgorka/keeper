@@ -1143,8 +1143,8 @@ async fn the_home_stream_follows_a_card_and_nothing_else() {
 }
 
 /// `app.home` over the pair and over `wire.sock` is keeperd's own home, less
-/// every name: the held domain is not in it, and a document of it that cannot
-/// be used is a number.
+/// every name: the held domain is not in it, nor, with no organisation, is a
+/// document of it that cannot be used.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_home_is_keeperd_s_home_and_names_no_domain() {
     use keeper_core::org_account::layout::DeviceClass;
@@ -1172,7 +1172,7 @@ async fn app_home_is_keeperd_s_home_and_names_no_domain() {
 
     let pair = channel.call("app.home", json!({})).await.expect("the home");
     assert_eq!(pair, json!(home.answer()));
-    assert_eq!(pair["unused_documents"], 1, "{pair}");
+    assert_eq!(pair["unused_documents"], 0, "{pair}");
     assert!(!pair.to_string().contains("tgdrive"), "{pair}");
     let wire = Client::connect(dir.path(), "keeperd-window-test")
         .await
