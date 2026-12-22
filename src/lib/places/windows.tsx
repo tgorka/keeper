@@ -40,9 +40,10 @@ export async function showWindow(label: string): Promise<void> {
 export function windowsVm({ value, failed }: Heard<OpenWindow[]>): PlaceVm | null {
   if (value === null && failed === null) return null;
   const windows = value ?? [];
-  // Two windows on one file are one edge.
+  // Two windows on one file are one edge, which leads to the first of them.
   const shown = new Map<string, OpenWindow>();
-  for (const one of windows) if (one.link !== null) shown.set(one.link, one);
+  for (const one of windows)
+    if (one.link !== null && !shown.has(one.link)) shown.set(one.link, one);
   return {
     id: "windows",
     title: "Windows",
@@ -80,7 +81,13 @@ export function windowsVm({ value, failed }: Heard<OpenWindow[]>): PlaceVm | nul
         }),
       ),
     },
-    ties: [...shown.keys()].map((link): PlaceTie => ({ link, verb: "Open in a window" })),
+    ties: [...shown].map(
+      ([link, { label }]): PlaceTie => ({
+        link,
+        verb: "Open in a window",
+        run: () => void showWindow(label),
+      }),
+    ),
   };
 }
 

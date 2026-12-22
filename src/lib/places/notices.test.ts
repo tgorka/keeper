@@ -147,6 +147,36 @@ describe("what each cause says, and where it leads", () => {
     expect(notices[1].detail).toBe("The folder moved.");
   });
 
+  it("a server out of reach is one notice, and names how many drives it took", () => {
+    const lost = (...names: string[]) =>
+      names.map((name) => domainFixture(name, { link: "offline", linkSentence: "No answer." }));
+    const since = (...names: string[]) =>
+      Object.fromEntries(names.map((name, at) => [name, NOW - HOUR + at * 5_000]));
+    const three = {
+      ...NOT_READ,
+      vm: overviewFixture(...lost("tgdrive", "neuradrive", "makidrive")),
+      offline: since("tgdrive", "neuradrive", "makidrive"),
+    };
+    const all = of({ sync: three });
+    expect(all).toHaveLength(1);
+    expect(all[0]).toMatchObject({
+      title: "All 3 drives are offline",
+      detail: "keeper can't reach hq.example.org, and keeps trying",
+      atMs: NOW - HOUR,
+      domain: null,
+      lead: { to: "place", id: "sync" },
+    });
+    // One is back: the others are named, and are no news to who saw them all.
+    const seen = Object.fromEntries(all[0].covers.map((id) => [id, NOW]));
+    const [, ...rest] = three.vm.domains;
+    const vm = overviewFixture(domainFixture("tgdrive"), ...rest);
+    const two = of({ sync: { ...three, vm, offline: since("-", "neuradrive", "makidrive") } });
+    expect(said(two)).toEqual(["neuradrive is offline", "makidrive is offline"].reverse());
+    expect(two.filter((notice) => isFresh(notice, seen))).toEqual([]);
+    const both = { ...three, vm: overviewFixture(...rest) };
+    expect(said(of({ sync: both }))).toEqual(["Both drives are offline"]);
+  });
+
   it("a recording was saved or failed", () => {
     const moment = { id: "2026-12-22 call", title: "Tuesday call", sentence: null, atMs: NOW };
     const recordings = [

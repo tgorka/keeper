@@ -34,7 +34,7 @@ import {
 import { homeVm } from "@/test/home-vm";
 import { publishedStore, showPlaces } from "./published";
 import { SYNC_EVERY_MS, syncSignal } from "./signals";
-import { SyncPlace, syncVm } from "./sync";
+import { SAID_MS, SyncPlace, syncVm } from "./sync";
 import { NOT_READ, type SyncRead } from "./sync-state";
 
 const BRIEF = "10-projects/harbor/brief.sync-conflict-20261221-101500-mac2.md";
@@ -82,6 +82,8 @@ describe("syncVm", () => {
       ["neuradrive", "1 conflict"],
       ["Harbor project brief", "Two versions, in 10-projects/harbor"],
     ]);
+    // It stands under its drive, and does not look like one.
+    expect(vm?.face.rows.map(({ inset }) => inset ?? false)).toEqual([false, false, true]);
     expect(vm?.face.rows[2]).toMatchObject({
       target: { to: "node", link: BRIEF_NODE },
       drive: { domain: "neuradrive", server: SYNC_SERVER },
@@ -344,11 +346,20 @@ describe("SyncPlace", () => {
     expect(filesSyncOverview).toHaveBeenCalledTimes(2);
     expect(place()?.face).toMatchObject({ note: "Sent 2 waiting files." });
     expect(place()?.face.acts[0].off).toBeNull();
-    // What it did is no longer said once something changed.
-    vi.mocked(filesSyncOverview).mockResolvedValue(
-      overviewFixture(domainFixture("tgdrive", { outbox: 1 })),
-    );
-    await later(SYNC_EVERY_MS);
+    // It stays long enough to read, though an upload moves with every read of the drives.
+    let sent = 10;
+    vi.mocked(filesSyncOverview).mockImplementation(async () => {
+      sent += 7;
+      const upload = { path: "walk.mov", done: sent, total: 100, percent: sent, sentence: "" };
+      const drives = [driveFixture("tgdrive", {}, { upload })];
+      return overviewFixture(domainFixture("tgdrive", { drives }));
+    });
+    const before = place();
+    await later(SYNC_EVERY_MS * 3);
+    expect(place()).not.toBe(before);
+    expect(row("tgdrive")?.detail).toBe("Sending 1 file: walk.mov, 31%");
+    expect(place()?.face.note).toBe("Sent 2 waiting files.");
+    await later(SAID_MS - SYNC_EVERY_MS * 3);
     expect(place()?.face.note).toBeNull();
   });
 });

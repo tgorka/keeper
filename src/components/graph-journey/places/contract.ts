@@ -156,6 +156,8 @@ export interface PlaceRow {
   atMs?: number | null;
   /** New since the person last looked. */
   fresh?: boolean;
+  /** It belongs to the row above it that is not inset: a file under its drive. */
+  inset?: boolean;
   target?: PlaceTarget;
   acts?: PlaceAct[];
 }
@@ -222,6 +224,8 @@ export interface PlaceTie {
   link: string;
   verb: string;
   inward?: boolean;
+  /** Go there: what the menu of that stone offers. */
+  run?(): void;
 }
 
 export interface PlaceVm {

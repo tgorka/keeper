@@ -18,8 +18,11 @@ import {
   conflictsOf,
   conflictTitle,
   folderOf,
+  type ListedDrive,
+  listedDrives,
   refusedOf,
   type SyncRead,
+  serverOffline,
   versionsWords,
 } from "./sync-state";
 import { failedJobs, failureWords, jobName, sessionName } from "./work";
@@ -146,28 +149,48 @@ function proposalNotices({ proposals }: NoticeSignals): Notice[] {
   ];
 }
 
+/** The drives out of reach: one by one, or together when it is their server that is. */
+function offlineNotices({ vm, offline }: SyncRead, listed: ListedDrive[], lead: Lead | null) {
+  const base = { icon: "warning" as const, tone: "warn" as const, from: "sync" as const, lead };
+  const cover = (domain: string) => `sync:offline:${domain}:${offline[domain]}`;
+  const lost = listed.filter(({ domain }) => offline[domain.domain] !== undefined);
+  const domains = [...new Set(lost.map(({ domain }) => domain))];
+  if (vm !== null && lost.length > 1 && serverOffline(vm, offline)) {
+    const notice: Notice = {
+      ...base,
+      id: "sync:offline",
+      // One that comes back leaves the others as they were seen.
+      covers: domains.map(({ domain }) => cover(domain)),
+      title:
+        lost.length === 2 ? "Both drives are offline" : `All ${lost.length} drives are offline`,
+      detail: `keeper can't reach ${serverName(vm.server)}, and keeps trying`,
+      atMs: Math.min(...domains.map(({ domain }) => offline[domain])),
+      domain: null,
+    };
+    return [notice];
+  }
+  return domains.map(
+    ({ domain, displayName, drives, linkSentence }): Notice => ({
+      ...base,
+      id: cover(domain),
+      covers: [cover(domain)],
+      title: `${drives.length === 1 ? drives[0].drive : displayName} is offline`,
+      detail: linkSentence,
+      atMs: offline[domain],
+      domain,
+    }),
+  );
+}
+
+/** The server as a person knows it: without how it is spoken to. */
+const serverName = (server: string | null): string =>
+  server === null ? "the server" : server.replace(/^https?:\/\//, "").replace(/\/$/, "");
+
 function syncNotices({ sync, hidden }: NoticeSignals): Notice[] {
   const place: Lead | null = hidden.includes("sync") ? null : { to: "place", id: "sync" };
-  return (sync.vm?.domains ?? []).flatMap((domain): Notice[] => {
+  const files = (sync.vm?.domains ?? []).flatMap((domain): Notice[] => {
     const base = { tone: "warn" as const, domain: domain.domain, from: "sync" as const };
-    const since = sync.offline[domain.domain];
-    const name = domain.drives.length === 1 ? domain.drives[0].drive : domain.displayName;
-    const offline: Notice[] =
-      since === undefined
-        ? []
-        : [
-            {
-              ...base,
-              id: `sync:offline:${domain.domain}:${since}`,
-              covers: [`sync:offline:${domain.domain}:${since}`],
-              title: `${name} is offline`,
-              detail: domain.linkSentence,
-              icon: "warning",
-              atMs: since,
-              lead: place,
-            },
-          ];
-    const files = domain.drives.flatMap((drive): Notice[] => {
+    return domain.drives.flatMap((drive): Notice[] => {
       const more = (kind: string, title: string, icon: PlaceIcon) => ({
         ...base,
         id: `sync:${kind}:${domain.domain}:${drive.drive}`,
@@ -210,8 +233,8 @@ function syncNotices({ sync, hidden }: NoticeSignals): Notice[] {
         ),
       ];
     });
-    return [...offline, ...files];
   });
+  return [...offlineNotices(sync, listedDrives(sync), place), ...files];
 }
 
 function jobNotices({ jobs, nowMs }: NoticeSignals): Notice[] {
