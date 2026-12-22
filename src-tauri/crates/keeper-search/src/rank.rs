@@ -1,0 +1,711 @@
+//! Ranking (JS/AD-3).
+//!
+//! **Words.** A thing has a word in its title, its file's name, its tags, its
+//! description and properties, its text, or its folder's path. What it is
+//! worth is the share of the question's words it has, each by the best place
+//! it stands in, and more when they stand near one another. When a thing has
+//! them all, those that lack one are left out. `best` takes a word's other
+//! forms for it too, at half its worth.
+//!
+//! **Meaning.** The nearest of its passages to the question, between the
+//! cosine at which everything is near everything and the one at which two
+//! texts say the same.
+//!
+//! **What is counted how.** FTS5 lists the rows of each word, which costs a
+//! tenth of what `bm25()` over them does, and is all a share of words needs.
+//! `bm25()` is asked of a word in few enough rows to say anything. It orders
+//! things of one score, and nothing a score is made of asks it, the choice of
+//! a passage included: it depends on every other document of the domain, and
+//! hits of several domains are merged by score.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+use keeper_graph_api::{
+    GraphSearchMode, GraphSearchPartVm, GraphSearchReason, GraphSearchState, SearchQuestion,
+    SearchRanked, SearchRanking,
+};
+use rusqlite::{params, CachedStatement, Connection, OptionalExtension, Row};
+
+use crate::drive::Drive;
+use crate::excerpt;
+use crate::lists::{listed, Lists};
+use crate::question::{nearness, How, Mark, Question, Unit, Words};
+use crate::store::{names_row, rows_of, thing_of, Trouble};
+
+/// The things judged at least, however few are asked for: what chooses them
+/// only guesses at the score.
+const JUDGED: usize = 1_000;
+
+/// What a word is worth by where it stands.
+const TITLE: f32 = 0.9;
+/// Added as the title or the name is nothing but the question.
+const TITLE_WHOLE: f32 = 0.1;
+const TAGS: f32 = 0.8;
+const ABOUT: f32 = 0.7;
+const HEADING: f32 = 0.7;
+const TEXT: f32 = 0.55;
+/// In another passage than the one shown.
+const ELSEWHERE: f32 = 0.45;
+const FOLDER: f32 = 0.3;
+/// The beginning of a longer word, of a whole one; and another form of it.
+const BEGINNING: f32 = 0.9;
+const FORM: f32 = 0.5;
+
+/// How much of what is missing the words' nearness makes up for, and their
+/// standing in several passages.
+const NEAR: f32 = 0.4;
+const OFTEN: f32 = 0.15;
+
+/// The most each side brings to `best`: neither alone is certain.
+const BY_WORDS: f32 = 0.9;
+const BY_MEANING: f32 = 0.8;
+
+/// Between which cosines a profile's meaning runs, from nothing to all.
+///
+/// `kce-e5-small-384-v1`, measured on 22 December 2026 over 4 000 passages
+/// (about 1 200 characters each) of keeper's and keeper-hq's Markdown, in
+/// English with some Polish. 24 questions in both languages about something
+/// else (recipes, football, law, random letters): the nearest passage of all
+/// stood at 0.795 to 0.838, half of them under 0.816, and one letter at 0.863.
+/// 24 questions these documents answer: 0.808 to 0.879, half over 0.853. So a
+/// passage under 0.82 says nothing, and 0.88 is as near as a question comes.
+fn band(profile: &str) -> (f32, f32) {
+    match profile {
+        "kce-e5-small-384-v1" => (0.82, 0.88),
+        // Never measured: the middle of what cosines of sentences are.
+        _ => (0.3, 0.9),
+    }
+}
+
+pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, Trouble> {
+    let mut index = drive.index();
+    let mut asked = Question::of(&question.text);
+    if question.mode == GraphSearchMode::Best {
+        asked = asked.with_forms();
+    }
+    if asked.units.is_empty() || question.most == 0 {
+        return Ok(SearchRanking {
+            ranked: Vec::new(),
+            index,
+        });
+    }
+    let since = Instant::now();
+    let encoder = drive
+        .encoder
+        .as_ref()
+        .filter(|_| question.mode != GraphSearchMode::Words);
+    if let Some(encoder) = encoder {
+        encoder.ask(&asked.meant);
+    }
+    let ranked = drive.readers.with(|db, lists| {
+        // One look at the file, whatever is written meanwhile.
+        let snapshot = db.unchecked_transaction()?;
+        lists.renew(&snapshot)?;
+        let shut = shut_out(drive, db, &asked)?;
+        // The words are looked for while the encoder works.
+        let mut worded = match question.mode {
+            GraphSearchMode::Meaning if encoder.is_some() => None,
+            _ => Some(Worded::of(drive, db, lists, &asked, &shut)?),
+        };
+        let near = match encoder {
+            None => Near::new(),
+            Some(encoder) => match encoder.answer(&asked.meant, since) {
+                Some(vector) => near(drive, band(encoder.profile()), &vector, &shut),
+                None => {
+                    // The vector is kept when it comes, so asking again finds
+                    // more.
+                    index.meaning = GraphSearchState::Building;
+                    if worded.is_none() {
+                        worded = Some(Worded::of(drive, db, lists, &asked, &shut)?);
+                    }
+                    Near::new()
+                }
+            },
+        };
+        let candidates = candidates(&asked, worded.as_ref(), &near, question.most.max(JUDGED));
+        let mut judge = Judge::new(db, &asked, question.mode)?;
+        let mut judged = Vec::with_capacity(candidates.len());
+        for candidate in &candidates {
+            judged.extend(judge.judge(candidate)?);
+        }
+        Ok(judged)
+    });
+    let mut judged = ranked?;
+    judged.sort_by(|a, b| {
+        (b.ranked.score.cmp(&a.ranked.score))
+            .then_with(|| b.order.total_cmp(&a.order))
+            .then_with(|| b.changed.cmp(&a.changed))
+            .then_with(|| b.home.cmp(&a.home))
+    });
+    judged.truncate(question.most);
+    Ok(SearchRanking {
+        ranked: judged.into_iter().map(|judged| judged.ranked).collect(),
+        index,
+    })
+}
+
+/// The things that have what the question shuts out, in a folder's path too.
+fn shut_out(drive: &Drive, db: &Connection, asked: &Question) -> Result<HashSet<i64>, Trouble> {
+    let mut rows = Vec::new();
+    for unit in &asked.without {
+        listed(db, "words", &unit.expression(), |row| rows.push(row))?;
+    }
+    let folders: HashSet<i64> = folders(db, &asked.without)?.into_keys().collect();
+    let memory = drive.memory();
+    let mut shut: HashSet<i64> = rows
+        .into_iter()
+        .map(|row| memory.home(thing_of(row)))
+        .collect();
+    if !folders.is_empty() {
+        shut.extend(memory.homes_in(&folders));
+    }
+    Ok(shut)
+}
+
+/// A thing that has some of the words. The words are bits, by their place in
+/// the question.
+#[derive(Clone, Copy, Default)]
+struct Side {
+    home: i64,
+    names: Has,
+    text: Has,
+    folder: u32,
+    /// The passages with any of them.
+    passages: u32,
+    /// `bm25()` over all its rows, the greater the better.
+    order: f32,
+    /// The passage with the most of them, then with the most in its
+    /// headings, then the first; 0 for none.
+    best: i64,
+    best_weight: (f32, f32),
+}
+
+/// The words had, and those of them had as they were asked for.
+#[derive(Clone, Copy, Default)]
+struct Has {
+    any: u32,
+    sure: u32,
+}
+
+impl Has {
+    fn add(&mut self, other: Self) {
+        self.any |= other.any;
+        self.sure |= other.sure;
+    }
+
+    fn but(self, others: u32) -> Self {
+        Self {
+            any: self.any & !others,
+            sure: self.sure & !others,
+        }
+    }
+
+    fn weight(self, asked: &Question) -> f32 {
+        asked.weight(self.sure) + FORM * asked.weight(self.any & !self.sure)
+    }
+}
+
+impl Side {
+    fn all(&self) -> u32 {
+        self.names.any | self.text.any | self.folder
+    }
+}
+
+/// The things that have some of the words, and none that is shut out.
+struct Worded {
+    sides: Vec<Side>,
+    /// Some thing has every one of them.
+    whole: bool,
+}
+
+impl Worded {
+    fn of(
+        drive: &Drive,
+        db: &Connection,
+        lists: &mut Lists,
+        asked: &Question,
+        shut: &HashSet<i64>,
+    ) -> Result<Self, Trouble> {
+        let mut found = Vec::with_capacity(asked.units.len());
+        for unit in &asked.units {
+            found.push((lists.list(db, unit)?, 0));
+        }
+        let folders = folders(db, &asked.units)?;
+        let memory = drive.memory();
+        // Where each thing's side is, by its number.
+        let mut at = vec![0_u32; memory.things()];
+        let mut sides: Vec<Side> = Vec::new();
+        // Every word's rows are in order: one walk along them all meets each
+        // row once, with the words it has.
+        while let Some(row) = found
+            .iter()
+            .filter_map(|(list, next)| list.get(*next).map(|found| found.row))
+            .min()
+        {
+            let (mut has, mut headings, mut order) = (Has::default(), 0_u32, 0.0_f32);
+            for (unit, (list, next)) in found.iter_mut().enumerate() {
+                if let Some(found) = list.get(*next).filter(|found| found.row == row) {
+                    has.any |= 1 << unit;
+                    has.sure |= u32::from(found.sure) << unit;
+                    headings |= u32::from(found.heading) << unit;
+                    order += found.order;
+                    *next += 1;
+                }
+            }
+            let thing = thing_of(row);
+            let home = memory.home(thing);
+            // Written since the memory was: not counted yet.
+            let Some(at) = usize::try_from(home).ok().and_then(|home| at.get_mut(home)) else {
+                continue;
+            };
+            if *at == 0 {
+                sides.push(Side {
+                    home,
+                    ..Side::default()
+                });
+                *at = sides.len() as u32;
+            }
+            let side = &mut sides[*at as usize - 1];
+            side.order += order;
+            side.folder |= folders
+                .get(&memory.folder(thing))
+                .copied()
+                .unwrap_or_default();
+            if names_row(row) {
+                side.names.add(has);
+                continue;
+            }
+            side.text.add(has);
+            side.passages += 1;
+            let weight = (has.weight(asked), has.but(!headings).weight(asked));
+            if side.best == 0 || weight > side.best_weight {
+                (side.best, side.best_weight) = (row, weight);
+            }
+        }
+        drop(memory);
+        sides.retain(|side| !shut.contains(&side.home));
+        Ok(Self {
+            whole: sides.iter().any(|side| side.all() == asked.all()),
+            sides,
+        })
+    }
+}
+
+/// The folders whose path has some of the words, and which.
+fn folders(db: &Connection, units: &[Unit]) -> Result<HashMap<i64, u32>, Trouble> {
+    let mut folders: HashMap<i64, u32> = HashMap::new();
+    for (unit, asked) in units.iter().enumerate() {
+        if let Some(expression) = asked.path_expression() {
+            listed(db, "places", &expression, |folder| {
+                *folders.entry(folder).or_default() |= 1 << unit;
+            })?;
+        }
+    }
+    Ok(folders)
+}
+
+/// How near the question a thing's nearest passage is: 0 to 1, and which.
+type Near = HashMap<i64, (f32, i64)>;
+
+fn near(drive: &Drive, (nothing, all): (f32, f32), question: &[i8], shut: &HashSet<i64>) -> Near {
+    let mut near = Near::new();
+    let memory = drive.memory();
+    if let Some(vectors) = &memory.vectors {
+        vectors.compare(question, |row, cosine| {
+            if cosine > nothing {
+                let nearness = ((cosine - nothing) / (all - nothing)).min(1.0);
+                let nearest = near.entry(memory.home(thing_of(row))).or_insert((0.0, row));
+                // The first of equals, whatever order they are held in.
+                if nearness > nearest.0 || nearness == nearest.0 && row < nearest.1 {
+                    *nearest = (nearness, row);
+                }
+            }
+        });
+    }
+    near.retain(|home, _| !shut.contains(home));
+    near
+}
+
+/// A thing to judge.
+struct Candidate {
+    home: i64,
+    side: Option<Side>,
+    near: Option<(f32, i64)>,
+    /// Its score, about: what chooses when there are more than asked for.
+    guess: f32,
+    order: f32,
+}
+
+fn both(words: f32, meaning: f32) -> f32 {
+    1.0 - (1.0 - BY_WORDS * words) * (1.0 - BY_MEANING * meaning)
+}
+
+/// The things worth judging, `most` of them at most, in the file's order.
+fn candidates(
+    asked: &Question,
+    worded: Option<&Worded>,
+    near: &Near,
+    most: usize,
+) -> Vec<Candidate> {
+    let mut candidates = eligible(asked, worded, near);
+    if candidates.len() > most {
+        candidates.select_nth_unstable_by(most, |a, b| {
+            b.guess
+                .total_cmp(&a.guess)
+                .then_with(|| b.order.total_cmp(&a.order))
+                .then_with(|| b.home.cmp(&a.home))
+        });
+        candidates.truncate(most);
+    }
+    // So its pages are read once.
+    candidates.sort_unstable_by_key(|candidate| candidate.home);
+    candidates
+}
+
+fn eligible(asked: &Question, worded: Option<&Worded>, near: &Near) -> Vec<Candidate> {
+    let total = asked.weight(u32::MAX).max(f32::MIN_POSITIVE);
+    let guess = |side: &Side| {
+        let text = side.text.but(side.names.any);
+        let folder = side.folder & !side.names.any & !side.text.any;
+        (TITLE * side.names.weight(asked)
+            + TEXT * text.weight(asked)
+            + FOLDER * asked.weight(folder))
+            / total
+    };
+    let Some(worded) = worded else {
+        return near
+            .iter()
+            .map(|(home, near)| Candidate {
+                home: *home,
+                side: None,
+                near: Some(*near),
+                guess: near.0,
+                order: 0.0,
+            })
+            .collect();
+    };
+    let quoted = asked.quoted();
+    let mut candidates = Vec::new();
+    let mut known: HashSet<i64> = HashSet::new();
+    for side in &worded.sides {
+        let near = near.get(&side.home).copied();
+        // Even without every word, a thing that means the question is one.
+        let enough = !worded.whole || side.all() == asked.all() || near.is_some();
+        if enough && side.all() & quoted == quoted {
+            let words = guess(side);
+            candidates.push(Candidate {
+                home: side.home,
+                side: Some(*side),
+                near,
+                guess: near.map_or(words, |(nearness, _)| both(words, nearness)),
+                order: side.order,
+            });
+        }
+        if near.is_some() {
+            known.insert(side.home);
+        }
+    }
+    if quoted == 0 {
+        candidates.extend(near.iter().filter(|(home, _)| !known.contains(home)).map(
+            |(home, near)| Candidate {
+                home: *home,
+                side: None,
+                near: Some(*near),
+                guess: both(0.0, near.0),
+                order: 0.0,
+            },
+        ));
+    }
+    candidates
+}
+
+/// A thing's row, or one of its files'.
+struct Thing {
+    id: i64,
+    node: Option<String>,
+    entry: Option<String>,
+    title: String,
+    tags: String,
+    about: String,
+    changed: i64,
+}
+
+impl Thing {
+    fn of(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            node: row.get(1)?,
+            entry: row.get(2)?,
+            title: row.get(3)?,
+            tags: row.get(4)?,
+            about: row.get(5)?,
+            changed: row.get(6)?,
+        })
+    }
+}
+
+struct Judged {
+    ranked: SearchRanked,
+    order: f32,
+    changed: i64,
+    home: i64,
+}
+
+struct Judge<'a> {
+    asked: &'a Question,
+    /// How the two sides make one score.
+    mode: GraphSearchMode,
+    words: Words,
+    /// Held ready: each is asked for thousands of things in a row.
+    thing: CachedStatement<'a>,
+    files: CachedStatement<'a>,
+    passage: CachedStatement<'a>,
+    meaning: CachedStatement<'a>,
+}
+
+/// Where a word counts as what: in a name, in words, in a folder's path.
+const NAME: usize = 0;
+const WORDS: usize = 1;
+const PATH: usize = 2;
+
+/// What a thing's words are worth, gathered place by place.
+struct Worth<'a> {
+    asked: &'a Question,
+    /// The best each unit is worth as a name, as words and by its folder.
+    units: Vec<[f32; 3]>,
+    near: f32,
+}
+
+impl<'a> Worth<'a> {
+    fn new(asked: &'a Question) -> Self {
+        Self {
+            asked,
+            units: vec![[0.0; 3]; asked.units.len()],
+            near: 0.0,
+        }
+    }
+
+    fn add(&mut self, marks: &[Mark], worth: f32, as_what: usize) {
+        for mark in marks {
+            let how = match mark.how {
+                How::Whole => 1.0,
+                How::Begun => BEGINNING,
+                How::Form => FORM,
+            };
+            self.unit(mark.unit, worth * how, as_what);
+        }
+        self.near = self.near.max(nearness(marks, self.asked.units.len()));
+    }
+
+    fn bits(&mut self, bits: u32, worth: f32, as_what: usize) {
+        for unit in (0..self.units.len()).filter(|unit| bits & 1 << unit != 0) {
+            self.unit(unit, worth, as_what);
+        }
+    }
+
+    fn unit(&mut self, unit: usize, worth: f32, as_what: usize) {
+        if let Some(held) = self.units.get_mut(unit).map(|held| &mut held[as_what]) {
+            *held = held.max(worth);
+        }
+    }
+
+    /// The share of the question held, each unit by its weight and by what
+    /// `of` says it is worth.
+    fn share(&self, of: impl Fn(&[f32; 3]) -> f32) -> f32 {
+        let total = self.asked.weight(u32::MAX);
+        let units = self.asked.units.iter().zip(&self.units);
+        let held: f32 = units.map(|(unit, worth)| unit.weight * of(worth)).sum();
+        if total > 0.0 {
+            held / total
+        } else {
+            0.0
+        }
+    }
+
+    /// All of it, 0 to 1. What a thing has near together or many times is
+    /// worth more, in proportion to how much it has.
+    fn all(&self, passages: u32) -> f32 {
+        let share = self.share(|worth| worth.iter().copied().fold(0.0, f32::max));
+        let often = 1.0 - 1.0 / passages.max(1) as f32;
+        share + (1.0 - share) * share * (NEAR * self.near + OFTEN * often)
+    }
+}
+
+impl<'a> Judge<'a> {
+    fn new(
+        db: &'a Connection,
+        asked: &'a Question,
+        mode: GraphSearchMode,
+    ) -> Result<Self, Trouble> {
+        const COLUMNS: &str = "id, node, entry, title, tags, about, changed";
+        Ok(Self {
+            asked,
+            mode,
+            words: Words::default(),
+            thing: db.prepare_cached(&format!("SELECT {COLUMNS} FROM things WHERE id = ?1"))?,
+            files: db.prepare_cached(&format!(
+                "SELECT {COLUMNS} FROM things WHERE home = ?1 AND home <> 0"
+            ))?,
+            passage: db.prepare_cached("SELECT heading, text FROM passages WHERE id = ?1")?,
+            meaning: db.prepare_cached(
+                "SELECT max(m.start - p.start, 0), p.text FROM meanings m JOIN passages p \
+                 ON p.id BETWEEN ?2 AND ?3 AND p.start + octet_length(p.text) > m.start \
+                 WHERE m.id = ?1 ORDER BY p.id LIMIT 1",
+            )?,
+        })
+    }
+
+    fn marks(&mut self, text: &str) -> Vec<Mark> {
+        self.words.read(text, self.asked);
+        self.asked.marks(&self.words)
+    }
+
+    /// `None` when the thing went away since it was listed.
+    fn judge(&mut self, candidate: &Candidate) -> Result<Option<Judged>, Trouble> {
+        let home = [candidate.home];
+        let mut things: Vec<Thing> = Vec::with_capacity(1);
+        things.extend(self.thing.query_row(home, Thing::of).optional()?);
+        // Only a node has files, and one that has just gone may still.
+        if things.first().is_none_or(|thing| thing.node.is_some()) {
+            for file in self.files.query_map(home, Thing::of)? {
+                things.push(file?);
+            }
+        }
+        // The node where there is one; of its files, the one that was found.
+        let Some(shown) = things.iter().find(|t| t.node.is_some()).or(things.first()) else {
+            return Ok(None);
+        };
+        let row = match (&candidate.side, candidate.near) {
+            (Some(side), _) if side.best != 0 => side.best,
+            (_, near) => near.map_or(0, |(_, row)| row),
+        };
+        let mut files = things.iter().filter(|t| t.entry.is_some());
+        let file = files
+            .clone()
+            .find(|file| file.id == thing_of(row))
+            .or_else(|| files.next());
+
+        let mut worth = Worth::new(self.asked);
+        let mut title = None;
+        let mut name = None;
+        let mut passage = Vec::new();
+        if let Some(side) = &candidate.side {
+            for thing in &things {
+                let marks = self.marks(&thing.title);
+                let covered: usize = marks.iter().map(|mark| mark.last + 1 - mark.first).sum();
+                let whole = (covered as f32 / self.words.len().max(1) as f32).min(1.0);
+                worth.add(&marks, TITLE + TITLE_WHOLE * whole, NAME);
+                if thing.id == shown.id {
+                    title = Some(excerpt::whole(&thing.title, &marks));
+                } else if name.is_none() && !marks.is_empty() {
+                    name = Some(excerpt::whole(&thing.title, &marks));
+                }
+            }
+            if side.best != 0 {
+                passage = self.said(side, &mut worth)?;
+            }
+            if shown.node.is_some() {
+                let tags = shown.tags.replace('\n', ", ");
+                for (text, value) in [(&shown.about, ABOUT), (&tags, TAGS)] {
+                    let marks = self.marks(text);
+                    worth.add(&marks, value, WORDS);
+                    if passage.is_empty() && !marks.is_empty() {
+                        passage = excerpt::around(text, &marks, self.asked);
+                    }
+                }
+            }
+            worth.bits(side.folder, FOLDER, PATH);
+        }
+        let nearness = candidate.near.map_or(0.0, |(nearness, _)| nearness);
+        if let Some((_, row)) = candidate.near.filter(|_| passage.is_empty()) {
+            passage = self.meant(row, shown)?;
+        }
+        // Found by the name of a node's file, which the node's title is not.
+        if passage.is_empty() && title.iter().flatten().all(|part| !part.hit) {
+            passage = name.unwrap_or_default();
+        }
+        let mut reasons = [
+            (GraphSearchReason::Name, worth.share(|worth| worth[NAME])),
+            (GraphSearchReason::Words, worth.share(|worth| worth[WORDS])),
+            (GraphSearchReason::Meaning, BY_MEANING * nearness),
+        ];
+        reasons.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let reasons: Vec<GraphSearchReason> = reasons
+            .into_iter()
+            .filter(|(_, strength)| *strength > 0.0)
+            .map(|(reason, _)| reason)
+            .collect();
+        // Read again meanwhile, and what was listed is not in it.
+        if reasons.is_empty() {
+            return Ok(None);
+        }
+        let words = worth.all(candidate.side.map_or(0, |side| side.passages));
+        let score = match self.mode {
+            GraphSearchMode::Words => words,
+            GraphSearchMode::Meaning if candidate.side.is_none() => nearness,
+            _ => both(words, nearness),
+        };
+        Ok(Some(Judged {
+            ranked: SearchRanked {
+                node: shown.node.clone(),
+                entry: file.and_then(|file| file.entry.clone()),
+                score: (score * 1000.0).round().clamp(1.0, 1000.0) as u32,
+                reasons,
+                title: title.unwrap_or_else(|| {
+                    vec![GraphSearchPartVm {
+                        text: shown.title.clone(),
+                        hit: false,
+                    }]
+                }),
+                passage,
+            },
+            order: candidate.order,
+            changed: things.iter().map(|t| t.changed).max().unwrap_or_default(),
+            home: candidate.home,
+        }))
+    }
+
+    /// What `side`'s best passage is worth, and its part to show.
+    fn said(
+        &mut self,
+        side: &Side,
+        worth: &mut Worth<'_>,
+    ) -> Result<Vec<GraphSearchPartVm>, Trouble> {
+        worth.bits(side.text.any, ELSEWHERE * FORM, WORDS);
+        worth.bits(side.text.sure, ELSEWHERE, WORDS);
+        let mut rows = self.passage.query([side.best])?;
+        let Some(row) = rows.next()? else {
+            return Ok(Vec::new());
+        };
+        // Read where it lies: copying each costs as much as its words.
+        let heading = row.get_ref(0)?.as_str().unwrap_or_default();
+        let text = row.get_ref(1)?.as_str().unwrap_or_default();
+        self.words.read(heading, self.asked);
+        worth.add(&self.asked.marks(&self.words), HEADING, WORDS);
+        self.words.read(text, self.asked);
+        let marks = self.asked.marks(&self.words);
+        worth.add(&marks, TEXT, WORDS);
+        Ok(excerpt::around(text, &marks, self.asked))
+    }
+
+    /// The beginning of what `row` means.
+    fn meant(&mut self, row: i64, shown: &Thing) -> Result<Vec<GraphSearchPartVm>, Trouble> {
+        if names_row(row) {
+            return Ok(excerpt::opening(&shown.about));
+        }
+        // The passage it begins in, or the next: ranges somebody else cut may
+        // begin in the white space between two of ours.
+        let range = rows_of(thing_of(row));
+        let passage: Option<(i64, String)> = self
+            .meaning
+            .query_row(params![row, range.start(), range.end()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        let text = passage
+            .as_ref()
+            .and_then(|(from, text)| text.get(usize::try_from(*from).ok()?..));
+        Ok(excerpt::opening(text.unwrap_or_default()))
+    }
+}

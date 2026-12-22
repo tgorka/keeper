@@ -4844,16 +4844,16 @@ version = "0.14.4"
 dependencies = [
  "keeper-graph-api",
  "keeper-ports",
+ "keeper-replica",
  "keeper-testkit",
  "rusqlite",
- "serde",
+ "rustix",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "unicase",
  "unicode-normalization",
 ]
 
