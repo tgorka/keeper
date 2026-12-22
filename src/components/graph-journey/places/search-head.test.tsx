@@ -31,6 +31,7 @@ function stand(asked: Partial<SearchQuestion> = {}, fresh = 3) {
     partial: null,
     away: [],
     nowhere: false,
+    gone: null,
     more: false,
     rest: false,
   };
