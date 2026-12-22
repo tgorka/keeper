@@ -421,6 +421,21 @@ arguments or its environment, and no `KEEPER_` variable reaches it.
   so does a list it cannot read. keeper writes nothing into T3 Code's home and changes no theme of any other T3 Code
   client.
 
+## A group's domain through `serve`
+
+`keeper-cli serve` reads a group's domain (D-52) only when told to, with `--group-domain`, repeated for more:
+
+```sh
+keeper-cli serve --state <dir> --url <url> --actor <actor> --client <client> \
+  --database <own> --database <group> --domain <own> --group-domain <group>
+```
+
+- `--group-domain` names one of the `--database`s (else exit `3`), never `--home`'s (else exit `2`).
+- It is only read: a write to it is refused under `--writes apply` too.
+- Its membership and kind are asked at every call, and what the group does never keeps `--domain`'s domains from being
+  served: one that may not be read now is said on stderr, and is served once it may.
+- `--node-context` keeps to the one `--domain`, with or without a `--group-domain` beside it.
+
 ## Graph rows of an unlisted domain
 
 A domain taken off the list keeps its graph rows until it is revoked: there is no unsubscribe yet.
@@ -473,8 +488,17 @@ The dispatcher enforces these rules on every request arriving over the local soc
 - A caller can never set `approval_id`, `event_time_ms`, or a proposal's reviewers, base revision,
   id, or expiry.
 - Reachable domains are `wire.domains` intersected with domains the person holds and domains
-  eligible now. A domain is eligible only if its directory names this person and no other,
-  re-checked at every call. Any other domain returns `NOT_FOUND` with identical bytes.
+  eligible now. A domain is eligible only if it is the person's own personal domain and its
+  directory names this person and no other, re-checked at every call. Any other domain returns
+  `NOT_FOUND` with identical bytes.
+- A group's domain is reached only through its own list, `wire.group_domains` (D-52), empty until
+  the person lists one in Settings on this device. It must be a group's now and its directory must
+  name this person, both re-checked at every call. Every operation that reads answers for it. Every
+  write to it, a proposal included, is `REFUSED` (`group_read_only`), whatever `wire.writes` says.
+  Neither list stands in for the other: a personal domain that becomes a group's is reached through
+  neither until the person lists it again. The organisation's general domain is in neither.
+- The `keeper_context` tools (`keeper-cli mcp --context`) read the one listed personal domain. A
+  listed group's domain changes nothing for them, and they do not read it.
 - `app.home` is a fact of this device, not a domain's: it takes every domain the device holds into account, and its
   answer cannot name one.
 - Each device is capped at 20 open wire-made proposals, 4 MiB of open changes, and 10 writes a
@@ -484,7 +508,8 @@ The dispatcher enforces these rules on every request arriving over the local soc
   it has not answered yet says it may still land.
 - Each call writes one log line recording operation, class, door, and outcome, with no input or
   output.
-- `wire.enabled`, `wire.domains`, `wire.writes`, `wire.vaults`, `wire.surfaces` and `wire.web` are
+- `wire.enabled`, `wire.domains`, `wire.group_domains`, `wire.writes`, `wire.vaults`,
+  `wire.surfaces` and `wire.web` are
   `SessionState`. No file can set them, they never leave the device, and no operation on the socket
   reads or changes them.
 - The browser door (`web`) takes the MCP door's caps under its own switch `wire.web`, and draws no
@@ -684,11 +709,13 @@ Revoke the server grant to end the execution. Already delivered text cannot be r
 ### Assets
 
 - The data in the person's listed domains (`wire.domains`).
+- The data in the group domains the person listed (`wire.group_domains`): other people's notes, files
+  and agent conversations too. They are not asked, and keeper does not tell them.
 - The graph's history.
 - Proposals and decisions.
 - Credentials and tokens. These belong to the `secret` class and are never reachable over the
   socket.
-- The socket's own settings (`wire.enabled`, `wire.domains`, `wire.writes`). These are not
+- The socket's own settings (`wire.enabled`, `wire.domains`, `wire.group_domains`, `wire.writes`). These are not
   reachable over the socket.
 
 ### Who can reach the socket
@@ -741,7 +768,7 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
 ### keeper's background service (KD/AD-16)
 
 - **Longer exposure.** With daemon mode on, the socket answers while no keeper window is open. The switches are the
-  same (`wire.enabled`, `wire.domains`, `wire.writes`, `wire.surfaces`), read from `wire/state.db` at every call, and
+  same (`wire.enabled`, `wire.domains`, `wire.group_domains`, `wire.writes`, `wire.surfaces`), read from `wire/state.db` at every call, and
   every door's rules are the app's; Settings › Agents › Local socket says "keeper keeps answering on this computer
   while its window is closed." Without a window `app.*`, `a2ui.*` (agent panels, stored and shown when the window
   opens; drawing one never opens or focuses a window) and, since E05 S1, the domains' modules (`graph`, `files`,

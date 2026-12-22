@@ -81,7 +81,7 @@ fn the_switch_reads_on_only_from_exactly_on_on_the_app() {
             (Some(""), false),
             (Some("on"), true),
         ] {
-            let policy = parse_policy(listener, None, None, raw, None);
+            let policy = parse_policy(listener, None, None, None, raw, None);
             assert_eq!(
                 policy.surfaces,
                 on && listener == Listener::App,

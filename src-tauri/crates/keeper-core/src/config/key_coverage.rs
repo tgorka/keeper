@@ -75,6 +75,7 @@ mod coverage {
         // still holds (never synced, never set by a file).
         ("wire.enabled", STATE_DB),
         ("wire.domains", STATE_DB),
+        ("wire.group_domains", STATE_DB),
         ("wire.writes", STATE_DB),
         ("wire.vaults", STATE_DB),
         ("wire.surfaces", STATE_DB),

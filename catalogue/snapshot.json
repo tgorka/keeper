@@ -20466,11 +20466,16 @@
               },
               "eligible": {
                 "default": null,
-                "description": "Why it may not join the reach list now; `None` when it may.",
+                "description": "Why it may not join its list now; `None` when it may.",
                 "type": [
                   "string",
                   "null"
                 ]
+              },
+              "group": {
+                "default": false,
+                "description": "Its list is the group domains' (`group_domains`), not the person's own\n(`domains`).",
+                "type": "boolean"
               },
               "server": {
                 "type": "string"
@@ -20541,6 +20546,14 @@
           "enabled": {
             "description": "The local socket serves the catalogue.",
             "type": "boolean"
+          },
+          "group_domains": {
+            "default": [],
+            "description": "The group domains the socket reaches, for reading only.",
+            "items": {
+              "$ref": "#/$defs/WirePair"
+            },
+            "type": "array"
           },
           "held": {
             "default": [],
@@ -20687,6 +20700,15 @@
               "null"
             ]
           },
+          "group_domains": {
+            "items": {
+              "$ref": "#/$defs/WirePair"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "surfaces": {
             "type": [
               "boolean",
@@ -20753,11 +20775,16 @@
               },
               "eligible": {
                 "default": null,
-                "description": "Why it may not join the reach list now; `None` when it may.",
+                "description": "Why it may not join its list now; `None` when it may.",
                 "type": [
                   "string",
                   "null"
                 ]
+              },
+              "group": {
+                "default": false,
+                "description": "Its list is the group domains' (`group_domains`), not the person's own\n(`domains`).",
+                "type": "boolean"
               },
               "server": {
                 "type": "string"
@@ -20828,6 +20855,14 @@
           "enabled": {
             "description": "The local socket serves the catalogue.",
             "type": "boolean"
+          },
+          "group_domains": {
+            "default": [],
+            "description": "The group domains the socket reaches, for reading only.",
+            "items": {
+              "$ref": "#/$defs/WirePair"
+            },
+            "type": "array"
           },
           "held": {
             "default": [],

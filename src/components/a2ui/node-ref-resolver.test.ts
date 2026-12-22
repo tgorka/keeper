@@ -35,6 +35,7 @@ const listed = (domain: string, on: boolean): WireReachVm => ({
   server: SERVER,
   domain,
   listed: on,
+  group: false,
   reason: on ? null : "not listed",
 });
 

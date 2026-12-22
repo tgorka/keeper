@@ -1468,6 +1468,7 @@ fn graph_host(hq: &Hq, store: &Arc<crate::state::StateStore>, data_dir: &Path) -
         })
         .collect();
     let (store, kept) = (Arc::clone(store), data_dir.to_path_buf());
+    let kept_groups = kept.clone();
     GraphWireHost::new(
         move || store.policy(),
         held,
@@ -1477,6 +1478,9 @@ fn graph_host(hq: &Hq, store: &Arc<crate::state::StateStore>, data_dir: &Path) -
         data_dir.to_path_buf(),
         Arc::new(keeper_runtime::system_now_ms),
     )
+    .with_groups(move |d: &keeper_runtime_api::DomainRef| {
+        keeper_accounts::group_listable_now(&kept_groups, &d.server, &d.domain)
+    })
 }
 
 /// Store one of the agents server's keys in `wire/state.db` and feed

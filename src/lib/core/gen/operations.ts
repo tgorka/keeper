@@ -20,7 +20,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "eb8a0a9191a0f2b47f89ffe0ffb14233672a3028673b8d6054a306b35b839d24";
+export const CATALOGUE_DIGEST = "cd126cc4bb100926ae63a3fc0e502e670b3dd7961dde3c387d7dc099fd789aed";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -2250,9 +2250,14 @@ export type HealthVm = {
 export type HeldDomain = {
   domain: string;
   /**
-   * Why it may not join the reach list now; `None` when it may.
+   * Why it may not join its list now; `None` when it may.
    */
   eligible?: string | null;
+  /**
+   * Its list is the group domains' (`group_domains`), not the person's own
+   * (`domains`).
+   */
+  group?: boolean;
   server: string;
 };
 
@@ -4261,6 +4266,10 @@ export type WireSettingsAnswer = {
    */
   enabled: boolean;
   /**
+   * The group domains the socket reaches, for reading only.
+   */
+  group_domains?: Array<WirePair>;
+  /**
    * The domains the core's host holds now, each with why it may not be
    * listed (`None`: it may), as keeperd's own replicas answer (E05 S1).
    * Empty from the embedded host, whose window reads its own.
@@ -4306,6 +4315,7 @@ export type WireSettingsChange = {
   daemon_mode?: DaemonMode | null;
   domains?: Array<WirePair> | null;
   enabled?: boolean | null;
+  group_domains?: Array<WirePair> | null;
   surfaces?: boolean | null;
   vaults?: Array<string> | null;
   web?: boolean | null;

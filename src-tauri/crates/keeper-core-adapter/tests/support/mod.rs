@@ -581,6 +581,7 @@ impl WireHost for TestHost {
                 .iter()
                 .map(|d| DomainRef::new(SERVER, d.clone()))
                 .collect(),
+            group_domains: Vec::new(),
             writes: *self.writes.lock().expect("writes"),
             surfaces: false,
             web: false,

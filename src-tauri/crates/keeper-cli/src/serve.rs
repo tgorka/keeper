@@ -33,7 +33,7 @@ use std::time::Duration;
 
 use keeper_accounts_api::DomainKind;
 use keeper_graph::module::DomainBinding;
-use keeper_graph::wire_host::{eligibility, GraphWireHost, HeldDomain};
+use keeper_graph::wire_host::{eligibility, group_eligibility, GraphWireHost, HeldDomain};
 use keeper_graph_api::SearchIndex;
 use keeper_ports::Source;
 use keeper_runtime::system_now_ms;
@@ -68,8 +68,14 @@ pub struct Args {
     /// None: the socket reaches no domain.
     #[arg(long)]
     domain: Vec<String>,
+    /// A group's domain the socket reads, on `--url`'s server; repeat it for
+    /// more. Programs read what every member put there and change nothing.
+    /// None: the socket reads no group's domain.
+    #[arg(long)]
+    group_domain: Vec<String>,
     /// The organisation's domain, read only to answer `app.home`: one of the
-    /// `--database`s and no `--domain`. Nothing else reaches or names it.
+    /// `--database`s, no `--domain` and no `--group-domain`. Nothing else
+    /// reaches or names it.
     /// None: `app.home` answers keeper's built-in defaults.
     #[arg(long)]
     home: Option<String>,
@@ -117,8 +123,8 @@ pub fn main(mut args: Args, printer: &Printer) -> u8 {
     if let Some(home) = &args.home {
         let detail = if !args.database.contains(home) {
             Some("--home names one of the --database domains")
-        } else if args.domain.contains(home) {
-            Some("--home is read for app.home alone: it cannot also be a --domain")
+        } else if args.domain.contains(home) || args.group_domain.contains(home) {
+            Some("--home is read for app.home alone: it cannot also be a --domain or a --group-domain")
         } else {
             None
         };
@@ -176,6 +182,13 @@ fn listable(state: &Path, source: &Source, domain: &DomainRef) -> Result<(), Str
     keeper_accounts::listable_now(state, &domain.server, &domain.domain)
 }
 
+/// [`listable`] for a `--group-domain` (D-52): its directory names this
+/// person, and its kind is a group's.
+fn group_listable(state: &Path, source: &Source, domain: &DomainRef) -> Result<(), String> {
+    group_eligibility(source).map_err(|why| why.sentence().to_owned())?;
+    keeper_accounts::group_listable_now(state, &domain.server, &domain.domain)
+}
+
 /// The domains of `bindings` whose replicas opened.
 fn held_domains(bindings: &[DomainBinding]) -> Vec<HeldDomain> {
     bindings
@@ -191,7 +204,7 @@ fn held_domains(bindings: &[DomainBinding]) -> Vec<HeldDomain> {
 
 /// The wire's host over `held`, asking the domain's kind at every call.
 fn wire_host(state: &Path, policy: WirePolicy, held: Vec<HeldDomain>) -> GraphWireHost {
-    let kept = state.to_path_buf();
+    let (kept, kept_groups) = (state.to_path_buf(), state.to_path_buf());
     GraphWireHost::new(
         move || policy.clone(),
         held,
@@ -199,6 +212,9 @@ fn wire_host(state: &Path, policy: WirePolicy, held: Vec<HeldDomain>) -> GraphWi
         state.to_path_buf(),
         Arc::new(system_now_ms),
     )
+    .with_groups(move |d: &DomainRef| {
+        keeper_accounts::group_listable_now(&kept_groups, &d.server, &d.domain)
+    })
 }
 
 async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Printer) -> u8 {
@@ -247,16 +263,17 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
     };
     let removed = undiscovered.as_ref().is_some_and(|why| why.removed);
     let discovery_error = undiscovered.map(|why| why.sentence);
-    let listed_refs: Vec<DomainRef> = args
-        .domain
-        .iter()
-        .map(|n| DomainRef::new(&args.url, n))
-        .collect();
+    let refs = |names: &[String]| -> Vec<DomainRef> {
+        names.iter().map(|n| DomainRef::new(&args.url, n)).collect()
+    };
+    let (listed_refs, group_refs) = (refs(&args.domain), refs(&args.group_domain));
     // The home's documents are rows of its directory unit, its one unit. It
     // is not waited for: `app.home` answers once they are here.
     let home_refs: Vec<DomainRef> = home_held.iter().map(|h| h.domain.clone()).collect();
     crate::reach::follow_directory(&home_held, &home_refs, Duration::ZERO).await;
     crate::reach::follow_directory(&held, &listed_refs, crate::reach::DIRECTORY_WAIT).await;
+    // A group's directory is not waited for: the rule is asked at every call.
+    crate::reach::follow_directory(&held, &group_refs, Duration::ZERO).await;
     if let Some(name) = &args.home {
         // Neither a file that does not open nor a server that does not answer
         // keeps the node's own domains from being served.
@@ -292,9 +309,22 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         }
         listed.push(pair);
     }
+    // What a group does (its members, its kind) never keeps the person's own
+    // domains from being served: one that may not be read now is named here,
+    // and asked again at every call (D-52).
+    for (name, pair) in args.group_domain.iter().zip(&group_refs) {
+        let Some(h) = held.iter().find(|h| h.domain == *pair) else {
+            let detail = format!("{name} cannot be served: it is not opened here");
+            return refuse(printer, "not_listable", &detail);
+        };
+        if let Err(why) = group_listable(&args.state, &h.source, pair) {
+            eprintln!("warning: {name} is not served now: {why}");
+        }
+    }
     let policy = WirePolicy {
         listener: Listener::Serve,
         domains: listed,
+        group_domains: group_refs,
         writes,
         surfaces: false,
         web: false,
@@ -302,12 +332,19 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
     // Only listed domains subscribe graph, jobs and files units (F-123-4):
     // an unlisted `--database` subscribes nothing, and a refused `--domain`
     // exited above before any of these ran.
-    let listed_sources: Vec<Source> = held
-        .iter()
-        .filter(|h| policy.domains.contains(&h.domain))
-        .map(|h| h.source.clone())
-        .collect();
-    for (domain, subscribed) in keeper_graph::client::follow(&listed_sources, &args.domain) {
+    let sources_of = |listed: &[DomainRef]| -> Vec<Source> {
+        held.iter()
+            .filter(|h| listed.contains(&h.domain))
+            .map(|h| h.source.clone())
+            .collect()
+    };
+    let listed_sources = sources_of(&policy.listed());
+    // The context engine is the person's own domain's: a group's beside it
+    // neither takes its place nor stops it.
+    #[cfg(feature = "native-kce")]
+    let own_sources = sources_of(&policy.domains);
+    let listed_names: Vec<String> = policy.listed().into_iter().map(|d| d.domain).collect();
+    for (domain, subscribed) in keeper_graph::client::follow(&listed_sources, &listed_names) {
         if let Err(error) = subscribed {
             tracing::info!(%domain, %error, "graph: a domain's graph is not subscribed");
         }
@@ -368,8 +405,8 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
     let dispatch = {
         let wire: Arc<dyn keeper_wire::Dispatch> = dispatch;
         let url = args.url.clone();
-        let context = if args.node_context && listed_sources.len() == 1 {
-            let source = listed_sources[0].clone();
+        let context = if args.node_context && own_sources.len() == 1 {
+            let source = own_sources[0].clone();
             keeper_core::hq::kce::Context::configured(move || Some((url.clone(), source.clone())))
         } else {
             None
@@ -571,6 +608,7 @@ mod tests {
         let policy = WirePolicy {
             listener: Listener::Serve,
             domains: held.iter().map(|h| h.domain.clone()).collect(),
+            group_domains: Vec::new(),
             writes: WriteMode::Refuse,
             surfaces: false,
             web: false,
@@ -698,6 +736,7 @@ mod tests {
             move || WirePolicy {
                 listener: Listener::App,
                 domains: vec![DomainRef::new(URL, "mine")],
+                group_domains: Vec::new(),
                 writes: *mode.lock().unwrap(),
                 surfaces: false,
                 web: false,
@@ -826,6 +865,7 @@ mod tests {
             move || WirePolicy {
                 listener: Listener::App,
                 domains: vec![DomainRef::new(URL, "mine")],
+                group_domains: Vec::new(),
                 writes: *mode.lock().unwrap(),
                 surfaces: false,
                 web: false,

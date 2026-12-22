@@ -4628,6 +4628,7 @@ export async function wireSettingsSet(change: {
   enabled?: boolean;
   writes?: string;
   domains?: Array<{ server: string; domain: string }>;
+  groupDomains?: Array<{ server: string; domain: string }>;
   /** The ticked notes vaults, by id (`wire.vaults`, story 123.8). */
   vaults?: string[];
   /** Whether agents may draw panels in keeper (`wire.surfaces`, A2UI/AD-8). */

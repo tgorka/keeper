@@ -129,6 +129,8 @@ pub enum NotListable {
     Group,
     /// The organisation's general domain.
     General,
+    /// The person's own domain, asked for as a group's.
+    Personal,
 }
 
 impl NotListable {
@@ -137,11 +139,15 @@ impl NotListable {
     pub fn sentence(self) -> &'static str {
         match self {
             Self::KindUnknown => "this device does not know this domain's kind yet",
-            Self::Group => "a group's domain cannot be listed; only your own personal domain can",
+            Self::Group => {
+                "a group's domain is not listed as your own; it is listed with your groups', \
+                 for reading only"
+            }
             Self::General => {
                 "the organisation's general domain cannot be listed; only your own personal \
-                 domain can"
+                 domain and your groups' can"
             }
+            Self::Personal => "this domain is your own, not a group's",
         }
     }
 
@@ -152,33 +158,49 @@ impl NotListable {
             Self::KindUnknown => "kind_unknown",
             Self::Group => "group_domain",
             Self::General => "general_domain",
+            Self::Personal => "personal_domain",
         }
     }
 }
 
-/// Whether `domain` may be listed: it is in `view` and its kind is
-/// `personal`. Whether its directory names this device's person is the
-/// replica's half of the rule, checked beside this one.
+fn kind_of(view: &DomainsVm, domain: &str) -> Result<DomainKind, NotListable> {
+    view.domains
+        .iter()
+        .find(|d| d.name == domain)
+        .map(|d| d.kind)
+        .ok_or(NotListable::KindUnknown)
+}
+
+/// Whether `domain` may be listed as the person's own: it is in `view` and
+/// its kind is `personal`. Whether its directory names this device's person
+/// is the replica's half of the rule, checked beside this one.
 ///
 /// # Errors
 ///
 /// [`NotListable`]: the kind is not known here, or not `personal`.
 pub fn listable(view: &DomainsVm, domain: &str) -> Result<(), NotListable> {
-    match view
-        .domains
-        .iter()
-        .find(|d| d.name == domain)
-        .map(|d| d.kind)
-    {
-        None => Err(NotListable::KindUnknown),
-        Some(DomainKind::Personal) => Ok(()),
-        Some(DomainKind::Group) => Err(NotListable::Group),
-        Some(DomainKind::General) => Err(NotListable::General),
+    match kind_of(view, domain)? {
+        DomainKind::Personal => Ok(()),
+        DomainKind::Group => Err(NotListable::Group),
+        DomainKind::General => Err(NotListable::General),
     }
 }
 
-/// [`listable`] over the view kept now under `data_dir` for `server`: read at
-/// every call, so a domain that stopped being eligible stops at the next one.
+/// Whether `domain` may be listed as one of the person's groups' (D-52): it
+/// is in `view` and its kind is `group`.
+///
+/// # Errors
+///
+/// [`NotListable`]: the kind is not known here, or not `group`.
+pub fn group_listable(view: &DomainsVm, domain: &str) -> Result<(), NotListable> {
+    match kind_of(view, domain)? {
+        DomainKind::Group => Ok(()),
+        DomainKind::Personal => Err(NotListable::Personal),
+        DomainKind::General => Err(NotListable::General),
+    }
+}
+
+/// [`listable`] over the view kept under `data_dir` for `server`, read now.
 ///
 /// # Errors
 ///
@@ -191,6 +213,19 @@ pub fn listable_now(data_dir: &Path, server: &str, domain: &str) -> Result<(), S
     }
 }
 
+/// [`group_listable`] over the view kept under `data_dir` for `server`, read
+/// now.
+///
+/// # Errors
+///
+/// As [`listable_now`].
+pub fn group_listable_now(data_dir: &Path, server: &str, domain: &str) -> Result<(), String> {
+    match ServerUrl::parse(server) {
+        Ok(Some(server)) => group_listable_in(&kept_view_path(data_dir, &server), domain),
+        Ok(None) | Err(_) => Err(NotListable::KindUnknown.sentence().to_owned()),
+    }
+}
+
 /// [`listable_now`] over the view kept at `path`, for a composition whose
 /// server is no address (`keeper-cli debug app-start`'s `local`).
 ///
@@ -198,11 +233,28 @@ pub fn listable_now(data_dir: &Path, server: &str, domain: &str) -> Result<(), S
 ///
 /// As [`listable_now`].
 pub fn listable_in(path: &Path, domain: &str) -> Result<(), String> {
-    let view = std::fs::read(path)
+    kept_at(path, |view| listable(view, domain))
+}
+
+/// [`group_listable_now`] over the view kept at `path`.
+///
+/// # Errors
+///
+/// As [`listable_now`].
+pub fn group_listable_in(path: &Path, domain: &str) -> Result<(), String> {
+    kept_at(path, |view| group_listable(view, domain))
+}
+
+fn kept_at(
+    path: &Path,
+    rule: impl FnOnce(&DomainsVm) -> Result<(), NotListable>,
+) -> Result<(), String> {
+    std::fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<DomainsVm>(&bytes).ok())
-        .ok_or_else(|| NotListable::KindUnknown.sentence().to_owned())?;
-    listable(&view, domain).map_err(|why| why.sentence().to_owned())
+        .ok_or(NotListable::KindUnknown)
+        .and_then(|view| rule(&view))
+        .map_err(|why| why.sentence().to_owned())
 }
 
 #[cfg(test)]
@@ -249,6 +301,31 @@ mod tests {
         ];
         assert!(sentences.iter().all(|s| !s.is_empty()));
         assert_ne!(sentences[0], sentences[1]);
+    }
+
+    /// D-52: for tgorka, neuradrive (group) is listed with the groups;
+    /// tgdrive (personal) and makidrive (general) are not, nor is a domain
+    /// with no kind here.
+    #[test]
+    fn only_a_groups_domain_is_listable_as_one() {
+        let mut view = DomainsVm::default();
+        view.discovered(
+            &[
+                entry("tgdrive", DomainKind::Personal),
+                entry("neuradrive", DomainKind::Group),
+                entry("makidrive", DomainKind::General),
+            ],
+            1,
+        );
+        assert_eq!(group_listable(&view, "neuradrive"), Ok(()));
+        for (domain, why) in [
+            ("tgdrive", NotListable::Personal),
+            ("makidrive", NotListable::General),
+            ("other", NotListable::KindUnknown),
+        ] {
+            assert_eq!(group_listable(&view, domain), Err(why));
+        }
+        assert!(group_listable_now(Path::new("/nowhere"), "https://hq.example.org", "x").is_err());
     }
 
     /// The kept view is read at every call: a domain whose kind changed in the

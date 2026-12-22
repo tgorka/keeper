@@ -212,6 +212,7 @@ fn host_with(
         move || WirePolicy {
             listener: Listener::App,
             domains: listed.clone(),
+            group_domains: Vec::new(),
             writes: WriteMode::Propose,
             surfaces: false,
             web: false,
@@ -360,6 +361,43 @@ fn the_composition_s_listing_rule_is_asked_at_every_call() {
     assert_eq!(wire_host.eligible(&domain).unwrap_err(), "a group's domain");
     personal.store(true, Ordering::SeqCst);
     assert!(wire_host.eligible(&domain).is_ok());
+}
+
+/// D-52: a group's domain is listed once its directory names this person,
+/// whoever else it names, and the composition's rule says it is a group's;
+/// a host given no such rule lists none. Settings offers it with the groups.
+#[test]
+fn a_groups_domain_needs_a_directory_naming_this_person_and_the_group_rule() {
+    let dir = tempdir().unwrap();
+    let (src, scripted) = open(dir.path(), "team", "ana");
+    let domain = domain_ref("team");
+    let build = || {
+        host_with(
+            dir.path(),
+            vec![(domain.clone(), src.clone())],
+            Arc::new(AtomicU64::new(10)),
+            |_| Err("not your own".to_owned()),
+        )
+    };
+    let with_rule = build().with_groups(|_| Ok(()));
+    assert!(with_rule.group_eligible(&domain).is_err(), "never synced");
+    scripted.set_granted(&["team"]);
+    actors(&src, &[("bob", "person")]);
+    assert_eq!(
+        with_rule.group_eligible(&domain).unwrap_err(),
+        Ineligible::NotThisPerson.sentence()
+    );
+    actors(&src, &[("ana", "person")]);
+    assert!(with_rule.group_eligible(&domain).is_ok());
+    assert!(with_rule.eligible(&domain).is_err(), "never as her own");
+    let standing = with_rule.standing(&domain);
+    assert!(standing.group && standing.reason.is_none());
+
+    let without = build();
+    assert!(without.group_eligible(&domain).is_err());
+    assert!(!without.standing(&domain).group);
+    let refusing = build().with_groups(|_| Err("no group's".to_owned()));
+    assert_eq!(refusing.group_eligible(&domain).unwrap_err(), "no group's");
 }
 
 #[test]
