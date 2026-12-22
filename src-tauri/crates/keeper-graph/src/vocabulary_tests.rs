@@ -1298,6 +1298,7 @@ impl SearchIndex for Everything {
                 indexed: 5,
                 total: 5,
             },
+            late: false,
         })
     }
 }
