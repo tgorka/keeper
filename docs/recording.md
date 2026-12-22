@@ -1,5 +1,8 @@
 # Screen recording
 
+(On Linux keeper records audio, not the screen:
+[what works where](#what-works-where), [On Linux: audio only](#on-linux-audio-only).)
+
 keeper records your screen to a folder on this Mac. **Nothing uploads** — the
 recording feature adds zero network destinations (verified by an automated
 egress-diff gate in CI) and writes only where you point it. The one thing it
@@ -25,6 +28,54 @@ leaves it for that (see *Transcription* below, and `docs/transcription.md`).
   separate track** (never premixed), so a webcam clip is self-contained.
 - **Audio only** — pick "Audio only (no video)" as the source to record just
   system audio and/or the microphone into `audio-####.m4a` segments.
+
+## What works where
+
+| | Mac (macOS 13 or later) | Linux |
+| --- | --- | --- |
+| Screen, one application, camera | yes | no |
+| Microphone, and the computer's own sound | yes, two tracks | yes, mixed into one |
+| Audio only, from the river map's Recordings place | yes | yes |
+| Pause and go on | no: `keeper-rec` has no pause yet | yes |
+| Files of an audio recording | `audio-####.m4a` (AAC) | the same, or `.ogg` (Opus) with no AAC encoder |
+| Next segment with no gap, disk guard, recovery after a crash, `manifest.json` | yes | the same ones |
+| Transcription | yes | no |
+
+`capabilities.recording` says *screen* recording and stays off on Linux: there is
+no Recording view and no recording hotkey there.
+
+## On Linux: audio only
+
+From the river map's **Recordings** place: choose the drive that keeps it (every
+drive whose `recordings` folder can be written now), the microphone when there are
+several, whether the computer's sound is recorded too, a title if you like, then
+*Start*. The session folder is what a Mac writes: same template, same manifest,
+same numbering, so a recording made here opens there.
+
+- **Pause** closes the segment that is being recorded: it is on disk before the
+  button answers. **Go on** opens the next one in the same session. A pause has no
+  limit; the disk guard goes on watching. *Finish and save* works from a pause too.
+- **The clock is what is recorded**, never how long ago you started
+  (`RecordingStatusVm.clock`): the closed segments' lengths and the present run.
+  The manifest says the same: each segment's `ptsStart` and `ptsEnd` are seconds
+  since the session began, so their lengths add up to the recording and the gaps
+  between them are the pauses.
+- **A microphone that goes away** ends its segment, and the recording goes on from
+  the default one with a warning. With none left it is paused, and *Go on* picks up
+  whatever microphone is there by then. One that is still listed and sends nothing
+  for three seconds counts as gone too.
+- **A crash** (or a kill) costs the last two or three seconds: every segment is
+  written through under its `.partial` name with its index renewed every two
+  seconds, and the next start or launch finishes it or, if it holds no sound yet,
+  removes it. The session then reads `recovered`, as on a Mac.
+- **What it needs**: PipeWire with its PulseAudio service, or PulseAudio; and
+  GStreamer with its base and good plugins and an AAC encoder (libav's, or
+  `fdkaacenc`). With no AAC encoder it writes Opus. The Nix package brings all of
+  it (`docs/linux.md`). What is missing is said in one sentence where *New
+  recording* would be. Nothing asks for permission: whoever runs keeper may use the
+  microphone.
+- Some laptop codecs give half a second of full-scale offset when they wake up;
+  keeper records what the device gives and removes nothing.
 
 ## What is on when you open it
 
@@ -584,6 +635,13 @@ anything else reads as the default), `debug.mode` (bool).
 
 ## For developers (dev builds)
 
+- **Linux:** `cargo nextest run -p keeper recorder_linux` records tones through the
+  real pipeline, encoders and files, kills a recording and recovers it, and skips with
+  a message where GStreamer's plugins are missing. Your own microphone, by hand:
+  `KEEPER_TEST_ROOM=$(mktemp -d)/s cargo nextest run -p keeper recorder_linux::tests::this_room_by_hand --run-ignored all --no-capture`
+  (`KEEPER_TEST_COMPUTER=1` adds the computer's sound,
+  `KEEPER_TEST_MICROPHONE=<source>` picks one of `pactl list short sources`).
+  It records the room you are in: delete the folder afterwards.
 - Real capture needs a **signed build**: sign keeper and the `keeper-rec`
   sidecar with an Apple Development certificate (a free Personal Team works).
   macOS 15+ is documented to reject ad-hoc-signed ScreenCaptureKit

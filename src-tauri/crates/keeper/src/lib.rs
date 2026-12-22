@@ -114,6 +114,11 @@ mod org_models;
 // The model providers notes search asks (Story 108.3a): every target.
 mod providers_ipc;
 mod recorder;
+// Audio on Linux: the microphone and the computer's sound through GStreamer.
+#[cfg(target_os = "linux")]
+mod recorder_linux;
+// Audio recording as the river map asks for it: setup, start, pause, resume.
+mod recording_audio;
 // The `keeper-recording://` asset scheme (Story 42.4). Desktop-only for the same
 // reason `note_protocol` is: it serves the recordings a desktop records into,
 // embedded in notes a desktop syncs.
@@ -1675,6 +1680,10 @@ pub fn run_with(mode: Mode) {
                 ipc::recording_stop,
                 ipc::recording_status,
                 ipc::recording_acknowledge,
+                recording_audio::recording_audio_setup,
+                recording_audio::recording_audio_start,
+                recording_audio::recording_pause,
+                recording_audio::recording_resume,
                 ipc::recording_settings_get,
                 ipc::recording_capture_sources_get,
                 ipc::recording_capture_sources_set,

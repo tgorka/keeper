@@ -1,9 +1,10 @@
 //! The platform-free recording session heart (Story 16.2, Epic 16, AD-33).
 //!
 //! Owns the screen-recording session state machine
-//! `idle → preflight → recording → rotating → stopping → finalized | recovered |
-//! failed`, a tolerant NDJSON event parser, the [`Recorder`] port that sits beside
-//! [`crate::platform::Platform`], and the [`drive_session`] orchestrator.
+//! `idle → preflight → recording ⇄ rotating | paused → stopping → finalized |
+//! recovered | failed`, the clock of what is recorded without the pauses
+//! ([`RecordingClock`]), a tolerant NDJSON event parser, the [`Recorder`] port that
+//! sits beside [`crate::platform::Platform`], and the [`drive_session`] orchestrator.
 //!
 //! **Platform-free invariant (load-bearing).** Nothing here touches the Tauri shell,
 //! an Apple framework, the Objective-C runtime, a child process, or a `keeper-rec`
@@ -52,6 +53,10 @@ pub enum SessionState {
     /// A segment rotation is in progress (closing the current fragment, opening the
     /// next).
     Rotating,
+    /// The person paused: every segment so far is closed and on disk, and nothing is
+    /// captured until capture starts again or the session is stopped. Only a recorder
+    /// that can pause gets here (Linux's; `keeper-rec` has no pause).
+    Paused,
     /// A stop was requested; the sidecar is finalizing the output.
     Stopping,
     /// Terminal — the recording finalized cleanly into a playable file.
@@ -73,10 +78,15 @@ pub enum SessionState {
 pub enum RecordingEvent {
     /// The sidecar started its pre-flight (`Idle → Preflight`).
     PreflightStarted,
-    /// Capture started (`Preflight → Recording`, or `Rotating → Recording`).
+    /// Capture started (`Preflight → Recording`, `Rotating → Recording`, or
+    /// `Paused → Recording` when the person goes on).
     CaptureStarted,
     /// A segment rotation started (`Recording → Rotating`).
     SegmentRotating,
+    /// Capture is paused (`Recording → Paused`). Reported after the
+    /// [`RecordingEvent::SegmentClosed`] of what was being recorded, so a paused
+    /// session has everything on disk already.
+    Paused,
     /// A segment finished closing. Legal only while `Recording`/`Rotating`; it bumps
     /// the session's segment counter and does NOT change state.
     ///
@@ -109,7 +119,7 @@ pub enum RecordingEvent {
     },
     /// A non-fatal, sticky session warning (Story 19.4) — e.g. a microphone
     /// unplugged mid-recording (`code: "micLost"`). Legal only while the
-    /// session is live (`Recording`/`Rotating`/`Stopping`); like
+    /// session is live (`Recording`/`Rotating`/`Paused`/`Stopping`); like
     /// [`RecordingEvent::SegmentClosed`] it updates a session field (the
     /// sticky warning message) and NEVER changes [`SessionState`] — a
     /// mic-only fault must not take the terminal `Failed` path.
@@ -120,7 +130,7 @@ pub enum RecordingEvent {
         /// path, token, or media bytes).
         message: String,
     },
-    /// A stop was requested / begun (`Recording → Stopping`, or `Rotating → Stopping`).
+    /// A stop was requested / begun (`Recording`, `Rotating` or `Paused` → `Stopping`).
     Stopping,
     /// The recording finalized cleanly (`Stopping → Finalized`) — terminal.
     Finalized,
@@ -187,15 +197,16 @@ impl RecordingSession {
     /// ```text
     /// Idle      → Preflight
     /// Preflight → Recording | Failed
-    /// Recording → Rotating | Stopping | Failed
+    /// Recording → Rotating | Paused | Stopping | Failed
     /// Rotating  → Recording | Stopping | Failed
+    /// Paused    → Recording | Stopping | Failed
     /// Stopping  → Finalized | Recovered | Failed
     /// ```
     ///
     /// [`RecordingEvent::SegmentClosed`] is legal only in `Recording`/`Rotating`
     /// (bumps the counter, no state change), and [`RecordingEvent::Warning`]
-    /// only in `Recording`/`Rotating`/`Stopping` (sets the sticky warning, no
-    /// state change — Story 19.4). Anything else →
+    /// only in `Recording`/`Rotating`/`Paused`/`Stopping` (sets the sticky
+    /// warning, no state change — Story 19.4). Anything else →
     /// [`RecordingError::IllegalTransition`].
     pub fn apply(&mut self, event: RecordingEvent) -> Result<(), RecordingError> {
         use RecordingEvent as E;
@@ -226,7 +237,9 @@ impl RecordingSession {
         }
 
         // A `Warning` is non-fatal and sticky (Story 19.4): legal only while
-        // the session is live (`Recording`/`Rotating`/`Stopping`), it records
+        // the session is live (`Recording`/`Rotating`/`Paused`/`Stopping` — a
+        // microphone lost with no other one here pauses the session, and says
+        // why), it records
         // the message (last-write-wins) and NEVER changes state — the
         // `SegmentClosed` precedent. In a terminal (or not-yet-live) state it
         // is rejected like any other misplaced event; the shell's sink drops
@@ -234,7 +247,7 @@ impl RecordingSession {
         // settled session.
         if let E::Warning { message, .. } = &event {
             return match self.state {
-                S::Recording | S::Rotating | S::Stopping => {
+                S::Recording | S::Rotating | S::Paused | S::Stopping => {
                     self.warning = Some(message.clone());
                     Ok(())
                 }
@@ -246,7 +259,10 @@ impl RecordingSession {
             (S::Idle, E::PreflightStarted) => S::Preflight,
             (S::Preflight, E::CaptureStarted) => S::Recording,
             (S::Recording, E::SegmentRotating) => S::Rotating,
+            (S::Recording, E::Paused) => S::Paused,
             (S::Recording, E::Stopping) => S::Stopping,
+            (S::Paused, E::CaptureStarted) => S::Recording,
+            (S::Paused, E::Stopping) => S::Stopping,
             (S::Rotating, E::CaptureStarted) => S::Recording,
             (S::Rotating, E::Stopping) => S::Stopping,
             (S::Stopping, E::Finalized) => S::Finalized,
@@ -280,6 +296,7 @@ fn event_label(event: &RecordingEvent) -> &'static str {
         RecordingEvent::PreflightStarted => "preflightStarted",
         RecordingEvent::CaptureStarted => "captureStarted",
         RecordingEvent::SegmentRotating => "segmentRotating",
+        RecordingEvent::Paused => "paused",
         RecordingEvent::SegmentClosed { .. } => "segmentClosed",
         RecordingEvent::Warning { .. } => "warning",
         RecordingEvent::Stopping => "stopping",
@@ -287,6 +304,84 @@ fn event_label(event: &RecordingEvent) -> &'static str {
         RecordingEvent::Recovered => "recovered",
         RecordingEvent::Failed { .. } => "failed",
     }
+}
+
+/// How much of a session is recorded, with the pauses left out: the closed
+/// segments' own lengths and the run capture is in now. Never wall time — a session
+/// paused for an hour has not recorded for an hour.
+///
+/// Fed the events the session machine ACCEPTED, each with the host's clock reading
+/// (this module reads no clock), so it can never count what the machine refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RecordingClock {
+    recorded_ms: u64,
+    running_since_epoch_ms: Option<u64>,
+}
+
+impl RecordingClock {
+    /// The recorded time before the run in [`Self::running_since_epoch_ms`].
+    pub fn recorded_ms(&self) -> u64 {
+        self.recorded_ms
+    }
+
+    /// When the present run began, or `None` while nothing is captured.
+    pub fn running_since_epoch_ms(&self) -> Option<u64> {
+        self.running_since_epoch_ms
+    }
+
+    /// Fold one accepted event in.
+    pub fn apply(&mut self, event: &RecordingEvent, now_epoch_ms: u64) {
+        match event {
+            // A rotation's second half finds the clock running already, and it
+            // stays as it is: the next segment began where the last one ended.
+            RecordingEvent::CaptureStarted => {
+                self.running_since_epoch_ms.get_or_insert(now_epoch_ms);
+            }
+            RecordingEvent::SegmentClosed {
+                track,
+                pts_start,
+                pts_end,
+                ..
+            } => {
+                // A camera's file runs beside the screen's: the same minute twice.
+                if track.as_deref() == Some("camera") {
+                    return;
+                }
+                let Some(since) = self.running_since_epoch_ms else {
+                    return;
+                };
+                let length = segment_length_ms(*pts_start, *pts_end)
+                    .unwrap_or_else(|| now_epoch_ms.saturating_sub(since));
+                self.recorded_ms = self.recorded_ms.saturating_add(length);
+                // The next segment began where this one ended, not when its close
+                // was reported, so the reading does not jump at a rotation.
+                self.running_since_epoch_ms = Some(since.saturating_add(length).min(now_epoch_ms));
+            }
+            // What was captured is in a closed segment, or was never written.
+            RecordingEvent::Paused => self.running_since_epoch_ms = None,
+            // `keeper-rec` closes its last segment without saying so: what ran
+            // until the end counts. A recorder that pauses first has nothing left.
+            RecordingEvent::Stopping
+            | RecordingEvent::Finalized
+            | RecordingEvent::Recovered
+            | RecordingEvent::Failed { .. } => {
+                if let Some(since) = self.running_since_epoch_ms.take() {
+                    self.recorded_ms = self
+                        .recorded_ms
+                        .saturating_add(now_epoch_ms.saturating_sub(since));
+                }
+            }
+            RecordingEvent::PreflightStarted
+            | RecordingEvent::SegmentRotating
+            | RecordingEvent::Warning { .. } => {}
+        }
+    }
+}
+
+/// A closed segment's length by its bounds, or `None` when it did not say.
+fn segment_length_ms(pts_start: Option<f64>, pts_end: Option<f64>) -> Option<u64> {
+    let length = pts_end? - pts_start?;
+    (length.is_finite() && length >= 0.0).then(|| (length * 1000.0).round() as u64)
 }
 
 /// Parse one `keeper-rec` → host NDJSON line into a [`RecordingEvent`], or `None`
@@ -1155,7 +1250,8 @@ pub(crate) const SEGMENT_STEM_PREFIX: &str = "screen-";
 /// disambiguated in the ledger by `track`, never by index alone.
 pub(crate) const CAMERA_SEGMENT_STEM_PREFIX: &str = "camera-";
 
-/// Audio-only-track segment files are named `audio-####.m4a` (Story 21.3).
+/// Audio-only-track segment files are named `audio-####.m4a` (Story 21.3), or
+/// `audio-####.ogg` where Linux's recorder found no AAC encoder.
 pub(crate) const AUDIO_SEGMENT_STEM_PREFIX: &str = "audio-";
 
 /// The suffix `keeper-rec` writes an UNFINISHED segment under (Story 41.3,
@@ -1170,6 +1266,15 @@ pub(crate) const AUDIO_SEGMENT_STEM_PREFIX: &str = "audio-";
 /// anything about recording; here it means the opposite thing — a name a
 /// finished session must never leave behind, and one the ledger never carries.
 pub const PARTIAL_SEGMENT_SUFFIX: &str = ".partial";
+
+/// Whether `extension` is a container a recorder of ours writes a segment in:
+/// `.mov` for screen and camera, `.m4a` for audio, and `.ogg` for the audio of a
+/// Linux machine with no AAC encoder.
+fn is_segment_extension(extension: &str) -> bool {
+    ["mov", "m4a", "ogg"]
+        .iter()
+        .any(|known| extension.eq_ignore_ascii_case(known))
+}
 
 /// Split a directory entry's file name into the name it will carry once
 /// finished and whether it is still being written (Story 41.3).
@@ -1265,6 +1370,7 @@ impl ManifestStatus {
             | SessionState::Preflight
             | SessionState::Recording
             | SessionState::Rotating
+            | SessionState::Paused
             | SessionState::Stopping => Self::Recording,
         }
     }
@@ -1780,10 +1886,11 @@ impl SessionManifest {
         self.status = status;
     }
 
-    /// The number of **screen-track** segments in the ledger (Story 20.3, FR-71)
-    /// — the authoritative "Saved N segments" count. Filters `segments` to
-    /// `track == "screen"`, so a camera-track segment (Story 20.1) never inflates
-    /// the count and, in a rotation, screen == camera so screen is authoritative.
+    /// The number of **main-track** segments in the ledger (Story 20.3, FR-71) —
+    /// the authoritative "Saved N segments" count: the screen's, or an audio-only
+    /// session's audio. Leaves the camera out, so a camera-track segment (Story
+    /// 20.1) never inflates the count and, in a rotation, screen == camera so
+    /// screen is authoritative.
     /// Read straight off the manifest, which the terminal
     /// [`Self::reconcile_from_dir`] rebuilds from the on-disk `.mov` files
     /// (including the final never-closed segment) — never the live
@@ -1792,7 +1899,7 @@ impl SessionManifest {
     pub fn screen_segment_count(&self) -> u32 {
         self.segments
             .iter()
-            .filter(|segment| segment.track == "screen")
+            .filter(|segment| segment.track != "camera")
             .count() as u32
     }
 
@@ -1905,12 +2012,10 @@ impl SessionManifest {
             if file.ends_with(PARTIAL_SEGMENT_SUFFIX) {
                 continue;
             }
-            let is_segment_file =
-                path.extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("mov") || ext.eq_ignore_ascii_case("m4a")
-                    });
+            let is_segment_file = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(is_segment_extension);
             if !is_segment_file {
                 continue;
             }
@@ -1927,7 +2032,7 @@ impl SessionManifest {
             } else if stem.starts_with(CAMERA_SEGMENT_STEM_PREFIX) {
                 "camera"
             } else if stem.starts_with(AUDIO_SEGMENT_STEM_PREFIX) {
-                // Story 21.3: audio-only sessions ledger their `audio-####.m4a`
+                // Story 21.3: audio-only sessions ledger their `audio-####`
                 // files as their own track.
                 "audio"
             } else {
@@ -2397,7 +2502,7 @@ pub struct PartialSegmentRecovery {
 /// file is ever opened for write.
 ///
 /// **Ownership is checked before anything is touched.** Only this session's
-/// own `screen-####.mov` / `camera-####.mov` / `audio-####.m4a` names — the
+/// own `screen-####.mov` / `camera-####.mov` / `audio-####.m4a` (`.ogg`) names — the
 /// exact rule [`SessionManifest::reconcile_from_dir`] applies — are ours to
 /// rename or delete. An unrelated `x.partial` a user happens to keep in the
 /// folder is left alone (it is excluded from sync, which is a nuisance; having
@@ -2458,7 +2563,7 @@ pub fn resolve_partial_segments(folder: &Path) -> Vec<PartialSegmentRecovery> {
             );
             continue;
         }
-        let outcome = if partial_segment_is_usable(&path) {
+        let outcome = if partial_segment_is_usable(finished, &path) {
             // Same directory, same filesystem: a rename, never a copy.
             if let Err(error) = std::fs::rename(&path, &target) {
                 tracing::warn!(%error, index, track, "recovery: could not finalise a partial segment");
@@ -2481,12 +2586,75 @@ pub fn resolve_partial_segments(folder: &Path) -> Vec<PartialSegmentRecovery> {
     resolved
 }
 
-/// How many top-level boxes [`partial_segment_is_usable`] will walk before it
+/// How many top-level boxes [`partial_movie_is_usable`] will walk before it
 /// gives up. A real segment reaches its `moov` within the first handful; the
 /// cap only bounds a file whose box chain is adversarial or absurd.
 const MAX_SCANNED_BOXES: usize = 4096;
 
-/// Whether a crash-orphaned segment file holds media a player can open: a
+/// Whether a crash-orphaned segment file holds media a player can open: what that
+/// takes is its container's to say.
+fn partial_segment_is_usable(finished: &str, path: &Path) -> bool {
+    let is_ogg = Path::new(finished)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("ogg"));
+    if is_ogg {
+        partial_ogg_is_usable(path)
+    } else {
+        partial_movie_is_usable(path)
+    }
+}
+
+/// How many pages [`partial_ogg_is_usable`] reads before it gives up. The first
+/// page with sound is the third; the cap only bounds a hostile file.
+const MAX_SCANNED_PAGES: usize = 64;
+
+/// Whether a crash-orphaned Ogg file holds sound: one COMPLETE page whose granule
+/// position is past zero. The two header pages carry position 0 by the format's
+/// rule, and a page that finishes no packet carries -1, so the first positive one is
+/// the first sound any player can find. Every page before the tail the crash cut off
+/// plays as it is.
+fn partial_ogg_is_usable(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(length) = file.metadata().map(|metadata| metadata.len()) else {
+        return false;
+    };
+    let mut offset: u64 = 0;
+    for _ in 0..MAX_SCANNED_PAGES {
+        // Capture pattern, version, flags, granule position (8 bytes, little
+        // endian), serial, sequence, checksum, segment count.
+        let mut header = [0u8; 27];
+        if file.seek(SeekFrom::Start(offset)).is_err()
+            || file.read_exact(&mut header).is_err()
+            || &header[..4] != b"OggS"
+        {
+            return false;
+        }
+        let mut lacing = vec![0u8; usize::from(header[26])];
+        if file.read_exact(&mut lacing).is_err() {
+            return false;
+        }
+        let body: u64 = lacing.iter().map(|size| u64::from(*size)).sum();
+        let end = offset + 27 + lacing.len() as u64 + body;
+        if end > length {
+            return false;
+        }
+        let granule = i64::from_le_bytes([
+            header[6], header[7], header[8], header[9], header[10], header[11], header[12],
+            header[13],
+        ]);
+        if granule > 0 {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+/// Whether a crash-orphaned movie file holds media a player can open: a
 /// COMPLETE top-level `moov` box (Story 41.3).
 ///
 /// Standard ISO-BMFF framing — a 32-bit big-endian size then a 4CC type, with
@@ -2509,10 +2677,12 @@ const MAX_SCANNED_BOXES: usize = 4096;
 /// presence is the whole test: before it there is not a frame any player can
 /// find, and after it every flushed fragment plays with no remux. The
 /// unterminated trailing `mdat/0` in both maps is the tail the crash dropped.
+/// GStreamer's `mp4mux` lays its files down in the same order when it is asked to
+/// write the first `moov` with the first fragment (`recorder_linux.rs`).
 ///
 /// Reads only box headers and seeks over the payloads, so the cost is a
 /// handful of `read`s on a multi-gigabyte file.
-fn partial_segment_is_usable(path: &Path) -> bool {
+fn partial_movie_is_usable(path: &Path) -> bool {
     use std::io::{Read, Seek, SeekFrom};
 
     let Ok(mut file) = std::fs::File::open(path) else {
@@ -2575,7 +2745,7 @@ fn partial_segment_is_usable(path: &Path) -> bool {
 /// folder has no session stem prefix and is never claimed.
 fn session_segment_identity(file: &Path) -> Option<(&'static str, u32)> {
     let extension = file.extension().and_then(|ext| ext.to_str())?;
-    if !(extension.eq_ignore_ascii_case("mov") || extension.eq_ignore_ascii_case("m4a")) {
+    if !is_segment_extension(extension) {
         return None;
     }
     let stem = file.file_stem().and_then(|stem| stem.to_str())?;
@@ -2604,15 +2774,14 @@ pub fn segment_index_from_stem(stem: &str) -> Option<u32> {
     stem[run_start..].parse().ok()
 }
 
-/// Sum the on-disk byte sizes of this session's own `screen-####.mov` segment
-/// files in `folder` (Story 18.1) — the live figure behind the tray's
-/// elapsed/segment/size line.
+/// Sum the on-disk byte sizes of this session's own `screen-####.mov` — or, for an
+/// audio-only session, `audio-####` — segment files in `folder` (Story 18.1): the
+/// live figure behind the tray's elapsed/segment/size line.
 ///
 /// Applies the exact ownership rule of [`SessionManifest::reconcile_from_dir`]
-/// ([`SEGMENT_STEM_PREFIX`] plus a trailing numeric run), so the growing tray
-/// figure always matches what the eventual terminal manifest will report: a
-/// stray `*.mov` (a user drop, a future `camera-####.mov`), `manifest.json`,
-/// and directories never count. The segment being written right now counts
+/// ([`session_segment_identity`]), so the growing tray figure always matches what
+/// the eventual terminal manifest will report: a stray `*.mov` (a user drop), the
+/// camera's own `camera-####.mov`, `manifest.json`, and directories never count. The segment being written right now counts
 /// under its `.partial` name (Story 41.3): the suffix is what the tray figure
 /// is *about* — a total that stalled until each rename landed would step
 /// rather than climb. Best-effort and total — a missing/unreadable folder or
@@ -2628,20 +2797,10 @@ pub fn session_bytes_on_disk(folder: &Path) -> u64 {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        let name = Path::new(split_partial_suffix(name).0);
-        let is_mov = name
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("mov"));
-        if !is_mov {
-            continue;
-        }
-        let Some(stem) = name.file_stem().and_then(|stem| stem.to_str()) else {
-            continue;
-        };
-        let is_session_stem =
-            stem.starts_with(SEGMENT_STEM_PREFIX) || stem.starts_with(AUDIO_SEGMENT_STEM_PREFIX);
-        if !is_session_stem || segment_index_from_stem(stem).is_none() {
+        if !matches!(
+            session_segment_identity(Path::new(split_partial_suffix(name).0)),
+            Some(("screen" | "audio", _))
+        ) {
             continue;
         }
         // `fs::metadata` (follows symlinks) — the real file's current length; a
@@ -2658,12 +2817,11 @@ pub fn session_bytes_on_disk(folder: &Path) -> u64 {
 }
 
 /// The on-disk length of this session's **current** (open) segment — the
-/// highest-index `screen-####.mov` file in `folder` (Story 18.3) — the numerator
-/// behind the in-app segment meter.
+/// highest-index `screen-####.mov` (or `audio-####`) file in `folder` (Story 18.3) —
+/// the numerator behind the in-app segment meter.
 ///
-/// Applies the exact ownership rule of [`session_bytes_on_disk`]
-/// ([`SEGMENT_STEM_PREFIX`] plus a trailing numeric run), so a stray `*.mov`, a
-/// future `camera-####.mov`, `manifest.json`, and directories are ignored.
+/// Applies the exact ownership rule of [`session_bytes_on_disk`], so a stray
+/// `*.mov`, a `camera-####.mov`, `manifest.json`, and directories are ignored.
 /// Whereas [`session_bytes_on_disk`] sums *all* segments (the total size line),
 /// this returns only the length of the highest-index one — the segment capture
 /// is actively writing — so the figure naturally falls back toward ~0 at each
@@ -2683,21 +2841,9 @@ pub fn current_segment_bytes_on_disk(folder: &Path) -> u64 {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        let name = Path::new(split_partial_suffix(name).0);
-        let is_mov = name
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("mov"));
-        if !is_mov {
-            continue;
-        }
-        let Some(stem) = name.file_stem().and_then(|stem| stem.to_str()) else {
-            continue;
-        };
-        if !(stem.starts_with(SEGMENT_STEM_PREFIX) || stem.starts_with(AUDIO_SEGMENT_STEM_PREFIX)) {
-            continue;
-        }
-        let Some(index) = segment_index_from_stem(stem) else {
+        let Some(("screen" | "audio", index)) =
+            session_segment_identity(Path::new(split_partial_suffix(name).0))
+        else {
             continue;
         };
         // `fs::metadata` (follows symlinks) — the real file's current length.
@@ -2928,6 +3074,142 @@ mod tests {
             .expect("segmentClosed legal while Rotating");
         assert_eq!(session.state(), SessionState::Rotating);
         assert_eq!(session.segments_closed(), 2);
+    }
+
+    // --- the pause and the clock (epic-journey-places, story 5) -------------
+
+    fn closed(index: u32, bounds: Option<(f64, f64)>) -> RecordingEvent {
+        RecordingEvent::SegmentClosed {
+            index,
+            path: None,
+            bytes: None,
+            track: Some("audio".to_owned()),
+            pts_start: bounds.map(|(start, _)| start),
+            pts_end: bounds.map(|(_, end)| end),
+        }
+    }
+
+    /// Fold `events` into a machine and a clock the way the shell does; the clock is
+    /// fed only what the machine took.
+    fn played(events: Vec<(u64, RecordingEvent)>) -> (RecordingSession, RecordingClock) {
+        let mut session = RecordingSession::new();
+        let mut clock = RecordingClock::default();
+        for (now, event) in events {
+            session.apply(event.clone()).expect("a legal step");
+            clock.apply(&event, now);
+        }
+        (session, clock)
+    }
+
+    #[test]
+    fn a_paused_session_goes_on_or_ends_and_takes_nothing_else() {
+        let paused = || {
+            played(vec![
+                (0, RecordingEvent::PreflightStarted),
+                (0, RecordingEvent::CaptureStarted),
+                (0, closed(0, None)),
+                (0, RecordingEvent::Paused),
+            ])
+            .0
+        };
+        assert_eq!(paused().state(), SessionState::Paused);
+        assert_eq!(
+            ManifestStatus::from_state(SessionState::Paused),
+            ManifestStatus::Recording,
+            "a killed keeper leaves a paused session for the recovery pass"
+        );
+        let mut goes_on = paused();
+        goes_on.apply(RecordingEvent::CaptureStarted).expect("on");
+        assert_eq!(goes_on.state(), SessionState::Recording);
+        assert_eq!(goes_on.segments_closed(), 1);
+        let mut ends = paused();
+        ends.apply(RecordingEvent::Stopping).expect("stop");
+        ends.apply(RecordingEvent::Finalized).expect("finalized");
+        let mut waits = paused();
+        waits
+            .apply(RecordingEvent::Warning {
+                code: "micLost".to_owned(),
+                message: "no microphone".to_owned(),
+            })
+            .expect("a paused session can still warn");
+        assert_eq!(waits.state(), SessionState::Paused);
+        for refused in [
+            closed(1, None),
+            RecordingEvent::Paused,
+            RecordingEvent::SegmentRotating,
+        ] {
+            assert!(paused().apply(refused.clone()).is_err(), "{refused:?}");
+        }
+        let mut idle = RecordingSession::new();
+        assert!(idle.apply(RecordingEvent::Paused).is_err());
+    }
+
+    #[test]
+    fn the_clock_counts_what_was_recorded_and_not_the_pauses() {
+        // 2 s, a pause of an hour, 3 s in two segments, a stop from the pause.
+        let hour = 3_600_000;
+        let (_, clock) = played(vec![
+            (500, RecordingEvent::PreflightStarted),
+            (1_000, RecordingEvent::CaptureStarted),
+            // Reported forty milliseconds after it ended: the length is the segment's.
+            (3_040, closed(0, Some((0.0, 2.0)))),
+            (3_041, RecordingEvent::Paused),
+        ]);
+        assert_eq!(
+            (clock.recorded_ms(), clock.running_since_epoch_ms()),
+            (2_000, None)
+        );
+        let (_, clock) = played(vec![
+            (500, RecordingEvent::PreflightStarted),
+            (1_000, RecordingEvent::CaptureStarted),
+            (3_040, closed(0, Some((0.0, 2.0)))),
+            (3_041, RecordingEvent::Paused),
+            (hour, RecordingEvent::CaptureStarted),
+            (hour + 1_030, RecordingEvent::SegmentRotating),
+            (hour + 1_030, closed(1, Some((3_599.0, 3_600.0)))),
+            (hour + 1_030, RecordingEvent::CaptureStarted),
+        ]);
+        assert_eq!(
+            (clock.recorded_ms(), clock.running_since_epoch_ms()),
+            (3_000, Some(hour + 1_000)),
+            "the next segment began where the last one ended, not when that was said"
+        );
+        let mut clock = clock;
+        clock.apply(&closed(2, Some((3_600.0, 3_602.0))), hour + 3_050);
+        clock.apply(&RecordingEvent::Paused, hour + 3_050);
+        clock.apply(&RecordingEvent::Stopping, 2 * hour);
+        assert_eq!(
+            (clock.recorded_ms(), clock.running_since_epoch_ms()),
+            (5_000, None)
+        );
+    }
+
+    #[test]
+    fn a_macs_clock_counts_its_last_segment_and_a_camera_once() {
+        // `keeper-rec` says nothing of the segment a stop closes, and closes the
+        // camera's file beside the screen's.
+        let camera = RecordingEvent::SegmentClosed {
+            index: 0,
+            path: None,
+            bytes: None,
+            track: Some("camera".to_owned()),
+            pts_start: Some(0.0),
+            pts_end: Some(10.0),
+        };
+        let (_, clock) = played(vec![
+            (0, RecordingEvent::PreflightStarted),
+            (0, RecordingEvent::CaptureStarted),
+            (10_000, RecordingEvent::SegmentRotating),
+            (10_000, segment_closed(0)),
+            (10_000, camera),
+            (10_000, RecordingEvent::CaptureStarted),
+            (14_000, RecordingEvent::Stopping),
+            (14_500, RecordingEvent::Finalized),
+        ]);
+        assert_eq!(
+            (clock.recorded_ms(), clock.running_since_epoch_ms()),
+            (14_000, None)
+        );
     }
 
     #[test]
@@ -5702,6 +5984,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
+    /// An audio-only session is measured by its audio, the one being written included,
+    /// whichever container it is in; and it is what "Saved N segments" counts.
+    #[test]
+    fn an_audio_only_session_has_a_size_and_a_count() {
+        for extension in ["m4a", "ogg"] {
+            let folder = fresh_temp_dir(&format!("bytes-audio-{extension}"));
+            let mut manifest = test_manifest(folder.clone());
+            std::fs::write(folder.join(format!("audio-0000.{extension}")), [0u8; 10])
+                .expect("segment 0");
+            std::fs::write(
+                folder.join(format!("audio-0001.{extension}.partial")),
+                [0u8; 7],
+            )
+            .expect("segment 1, being written");
+            assert_eq!(session_bytes_on_disk(&folder), 17);
+            assert_eq!(current_segment_bytes_on_disk(&folder), 7);
+            manifest.reconcile_from_dir().expect("ledger");
+            assert_eq!(
+                manifest.segments.len(),
+                1,
+                "a partial is never in the ledger"
+            );
+            assert_eq!(manifest.segments[0].track, "audio");
+            assert_eq!(manifest.screen_segment_count(), 1);
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+    }
+
     #[test]
     fn session_bytes_is_zero_for_a_missing_or_empty_folder() {
         // `fresh_temp_dir` returns a path that does NOT exist yet.
@@ -6240,6 +6550,72 @@ mod tests {
         // Idempotent: nothing is left for a second pass to resolve.
         assert!(resolve_partial_segments(&folder).is_empty());
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// One Ogg page: its header, one lacing value a packet of `body` takes, the body.
+    fn ogg_page(granule: i64, body: usize) -> Vec<u8> {
+        let mut page = b"OggS\0\0".to_vec();
+        page.extend_from_slice(&granule.to_le_bytes());
+        page.extend_from_slice(&[0; 12]);
+        page.push(1);
+        page.push(u8::try_from(body).expect("a small packet"));
+        page.resize(page.len() + body, 7);
+        page
+    }
+
+    /// An Ogg segment is worth keeping from its first whole page of sound on; the two
+    /// header pages alone, or a page the crash cut, are nothing a player can open.
+    #[test]
+    fn a_crashed_ogg_segment_is_kept_from_its_first_sound_on() {
+        let headers = [ogg_page(0, 19), ogg_page(0, 60)].concat();
+        let sound = ogg_page(24_000, 200);
+        let cut = &sound[..sound.len() - 1];
+        for (what, bytes, outcome) in [
+            (
+                "a page of sound",
+                [headers.clone(), sound.clone()].concat(),
+                PartialSegmentOutcome::Finalized,
+            ),
+            (
+                "sound, then a torn page",
+                [headers.clone(), sound.clone(), cut.to_vec()].concat(),
+                PartialSegmentOutcome::Finalized,
+            ),
+            (
+                "headers alone",
+                headers.clone(),
+                PartialSegmentOutcome::Discarded,
+            ),
+            (
+                "a torn first page of sound",
+                [headers.clone(), cut.to_vec()].concat(),
+                PartialSegmentOutcome::Discarded,
+            ),
+            (
+                "no Ogg at all",
+                vec![0; 400],
+                PartialSegmentOutcome::Discarded,
+            ),
+        ] {
+            let folder = fresh_temp_dir("resolve-ogg");
+            std::fs::create_dir_all(&folder).expect("folder");
+            std::fs::write(folder.join("audio-0002.ogg.partial"), &bytes).expect("partial");
+            assert_eq!(
+                resolve_partial_segments(&folder),
+                [PartialSegmentRecovery {
+                    track: "audio",
+                    index: 2,
+                    outcome,
+                }],
+                "{what}"
+            );
+            assert_eq!(
+                folder.join("audio-0002.ogg").is_file(),
+                outcome == PartialSegmentOutcome::Finalized,
+                "{what}"
+            );
+            let _ = std::fs::remove_dir_all(&folder);
+        }
     }
 
     /// Only files the ledger would have claimed are the recovery pass's to

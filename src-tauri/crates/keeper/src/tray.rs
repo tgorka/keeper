@@ -959,6 +959,11 @@ pub fn apply_recording_state(app: &AppHandle, snapshot: &RecordingStatusVm) {
     let forced = FORCED_PRESENCE.load(Ordering::Relaxed);
     let has_error = snapshot.error.is_some();
     match decide_presence(snapshot.state, has_error, tray.is_some(), forced) {
+        // Only where the Recording view is, on a Mac: a closed window there leaves a
+        // recording nobody can see. A Linux window hides only behind a tray the person
+        // keeps, which renders the session below, and the tray's library may not be
+        // installed at all.
+        PresenceAction::ForcePresent if !crate::macos_version::recording_supported() => {}
         PresenceAction::ForcePresent => force_present(app, snapshot),
         PresenceAction::RenderRecording => {
             if let Some(tray) = tray {
@@ -1194,8 +1199,8 @@ fn adopt_sections(tray_id: &TrayIconId, sections: Sections) {
 }
 
 /// Compose this tick's status line from the authoritative snapshot (Story 18.1):
-/// elapsed from the host-reported start instant (clamped to 0 against clock
-/// skew), segment index = closed + 1, size summed live from the session folder
+/// elapsed from the session's clock, the pauses left out (from the host-reported
+/// start instant while there is none; clamped to 0 against clock skew), segment index = closed + 1, size summed live from the session folder
 /// on disk (the same file-ownership rule as the terminal manifest reconcile).
 /// Pre-capture — `preflight`, or no start instant yet — honestly reads
 /// "Starting…", never a panic. A sticky session warning (Story 19.4 — e.g. a
@@ -1221,7 +1226,15 @@ fn status_line(snapshot: &RecordingStatusVm) -> String {
     };
     let base = match started_ms {
         Some(started_ms) => {
-            let elapsed_secs = crate::ipc::epoch_ms_now().saturating_sub(started_ms) / 1000;
+            let now = crate::ipc::epoch_ms_now();
+            // What is recorded, never wall time: a paused session's line stands still.
+            let elapsed_secs = snapshot.clock.map_or_else(
+                || now.saturating_sub(started_ms),
+                |clock| {
+                    let running = clock.running_since_epoch_ms;
+                    clock.recorded_ms + running.map_or(0, |since| now.saturating_sub(since))
+                },
+            ) / 1000;
             // The size figure now rides the shared enriched snapshot (Story 18.3):
             // `recording_snapshot` sums the session's segments once, so the tray and the
             // in-app banner render the identical byte figure — no second on-disk read.
@@ -1820,6 +1833,25 @@ mod tests {
             "⚠ Starting… — microphone disconnected — no microphone input"
         );
         assert!(snapshot.state.is_live(), "mic loss is still live/present");
+    }
+
+    /// A paused session is live and its line stands still: what is recorded, not how
+    /// long ago the person started.
+    #[test]
+    fn a_paused_sessions_line_says_what_is_recorded() {
+        let mut snapshot = RecordingStatusVm::idle();
+        snapshot.state = RecordingUiState::Recording;
+        snapshot.started_at_epoch_ms = Some(0);
+        snapshot.clock = Some(keeper_core::vm::RecordingClockVm {
+            recorded_ms: 754_000,
+            running_since_epoch_ms: None,
+            can_pause: true,
+        });
+        assert!(
+            status_line(&snapshot).contains("12:34"),
+            "{}",
+            status_line(&snapshot)
+        );
     }
 
     // --- Story 41.6: durability, reduced into the existing composition ------

@@ -77,6 +77,11 @@ stdenv.mkDerivation {
     # recordings and media a Mac syncs (.mp4/.m4a, H.264/AAC) need libav's
     # decoders and bad's demuxers/parsers; ugly carries the rest of the
     # common formats WebKitGTK reaches for.
+    # keeper's own audio recorder (`recorder_linux.rs`, linked against
+    # gstreamer above) takes the rest from the same set: the microphone
+    # (pulsesrc), mp4mux and splitmuxsink are good's, the mixer and Opus base's,
+    # the AAC encoder libav's or bad's. The sound server itself is the
+    # machine's: PipeWire with its PulseAudio service, or PulseAudio.
     gst_all_1.gst-plugins-base
     gst_all_1.gst-plugins-good
     gst_all_1.gst-plugins-bad

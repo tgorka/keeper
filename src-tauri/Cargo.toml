@@ -63,6 +63,12 @@ tauri-plugin-single-instance = { version = "2" }
 # setup: keeper asks it first and skips the plugin where it would panic. The
 # version the plugin already resolves (5.x, MIT); only the edge is new.
 zbus = "5.9"
+# The audio recorder on Linux (epic-journey-places, story 5; the shell's
+# `recorder_linux.rs`): safe bindings over the system's GStreamer, which the
+# WebKitGTK webview already brings. 0.21 is the release over glib 0.18, the one
+# GTK 3 is on (two `glib-sys` cannot be linked). MIT OR Apache-2.0; the LGPL
+# library itself is linked dynamically and never shipped in the tarball.
+gstreamer = "0.21"
 # RFC 8785 JSON canonicalization for the knowledge graph's digests
 # (`keeper-graph-protocol`): request, event-delta and vector digests are
 # SHA-256 over these bytes, and keeper-hq's server computes the same bytes in
