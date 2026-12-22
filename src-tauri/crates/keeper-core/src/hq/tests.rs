@@ -13,6 +13,8 @@ use keeper_testkit::{FakeOpener, FakeReplica};
 struct FakeRoutes {
     discovered: AtomicUsize,
     discovery: Mutex<Option<Result<Discovery, RouteError>>>,
+    /// The next discovery waits until this is notified.
+    discovery_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     redeemed: Mutex<Vec<String>>,
     /// The next redeem waits until this is notified.
     redeem_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -38,7 +40,13 @@ impl Routes for FakeRoutes {
         let answer = lock(&self.discovery)
             .clone()
             .unwrap_or_else(|| Err(RouteError::Unreachable("no answer".to_owned())));
-        Box::pin(async move { answer })
+        let gate = lock(&self.discovery_gate).take();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            answer
+        })
     }
     fn redeem<'a>(
         &'a self,

@@ -490,8 +490,7 @@ pub fn subscribe(
                 tokio::spawn(async move {
                     match hq {
                         Ok(hq) => {
-                            home::follow(hq, DeviceClass::Desktop, None, |home| sink.send(home))
-                                .await;
+                            home::follow(hq, DeviceClass::Desktop, |home| sink.send(home)).await;
                         }
                         // No agents server is no refusal here: the built-in
                         // default, the subscription left open.

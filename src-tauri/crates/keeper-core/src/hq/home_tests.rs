@@ -54,12 +54,9 @@ struct Subscriber {
 impl Subscriber {
     fn of(hq: &Arc<Hq>) -> Subscriber {
         let (tx, sent) = mpsc::unbounded_channel();
-        let task = tokio::spawn(follow(
-            Arc::clone(hq),
-            DeviceClass::Desktop,
-            None,
-            move |home| tx.send(home.clone()).is_ok(),
-        ));
+        let task = tokio::spawn(follow(Arc::clone(hq), DeviceClass::Desktop, move |home| {
+            tx.send(home.clone()).is_ok()
+        }));
         Subscriber { sent, task }
     }
 
@@ -170,6 +167,43 @@ async fn a_changed_row_is_sent_and_an_equal_home_is_not() {
     hq.shutdown().await;
 }
 
+/// INV-3: an organisation whose rows do not read for a while changes nothing
+/// on screen, and is read again without waiting for a change.
+#[tokio::test]
+async fn a_failed_read_keeps_the_last_home_and_is_tried_again() {
+    let world = World::new();
+    offline(&world, &["makidrive"], &[entry("makidrive", General)]);
+    let hq = world.hq();
+    hq.start().await.expect("starts");
+    let makidrive = world.live("makidrive")[0].clone();
+    makidrive.replicate(notes("off"));
+    let mut subscriber = Subscriber::of(&hq);
+    subscriber
+        .until(|home| home.hidden_views == ["notes"])
+        .await;
+
+    // The fake answers an error while its rows are poisoned.
+    let broken = Arc::clone(&makidrive);
+    std::thread::spawn(move || {
+        let _rows = broken.rows.lock().expect("the rows");
+        panic!("the rows no longer read");
+    })
+    .join()
+    .expect_err("poisoned");
+    ticked(&hq, || hq.touch()).await;
+    assert!(hq
+        .home(DeviceClass::Desktop)
+        .expect("open")
+        .organisation_unread());
+    subscriber.quiet().await;
+
+    makidrive.rows.clear_poison();
+    *makidrive.rows.lock().expect("reads again") = notes("latest");
+    let home = subscriber.next().await;
+    assert!(home.hidden_views.is_empty(), "with no change ticked");
+    hq.shutdown().await;
+}
+
 /// E01-REQ-06: a burst is coalesced and ends on its last state; changes that
 /// never pause are still sent.
 #[tokio::test]
@@ -238,17 +272,45 @@ async fn a_joined_domain_is_listed_and_a_left_one_is_not() {
     hq.shutdown().await;
 }
 
-/// INV-3: before the service starts, with no address and unpaired, the
-/// built-in default is sent once and the subscription follows what arrives;
-/// with the address cleared again it is back, though the replicas stay open.
+/// E01-REQ-05: a device that never heard which domains its person has sends
+/// nothing until the server says so, or until it is known not to answer.
+#[tokio::test]
+async fn a_first_listing_is_waited_for_and_a_silent_server_is_not() {
+    for (answer, listed) in [
+        (Some(Ok(described(&[entry("own", Personal)]))), vec!["own"]),
+        (None, vec![]),
+    ] {
+        let world = World::new();
+        world.paired(SERVER, &["own"]);
+        *lock(&world.routes.discovery) = answer;
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *lock(&world.routes.discovery_gate) = Some(Arc::clone(&gate));
+        let hq = world.hq();
+        hq.start().await.expect("starts");
+        assert!(held_here(&hq, "own"), "its replica is open");
+        let mut subscriber = Subscriber::of(&hq);
+        hq.touch();
+        subscriber.quiet().await;
+
+        gate.notify_one();
+        assert_eq!(drives(&subscriber.next().await), listed);
+        hq.shutdown().await;
+    }
+}
+
+/// INV-3: nothing is sent before the service starts; then, with no address
+/// and unpaired, the built-in default is, once, and the subscription follows
+/// what arrives; with the address cleared again it is back, though the
+/// replicas stay open.
 #[tokio::test]
 async fn with_no_agents_server_the_default_stands_until_one_is_paired() {
     let world = World::new();
     let hq = world.hq();
     let mut subscriber = Subscriber::of(&hq);
+    subscriber.quiet().await;
+    hq.start().await.expect("starts");
     assert_eq!(subscriber.next().await, built_in());
     assert!(built_in().drives.is_empty() && built_in().organisation.is_none());
-    hq.start().await.expect("starts");
     hq.set_server(SERVER).await.expect("stores");
     assert_eq!(hq.status().borrow().phase, HqPhase::NotPaired);
     subscriber.quiet().await;

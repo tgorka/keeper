@@ -493,10 +493,8 @@ pub fn hq_domains_unsubscribe(subscription_id: String) {
 }
 
 /// Stream keeper's home — the channel, the features and the drives this
-/// device resolves from the domains it holds — at once, then every change.
-/// With no agents server yet it is the built-in default, and the stream
-/// follows the service once there is one. Rust decides all of it; this is a
-/// call site.
+/// device resolves from the domains it holds — as soon as it is known, then
+/// every change. Rust decides all of it; this is a call site.
 #[tauri::command]
 pub async fn home_subscribe(channel: Channel<Relayed<HomeVm>>) -> Result<String, IpcError> {
     relayed_stream!("home", serde_json::json!({}), channel);
@@ -509,26 +507,19 @@ pub async fn home_subscribe(channel: Channel<Relayed<HomeVm>>) -> Result<String,
     Ok(keep(None, start))
 }
 
-/// [`home_subscribe`]'s stream, until `send` answers `false`.
-async fn follow_home(mut send: impl FnMut(&HomeVm) -> bool) {
+/// [`home_subscribe`]'s stream, until `send` answers `false`: from the moment
+/// the service is there, for before it nothing is known.
+async fn follow_home(send: impl FnMut(&HomeVm) -> bool) {
     let mut set = HQ_SET.subscribe();
-    let mut shown = None;
     let hq = loop {
         if let Some(hq) = service() {
             break hq;
-        }
-        if shown.is_none() {
-            let home = home::built_in();
-            if !send(&home) {
-                return;
-            }
-            shown = Some(home);
         }
         if set.changed().await.is_err() {
             return;
         }
     };
-    home::follow(hq, crate::account_ipc::device_class(), shown, send).await;
+    home::follow(hq, crate::account_ipc::device_class(), send).await;
 }
 
 /// End a [`home_subscribe`] stream. An unknown id is a no-op.
@@ -2072,12 +2063,12 @@ mod tests {
         );
     }
 
-    /// INV-3, E01-REQ-05: with no agents server yet the home is the built-in
-    /// default, once, and the same subscription follows the service when it
-    /// is there; ended, it sends nothing more.
+    /// E01-REQ-05: before the service is there nothing is sent, since what the
+    /// organisation hides is not known; the same subscription follows the
+    /// service once it is; ended, it sends nothing more.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_home_is_the_default_until_the_service_is_there() {
+    async fn the_home_waits_for_the_service() {
         use keeper_daemon::test_support::{holding_tgdrive_routed, Discovers};
         use std::time::Duration;
 
@@ -2093,14 +2084,9 @@ mod tests {
         .await
         .expect("subscribed with no service");
         let within = Duration::from_secs(10);
-        let first = tokio::time::timeout(within, sent.recv())
-            .await
-            .expect("at once");
-        assert_eq!(first, Some(serde_json::json!(home::built_in())));
-
         let dir = tempfile::tempdir().expect("dir");
         let hq = holding_tgdrive_routed(dir.path(), |_| {}, Discovers::open()).await;
-        assert!(sent.try_recv().is_err(), "the default is sent once");
+        assert!(sent.try_recv().is_err(), "nothing is known yet");
         assert!(set(&hq));
         let next = tokio::time::timeout(within, sent.recv())
             .await

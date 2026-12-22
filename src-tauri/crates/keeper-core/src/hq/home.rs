@@ -22,6 +22,13 @@ use crate::org_account::layout::DeviceClass;
 /// never pause still arrive.
 const SETTLE: Duration = Duration::from_millis(150);
 
+/// How long [`follow`] waits before it reads the organisation's rows again
+/// after they did not read, when nothing changes sooner.
+#[cfg(not(test))]
+const RETRY: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const RETRY: Duration = Duration::from_millis(200);
+
 /// One domain given to [`read`], copied out of the lock.
 struct Held {
     domain: String,
@@ -52,9 +59,10 @@ pub fn built_in() -> HomeVm {
 
 impl Hq {
     /// keeper's home on this device, of `class`, from the domains it holds
-    /// and the person's listing names, linked or not. `None` while the
-    /// replicas are being reopened: a restart always ends in a tick of
-    /// [`Hq::changes`]. Blocking: it reads replica files.
+    /// and the person's listing names, linked or not. `None` while it is not
+    /// known, which always ends in a tick of [`Hq::changes`]: the replicas are
+    /// being reopened, or the server was never yet heard on which domains the
+    /// person has. Blocking: it reads replica files.
     pub fn home(&self, class: DeviceClass) -> Option<HomeVm> {
         let (generation, held) = {
             let inner = lock(&self.inner);
@@ -65,6 +73,12 @@ impl Hq {
                 // no agents server means the default.
                 LocalOpen::Open => inner.server.is_some() && inner.pairing.is_some(),
             };
+            // A device that kept no listing yet waits for its server's first
+            // answer, or for word that none came.
+            let asking = inner.discovering && !inner.answered && !inner.offline;
+            if connected && asking && inner.domains.domains.is_empty() {
+                return None;
+            }
             let listed = inner.domains.domains.iter().filter(|_| connected);
             let held: Vec<Held> = listed
                 .filter_map(|domain| {
@@ -123,16 +137,16 @@ impl Hq {
     }
 }
 
-/// Send `hq`'s home to a subscriber at once, then again whenever it differs
-/// from the last one sent, until `send` answers `false`. `shown` is what the
-/// subscriber was sent before this began, if anything.
-pub async fn follow(
-    hq: Arc<Hq>,
-    class: DeviceClass,
-    mut shown: Option<HomeVm>,
-    mut send: impl FnMut(&HomeVm) -> bool,
-) {
+/// Send `hq`'s home to a subscriber as soon as it is known, then again
+/// whenever it differs from the last one sent, until `send` answers `false`.
+///
+/// Nothing is sent while the home is not known ([`Hq::home`]): the built-in
+/// default would show, for a moment, everything the organisation hides. For
+/// the same reason a home whose organisation did not read never replaces one
+/// that did.
+pub async fn follow(hq: Arc<Hq>, class: DeviceClass, mut send: impl FnMut(&HomeVm) -> bool) {
     let mut changes = hq.changes();
+    let mut shown: Option<HomeVm> = None;
     loop {
         // Before the read: a change landing during it is read again.
         changes.borrow_and_update();
@@ -143,15 +157,17 @@ pub async fn follow(
                 tracing::warn!(%error, "keeper's home could not be read");
                 None
             });
-        let home = read.or_else(|| shown.is_none().then(built_in));
-        if let Some(home) = home.filter(|home| shown.as_ref() != Some(home)) {
+        let unread = read.as_ref().is_some_and(HomeVm::organisation_unread);
+        let news = |home: &HomeVm| shown.as_ref() != Some(home) && !(unread && shown.is_some());
+        if let Some(home) = read.filter(news) {
             if !send(&home) {
                 return;
             }
             shown = Some(home);
         }
-        if changes.changed().await.is_err() {
-            return;
+        tokio::select! {
+            changed = changes.changed() => if changed.is_err() { return },
+            () = tokio::time::sleep(RETRY), if unread => continue,
         }
         tokio::time::sleep(SETTLE).await;
     }
