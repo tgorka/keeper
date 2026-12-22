@@ -10,6 +10,8 @@ import { NO_QUESTION, type SearchQuestion } from "./search-question";
 
 export const MOST_RECENT = 8;
 export const RECENT_KEY = "keeper.river.recent-searches";
+/** The query that was written and not emptied, run or not. */
+export const QUERY_KEY = "keeper.river.query";
 
 export interface RecentSearch {
   question: SearchQuestion;
@@ -86,6 +88,25 @@ export function withRecent(
     0,
     MOST_RECENT,
   );
+}
+
+/** The query left in the River when it was last closed, asked of nowhere in particular. */
+export function readQuery(): SearchQuestion | null {
+  try {
+    const kept: unknown = JSON.parse(localStorage.getItem(QUERY_KEY) ?? "null");
+    const { text, sentence, how } = recentOf({ question: kept, found: 0 })?.question ?? NO_QUESTION;
+    return how === "cypher" ? { ...NO_QUESTION, how, text, sentence } : null;
+  } catch {
+    return null;
+  }
+}
+
+export function keepQuery(query: SearchQuestion | null): void {
+  try {
+    localStorage.setItem(QUERY_KEY, JSON.stringify(query));
+  } catch {
+    // It is still in the bar, until the River is closed.
+  }
 }
 
 export function keepRecent(recent: readonly RecentSearch[]): void {
