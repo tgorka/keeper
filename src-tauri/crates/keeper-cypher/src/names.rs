@@ -8,7 +8,8 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::budget::LONGEST;
 use crate::lexer::name_literal;
-use crate::value::{Text, Value};
+use crate::plan::Naming;
+use crate::value::Text;
 
 /// `name` as names are compared: composed, in lower case.
 pub(crate) fn fold(name: &str) -> String {
@@ -31,6 +32,8 @@ fn end(name: &str) -> &str {
 /// One sort of names: the kinds, the relations, or the property keys.
 #[derive(Clone, Debug, Default)]
 pub struct Names {
+    /// Whose they are; the property keys are nobody's.
+    naming: Option<Naming>,
     list: Vec<Text>,
     ids: HashMap<Text, u32>,
     /// Folded whole names.
@@ -52,12 +55,19 @@ pub(crate) enum Found {
 }
 
 impl Names {
+    pub(crate) fn of(naming: Naming) -> Self {
+        Self {
+            naming: Some(naming),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn add(&mut self, name: &str) -> u32 {
         if let Some(id) = self.ids.get(name) {
             return *id;
         }
         let id = u32::try_from(self.list.len()).unwrap_or(u32::MAX);
-        let name: Text = Text::from(name);
+        let name = Text::name(name, self.naming);
         self.list.push(name.clone());
         self.whole.entry(fold(&name)).or_default().push(id);
         let short = end(&name);
@@ -116,14 +126,11 @@ impl Names {
         }
     }
 
-    /// `value`, whole when it is a text that names one of these.
-    pub(crate) fn full(&self, value: &Value) -> Value {
-        match value {
-            Value::Text(text) => match self.find(text) {
-                Found::One(id) => Value::Text(self.get(id)),
-                _ => value.clone(),
-            },
-            _ => value.clone(),
+    /// The one of these that `text` names; itself when it names none.
+    pub(crate) fn full(&self, text: &Text) -> Text {
+        match self.find(text) {
+            Found::One(id) => self.get(id),
+            _ => text.clone(),
         }
     }
 

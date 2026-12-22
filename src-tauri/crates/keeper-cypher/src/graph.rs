@@ -2,16 +2,22 @@
 //! and the properties of both. Built once and then only read, by as many
 //! queries at a time as ask.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::ast::Dir;
+use crate::budget::{heap, Meter, Weight};
 use crate::names::{fold, Names};
 use crate::plan::Naming;
+use crate::problem::{Fallible, Span};
 use crate::value::{Key, NodeId, Path, RelId, Text, Value};
 
 /// The property holding a node's or a relation's own id.
 pub(crate) const ID: &str = "id";
+/// The properties that hold a node's kind and a relation's type.
+pub(crate) const KIND: &str = "kind";
+pub(crate) const TYPE: &str = "type";
 /// The properties a node is shown by, the first that is there.
 const TITLES: [&str; 2] = ["title", "text"];
 
@@ -20,8 +26,72 @@ const TITLES: [&str; 2] = ["title", "text"];
 const INDEXES: usize = 16;
 
 type Props = Box<[(u32, Value)]>;
+
 /// Of one property: each value with the nodes that have it.
-type Index = HashMap<Key, Vec<NodeId>>;
+#[derive(Debug)]
+pub(crate) struct Index {
+    nodes: HashMap<Key, Vec<NodeId>>,
+    /// What all of it takes.
+    bytes: usize,
+    /// How much text was walked to make it.
+    walked: usize,
+}
+
+/// The indexes one query has looked in, each kept until the query ends: a
+/// query that names more properties than the graph keeps indexes of makes
+/// each once, and pays for it.
+#[derive(Default)]
+pub(crate) struct Lookups(HashMap<u32, (Arc<Index>, Weight)>);
+
+impl Lookups {
+    /// The nodes whose property `key` is `value`.
+    pub fn nodes(
+        &mut self,
+        graph: &Graph,
+        (key, value): (u32, &Value),
+        meter: &mut Meter<'_>,
+        span: Span,
+    ) -> Fallible<Having> {
+        meter.walk(value.reading(), span)?;
+        let (index, _) = match self.0.entry(key) {
+            Entry::Occupied(before) => before.into_mut(),
+            Entry::Vacant(place) => {
+                // Every node is looked at to make one, and it is made in one
+                // go: the clock is read just before.
+                meter.step(graph.len(), span)?;
+                let (index, made) = graph.index(key);
+                if made {
+                    meter.walk(index.walked, span)?;
+                }
+                let weight = meter.take(index.bytes, span)?;
+                place.insert((index, weight))
+            }
+        };
+        let index = Arc::clone(index);
+        // Every kind is a name: what is looked for is read as one.
+        let value = match value {
+            Value::Text(text) if Some(key) == graph.kind_key => Value::Text(graph.kinds.full(text)),
+            value => value.clone(),
+        };
+        Ok(Having {
+            index,
+            value: Key(vec![value]),
+        })
+    }
+}
+
+/// Where the nodes with one value stand.
+pub(crate) struct Having {
+    index: Arc<Index>,
+    value: Key,
+}
+
+impl Having {
+    pub fn nodes(&self) -> &[NodeId] {
+        let nodes = self.index.nodes.get(&self.value);
+        nodes.map_or(&[], Vec::as_slice)
+    }
+}
 
 #[derive(Debug)]
 struct Node {
@@ -57,10 +127,12 @@ pub struct Graph {
     /// The id key of a node, the keys it is shown by, and the id key of a
     /// relation.
     id_key: Option<u32>,
+    kind_key: Option<u32>,
     title_keys: Vec<u32>,
     relation_id_key: Option<u32>,
-    /// Made the first time a query asks for a property's value.
-    indexes: Mutex<HashMap<u32, Arc<Index>>>,
+    /// Made the first time a query asks for a property's value; the one
+    /// asked for last stands last.
+    indexes: Mutex<Vec<(u32, Arc<Index>)>>,
 }
 
 fn of(props: &Props, key: u32) -> Option<&Value> {
@@ -74,7 +146,18 @@ fn of(props: &Props, key: u32) -> Option<&Value> {
 impl Graph {
     #[must_use]
     pub fn builder() -> GraphBuilder {
-        GraphBuilder::default()
+        GraphBuilder {
+            kinds: Names::of(Naming::Kind),
+            sorts: Names::of(Naming::Relation),
+            ..GraphBuilder::default()
+        }
+    }
+
+    /// Whether the index of property `key` finds every node whose value is
+    /// `value` to a comparison. A name of the graph's equals its short word
+    /// too, which only the kinds are kept by.
+    pub(crate) fn tells(&self, key: u32, value: &Value) -> bool {
+        Some(key) == self.kind_key || !value.names()
     }
 
     pub(crate) fn names(&self, naming: Naming) -> &Names {
@@ -88,6 +171,10 @@ impl Graph {
     #[must_use]
     pub fn len(&self) -> usize {
         self.nodes.len()
+    }
+
+    pub(crate) fn all(&self) -> impl Iterator<Item = NodeId> {
+        (0..u32::try_from(self.nodes.len()).unwrap_or(u32::MAX)).map(NodeId)
     }
 
     #[must_use]
@@ -254,29 +341,40 @@ impl Graph {
         path.relations.push(id);
     }
 
-    /// The nodes whose property `key` is `value`, and how much text was
-    /// walked to find out where they are, when no query had asked yet.
-    pub(crate) fn having(&self, key: u32, value: &Value) -> (Arc<Index>, Key, usize) {
-        let mut walked = 0;
+    /// The index of property `key`, and whether it was made now. The one
+    /// longest unasked for gives way to it.
+    fn index(&self, key: u32) -> (Arc<Index>, bool) {
         let mut indexes = self.indexes.lock().unwrap_or_else(PoisonError::into_inner);
-        if indexes.len() >= INDEXES && !indexes.contains_key(&key) {
-            indexes.clear();
+        if let Some(at) = indexes.iter().position(|(of, _)| *of == key) {
+            let asked = indexes.remove(at);
+            let index = Arc::clone(&asked.1);
+            indexes.push(asked);
+            return (index, false);
         }
-        let index = indexes.entry(key).or_insert_with(|| {
-            let mut index = Index::new();
-            for (i, node) in self.nodes.iter().enumerate() {
-                walked += 256;
-                if let Some(value) = of(&node.props, key) {
-                    walked += value.reading();
-                    index
-                        .entry(Key(vec![value.clone()]))
-                        .or_default()
-                        .push(NodeId(u32::try_from(i).unwrap_or(u32::MAX)));
-                }
+        if indexes.len() >= INDEXES {
+            indexes.remove(0);
+        }
+        let mut index = Index {
+            nodes: HashMap::new(),
+            bytes: 0,
+            walked: 0,
+        };
+        for (i, node) in self.nodes.iter().enumerate() {
+            if let Some(value) = of(&node.props, key) {
+                index.walked += value.reading();
+                let nodes = index.nodes.entry(Key(vec![value.clone()])).or_default();
+                nodes.push(NodeId(u32::try_from(i).unwrap_or(u32::MAX)));
             }
-            Arc::new(index)
-        });
-        (Arc::clone(index), Key(vec![value.clone()]), walked)
+        }
+        let entry = heap(size_of::<Value>()) + size_of::<(Key, Vec<NodeId>)>() + 1;
+        let nodes = index
+            .nodes
+            .values()
+            .map(|nodes| heap(nodes.capacity() * size_of::<NodeId>()));
+        index.bytes = nodes.sum::<usize>() + index.nodes.capacity() * 8 / 7 * entry;
+        let index = Arc::new(index);
+        indexes.push((key, Arc::clone(&index)));
+        (index, true)
     }
 
     /// The map property that holds `key`, as a query writes the way to it.
@@ -398,7 +496,9 @@ impl GraphBuilder {
         props: impl IntoIterator<Item = (&'k str, Value)>,
     ) -> NodeId {
         let id = NodeId(u32::try_from(self.nodes.len()).unwrap_or(u32::MAX));
-        let props = gather(&mut self.node_keys, props);
+        let kind_id = self.kinds.add(kind);
+        let named = (KIND, kind, self.kinds.get(kind_id));
+        let props = gather(&mut self.node_keys, props, named);
         for (key, value) in &props {
             if let Value::Map(map) = value {
                 for (inner, _) in map.iter() {
@@ -409,7 +509,7 @@ impl GraphBuilder {
             }
         }
         self.nodes.push(Node {
-            kind: self.kinds.add(kind),
+            kind: kind_id,
             props,
             out: Vec::new(),
             into: Vec::new(),
@@ -428,11 +528,13 @@ impl GraphBuilder {
         let id = RelId(u32::try_from(self.relations.len()).unwrap_or(u32::MAX));
         self.nodes[from.0 as usize].out.push(id);
         self.nodes[to.0 as usize].into.push(id);
+        let sort = self.sorts.add(name);
+        let named = (TYPE, name, self.sorts.get(sort));
         self.relations.push(Relation {
-            sort: self.sorts.add(name),
+            sort,
             from,
             to,
-            props: gather(&mut self.relation_keys, props),
+            props: gather(&mut self.relation_keys, props, named),
         });
         id
     }
@@ -455,6 +557,7 @@ impl GraphBuilder {
             by_kind,
             by_sort,
             id_key: key(&self.node_keys, ID),
+            kind_key: key(&self.node_keys, KIND),
             title_keys: (TITLES.iter())
                 .filter_map(|name| key(&self.node_keys, name))
                 .collect(),
@@ -472,11 +575,21 @@ impl GraphBuilder {
     }
 }
 
-fn gather<'k>(names: &mut Names, props: impl IntoIterator<Item = (&'k str, Value)>) -> Props {
+/// `props` by their keys. The one under `field` that says `name` is the
+/// graph's own `text` of it, which knows that it is a name.
+fn gather<'k>(
+    names: &mut Names,
+    props: impl IntoIterator<Item = (&'k str, Value)>,
+    (field, name, text): (&str, &str, Text),
+) -> Props {
+    let own = |key: &str, value: Value| match &value {
+        Value::Text(said) if key == field && &**said == name => Value::Text(text.clone()),
+        _ => value,
+    };
     let sorted: BTreeMap<u32, Value> = props
         .into_iter()
         .filter(|(_, value)| !value.is_null())
-        .map(|(key, value)| (names.add(key), value))
+        .map(|(key, value)| (names.add(key), own(key, value)))
         .collect();
     sorted.into_iter().collect()
 }

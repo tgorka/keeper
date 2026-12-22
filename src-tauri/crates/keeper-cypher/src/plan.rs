@@ -85,9 +85,6 @@ pub(crate) enum E {
     Slice(Box<Ex>, Option<Box<Ex>>, Option<Box<Ex>>),
     IsKind(Box<Ex>, Mask),
     IsSort(Box<Ex>, Mask),
-    /// A text, or the texts of a list, read as such names: `Folder` as
-    /// `Collection`.
-    Named(Naming, Box<Ex>),
     Not(Box<Ex>),
     Neg(Box<Ex>),
     And(Vec<Ex>),
@@ -142,7 +139,6 @@ macro_rules! parts {
             E::Prop(of, _)
             | E::IsKind(of, _)
             | E::IsSort(of, _)
-            | E::Named(_, of)
             | E::Not(of)
             | E::Neg(of)
             | E::IsNull(of, _) => $see(of),
@@ -311,6 +307,8 @@ pub(crate) enum Op {
         values: Vec<Ex>,
         /// The column of the procedure and where it goes.
         yields: Vec<(usize, Slot)>,
+        /// Where its name is written, and all of the call.
+        named: Span,
         span: Span,
     },
     Sub {
@@ -402,7 +400,7 @@ pub(crate) enum Act {
     },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum By {
     All,
     Kinds(Vec<u32>),

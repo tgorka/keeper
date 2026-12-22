@@ -5,15 +5,22 @@
 
 use std::time::{Duration, Instant};
 
-use keeper_graph_api::{GraphFindVm, GraphRiverPriority};
+use keeper_graph_api::{
+    GraphFindVm, GraphRiverPriority, GraphSearchIndexVm, GraphSearchPartVm, GraphSearchReason,
+    SearchRanking,
+};
 use keeper_ports::RowOp;
 use keeper_replica::SyncularReplica;
 use keeper_runtime::LocalDispatcher;
 use keeper_runtime_api::{ErrorCode, OpError};
 use tempfile::{tempdir, TempDir};
 
+use super::answer::{DRAWN, IN_A_ROW};
+use super::asked::{CHECKS, RUNS, TURN};
 use super::*;
-use crate::river_tests::{dispatcher, edge, id, node, open, target, upsert, Seed, DB};
+use crate::journey_tests::Recording;
+use crate::module::{DomainBinding, GraphConfig, GraphModule};
+use crate::river_tests::{dispatcher, edge, id, node, open, target, upsert, Seed, DB, SERVER};
 
 // ── fixture ────────────────────────────────────────────────────────────
 
@@ -731,43 +738,116 @@ async fn a_closed_drive_s_graph_is_let_go_of() {
     assert!(of_one.upgrade().is_none(), "its drive is closed");
 }
 
-/// So many queries run at once and no more; one that waits is told so in
-/// good time, and a check waits for none of them.
-#[tokio::test(flavor = "current_thread")]
-async fn no_more_queries_run_at_once_than_there_is_memory_for() {
+/// `input` asked by a caller on the socket.
+async fn by_an_agent(source: Source, input: Json) -> GraphCypherVm {
+    let mut all = json!({"target": target()});
+    for (key, value) in input.as_object().expect("an object") {
+        all[key] = value.clone();
+    }
+    let input = serde_json::from_value(all).expect("an input");
+    let answer = asked(source, input, None, false).await.expect("an answer");
+    serde_json::from_value(answer).expect("the answer's shape")
+}
+
+/// So many queries run at once and no more, one of them the person's: agents
+/// that fill the others are told so in good time, wait without a thread, and
+/// never keep the person out. A check waits for none of them.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn agents_never_take_the_person_s_place() {
     let w = World::of(harbour());
     w.rows("RETURN 1 AS x").await;
-    let mut running: Vec<_> = std::iter::from_fn(|| RUNS.enter(Duration::ZERO)).collect();
-    assert_eq!(running.len(), 3);
+    let mut agents = Vec::new();
+    while let Some(place) = RUNS.enter(false, Duration::ZERO).await {
+        agents.push(place);
+    }
+    assert_eq!(agents.len(), 2);
 
-    let begun = Instant::now();
     let query = "MATCH (n {title: 'Żółć'}) RETURN n";
-    let answer = w.ask(query).await;
-    let took = begun.elapsed();
-    assert!(took >= TURN && took < Duration::from_secs(4), "{took:?}");
-    let problem = answer.problem.expect("no turn");
+    let begun = tokio::time::Instant::now();
+    let refused = by_an_agent(w.source(), json!({"query": query})).await;
+    assert!(begun.elapsed() >= TURN && begun.elapsed() < 2 * TURN);
+    let problem = refused.problem.expect("no turn");
     assert_eq!(
         problem.message,
         "Other queries are still running. Try again in a moment."
     );
     assert_eq!((problem.start, problem.end), (34, 34));
-    assert!(!problem.unfinished && answer.rows.is_empty());
+    assert!(!problem.unfinished && refused.rows.is_empty());
+    assert_eq!(refused.revision, w.replica.state().rows.to_string());
 
-    let begun = Instant::now();
-    let check = json!({"query": query, "check": true});
-    assert_eq!(w.call(check).await.expect("an answer").problem, None);
-    assert!(begun.elapsed() < TURN / 2, "a check waits for no query");
+    // A hundred more wait in line, and the person passes them every time.
+    let waiting: Vec<_> = (0..100)
+        .map(|_| tokio::spawn(by_an_agent(w.source(), json!({"query": query}))))
+        .collect();
+    tokio::task::yield_now().await;
+    let begun = tokio::time::Instant::now();
+    for _ in 0..20 {
+        assert_eq!(w.rows("RETURN 1 AS x").await, json!([[1]]));
+    }
+    assert!(begun.elapsed() < TURN, "{:?}", begun.elapsed());
+    waiting.iter().for_each(tokio::task::JoinHandle::abort);
+    let checked = by_an_agent(w.source(), json!({"query": query, "check": true})).await;
+    assert_eq!(checked.problem, None);
 
     // One that ends lets the next in.
-    let leaves = std::thread::spawn({
-        let one = running.pop();
-        move || {
-            std::thread::sleep(Duration::from_millis(200));
-            drop(one);
+    let next = tokio::spawn(by_an_agent(w.source(), json!({"query": "RETURN 1 AS x"})));
+    tokio::task::yield_now().await;
+    agents.pop();
+    assert_eq!(next.await.expect("answered").problem, None);
+
+    // Where nobody else is, the person has every place; and of those for
+    // checks one is the person's too.
+    drop(agents);
+    for (places, most) in [(&RUNS, 3), (&CHECKS, 8)] {
+        let mut persons = Vec::new();
+        while let Some(place) = places.enter(true, Duration::ZERO).await {
+            persons.push(place);
         }
-    });
-    assert_eq!(w.rows("RETURN 1 AS x").await, json!([[1]]));
-    leaves.join().expect("left");
+        assert_eq!(persons.len(), most);
+        persons.clear();
+        while let Some(place) = places.enter(false, Duration::ZERO).await {
+            persons.push(place);
+        }
+        assert_eq!(persons.len(), most - 1);
+        assert!(places.enter(true, Duration::ZERO).await.is_some());
+    }
+}
+
+/// A call nobody waits for ends its query, so its place is free again: a
+/// person who types and types is never kept out by the queries before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_let_go_of_ends_its_query() {
+    let w = World::of(nested(1_100));
+    w.rows("RETURN 1 AS x").await;
+    // Seconds of work that no other limit stops: it holds one text.
+    let long = "WITH reduce(s = '0', i IN range(1, 20) | s + s) AS s UNWIND range(1, 100000) AS i RETURN sum(toInteger(s)) AS n";
+    let begun = Instant::now();
+    for _ in 0..12 {
+        let one = tokio::spawn(by_an_agent(w.source(), json!({"query": long})));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        one.abort();
+    }
+    let answer = by_an_agent(w.source(), json!({"query": "RETURN 1 AS x"})).await;
+    assert_eq!(answer.problem, None);
+    // Two at a time, each to its end, they would take half a minute.
+    assert!(
+        begun.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        begun.elapsed()
+    );
+
+    // One that is called off before it has begun does nothing.
+    let off = Call {
+        begun: Instant::now(),
+        off: Arc::new(true.into()),
+    };
+    let input = json!({"target": target(), "query": "MATCH (n) RETURN n"});
+    let input = serde_json::from_value(input).expect("an input");
+    let answer = cypher(&w.source(), &off, &input, None).expect("an answer");
+    assert_eq!(
+        answer.problem.expect("off").message,
+        "The query was called off."
+    );
 }
 
 /// A drive of folders in folders, as large as the largest there is.
@@ -924,10 +1004,146 @@ async fn an_answer_fits_a_line_of_the_wire() {
     assert!(one.rows.is_empty() && one.columns.is_empty() && !one.truncated);
 }
 
-/// JS/AD-4 and OKR-5 at the size of the largest drive and beyond: how long
-/// the graph takes to draw, and a question of one relation then. The limit
-/// is a release build's; a debug build only prints.
+/// The most memory this process has had since the last call, in MiB (Linux;
+/// `proc(5)`, `clear_refs`).
+fn peak() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|line| line.starts_with("VmHWM:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    std::fs::write("/proc/self/clear_refs", "5").ok()?;
+    Some(kib / 1024)
+}
+
+/// Drawing an answer takes no more than a query may: its cells are measured
+/// one by one, as they are sent and as they stand in memory, where JSON is a
+/// hundred times what it is written out.
 #[tokio::test(flavor = "current_thread")]
+async fn an_answer_is_drawn_within_the_memory_of_a_query() {
+    // Sixty folders in each other, and twenty files in the last.
+    let mut s = Seed::new();
+    s.node(1, "Collection", "Root", json!({"okf:profile_version": 2}));
+    for i in 2..=60 {
+        let title = format!("Folder number {i} of the drive");
+        s.member(i - 1, i, "Collection", &title, json!({}), None);
+    }
+    for i in 0..20 {
+        let title = format!("Document number {i} in it");
+        s.member(60, 1000 + i, "Resource", &title, json!({}), None);
+    }
+    let w = World::of(s.ops);
+    w.rows("RETURN 1 AS x").await;
+    let columns = |value: &str| {
+        let all: Vec<String> = (0..64).map(|i| format!("{value} AS c{i}")).collect();
+        all.join(", ")
+    };
+    let too_many = "One row of the answer holds too many values: return less in it, or count them.";
+    let too_large = "One row of the answer is larger than 3 MB: return less in it, or count it.";
+    for (query, says, rows) in [
+        (
+            "RETURN [x IN range(1, 200000) | {a: {b: x}}] AS l".to_owned(),
+            Some(too_many),
+            0,
+        ),
+        (
+            "RETURN [x IN range(1, 200000) | {a: 1}] AS l, 1 AS x".to_owned(),
+            Some(too_many),
+            0,
+        ),
+        (
+            "UNWIND range(1, 1000) AS i RETURN i, [x IN range(1, 500) | {a: x}] AS l".to_owned(),
+            None,
+            1,
+        ),
+        (
+            "UNWIND range(1, 1000) AS i RETURN i, [x IN range(1, 500) | []] AS l".to_owned(),
+            None,
+            1,
+        ),
+        (
+            format!("UNWIND range(1, 1000) AS i RETURN {}", columns("i")),
+            None,
+            1,
+        ),
+        (
+            format!(
+                "WITH reduce(s = 'x', i IN range(1, 17) | s + s) AS s RETURN {}",
+                columns("s")
+            ),
+            Some(too_large),
+            0,
+        ),
+        (
+            format!(
+                "MATCH (n:File) WITH collect(n) AS l RETURN {}",
+                columns("l")
+            ),
+            None,
+            1,
+        ),
+        (
+            format!(
+                "MATCH (n:File), (m:File) WITH n, collect(m) AS l RETURN {}",
+                columns("l")
+            ),
+            None,
+            1,
+        ),
+        (
+            "MATCH (n:File), (m:File) RETURN n, m, collect(n) AS l, [n, m] AS b".to_owned(),
+            None,
+            1,
+        ),
+    ] {
+        peak();
+        let answer = w
+            .call(json!({"query": query, "limit": 1000}))
+            .await
+            .expect("an answer");
+        let peak = peak();
+        let size = sent(&answer);
+        println!(
+            "{peak:?} MB, {} rows, {size} bytes, {:?} {query:.90}",
+            answer.rows.len(),
+            answer.problem
+        );
+        assert_eq!(
+            answer.problem.map(|p| p.message).as_deref(),
+            says,
+            "{query:.90}"
+        );
+        assert!(answer.rows.len() >= rows, "{query:.90}");
+        assert!(size <= DRAWN + (64 << 10), "{query:.90}: {size} bytes");
+        assert!(
+            peak.is_none_or(|peak| peak < 256),
+            "{query:.90}: {peak:?} MB"
+        );
+    }
+    // The cells of a row share the nodes it draws, and each says how many it
+    // has.
+    let wide = w
+        .ask(&format!(
+            "MATCH (n:File) WITH collect(n) AS l RETURN {}",
+            columns("l")
+        ))
+        .await;
+    let row = &wide.rows[0];
+    let drawn: Vec<usize> = row.iter().map(|cell| cell.nodes.len()).collect();
+    assert_eq!(drawn.iter().sum::<usize>(), IN_A_ROW);
+    assert_eq!((drawn[0], drawn[63]), (20, 0));
+    assert!(
+        row[0].text.ends_with("Document number 19 in it"),
+        "{}",
+        row[0].text
+    );
+    assert_eq!(row[63].text, "… (20 files)");
+    assert_eq!(row[63].value.as_array().map(Vec::len), Some(20));
+}
+
+/// JS/AD-4 and OKR-5 at the size of the largest drive and beyond: how long
+/// the graph takes to draw, and a question of one relation then. Run by hand:
+/// `cargo nextest run --release -p keeper-graph --features module --run-ignored only a_large_drive`.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "seconds of a release build"]
 async fn a_large_drive_answers_in_time() {
     for (nodes, links) in [(1_100u32, 150u32), (5_000, 15_000)] {
         let folders = nodes / 10;
@@ -974,8 +1190,667 @@ async fn a_large_drive_answers_in_time() {
             times[20],
             times[38]
         );
-        if !cfg!(debug_assertions) {
-            assert!(times[38] <= Duration::from_millis(50), "{:?}", times[38]);
+        assert!(times[38] <= Duration::from_millis(50), "{:?}", times[38]);
+    }
+}
+
+// ── what the search finds (story 5.7) ──────────────────────────────────
+
+/// One thing the tests' index holds.
+#[derive(Clone)]
+struct Held {
+    node: Option<String>,
+    entry: Option<String>,
+    name: &'static str,
+    text: &'static str,
+}
+
+/// An index of the tests' own. By words it finds what has any of them; by
+/// meaning it goes by [`embedded`]. As the real one, it answers by the words
+/// where it has no model, or where the model does not answer in time.
+struct Index {
+    held: Vec<Held>,
+    /// `Building` is a model that is late.
+    model: GraphSearchState,
+    /// How many of what it judged it leaves out.
+    lost: usize,
+    /// Another domain's: it answers nothing about this one.
+    elsewhere: bool,
+    takes: Duration,
+    asked: Mutex<Vec<SearchQuestion>>,
+}
+
+/// The test embedder: a text is which of these it speaks of.
+fn embedded(text: &str) -> [f64; 3] {
+    let text = text.to_lowercase();
+    [
+        ["mooring", "berth", "quay"],
+        ["fee", "cost", "charge"],
+        ["tide", "water", "ebb"],
+    ]
+    .map(|words| f64::from(u8::from(words.iter().any(|word| text.contains(word)))))
+}
+
+fn cosine(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dot = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
+    let length = (dot(a, a) * dot(b, b)).sqrt();
+    if length == 0.0 {
+        0.0
+    } else {
+        dot(a, b) / length
+    }
+}
+
+impl Index {
+    fn of(held: Vec<Held>) -> Self {
+        Self {
+            held,
+            model: GraphSearchState::Ready,
+            lost: 0,
+            elsewhere: false,
+            takes: Duration::ZERO,
+            asked: Mutex::default(),
         }
+    }
+
+    fn asked(&self) -> Vec<SearchQuestion> {
+        std::mem::take(&mut self.asked.lock().expect("asked"))
+    }
+
+    /// How well a thing fits, from 0 to 1, and whether by its text.
+    fn fits(&self, held: &Held, question: &SearchQuestion) -> (f64, bool) {
+        let share = |text: &str| {
+            let (text, mut all, mut has) = (text.to_lowercase(), 0.0, 0.0);
+            for word in question.text.to_lowercase().split_whitespace() {
+                all += 1.0;
+                has += f64::from(u8::from(text.contains(word)));
+            }
+            has / all
+        };
+        let words = share(held.text).max(share(held.name));
+        let meaning = cosine(embedded(held.text), embedded(&question.text));
+        let fits = match question.mode {
+            GraphSearchMode::Words => words,
+            _ if self.model != GraphSearchState::Ready => words,
+            GraphSearchMode::Meaning => meaning,
+            GraphSearchMode::Best => 1.0 - (1.0 - 0.9 * words) * (1.0 - 0.8 * meaning),
+        };
+        (fits, share(held.text) > 0.0 || meaning > 0.0)
+    }
+}
+
+impl SearchIndex for Index {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // 0 to 1000.
+    fn rank(&self, server: &str, domain: &str, question: &SearchQuestion) -> Option<SearchRanking> {
+        assert_eq!((server, domain), (SERVER, DB));
+        assert!(!question.text.is_empty() && question.text.trim() == question.text);
+        self.asked.lock().expect("asked").push(question.clone());
+        std::thread::sleep(self.takes);
+        if self.elsewhere {
+            return None;
+        }
+        let part = |text: &str| GraphSearchPartVm {
+            text: text.to_owned(),
+            hit: false,
+        };
+        let mut ranked: Vec<SearchRanked> = (self.held.iter())
+            .map(|held| (held, self.fits(held, question)))
+            .filter(|(_, (fits, _))| *fits > 0.0)
+            .map(|(held, (fits, by_text))| SearchRanked {
+                node: held.node.clone(),
+                entry: held.entry.clone(),
+                score: (fits * 1000.0).round() as u32,
+                reasons: vec![match (question.mode, self.model) {
+                    (GraphSearchMode::Meaning, GraphSearchState::Ready) => {
+                        GraphSearchReason::Meaning
+                    }
+                    _ => GraphSearchReason::Words,
+                }],
+                title: vec![part(held.name)],
+                // In two parts, as the words that matched stand apart.
+                passage: match held.text.split_once(' ') {
+                    Some((first, rest)) if by_text => {
+                        vec![part(first), part(" "), part(rest)]
+                    }
+                    _ => Vec::new(),
+                },
+            })
+            .collect();
+        ranked.sort_by_key(|thing| std::cmp::Reverse(thing.score));
+        ranked.truncate(question.most);
+        if ranked.len() == question.most {
+            ranked.truncate(question.most - self.lost);
+        }
+        Some(SearchRanking {
+            ranked,
+            index: GraphSearchIndexVm {
+                words: GraphSearchState::Ready,
+                meaning: self.model,
+                ..GraphSearchIndexVm::default()
+            },
+        })
+    }
+}
+
+fn held(node: u32, name: &'static str, text: &'static str) -> Held {
+    Held {
+        node: Some(id(node)),
+        entry: None,
+        name,
+        text,
+    }
+}
+
+/// A file the map has no node of.
+fn loose(name: &'static str, text: &'static str) -> Held {
+    Held {
+        node: None,
+        entry: Some(id(9_000)),
+        name,
+        text,
+    }
+}
+
+/// What an index holds of [`harbour`], and what it has not let go of yet.
+fn of_harbour() -> Vec<Held> {
+    vec![
+        loose("fees.txt", "The mooring fee of every pier."),
+        held(GONE, "Old chart", "The mooring fee of 1998."),
+        held(WORD, "okf:links_to", "The mooring fee links to the pier."),
+        held(777, "Never here", "The mooring fee of another drive."),
+        held(PILOT, "Pilot station", "What a berth costs for a night."),
+        held(TIDES, "Tide table", "When the water turns."),
+        held(JETTY, "Jetty repairs", "The quay is closed until May."),
+    ]
+}
+
+fn module(replica: Arc<dyn Replica>, index: Option<Arc<Index>>) -> LocalDispatcher {
+    let config = GraphConfig {
+        state: std::env::temp_dir(),
+        worker: None,
+        macos_evidence: false,
+        worker_sha256: None,
+        ledger: None,
+    };
+    let domain = DomainBinding {
+        server: SERVER.to_owned(),
+        database: DB.to_owned(),
+        actor: "ana".to_owned(),
+        client: "dev1".to_owned(),
+        source: Ok(Source {
+            database: DB.to_owned(),
+            replica,
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        }),
+    };
+    let index = index.map(|index| index as Arc<dyn SearchIndex>);
+    let module = GraphModule::searching(config, vec![domain], None, index);
+    let info = keeper_runtime::AppInfo {
+        version: "test".into(),
+        build: "test".into(),
+        snapshot_digest: String::new(),
+        domains: Vec::new(),
+        reserved_actions: Vec::new(),
+    };
+    let modules: Vec<Arc<dyn keeper_runtime_api::Module>> = vec![Arc::new(module)];
+    (keeper_runtime::Runtime::build(info, modules).expect("starts")).1
+}
+
+impl World {
+    fn searching(ops: Vec<RowOp>, index: &Arc<Index>) -> Self {
+        let mut world = Self::of(ops);
+        let replica = Arc::clone(&world.replica) as Arc<dyn Replica>;
+        world.d = module(replica, Some(Arc::clone(index)));
+        world
+    }
+}
+
+/// E05-REQ-12: what means the same, joined with the folders that hold it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_query_starts_from_what_the_search_finds() {
+    let index = Arc::new(Index::of(of_harbour()));
+    let w = World::searching(harbour(), &index);
+    let query = "CALL search.meaning('mooring fee') YIELD node, score \
+                 MATCH (f:Folder)-[:contains]->(node) \
+                 RETURN f, node, score ORDER BY score DESC";
+    let answer = w.ask(query).await;
+    assert_eq!(answer.problem, None);
+    assert_eq!(answer.columns, ["f", "node", "score"]);
+    let mut texts: Vec<Vec<&str>> = (answer.rows.iter())
+        .map(|row| row.iter().map(|cell| cell.text.as_str()).collect())
+        .collect();
+    // Two folders hold one of them, at one score.
+    texts[1..].sort_unstable();
+    assert_eq!(
+        texts,
+        [
+            ["Notes", "Pilot station", "1.0"],
+            ["Aside", "Jetty repairs", "0.707"],
+            ["Notes", "Jetty repairs", "0.707"],
+        ]
+    );
+    assert_eq!(answer.rows[0][1].nodes[0].path[1].title, "Notes");
+    assert_eq!(answer.rows[0][2].kind, GraphCypherCellKind::Number);
+
+    // Each way of searching, and the passage: null where a name alone matched.
+    for (call, expected) in [
+        (
+            "search.words('berth')",
+            json!([["Pilot station", 1.0, "What a berth costs for a night."]]),
+        ),
+        (
+            "search.words('pilot closed')",
+            json!([
+                ["Pilot station", 0.5, null],
+                ["Jetty repairs", 0.5, "The quay is closed until May."]
+            ]),
+        ),
+        (
+            "search.best('  ebb \t')",
+            json!([["Tide table", 0.8, "When the water turns."]]),
+        ),
+        ("search.words('ebb')", json!([])),
+        ("search.words(null)", json!([])),
+        (
+            "SEARCH.Meaning('ebb', 1)",
+            json!([["Tide table", 1.0, "When the water turns."]]),
+        ),
+    ] {
+        let query =
+            format!("CALL {call} YIELD node, score, passage RETURN node.title, score, passage");
+        assert_eq!(w.rows(&query).await, expected, "{query}");
+    }
+    // The words come from a parameter, and without `YIELD` all columns do.
+    let answer = w
+        .call(json!({"query": "CALL search.words($words)", "params": json!({"words": "quay"}).to_string()}))
+        .await
+        .expect("an answer");
+    assert_eq!(answer.columns, ["node", "score", "passage"]);
+    assert_eq!(answer.rows.len(), 1);
+}
+
+/// A search yields as many nodes as are wanted, however many things the
+/// index ranks before them that the graph does not show.
+#[tokio::test(flavor = "current_thread")]
+async fn what_the_graph_does_not_show_is_passed_over_and_not_counted() {
+    let good = "The harbour is good.";
+    let asks = |index: &Index| -> Vec<usize> { index.asked().iter().map(|q| q.most).collect() };
+    let query = |most: &str| {
+        format!(
+            "CALL search.words('good harbour'{most}) YIELD node, score RETURN node.title, score"
+        )
+    };
+    let three = json!([
+        ["Tide table", 1.0],
+        ["Pilot station", 1.0],
+        ["Jetty repairs", 0.5]
+    ]);
+    let nodes = [
+        held(TIDES, "Tide table", good),
+        // One node twice, as when two files are its own.
+        held(TIDES, "Tide table", good),
+        held(PILOT, "Pilot station", good),
+        held(JETTY, "Jetty repairs", "Good."),
+    ];
+    for (before, most, asked) in [
+        (0, "", vec![1_000]),
+        (995, ", 3", vec![1_000]),
+        (999, ", 1", vec![1_000]),
+        (999, ", 2", vec![1_000, 4_000]),
+        (3_000, "", vec![1_000, 4_000]),
+        (4_000, ", 500", vec![1_000, 4_000, 16_000]),
+    ] {
+        let mut all: Vec<Held> = vec![loose("good.txt", good); before / 2];
+        all.extend(vec![held(GONE, "Old chart", good); before - before / 2]);
+        all.extend(nodes.clone());
+        let index = Arc::new(Index::of(all));
+        let w = World::searching(harbour(), &index);
+        let wanted = match most {
+            ", 1" => 1,
+            ", 2" => 2,
+            _ => 3,
+        };
+        let expected: Vec<Json> = three.as_array().expect("three")[..wanted].to_vec();
+        assert_eq!(
+            w.rows(&query(most)).await,
+            Json::from(expected),
+            "{before}{most}"
+        );
+        assert_eq!(asks(&index), asked, "{before}{most}");
+    }
+
+    // A few it left out are not the end of what the index has.
+    let mut index = Index::of(vec![loose("good.txt", good); 1_500]);
+    index.held.extend(nodes.clone());
+    index.lost = 7;
+    let index = Arc::new(index);
+    let w = World::searching(harbour(), &index);
+    assert_eq!(w.rows(&query("")).await, three);
+    assert_eq!(asks(&index), [1_000, 4_000]);
+
+    // So far the index is asked and no further, and an answer of nothing
+    // would not be true.
+    let mut index = Index::of(vec![loose("good.txt", good); 16_000]);
+    index.held.extend(nodes);
+    let index = Arc::new(index);
+    let w = World::searching(harbour(), &index);
+    let query = query("");
+    let problem = w.ask(&query).await.problem.expect("too many");
+    assert_eq!(asks(&index), [1_000, 4_000, 16_000]);
+    assert_eq!(
+        problem.message,
+        "Too many files that are not on the map fit these words: say more of what you look for."
+    );
+    assert_eq!(
+        &query[problem.start as usize..problem.end as usize],
+        "'good harbour'"
+    );
+
+    // Fifty where the query does not say, and five hundred at most.
+    let many = (1..=600).map(|n| held(n, "Entry", good)).collect();
+    let index = Arc::new(Index::of(many));
+    let w = World::searching(nested(700), &index);
+    for (most, rows) in [("", 50), (", 1", 1), (", 500", 500)] {
+        let query = format!("CALL search.words('good'{most}) YIELD node RETURN count(node)");
+        assert_eq!(w.rows(&query).await, json!([[rows]]));
+    }
+}
+
+/// A node merged into another is not shown, and a file the index knows
+/// alone, that has a node by now, is its node: once, as `graph.search` has it.
+#[tokio::test(flavor = "current_thread")]
+async fn what_changed_since_the_index_looked_is_as_the_graph_has_it() {
+    let good = "The harbour is good.";
+    let mut ops = harbour();
+    ops.push(with(
+        node(14, "Resource", "Tide table, twice", json!({})),
+        "merged_into_id",
+        json!(id(TIDES)),
+    ));
+    let entry = |entry| Held {
+        entry: Some(id(entry)),
+        ..loose("", good)
+    };
+    let index = Arc::new(Index::of(vec![
+        held(14, "Tide table, twice", good),
+        entry(5_002),
+        Held {
+            node: Some(id(GONE)),
+            ..entry(5_000)
+        },
+        held(TIDES, "Tide table", good),
+        held(PILOT, "Pilot station", good),
+        entry(5_999),
+    ]));
+    let w = World::searching(ops, &index);
+    assert_eq!(
+        w.rows("CALL search.words('good') YIELD node RETURN node.title")
+            .await,
+        json!([["Pilot station"], ["Tide table"]])
+    );
+}
+
+/// A call after a `MATCH` stands in every row of it, and asks once for the
+/// same words.
+#[tokio::test(flavor = "current_thread")]
+async fn a_call_in_many_rows_asks_once_for_the_same() {
+    let index = Arc::new(Index::of(of_harbour()));
+    let w = World::searching(harbour(), &index);
+    for (query, rows, asked) in [
+        (
+            "MATCH (n:File) CALL search.meaning('mooring fee') YIELD node WHERE node = n RETURN n.title",
+            2,
+            vec!["mooring fee"],
+        ),
+        (
+            "MATCH (n:File) CALL search.meaning('mooring fee') YIELD node AS a CALL search.words('water') YIELD node AS b RETURN a, b",
+            6,
+            vec!["mooring fee", "water"],
+        ),
+        (
+            "MATCH (n) UNWIND ['quay', ' berth', 'quay '] AS w CALL search.words(w) YIELD node RETURN DISTINCT w",
+            3,
+            vec!["quay", "berth"],
+        ),
+        (
+            "MATCH (n:File) CALL search.words(n.title) YIELD node RETURN n, node",
+            3,
+            vec!["Tide table", "Pilot station", "Jetty repairs"],
+        ),
+        // Another way, or another number, is another question.
+        (
+            "MATCH (n:File) CALL search.words('quay') YIELD node AS a CALL search.best('quay') YIELD node AS b WITH DISTINCT a, b CALL search.best('quay', 1) YIELD node RETURN a, b, node",
+            2,
+            vec!["quay", "quay", "quay"],
+        ),
+        // Nothing matched, nothing is asked.
+        ("MATCH (n:Folder {title: 'x'}) CALL search.words('quay') YIELD node RETURN node", 0, vec![]),
+    ] {
+        let found = w.rows(query).await;
+        assert_eq!(found.as_array().map(Vec::len), Some(rows), "{query}: {found}");
+        let words: Vec<String> = index.asked().into_iter().map(|q| q.text).collect();
+        assert_eq!(words, asked, "{query}");
+    }
+    // The next query asks again: the index may have changed.
+    let query = "CALL search.words('quay') YIELD node RETURN node";
+    w.rows(query).await;
+    w.rows(query).await;
+    assert_eq!(index.asked().len(), 2);
+}
+
+/// An index still being built answers by meaning from what is in it; one
+/// that fell back on the words, or has nothing yet, did not do what was asked.
+#[test]
+fn what_is_found_by_meaning_is_told_from_what_is_not() {
+    let found = |meaning, reasons: &[GraphSearchReason]| {
+        let thing = |reason: &GraphSearchReason| SearchRanked {
+            node: None,
+            entry: None,
+            score: 1,
+            reasons: vec![*reason],
+            title: Vec::new(),
+            passage: Vec::new(),
+        };
+        by_meaning(&SearchRanking {
+            ranked: reasons.iter().map(thing).collect(),
+            index: GraphSearchIndexVm {
+                meaning,
+                ..GraphSearchIndexVm::default()
+            },
+        })
+        .is_ok()
+    };
+    use GraphSearchReason::{Meaning, Name, Words};
+    use GraphSearchState::{Absent, Building, Ready};
+    assert!(found(Ready, &[Meaning]) && found(Ready, &[]));
+    assert!(found(Building, &[Name, Meaning]));
+    assert!(!found(Building, &[Name, Words]) && !found(Building, &[]));
+    assert!(!found(Absent, &[]));
+}
+
+/// The answers a query keeps are let go of before they are many.
+#[test]
+fn the_answers_kept_for_a_query_have_a_limit() {
+    let mut kept = Answered::default();
+    let rows = vec![vec![
+        Value::Null,
+        Value::Null,
+        Value::from("x".repeat(1 << 20)),
+    ]];
+    let mut most = 0;
+    for i in 0..100 {
+        kept.keep((GraphSearchMode::Best, i.to_string(), 50), &rows);
+        most = most.max(kept.rows.len());
+        assert!(kept.bytes <= ANSWERS && kept.bytes >= kept.rows.len() << 20);
+        assert!((kept.rows).contains_key(&(GraphSearchMode::Best, i.to_string(), 50)));
+    }
+    assert_eq!(most, 15);
+}
+
+/// E05-REQ-10: the time in the index is the query's own, between two calls
+/// and after one.
+#[tokio::test(flavor = "current_thread")]
+async fn a_search_is_part_of_the_query_s_time() {
+    let slow = |takes| {
+        let mut index = Index::of(of_harbour());
+        index.takes = Duration::from_millis(takes);
+        let index = Arc::new(index);
+        (World::searching(harbour(), &index), index)
+    };
+    let ((many, of_many), (one, of_one)) = (slow(1_100), slow(5_200));
+    let queries = [
+        "UNWIND range(1, 20) AS i CALL search.words('fee ' + i) YIELD node RETURN node",
+        "CALL search.best('fee') YIELD node RETURN node",
+    ];
+    let begun = Instant::now();
+    let answers = tokio::join!(many.ask(queries[0]), one.ask(queries[1]));
+    let took = begun.elapsed();
+    for (query, answer) in queries.into_iter().zip([answers.0, answers.1]) {
+        let problem = answer.problem.expect(query);
+        assert_eq!(
+            problem.message,
+            "This takes too long: the query was stopped after 5 seconds. Say more about what you look for."
+        );
+        let marked = &query[problem.start as usize..problem.end as usize];
+        assert!(marked.starts_with("CALL search."), "{marked}");
+        assert!(answer.rows.is_empty());
+    }
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    assert_eq!((of_many.asked().len(), of_one.asked().len()), (5, 1));
+}
+
+/// A call that cannot be made says why on the exact words, with what to put
+/// there; a check says it too where it can be known, and never searches.
+#[tokio::test(flavor = "current_thread")]
+async fn a_search_that_cannot_be_made_says_which_words() {
+    let there = Arc::new(Index::of(of_harbour()));
+    let mut index = Index::of(of_harbour());
+    index.model = GraphSearchState::Absent;
+    let no_model = Arc::new(index);
+    let mut index = Index::of(of_harbour());
+    index.model = GraphSearchState::Building;
+    let late = Arc::new(index);
+    let mut index = Index::of(of_harbour());
+    index.elsewhere = true;
+    let elsewhere = Arc::new(index);
+    let w = World::of(harbour());
+    let replica = || Arc::clone(&w.replica) as Arc<dyn Replica>;
+    let none = module(replica(), None);
+    let no_index = "This device keeps no search index of tgdrive.";
+    let most = "`most` is a whole number from 1 to 500.";
+    let long = format!(
+        "CALL search.best(«'{}'») YIELD node RETURN node",
+        "ż".repeat(513)
+    );
+    let ask = |d: &LocalDispatcher, query: &str, check: bool| {
+        let (d, input) = (
+            d.clone(),
+            json!({"target": target(), "query": query, "check": check}),
+        );
+        async move {
+            let answer = d.call("graph.cypher", input).await.expect("an answer");
+            serde_json::from_value::<GraphCypherVm>(answer).expect("the answer's shape")
+        }
+    };
+    // The index, the query, what is said and offered, and whether a check
+    // can tell.
+    #[rustfmt::skip]
+    let mistakes = [
+        (None, "MATCH (n {title: '😀'}) CALL «search.words»('fee') YIELD node RETURN node", no_index, None, true),
+        (None, "CALL «search.meaning»('fee', 501) YIELD node RETURN node", no_index, None, true),
+        (Some(&elsewhere), "CALL «search.best»('fee') YIELD node RETURN node", no_index, None, false),
+        (Some(&no_model), "RETURN '😀' AS x UNION CALL «search.meaning»('fee') YIELD node RETURN node AS x", "This device has no meaning model.", Some("search.words"), false),
+        (Some(&late), "CALL «search.meaning»('fee') YIELD node RETURN node", "The search by meaning is not ready yet: try again in a moment.", Some("search.words"), false),
+        // Not even by the words is there anything, and that proves nothing.
+        (Some(&late), "CALL «search.meaning»('ebb') YIELD node RETURN node", "The search by meaning is not ready yet: try again in a moment.", Some("search.words"), false),
+        (Some(&there), "CALL search.words('fee', «0») YIELD node RETURN node", most, Some("1"), true),
+        (Some(&there), "CALL search.words('fee', «501») YIELD node RETURN node", most, Some("500"), true),
+        (Some(&there), "CALL search.words('fee', «-3») YIELD node RETURN node", most, Some("1"), true),
+        (Some(&there), "CALL search.words('fee', «'many'») YIELD node RETURN node", most, None, true),
+        (Some(&there), "CALL search.words('fee', «2.0») YIELD node RETURN node", most, None, true),
+        (Some(&there), "CALL search.words('fee', «null») YIELD node RETURN node", most, None, true),
+        (Some(&there), "CALL search.words(«5») YIELD node RETURN node", "The words to search for are a text.", None, true),
+        (Some(&there), "MATCH (n:Folder) CALL search.words(«n») YIELD node RETURN node", "The words to search for are a text.", None, false),
+        (Some(&there), "CALL search.words(«' '») YIELD node RETURN node", "There are no words here to search for.", None, true),
+        (Some(&there), long.as_str(), "A search takes at most 512 characters: `left(…, 512)` takes the first.", None, true),
+        (Some(&there), "CALL search.words('fee') YIELD node, «scor» RETURN node", "`search.words` yields `node`, `score` and `passage`, not `scor`.", Some("score"), true),
+        (Some(&there), "CALL «search.meanings»('fee') YIELD node RETURN node", "No procedure is called `search.meanings`; did you mean `search.meaning`?", Some("search.meaning"), true),
+        (Some(&there), "«CALL search.words()» YIELD node RETURN node", "", None, true),
+    ];
+    for (index, marked, says, instead, known) in mistakes {
+        let d = match index {
+            Some(index) => module(replica(), Some(Arc::clone(index))),
+            None => none.clone(),
+        };
+        let query = marked.replace(['«', '»'], "");
+        let answer = ask(&d, &query, false).await;
+        assert!(answer.rows.is_empty() && answer.columns.is_empty());
+        let problem = answer.problem.expect(marked);
+        if says.is_empty() {
+            // The signature, which the clause's words are wrong by.
+            let signature = SEARCHES[0].signature;
+            assert_eq!(
+                problem.message,
+                format!("`search.words` is called as `{signature}`.")
+            );
+        } else {
+            let units: Vec<u16> = query.encode_utf16().collect();
+            let words =
+                String::from_utf16_lossy(&units[problem.start as usize..problem.end as usize]);
+            let expected = marked.split(['«', '»']).nth(1).expect("marked");
+            assert_eq!(words, expected, "{marked}: {problem:?}");
+            assert_eq!(problem.message, says);
+        }
+        assert_eq!(problem.replacement.as_deref(), instead, "{marked}");
+        assert!(!problem.unfinished);
+        if let Some(index) = index {
+            index.asked();
+        }
+        let checked = ask(&d, &query, true).await.problem;
+        assert_eq!(checked, known.then_some(problem), "{marked}");
+        if let Some(index) = index {
+            assert!(index.asked().is_empty(), "a check searches nothing");
+        }
+        // What is offered is right.
+        if let Some(better) = instead {
+            let parts: Vec<&str> = marked.split(['«', '»']).collect();
+            let better = format!("{}{better}{}", parts[0], parts[2]);
+            assert_eq!(ask(&d, &better, false).await.problem, None, "{better}");
+        }
+    }
+    // A right call is right to a check, and so is all it begins with.
+    let d = module(replica(), Some(Arc::clone(&there)));
+    let query = "CALL search.words('mooring fee', 25) YIELD node, score AS s, passage RETURN node, s, passage";
+    for (end, _) in query.char_indices().chain([(query.len(), ' ')]) {
+        let begun = &query[..end];
+        if let Some(problem) = ask(&d, begun, true).await.problem {
+            assert!(
+                problem.unfinished || problem.end - problem.start == 1,
+                "{begun}: {problem:?}"
+            );
+        }
+    }
+    assert!(there.asked().is_empty());
+}
+
+/// INV-18, JS/AD-2: a domain whose server refused this device, or that is
+/// closed, is not searched, and that is not for want of a model.
+#[tokio::test(flavor = "current_thread")]
+async fn a_refused_or_closed_domain_finds_nothing() {
+    let index = Arc::new(Index::of(of_harbour()));
+    let w = World::searching(harbour(), &index);
+    let query = "CALL search.meaning('mooring fee') YIELD node RETURN count(node)";
+    assert_eq!(w.rows(query).await, json!([[2]]));
+    assert_eq!(index.asked().len(), 1);
+    for link in [LinkState::Refused, LinkState::Closed] {
+        let refused = Recording::new(Arc::clone(&w.replica), link);
+        let d = module(Arc::new(refused), Some(Arc::clone(&index)));
+        let answer = d
+            .call("graph.cypher", json!({"target": target(), "query": query}))
+            .await
+            .expect("an answer");
+        assert_eq!(answer["rows"][0][0]["value"], json!(0), "{answer}");
+        assert!(index.asked().is_empty());
     }
 }

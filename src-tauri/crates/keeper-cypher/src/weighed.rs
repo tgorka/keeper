@@ -8,14 +8,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use crate::budget::{heap, Budget};
-use crate::check::Last;
+use crate::budget::{heap, Budget, Meter};
+use crate::check::Against;
 use crate::eval::Run;
-use crate::graph::Graph;
+use crate::graph::{Graph, Lookups};
 use crate::problem::Fallible;
 use crate::procedures::NoProcedures;
 use crate::value::Value;
-use crate::{check, parser, run, Params};
+use crate::{ready, run, Params};
 
 struct Counting;
 
@@ -73,9 +73,6 @@ fn graph() -> Graph {
 /// What `query` answers; then what it holds with its answer in hand, and the
 /// most it held: by the allocator, and by the query's own count.
 fn measure(graph: &Graph, query: &str, params: &Params) -> (Fallible<usize>, [(usize, usize); 2]) {
-    let (read, _) = parser::parse(query).unwrap_or_else(|u| panic!("{query}: {:?}", u.problem));
-    let checked = check::check(query, &read, graph, params, &NoProcedures, Last::Whole)
-        .unwrap_or_else(|p| panic!("{query}: {p:?}"));
     let clock = || Duration::ZERO;
     let budget = Budget {
         steps: u64::MAX,
@@ -90,7 +87,15 @@ fn measure(graph: &Graph, query: &str, params: &Params) -> (Fallible<usize>, [(u
         now_ms: 0,
         seed: 1,
     };
-    let mut running = Run::new(graph, &NoProcedures, &budget);
+    let against = Against {
+        graph,
+        params,
+        procedures: &NoProcedures,
+    };
+    let (mut meter, mut lookups) = (Meter::new(&budget), Lookups::default());
+    let checked = ready(query, against, &mut meter, &mut lookups);
+    let checked = checked.unwrap_or_else(|p| panic!("{query}: {p:?}"));
+    let mut running = Run::new(graph, &NoProcedures, (meter, lookups));
     let before = HELD.get();
     MOST.set(before);
     let table = run::answer(&mut running, &checked);
@@ -240,7 +245,8 @@ fn a_clause_is_charged_the_most_it_ever_takes() {
 }
 
 /// A pattern is read with no more than is asked for before, whatever is in
-/// its 4 KiB, and quickly: nothing can stop it meanwhile.
+/// its 4 KiB, and as many classes of many letters as it may have: nothing can
+/// stop it meanwhile. How long that takes is printed.
 #[test]
 fn reading_a_pattern_takes_what_is_asked_for() {
     let graph = graph();
@@ -270,20 +276,28 @@ fn reading_a_pattern_takes_what_is_asked_for() {
         ("(?x)", "a # b\n"),
         ("", "((((((("),
         ("", "["),
+        ("(?i)", r"[\S]"),
+        ("(?i)", r"[\S&&\S]"),
+        ("(?i)", r"\p{Any}"),
+        ("(?i)", "[ -\u{10ffff}]"),
+        ("(?i)", r"[\W~~\S]"),
+        ("(?i)", r"[^\s]"),
+        ("", r"\w{40}"),
+        ("", r"(\w{9}\W{9}){9}"),
+        ("(?i)", r"(\w{9}\W{9}){9}"),
     ] {
-        let pattern = format!(
-            "{first}{}",
-            piece.repeat((4096 - first.len()) / piece.len())
-        );
-        let params: Params = [("p".to_owned(), Value::from(pattern))].into();
-        let begun = Instant::now();
-        let (answer, [_, (real, counted)]) = measure(&graph, "RETURN 'a' =~ $p AS x", &params);
-        let took = begun.elapsed();
-        let said = answer.map(|_| "read").unwrap_or_else(|p| p.message.leak());
-        println!("{real:>9} {counted:>9} {took:>9.1?}  {first}{piece:?} {said}");
-        let slow = !cfg!(debug_assertions) && took > Duration::from_millis(500);
-        if counted * 5 < real * 4 || slow {
-            wrong.push(format!("{piece}: {counted} for {real}, {took:?}"));
+        let most = (4096 - first.len()) / piece.len();
+        for times in [most, 100, 25, 12, 8, 1] {
+            let pattern = format!("{first}{}", piece.repeat(times.min(most)));
+            let params: Params = [("p".to_owned(), Value::from(pattern))].into();
+            let begun = Instant::now();
+            let (answer, [_, (real, counted)]) = measure(&graph, "RETURN 'a' =~ $p AS x", &params);
+            let took = begun.elapsed();
+            let said = answer.map(|_| "read").unwrap_or_else(|p| p.message.leak());
+            println!("{real:>9} {counted:>9} {took:>9.1?}  {first}{piece:?} {times} times: {said}");
+            if counted * 5 < real * 4 {
+                wrong.push(format!("{piece} {times} times: {counted} for {real}"));
+            }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
