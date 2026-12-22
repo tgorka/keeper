@@ -221,6 +221,9 @@ async function askWords(atlas: Atlas, { question, hidden, after }: Asked): Promi
   return { ...found, rows: null, table: null, truncated: false, problem: null };
 }
 
+/** A kept search asks its question again as the bar does (`places/kept-search.ts`). */
+export { askCypher, askWords };
+
 /** What is kept under Recent now, `held` where nothing can be read. */
 function recentNow(held: readonly RecentSearch[]): readonly RecentSearch[] {
   const kept = readRecent();

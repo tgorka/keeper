@@ -9,7 +9,15 @@
  * jsdom lays nothing out: the setup's shim answers every element's rect as 1024×768 at the origin,
  * so a point of the art at stage percent (x, y) is client pixel (10.24 x, 7.68 y) here.
  */
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import axe from "axe-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { writeCookie } from "@/components/ui/cookie-writer";
@@ -18,6 +26,7 @@ import { RIVER_IDS } from "../../../dev/river-fixture";
 import { type RiverTransport, riverTransport } from "../../../dev/river-transport";
 import { AMBIENCE_COOKIE, insideWater, MAX_LEAVES, SCENES } from "./ambience.ts";
 import RiverView from "./river-view";
+import { useAmbience } from "./use-ambience";
 
 function rig(): RiverTransport {
   const transport = riverTransport();
@@ -156,6 +165,18 @@ describe("light (E02-REQ-36)", () => {
     resetCoreClientForTest();
     await opened();
     expect(view()).toHaveAttribute("data-light", "dusk");
+  });
+
+  it("is chosen by name too, and kept beside Motion as L keeps it", () => {
+    const { result, unmount } = renderHook(() => useAmbience("bend", null));
+    act(() => result.current.toggleMotion());
+    act(() => result.current.setLight("dusk"));
+    expect(result.current.light).toBe("dusk");
+    unmount();
+    const { result: next } = renderHook(() => useAmbience("bend", null));
+    expect(next.current).toMatchObject({ light: "dusk", motion: false });
+    act(() => next.current.cycleLight());
+    expect(next.current.light).toBe("soft-shade");
   });
 
   it("falls back to Soft shade on a bad cookie", async () => {
