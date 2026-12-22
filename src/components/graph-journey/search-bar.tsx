@@ -9,6 +9,7 @@
  */
 import { Search as SearchIcon, X } from "lucide-react";
 import {
+  type ClipboardEvent,
   type FocusEvent,
   Fragment,
   forwardRef,
@@ -31,17 +32,19 @@ import { cn } from "@/lib/utils";
 import { domainOf, driveKey } from "./atlas";
 import type { CypherPanelProps } from "./cypher/contract";
 import { DriveMark } from "./drive-marks";
-import { withProperty, withTag } from "./find-rules";
+import { type Added, withNamedProperty, withTag } from "./find-rules";
 import { AddChip, BANDS, Chip, KINDS } from "./finder";
 import { PRIORITY_LABEL, useSearchChordLabel } from "./layout";
 import type { SearchQuestion } from "./search-question";
 import {
+  isQuery,
   MAX_ASKED,
   type Question,
   type SearchAnswer,
   type SearchState,
   type useCypherHelp,
 } from "./use-search";
+import "./search-bar.css";
 
 /** Where a query is written, whichever panel holds it. */
 const QUERY_FIELD = ".journey-cypher :is(textarea, [contenteditable='true'])";
@@ -155,6 +158,16 @@ export function namedFilters(question: SearchQuestion, drives: readonly DomainVm
     })),
   ];
 }
+
+/** What narrows `question`, in words that go on from “Search”; `null` when nothing does. */
+function limits(question: SearchQuestion, drives: readonly DomainVm[]): string | null {
+  const named = namedFilters(question, drives).map(({ label }) => label);
+  return named.length === 0 ? null : named.join(", ").replace(/^Only/, "only");
+}
+
+/** Whether two questions are asked of the same place. */
+const samePlace = (a: SearchQuestion, b: SearchQuestion): boolean =>
+  JSON.stringify([a.drives, a.under?.id]) === JSON.stringify([b.drives, b.under?.id]);
 
 /** The drives to choose from: those on the map, and those `question` names though they are not. */
 function drivesOffered(
@@ -304,6 +317,10 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
   const cypher = question.how === "cypher";
   const empty = question.text.trim() === "";
   const standing = answer !== null || waiting;
+  /** What the words are searched for in, when that is not everything; the stone says it of an answer. */
+  const limited = cypher || !empty ? null : limits(question, drives);
+  /** Where the panel's help stands. */
+  const [below, setBelow] = useState<HTMLElement | null>(null);
   const state = unfolded ? "open" : standing ? "answer" : "folded";
   const [notice, setNotice] = useState<string | null>(null);
   useGrowth(bar, `${state} ${cypher}`, motion);
@@ -495,33 +512,65 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     search.setHow(id);
   };
 
+  // A paste is one press, and may be a query whole: its lines, and all of it, which the words' field
+  // would not take.
+  const onPaste = (event: ClipboardEvent<HTMLInputElement>) => {
+    const { value, selectionStart, selectionEnd } = event.currentTarget;
+    const [from, to] = [selectionStart ?? value.length, selectionEnd ?? value.length];
+    const pasted = event.clipboardData.getData("text/plain").replace(/\r\n?/g, "\n");
+    const whole = value.slice(0, from) + pasted + value.slice(to);
+    setNotice(null);
+    if (isQuery(whole)) {
+      event.preventDefault();
+      wanted.current = { query: true };
+      search.unfold();
+      search.paste(whole);
+    } else if (whole.length > MAX_ASKED) {
+      setNotice(`The first ${MAX_ASKED} letters are searched for: no search takes more.`);
+    }
+  };
+
+  const mistaken = answer?.question.how === "cypher" ? answer : null;
   const panel: CypherPanelProps = {
     query: question.text,
-    onChange: (text) => search.change({ text }),
+    onChange: (text, whole) => search.change({ text }, whole),
     onRun: (text, sentence) => {
       const same = text === question.text;
       ran.current = { before: answer, text, how: "cypher", folded: false };
       search.run({ text, sentence: sentence ?? (same ? question.sentence : null) });
     },
-    running: waiting,
+    onEverywhere: () => {
+      ran.current = { before: answer, text: question.text, how: "cypher", folded: false };
+      search.run({ drives: null, under: null });
+    },
+    // The same text asked of another place is another query.
+    running:
+      search.asking?.how === "cypher" && samePlace(search.asking, question)
+        ? search.asking.text
+        : null,
     problem:
-      answer?.question.how === "cypher" && answer.question.text === question.text.trim()
-        ? answer.problem
+      mistaken?.question.text === question.text.trim() && samePlace(mistaken.question, question)
+        ? mistaken.problem
         : null,
     vocabulary: help.vocabulary,
     check: help.check,
     titles: help.titles,
     onLeave,
+    below,
   };
 
+  // Beside a query that is written it empties the field; anywhere else it ends the search.
+  const writing = cypher && unfolded;
   const clear = (
     <button
       type="button"
       className="journey-search-clear"
-      aria-label="Clear search"
+      aria-label={writing ? "Empty the query" : "Clear search"}
+      title={writing ? "Empty the query" : undefined}
       onClick={() => {
-        search.end();
-        if (unfolded) wanted.current = { query: false };
+        if (writing) search.drop();
+        else search.end();
+        if (unfolded) wanted.current = { query: writing };
       }}
     >
       <X className="size-4" aria-hidden />
@@ -552,7 +601,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
             : ({ "--bar-w": `${veil.width}px`, "--bar-h": `${veil.height}px` } as object)
         }
       />
-      {cypher && unfolded ? (
+      {writing ? (
         <>
           <SearchIcon className="journey-search-icon" aria-hidden />
           <Suspense fallback={<PlainQuery {...panel} />}>
@@ -599,8 +648,9 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
                 type="search"
                 className="journey-search-input"
                 aria-label={`Search ${within}`}
+                aria-description={limited ?? undefined}
                 aria-busy={waiting}
-                placeholder={`Search ${within}`}
+                placeholder={`Search ${limited ?? within}`}
                 maxLength={MAX_ASKED}
                 spellCheck={false}
                 autoComplete="off"
@@ -610,12 +660,13 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
                   search.change({ text: event.target.value });
                 }}
                 onKeyDown={onKeyDown}
+                onPaste={onPaste}
               />
             )}
           </span>
           <span className="journey-search-end" data-grow="end">
             {waiting && <span className="journey-search-waiting">Searching…</span>}
-            {empty ? <kbd className="journey-kbd">{chord}</kbd> : clear}
+            {empty && limited === null ? <kbd className="journey-kbd">{chord}</kbd> : clear}
           </span>
         </div>
       )}
@@ -634,9 +685,22 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
               Search for these words instead
             </button>
           )}
+          {cypher && search.dropped !== null && (
+            <button
+              type="button"
+              className="journey-search-offer"
+              title={search.dropped}
+              onClick={() => {
+                wanted.current = { query: true };
+                search.putBack();
+              }}
+            >
+              Put back what you wrote
+            </button>
+          )}
         </div>
       )}
-      {unfolded && !cypher && (
+      {unfolded && (
         <div
           id={sheet}
           role="tabpanel"
@@ -650,10 +714,13 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
             notice={notice}
             onNotice={setNotice}
             onChange={search.change}
+            propertiesCalled={help.propertiesCalled}
           />
-          {empty && (
+          {cypher && <div ref={setBelow} className="journey-cypher" />}
+          {empty && !cypher && (
             <Before
               recent={search.recent}
+              drives={drives}
               questions={help.questions}
               onPick={pick}
               onAsk={({ query, parts }) => {
@@ -718,7 +785,7 @@ function Tabs({
           type="button"
           role="tab"
           aria-selected={one.id === how}
-          aria-controls={one.id === how && how !== "cypher" ? controls : undefined}
+          aria-controls={one.id === how ? controls : undefined}
           tabIndex={one.id === how ? 0 : -1}
           className="journey-search-tab"
           onClick={() => onPick(one.id, "press")}
@@ -730,7 +797,10 @@ function Tabs({
   );
 }
 
-/** Where to search: every drive, unless the person narrows it here (E05-REQ-02). */
+/**
+ * Where to search: every drive, unless the person narrows it here (E05-REQ-02). A query says for
+ * itself what it looks for, so it has only the chips that say where.
+ */
 function Where({
   question,
   drives,
@@ -738,6 +808,7 @@ function Where({
   notice,
   onNotice,
   onChange,
+  propertiesCalled,
 }: {
   question: SearchQuestion;
   drives: readonly DomainVm[];
@@ -745,8 +816,12 @@ function Where({
   notice: string | null;
   onNotice(notice: string | null): void;
   onChange(part: Partial<SearchQuestion>): void;
+  propertiesCalled(written: string): Promise<string[]>;
 }) {
   const { under, kind, priorities, tags, properties } = question;
+  const latest = useRef(properties);
+  latest.current = properties;
+  const cypher = question.how === "cypher";
   const change = (part: Partial<SearchQuestion>) => {
     onNotice(null);
     onChange(part);
@@ -761,10 +836,18 @@ function Where({
       next.length === drives.length && drives.every((one) => next.includes(driveKey(one)));
     change({ drives: all ? null : next });
   };
+  /** Nothing but the drives stands here. */
+  const alone = cypher && under === null && current === null;
+  if (alone && offered.length < 2) return null;
   return (
     <>
       {/* biome-ignore lint/a11y/useSemanticElements: a group of filter toggles, not a form's fieldset. */}
-      <div role="group" aria-label="Where to search" className="journey-search-where">
+      <div
+        role="group"
+        aria-label="Where to search"
+        className="journey-search-where"
+        data-drives={alone ? "" : undefined}
+      >
         {offered.length > 1 && (
           <>
             {offered.map((drive) => {
@@ -790,7 +873,7 @@ function Where({
                 </Chip>
               );
             })}
-            <span className="journey-search-rule" aria-hidden />
+            {!alone && <span className="journey-search-rule" aria-hidden />}
           </>
         )}
         {under !== null && under.id !== current?.id && (
@@ -806,68 +889,77 @@ function Where({
             Only under {current.title}
           </Chip>
         )}
-        {KINDS.map(({ id, label }) => (
-          <Chip
-            key={id}
-            pressed={kind === id}
-            onClick={() => change({ kind: kind === id ? null : id })}
-          >
-            {label}
-          </Chip>
-        ))}
-        {BANDS.map((band) => (
-          <Chip
-            key={band}
-            pressed={priorities.includes(band)}
-            onClick={() =>
-              change({
-                priorities: priorities.includes(band)
-                  ? priorities.filter((one) => one !== band)
-                  : [...priorities, band],
-              })
-            }
-          >
-            {PRIORITY_LABEL[band]}
-          </Chip>
-        ))}
-        {tags.map((tag) => (
-          <Chip
-            key={`#${tag}`}
-            pressed
-            onClick={() => change({ tags: tags.filter((one) => one !== tag) })}
-          >
-            #{tag}
-            <span className="sr-only"> (remove)</span>
-          </Chip>
-        ))}
-        {properties.map((pair) => (
-          <Chip
-            key={pair}
-            pressed
-            onClick={() => change({ properties: properties.filter((one) => one !== pair) })}
-          >
-            {pair}
-            <span className="sr-only"> (remove)</span>
-          </Chip>
-        ))}
-        <AddChip
-          label="Only with a tag"
-          placeholder="+ #tag"
-          onAdd={(raw) => {
-            const { list, notice } = withTag(tags, raw);
-            if (list !== tags) change({ tags: list });
-            onNotice(notice);
-          }}
-        />
-        <AddChip
-          label="Only with a property"
-          placeholder="+ key=value"
-          onAdd={(raw) => {
-            const { list, notice } = withProperty(properties, raw);
-            if (list !== properties) change({ properties: list });
-            onNotice(notice);
-          }}
-        />
+        {!cypher && (
+          <>
+            {KINDS.map(({ id, label }) => (
+              <Chip
+                key={id}
+                pressed={kind === id}
+                onClick={() => change({ kind: kind === id ? null : id })}
+              >
+                {label}
+              </Chip>
+            ))}
+            {BANDS.map((band) => (
+              <Chip
+                key={band}
+                pressed={priorities.includes(band)}
+                onClick={() =>
+                  change({
+                    priorities: priorities.includes(band)
+                      ? priorities.filter((one) => one !== band)
+                      : [...priorities, band],
+                  })
+                }
+              >
+                {PRIORITY_LABEL[band]}
+              </Chip>
+            ))}
+            {tags.map((tag) => (
+              <Chip
+                key={`#${tag}`}
+                pressed
+                onClick={() => change({ tags: tags.filter((one) => one !== tag) })}
+              >
+                #{tag}
+                <span className="sr-only"> (remove)</span>
+              </Chip>
+            ))}
+            {properties.map((pair) => (
+              <Chip
+                key={pair}
+                pressed
+                onClick={() => change({ properties: properties.filter((one) => one !== pair) })}
+              >
+                {pair}
+                <span className="sr-only"> (remove)</span>
+              </Chip>
+            ))}
+            <AddChip
+              label="Only with a tag"
+              placeholder="+ #tag"
+              onAdd={(raw) => {
+                const { list, notice } = withTag(tags, raw);
+                if (list !== tags) change({ tags: list });
+                onNotice(notice);
+                return notice === null;
+              }}
+            />
+            <AddChip
+              label="Only with a property"
+              placeholder="+ key=value"
+              onAdd={(raw) => {
+                const take = ({ list, notice }: Added) => {
+                  if (list !== latest.current) change({ properties: list });
+                  onNotice(notice);
+                  return notice === null;
+                };
+                const added = withNamedProperty(() => latest.current, raw, propertiesCalled);
+                return added instanceof Promise ? added.then(take) : take(added);
+              }}
+            />
+          </>
+        )}
       </div>
       {notice !== null && (
         <p className="journey-search-notice" role="status">
@@ -881,11 +973,13 @@ function Where({
 /** Before a word is typed: what was asked lately, and four sentences that ask the graph. */
 function Before({
   recent,
+  drives,
   questions,
   onPick,
   onAsk,
 }: {
   recent: SearchState["recent"];
+  drives: readonly DomainVm[];
   questions: readonly Question[] | null;
   onPick(question: SearchQuestion): void;
   onAsk(question: Question): void;
@@ -901,11 +995,15 @@ function Before({
           <ul>
             {recent.map(({ question, found }) => {
               const query = question.how === "cypher";
+              const said = question.sentence ?? question.text.replace(/\s+/g, " ");
+              // Two that say the same are told apart by where and for what they were asked.
+              const narrowed = namedFilters(question, drives).map(({ label }) => label);
               return (
                 <li key={JSON.stringify(question)}>
                   <button
                     type="button"
                     className="journey-search-item"
+                    title={[said, ...narrowed].join(" · ")}
                     onClick={() => onPick(question)}
                   >
                     <span
@@ -914,8 +1012,11 @@ function Before({
                         query && !question.sentence && "journey-search-code",
                       )}
                     >
-                      {question.sentence ?? question.text.replace(/\s+/g, " ")}
+                      {said}
                     </span>
+                    {narrowed.length > 0 && (
+                      <span className="journey-search-limits">{narrowed.join(", ")}</span>
+                    )}
                     <small>
                       {query ? plural(found, "row", "rows") : `${found.toLocaleString("en")} found`}
                     </small>
