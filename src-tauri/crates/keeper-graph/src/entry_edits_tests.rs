@@ -298,6 +298,55 @@ fn ops<'a>(all: &'a [Value], name: &str) -> Vec<&'a Value> {
     all.iter().filter(|op| op["op"] == name).collect()
 }
 
+/// A keeper-hq that takes no write of a node whose folder is gone, its archive
+/// included; else [`serve`].
+fn serve_older(replica: &SyncularReplica, sent: &Value) {
+    let gone = sent["payload"]["ops"]
+        .as_array()
+        .expect("operations")
+        .iter()
+        .filter(|op| op["op"] == "archive_node")
+        .any(|op| {
+            !replica
+                .query(
+                    "SELECT 1 AS one FROM kg_nodes n JOIN kg_file_refs r ON r.node_id = n.id \
+                     JOIN files_entries f ON f.id = r.entry_id \
+                     WHERE n.id = ?1 AND n.kind = 'Collection' AND f.lifecycle = 'deleted' \
+                     AND n.properties LIKE '%okf:directory%'",
+                    std::slice::from_ref(&op["id"]),
+                )
+                .expect("read")
+                .is_empty()
+        });
+    if gone {
+        let rows = vec![receipt(sent, "rejected", json!("invalid_change"))];
+        replica.mutate(rows).expect("refused");
+    } else {
+        serve(replica, sent);
+    }
+}
+
+fn receipt(sent: &Value, outcome: &str, reason: Value) -> RowOp {
+    let request_id = sent["request_id"].as_str().expect("an id");
+    let scope = client_scope("ana", "dev1");
+    let digest = request::digest(
+        "graph.apply",
+        &request::parse(sent.to_string().as_bytes()).expect("the request"),
+    )
+    .expect("a digest");
+    let accepted = outcome == "accepted";
+    upsert(
+        "kg_receipts",
+        json!({
+            "id": receipt_id("graph.apply", request_id, &scope), "client_scope": scope,
+            "descriptor": "graph.apply", "request_id": request_id, "request_digest": digest,
+            "outcome": outcome, "reason": reason,
+            "event_id": accepted.then(|| id(77)), "graph_seq": accepted.then_some("39"),
+            "detail": "{}", "recorded_at_ms": 1, "author_actor": "ana", "author_client": "dev1",
+        }),
+    )
+}
+
 /// The server's part: the operations applied to the rows a sync brings, and
 /// the receipt that says so.
 fn serve(replica: &SyncularReplica, sent: &Value) {
@@ -345,22 +394,7 @@ fn serve(replica: &SyncularReplica, sent: &Value) {
             other => panic!("{other} is not served here"),
         }
     }
-    let request_id = sent["request_id"].as_str().expect("an id");
-    let scope = client_scope("ana", "dev1");
-    let digest = request::digest(
-        "graph.apply",
-        &request::parse(sent.to_string().as_bytes()).expect("the request"),
-    )
-    .expect("a digest");
-    rows.push(upsert(
-        "kg_receipts",
-        json!({
-            "id": receipt_id("graph.apply", request_id, &scope), "client_scope": scope,
-            "descriptor": "graph.apply", "request_id": request_id, "request_digest": digest,
-            "outcome": "accepted", "reason": null, "event_id": id(77), "graph_seq": "39",
-            "detail": "{}", "recorded_at_ms": 1, "author_actor": "ana", "author_client": "dev1",
-        }),
-    ));
+    rows.push(receipt(sent, "accepted", Value::Null));
     replica.mutate(rows).expect("served");
 }
 
@@ -499,6 +533,62 @@ async fn a_saved_document_updates_only_what_it_gave() {
     assert!(same.ok && !same.kept, "{same:?}");
 }
 
+/// Saved twice offline, the second save builds on the first: one change waits,
+/// holding what the file says last and the view the person chose meanwhile.
+#[tokio::test(flavor = "current_thread")]
+async fn a_document_saved_twice_offline_keeps_both() {
+    let w = world(LinkState::Offline, None);
+    let texts = [
+        "title: Plan\ntype: note\nextra: place=home\n",
+        "title: Plan two\ntype: guide\nextra: place=sea\ntag: a\nlink: 10-notes/moved.md\n",
+        "title: Plan three\ntype: spec\nextra: place=hill\ntag: b\nlink: 10-notes/moved.md\n",
+    ];
+    let save = |n: usize| json!({"kind": "sync_document", "node_id": id(PLAN), "before": texts[n], "text": texts[n + 1]});
+    assert!(w.edit(save(0)).await.kept);
+    let view = w
+        .edit(json!({"kind": "set_view", "node_id": id(NOTES), "rows": 6}))
+        .await;
+    assert!(view.kept, "{view:?}");
+    assert!(w.edit(save(1)).await.kept);
+    let all = w.waiting().await;
+    let update = ops(&all, "update_node")
+        .into_iter()
+        .find(|op| op["id"] == json!(id(PLAN)))
+        .expect("the document's");
+    assert_eq!(update["set"]["title"], "Plan three");
+    assert_eq!(update["set_properties"]["okf:type"], "spec");
+    assert_eq!(
+        update["set_properties"]["okf:extra"],
+        json!({"place": "hill", "keeper": {"view": {"rows": 4}}})
+    );
+    let tags: Vec<&Value> = ops(&all, "add_tag").iter().map(|op| &op["tag"]).collect();
+    assert_eq!(tags, ["b"]);
+    assert_eq!(ops(&all, "create_edge").len(), 1, "{all:?}");
+}
+
+/// The last of the file's own keys gone, no empty `okf:extra` stays.
+#[tokio::test(flavor = "current_thread")]
+async fn a_documents_last_own_key_leaves_no_empty_map() {
+    let w = world(LinkState::Offline, None);
+    let bare = crate::river_tests::node(
+        MOVED,
+        "Resource",
+        "Moved",
+        file(MOVED, json!({"okf:extra": {"mood": "calm"}})),
+    );
+    w.replica.mutate(vec![bare]).expect("written");
+    let answer = w
+        .edit(json!({"kind": "sync_document", "node_id": id(MOVED),
+                     "before": "title: Moved\nextra: mood=calm\n", "text": "title: Moved\n"}))
+        .await;
+    assert!(answer.kept, "{answer:?}");
+    let all = w.waiting().await;
+    assert_eq!(
+        ops(&all, "update_node")[0]["remove_properties"],
+        json!(["okf:extra"])
+    );
+}
+
 // ── a folder taken off ─────────────────────────────────────────────────
 
 /// The folder and what only it holds go, deepest first; a member another
@@ -522,12 +612,9 @@ async fn a_deleted_folder_takes_only_its_own_with_it() {
     assert!(!root.ok, "{root:?}");
 }
 
-/// More members than one change holds go in several, the folder itself last;
-/// the folders the drive no longer has are let go of first, since the server
-/// takes no other write of a node whose folder is gone.
-#[tokio::test(flavor = "current_thread")]
-async fn a_large_folder_goes_in_several_changes() {
-    let w = world(LinkState::Connected, Some(serve));
+/// The folder deleted on the drive, with 150 pages in it: on the graph alone,
+/// so nothing but the folder's own rows say it is gone.
+fn many_pages(w: &World) {
     let mut s = Seed::new();
     for n in 0..150 {
         s.edge("contains", OLD, 20_000 + n, json!({}));
@@ -546,22 +633,63 @@ async fn a_large_folder_goes_in_several_changes() {
         entry(E + DEEP, E + OLD, "deep", "dir", "deleted"),
     ]);
     w.replica.mutate(s.ops).expect("seeded");
+}
+
+/// More members than one change holds go in several, the folder itself last,
+/// its binding kept: a folder brought back finds its node.
+#[tokio::test(flavor = "current_thread")]
+async fn a_large_folder_goes_in_several_changes() {
+    let w = world(LinkState::Connected, Some(serve));
+    many_pages(&w);
     let answer = w
         .edit(json!({"kind": "archive_tree", "node_id": id(OLD)}))
         .await;
     assert!(answer.ok, "{answer:?}");
-    let sent = w.recording.commands();
-    assert_eq!(sent.len(), 3);
-    let freed = sent[0].1["payload"]["ops"].as_array().expect("operations");
-    assert_eq!(freed.len(), 2, "{freed:?}");
-    assert!(
-        freed
-            .iter()
-            .all(|op| op["remove_properties"] == json!(["okf:directory"])),
-        "{freed:?}"
-    );
+    assert_eq!(w.recording.commands().len(), 2);
     assert!(!w.active(OLD) && !w.active(20_000) && !w.active(20_149));
     assert!(w.active(SHARED) && w.active(MOVED));
+    let held = w.row("kg_nodes", &id(OLD))["properties"].to_string();
+    assert!(held.contains("okf:directory"), "{held}");
+}
+
+/// Against a server that refuses it, the folders gone are let go of once and
+/// the archive goes through.
+#[tokio::test(flavor = "current_thread")]
+async fn an_older_server_is_given_the_folders_let_go_of_first() {
+    let w = world(LinkState::Connected, Some(serve_older));
+    many_pages(&w);
+    let answer = w
+        .edit(json!({"kind": "archive_tree", "node_id": id(OLD)}))
+        .await;
+    assert!(answer.ok, "{answer:?}");
+    let freed: Vec<Value> = w
+        .recording
+        .commands()
+        .iter()
+        .flat_map(|(_, sent)| sent["payload"]["ops"].as_array().cloned().expect("ops"))
+        .filter(|op| op["op"] == "update_node")
+        .collect();
+    assert_eq!(freed.len(), 2, "{freed:?}");
+    assert!(freed
+        .iter()
+        .all(|op| op["remove_properties"] == json!(["okf:directory"])));
+    assert!(!w.active(OLD) && !w.active(DEEP) && !w.active(20_149));
+}
+
+/// Offline, the whole of it waits: every change is kept once and the call
+/// ends.
+#[tokio::test(flavor = "current_thread")]
+async fn a_folder_deleted_offline_waits_whole() {
+    let w = world(LinkState::Offline, None);
+    many_pages(&w);
+    let answer = tokio::time::timeout(
+        Duration::from_secs(20),
+        w.edit(json!({"kind": "archive_tree", "node_id": id(OLD)})),
+    )
+    .await
+    .expect("it ends");
+    assert!(answer.kept, "{answer:?}");
+    assert_eq!(ops(&w.waiting().await, "archive_node").len(), 152);
 }
 
 // ── sent, wherever keeper runs ─────────────────────────────────────────

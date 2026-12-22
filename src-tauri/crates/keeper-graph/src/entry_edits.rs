@@ -64,8 +64,9 @@ pub const UNCHANGED: &str = "The map already says what this file says.";
 
 const NOT_HERE_YET: &str =
     "This item is not in this device's copy of the drive yet: try again in a moment.";
-/// The longest chain of folders walked, and of levels taken off at once.
-const MAX_DEPTH: usize = 64;
+/// The longest chain of folders walked: two operations each, inside
+/// [`MAX_EDIT`].
+const MAX_DEPTH: usize = 50;
 /// The most members one collection is read for when its tree is archived.
 const MAX_MEMBERS: usize = 10_000;
 /// The most operations one of these edits is, inside the protocol's bound (a
@@ -173,20 +174,6 @@ impl Graph<'_> {
             held.get(file_ref::DIRECTORY) == Some(&names)
                 || held.get(locator::MEMBER).and_then(|l| l.get("locator")) == Some(&names)
         }))
-    }
-
-    /// The domain's root collection, which stands for no folder.
-    fn root(&self) -> Result<Option<String>, String> {
-        Ok(self
-            .query(
-                "SELECT id, properties FROM kg_nodes WHERE graph = ?1 AND kind = 'Collection' \
-                 AND lifecycle = 'active' AND properties LIKE '%okf:profile_version%'",
-                &[json!(self.domain)],
-            )
-            .map_err(|e| e.sentence())?
-            .iter()
-            .find(|row| super::object(row.get("properties")).contains_key(PROFILE_VERSION))
-            .and_then(|row| text(row, "id")))
     }
 
     /// The order keys on `collection`'s active members.
@@ -345,6 +332,7 @@ pub(super) fn add(
     let mut missing = vec![entry];
     let mut holder = None;
     for folder in folders {
+        // The drive's own collection is its import's to make, never a file's.
         match graph.bound(overlay, &folder.id)?.filter(NodeRow::active) {
             Some(node) => {
                 holder = Some(node.id);
@@ -353,12 +341,8 @@ pub(super) fn add(
             None => missing.push(folder),
         }
     }
-    let holder = match holder {
-        Some(id) => id,
-        None => graph.root()?.ok_or_else(|| {
-            "The drive's import has not placed this folder on the map yet.".to_owned()
-        })?,
-    };
+    let holder =
+        holder.ok_or_else(|| "The drive's import has not placed it on the map yet.".to_owned())?;
     let held = current(graph, overlay, &holder)?;
     editable(&held)?;
     connectable(overlay, &held)?;
@@ -433,6 +417,9 @@ pub(super) fn add(
     }
     if let Some(facts) = &facts {
         for tag in &facts.tags {
+            if ops.len() >= MAX_EDIT {
+                break;
+            }
             ops.push(ChangeOp::AddTag {
                 node_id: node_id.clone(),
                 tag: tag.clone(),
@@ -514,8 +501,15 @@ pub(super) fn sync(
     after: &str,
     mint: &mut dyn FnMut() -> String,
 ) -> Result<(Vec<ChangeOp>, String), String> {
-    let now = current(graph, overlay, node_id)?;
+    let mut now = current(graph, overlay, node_id)?;
     editable(&now)?;
+    let mut tags: BTreeSet<String> = graph
+        .tags_of(node_id)
+        .map_err(|e| e.sentence())?
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect();
+    now.node = overlay.waited(now.node, &mut tags);
     let entries = graph.entries_of(node_id).map_err(|e| e.sentence())?;
     let ([entry], Some(read)) = (entries.as_slice(), graph.documents) else {
         return Err(UNCHANGED.to_owned());
@@ -557,7 +551,12 @@ pub(super) fn sync(
             let (old, new) = (was.properties.get(key), is.properties.get(key));
             if key == EXTRA {
                 if let Some(extra) = extra(old, new, held.get(key)) {
-                    set_properties.insert(key.clone(), extra);
+                    // Nothing of the file's nor a person's left: no key at all.
+                    if extra.is_empty() {
+                        remove_properties.push(key.clone());
+                    } else {
+                        set_properties.insert(key.clone(), Value::Object(extra));
+                    }
                     changed = true;
                 }
                 continue;
@@ -579,14 +578,11 @@ pub(super) fn sync(
     if changed {
         ops.push(op);
     }
-    let tags: BTreeSet<String> = graph
-        .tags_of(node_id)
-        .map_err(|e| e.sentence())?
-        .into_iter()
-        .map(|(text, _)| text)
-        .collect();
     let revision = Some(now.revision.clone());
     for tag in is.tags.difference(&was.tags).filter(|t| !tags.contains(*t)) {
+        if ops.len() >= MAX_EDIT {
+            break;
+        }
         ops.push(ChangeOp::AddTag {
             node_id: node_id.to_owned(),
             tag: tag.clone(),
@@ -594,6 +590,9 @@ pub(super) fn sync(
         });
     }
     for tag in was.tags.difference(&is.tags).filter(|t| tags.contains(*t)) {
+        if ops.len() >= MAX_EDIT {
+            break;
+        }
         ops.push(ChangeOp::RemoveTag {
             node_id: node_id.to_owned(),
             tag: tag.clone(),
@@ -601,7 +600,10 @@ pub(super) fn sync(
         });
     }
 
-    let edges = graph.document_links(node_id)?;
+    let leaving = overlay.archived_edges();
+    let mut edges = graph.document_links(node_id)?;
+    edges.retain(|(edge, _)| !leaving.contains(edge.id.as_str()));
+    let joining = overlay.created_edges();
     let same = |edge: &LinkEdge, to: &str, link: &DocumentLink| {
         edge.0.to == to && edge.0.relation == link.relation && edge.1 == link.properties
     };
@@ -612,7 +614,10 @@ pub(super) fn sync(
         let Some(to) = target_of(graph, overlay, &root.id, link)? else {
             continue;
         };
-        if edges.iter().any(|edge| same(edge, &to, link)) {
+        let waits = joining
+            .iter()
+            .any(|edge| edge.from == node_id && edge.to == to && edge.relation == link.relation);
+        if waits || edges.iter().any(|edge| same(edge, &to, link)) {
             continue;
         }
         let from = (node_id, Some(now.lifecycle_revision.as_str()));
@@ -644,7 +649,11 @@ pub(super) fn sync(
 /// `okf:extra` with the document's own keys as the file now has them; the
 /// view a person chose for the node (`keeper.view`) and every key the file
 /// never gave stay. `None`: nothing to write.
-fn extra(was: Option<&Value>, is: Option<&Value>, held: Option<&Value>) -> Option<Value> {
+fn extra(
+    was: Option<&Value>,
+    is: Option<&Value>,
+    held: Option<&Value>,
+) -> Option<Map<String, Value>> {
     let empty = Map::new();
     let of = |value: Option<&Value>| match value {
         Some(Value::Object(map)) => Some(map.clone()),
@@ -665,13 +674,12 @@ fn extra(was: Option<&Value>, is: Option<&Value>, held: Option<&Value>) -> Optio
             None => {}
         }
     }
-    (out != held).then_some(Value::Object(out))
+    (out != held).then_some(out)
 }
 
 /// Take `node_id` and what only it holds off the map, at most one change's
-/// worth at a time: first the folders deleted let go, then the nodes, the
-/// deepest first and `node_id` last, so a caller plans again until the change
-/// archives `node_id` itself.
+/// worth at a time: the deepest first and `node_id` last, so a caller plans
+/// again until the change archives `node_id` itself.
 pub(super) fn archive_tree(
     graph: &Graph<'_>,
     overlay: &Overlay,
@@ -731,39 +739,14 @@ pub(super) fn archive_tree(
             }
         }
     }
-    // A collection standing for a folder no longer on the drive lets go of it
-    // first, in a change of its own: the server takes no other write of a node
-    // whose folder is gone, and one change moves a node once.
-    let mut freed = Vec::new();
-    for id in &order {
-        if freed.len() == MAX_EDIT {
-            break;
-        }
-        let now = current(graph, overlay, id)?;
-        let entry = graph
-            .entries_of(id)
-            .map_err(|e| e.sentence())?
-            .into_iter()
-            .next();
-        let bound = now.node.properties.contains_key(file_ref::DIRECTORY);
-        let gone = match entry {
-            Some(entry) => graph.entry(&entry)?.is_none_or(|entry| !entry.live),
-            None => false,
-        };
-        if bound && gone && !overlay.archiving(id) {
-            let mut op = update(&now);
-            if let ChangeOp::UpdateNode {
-                remove_properties, ..
-            } = &mut op
-            {
-                remove_properties.push(file_ref::DIRECTORY.to_owned());
-            }
-            freed.push(op);
-        }
-    }
     let summary = format!("Take {} off the map", quoted(&top.node.title));
-    if !freed.is_empty() {
-        return Ok((freed, summary));
+    if graph.freeing {
+        let ops = freed(graph, overlay, &order)?;
+        return if ops.is_empty() {
+            Err(UNCHANGED.to_owned())
+        } else {
+            Ok((ops, summary))
+        };
     }
     let ops = order
         .iter()
@@ -778,6 +761,38 @@ pub(super) fn archive_tree(
         })
         .collect::<Result<Vec<_>, String>>()?;
     Ok((ops, format!("Take {} off the map", quoted(&top.node.title))))
+}
+
+/// The collections of `nodes` standing for a folder no longer on the drive, let
+/// go of it: a server older than keeper-hq's `archive a deleted folder's
+/// collection` takes no other write of such a node, its archive included, and
+/// one change moves a node once. The caller asks for it only once such a
+/// server refused the archive.
+fn freed(graph: &Graph<'_>, overlay: &Overlay, nodes: &[String]) -> Result<Vec<ChangeOp>, String> {
+    let mut out = Vec::new();
+    for id in nodes {
+        if out.len() == MAX_EDIT {
+            break;
+        }
+        let now = current(graph, overlay, id)?;
+        let entries = graph.entries_of(id).map_err(|e| e.sentence())?;
+        let gone = match entries.first() {
+            Some(entry) => graph.entry(entry)?.is_none_or(|entry| !entry.live),
+            None => false,
+        };
+        if !gone || !now.node.properties.contains_key(file_ref::DIRECTORY) {
+            continue;
+        }
+        let mut op = update(&now);
+        if let ChangeOp::UpdateNode {
+            remove_properties, ..
+        } = &mut op
+        {
+            remove_properties.push(file_ref::DIRECTORY.to_owned());
+        }
+        out.push(op);
+    }
+    Ok(out)
 }
 
 /// Whether `node`'s file is live outside `folder` (a move changes no

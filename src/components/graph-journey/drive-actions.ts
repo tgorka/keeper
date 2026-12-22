@@ -53,6 +53,8 @@ export interface SaveFileResult {
   conflictCopy?: boolean;
   /** `true` when the server recreated a deleted entry under a new `entryId`. */
   recreated?: boolean;
+  /** The node standing for a recreated file, when the map took it. */
+  nodeId?: string | null;
   /** What the graph did not take of a save the drive did. */
   notice?: string;
 }
@@ -288,9 +290,12 @@ async function graphStep(
   client: CoreClient,
   target: { server: string; domain: string },
   edit: GraphEditVm,
+  onNode?: (id: string) => void,
 ): Promise<string | null> {
   try {
     const answer: unknown = await client.call("graph.edit", { target, edit });
+    const made = stringField(answer, "created_node");
+    if (made !== null) onNode?.(made);
     if (isRecord(answer) && answer.ok === true && answer.kept === false) return null;
     const verdict = verdictOf(answer);
     return verdict.kind === "refused" ? verdict.sentence : null;
@@ -310,7 +315,9 @@ const AFTER_SYNC =
  */
 function mapTitle(name: string, isDir: boolean): string {
   if (isDir) return /^\d{1,3}-(.*\S.*)$/.exec(name)?.[1] ?? name;
-  return /^(.*\S.*)\.md$/i.exec(name)?.[1] ?? name;
+  const stem = /^(.+)\.md$/i.exec(name)?.[1];
+  // A document with no title of its own is its name, dashes and underscores read as spaces.
+  return stem?.replace(/[-_]/g, " ").trim() || name;
 }
 
 /** The extension of `name` (`.md`), or `null`: a dot file, a spaced or a long tail has none. */
@@ -439,11 +446,17 @@ export async function saveFileText(
         ? stringField(answer.recreated, "entry_id")
         : null;
     const nextEntryId = recreatedId ?? stringField(answer, "entry_id") ?? entryId;
+    // Another entry, so another node: the old one went with the file that was removed.
+    const placed =
+      document === undefined || nextEntryId === entryId
+        ? {}
+        : await placeOnMap(client, target, nextEntryId, text);
     return {
       outcome,
       sentence: "Saved (recreated file after it was removed elsewhere).",
       entryId: nextEntryId,
       recreated: true,
+      ...placed,
     };
   }
   const sentence =
@@ -481,12 +494,20 @@ async function placeOnMap(
   target: { server: string; domain: string },
   entryId: string | null,
   text?: string,
-): Promise<{ notice?: string }> {
-  if (entryId === null) return { notice: AFTER_SYNC };
-  const refused = await graphStep(client, target, { kind: "add_entry", entry_id: entryId, text });
+): Promise<{ nodeId: string | null; notice?: string }> {
+  if (entryId === null) return { nodeId: null, notice: AFTER_SYNC };
+  let nodeId: string | null = null;
+  const refused = await graphStep(
+    client,
+    target,
+    { kind: "add_entry", entry_id: entryId, text },
+    (id) => {
+      nodeId = id;
+    },
+  );
   return refused === null
-    ? {}
-    : { notice: `It is on the drive, but the map does not show it yet: ${refused}` };
+    ? { nodeId }
+    : { nodeId, notice: `It is on the drive, but the map does not show it yet: ${refused}` };
 }
 
 /**
@@ -599,7 +620,6 @@ export async function createDriveFolder(
       kind: "folder",
       name: folderName,
       entryId: made.id,
-      nodeId: null,
       path: made.path,
       ...(await placeOnMap(client, target, made.id)),
     };
@@ -651,30 +671,33 @@ export async function renameJourneyNode(
       ? normalizeSingleName(withKeptExtension(typed, driveTarget.name))
       : typed;
 
+  // The name it has already: nothing to do, and the title it shows may be the document's own.
+  if (driveTarget !== null && newName === driveTarget.name) {
+    return { name: newName, title: view.node.title };
+  }
+
   let proposed = false;
   if (driveTarget !== null) {
     if (driveTarget.drive === "" || driveTarget.path === "") {
       throw new Error("keeper could not determine this item's path on the drive.");
     }
-    if (newName !== driveTarget.name) {
-      if (shell !== undefined) {
-        await shell.rename(domain.domain, driveTarget.drive, driveTarget.path, newName);
-      } else {
-        const moved: unknown = await client.call("files.move", {
-          target,
-          entry: driveTarget.entryId,
-          to_drive: driveTarget.drive,
-          to: siblingDrivePath(driveTarget.path, newName),
-        });
-        const outcome =
-          isRecord(moved) && typeof moved.outcome === "string" ? moved.outcome : "accepted";
-        if (outcome === "refused" || outcome === "dropped") {
-          throw new Error(
-            stringField(moved, "refused") ?? "keeper could not rename this item on the drive.",
-          );
-        }
-        if (outcome === "proposed") proposed = true;
+    if (shell !== undefined) {
+      await shell.rename(domain.domain, driveTarget.drive, driveTarget.path, newName);
+    } else {
+      const moved: unknown = await client.call("files.move", {
+        target,
+        entry: driveTarget.entryId,
+        to_drive: driveTarget.drive,
+        to: siblingDrivePath(driveTarget.path, newName),
+      });
+      const outcome =
+        isRecord(moved) && typeof moved.outcome === "string" ? moved.outcome : "accepted";
+      if (outcome === "refused" || outcome === "dropped") {
+        throw new Error(
+          stringField(moved, "refused") ?? "keeper could not rename this item on the drive.",
+        );
       }
+      if (outcome === "proposed") proposed = true;
     }
   }
 

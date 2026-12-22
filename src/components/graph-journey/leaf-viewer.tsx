@@ -635,6 +635,8 @@ export function LeafViewer({
   const dirtyRef = useRef(false);
   const nodeRef = useRef(node);
   nodeRef.current = node;
+  /** The node a file recreated by a save stands for now, in place of `node`. */
+  const recreatedRef = useRef<{ of: string; id: string } | null>(null);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset display name override when opening a different node.
   useEffect(() => {
@@ -737,11 +739,15 @@ export function LeafViewer({
       setSaveMessage(null);
       try {
         const res = await saveFileText(client, domain, shown.entryId, nextText, {
-          nodeId: nodeRef.current.id,
+          nodeId:
+            recreatedRef.current?.of === nodeRef.current.id
+              ? recreatedRef.current.id
+              : nodeRef.current.id,
           before: savedText,
         });
         if (loadGenRef.current !== gen) return false;
         if (res.recreated && res.entryId !== shown.entryId) {
+          if (res.nodeId) recreatedRef.current = { of: nodeRef.current.id, id: res.nodeId };
           setShown((prev) => (prev.kind === "text" ? { ...prev, entryId: res.entryId } : prev));
         }
         if (res.conflictCopy) {

@@ -287,8 +287,6 @@ pub fn edit_gate(input: &Value, facts: &dyn Facts) -> Gate {
         | GraphEditVm::AddTag { node_id, .. }
         | GraphEditVm::RemoveTag { node_id, .. }
         | GraphEditVm::ArchiveNode { node_id }
-        | GraphEditVm::ArchiveTree { node_id }
-        | GraphEditVm::SyncDocument { node_id, .. }
         | GraphEditVm::RestoreNode { node_id }
         | GraphEditVm::SetPriority { node_id, .. }
         | GraphEditVm::SetView { node_id, .. } => node(node_id, &mut propose),
@@ -312,7 +310,11 @@ pub fn edit_gate(input: &Value, facts: &dyn Facts) -> Gate {
         }
         GraphEditVm::CreateNode { node_kind, .. } => created(node_kind, &mut propose),
         // A file's `Resource` or a folder's `Collection`, never gated.
-        GraphEditVm::CreateEntryNode { .. } | GraphEditVm::AddEntry { .. } => {}
+        GraphEditVm::CreateEntryNode { .. } => {}
+        // What a drive's file did is said by the person who made it do so.
+        GraphEditVm::AddEntry { .. }
+        | GraphEditVm::SyncDocument { .. }
+        | GraphEditVm::ArchiveTree { .. } => return Gate::Refuse("edit_of_a_file".into()),
     }
     match verdict {
         Some(reason) => Gate::ProposeOnly(reason),

@@ -67,7 +67,7 @@ pub(crate) fn read(path: &str, text: &str) -> DocumentFacts {
         properties.insert("okf:extra".to_owned(), extra);
     }
     DocumentFacts {
-        title: doc.title(),
+        title: title(path, &doc),
         description: Some(doc.description()).filter(|text| !text.is_empty()),
         tags: tags(&doc.meta),
         properties,
@@ -76,6 +76,18 @@ pub(crate) fn read(path: &str, text: &str) -> DocumentFacts {
             .chain(sources(base, &doc.meta))
             .collect(),
     }
+}
+
+/// [`Doc::title`], or the file's name where the document's heading is blank: a
+/// node has a title.
+fn title(path: &str, doc: &Doc) -> String {
+    let said = doc.title();
+    if !said.trim().is_empty() {
+        return said;
+    }
+    let stem = Doc::read(path, "").title();
+    let stem = stem.trim();
+    if stem.is_empty() { path } else { stem }.to_owned()
 }
 
 fn tags(meta: &yaml::Value) -> BTreeSet<String> {
@@ -273,6 +285,7 @@ mod tests {
     fn a_plain_document_is_its_heading_or_its_name() {
         assert_eq!(read("a/my-file.md", "text\n").title, "my file");
         assert_eq!(read("a/my-file.md", "\n# Said\n").title, "Said");
+        assert_eq!(read("a/my-file.md", "#   \nbody\n").title, "my file");
         // Nothing the graph would refuse, and nothing outside the drive.
         let odd = read("a.md", "---\n$x: 1\n---\n[up](../../b.md) [here](#top)\n");
         assert!(odd.properties.is_empty() && odd.links.is_empty(), "{odd:?}");

@@ -411,12 +411,23 @@ fn of_a_file(edit: &api::GraphEditVm) -> bool {
 
 /// What one planned change of an edit came to.
 enum Edited {
-    Refused(String),
+    Refused {
+        sentence: String,
+        /// The server said so, not this device.
+        by_server: bool,
+    },
     Kept {
         answer: EditAnswer,
         /// Nothing of the edit is left to plan.
         last: bool,
+        /// The server took it (it waits in the queue otherwise).
+        settled: bool,
     },
+}
+
+fn edit_answer(answer: EditAnswer) -> Reply {
+    serde_json::to_value(answer)
+        .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()))
 }
 
 /// An edit refused before anything was kept, for the reason `sentence` says.
@@ -715,25 +726,36 @@ impl GraphFacade {
             .with_queue(|q| q.intents())
             .ok()?
             .into_iter()
-            .find(|intent| intent.request_id == request_id)?;
-        if !intent.state.is_terminal() {
-            return None;
-        }
-        let (_, sentence) =
-            crate::ui::intent_sentence(intent.state, intent.outcome_code.as_deref());
-        if intent.state == State::Accepted {
-            source.replica.sync_now();
-            let started = Instant::now();
-            while !crate::ui::Graph::new(source.replica.as_ref(), &source.database).holds(moves)
-                && started.elapsed() < ROWS_WITHIN
-            {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+            .find(|intent| intent.request_id == request_id);
+        match intent {
+            Some(intent) if !intent.state.is_terminal() => None,
+            // Another edit of this node took it along: that one says what
+            // became of both.
+            Some(intent) if intent.state == State::Withdrawn => None,
+            Some(intent) if intent.state != State::Accepted => {
+                // Its caller is told here and now: nothing is left to show.
+                let _ = lifecycle.with_queue(|q| q.acknowledge(request_id));
+                let (_, sentence) =
+                    crate::ui::intent_sentence(intent.state, intent.outcome_code.as_deref());
+                Some((intent.state, sentence))
             }
-        } else {
-            // Its caller is told here and now: nothing is left to show.
-            let _ = lifecycle.with_queue(|q| q.acknowledge(request_id));
+            // Accepted; or let go of already, which only an accepted edit is
+            // (or one taken along) before its caller reads it.
+            _ => {
+                source.replica.sync_now();
+                let started = Instant::now();
+                let here = || {
+                    crate::ui::Graph::new(source.replica.as_ref(), &source.database).holds(moves)
+                };
+                while !here() && started.elapsed() < ROWS_WITHIN {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                (intent.is_some() || here()).then(|| {
+                    let (_, sentence) = crate::ui::intent_sentence(State::Accepted, None);
+                    (State::Accepted, sentence)
+                })
+            }
         }
-        Some((intent.state, sentence))
     }
 
     pub async fn discard(&self, _: &Decide, input: api::Discard) -> Reply {
@@ -1286,6 +1308,9 @@ impl GraphFacade {
     /// `archive_tree` may be more than one change: each is kept and sent like
     /// one edit, until the node itself is archived.
     pub async fn edit(&self, _: &Write, local: bool, input: api::Edit) -> Reply {
+        if entry_node(&input.edit) || (!local && of_a_file(&input.edit)) {
+            return edit_answer(refused_edit(ENTRY_NODE_ELSEWHERE.to_owned()));
+        }
         let whole = matches!(input.edit, api::GraphEditVm::ArchiveTree { .. });
         // The drive took it a moment ago; its rows may still be on their way.
         let (_, source) = self.bound(&input.target)?;
@@ -1304,32 +1329,67 @@ impl GraphFacade {
         {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        // A server that takes no write of a node whose folder is gone, its
+        // archive included, refuses the first change: the folders are let go
+        // of then, once, and the archive is asked for again.
+        let mut freed = false;
         loop {
-            let answer = match self.edit_once(local, &input).await? {
+            let answer = match self.edit_once(local, &input, false).await? {
                 Edited::Kept { last: false, .. } if whole => continue,
                 Edited::Kept { answer, .. } => answer,
-                Edited::Refused(sentence) => refused_edit(sentence),
+                Edited::Refused {
+                    sentence,
+                    by_server,
+                } => {
+                    if whole && by_server && !freed {
+                        freed = true;
+                        if self.free_folders(local, &input).await? {
+                            continue;
+                        }
+                    }
+                    refused_edit(sentence)
+                }
             };
-            return serde_json::to_value(answer)
-                .map_err(|e| OpError::new(ErrorCode::Internal, "internal", e.to_string()));
+            return edit_answer(answer);
         }
     }
 
-    async fn edit_once(&self, local: bool, input: &api::Edit) -> Result<Edited, OpError> {
+    /// Let the collections of an `archive_tree` go of the folders the drive no
+    /// longer has: whether any did, all of them accepted.
+    async fn free_folders(&self, local: bool, input: &api::Edit) -> Result<bool, OpError> {
+        let mut any = false;
+        loop {
+            match self.edit_once(local, input, true).await? {
+                Edited::Kept { answer, .. } if !answer.kept => return Ok(any),
+                Edited::Kept { settled: true, .. } => any = true,
+                _ => return Ok(false),
+            }
+        }
+    }
+
+    async fn edit_once(
+        &self,
+        local: bool,
+        input: &api::Edit,
+        freeing: bool,
+    ) -> Result<Edited, OpError> {
         let (binding, source) = self.bound(&input.target)?;
         let keeping = KEEPING.lock().await;
         let state = self.inner.config.state.clone();
         let server = binding.server.clone();
         let edit = input.edit.clone();
-        let refused = |sentence: &str| Ok(Edited::Refused(sentence.to_owned()));
-        if entry_node(&edit) || (!local && of_a_file(&edit)) {
-            return refused(ENTRY_NODE_ELSEWHERE);
-        }
+        let refused = |sentence: &str| {
+            Ok(Edited::Refused {
+                sentence: sentence.to_owned(),
+                by_server: false,
+            })
+        };
         let planning = source.clone();
         let documents = self.inner.documents;
         let (planned, link) = tokio::task::spawn_blocking(move || {
             let graph = crate::ui::Graph::new(planning.replica.as_ref(), &planning.database)
-                .reading(documents);
+                .reading(documents)
+                .freeing(freeing);
             let overlay = crate::river::overlay(&graph, &planning, &state, &server);
             let mut mint = || ulid::Ulid::new().to_string();
             (
@@ -1348,9 +1408,13 @@ impl GraphFacade {
                     sentence,
                     ..refused_edit(String::new())
                 };
-                return Ok(Edited::Kept { answer, last: true });
+                return Ok(Edited::Kept {
+                    answer,
+                    last: true,
+                    settled: false,
+                });
             }
-            Err(sentence) => return Ok(Edited::Refused(sentence)),
+            Err(sentence) => return refused(&sentence),
         };
         if !local && !planned.replaces.is_empty() {
             return refused(WAITING_HERE);
@@ -1374,13 +1438,22 @@ impl GraphFacade {
             sentence: vm.sentence,
             created_node: vm.created_node,
         };
+        let mut settled = false;
         if let (true, Some(request_id)) = (answer.kept, &answer.request_id) {
             match self
                 .settle(&input.target, &source, request_id, &planned.moves)
                 .await
             {
-                Some((State::Accepted | State::Proposed, sentence)) => answer.sentence = sentence,
-                Some((_, sentence)) => return Ok(Edited::Refused(sentence)),
+                Some((State::Accepted | State::Proposed, sentence)) => {
+                    settled = true;
+                    answer.sentence = sentence;
+                }
+                Some((_, sentence)) => {
+                    return Ok(Edited::Refused {
+                        sentence,
+                        by_server: true,
+                    })
+                }
                 None => {}
             }
         }
@@ -1393,9 +1466,13 @@ impl GraphFacade {
             _ => true,
         };
         if !answer.ok {
-            return Ok(Edited::Refused(answer.sentence));
+            return refused(&answer.sentence);
         }
-        Ok(Edited::Kept { answer, last })
+        Ok(Edited::Kept {
+            answer,
+            last,
+            settled,
+        })
     }
 
     /// Keep `planned` in `target`'s queue in one step with the withdrawal

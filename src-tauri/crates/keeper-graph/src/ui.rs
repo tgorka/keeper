@@ -271,6 +271,8 @@ pub struct Graph<'a> {
     replica: &'a dyn Replica,
     domain: &'a str,
     documents: Option<DocumentReader>,
+    /// An `archive_tree` lets go of the folders the drive no longer has.
+    freeing: bool,
 }
 
 /// Why a read could not be made.
@@ -302,7 +304,16 @@ impl<'a> Graph<'a> {
             replica,
             domain,
             documents: None,
+            freeing: false,
         }
+    }
+
+    /// With `freeing`, an `archive_tree` is planned as the change that lets
+    /// go of the deleted folders its collections stand for, and nothing else.
+    #[must_use]
+    pub fn freeing(mut self, freeing: bool) -> Self {
+        self.freeing = freeing;
+        self
     }
 
     /// With `documents`, what a Markdown document's text says of itself: the
@@ -828,6 +839,73 @@ impl Overlay {
             }
         }
         found
+    }
+
+    /// `node` as the edits waiting to sync, never sent, leave it, and the tags
+    /// they leave of `tags`: what an edit of a document saved twice offline
+    /// compares with, since it joins those edits.
+    fn waited(&self, mut node: NodeRow, tags: &mut BTreeSet<String>) -> NodeRow {
+        for pending in self
+            .pending
+            .iter()
+            .filter(|p| waiting(p.intent.state) && p.intent.state.never_sent())
+        {
+            for op in pending.change.iter().flat_map(Change::ops) {
+                match op {
+                    ChangeOp::UpdateNode {
+                        id,
+                        set,
+                        set_properties,
+                        remove_properties,
+                        ..
+                    } if *id == node.id => {
+                        if let Some(title) = &set.title {
+                            node.title.clone_from(title);
+                        }
+                        if let Some(description) = &set.description {
+                            node.description.clone_from(description);
+                            node.description_source_id = None;
+                        }
+                        node.properties.extend(set_properties.clone());
+                        for key in remove_properties {
+                            node.properties.remove(key);
+                        }
+                    }
+                    ChangeOp::CreateNode {
+                        id,
+                        title,
+                        description,
+                        properties,
+                        ..
+                    } if *id == node.id => {
+                        node.title.clone_from(title);
+                        node.description.clone_from(description);
+                        node.properties.clone_from(properties);
+                    }
+                    ChangeOp::AddTag { node_id, tag, .. } if *node_id == node.id => {
+                        tags.extend(normalise(tag));
+                    }
+                    ChangeOp::RemoveTag { node_id, tag, .. } if *node_id == node.id => {
+                        if let Some(tag) = normalise(tag) {
+                            tags.remove(&tag);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        node
+    }
+
+    /// The edges an edit waiting to sync archives.
+    fn archived_edges(&self) -> BTreeSet<&str> {
+        self.open_changes()
+            .flat_map(Change::ops)
+            .filter_map(|op| match op {
+                ChangeOp::ArchiveEdge { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn open_changes(&self) -> impl Iterator<Item = &Change> {

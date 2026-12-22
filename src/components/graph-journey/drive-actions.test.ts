@@ -364,6 +364,65 @@ describe("drive-actions operations", () => {
     );
   });
 
+  it("leaves the title alone when the file keeps its name", async () => {
+    const client = stubClient((op, input) => {
+      if (op === "graph.view_node") {
+        const folder = (input as { node: string }).node === "col-notes";
+        return makeView({
+          node: makeNode({ title: "Quarterly Plan" }),
+          locator: folder ? null : { entry_id: "e-1", format: null },
+          properties: folder
+            ? [
+                {
+                  key: "okf:directory",
+                  display: "files:tgdrive/e-dir",
+                  value: "files:tgdrive/e-dir",
+                  kind: "text",
+                  editable: false,
+                  lock: "source",
+                },
+              ]
+            : [],
+        });
+      }
+      if (op === "files.ls") {
+        const at = { drive: "main", parent_id: "e-dir" };
+        return {
+          folder: { ...at, id: "e-dir", name: "Notes", path: "Notes", kind: "dir" },
+          entries: [{ ...at, id: "e-1", name: "plan.md", path: "Notes/plan.md", kind: "file" }],
+        };
+      }
+      if (op === "files.move") return { outcome: "accepted" };
+      if (op === "graph.edit") return { ok: true, kept: true };
+      throw new Error(`unexpected ${op}`);
+    });
+    expect(await renameJourneyNode(client, DOMAIN, makeNode(), "plan.md")).toEqual({
+      name: "plan.md",
+      title: "Quarterly Plan",
+    });
+    expect(client.call).not.toHaveBeenCalledWith("graph.edit", expect.anything());
+    // A document with no title of its own is its name as the import reads it.
+    const moved = await renameJourneyNode(client, DOMAIN, makeNode(), "my-new_plan");
+    expect(moved).toMatchObject({ name: "my-new_plan.md", title: "my new plan" });
+  });
+
+  it("places a file a save recreated on the map again", async () => {
+    const client = stubClient((op) =>
+      op === "files.put"
+        ? { outcome: "recreated", recreated: { entry_id: "e-2" } }
+        : { ok: true, kept: true, created_node: "n-2" },
+    );
+    const saved = await saveFileText(client, DOMAIN, "e-1", "# Back\n", {
+      nodeId: "n-1",
+      before: "",
+    });
+    expect(saved).toMatchObject({ entryId: "e-2", nodeId: "n-2" });
+    expect(client.call).toHaveBeenLastCalledWith("graph.edit", {
+      target: { server: DOMAIN.server, domain: DOMAIN.domain },
+      edit: { kind: "add_entry", entry_id: "e-2", text: "# Back\n" },
+    });
+  });
+
   it("keeps the extension unless a new one is typed", () => {
     expect(withKeptExtension("plan", "old.md")).toBe("plan.md");
     expect(withKeptExtension("v1.2 notes", "old.md")).toBe("v1.2 notes.md");
