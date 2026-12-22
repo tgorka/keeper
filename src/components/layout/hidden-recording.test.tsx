@@ -14,6 +14,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
 }));
 
 import { AppShell } from "@/components/layout/app-shell";
+import { HIDDEN_RECORDING_POLL_MS } from "@/components/layout/recording-pane";
 import { BANNER_STOP_LABEL } from "@/components/recording/active-recording-banner";
 import { IDLE_RECORDING_STATUS } from "@/hooks/use-recording-session";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
@@ -42,6 +43,21 @@ it("draws the running recording's Stop once its view is hidden, and stops it", a
   await hideRecording();
   fireEvent.click(await screen.findByRole("button", { name: BANNER_STOP_LABEL }));
   expect(recordingStop).toHaveBeenCalledTimes(1);
+});
+
+it("draws a recording that went live after its view was hidden", async () => {
+  vi.useFakeTimers();
+  try {
+    recordingStatus.mockResolvedValue(IDLE_RECORDING_STATUS);
+    render(<AppShell />);
+    await hideRecording();
+    recordingStatus.mockResolvedValue(LIVE);
+    expect(screen.queryByRole("button", { name: BANNER_STOP_LABEL })).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(HIDDEN_RECORDING_POLL_MS));
+    expect(screen.getByRole("button", { name: BANNER_STOP_LABEL })).toBeTruthy();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("draws nothing when no recording runs", async () => {

@@ -149,6 +149,9 @@ export function startGate(
   };
 }
 
+/** How often a shell that hides Recording asks whether one runs after all. */
+export const HIDDEN_RECORDING_POLL_MS = 5_000;
+
 /**
  * The running recording, for a shell whose home hides the Recording view: the
  * same banner, with Stop, while the session is live and nothing after it. What
@@ -156,7 +159,9 @@ export function startGate(
  * Restart would start a recording nobody can see.
  */
 export function HiddenRecordingBanner() {
-  const { status, elapsed, stop } = useRecordingSession();
+  // Asked while idle too: a start under way when the view was hidden goes live
+  // later, and no one else on screen would say so.
+  const { status, elapsed, stop } = useRecordingSession(HIDDEN_RECORDING_POLL_MS);
   if (!isLiveRecording(status)) {
     return null;
   }

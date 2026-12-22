@@ -45,6 +45,7 @@ import { ACTION_VIEW } from "@/lib/action-views";
 import { hiddenViewSentence, VIEW_NAME } from "@/lib/go-to-view";
 import * as client from "@/lib/ipc/client";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
+import { chatListFocusStore } from "@/lib/stores/chat-list-focus";
 import { exportStore } from "@/lib/stores/export";
 import { homeStore } from "@/lib/stores/home";
 import { newChatStore } from "@/lib/stores/new-chat";
@@ -106,6 +107,26 @@ it("names each view as the shell registry does", () => {
 describe("registry actions: the palette, the native menu, the tray", () => {
   it("each says which view it belongs to, or that it belongs to none", () => {
     expect(Object.keys(ACTION_VIEW).sort()).toEqual(Object.keys(paletteActionHandlers).sort());
+  });
+
+  it("only what serves no one view belongs to none, and a verb of a chat to Chats", () => {
+    const of = (view: PrimaryView | null) =>
+      Object.keys(ACTION_VIEW).filter((id) => ACTION_VIEW[id] === view);
+    expect(of(null).sort()).toEqual([
+      "add-account",
+      "notes-back",
+      "notes-forward",
+      "sync-now",
+      "toggle-incognito-global",
+      "transcription-transcribe-file",
+      "voice-toggle-listening",
+    ]);
+    const chat = /-chat$|^mark-(un)?read$|^open-(inbox|search)$|^start-export$/;
+    expect(of("inbox").sort()).toEqual(
+      Object.keys(ACTION_VIEW)
+        .filter((id) => chat.test(id))
+        .sort(),
+    );
   });
 
   const ofAView = Object.entries(ACTION_VIEW).filter(
@@ -229,7 +250,9 @@ describe("what the shell sends", () => {
     hide("inbox", "archive");
     renderHook(() => useGlobalHotkey());
     await waitFor(() => expect(handlers.has(GLOBAL_HOTKEY_EVENT)).toBe(true));
+    const { focusNonce } = chatListFocusStore.getState();
     await fire(GLOBAL_HOTKEY_EVENT);
+    expect(chatListFocusStore.getState().focusNonce).toBe(focusNonce);
     expect(primaryViewStore.getState().view).toBe(HERE);
     expect(toast).not.toHaveBeenCalled();
   });

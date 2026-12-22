@@ -148,7 +148,8 @@ export interface UseRecordingSession {
   adoptRetitled: (summary: RecordingSummaryVm) => void;
 }
 
-export function useRecordingSession(): UseRecordingSession {
+/** The recording session. `idlePollMs`: ask this often while none runs, too. */
+export function useRecordingSession(idlePollMs?: number): UseRecordingSession {
   const [status, setStatus] = useState<RecordingStatusVm>(IDLE_RECORDING_STATUS);
   const [elapsed, setElapsed] = useState<string | null>(null);
   const mounted = useRef(true);
@@ -195,8 +196,9 @@ export function useRecordingSession(): UseRecordingSession {
   // one pending simply skips; the next one after the answer asks again.
   const live = isLiveRecording(status);
   const pollInFlight = useRef(false);
+  const pollMs = live ? 1000 : idlePollMs;
   useEffect(() => {
-    if (!live) {
+    if (pollMs === undefined) {
       return;
     }
     const interval = setInterval(() => {
@@ -210,11 +212,11 @@ export function useRecordingSession(): UseRecordingSession {
         .finally(() => {
           pollInFlight.current = false;
         });
-    }, 1000);
+    }, pollMs);
     return () => {
       clearInterval(interval);
     };
-  }, [live, adopt]);
+  }, [pollMs, adopt]);
 
   // The ticking elapsed line, client-computed from the host start instant.
   const startedAt = status.startedAtEpochMs;

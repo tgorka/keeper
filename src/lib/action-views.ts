@@ -26,8 +26,9 @@ export const ACTION_VIEW: Record<string, PrimaryView | null> = {
   "notes-new": "notes",
   "notes-capture": "notes",
   "notes-journal-today": "notes",
-  "notes-back": "notes",
-  "notes-forward": "notes",
+  // The panels' shared history, a file's as much as a note's.
+  "notes-back": null,
+  "notes-forward": null,
   "notes-open": "notes",
   "notes-search": "notes",
   "notes-switch-vault": "notes",
