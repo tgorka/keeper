@@ -1028,7 +1028,7 @@ fn a_value_is_written_as_a_query_reads_it() {
         (json!(12), "12"),
         (json!(-0.5), "-0.5"),
         (json!(true), "true"),
-        (json!(["a", "b'", null, 1]), r"['a', 'b\'', null, 1]"),
+        (json!(["a", "b'", 1]), r"['a', 'b\'', 1]"),
         (json!({"key": "v"}), "{key: 'v'}"),
         (
             json!({"okf:key": [1], "x`y": {}}),
@@ -1037,6 +1037,22 @@ fn a_value_is_written_as_a_query_reads_it() {
         (json!([]), "[]"),
     ] {
         assert_eq!(literal(&value), expected, "{value}");
+    }
+}
+
+#[test]
+fn a_value_no_query_would_find_is_no_sample() {
+    for value in [
+        json!(null),
+        json!(["a", null]),
+        json!({"author": null}),
+        json!({"a": [{"b": null}]}),
+        json!({"": 1}),
+    ] {
+        assert!(!findable(&value), "{value}");
+    }
+    for value in [json!([]), json!({}), json!({"a": [1, "b", {"c": false}]})] {
+        assert!(findable(&value), "{value}");
     }
 }
 

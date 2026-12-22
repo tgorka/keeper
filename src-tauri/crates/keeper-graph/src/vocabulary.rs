@@ -106,19 +106,21 @@ static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 fn answer(source: &Source) -> Result<Arc<GraphVocabularyVm>, RiverError> {
     // Read before the rows: rows that change meanwhile are counted again.
     let revision = source.replica.state().rows;
-    let kept = KEPT
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .iter()
-        .find(|kept| kept.revision == revision && kept.of(source))
-        .map(|kept| Arc::clone(&kept.answer));
-    if let Some(answer) = kept {
-        return Ok(answer);
+    {
+        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        // A closed replica's names go with the next question of any domain.
+        kept.retain(|kept| kept.replica.strong_count() > 0);
+        if let Some(kept) = kept
+            .iter()
+            .find(|kept| kept.revision == revision && kept.of(source))
+        {
+            return Ok(Arc::clone(&kept.answer));
+        }
     }
     let rows = Rows::read(source)?;
     let answer = Arc::new(rows.tally().print(&source.database, revision));
     let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
-    kept.retain(|kept| kept.replica.strong_count() > 0 && !kept.of(source));
+    kept.retain(|kept| !kept.of(source));
     kept.push(Kept {
         replica: Arc::downgrade(&source.replica),
         domain: source.database.clone(),
@@ -412,6 +414,7 @@ impl<'r> Property<'r> {
         let literals: BTreeMap<String, usize> = self
             .values
             .iter()
+            .filter(|(value, _)| findable(value))
             .map(|(value, times)| (literal(value), *times))
             // Left out, never cut: half a value would find nothing.
             .filter(|(literal, _)| literal.chars().count() <= MAX_SAMPLE)
@@ -692,6 +695,17 @@ fn label(name: &str) -> String {
 }
 
 // ── values ─────────────────────────────────────────────────────────────
+
+/// Whether a query that writes `value` finds what holds it: a null is equal
+/// to nothing at any depth, and an empty key cannot be written.
+fn findable(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Array(items) => items.iter().all(findable),
+        Value::Object(members) => members.iter().all(|(k, v)| !k.is_empty() && findable(v)),
+        Value::Bool(_) | Value::Number(_) | Value::String(_) => true,
+    }
+}
 
 /// `value` as a query writes it.
 fn literal(value: &Value) -> String {
