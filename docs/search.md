@@ -315,9 +315,10 @@ Three queries run at once in one keeper, and one of these places is kept for the
 device. A query that finds none waits two of its five seconds, then says `Other queries are still
 running. Try again in a moment.`
 
-A search outside a query (`graph.search`) has five seconds and places of its own: four, one of them
-the person's. One that finds none for two seconds says `Other searches are still running. Try again
-in a moment.` One nobody waits for any more ends.
+A search outside a query (`graph.search`) has five seconds. Three run at once for the callers on the
+socket, and one that finds no place for two seconds says `Other searches are still running. Try again
+in a moment.` The person's searches need no place: the newest is never refused because of those
+before it. A search nobody waits for any more ends.
 
 ## For agents: `keeper-cli` and MCP
 
