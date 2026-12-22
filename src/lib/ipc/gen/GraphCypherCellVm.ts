@@ -17,8 +17,9 @@ text: string,
 value: unknown, 
 /**
  * The nodes in it, in order (a path's from its start), the first 20 when
- * there are more: `text` then ends with how many there are, as in
- * `Harbor, Pier, … (212 files)`, and `value` still has the id of each.
+ * there are more, or fewer once its row has drawn 200: `text` then ends
+ * with how many there are, as in `Harbor, Pier, … (212 files)`, and
+ * `value` still has the id of each.
  */
 nodes: Array<GraphPlacedNodeVm>, 
 /**

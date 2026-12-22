@@ -2,7 +2,7 @@
 //! other in a round, a concept and two tags. Fictional.
 #![allow(dead_code)] // Each test file takes what it needs.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use keeper_cypher::{
     Budget, Cause, Graph, NoProcedures, NodeId, Params, Problem, Procedures, Table, Value,
@@ -148,7 +148,6 @@ pub struct Limits {
     pub rows: usize,
     pub bytes: usize,
     pub answers: usize,
-    pub seconds: u64,
 }
 
 pub const LIMITS: Limits = Limits {
@@ -156,9 +155,10 @@ pub const LIMITS: Limits = Limits {
     rows: 50_000,
     bytes: 160 * 1024 * 1024,
     answers: 1000,
-    seconds: 5,
 };
 
+/// What `query` answers. No time passes: a query stops where its other limits
+/// say, on a busy machine and on a quiet one.
 pub fn ask_with(
     graph: &Graph,
     query: &str,
@@ -166,8 +166,18 @@ pub fn ask_with(
     procedures: &dyn Procedures,
     limits: &Limits,
 ) -> Result<Table, Box<Problem>> {
-    let begun = Instant::now();
-    let clock = || begun.elapsed();
+    ask_by(&|| Duration::ZERO, graph, query, params, procedures, limits)
+}
+
+/// The same by a clock of the caller's.
+pub fn ask_by(
+    clock: &dyn Fn() -> Duration,
+    graph: &Graph,
+    query: &str,
+    params: &Params,
+    procedures: &dyn Procedures,
+    limits: &Limits,
+) -> Result<Table, Box<Problem>> {
     let budget = Budget {
         steps: limits.steps,
         rows: limits.rows,
@@ -175,8 +185,8 @@ pub fn ask_with(
         answers: limits.answers,
         printed: 16 << 20,
         hops: 15,
-        deadline: Duration::from_secs(limits.seconds),
-        clock: &clock,
+        deadline: Duration::from_secs(5),
+        clock,
         cancelled: None,
         now_ms: NOW,
         seed: 7,

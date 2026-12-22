@@ -203,7 +203,7 @@ impl<'a> Run<'a> {
             },
             Act::Scan { node, kinds, by } => match by {
                 By::All => {
-                    let all = (0..u32::try_from(self.graph.len()).unwrap_or(u32::MAX)).map(NodeId);
+                    let all = self.graph.all();
                     self.scan(hunt, k, row, unsure, (*node, kinds), all)
                 }
                 By::Kinds(some) => {
@@ -217,9 +217,17 @@ impl<'a> Run<'a> {
                         return Ok(true);
                     }
                     self.meter.walk(value.reading(), hunt.span)?;
-                    let (index, value, walked) = self.graph.having(*key, &value);
-                    self.meter.walk(walked, hunt.span)?;
-                    let all = index.get(&value).into_iter().flatten().copied();
+                    if !self.graph.tells(*key, &value) {
+                        let all = self.graph.all();
+                        return self.scan(hunt, k, row, unsure, (*node, kinds), all);
+                    }
+                    let having = self.lookups.nodes(
+                        self.graph,
+                        (*key, &value),
+                        &mut self.meter,
+                        hunt.span,
+                    )?;
+                    let all = having.nodes().iter().copied();
                     self.scan(hunt, k, row, unsure, (*node, kinds), all)
                 }
             },

@@ -10,7 +10,7 @@ use crate::order::{arrange, Condition, Node, Relation, Route, Search, Trail};
 use crate::plan::{Each, Ex, Op, Slot, E};
 use crate::problem::{Fallible, Problem, Span};
 
-impl Checker<'_> {
+impl Checker<'_, '_> {
     pub(super) fn matching(
         &mut self,
         optional: bool,
@@ -23,6 +23,7 @@ impl Checker<'_> {
         let mut search = Search::default();
         let mut nodes: Vec<(Slot, &NodePattern)> = Vec::new();
         let mut relations: Vec<(usize, &RelPattern)> = Vec::new();
+        let mut counted = 0;
         for pattern in patterns {
             let first = self.node(&pattern.first, &before, &mut search)?;
             nodes.push((search.nodes[first].slot, &pattern.first));
@@ -37,6 +38,11 @@ impl Checker<'_> {
                 links.push(at);
                 from = to;
             }
+            // More than may be is said before any of it is put in order: each
+            // node or relation is a part at least.
+            let parts = search.nodes.len().max(search.relations.len()) + search.trails.len();
+            self.part(parts - counted, span)?;
+            counted = parts;
             let path = match &pattern.name {
                 Some(name) => Some(self.declare(name, Type::Path)?),
                 None if shortest.is_some() => Some(self.slot()),
@@ -107,12 +113,15 @@ impl Checker<'_> {
             .iter()
             .map(|c| Arc::clone(&c.ex))
             .collect();
-        let steps = arrange(self.graph, search, &mut self.searches).ok_or_else(|| {
+        let used = (&mut *self.lookups, &mut *self.meter);
+        let steps = arrange(self.graph, search, &mut self.searches, used, span)?;
+        let steps = steps.ok_or_else(|| {
             Problem::mistake(
                 span,
                 "The conditions inside these relations wait for each other: put them after `WHERE`.",
             )
         })?;
+        self.part(steps.len().saturating_sub(counted), span)?;
         Ok(Op::Match {
             steps,
             all,
@@ -141,7 +150,7 @@ impl Checker<'_> {
         let (mut right, of_value) = self.expr(value)?;
         let of = Ex::new(E::Slot(slot), key.span);
         let mut left = Ex::new(E::Prop(Box::new(of), prop), key.span);
-        self.same_names((&mut left, &of_prop), (&mut right, &of_value));
+        self.same_names((&mut left, &of_prop), (&mut right, &of_value))?;
         let span = key.span.to(right.span);
         Ok(Ex::new(
             E::Compare(Box::new(left), vec![(Cmp::Eq, right)]),

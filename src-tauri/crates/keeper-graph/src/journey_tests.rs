@@ -1721,6 +1721,27 @@ impl Wire {
     }
 }
 
+/// `graph.cypher` knows who asks: a caller on the socket is an agent, and the
+/// place it leaves free is the person's at this device.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_query_from_the_socket_leaves_the_person_a_place() {
+    use crate::cypher::asked::RUNS;
+    let w = wire();
+    let input = json!({"target": target(), "query": "RETURN 1 AS x"});
+    let mut agents = Vec::new();
+    while let Some(place) = RUNS.enter(false, Duration::ZERO).await {
+        agents.push(place);
+    }
+    let by_wire = w.wire.call(Door::Cli, "w1", "graph.cypher", input.clone());
+    let by_wire = by_wire.await.expect("an answer");
+    assert!(by_wire["problem"].is_object(), "{by_wire}");
+    let by_person = w.local.call("graph.cypher", input.clone()).await;
+    assert_eq!(by_person.expect("an answer")["rows"][0][0]["value"], 1);
+    drop(agents);
+    let by_wire = w.wire.call(Door::Cli, "w2", "graph.cypher", input);
+    assert_eq!(by_wire.await.expect("an answer")["rows"][0][0]["value"], 1);
+}
+
 /// A CLI-door edit of a node with the person's edit waiting is refused:
 /// the person's entry stays queued, nothing is withdrawn; another node's
 /// edit is kept.
