@@ -10,13 +10,17 @@
 //!
 //! **A hit** is a node of the map, or a live file that has none. A file with
 //! a node is one hit, its node's. A filter only a node can satisfy leaves
-//! the files without one out.
+//! the files without one out. The devices' own logs, kept in the domain's
+//! reserved drive, are nobody's files and never one, and neither are the
+//! graph's `Vocabulary` definitions.
 //!
 //! **Pages** are offsets into what was ranked and is still there. An index is
 //! asked for [`MOST`] things at most, so nothing after them is counted.
 
 use std::collections::{HashMap, HashSet};
 
+use keeper_files_api::rules::is_reserved_drive_key;
+use keeper_files_api::MAX_DEPTH;
 use keeper_graph_api::{
     Find, GraphPlacedNodeVm, GraphSearchFileVm, GraphSearchHitVm, GraphSearchIndexVm,
     GraphSearchPartVm, GraphSearchReason, GraphSearchVm, Search, SearchIndex, SearchQuestion,
@@ -24,7 +28,7 @@ use keeper_graph_api::{
 };
 use keeper_ports::{LinkState, Source};
 use keeper_runtime_api::OpError;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::find::{self, Parsed};
 use crate::module::river_error;
@@ -39,9 +43,6 @@ pub const MOST: usize = 2_000;
 
 /// How many files one statement is given.
 const BATCH: usize = 500;
-
-/// The deepest a file's folders are followed.
-const MAX_DEPTH: usize = 64;
 
 /// One page of `input` over `source`.
 ///
@@ -62,7 +63,7 @@ pub fn search(
         ));
     }
     // The filters alone: which of the ranked are let through.
-    let filters = find::parse(&narrowed(input, None))?;
+    let filters = find::parse(&narrowed(input, None))?.no_definitions();
     let mut answer = GraphSearchVm {
         ok: true,
         domain: source.database.clone(),
@@ -209,8 +210,17 @@ fn there(
     let through = find::among(reader, filters, &nodes)?;
     let mut seen: HashSet<String> = HashSet::with_capacity(ranked.len());
     let mut there = Vec::with_capacity(ranked.len());
-    for ranked in ranked {
+    for mut ranked in ranked {
         let file = ranked.entry.as_ref().and_then(|entry| files.get(entry));
+        // It was found by a file that is gone, and may be shown by its words:
+        // nothing of it is, until the index has read the node again.
+        if ranked.entry.is_some() && file.is_none() {
+            continue;
+        }
+        // The same words of a node that is gone; its file is still there.
+        if ranked.node.as_ref().is_some_and(|id| !through.contains(id)) {
+            ranked.passage.clear();
+        }
         let of = file.and_then(|file| file.node.as_ref());
         let node = ranked
             .node
@@ -238,7 +248,7 @@ fn rows_of(
     reader: &Reader<'_>,
     sql: &str,
     ids: &[String],
-) -> Result<Vec<serde_json::Map<String, Value>>, RiverError> {
+) -> Result<Vec<Map<String, Value>>, RiverError> {
     let mut rows = Vec::new();
     for part in ids.chunks(BATCH) {
         let ids = json!(part).to_string();
@@ -254,7 +264,7 @@ fn rows_of(
 /// Those of `entries` that are live files.
 fn files(reader: &Reader<'_>, entries: &[String]) -> Result<HashMap<String, File>, RiverError> {
     let sql = format!(
-        "SELECT f.id AS id, f.name AS name, \
+        "SELECT f.id AS id, f.name AS name, f.drive_key AS drive, \
            (SELECT n.id FROM kg_file_refs r JOIN kg_nodes n ON n.graph = r.graph \
               AND n.id = r.node_id WHERE r.graph = f.domain AND r.entry_id = f.id \
               AND {ACTIVE} LIMIT 1) AS node \
@@ -262,7 +272,10 @@ fn files(reader: &Reader<'_>, entries: &[String]) -> Result<HashMap<String, File
          AND f.lifecycle = 'live' AND f.id IN (SELECT value FROM json_each(?2))"
     );
     let rows = rows_of(reader, &sql, entries)?;
-    let file = |row| {
+    let file = |row: &Map<String, Value>| {
+        if is_reserved_drive_key(row.get("drive")?.as_str()?) {
+            return None;
+        }
         let name = river::text(row, "name")?;
         let node = river::text(row, "node");
         Some((river::text(row, "id")?, File { name, node }))
@@ -373,7 +386,7 @@ fn of_file(
 /// description or a property.
 fn by_name(source: &Source, input: &Search, text: &str) -> Result<GraphSearchVm, OpError> {
     let text: String = text.chars().take(find::MAX_TEXT).collect();
-    let asked = find::parse(&narrowed(input, Some(text.clone())))?;
+    let asked = find::parse(&narrowed(input, Some(text.clone())))?.no_definitions();
     let page = find::find(source, &asked).map_err(river_error)?;
     let hits = page
         .groups

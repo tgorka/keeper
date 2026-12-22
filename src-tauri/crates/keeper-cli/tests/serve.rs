@@ -2298,11 +2298,17 @@ mod fresh_state_standin {
 
     /// `keeper-cli --json graph search <words>` run in-process on `state`.
     fn search_once(state: &Path, url: &str, words: &str) -> Value {
+        graph_once(state, url, &["search", words])
+    }
+
+    /// `keeper-cli --json graph <verb>` run in-process on `state`.
+    fn graph_once(state: &Path, url: &str, verb: &[&str]) -> Value {
         let out = Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
             .args(["--json", "graph", "--state"])
             .arg(state)
             .args(["--url", url, "--database", "mine", "--actor", "a1"])
-            .args(["--client", "c1", "search", words])
+            .args(["--client", "c1"])
+            .args(verb)
             .env("KEEPER_GRAPH_TOKEN", STANDIN_TOKEN)
             .output()
             .expect("keeper-cli runs");
@@ -2356,6 +2362,11 @@ mod fresh_state_standin {
         let answer = search_once(dir.path(), &url, phrase);
         assert_eq!(named(&answer), "pilot #1.md", "{answer}");
         assert_eq!(answer["index"]["indexed"], 1);
+        // A query that starts from a search asks it too: the file has no node.
+        let query = "CALL search.words('boards') YIELD node RETURN count(node) AS n";
+        let answer = graph_once(dir.path(), &url, &["cypher", query]);
+        assert_eq!(answer["problem"], Value::Null, "{answer}");
+        assert_eq!(answer["rows"][0][0]["value"], 0, "{answer}");
         assert_eq!(std::fs::read(&index).expect("the index"), kept);
     }
 }

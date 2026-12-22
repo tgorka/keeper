@@ -237,6 +237,14 @@ fn a_document_is_read_by_its_bytes_and_a_renewal_is_told() -> Result<()> {
     // Killed at it: what it left is no renewal.
     fs::write(path.join("staging.sqlite"), "")?;
     assert!(!renewing(path));
+    // One who only looks holds the lock for an instant, and costs no refresh.
+    let looks = state::lock(path)?;
+    let looked = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(8));
+        drop(looks);
+    });
+    install(path, "fourth", EPOCH, vec![])?;
+    looked.join().expect("looked");
     Ok(())
 }
 

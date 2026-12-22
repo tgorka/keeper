@@ -59,12 +59,23 @@ pub struct Parsed {
     incoming: Vec<String>,
     outgoing: Vec<String>,
     properties: Vec<(String, String)>,
+    /// Whether the `Vocabulary` definitions are among what is found: they
+    /// name the graph's words, and are nothing a person kept in it.
+    definitions: bool,
     sort: Sort,
     pub(crate) limit: usize,
     pub(crate) offset: usize,
 }
 
 impl Parsed {
+    /// Without the graph's own definitions, as `graph.search` finds.
+    pub(crate) fn no_definitions(self) -> Self {
+        Self {
+            definitions: false,
+            ..self
+        }
+    }
+
     /// Whether it asks for something only a node of the map can be or have.
     pub(crate) fn of_nodes(&self) -> bool {
         self.collection.is_some()
@@ -169,6 +180,7 @@ pub fn parse(input: &Find) -> Result<Parsed, OpError> {
         incoming: input.incoming.iter().map(|r| r.trim().to_owned()).collect(),
         outgoing: input.outgoing.iter().map(|r| r.trim().to_owned()).collect(),
         properties,
+        definitions: true,
         sort,
         limit: usize::try_from(input.limit).unwrap_or(usize::MAX),
         offset,
@@ -246,6 +258,9 @@ fn body(parsed: &Parsed, domain: &str) -> (Sql, Sql) {
     }
     if let Some(kind) = &parsed.kind {
         from.push(" AND n.kind = ?", [json!(kind)]);
+    }
+    if !parsed.definitions {
+        from.push(" AND n.kind <> 'Vocabulary'", []);
     }
     for tag in &parsed.tags {
         from.push(

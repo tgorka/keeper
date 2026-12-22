@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use keeper_files::{Files, Layout};
 #[cfg(feature = "native-kce")]
@@ -16,8 +17,32 @@ use keeper_ports::Source;
 use keeper_search::{Domain, Embedder, Entry, Indexes, Read, Texts};
 use serde_json::{Map, Value};
 
-/// The operation a verb asks an existing index for.
-const SEARCH: &str = "graph.search";
+/// Whether the operation `id` with `input` asks an index: `graph.search`
+/// does, and a query that calls one of its `search.*` procedures.
+fn asks(id: &str, input: &Map<String, Value>) -> bool {
+    let query = || input.get("query").and_then(Value::as_str).unwrap_or("");
+    match id {
+        "graph.search" => true,
+        "graph.cypher" => query().to_ascii_lowercase().contains("search"),
+        _ => false,
+    }
+}
+
+/// Whether what [`asks`] looks for meaning, not for words alone.
+#[cfg(feature = "native-kce")]
+fn means(input: &Map<String, Value>) -> bool {
+    match input.get("query").and_then(Value::as_str) {
+        Some(query) => {
+            let query = query.to_ascii_lowercase();
+            query.contains("meaning") || query.contains("best")
+        }
+        None => input.get("mode") != serde_json::to_value(GraphSearchMode::Words).ok().as_ref(),
+    }
+}
+
+/// The longest a verb waits for the model to be read.
+#[cfg(feature = "native-kce")]
+const MODEL: Duration = Duration::from_secs(30);
 
 /// The index of `source`'s domain, beside its replica
 /// (`<state>/<database>.sqlite`).
@@ -49,7 +74,8 @@ pub(crate) fn keep(state: &Path, server: &str, sources: &[Source]) -> Arc<Indexe
 
 /// For the operation `id` with `input`, the index of `source`'s domain as
 /// another process left it, to ask and never to write; `None` where there is
-/// none, or it is not asked. It reads files, and maybe the model.
+/// none, or it is not asked. It reads files, and maybe the model, for which it
+/// waits no longer than `deadline`.
 #[cfg_attr(not(feature = "native-kce"), allow(unused_variables))]
 pub(crate) fn existing(
     id: &str,
@@ -57,16 +83,17 @@ pub(crate) fn existing(
     state: &Path,
     server: &str,
     source: &Source,
+    deadline: Option<Duration>,
 ) -> Option<Arc<dyn SearchIndex>> {
-    if id != SEARCH || !file(state, source).is_file() {
+    if !asks(id, input) || !file(state, source).is_file() {
         return None;
     }
     // A question waits some tenths of a second for the model, and a process
     // that asks once has all of it to read first.
     #[cfg(feature = "native-kce")]
-    if input.get("mode") != serde_json::to_value(GraphSearchMode::Words).ok().as_ref() {
+    if means(input) {
         if let Some(model) = keeper_core::hq::kce::Model::installed() {
-            model.ready(std::time::Duration::from_secs(30));
+            model.ready(deadline.map_or(MODEL, |deadline| deadline.min(MODEL)));
         }
     }
     let domains = domains(state, server, std::slice::from_ref(source));

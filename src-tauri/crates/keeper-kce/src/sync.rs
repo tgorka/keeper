@@ -65,7 +65,7 @@ pub fn refresh(
 ) -> Result<()> {
     state::private_root(root)?;
     ensure!(!client.trim().is_empty(), INVALID);
-    let _writer = state::lock(root)?;
+    let _writer = state::writer(root)?;
     state::clean_stage(root)?;
     let previous = match state::snapshot(root, client) {
         Ok((_, meta)) => Some(meta),

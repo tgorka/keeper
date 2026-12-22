@@ -149,6 +149,18 @@ pub(super) fn lock(root: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// [`lock`] for the one who writes. Whoever only looks whether anybody does
+/// ([`super::renewing`]) has it for an instant, which is no reason to give up.
+pub(super) fn writer(root: &Path) -> Result<File> {
+    for _ in 0..5 {
+        if let Ok(file) = lock(root) {
+            return Ok(file);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    lock(root)
+}
+
 fn absent(path: &Path) -> bool {
     matches!(path.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound)
 }

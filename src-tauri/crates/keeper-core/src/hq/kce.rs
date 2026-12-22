@@ -278,17 +278,17 @@ pub struct Snapshot {
 pub enum Held {
     /// Its text, with the passages it was embedded in.
     Here(Document),
-    /// Not now, but maybe in a moment: its next generation is being written,
-    /// and until that is done the last one may not be read.
+    /// Not now, but in a moment: its next generation is being written, and
+    /// until that is done the last one, which had it, may not be read.
     Soon,
     No,
 }
 
-/// How long after it was opened a [`Snapshot`] says [`Held::Soon`]: vectors
-/// come with it, where a text taken from elsewhere is embedded here, a
-/// passage at a time. A first transfer may take longer than anyone waits for
-/// words.
-const RENEWAL: Duration = Duration::from_secs(120);
+/// How long after it was opened a [`Snapshot`] says [`Held::Soon`] of a file
+/// it cannot tell that it has: vectors come with it, where a text taken from
+/// elsewhere is embedded here, a passage at a time. No longer, as a first
+/// transfer takes longer than anyone waits for words.
+const RENEWAL: Duration = Duration::from_secs(30);
 
 impl Snapshot {
     /// `None` where no context engine is installed.
@@ -311,8 +311,19 @@ impl Snapshot {
         });
         match read {
             Ok(Some(document)) => Held::Here(document),
-            Err(_) if self.since.elapsed() < RENEWAL && sync::renewing(&self.root) => Held::Soon,
+            Err(_) if self.expects(entry, content) && sync::renewing(&self.root) => Held::Soon,
             _ => Held::No,
+        }
+    }
+
+    /// Whether the next generation will likely have the file: the last one
+    /// did, of these very bytes. A file edited since is not waited for. While
+    /// none was read yet, any file may be one of its.
+    fn expects(&self, entry: &str, content: &str) -> bool {
+        let listed = self.listed.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*listed {
+            Some((_, files)) => files.get(entry).is_some_and(|held| held == content),
+            None => self.since.elapsed() < RENEWAL,
         }
     }
 
@@ -772,6 +783,27 @@ mod tests {
         }
         link.set(LinkState::Offline);
         assert_eq!(text(ask("two")).as_deref(), Some("two"), "the lease stands");
+
+        // Its next generation is being written: what the last one had is
+        // worth waiting for, a file edited since is not. One that never read
+        // it cannot tell, and waits a moment for any.
+        let writer = fs::File::options()
+            .append(true)
+            .open(at.join("sync.lock"))
+            .expect("the lock");
+        writer.try_lock().expect("nobody writes");
+        fs::write(at.join("staging.sqlite"), "").expect("staged");
+        fs::write(at.join("denied"), "").expect("denied");
+        assert!(matches!(ask("two"), Held::Soon));
+        assert!(matches!(ask("three"), Held::No));
+        let new = Snapshot::of(SERVER, &source).expect("installed");
+        assert!(matches!(new.read("other", "sha256:x"), Held::Soon));
+        drop(writer);
+        assert!(matches!(ask("two"), Held::No), "nobody writes it any more");
+        for left in ["staging.sqlite", "denied"] {
+            fs::remove_file(at.join(left)).expect("removed");
+        }
+
         link.set(LinkState::Refused);
         assert_eq!(text(ask("two")), None);
         link.set(LinkState::Connected);

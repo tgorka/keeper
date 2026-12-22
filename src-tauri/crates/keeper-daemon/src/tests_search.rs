@@ -515,20 +515,24 @@ async fn only_the_live_binding_opens_an_index() {
     assert!(!core.search.is_open(), "stopped is stopped");
 }
 
-/// A domain whose one drive is keeper's own logs is not indexed.
+/// A domain whose one drive is keeper's own logs is not indexed, until a drive
+/// is made in it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_domain_of_logs_alone_has_no_index() {
+async fn a_domain_of_logs_alone_has_no_index_until_it_has_a_drive() {
     let dir = private_dir();
+    let logs = json!({"name": keeper_files_api::RESERVED_DRIVE, "root_id": "root9"});
     let hq = holding(dir.path(), |replica| {
         a_drive(replica, &[]);
-        let drives = json!([{"name": keeper_files_api::RESERVED_DRIVE, "root_id": "root1"}]);
         rusqlite::Connection::open(replica)
             .expect("the replica")
-            .execute("UPDATE files_head SET drives = ?1", [drives.to_string()])
+            .execute(
+                "UPDATE files_head SET drives = ?1",
+                [json!([logs]).to_string()],
+            )
             .expect("the drives");
     })
     .await;
-    let ports = Ports::over(Some(hq));
+    let ports = Ports::over(Some(Arc::clone(&hq)));
     let core = core();
     let shell = Arc::clone(&ports) as Arc<dyn Shell>;
     assert!(core.bind_if_changed(dir.path(), &shell).expect("binds"));
@@ -542,6 +546,21 @@ async fn a_domain_of_logs_alone_has_no_index() {
         .await
         .expect("settles");
     assert!(!core.search.is_open() && !index_of(dir.path()).exists());
+
+    let drives = json!([logs, {"name": "tg", "root_id": "root1"}]).to_string();
+    let Value::Object(head) = json!({
+        "id": DB, "domain": DB, "seq": "2", "event_id": "e2", "digest": "d2", "drives": drives,
+        "author_actor": "ana", "author_client": "dev1",
+    }) else {
+        unreachable!()
+    };
+    let op = RowOp::Upsert {
+        table: "files_head".to_owned(),
+        values: head,
+        base_version: None,
+    };
+    hq.sources()[0].replica.mutate(vec![op]).expect("the drive");
+    assert!(eventually(|| core.search.is_open()).await, "it has one now");
     core.stop_search();
 }
 
@@ -556,7 +575,7 @@ fn an_overtaken_opening_leaves_nothing_open() {
         search.bind(move || {
             tell.send(n).expect("told");
             std::thread::sleep(Duration::from_millis(100));
-            Vec::new()
+            crate::search::Wanted::default()
         });
     }
     told.recv_timeout(Duration::from_secs(5))

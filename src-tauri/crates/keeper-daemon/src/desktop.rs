@@ -604,7 +604,7 @@ impl Core {
             let (dir, ports) = (data_dir.to_path_buf(), Arc::clone(shell));
             move || {
                 let Some(hq) = ports.hq() else {
-                    return Vec::new();
+                    return crate::search::Wanted::default();
                 };
                 let (server, _) = server_and_state(&dir);
                 crate::search::domains(&dir, &server, &hq, &ports)

@@ -409,10 +409,66 @@ async fn the_rows_decide_what_an_index_that_lags_may_show() {
     let answer = w.search(json!({"text": "x"})).await;
     assert_eq!(shown(&answer), ["|old chart.md"]);
     assert_eq!(answer.hits[0].title, [part("old chart.md", false)]);
+    assert_eq!(answer.hits[0].passage, [], "it may be the archived node's");
     // Deleted between two questions, it is gone at the next one.
     let deleted = entry(OLDS_FILE, DRIVE, "old chart.md", "file", "deleted");
     w.replica.mutate(vec![deleted]).expect("deleted");
     assert_eq!(w.search(json!({"text": "x"})).await.count, 0);
+
+    // The same of a node whose file went: it is shown, and not by what may be
+    // the file's words.
+    w.rank(vec![hit(
+        Some(PILOT),
+        Some(OLDS_FILE),
+        500,
+        "Pilot station",
+    )]);
+    let answer = w.search(json!({"text": "x"})).await;
+    assert_eq!(shown(&answer), ["Pilot station"]);
+    assert_eq!(answer.hits[0].passage, []);
+}
+
+/// E05-REQ-07: a file is found as deep as a drive goes; and the devices' own
+/// logs, in the reserved drive beside the person's, are no files of theirs.
+#[tokio::test]
+async fn a_deep_file_is_found_and_a_devices_log_is_not() {
+    let w = World::new();
+    const LEVELS: u32 = 200;
+    let mut rows: Vec<RowOp> = (0..LEVELS)
+        .map(|n| {
+            let parent = if n == 0 { DRIVE } else { 7_000 + n - 1 };
+            entry(7_000 + n, parent, &format!("{n}"), "dir", "live")
+        })
+        .collect();
+    rows.push(entry(7_900, 7_000 + LEVELS - 1, "deep.md", "file", "live"));
+    let logs = |n, parent, name, kind| {
+        let RowOp::Upsert {
+            table, mut values, ..
+        } = entry(n, parent, name, kind, "live")
+        else {
+            panic!("an upsert");
+        };
+        let drive = format!("{DB}/{}", keeper_files_api::RESERVED_DRIVE);
+        values.insert("drive_key".to_owned(), json!(drive));
+        RowOp::Upsert {
+            table,
+            values,
+            base_version: None,
+        }
+    };
+    rows.push(logs(8_000, 8_000, keeper_files_api::RESERVED_DRIVE, "dir"));
+    rows.push(logs(8_001, 8_000, "dev1.log", "file"));
+    w.replica.mutate(rows).expect("seeded");
+    w.rank(vec![
+        hit(None, Some(8_001), 900, "dev1.log"),
+        hit(None, Some(7_900), 800, "deep.md"),
+    ]);
+    let answer = w.search(json!({"text": "x"})).await;
+    assert_eq!(answer.count, 1);
+    let file = answer.hits[0].file.as_ref().expect("a file");
+    assert_eq!(file.name, "deep.md");
+    assert_eq!(file.folder.split('/').count(), LEVELS as usize);
+    assert!(file.folder.starts_with("0/1/2/") && file.folder.ends_with("/199"));
 }
 
 /// Pages are cut from what is there, not from what was ranked, and count the

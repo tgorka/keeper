@@ -297,7 +297,16 @@ fn found(answer: &Value) -> String {
         Some("absent") => end.push_str(
             " Names, descriptions and properties alone were searched: there is no index here.",
         ),
-        _ => {}
+        // The words are all here; what they mean may not be.
+        _ => match index["meaning"].as_str() {
+            Some("absent") => {
+                end.push_str(" Only the words were looked for: there is no meaning model here.")
+            }
+            Some("building") => {
+                end.push_str(" What the files mean is still being worked out.");
+            }
+            _ => {}
+        },
     }
     out.push(end);
     out.join("\n")
@@ -1110,6 +1119,11 @@ mod tests {
         answer["hits"] = json!([]);
         (answer["count"], answer["next"]) = (json!(0), Value::Null);
         answer["index"]["words"] = json!("ready");
+        assert_eq!(
+            sentence("search", &answer),
+            "0 found. Only the words were looked for: there is no meaning model here."
+        );
+        answer["index"]["meaning"] = json!("ready");
         assert_eq!(sentence("search", &answer), "0 found.");
     }
 

@@ -14,7 +14,8 @@
 //!   has it and the person installed it.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use keeper_core::hq::{databases, Hq};
 use keeper_files::Files;
@@ -29,6 +30,8 @@ use crate::desktop::Shell;
 #[derive(Default)]
 pub struct Search {
     held: Mutex<Held>,
+    /// Told of a binding and of a stop.
+    moved: Condvar,
     /// Held while one binding's indexes give way to the next one's, so no
     /// file has two writers.
     changing: Mutex<()>,
@@ -42,55 +45,113 @@ struct Held {
     stopped: bool,
 }
 
+/// How often a domain left out for holding nothing but logs is looked at
+/// again: a drive may be made in it at any time, which changes no binding.
+#[cfg(not(test))]
+const LOOK_AGAIN: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const LOOK_AGAIN: Duration = Duration::from_millis(50);
+
+/// What a binding is to index.
+#[derive(Default)]
+pub(crate) struct Wanted {
+    pub(crate) domains: Vec<Domain>,
+    /// Those of the binding's that are left out, for now.
+    logs: Vec<HeldTexts>,
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+impl Held {
+    fn wants(&self, binding: u64) -> bool {
+        !self.stopped && self.binding == binding
+    }
+}
+
 impl Search {
-    /// From now on the indexes of what `domains` answers, in place of those
-    /// of the binding before. It returns at once: opening reads the files,
-    /// tenths of a second for a large drive, and until then the names answer.
-    pub(crate) fn bind(self: &Arc<Self>, domains: impl FnOnce() -> Vec<Domain> + Send + 'static) {
-        let binding = {
-            let mut held = lock(&self.held);
-            if held.stopped {
-                return;
-            }
-            held.binding += 1;
-            held.binding
+    /// From now on the indexes of what `wanted` answers, in place of those of
+    /// the binding before. It returns at once: opening reads the files, tenths
+    /// of a second for a large drive, and until then the names answer.
+    pub(crate) fn bind(self: &Arc<Self>, wanted: impl Fn() -> Wanted + Send + 'static) {
+        let Some(binding) = self.next() else {
+            return;
         };
         let search = Arc::clone(self);
         let thread = std::thread::Builder::new().name("keeper-search-open".to_owned());
-        if let Err(error) = thread.spawn(move || search.change(binding, domains)) {
+        let spawned = thread.spawn(move || {
+            let mut logs = search.change(binding, &wanted);
+            while search.left_out_long(binding, &logs) {
+                logs = search.change(binding, &wanted);
+            }
+        });
+        if let Err(error) = spawned {
             tracing::warn!(%error, "search: this device's drives are not indexed");
         }
     }
 
-    fn change(&self, binding: u64, domains: impl FnOnce() -> Vec<Domain>) {
+    /// The number of a new binding; `None` after a stop.
+    fn next(&self) -> Option<u64> {
+        let mut held = lock(&self.held);
+        if held.stopped {
+            return None;
+        }
+        held.binding += 1;
+        self.moved.notify_all();
+        Some(held.binding)
+    }
+
+    /// Opens what `binding` wants, unless another came after it; what it left
+    /// out.
+    fn change(&self, binding: u64, wanted: &dyn Fn() -> Wanted) -> Vec<HeldTexts> {
         let _one_at_a_time = lock(&self.changing);
-        let before = lock(&self.held).indexes.take();
+        let before = {
+            let mut held = lock(&self.held);
+            // The later one may have been the quicker: what is open is its.
+            if !held.wants(binding) {
+                return Vec::new();
+            }
+            held.indexes.take()
+        };
         if let Some(before) = before {
             before.stop();
         }
-        if !self.wanted(binding) {
-            return;
-        }
-        let domains = domains();
+        let Wanted { domains, logs } = wanted();
         if domains.is_empty() {
-            return;
+            return logs;
         }
         let indexes = Arc::new(Indexes::open(domains));
         let mut held = lock(&self.held);
         // Stopped, or bound again, while it opened: it never begins.
-        if !held.stopped && held.binding == binding {
+        if held.wants(binding) {
             Arc::clone(&indexes).follow();
             held.indexes = Some(indexes);
         }
+        logs
     }
 
-    fn wanted(&self, binding: u64) -> bool {
-        let held = lock(&self.held);
-        !held.stopped && held.binding == binding
+    /// Waits until one of `logs` holds more than that; `false` once `binding`
+    /// is over, or when there are none.
+    fn left_out_long(&self, binding: u64, logs: &[HeldTexts]) -> bool {
+        while !logs.is_empty() {
+            let mut held = lock(&self.held);
+            if held.wants(binding) {
+                held = self
+                    .moved
+                    .wait_timeout(held, LOOK_AGAIN)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+            if !held.wants(binding) {
+                return false;
+            }
+            drop(held);
+            if !logs.iter().all(HeldTexts::logs_alone) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Ends the background work for good and waits for it, some tenths of a
@@ -100,6 +161,7 @@ impl Search {
         let indexes = {
             let mut held = lock(&self.held);
             held.stopped = true;
+            self.moved.notify_all();
             held.indexes.take()
         };
         if let Some(indexes) = indexes {
@@ -137,27 +199,27 @@ pub(crate) fn domains(
     server: &str,
     hq: &Arc<Hq>,
     shell: &Arc<dyn Shell>,
-) -> Vec<Domain> {
+) -> Wanted {
+    let mut wanted = Wanted::default();
     let Ok(Some(address)) = ServerUrl::parse(server) else {
-        return Vec::new();
+        return wanted;
     };
     let embedder = embedder();
-    hq.sources()
-        .into_iter()
-        .filter_map(|source| {
-            let texts = HeldTexts::new(address.as_str(), &source, hq, shell);
-            if texts.logs_alone() {
-                return None;
-            }
-            Some(Domain {
-                server: server.to_owned(),
-                file: databases::search_index(data_dir, &address, &source.database, &source.actor),
-                source,
-                texts: Arc::new(texts),
-                embedder: embedder.clone(),
-            })
-        })
-        .collect()
+    for source in hq.sources() {
+        let texts = HeldTexts::new(address.as_str(), &source, hq, shell);
+        if texts.logs_alone() {
+            wanted.logs.push(texts);
+            continue;
+        }
+        wanted.domains.push(Domain {
+            server: server.to_owned(),
+            file: databases::search_index(data_dir, &address, &source.database, &source.actor),
+            source,
+            texts: Arc::new(texts),
+            embedder: embedder.clone(),
+        });
+    }
+    wanted
 }
 
 /// A domain's texts, as this device holds them.
@@ -272,5 +334,87 @@ impl Embedder for OnThisDevice {
     }
     fn passage(&self, text: &str) -> Option<Vec<f32>> {
         self.0.passage(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use keeper_graph_api::GraphSearchMode;
+    use keeper_ports::ReplicaSpec;
+    use keeper_replica::SyncularReplica;
+
+    use super::*;
+
+    struct Nothing;
+
+    impl Texts for Nothing {
+        fn read(&self, _: &Entry) -> Read {
+            Read::NotHere
+        }
+    }
+
+    const SERVER: &str = "https://hq.example/";
+
+    /// The one domain `name`, its replica and its index under `dir`.
+    fn one(dir: &Path, name: &str) -> impl Fn() -> Wanted + Send + 'static {
+        let spec = ReplicaSpec {
+            database: name.to_owned(),
+            path: dir.join(format!("{name}.sqlite")),
+            client_id: Some("dev1".to_owned()),
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        };
+        let source = Source {
+            database: name.to_owned(),
+            replica: Arc::new(SyncularReplica::open(spec).expect("a replica")),
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        };
+        let file = dir.join(format!("{name}.search"));
+        move || Wanted {
+            domains: vec![Domain {
+                server: SERVER.to_owned(),
+                source: source.clone(),
+                file: file.clone(),
+                texts: Arc::new(Nothing),
+                embedder: None,
+            }],
+            logs: Vec::new(),
+        }
+    }
+
+    fn answers(search: &Search, domain: &str) -> bool {
+        let question = SearchQuestion {
+            text: "x".to_owned(),
+            mode: GraphSearchMode::Words,
+            most: 1,
+        };
+        search.rank(SERVER, domain, &question).is_some()
+    }
+
+    /// The indexes are those of the last binding, whichever of their threads
+    /// was the quicker: one that comes late neither closes what is open nor
+    /// opens anything.
+    #[test]
+    fn a_binding_that_comes_late_leaves_the_last_ones_open() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let (alpha, beta) = (one(dir.path(), "alpha"), one(dir.path(), "beta"));
+        let search = Search::default();
+        let first = search.next().expect("a binding");
+        search.change(first, &alpha);
+        assert!(answers(&search, "alpha"));
+        let (second, third) = (search.next().unwrap(), search.next().unwrap());
+        search.change(third, &beta);
+        assert!(answers(&search, "beta") && !answers(&search, "alpha"));
+        search.change(second, &alpha);
+        assert!(answers(&search, "beta") && !answers(&search, "alpha"));
+        search.stop();
+        assert!(!answers(&search, "beta"));
+        assert_eq!(search.next(), None);
+        search.change(third, &beta);
+        assert!(!answers(&search, "beta"), "stopped is stopped");
     }
 }
