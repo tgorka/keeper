@@ -1,6 +1,7 @@
 //! What a question means (E05-REQ-05).
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use keeper_graph_api::{GraphSearchMode, GraphSearchReason, Until};
@@ -8,7 +9,7 @@ use keeper_graph_api::{GraphSearchMode, GraphSearchReason, Until};
 use super::*;
 use crate::fold::folded;
 use crate::question::Question;
-use crate::rank::shut_out;
+use crate::rank::{shut_out, Wanted};
 use crate::store::Trouble;
 use crate::Passage;
 
@@ -335,9 +336,15 @@ fn a_question_let_go_of_reads_no_further_list() {
             _ => Err(Trouble::TimeUp),
         }
     };
+    let wanted = Wanted {
+        shut: HashSet::new(),
+        nodes: false,
+        silent: false,
+        in_time: &in_time,
+    };
     let shut = drive
         .readers
-        .with(|db, _| shut_out(drive, db, &question, &in_time));
+        .with(|db, _| shut_out(drive, db, &question, &wanted));
     assert!(matches!(shut, Err(Trouble::TimeUp)), "{shut:?}");
     assert_eq!(looks.get(), 4);
 }

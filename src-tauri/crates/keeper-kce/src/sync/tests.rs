@@ -220,9 +220,13 @@ fn a_document_is_read_by_its_bytes_and_a_renewal_is_told() -> Result<()> {
     drop(db);
 
     assert!(!renewing(path));
+    let runs = leased(path, CLIENT).expect("a lease");
+    assert!(runs > Duration::from_secs(86_000) && runs <= Duration::from_secs(86_400));
+    assert_eq!(leased(path, "another"), None);
     let mut told = Vec::new();
     let mut next = Some(manifest("second", false));
     let refused = refresh(path, CLIENT, &mut |_| {
+        assert_eq!(leased(path, CLIENT).is_some(), !renewing(path));
         told.push((renewing(path), open(path, CLIENT).is_ok()));
         next.take().ok_or_else(|| anyhow::anyhow!("offline"))
     });
@@ -232,11 +236,13 @@ fn a_document_is_read_by_its_bytes_and_a_renewal_is_told() -> Result<()> {
     assert_eq!(told, [(false, true), (true, false)]);
     assert!(!renewing(path), "nobody writes any more");
     assert_eq!(super::stamp(path), None);
+    assert_eq!(leased(path, CLIENT), None);
     install(path, "third", EPOCH, vec![])?;
     assert_ne!(super::stamp(path), stamp);
     // Killed at it: what it left is no renewal.
-    fs::write(path.join("staging.sqlite"), "")?;
+    fs::write(path.join("denied"), "")?;
     assert!(!renewing(path));
+    fs::remove_file(path.join("denied"))?;
     // One who only looks holds the lock for an instant, and costs no refresh.
     let looks = state::lock(path)?;
     let looked = std::thread::spawn(move || {

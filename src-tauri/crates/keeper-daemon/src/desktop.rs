@@ -437,6 +437,8 @@ fn bind(
 pub(crate) struct DomainsKey {
     server: Option<String>,
     hq: Option<Arc<Hq>>,
+    /// The server no longer knows this device: nothing of its files answers.
+    removed: bool,
     domains: Vec<HeldKey>,
 }
 
@@ -461,6 +463,7 @@ impl PartialEq for HeldKey {
 impl PartialEq for DomainsKey {
     fn eq(&self, other: &Self) -> bool {
         self.server == other.server
+            && self.removed == other.removed
             && match (&self.hq, &other.hq) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 (None, None) => true,
@@ -501,6 +504,7 @@ impl DomainsKey {
         });
         Self {
             server,
+            removed: hq.as_ref().is_some_and(|hq| hq.removed()),
             hq,
             domains,
         }

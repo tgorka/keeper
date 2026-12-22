@@ -5,6 +5,7 @@
 use std::fmt::Write as _;
 
 use keeper_graph::protocol::generated;
+use keeper_graph::search::MOST;
 use serde_json::{Map, Value};
 
 /// A scalar as a person reads it: strings bare, `null` as `none`, and
@@ -304,7 +305,11 @@ fn found(answer: &Value) -> String {
         }
     }
     let index = &answer["index"];
-    let mut end = format!("{} found.", text(&answer["count"]));
+    // One more than are ever shown says that there are more, not how many.
+    let mut end = match answer["count"].as_u64() {
+        Some(count) if count > MOST as u64 => format!("More than {MOST} found."),
+        _ => format!("{} found.", text(&answer["count"])),
+    };
     if let Some(next) = answer["next"].as_str() {
         let _ = write!(end, " For more, add --after {}.", shown(next));
     }
@@ -325,9 +330,10 @@ fn found(answer: &Value) -> String {
             Some("absent") => {
                 end.push_str(" Only the words were looked for: there is no meaning model here.")
             }
-            Some("building") => {
-                end.push_str(" What the files mean is still being worked out.");
-            }
+            // Of some files, or for this question: the model may be busy.
+            Some("building") => end.push_str(
+                " What they mean was not looked for everywhere: the index or its model is not ready.",
+            ),
             _ => {}
         },
     }
@@ -1153,6 +1159,16 @@ mod tests {
         );
         answer["index"]["meaning"] = json!("ready");
         assert_eq!(sentence("search", &answer), "0 found.");
+        answer["count"] = json!(1_000);
+        assert_eq!(sentence("search", &answer), "1000 found.");
+        answer["count"] = json!(1_001);
+        assert_eq!(sentence("search", &answer), "More than 1000 found.");
+        answer["index"]["meaning"] = json!("building");
+        assert_eq!(
+            sentence("search", &answer),
+            "More than 1000 found. What they mean was not looked for everywhere: \
+             the index or its model is not ready."
+        );
     }
 
     /// A query's table: columns side by side, how many rows, and nothing

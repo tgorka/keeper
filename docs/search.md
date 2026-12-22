@@ -65,6 +65,9 @@ sound is not searched yet: such a file is found by its name.
 While keeper reads the files for the first time the stone says how far it is (`Reading the files:
 1,240 of 4,914`), and the results grow by themselves.
 
+The meanings are read after the words. Until they are, the stone says `Meanings are still being read, so
+more may be found soon.`; it says so for a moment after keeper starts too, while the model wakes up.
+
 **Meaning** needs keeper's embedding model on this device, and the background service `keeperd`,
 which reads with it. Without either the search goes by words and says so in one sentence.
 
@@ -78,8 +81,10 @@ Each drive has an index of its own on this device, one SQLite file beside the dr
 
 The data directory is `~/Library/Application Support/dev.tgorka.keeper` on a Mac and
 `~/.local/share/dev.tgorka.keeper` on Linux. The file holds the words of your files, so only you can
-read it, and it goes when the drive leaves this device. The index of the largest drive we have takes
-about 185 MB with meanings, 84 MB without.
+read it, and it goes when the drive leaves this device or the server removes the device. A text that
+is here only in the context engine's copy of the drive is found as long as that copy may be read: at
+most a day without the server. The index of the largest drive we have takes about 185 MB with
+meanings, 84 MB without.
 
 It is a cache: nothing is lost with it. To drop it, quit keeper (and stop `keeperd`, where that keeps
 your drives), delete the `.search` file with its `.search-wal` and `.search-shm`, and start again.
@@ -324,6 +329,9 @@ for the drives the person lets agents read ([Local API](local-api.md)).
 | `graph.search` | what says or means some words, best first: a page of hits, each with its passage and why it matched, and how far the index is |
 | `graph.cypher` | a query's table, or the `problem` with it |
 | `graph.vocabulary` | the names a query can use in this drive, with counts, joins, frequent values, and the functions |
+
+`graph.search` has pages of the first 1,000 hits. Its `count` is how many match, and 1,001 when it is
+more than those.
 
 With no keeper running, `keeper-cli` reads a `--state` of its own by itself. `keeper-cli serve` keeps
 an index there, as `<state>/<drive>.search`. Where there is none, `graph.search` goes by names,

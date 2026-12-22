@@ -18,8 +18,11 @@
 //! of all that may be shown ([`nearest`]). An index knows nothing of the
 //! filters, so with one on it ranks everything that is near at all.
 //!
-//! **Pages** are offsets into what was ranked and is still there. An index is
-//! asked for [`MOST`] things at most, so nothing after them is counted.
+//! **Pages** are offsets into what was ranked and is still there, the first
+//! [`MOST`] of it. An index is asked for one more than that, and for more only
+//! where the filters or the rows leave too few of a full ranking: so `count`
+//! is how many match, and one above [`MOST`] on every page when more do than
+//! are shown.
 
 use std::collections::{HashMap, HashSet};
 
@@ -46,8 +49,13 @@ pub(crate) use asked::asked;
 /// The longest text searched for, in characters, once trimmed.
 pub const MAX_TEXT: usize = 512;
 
-/// The most things an index ranks for one question.
-pub const MOST: usize = 2_000;
+/// The most hits of one question. A `count` above it says that there are more,
+/// not how many.
+pub const MOST: usize = 1_000;
+
+/// How many times more an index is asked for when too few of a full ranking
+/// are left.
+const FURTHER: usize = 10;
 
 /// Without a filter an index is asked for this many of the nearest: some are
 /// gone since it read them, and some are the graph's own definitions.
@@ -94,34 +102,43 @@ pub fn search(
     ) {
         return Ok(answer);
     }
-    let question = SearchQuestion {
+    let mut question = SearchQuestion {
         text: text.to_owned(),
         mode: input.mode,
-        most: MOST,
+        most: MOST + 1,
         // A filter only a node can pass: the files off the map take no place.
         nodes: filters.of_nodes(),
         nearest: (!filters.of_nodes()).then_some(NEAREST_ASKED),
         until: until.cloned(),
-    };
-    let ranking =
-        index.and_then(|index| index.rank(&input.target.server, &source.database, &question));
-    // An index stops then and answers nothing, which is no index missing.
-    if until.is_some_and(Until::over) {
-        return Err(asked::too_long());
-    }
-    let Some(ranking) = ranking else {
-        return by_name(source, input, text);
     };
     let graph = Graph::new(source.replica.as_ref(), &source.database);
     let reader = Reader {
         graph: &graph,
         domain: &source.database,
     };
-    let page = Page::of(&reader, &filters, input.mode, ranking.ranked).map_err(river_error)?;
+    let there = loop {
+        let ranking =
+            index.and_then(|index| index.rank(&input.target.server, &source.database, &question));
+        // An index stops then and answers nothing, which is no index missing.
+        if until.is_some_and(Until::over) {
+            return Err(asked::too_long());
+        }
+        let Some(ranking) = ranking else {
+            return by_name(source, input, text);
+        };
+        let all = ranking.ranked.len() < question.most;
+        let there =
+            There::of(&reader, &filters, input.mode, ranking.ranked).map_err(river_error)?;
+        if all || there.hits.len() > MOST {
+            answer.index = ranking.index;
+            break there;
+        }
+        question.most = question.most.saturating_mul(FURTHER);
+    };
+    let page = Page::of(&reader, &filters, there).map_err(river_error)?;
     answer.hits = page.hits;
     answer.count = page.count;
     answer.next = page.next;
-    answer.index = ranking.index;
     Ok(answer)
 }
 
@@ -159,6 +176,27 @@ enum Now {
     File(String),
 }
 
+/// What of a ranking the rows still show and the filters let through, and the
+/// files it was read with.
+struct There {
+    hits: Vec<(Now, SearchRanked)>,
+    files: HashMap<String, File>,
+}
+
+impl There {
+    fn of(
+        reader: &Reader<'_>,
+        filters: &Parsed,
+        mode: GraphSearchMode,
+        ranked: Vec<SearchRanked>,
+    ) -> Result<Self, RiverError> {
+        let entries: Vec<String> = ranked.iter().filter_map(|r| r.entry.clone()).collect();
+        let files = files(reader, &entries)?;
+        let hits = nearest(there(reader, filters, ranked, &files)?, mode);
+        Ok(Self { hits, files })
+    }
+}
+
 struct Page {
     hits: Vec<GraphSearchHitVm>,
     count: u32,
@@ -166,20 +204,17 @@ struct Page {
 }
 
 impl Page {
-    fn of(
-        reader: &Reader<'_>,
-        filters: &Parsed,
-        mode: GraphSearchMode,
-        ranked: Vec<SearchRanked>,
-    ) -> Result<Self, RiverError> {
+    fn of(reader: &Reader<'_>, filters: &Parsed, there: There) -> Result<Self, RiverError> {
+        let There {
+            mut hits,
+            mut files,
+        } = there;
         let scope = find::scope(reader, filters)?;
-        let entries: Vec<String> = ranked.iter().filter_map(|r| r.entry.clone()).collect();
-        let mut files = files(reader, &entries)?;
-        let there = nearest(there(reader, filters, ranked, &files)?, mode);
-        let count = river::len(there.len());
+        let count = river::len(hits.len().min(MOST + 1));
+        hits.truncate(MOST);
         let end = filters.offset.saturating_add(filters.limit);
-        let more = there.len() > end;
-        let page: Vec<(Now, SearchRanked)> = there
+        let more = hits.len() > end;
+        let page: Vec<(Now, SearchRanked)> = hits
             .into_iter()
             .skip(filters.offset)
             .take(filters.limit)

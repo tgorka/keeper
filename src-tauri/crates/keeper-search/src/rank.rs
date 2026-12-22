@@ -37,7 +37,7 @@ use keeper_graph_api::{
 };
 use rusqlite::{params, CachedStatement, Connection, OptionalExtension, Row};
 
-use crate::drive::{Drive, Known};
+use crate::drive::{Drive, Known, Memory};
 use crate::excerpt;
 use crate::lists::{listed, Lists};
 use crate::meaning::{millionths, Near};
@@ -76,7 +76,8 @@ const BY_MEANING: f32 = 0.8;
 const SAYS: f32 = 0.05;
 
 pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, Trouble> {
-    let mut index = drive.index();
+    let silent = drive.silent();
+    let mut index = drive.index(silent);
     let mut asked = Question::of(&question.text);
     if question.mode == GraphSearchMode::Best {
         asked = asked.with_forms();
@@ -107,12 +108,13 @@ pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, T
         // One look at the file, whatever is written meanwhile.
         let snapshot = db.unchecked_transaction()?;
         lists.renew(&snapshot)?;
-        let shut = shut_out(drive, db, &asked, &in_time)?;
-        let wanted = Wanted {
-            shut: &shut,
+        let mut wanted = Wanted {
+            shut: HashSet::new(),
             nodes: question.nodes,
+            silent,
             in_time: &in_time,
         };
+        wanted.shut = shut_out(drive, db, &asked, &wanted)?;
         // The words are looked for while the encoder works.
         let mut worded = match question.mode {
             GraphSearchMode::Meaning if encoder.is_some() => None,
@@ -158,15 +160,22 @@ type InTime<'a> = &'a dyn Fn() -> Result<(), Trouble>;
 const WALKED: usize = 8_192;
 
 /// Which things are ranked at all, and until when they are looked for.
-struct Wanted<'a> {
-    shut: &'a HashSet<i64>,
-    nodes: bool,
-    in_time: InTime<'a>,
+pub(crate) struct Wanted<'a> {
+    pub shut: HashSet<i64>,
+    pub nodes: bool,
+    /// What the texts that are lent say is not told.
+    pub silent: bool,
+    pub in_time: InTime<'a>,
 }
 
 impl Wanted<'_> {
     fn has(&self, home: i64, known: Known) -> bool {
         (known.node || !self.nodes) && !self.shut.contains(&home)
+    }
+
+    /// Whether `row` is of a text that is not told. A name always is.
+    fn hides(&self, memory: &Memory, row: i64) -> bool {
+        self.silent && !names_row(row) && memory.known(thing_of(row)).lent
     }
 }
 
@@ -175,17 +184,18 @@ pub(crate) fn shut_out(
     drive: &Drive,
     db: &Connection,
     asked: &Question,
-    in_time: InTime<'_>,
+    wanted: &Wanted<'_>,
 ) -> Result<HashSet<i64>, Trouble> {
     let mut rows = Vec::new();
     for unit in &asked.without {
-        in_time()?;
+        (wanted.in_time)()?;
         listed(db, "words", &unit.expression(), |row| rows.push(row))?;
     }
     let folders: HashSet<i64> = folders(db, &asked.without)?.into_keys().collect();
     let memory = drive.memory();
     let mut shut: HashSet<i64> = rows
         .into_iter()
+        .filter(|row| !wanted.hides(&memory, *row))
         .map(|row| memory.home(thing_of(row)))
         .collect();
     if !folders.is_empty() {
@@ -328,6 +338,9 @@ impl Worded {
                 }
             }
             let thing = thing_of(row);
+            if wanted.hides(&memory, row) {
+                continue;
+            }
             let home = memory.home(thing);
             // Written since the memory was: not counted yet.
             let Some(at) = usize::try_from(home).ok().and_then(|home| at.get_mut(home)) else {
@@ -395,7 +408,7 @@ fn near(drive: &Drive, asked: &SearchQuestion, question: &[i8], wanted: &Wanted<
     let mut near: HashMap<i64, (f32, i64)> = HashMap::new();
     vectors.compare(question, |row, cosine| {
         let nearness = vectors.meaning.nearness(cosine);
-        if nearness > 0.0 {
+        if nearness > 0.0 && !wanted.hides(&memory, row) {
             let nearest = near.entry(memory.home(thing_of(row))).or_insert((0.0, row));
             // The first of equals, whatever order they are held in.
             if nearness > nearest.0 || nearness == nearest.0 && row < nearest.1 {
@@ -800,13 +813,9 @@ impl<'a> Judge<'a> {
             let mut next: Vec<Candidate<'a>> = next.collect();
             next.sort_unstable_by_key(|candidate| candidate.place.home);
             for mut candidate in next {
-                let most = candidate.place;
+                // No better than it was held to be, unless it was written at this
+                // very moment: then it stands where it is now.
                 if self.read(&mut candidate)? {
-                    debug_assert!(
-                        candidate.place <= most,
-                        "{:?}, not {most:?}",
-                        candidate.place
-                    );
                     best.push(candidate);
                 }
             }

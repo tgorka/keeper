@@ -5,24 +5,27 @@
 //! - [`Search`] is what every composition's graph module ranks with. Only
 //!   [`Search::bind`] opens anything: a composition Settings makes for itself
 //!   asks the live index, and keeper's window in daemon mode, which holds no
-//!   domain, opens none (INV-1).
+//!   domain, opens none (INV-1). A device the server removed opens none
+//!   either, and deletes those it had.
 //! - A file's text comes from what this device already holds of it
 //!   ([`HeldTexts`]): the context engine's snapshot, with the vectors it
-//!   brought, then the drive's folder, then the file cache. Never the
-//!   network.
+//!   brought and under its lease, then the drive's folder, then the file
+//!   cache. Never the network.
 //! - Vectors come from the process's one embedding model, where this build
 //!   has it and the person installed it.
 
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use keeper_core::hq::{databases, Hq};
+use keeper_files::readers::Arrivals;
 use keeper_files::Files;
 use keeper_graph_api::{SearchIndex, SearchQuestion, SearchRanking};
 use keeper_ports::server::ServerUrl;
-use keeper_ports::Source;
-use keeper_search::{Domain, Embedder, Entry, Indexes, Read, Texts};
+use keeper_ports::{LinkState, Source};
+use keeper_search::{Domain, Embedder, Entry, Indexes, Lease, News, Read, Texts};
 
 use crate::desktop::Shell;
 
@@ -194,6 +197,10 @@ impl SearchIndex for Search {
 /// The domains to index: those `app.domains` lists, but for one with nothing
 /// in it but keeper's own logs. `server` is the paired one as the modules'
 /// bindings name it.
+///
+/// None where the server no longer knows this device, and what was indexed is
+/// deleted: the text of the drive's files is in it. No index is open then: the
+/// one before gave way first ([`Search::change`]).
 pub(crate) fn domains(
     data_dir: &Path,
     server: &str,
@@ -204,8 +211,21 @@ pub(crate) fn domains(
     let Ok(Some(address)) = ServerUrl::parse(server) else {
         return wanted;
     };
+    if hq.removed() {
+        for source in hq.sources() {
+            let file = databases::search_index(data_dir, &address, &source.database, &source.actor);
+            if let Err(error) = databases::remove_search_index(&file) {
+                tracing::warn!(domain = %source.database, %error, "search: the index of a removed device is still here");
+            }
+        }
+        return wanted;
+    }
     let embedder = embedder();
     for source in hq.sources() {
+        // Its domain is being let go, and its index with it.
+        if source.replica.state().link == LinkState::Closed {
+            continue;
+        }
         let texts = HeldTexts::new(address.as_str(), &source, hq, shell);
         if texts.logs_alone() {
             wanted.logs.push(texts);
@@ -231,6 +251,8 @@ struct HeldTexts {
     shell: Arc<dyn Shell>,
     /// Opened at the first text, and then kept: it reads thousands in a row.
     files: Mutex<Option<Files>>,
+    /// The bytes that come here, from the first text on.
+    arrivals: OnceLock<Mutex<Arrivals>>,
 }
 
 impl HeldTexts {
@@ -243,6 +265,7 @@ impl HeldTexts {
             hq: Arc::clone(hq),
             shell: Arc::clone(shell),
             files: Mutex::default(),
+            arrivals: OnceLock::new(),
         }
     }
 
@@ -267,44 +290,91 @@ impl HeldTexts {
         })
         .unwrap_or(false)
     }
-}
 
-impl Texts for HeldTexts {
-    fn read(&self, entry: &Entry) -> Read {
-        #[cfg(feature = "native-kce")]
-        if let Some(snapshot) = &self.snapshot {
-            use keeper_core::hq::kce::Held;
-            match snapshot.read(&entry.id, &entry.content_id) {
-                Held::Here(document) => return embedded(document),
-                Held::Soon => return Read::NotHere,
-                Held::No => {}
+    /// From now on it is told what comes ([`Texts::poll_news`]).
+    fn listen(&self) {
+        if self.arrivals.get().is_none() {
+            let arrivals = self.with_files(|files| Some(files.subscribe_arrivals()));
+            if let Some(arrivals) = arrivals {
+                self.arrivals.get_or_init(|| Mutex::new(arrivals));
             }
         }
-        let bytes = self.with_files(|files| {
+    }
+
+    /// The bytes of `entry` in its drive's folder or in the cache.
+    fn bytes(&self, entry: &Entry) -> Option<Vec<u8>> {
+        self.with_files(|files| {
             files
                 .held_bytes(&entry.id, &entry.content_id, entry.size)
                 .unwrap_or_else(|error| {
                     tracing::debug!(entry = %entry.id, %error, "search: a file could not be read");
                     None
                 })
-        });
-        bytes.map_or(Read::NotHere, Read::of)
+        })
     }
 }
 
-/// `document` with the vectors it brought.
+impl Texts for HeldTexts {
+    fn read(&self, entry: &Entry) -> Read {
+        // Heard of from before it is looked for: it may come right after.
+        self.listen();
+        #[cfg(feature = "native-kce")]
+        if let Some(snapshot) = &self.snapshot {
+            use keeper_core::hq::kce::Held;
+            match snapshot.read(&entry.id, &entry.content_id) {
+                Held::Here(document) => return embedded(document, self.bytes(entry).is_some()),
+                Held::Soon => return Read::NotYet,
+                Held::No => {}
+            }
+        }
+        self.bytes(entry).map_or(Read::NotHere, Read::of)
+    }
+
+    fn lease(&self) -> Lease {
+        #[cfg(feature = "native-kce")]
+        if let Some(snapshot) = &self.snapshot {
+            use keeper_core::hq::kce::Lease as Its;
+            return match snapshot.lease() {
+                Its::Runs(left) => Lease::Runs(left),
+                Its::Renewing => Lease::Renewing,
+                Its::Over => Lease::Over,
+            };
+        }
+        Lease::Over
+    }
+
+    fn poll_news(&self, cx: &mut Context<'_>) -> Poll<News> {
+        let mut news: Option<News> = None;
+        let arrivals = self.arrivals.get();
+        if let Some(Poll::Ready(came)) = arrivals.map(|arrivals| lock(arrivals).poll(cx)) {
+            news.get_or_insert_default().came = came;
+        }
+        #[cfg(feature = "native-kce")]
+        if let Some(Poll::Ready(moved)) = self.snapshot.as_ref().map(|s| s.poll_moved(cx)) {
+            let news = news.get_or_insert_default();
+            news.came.extend(moved.awaited);
+            news.lent = moved.files;
+        }
+        news.map_or(Poll::Pending, Poll::Ready)
+    }
+}
+
+/// `document` with the vectors it brought: lent, unless its bytes are on this
+/// device `anyway`.
 #[cfg(feature = "native-kce")]
-fn embedded(document: keeper_core::hq::kce::Document) -> Read {
+fn embedded(document: keeper_core::hq::kce::Document, anyway: bool) -> Read {
     let passages = document.passages.into_iter();
-    Read::Text {
-        passages: passages
-            .map(|passage| keeper_search::Passage {
-                start: passage.start,
-                end: passage.end,
-                vector: Some(passage.vector),
-            })
-            .collect(),
-        text: document.text,
+    let passages = passages
+        .map(|passage| keeper_search::Passage {
+            start: passage.start,
+            end: passage.end,
+            vector: Some(passage.vector),
+        })
+        .collect();
+    let text = document.text;
+    match anyway {
+        true => Read::Text { text, passages },
+        false => Read::Lent { text, passages },
     }
 }
 
