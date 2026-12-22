@@ -31,9 +31,13 @@ export function Highlighted({ title, text }: { title: string; text: string }) {
   return <>{parts}</>;
 }
 
+/**
+ * A filter that is on or off. One that cannot be pressed now is `aria-disabled`, not `disabled`: a
+ * press on a disabled button reaches nobody, and would take the cursor from the field beside it.
+ */
 export function Chip({
   pressed,
-  disabled,
+  disabled = false,
   title,
   onClick,
   children,
@@ -48,10 +52,10 @@ export function Chip({
     <button
       type="button"
       aria-pressed={pressed}
-      disabled={disabled}
+      aria-disabled={disabled || undefined}
       title={title}
       className={cn("journey-chip-button", pressed && "journey-chip-on")}
-      onClick={onClick}
+      onClick={disabled ? undefined : onClick}
     >
       {children}
     </button>

@@ -133,7 +133,9 @@ describe("what the window reads", () => {
         }),
         search("short", without),
         search("how", { ...NO_QUESTION, how: "toString" }),
+        search("placed", { ...NO_QUESTION, under: { id: "x", title: "X", drives: ["a"] } }),
         search("under", { ...NO_QUESTION, under: { id: "x" } }),
+        search("nowhere", { ...NO_QUESTION, under: { id: "x", title: "X", drives: "a" } }),
         search("tags", { ...NO_QUESTION, tags: [7] }),
         search("nothing", null),
         search("last"),
@@ -142,7 +144,7 @@ describe("what the window reads", () => {
     const { doc } = keepPlaces();
     doc.subscribe(() => {});
     await settle();
-    expect(doc.get()?.searches.map(({ id }) => id)).toEqual(["whole", "last"]);
+    expect(doc.get()?.searches.map(({ id }) => id)).toEqual(["whole", "placed", "last"]);
     expect(doc.get()?.pins).toEqual(FIRST.pins);
   });
 });

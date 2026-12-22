@@ -5,6 +5,9 @@
  *
  * Plain JSON. Drives are named by `driveKey`; an id is an atlas id, which outlives a session only
  * as far as the node does: a question whose `under` is gone is asked everywhere.
+ *
+ * What it names is what is asked, no more: a drive it names is asked though it is off the map, and
+ * waited for while it is not on this device yet.
  */
 import type { GraphRiverPriority, GraphSearchMode } from "@/lib/core/gen/operations";
 
@@ -17,8 +20,12 @@ export interface SearchQuestion {
   sentence: string | null;
   /** The drives asked, by `driveKey`; `null` is every drive on the map. */
   drives: string[] | null;
-  /** Only under this collection, with its name for the chip. */
-  under: { id: string; title: string } | null;
+  /**
+   * Only under this collection, with its name for the chip. `drives` is where it is, one `driveKey`
+   * for each `+`-joined part of its id: the bar fills it in when it knows, for a later session,
+   * which could not tell a folder that is gone from one whose drive is not there yet.
+   */
+  under: { id: string; title: string; drives?: string[] } | null;
   kind: "Collection" | "Resource" | null;
   priorities: GraphRiverPriority[];
   tags: string[];

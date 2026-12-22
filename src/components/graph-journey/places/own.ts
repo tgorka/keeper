@@ -52,14 +52,14 @@ export interface SearchesPlaceInput {
 /** How `question` is narrowed: its one drive as the row's mark, the rest in words. */
 function narrowing(question: SearchQuestion): { drive: PlaceRow["drive"]; words: string[] } {
   const [key, ...others] = question.drives ?? [];
+  const one = key !== undefined && others.length === 0;
   const at = key?.lastIndexOf(" ") ?? -1;
   return {
     // `driveKey`: the server, then the domain.
-    drive:
-      key === undefined || others.length > 0
-        ? null
-        : { server: key.slice(0, at), domain: key.slice(at + 1) },
-    words: namedFilters(question, []).map(({ label }) => label),
+    drive: one ? { server: key.slice(0, at), domain: key.slice(at + 1) } : null,
+    words: namedFilters(one ? { ...question, drives: null } : question, []).map(
+      ({ label }) => label,
+    ),
   };
 }
 

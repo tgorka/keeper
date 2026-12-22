@@ -266,8 +266,8 @@
   line-height: 19px;
 }
 
-.journey-search-where .journey-chip-button:enabled:hover,
-.journey-found-filters .journey-chip-button:enabled:hover {
+.journey-search-where .journey-chip-button:not([aria-disabled="true"]):hover,
+.journey-found-filters .journey-chip-button:not([aria-disabled="true"]):hover {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--journey-ink) 52%, transparent);
 }
 
@@ -889,6 +889,11 @@
 
   .journey-search-how {
     padding: 4px 8px 8px;
+  }
+
+  /* In line with the panel's own words, over and under them. */
+  .journey-search[data-how="cypher"][data-state="open"] > .journey-search-how {
+    padding-inline: 18px;
   }
 
   .journey-search-tabs {

@@ -719,10 +719,10 @@ export function useRiver(start?: RiverFocus): River {
         pending.current = null;
         recalling.current = mine;
         // A window opened anew has not met this stone yet.
-        const there = focus === null || (await atlas.recall(focus)).length > 0;
+        const gone = focus !== null && (await atlas.hasLost(focus));
         if (recalling.current === mine) recalling.current = 0;
         if (mine !== seq.current) return "failed";
-        if (!there) return "gone";
+        if (gone) return "gone";
         return (await load(atlas, { ...request, selected: null }, true, bankOffset)) ?? "failed";
       },
       [load],

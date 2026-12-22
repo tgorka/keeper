@@ -79,6 +79,15 @@ describe("Searches", () => {
     expect(act.open).toHaveBeenCalledWith(words("crane"));
   });
 
+  it("names the drives a search asks when they are several, which one mark cannot say", () => {
+    const both = newSearch(
+      words("mooring", { drives: [driveKey(RIVER_DOMAIN), "https://hq.example neuradrive"] }),
+    );
+    const [row] = place({ searches: [both], answers: {}, recent: [] }).face.rows;
+    expect(row).toMatchObject({ drive: null });
+    expect(row?.detail).toContain("Only in tgdrive and neuradrive");
+  });
+
   it("says on its flag where something is new, else how many are kept", () => {
     expect(place().reading).toMatchObject({ tone: "fresh", text: "New in 1 search" });
     // Not asked yet, or not whole: neither is news.

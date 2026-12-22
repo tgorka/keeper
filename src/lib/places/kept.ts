@@ -55,7 +55,12 @@ const QUESTION: Record<keyof SearchQuestion, (value: unknown) => boolean> = {
   how: isHow,
   sentence: (value) => value === null || isText(value),
   drives: (value) => value === null || isTexts(value),
-  under: (value) => value === null || (isRecord(value) && isText(value.id) && isText(value.title)),
+  under: (value) =>
+    value === null ||
+    (isRecord(value) &&
+      isText(value.id) &&
+      isText(value.title) &&
+      (value.drives === undefined || isTexts(value.drives))),
   kind: (value) => value === null || isKind(value),
   priorities: (value) => Array.isArray(value) && value.every(isPriority),
   tags: isTexts,

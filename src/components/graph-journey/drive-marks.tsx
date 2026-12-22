@@ -77,8 +77,8 @@ function WindowMark({ id }: { id: string }) {
 }
 
 /**
- * The marks of node `id`: the window that shows it, and the drives it is in; no drives on a map of
- * one, or on the root.
+ * The marks of node `id`: the window that shows it, and the drives it is in, those on the map when
+ * any is; no drives on a map of one, or on the root.
  */
 export function NodeDrives({ id }: { id: string }) {
   return (
@@ -92,7 +92,10 @@ export function NodeDrives({ id }: { id: string }) {
 function Drives({ id }: { id: string }) {
   const { atlas, hidden } = useContext(DriveLookContext);
   if (atlas === null || !atlas.several || atlas.isRoot(id)) return null;
-  const drives = atlas.drivesOf(id).filter((drive) => !hidden.includes(driveKey(drive)));
+  const all = atlas.drivesOf(id);
+  const on = all.filter((drive) => !hidden.includes(driveKey(drive)));
+  // The search finds things in a drive that is off the map, when it is asked of that drive.
+  const drives = on.length === 0 ? all : on;
   if (drives.length === 0) return null;
   return (
     <span className="journey-drive-marks">
