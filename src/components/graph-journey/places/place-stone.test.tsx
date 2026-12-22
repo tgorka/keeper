@@ -96,9 +96,20 @@ describe("what a feature's stone says", () => {
 
   it("says the place's own sentence when it holds nothing", () => {
     stone(place("messages", { rows: [] }));
-    expect(screen.getByRole("status")).toHaveTextContent("No messages yet.");
+    expect(screen.getByText("No messages yet.")).toHaveAttribute("role", "status");
     expect(screen.queryByRole("list", { name: "Messages entries" })).toBeNull();
     expect(screen.queryByRole("radiogroup")).toBeNull();
+  });
+
+  it("reads out a note that comes as an answer, and none that only grows old", () => {
+    const { redraw } = stone(place("sync"));
+    const region = screen.getByRole("status");
+    expect(region).toBeEmptyDOMElement();
+    redraw(place("sync", { note: "Nothing was waiting." }));
+    // The very element that stood there, or a screen reader has nothing to hear.
+    expect(region).toHaveTextContent("Nothing was waiting.");
+    redraw(place("activity"));
+    expect(screen.getByText("Read 4 seconds ago.")).not.toHaveAttribute("role");
   });
 
   it("marks what a row is in, and when, with the whole time", () => {
@@ -281,6 +292,103 @@ describe("a row", () => {
     expect(see).toHaveBeenCalledTimes(1);
     expect(onRow).not.toHaveBeenCalled();
     expect(onTarget).not.toHaveBeenCalled();
+  });
+});
+
+describe("how the person had it", () => {
+  const rows = Array.from({ length: 100 }, (_, i): PlaceRow => ({ id: `n${i}`, title: `N ${i}` }));
+  const long = (more: Partial<PlaceFace> = {}) => place("notifications", { rows, ...more });
+  const scroller = () =>
+    screen.getByRole("list", { name: "Notifications entries" }).parentElement as HTMLElement;
+  /** The rows of `long` are this tall on `BOUNDS`, in a list as tall as the layout says. */
+  const layout = () =>
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(20 + 6 * PITCH);
+  const PITCH = 42;
+  afterEach(() => vi.restoreAllMocks());
+
+  it("is put back: the row chosen, and the list where it was", () => {
+    layout();
+    const { onRow } = stone(long(), { kept: { row: "n31", top: 30 * PITCH } });
+    fireEvent.scroll(scroller());
+    expect(scroller().scrollTop).toBeCloseTo(30 * PITCH, -2);
+    expect(row("n31")).toHaveAttribute("aria-current", "true");
+    fireEvent.keyDown(row("n31"), { key: "Escape" });
+    expect(row("n31")).not.toHaveAttribute("aria-current");
+    expect(onRow).toHaveBeenLastCalledWith(null);
+  });
+
+  it("is said as either changes, and only then", () => {
+    layout();
+    const onKept = vi.fn();
+    stone(long(), { onKept, kept: { row: null, top: 0 } });
+    expect(onKept).not.toHaveBeenCalled();
+    scroller().scrollTop = 420;
+    fireEvent.scroll(scroller());
+    fireEvent.scroll(scroller());
+    fireEvent.click(row("n12"));
+    fireEvent.keyDown(row("n12"), { key: "Escape" });
+    expect(onKept.mock.calls.map(([kept]) => kept)).toEqual([
+      { row: null, top: 420 },
+      { row: "n12", top: 420 },
+      { row: null, top: 420 },
+    ]);
+  });
+
+  it("still marks the row they left through, and shows it when the list has moved on", () => {
+    layout();
+    stone(long(), { kept: { row: "n80", top: 5 * PITCH }, returnedTo: "n80" });
+    fireEvent.scroll(scroller());
+    expect(row("n80")).toHaveAccessibleName(/you were here/);
+    expect(row("n80")).toHaveAttribute("aria-current", "true");
+    expect(scroller().scrollTop).toBeGreaterThan(70 * PITCH);
+  });
+
+  it("is of the list it was: the other one opens at its top", () => {
+    layout();
+    const some = rows.map((one, i) => ({ ...one, fresh: i > 20 }));
+    const { redraw } = stone(long({ rows: some }), { kept: { row: null, top: 30 * PITCH } });
+    expect(scroller().scrollTop).toBeGreaterThan(20 * PITCH);
+    redraw(long({ rows: some }), { onlyFresh: true });
+    expect(scroller().scrollTop).toBe(0);
+  });
+
+  it("waits for a feature that has not said its rows yet", () => {
+    layout();
+    const { redraw } = stone(long({ rows: [] }), { kept: { row: "n31", top: 30 * PITCH } });
+    redraw(long());
+    fireEvent.scroll(scroller());
+    expect(scroller().scrollTop).toBeGreaterThan(20 * PITCH);
+    expect(row("n31")).toHaveAttribute("aria-current", "true");
+  });
+
+  it("lets go of nothing when the chosen row is gone", () => {
+    const { onKeyDown } = stone(long({ rows: rows.slice(0, 3) }), { kept: { row: "n9", top: 0 } });
+    fireEvent.keyDown(row("n0"), { key: "Escape" });
+    expect(onKeyDown).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("rows of one name", () => {
+  it("are told apart by what they say, at their arrows and their acts", () => {
+    const see = { id: "see", label: "Mark seen", run: run() };
+    stone(
+      place("messages", {
+        rows: [
+          {
+            id: "a",
+            title: "Assistant",
+            detail: "About the brief",
+            target: { to: "place", id: "x" },
+          },
+          { id: "b", title: "Assistant", target: { to: "place", id: "y" }, acts: [see] },
+        ],
+      }),
+    );
+    expect(screen.getByRole("button", { name: "Open Assistant, About the brief" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Open Assistant" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Mark seen" })).toHaveAccessibleDescription(
+      "Assistant",
+    );
   });
 });
 
