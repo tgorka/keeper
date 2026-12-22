@@ -19,6 +19,7 @@
 
 use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState;
 use matrix_sdk::ruma::events::StateEventType;
+use matrix_sdk::ruma::OwnedUserId;
 use matrix_sdk::Room;
 
 /// The maximum length (in characters) of a bridge-provided Network label. The label
@@ -87,6 +88,17 @@ pub fn parse_bridge_protocol_id(content: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// Parse the bridge bot's user id out of a bridge state event's `content` — the
+/// `bridgebot` field mautrix bridges publish beside `protocol` (pure).
+///
+/// `None` when the field is missing, not a string, or not a valid Matrix user id. Like
+/// the protocol id it is untrusted: callers only compare it with the account's own
+/// server and the known-bot registry, never act on it.
+pub fn parse_bridge_bot(content: &serde_json::Value) -> Option<OwnedUserId> {
+    let raw = content.get("bridgebot")?.as_str()?;
+    OwnedUserId::try_from(raw.trim()).ok()
+}
+
 /// Read only the opaque `content` JSON from a bridge state event (sync or
 /// stripped variant), reused by the label and protocol-id readers.
 fn bridge_state_content(raw: &RawAnySyncOrStrippedState) -> Option<serde_json::Value> {
@@ -106,6 +118,14 @@ fn bridge_state_content(raw: &RawAnySyncOrStrippedState) -> Option<serde_json::V
 /// unreadable state store, or a bridge event with no protocol id all resolve to
 /// `None`. Never fabricates an id.
 pub async fn room_bridge_protocol_id(room: &Room) -> Option<String> {
+    room_bridge_info(room).await.map(|(id, _bot)| id)
+}
+
+/// Resolve `room`'s raw bridge `protocol.id` together with the `bridgebot` of the
+/// same state event ([`parse_bridge_bot`]), reading `m.bridge` then the legacy
+/// `uk.half-shot.bridge`. The first event with a protocol id wins; its bot is `None`
+/// when that event names none. A native room resolves to `None`.
+pub async fn room_bridge_info(room: &Room) -> Option<(String, Option<OwnedUserId>)> {
     for event_type in [BRIDGE_EVENT_TYPE, LEGACY_BRIDGE_EVENT_TYPE] {
         let Ok(states) = room
             .get_state_events(StateEventType::from(event_type))
@@ -116,7 +136,7 @@ pub async fn room_bridge_protocol_id(room: &Room) -> Option<String> {
         for raw in states {
             if let Some(content) = bridge_state_content(&raw) {
                 if let Some(id) = parse_bridge_protocol_id(&content) {
-                    return Some(id);
+                    return Some((id, parse_bridge_bot(&content)));
                 }
             }
         }
@@ -288,5 +308,101 @@ mod tests {
             None
         );
         assert_eq!(parse_bridge_protocol_id(&json!("not-an-object")), None);
+    }
+
+    // --- What the self-hosted Slack and Discord bridges publish (E01-REQ-22) ---
+    //
+    // mautrix/slack is a bridgev2 bridge: `AsBridgeInfoSection` sets `protocol.id` to
+    // the connector's `BeeperBridgeType`, `"slackgo"`, and bridgev2 adds `bridgebot`.
+    // mautrix/discord's `getBridgeInfo` sets `protocol.id` `"discordgo"` and sends the
+    // same content as both `m.bridge` and `uk.half-shot.bridge`. Self-hosted through
+    // bbctl, the bots are `sh-slackbot` and `sh-discordbot`.
+
+    /// A Slack portal's `m.bridge` content as bridgev2 publishes it.
+    fn slackgo_bridge_content() -> serde_json::Value {
+        json!({
+            "bridgebot": "@sh-slackbot:example.org",
+            "creator": "@sh-slackbot:example.org",
+            "protocol": {
+                "id": "slackgo",
+                "displayname": "Slack",
+                "avatar_url": "mxc://example.org/slack",
+                "external_url": "https://slack.com/"
+            },
+            "channel": {
+                "id": "T0EXAMPLE-C0EXAMPLE",
+                "displayname": "general"
+            }
+        })
+    }
+
+    /// A Discord portal's content as mautrix-discord's `getBridgeInfo` builds it — the
+    /// same content is sent under both bridge event types.
+    fn discordgo_bridge_content() -> serde_json::Value {
+        json!({
+            "bridgebot": "@sh-discordbot:example.org",
+            "creator": "@sh-discordbot:example.org",
+            "protocol": {
+                "id": "discordgo",
+                "displayname": "Discord",
+                "avatar_url": "mxc://example.org/discord",
+                "external_url": "https://discord.com/"
+            },
+            "network": {
+                "id": "100000000000000001",
+                "displayname": "Example guild",
+                "avatar_url": "mxc://example.org/guild"
+            },
+            "channel": {
+                "id": "100000000000000002",
+                "displayname": "general"
+            }
+        })
+    }
+
+    #[test]
+    fn reads_a_slackgo_portal() {
+        let content = slackgo_bridge_content();
+        assert_eq!(
+            parse_bridge_protocol_id(&content),
+            Some("slackgo".to_owned())
+        );
+        assert_eq!(
+            parse_bridge_bot(&content).map(|u| u.to_string()),
+            Some("@sh-slackbot:example.org".to_owned())
+        );
+        assert_eq!(
+            parse_bridge_network_name(&content),
+            Some("Slack".to_owned())
+        );
+    }
+
+    #[test]
+    fn reads_a_discordgo_portal_under_either_event_type() {
+        // The parser reads `content` only, so one fixture stands for both the
+        // `m.bridge` and the `uk.half-shot.bridge` event mautrix-discord sends.
+        let content = discordgo_bridge_content();
+        assert_eq!(
+            parse_bridge_protocol_id(&content),
+            Some("discordgo".to_owned())
+        );
+        assert_eq!(
+            parse_bridge_bot(&content).map(|u| u.localpart().to_owned()),
+            Some("sh-discordbot".to_owned())
+        );
+    }
+
+    #[test]
+    fn bridge_bot_is_absent_or_rejected_when_malformed() {
+        assert_eq!(
+            parse_bridge_bot(&json!({ "protocol": { "id": "slackgo" } })),
+            None
+        );
+        assert_eq!(parse_bridge_bot(&json!({ "bridgebot": 42 })), None);
+        assert_eq!(
+            parse_bridge_bot(&json!({ "bridgebot": "not a user id" })),
+            None
+        );
+        assert_eq!(parse_bridge_bot(&json!("not-an-object")), None);
     }
 }

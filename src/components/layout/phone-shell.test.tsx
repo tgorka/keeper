@@ -1537,7 +1537,7 @@ describe("PhoneShell view surfaces (Story 66.1, AD-197)", () => {
     bridgeCatalog.mockResolvedValue([network]);
     bridgeDiscover.mockResolvedValue({
       homeserver: "beeper.com",
-      networks: [{ networkId: "whatsapp", status: "notLoggedIn" }],
+      networks: [{ networkId: "whatsapp", bot: "whatsappbot", status: "notLoggedIn" }],
     });
     // A Beeper account is the one that could run its own bridge on a Mac.
     accountsStore.getState().addAccount({ ...account, provider: "beeper" });

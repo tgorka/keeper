@@ -10,6 +10,14 @@
 import type { LampState } from "@/components/ui/lamp";
 import type { BbctlPhase, BridgeHealth, BridgeLoginPhase, BridgeStatus } from "@/lib/ipc/client";
 
+/** The localpart prefix of a self-hosted bridge's bot (`bbctl` names it `sh-<bridge>bot`). */
+export const SELF_HOSTED_BOT_PREFIX = "sh-";
+
+/** Whether a bridge instance's bot localpart is a self-hosted bridge's. */
+export function isSelfHostedBot(bot: string): boolean {
+  return bot.startsWith(SELF_HOSTED_BOT_PREFIX);
+}
+
 /**
  * The companion-stack docs link surfaced in the "No bridges found" empty state
  * (UX-DR13). No hosted companion stack exists yet — this points at keeper's real

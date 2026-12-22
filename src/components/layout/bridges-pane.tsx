@@ -128,9 +128,10 @@ function AccountBridges({ account, catalog }: AccountBridgesProps) {
             }
             return (
               <BridgeCard
-                key={`${account.accountId}:${discovered.networkId}`}
+                key={`${account.accountId}:${discovered.networkId}:${discovered.bot}`}
                 network={network}
                 accountId={account.accountId}
+                bot={discovered.bot}
                 status={discovered.status}
               />
             );

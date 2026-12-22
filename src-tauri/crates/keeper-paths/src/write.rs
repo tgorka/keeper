@@ -376,10 +376,12 @@ fn native_prefix(configured: &str) -> Option<String> {
 /// each of the zone's segments compared as the Mac's volume compares names
 /// ([`names::same_entry_folded`]), because a fence the shift key or a
 /// decomposed accent walks around is no fence on the volume keeper ships on.
+/// A zone at the profile's root is `""`: it has no segment to compare, and
+/// every path is in it, as [`WriteScope::vault_relative`] reads a vault there.
 /// The one zone walk every zone fence reads (AD-65, AD-159).
 fn within_zone<'s>(zone: &str, subpath: &'s str) -> Option<Vec<&'s str>> {
     let mut parts = subpath.split('/');
-    for zone_part in zone.split('/') {
+    for zone_part in zone.split('/').filter(|part| !part.is_empty()) {
         if !parts
             .next()
             .is_some_and(|part| names::same_entry_folded(part, zone_part))
@@ -724,8 +726,11 @@ impl<'a> WriteScope<'a> {
     /// that enforces it** (FR-254): the session tree renders a read-only mark
     /// on exactly these paths, and a shell-side "the third segment is
     /// `workspace`" would be a second predicate that gets edited once.
-    /// Nothing outside [`Self::classify`] may act on the answer; elsewhere it
-    /// decides a glyph and a sentence, never a write.
+    /// Nothing outside [`Self::classify`] may write on the answer; elsewhere it
+    /// decides a glyph and a sentence, and — through
+    /// [`Self::session_workspace_lock`] — what drive write-back
+    /// (`keeper-files`) leaves on this machine: never uploaded, never deleted
+    /// or taken out on a remote change.
     pub fn in_session_workspace(&self, subpath: &str) -> bool {
         matches!(self.workspace_position(subpath), WorkspacePosition::Inside)
     }
@@ -1208,6 +1213,45 @@ mod tests {
         assert!(!scope.session_workspace_lock("30-work/project/workspace", true));
         assert!(scope
             .session_workspace_lock("60-sessions/archive/2025/2025-03-01-taxes/workspace", true));
+    }
+
+    /// A sessions zone at the profile's root (`""`, however it is spelled) has
+    /// its lifecycle folders at the top: the same fence, and no wider one.
+    #[test]
+    fn a_zone_at_the_root_fences_as_one_below_it_does() {
+        for root in ["", " ", ".", "./"] {
+            let scope = WriteScope::new("tgdrive", None).with_sessions(Some(root));
+            for file in [
+                "active/s/workspace/a.md",
+                "active/s/Workspace/deep/b.md",
+                "archive/2026/s/workspace/c.md",
+            ] {
+                assert!(scope.in_session_workspace(file), "{root:?}: {file}");
+                assert!(matches!(
+                    scope.classify(file, false),
+                    Err(WriteRefusal::SessionWorkspace { .. })
+                ));
+            }
+            assert!(scope.session_workspace_lock("active/s/workspace", true));
+            for open in [
+                "",
+                "active",
+                "active/s/artifacts/a.md",
+                "workspace/a.md",
+                "work/s/workspace/a.md",
+                "60-sessions/active/s/workspace/a.md",
+            ] {
+                assert!(
+                    !scope.session_workspace_lock(open, true),
+                    "{root:?}: {open}"
+                );
+            }
+            // An agent host's scope closes the zone, here the whole profile.
+            assert!(matches!(
+                scope.with_sessions_closed(true).fenced("notes/a.md"),
+                Err(WriteRefusal::SessionsZone { .. })
+            ));
+        }
     }
 
     /// The fence is the DIRECTORY, not one spelling of its name (AD-113).
