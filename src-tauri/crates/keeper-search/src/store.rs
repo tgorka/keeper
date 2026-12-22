@@ -58,9 +58,11 @@ CREATE TABLE texts (
   media TEXT,
   content TEXT NOT NULL,           -- the bytes its text is wanted of
   held TEXT,                       -- the bytes the text here is of
+  lent INTEGER NOT NULL DEFAULT 0, -- 1: the text here is under a lease
   slow INTEGER NOT NULL DEFAULT 0  -- how often it took too long
 );
 CREATE INDEX texts_state ON texts (state, changed);
+CREATE INDEX texts_lent ON texts (thing) WHERE lent <> 0;
 
 CREATE TABLE passages (
   id INTEGER PRIMARY KEY,

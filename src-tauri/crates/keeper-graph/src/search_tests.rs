@@ -528,7 +528,6 @@ async fn pages_are_cut_from_what_is_there() {
     }
     let expected: Vec<String> = (0..700).map(|n| format!("Buoy {n}")).collect();
     assert_eq!(seen, expected);
-    assert!(w.told.asked().iter().all(|(.., asked)| asked.most <= MOST));
 }
 
 /// With no index, or one that cannot answer now, the names do, and their
@@ -565,6 +564,69 @@ async fn a_filter_of_nodes_asks_the_index_for_nodes_alone() {
     w.search(json!({"text": "water", "tags": ["boat"]})).await;
     let nodes: Vec<bool> = w.told.asked().iter().map(|(.., q)| q.nodes).collect();
     assert_eq!(nodes, [false, true, true]);
+}
+
+/// What a filter leaves out, or is gone, never hides what would come after it:
+/// an index is asked further. And more than are shown are told as that.
+#[tokio::test]
+async fn a_full_ranking_with_too_few_left_is_asked_further() {
+    let w = World::new();
+    // Nodes of another kind, or that are no more, before the one asked for.
+    let others = |many: u32| (0..many).map(|n| hit(Some(5_000 + n), None, 900, "Nobody"));
+    let told = |many: u32| {
+        let mut ranked: Vec<SearchRanked> = others(many).collect();
+        ranked.push(hit(Some(TIDES), None, 800, "Tide tables"));
+        w.rank(ranked);
+    };
+    told(3_000);
+    for input in [
+        json!({"text": "water"}),
+        json!({"text": "water", "tags": ["sea"]}),
+    ] {
+        let found = w.search(input).await;
+        assert_eq!((found.count, found.hits.len(), found.next), (1, 1, None));
+    }
+    let most: Vec<usize> = w.told.asked().iter().map(|(.., q)| q.most).collect();
+    assert_eq!(most, [1_001, 10_010, 1_001, 10_010]);
+    // One that is not full is all there is.
+    told(999);
+    assert_eq!(w.search(json!({"text": "water"})).await.count, 1);
+    assert_eq!(w.told.asked().len(), 5);
+}
+
+/// A question more than a thousand hits answer: a count that says so on every
+/// page, the pages of the first thousand, and no more of them.
+#[tokio::test]
+async fn a_count_past_the_most_shown_says_that_there_are_more() {
+    let w = World::new();
+    let files = |many: u32| {
+        let rows =
+            (0..many).map(|n| entry(6_000 + n, DRIVE, &format!("water {n}.md"), "file", "live"));
+        w.replica.mutate(rows.collect()).expect("seeded");
+        let ranked = (0..many).map(|n| hit(None, Some(6_000 + n), 900, "water"));
+        w.rank(ranked.collect());
+    };
+    files(1_000);
+    let last = json!({"text": "water", "limit": 100, "after": "900"});
+    let found = w.search(last.clone()).await;
+    assert_eq!(
+        (found.count, found.hits.len(), found.next),
+        (1_000, 100, None)
+    );
+    files(1_300);
+    let first = w.search(json!({"text": "water", "limit": 100})).await;
+    assert_eq!((first.count, first.next.as_deref()), (1_001, Some("100")));
+    let found = w.search(last).await;
+    assert_eq!(
+        (found.count, found.hits.len(), found.next),
+        (1_001, 100, None)
+    );
+    let past = json!({"text": "water", "after": "1000"});
+    let found = w.search(past).await;
+    assert_eq!(
+        (found.count, found.hits.len(), found.next),
+        (1_001, 0, None)
+    );
 }
 
 /// `thing` ranked for how near its meaning is, and nothing else if `alone`.

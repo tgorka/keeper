@@ -8,7 +8,7 @@ use keeper_accounts::DomainsState;
 use keeper_accounts_api::discovery::Discovery;
 use keeper_graph::wire_host::{eligibility, HeldDomain, Ineligible};
 use keeper_ports::server::ServerUrl;
-use keeper_ports::{LinkState, Source, Unit};
+use keeper_ports::{LinkState, ReplicaError, Source, Unit, CREDENTIAL_REFUSED};
 use keeper_replica::transfer::discovery_body;
 use keeper_runtime::system_now_ms;
 use keeper_runtime_api::DomainRef;
@@ -21,23 +21,46 @@ pub(crate) const REDISCOVERY: Duration = Duration::from_secs(30);
 /// HTTP timeout for `GET /databases`.
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Why the server's list of domains was not kept.
+#[derive(Debug)]
+pub(crate) struct Undiscovered {
+    /// The server refused the credential: it no longer knows this device.
+    pub(crate) removed: bool,
+    pub(crate) sentence: String,
+}
+
+impl From<String> for Undiscovered {
+    fn from(sentence: String) -> Self {
+        Self {
+            removed: false,
+            sentence,
+        }
+    }
+}
+
+impl From<ReplicaError> for Undiscovered {
+    fn from(error: ReplicaError) -> Self {
+        Self {
+            removed: matches!(&error, ReplicaError::Remote { code, .. } if code == CREDENTIAL_REFUSED),
+            sentence: error.to_string(),
+        }
+    }
+}
+
 /// Ask `GET <url>/databases` with `token` (`keeper_replica::transfer::discovery_body`, 30 s timeout),
 /// parse it as `keeper_accounts_api::discovery::Discovery`, fold `discovery.databases` into the view
 /// kept for `url` under `state` (existing view via `keeper_accounts::read_kept_view`, else default;
 /// `view.discovered(&entries, now_ms)`, `view.state = DomainsState::Current`) and keep it with
-/// `keeper_accounts::keep_view`. Blocking (`ureq`). Error: one sentence; the kept view is untouched.
-pub(crate) fn keep_discovered(state: &Path, url: &str, token: &str) -> Result<(), String> {
+/// `keeper_accounts::keep_view`. Blocking (`ureq`). On an error the kept view is untouched.
+pub(crate) fn keep_discovered(state: &Path, url: &str, token: &str) -> Result<(), Undiscovered> {
     let server = match ServerUrl::parse(url) {
         Ok(Some(server)) => server,
         Ok(None) => {
-            return Err(format!(
-                "{url:?} is not an agents server address keeper contacts"
-            ))
+            return Err(format!("{url:?} is not an agents server address keeper contacts").into())
         }
-        Err(refusal) => return Err(refusal.to_string()),
+        Err(refusal) => return Err(refusal.to_string().into()),
     };
-    let body =
-        discovery_body(server.as_str(), token, DISCOVERY_TIMEOUT).map_err(|err| err.to_string())?;
+    let body = discovery_body(server.as_str(), token, DISCOVERY_TIMEOUT)?;
     let discovery: Discovery = serde_json::from_value(body)
         .map_err(|err| format!("the server's domain list could not be read: {err}"))?;
     let mut view = keeper_accounts::read_kept_view(state, server.as_str()).unwrap_or_default();
@@ -45,7 +68,8 @@ pub(crate) fn keep_discovered(state: &Path, url: &str, token: &str) -> Result<()
     view.discovered(&discovery.databases, now_ms);
     view.state = DomainsState::Current;
     keeper_accounts::keep_view(state, &server, &view)
-        .map_err(|err| format!("could not write the kept domain view: {err}"))
+        .map_err(|err| format!("could not write the kept domain view: {err}"))?;
+    Ok(())
 }
 
 fn directory_settled(source: &Source) -> bool {

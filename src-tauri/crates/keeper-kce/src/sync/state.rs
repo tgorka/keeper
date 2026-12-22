@@ -4,7 +4,7 @@ use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, OpenFlags};
@@ -156,7 +156,7 @@ pub(super) fn writer(root: &Path) -> Result<File> {
         if let Ok(file) = lock(root) {
             return Ok(file);
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(5));
     }
     lock(root)
 }
@@ -179,13 +179,24 @@ pub(super) fn stamp(root: &Path) -> Result<Stamp> {
     Ok((st.dev(), st.ino(), st.len(), st.mtime(), st.mtime_nsec()))
 }
 
-pub(super) fn snapshot(root: &Path, client: &str) -> Result<(Connection, Meta)> {
+/// The lease of the snapshot that is there, and which file that is.
+fn lease(root: &Path, client: &str) -> Result<(Stamp, Lease)> {
     private_root(root)?;
-    let start = stamp(root)?;
+    let stamp = stamp(root)?;
     let file = read_private(&root.join("lease"))?;
     ensure!(file.metadata()?.len() <= 8192, INVALID);
     let lease: Lease = serde_json::from_reader(file).map_err(|_| anyhow::anyhow!(INVALID))?;
     lease.validate(client)?;
+    Ok((stamp, lease))
+}
+
+pub(super) fn leased(root: &Path, client: &str) -> Result<Duration> {
+    let (_, lease) = lease(root, client)?;
+    Ok(Duration::from_millis(lease.expires.saturating_sub(now()?)))
+}
+
+pub(super) fn snapshot(root: &Path, client: &str) -> Result<(Connection, Meta)> {
+    let (start, lease) = lease(root, client)?;
     let db = Connection::open_with_flags(
         root.canonicalize()?.join(ACTIVE),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -250,9 +261,10 @@ pub(super) fn clean_stage(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Whether a refresh has begun to write a generation, or was killed at it.
-pub(super) fn staged(root: &Path) -> bool {
-    !absent(&root.join(STAGING))
+/// Whether the snapshot may not be read: it was refused, or a refresh has begun
+/// to write the next one, or was killed at it.
+pub(super) fn denied(root: &Path) -> bool {
+    !absent(&root.join("denied"))
 }
 
 pub(super) fn purge(root: &Path) -> Result<()> {

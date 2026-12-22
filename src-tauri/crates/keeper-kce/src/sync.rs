@@ -8,6 +8,7 @@ mod state;
 mod tests;
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{bail, ensure, Result};
 use rusqlite::Connection;
@@ -51,7 +52,14 @@ pub fn stamp(root: &Path) -> Option<Stamp> {
 /// Whether another generation of the snapshot is being written now, so that
 /// the last one may not be read any more and the next one not yet.
 pub fn renewing(root: &Path) -> bool {
-    state::staged(root) && state::lock(root).is_err()
+    state::denied(root) && state::lock(root).is_err()
+}
+
+/// How much longer the device's lease of the snapshot runs; `None` when it has
+/// none, or it is over. For one who kept something of the snapshot elsewhere,
+/// who may show it no longer than that.
+pub fn leased(root: &Path, client: &str) -> Option<Duration> {
+    state::leased(root, client).ok()
 }
 
 /// The callback accepts raw v2 params and returns a single unwrapped row.

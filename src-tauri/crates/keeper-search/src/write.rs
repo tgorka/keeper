@@ -19,7 +19,7 @@ use crate::drive::{signed, unsigned, Change, Drive, Known, Progress};
 use crate::fold::{each_word, folded};
 use crate::kind::{junk, Kind};
 use crate::store::{self, row_of, rows_of, thing_of, Trouble, MOST_PLACES};
-use crate::{html, Entry, Passage, Read};
+use crate::{html, Entry, News, Passage, Read};
 
 /// The rows of one page of a listing. The replica has one reader for
 /// everyone, so none holds it for long.
@@ -931,6 +931,8 @@ struct Wanted {
     entry: Entry,
     held: Option<String>,
     state: State,
+    /// The text here is lent.
+    lent: bool,
 }
 
 /// What one batch of texts came to.
@@ -938,10 +940,14 @@ struct Wanted {
 pub struct Took {
     /// The things whose text was asked for.
     pub asked: usize,
-    /// Those of them whose bytes are not on this device.
+    /// Those of them whose bytes are not on this device, and those of these that
+    /// may be in a moment.
     pub missing: Vec<i64>,
+    pub soon: HashSet<i64>,
     /// Those there was no time for.
     pub left: Vec<i64>,
+    /// A text that was lent went.
+    pub gone: bool,
 }
 
 /// Reads one batch of the texts that are due, the most recently changed
@@ -971,6 +977,97 @@ pub fn missing(
     take(drive, db, wanted, stopping)
 }
 
+/// Those of the files in a JSON object, `files_entries` id to `content_id`,
+/// whose text is missing. The files first: they are few, the missing many.
+pub const MISSING_OF: &str = "SELECT x.thing FROM json_each(?1) e \
+    CROSS JOIN things t ON t.entry = e.key CROSS JOIN texts x ON x.thing = t.id \
+    WHERE x.state = ?2 AND x.content = coalesce(e.value, x.content)";
+
+/// Takes in what `news` tells. The things to ask for again soon, and whether a
+/// text went that was lent and is no more. One whose bytes came is due.
+pub fn news(
+    drive: &Drive,
+    db: &mut Connection,
+    news: &News,
+    stopping: Stopping<'_>,
+) -> Result<(Vec<i64>, bool), Trouble> {
+    let came: HashSet<&String> = news.came.iter().collect();
+    let lent = news.lent.iter().flatten();
+    let mut named: HashMap<&String, Option<&String>> = lent
+        .map(|(entry, content)| (entry, Some(content)))
+        .collect();
+    named.extend(came.iter().map(|entry| (*entry, None)));
+    let missing = db
+        .prepare_cached(MISSING_OF)?
+        .query_map(
+            params![json!(named).to_string(), State::Missing as i64],
+            |row| row.get(0),
+        )?
+        .collect::<Result<Vec<i64>, _>>()?;
+
+    // Whether each of those lent still is, and still has to be.
+    let (mut over, mut here) = (Vec::new(), Vec::new());
+    let mut held = db.prepare_cached(
+        "SELECT x.thing, t.entry, x.held FROM texts x JOIN things t ON t.id = x.thing \
+         WHERE x.lent <> 0 AND x.held IS NOT NULL",
+    )?;
+    let mut rows = held.query([])?;
+    while let Some(row) = rows.next()? {
+        let (thing, entry, of): (i64, String, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
+        let still = |lent: &HashMap<String, String>| lent.get(&entry) == Some(&of);
+        if news.lent.as_ref().is_some_and(|lent| !still(lent)) {
+            over.push(thing);
+        } else if came.contains(&entry) {
+            here.push(thing);
+        }
+    }
+    drop(rows);
+    drop(held);
+    unlend(drive, db, &over, stopping)?;
+    if !here.is_empty() {
+        batch(drive, db, |tx, _| {
+            tx.execute(
+                "UPDATE texts SET state = ?1 WHERE thing IN (SELECT value FROM json_each(?2))",
+                params![State::Due as i64, json!(here).to_string()],
+            )?;
+            Ok(())
+        })?;
+    }
+    Ok((missing, !over.is_empty()))
+}
+
+/// The things whose text is lent.
+pub fn lent(db: &Connection) -> Result<Vec<i64>, Trouble> {
+    let mut things = db.prepare_cached("SELECT thing FROM texts WHERE lent <> 0")?;
+    let rows = things.query_map([], |row| row.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The texts of `things` are lent no more: they go, and each is asked for again,
+/// as it may be here by now without that.
+pub fn unlend(
+    drive: &Drive,
+    db: &mut Connection,
+    things: &[i64],
+    stopping: Stopping<'_>,
+) -> Result<(), Trouble> {
+    for part in things.chunks(ROWS) {
+        stopping()?;
+        batch(drive, db, |tx, changes| {
+            store::set(tx, SWEEP, "1")?;
+            for thing in part {
+                drop_text(tx, *thing, changes)?;
+                tx.prepare_cached(
+                    "UPDATE texts SET state = ?2, held = NULL, lent = 0 WHERE thing = ?1",
+                )?
+                .execute(params![thing, State::Due as i64])?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 /// Tries one of the texts again that took too long, the one that did so least
 /// often. Nothing is asked when there is none, or each was tried
 /// [`SLOW_TRIES`] times.
@@ -996,7 +1093,7 @@ fn wanted(
     params: impl rusqlite::Params,
 ) -> Result<Vec<Wanted>, Trouble> {
     let mut statement = db.prepare_cached(&format!(
-        "SELECT x.thing, t.entry, x.content, x.size, x.media, t.title, x.held, x.state \
+        "SELECT x.thing, t.entry, x.content, x.size, x.media, t.title, x.held, x.state, x.lent \
          FROM texts x JOIN things t ON t.id = x.thing WHERE {which}"
     ))?;
     let rows = statement.query_map(params, |row| {
@@ -1011,6 +1108,7 @@ fn wanted(
             },
             held: row.get(6)?,
             state: State::of(row.get(7)?),
+            lent: row.get(8)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -1027,8 +1125,12 @@ enum Prepared {
         pieces: Vec<Piece>,
         /// Those somebody else cut and embedded.
         passages: Vec<Passage>,
+        lent: bool,
     },
-    NotHere,
+    NotHere {
+        /// It may be in a moment.
+        soon: bool,
+    },
     NotText,
     TooLong,
 }
@@ -1069,20 +1171,26 @@ fn take(
         took.asked += 1;
         match &answer {
             Prepared::Text { text, .. } => bytes += text.len(),
-            Prepared::NotHere if wanted.held.as_ref() != Some(&wanted.entry.content_id) => {
+            Prepared::NotHere { soon }
+                if wanted.held.as_ref() != Some(&wanted.entry.content_id) =>
+            {
+                if *soon {
+                    took.soon.insert(wanted.thing);
+                }
                 took.missing.push(wanted.thing);
             }
             _ => {}
         }
         // Still not here: nothing to write, however many they are.
-        if !matches!(answer, Prepared::NotHere) || wanted.state != State::Missing {
+        if !matches!(answer, Prepared::NotHere { .. }) || wanted.state != State::Missing {
             read.push((wanted, answer));
         }
     }
     if read.is_empty() {
         return Ok(took);
     }
-    batch(drive, db, |tx, changes| {
+    took.gone = batch(drive, db, |tx, changes| {
+        let mut gone = false;
         for (wanted, answer) in read {
             stopping()?;
             // What was written of one that takes too long is taken back, and
@@ -1092,17 +1200,18 @@ fn take(
             let written = in_time(drive, stopping, |go_on| {
                 take_text(drive, tx, &wanted, answer, changes, go_on)
             });
-            match written {
+            gone |= match written {
                 Err(Trouble::TooLong) => {
                     tx.execute_batch("ROLLBACK TO one")?;
                     changes.truncate(before);
                     put_aside(tx, &wanted, changes)?;
+                    wanted.lent
                 }
                 written => written?,
-            }
+            };
             tx.execute_batch("RELEASE one")?;
         }
-        Ok(())
+        Ok(gone)
     })?;
     Ok(took)
 }
@@ -1134,7 +1243,7 @@ fn put_aside(
     tracing::warn!(entry = %wanted.entry.id, "search: a text takes too long and is put aside");
     drop_text(tx, wanted.thing, changes)?;
     tx.prepare_cached(
-        "UPDATE texts SET state = ?2, held = NULL, slow = slow + 1 WHERE thing = ?1",
+        "UPDATE texts SET state = ?2, held = NULL, lent = 0, slow = slow + 1 WHERE thing = ?1",
     )?
     .execute(params![wanted.thing, State::Slow as i64])?;
     Ok(())
@@ -1142,9 +1251,13 @@ fn put_aside(
 
 /// The words of what was read, cut into passages.
 fn prepared(entry: &Entry, answer: Read, go_on: Stopping<'_>) -> Result<Prepared, Trouble> {
+    let lent = matches!(answer, Read::Lent { .. });
     let (text, passages) = match answer {
-        Read::Text { text, passages } if !nul(text.as_bytes()) => (text, passages),
-        Read::NotHere => return Ok(Prepared::NotHere),
+        Read::Text { text, passages } | Read::Lent { text, passages } if !nul(text.as_bytes()) => {
+            (text, passages)
+        }
+        Read::NotHere => return Ok(Prepared::NotHere { soon: false }),
+        Read::NotYet => return Ok(Prepared::NotHere { soon: true }),
         _ => return Ok(Prepared::NotText),
     };
     let Some(kind) = Kind::of(&entry.name, entry.media_type.as_deref(), entry.size) else {
@@ -1164,12 +1277,14 @@ fn prepared(entry: &Entry, answer: Read, go_on: Stopping<'_>) -> Result<Prepared
         text,
         pieces,
         passages,
+        lent,
     })
 }
 
 /// How many passages are written between two looks at whether to go on.
 const WRITTEN: usize = 64;
 
+/// Writes what came of one text. Whether one that was lent went.
 fn take_text(
     drive: &Drive,
     tx: &Transaction<'_>,
@@ -1177,34 +1292,36 @@ fn take_text(
     answer: Prepared,
     changes: &mut Vec<Change>,
     go_on: Stopping<'_>,
-) -> Result<(), Trouble> {
+) -> Result<bool, Trouble> {
     let entry = &wanted.entry;
-    let set = |state: State, held: Option<&str>| -> Result<(), Trouble> {
-        tx.prepare_cached("UPDATE texts SET state = ?2, held = ?3 WHERE thing = ?1")?
-            .execute(params![wanted.thing, state as i64, held])?;
+    let set = |state: State, held: Option<&str>, lent: bool| -> Result<(), Trouble> {
+        tx.prepare_cached("UPDATE texts SET state = ?2, held = ?3, lent = ?4 WHERE thing = ?1")?
+            .execute(params![wanted.thing, state as i64, held, lent])?;
         Ok(())
     };
-    let (kind, text, pieces, passages) = match answer {
-        Prepared::Text {
-            kind,
-            text,
-            pieces,
-            passages,
-        } => (kind, text, pieces, passages),
-        // Asked for its vectors alone, and the text here is of these bytes.
-        Prepared::NotHere if wanted.held.as_ref() == Some(&entry.content_id) => {
-            return set(State::Held, Some(&entry.content_id));
-        }
-        Prepared::NotHere => {
-            // What it said before it no longer says.
-            drop_text(tx, wanted.thing, changes)?;
-            return set(State::Missing, None);
-        }
-        Prepared::NotText => {
-            drop_text(tx, wanted.thing, changes)?;
-            return set(State::NotText, None);
-        }
+    let state = match &answer {
+        Prepared::NotHere { .. } => State::Missing,
+        Prepared::NotText => State::NotText,
         Prepared::TooLong => return Err(Trouble::TooLong),
+        Prepared::Text { .. } => State::Held,
+    };
+    let Prepared::Text {
+        kind,
+        text,
+        pieces,
+        passages,
+        lent,
+    } = answer
+    else {
+        // Asked for its vectors alone, and the text here is of these bytes.
+        if state == State::Missing && wanted.held.as_ref() == Some(&entry.content_id) {
+            set(State::Held, Some(&entry.content_id), wanted.lent)?;
+            return Ok(false);
+        }
+        // What it said before it no longer says.
+        drop_text(tx, wanted.thing, changes)?;
+        set(state, None, false)?;
+        return Ok(wanted.lent);
     };
     drop_text(tx, wanted.thing, changes)?;
     for (place, piece) in pieces.iter().enumerate() {
@@ -1256,7 +1373,12 @@ fn take_text(
             say(drive, tx, said, changes)?;
         }
     }
-    set(State::Held, Some(&entry.content_id))
+    changes.push(Change::Lent {
+        thing: wanted.thing,
+        lent,
+    });
+    set(State::Held, Some(&entry.content_id), lent)?;
+    Ok(false)
 }
 
 fn heading_at(pieces: &[Piece], at: usize) -> &str {

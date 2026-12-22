@@ -452,18 +452,19 @@ fn left_answer() -> Value {
     failure("left", keeper_files_api::local::LEFT_SENTENCE)
 }
 
-fn remove_replica_files(path: &Path) {
-    let mut wal = path.as_os_str().to_os_string();
-    wal.push("-wal");
-    let mut shm = path.as_os_str().to_os_string();
-    shm.push("-shm");
-    for candidate in [path, Path::new(&wal), Path::new(&shm)] {
-        if let Err(error) = std::fs::remove_file(candidate) {
+/// Delete the SQLite database at `path`, of a domain that was left or a device
+/// that was removed: its log first, which left alone would be played back into
+/// the next one.
+pub(crate) fn remove_database(path: &Path) {
+    for suffix in ["-wal", "-shm", ""] {
+        let mut file = path.as_os_str().to_os_string();
+        file.push(suffix);
+        if let Err(error) = std::fs::remove_file(&file) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(
-                    path = %candidate.display(),
+                    path = %Path::new(&file).display(),
                     %error,
-                    "failed to remove left domain replica file"
+                    "a file that may not stay could not be deleted"
                 );
             }
         }
@@ -478,6 +479,9 @@ fn leave_domain(args: &Args) -> Result<(), Value> {
     } else {
         keeper_files::local::leave(&layout, server, &args.database)
     };
+    // The text of the domain's files is in its search index too, so that goes
+    // with their cache, whether the replica does or not (JS/AD-2).
+    remove_database(&crate::search::file(&args.state, &args.database));
     leave_result.map_err(|e| failure("storage", &e.to_string()))?;
     let path = replica_path(args);
     if path.exists() {
@@ -494,7 +498,7 @@ fn leave_domain(args: &Args) -> Result<(), Value> {
                 replica.close();
                 replica.join();
                 if outbox == 0 {
-                    remove_replica_files(&path);
+                    remove_database(&path);
                 } else {
                     tracing::info!(
                         database = %args.database,

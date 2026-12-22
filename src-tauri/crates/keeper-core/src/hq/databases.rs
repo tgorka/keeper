@@ -149,6 +149,30 @@ pub fn search_index(data_dir: &Path, server: &ServerUrl, database: &str, actor: 
     replica(data_dir, server, database, actor).with_extension("search")
 }
 
+/// The files of the search index `index`. The log first: an index left without
+/// it is only older, where a log left alone would be played back into the next
+/// one.
+pub(crate) fn index_files(index: PathBuf) -> [PathBuf; 3] {
+    [
+        index.with_extension("search-wal"),
+        index.with_extension("search-shm"),
+        index,
+    ]
+}
+
+/// Delete the search index `index` ([`search_index`]), its log with it: it goes
+/// whenever the text in it may not stay, whatever else of its database does.
+/// Nobody writes it any more. None there is none to delete.
+pub fn remove_search_index(index: &Path) -> std::io::Result<()> {
+    for file in index_files(index.to_owned()) {
+        match std::fs::remove_file(&file) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// What else of one database's copy for `actor` lies beside its replica:
 /// the graph's query projection and intent queue, the jobs state directory,
 /// the settings waiting to be published and the search index with its log.
@@ -160,16 +184,14 @@ pub fn beside_replica(
     database: &str,
     actor: &str,
 ) -> [PathBuf; 7] {
-    let index = search_index(data_dir, server, database, actor);
+    let [log, shared, index] = index_files(search_index(data_dir, server, database, actor));
     [
         projection(data_dir, server, database, actor),
         graph_queue(data_dir, server, database, actor),
         jobs_state(data_dir, server, database, actor),
         settings_waiting(data_dir, server, database, actor),
-        // The log first: an index left without it is only older, where a log
-        // left alone would be played back into the next one.
-        index.with_extension("search-wal"),
-        index.with_extension("search-shm"),
+        log,
+        shared,
         index,
     ]
 }
