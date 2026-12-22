@@ -3,20 +3,22 @@
 //!
 //! The index asks for a file's text again and again, and the list has it once.
 //! The thread begins with the first file and ends with the last. It goes in
-//! rounds: each file in its turn, the first asked for first, until a server
-//! that does not answer ends the round. What is left waits half a minute, then
-//! twice as long, ten minutes at most, or until the link is live again. A file
-//! that is refused leaves the list, and [`Refused`] has it.
+//! rounds: each file in its turn, the first asked for first. A domain whose
+//! server does not answer is out of the round, and of the next ones for half a
+//! minute, then twice as long, ten minutes at most, or until its link is live
+//! again. The file that found it goes behind the others: what fails may be that
+//! one file, and one never holds up the rest. A file that is refused leaves the
+//! list, and [`Refused`] has it.
 //!
 //! Nothing waits for the thread: an end of the binding only marks the list as
 //! closed, and the thread finds it after the transfer it is in.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::{poll_fn, Future as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use keeper_files::local::{Probes, SpaceProbe};
 use keeper_ports::{LinkState, ReplicaState};
@@ -60,11 +62,9 @@ pub(super) enum Brought {
     /// The context engine may be about to bring it.
     #[cfg_attr(not(feature = "native-kce"), allow(dead_code))]
     Awaited,
-    /// No server answers: nor would it for the next.
+    /// Its server or its store does not answer, or something else is wrong that
+    /// may be over later.
     Away,
-    /// Something is wrong, with this file or with all: the others go first the
-    /// next time.
-    Stuck,
     /// The domain is no more this device's to fetch from.
     Over,
 }
@@ -145,13 +145,43 @@ impl List {
     }
 }
 
-/// How a round ended.
-enum Round {
-    /// The list is empty, or closed: the thread ends.
-    Done,
-    /// Some are left. `away`: no server answers, so more of them change
-    /// nothing.
-    Left { away: bool, heard: bool },
+/// A domain that rests.
+struct Pause {
+    /// When it has its next turn.
+    until: Instant,
+    /// How long it rests this time.
+    wait: Duration,
+}
+
+/// Which domains rest, and when somebody else is looked for again.
+#[derive(Default)]
+struct Rests {
+    domains: HashMap<String, Pause>,
+    awaited: Option<Instant>,
+}
+
+impl Rests {
+    fn rests(&self, domain: &str, now: Instant) -> bool {
+        self.domains
+            .get(domain)
+            .is_some_and(|pause| pause.until > now)
+    }
+
+    /// `domain` did not answer: twice as long as the last time it did not.
+    fn rest(&mut self, domain: &str, now: Instant) {
+        let before = self.domains.get(domain);
+        let wait = before.map_or(FIRST, |pause| (pause.wait * 2).min(LAST));
+        let until = now + wait;
+        self.domains
+            .insert(domain.to_owned(), Pause { until, wait });
+    }
+
+    /// The link of `domain` is live again.
+    fn wake(&mut self, domain: &str, now: Instant) {
+        if let Some(pause) = self.domains.get_mut(domain) {
+            pause.until = now;
+        }
+    }
 }
 
 impl Fetcher {
@@ -223,24 +253,22 @@ impl Fetcher {
                 return;
             }
         };
-        let mut wait = FIRST;
-        while let Round::Left { away, heard } = self.round() {
-            if heard || !away {
-                wait = FIRST;
-            }
-            runtime.block_on(self.rest(wait, away));
-            wait = (wait * 2).min(LAST);
+        let mut rests = Rests::default();
+        while self.round(&mut rests) {
+            runtime.block_on(self.rest(&mut rests));
         }
     }
 
-    /// Gives every file of the list its turn.
-    fn round(&self) -> Round {
-        let mut roomy = false;
-        let mut heard = false;
-        let mut away = false;
+    /// Gives every file of the list its turn whose domain does not rest. Whether
+    /// some are left; without any the thread is over.
+    fn round(&self, rests: &mut Rests) -> bool {
+        // The domains whose disk was looked at.
+        let mut roomy: HashSet<String> = HashSet::new();
         // Out of the line until the end, and then before those whose turn did
         // not come.
         let mut kept: Vec<Key> = Vec::new();
+        let mut last: Vec<Key> = Vec::new();
+        rests.awaited = None;
         loop {
             // Taken before the look at the list: the binding before may have it
             // for a while, and this one be over by then.
@@ -255,28 +283,34 @@ impl Fetcher {
                 };
                 (key, drive, entry)
             };
-            if !roomy {
-                roomy = drive.place().is_some_and(|at| self.common.has_room(&at));
+            let now = self.common.clock.now();
+            if rests.rests(&key.0, now) {
+                kept.push(key);
+                continue;
             }
-            let brought = match roomy {
+            let room =
+                roomy.contains(&key.0) || drive.place().is_some_and(|at| self.common.has_room(&at));
+            if room {
+                roomy.insert(key.0.clone());
+            }
+            let brought = match room {
                 true => drive.bring(&entry),
                 false => Brought::Away,
             };
             match brought {
-                Brought::Settled { heard: said } => {
-                    heard |= said;
+                Brought::Settled { heard } => {
+                    if heard {
+                        rests.domains.remove(&key.0);
+                    }
                     lock(&self.list).settle(key, &entry);
                 }
-                Brought::Awaited => kept.push(key),
-                Brought::Away => {
+                Brought::Awaited => {
+                    rests.awaited = Some(now + FIRST);
                     kept.push(key);
-                    away = true;
-                    break;
                 }
-                Brought::Stuck => {
-                    lock(&self.list).line.push_back(key);
-                    away = true;
-                    break;
+                Brought::Away => {
+                    rests.rest(&key.0, now);
+                    last.push(key);
                 }
                 Brought::Over => {
                     let mut list = lock(&self.list);
@@ -285,39 +319,43 @@ impl Fetcher {
             }
         }
         let mut list = lock(&self.list);
-        for key in kept.into_iter().rev() {
-            // None when it was closed meanwhile.
-            if list.wanted.contains_key(&key) {
-                list.line.push_front(key);
-            }
+        // None of them when it was closed meanwhile.
+        let left = kept.into_iter().chain(last);
+        let left: Vec<Key> = left.filter(|key| list.wanted.contains_key(key)).collect();
+        // Before what came in this moment.
+        for key in left.into_iter().rev() {
+            list.line.push_front(key);
         }
-        if list.line.is_empty() {
-            list.fetching = false;
-            return Round::Done;
-        }
-        Round::Left { away, heard }
+        list.fetching = !list.line.is_empty();
+        list.fetching
     }
 
-    /// Waits for the next round: for `wait`, or until a link is live again, the
-    /// list is closed or, unless no server answers, has a new file.
-    async fn rest(&self, wait: Duration, away: bool) {
-        let until = self.common.clock.now() + wait;
+    /// Waits for the next round: until a domain has rested or its link is live
+    /// again, the list is closed or has a new file.
+    async fn rest(&self, rests: &mut Rests) {
         let mut links = self.links();
         loop {
-            if lock(&self.list).closed {
-                return;
-            }
-            let left = until.saturating_duration_since(self.common.clock.now());
+            let next = {
+                let list = lock(&self.list);
+                if list.closed {
+                    return;
+                }
+                let domains: HashSet<&String> =
+                    list.line.iter().map(|(domain, _)| domain).collect();
+                let pauses = domains.into_iter().filter_map(|of| rests.domains.get(of));
+                let next = pauses.map(|pause| pause.until).chain(rests.awaited).min();
+                next.unwrap_or_else(|| self.common.clock.now())
+            };
+            let left = next.saturating_duration_since(self.common.clock.now());
             if left.is_zero() {
                 return;
             }
             tokio::select! {
-                () = self.told.notified() => {
-                    if !away {
-                        return;
-                    }
+                () = self.told.notified() => return,
+                domain = live_again(&mut links) => {
+                    rests.wake(&domain, self.common.clock.now());
+                    return;
                 }
-                () = live_again(&mut links) => return,
                 () = tokio::time::sleep(left.min(LOOK)) => {}
             }
         }
@@ -333,20 +371,26 @@ impl Fetcher {
         let links = drives.into_values().map(|drive| {
             let mut states = drive.states();
             let live = states.borrow_and_update().link == LinkState::Connected;
-            Link { states, live }
+            let domain = drive.domain().to_owned();
+            Link {
+                domain,
+                states,
+                live,
+            }
         });
         links.collect()
     }
 }
 
-/// A replica's link, and whether it was live when it was looked at last.
+/// A domain's link, and whether it was live when it was looked at last.
 struct Link {
+    domain: String,
     states: watch::Receiver<ReplicaState>,
     live: bool,
 }
 
-/// Ends when one of `links` that was not live is.
-async fn live_again(links: &mut Vec<Link>) {
+/// The domain of one of `links` that was not live, once it is.
+async fn live_again(links: &mut Vec<Link>) -> String {
     while !links.is_empty() {
         let changed = {
             let changes = links.iter_mut().map(|link| Box::pin(link.states.changed()));
@@ -365,27 +409,24 @@ async fn live_again(links: &mut Vec<Link>) {
             (at, true) => {
                 let link = &mut links[at];
                 let live = link.states.borrow_and_update().link == LinkState::Connected;
-                if live && !std::mem::replace(&mut link.live, live) {
-                    return;
+                if !std::mem::replace(&mut link.live, live) && live {
+                    return link.domain.clone();
                 }
-                link.live = live;
             }
             // Its replica is gone: nothing is told of it any more.
             (at, false) => drop(links.swap_remove(at)),
         }
     }
-    std::future::pending::<()>().await;
+    std::future::pending().await
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Instant;
-
     use keeper_ports::{Opener as _, Replica as _, ReplicaSpec};
     use keeper_testkit::{FakeOpener, FakeReplica};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
 
@@ -562,9 +603,9 @@ mod tests {
     }
 
     /// A server that does not answer is asked once a round: after half a minute,
-    /// then twice as late, and ten minutes at most. More files, asked for again
-    /// or new, change nothing. Once it answers all of them come, in order, and
-    /// the next time it does not the rounds begin anew.
+    /// then twice as late, and ten minutes at most, for another file each time.
+    /// More files, asked for again or new, change nothing. Once it answers all of
+    /// them come, and the next time it does not the rests begin anew.
     #[test]
     fn a_server_that_is_away_is_asked_once_a_round() {
         let w = World::new();
@@ -578,11 +619,12 @@ mod tests {
             w.pass(1);
             until("a round", || w.shop.asked().len() == at + 2);
         }
-        assert!(w.settled().iter().all(|file| file == "a"));
+        // The one that was new behind those that were there.
+        assert_eq!(w.settled(), ["a", "b", "c", "a", "d", "b", "c", "a"]);
         w.shop.answer("*", HEARD);
         w.pass(600);
         until("it ends", || w.threads() == 0);
-        assert_eq!(w.shop.asked()[8..], ["a", "b", "c", "d"]);
+        assert_eq!(w.shop.asked()[8..], ["d", "b", "c", "a"]);
         w.shop.answer("*", Brought::Away);
         w.want(&["e"]);
         until("it begins", || w.shop.asked().len() == 13);
@@ -613,12 +655,12 @@ mod tests {
         w.fetcher.close();
     }
 
-    /// One that is stuck lets the others go first the next time, and one that
-    /// somebody else is to bring keeps nobody.
+    /// One file that fails over and over holds up nobody for longer than its own
+    /// turn, and one that somebody else is to bring nobody at all.
     #[test]
-    fn what_is_stuck_or_awaited_does_not_hold_up_the_others() {
+    fn what_fails_or_is_awaited_does_not_hold_up_the_others() {
         let w = World::new();
-        w.shop.answer("a", Brought::Stuck);
+        w.shop.answer("a", Brought::Away);
         w.shop.answer("b", Brought::Awaited);
         w.shop.holds.store(true, Ordering::SeqCst);
         w.want(&["a", "b", "c"]);
@@ -626,12 +668,13 @@ mod tests {
         assert_eq!(w.settled(), ["a"]);
         w.pass(30);
         until("the next", || w.shop.asked().len() == 4);
+        // The server was heard: it is as if it had failed for the first time.
         assert_eq!(w.settled(), ["a", "b", "c", "a"]);
-        // The awaited one alone is looked at every half a minute, no later.
         w.shop.answer("a", HEARD);
         w.pass(30);
         until("the third", || w.shop.asked().len() == 6);
         assert_eq!(w.settled()[4..], ["b", "a"]);
+        // The awaited one alone is looked at every half a minute, no later.
         for at in 6..9 {
             w.pass(30);
             until("again", || w.shop.asked().len() == at + 1);
@@ -642,6 +685,25 @@ mod tests {
         w.shop.answer("b", Brought::Settled { heard: false });
         w.pass(30);
         until("it ends", || w.threads() == 0);
+    }
+
+    /// A domain whose store does not answer rests alone: the files of another
+    /// come meanwhile, at once also when they are new.
+    #[test]
+    fn a_domain_that_is_away_does_not_hold_up_another() {
+        let w = World::new();
+        let beta = Shop::new("beta");
+        w.shop.answer("*", Brought::Away);
+        w.shop.holds.store(true, Ordering::SeqCst);
+        w.want(&["a", "b"]);
+        w.want_of(&beta, "a", "one");
+        w.shop.holds.store(false, Ordering::SeqCst);
+        until("beta's", || beta.asked() == ["a"]);
+        assert_eq!(w.settled(), ["a"]);
+        w.want_of(&beta, "b", "one");
+        until("beta's next", || beta.asked() == ["a", "b"]);
+        assert_eq!(w.settled(), ["a"], "it rests still");
+        w.fetcher.close();
     }
 
     /// A domain that is over takes its files with it, and no others.

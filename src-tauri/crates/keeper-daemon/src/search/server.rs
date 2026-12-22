@@ -4,16 +4,15 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use keeper_core::hq::Hq;
 use keeper_files::{Files, FilesError, Layout, Target};
 use keeper_files_api::local::LocalRefusal;
 use keeper_files_api::rows::Lifecycle;
 use keeper_ports::{LinkState, ReplicaError, ReplicaState, Source, CREDENTIAL_REFUSED};
-use keeper_replica::transfer::FOREIGN;
 use keeper_search::Entry;
-use tokio::sync::watch;
+use tokio::sync::{mpsc::UnboundedSender, watch};
 
 use super::fetch::{Brought, Drive, Fetching};
 use super::lock;
@@ -27,8 +26,17 @@ use crate::desktop::Shell;
 pub(super) struct Refused {
     token: String,
     /// The revision each was refused at, by its domain and its entry.
-    files: HashMap<(String, String), String>,
+    files: HashMap<Key, String>,
+    /// How often each came to nothing by what may be its own fault.
+    doubts: HashMap<Key, u8>,
 }
+
+/// A file by its domain and its entry.
+type Key = (String, String);
+
+/// So often a file may come to nothing by what may be its own fault, before it
+/// is taken for refused.
+const DOUBTS: u8 = 5;
 
 /// The files of a domain on its server.
 pub(super) struct OnServer {
@@ -41,6 +49,8 @@ pub(super) struct OnServer {
     pub(super) snapshot: Option<Arc<keeper_core::hq::kce::Snapshot>>,
     /// Opened for the first file, and then kept.
     opened: Mutex<Option<Arc<Opened>>>,
+    /// Tells the index of a file whose bytes were here already.
+    here: UnboundedSender<String>,
 }
 
 struct Opened {
@@ -56,6 +66,7 @@ impl OnServer {
         hq: &Arc<Hq>,
         shell: &Arc<dyn Shell>,
         common: &Arc<Fetching>,
+        here: UnboundedSender<String>,
     ) -> Self {
         Self {
             domain: source.database.clone(),
@@ -66,6 +77,7 @@ impl OnServer {
             #[cfg(feature = "native-kce")]
             snapshot: keeper_core::hq::kce::Snapshot::of(server, source).map(Arc::new),
             opened: Mutex::default(),
+            here,
         }
     }
 
@@ -114,45 +126,50 @@ impl OnServer {
         Some(self.hq.domain_link(&self.domain)?.token)
     }
 
-    /// The revision `entry` was refused at under `token`.
-    fn refused_at(&self, token: &str, entry: &Entry) -> Option<String> {
-        let refused = lock(&self.common.refused);
-        let key = (self.domain.clone(), entry.id.clone());
-        (refused.token == token)
-            .then(|| refused.files.get(&key).cloned())
-            .flatten()
+    fn key(&self, entry: &Entry) -> Key {
+        (self.domain.clone(), entry.id.clone())
     }
 
-    fn refuse(&self, token: String, entry: &Entry, revision: String) {
+    /// What is remembered of the credential `token`.
+    fn refused(&self, token: &str) -> MutexGuard<'_, Refused> {
         let mut refused = lock(&self.common.refused);
         if refused.token != token {
-            refused.files.clear();
-            refused.token = token;
+            *refused = Refused {
+                token: token.to_owned(),
+                ..Refused::default()
+            };
         }
-        let key = (self.domain.clone(), entry.id.clone());
-        refused.files.insert(key, revision);
+        refused
     }
 
     fn fetch(&self, opened: &Opened, entry: &Entry) -> Result<Brought, FilesError> {
         let files = &opened.files;
-        let row = files.entry(&entry.id)?;
-        let row = row.filter(|row| {
-            row.lifecycle == Lifecycle::Live && row.content_id.as_ref() == Some(&entry.content_id)
+        // Of a row that says other bytes the index asks again by itself, and one
+        // that is a note no more is let be.
+        let row = files.entry(&entry.id)?.filter(|row| {
+            let now = Entry {
+                name: row.name.clone(),
+                media_type: row.media_type.clone(),
+                ..entry.clone()
+            };
+            row.lifecycle == Lifecycle::Live
+                && row.content_id.as_ref() == Some(&entry.content_id)
+                && now.is_note()
         });
-        // Of a row that changed the index asks again by itself.
         let Some(row) = row else {
             return Ok(Brought::Settled { heard: false });
         };
         let Some(token) = self.token() else {
             return Ok(Brought::Away);
         };
-        let refused = self.refused_at(&token, entry).as_ref() == Some(&row.revision);
-        // The person may have opened it meanwhile.
-        if refused
-            || files
-                .held_bytes(&entry.id, &entry.content_id, entry.size)?
-                .is_some()
-        {
+        let key = self.key(entry);
+        if self.refused(&token).files.get(&key) == Some(&row.revision) {
+            return Ok(Brought::Settled { heard: false });
+        }
+        let held = files.held_bytes(&entry.id, &entry.content_id, entry.size)?;
+        if held.is_some() {
+            // Another file of the same bytes was fetched, and only that one told.
+            let _ = self.here.send(entry.id.clone());
             return Ok(Brought::Settled { heard: false });
         }
         let got = files.get(&Target::Entry(entry.id.clone()), &mut |_| {});
@@ -161,16 +178,33 @@ impl OnServer {
             return Ok(Brought::Over);
         }
         let error = match got {
-            Ok(_) => return Ok(Brought::Settled { heard: true }),
+            Ok(_) => {
+                self.refused(&token).doubts.remove(&key);
+                return Ok(Brought::Settled { heard: true });
+            }
             Err(error) => error,
         };
         // Its path is the person's: never in a log.
         tracing::debug!(entry = %entry.id, "search: a file was not fetched");
-        let brought = after(&error, self.link());
-        if brought == (Brought::Settled { heard: true }) {
-            self.refuse(token, entry, row.revision);
-        }
-        Ok(brought)
+        Ok(match after(&error, self.link()) {
+            After::Refused => {
+                self.refused(&token).files.insert(key, row.revision);
+                Brought::Settled { heard: true }
+            }
+            After::Doubt => {
+                let mut refused = self.refused(&token);
+                let doubts = refused.doubts.entry(key.clone()).or_default();
+                *doubts += 1;
+                if *doubts < DOUBTS {
+                    return Ok(Brought::Away);
+                }
+                refused.doubts.remove(&key);
+                refused.files.insert(key, row.revision);
+                Brought::Settled { heard: true }
+            }
+            After::Away => Brought::Away,
+            After::Over => Brought::Over,
+        })
     }
 }
 
@@ -200,14 +234,24 @@ impl Drive for OnServer {
         let Some(opened) = self.opened() else {
             return Brought::Away;
         };
-        let brought = self.fetch(&opened, entry);
-        brought.unwrap_or_else(|error| after(&error, self.link()))
+        self.fetch(&opened, entry).unwrap_or(Brought::Away)
     }
 }
 
-/// What a failure of one file says: of it alone (`Settled`), or of the server.
-fn after(error: &FilesError, link: LinkState) -> Brought {
-    const ITS_OWN: Brought = Brought::Settled { heard: true };
+/// What a failure says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum After {
+    /// This file is refused.
+    Refused,
+    /// This file is broken on the server, or its store has a bad hour.
+    Doubt,
+    /// Nothing of this file.
+    Away,
+    /// The domain was left.
+    Over,
+}
+
+fn after(error: &FilesError, link: LinkState) -> After {
     match error {
         FilesError::Labelled(_)
         | FilesError::NotFound(_)
@@ -216,36 +260,28 @@ fn after(error: &FilesError, link: LinkState) -> Brought {
         | FilesError::PathRefused(_)
         | FilesError::NameRefused(_)
         | FilesError::Row(_)
-        | FilesError::Refused { .. } => ITS_OWN,
-        FilesError::Local(LocalRefusal::Left { .. }) => Brought::Over,
-        FilesError::Offline(_) => Brought::Away,
-        FilesError::Replica(error) => match error {
-            ReplicaError::Unheard { .. }
-            | ReplicaError::NotSyncing
-            | ReplicaError::Closed
-            | ReplicaError::Remote {
-                retryable: true, ..
-            } => Brought::Away,
+        | FilesError::Refused { .. } => After::Refused,
+        FilesError::Local(LocalRefusal::Left { .. }) => After::Over,
+        FilesError::Replica(ReplicaError::Remote {
+            code,
+            retryable: false,
+            ..
+        }) => match code.as_str() {
             // A file that is forbidden and a credential that is not good any
             // more are refused in the same words. The link tells: the server
             // closes that of the second.
-            ReplicaError::Remote { code, .. } if code == CREDENTIAL_REFUSED => match link {
-                LinkState::Connected => ITS_OWN,
-                _ => Brought::Stuck,
-            },
-            // The answer is of the server's set-up, not of the file.
-            ReplicaError::Remote { code, .. } if code == FOREIGN || code == UNEXPECTED => {
-                Brought::Stuck
-            }
-            ReplicaError::Remote { .. } | ReplicaError::Rejected { .. } => ITS_OWN,
-            _ => Brought::Stuck,
+            CREDENTIAL_REFUSED if link == LinkState::Connected => After::Refused,
+            // The store's refusal of a body, whatever for, and a body that is
+            // not what the row says.
+            "files.download_refused" | "files.hash_mismatch" => After::Doubt,
+            // An answer that is not the files contract's, as a proxy's.
+            "files.unexpected_status" => After::Away,
+            code if code.starts_with("files.") => After::Refused,
+            _ => After::Away,
         },
-        _ => Brought::Stuck,
+        _ => After::Away,
     }
 }
-
-/// The code of an answer without one (`keeper_replica::transfer`).
-const UNEXPECTED: &str = "files.unexpected_status";
 
 impl Opened {
     /// Whether the domain's files state is the one that was opened, and the
@@ -357,10 +393,9 @@ mod tests {
         assert!(other.exists());
     }
 
-    /// A failure is the file's own, or the server's.
+    /// A failure is the file's own, or the server's, or may be either.
     #[test]
     fn a_failure_is_the_files_own_or_the_servers() {
-        const ITS_OWN: Brought = Brought::Settled { heard: true };
         let remote = |code: &str, retryable: bool| {
             FilesError::Replica(ReplicaError::Remote {
                 code: code.to_owned(),
@@ -368,28 +403,32 @@ mod tests {
                 retryable,
             })
         };
-        let live = LinkState::Connected;
+        let (live, none) = (LinkState::Connected, String::new);
         for (error, link, says) in [
-            (FilesError::Labelled(String::new()), live, ITS_OWN),
-            (remote("files.not_found", false), live, ITS_OWN),
-            (remote("files.hash_mismatch", false), live, ITS_OWN),
-            (remote(CREDENTIAL_REFUSED, false), live, ITS_OWN),
+            (FilesError::Labelled(none()), live, After::Refused),
+            (remote("files.not_found", false), live, After::Refused),
+            (remote(CREDENTIAL_REFUSED, false), live, After::Refused),
             (
                 remote(CREDENTIAL_REFUSED, false),
                 LinkState::Offline,
-                Brought::Stuck,
+                After::Away,
             ),
-            (remote("files.download_refused", true), live, Brought::Away),
-            (remote(FOREIGN, false), live, Brought::Stuck),
-            (remote(UNEXPECTED, false), live, Brought::Stuck),
-            (FilesError::Offline(String::new()), live, Brought::Away),
-            (FilesError::Storage(String::new()), live, Brought::Stuck),
+            (remote("files.hash_mismatch", false), live, After::Doubt),
+            (remote("files.download_refused", false), live, After::Doubt),
+            (remote("files.download_refused", true), live, After::Away),
+            (remote("files.unexpected_status", false), live, After::Away),
             (
-                FilesError::Local(LocalRefusal::Left {
-                    domain: String::new(),
-                }),
+                remote(keeper_replica::transfer::FOREIGN, false),
                 live,
-                Brought::Over,
+                After::Away,
+            ),
+            (remote("too_many_requests", false), live, After::Away),
+            (FilesError::Offline(none()), live, After::Away),
+            (FilesError::Storage(none()), live, After::Away),
+            (
+                FilesError::Local(LocalRefusal::Left { domain: none() }),
+                live,
+                After::Over,
             ),
         ] {
             assert_eq!(after(&error, link), says, "{error:?} {link:?}");

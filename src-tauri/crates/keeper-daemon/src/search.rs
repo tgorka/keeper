@@ -28,6 +28,7 @@ use keeper_graph_api::{SearchIndex, SearchQuestion, SearchRanking};
 use keeper_ports::server::ServerUrl;
 use keeper_ports::{LinkState, Source};
 use keeper_search::{Clock, Domain, Embedder, Entry, Indexes, Lease, News, Read, Texts};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 use crate::desktop::Shell;
 
@@ -373,6 +374,8 @@ struct HeldTexts {
     snapshot: Option<Arc<keeper_core::hq::kce::Snapshot>>,
     server: Arc<dyn Drive>,
     fetcher: Arc<Fetcher>,
+    /// The files the fetcher found here.
+    here: Mutex<UnboundedReceiver<String>>,
     domain: String,
     hq: Arc<Hq>,
     shell: Arc<dyn Shell>,
@@ -390,12 +393,14 @@ impl HeldTexts {
         shell: &Arc<dyn Shell>,
         fetcher: &Arc<Fetcher>,
     ) -> Self {
-        let server = OnServer::new(server, source, hq, shell, fetcher.common());
+        let (tell, here) = unbounded_channel();
+        let server = OnServer::new(server, source, hq, shell, fetcher.common(), tell);
         Self {
             #[cfg(feature = "native-kce")]
             snapshot: server.snapshot.clone(),
             server: Arc::new(server),
             fetcher: Arc::clone(fetcher),
+            here: Mutex::new(here),
             domain: source.database.clone(),
             hq: Arc::clone(hq),
             shell: Arc::clone(shell),
@@ -489,6 +494,10 @@ impl Texts for HeldTexts {
         let arrivals = self.arrivals.get();
         if let Some(Poll::Ready(came)) = arrivals.map(|arrivals| lock(arrivals).poll(cx)) {
             news.get_or_insert_default().came = came;
+        }
+        let mut here = lock(&self.here);
+        while let Poll::Ready(Some(entry)) = here.poll_recv(cx) {
+            news.get_or_insert_default().came.push(entry);
         }
         #[cfg(feature = "native-kce")]
         if let Some(Poll::Ready(moved)) = self.snapshot.as_ref().map(|s| s.poll_moved(cx)) {

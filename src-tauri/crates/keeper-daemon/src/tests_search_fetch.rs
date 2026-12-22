@@ -344,6 +344,41 @@ async fn a_refused_file_is_left_out_alone_and_asked_for_once() {
     core.stop_search();
 }
 
+/// One file whose bytes the server cannot give holds up no other, and a note of
+/// the same bytes as another is found as soon as that one, by one transfer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_that_fails_holds_up_no_other_and_twins_come_together() {
+    let notes = [
+        ("broken", "a.md", "Pierwsza latarnia."),
+        ("twin-1", "b.md", "Bliźniacza latarnia."),
+        ("twin-2", "c.txt", "Bliźniacza latarnia."),
+    ];
+    let w = World::new(&notes, |_| {}).await;
+    w.server.refuse_grant("broken", 500, "unavailable");
+    let (core, _ports) = w.core();
+    let began = Instant::now();
+    // It may have its turn before any other: then they rest for its sake once.
+    loop {
+        let found = w.ask(&core, "bliźniacza").await;
+        let mut found = shown(&found);
+        found.sort_unstable();
+        if found == ["b.md", "c.txt"] {
+            break;
+        }
+        assert!(began.elapsed() < Duration::from_secs(15), "{found:?}");
+        if w.grants_of("broken") == 1 {
+            core.search.skip(Duration::from_secs(30));
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(w.server.gets_of(&blob_id(notes[1].2.as_bytes())), 1);
+    assert!(core.search.fetches(), "it waits for the first");
+    w.server.allow_grants();
+    core.search.skip(Duration::from_secs(600));
+    w.until(&core, "pierwsza", "a.md").await;
+    core.stop_search();
+}
+
 /// What the person leaves goes, also the note that is on its way: its transfer
 /// is not waited for, and nothing of it is on the disk when that is over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
