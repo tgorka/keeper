@@ -7852,7 +7852,7 @@
           },
           "params": {
             "default": "{}",
-            "description": "The values of its `$parameters`, as one JSON object in text.",
+            "description": "The values of its `$parameters`, as one JSON object in text, at most\n256 KiB.",
             "type": "string"
           },
           "query": {

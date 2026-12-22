@@ -78,6 +78,7 @@ pub fn sentence(verb: &str, answer: &Value) -> String {
             text(&answer["completeness"])
         ),
         "query" => rows(answer),
+        "cypher" => table(answer),
         "inspect" => inspected(answer),
         "history" | "unreviewed" => page(verb, answer),
         "proposals" => proposals(answer),
@@ -187,6 +188,68 @@ fn rows(answer: &Value) -> String {
         out.push_str(&format!("\n  {}", shown(&row.to_string())));
     }
     out
+}
+
+/// `graph.cypher`'s table (JS/AD-4), its columns side by side, or what is
+/// wrong with the query and where, in characters as an editor counts them.
+fn table(answer: &Value) -> String {
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    if let Some(problem) = answer["problem"].as_object() {
+        let mut out = format!(
+            "{} (characters {} to {})",
+            text(&problem["message"]),
+            text(&problem["start"]),
+            text(&problem["end"])
+        );
+        if let Some(replacement) = problem["replacement"].as_str() {
+            let _ = write!(out, "\nWrite {} there.", shown(replacement));
+        }
+        return out;
+    }
+    let columns: Vec<String> = list(&answer["columns"]).iter().map(text).collect();
+    if columns.is_empty() {
+        return "The query can run.".to_owned();
+    }
+    let rows: Vec<Vec<String>> = list(&answer["rows"])
+        .iter()
+        .map(|row| list(row).iter().map(|cell| text(&cell["text"])).collect())
+        .collect();
+    // A cell wider than this stands out of its column, and the others stay
+    // where they are.
+    const WIDEST: usize = 60;
+    let widths: Vec<usize> = (0..columns.len())
+        .map(|at| {
+            let cells = rows
+                .iter()
+                .filter_map(|row| row.get(at))
+                .chain(columns.get(at));
+            let wide = cells.map(|cell| cell.chars().count()).max();
+            wide.unwrap_or(0).min(WIDEST)
+        })
+        .collect();
+    let line = |cells: &[String]| {
+        let cells = cells.iter().zip(&widths);
+        let padded: Vec<String> = cells
+            .map(|(cell, width)| {
+                let short = width.saturating_sub(cell.chars().count());
+                format!("{cell}{}", " ".repeat(short))
+            })
+            .collect();
+        padded.join("  ").trim_end().to_owned()
+    };
+    let rule: Vec<String> = widths.iter().map(|width| "-".repeat(*width)).collect();
+    let mut out = vec![line(&columns), line(&rule)];
+    out.extend(rows.iter().map(|row| line(row)));
+    out.push(format!(
+        "{}{}.",
+        plural(rows.len(), "row", "rows"),
+        if answer["truncated"] == true {
+            ", and there are more"
+        } else {
+            ""
+        }
+    ));
+    out.join("\n")
 }
 
 fn inspected(answer: &Value) -> String {
@@ -970,5 +1033,39 @@ mod tests {
             "  Moved (Resource) [generated: title; stale]",
         );
         assert_eq!(sentence("outline", &answer), expected);
+    }
+
+    /// A query's table: columns side by side, how many rows, and nothing
+    /// that could drive the terminal; a mistake with its place and what to
+    /// write there.
+    #[test]
+    fn cypher_prints_a_table_or_the_mistake() {
+        let cell = |text: &str| json!({"kind": "text", "text": text, "value": text});
+        let answer = json!({"ok": true, "columns": ["folder", "files"], "truncated": true, "problem": null,
+            "rows": [[cell("Zażółć"), cell("3")], [cell("a\u{1b}[2J"), cell("")]]});
+        assert_eq!(
+            sentence("cypher", &answer),
+            "folder      files\n----------  -----\nZażółć      3\na\\u{1b}[2J\n2 rows, and there are more."
+        );
+        // A cell of any length: a list of a whole drive is one.
+        let long = "x".repeat(70_000);
+        let answer = json!({"ok": true, "columns": ["all", "n"], "truncated": false, "problem": null,
+            "rows": [[cell(&long), cell("1")], [cell("y"), cell("2")]]});
+        let printed = sentence("cypher", &answer);
+        assert_eq!(printed.lines().nth(2), Some(format!("{long}  1").as_str()));
+        assert_eq!(
+            printed.lines().nth(3),
+            Some(format!("y{}  2", " ".repeat(59)).as_str())
+        );
+        let answer = json!({"ok": true, "columns": [], "rows": [], "truncated": false, "problem":
+            {"message": "No property is called `titel`.", "start": 18, "end": 23,
+             "unfinished": false, "replacement": "title"}});
+        assert_eq!(
+            sentence("cypher", &answer),
+            "No property is called `titel`. (characters 18 to 23)\nWrite title there."
+        );
+        let answer =
+            json!({"ok": true, "columns": [], "rows": [], "truncated": false, "problem": null});
+        assert_eq!(sentence("cypher", &answer), "The query can run.");
     }
 }

@@ -11,6 +11,7 @@ export type GraphCypherVm = { ok: boolean, domain: string, revision: string, col
  */
 rows: Array<Array<GraphCypherCellVm>>, 
 /**
- * There are more rows than `limit`.
+ * There are more rows than `limit`, or than the 3 MB an answer comes to
+ * at most.
  */
 truncated: boolean, elapsed_ms: number, problem: GraphCypherProblemVm | null, };
