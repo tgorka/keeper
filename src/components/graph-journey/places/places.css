@@ -200,6 +200,9 @@
   width: 100%;
   height: 100%;
   object-fit: fill;
+  /* As far as the glow below reaches, with nothing in it: where a filter shrinks as the pointer goes,
+   * WebKit paints the smaller box again and leaves a line of the glow beside it. */
+  box-shadow: 0 0 0 42px transparent;
   filter: brightness(0.86) saturate(0.88);
 }
 
@@ -224,7 +227,9 @@
   transform-origin: 14% 96%;
 }
 
-.place-flag:has(.place-go:is(:hover, :focus-visible)) :is(.place-rock, .place-floor) img {
+/* By the button's own state, so what it lights comes after it: WebKit leaves a rule on
+ * `:has(:hover)` in force when the pointer has gone. */
+.place-go:is(:hover, :focus-visible) ~ :is(.place-rock, .place-floor) img {
   filter: drop-shadow(0 0 3px var(--river-edge-contains))
     drop-shadow(0 0 11px color-mix(in srgb, var(--river-lantern) 64%, transparent)) brightness(0.98);
 }
@@ -353,7 +358,8 @@
   color: var(--place-warn);
 }
 
-:is(.place-reading:hover, .place-timed:has(> .place-reading:hover)) .place-text {
+/* Beside a clock too: of that line only its button takes the pointer. */
+:is(.place-reading, .place-timed):hover .place-text {
   text-decoration: underline;
   text-decoration-thickness: 1px;
   text-underline-offset: 0.22em;
@@ -616,7 +622,7 @@
   background: var(--river-lantern);
 }
 
-.place-flag:has(.place-go:is(:hover, :focus-visible)) .place-name {
+.place-go:is(:hover, :focus-visible) ~ .place-words .place-name {
   color: var(--river-lantern);
 }
 
