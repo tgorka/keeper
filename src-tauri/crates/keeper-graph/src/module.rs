@@ -359,9 +359,15 @@ impl Module for GraphModule {
         bind!(b, f, read, "graph.river", river);
         bind!(b, f, read, "graph.view_node", view_node);
         bind!(b, f, read, "graph.find", find);
-        bind!(b, f, read, "graph.search", search);
         bind!(b, f, read, "graph.vocabulary", vocabulary);
-        // `graph.cypher` reads who calls: one place is the person's.
+        // `graph.search` and `graph.cypher` read who calls: one place among
+        // those that run is the person's.
+        let facade = Arc::clone(f);
+        b.read("graph.search", move |context, input| {
+            let facade = Arc::clone(&facade);
+            let local = context.caller().is_local();
+            async move { facade.search(context.witness(), local, input).await }
+        });
         let facade = Arc::clone(f);
         b.read("graph.cypher", move |context, input| {
             let facade = Arc::clone(&facade);
@@ -1315,11 +1321,11 @@ impl GraphFacade {
 
     /// `graph.search` (JS/AD-1): what says or means some words in one
     /// domain, ranked by this device's index, or by names and properties
-    /// alone where it keeps none.
-    pub async fn search(&self, _: &Read, input: api::Search) -> Reply {
+    /// alone where it keeps none. A person (`local`) has a place of their own
+    /// among the searches that run; a call let go of ends its search.
+    pub async fn search(&self, _: &Read, local: bool, input: api::Search) -> Reply {
         let (_, source) = self.bound(&input.target)?;
-        let index = self.inner.search.clone();
-        reading(move || crate::search::search(&source, &input, index.as_deref())).await
+        crate::search::asked(source, input, self.inner.search.clone(), local).await
     }
 
     /// `graph.cypher` (JS/AD-4): one query that only reads, over the

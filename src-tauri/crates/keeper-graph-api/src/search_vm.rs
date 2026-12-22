@@ -4,6 +4,8 @@
 //! handed to the graph module through. Data only, and what the two sides of
 //! that port count alike ([`near_enough`]).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use schemars::JsonSchema;
@@ -199,6 +201,11 @@ pub struct GraphCypherVm {
     pub truncated: bool,
     pub elapsed_ms: u32,
     pub problem: Option<GraphCypherProblemVm>,
+    /// What to know of a table that is right as far as it goes: one sentence,
+    /// when a search in the query asked an index that is still being built.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub note: Option<String>,
 }
 
 /// A kind or a relation the graph uses.
@@ -278,6 +285,39 @@ pub struct GraphVocabularyVm {
 
 // ── The port ──────────────────────────────────────────────────────────────
 
+/// Until when an answer is wanted: a moment, or sooner when whoever asked
+/// lets go of the call.
+#[derive(Clone, Debug)]
+pub struct Until {
+    pub at: Instant,
+    /// Set when nobody waits for the answer any more.
+    pub off: Arc<AtomicBool>,
+}
+
+impl Until {
+    #[must_use]
+    pub fn over(&self) -> bool {
+        self.off.load(Ordering::Relaxed) || Instant::now() >= self.at
+    }
+}
+
+impl From<Instant> for Until {
+    fn from(at: Instant) -> Self {
+        Self {
+            at,
+            off: Arc::default(),
+        }
+    }
+}
+
+impl PartialEq for Until {
+    fn eq(&self, other: &Self) -> bool {
+        self.at == other.at && Arc::ptr_eq(&self.off, &other.off)
+    }
+}
+
+impl Eq for Until {}
+
 /// What the graph module asks an index.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchQuestion {
@@ -297,7 +337,7 @@ pub struct SearchQuestion {
     pub nearest: Option<usize>,
     /// When an answer is of no more use to who asks. The index then stops
     /// looking, and waits for no model, and answers `None`.
-    pub until: Option<Instant>,
+    pub until: Option<Until>,
 }
 
 /// One thing an index ranked: a node, a file, or a file's node (both).

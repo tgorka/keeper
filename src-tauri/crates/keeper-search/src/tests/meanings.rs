@@ -1,11 +1,16 @@
 //! What a question means (E05-REQ-05).
 
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-use keeper_graph_api::{GraphSearchMode, GraphSearchReason};
+use keeper_graph_api::{GraphSearchMode, GraphSearchReason, Until};
 
 use super::*;
 use crate::fold::folded;
+use crate::question::Question;
+use crate::rank::{shut_out, Wanted};
+use crate::store::Trouble;
 use crate::Passage;
 
 /// An encoder of a few ideas: words of one idea, in either language, point
@@ -256,7 +261,8 @@ fn nobody_is_kept_past_the_time_they_have() {
     let ideas = Ideas::new("ideas-1");
     let asked = world.built(Some(ideas.clone()));
     ideas.question.store(900, Ordering::SeqCst);
-    let ask = |mode, until| {
+    let ask = |mode, until: Option<Instant>| {
+        let until = until.map(Into::into);
         let question = SearchQuestion {
             text: "zwrot kaucji".to_owned(),
             mode,
@@ -280,6 +286,67 @@ fn nobody_is_kept_past_the_time_they_have() {
     let later = Some(Instant::now() + Duration::from_secs(60));
     assert!(ask(GraphSearchMode::Words, later).is_some_and(|ranking| !ranking.late));
     assert!(ask(GraphSearchMode::Best, None).is_some());
+}
+
+/// Nor is an index kept by who no longer asks: a question let go of ends
+/// while the model works.
+#[test]
+fn a_question_let_go_of_ends() {
+    let world = drive();
+    let ideas = Ideas::new("ideas-1");
+    let asked = world.built(Some(ideas.clone()));
+    ideas.question.store(2_000, Ordering::SeqCst);
+    let until = Until::from(Instant::now() + Duration::from_secs(60));
+    let off = Arc::clone(&until.off);
+    let question = SearchQuestion {
+        text: "zwrot kaucji".to_owned(),
+        mode: GraphSearchMode::Meaning,
+        nodes: false,
+        nearest: Some(NEAREST),
+        most: 5,
+        until: Some(until),
+    };
+    let took = std::thread::scope(|scope| {
+        let ranked = scope.spawn(|| {
+            let ranking = asked.0.rank(SERVER, DB, &question);
+            (ranking, Instant::now())
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        let let_go = Instant::now();
+        off.store(true, Ordering::SeqCst);
+        let (ranking, ended) = ranked.join().expect("no panic");
+        assert_eq!(ranking, None);
+        ended.saturating_duration_since(let_go)
+    });
+    assert!(took < crate::encoder::PATIENCE / 2, "{took:?}");
+}
+
+/// And between any two lists it reads, those of what it shuts out too.
+#[test]
+fn a_question_let_go_of_reads_no_further_list() {
+    let world = drive();
+    let asked = world.built(None);
+    let drive = &asked.0.drives[0];
+    let question = Question::of("zwrot -pies -statek -morze -spacer -rano -wieczorem");
+    let looks = Cell::new(0);
+    let in_time = || {
+        looks.set(looks.get() + 1);
+        match looks.get() {
+            1..=3 => Ok(()),
+            _ => Err(Trouble::TimeUp),
+        }
+    };
+    let wanted = Wanted {
+        shut: HashSet::new(),
+        nodes: false,
+        silent: false,
+        in_time: &in_time,
+    };
+    let shut = drive
+        .readers
+        .with(|db, _| shut_out(drive, db, &question, &wanted));
+    assert!(matches!(shut, Err(Trouble::TimeUp)), "{shut:?}");
+    assert_eq!(looks.get(), 4);
 }
 
 #[test]

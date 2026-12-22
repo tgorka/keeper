@@ -33,7 +33,7 @@ use std::time::Instant;
 
 use keeper_graph_api::{
     GraphSearchMode, GraphSearchPartVm, GraphSearchReason, GraphSearchState, SearchNear,
-    SearchQuestion, SearchRanked, SearchRanking,
+    SearchQuestion, SearchRanked, SearchRanking, Until,
 };
 use rusqlite::{params, CachedStatement, Connection, OptionalExtension, Row};
 
@@ -91,9 +91,10 @@ pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, T
     }
     let mut late = false;
     let since = Instant::now();
-    let in_time = || match question.until {
-        Some(until) if Instant::now() >= until => Err(Trouble::TimeUp),
-        _ => Ok(()),
+    let until = question.until.as_ref();
+    let in_time = || match until.is_some_and(Until::over) {
+        true => Err(Trouble::TimeUp),
+        false => Ok(()),
     };
     in_time()?;
     let encoder = drive
@@ -121,7 +122,7 @@ pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, T
         };
         let near = match encoder {
             None => Near::default(),
-            Some(encoder) => match encoder.answer(&asked.meant, since, question.until) {
+            Some(encoder) => match encoder.answer(&asked.meant, since, until) {
                 Some(vector) => near(drive, question, &vector, &wanted),
                 None => {
                     // The vector is kept when it comes, so asking again finds
@@ -159,12 +160,12 @@ type InTime<'a> = &'a dyn Fn() -> Result<(), Trouble>;
 const WALKED: usize = 8_192;
 
 /// Which things are ranked at all, and until when they are looked for.
-struct Wanted<'a> {
-    shut: HashSet<i64>,
-    nodes: bool,
+pub(crate) struct Wanted<'a> {
+    pub shut: HashSet<i64>,
+    pub nodes: bool,
     /// What the texts that are lent say is not told.
-    silent: bool,
-    in_time: InTime<'a>,
+    pub silent: bool,
+    pub in_time: InTime<'a>,
 }
 
 impl Wanted<'_> {
@@ -179,7 +180,7 @@ impl Wanted<'_> {
 }
 
 /// The things that have what the question shuts out, in a folder's path too.
-fn shut_out(
+pub(crate) fn shut_out(
     drive: &Drive,
     db: &Connection,
     asked: &Question,
@@ -187,6 +188,7 @@ fn shut_out(
 ) -> Result<HashSet<i64>, Trouble> {
     let mut rows = Vec::new();
     for unit in &asked.without {
+        (wanted.in_time)()?;
         listed(db, "words", &unit.expression(), |row| rows.push(row))?;
     }
     let folders: HashSet<i64> = folders(db, &asked.without)?.into_keys().collect();

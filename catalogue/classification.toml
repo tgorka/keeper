@@ -286,7 +286,7 @@ sha256 = "223052bfc374b32cde6eeef4426cd5bfa2fb9a3240280fc8f60883886a3a3277"
 id = "graph.cypher"
 change = "added"
 reviewer = "epic-journey-search contract commit (2026-12-22), coordinator; the epic's review against the built code is owed (R-HQ-18)"
-reason = "read (JS/AD-4, INV-3): one openCypher query of reading clauses only over this device's replica of the domain (INV-18: no remote call); a writing clause is an answer (problem), never an effect; bounded in time, steps and rows; proposal \"none\", no wire rule"
+reason = "read (JS/AD-4, JS/AD-5, INV-3): one openCypher query of reading clauses only over this device's replica of the domain and, by CALL search.*, its search index on this device (INV-18: no remote call); beside the graph's own rows it returns passage, as graph.search does: text from inside the domain's files as that index holds it, and only while the file's row is live here; a writing clause is an answer (problem), never an effect; bounded in time, steps, rows and memory, and in how many run at once; proposal \"none\", no wire rule"
 sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
@@ -405,7 +405,7 @@ sha256 = "0d7189c97748666e05e725f9583777ca4971488bcbae6aff0e6ebf6430316810"
 id = "graph.search"
 change = "added"
 reviewer = "epic-journey-search contract commit (2026-12-22), coordinator; the epic's review against the built code is owed (R-HQ-18)"
-reason = "read (JS/AD-1, INV-3): the domain's nodes and files that say or mean some words, ranked by this device's search index and drawn from the replica's rows as they are now, with the passage that matched; the same reach as graph.find and files.get's text on this device; paged by offset; proposal \"none\", no wire rule"
+reason = "read (JS/AD-1, INV-3): the domain's nodes and files that say or mean some words, ranked by this device's search index and drawn from the replica's rows as they are now (INV-18: no remote call, no download), with the passage that matched: text from inside the domain's files as that index holds it, and only while the file's row is live here; the same domains as graph.find, and no file files.get would not give the same caller; paged by offset; bounded in time and in how many run at once; proposal \"none\", no wire rule"
 sha256 = "85546a066530d4faa56e54d4e01aa4e9d60ce35e860692a67dcdd8c8bca50243"
 
 [[classified]]

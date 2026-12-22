@@ -278,7 +278,8 @@ ORDER BY score DESC
 `search.words`, `search.meaning` and `search.best` take the words and, if you like, how many at most
 (50 unless you say, 500 at the most). They yield `node`, `score` from 0 to 1, and `passage`, the text
 that matched. Where there is no index they say so. Where there is no model `search.meaning` says so,
-and `search.best` goes by words.
+and `search.best` goes by words. While the index is still being built an answer has a `note` that
+says a search in it may miss some.
 
 ### What it does not do
 
@@ -312,6 +313,10 @@ An answer over one of these is cut, and says so:
 Three queries run at once in one keeper, and one of these places is kept for the person at this
 device. A query that finds none waits two of its five seconds, then says `Other queries are still
 running. Try again in a moment.`
+
+A search outside a query (`graph.search`) has five seconds and places of its own: four, one of them
+the person's. One that finds none for two seconds says `Other searches are still running. Try again
+in a moment.` One nobody waits for any more ends.
 
 ## For agents: `keeper-cli` and MCP
 
@@ -348,6 +353,15 @@ Notes    3
 Harbour  0
 Empty    0
 3 rows.
+```
+
+`search` prints a hit a line, with where it is and why it was found, and under it the passage. What
+matched stands in `«…»`:
+
+```text
+«Mooring» prices  (Harbour › Notes)  by name, words
+    The «mooring» «fee» is due when the boat comes in.
+1 found.
 ```
 
 ```sh

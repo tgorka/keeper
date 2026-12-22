@@ -29,7 +29,7 @@ pub(crate) struct Places {
 }
 
 impl Places {
-    const fn of(most: usize) -> Self {
+    pub(crate) const fn of(most: usize) -> Self {
         Self {
             anyone: Semaphore::const_new(most - 1),
             person: Semaphore::const_new(1),
@@ -66,8 +66,9 @@ pub struct Call {
     pub off: Arc<AtomicBool>,
 }
 
-/// Calls the query off when the call that asked is let go of.
-struct Wanted(Arc<AtomicBool>);
+/// Calls a query or a search off when the call that asked is let go of.
+#[derive(Default)]
+pub(crate) struct Wanted(pub Arc<AtomicBool>);
 
 impl Drop for Wanted {
     fn drop(&mut self) {
@@ -94,7 +95,7 @@ pub(crate) async fn asked(
     let Some(place) = places.enter(local, TURN).await else {
         return json(busy(&source, &input, begun));
     };
-    let wanted = Wanted(Arc::default());
+    let wanted = Wanted::default();
     let call = Call {
         begun,
         off: Arc::clone(&wanted.0),
@@ -142,6 +143,7 @@ pub(super) fn nothing(source: &Source, revision: u64) -> GraphCypherVm {
         truncated: false,
         elapsed_ms: 0,
         problem: None,
+        note: None,
     }
 }
 
