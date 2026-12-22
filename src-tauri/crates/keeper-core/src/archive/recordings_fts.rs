@@ -49,13 +49,13 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::error::ArchiveError;
-use crate::recording::SessionMetaField;
+use crate::recording::{SessionManifest, SessionMetaField};
 use crate::vm::{
     RecordingFilterVm, RecordingHitVm, RecordingNoteTargetKind, RecordingNoteTargetVm,
     RecordingSearchVm,
 };
 
-use super::recordings::{in_transaction, KnownRoot, RecordingRow};
+use super::recordings::{fallback_session_id, in_transaction, KnownRoot, RecordingRow};
 
 /// The default (and maximum) number of hits a single [`search_recordings`]
 /// returns. Bounded for [`super::fts::DEFAULT_LIMIT`]'s reasons and at its
@@ -868,7 +868,13 @@ pub fn search_recording_vms(
             .map_err(|e| {
                 ArchiveError::Sqlite(format!("could not read a session's first segment: {e}"))
             })?;
-        let root = root_of(roots, &hit.root_kind, hit.profile_id.as_deref());
+        let root = root_holding(
+            roots,
+            &hit.root_kind,
+            hit.profile_id.as_deref(),
+            &hit.session_id,
+            &hit.relative_path,
+        );
         let mut vm = recording_hit_vm(
             hit,
             root,
@@ -901,6 +907,28 @@ fn root_of<'a>(
         .iter()
         .find(|root| root.is(root_kind, profile_id))
         .map(|root| root.root.as_path())
+}
+
+/// [`root_of`], unless another recording is there: a drive is known by its id, but a
+/// plain folder's row says only that it was a plain folder, and the one that is followed
+/// now may be another one with a session at the same path.
+fn root_holding<'a>(
+    roots: &'a [KnownRoot],
+    root_kind: &str,
+    profile_id: Option<&str>,
+    session_id: &str,
+    relative_path: &str,
+) -> Option<&'a Path> {
+    root_of(roots, root_kind, profile_id).filter(|root| {
+        root_kind != "folder"
+            || SessionManifest::load(&join_relative(root, relative_path)).map_or(true, |manifest| {
+                manifest
+                    .meta
+                    .and_then(|meta| meta.session_id)
+                    .unwrap_or_else(|| fallback_session_id(relative_path))
+                    == session_id
+            })
+    })
 }
 
 /// One hit, plus what only the database could add, as the row Story 42.3
@@ -1035,7 +1063,13 @@ pub fn session_note_targets(
     let Some((relative_folder, root_kind, profile_id)) = indexed else {
         return Ok(None);
     };
-    let Some(root) = root_of(roots, &root_kind, profile_id.as_deref()) else {
+    let Some(root) = root_holding(
+        roots,
+        &root_kind,
+        profile_id.as_deref(),
+        session_id,
+        &relative_folder,
+    ) else {
         return Ok(None);
     };
     let folder = join_relative(root, &relative_folder);

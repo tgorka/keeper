@@ -2787,18 +2787,40 @@ pub fn search_recordings(
     search_recordings_in(&data_dir, &roots, filter)
 }
 
-/// Every recordings root keeper follows right now ([`recordings_roots`]), the effective
-/// destination's first: where a listed recording may be, and what may be opened.
+/// Every recordings root keeper follows right now, the effective destination's first:
+/// where a listed recording may be, and what may be opened. The roots the archive indexes
+/// ([`recordings_roots`]), and the default plain folder ([`follow_default_folder`]).
 pub(crate) fn followed_recordings_roots(
     data_dir: &Path,
     platform: &Arc<dyn Platform>,
 ) -> Vec<keeper_core::archive::KnownRoot> {
     let table = destination_profile_table(platform);
     let destination = effective_recording_destination(data_dir, &|| table.clone());
-    recordings_roots(&destination, &table)
-        .iter()
-        .map(RecordingsRootPlan::known)
-        .collect()
+    let mut plans = recordings_roots(&destination, &table);
+    follow_default_folder(&mut plans, resolve_destination_dir(None, data_dir));
+    plans.iter().map(RecordingsRootPlan::known).collect()
+}
+
+/// Follow the plain folder recordings go into until somebody chooses a drive, when it is
+/// there: what was recorded into it before stays where it was. Only to find and open what
+/// the archive already lists; it is not walked, which would take its rows from a plain
+/// folder that was chosen by hand.
+///
+/// Not beside a plain folder that is the destination, since a row does not say which plain
+/// folder it is in, and not when it shares a tree with a root that is followed already.
+fn follow_default_folder(plans: &mut Vec<RecordingsRootPlan>, folder: PathBuf) {
+    let taken = plans.iter().any(|plan| {
+        plan.kind == RecordingDestinationKind::Folder
+            || plan.root.starts_with(&folder)
+            || folder.starts_with(&plan.root)
+    });
+    if !taken && folder.is_dir() {
+        plans.push(RecordingsRootPlan {
+            root: folder,
+            kind: RecordingDestinationKind::Folder,
+            profile_id: None,
+        });
+    }
 }
 
 /// The whole of [`search_recordings`] except the two answers only the app state
@@ -2945,7 +2967,7 @@ struct RemovableSession {
 }
 
 /// The folder of `session_id`, through the recordings index, under a root
-/// the archive follows right now (`recordings_roots`) — refused outside one,
+/// keeper follows right now (`followed_recordings_roots`) — refused outside one,
 /// and for the root itself.
 #[cfg(desktop)]
 fn removable_session(
@@ -2963,11 +2985,7 @@ fn removable_session(
         .map_err(CoreError::from)
         .map_err(to_ipc_error)?;
     let table = destination_profile_table(platform);
-    let destination = effective_recording_destination(data_dir, &|| table.clone());
-    let roots: Vec<keeper_core::archive::KnownRoot> = recordings_roots(&destination, &table)
-        .iter()
-        .map(RecordingsRootPlan::known)
-        .collect();
+    let roots = followed_recordings_roots(data_dir, platform);
     let session = session_folder(&conn, session_id, &roots).map_err(refusal)?;
     let profile = session.root.profile_id.as_deref().and_then(|profile_id| {
         table
@@ -3395,40 +3413,47 @@ pub fn recording_open_path(state: State<'_, AppState>, path: String) -> Result<(
 /// The containment check [`recording_open_path`] refuses on, as a function of
 /// nothing but the followed roots and a string: both halves are asked of the one root
 /// the path is lexically under, so a link may no more lead from one root into another
-/// than out of them all. Taking them as arguments is what makes it testable — so the refusal is asserted over a temp
-/// directory, which is the only way a security rule is ever actually tested.
-/// Returns the resolved path to open.
+/// than out of them all. Taking them as arguments is what makes it testable — so the
+/// refusal is asserted over a temp directory, which is the only way a security rule is
+/// ever actually tested. Returns the resolved path to open.
 #[cfg(desktop)]
 fn contained_recording_path(
     roots: &[keeper_core::archive::KnownRoot],
     path: &str,
 ) -> Result<PathBuf, IpcError> {
+    contained_in_root(roots, Path::new(path)).map(|(_, resolved)| resolved)
+}
+
+/// The one followed root `target` is under, by both halves of the check, and `target`
+/// with every link resolved.
+#[cfg(desktop)]
+fn contained_in_root<'a>(
+    roots: &'a [keeper_core::archive::KnownRoot],
+    target: &Path,
+) -> Result<(&'a Path, PathBuf), IpcError> {
     let refuse = |reason: &str| {
         Err(IpcError {
             code: IpcErrorCode::Internal,
-            message: format!("\"{path}\" {reason}"),
+            message: format!("\"{}\" {reason}", target.display()),
             account_id: None,
             retriable: false,
         })
     };
-    let target = PathBuf::from(path);
     let Some(root) = roots
         .iter()
-        .map(|known| &known.root)
-        .find(|root| session_relative_key(root, &target).is_some())
+        .map(|known| known.root.as_path())
+        .find(|root| session_relative_key(root, target).is_some())
     else {
-        return refuse(
-            "is not inside a recordings folder of this device, so it will not be opened",
-        );
+        return refuse("is not inside a recordings folder of this device");
     };
     let (Ok(canonical_root), Ok(canonical_target)) = (root.canonicalize(), target.canonicalize())
     else {
-        return refuse("could not be resolved on disk, so there is nothing to open");
+        return refuse("could not be resolved on disk, so there is nothing there");
     };
     if !canonical_target.starts_with(&canonical_root) {
-        return refuse("resolves outside its recordings folder, so it will not be opened");
+        return refuse("resolves outside its recordings folder");
     }
-    Ok(canonical_target)
+    Ok((root, canonical_target))
 }
 
 /// Mobile stub for [`recording_open_path`] (Story 42.3): recording — and so the
@@ -10095,6 +10120,22 @@ pub async fn recording_note_stub_dismiss(folder: String) -> Result<bool, IpcErro
     Ok(false)
 }
 
+/// [`retitle_session_folder`] in the followed root `folder` is under, which is the one it
+/// stays in. A folder under none is refused before anything moves: a session is renamed
+/// by this, never carried into another drive.
+#[cfg(desktop)]
+fn retitle_where_it_is(
+    reserved: &Arc<Mutex<HashSet<PathBuf>>>,
+    roots: &[keeper_core::archive::KnownRoot],
+    template: &PathTemplate,
+    folder: &Path,
+    title: Option<&str>,
+) -> Result<(SessionManifest, PathBuf, PathBuf), IpcError> {
+    let (root, _) = contained_in_root(roots, folder)?;
+    let (manifest, destination) = retitle_session_folder(reserved, root, template, folder, title)?;
+    Ok((manifest, destination, root.to_path_buf()))
+}
+
 /// Retitle a finished session by MOVING its folder (Story 40.4, FR-129).
 ///
 /// Since Story 40.3 the template names the session and `meta.sessionId` is the
@@ -10106,9 +10147,10 @@ pub async fn recording_note_stub_dismiss(folder: String) -> Result<bool, IpcErro
 ///
 /// Two refusals, both before anything moves: a session whose folder is in the
 /// live-reservation set ([`recording_session_live_error`] — the driver and the
-/// sidecar hold absolute paths into it), and a folder that is not under the
-/// effective destination root, because a retitle moves a session WITHIN its root
-/// and the rendered destination is only meaningful relative to that root.
+/// sidecar hold absolute paths into it), and a folder that is not under a
+/// recordings root keeper follows. A retitle moves a session WITHIN the root it was
+/// recorded into, whichever one recordings go into now: the rendered name is only
+/// meaningful relative to that root ([`retitle_where_it_is`]).
 ///
 /// Returns the summary of the NEW folder, so the card that asked for the retitle
 /// can repaint from the answer instead of re-deriving the path it hoped for —
@@ -10133,25 +10175,7 @@ pub async fn recording_retitle(
     let resolving = Arc::clone(&state.platform);
     let (manifest, destination, root) = off_async_runtime(
         move || -> Result<(SessionManifest, PathBuf, PathBuf), IpcError> {
-            let root = effective_destination_dir(&data_dir, &resolving);
-            let source = moving;
-            // Not under the root ⇒ refused. The rendered destination is a path
-            // relative to this root, so retitling a folder from elsewhere would
-            // MOVE it into the recordings destination — a different operation
-            // than the one the user asked for. `session_relative_key` is the same
-            // reduction the recovery scan keys on, and it also rejects the root
-            // itself, which is not a session either.
-            if session_relative_key(&root, &source).is_none() {
-                return Err(IpcError {
-                    code: IpcErrorCode::Internal,
-                    message: format!(
-                        "\"{}\" is not inside the recordings destination, so it cannot be retitled",
-                        source.display()
-                    ),
-                    account_id: None,
-                    retriable: false,
-                });
-            }
+            let roots = followed_recordings_roots(&data_dir, &resolving);
             // The EFFECTIVE template, read now rather than remembered from the
             // start: a retitle names the session the way a start today would.
             // `effective_path_template` only ever returns one that parses, so the
@@ -10163,9 +10187,7 @@ pub async fn recording_retitle(
                     reason,
                 }))
             })?;
-            let (manifest, destination) =
-                retitle_session_folder(&reserved, &root, &template, &source, title.as_deref())?;
-            Ok((manifest, destination, root))
+            retitle_where_it_is(&reserved, &roots, &template, &moving, title.as_deref())
         },
     )
     .await??;
@@ -19412,6 +19434,158 @@ mod tests {
         row.profile_id = None;
         keeper_core::archive::recordings::upsert_recording(&conn, &row).expect("a folder's");
         assert_eq!(targets("01DEVICE-01CALL"), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A recording is made into the default plain folder and then a drive becomes the
+    /// destination: the row, the note's player and Play still have it where it is. The
+    /// folder beside it is as closed as it was.
+    #[cfg(desktop)]
+    #[test]
+    fn a_recording_of_the_default_folder_is_found_after_a_drive_is_chosen() {
+        let base = scan_temp_dir("rec-default-folder");
+        let (data, videos) = (base.join("data"), base.join("Videos"));
+        let (default, drive) = (videos.join("keeper"), base.join("tg/rec"));
+        let segment = default.join("2026/call/screen-0000.mov");
+        for folder in [&data, &drive.join("2026/call"), &default.join("2026/call")] {
+            std::fs::create_dir_all(folder).expect("folder");
+        }
+        std::fs::write(&segment, b"sound").expect("a segment");
+        std::fs::write(videos.join("private.mov"), b"private").expect("beside it");
+        index_browsable_session(&data, "01DEVICE-01CALL", "call");
+        let drives = || vec![profile_plan("files-tg", &drive.to_string_lossy())];
+        let known = |plans: &[RecordingsRootPlan]| {
+            plans
+                .iter()
+                .map(RecordingsRootPlan::known)
+                .collect::<Vec<_>>()
+        };
+
+        let mut plans = drives();
+        follow_default_folder(&mut plans, default.clone());
+        let roots = known(&plans);
+        let every = RecordingFilterVm {
+            query: String::new(),
+            tags: Vec::new(),
+            participant: None,
+            start_ts: None,
+            end_ts: None,
+            durability: None,
+            profile_id: None,
+            limit: None,
+        };
+        let row = search_recordings_in(&data, &roots, every.clone())
+            .expect("listed")
+            .rows
+            .remove(0);
+        assert_eq!(
+            row.absolute_path,
+            default.join("2026/call").to_string_lossy()
+        );
+        let played = row.playable_path.expect("it plays");
+        assert_eq!(played, segment.to_string_lossy());
+        assert!(contained_recording_path(&roots, &played).is_ok());
+        let targets = recording_note_targets_in(&data, &roots, "01DEVICE-01CALL").expect("asked");
+        assert_eq!(targets.expect("its note plays it").len(), 2);
+        for outside in [
+            videos.join("private.mov"),
+            default.join("../private.mov"),
+            videos.clone(),
+        ] {
+            assert!(
+                contained_recording_path(&roots, &outside.to_string_lossy()).is_err(),
+                "{outside:?} was opened"
+            );
+        }
+
+        // Another recording is at that path in the folder: this row's is not there.
+        SessionManifest::create_with_meta(
+            default.join("2026/other"),
+            CaptureTarget::audio_only(),
+            SessionDevices {
+                system_audio: false,
+                microphone: true,
+                camera: false,
+            },
+            Some(keeper_core::recording::SessionMeta {
+                session_id: Some("01DEVICE-02OTHER".to_owned()),
+                ..Default::default()
+            }),
+            None,
+        )
+        .expect("another session");
+        std::fs::copy(
+            default.join("2026/other/manifest.json"),
+            default.join("2026/call/manifest.json"),
+        )
+        .expect("in its place");
+        let row = search_recordings_in(&data, &roots, every)
+            .expect("listed")
+            .rows
+            .remove(0);
+        assert_eq!(
+            (row.absolute_path.as_str(), row.playable_path),
+            ("2026/call", None)
+        );
+        assert_eq!(
+            recording_note_targets_in(&data, &roots, "01DEVICE-01CALL").expect("asked"),
+            None
+        );
+
+        // Not followed: a folder that is not there, one that shares a tree with a drive's,
+        // and one beside a plain folder that is the destination.
+        for folder in [
+            base.join("nowhere"),
+            drive.join("2026"),
+            base.join("tg"),
+            drive.clone(),
+        ] {
+            let mut plans = drives();
+            follow_default_folder(&mut plans, folder);
+            assert_eq!(plans, drives());
+        }
+        let chosen = || vec![folder_plan(&base.join("chosen").to_string_lossy())];
+        let mut plans = chosen();
+        follow_default_folder(&mut plans, default.clone());
+        assert_eq!(plans, chosen());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A recording of another drive than the present destination is renamed where it is,
+    /// and one of no followed root is not touched: a rename never carries a session from
+    /// one root into another.
+    #[cfg(all(desktop, unix))]
+    #[test]
+    fn a_retitle_stays_in_the_root_it_was_recorded_into() {
+        let base = scan_temp_dir("retitle-other-root");
+        let (here, there, gone) = (base.join("here"), base.join("there"), base.join("gone"));
+        for root in [&here, &there, &gone] {
+            std::fs::create_dir_all(root).expect("a root");
+        }
+        let template = parsed(DEFAULT_TEMPLATE);
+        let at = local_at(2026, 8, 5, 14, 32);
+        let roots = [
+            profile_plan("here", &here.to_string_lossy()).known(),
+            profile_plan("there", &there.to_string_lossy()).known(),
+        ];
+        let retitle = |folder: &Path| {
+            retitle_where_it_is(&reserved_set(), &roots, &template, folder, Some("Standup"))
+        };
+        let folder = seed_session(&there, &template, &at, &at, None, RETITLE_ID);
+        let (manifest, moved, root) = retitle(&folder).expect("the retitle");
+        assert_eq!(root, there);
+        assert!(moved.starts_with(&there) && moved != folder, "{moved:?}");
+        assert!(!folder.exists() && moved.is_dir());
+        assert_eq!(manifest.folder(), moved);
+        assert_eq!(std::fs::read_dir(&here).expect("here").count(), 0);
+
+        let stranger = seed_session(&gone, &template, &at, &at, None, RETITLE_ID);
+        let link = here.join("link");
+        std::os::unix::fs::symlink(&stranger, &link).expect("a planted link");
+        for refused in [stranger.clone(), link, there.clone(), there.join("../gone")] {
+            assert!(retitle(&refused).is_err(), "{refused:?} was renamed");
+        }
+        assert!(stranger.join("manifest.json").is_file());
         let _ = std::fs::remove_dir_all(&base);
     }
 
