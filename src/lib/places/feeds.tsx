@@ -8,15 +8,36 @@
  * unmounts or the feature is not here); then add it to {@link PLACE_FEEDS}. The map is not touched.
  */
 import type { ComponentType } from "react";
+import { ActivityPlace } from "./activity";
+import { keptPlaces } from "./kept";
+import { MessagesPlace } from "./messages";
+import { NotificationsPlace } from "./notifications";
+import { RecordingsPlace } from "./recordings";
+import { SettingsPlace } from "./settings";
+import { SyncPlace } from "./sync";
+import { WindowsPlace } from "./windows";
+
+/** What was seen is kept with the pins: the one feed that writes there. */
+function KeptNotificationsPlace() {
+  return <NotificationsPlace kept={keptPlaces} />;
+}
 
 /** Each renders nothing and publishes one place. */
-export const PLACE_FEEDS: readonly ComponentType[] = [];
+export const PLACE_FEEDS: readonly (readonly [string, ComponentType])[] = [
+  ["recordings", RecordingsPlace],
+  ["messages", MessagesPlace],
+  ["settings", SettingsPlace],
+  ["notifications", KeptNotificationsPlace],
+  ["sync", SyncPlace],
+  ["activity", ActivityPlace],
+  ["windows", WindowsPlace],
+];
 
 export default function PlaceFeeds() {
   return (
     <>
-      {PLACE_FEEDS.map((Feed) => (
-        <Feed key={Feed.displayName ?? Feed.name} />
+      {PLACE_FEEDS.map(([id, Feed]) => (
+        <Feed key={id} />
       ))}
     </>
   );

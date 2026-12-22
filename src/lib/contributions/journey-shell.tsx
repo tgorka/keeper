@@ -21,6 +21,8 @@ import {
   journeyOpenWindow,
 } from "@/lib/ipc/client";
 import { openKeeperLink } from "@/lib/links/open-link";
+import { keptPlaces } from "@/lib/places/kept";
+import { publishedPlaces, showPlaces } from "@/lib/places/published";
 import { platformStore } from "@/lib/stores/platform";
 
 const LeafViewer = lazy(() =>
@@ -38,6 +40,12 @@ async function readFile(domain: string, entryId: string): Promise<string> {
   await filesReadonlyGet(domain, entryId);
   return (await filesReadonlyText(domain, entryId)).text;
 }
+
+/**
+ * What each feature of keeper says on the map (epic-journey-places), read only while the map is on
+ * screen and in a chunk of its own: neither keeper's first one nor the map's holds a feature.
+ */
+const PlaceFeeds = lazy(() => import("@/lib/places/feeds"));
 
 const logListing = logFailure("journey.driveIcons");
 
@@ -81,6 +89,7 @@ export const desktopJourneyShell: JourneyShell = {
   },
   pictures: { read: readFile, list: filesOfTopFolder },
   openLink: openKeeperLink,
+  places: { ...keptPlaces, feeds: publishedPlaces, showing: showPlaces },
   LeafViewer,
 };
 
@@ -95,10 +104,21 @@ const detachedJourneyShell: JourneyShell = {
   pictures: { read: readFile },
 };
 
-/** The River view in keeper's own windows: the app window and a node's detached window. */
+/**
+ * The River view in keeper's own windows: the app window and a node's detached window. A detached
+ * one shows the same flags for what is on the map, and none of a feature's: their feeds read what the
+ * window gate keeps to the app window (JP/AD-3).
+ */
 export function DesktopJourneyView(props: Omit<JourneyViewProps, "shell">) {
   return (
-    <JourneyView {...props} shell={props.detached ? detachedJourneyShell : desktopJourneyShell} />
+    <>
+      <JourneyView {...props} shell={props.detached ? detachedJourneyShell : desktopJourneyShell} />
+      {!props.detached && (
+        <Suspense fallback={null}>
+          <PlaceFeeds />
+        </Suspense>
+      )}
+    </>
   );
 }
 

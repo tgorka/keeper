@@ -555,7 +555,7 @@ describe("bankEdges", () => {
       [box(200), box(480)],
       BOUNDS,
     );
-    expect([out.verb, inward.verb]).toEqual(["Finds", "Reported by"]);
+    expect([out.name, inward.name]).toEqual(["Finds", "Reported by"]);
     const a = ends(out.path);
     const b = ends(inward.path);
     for (const [near, far, top] of [
