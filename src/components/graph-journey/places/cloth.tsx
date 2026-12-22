@@ -71,21 +71,21 @@ export const PlaceClothArt = memo(function PlaceClothArt({
       >
         <defs>
           <linearGradient id={`${id}-light`} x1="0" x2="1" y1="0" y2=".06">
-            <stop offset="0" stopColor="#1b0d06" stopOpacity=".34" />
-            <stop offset=".07" stopColor="#fff0c4" stopOpacity=".2" />
-            <stop offset=".25" stopColor="#fff0c4" stopOpacity=".07" />
-            <stop offset=".36" stopColor="#1b0d06" stopOpacity=".2" />
-            <stop offset=".47" stopColor="#fff0c4" stopOpacity=".06" />
-            <stop offset=".72" stopColor="#1b0d06" stopOpacity=".1" />
-            <stop offset=".84" stopColor="#1b0d06" stopOpacity=".34" />
-            <stop offset=".93" stopColor="#fff0c4" stopOpacity=".1" />
-            <stop offset="1" stopColor="#1b0d06" stopOpacity=".26" />
+            <stop offset="0" stopColor="var(--place-fold)" stopOpacity=".34" />
+            <stop offset=".07" stopColor="var(--place-fold-lit)" stopOpacity=".2" />
+            <stop offset=".25" stopColor="var(--place-fold-lit)" stopOpacity=".07" />
+            <stop offset=".36" stopColor="var(--place-fold)" stopOpacity=".2" />
+            <stop offset=".47" stopColor="var(--place-fold-lit)" stopOpacity=".06" />
+            <stop offset=".72" stopColor="var(--place-fold)" stopOpacity=".1" />
+            <stop offset=".84" stopColor="var(--place-fold)" stopOpacity=".34" />
+            <stop offset=".93" stopColor="var(--place-fold-lit)" stopOpacity=".1" />
+            <stop offset="1" stopColor="var(--place-fold)" stopOpacity=".26" />
           </linearGradient>
           <linearGradient id={`${id}-dye`} x1="0" x2="0" y1="0" y2="1">
-            <stop offset="0" stopColor="#120a06" stopOpacity=".26" />
-            <stop offset=".16" stopColor="#120a06" stopOpacity="0" />
-            <stop offset=".6" stopColor="#120a06" stopOpacity=".04" />
-            <stop offset="1" stopColor="#120a06" stopOpacity=".42" />
+            <stop offset="0" stopColor="var(--place-dye)" stopOpacity=".26" />
+            <stop offset=".16" stopColor="var(--place-dye)" stopOpacity="0" />
+            <stop offset=".6" stopColor="var(--place-dye)" stopOpacity=".04" />
+            <stop offset="1" stopColor="var(--place-dye)" stopOpacity=".42" />
           </linearGradient>
           <pattern
             id={`${id}-weave`}

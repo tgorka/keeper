@@ -107,6 +107,7 @@ import { useDriveIcons } from "./drive-icons";
 import { type DriveLook, DriveLookContext, DriveMark } from "./drive-marks";
 import type { JourneyActionOutcome, JourneyActionRequest } from "./journey-action-dialog";
 import {
+  aboveBar,
   bankOf,
   isSearchChord,
   isTyping,
@@ -181,6 +182,7 @@ import {
 import { type KeptTops, NO_TOPS, RiverStoneFace } from "./river-stone-face";
 import { SearchBar, type SearchBarHandle } from "./search-bar";
 import type { SearchQuestion } from "./search-question";
+import { useBarRoom } from "./search-room";
 import {
   answerTitle,
   FileInspector,
@@ -803,10 +805,17 @@ function JourneyMap(
     onSelectionRows(selectionRows(atlas, placed, expanded ? listed : undefined));
   }, [atlas, placed, expanded, hits, finder.results.status, finder.results.hits, onSelectionRows]);
 
-  const bounds = useMemo(
-    () => journeyBounds(placed, size.width, size.height, expanded, bottomReserve, room),
-    [placed, size, expanded, bottomReserve, room],
+  // A phone's bar unfolds over the map's foot: what the words typed there find stands over it.
+  const barRoom = useBarRoom(
+    stage,
+    size.width <= 630 && found !== null && search.unfolded && search.question.how !== "cypher",
   );
+  const bounds = useMemo(() => {
+    const all = journeyBounds(placed, size.width, size.height, expanded, bottomReserve, room);
+    const answer = barRoom === 0 ? undefined : all.get(SEARCH_STONE);
+    if (answer !== undefined) all.set(SEARCH_STONE, aboveBar(answer, size.height, barRoom));
+    return all;
+  }, [placed, size, expanded, bottomReserve, barRoom, room]);
   const riverBounds = bounds.get(riverId);
   const leftId =
     riverId === frame.focus ? frame.parent : cameFrom !== null ? CAME_FROM : frame.focus;

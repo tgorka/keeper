@@ -35,7 +35,7 @@ const LINKS = readToken(TOKENS, "river-edge-links-to").rgb;
 /** `--face-mist`, the ink of a detail, a note and a time. */
 const MIST = over(readToken(TOKENS, "river-jade").rgb, { rgb: INK, alpha: 0.82 });
 const [WARN, LIVE, DARK] = ["place-warn", "place-live", "place-dark"].map(
-  (name) => readToken(PLACES, name).rgb,
+  (name) => readToken(TOKENS, name).rgb,
 );
 
 /** `color-mix(in srgb, <rgb> <share>, var(--river-pill))`: the pill is translucent, and stays so. */

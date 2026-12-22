@@ -16,6 +16,7 @@ import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { SCENES, type Scene } from "../src/components/graph-journey/ambience.ts";
 import {
+  BAR_FADE,
   LABEL_MAX_HEIGHT,
   LABEL_MAX_WIDTH,
   LANDSCAPES,
@@ -412,7 +413,26 @@ describe("the unfolded search over its veil (epic-journey-search, OKR-7)", () =>
   expect(css).toMatch(
     /\[data-over\] \.journey-search-veil \{\s*background: var\(--veil\), var\(--veil\);/,
   );
-  const twice: Veil = { ...phone, times: 2, through: 1 };
+  // Over what words find it is the bar's own ground, as dark at every word of it, and what is read
+  // on the stone ends where it begins. A query's panel stands over its answer still.
+  const own = css.indexOf('.journey-search[data-over]:not([data-how="cypher"])');
+  const ground = css.slice(own, css.indexOf("\n  }", own));
+  const [, dense, fade] =
+    /var\(--river-pill\) (\d+)%, transparent\) 0 calc\(100% - (\d+)px\)/.exec(ground) ?? [];
+  const spare = /height: calc\(var\(--bar-h, 0px\) \+ (\d+)px\);/.exec(ground)?.[1];
+  const answering: Veil = {
+    ...phone,
+    times: 2,
+    through: 1,
+    height: (bar) => bar + Number(spare),
+    stops: [[1, Number(dense) / 100]],
+  };
+  const query: Veil = { ...phone, times: 2, through: 1 };
+  it("ends where the stone's own words do, on a phone", () => {
+    expect(Number(fade)).toBe(BAR_FADE);
+    // It hangs 14px under the bar.
+    expect(Number(spare)).toBe(14 + BAR_FADE);
+  });
 
   const alphaAt = ({ stops, times }: Veil, t: number): number => {
     const next = stops.findIndex(([at]) => at >= t);
@@ -430,9 +450,11 @@ describe("the unfolded search over its veil (epic-journey-search, OKR-7)", () =>
     ["1280×800", [1124, 800], 662, [349, 159], wide],
     ["900×800", [900, 800], 867, [349, 159], wide],
     ["600×900", [600, 900], 580, [450], phone],
-    ["600×900 over an answer", [600, 900], 580, [152], twice],
+    ["600×900 over an answer", [600, 900], 580, [152], answering],
+    ["600×900, a query over its answer", [600, 900], 580, [152], query],
     ["390×800", [390, 800], 370, [560], phone],
-    ["390×800 over an answer", [390, 800], 370, [214], twice],
+    ["390×800 over an answer", [390, 800], 370, [214], answering],
+    ["390×800, a query over its answer", [390, 800], 370, [214], query],
   ] as [string, [number, number], number, number[], Veil][]) {
     it(`keeps every word at ${FLOOR}:1 at ${what}`, () => {
       const [width, height] = map;
@@ -488,8 +510,8 @@ describe("the unfolded search over its veil (epic-journey-search, OKR-7)", () =>
 
 describe("the pinned places' flags (epic-journey-places, OKR-7)", () => {
   const places = readFileSync(join(ROOT, "src/components/graph-journey/places/places.css"), "utf8");
-  const LIVE = readToken(places, "place-live").rgb;
-  const WARN = readToken(places, "place-warn").rgb;
+  const LIVE = readToken(CSS, "place-live").rgb;
+  const WARN = readToken(CSS, "place-warn").rgb;
 
   /** The rule under `selector`, which the geometry below is read from. */
   const rule = (selector: string) => {
@@ -666,9 +688,9 @@ describe("the pinned places' flags (epic-journey-places, OKR-7)", () => {
 
   it("keep each icon at 3:1 on its cloth, in the cloth's own light", () => {
     // The lightest the folds are where the icon is (`cloth.tsx`), with no hour's light over it.
-    const lit: Rgba = { rgb: [0xff, 0xf0, 0xc4], alpha: 0.07 };
+    const lit: Rgba = { rgb: readToken(CSS, "place-fold-lit").rgb, alpha: 0.07 };
     for (const cloth of ["red", "blue", "green", "amber", "jade", "plum"]) {
-      const dyed = over(readToken(places, `place-${cloth}`).rgb, lit);
+      const dyed = over(readToken(CSS, `place-${cloth}`).rgb, lit);
       expect(contrast(INK, dyed), cloth).toBeGreaterThanOrEqual(3);
     }
   });

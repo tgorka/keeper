@@ -56,7 +56,8 @@ function Bar({
     <section aria-label="Every drive">
       <Panel
         {...spies()}
-        running={false}
+        running={null}
+        onEverywhere={() => {}}
         problem={null}
         vocabulary={NAMES}
         {...props}

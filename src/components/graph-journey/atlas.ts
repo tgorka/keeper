@@ -173,6 +173,7 @@ export interface AtlasAnswer {
 /** A collection a question names, by an id this atlas gave or an earlier session's. */
 export interface NamedUnder {
   id: string;
+  title?: string;
   /** The drive of each part of `id`, by {@link driveKey}: an id alone does not say it. */
   drives?: readonly string[];
 }
@@ -256,6 +257,12 @@ export interface CypherApart {
   again: boolean;
 }
 
+/** What is wrong with a query. */
+export interface CypherMistake extends GraphCypherProblemVm {
+  /** Nothing is where it is not narrowed: the name it lacks is elsewhere on the map. */
+  narrowed?: boolean;
+}
+
 export interface CypherAnswer extends AskedOf {
   /** The drives that ran the query, in the map's order. */
   parts: CypherPart[];
@@ -264,7 +271,7 @@ export interface CypherAnswer extends AskedOf {
   /** Whether a node of `drive`'s rows is under the collection asked under, when there is one. */
   isUnder(drive: DomainVm, node: GraphPlacedNodeVm): boolean;
   /** What is wrong with the query, when every drive says that something is. */
-  problem: GraphCypherProblemVm | null;
+  problem: CypherMistake | null;
 }
 
 /** What a drive's refusal is: not on this device, the collection is not there, or a failure. */
@@ -1698,10 +1705,14 @@ export class Atlas {
     );
     const said = answers.filter((one) => one !== null);
     const ran = said.filter(({ output }) => output.problem == null);
-    const problem = oneProblem(
+    const problem = await this.mistake(
       ask.query,
-      said.map(({ output }) => output),
-      failed.size + away.size === 0,
+      ask,
+      oneProblem(
+        ask.query,
+        said.map(({ output }) => output),
+        failed.size + away.size === 0,
+      ),
     );
     return {
       parts: ran.map(({ drive, output }) => ({
@@ -1730,18 +1741,48 @@ export class Atlas {
   }
 
   /** What is wrong with `query`, not running it, by the rule {@link cypherAll} has. */
-  async checkCypher(query: string, where: AskedWhere): Promise<GraphCypherProblemVm | null> {
-    const scope = (await this.scope(where, false)) ?? this.whole(where);
-    const asked = this.drives.filter((drive) => scope.places.some((one) => one.drive === drive));
-    const here = asked.filter((drive) => !this.absent.has(driveKey(drive)));
-    const failed = new Set(scope.failed.keys());
+  async checkCypher(query: string, where: AskedWhere): Promise<CypherMistake | null> {
+    const { here, failed, all } = await this.asked(where);
     const answers = await each(
       here.map((drive) => ({ drive })),
       failed,
       ({ drive }) => this.cypher(drive, { query, check: true }),
     );
-    const all = failed.size + scope.away.length === 0 && here.length === asked.length;
-    return oneProblem(query, answers, all);
+    return this.mistake(query, where, oneProblem(query, answers, all && failed.size === 0));
+  }
+
+  /**
+   * `problem`, or that it is none on the whole map: a name `query` uses is in a drive that is not
+   * asked, for the query is narrowed.
+   */
+  private async mistake(
+    query: string,
+    { drives, hidden, under }: AskedWhere,
+    problem: GraphCypherProblemVm | null,
+  ): Promise<CypherMistake | null> {
+    if (problem === null || (drives === null && under === null)) return problem;
+    if (lacked(query, problem) === null) return problem;
+    const everywhere = { drives: null, hidden, under: null };
+    if ((await this.checkCypher(query, everywhere)) !== null) return problem;
+    const place =
+      under === null
+        ? `in ${(drives ?? []).map(domainOf).join(" and ")}`
+        : `under ${under.title ?? "this folder"}`;
+    return { ...problem, message: `Not ${place}.`, replacement: null, narrowed: true };
+  }
+
+  /** The drives on this device that a query asked `where` goes to; `all` when no other would. */
+  private async asked(
+    where: AskedWhere,
+  ): Promise<{ here: DomainVm[]; failed: Set<string>; all: boolean }> {
+    const scope = (await this.scope(where, false)) ?? this.whole(where);
+    const asked = this.drives.filter((drive) => scope.places.some((one) => one.drive === drive));
+    const here = asked.filter((drive) => !this.absent.has(driveKey(drive)));
+    return {
+      here,
+      failed: new Set(scope.failed.keys()),
+      all: scope.away.length === 0 && here.length === asked.length,
+    };
   }
 
   /** The hit a node of a query's answer is. */
@@ -1759,31 +1800,46 @@ export class Atlas {
     };
   }
 
-  /** The names a query can use in any drive on the map, most used first. */
-  async vocabulary(hidden: readonly string[]): Promise<CypherVocabulary> {
+  /** The names a query asked `where` can use, most used first. */
+  async vocabulary(where: AskedWhere): Promise<CypherVocabulary> {
     // Only a query needs them, and the map is drawn without one.
-    const [{ oneVocabulary }, drives] = await Promise.all([
+    const [{ oneVocabulary }, { here }] = await Promise.all([
       import("./cypher/vocabulary"),
-      each(
-        this.readable(hidden).map((drive) => ({ drive })),
-        new Set(),
-        async ({ drive }) => ({
-          names: await this.client.call("graph.vocabulary", {
-            target: { server: drive.server, domain: drive.domain },
-          }),
-          read: async (query: string) => {
-            try {
-              const { rows } = await this.cypher(drive, { query, limit: MOST_NAMES });
-              return rows.flatMap(([cell]) => (cell?.kind === "text" ? cell.text : []));
-            } catch (error: unknown) {
-              logPart(error);
-              return [];
-            }
-          },
-        }),
-      ),
+      this.asked(where),
     ]);
+    const drives = await each(
+      here.map((drive) => ({ drive })),
+      new Set(),
+      async ({ drive }) => ({
+        names: await this.client.call("graph.vocabulary", {
+          target: { server: drive.server, domain: drive.domain },
+        }),
+        read: (query: string) => this.names(drive, query),
+      }),
+    );
     return oneVocabulary(drives);
+  }
+
+  /**
+   * The properties of what is in the drives that `written` may be, whole, as a query reads a name:
+   * itself where a drive has it so, else those that end so. None when no drive has one, or says.
+   */
+  async propertiesCalled(written: string, hidden: readonly string[]): Promise<string[]> {
+    const { KEYS_OF_NODES, called } = await import("./cypher/vocabulary");
+    const drives = this.readable(hidden);
+    const keys = await Promise.all(drives.map((drive) => this.names(drive, KEYS_OF_NODES)));
+    return called(written, [...new Set(keys.flat())]);
+  }
+
+  /** The names that `query` answers in `drive`; none when it cannot. */
+  private async names(drive: DomainVm, query: string): Promise<string[]> {
+    try {
+      const { rows } = await this.cypher(drive, { query, limit: MOST_NAMES });
+      return rows.flatMap(([cell]) => (cell?.kind === "text" ? cell.text : []));
+    } catch (error: unknown) {
+      logPart(error);
+      return [];
+    }
   }
 }
 

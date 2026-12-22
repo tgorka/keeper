@@ -135,7 +135,7 @@
 .keep-search-said {
   flex: 1 0 100%;
   margin: 0;
-  color: var(--place-warn, #ffd1a3);
+  color: var(--place-warn);
   text-align: end;
   overflow-wrap: anywhere;
 }

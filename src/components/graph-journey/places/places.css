@@ -1,26 +1,9 @@
-/* Places on the river: the flags (story 1) and a feature's stone (story 2). Tokens are the river's
- * (`src/index.css`); the cloths are defined here once. */
-.journey-view {
-  --place-red: #a44634;
-  --place-blue: #2e6679;
-  --place-green: #536846;
-  --place-amber: #a96c26;
-  --place-jade: #316b5d;
-  --place-plum: #775670;
-}
+/* Places on the river: the flags (story 1) and a feature's stone (story 2). The colours are the
+ * river's and `--place-*`, in `src/index.css`. */
 
 /* ── Flags (story 1) ─────────────────────────────────────────────────────────────────────── */
 
 .journey-view {
-  /* The staff and its fittings: weathered cedar and brass, in ink as the landscapes are drawn. */
-  --place-ink: #21130b;
-  --place-wood: #c4935a;
-  --place-wood-lit: #f3d79c;
-  --place-brass: #f3c677;
-  --place-moss: #7d8a3a;
-  /* What the reading says in, beyond the map's own ink. */
-  --place-live: #ff8d75;
-  --place-warn: #ffd1a3;
   /* The hour's light over a banner. */
   --place-hour: color-mix(in srgb, var(--river-shade) 62%, transparent);
 }
@@ -30,10 +13,10 @@
 }
 
 .journey-view[data-light="dusk"] {
-  --place-wood: #a67a4d;
-  --place-wood-lit: #dcbf88;
-  --place-brass: #e9b765;
-  --place-moss: #66753a;
+  --place-wood: var(--place-dusk-wood);
+  --place-wood-lit: var(--place-dusk-wood-lit);
+  --place-brass: var(--place-dusk-brass);
+  --place-moss: var(--place-dusk-moss);
   --place-hour: color-mix(in srgb, var(--river-dusk) 70%, transparent);
 }
 
@@ -102,7 +85,7 @@
 }
 
 .place-cloth-gleam {
-  stroke: #fff6dc;
+  stroke: var(--place-gleam);
   stroke-width: 1;
 }
 
@@ -781,9 +764,6 @@
 /* The stone is the current one's (`.journey-stone-expanded`, `.journey-face` in river.css). Its
  * column scrolls only when a small map leaves it less than it needs; the rows scroll before it. */
 :is(.place-stone, .place-strip, .journey-search-stone) {
-  --place-live: #ff8d75;
-  --place-warn: #ffd1a3;
-  --place-dark: #0e1815;
   --place-small: clamp(11.5px, 2.35cqw, 14.5px);
   --place-line: color-mix(in srgb, var(--journey-ink) 33%, transparent);
 }

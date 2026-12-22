@@ -77,33 +77,33 @@ function WindowMark({ id }: { id: string }) {
 }
 
 /**
- * The marks of node `id`: the window that shows it, and the drives it is in, those on the map when
- * any is; no drives on a map of one, or on the root.
+ * The drives node `id` is in, those on the map when any is; none on a map of one drive, or of the
+ * root.
  */
-export function NodeDrives({ id }: { id: string }) {
-  return (
-    <>
-      <WindowMark id={id} />
-      <Drives id={id} />
-    </>
-  );
-}
-
-function Drives({ id }: { id: string }) {
+export function useNodeDrives(id: string | null): readonly DomainVm[] {
   const { atlas, hidden } = useContext(DriveLookContext);
-  if (atlas === null || !atlas.several || atlas.isRoot(id)) return null;
+  if (id === null || atlas === null || !atlas.several || atlas.isRoot(id)) return [];
   const all = atlas.drivesOf(id);
   const on = all.filter((drive) => !hidden.includes(driveKey(drive)));
   // The search finds things in a drive that is off the map, when it is asked of that drive.
-  const drives = on.length === 0 ? all : on;
-  if (drives.length === 0) return null;
+  return on.length === 0 ? all : on;
+}
+
+/** The marks of node `id`: the window that shows it, and the drives it is in ({@link useNodeDrives}). */
+export function NodeDrives({ id }: { id: string }) {
+  const drives = useNodeDrives(id);
   return (
-    <span className="journey-drive-marks">
-      <span className="sr-only">, in {drives.map((drive) => drive.domain).join(", ")}</span>
-      {drives.map((drive) => (
-        <DriveMark key={driveKey(drive)} drive={drive} />
-      ))}
-    </span>
+    <>
+      <WindowMark id={id} />
+      {drives.length > 0 && (
+        <span className="journey-drive-marks">
+          <span className="sr-only">, in {drives.map((drive) => drive.domain).join(", ")}</span>
+          {drives.map((drive) => (
+            <DriveMark key={driveKey(drive)} drive={drive} />
+          ))}
+        </span>
+      )}
+    </>
   );
 }
 

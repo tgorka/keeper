@@ -674,10 +674,14 @@ describe("a query of several drives", () => {
     ]);
     // Written, it is no mistake either.
     expect(await atlas.checkCypher(QUERY, EVERYWHERE)).toBeNull();
-    // It is one where only drives that have it not are asked.
+    // Nor is it where only drives that have it not are asked: it is not there.
     const there = { ...EVERYWHERE, drives: [driveKey(RIVER_DOMAIN), driveKey(HOME_DOMAIN)] };
-    expect(await atlas.checkCypher(QUERY, there)).toEqual(noKind);
-    expect((await ask(atlas, there)).problem).toEqual(noKind);
+    const narrowed = { ...noKind, message: `Not in ${TG} and ${HOME}.`, narrowed: true };
+    expect(await atlas.checkCypher(QUERY, there)).toEqual(narrowed);
+    expect((await ask(atlas, there)).problem).toEqual(narrowed);
+    // Off the map, a drive that has it is not elsewhere on it.
+    const hidden = { ...there, hidden: [driveKey(TEAM_DOMAIN)] };
+    expect(await atlas.checkCypher(QUERY, hidden)).toEqual(noKind);
   });
 
   it("is no mistake while a drive that may have the name was not heard", async () => {

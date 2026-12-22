@@ -1,7 +1,7 @@
 /** Several drives' names as one list, each name once, as every drive that has it reads it. */
 import { describe, expect, it, vi } from "vitest";
 import type { GraphVocabularyOutput, GraphVocabularyPropertyVm } from "@/lib/core/gen/operations";
-import { type DriveNames, oneVocabulary } from "./vocabulary";
+import { called, type DriveNames, oneVocabulary } from "./vocabulary";
 
 const named = (name: string, count = 1) => ({
   name,
@@ -39,6 +39,19 @@ function drive(names: Partial<GraphVocabularyOutput>, whole: string[] = []) {
   };
   return { names: output, read } satisfies DriveNames;
 }
+
+describe("a name as it is written", () => {
+  it("is the one that is so, else the ones that end so, as a query reads it", () => {
+    const names = ["okf:status", "title", "mail:source", "okf:source", "a:b:c", "b:c"];
+    expect(called("status", names)).toEqual(["okf:status"]);
+    expect(called(" STATUS ", names)).toEqual(["okf:status"]);
+    expect(called("`okf:status`", names)).toEqual(["okf:status"]);
+    expect(called("source", names)).toEqual(["mail:source", "okf:source"]);
+    expect(called("b:c", names)).toEqual(["b:c"]);
+    expect(called("Title", names)).toEqual(["title"]);
+    expect(called("colour", names)).toEqual([]);
+  });
+});
 
 describe("one vocabulary", () => {
   it("adds up what the drives share, and asks nothing when their names agree", async () => {

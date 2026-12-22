@@ -18,6 +18,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -94,6 +95,11 @@ interface Acts
   > {
   /** The one thing Tab goes to; the arrows go to the others. */
   tab: string | null;
+  /**
+   * What names the drive of the row a thing is in, while several drives answer: no browser tells a
+   * screen reader that a drive's heading is that of the rows under it.
+   */
+  driveOf(at: string): string | undefined;
 }
 const ActsContext = createContext<Acts | null>(null);
 
@@ -131,6 +137,7 @@ function ThingLink({ thing, at, open }: { thing: Thing; at: string; open?: boole
         data-at={at}
         tabIndex={acts.tab === at ? 0 : -1}
         aria-current={picked ? "true" : undefined}
+        aria-describedby={acts.driveOf(at)}
         title={title}
         onClick={(event) => {
           event.stopPropagation();
@@ -607,9 +614,22 @@ export default function AnswerTable(props: AnswerTableProps) {
     if (to !== null) go(to, column);
   };
 
+  const id = useId();
+  const driveOf = useCallback(
+    (at: string) => {
+      if (parts.length < 2) return undefined;
+      let left = Number.parseInt(at, 10);
+      const part = parts.findIndex(({ rows }) => {
+        left -= rows.length;
+        return left < 0;
+      });
+      return `${id}-${part}`;
+    },
+    [parts, id],
+  );
   const acts = useMemo<Acts>(
-    () => ({ tools, picked, fresh, canOpen, onPick, onOpen, onMenu, tab }),
-    [tools, picked, fresh, canOpen, onPick, onOpen, onMenu, tab],
+    () => ({ tools, picked, fresh, canOpen, onPick, onOpen, onMenu, tab, driveOf }),
+    [tools, picked, fresh, canOpen, onPick, onOpen, onMenu, tab, driveOf],
   );
   /** A right click beside a row's things is on the row: on its first. */
   const rowMenu = (first: SearchHit | undefined) => (event: MouseEvent<HTMLElement>) => {
@@ -694,7 +714,8 @@ export default function AnswerTable(props: AnswerTableProps) {
                     <tr className="journey-answer-drive">
                       <th scope="rowgroup" colSpan={Math.max(1, columns.length)}>
                         <span>
-                          <tools.DriveMark drive={drive} /> {drive.domain}
+                          <tools.DriveMark drive={drive} />{" "}
+                          <span id={`${id}-${part}`}>{drive.domain}</span>
                           <small>
                             {count(rows.length)} {rows.length === 1 ? "row" : "rows"}
                           </small>

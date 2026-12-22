@@ -21,6 +21,7 @@ import {
 } from "@/components/graph-journey/cypher/sentence";
 import type { Blank } from "@/components/graph-journey/cypher/templates";
 import { findTemplate } from "@/components/graph-journey/cypher/templates";
+import { KEYS_OF_NODES } from "@/components/graph-journey/cypher/vocabulary";
 import type {
   Cypher,
   GraphCypherCellVm,
@@ -525,6 +526,15 @@ function runQuestion(graph: Graph, id: string, blanks: Blank[]): Table {
 
 /** What `CALL db.labels()` and its like answer: every name in use, whole. */
 function runDatabase(names: GraphVocabularyOutput, query: string): Table | null {
+  if (query === KEYS_OF_NODES) {
+    // What a file holds of itself is in the profile's namespace; what keeper says of it is in none.
+    const whole = names.properties.map(({ key }) =>
+      key.startsWith("`") || (key !== "status" && ALWAYS.properties.includes(key))
+        ? key.replace(/`/g, "")
+        : `okf:${key}`,
+    );
+    return { columns: ["key"], rows: whole.map((name) => [cell.value(name)]) };
+  }
   const [, asked] = /^CALL\s+db\.(\w+)\(\)/i.exec(query.trim()) ?? [];
   const listed = {
     labels: names.kinds.map(({ name }) => name),
