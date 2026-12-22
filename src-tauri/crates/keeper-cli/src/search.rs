@@ -21,6 +21,8 @@ use keeper_ports::Source;
 use keeper_search::{Domain, Embedder, Entry, Indexes, Lease, News, Read, Texts};
 use serde_json::{Map, Value};
 
+use crate::reach::Undiscovered;
+
 /// Whether the operation `id` with `input` asks an index: `graph.search`
 /// does, and a query that calls one of its `search.*` procedures.
 fn asks(id: &str, input: &Map<String, Value>) -> bool {
@@ -127,6 +129,16 @@ impl Kept {
         if !held.stopped && held.indexes.is_none() {
             Arc::clone(&indexes).follow();
             held.indexes = Some(indexes);
+        }
+    }
+
+    /// What the server answered when it was asked again: one that does not
+    /// answer changes nothing.
+    pub(crate) fn discovered(&self, answer: &Result<(), Undiscovered>) {
+        match answer {
+            Ok(()) => self.open(),
+            Err(why) if why.removed => self.remove(),
+            Err(_) => {}
         }
     }
 
@@ -419,10 +431,20 @@ mod tests {
         assert!(index.exists());
         let log = dir.path().join("another.search-wal");
         std::fs::write(&log, "words").expect("written");
-        kept.remove();
+        let failed = |removed| {
+            Err(Undiscovered {
+                removed,
+                sentence: String::new(),
+            })
+        };
+        kept.discovered(&failed(false));
+        assert!(index.exists() && log.exists(), "it only did not answer");
+        kept.discovered(&failed(true));
         assert!(!index.exists() && !log.exists());
         assert!(dir.path().join("mine.sqlite").exists());
-        kept.open();
+        kept.discovered(&failed(false));
+        assert!(!index.exists());
+        kept.discovered(&Ok(()));
         assert!(index.exists(), "it is known again");
         kept.remove();
         kept.stop();

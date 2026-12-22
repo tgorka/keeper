@@ -404,10 +404,8 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
                 let indexes = indexes.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     let kept = crate::reach::keep_discovered(&state, &url, &tok);
-                    match (kept, indexes) {
-                        (Ok(()), Some(indexes)) => indexes.open(),
-                        (Err(why), Some(indexes)) if why.removed => indexes.remove(),
-                        _ => {}
+                    if let Some(indexes) = indexes {
+                        indexes.discovered(&kept);
                     }
                 })
                 .await;

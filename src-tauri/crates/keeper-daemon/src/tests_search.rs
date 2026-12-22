@@ -976,6 +976,44 @@ async fn a_polish_question_finds_an_english_passage() {
     drop(w.keeperd.stop().await);
 }
 
+/// The processor's time of this process, in milliseconds.
+#[cfg(target_os = "linux")]
+fn processor() -> u64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").expect("the process");
+    let (_, fields) = stat.rsplit_once(") ").expect("a name");
+    let ticks = fields.split(' ').skip(11).take(2);
+    ticks.map(|n| n.parse::<u64>().expect("ticks") * 10).sum()
+}
+
+/// A drive most of whose files are not on this device, as the largest one's
+/// 44 000 are not, costs an idle keeperd nothing once it has asked for each.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "takes minutes"]
+async fn what_is_not_here_costs_an_idle_keeperd_nothing() {
+    let dir = private_dir();
+    let rows: Vec<Value> = (0..44_000)
+        .map(|n| {
+            let (id, name) = (format!("far{n:06}"), format!("far-{n:06}.md"));
+            entry(&id, "dir1", &name, Some(&format!("text {n}")))
+        })
+        .collect();
+    let hq = holding(dir.path(), |replica| a_drive(replica, &rows)).await;
+    let core = core();
+    let shell: Arc<dyn Shell> = Ports::over(Some(Arc::clone(&hq)));
+    core.bind_if_changed(dir.path(), &shell).expect("binds");
+    until_built(&core.local()).await;
+    println!("built with {} ms of the processor", processor());
+    // The first sweep of the log, and what else follows a build.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let before = processor();
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    let took = processor() - before;
+    println!("two minutes of rest: {took} ms");
+    assert!(took < 500, "{took} ms");
+    core.stop_search();
+}
+
 /// What an ignored test reads from its environment.
 fn named(key: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| panic!("this test reads {key}"))

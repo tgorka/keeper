@@ -1005,7 +1005,7 @@ fn what_comes_to_this_device_is_told() {
 
     let got = a.files.get(&Target::Entry(big.clone()), &mut |_| {});
     assert!(got.expect("fetched").fetched);
-    assert_eq!(came(&a.files), [big.clone()], "to the cache");
+    assert_eq!(came(&a.files), std::slice::from_ref(&big), "to the cache");
     let again = a.files.get(&Target::Entry(big), &mut |_| {});
     assert!(!again.expect("cached").fetched);
     assert!(came(&a.files).is_empty(), "it was here");
