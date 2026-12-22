@@ -29,6 +29,9 @@
 //!   control characters removed and at most [`TITLE_MAX`] characters:
 //!   `keeper · <title>`, or `keeper` when nothing is left. A wrong title
 //!   costs a label, never authority.
+//! - **What is open.** A label is a hash and cannot be read back, so this
+//!   module remembers which node each of its windows was opened for
+//!   ([`shown`]), for `keeper_windows`, which lists the open ones.
 //! - **Refusals.** A window other than keeper's own app window or a journey
 //!   window answers `REFUSED` `core_window_refused` before anything resolves;
 //!   a link `link.resolve` refuses, or one that is not the journey view with a
@@ -41,7 +44,9 @@
 // A phone builds no window: the get-or-build half is the desktop's.
 #![cfg_attr(not(desktop), allow(dead_code))]
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use keeper_link_api::{LinkKind, LinkTargetVm};
 use keeper_runtime_api::{ErrorCode, OpError};
@@ -140,22 +145,55 @@ pub(crate) fn is_journey_label(label: &str) -> bool {
     })
 }
 
-/// The window title for a node titled `title`: control characters and
-/// byte-order marks removed, trimmed, at most [`TITLE_MAX`] characters, as
-/// `keeper · <title>`; `keeper` when nothing is left.
-#[must_use]
-pub(crate) fn window_title(title: &str) -> String {
+/// A node's title as a window may show it: control characters and byte-order
+/// marks removed, trimmed, at most [`TITLE_MAX`] characters.
+fn plain_title(title: &str) -> String {
     let clean: String = title
         .chars()
         .filter(|c| !c.is_control() && *c != '\u{feff}')
         .collect();
     let capped: String = clean.trim().chars().take(TITLE_MAX).collect();
-    let capped = capped.trim_end();
-    if capped.is_empty() {
+    capped.trim_end().to_owned()
+}
+
+/// The window title for a node titled `title`: `keeper · <title>` in its
+/// [`plain_title`]; `keeper` when nothing is left.
+#[must_use]
+pub(crate) fn window_title(title: &str) -> String {
+    let plain = plain_title(title);
+    if plain.is_empty() {
         "keeper".to_owned()
     } else {
-        format!("keeper · {capped}")
+        format!("keeper · {plain}")
     }
+}
+
+/// What one journey window was opened for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Shown {
+    pub(crate) mode: WindowMode,
+    /// The canonical `keeper://d/<domain>/node/<id>`.
+    pub(crate) link: String,
+    /// The node's title as the opener said it, without keeper's name before it.
+    pub(crate) title: String,
+}
+
+/// Label → what the window was opened for. Never asked whether a window exists,
+/// which the app's own windows answer: so a closed window's node may stay, and
+/// there is no order of closing and opening again to get wrong.
+static SHOWN: Mutex<BTreeMap<String, Shown>> = Mutex::new(BTreeMap::new());
+
+fn registry() -> MutexGuard<'static, BTreeMap<String, Shown>> {
+    SHOWN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the journey window labelled `label` was opened for.
+pub(crate) fn shown(label: &str) -> Option<Shown> {
+    registry().get(label).cloned()
+}
+
+fn remember(label: &str, shown: Shown) {
+    registry().insert(label.to_owned(), shown);
 }
 
 fn not_a_journey_link() -> CoreError {
@@ -305,9 +343,28 @@ pub(crate) fn get_or_build<W: Windows>(
     }
 }
 
-/// The app's own windows.
+/// Show, unminimise and focus `window`.
 #[cfg(desktop)]
-struct AppWindows<'a>(&'a tauri::AppHandle, WindowMode);
+pub(crate) fn bring_forward(window: &tauri::WebviewWindow) {
+    if window.is_minimized().unwrap_or(false) {
+        if let Err(error) = window.unminimize() {
+            tracing::warn!(%error, "journey: could not unminimise a window");
+        }
+    }
+    if let Err(error) = window.show() {
+        tracing::warn!(%error, "journey: could not show a window");
+    }
+    if let Err(error) = window.set_focus() {
+        tracing::warn!(%error, "journey: could not focus a window");
+    }
+}
+
+/// The app's own windows, and the node one is opened for.
+#[cfg(desktop)]
+struct AppWindows<'a> {
+    app: &'a tauri::AppHandle,
+    node: Shown,
+}
 
 #[cfg(desktop)]
 impl Windows for AppWindows<'_> {
@@ -315,42 +372,35 @@ impl Windows for AppWindows<'_> {
 
     fn find(&self, label: &str) -> Option<Self::Window> {
         use tauri::Manager as _;
-        self.0.get_webview_window(label)
+        self.app.get_webview_window(label)
     }
 
     fn raise(&self, window: &Self::Window) {
-        if window.is_minimized().unwrap_or(false) {
-            if let Err(error) = window.unminimize() {
-                tracing::warn!(%error, "journey: could not unminimise a window");
-            }
-        }
-        if let Err(error) = window.show() {
-            tracing::warn!(%error, "journey: could not show a window");
-        }
-        if let Err(error) = window.set_focus() {
-            tracing::warn!(%error, "journey: could not focus a window");
-        }
+        bring_forward(window);
     }
 
     fn build(&self, label: &str, url: &str, title: &str) -> Result<Self::Window, String> {
         // The dev server is a navigation target in a dev build only: a release
         // build carries its URL in its config but never honours it here.
         let dev = if cfg!(dev) {
-            self.0.config().build.dev_url.clone()
+            self.app.config().build.dev_url.clone()
         } else {
             None
         };
-        let (size, min_size) = match self.1 {
+        let (size, min_size) = match self.node.mode {
             WindowMode::River => (WINDOW_SIZE, WINDOW_MIN_SIZE),
             WindowMode::File => (FILE_WINDOW_SIZE, FILE_WINDOW_MIN_SIZE),
         };
         let builder =
-            tauri::WebviewWindowBuilder::new(self.0, label, tauri::WebviewUrl::App(url.into()));
+            tauri::WebviewWindowBuilder::new(self.app, label, tauri::WebviewUrl::App(url.into()));
         // Under a tiling compositor no window of keeper's carries the toolkit's title bar
         // (`Session::decorations`): where the compositor draws one, it would be a second, with a
         // second close button.
         #[cfg(target_os = "linux")]
         let builder = builder.decorations(crate::desktop_facts::session().decorations());
+        // Before the window is there: the main thread says it is as soon as it is, and whoever
+        // asks then already finds its node.
+        remember(label, self.node.clone());
         builder
             .on_navigation(move |to| {
                 let allowed = navigation_allowed(to, APP_ORIGIN, dev.as_ref());
@@ -421,7 +471,13 @@ pub async fn journey_open_window(
     #[cfg(desktop)]
     {
         let (label, url) = placement_for(&domain, &node, mode);
-        let opened = get_or_build(&AppWindows(&app, mode), &label, &url, &window_title(&title))?;
+        let node = Shown {
+            mode,
+            link: keeper_link_api::node_link(&domain, &node),
+            title: plain_title(&title),
+        };
+        let windows = AppWindows { app: &app, node };
+        let opened = get_or_build(&windows, &label, &url, &window_title(&title))?;
         tracing::debug!(outcome = opened.as_str(), "journey: window");
         Ok(opened.as_str())
     }

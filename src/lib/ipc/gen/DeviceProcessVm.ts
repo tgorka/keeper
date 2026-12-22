@@ -3,4 +3,13 @@
 /**
  * One of keeper's own processes and what it uses now.
  */
-export type DeviceProcessVm = { name: string, cpuPercent: number, memoryBytes: number, };
+export type DeviceProcessVm = { 
+/**
+ * `keeper` for the app itself and what it started, `keeperd` for the
+ * background service and what it started.
+ */
+name: string, 
+/**
+ * Of the whole device, 0 to 100, as [`DeviceFactsVm::cpu_percent`] is.
+ */
+cpuPercent: number, memoryBytes: number, };

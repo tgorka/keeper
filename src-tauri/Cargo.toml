@@ -138,6 +138,11 @@ dirs = "6"
 # feature is exactly the blocking `fs4::available_space` statvfs probe; no
 # async runtime integration is pulled in. Apache-2.0/MIT — passes `cargo deny check`.
 fs4 = { version = "0.13", default-features = false, features = ["sync"] }
+# What this device and keeper's own processes use (epic-journey-places, JP/AD-7):
+# the processor, the memory and the process table, read by one crate on Linux and
+# macOS. Shell-only, desktop-only. `system` alone: no disk, network, sensor or user
+# listing. 0.37 is the last line on the `windows` 0.61 the lock already holds. MIT.
+sysinfo = { version = "0.37.2", default-features = false, features = ["system"] }
 # Local-time-stamped recording filenames (Story 16.6, FR-71) — clock-only, no
 # default features (no oldtime/wasm baggage). MIT/Apache — passes `cargo deny check`.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

@@ -1218,6 +1218,20 @@ pub const KEYS: &[KeySpec] = &[
         example: "",
     },
     KeySpec {
+        key: "ui.journey_places",
+        family: false,
+        scope: Scope::SessionState,
+        travel: TravelClass::Never,
+        settable: Settable::Never(
+            "it is what the person pinned, kept and has seen on this device's river map, \
+             rewritten one change at a time by every window of keeper",
+        ),
+        shape: Shape::Json,
+        default: "",
+        summary: "What the river map keeps for the person on this device: its five flags, the kept searches and the notices already seen. Empty: the first flags stand (Recordings, Messages, Settings, Notifications).",
+        example: "",
+    },
+    KeySpec {
         key: "ui.recovered_sessions_acknowledged",
         family: false,
         scope: Scope::SessionState,
