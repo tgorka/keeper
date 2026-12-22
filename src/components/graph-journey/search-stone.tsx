@@ -13,7 +13,7 @@ import type {
   GraphSearchPartVm,
 } from "@/lib/core/gen/operations";
 import { cn } from "@/lib/utils";
-import { type CypherPart, driveKey, type SearchHit } from "./atlas";
+import { type CypherPart, domainOf, driveKey, type SearchHit } from "./atlas";
 import { DriveMark, NodeDrives } from "./drive-marks";
 import { Chip } from "./finder";
 import type { Rect } from "./layout";
@@ -278,7 +278,12 @@ export function SearchStone(props: SearchStoneProps) {
           </div>
         )}
         {answer.table !== null && answer.count > 0 && (
-          <Table parts={answer.table} several={several} label={answerTitle(answer)} />
+          <Table
+            parts={answer.table}
+            several={several}
+            label={answerTitle(answer)}
+            fresh={props.fresh}
+          />
         )}
         {answer.hits.length > 0 && (
           <FaceList
@@ -335,6 +340,10 @@ function foundTotal({ question, index, count: total, drives, nowhere }: SearchAn
   return total === 0 ? "nothing" : `${count(total)} ${whereFound(drives)}`;
 }
 
+/** Where a question goes that is under no folder. */
+const wholeOf = ({ drives }: SearchQuestion): string =>
+  drives === null ? "everywhere" : `all of ${drives.map(domainOf).join(" and ")}`;
+
 /** What the person should know of an answer, each in one sentence. */
 function Notes({
   answer,
@@ -345,8 +354,11 @@ function Notes({
   order: SearchOrder;
   onRetry(): void;
 }) {
-  const { question, index, problem, partial, error, truncated, away } = answer;
+  const { question, index, problem, partial, error, truncated, away, gone } = answer;
   const said = [
+    ...(gone === null
+      ? []
+      : [`The folder “${gone.title}” is gone, so ${wholeOf(question)} was searched instead.`]),
     ...(problem === null ? [] : [problem.message]),
     ...(away.length === 0 ? [] : [awaited(away)]),
     ...(index?.words === "building"
@@ -486,10 +498,13 @@ function Table({
   parts,
   several,
   label,
+  fresh,
 }: {
   parts: readonly CypherPart[];
   several: boolean;
   label: string;
+  /** The nodes that are new in a kept search: their rows are marked as a list's are. */
+  fresh: ReadonlySet<string> | undefined;
 }) {
   return (
     // biome-ignore lint/a11y/noNoninteractiveTabindex: what scrolls is reached by keyboard.
@@ -517,6 +532,11 @@ function Table({
                 {row.map((cell, column) => (
                   <td key={columns[column]} data-kind={cell.kind}>
                     {cell.text}
+                    {cell.nodes.some(({ node }) => fresh?.has(node.link)) && (
+                      <span className="place-row-new journey-found-new">
+                        <span className="sr-only">, new</span>
+                      </span>
+                    )}
                   </td>
                 ))}
               </tr>

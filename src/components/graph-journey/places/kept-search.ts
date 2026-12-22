@@ -9,10 +9,10 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { logFailure } from "@/lib/failure";
-import { type Atlas, driveKey } from "../atlas";
+import { type Atlas, type CypherPart, domainOf, driveKey, type SearchHit } from "../atlas";
 import { NO_QUESTION, type SearchQuestion } from "../search-question";
 import type { RiverTick } from "../use-river";
-import { askable, askCypher, askWords } from "../use-search";
+import { askable, askCypher, askWords, type SearchAnswer } from "../use-search";
 import type { PlaceReading, SavedSearch } from "./contract";
 
 /** Hits read of each search: what is new is counted among these. */
@@ -27,8 +27,11 @@ const MOST_DOUBLED = 4;
 export const NAME_MOST = 80;
 
 export interface KeptAnswer {
-  /** `partial` and `failed` are of the last asking: everything else is what the last whole one said. */
-  status: "unread" | "ready" | "partial" | "failed";
+  /**
+   * `partial`, `failed` and `gone` are of the last asking: everything else is what the last whole one
+   * said. `gone` is the folder it asks under: what everywhere holds is another search's answer.
+   */
+  status: "unread" | "ready" | "partial" | "failed" | "gone";
   /** Hits, or a query's rows. */
   count: number;
   /** It goes on past the first {@link KEPT_HITS}, which are what `links` and `fresh` are about. */
@@ -36,7 +39,7 @@ export interface KeptAnswer {
   links: readonly string[];
   /** Those of `links` that were not there when the person last looked. */
   fresh: readonly string[];
-  /** The domains it asks that are off the map now: what they hold is out of sight, not gone. */
+  /** The domains that were not heard: what was found in them is out of sight, not gone. */
   silent?: readonly string[];
 }
 
@@ -116,6 +119,13 @@ export function keptOf(
   return searches.find((one) => askedBy(one.question) === asks) ?? null;
 }
 
+/**
+ * What was asked for `answer`: with the folder it named, though that is gone and everywhere answers.
+ * It is still that kept search's, and a step back to it finds out again.
+ */
+export const askedFor = ({ question, gone }: SearchAnswer): SearchQuestion =>
+  gone === null ? question : { ...question, under: gone };
+
 // ── What it says ─────────────────────────────────────────────────────────────────────────────
 
 const many = (n: number, more: boolean) =>
@@ -125,6 +135,7 @@ const many = (n: number, more: boolean) =>
 export function keptReading({ status, count, more, links, fresh }: KeptAnswer): PlaceReading {
   const icon = "search";
   if (status === "unread") return { tone: "quiet", text: "Not checked yet", icon };
+  if (status === "gone") return { tone: "quiet", text: "Its folder is gone", icon };
   if (status !== "ready") return { tone: "quiet", text: "Not checked", icon };
   if (fresh.length > 0) {
     const text = `${many(fresh.length, more && fresh.length === links.length)} new`;
@@ -145,7 +156,7 @@ export function lookedAt(search: SavedSearch, answer: KeptAnswer): SavedSearch |
   if (answer.status !== "ready") return null;
   const before = new Set(search.known);
   const here = new Set(answer.links);
-  // Past the first hits, or in a drive taken off the map, a link is out of sight only: it would be
+  // Past the first hits, or in a drive that was not heard, a link is out of sight only: it would be
   // new again the day it came back.
   const unseen = [...before].filter(
     (link) =>
@@ -171,18 +182,70 @@ interface Outcome {
   again: boolean;
 }
 
-/** The domains of the drives `question` asks, those on the map and those off it. */
-function reach(atlas: Atlas, { drives }: SearchQuestion, hidden: readonly string[]) {
-  const on = new Set(
-    atlas.drives
-      .filter((drive) => !hidden.includes(driveKey(drive)) && !atlas.missing.includes(drive))
-      .map(driveKey),
-  );
-  const domainOf = (key: string) => key.slice(key.lastIndexOf(" ") + 1);
-  const keys = drives ?? atlas.drives.map(driveKey);
+/**
+ * Where `question` goes, by domain, as the atlas decides it for the bar: to the drives it names, on
+ * the map or not. One that names none goes to those on the map, and under a folder to those that is
+ * in, wherever they are. `out` are the drives it leaves out for being off the map.
+ */
+function reach(atlas: Atlas, { drives, under }: SearchQuestion, hidden: readonly string[]) {
+  const all = atlas.drives.map(driveKey);
+  if (under !== null && !atlas.isRoot(under.id)) {
+    const holding = under.drives ?? all;
+    const asked = holding.filter((key) => drives === null || drives.includes(key));
+    return { asked: asked.map(domainOf), out: [] };
+  }
+  if (drives !== null) return { asked: drives.map(domainOf), out: [] };
   return {
-    asked: keys.filter((key) => on.has(key)).map(domainOf),
-    silent: keys.filter((key) => !on.has(key)).map(domainOf),
+    asked: all.filter((key) => !hidden.includes(key)).map(domainOf),
+    out: hidden.map(domainOf),
+  };
+}
+
+export const linkOf = (hit: SearchHit): string | null =>
+  hit.placed?.node.link ?? hit.file?.link ?? null;
+
+/** What an answer lists: its results, or a query's rows. */
+type Listed = Pick<SearchAnswer, "hits" | "table">;
+
+/** The nodes named in a row of a query's table: they are what can be new in it. */
+export const linksOfRow = (row: CypherPart["rows"][number]): string[] =>
+  row.flatMap(({ nodes }) => nodes.map(({ node }) => node.link));
+
+function linksIn({ hits, table }: Listed): string[] {
+  return [
+    ...hits.flatMap((hit) => linkOf(hit) ?? []),
+    ...(table ?? []).flatMap(({ rows }) => rows.flatMap(linksOfRow)),
+  ];
+}
+
+/** Whether more is found by asking once more: no drive was here, or the index is still being built. */
+function unfinished({ how }: SearchQuestion, said: Pick<SearchAnswer, "index" | "nowhere">) {
+  return (
+    said.nowhere || (how === "meaning" ? said.index?.meaning : said.index?.words) === "building"
+  );
+}
+
+/**
+ * What the answer on the search stone says of the kept search it is of, as asking for it here would;
+ * `null` when it is not whole. The person sees it, and it may be newer than the last asking.
+ */
+export function readOnStone(
+  atlas: Atlas,
+  answer: SearchAnswer,
+  hidden: readonly string[],
+): KeptAnswer | null {
+  const { question, status, count, partial, problem } = answer;
+  if (answer.gone !== null) return { ...UNREAD, status: "gone" };
+  if (status !== "ready" || partial !== null || problem !== null || unfinished(question, answer)) {
+    return null;
+  }
+  return {
+    status,
+    count,
+    more: answer.rest || answer.truncated,
+    links: [...new Set(linksIn(answer))],
+    fresh: [],
+    silent: [...answer.away, ...reach(atlas, question, hidden).out],
   };
 }
 
@@ -202,39 +265,24 @@ async function find(
   const cypher = question.how === "cypher";
   const links = new Set<string>();
   const hits = new Set<string>();
+  const away = new Set<string>();
   let after: string | null = null;
   for (;;) {
-    // With none of its drives on the map the bar asks them all: that is another search's answer.
-    if (reach(atlas, question, hidden).asked.length === 0) return NOT_WHOLE;
     const page: Awaited<ReturnType<typeof askWords>> = await (cypher ? askCypher : askWords)(
       atlas,
       { question, hidden, after },
     );
+    // Everywhere answered in its place. Only a drive that changes can bring the folder back.
+    if (page.underGone) return { found: { ...NOT_WHOLE.found, status: "gone" }, again: false };
     if (page.problem !== null) {
       // The query itself: only a drive that changes can make it right.
       return { found: { ...NOT_WHOLE.found, status: "failed" }, again: false };
     }
-    // Asking reads the drives' tops, and so finds out which of them are not here.
-    const { asked, silent } = reach(atlas, question, hidden);
-    const reading = question.how === "meaning" ? page.index?.meaning : page.index?.words;
-    if (
-      asked.length === 0 ||
-      page.failed.length > 0 ||
-      page.underGone ||
-      // An index still being built finds more each time, and none of it is new.
-      reading === "building"
-    ) {
-      return NOT_WHOLE;
-    }
-    for (const hit of page.hits) {
-      hits.add(hit.id);
-      const link = hit.placed?.node.link ?? hit.file?.link;
-      if (link !== undefined) links.add(link);
-    }
-    // A table's rows are counted, and the nodes named in them are what can be new.
-    for (const { rows } of page.table ?? []) {
-      for (const { nodes } of rows.flat()) for (const { node } of nodes) links.add(node.link);
-    }
+    // What an index still being built finds more of each time is not new.
+    if (page.failed.length > 0 || unfinished(question, page)) return NOT_WHOLE;
+    for (const domain of page.away) away.add(domain);
+    for (const { id } of page.hits) hits.add(id);
+    for (const link of linksIn(page)) links.add(link);
     if (page.next === null || hits.size >= KEPT_HITS) {
       return {
         found: {
@@ -242,9 +290,9 @@ async function find(
           count: page.rows ?? (page.next === null ? hits.size : page.count),
           more: page.next !== null || page.truncated || links.size > KEPT_HITS,
           links: [...links].slice(0, KEPT_HITS),
-          silent,
+          silent: [...away, ...reach(atlas, question, hidden).out],
         },
-        again: atlas.missing.some((drive) => silent.includes(drive.domain)),
+        again: atlas.drives.some(({ domain }) => away.has(domain)),
       };
     }
     if (!goesOn()) return null;
@@ -372,6 +420,16 @@ export function useKeptSearches(input: KeptSearchesInput): KeptAnswers {
     };
   }, [goOn]);
 
+  // One that is forgotten leaves nothing behind: kept again, it is asked anew.
+  useEffect(() => {
+    const ids = new Set(searches.map(({ id }) => id));
+    for (const id of turns.current.keys()) if (!ids.has(id)) turns.current.delete(id);
+    setRead((held) => {
+      const still = [...held].filter(([id]) => ids.has(id));
+      return still.length === held.size ? held : new Map(still);
+    });
+  }, [searches]);
+
   const off = JSON.stringify([...input.hidden].sort());
   // biome-ignore lint/correctness/useExhaustiveDependencies: another atlas or other drives ask everything again.
   useEffect(() => {
@@ -402,7 +460,7 @@ export function useKeptSearches(input: KeptSearchesInput): KeptAnswers {
     }
   }, [tick]);
 
-  // After the two above, so what they made due is asked in this turn.
+  // After those above, so what they made due is asked in this turn.
   // biome-ignore lint/correctness/useExhaustiveDependencies: each of these may make something due.
   useEffect(() => {
     void goOn();

@@ -6,13 +6,9 @@
  * mark while a person is still reading.
  */
 import { type RefObject, useEffect, useMemo, useState } from "react";
-import type { SearchHit } from "../atlas";
 import type { SearchAnswer } from "../use-search";
 import type { SavedSearch } from "./contract";
-import type { KeptAnswers } from "./kept-search";
-
-export const linkOf = (hit: SearchHit): string | null =>
-  hit.placed?.node.link ?? hit.file?.link ?? null;
+import { type KeptAnswers, linkOf, linksOfRow } from "./kept-search";
 
 export interface FreshHits {
   /** The answer as it is to be shown: whole, or its new results alone. */
@@ -41,15 +37,17 @@ export function useFreshHits(
   wanted: RefObject<boolean>,
 ): FreshHits {
   const [held, setHeld] = useState<Held | null>(null);
-  const id = kept?.id ?? null;
+  const keptId = kept?.id ?? null;
+  // What everywhere holds, in the place of a folder that is gone, is not new in the search.
+  const id = answer?.gone == null ? keptId : null;
   const news = id === null ? undefined : answers[id]?.fresh;
   if (id !== (held?.id ?? null)) {
     const links = new Set(news);
     setHeld(id === null ? null : { id, links, only: wanted.current && links.size > 0 });
   }
   useEffect(() => {
-    if (id !== null) wanted.current = false;
-  }, [id, wanted]);
+    if (keptId !== null) wanted.current = false;
+  }, [keptId, wanted]);
 
   // What arrived while it stands is new too.
   const links = useMemo(
@@ -60,10 +58,17 @@ export function useFreshHits(
   const shown = useMemo(() => {
     if (answer === null || !only) return answer;
     const hits = answer.hits.filter((hit) => links.has(linkOf(hit) ?? ""));
+    // A row of a table is new with any node of it that is.
+    const table = answer.table?.map((part) => ({
+      ...part,
+      rows: part.rows.filter((row) => linksOfRow(row).some((link) => links.has(link))),
+    }));
     return {
       ...answer,
       hits,
-      count: links.size,
+      table: table?.filter(({ rows }) => rows.length > 0) ?? null,
+      // A table counts its rows, and one new node may stand in several.
+      count: table?.reduce((sum, { rows }) => sum + rows.length, 0) ?? links.size,
       drives: [...new Set(hits.map(({ drive }) => drive.domain))],
       more: false,
       rest: false,
