@@ -72,6 +72,8 @@ export function JourneyActionDialog({
     place?.id ?? (request === null ? "" : "node" in request ? request.node.id : request.parentId);
   /** The request on screen: another drive picked for it keeps what was typed. */
   const started = useRef<JourneyActionRequest | null>(null);
+  /** The name the dialog filled in itself: anything else in the field is the person's. */
+  const filled = useRef("");
   const titleId = useId();
   const descId = useId();
   const inputId = useId();
@@ -111,6 +113,7 @@ export function JourneyActionDialog({
     setPlanningDelete(false);
     if (request.kind === "rename") {
       const show = (shown: string) => {
+        filled.current = shown;
         setName(shown);
         requestAnimationFrame(() => {
           const el = inputRef.current;
@@ -121,12 +124,14 @@ export function JourneyActionDialog({
           else el.select();
         });
       };
+      const typed = () => inputRef.current !== null && inputRef.current.value !== filled.current;
+      if (again && typed()) return;
       show(request.currentName);
       // The map's title is not the file's name (`plan.md` is `Plan`): the drive's own is edited.
       let open = true;
       driveNameOf(client, domain, target).then(
         (own) => {
-          if (open && own !== null && inputRef.current?.value === request.currentName) show(own);
+          if (open && own !== null && !typed()) show(own);
         },
         () => undefined,
       );

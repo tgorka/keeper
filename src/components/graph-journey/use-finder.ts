@@ -63,6 +63,8 @@ interface Results {
   count: number;
   next: string | null;
   error: string | null;
+  /** Which drives could not answer, in one sentence, beside the results of the others. */
+  partial: string | null;
   /** What these results answer: a later answer for another question is dropped. */
   key: string;
 }
@@ -73,6 +75,7 @@ const EMPTY: Results = {
   count: 0,
   next: null,
   error: null,
+  partial: null,
   key: "",
 };
 
@@ -148,6 +151,10 @@ function usePages(atlas: Atlas | null, question: AtlasQuestion | null, refresh: 
             count: output.next === null ? merged.length : output.count,
             next: output.next,
             error: null,
+            partial:
+              output.failed.length === 0
+                ? null
+                : `keeper could not read ${output.failed.join(", ")} here.`,
             key,
           };
         });
@@ -205,6 +212,11 @@ function usePages(atlas: Atlas | null, question: AtlasQuestion | null, refresh: 
   }, [ask, key, question, results.key, results.next, results.status]);
 
   const retry = () => {
+    if (results.partial !== null) atlas?.forget();
+    if (results.partial !== null && results.status === "ready") {
+      reloadFromStart();
+      return;
+    }
     if (pending.current || question === null || results.key !== key) return;
     setResults({ ...results, status: "loading", error: null });
     void ask(

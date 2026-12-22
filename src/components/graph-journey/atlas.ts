@@ -17,7 +17,7 @@
  *
  * What a drive answered is kept until that drive's revision moves ({@link Atlas.forget}).
  */
-import type { CoreClient } from "@/lib/core";
+import { type CoreClient, isCoreError } from "@/lib/core";
 import type {
   DomainVm,
   GraphFindInput,
@@ -44,8 +44,6 @@ export const JOURNEY_BUDGET = 9;
 const MOST_CHILDREN = 5;
 /** Members one page of `graph.find` answers: `graphFindPage`. */
 const PAGE = 100;
-/** The most member collections read of one folder, as `river.rs`' `MAX_MEMBERS`. */
-const MOST_MEMBERS = 500;
 /** The most source stones drawn for the selected row's incoming links. */
 const MOST_SOURCES = 3;
 /** Between the ids of a merged stone; no node id holds it. */
@@ -135,6 +133,8 @@ export interface AtlasAsk {
 export interface AtlasFrame extends GraphRiverOutput {
   /** The revision each drive was read at, by {@link driveKey}. */
   revisions: Readonly<Record<string, string>>;
+  /** The drives whose part of this frame could not be read; one not on this device is no failure. */
+  failed: readonly string[];
 }
 
 /** One hit with where it sits: its collection and the path from the root to it. */
@@ -153,17 +153,60 @@ export interface AtlasAnswer {
   hits: FinderHit[];
   count: number;
   next: string | null;
+  /** The drives that could not answer: what they hold is not among the hits. */
+  failed: readonly string[];
+}
+
+/** One drive's part of a question. */
+interface Part {
+  drive: DomainVm;
+  except?: string;
+  input: Omit<GraphFindInput, "target">;
+}
+
+/** How far one drive's answers were taken: the page read next, and what of it was given already. */
+interface Taken {
+  /** `null` once everything was given. */
+  at: number | null;
+  given: string[];
+}
+
+/** An ask, and the drives that failed it so far. */
+interface Asking extends AtlasAsk {
+  failed: Set<string>;
 }
 
 const logPart = logFailure("journey.atlas");
 
-/** The answers there are: one drive's failure is logged, and all of them failing is a failure. */
-async function answered<T>(asked: readonly Promise<T>[]): Promise<T[]> {
-  const settled = await Promise.allSettled(asked);
-  const out = settled.flatMap((one) => (one.status === "fulfilled" ? [one.value] : []));
-  const failed = settled.flatMap((one) => (one.status === "rejected" ? [one.reason] : []));
-  if (out.length === 0 && failed.length > 0) throw failed[0];
-  for (const reason of failed) logPart(reason);
+/** Why a drive's graph is not on this device, as the Core API answers it. */
+export function notHere(error: unknown): boolean {
+  return (
+    isCoreError(error) &&
+    (error.reason === "graph_unavailable" || error.reason === "unknown_domain")
+  );
+}
+
+/**
+ * `make` for each of `items`, one drive's: the answers there are, in order. A drive that fails is
+ * logged and named in `failed`; when all of them fail, so does this.
+ */
+async function each<I extends { drive: DomainVm }, T>(
+  items: readonly I[],
+  failed: Set<string>,
+  make: (item: I) => Promise<T>,
+): Promise<T[]> {
+  const settled = await Promise.allSettled(items.map(make));
+  const out: T[] = [];
+  const reasons: unknown[] = [];
+  settled.forEach((one, index) => {
+    if (one.status === "fulfilled") out.push(one.value);
+    else {
+      reasons.push(one.reason);
+      failed.add(items[index].drive.domain);
+    }
+  });
+  if (out.length === 0 && reasons.length > 0) throw reasons[0];
+  for (const reason of reasons) logPart(reason);
   return out;
 }
 
@@ -184,9 +227,9 @@ function compareBy(sort: string, a: GraphRiverNodeVm, b: GraphRiverNodeVm): numb
   return byText(y, x) || byText(a.title, b.title);
 }
 
-/** Two hits of one question: by band, then `sort`. */
+/** Two hits of one question: by band, then `sort`, then id, as a drive orders its own. */
 const compareIn = (sort: string, a: GraphRiverNodeVm, b: GraphRiverNodeVm): number =>
-  RANK[b.priority] - RANK[a.priority] || compareBy(sort, a, b);
+  RANK[b.priority] - RANK[a.priority] || compareBy(sort, a, b) || byText(a.id, b.id);
 
 /**
  * Lay `next` into `list`, both in their drive's order: a stone in both keeps its place, and what
@@ -261,7 +304,7 @@ export class Atlas {
 
   /** The folder `name` at the top of each drive that has one. */
   async topFolder(name: string): Promise<Place[]> {
-    const under = await this.under(await this.root(), "order");
+    const under = await this.under(await this.root(), "order", new Set());
     const at = under.find((group) => nameKey(group.members[0].node.title) === nameKey(name));
     return at?.members.map(({ drive, node }) => ({ drive, id: node.id })) ?? [];
   }
@@ -373,7 +416,7 @@ export class Atlas {
         });
         out.push(...page.groups.flatMap((group) => group.hits.map((hit) => hit.node)));
         after = page.next ?? null;
-      } while (after !== null && out.length < MOST_MEMBERS);
+      } while (after !== null);
       return out;
     });
   }
@@ -403,7 +446,13 @@ export class Atlas {
       bank !== undefined && bank.total > drawn.length
         ? await this.childrenOf(drive, root.id, "order")
         : drawn;
-    const folder = all.find((node) => isDriveFolder(root, node)) ?? null;
+    // Beside a "tgdrive (old)", `tgdrive` is the drive's.
+    const folder =
+      all.find(
+        (node) => isDriveFolder(root, node) && nameKey(node.title) === nameKey(root.title),
+      ) ??
+      all.find((node) => isDriveFolder(root, node)) ??
+      null;
     const trunk = {
       root,
       folder,
@@ -443,18 +492,20 @@ export class Atlas {
   private async root(): Promise<Group> {
     const here = this.drives.filter((drive) => !this.absent.has(driveKey(drive)));
     if (here.length === 0) throw [...this.absent.values()][0];
-    const tops = await answered(
+    const tops = await Promise.all(
       here.map((drive) =>
         this.trunkOf(drive).then(
-          (trunk) => ({ drive, node: trunk.root }),
+          (trunk) => [{ drive, node: trunk.root }],
           (error: unknown) => {
+            if (!notHere(error)) logPart(error);
             this.absent.set(driveKey(drive), error);
-            throw error;
+            return [];
           },
         ),
       ),
     );
-    this.rootGroup = this.groupOf(tops, true);
+    if (tops.flat().length === 0) throw [...this.absent.values()][0];
+    this.rootGroup = this.groupOf(tops.flat(), true);
     return this.rootGroup;
   }
 
@@ -473,13 +524,11 @@ export class Atlas {
   }
 
   /** The stones under `group`: its drives' collections, those of one name as one. */
-  private async under(group: Group, sort: string): Promise<Group[]> {
-    const lists = await answered(
-      this.feetOf(group).map(async (foot) => {
-        const nodes = await this.childrenOf(foot.drive, foot.id, sort);
-        return { drive: foot.drive, nodes: nodes.filter((node) => node.id !== foot.except) };
-      }),
-    );
+  private async under(group: Group, sort: string, failed: Set<string>): Promise<Group[]> {
+    const lists = await each(this.feetOf(group), failed, async (foot) => {
+      const nodes = await this.childrenOf(foot.drive, foot.id, sort);
+      return { drive: foot.drive, nodes: nodes.filter((node) => node.id !== foot.except) };
+    });
     const named = new Map<string, { members: Member[] }>();
     let order: { members: Member[] }[] = [];
     for (const { drive, nodes } of lists) {
@@ -556,9 +605,26 @@ export class Atlas {
     return rows.map((row) => ({ ...row, node: this.adopt(drive, row.node) }));
   }
 
+  /** `path`, one `drive` answered, without the drive's own folder, as far as its top was read. */
+  private shorten(drive: DomainVm, path: readonly GraphRiverNodeVm[]): GraphRiverNodeVm[] {
+    const folder = this.trunks.get(driveKey(drive))?.folder;
+    return folder != null && path[1]?.id === folder.id ? [path[0], ...path.slice(2)] : [...path];
+  }
+
+  /** A path `drive` answered, as the map's: this atlas's ids, and no folder of the drive's own. */
+  pathOf(drive: DomainVm, path: readonly GraphRiverNodeVm[]): GraphRiverNodeVm[] {
+    return this.shorten(drive, path).map((node) => this.adopt(drive, node));
+  }
+
   /** The stones from the root to the end of `path`, a path `drive` answered. */
-  private async locate(drive: DomainVm, path: readonly GraphRiverNodeVm[]): Promise<Group[]> {
-    const [top, ...below] = withoutDriveFolder(path);
+  private async locate(
+    drive: DomainVm,
+    path: readonly GraphRiverNodeVm[],
+    failed: Set<string>,
+  ): Promise<Group[]> {
+    // Only a drive's top says which of two such folders is its own.
+    if (path.length > 1 && isDriveFolder(path[0], path[1])) await this.trunkOf(drive);
+    const [top, ...below] = this.shorten(drive, path);
     if (top === undefined) return [];
     if (!this.several) {
       this.rootGroup = this.groupOf([{ drive, node: top }], true);
@@ -578,7 +644,7 @@ export class Atlas {
         out.push(alone);
         continue;
       }
-      const beside = await this.under(parent, "order");
+      const beside = await this.under(parent, "order", failed);
       const at = beside.find((group) =>
         group.members.some((m) => m.node.id === node.id && driveKey(m.drive) === driveKey(drive)),
       );
@@ -592,15 +658,12 @@ export class Atlas {
     group: Group,
     role: GraphRiverStoneVm["role"],
     bank: string | null,
-    ask: AtlasAsk,
+    ask: Asking,
   ): Promise<GraphRiverStoneVm> {
-    const feet = this.feetOf(group, ask.hidden);
-    const parts = await answered(
-      feet.map(async (foot) => ({
-        drive: foot.drive,
-        stone: await this.stoneOf(foot.drive, foot.id, ask.minPriority),
-      })),
-    );
+    const parts = await each(this.feetOf(group, ask.hidden), ask.failed, async (foot) => ({
+      drive: foot.drive,
+      stone: await this.stoneOf(foot.drive, foot.id, ask.minPriority),
+    }));
     const [first] = parts;
     const node = this.nodeOf(group, ask.hidden);
     if (parts.length === 1) {
@@ -610,7 +673,7 @@ export class Atlas {
     const view = group.root
       ? { mode: "names" as const, rows: 2, sort: "order", stored: false }
       : first.stone.view;
-    const under = this.seen(await this.under(group, view.sort), ask.hidden);
+    const under = this.seen(await this.under(group, view.sort, ask.failed), ask.hidden);
     const entries = parts.reduce((sum, { stone }) => sum + stone.entries, 0);
     const files = parts.flatMap(({ drive, stone }) =>
       this.rowsOf(drive, stone.rows).filter((row) => row.node.kind !== "Collection"),
@@ -658,12 +721,21 @@ export class Atlas {
     // A drive that moves while its parts are read is read again on its watch's tick: the frame
     // says the revision it began at.
     const before = this.revisions();
-    const frame = await this.frame(ask);
+    const failed = new Set<string>();
+    const frame = await this.frame({ ...ask, failed });
     this.path = frame.path;
-    return { ...frame, revisions: { ...this.revisions(), ...before } };
+    for (const drive of this.drives) {
+      const why = this.absent.get(driveKey(drive));
+      if (why !== undefined && !notHere(why)) failed.add(drive.domain);
+    }
+    return {
+      ...frame,
+      revisions: { ...this.revisions(), ...before },
+      failed: [...failed],
+    };
   }
 
-  private async frame(ask: AtlasAsk): Promise<GraphRiverOutput> {
+  private async frame(ask: Asking): Promise<GraphRiverOutput> {
     const asked = ask.focus === null ? [] : this.placesOf(ask.focus);
     const seen = asked.filter(({ drive }) => !ask.hidden.includes(driveKey(drive)));
     const [at] = seen;
@@ -688,7 +760,7 @@ export class Atlas {
       const rest = seen.slice(1).map((place) => this.idOf(place.drive, place.id));
       return this.frame({ ...ask, focus: rest.join(JOIN) });
     }
-    const path = await this.locate(drive, lead.path);
+    const path = await this.locate(drive, lead.path, ask.failed);
     const focus = path[path.length - 1];
     if (focus === undefined) return lead;
     if (focus.root) {
@@ -722,7 +794,7 @@ export class Atlas {
     drive: DomainVm,
     frame: GraphRiverOutput,
     path: readonly Group[],
-    ask: AtlasAsk,
+    ask: Asking,
   ): Promise<GraphRiverOutput> {
     const focus = path[path.length - 1];
     const parent = path[path.length - 2] ?? null;
@@ -778,14 +850,14 @@ export class Atlas {
   }
 
   /** A frame whose current stone is in several drives. */
-  private async across(path: readonly Group[], ask: AtlasAsk): Promise<GraphRiverOutput> {
+  private async across(path: readonly Group[], ask: Asking): Promise<GraphRiverOutput> {
     const focus = path[path.length - 1];
     const parent = path[path.length - 2] ?? null;
     const [current, above] = await Promise.all([
       this.stone(focus, "current", null, ask),
       parent === null ? null : this.stone(parent, "parent", null, ask),
     ]);
-    const all = this.seen(await this.under(focus, current.view.sort), ask.hidden);
+    const all = this.seen(await this.under(focus, current.view.sort, ask.failed), ask.hidden);
     const shown = all.filter(
       ({ members }) =>
         RANK[bandOf(members.filter(({ drive }) => !ask.hidden.includes(driveKey(drive))))] >=
@@ -914,7 +986,7 @@ export class Atlas {
 
   private hitsOf(drive: DomainVm, output: GraphFindOutput): FinderHit[] {
     return output.groups.flatMap((group) => {
-      const path = withoutDriveFolder(group.path).map((node) => this.adopt(drive, node));
+      const path = this.pathOf(drive, group.path);
       const root = this.rootGroup;
       if (root !== null && root.members.length > 1 && path[0]?.id === root.id) {
         path[0] = this.nodeOf(root);
@@ -943,11 +1015,11 @@ export class Atlas {
     if (collection != null) {
       if (this.several && this.isRoot(collection)) group = await this.root();
       else group = this.stones.get(collection) ?? null;
-      if (group === null) return { hits: [], count: 0, next: null };
+      if (group === null) return NOTHING;
       // Everything under the root is everything in its drives, from their graphs' own roots.
       feet = this.feetOf(input.direct === false ? { ...group, root: false } : group, hidden);
     }
-    const asks: { drive: DomainVm; except?: string; input: Omit<GraphFindInput, "target"> }[] =
+    const asks: Part[] =
       feet === null
         ? drives
             .filter((drive) => !this.absent.has(driveKey(drive)))
@@ -957,7 +1029,7 @@ export class Atlas {
             except,
             input: { ...input, collection: id },
           }));
-    if (asks.length === 0) return { hits: [], count: 0, next: null };
+    if (asks.length === 0) return NOTHING;
     const [only] = asks;
     const wrapped = this.trunks.get(driveKey(only.drive))?.folder != null;
     if (asks.length === 1 && !this.several && !wrapped) {
@@ -966,6 +1038,7 @@ export class Atlas {
         hits: this.hitsOf(only.drive, output),
         count: output.count,
         next: output.next ?? null,
+        failed: [],
       };
     }
     const listing = group !== null && input.direct === true && !narrowed(input);
@@ -980,14 +1053,15 @@ export class Atlas {
    */
   private async list(
     group: Group,
-    asks: readonly { drive: DomainVm; except?: string; input: Omit<GraphFindInput, "target"> }[],
+    asks: readonly Part[],
     input: Omit<GraphFindInput, "target">,
     hidden: readonly string[],
   ): Promise<AtlasAnswer> {
     const limit = input.limit ?? PAGE;
-    const [from, offset] = (input.after ?? "0:0").split(":").map(Number);
+    let [at, after] = (input.after ?? "0:0").split(":").map(Number);
+    const failed = new Set<string>();
     const hits: FinderHit[] = [];
-    const under = this.seen(await this.under(group, "order"), hidden);
+    const under = this.seen(await this.under(group, "order", failed), hidden);
     if (input.after == null) {
       const holder = this.nodeOf(group, hidden);
       const path = this.path[this.path.length - 1]?.id === group.id ? this.path : [holder];
@@ -1001,92 +1075,114 @@ export class Atlas {
         })),
       );
     }
-    let [at, after] = [from, offset];
     while (at < asks.length && hits.length < limit) {
       const ask = asks[at];
-      const output = await this.find(ask.drive, {
-        ...ask.input,
-        after: after === 0 ? undefined : String(after),
-      });
-      hits.push(...this.hitsOf(ask.drive, output).filter((hit) => hit.node.kind !== "Collection"));
-      if (output.next == null) [at, after] = [at + 1, 0];
-      else after = Number(output.next);
+      try {
+        const output = await this.find(ask.drive, {
+          ...ask.input,
+          after: after === 0 ? undefined : String(after),
+        });
+        hits.push(
+          ...this.hitsOf(ask.drive, output).filter((hit) => hit.node.kind !== "Collection"),
+        );
+        if (output.next == null) [at, after] = [at + 1, 0];
+        else after = Number(output.next);
+      } catch (error: unknown) {
+        // The other drives' files are listed; this one's wait for a Retry.
+        logPart(error);
+        failed.add(ask.drive.domain);
+        [at, after] = [at + 1, 0];
+      }
     }
-    const stones = await answered(
-      asks.map((ask) => this.stoneOf(ask.drive, ask.input.collection ?? "", "normal")),
+    const stones = await each(asks, failed, (ask) =>
+      this.stoneOf(ask.drive, ask.input.collection ?? "", "normal"),
     );
     return {
       hits,
       count: under.length + stones.reduce((sum, stone) => sum + stone.entries, 0),
       next: at < asks.length ? `${at}:${after}` : null,
+      failed: [...failed],
     };
   }
 
   /**
-   * One question asked of several drives, their answers merged by band and sort. The cursor holds
-   * how many hits of each drive earlier pages took.
+   * One question asked of several drives, their answers merged by band and sort. The cursor says
+   * how far each drive was taken, by the ids given of the page it is on: whatever order a drive
+   * counts its hits in, none is lost or given twice.
    */
   private async mixed(
-    asks: readonly { drive: DomainVm; except?: string; input: Omit<GraphFindInput, "target"> }[],
+    asks: readonly Part[],
     input: Omit<GraphFindInput, "target">,
   ): Promise<AtlasAnswer> {
     const limit = input.limit ?? PAGE;
     const sort = input.sort ?? "title";
-    const taken = input.after == null ? asks.map(() => 0) : input.after.split(":").map(Number);
-    const pages = await answered(
-      asks.map(async (ask, index) => {
-        const output = await this.find(ask.drive, {
-          ...ask.input,
-          limit: PAGE,
-          after: taken[index] === 0 ? undefined : String(taken[index]),
-        });
-        const drawn = this.hitsOf(ask.drive, output);
-        // `find.rs` groups a page by collection: put its hits back in the order it counted them.
-        const hits = output.groups
-          .flatMap((group) => group.hits.map((hit) => hit.node))
-          .map((node, at) => ({ node, hit: drawn[at] }))
-          .sort((a, b) => compareIn(sort, a.node, b.node));
-        return { ask, index, output, hits, at: 0 };
-      }),
-    );
+    const taken: Taken[] =
+      input.after == null
+        ? asks.map(() => ({ at: 0, given: [] }))
+        : (JSON.parse(input.after) as Taken[]);
+    const failed = new Set<string>();
+    const open = asks
+      .map((ask, index) => ({ ...ask, taken: taken[index] }))
+      .filter((ask) => ask.taken.at !== null);
+    const pages = await each(open, failed, async (ask) => {
+      const output = await this.find(ask.drive, {
+        ...ask.input,
+        limit: PAGE,
+        after: ask.taken.at === 0 ? undefined : String(ask.taken.at),
+      });
+      const drawn = this.hitsOf(ask.drive, output);
+      const given = new Set(ask.taken.given);
+      // `find.rs` groups a page by collection: lay its hits in one order again.
+      const hits = output.groups
+        .flatMap((group) => group.hits.map((hit) => hit.node))
+        .map((node, at) => ({ node, hit: drawn[at] }))
+        .filter(({ node }) => !given.has(node.id))
+        .sort((a, b) => compareIn(sort, a.node, b.node));
+      return { ask, output, hits, at: 0 };
+    });
     const hits: FinderHit[] = [];
-    const given = new Set<string>();
+    const seen = new Set<string>();
     let dropped = 0;
-    const heads = () => pages.filter((page) => page.at < page.hits.length);
+    const spent = (page: (typeof pages)[number]) => page.at >= page.hits.length;
     // A drive whose page ran out has more to say before anything after it can be placed.
-    const starved = () => pages.some((p) => p.at >= p.hits.length && p.output.next != null);
+    const starved = () => pages.some((page) => spent(page) && page.output.next != null);
     while (hits.length < limit && !starved()) {
-      const [next] = heads().sort(
-        (a, b) => compareIn(sort, a.hits[a.at].node, b.hits[b.at].node) || a.index - b.index,
-      );
+      const [next] = pages
+        .filter((page) => !spent(page))
+        .sort((a, b) => compareIn(sort, a.hits[a.at].node, b.hits[b.at].node));
       if (next === undefined) break;
       const { node: own, hit } = next.hits[next.at];
       next.at += 1;
-      taken[next.index] += 1;
+      next.ask.taken.given.push(own.id);
       const top = this.trunks.get(driveKey(next.ask.drive));
       if (
         own.id === next.ask.except ||
         own.id === top?.root.id ||
         own.id === top?.folder?.id ||
-        given.has(hit.node.id)
+        seen.has(hit.node.id)
       ) {
         dropped += 1;
         continue;
       }
-      given.add(hit.node.id);
+      seen.add(hit.node.id);
       hits.push(hit);
     }
-    const done = !starved() && heads().length === 0;
+    for (const page of pages) {
+      if (!spent(page)) continue;
+      page.ask.taken.at = page.output.next == null ? null : Number(page.output.next);
+      page.ask.taken.given = [];
+    }
+    const count = pages.reduce((sum, { output }) => sum + output.count, 0) - dropped;
     return {
       hits,
-      count: Math.max(
-        hits.length,
-        pages.reduce((sum, { output }) => sum + output.count, 0) - dropped,
-      ),
-      next: done ? null : taken.join(":"),
+      count: Math.max(hits.length, count),
+      next: pages.some(({ ask }) => ask.taken.at !== null) ? JSON.stringify(taken) : null,
+      failed: [...failed],
     };
   }
 }
+
+const NOTHING: AtlasAnswer = { hits: [], count: 0, next: null, failed: [] };
 
 /** Whether `input` asks for less than all of a collection's members. */
 function narrowed(input: Omit<GraphFindInput, "target">): boolean {

@@ -79,7 +79,7 @@ import { readWireReach, wireReachStore } from "@/lib/stores/wire-reach";
 import { LIGHT_LABEL } from "./ambience.ts";
 import { Lanterns, LightOverlay, RiverRipples, WaterLayer } from "./ambience.tsx";
 import { artSources, preloadArt } from "./art";
-import { ALL_DRIVES, type Atlas, driveKey, type Place, withoutDriveFolder } from "./atlas";
+import { ALL_DRIVES, type Atlas, driveKey, type Place } from "./atlas";
 import { Breadcrumb, pathLabel } from "./breadcrumb";
 import {
   menuPoint,
@@ -1000,7 +1000,7 @@ export default function RiverView({
     searchRef.current?.select();
   };
 
-  const icons = useDriveIcons(client, atlas, frame !== null, river.tick, shell?.readFile);
+  const icons = useDriveIcons(client, atlas, frame !== null, river.tick, shell?.pictures);
   const look = useMemo<DriveLook>(
     () => ({ atlas, hidden: shown.hidden, icons }),
     [atlas, shown.hidden, icons],
@@ -1218,7 +1218,7 @@ export default function RiverView({
           );
           if (atlas === null || drive === undefined) return;
           const own = (one: GraphRiverNodeVm) => ({ ...one, id: atlas.idOf(drive, one.id) });
-          const above = withoutDriveFolder(path).map(own);
+          const above = atlas.pathOf(drive, path);
           const collection = node.kind === "Collection" ? null : (above[above.length - 1] ?? null);
           pickRef.current({ node: own(node), incoming: 0, collection, path: above });
         },
@@ -1263,7 +1263,6 @@ export default function RiverView({
 
   const closeFilter = () => {
     finder.clearSearch();
-    river.showDrives();
     setMapFilterOpen(false);
     if (current) focusAfter.current = stoneButton(current.node.id);
   };
@@ -1284,6 +1283,13 @@ export default function RiverView({
     const map = mapRef.current;
     if (map === null) return;
     const target = event.target instanceof HTMLElement ? event.target : null;
+    // On the breadcrumb or Options, only the keys that mean one thing anywhere are the map's.
+    if (
+      target?.closest(".journey-topline") != null &&
+      !["inspector", "light", "motion", "deselect"].includes(action.type)
+    ) {
+      return;
+    }
     // Enter opens the stone or selects the row it is on; on any other control it is that
     // control's own (Options, Retry…).
     const hitId = target?.closest(".journey-face-row")?.querySelector<HTMLElement>("[data-row]")
@@ -1443,9 +1449,9 @@ export default function RiverView({
       river.showIncoming(null);
     }
     if (frame === null || atlas === null) return false;
-    // A stone other drives still have stays; of one drive's, the map goes to what held it — the
+    // A stone another drive on the map still has stays; else the map goes to what held it — the
     // current stone's own holder, or the one above any stone of the path.
-    if (atlas.placesOf(outcome.nodeId).length > 1) return false;
+    if (onMap(atlas.placesOf(outcome.nodeId)).length > 1) return false;
     const at = frame.path.findIndex((crumb) => crumb.id === outcome.nodeId);
     if (at <= 0) return false;
     setSelection(null);

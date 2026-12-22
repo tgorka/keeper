@@ -470,9 +470,9 @@ export function RiverStoneFace({
             )}
           </div>
         )}
-        {results.status === "failed" && (
+        {(results.status === "failed" || results.partial !== null) && (
           <div className="journey-face-notice" role="alert">
-            <span>{results.error}</span>
+            <span>{results.error ?? results.partial}</span>
             <button type="button" className="journey-face-clear" onClick={finder.retry}>
               Retry
             </button>

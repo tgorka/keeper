@@ -346,8 +346,9 @@ impl Windows for AppWindows<'_> {
         };
         let builder =
             tauri::WebviewWindowBuilder::new(self.0, label, tauri::WebviewUrl::App(url.into()));
-        // Under a tiling compositor the system frames the window, as it does keeper's own: a title
-        // bar of the toolkit's under it would be a second one, with a second close button.
+        // Under a tiling compositor no window of keeper's carries the toolkit's title bar
+        // (`Session::decorations`): where the compositor draws one, it would be a second, with a
+        // second close button.
         #[cfg(target_os = "linux")]
         let builder = builder.decorations(crate::desktop_facts::session().decorations());
         builder

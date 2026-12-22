@@ -133,6 +133,9 @@ function file(
   return add(id, title, parent, { collection: false, date, ...extra });
 }
 
+/** Grow the fixture for one test; the next {@link resetRiverFixture} forgets it. */
+export const growRiver = { folder: add, file };
+
 const HIGH = 80;
 const LOW = 20;
 

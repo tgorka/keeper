@@ -17,7 +17,7 @@ import type {
   GraphWatchOutput,
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
-import { Atlas, type AtlasFrame, driveKey } from "./atlas";
+import { Atlas, type AtlasFrame, driveKey, notHere } from "./atlas";
 import { pageSizeFor } from "./layout";
 
 declare global {
@@ -108,12 +108,9 @@ function sentence(error: unknown): string {
   return "keeper could not read this part of the river.";
 }
 
-/** Why a domain is not on this device, as the Core API answers it. */
-function notHere(error: unknown): boolean {
-  return (
-    isCoreError(error) &&
-    (error.reason === "graph_unavailable" || error.reason === "unknown_domain")
-  );
+/** What the error bar says while some of the drives are drawn and `failed` could not be read. */
+function missingSentence(failed: readonly string[]): string | null {
+  return failed.length === 0 ? null : `keeper could not read ${failed.join(", ")} here.`;
 }
 
 export type RiverStatus = "loading" | "ready" | "no-domain" | "unavailable" | "failed";
@@ -165,8 +162,6 @@ export const TICKS_KEPT = 32;
 export interface River extends RiverState {
   /** Take a drive off the map, or put it back. */
   toggleDrive(drive: DomainVm): void;
-  /** Put every drive back on the map. */
-  showDrives(): void;
   /** Travel to `focus`, on its domain (journey E02 S4: a link opened in keeper's window). */
   goTo(focus: RiverFocus): void;
   travel(focus: string, depth: number): void;
@@ -295,7 +290,7 @@ export function useRiver(start?: RiverFocus): River {
           frame,
           shown: settled,
           asked: settled,
-          error: null,
+          error: missingSentence(frame.failed),
           bankOffset: nextOffset,
           bankKey: nextBankKey,
           bankCache: cache,
@@ -461,7 +456,8 @@ export function useRiver(start?: RiverFocus): River {
       waits.current += 1;
       for (const drive of atlas.missing) atlas.forget(drive);
       setWatchEpoch((n) => n + 1);
-      void load(atlas, latest.current.shown, false);
+      // A step on its way is read again, never dropped for the frame on screen.
+      void load(atlas, pending.current?.request ?? latest.current.shown, false);
     }, wait);
     return () => clearTimeout(timer);
   }, [missing, atlas, load, state.frame]);
@@ -494,7 +490,9 @@ export function useRiver(start?: RiverFocus): River {
     (next: (shown: RiverRequest) => RiverRequest) => {
       const now = latest.current;
       if (now.atlas === null) return;
-      void load(now.atlas, next(now.shown), true);
+      // Drives toggled in a step still on its way stay so.
+      const { hidden } = pending.current?.request ?? now.shown;
+      void load(now.atlas, next({ ...now.shown, hidden }), true);
     },
     [load],
   );
@@ -539,10 +537,10 @@ export function useRiver(start?: RiverFocus): River {
           if (bankKey.current !== key) return;
           setState((s) => {
             if (s.bankKey !== key) return s;
-            const next = bankKeyOf(pageFrame, baseReq.hidden);
-            // Read at another revision: its watch's tick reads the whole bank again.
-            if (next !== key) return s;
-            return { ...s, bankCache: mergeBankFromFrame(key, s.bankCache, pageFrame, next) };
+            // A drive's revision moves with rows that are not its graph's: the page is still the
+            // bank's. One that did change the graph ticks, and the bank is read again whole.
+            if (pageFrame.focus !== s.frame?.focus) return s;
+            return { ...s, bankCache: mergeBankFromFrame(key, s.bankCache, pageFrame, key) };
           });
         })
         .catch(() => {
@@ -587,20 +585,19 @@ export function useRiver(start?: RiverFocus): River {
   return {
     ...state,
     toggleDrive: useCallback(
-      (drive) =>
-        step((shown) => {
-          const key = driveKey(drive);
-          const hidden = shown.hidden.includes(key)
-            ? shown.hidden.filter((other) => other !== key)
-            : [...shown.hidden, key];
-          return { ...shown, hidden, page: 0, selected: null };
-        }),
-      [step],
+      (drive) => {
+        const now = latest.current;
+        if (now.atlas === null) return;
+        // From what was asked last, so two quick presses are two, and a travel goes on.
+        const base = pending.current?.request ?? now.shown;
+        const key = driveKey(drive);
+        const hidden = base.hidden.includes(key)
+          ? base.hidden.filter((other) => other !== key)
+          : [...base.hidden, key];
+        void load(now.atlas, { ...base, hidden, page: 0, selected: null }, true);
+      },
+      [load],
     ),
-    showDrives: useCallback(() => {
-      if (latest.current.asked.hidden.length === 0) return;
-      step((shown) => ({ ...shown, hidden: [], page: 0 }));
-    }, [step]),
     goTo: useCallback(
       (focus) => {
         const now = latest.current;

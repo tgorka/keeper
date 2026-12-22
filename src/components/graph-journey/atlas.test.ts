@@ -13,6 +13,7 @@ import type {
 import {
   bumpRiverRevision,
   findNodes,
+  growRiver,
   HOME_DOMAIN,
   HOME_IDS,
   RIVER_DOMAIN,
@@ -38,13 +39,17 @@ interface Asked {
   input: GraphRiverInput & GraphFindInput;
 }
 
-function open(drives: readonly DomainVm[] = RIVER_DRIVES, broken: readonly string[] = []) {
+function open(
+  drives: readonly DomainVm[] = RIVER_DRIVES,
+  broken: string[] | readonly string[] = [],
+  reason = "graph_unavailable",
+) {
   const asked: Asked[] = [];
   const call = async (operation: string, input: unknown) => {
     asked.push({ operation, input: input as Asked["input"] });
     const { domain } = (input as GraphRiverInput).target;
     if (broken.includes(domain)) {
-      throw { code: "NOT_FOUND", reason: "graph_unavailable", message: "no", retryable: false };
+      throw { code: "UNAVAILABLE", reason, message: "no", retryable: true };
     }
     return operation === "graph.river"
       ? riverFrame(input as GraphRiverInput)
@@ -181,6 +186,17 @@ describe("the root of several drives", () => {
     await atlas.river(ASK);
     expect(asked[asked.length - 1]).toBeDefined();
     expect(asked.filter(({ input }) => input.target.domain === "neuradrive")).toHaveLength(2);
+  });
+
+  it("names a drive that is here and could not be read, and draws the rest", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { atlas } = open(RIVER_DRIVES, ["neuradrive"], "storage_unavailable");
+    const frame = await atlas.river(ASK);
+    expect(frame.failed).toEqual(["neuradrive"]);
+    expect(domains(atlas, frame.focus)).toEqual(["tgdrive", "makidrive"]);
+    // One whose graph is not on this device is missing, which is no failure.
+    const away = await open(RIVER_DRIVES, ["neuradrive"]).atlas.river(ASK);
+    expect(away.failed).toEqual([]);
   });
 
   it("fails when no drive answers", async () => {
@@ -360,6 +376,90 @@ describe("search", () => {
     expect(seen).toHaveLength(every.length);
     expect(new Set(seen)).toEqual(new Set(every));
   });
+
+  it("loses none of many files of one name, whatever order their folders give them in", async () => {
+    // `find.rs` breaks a tie of titles by id, and answers a page grouped by folder.
+    for (const [drive, holder] of [
+      ["a", RIVER_IDS.root],
+      ["b", TEAM_IDS.folder],
+    ]) {
+      for (const half of [1, 0]) {
+        const folder = growRiver.folder(`${drive}-many-${half}`, `Many ${half}`, holder);
+        for (let i = 0; i < 60; i += 1) {
+          const id = `${drive}-${String(i * 2 + half).padStart(3, "0")}`;
+          growRiver.file(folder, id, "Same name");
+        }
+      }
+    }
+    const { atlas } = open();
+    await atlas.river(ASK);
+    const seen: string[] = [];
+    let after: string | null = null;
+    for (let page = 0; page < 20; page += 1) {
+      const answer = await atlas.search({
+        text: "same name",
+        limit: 70,
+        ...(after === null ? {} : { after }),
+      });
+      expect(answer.count).toBeGreaterThanOrEqual(answer.hits.length);
+      seen.push(...answer.hits.map((hit) => hit.node.id));
+      after = answer.next;
+      if (after === null) break;
+    }
+    expect(seen).toHaveLength(240);
+    expect(new Set(seen).size).toBe(240);
+  });
+
+  it("answers with the drives that can, and names the one that cannot", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const broken: string[] = [];
+    const { atlas } = open(RIVER_DRIVES, broken, "storage_unavailable");
+    const { focus } = await atlas.river(ASK);
+    broken.push("neuradrive");
+    const found = await atlas.search({ text: "card", limit: 100 });
+    expect(titles(found.hits.map((hit) => hit.node))).toEqual(["makidrive-card.toml"]);
+    expect([found.failed, found.next]).toEqual([["neuradrive"], null]);
+    const listed = await atlas.search({ collection: focus, direct: true, limit: 100 });
+    expect(listed.failed).toEqual(["neuradrive"]);
+    expect(titles(listed.hits.map((hit) => hit.node))).toContain("README");
+    broken.push("tgdrive", "makidrive");
+    await expect(atlas.search({ text: "card", limit: 100 })).rejects.toMatchObject({
+      reason: "storage_unavailable",
+    });
+  });
+});
+
+describe("a large stone and a drive's namesake", () => {
+  it("counts and lists every one of six hundred folders", async () => {
+    for (let i = 0; i < 620; i += 1) {
+      growRiver.folder(`w-${i}`, `Folder ${i}`, TEAM_IDS.sessions);
+    }
+    const { atlas } = open();
+    const { focus, banks } = await atlas.river({
+      ...ASK,
+      focus: atlas.idOf(TEAM_DOMAIN, TEAM_IDS.sessions),
+    });
+    expect(banks[0].total).toBe(620);
+    const ask = { collection: focus, direct: true, limit: 100 };
+    const folders = await atlas.search(ask);
+    expect([folders.hits.length, folders.count]).toEqual([620, 623]);
+    const files = await atlas.search({ ...ask, after: folders.next });
+    expect([files.hits.length, files.count, files.next]).toEqual([3, 623, null]);
+  });
+
+  it("opens a folder that only looks like the drive's own as the folder it is", async () => {
+    growRiver.folder("h-old", "makidrive (old)", HOME_IDS.root);
+    growRiver.folder("h-same", "makidrive", HOME_IDS.root);
+    growRiver.file("h-old", "hf-old", "Old plan");
+    const { atlas } = open();
+    // The one named exactly as the drive is the drive's.
+    expect(atlas.foldersOf((await atlas.river(ASK)).focus)[2]).toEqual({
+      drive: HOME_DOMAIN,
+      id: "h-same",
+    });
+    const frame = await atlas.river({ ...ASK, focus: atlas.idOf(HOME_DOMAIN, "h-old") });
+    expect(titles(frame.path)).toEqual([ALL_DRIVES, "makidrive (old)"]);
+  });
 });
 
 describe("incoming links", () => {
@@ -405,7 +505,11 @@ describe("one drive", () => {
     const { atlas, asked } = open([RIVER_DOMAIN]);
     const frame = await atlas.river(ASK);
     const own = riverFrame(asked[0].input);
-    expect(frame).toEqual({ ...own, revisions: { [driveKey(RIVER_DOMAIN)]: own.revision } });
+    expect(frame).toEqual({
+      ...own,
+      revisions: { [driveKey(RIVER_DOMAIN)]: own.revision },
+      failed: [],
+    });
     expect(asked.filter(({ operation }) => operation === "graph.river")).toHaveLength(1);
     expect(atlas.several).toBe(false);
   });

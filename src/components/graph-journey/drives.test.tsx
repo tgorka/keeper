@@ -14,6 +14,7 @@ import {
   RIVER_DOMAIN,
   RIVER_DRIVES,
   RIVER_IDS,
+  riverFrame,
   TEAM_DOMAIN,
   TEAM_IDS,
 } from "../../../dev/river-fixture";
@@ -22,7 +23,12 @@ import {
   type RiverTransportOptions,
   riverTransport,
 } from "../../../dev/river-transport";
-import { MOST_CHARACTERS, pictureOf, resetDriveIconsForTest } from "./drive-icons";
+import {
+  type DrivePictures,
+  MOST_CHARACTERS,
+  pictureOf,
+  resetDriveIconsForTest,
+} from "./drive-icons";
 import { driveLetters } from "./drive-marks";
 import RiverView from "./river-view";
 import type { JourneyShell } from "./shell-port";
@@ -155,6 +161,91 @@ describe("one map of every drive", () => {
     }
   });
 
+  it("goes on with a step on its way when it asks a missing drive again", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    let holds = 1;
+    rig({
+      answer: (operation, input) => {
+        const asked = input as { target?: { domain: string }; focus?: string; budget?: number };
+        if (asked.target?.domain === TEAM_DOMAIN.domain) {
+          throw { code: "UNAVAILABLE", reason: "graph_unavailable", message: "", retryable: true };
+        }
+        // The travel's own first read never answers; the stone was read with the root.
+        const travel = operation === "graph.river" && asked.budget === 9;
+        if (!travel || asked.focus !== RIVER_IDS.agents || holds === 0) return undefined;
+        holds -= 1;
+        return new Promise(() => {});
+      },
+    });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await opened();
+      const agents = document.querySelector(`[data-stone-button="${RIVER_IDS.agents}"]`);
+      fireEvent.click(agents as HTMLElement);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(FIRST_WAIT_MS);
+      });
+      await waitFor(() => expect(title()).toMatch(/^Agents/));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("says which drive could not be read, beside what the others hold", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    let broken = false;
+    rig({
+      answer: (operation, input) => {
+        const { target } = input as { target?: { domain: string } };
+        if (!broken || operation !== "graph.find" || target?.domain !== TEAM_DOMAIN.domain) return;
+        throw { code: "UNAVAILABLE", reason: "storage", message: "no", retryable: true };
+      },
+    });
+    await opened();
+    broken = true;
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "card" } });
+    const notice = await screen.findByText("keeper could not read neuradrive here.");
+    expect(screen.getAllByRole("link", { name: /card/ })).toHaveLength(1);
+    broken = false;
+    fireEvent.click(
+      within(notice.closest('[role="alert"]') as HTMLElement).getByRole("button", {
+        name: "Retry",
+      }),
+    );
+    await waitFor(() => expect(screen.getAllByRole("link", { name: /card/ })).toHaveLength(2));
+    expect(screen.queryByText("keeper could not read neuradrive here.")).toBeNull();
+  });
+
+  it("scrolls the right bank whole while a drive's other rows move its revision", async () => {
+    let moves = 0;
+    rig({
+      answer: (operation, input) => {
+        if (operation !== "graph.river") return undefined;
+        moves += 1;
+        return { ...riverFrame(input as never), revision: String(moves) };
+      },
+    });
+    await opened();
+    for (let i = 1; i <= 4; i += 1) {
+      fireEvent.wheel(document.querySelector('[data-place="right"]') as HTMLElement, {
+        deltaY: 40,
+      });
+      await screen.findByText(new RegExp(`^${i + 1}–${i + 4} of 14`));
+      await waitFor(() => expect(bank()).toHaveLength(4));
+    }
+  });
+
+  it("leaves the arrow keys to the map: on Options they walk nowhere", async () => {
+    rig();
+    await opened();
+    await enter("Notes");
+    const options = screen.getByRole("button", { name: "Options" });
+    options.focus();
+    fireEvent.keyDown(options, { key: "ArrowLeft" });
+    await act(async () => {});
+    expect(title()).toMatch(/^Notes/);
+  });
+
   it("starts a detached window at a node's whole stone", async () => {
     rig();
     render(<RiverView detached focus={{ ...HOME_DOMAIN, node: HOME_IDS.settings }} />);
@@ -195,10 +286,46 @@ describe("a drive taken off the map", () => {
     expect(toggle("makidrive")).toBeDisabled();
     expect(entry(/^makidrive/)).toBeDisabled();
     fireEvent.keyDown(window, { key: "Escape" });
-    // Closing the filter puts the map back whole.
+    // Clearing a search leaves the drives as they were put.
     fireEvent.click(screen.getByRole("button", { name: "Filter in All drives" }));
     fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
+    expect(bank()).toEqual([["settings", ["makidrive"]]]);
+    fireEvent.click(toggle("tgdrive"));
     await waitFor(() => expect(bank()[0]).toEqual(["Notes", ["tgdrive"]]));
+  });
+
+  it("counts two quick presses as two, and leaves a travel on its way", async () => {
+    let slow = false;
+    rig({
+      answer: (operation, input) =>
+        slow && operation === "graph.river"
+          ? new Promise((resolve) => setTimeout(() => resolve(riverFrame(input as never)), 30))
+          : undefined,
+    });
+    await opened();
+    slow = true;
+    fireEvent.click(toggle("tgdrive"));
+    fireEvent.click(toggle("neuradrive"));
+    await waitFor(() => expect(bank()).toEqual([["settings", ["makidrive"]]]));
+    expect(toggle("tgdrive")).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("goes up when the part of a stone still on the map is deleted", async () => {
+    rig({
+      answer: (operation) =>
+        operation === "graph.edit" ? { ok: true, kept: true, created_node: null } : undefined,
+    });
+    await opened();
+    fireEvent.click(toggle("tgdrive"));
+    await waitFor(() => expect(bank()[1]).toEqual(["agents", ["neuradrive"]]));
+    await enter("agents");
+    fireEvent.contextMenu(current(), { clientX: 200, clientY: 200 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete…" }));
+    const dialog = await screen.findByRole("dialog");
+    const confirm = await within(dialog).findByRole("button", { name: "Delete" });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    fireEvent.click(confirm);
+    await waitFor(() => expect(title()).toBe("All drives"));
   });
 
   it("is left out of a search too", async () => {
@@ -262,6 +389,26 @@ describe("something new in a stone of several drives", () => {
     });
   });
 
+  it("keeps a new name typed before the drive was picked, for the drive's own to be renamed", async () => {
+    const t = rig({ answer: kept });
+    await opened();
+    await enter("Session records");
+    fireEvent.contextMenu(current(), { clientX: 200, clientY: 200 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Rename…" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "New name" }), {
+      target: { value: "Meetings" },
+    });
+    fireEvent.click(within(dialog).getByRole("radio", { name: "neuradrive" }));
+    expect(within(dialog).getByRole("textbox", { name: "New name" })).toHaveValue("Meetings");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Rename" }));
+    await waitFor(() => expect(edits(t)).toHaveLength(1));
+    expect(edits(t)[0]).toMatchObject({
+      target: { domain: TEAM_DOMAIN.domain },
+      edit: { kind: "set_title", node_id: TEAM_IDS.sessions, title: "Meetings" },
+    });
+  });
+
   it("asks nothing in a stone of one drive", async () => {
     rig({ answer: kept });
     await opened();
@@ -292,41 +439,80 @@ describe("the inspector of a merged stone", () => {
 });
 
 describe("the drives' pictures", () => {
-  const shell = (readFile: JourneyShell["readFile"]): JourneyShell => ({
+  const shell = (pictures: DrivePictures): JourneyShell => ({
     openWindow: async () => undefined,
     LeafViewer: () => null,
-    readFile,
+    pictures,
+  });
+  const listed = (domain: string, name: string, size: number | null = 90) => ({
+    domain,
+    name,
+    entryId: `${domain}/${name}`,
+    size,
   });
 
-  it("draws a drive's own picture from a settings folder, and letters for the rest", async () => {
-    const readFile = vi.fn(async () => PICTURE);
-    rig();
-    await opened(shell(readFile));
+  it("draws the picture a drive keeps in a settings folder, its own first, and letters for the rest", async () => {
+    const read = vi.fn(async (_domain: string, _entry: string) => PICTURE);
+    const list = vi.fn(async () => [
+      listed("makidrive", "tgdrive-icon.svg"),
+      listed("tgdrive", "tgdrive-icon.svg"),
+      listed("makidrive", "neuradrive-icon.svg", MOST_CHARACTERS + 1),
+      listed("makidrive", "makidrive-card.toml"),
+    ]);
+    const t = rig();
+    await opened(shell({ list, read }));
     await waitFor(() =>
       expect(document.querySelector('[data-drive="tgdrive"] img')).toHaveAttribute(
         "src",
         `data:image/svg+xml;charset=utf-8,${encodeURIComponent(PICTURE)}`,
       ),
     );
-    expect(readFile.mock.calls).toEqual([[HOME_DOMAIN.domain, `e-${HOME_IDS.icon}`]]);
+    // One too large to be a picture is never brought to this device.
+    expect(read.mock.calls).toEqual([["tgdrive", "tgdrive/tgdrive-icon.svg"]]);
     expect(document.querySelector('[data-drive="neuradrive"]')).toHaveTextContent("ne");
+    expect(list.mock.calls).toEqual([["settings"]]);
+    // `files.ls` and `files.drives` run a round of the drive's sync: never for a picture.
+    expect(t.calls.some(({ operation }) => operation.startsWith("files."))).toBe(false);
+  });
+
+  it("finds those on the map where the window may not list files", async () => {
+    const read = vi.fn(async (_domain: string, _entry: string) => PICTURE);
+    rig();
+    await opened(shell({ read }));
+    await waitFor(() =>
+      expect(document.querySelector('[data-drive="tgdrive"] img')).not.toBeNull(),
+    );
+    expect(read.mock.calls).toEqual([[HOME_DOMAIN.domain, `e-${HOME_IDS.icon}`]]);
   });
 
   it("keeps the letters when the picture cannot be read", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
-    const readFile = vi.fn(async () => Promise.reject(new Error("not cached")));
+    const read = vi.fn(async () => Promise.reject(new Error("not cached")));
     rig();
-    await opened(shell(readFile));
-    await waitFor(() => expect(readFile).toHaveBeenCalled());
+    await opened(shell({ read }));
+    await waitFor(() => expect(read).toHaveBeenCalled());
     expect(document.querySelector('[data-drive="tgdrive"]')).toHaveTextContent("tg");
   });
 
   it("takes an SVG of a small size and nothing else", () => {
     expect(pictureOf(PICTURE)).toMatch(/^data:image\/svg\+xml/);
-    expect(pictureOf(`<?xml version="1.0"?>\n<!-- a mark -->\n${PICTURE}`)).not.toBeNull();
+    expect(
+      pictureOf(
+        `\uFEFF<?xml version="1.0"?>\n<!-- a mark -->\n<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "x.dtd">\n${PICTURE}`,
+      ),
+    ).not.toBeNull();
     expect(pictureOf("<html><svg/></html>")).toBeNull();
+    expect(pictureOf("<svgs/>")).toBeNull();
+    expect(pictureOf("<!-- never closed <svg/>")).toBeNull();
     expect(pictureOf("javascript:alert(1)")).toBeNull();
     expect(pictureOf(PICTURE.replace("/>", `>${" ".repeat(MOST_CHARACTERS)}</svg>`))).toBeNull();
+  });
+
+  it("answers at once whatever the file holds", () => {
+    const started = performance.now();
+    expect(pictureOf(`${"<!---->".repeat(4_000)}x`)).toBeNull();
+    expect(pictureOf(`${"<!--".repeat(8_000)}`)).toBeNull();
+    expect(performance.now() - started).toBeLessThan(500);
   });
 
   it("names a drive by two letters", () => {
