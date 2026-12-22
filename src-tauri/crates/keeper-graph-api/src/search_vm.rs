@@ -1,7 +1,8 @@
 //! What the river's search answers (epic-journey-search, JS/AD-1 to
 //! JS/AD-6): `graph.search`'s ranked hits, `graph.cypher`'s table or the
 //! mistake in a query, `graph.vocabulary`'s names, and the port an index is
-//! handed to the graph module through. Data only.
+//! handed to the graph module through. Data only, and what the two sides of
+//! that port count alike ([`near_enough`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -329,6 +330,11 @@ pub struct SearchQuestion {
     /// The most things ranked: the best of all there are, in the order they
     /// have among as many as there are.
     pub most: usize,
+    /// How many different things may be ranked for what they mean alone
+    /// ([`NEAREST`]). `None` ranks every one that is near at all: for who
+    /// leaves some of the ranked out and then takes the nearest of the rest
+    /// ([`near_enough`]).
+    pub nearest: Option<usize>,
     /// When an answer is of no more use to who asks. The index then stops
     /// looking, and waits for no model, and answers `None`.
     pub until: Option<Until>,
@@ -344,6 +350,43 @@ pub struct SearchRanked {
     pub reasons: Vec<GraphSearchReason>,
     pub title: Vec<GraphSearchPartVm>,
     pub passage: Vec<GraphSearchPartVm>,
+    /// `None` where what it means is not near the question, or was not asked.
+    pub near: Option<SearchNear>,
+}
+
+/// How near the question a ranked thing is by what it means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchNear {
+    /// Two copies of one text are as near as one another.
+    pub millionths: u32,
+    /// It is ranked for this alone: it has none of the words, or lacks one
+    /// that others have.
+    pub alone: bool,
+}
+
+/// How many different things are found by what they mean alone. Something is
+/// always a little like the question, so without a bound everything would be.
+pub const NEAREST: usize = 30;
+
+/// How near each of them is in [`GraphSearchMode::Best`] at least, as a part
+/// of the nearest: where one thing answers the question, thirty more are only
+/// noise.
+const PART: u32 = 4;
+
+/// How near one of the things that are as near as `near` says has to be, to be
+/// found by that alone: as near as the last of the `most` nearest. Copies of
+/// one text take one place together. Nothing that a thing scores hangs on it,
+/// only whether it is listed.
+#[must_use]
+pub fn near_enough(mut near: Vec<u32>, most: usize, mode: GraphSearchMode) -> u32 {
+    near.sort_unstable_by(|a, b| b.cmp(a));
+    near.dedup();
+    let last = most.checked_sub(1).and_then(|last| near.get(last));
+    let part = match mode {
+        GraphSearchMode::Best => near.first().map_or(0, |first| first / PART),
+        GraphSearchMode::Words | GraphSearchMode::Meaning => 0,
+    };
+    last.map_or(part, |last| part.max(*last))
 }
 
 /// An index's answer, best first.

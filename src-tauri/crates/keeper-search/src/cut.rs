@@ -2,11 +2,17 @@
 //! paragraphs, about [`TARGET`] characters each and never over [`MOST`].
 //! The passages follow one another with nothing but white space between them,
 //! so the text is kept once, as they are.
+//!
+//! A passage costs the index more than its words: a row in every table, a
+//! vector, its headings each time anew. A text of many small sections would
+//! cost many times itself, so all that is counted, and where it comes to
+//! [`BESIDE`] times the text the rest is cut as if it had no headings.
 
 use unicode_normalization::char::is_combining_mark;
 
 use crate::fold::silent;
 use crate::kind::Kind;
+use crate::store::Trouble;
 
 pub const TARGET: usize = 1_200;
 pub const MOST: usize = 4_000;
@@ -16,6 +22,23 @@ const BLANK: usize = 64;
 
 /// A longer line is a paragraph that happens to begin like a heading.
 const HEADING_MOST: usize = 300;
+
+/// The characters of a heading that are kept above each of its passages.
+const HEADING_KEPT: usize = 120;
+
+/// The bytes a passage takes in the index beside its words, and those a byte
+/// of its headings takes: it is in three tables, in two of them as words with
+/// their places. Measured, by the files of `tests/sizes.rs`.
+const PASSAGE: usize = 800;
+const HEADING: usize = 3;
+
+/// How many times its own bytes a text takes beside its words at most, and
+/// what every text may take.
+const BESIDE: usize = 4;
+const ALLOWED: usize = 512 * 1024;
+
+/// How many blocks are taken between two looks at whether to go on.
+const BLOCKS: usize = 1_024;
 
 /// A passage of a text: its bytes, and the nearest headings above it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,9 +54,19 @@ struct Block {
     heading: Option<(usize, String)>,
 }
 
-pub fn pieces(text: &str, kind: Kind) -> Vec<Piece> {
+/// Whether `count` passages somebody else cut `text` into are no more than
+/// its own could be.
+pub fn bearable(text: &str, count: usize) -> bool {
+    count.saturating_mul(PASSAGE) <= text.len().saturating_mul(BESIDE) + ALLOWED
+}
+
+pub fn pieces(
+    text: &str,
+    kind: Kind,
+    go_on: &dyn Fn() -> Result<(), Trouble>,
+) -> Result<Vec<Piece>, Trouble> {
     if text.trim().is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let blocks = blocks(text, kind);
     let mut cutter = Cutter {
@@ -42,14 +75,18 @@ pub fn pieces(text: &str, kind: Kind) -> Vec<Piece> {
         start: 0,
         held: 0,
         body: false,
+        left: text.len().saturating_mul(BESIDE) + ALLOWED,
         out: Vec::new(),
     };
     for (index, block) in blocks.iter().enumerate() {
+        if index % BLOCKS == 0 {
+            go_on()?;
+        }
         let end = blocks.get(index + 1).map_or(text.len(), |next| next.start);
         cutter.add(block, end);
     }
     cutter.close(text.len());
-    cutter.out
+    Ok(cutter.out)
 }
 
 struct Cutter<'a> {
@@ -61,6 +98,9 @@ struct Cutter<'a> {
     held: usize,
     /// It holds more than headings.
     body: bool,
+    /// The bytes that may still be taken beside the words. With none left
+    /// headings are paragraphs like any other, and none is kept.
+    left: usize,
     out: Vec<Piece>,
 }
 
@@ -69,8 +109,9 @@ impl Cutter<'_> {
         let whole = &self.text[block.start..end];
         let held = whole.trim_end();
         let blank = whole.len() - held.len();
-        self.gather(block, end - blank, blank.min(BLANK));
-        if blank > BLANK {
+        let most = if self.left == 0 { TARGET } else { BLANK };
+        self.gather(block, end - blank, blank.min(most));
+        if blank > most {
             // A page of nothing parts what is on either side of it.
             self.close(end);
         }
@@ -79,7 +120,7 @@ impl Cutter<'_> {
     /// Takes in the block up to `end`, and `blank` characters after it.
     fn gather(&mut self, block: &Block, end: usize, blank: usize) {
         let length = self.text[block.start..end].chars().count() + blank;
-        if let Some((level, title)) = &block.heading {
+        if let Some((level, title)) = block.heading.as_ref().filter(|_| self.left > 0) {
             // Headings with nothing between them stay together, so a passage
             // never holds a title alone.
             if self.body || self.held + length > TARGET {
@@ -111,10 +152,17 @@ impl Cutter<'_> {
         let held = open.trim();
         if !held.is_empty() {
             let start = self.start + (open.len() - open.trim_start().len());
+            let heading = if self.left == 0 {
+                String::new()
+            } else {
+                self.path()
+            };
+            let takes = PASSAGE + HEADING * heading.len();
+            self.left = self.left.saturating_sub(takes);
             self.out.push(Piece {
                 start,
                 end: start + held.len(),
-                heading: self.path(),
+                heading,
             });
         }
         self.start = end;
@@ -127,11 +175,21 @@ impl Cutter<'_> {
         let nearest = self.headings.len().saturating_sub(3);
         let titles: Vec<&str> = self.headings[nearest..]
             .iter()
-            .map(|(_, title)| title.as_str())
+            .map(|(_, title)| beginning(title))
             .filter(|title| !title.is_empty())
             .collect();
         titles.join(" › ")
     }
+}
+
+/// The part of a heading that is kept, cut between two words where it can be.
+fn beginning(title: &str) -> &str {
+    let Some((end, _)) = title.char_indices().nth(HEADING_KEPT) else {
+        return title;
+    };
+    let kept = &title[..end];
+    let word = kept.rfind(char::is_whitespace);
+    kept[..word.filter(|at| *at > end / 2).unwrap_or(end)].trim_end()
 }
 
 /// Where to cut `text` at most `budget` characters past `from`: after a
@@ -287,6 +345,10 @@ pub mod tests {
     use super::*;
     use crate::tests::processor;
 
+    pub fn pieces(text: &str, kind: Kind) -> Vec<Piece> {
+        super::pieces(text, kind, &|| Ok(())).expect("nobody stops it")
+    }
+
     /// Every word of `text` is in one piece, and none is over the most.
     pub fn whole(text: &str, pieces: &[Piece]) {
         let mut at = 0;
@@ -404,6 +466,37 @@ pub mod tests {
         let front = "---\ntitle: x\ntags: y\n---\n\nbody\n";
         assert_eq!(headings(&pieces(front, Kind::Markdown)), [""]);
         assert_eq!(headings(&pieces("# comment\nx = 1\n", Kind::Other)), [""]);
+    }
+
+    /// A small section costs more than it says, so there are not without end
+    /// of them, and what is left is there all the same.
+    #[test]
+    fn a_text_of_nothing_but_sections_ends_as_plain_paragraphs() {
+        let long = "bardzo długi tytuł ".repeat(14);
+        let text = format!("# {long}\n## {long}\n{}", "### a\nb\n".repeat(65_000));
+        let cut = pieces(&text, Kind::Markdown);
+        whole(&text, &cut);
+        let beside: usize = cut
+            .iter()
+            .map(|p| PASSAGE + HEADING * p.heading.len())
+            .sum();
+        assert!(beside < text.len() * (BESIDE + 1) + ALLOWED, "{beside}");
+        let (first, last) = (&cut[1], &cut[cut.len() - 1]);
+        assert!(first.heading.ends_with("tytuł › a"), "{first:?}");
+        assert!(first.heading.chars().count() < 2 * HEADING_KEPT + 10);
+        assert_eq!(last.heading, "");
+        assert!(cut[cut.len() / 2..]
+            .iter()
+            .any(|p| p.end - p.start > TARGET / 2));
+        // Nor does a page of nothing between them part them then.
+        let text = format!("a b c d{}", "\n".repeat(66)).repeat(20_000);
+        let cut = pieces(&text, Kind::Plain);
+        whole(&text, &cut);
+        assert!(
+            cut.len() * PASSAGE < text.len() * (BESIDE + 1) + ALLOWED,
+            "{}",
+            cut.len()
+        );
     }
 
     #[test]

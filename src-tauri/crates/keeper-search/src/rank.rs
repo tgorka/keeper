@@ -32,15 +32,15 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::time::Instant;
 
 use keeper_graph_api::{
-    GraphSearchMode, GraphSearchPartVm, GraphSearchReason, GraphSearchState, SearchQuestion,
-    SearchRanked, SearchRanking, Until,
+    GraphSearchMode, GraphSearchPartVm, GraphSearchReason, GraphSearchState, SearchNear,
+    SearchQuestion, SearchRanked, SearchRanking, Until,
 };
 use rusqlite::{params, CachedStatement, Connection, OptionalExtension, Row};
 
 use crate::drive::{Drive, Known};
 use crate::excerpt;
 use crate::lists::{listed, Lists};
-use crate::meaning::Near;
+use crate::meaning::{millionths, Near};
 use crate::question::{nearness, Has, How, Mark, Question, Unit, Words};
 use crate::store::{names_row, rows_of, thing_of, Trouble};
 
@@ -121,7 +121,7 @@ pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, T
         let near = match encoder {
             None => Near::default(),
             Some(encoder) => match encoder.answer(&asked.meant, since, until) {
-                Some(vector) => near(drive, question.mode, &vector, &wanted),
+                Some(vector) => near(drive, question, &vector, &wanted),
                 None => {
                     // The vector is kept when it comes, so asking again finds
                     // more.
@@ -387,7 +387,7 @@ fn folders(db: &Connection, units: &[Unit]) -> Result<HashMap<i64, u32>, Trouble
 
 /// How near the question each thing's nearest passage is. Only what is
 /// wanted is counted among the nearest.
-fn near(drive: &Drive, mode: GraphSearchMode, question: &[i8], wanted: &Wanted<'_>) -> Near {
+fn near(drive: &Drive, asked: &SearchQuestion, question: &[i8], wanted: &Wanted<'_>) -> Near {
     let memory = drive.memory();
     let Some(vectors) = &memory.vectors else {
         return Near::default();
@@ -404,7 +404,7 @@ fn near(drive: &Drive, mode: GraphSearchMode, question: &[i8], wanted: &Wanted<'
         }
     });
     near.retain(|home, _| wanted.has(*home, memory.known(*home)));
-    Near::new(near, mode)
+    Near::new(near, asked.nearest, asked.mode)
 }
 
 /// Where a thing stands among the others: by its score, then by what
@@ -447,6 +447,8 @@ struct Candidate<'a> {
     known: Known,
     side: Option<&'a Side>,
     near: Option<(f32, i64)>,
+    /// Its words are not enough: it is here because it is among the nearest.
+    alone: bool,
     /// What reading it came to.
     read: Option<Box<Read<'a>>>,
 }
@@ -584,6 +586,7 @@ fn candidates<'a>(
             known,
             side,
             near,
+            alone: side.is_none(),
             read: None,
         }
     };
@@ -600,9 +603,12 @@ fn candidates<'a>(
     for side in &worded.sides {
         let (near, found) = (near.get(side.home), near.finds(side.home));
         // Even without every word, a thing that means the question is one.
-        let enough = !worded.whole || side.all() == asked.all() || found;
-        if enough && side.all() & quoted == quoted {
-            candidates.push(candidate(side.home, Some(side), near));
+        let enough = !worded.whole || side.all() == asked.all();
+        if (enough || found) && side.all() & quoted == quoted {
+            candidates.push(Candidate {
+                alone: !enough,
+                ..candidate(side.home, Some(side), near)
+            });
         }
         if found {
             known.insert(side.home);
@@ -990,6 +996,10 @@ impl<'a> Judge<'a> {
                 }]
             }),
             passage,
+            near: candidate.near.map(|(nearness, _)| SearchNear {
+                millionths: millionths(nearness),
+                alone: candidate.alone,
+            }),
         }))
     }
 

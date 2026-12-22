@@ -2,7 +2,8 @@ keeper — licensed under the Apache License, Version 2.0 (LICENSE).
 The river journey's art: provenance in design/art/graph-journey/PROVENANCE.md.
 
 This file records third-party code linked into keeper that is not a cargo or
-npm package, and so is not covered by `cargo deny` or the JS licence gate.
+npm package, and so is not covered by `cargo deny` or the JS licence gate; and
+the third-party data that numbers in keeper were made from.
 Vendored crates keep their own LICENSE and NOTICE files in their directories
 (`tools/fluidaudio-rs/`, `tools/tao/`).
 
@@ -72,3 +73,19 @@ builds into keeper through `tools/fluidaudio-rs` to run transcription
 (docs/decisions.md D-29). Licensed under the Apache License, Version 2.0; the
 repository has no NOTICE file. Its LICENSE at that revision is reproduced in
 `licenses/FluidAudio-0.17.4/LICENSE`.
+
+--------------------------------------------------------------------------------
+FLORES-200 — every build that carries the device's search index
+--------------------------------------------------------------------------------
+
+What: three lists of 384 numbers in
+`src-tauri/crates/keeper-search/src/meaning/e5_small.rs`, by which the search
+compares a question and a passage written in two languages. They are averages of
+the vectors keeper's embedding model makes of the 562 articles of FLORES-200 in
+Polish and the same in English (`dev` and `devtest`). Only averages of what the
+model makes of it are in keeper, no text of it.
+
+Source: https://github.com/facebookresearch/flores (FLORES-200, by the NLLB Team
+of Meta AI), licensed under the Creative Commons Attribution-ShareAlike 4.0
+International License (CC BY-SA 4.0,
+https://creativecommons.org/licenses/by-sa/4.0/).

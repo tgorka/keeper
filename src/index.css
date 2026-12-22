@@ -276,6 +276,11 @@
   --river-code-relation: #f0a58d;
   --river-code-string: #c9dd9a;
   --river-code-function: #a9c7ee;
+  /* What is written on the lantern's colour, the light behind its panes, and the shadow under what
+   * floats over the map. */
+  --river-on-lantern: #14211c;
+  --river-lantern-pane: #ffe9b0;
+  --river-shadow: rgba(0, 0, 0, 0.5);
 }
 
 .dark {
@@ -380,6 +385,11 @@
   --river-code-relation: #f0a58d;
   --river-code-string: #c9dd9a;
   --river-code-function: #a9c7ee;
+  /* What is written on the lantern's colour, the light behind its panes, and the shadow under what
+   * floats over the map. */
+  --river-on-lantern: #14211c;
+  --river-lantern-pane: #ffe9b0;
+  --river-shadow: rgba(0, 0, 0, 0.5);
 }
 
 /* Long-press / swipe targets (Story 13.6): suppress the native iOS callout and

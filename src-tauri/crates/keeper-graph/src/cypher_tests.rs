@@ -1332,6 +1332,7 @@ impl SearchIndex for Index {
                     }
                     _ => Vec::new(),
                 },
+                near: None,
             })
             .collect();
         ranked.sort_by_key(|thing| std::cmp::Reverse(thing.score));
@@ -2112,6 +2113,7 @@ async fn a_query_starts_from_what_the_real_index_finds() {
             text: "quay".to_owned(),
             mode: GraphSearchMode::Words,
             nodes: false,
+            nearest: None,
             most: 1,
             until: None,
         };

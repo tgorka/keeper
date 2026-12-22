@@ -25,10 +25,14 @@ Press the bar, or Alt K (⌘ K on a Mac, Ctrl K elsewhere), and type. The answer
   `name`, `words` or `meaning`.
 - **Nothing narrows the search but the chips under the bar**: which drives, only under the stone you
   are on, folders or files, a priority, a `#tag`, a `key=value`. Each one that is on is named on the
-  stone, and a press takes it off.
+  stone, and a press takes it off. While no word is written the folded bar says what it is limited
+  to, and its × clears that.
+- A `key=value` takes a property by its short name, as a query does: `status=final` becomes
+  `okf:status=final`. Where several end so it asks which one you mean.
 - The stones on the right are the folders that hold most of what was found. Press one to look only
   under it.
-- The last eight searches that found something are kept under **Recent**, on this device alone.
+- The last eight searches are kept under **Recent**, on this device alone, each with what it was
+  narrowed to: words that found something, and every query that ran, also one that found nothing.
 
 The magnifier on a stone is another search: it filters that stone's own list and nothing else.
 
@@ -94,8 +98,18 @@ language to ask one. In the **Cypher** tab:
 - **or type**: completion opens by itself, and Ctrl Space opens it anywhere.
 
 All four write text in the bar, so you see the query each choice makes. Run it with Ctrl Enter (⌘
-Enter). A mistake is underlined where it is, with one sentence and, when keeper knows what you meant,
-a button that writes it.
+Enter); run another while it runs, and that one is answered instead. A mistake is underlined where it
+is, with one sentence and, when keeper knows what you meant, a button that writes it. A query pasted
+in the bar goes to this tab whole, with its lines.
+
+**What you wrote stays.** Go to another tab, end the search, travel: the query is under **Cypher**
+when you come back. Only the × in the panel empties it, and `Put back what you wrote` brings it back.
+The same button is there when a question or another query took its place.
+
+**Where it is asked.** The drives and `Only under …` stand under the tabs here too. They are the same
+chips as for words, and hold for the run, the check while you write, and the names on offer. The other
+chips do not: a query says itself what it looks for. When it uses a name that is only elsewhere, it
+says so (`Not under Journal.`), and `Search everywhere` runs it on the whole map.
 
 ### Reading an answer
 
@@ -105,8 +119,8 @@ a button that writes it.
   long table scrolls, a wide one sideways too.
 - One row alone is written out, each column over its value, and a path goes down the stone with what
   joins its steps.
-- A query runs in each drive on the map by itself and never joins two of them. Their rows stand drive
-  by drive. A drive that has no such name as the query uses is told in one line, and the others'
+- A query runs in each drive that is asked by itself and never joins two of them. Their rows stand
+  drive by drive. A drive that has no such name as the query uses is told in one line, and the others'
   rows are there: it is a mistake only when no drive has it.
 - **Copy** takes every row of the answer, not only those in view, as a Markdown table with links, as
   CSV, or as JSON. The window asks for 200 rows a drive, so an answer with more is copied as far as

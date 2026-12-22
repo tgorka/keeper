@@ -3,6 +3,10 @@
 //! same in English, and of a few words out of each. Polish and English are the
 //! languages keeper speaks; a third one's own lean stays.
 //!
+//! Source: FLORES-200 (<https://github.com/facebookresearch/flores>, the NLLB
+//! Team of Meta AI), CC BY-SA 4.0. Only averages of what the model makes of it
+//! are here, no text of it.
+//!
 //! Made by `tests::across::what_a_model_takes_for_granted`, never by hand.
 
 /// The middle of the passages of both languages.

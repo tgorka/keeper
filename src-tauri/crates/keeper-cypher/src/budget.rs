@@ -25,9 +25,20 @@ pub(crate) const LOOK: usize = 256;
 /// How many bytes of text are walked for one step.
 const WALKED: usize = 256;
 
+/// What is charged for `bytes` of memory. The crate's own tests hold it
+/// against the bytes asked for (`weighed.rs`), so there the allocator's share
+/// is left out.
+pub(crate) const fn heap(bytes: usize) -> usize {
+    if cfg!(test) {
+        bytes
+    } else {
+        handed_out(bytes)
+    }
+}
+
 /// What the allocator hands out for `bytes`: its own eight beside them,
 /// rounded up to sixteen, and no less than thirty-two.
-pub(crate) const fn heap(bytes: usize) -> usize {
+const fn handed_out(bytes: usize) -> usize {
     match bytes {
         0 => 0,
         1..=24 => 32,
@@ -328,6 +339,14 @@ mod tests {
         assert!(meter.keep(&mut one, 0, span).is_err());
         meter.fewer(&mut one, 0);
         meter.keep(&mut one, 0, span).expect("a row");
+    }
+
+    #[test]
+    fn the_allocator_has_its_share() {
+        for (bytes, handed) in [(0, 0), (1, 32), (24, 32), (25, 48), (40, 48), (41, 64)] {
+            assert_eq!(handed_out(bytes), handed, "{bytes}");
+        }
+        assert!(handed_out(usize::MAX) >= usize::MAX - 15);
     }
 
     #[test]

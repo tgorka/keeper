@@ -41,7 +41,7 @@ use keeper_cypher::{
 use keeper_graph_api::{
     Cypher, GraphCypherCellKind, GraphCypherCellVm, GraphCypherProblemVm, GraphCypherRelationVm,
     GraphCypherVm, GraphPlacedNodeVm, GraphRiverNodeVm, GraphRiverPriority, GraphSearchMode,
-    GraphSearchState, SearchIndex, SearchQuestion, SearchRanked, SearchRanking, Until,
+    GraphSearchState, SearchIndex, SearchQuestion, SearchRanked, SearchRanking, Until, NEAREST,
 };
 use keeper_ports::{LinkState, Replica, Source};
 use keeper_runtime_api::OpError;
@@ -321,6 +321,7 @@ impl Searches<'_> {
                 text: text.clone(),
                 mode: *mode,
                 nodes: true,
+                nearest: Some(NEAREST),
                 most,
                 until: Some(self.until.clone()),
             };

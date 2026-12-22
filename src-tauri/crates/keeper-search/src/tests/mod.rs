@@ -9,6 +9,8 @@ mod changes;
 mod meanings;
 mod nearest;
 mod order;
+mod sizes;
+mod slow;
 mod timed;
 
 use std::collections::HashMap;
@@ -19,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use keeper_graph_api::{
     GraphSearchIndexVm, GraphSearchMode, GraphSearchPartVm, GraphSearchState, SearchIndex,
-    SearchQuestion, SearchRanked, SearchRanking,
+    SearchQuestion, SearchRanked, SearchRanking, NEAREST,
 };
 use keeper_ports::{Replica, ReplicaSpec, RowOp, Source};
 use keeper_replica::SyncularReplica;
@@ -281,6 +283,7 @@ impl Asked {
             text: text.to_owned(),
             mode,
             nodes: false,
+            nearest: Some(NEAREST),
             most: 2_000,
             until: None,
         };
