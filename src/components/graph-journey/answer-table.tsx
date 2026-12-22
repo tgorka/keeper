@@ -467,19 +467,23 @@ export default function AnswerTable(props: AnswerTableProps) {
   const air = Math.min(MOST_AIR, Math.max(LEAST_AIR, Math.floor(room)));
   // biome-ignore lint/correctness/useExhaustiveDependencies: more rows, or closer ones, have others in view.
   useLayoutEffect(look, [look, drawn, air]);
+  const looks = useRef(look);
+  looks.current = look;
   useEffect(() => {
     if (region.current === null || typeof ResizeObserver === "undefined") return;
-    // The inspector rises under it: what has the cursor stays in view.
+    // The inspector rises under it: what has the cursor stays in view. One observer for as long as
+    // the table stands: each says its size once as it begins, and one begun at every reading took
+    // the reader back to the cursor at every reading.
     const observer = new ResizeObserver(() => {
       const active = document.activeElement;
       if (active !== null && active !== region.current && region.current?.contains(active)) {
         active.scrollIntoView({ block: "nearest", inline: "nearest" });
       }
-      look();
+      looks.current();
     });
     observer.observe(region.current);
     return () => observer.disconnect();
-  }, [look]);
+  }, []);
 
   // ── Where the cursor goes ──
   /** Go to `id` in a line, or to what is nearest to a column of it; whether there is anything drawn. */

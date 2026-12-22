@@ -92,7 +92,7 @@ it("defines the syntax inks once a theme, and draws with nothing else", () => {
     expect(CSS.match(new RegExp(`--river-code-${ink}:`, "g"))).toHaveLength(2);
     expect(SHEET).toContain(`var(--river-code-${ink})`);
   }
-  expect(SHEET.match(/#[0-9a-f]{3,8}\b/gi)).toEqual(["#14211c", "#000"]);
+  expect(SHEET.match(/#[0-9a-f]{3,8}\b/gi)).toBeNull();
 });
 
 it.each(
