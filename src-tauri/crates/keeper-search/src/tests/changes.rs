@@ -783,7 +783,10 @@ fn a_text_that_is_lent_no_more_goes_and_one_that_came_stays() {
         .bytes
         .lend(&[(11, "Druga."), (12, "Trzecia tajemnica.")]);
     asked.until_words("tajemnica", &["plik 12.md"]);
-    assert_eq!(asked.0.drives[0].progress().missing, 2);
+    // They go first, and are asked for again then.
+    until("they are missed", || {
+        asked.0.drives[0].progress().missing == 2
+    });
 
     let text = "Trzecia tajemnica.".to_owned();
     let passages = Vec::new();
