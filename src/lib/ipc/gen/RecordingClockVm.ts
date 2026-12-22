@@ -8,4 +8,11 @@ export type RecordingClockVm = { recordedMs: number, runningSinceEpochMs: number
 /**
  * Whether this session can be paused on this device.
  */
-canPause: boolean, };
+canPause: boolean, 
+/**
+ * How loud the recording is now, from 0 (the room at its quietest) to 1 (as loud as
+ * a file can hold), in even steps of loudness, so that speech is around the middle.
+ * Read with the snapshot, never kept: `null` while paused, after the end, and where
+ * the recorder does not say (a Mac's).
+ */
+level?: number | null, };

@@ -3240,7 +3240,8 @@ impl RecordingDurabilityVm {
 /// why it needs no new command and no new stream — the surface that asks
 /// "would what I have recorded survive?" is already asking this snapshot
 /// everything else it shows.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+// (No `Eq`: the clock carries a level.)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct RecordingStatusVm {
@@ -3303,7 +3304,8 @@ pub struct RecordingStatusVm {
 
 /// Recorded time, pauses left out: `recordedMs` before the current run, which began at
 /// `runningSinceEpochMs` (`null` while paused).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+// (No `Eq`: the level is a float.)
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct RecordingClockVm {
@@ -3313,6 +3315,13 @@ pub struct RecordingClockVm {
     pub running_since_epoch_ms: Option<u64>,
     /// Whether this session can be paused on this device.
     pub can_pause: bool,
+    /// How loud the recording is now, from 0 (the room at its quietest) to 1 (as loud as
+    /// a file can hold), in even steps of loudness, so that speech is around the middle.
+    /// Read with the snapshot, never kept: `null` while paused, after the end, and where
+    /// the recorder does not say (a Mac's).
+    #[serde(default)]
+    #[ts(optional = nullable, type = "number | null")]
+    pub level: Option<f64>,
 }
 
 /// A microphone this device can record.

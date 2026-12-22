@@ -1846,6 +1846,7 @@ mod tests {
             recorded_ms: 754_000,
             running_since_epoch_ms: None,
             can_pause: true,
+            level: None,
         });
         assert!(
             status_line(&snapshot).contains("12:34"),

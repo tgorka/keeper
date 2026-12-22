@@ -181,10 +181,11 @@ impl Live {
             events: Vec::new(),
         }));
         let (control, requests) = PauseControl::new();
+        let loudness = control.loudness();
         let (stop, stopped) = oneshot::channel::<()>();
         let told = Arc::clone(&kept);
         let driver = tokio::spawn(async move {
-            LinuxAudioRecorder::new(Arc::new(room), format, requests)
+            LinuxAudioRecorder::new(Arc::new(room), format, requests, loudness)
                 .run_session(
                     params,
                     async move {
@@ -443,6 +444,31 @@ async fn a_paused_recording_holds_what_was_recorded_and_not_the_pause() {
         .filter(|one| one.file_name().to_string_lossy().ends_with(".partial"))
         .collect();
     assert!(left.is_empty(), "nothing is left half written: {left:?}");
+}
+
+/// The meter says how loud what is written is: a tone of amplitude 0.4 is 11 dB below
+/// full scale, 19 of the 30 above the loudest quiet room. A paused recording is not loud.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recording_says_how_loud_it_is_while_it_runs() {
+    let Some(format) = format_here() else { return };
+    let place = tempfile::tempdir().expect("place");
+    let live = Live::start(
+        Room::default(),
+        params(&place.path().join("s"), format),
+        format,
+    );
+    live.until(SessionState::Recording).await;
+    live.until_so("loud", |live| live.control.loudness().now().is_some())
+        .await;
+    seconds(0.3).await;
+    let level = live.control.loudness().now().expect("a level");
+    assert!((level - 19.0 / 30.0).abs() < 0.03, "{level}");
+    live.control.pause().await.expect("paused");
+    assert_eq!(live.control.loudness().now(), None);
+    live.control.resume().await.expect("goes on");
+    live.until_so("loud again", |live| live.control.loudness().now().is_some())
+        .await;
+    live.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -807,7 +833,10 @@ async fn this_room_by_hand() {
     });
     let live = Live::start(super::Pulse, params, format);
     live.until(SessionState::Recording).await;
-    seconds(5.0).await;
+    for _ in 0..10 {
+        seconds(0.5).await;
+        println!("level {:?}", live.control.loudness().now());
+    }
     live.control.pause().await.expect("paused");
     seconds(3.0).await;
     live.control.resume().await.expect("goes on");

@@ -34,6 +34,14 @@ const DESTINATIONS: RecordingAudioDestinationVm[] = [
   },
 ];
 
+/** Somebody speaking at `now`: words around the middle, and a breath every few seconds. */
+function speech(now: number): number {
+  const t = now / 1000;
+  const breath = Math.min(1, Math.max(0, 2 * Math.sin(t * 1.1) + 1.4));
+  const words = 0.5 + 0.16 * Math.sin(t * 7.3) + 0.09 * Math.sin(t * 17.9);
+  return Math.min(1, Math.max(0, 0.06 + (words - 0.06) * breath));
+}
+
 interface Session {
   state: RecordingStatusVm["state"];
   startedAt: number;
@@ -125,6 +133,8 @@ export function recordingMockHandlers(
           recordedMs,
           runningSinceEpochMs: since,
           canPause: canPause && state === "recording",
+          // A Mac's recorder does not say how loud it is.
+          level: since === null || audio === "mac" ? null : speech(Date.now()),
         },
       }),
     };

@@ -7895,7 +7895,10 @@ fn live_snapshot(
     let run = guard.as_ref()?;
     // Bind the clone first so the transient `status` MutexGuard drops before
     // `guard` (both released as this returns).
-    let snapshot = status_lock(&run.status).clone();
+    let mut snapshot = status_lock(&run.status).clone();
+    if let (Some(clock), Some(pause)) = (snapshot.clock.as_mut(), run.pause.as_ref()) {
+        pause.read_level(clock);
+    }
     Some((snapshot, run.segment_cap_mb, run.durability.clone()))
 }
 
@@ -13454,6 +13457,34 @@ mod tests {
             durability: None,
             pause: None,
         }))
+    }
+
+    /// The level is of the moment the snapshot is read: the kept one never holds it, and a
+    /// session recorded elsewhere has none.
+    #[test]
+    fn a_snapshot_is_read_with_how_loud_it_is_now() {
+        let slot = run_slot_in(RecordingUiState::Recording, None);
+        let level = || live_snapshot(&slot).expect("a session").0.clock?.level;
+        let (control, _requests) = PauseControl::new();
+        {
+            let mut guard = slot_lock(&slot);
+            let run = guard.as_mut().expect("a run");
+            status_lock(&run.status).clock = Some(keeper_core::vm::RecordingClockVm {
+                recorded_ms: 0,
+                running_since_epoch_ms: Some(1),
+                can_pause: true,
+                level: None,
+            });
+        }
+        control.loudness().hear(-15.0);
+        assert_eq!(level(), None, "a sidecar's session does not say");
+        slot_lock(&slot).as_mut().expect("a run").pause = Some(control.clone());
+        assert_eq!(level(), Some(0.5));
+        control.loudness().hear(0.0);
+        assert!(level() > Some(0.9));
+        let guard = slot_lock(&slot);
+        let kept = status_lock(&guard.as_ref().expect("a run").status).clock;
+        assert_eq!(kept.expect("a clock").level, None);
     }
 
     /// Story 18.4: acknowledging a terminal (failed) session clears the slot —
