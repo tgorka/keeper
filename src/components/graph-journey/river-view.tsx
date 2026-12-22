@@ -148,13 +148,27 @@ import { linksOf } from "./places/links";
 import { askingFirst, pinsPlace, searchesPlace, withMapSettings } from "./places/own";
 import type { Here } from "./places/pins";
 import { bankEdges, PlaceBank, PlaceStone, PlaceStrip } from "./places/place-stone";
-import { nodesOn, type Relation, RelationNote, relationOf } from "./places/relation";
+import {
+  nodesOn,
+  PLACE_END,
+  type Relation,
+  type RelationEnd,
+  RelationNote,
+  relationOf,
+} from "./places/relation";
 import { placesLayout } from "./places/slots";
-import { type FlagTie, tieEdges } from "./places/ties";
+import { type FlagTie, flagEnd, tieEdges } from "./places/ties";
 import { flagTies, type Pinning, SLOT_NAMES, usePinning, usePlaces } from "./places/use-places";
 import { type KeptWalk, useWalk } from "./places/use-walk";
 import { VisitControls } from "./places/visit-controls";
-import { drawnEdges, FOUND_IN, RiverEdges, type StoneBox, useRowBoxes } from "./river-edges";
+import {
+  type DrawnEdge,
+  drawnEdges,
+  FOUND_IN,
+  RiverEdges,
+  type StoneBox,
+  useRowBoxes,
+} from "./river-edges";
 import { type KeptTops, NO_TOPS, RiverStoneFace } from "./river-stone-face";
 import { SearchBar, type SearchBarHandle } from "./search-bar";
 import type { SearchQuestion } from "./search-question";
@@ -329,6 +343,9 @@ interface PlacesProps {
   tops: RefObject<KeptTops>;
   /** How many stones the right bank draws. */
   onBankShown(count: number): void;
+  /** An edge's name was pressed: say what it is. */
+  onEdgeName(edge: DrawnEdge, button: HTMLElement): void;
+  edgeTitle(id: string): string | undefined;
 }
 
 /**
@@ -784,10 +801,17 @@ function JourneyMap(
     return [
       ...drawnEdges(effectiveEdges, boxes, rows),
       ...(place !== null && river !== undefined
-        ? bankEdges(place.face.links, placeBoxes.map(inStage), inStage(river))
+        ? bankEdges(place.face.links, placeBoxes.map(inStage), inStage(river)).map(
+            (edge, at): DrawnEdge => ({
+              ...edge,
+              ...(place.face.links[at]?.inward
+                ? { from: neighbourId(at), to: PLACE_STONE }
+                : { from: PLACE_STONE, to: neighbourId(at) }),
+            }),
+          )
         : []),
       // A feature's own stone says what it is connected to by itself.
-      ...(place === null ? tieEdges(props.ties, flagBoxes, river, rows, size) : []),
+      ...(place === null ? tieEdges(props.ties, flagBoxes, river, rows, size, riverId) : []),
     ];
   }, [
     effectiveEdges,
@@ -922,7 +946,6 @@ function JourneyMap(
         onTransitionEnd={measure}
       >
         {ambience.motion && riverBounds && <RiverRipples bounds={riverBounds} />}
-        <RiverEdges key={riverId} edges={edges} />
         <ul className="journey-stones" aria-label="Stones">
           {placed.map(({ stone, place: at, slot }) =>
             at === "river" && found !== null ? (
@@ -1046,6 +1069,13 @@ function JourneyMap(
             />
           )}
         </ul>
+        {/* After the stones: a name is reached once what it joins was. */}
+        <RiverEdges
+          key={riverId}
+          edges={edges}
+          onName={props.onEdgeName}
+          titleOf={props.edgeTitle}
+        />
         <PlaceFlags
           flags={flags}
           boxes={flagBoxes}
@@ -1209,6 +1239,8 @@ const onScenery = (target: EventTarget): boolean =>
     ".journey-search, .journey-stone, button, a, input, select, textarea, [role='link']",
   ) === null;
 
+const logRiverFailure = logFailure("journey.river");
+
 /** The name of the Options menu. */
 const OPTIONS = "Map options";
 /** The inspector, as focus moves in and out of it. */
@@ -1243,11 +1275,6 @@ export function resetFollowedLinksForTest(): void {
 
 /** Where the app window's map was when another view of keeper took its place, to go on from there. */
 const keptWalk: { current: KeptWalk | null } = { current: null };
-
-/** Test-only: the map was nowhere yet. */
-export function resetKeptWalkForTest(): void {
-  keptWalk.current = null;
-}
 
 const NO_SEARCHES: readonly SavedSearch[] = [];
 const NEVER = () => () => {};
@@ -1416,10 +1443,6 @@ export default function RiverView({
   };
 
   const icons = useDriveIcons(client, atlas, frame !== null, river.tick, shell?.pictures);
-  const look = useMemo<DriveLook>(
-    () => ({ atlas, hidden: shown.hidden, icons }),
-    [atlas, shown.hidden, icons],
-  );
   /** The places of a stone, in the drives on the map. */
   const onMap = (places: readonly Place[]) =>
     places.filter(({ drive }) => !shown.hidden.includes(driveKey(drive)));
@@ -1550,6 +1573,8 @@ export default function RiverView({
   });
   /** The kept search whose answer stands. */
   const keptHere = found === null ? null : keptOf(kept, found.question);
+  /** The map asked for the answer on its way, and has counted the going. */
+  const askedHere = useRef(false);
   /** The places, for what is asked of them before they are made below. */
   const placesNow = useRef<ReadonlyMap<string, PlaceVm>>(new Map());
 
@@ -1573,7 +1598,10 @@ export default function RiverView({
               picked: pickedId,
             },
       searching,
-      ask: search.ask,
+      ask: (question) => {
+        askedHere.current = !standing;
+        search.ask(question);
+      },
       endSearch: search.end,
       reveal: (at, id) => {
         if (at === "map") setReveal(id);
@@ -1593,7 +1621,7 @@ export default function RiverView({
       say: setRefusal,
       placeTitle: (id) => placesNow.current.get(id)?.title ?? "a place",
     },
-    detached ? null : keptWalk,
+    detached ? null : { at: keptWalk, client, resume: initial.focus === undefined },
   );
 
   const focusedId = frame?.focus ?? null;
@@ -1688,6 +1716,17 @@ export default function RiverView({
   const places = usePlaces({ port, client, atlas, tick: river.tick, here, own, searchReading });
   placesNow.current = places.byId;
   const pinning = usePinning(places, setRefusal);
+  // What the other windows show is marked wherever it is on this map.
+  const windows = places.byId.get("windows")?.ties;
+  const look = useMemo<DriveLook>(
+    () => ({
+      atlas,
+      hidden: shown.hidden,
+      icons,
+      elsewhere: new Set(windows?.map(({ link }) => link)),
+    }),
+    [atlas, shown.hidden, icons, windows],
+  );
   /** The feature whose own stone stands in the river. */
   const placeHere = onPlace === null ? null : (places.byId.get(onPlace) ?? null);
   // A feature that is not here any more leaves its stone to the map.
@@ -1725,7 +1764,6 @@ export default function RiverView({
 
   // An answer asked for in the bar is somewhere new: Back returns to what stood there. One the map
   // itself asked for (a flag, a step back) was counted before it was asked.
-  const askedHere = useRef(false);
   const { leaveUnder } = walk;
   useEffect(() => {
     if (!standing) return;
@@ -1974,6 +2012,41 @@ export default function RiverView({
           ),
     [keptDoc, byId, answers, atlas, focusedId, rowsByLink, selectedRow, onPlace, standing],
   );
+
+  // ── A relationship, asked about at its name (JP/AD-11) ──
+
+  const [related, setRelated] = useState<{ relation: Relation; anchor: HTMLElement } | null>(null);
+  /** Everything an edge may join, by its id on the map. */
+  const ends = useMemo(() => {
+    const nodes = nodesOn([...(frame?.stones ?? []), ...river.bankCache.values()], selection?.node);
+    for (const { node } of listed) if (!nodes.has(node.id)) nodes.set(node.id, node);
+    const named = (id: string, title: string) =>
+      nodes.set(id, { ...PLACE_STONE_VM.node, id, title, kind: PLACE_END });
+    for (const flag of places.flags) if (flag !== null) named(flagEnd(flag.slot), flag.title);
+    if (placeHere !== null) {
+      named(PLACE_STONE, placeHere.title);
+      placeHere.face.links.forEach(({ title }, at) => void named(neighbourId(at), title));
+    }
+    if (found !== null) named(SEARCH_STONE, answerTitle(found));
+    return nodes;
+  }, [frame, river.bankCache, selection?.node, listed, places.flags, placeHere, found]);
+  const edgeTitle = useCallback((id: string) => ends.get(id)?.title, [ends]);
+  const onEdgeName = (edge: DrawnEdge, anchor: HTMLElement) => {
+    const relation = atlas === null ? null : relationOf(edge, ends, atlas, shown.hidden);
+    setRelated(relation === null ? null : { relation, anchor });
+  };
+  const goEnd = ({ id, kind, link }: RelationEnd) => {
+    if (kind !== PLACE_END) {
+      void goLink(link);
+      return;
+    }
+    const flag = places.flags.find((one) => one !== null && flagEnd(one.slot) === id);
+    if (flag != null) goFlag(flag.slot);
+    const neighbour = placeHere?.face.links.find((_, at) => neighbourId(at) === id);
+    if (neighbour !== undefined) goTarget(neighbour.target);
+  };
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another stone in the river has other edges.
+  useEffect(() => setRelated(null), [focusedId, onPlace, standing]);
 
   /** A key or a mouse button of the places; whether it was one. */
   const onPlacesKey = (key: PlaceKey) => {
@@ -2717,7 +2790,6 @@ export default function RiverView({
   };
 
   // 0.14.2 E04-REQ-08: right-click context menus on every surface of River Journey.
-  const logRiverFailure = useMemo(() => logFailure("journey.river"), []);
   const copyText = (value: string) => {
     void navigator.clipboard?.writeText(value).catch(logRiverFailure);
   };
@@ -3182,22 +3254,20 @@ export default function RiverView({
               {/* The stones' headings sit under this one (heading order, E02-REQ-44). */}
               <h2 className="sr-only">River map</h2>
               <div className="journey-topline" data-search={search.unfolded ? "open" : undefined}>
-                <div className="journey-head">
-                  <VisitControls
-                    back={walk.back}
-                    forward={walk.forward}
-                    onBack={walk.goBack}
-                    onForward={walk.goForward}
-                  />
-                  <Breadcrumb
-                    path={crumbs}
-                    row={lastCrumb}
-                    domain={mapName}
-                    noDrive={status === "no-domain"}
-                    onJump={jump}
-                    onCrumbContextMenu={openCrumbContextMenu}
-                  />
-                </div>
+                <VisitControls
+                  back={walk.back}
+                  forward={walk.forward}
+                  onBack={walk.goBack}
+                  onForward={walk.goForward}
+                />
+                <Breadcrumb
+                  path={crumbs}
+                  row={lastCrumb}
+                  domain={mapName}
+                  noDrive={status === "no-domain"}
+                  onJump={jump}
+                  onCrumbContextMenu={openCrumbContextMenu}
+                />
                 <SearchBar
                   ref={searchRef}
                   search={search}
@@ -3312,6 +3382,8 @@ export default function RiverView({
                   returnedTo={walk.returnedTo}
                   tops={tops}
                   onBankShown={river.setBankShown}
+                  onEdgeName={onEdgeName}
+                  edgeTitle={edgeTitle}
                   onActivate={activate}
                   onSelectRow={selectFile}
                   onOpenRow={openViewer}
@@ -3358,6 +3430,15 @@ export default function RiverView({
                         ? "full"
                         : "summary"
                   }
+                />
+              )}
+              {related !== null && (
+                <RelationNote
+                  relation={related.relation}
+                  anchor={related.anchor}
+                  onAsk={askFrom}
+                  onGo={goEnd}
+                  onClose={() => setRelated(null)}
                 />
               )}
             </nav>

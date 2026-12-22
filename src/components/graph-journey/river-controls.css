@@ -128,6 +128,19 @@
   order: -1;
 }
 
+.journey-window-mark {
+  display: inline-flex;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--river-lantern);
+}
+
+.journey-window-mark > svg {
+  width: 100%;
+  height: 100%;
+}
+
 .journey-drive-mark {
   display: inline-flex;
   flex: none;

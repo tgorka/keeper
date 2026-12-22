@@ -15,7 +15,7 @@ import type { SearchQuestion } from "../search-question";
 import type { Finder } from "../use-finder";
 import type { River } from "../use-river";
 import { type UseVisits, useVisits } from "./use-visits";
-import type { KeptRow, Stand, Visit, Visits } from "./visits";
+import { type KeptRow, leave as leaveFrom, type Stand, type Visit, type Visits } from "./visits";
 
 export interface WalkView {
   frame: AtlasFrame | null;
@@ -89,10 +89,27 @@ export interface Walk {
 export interface KeptWalk {
   visits: Visits;
   here: Visit;
+  /** The client it was read through: another one knows other drives. */
+  client: unknown;
 }
 
-export function useWalk(view: WalkView, kept: RefObject<KeptWalk | null> | null): Walk {
-  const visits: UseVisits = useVisits(kept?.current?.visits);
+export interface KeepWalk {
+  /** Longer than the map is mounted. */
+  at: { current: KeptWalk | null };
+  client: unknown;
+  /** Go on from there; `false` when the map was opened at something: then that is one step behind. */
+  resume: boolean;
+}
+
+export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
+  const [before] = useState(() => {
+    const kept = keep?.at.current ?? null;
+    return kept !== null && kept.client === keep?.client ? kept : null;
+  });
+  const [resume] = useState(keep?.resume ?? false);
+  const visits: UseVisits = useVisits(
+    before === null ? undefined : resume ? before.visits : leaveFrom(before.visits, before.here),
+  );
   const [standing, setStanding] = useState<Standing | null>(null);
   const [returnedTo, setReturnedTo] = useState<string | null>(null);
   const now = useRef({ view, standing, visits });
@@ -217,18 +234,19 @@ export function useWalk(view: WalkView, kept: RefObject<KeptWalk | null> | null)
   // where the person left it, with what was behind and ahead.
   const resumed = useRef(false);
   useEffect(() => {
-    if (kept === null || resumed.current || frame === null) return;
+    if (resumed.current || frame === null) return;
     resumed.current = true;
-    const { current } = kept;
-    if (current !== null) void go(current.here);
-  }, [kept, frame, go]);
+    if (before !== null && resume) void go(before.here);
+  }, [before, resume, frame, go]);
+  const at = keep?.at;
+  const client = keep?.client;
   useEffect(() => {
-    if (kept === null) return;
+    if (at === undefined) return;
     return () => {
       const here = capture();
-      if (here !== null) kept.current = { visits: now.current.visits.all(), here };
+      if (here !== null) at.current = { visits: now.current.visits.all(), here, client };
     };
-  }, [kept, capture]);
+  }, [at, client, capture]);
 
   const actions = useMemo(() => {
     const leave = (through: string | null = null) => {

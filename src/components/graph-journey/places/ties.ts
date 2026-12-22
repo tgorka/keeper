@@ -20,12 +20,17 @@ export interface FlagTie {
 /** How much of a stone's rock its face takes: an edge ends where the face begins. */
 const FACE = 0.89;
 
+/** A flag as the end of an edge. */
+export const flagEnd = (slot: number): string => `flag:${slot}`;
+
 export function tieEdges(
   ties: readonly FlagTie[],
   boxes: readonly (FlagBox | null)[],
   stone: Rect | undefined,
   rows: ReadonlyMap<string, RowBox>,
   size: { width: number; height: number },
+  /** The stone in the river, by its id. */
+  stoneId: string,
 ): DrawnEdge[] {
   if (stone === undefined || size.width === 0 || size.height === 0) return [];
   const sx = STAGE.width / size.width;
@@ -63,6 +68,9 @@ export function tieEdges(
       {
         id: `tie:${slot}:${verb}:${row ?? ""}`,
         name: verb,
+        ...(inward
+          ? { from: row ?? stoneId, to: flagEnd(slot) }
+          : { from: flagEnd(slot), to: row ?? stoneId }),
         links: true,
         path: edgePath(start, end),
         middle: edgeMiddle(start, end),
