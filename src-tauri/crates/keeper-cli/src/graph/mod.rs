@@ -387,12 +387,26 @@ async fn run(
         worker_sha256: option_env!("KEEPER_GRAPH_WORKER_SHA256"),
         ledger: embedded::LEDGER,
     };
-    let dispatcher = match crate::compose::build(
+    let search = match bindings.first().and_then(|b| b.source.as_ref().ok()) {
+        Some(source) => {
+            let (id, asked, source) = (verb.id.clone(), input.clone(), source.clone());
+            let (state, url) = (local.state.clone(), url.clone());
+            tokio::task::spawn_blocking(move || {
+                crate::search::existing(&id, &asked, &state, &url, &source)
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+        None => None,
+    };
+    let dispatcher = match crate::compose::build_searching(
         config,
         local.url.as_deref(),
         bindings,
         Vec::new(),
         Vec::new(),
+        search,
     ) {
         Ok((_, dispatcher)) => dispatcher,
         Err(error) => return (fail("start_refused", &error.to_string()), false, 0),

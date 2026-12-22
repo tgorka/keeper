@@ -1,6 +1,7 @@
 //! Poll the authorized projection and publish a complete, leased SQLite snapshot.
 //! Transport and device admission belong to the caller.
 
+mod document;
 mod projection;
 mod state;
 #[cfg(test)]
@@ -12,8 +13,10 @@ use anyhow::{bail, ensure, Result};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
+pub use self::document::{document, listing, Document, Passage};
 use self::projection::Manifest;
 use self::state::Meta;
+pub use self::state::Stamp;
 
 const VERSION: u8 = 2;
 const PROFILE: &str = "kce-e5-small-384-v1";
@@ -36,6 +39,19 @@ pub fn deny(root: &Path) {
 /// Validate the device's lease and the exact snapshot it names on every open.
 pub fn open(root: &Path, client: &str) -> Result<Connection> {
     Ok(state::snapshot(root, client)?.0)
+}
+
+/// Which file the snapshot is now, for one who keeps something about it: it
+/// changes with every generation. `None` while there is none to open. It
+/// admits nobody: [`open`] does.
+pub fn stamp(root: &Path) -> Option<Stamp> {
+    state::stamp(root).ok()
+}
+
+/// Whether another generation of the snapshot is being written now, so that
+/// the last one may not be read any more and the next one not yet.
+pub fn renewing(root: &Path) -> bool {
+    state::staged(root) && state::lock(root).is_err()
 }
 
 /// The callback accepts raw v2 params and returns a single unwrapped row.

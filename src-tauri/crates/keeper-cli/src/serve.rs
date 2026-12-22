@@ -13,6 +13,9 @@
 //! server (refreshing them periodically while serving) and holds each listed
 //! domain's directory, as the app does.
 //!
+//! Beside the replica of each listed domain it keeps that domain's search
+//! index ([`crate::search`]), which `graph.search` answers from.
+//!
 //! `--home <domain>` holds the organisation's domain for `app.home` alone: it
 //! is opened and its directory followed, and it is handed to nothing else.
 //!
@@ -31,6 +34,7 @@ use std::time::Duration;
 use keeper_accounts_api::DomainKind;
 use keeper_graph::module::DomainBinding;
 use keeper_graph::wire_host::{eligibility, GraphWireHost, HeldDomain};
+use keeper_graph_api::SearchIndex;
 use keeper_ports::Source;
 use keeper_runtime::system_now_ms;
 use keeper_runtime_api::{DomainRef, Listener, WirePolicy, WriteMode};
@@ -317,6 +321,15 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         crate::files::bindings_over(&args.state, &args.url, &listed_sources, token.as_deref());
     let host = wire_host(&args.state, policy, held);
     let config = crate::graph::serve_config(&args.state);
+    // The index of what the socket reaches, and of nothing else opened here.
+    let indexes = {
+        let (state, url) = (args.state.clone(), args.url.clone());
+        let sources = listed_sources.clone();
+        tokio::task::spawn_blocking(move || crate::search::keep(&state, &url, &sources))
+            .await
+            .ok()
+    };
+    let search = indexes.clone().map(|i| i as Arc<dyn SearchIndex>);
     let dispatch = match crate::compose::serve(
         config,
         &args.url,
@@ -326,6 +339,7 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         files,
         Arc::new(host),
         args.node_context,
+        search,
     ) {
         Ok(dispatch) => Arc::new(dispatch),
         Err(error) => {
@@ -388,6 +402,10 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         task.abort();
     }
     server.stop().await;
+    // Before the replicas it follows close.
+    if let Some(indexes) = indexes {
+        let _ = tokio::task::spawn_blocking(move || indexes.stop()).await;
+    }
     EXIT_OK
 }
 

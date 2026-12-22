@@ -7,29 +7,52 @@
 //! file that is gone, archived or outside the filters never shows, whatever
 //! the index still holds. Without an index the names, descriptions and
 //! properties answer ([`crate::find`]).
+//!
+//! **A hit** is a node of the map, or a live file that has none. A file with
+//! a node is one hit, its node's. A filter only a node can satisfy leaves
+//! the files without one out.
+//!
+//! **Pages** are offsets into what was ranked and is still there. An index is
+//! asked for [`MOST`] things at most, so nothing after them is counted.
+
+use std::collections::{HashMap, HashSet};
 
 use keeper_graph_api::{
-    Find, GraphPlacedNodeVm, GraphSearchHitVm, GraphSearchIndexVm, GraphSearchPartVm,
-    GraphSearchReason, GraphSearchVm, Search, SearchIndex, RIVER_LIMITS,
+    Find, GraphPlacedNodeVm, GraphSearchFileVm, GraphSearchHitVm, GraphSearchIndexVm,
+    GraphSearchPartVm, GraphSearchReason, GraphSearchVm, Search, SearchIndex, SearchQuestion,
+    SearchRanked,
 };
-use keeper_ports::Source;
+use keeper_ports::{LinkState, Source};
 use keeper_runtime_api::OpError;
+use serde_json::{json, Value};
 
+use crate::find::{self, Parsed};
 use crate::module::river_error;
+use crate::river::{self, Reader, RiverError, ACTIVE};
+use crate::ui::{Graph, ReadError};
 
 /// The longest text searched for, in characters, once trimmed.
 pub const MAX_TEXT: usize = 512;
+
+/// The most things an index ranks for one question.
+pub const MOST: usize = 2_000;
+
+/// How many files one statement is given.
+const BATCH: usize = 500;
+
+/// The deepest a file's folders are followed.
+const MAX_DEPTH: usize = 64;
 
 /// One page of `input` over `source`.
 ///
 /// # Errors
 ///
-/// `/text`, `/limit` or a filter out of its bounds; an unknown collection;
-/// rows not on this device.
+/// `/text`, `/limit`, `/after` or a filter out of its bounds; an unknown
+/// collection; rows not on this device.
 pub fn search(
     source: &Source,
     input: &Search,
-    _index: Option<&dyn SearchIndex>,
+    index: Option<&dyn SearchIndex>,
 ) -> Result<GraphSearchVm, OpError> {
     let text = input.text.trim();
     if !(1..=MAX_TEXT).contains(&text.chars().count()) {
@@ -38,15 +61,53 @@ pub fn search(
             format!("1 to {MAX_TEXT} characters"),
         ));
     }
-    if !(1..=RIVER_LIMITS.find_page).contains(&input.limit) {
-        return Err(OpError::invalid_argument(
-            "/limit",
-            format!("1 to {}", RIVER_LIMITS.find_page),
-        ));
+    // The filters alone: which of the ranked are let through.
+    let filters = find::parse(&narrowed(input, None))?;
+    let mut answer = GraphSearchVm {
+        ok: true,
+        domain: source.database.clone(),
+        revision: source.replica.state().rows.to_string(),
+        hits: Vec::new(),
+        count: 0,
+        next: None,
+        index: GraphSearchIndexVm::default(),
+    };
+    // The server refused this device, or the domain is being let go: what is
+    // still held of it is not shown.
+    if matches!(
+        source.replica.state().link,
+        LinkState::Refused | LinkState::Closed
+    ) {
+        return Ok(answer);
     }
-    let find = Find {
+    let question = SearchQuestion {
+        text: text.to_owned(),
+        mode: input.mode,
+        most: MOST,
+    };
+    let ranking =
+        index.and_then(|index| index.rank(&input.target.server, &source.database, &question));
+    let Some(ranking) = ranking else {
+        return by_name(source, input, text);
+    };
+    let graph = Graph::new(source.replica.as_ref(), &source.database);
+    let reader = Reader {
+        graph: &graph,
+        domain: &source.database,
+    };
+    let page = Page::of(&reader, &filters, ranking.ranked).map_err(river_error)?;
+    answer.hits = page.hits;
+    answer.count = page.count;
+    answer.next = page.next;
+    answer.index = ranking.index;
+    Ok(answer)
+}
+
+/// `input`'s filters and page as `graph.find` reads them.
+fn narrowed(input: &Search, text: Option<String>) -> Find {
+    Find {
         target: input.target.clone(),
-        text: Some(text.chars().take(crate::find::MAX_TEXT).collect()),
+        text,
         collection: input.collection.clone(),
         direct: Some(false),
         kind: input.kind.clone(),
@@ -58,30 +119,289 @@ pub fn search(
         sort: None,
         limit: input.limit,
         after: input.after.clone(),
+    }
+}
+
+// ── What an index ranked ──────────────────────────────────────────────────
+
+/// A live file's row, as far as a hit needs it.
+struct File {
+    name: String,
+    /// The active node it is of.
+    node: Option<String>,
+}
+
+/// What a ranked thing is now.
+enum Now {
+    Node(String),
+    File(String),
+}
+
+struct Page {
+    hits: Vec<GraphSearchHitVm>,
+    count: u32,
+    next: Option<String>,
+}
+
+impl Page {
+    fn of(
+        reader: &Reader<'_>,
+        filters: &Parsed,
+        ranked: Vec<SearchRanked>,
+    ) -> Result<Self, RiverError> {
+        let scope = find::scope(reader, filters)?;
+        let entries: Vec<String> = ranked.iter().filter_map(|r| r.entry.clone()).collect();
+        let mut files = files(reader, &entries)?;
+        let there = there(reader, filters, ranked, &files)?;
+        let count = river::len(there.len());
+        let end = filters.offset.saturating_add(filters.limit);
+        let more = there.len() > end;
+        let page: Vec<(Now, SearchRanked)> = there
+            .into_iter()
+            .skip(filters.offset)
+            .take(filters.limit)
+            .collect();
+        let (mut nodes, mut entries) = (Vec::new(), Vec::new());
+        for (now, _) in &page {
+            match now {
+                Now::Node(id) => nodes.push(id.clone()),
+                Now::File(id) => entries.push(id.clone()),
+            }
+        }
+        let mut placed = find::placed(reader, filters, scope.as_ref(), &nodes)?;
+        let mut folders = folders(reader, &entries)?;
+        // Read a moment after the ranked were: what went meanwhile is left
+        // out here too.
+        let hits = page
+            .into_iter()
+            .filter_map(|(now, ranked)| match now {
+                Now::Node(id) => placed.remove(&id).map(|placed| of_node(placed, ranked)),
+                Now::File(id) => {
+                    let (file, folder) = (files.remove(&id)?, folders.remove(&id)?);
+                    Some(of_file(reader.domain, id, file.name, folder, ranked))
+                }
+            })
+            .collect();
+        Ok(Self {
+            hits,
+            count,
+            next: more.then(|| end.to_string()),
+        })
+    }
+}
+
+/// What of `ranked` the rows still show and the filters let through, once
+/// each, in its order.
+fn there(
+    reader: &Reader<'_>,
+    filters: &Parsed,
+    ranked: Vec<SearchRanked>,
+    files: &HashMap<String, File>,
+) -> Result<Vec<(Now, SearchRanked)>, RiverError> {
+    // The index may be a moment behind: a file it knows alone may have got a
+    // node since.
+    let nodes: HashSet<&String> = ranked
+        .iter()
+        .filter_map(|ranked| ranked.node.as_ref())
+        .chain(files.values().filter_map(|file| file.node.as_ref()))
+        .collect();
+    let nodes: Vec<String> = nodes.into_iter().cloned().collect();
+    let through = find::among(reader, filters, &nodes)?;
+    let mut seen: HashSet<String> = HashSet::with_capacity(ranked.len());
+    let mut there = Vec::with_capacity(ranked.len());
+    for ranked in ranked {
+        let file = ranked.entry.as_ref().and_then(|entry| files.get(entry));
+        let of = file.and_then(|file| file.node.as_ref());
+        let node = ranked
+            .node
+            .iter()
+            .chain(of)
+            .find(|id| through.contains(*id));
+        let now = match (node, &ranked.entry) {
+            (Some(node), _) => Now::Node(node.clone()),
+            (None, Some(entry)) if file.is_some() && of.is_none() && !filters.of_nodes() => {
+                Now::File(entry.clone())
+            }
+            _ => continue,
+        };
+        let (Now::Node(id) | Now::File(id)) = &now;
+        if seen.insert(id.clone()) {
+            there.push((now, ranked));
+        }
+    }
+    Ok(there)
+}
+
+/// The rows of `sql` for each batch of `ids`, given after the domain as one
+/// JSON array. A replica with a graph alone has no files.
+fn rows_of(
+    reader: &Reader<'_>,
+    sql: &str,
+    ids: &[String],
+) -> Result<Vec<serde_json::Map<String, Value>>, RiverError> {
+    let mut rows = Vec::new();
+    for part in ids.chunks(BATCH) {
+        let ids = json!(part).to_string();
+        match reader.query(sql, &[json!(reader.domain), json!(ids)]) {
+            Ok(found) => rows.extend(found),
+            Err(ReadError::NotHere) => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(rows)
+}
+
+/// Those of `entries` that are live files.
+fn files(reader: &Reader<'_>, entries: &[String]) -> Result<HashMap<String, File>, RiverError> {
+    let sql = format!(
+        "SELECT f.id AS id, f.name AS name, \
+           (SELECT n.id FROM kg_file_refs r JOIN kg_nodes n ON n.graph = r.graph \
+              AND n.id = r.node_id WHERE r.graph = f.domain AND r.entry_id = f.id \
+              AND {ACTIVE} LIMIT 1) AS node \
+         FROM files_entries f WHERE f.domain = ?1 AND f.kind = 'file' \
+         AND f.lifecycle = 'live' AND f.id IN (SELECT value FROM json_each(?2))"
+    );
+    let rows = rows_of(reader, &sql, entries)?;
+    let file = |row| {
+        let name = river::text(row, "name")?;
+        let node = river::text(row, "node");
+        Some((river::text(row, "id")?, File { name, node }))
     };
-    let page = crate::find::find(source, &crate::find::parse(&find)?).map_err(river_error)?;
+    Ok(rows.iter().filter_map(file).collect())
+}
+
+/// The folders above each of `entries`, from its drive's root (which has no
+/// name in a path), joined by `/`. An entry whose folders are not all here is
+/// left out: no path leads to it.
+fn folders(reader: &Reader<'_>, entries: &[String]) -> Result<HashMap<String, String>, RiverError> {
+    // A drive's root is its own parent.
+    let sql = format!(
+        "WITH RECURSIVE above (entry, id, parent, name, depth) AS ( \
+           SELECT f.id, p.id, p.parent_id, p.name, 0 FROM files_entries f \
+             JOIN files_entries p ON p.id = f.parent_id AND p.domain = f.domain \
+             WHERE f.domain = ?1 AND f.id IN (SELECT value FROM json_each(?2)) \
+           UNION ALL \
+           SELECT a.entry, p.id, p.parent_id, p.name, a.depth + 1 FROM above a \
+             JOIN files_entries p ON p.id = a.parent \
+             WHERE a.id <> a.parent AND a.depth < {MAX_DEPTH}) \
+         SELECT entry, name, id = parent AS root FROM above ORDER BY entry, depth DESC"
+    );
+    let mut paths: HashMap<String, String> = HashMap::new();
+    for row in rows_of(reader, &sql, entries)? {
+        let (Some(entry), Some(name)) = (river::text(&row, "entry"), river::text(&row, "name"))
+        else {
+            continue;
+        };
+        if row.get("root").and_then(Value::as_i64) == Some(1) {
+            paths.insert(entry, String::new());
+        } else if let Some(path) = paths.get_mut(&entry) {
+            if !path.is_empty() {
+                path.push('/');
+            }
+            path.push_str(&name);
+        }
+    }
+    Ok(paths)
+}
+
+// ── Hits ──────────────────────────────────────────────────────────────────
+
+/// `parts` where together they are `title`, else `title` with nothing
+/// marked: it was changed since the index read it.
+fn title(parts: Vec<GraphSearchPartVm>, title: &str) -> Vec<GraphSearchPartVm> {
+    let said: usize = parts.iter().map(|part| part.text.len()).sum();
+    let mut rest = title;
+    let same = said == title.len()
+        && parts.iter().all(|part| {
+            let after = rest.strip_prefix(part.text.as_str());
+            rest = after.unwrap_or_default();
+            after.is_some()
+        });
+    if same && !parts.is_empty() {
+        return parts;
+    }
+    vec![part(title, false)]
+}
+
+fn part(text: &str, hit: bool) -> GraphSearchPartVm {
+    GraphSearchPartVm {
+        text: text.to_owned(),
+        hit,
+    }
+}
+
+fn of_node(placed: GraphPlacedNodeVm, ranked: SearchRanked) -> GraphSearchHitVm {
+    GraphSearchHitVm {
+        title: title(ranked.title, &placed.node.title),
+        placed: Some(placed),
+        file: None,
+        score: ranked.score,
+        reasons: ranked.reasons,
+        passage: ranked.passage,
+    }
+}
+
+fn of_file(
+    domain: &str,
+    entry: String,
+    name: String,
+    folder: String,
+    ranked: SearchRanked,
+) -> GraphSearchHitVm {
+    let path = match folder.as_str() {
+        "" => name.clone(),
+        folder => format!("{folder}/{name}"),
+    };
+    GraphSearchHitVm {
+        title: title(ranked.title, &name),
+        placed: None,
+        file: Some(GraphSearchFileVm {
+            link: keeper_link_api::path_link(domain, &path),
+            entry,
+            name,
+            folder,
+        }),
+        score: ranked.score,
+        reasons: ranked.reasons,
+        passage: ranked.passage,
+    }
+}
+
+// ── Without an index ──────────────────────────────────────────────────────
+
+/// One page of what `graph.find` finds: `text` as one piece in a title, a
+/// description or a property.
+fn by_name(source: &Source, input: &Search, text: &str) -> Result<GraphSearchVm, OpError> {
+    let text: String = text.chars().take(find::MAX_TEXT).collect();
+    let asked = find::parse(&narrowed(input, Some(text.clone())))?;
+    let page = find::find(source, &asked).map_err(river_error)?;
     let hits = page
         .groups
         .into_iter()
         .flat_map(|group| {
             let (collection, path) = (group.collection, group.path);
-            group.hits.into_iter().map(move |hit| GraphSearchHitVm {
-                title: vec![GraphSearchPartVm {
-                    text: hit.node.title.clone(),
-                    hit: false,
-                }],
-                placed: Some(GraphPlacedNodeVm {
-                    node: hit.node,
-                    incoming: hit.incoming,
-                    file_extension: hit.file_extension,
-                    collection: collection.clone(),
-                    path: path.clone(),
-                }),
+            group.hits.into_iter().map(move |hit| GraphPlacedNodeVm {
+                node: hit.node,
+                incoming: hit.incoming,
+                file_extension: hit.file_extension,
+                collection: collection.clone(),
+                path: path.clone(),
+            })
+        })
+        .map(|placed| {
+            let title = marked(&placed.node.title, text.trim());
+            let named = title.iter().any(|part| part.hit);
+            GraphSearchHitVm {
+                title,
+                placed: Some(placed),
                 file: None,
                 score: 0,
-                reasons: vec![GraphSearchReason::Name],
+                reasons: vec![match named {
+                    true => GraphSearchReason::Name,
+                    false => GraphSearchReason::Words,
+                }],
                 passage: Vec::new(),
-            })
+            }
         })
         .collect();
     Ok(GraphSearchVm {
@@ -94,3 +414,27 @@ pub fn search(
         index: GraphSearchIndexVm::default(),
     })
 }
+
+/// `title` cut where it has `text`, found as SQLite's `LIKE` finds it: the
+/// case of ASCII letters aside.
+fn marked(title: &str, text: &str) -> Vec<GraphSearchPartVm> {
+    // Lowering ASCII moves no byte, so places in one are places in the other.
+    let (low, text) = (title.to_ascii_lowercase(), text.to_ascii_lowercase());
+    let mut parts = Vec::new();
+    let mut from = 0;
+    for (at, found) in low.match_indices(&text) {
+        if at > from {
+            parts.push(part(&title[from..at], false));
+        }
+        from = at + found.len();
+        parts.push(part(&title[at..from], true));
+    }
+    if from < title.len() || parts.is_empty() {
+        parts.push(part(&title[from..], false));
+    }
+    parts
+}
+
+#[cfg(test)]
+#[path = "search_tests.rs"]
+mod tests;

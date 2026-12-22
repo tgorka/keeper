@@ -98,8 +98,8 @@ pub static STORES: &[Store] = &[
         path: "hq",
         owner: Owner::Daemon,
         module: Some("hq"),
-        // The `Hq`, its opener, and a replica opened or named directly
-        // (security review, finding 4).
+        // The `Hq`, its opener, a replica opened or named directly
+        // (security review, finding 4), and the search index beside it.
         openers: &[
             "SyncularOpener",
             "Hq::new",
@@ -107,6 +107,7 @@ pub static STORES: &[Store] = &[
             "open_pull_only",
             "databases::replica",
             "local_replica",
+            "Indexes::open",
         ],
         directory: true,
     },

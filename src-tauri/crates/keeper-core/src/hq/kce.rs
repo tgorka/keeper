@@ -1,24 +1,346 @@
 //! Context follows the selected domain's live Keeper replica. It has no HTTP
 //! transport, token file or pairing of its own. The device's existing gate
 //! applies to every Syncular operation. Leases bound offline reads.
+//!
+//! The search index (JS/AD-8) shares its two things with it: the process's
+//! one [`Model`], and the snapshot's texts with their vectors, read under the
+//! same lease ([`Snapshot`]).
 
 use anyhow::{ensure, Context as _, Result};
+pub use keeper_kce::e5::{DIM, PROFILE};
+pub use keeper_kce::sync::{Document, Passage};
 use keeper_kce::{e5::Encoder, engine, sync};
 use keeper_ports::{LinkState, ReplicaError, Source};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 const UNAVAILABLE: &str = "Context unavailable";
 type Bind = dyn Fn() -> Option<(String, Source)> + Send + Sync;
 pub struct Context {
     home: PathBuf,
     source: Box<Bind>,
-    encoder: Mutex<Option<Encoder>>,
+    model: Arc<Model>,
     proposals: bool,
+}
+
+/// The private installation directory the person named, when it is one.
+fn home() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("KEEPER_CONTEXT_DIR")?);
+    let meta = home.symlink_metadata().ok()?;
+    (home.is_absolute() && meta.is_dir() && meta.permissions().mode() & 0o077 == 0).then_some(home)
+}
+
+/// Where the snapshot of `source`'s domain is kept under `home`. No joins
+/// between different servers, actors, domains or device pairings.
+fn root(home: &Path, server: &str, source: &Source) -> Result<PathBuf> {
+    use sha2::Digest;
+    let scope = serde_json::to_vec(&(server, &source.database, &source.actor, &source.client))?;
+    Ok(home.join(format!(
+        "state-{}",
+        hex::encode(sha2::Sha256::digest(scope))
+    )))
+}
+
+/// Whether the snapshot under `root` may be read now, by the state of the
+/// domain's link. A refusal ends its lease.
+fn admitted(root: &Path, source: &Source) -> Result<()> {
+    match source.replica.state().link {
+        LinkState::Refused => {
+            sync::deny(root);
+            anyhow::bail!(UNAVAILABLE);
+        }
+        LinkState::Closed | LinkState::Local => anyhow::bail!(UNAVAILABLE),
+        _ => Ok(()),
+    }
+}
+
+/// How long a model that could not be loaded is not tried again: each try
+/// reads and digests half a gigabyte.
+const BROKEN: Duration = Duration::from_secs(10 * 60);
+
+/// How long a question of the search index waits for the encoder, which may
+/// have a passage or a question of the context engine's.
+const PATIENCE: Duration = Duration::from_millis(400);
+
+/// How long the context engine waits for it: the first time it is read, which
+/// takes seconds.
+const LONG: Duration = Duration::from_secs(60);
+
+/// The embedding model installed on this device. It is read when it is first
+/// wanted and then stays: one encoder a process, lent to one at a time,
+/// whoever asks (JS/AD-8).
+pub struct Model {
+    dir: PathBuf,
+    library: PathBuf,
+    desk: Mutex<Desk>,
+    /// Told when anything on the desk changed.
+    moved: Condvar,
+}
+
+struct Desk {
+    encoder: Place,
+    /// Those who wait for it. A passage has all the time there is, so it is
+    /// not begun before them.
+    waiting: usize,
+}
+
+/// Where the encoder is.
+enum Place {
+    NotYet,
+    /// Being read, or about to be.
+    Wanted,
+    Here(Box<Encoder>),
+    Lent,
+    Broken(Instant),
+}
+
+/// The encoder, for as long as it is needed. It comes back even from one who
+/// panics.
+struct Loan<'a> {
+    model: &'a Model,
+    encoder: Option<Box<Encoder>>,
+}
+
+impl Loan<'_> {
+    fn query(&mut self, text: &str) -> Result<Vec<f32>> {
+        self.encoder.as_mut().context(UNAVAILABLE)?.query(text)
+    }
+
+    fn passage(&mut self, text: &str) -> Result<Vec<f32>> {
+        self.encoder.as_mut().context(UNAVAILABLE)?.passage(text)
+    }
+}
+
+impl Drop for Loan<'_> {
+    fn drop(&mut self) {
+        let mut desk = self.model.desk();
+        desk.encoder = self.encoder.take().map_or(Place::NotYet, Place::Here);
+        drop(desk);
+        self.model.moved.notify_all();
+    }
+}
+
+impl Model {
+    /// The process's one model under `home`, if any was put there.
+    fn shared(home: &Path) -> Arc<Self> {
+        static MODEL: OnceLock<Arc<Model>> = OnceLock::new();
+        Arc::clone(MODEL.get_or_init(|| {
+            let library = if cfg!(target_os = "macos") {
+                "libonnxruntime.dylib"
+            } else {
+                "libonnxruntime.so"
+            };
+            let model = Arc::new(Self {
+                dir: home.join("model"),
+                library: home.join(library),
+                desk: Mutex::new(Desk {
+                    encoder: Place::NotYet,
+                    waiting: 0,
+                }),
+                moved: Condvar::new(),
+            });
+            // Made here and not when the model is first wanted: the runtime's
+            // threads take the priority of the one that loads it, and the
+            // index wants it from a thread that stands behind all others.
+            let reader = Arc::clone(&model);
+            let thread = std::thread::Builder::new().name("keeper-model".to_owned());
+            if let Err(error) = thread.spawn(move || reader.read()) {
+                tracing::warn!(%error, "the embedding model cannot be read");
+                model.desk().encoder = Place::Broken(Instant::now());
+            }
+            model
+        }))
+    }
+
+    /// The process's one model; `None` where none is installed.
+    #[must_use]
+    pub fn installed() -> Option<Arc<Self>> {
+        let model = Self::shared(&home()?);
+        let artifacts = ["model.onnx", "tokenizer.json"].map(|name| model.dir.join(name));
+        let there = model.library.is_file() && artifacts.iter().all(|artifact| artifact.is_file());
+        there.then_some(model)
+    }
+
+    /// The vector of a question. `None` when the model cannot, or when it is
+    /// not free within some tenths of a second: ask again later.
+    #[must_use]
+    pub fn query(&self, text: &str) -> Option<Vec<f32>> {
+        self.lend(PATIENCE)?.query(text).ok()
+    }
+
+    /// The vector of a passage. `None` when the model cannot, and at once when
+    /// someone else has it or waits for it, or it is not read yet: ask again
+    /// later.
+    #[must_use]
+    pub fn passage(&self, text: &str) -> Option<Vec<f32>> {
+        self.lend(Duration::ZERO)?.passage(text).ok()
+    }
+
+    /// Waits until the model is read, at most `patience`.
+    pub fn ready(&self, patience: Duration) -> bool {
+        self.lend(patience).is_some()
+    }
+
+    fn desk(&self) -> MutexGuard<'_, Desk> {
+        self.desk.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The encoder, once it is free, if it is within `patience`.
+    fn lend(&self, patience: Duration) -> Option<Loan<'_>> {
+        let began = Instant::now();
+        let mut desk = self.desk();
+        let in_no_hurry = patience.is_zero();
+        loop {
+            match &desk.encoder {
+                Place::Here(_) if in_no_hurry && desk.waiting > 0 => return None,
+                Place::Here(_) => {
+                    let Place::Here(encoder) = std::mem::replace(&mut desk.encoder, Place::Lent)
+                    else {
+                        return None;
+                    };
+                    return Some(Loan {
+                        model: self,
+                        encoder: Some(encoder),
+                    });
+                }
+                Place::Broken(at) if at.elapsed() < BROKEN => return None,
+                Place::NotYet | Place::Broken(_) => {
+                    desk.encoder = Place::Wanted;
+                    self.moved.notify_all();
+                }
+                Place::Wanted | Place::Lent => {}
+            }
+            let left = patience.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                return None;
+            }
+            desk.waiting += 1;
+            desk = self
+                .moved
+                .wait_timeout(desk, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+            desk.waiting -= 1;
+        }
+    }
+
+    /// The thread that reads the model, each time it is wanted.
+    fn read(&self) {
+        loop {
+            let mut desk = self.desk();
+            while !matches!(desk.encoder, Place::Wanted) {
+                desk = self
+                    .moved
+                    .wait(desk)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            drop(desk);
+            let began = Instant::now();
+            let load = || Encoder::load(&self.dir, &self.library);
+            let loaded = catch_unwind(AssertUnwindSafe(load))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("the runtime panicked")));
+            let encoder = match loaded {
+                Ok(encoder) => {
+                    let took_ms = began.elapsed().as_millis();
+                    tracing::info!(took_ms, "the embedding model is loaded");
+                    Place::Here(Box::new(encoder))
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "the embedding model could not be loaded");
+                    Place::Broken(Instant::now())
+                }
+            };
+            self.desk().encoder = encoder;
+            self.moved.notify_all();
+        }
+    }
+}
+
+/// The context engine's snapshot of one domain, for the search index of the
+/// same device: read by who it is of, whether or not a [`Context`] follows
+/// that domain in this process now.
+pub struct Snapshot {
+    root: PathBuf,
+    source: Source,
+    since: Instant,
+    /// The files it has and of which bytes, as last listed: it is asked of
+    /// every file of a drive, and has a few of them.
+    listed: Mutex<Option<(sync::Stamp, HashMap<String, String>)>>,
+}
+
+/// What a [`Snapshot`] has of a file.
+pub enum Held {
+    /// Its text, with the passages it was embedded in.
+    Here(Document),
+    /// Not now, but maybe in a moment: its next generation is being written,
+    /// and until that is done the last one may not be read.
+    Soon,
+    No,
+}
+
+/// How long after it was opened a [`Snapshot`] says [`Held::Soon`]: vectors
+/// come with it, where a text taken from elsewhere is embedded here, a
+/// passage at a time. A first transfer may take longer than anyone waits for
+/// words.
+const RENEWAL: Duration = Duration::from_secs(120);
+
+impl Snapshot {
+    /// `None` where no context engine is installed.
+    #[must_use]
+    pub fn of(server: &str, source: &Source) -> Option<Self> {
+        Some(Self {
+            root: root(&home()?, server, source).ok()?,
+            source: source.clone(),
+            since: Instant::now(),
+            listed: Mutex::default(),
+        })
+    }
+
+    /// What it has of the file `entry`, of the bytes `content` names.
+    #[must_use]
+    pub fn read(&self, entry: &str, content: &str) -> Held {
+        let read = self.lists(entry, content).and_then(|listed| match listed {
+            true => self.leased(|db| sync::document(db, entry, content)),
+            false => Ok(None),
+        });
+        match read {
+            Ok(Some(document)) => Held::Here(document),
+            Err(_) if self.since.elapsed() < RENEWAL && sync::renewing(&self.root) => Held::Soon,
+            _ => Held::No,
+        }
+    }
+
+    fn lists(&self, entry: &str, content: &str) -> Result<bool> {
+        let stamp = sync::stamp(&self.root).context(UNAVAILABLE)?;
+        let mut listed = self.listed.lock().unwrap_or_else(PoisonError::into_inner);
+        if listed.as_ref().is_none_or(|(of, _)| *of != stamp) {
+            *listed = Some((stamp, self.leased(sync::listing)?));
+        }
+        let files = listed.as_ref().map(|(_, files)| files);
+        Ok(files.and_then(|files| files.get(entry)).map(String::as_str) == Some(content))
+    }
+
+    /// The lease and the domain are checked as [`Session::execute`] checks
+    /// them: before the read, and again before it is let out.
+    fn leased<T>(&self, read: impl FnOnce(&rusqlite::Connection) -> Result<T>) -> Result<T> {
+        let open = || -> Result<(rusqlite::Connection, String)> {
+            admitted(&self.root, &self.source)?;
+            let db = sync::open(&self.root, &self.source.client)?;
+            let generation = identity(&db, &self.source.database)?;
+            Ok((db, generation))
+        };
+        let (db, generation) = open()?;
+        let answer = read(&db)?;
+        drop(db);
+        ensure!(open()?.1 == generation, UNAVAILABLE);
+        Ok(answer)
+    }
 }
 
 pub struct Session {
@@ -38,15 +360,11 @@ impl Context {
     pub fn configured(
         source: impl Fn() -> Option<(String, Source)> + Send + Sync + 'static,
     ) -> Option<Arc<Self>> {
-        let home = PathBuf::from(std::env::var_os("KEEPER_CONTEXT_DIR")?);
-        let meta = home.symlink_metadata().ok()?;
-        if !home.is_absolute() || !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
-            return None;
-        }
+        let home = home()?;
         let context = Arc::new(Self {
+            model: Model::shared(&home),
             home,
             source: Box::new(source),
-            encoder: Mutex::default(),
             proposals: std::env::var_os("KEEPER_CONTEXT_PROPOSALS").is_some_and(|s| s == "review"),
         });
         tokio::spawn(follow(Arc::downgrade(&context)));
@@ -62,14 +380,7 @@ impl Context {
 
     fn bind(&self) -> Result<Binding> {
         let (server, source) = (self.source)().context(UNAVAILABLE)?;
-        // No joins between different servers, actors, domains or device pairings.
-        use sha2::Digest;
-        let scope =
-            serde_json::to_vec(&(&server, &source.database, &source.actor, &source.client))?;
-        let root = self.home.join(format!(
-            "state-{}",
-            hex::encode(sha2::Sha256::digest(scope))
-        ));
+        let root = root(&self.home, &server, &source)?;
         if !root.exists() {
             fs::DirBuilder::new().mode(0o700).create(&root)?;
         }
@@ -78,14 +389,7 @@ impl Context {
             server,
             source,
         };
-        match binding.source.replica.watch().borrow().link {
-            LinkState::Refused => {
-                sync::deny(&binding.root);
-                anyhow::bail!(UNAVAILABLE);
-            }
-            LinkState::Closed | LinkState::Local => anyhow::bail!(UNAVAILABLE),
-            _ => {}
-        }
+        admitted(&binding.root, &binding.source)?;
         Ok(binding)
     }
 
@@ -100,25 +404,6 @@ impl Context {
             UNAVAILABLE
         );
         Ok(())
-    }
-
-    fn encode(&self, text: &str) -> Result<Vec<f32>> {
-        let mut encoder = self
-            .encoder
-            .lock()
-            .map_err(|_| anyhow::anyhow!(UNAVAILABLE))?;
-        if encoder.is_none() {
-            let lib = if cfg!(target_os = "macos") {
-                "libonnxruntime.dylib"
-            } else {
-                "libonnxruntime.so"
-            };
-            *encoder = Some(Encoder::load(
-                &self.home.join("model"),
-                &self.home.join(lib),
-            )?);
-        }
-        encoder.as_mut().context(UNAVAILABLE)?.query(text)
     }
 
     fn refresh(&self, binding: &Binding) -> Result<()> {
@@ -256,7 +541,7 @@ impl Session {
         let answer = self
             .engine
             .call(&db, name, &input["arguments"], &mut |text| {
-                context.encode(text)
+                context.model.lend(LONG).context(UNAVAILABLE)?.query(text)
             })?;
         drop(db);
         context.check(&binding)?;
@@ -353,5 +638,171 @@ impl Session {
         let mut rows = source.replica.remote_query(name, params)?;
         ensure!(rows.len() == 1 && current()? == generation, UNAVAILABLE);
         Ok(Value::Object(rows.pop().context(UNAVAILABLE)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use keeper_ports::{Opener as _, ReplicaSpec};
+    use keeper_testkit::{blob_id, FakeOpener, FakeReplica};
+
+    use super::*;
+
+    const SERVER: &str = "https://hq.example/";
+
+    /// A context engine's private directory, named in the environment (each
+    /// test is a process of its own under nextest), and a linked replica.
+    fn installed() -> (tempfile::TempDir, Source, Arc<FakeReplica>) {
+        let dir = tempfile::tempdir().expect("a directory");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("private");
+        std::env::set_var("KEEPER_CONTEXT_DIR", dir.path());
+        let opener = FakeOpener::default();
+        let spec = ReplicaSpec {
+            database: "tgdrive".to_owned(),
+            path: dir.path().join("fake"),
+            client_id: None,
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        };
+        let source = Source {
+            database: "tgdrive".to_owned(),
+            replica: opener.open(spec).expect("a replica"),
+            actor: "ana".to_owned(),
+            client: "ana.1".to_owned(),
+        };
+        let fake = opener.all().pop().expect("the one opened");
+        fake.set(LinkState::Connected);
+        (dir, source, fake)
+    }
+
+    /// The snapshot's `generation` holding `text` as the file `note`, brought
+    /// as the server brings it.
+    fn bring(root: &Path, generation: char, text: &str) {
+        if !root.exists() {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(root)
+                .expect("made");
+        }
+        let hex = |id: String| id.trim_start_matches("sha256:").to_owned();
+        let mut vector = [0_u8; DIM * 4];
+        vector[..4].copy_from_slice(&1_f32.to_le_bytes());
+        let pin = json!({"entry_id": "note", "revision": "1", "content_id": blob_id(text.as_bytes()),
+                         "node_id": null});
+        let expires = u64::try_from(chrono::Utc::now().timestamp_millis()).expect("now") + 60_000;
+        let generation = generation.to_string().repeat(64);
+        sync::refresh(root, "ana.1", &mut |request| {
+            let mut answer = json!({"version": 2, "profile": PROFILE, "epoch": "1"});
+            if request["kind"] == "manifest" {
+                let known = request["known"] == json!(generation);
+                let mut file = pin.clone();
+                file["size"] = json!(text.len());
+                answer["domain"] = json!("tgdrive");
+                answer["generation"] = json!(generation);
+                answer["unchanged"] = json!(known);
+                answer["expires_ms"] = json!(expires);
+                answer["files"] = if known { json!([]) } else { json!([file]) };
+                answer["nodes"] = json!([]);
+                answer["edges"] = json!([]);
+            } else {
+                use base64::Engine as _;
+                let mut file = pin.clone();
+                file["title"] = json!("Note");
+                file["text"] = json!(text);
+                file["bindings"] = json!([{
+                    "ordinal": 1, "byte_start": 0, "byte_end": text.len(), "heading": "",
+                    "input_digest": hex(blob_id(format!("Note\n\n{text}").as_bytes())),
+                    "vector_digest": hex(blob_id(&vector)),
+                    "vector": base64::engine::general_purpose::STANDARD.encode(vector),
+                }]);
+                answer["files"] = json!([file]);
+            }
+            Ok(answer)
+        })
+        .expect("brought");
+    }
+
+    fn text(held: Held) -> Option<String> {
+        match held {
+            Held::Here(document) => Some(document.text),
+            Held::Soon => panic!("nobody writes it"),
+            Held::No => None,
+        }
+    }
+
+    /// JS/AD-8: the snapshot of the domain gives a file's text with its
+    /// vectors, only of the bytes asked for, only while its lease and the
+    /// domain's link admit it, and it is read again after a new generation.
+    #[test]
+    fn the_snapshot_is_read_under_its_lease() {
+        let (dir, source, link) = installed();
+        let snapshot = Snapshot::of(SERVER, &source).expect("installed");
+        let ask = |text: &str| snapshot.read("note", &blob_id(text.as_bytes()));
+        assert!(matches!(ask("one"), Held::No), "there is none yet");
+
+        let at = root(dir.path(), SERVER, &source).expect("a place");
+        bring(&at, 'a', "one");
+        let Held::Here(document) = ask("one") else {
+            panic!("held");
+        };
+        assert_eq!(document.text, "one");
+        let [passage] = document.passages.as_slice() else {
+            panic!("one passage");
+        };
+        assert_eq!((passage.start, passage.end), (0, 3));
+        assert_eq!((passage.vector.len(), passage.vector[0]), (DIM, 1.0));
+        assert_eq!(text(ask("two")), None, "other bytes");
+
+        bring(&at, 'b', "two");
+        assert_eq!(text(ask("two")).as_deref(), Some("two"));
+        assert_eq!(text(ask("one")), None, "the last generation's");
+
+        // Another device, person or server has none of it.
+        for (server, client) in [("https://other.example/", "ana.1"), (SERVER, "ana.2")] {
+            let mut source = source.clone();
+            source.client = client.to_owned();
+            let other = Snapshot::of(server, &source).expect("installed");
+            assert_eq!(text(other.read("note", &blob_id(b"two"))), None);
+        }
+
+        for closed in [LinkState::Local, LinkState::Closed] {
+            link.set(closed);
+            assert_eq!(text(ask("two")), None, "{closed:?}");
+        }
+        link.set(LinkState::Offline);
+        assert_eq!(text(ask("two")).as_deref(), Some("two"), "the lease stands");
+        link.set(LinkState::Refused);
+        assert_eq!(text(ask("two")), None);
+        link.set(LinkState::Connected);
+        assert_eq!(text(ask("two")), None, "a refusal ends the lease");
+    }
+
+    /// A model that is not read yet, or cannot be, keeps nobody: a passage is
+    /// answered at once, a question within its patience.
+    #[test]
+    fn a_model_that_cannot_be_read_keeps_nobody() {
+        let (dir, _source, _link) = installed();
+        assert!(Model::installed().is_none(), "nothing is installed");
+        fs::create_dir(dir.path().join("model")).expect("made");
+        for file in [
+            "model/model.onnx",
+            "model/tokenizer.json",
+            "libonnxruntime.so",
+        ] {
+            fs::write(dir.path().join(file), "no model").expect("written");
+        }
+        fs::write(dir.path().join("libonnxruntime.dylib"), "none").expect("written");
+        let model = Model::installed().expect("files are there");
+        assert!(Arc::ptr_eq(&model, &Model::installed().expect("still")));
+        let began = Instant::now();
+        assert!(model.passage("a passage").is_none());
+        assert!(began.elapsed() < Duration::from_millis(100));
+        assert!(model.query("a question").is_none());
+        assert!(began.elapsed() < PATIENCE + Duration::from_millis(500));
+        assert!(!model.ready(LONG), "found broken, not waited for");
+        assert!(matches!(model.desk().encoder, Place::Broken(_)));
+        assert!(model.query("another").is_none());
+        assert!(began.elapsed() < Duration::from_secs(10));
     }
 }
