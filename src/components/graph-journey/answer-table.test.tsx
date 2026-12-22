@@ -74,7 +74,9 @@ const node = (title: string) => nodeOf(placed(title));
 const listOf = (nodes: GraphPlacedNodeVm[], more = 0) =>
   cell({
     kind: "list",
-    text: nodes.map(({ node }) => node.title).join(", "),
+    text:
+      nodes.map(({ node }) => node.title).join(", ") +
+      (more > 0 ? `, … (${nodes.length + more} files)` : ""),
     value: [
       ...nodes.map(({ node }) => node.id),
       ...Array.from({ length: more }, (_, n) => `more-${n}`),

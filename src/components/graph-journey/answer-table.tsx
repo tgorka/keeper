@@ -4,10 +4,11 @@
  * of a list is; one row alone as a sheet, its path drawn down the stone. And the button that copies
  * it.
  *
- * All that only an answer with columns needs is here, in a chunk of its own (INV-15). What a drive
- * supplies is React text (INV-12).
+ * All that only an answer with columns needs is here, in a chunk of its own (INV-15). It imports no
+ * module of the river's own chunk, which stays one entry with one export: what it shares with the
+ * list is handed to it ({@link AnswerTools}). What a drive supplies is React text (INV-12).
  */
-import { ArrowUpRight, ChevronDown, ChevronUp, Hash } from "lucide-react";
+import { ChevronDown, ChevronUp, Hash, type LucideIcon } from "lucide-react";
 import {
   createContext,
   Fragment,
@@ -35,11 +36,10 @@ import {
   type Way,
 } from "./answer-cells";
 import { type CopyAs, copied } from "./answer-copy";
-import { driveKey, type SearchHit } from "./atlas";
+import type { SearchHit } from "./atlas";
 import type { RiverMenuEntry } from "./context-menu";
-import { DriveMark } from "./drive-marks";
-import { hitPlace, SEARCH_STONE } from "./search-stone";
-import { fileType } from "./stone-face";
+import type { DriveMark } from "./drive-marks";
+import type { fileType } from "./stone-face";
 import type { AnswerCell, AnswerPart } from "./use-search";
 import "./answer-table.css";
 
@@ -52,8 +52,22 @@ const [TEXT, HEAD, DRIVE] = [23, 34, 40];
 /** The air over and under a row's text, at least and at most. */
 const [LEAST_AIR, MOST_AIR] = [5, 11];
 
+/** What a thing looks like and where it is, as the stone's list has it. */
+export interface AnswerTools {
+  /** The stone's id among the map's. */
+  of: string;
+  fileType: typeof fileType;
+  DriveMark: typeof DriveMark;
+  /** What opens a file. */
+  Arrow: LucideIcon;
+  /** Where a result is, in words. */
+  placeOf(hit: SearchHit): string;
+}
+
 export interface AnswerTableProps {
   parts: readonly AnswerPart[];
+  /** The same at every drawing. */
+  tools: AnswerTools;
   /** The result that is picked, by its id. */
   picked: string | null;
   canOpen(hit: SearchHit): boolean;
@@ -69,7 +83,7 @@ export interface AnswerTableProps {
 
 /** What a thing in a cell needs of the table around it. */
 interface Acts
-  extends Pick<AnswerTableProps, "picked" | "canOpen" | "onPick" | "onOpen" | "onMenu"> {
+  extends Pick<AnswerTableProps, "tools" | "picked" | "canOpen" | "onPick" | "onOpen" | "onMenu"> {
   /** The one thing Tab goes to; the arrows go to the others. */
   tab: string | null;
 }
@@ -90,7 +104,11 @@ function ThingLink({ thing, at, open }: { thing: Thing; at: string; open?: boole
     );
   }
   const collection = node.kind === "Collection";
-  const { Icon, tone } = fileType({ title, collection, extension: hit.placed?.fileExtension });
+  const { Icon, tone } = acts.tools.fileType({
+    title,
+    collection,
+    extension: hit.placed?.fileExtension,
+  });
   const picked = acts.picked === hit.id;
   return (
     <>
@@ -101,7 +119,7 @@ function ThingLink({ thing, at, open }: { thing: Thing; at: string; open?: boole
         className="journey-answer-thing"
         data-tone={tone}
         data-row={hit.id}
-        data-row-of={SEARCH_STONE}
+        data-row-of={acts.tools.of}
         data-at={at}
         tabIndex={acts.tab === at ? 0 : -1}
         aria-current={picked ? "true" : undefined}
@@ -134,11 +152,18 @@ function ThingLink({ thing, at, open }: { thing: Thing; at: string; open?: boole
             acts.onOpen(hit);
           }}
         >
-          <ArrowUpRight className="size-4" aria-hidden />
+          <acts.tools.Arrow className="size-4" aria-hidden />
         </button>
       )}
     </>
   );
+}
+
+/** Where a thing with room to itself is. */
+function Where({ hit }: { hit: SearchHit | null }) {
+  const acts = useContext(ActsContext);
+  if (hit === null || acts === null) return null;
+  return <span className="journey-answer-where">{acts.tools.placeOf(hit)}</span>;
 }
 
 /** Some things, and how many more: a press shows those that came with them. */
@@ -214,9 +239,7 @@ function PathTrail({ path, at }: { path: Path; at: string }) {
           )}
           <span className="journey-answer-stop">
             <ThingLink thing={thing} at={`${at}.${n}`} open />
-            {thing.hit !== null && (
-              <span className="journey-answer-where">{hitPlace(thing.hit)}</span>
-            )}
+            <Where hit={thing.hit} />
           </span>
         </li>
       ))}
@@ -258,9 +281,7 @@ function CellIn({
       return (
         <span className="journey-answer-one">
           <ThingLink thing={shown.thing} at={`${at}.0`} open />
-          {alone && shown.thing.hit !== null && (
-            <span className="journey-answer-where">{hitPlace(shown.thing.hit)}</span>
-          )}
+          {alone && <Where hit={shown.thing.hit} />}
         </span>
       );
     case "things":
@@ -299,7 +320,7 @@ const acting = ({ cells }: Line): boolean =>
   cells.some(({ hits }) => hits.some((hit) => hit !== null));
 
 export default function AnswerTable(props: AnswerTableProps) {
-  const { parts, picked, canOpen, onPick, onOpen, onMenu, onLeaveTop } = props;
+  const { parts, tools, picked, canOpen, onPick, onOpen, onMenu, onLeaveTop } = props;
   const { reveal, onRevealed } = props;
   const region = useRef<HTMLElement>(null);
   const columns = useMemo(() => columnsOf(parts), [parts]);
@@ -516,8 +537,8 @@ export default function AnswerTable(props: AnswerTableProps) {
   };
 
   const acts = useMemo<Acts>(
-    () => ({ picked, canOpen, onPick, onOpen, onMenu, tab }),
-    [picked, canOpen, onPick, onOpen, onMenu, tab],
+    () => ({ tools, picked, canOpen, onPick, onOpen, onMenu, tab }),
+    [tools, picked, canOpen, onPick, onOpen, onMenu, tab],
   );
   /** A right click beside a row's things is on the row: on its first. */
   const rowMenu = (cells: readonly AnswerCell[]) => (event: MouseEvent<HTMLElement>) => {
@@ -541,7 +562,7 @@ export default function AnswerTable(props: AnswerTableProps) {
         data-more={seen.more}
         data-down={seen.down ? "" : undefined}
         aria-label="Rows"
-        // biome-ignore lint/a11y/noNoninteractiveTabindex: what scrolls and holds no control is reached by keyboard.
+        // What scrolls and holds nothing to go to is reached by keyboard itself.
         tabIndex={goes ? undefined : 0}
         onScroll={look}
         onKeyDown={onKeyDown}
@@ -589,12 +610,12 @@ export default function AnswerTable(props: AnswerTableProps) {
                 </tr>
               </thead>
               {parts.map(({ drive, rows }) => (
-                <tbody key={driveKey(drive)}>
+                <tbody key={`${drive.server} ${drive.domain}`}>
                   {parts.length > 1 && at + 1 < drawn && (
                     <tr className="journey-answer-drive">
                       <th scope="rowgroup" colSpan={Math.max(1, columns.length)}>
                         <span>
-                          <DriveMark drive={drive} /> {drive.domain}
+                          <tools.DriveMark drive={drive} /> {drive.domain}
                           <small>
                             {count(rows.length)} {rows.length === 1 ? "row" : "rows"}
                           </small>

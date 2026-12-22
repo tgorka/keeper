@@ -13,7 +13,6 @@ import { flushSync } from "react-dom";
 import { logFailure } from "@/lib/failure";
 import { usePlatformStore } from "@/lib/stores/platform";
 import { NO_TEXT_SUBSTITUTION } from "@/lib/text-entry";
-import { Told } from "../told";
 import { Builder } from "./builder";
 import { says } from "./complete";
 import type { CypherPanelProps } from "./contract";
@@ -30,6 +29,7 @@ import {
   templateInWords,
   writeTemplate,
 } from "./templates";
+import { Told } from "./told";
 import { useCheck } from "./use-check";
 import { writeName } from "./write-name";
 import "./cypher.css";

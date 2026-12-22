@@ -69,6 +69,9 @@ export function whereFound(drives: readonly string[]): string {
   return drives.length === 1 ? `in ${drives[0]}` : `in ${drives.length} drives`;
 }
 
+/** A sentence of the Cypher engine's: the words of a query it puts in backticks, in quotes. */
+export const quoted = (sentence: string): string => sentence.replace(/`([^`]+)`/g, "“$1”");
+
 /** Which drives are waited for. */
 export function awaited(away: readonly string[]): string {
   return `${away.join(" and ")} ${away.length === 1 ? "is" : "are"} not on this device yet.`;
@@ -84,7 +87,7 @@ export function nothingFound({ question: { how } }: SearchAnswer): string {
 export function announced(answer: SearchAnswer | null): string {
   if (answer === null) return "";
   if (answer.status === "failed") return answer.error ?? "";
-  if (answer.problem !== null) return answer.problem.message.replace(/`/g, "");
+  if (answer.problem !== null) return quoted(answer.problem.message);
   if (answer.nowhere) return awaited(answer.away);
   if (answer.count === 0) return nothingFound(answer);
   if (answer.question.how === "cypher") return plural(answer.count, "row", "rows");

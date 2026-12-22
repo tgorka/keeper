@@ -61,6 +61,17 @@
   --cell: max(9.5em, calc((72cqw - 5em) / var(--wide)));
 }
 
+.journey-answer-drive > th {
+  position: sticky;
+  z-index: 1;
+  top: 33px;
+  padding: 16px 0 6px;
+  color: var(--journey-ink);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+}
+
 .journey-answer-table > thead th {
   position: sticky;
   z-index: 2;
@@ -73,6 +84,14 @@
   letter-spacing: 0.06em;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.journey-answer-table > thead + tbody > .journey-answer-drive > th {
+  padding-top: 6px;
+}
+
+.journey-answer[data-down] .journey-answer-drive > th {
+  background: var(--ground);
 }
 
 /* The rows go under the names of the columns once they scroll. */
@@ -105,25 +124,6 @@
 /* The row under the hand, as on the list. */
 .journey-answer-table > tbody > tr[data-index]:hover > td {
   background: color-mix(in srgb, var(--river-edge-contains) 3.92%, transparent);
-}
-
-.journey-answer-drive > th {
-  position: sticky;
-  z-index: 1;
-  top: 33px;
-  padding: 16px 0 6px;
-  color: var(--journey-ink);
-  font-size: 13px;
-  font-weight: 600;
-  line-height: 18px;
-}
-
-.journey-answer-table > thead + tbody > .journey-answer-drive > th {
-  padding-top: 6px;
-}
-
-.journey-answer[data-down] .journey-answer-drive > th {
-  background: var(--ground);
 }
 
 .journey-answer-drive > th > span {

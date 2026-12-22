@@ -5,7 +5,7 @@ export function Told({ text }: { text: string }) {
       part
     ) : (
       // biome-ignore lint/suspicious/noArrayIndexKey: a sentence's words never move.
-      <code key={at} className="journey-told">
+      <code key={at} className="cypher-told">
         {part}
       </code>
     ),

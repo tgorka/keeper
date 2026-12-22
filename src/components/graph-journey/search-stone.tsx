@@ -5,7 +5,7 @@
  * stand on it as a table, which is loaded for them (`answer-table.tsx`). What a drive supplies is
  * React text (INV-12).
  */
-import { ChevronDown, File as FileIcon, Info, X } from "lucide-react";
+import { ArrowUpRight, ChevronDown, File as FileIcon, Info, X } from "lucide-react";
 import { type ComponentType, lazy, type MouseEvent, Suspense, useId } from "react";
 import type {
   DomainVm,
@@ -14,17 +14,16 @@ import type {
   GraphSearchPartVm,
 } from "@/lib/core/gen/operations";
 import { cn } from "@/lib/utils";
-import type { AnswerCopyProps } from "./answer-table";
+import type { AnswerCopyProps, AnswerTools } from "./answer-table";
 import type { CypherApart, SearchHit } from "./atlas";
 import type { RiverMenuEntry } from "./context-menu";
 import { DriveMark, NodeDrives } from "./drive-marks";
 import { Chip } from "./finder";
 import type { Rect } from "./layout";
-import { awaited, namedFilters, nothingFound, whereFound } from "./search-bar";
+import { awaited, namedFilters, nothingFound, quoted, whereFound } from "./search-bar";
 import type { SearchQuestion } from "./search-question";
 import { Lantern } from "./stone";
 import { Boulder, FaceList, FaceRow, fileType } from "./stone-face";
-import { Told } from "./told";
 import {
   type AnswerCut,
   everywhere,
@@ -303,6 +302,7 @@ export function SearchStone(props: SearchStoneProps) {
               // Another question starts at its top; the same one read again stays where it is.
               key={JSON.stringify(question)}
               parts={answer.table}
+              tools={TOOLS}
               picked={selected}
               canOpen={props.canOpen}
               onPick={props.onPick}
@@ -364,6 +364,14 @@ function NoTable() {
     </p>
   );
 }
+/** What a table draws its things with, as the list here does. */
+const TOOLS: AnswerTools = {
+  of: SEARCH_STONE,
+  fileType,
+  DriveMark,
+  Arrow: ArrowUpRight,
+  placeOf: hitPlace,
+};
 const NoCopy = (_: AnswerCopyProps) => null;
 const AnswerTable = lazy(() => loadAnswerTable().catch(() => ({ default: NoTable })));
 const AnswerCopy = lazy<ComponentType<AnswerCopyProps>>(async () => {
@@ -416,7 +424,7 @@ function toldApart(apart: readonly CypherApart[]): string[] {
   return [
     ...(lacking.length === 0 ? [] : [`${lacking.join(", ")}.`]),
     ...apart.flatMap(({ domain, lacks, why }) =>
-      lacks !== null ? [] : why.includes(domain) ? why : `${domain}: ${why}`,
+      lacks !== null ? [] : quoted(why.includes(domain) ? why : `${domain}: ${why}`),
     ),
   ];
 }
@@ -433,7 +441,7 @@ function Notes({
 }) {
   const { question, index, problem, partial, error, cut, apart, away } = answer;
   const said = [
-    ...(problem === null ? [] : [problem.message]),
+    ...(problem === null ? [] : [quoted(problem.message)]),
     ...(away.length === 0 ? [] : [awaited(away)]),
     ...(index?.words === "building"
       ? [
@@ -464,7 +472,7 @@ function Notes({
       )}
       {said.map((sentence) => (
         <p key={sentence} className="journey-found-note" role="status">
-          <Told text={sentence} />
+          {sentence}
         </p>
       ))}
     </>

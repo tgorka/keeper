@@ -3,15 +3,14 @@
  * of them and how many more, a path, a number that stands in line with the others of its column, or
  * words.
  *
- * A drive draws the first {@link DRAWN} nodes of a cell and says all of them in its `value`: a node
- * there is its id, a path its nodes' and relations' ids in turn.
+ * A drive draws the first nodes of a cell — twenty, and fewer once a row has drawn very many — and
+ * says all of them in its `value`: a node there is its id, a path its nodes' and relations' ids in
+ * turn.
  */
 import type { GraphCypherRelationVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import type { SearchHit } from "./atlas";
 import type { AnswerCell, AnswerPart } from "./use-search";
 
-/** The most nodes a cell comes with. */
-const DRAWN = 20;
 /** Things of a list that are shown before the person asks for the others. */
 export const FEW = 3;
 /** Digits after the point that are shown: the rest is in the cell's title, and in what is copied. */
@@ -54,11 +53,14 @@ function thingsOf({ nodes, hits }: AnswerCell): Thing[] {
   return nodes.map(({ node }, at) => ({ title: node.title, node, hit: hits[at] ?? null }));
 }
 
-/** Whether `ids` are those of a cell's nodes, all of them or as many as are drawn. */
-function areNodes(ids: readonly unknown[], { nodes }: AnswerCell): boolean {
+/** The end of a cell's words when not all of its nodes were drawn. */
+const CUT = /… \(\d+ \w+\)$/;
+
+/** Whether `ids` are those of a cell's nodes: all of them, or the first where the drive says so. */
+function areNodes(ids: readonly unknown[], { nodes, text }: AnswerCell): boolean {
   return (
     nodes.length > 0 &&
-    nodes.length === Math.min(ids.length, DRAWN) &&
+    (nodes.length === ids.length || (nodes.length < ids.length && CUT.test(text))) &&
     nodes.every(({ node }, at) => node.id === ids[at])
   );
 }

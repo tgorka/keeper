@@ -43,7 +43,12 @@ const none = cell({ kind: "null" });
 const node = (one: GraphPlacedNodeVm) =>
   cell({ kind: "node", text: one.node.title, value: one.node.id, nodes: [one] });
 const list = (nodes: GraphPlacedNodeVm[], ids = nodes.map(({ node }) => node.id)) =>
-  cell({ kind: "list", text: "in words", value: ids, nodes });
+  cell({
+    kind: "list",
+    text: ids.length > nodes.length ? `in words, … (${ids.length} files)` : "in words",
+    value: ids,
+    nodes,
+  });
 /** `a → b ← c`: from `a` to `b`, and against the relation to `c`. */
 const path = cell({
   kind: "path",
@@ -86,8 +91,11 @@ describe("what a cell is", () => {
     const drawn = ids.slice(0, 20).map((id) => placed(id));
     expect(shownOf(list(drawn, ids))).toMatchObject({ is: "things", more: 192 });
     expect(shownOf(list(drawn.slice(0, 7)))).toMatchObject({ is: "things", more: 0 });
+    // Fewer are drawn once their row has many.
+    expect(shownOf(list(drawn.slice(0, 5), ids))).toMatchObject({ is: "things", more: 207 });
     // A list that holds something else beside its nodes says it in words.
-    expect(shownOf(list(drawn.slice(0, 2), ["f0", "f1", "x"])).is).toBe("words");
+    const mixed = cell({ ...list(drawn.slice(0, 2)), text: "f0, f1, x", value: ["f0", "f1", "x"] });
+    expect(shownOf(mixed).is).toBe("words");
   });
 
   it("goes a path step by step, each way its relation goes", () => {
@@ -102,7 +110,12 @@ describe("what a cell is", () => {
     });
     const long = Array.from({ length: 67 }, (_, n) => (n % 2 === 0 ? `n${n / 2}` : `r${n}`));
     const nodes = long.filter((id) => id.startsWith("n")).slice(0, 20);
-    const cut = cell({ kind: "path", value: long, nodes: nodes.map((id) => placed(id)) });
+    const cut = cell({
+      kind: "path",
+      text: "n0 → n1 → … (34 nodes)",
+      value: long,
+      nodes: nodes.map((id) => placed(id)),
+    });
     expect(shownOf(cut)).toMatchObject({ is: "path", more: 14 });
   });
 

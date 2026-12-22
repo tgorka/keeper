@@ -475,7 +475,7 @@ describe("while typing", () => {
   it("refuses to write in the search's own words", async () => {
     await opened({ start: "MATCH (n) DELETE n" });
     await waitFor(() =>
-      expect(line()).toBe("This search only reads. Change things from the map or the inspector."),
+      expect(line()).toBe("A query here only reads the graph: DELETE would change something."),
     );
   });
 

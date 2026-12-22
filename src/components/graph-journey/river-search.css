@@ -630,11 +630,6 @@
   font-size: clamp(11.5px, 2.1cqw, 13px);
 }
 
-/* A word of a query in a sentence: a kind, a key, a relation. */
-.journey-told {
-  font: 600 0.94em var(--font-mono);
-}
-
 .journey-found-next {
   display: flex;
   flex-wrap: wrap;

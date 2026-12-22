@@ -699,7 +699,8 @@ function problemWith(query: string, names: GraphVocabularyOutput): GraphCypherPr
   for (const [i, token] of all.entries()) {
     const typing = i === all.length - 1;
     if (token.type === "word" && WRITES.test(token.text.toUpperCase()) && isKeyword(all, i)) {
-      return at(i, "This search only reads. Change things from the map or the inspector.");
+      const word = token.text.toUpperCase();
+      return at(i, `A query here only reads the graph: \`${word}\` would change something.`);
     }
     const before = text(i - 1);
     if (typing || (token.type !== "word" && token.type !== "name")) continue;
