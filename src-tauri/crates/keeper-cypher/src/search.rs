@@ -218,7 +218,12 @@ impl<'a> Run<'a> {
                     }
                     self.meter.walk(value.reading(), hunt.span)?;
                     if !self.graph.tells(*key, &value) {
-                        let all = self.graph.all();
+                        let graph = self.graph;
+                        let Some(mask) = kinds else {
+                            return self.scan(hunt, k, row, unsure, (*node, kinds), graph.all());
+                        };
+                        let some = (0..).zip(mask.iter()).filter(|(_, wanted)| **wanted);
+                        let all = some.flat_map(|(kind, _)| graph.of_kind(kind)).copied();
                         return self.scan(hunt, k, row, unsure, (*node, kinds), all);
                     }
                     let having = self.lookups.nodes(

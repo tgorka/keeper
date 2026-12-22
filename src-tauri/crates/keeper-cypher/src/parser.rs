@@ -1467,6 +1467,30 @@ impl<'t> Parser<'t> {
         kind
     }
 
+    /// What stands behind the names of kinds that begin `ahead`, as in
+    /// `File`, `!(File|Folder)` and `File:Draft`.
+    fn past_label(&self, ahead: usize) -> usize {
+        let (mut at, mut open) = (ahead, 0usize);
+        loop {
+            while self.is_sign(at, "!") || self.is_sign(at, "(") {
+                open += usize::from(self.is_sign(at, "("));
+                at += 1;
+            }
+            at += 1; // A name, or `%`.
+            while open > 0 && self.is_sign(at, ")") {
+                open -= 1;
+                at += 1;
+            }
+            if !["|", "&", ":", "|:"]
+                .iter()
+                .any(|sign| self.is_sign(at, sign))
+            {
+                return at;
+            }
+            at += 1;
+        }
+    }
+
     /// Whether the bracket `ahead` opens a node of a pattern: what follows
     /// its closing bracket is a relation, or nothing else can be read so.
     fn pattern_ahead(&self, ahead: usize) -> bool {
@@ -1481,16 +1505,17 @@ impl<'t> Parser<'t> {
         if !opens {
             return false;
         }
-        let kind = self.is_sign(ahead + 2, ":");
         if self.is_sign(ahead + 1, ")") || self.is_sign(ahead + 1, ":") {
+            return true;
+        }
+        // `(n:File {`: a condition on a kind has no properties.
+        if self.is_sign(ahead + 2, ":") && self.is_sign(self.past_label(ahead + 3), "{") {
             return true;
         }
         let mut open = 0usize;
         let mut at = ahead;
         while let Some(tok) = self.tok(at) {
             match tok {
-                // `(n:File {`: a condition on a kind has no properties.
-                Tok::Sign("{") if open == 1 && kind => return true,
                 Tok::Sign("(" | "[" | "{") => open += 1,
                 Tok::Sign(")" | "]" | "}") => {
                     open = open.saturating_sub(1);

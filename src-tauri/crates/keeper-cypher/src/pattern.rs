@@ -99,7 +99,12 @@ impl Pattern {
             ));
         }
         let wrong = || Problem::mistake(at, "This is not a pattern `=~` can read.");
-        let too_large = || Problem::limit(at, "This pattern is too large for `=~`.");
+        let too_large = || {
+            Problem::limit(
+                at,
+                "This pattern is too large: let it repeat less, or find a text with `CONTAINS`.",
+            )
+        };
         meter.step(200 + text.len() * 2, at)?;
         let mut reading = meter.take(text.len() * READING, at)?;
         let ast = ast::parse::Parser::new().parse(text).map_err(|_| wrong())?;

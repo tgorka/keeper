@@ -181,18 +181,32 @@ impl Moment {
     }
 
     /// The day and what its clock shows, always to the millisecond: with
-    /// fewer digits some moments would stand before earlier ones.
-    fn clock_text(self) -> String {
+    /// fewer digits some moments would stand before earlier ones. As bytes,
+    /// since a range of dates asks for it at every node.
+    fn clock(self) -> [u8; 23] {
+        let mut out = *b"0000-00-00T00:00:00.000";
+        let (year, month, day) = date_of(self.day);
         let ms = self.ms.unwrap_or(0);
         let seconds = ms / 1000;
-        format!(
-            "{}T{:02}:{:02}:{:02}.{:03}",
-            self.date_text(),
-            seconds / 3600,
-            seconds / 60 % 60,
-            seconds % 60,
-            ms % 1000
-        )
+        for (end, digits, mut n) in [
+            (4, 4, year),
+            (7, 2, month),
+            (10, 2, day),
+            (13, 2, seconds / 3600),
+            (16, 2, seconds / 60 % 60),
+            (19, 2, seconds % 60),
+            (23, 3, ms % 1000),
+        ] {
+            for place in out[..end].iter_mut().rev().take(digits) {
+                *place += u8::try_from(n % 10).unwrap_or(0);
+                n /= 10;
+            }
+        }
+        out
+    }
+
+    fn clock_text(self) -> String {
+        self.clock().map(char::from).iter().collect()
     }
 
     pub fn text(self) -> String {
@@ -307,25 +321,41 @@ impl Moment {
     }
 }
 
-/// `text` when all of it is a day with its time, joined by a `T` or, where the
-/// minutes are there too, by a blank: a title may begin with a day.
+/// `text` when all of it is a day with its time, joined by a `T` or, where it
+/// has seconds, by a blank: a title may begin with a day and an hour.
 fn moment(text: &str) -> Option<Moment> {
     let bytes = text.as_bytes();
-    let formed = (13..=LONGEST).contains(&bytes.len())
-        && (bytes[4], bytes[7]) == (b'-', b'-')
-        && (bytes[10] == b'T' || (bytes[10] == b' ' && bytes[13..].starts_with(b":")));
+    if !(13..=LONGEST).contains(&bytes.len()) || (bytes[4], bytes[7]) != (b'-', b'-') {
+        return None;
+    }
+    let seconds = || [13, 16].iter().all(|at| bytes.get(*at) == Some(&b':'));
+    let formed = bytes[10] == b'T' || (bytes[10] == b' ' && seconds());
     formed.then(|| Moment::parse(text)).flatten()
 }
 
+/// The digits of a second that a moment's text has past the milliseconds.
+fn finer(text: &str) -> &str {
+    let fraction = text.split_once(['.', ',']).map_or("", |(_, after)| after);
+    let end = fraction.find(|c: char| !c.is_ascii_digit());
+    let digits = &fraction[..end.unwrap_or(fraction.len())];
+    digits.get(3..).unwrap_or_default().trim_end_matches('0')
+}
+
 /// How two texts stand to each other under `<`. Two moments stand as they
-/// happen. Beside anything else, a day alone above all, a moment is what its
-/// own clock shows: half past midnight in Warsaw is of that day, though in
-/// UTC it is the day before.
+/// happen; anything else as it is written.
+///
+/// Two rules, on purpose (JS/AD-4): `<`, `<=`, `>` and `>=` between a moment
+/// and a day alone go by the moment's own clock, so a day holds every moment
+/// written on it; `ORDER BY`, `min` and `max` need one order for all texts and
+/// put a moment at its UTC instant ([`instant`]). They can differ for a moment
+/// with an offset near midnight.
 pub(crate) fn beside(a: &str, b: &str) -> Ordering {
     match (moment(a), moment(b)) {
-        (Some(_), Some(_)) => instant(a).cmp(&instant(b)),
-        (Some(a), None) => a.clock_text().as_str().cmp(b),
-        (None, Some(b)) => a.cmp(b.clock_text().as_str()),
+        (Some(one), Some(two)) => {
+            (one.epoch_ms().cmp(&two.epoch_ms())).then_with(|| finer(a).cmp(finer(b)))
+        }
+        (Some(a), None) => a.clock().as_slice().cmp(b.as_bytes()),
+        (None, Some(b)) => a.as_bytes().cmp(b.clock().as_slice()),
         (None, None) => a.cmp(b),
     }
 }
@@ -346,13 +376,7 @@ pub(crate) fn instant(text: &str) -> Cow<'_, str> {
     {
         return Cow::Borrowed(&text[..23]);
     }
-    let mut out = Moment::at(moment.epoch_ms()).clock_text();
-    if let Some((_, fraction)) = text.split_once(['.', ',']) {
-        let end = fraction.find(|c: char| !c.is_ascii_digit());
-        let finer = fraction[..end.unwrap_or(fraction.len())].get(3..);
-        out.push_str(finer.unwrap_or_default().trim_end_matches('0'));
-    }
-    Cow::Owned(out)
+    Cow::Owned(Moment::at(moment.epoch_ms()).clock_text() + finer(text))
 }
 
 /// `10:20:30.5+02:00` as milliseconds of the day by its own clock, and how
@@ -705,6 +729,8 @@ mod tests {
         for other in [
             "2026-12-22",
             "2026-12-22 10",
+            "2026-12-22 10:00",
+            "2026-12-22 10:00:0",
             "2026-12-22 10:00 Meeting",
             "2026-13-22T10:00:00Z",
             "2026-12-22T10:00+01:00[Europe/Warsaw] and more",

@@ -263,17 +263,25 @@ impl Things {
         }
     }
 
-    /// `212 files`, when there are more than are drawn.
+    /// `212 files` or `1 folder`, when there are more than are drawn: a cell
+    /// after its row's last draws none.
     fn all(&self) -> Option<String> {
-        if self.all_nodes > self.most {
-            let things = match self.kind.as_ref().and_then(Option::as_deref) {
-                Some("Collection") => "folders",
-                Some("Resource") => "files",
-                Some(TAG) => "tags",
-                _ => "nodes",
+        let (many, thing) = if self.all_nodes > self.most {
+            let thing = match self.kind.as_ref().and_then(Option::as_deref) {
+                Some("Collection") => "folder",
+                Some("Resource") => "file",
+                Some(TAG) => "tag",
+                _ => "node",
             };
-            return Some(format!("{} {things}", self.all_nodes));
-        }
-        (self.all_relations > self.most).then(|| format!("{} relations", self.all_relations))
+            (self.all_nodes, thing)
+        } else if self.all_relations > self.most {
+            (self.all_relations, "relation")
+        } else {
+            return None;
+        };
+        Some(format!(
+            "{many} {thing}{}",
+            if many == 1 { "" } else { "s" }
+        ))
     }
 }
