@@ -547,8 +547,10 @@ describe("what stands on the search stone", () => {
     drives: [],
     table: null,
     index: null,
+    beyond: false,
     cut: null,
     apart: [],
+    notes: [],
     problem: null,
     error: null,
     partial: null,
@@ -567,6 +569,11 @@ describe("what stands on the search stone", () => {
     expect(left({})).toEqual([]);
     expect(left({ away: ["neuradrive"] })).toEqual([known[1]]);
     expect(left({}, [driveKey(TG)])).toEqual([known[0]]);
+    // More than was counted, or a query whose search may have missed some: what is known stays.
+    expect(left({ beyond: true })).toBeUndefined();
+    expect(
+      left({ notes: ["Some files are not read yet, so a row may be missing."] }),
+    ).toBeUndefined();
     // Named, it is asked though it is off the map.
     expect(left({ question: words("harbor", { drives: [driveKey(TG)] }) }, [driveKey(TG)])).toEqual(
       [],

@@ -214,6 +214,10 @@ const mute = ({ away, apart }: Pick<SearchAnswer, "away" | "apart">): string[] =
   ...apart.map(({ domain }) => domain),
 ];
 
+/** Rows were left out, or a search the query asks may have missed some: what is not here may still be. */
+const mayLack = ({ cut, notes = [] }: Pick<SearchAnswer, "cut"> & { notes?: readonly string[] }) =>
+  cut !== null || notes.length > 0;
+
 /** Whether more is found by asking once more: no drive was here, or the index is still being built. */
 function unfinished({ how }: SearchQuestion, said: Pick<SearchAnswer, "index" | "nowhere">) {
   return (
@@ -238,7 +242,7 @@ export function readOnStone(
   return {
     status,
     count,
-    more: answer.rest || answer.cut !== null,
+    more: answer.rest || answer.beyond || mayLack(answer),
     links: [...new Set(linksIn(answer))],
     fresh: [],
     silent: [...mute(answer), ...reach(atlas, question, hidden).out],
@@ -286,7 +290,7 @@ async function find(
         found: {
           status: "ready",
           count: page.rows ?? (page.next === null ? hits.size : page.count),
-          more: page.next !== null || page.cut !== null || links.size > KEPT_HITS,
+          more: page.next !== null || mayLack(page) || links.size > KEPT_HITS,
           links: [...links].slice(0, KEPT_HITS),
           silent: [...silent, ...reach(atlas, question, hidden).out],
         },
