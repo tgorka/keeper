@@ -1,9 +1,13 @@
 /** The hook over `visits.ts`: presses that come before the map has moved (E06-REQ-06). */
 import { act, renderHook } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import { type KeptTops, NO_TOPS } from "../river-stone-face";
 import { FIRST_REQUEST } from "../use-river";
 import { type UseVisits, useVisits } from "./use-visits";
 import type { Visit } from "./visits";
+
+/** The current stone's list, scrolled to `top`. */
+const at = (top: number): KeptTops => ({ ...NO_TOPS, entries: { key: "", top } });
 
 const on = (focus: string, row: string | null = null): Visit => ({
   stand: { at: "map" },
@@ -12,7 +16,7 @@ const on = (focus: string, row: string | null = null): Visit => ({
   filter: null,
   row: row === null ? null : { id: row, holder: focus },
   through: null,
-  scrollTop: 0,
+  tops: at(0),
   bankOffset: 0,
 });
 

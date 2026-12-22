@@ -5,7 +5,7 @@
  * stand on it as a table. What a drive supplies is React text (INV-12).
  */
 import { ChevronDown, File as FileIcon, Info, X } from "lucide-react";
-import { type KeyboardEvent, type MouseEvent, useId } from "react";
+import { type KeyboardEvent, type MouseEvent, type ReactNode, useId } from "react";
 import type {
   DomainVm,
   GraphRiverNodeVm,
@@ -164,6 +164,8 @@ export interface SearchStoneProps {
   onRevealed(): void;
   /** Ask the same with other filters, or another way. */
   onAsk(question: SearchQuestion): void;
+  /** What keeps this answer under a name (epic-journey-places). */
+  keep?: ReactNode;
 }
 
 export function SearchStone(props: SearchStoneProps) {
@@ -224,6 +226,7 @@ export function SearchStone(props: SearchStoneProps) {
                 </select>
               </label>
             )}
+            {props.keep}
           </div>
           <h3 id={heading} className="journey-found-title" title={answerTitle(answer)}>
             {answerTitle(answer)}

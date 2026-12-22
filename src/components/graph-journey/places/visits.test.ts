@@ -1,6 +1,8 @@
 /** Back and Forward, as EXPERIENCE.md › Back and Forward says it (E06-REQ-06, E06-REQ-07). */
 import { describe, expect, it } from "vitest";
+import { type KeptTops, NO_TOPS } from "../river-stone-face";
 import { NO_QUESTION, type SearchQuestion } from "../search-question";
+import { NO_FILTERS } from "../use-finder";
 import { FIRST_REQUEST } from "../use-river";
 import {
   drop,
@@ -16,6 +18,9 @@ import {
   type Visits,
 } from "./visits";
 
+/** The current stone's list, scrolled to `top`. */
+const scrolled = (top: number): KeptTops => ({ ...NO_TOPS, entries: { key: "", top } });
+
 function on(focus: string, how: Partial<Visit> = {}): Visit {
   return {
     stand: { at: "map" },
@@ -24,7 +29,7 @@ function on(focus: string, how: Partial<Visit> = {}): Visit {
     filter: null,
     row: null,
     through: null,
-    scrollTop: 0,
+    tops: scrolled(0),
     bankOffset: 0,
     ...how,
   };
@@ -45,10 +50,10 @@ describe("visits", () => {
     const root = on("All drives");
     const file = on("Work", {
       request: { ...FIRST_REQUEST, focus: "Work", depth: 2, page: 1, minPriority: "low" },
-      filter: { open: true, text: "harbor", scope: "subtree" },
+      filter: { open: true, text: "harbor", scope: "subtree", filters: NO_FILTERS },
       row: row("brief"),
       through: "brief",
-      scrollTop: 1360,
+      tops: scrolled(1360),
       bankOffset: 4,
     });
     const messages = { ...place("Messages", true), through: "m2" };
@@ -77,10 +82,10 @@ describe("visits", () => {
 
   it("brings back what the person changed on a visit they had stepped back to", () => {
     const visits = leave(NO_VISITS, on("Work"));
-    const back = stepBack(visits, on("Harbor", { scrollTop: 80 }));
-    const again = stepForward(back.visits, on("Work", { scrollTop: 240 }));
-    expect(again.to?.scrollTop).toBe(80);
-    expect(stepBack(again.visits, on("Harbor")).to?.scrollTop).toBe(240);
+    const back = stepBack(visits, on("Harbor", { tops: scrolled(80) }));
+    const again = stepForward(back.visits, on("Work", { tops: scrolled(240) }));
+    expect(again.to?.tops.entries.top).toBe(80);
+    expect(stepBack(again.visits, on("Harbor")).to?.tops.entries.top).toBe(240);
   });
 
   it("keeps the last hundred: the oldest goes", () => {
@@ -104,15 +109,15 @@ describe("visits", () => {
     const gone = (visit: Visit) => visit.request.focus === "Harbor plan";
     const trail = [
       on("All drives"),
-      on("Work", { scrollTop: 10 }),
+      on("Work", { tops: scrolled(10) }),
       on("Harbor plan", { row: row("a") }),
       on("Harbor plan"),
-      on("Work", { scrollTop: 90 }),
+      on("Work", { tops: scrolled(90) }),
       on("Notes"),
     ].reduce(leave, NO_VISITS);
     const left = drop(trail, gone);
     expect(titles(left)).toEqual([["All drives", "Work", "Notes"], []]);
-    expect(left.back[1].scrollTop).toBe(90);
+    expect(left.back[1].tops.entries.top).toBe(90);
 
     const { visits } = step(step(trail, on("Sync"), "back").visits, on("Notes"), "back");
     expect(titles(drop(visits, gone))).toEqual([
@@ -125,14 +130,14 @@ describe("visits", () => {
 
   it("never answers the stone the person stands on already", () => {
     const visits: Visits = { back: [on("Notes"), on("Work")], forward: [on("Work")] };
-    expect(stepBack(visits, on("Work", { scrollTop: 5 })).to?.title).toBe("Notes");
+    expect(stepBack(visits, on("Work", { tops: scrolled(5) })).to?.title).toBe("Notes");
     const none = stepForward(visits, on("Work"));
     expect(none.to).toBeNull();
     expect(titles(none.visits)).toEqual([["Notes", "Work"], []]);
   });
 
   it.each<[string, Visit, Visit, boolean]>([
-    ["the same stone, had another way", on("Work"), on("Work", { scrollTop: 9 }), true],
+    ["the same stone, had another way", on("Work"), on("Work", { tops: scrolled(9) }), true],
     ["another stone", on("Work"), on("Notes"), false],
     [
       "a second file of the same folder",

@@ -35,6 +35,8 @@ export interface UseVisits {
   passOver(gone: Visit): Visit | null;
   /** Forget the visits to what the person deleted; they now stand `here`. */
   drop(gone: (visit: Visit) => boolean, here: Visit): void;
+  /** Everything behind and ahead, to go on with when the map is mounted again. */
+  all(): Visits;
 }
 
 /** Where the map is going, until it lands. */
@@ -58,10 +60,10 @@ function onItsWay(walk: Walk | null, from: Visit): Walk | null {
   return waiting ? walk : null;
 }
 
-export function useVisits(): UseVisits {
-  const [visits, show] = useState<Visits>(NO_VISITS);
+export function useVisits(from: Visits = NO_VISITS): UseVisits {
+  const [visits, show] = useState<Visits>(from);
   // What the actions read and write: two in one tick never see the visits of an old render.
-  const now = useRef<{ visits: Visits; walk: Walk | null }>({ visits: NO_VISITS, walk: null });
+  const now = useRef<{ visits: Visits; walk: Walk | null }>({ visits, walk: null });
 
   const actions = useMemo(() => {
     const set = (next: Visits, walk: Walk | null) => {
@@ -113,6 +115,7 @@ export function useVisits(): UseVisits {
       },
       drop: (gone: (visit: Visit) => boolean, here: Visit) =>
         set(drop(now.current.visits, gone, here), null),
+      all: () => now.current.visits,
     };
   }, []);
 

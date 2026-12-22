@@ -6,8 +6,10 @@
  * Only going somewhere is a visit (E06-REQ-07). Selecting a row, turning a page, filtering, pausing a
  * recording or a watch event calls nothing here, so none of them loses what is ahead.
  */
+import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
+import type { KeptTops } from "../river-stone-face";
 import type { SearchQuestion } from "../search-question";
-import type { SearchScope } from "../use-finder";
+import type { Filters, SearchScope } from "../use-finder";
 import type { RiverRequest } from "../use-river";
 
 /** What stands in the river. */
@@ -24,6 +26,16 @@ export interface KeptFilter {
   open: boolean;
   text: string;
   scope: SearchScope;
+  filters: Filters;
+}
+
+/** The row a person had selected, as the map keeps it. */
+export interface KeptRow {
+  id: string;
+  /** The stone it was picked in. */
+  holder: string | null;
+  node?: GraphRiverNodeVm | null;
+  path?: readonly GraphRiverNodeVm[];
 }
 
 export interface Visit {
@@ -37,15 +49,14 @@ export interface Visit {
   /** What it was called, for the control's tooltip. */
   title: string;
   filter: KeptFilter | null;
-  /** The selected row, and the stone it was picked in. */
-  row: { id: string; holder: string | null } | null;
+  row: KeptRow | null;
   /**
    * The stone or the row they left through, by its id: marked when they come back, and where focus
    * lands. `null` when they left by the breadcrumb, a flag or the bar.
    */
   through: string | null;
-  /** The current stone's list, in pixels, and the right bank's first stone. */
-  scrollTop: number;
+  /** Where the current stone's two lists were scrolled to, and the right bank's first stone. */
+  tops: KeptTops;
   bankOffset: number;
 }
 

@@ -283,7 +283,7 @@ interface Asking extends AtlasAsk {
 const logPart = logFailure("journey.atlas");
 
 /** Whether the graph module says a node, or the drive it was asked of, is not there. */
-const isGone = (error: unknown): boolean => isCoreError(error) && error.code === "NOT_FOUND";
+export const isGone = (error: unknown): boolean => isCoreError(error) && error.code === "NOT_FOUND";
 
 /** Why a drive's graph is not on this device, as the Core API answers it. */
 export function notHere(error: unknown): boolean {
