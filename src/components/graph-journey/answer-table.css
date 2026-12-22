@@ -366,6 +366,14 @@
   flex-direction: column;
 }
 
+/* A tag's name is in line with the others'. */
+.journey-answer-trail .journey-answer-tag .journey-face-row-icon {
+  width: 20px;
+  height: 20px;
+  margin-right: 0;
+  padding: 2px;
+}
+
 .journey-answer-trail .journey-answer-way {
   position: relative;
   display: flex;

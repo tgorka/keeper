@@ -52,17 +52,17 @@ On this device, and nowhere else:
 - every other live file of the drive, by its name and folder;
 - the text inside files, where this device holds the file: Markdown, plain text, HTML, Org and
   reStructuredText; and, by words alone, tables, settings, logs and source code (CSV, JSON, TOML,
-  YAML and so on). Files over 2 MiB, and what lies under `node_modules`, `.git`, `.svn`, `target` or
-  `__pycache__`, are found by their name.
+  YAML and so on). A file over 2 MiB is found by its name.
 
-keeper never downloads a file to search it. Text inside PDF and Office files, pictures and sound is
-not searched yet: such a file is found by its name.
+What lies under a folder called `node_modules`, `.git`, `.svn`, `target` or `__pycache__` is left out
+whole. keeper never downloads a file to search it. Text inside PDF and Office files, pictures and
+sound is not searched yet: such a file is found by its name.
 
 While keeper reads the files for the first time the stone says how far it is (`Reading the files:
 1,240 of 4,914`), and the results grow by themselves.
 
-**Meaning** needs keeper's embedding model on this device. Without it the search goes by words and
-says so in one sentence.
+**Meaning** needs keeper's embedding model on this device, and the background service `keeperd`,
+which reads with it. Without either the search goes by words and says so in one sentence.
 
 ### Where the index is, and how to drop it
 
@@ -74,7 +74,8 @@ Each drive has an index of its own on this device, one SQLite file beside the dr
 
 The data directory is `~/Library/Application Support/dev.tgorka.keeper` on a Mac and
 `~/.local/share/dev.tgorka.keeper` on Linux. The file holds the words of your files, so only you can
-read it, and it goes when the drive leaves this device.
+read it, and it goes when the drive leaves this device. The index of the largest drive we have takes
+about 185 MB with meanings, 84 MB without.
 
 It is a cache: nothing is lost with it. To drop it, quit keeper (and stop `keeperd`, where that keeps
 your drives), delete the `.search` file with its `.search-wal` and `.search-shm`, and start again.
@@ -107,7 +108,10 @@ a button that writes it.
 - A query runs in each drive on the map by itself and never joins two of them. Their rows stand drive
   by drive. A drive that has no such name as the query uses is told in one line, and the others'
   rows are there: it is a mistake only when no drive has it.
-- **Copy** takes the whole answer as a Markdown table with links, as CSV, or as JSON.
+- **Copy** takes every row of the answer, not only those in view, as a Markdown table with links, as
+  CSV, or as JSON. The window asks for 200 rows a drive, so an answer with more is copied as far as
+  that. Of a list longer than 20 things the first 20 are named and the others counted; JSON has the
+  ids of all.
 
 ## Cypher
 
@@ -122,7 +126,8 @@ ORDER BY files DESC
 LIMIT 25
 ```
 
-Every query on this page is run by a test, over a small harbour of a drive.
+Every query that stands in a block of its own like this one is run by a test, over a small harbour of
+a drive.
 
 ### What is in the graph
 
@@ -161,8 +166,10 @@ the kinds a relation joins, and the most frequent values.
 ### How a name is written
 
 Capitals never matter: `:folder` is `:Folder`. Many names are stored with a namespace, as
-`okf:links_to` and `okf:status`; write what follows the colon, `links_to` and `status`. Only when a
-drive has two that end alike must you say which, whole and in backticks: `` file.`my:status` ``.
+`okf:links_to` and `okf:status`; write what follows the colon, `links_to` and `status`. Only when two
+end alike must you say which, whole and in backticks: `` file.`my:status` ``. A few names keeper knows
+in every drive, used there or not: `status`, `type`, `links_to` and others of its own. So a drive's
+own `my:status` is always written whole.
 A name with a space or another odd sign stands in backticks too.
 
 In several drives a name may be short in one and shared in another. The panel then offers the whole
@@ -176,8 +183,9 @@ RETURN DISTINCT thing
 ORDER BY thing.name
 ```
 
-`*` goes on for up to 15 relations, `*1..3` for one to three. This is everything in a folder, at any
-depth.
+This is everything in a folder, at any depth. `*1..3` goes on for one to three relations, and `*` for
+as many as there are when only what it reaches is asked, with `RETURN DISTINCT` or in `EXISTS`. Any
+other `*` stops at 15 and says so.
 
 ```cypher
 MATCH (one {name: 'Jetty repairs'}), (two {name: 'Tides'}),
@@ -262,19 +270,24 @@ that matched. Where there is no index, or no model for `search.meaning`, they sa
 
 ### Limits
 
-Each stops the query with a sentence that names it.
+A query over one of these stops, with a sentence that names it:
 
 | | |
 | --- | --- |
 | Time | 5 seconds |
 | Looked at | 5 million steps |
 | Held at once | 50,000 rows, 160 MB |
-| `*` with no upper number | 15 relations; `shortestPath` has no such limit |
-| The query's text | 16 KiB; a pattern of `=~`, 4 KiB |
-| Rows answered | 200 a drive in the window; 1 to 1,000 for a caller, 200 unless it says |
+| `*` with no upper number | 15 relations, unless only what it reaches is asked; `shortestPath` goes as far as it must, but 15 where a condition is on the whole path |
 | Columns | 64 |
+| The query's text | 16 KiB; a pattern of `=~`, 4 KiB |
+
+An answer over one of these is cut, and says so:
+
+| | |
+| --- | --- |
+| Rows | 200 a drive in the window; 1 to 1,000 for a caller, 200 unless it says |
+| The whole of it | 3 MB, cut after a whole row |
 | Things drawn | the first 20 in a cell, 200 in a row; the count is of all of them |
-| The answer | 3 MB; what is over is cut after a whole row, and it says so |
 
 Three queries run at once in one keeper, and one of these places is kept for the person at this
 device. A query that finds none waits two of its five seconds, then says `Other queries are still
@@ -291,6 +304,10 @@ for the drives the person lets agents read ([Local API](local-api.md)).
 | `graph.search` | what says or means some words, best first: a page of hits, each with its passage and why it matched, and how far the index is |
 | `graph.cypher` | a query's table, or the `problem` with it |
 | `graph.vocabulary` | the names a query can use in this drive, with counts, joins, frequent values, and the functions |
+
+With no keeper running, `keeper-cli` reads a `--state` of its own by itself. `keeper-cli serve` keeps
+an index there, as `<state>/<drive>.search`. Where there is none, `graph.search` goes by names,
+descriptions and properties and says so.
 
 **Ask for the names first.** `graph.vocabulary` prints each as a query writes it, ready to paste.
 
