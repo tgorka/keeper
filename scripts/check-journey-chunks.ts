@@ -14,10 +14,13 @@
  *
  * It reports, against the spine's OKR-6 lines, and fails only above a Passable line:
  *
- * - the journey's lazy JS, gzip, against 120 KB Passable and 90 KB Good — the static closure of the
- *   dynamic chunks whose facade is under `src/components/graph-journey/`, minus every chunk an
- *   entry loads statically. Until that folder exists (journey E02 S2) it prints "no journey chunk
- *   yet"; once it exists, no such chunk fails;
+ * - the JS that opening the river loads, gzip, against 120 KB Passable and 90 KB Good — the static
+ *   closure of the chunk whose facade is `river-view.tsx`, minus every chunk an entry loads
+ *   statically. Until `src/components/graph-journey/` exists (journey E02 S2) it prints "no journey
+ *   chunk yet"; once it exists, no such chunk fails;
+ * - what only a press loads (the Cypher panel, a file's viewer): every other dynamic chunk whose
+ *   facade is in that folder, each by name with what it brings beside the river, against 30 KB. A
+ *   person who never writes a query does not wait for the panel, and it cannot grow unseen;
  * - the first scene (`FIRST_SCENE` in `scripts/lib/journey-art.ts`), from `assets.json`: AVIF
  *   against 1.2 MB Good, WebP against 2.5 MB, either failing above 2.5 MB;
  * - the derived set without PNG fallbacks against 6 MB.
@@ -40,6 +43,7 @@ import {
   blindEntries,
   buildChunks,
   type ChunkFacts,
+  eagerChunks,
   entryChunk,
   lazySet,
   type ModuleGraph,
@@ -51,13 +55,16 @@ import {
 export const JOURNEY_DIR = "src/components/graph-journey";
 export const JOURNEY_MODULE = /\/src\/(components|assets)\/graph-journey\//;
 export const JOURNEY_FACADE = /\/src\/components\/graph-journey\//;
+/** What opening the river asks for. */
+export const RIVER_FACADE = /\/src\/components\/graph-journey\/river-view\.tsx$/;
 
 const KB = 1024;
 const MB = 1024 * 1024;
 
-/** OKR-6's lines (spine RJ/AD-9, RJ/AD-13). */
+/** OKR-6's lines (spine RJ/AD-9, RJ/AD-13), and the most one press may load. */
 export const BUDGETS = {
   lazyJs: { passable: 120 * KB, good: 90 * KB },
+  pressedJs: { passable: 30 * KB },
   sceneAvif: { passable: 2.5 * MB, good: 1.2 * MB },
   sceneWebp: { passable: 2.5 * MB },
   derived: { passable: 6 * MB },
@@ -83,13 +90,17 @@ export interface JourneyChunkReport {
   perEntry: Record<string, number>;
   lazyChunks: string[];
   lazyGzipBytes: number;
-  /** One line on the lazy JS: its size against the budget, or why there is none. */
+  /** One line on the river's JS: its size against the budget, or why there is none. */
   lazyLine: string;
+  /** What only a press loads, by facade: a line each. */
+  pressed: { name: string; gzipBytes: number; line: string }[];
   lazyOk: boolean;
 }
 
 const kb = (bytes: number) => `${(bytes / KB).toFixed(1)} KB`;
 const mb = (bytes: number) => `${(bytes / MB).toFixed(2)} MB`;
+const gzipped = (chunks: Iterable<ChunkFacts>): number =>
+  [...chunks].reduce((sum, { code }) => sum + gzipSync(code).length, 0);
 
 export function analyseJourneyChunks(
   chunks: readonly ChunkFacts[],
@@ -113,12 +124,9 @@ export function analyseJourneyChunks(
     perEntry[entry] = found.size;
   }
 
-  const lazy = lazySet(chunks, JOURNEY_FACADE);
+  const lazy = lazySet(chunks, RIVER_FACADE);
   const lazyChunks = [...lazy.keys()].sort();
-  const lazyGzipBytes = [...lazy.values()].reduce(
-    (sum, chunk) => sum + gzipSync(chunk.code).length,
-    0,
-  );
+  const lazyGzipBytes = gzipped(lazy.values());
   let lazyLine: string;
   let lazyOk = true;
   if (lazy.size === 0) {
@@ -133,8 +141,46 @@ export function analyseJourneyChunks(
     lazyLine = `journey lazy JS: ${kb(lazyGzipBytes)} gzip / ${kb(passable)} Passable, ${kb(good)} Good (${verdict})`;
   }
 
+  const eager = eagerChunks(chunks);
+  const pressed = chunks
+    .filter(
+      // What the river imports statically is in its own count, whatever its name. A dynamic chunk
+      // that lost its facade (an export of it was dropped) is told by the modules it holds.
+      ({ facadeModuleId, isDynamicEntry, moduleIds, fileName }) =>
+        !lazy.has(fileName) &&
+        (facadeModuleId === null
+          ? isDynamicEntry && moduleIds.some((id) => JOURNEY_FACADE.test(id))
+          : JOURNEY_FACADE.test(facadeModuleId)),
+    )
+    .map((chunk) => {
+      const gzipBytes = gzipped(
+        staticClosure(chunk, byFile).filter(
+          ({ fileName }) => !eager.has(fileName) && !lazy.has(fileName),
+        ),
+      );
+      const { passable } = BUDGETS.pressedJs;
+      const verdict = gzipBytes <= passable ? "OK" : "OVER";
+      return {
+        name: chunk.name,
+        gzipBytes,
+        line: `loaded by a press, ${chunk.name}: ${kb(gzipBytes)} gzip / ${kb(passable)} (${verdict})`,
+      };
+    })
+    .sort((a, b) => b.gzipBytes - a.gzipBytes);
+  lazyOk &&= pressed.every(({ gzipBytes }) => gzipBytes <= BUDGETS.pressedJs.passable);
+
   const ok = violations.length === 0 && missing.length === 0 && lazyOk;
-  return { ok, violations, missing, perEntry, lazyChunks, lazyGzipBytes, lazyLine, lazyOk };
+  return {
+    ok,
+    violations,
+    missing,
+    perEntry,
+    lazyChunks,
+    lazyGzipBytes,
+    lazyLine,
+    pressed,
+    lazyOk,
+  };
 }
 
 /**
@@ -348,7 +394,9 @@ async function main(): Promise<number> {
   if (report.lazyChunks.length > 0) {
     console.log(`journey lazy chunks: ${report.lazyChunks.join(", ")}`);
   }
-  (report.lazyOk ? console.log : console.error)(report.lazyLine);
+  for (const line of [report.lazyLine, ...report.pressed.map((one) => one.line)]) {
+    (line.endsWith("(OVER)") || line.includes("NO JOURNEY") ? console.error : console.log)(line);
+  }
   failed ||= !report.ok;
 
   const manifestPath = join(root, ASSET_DIR, MANIFEST);
