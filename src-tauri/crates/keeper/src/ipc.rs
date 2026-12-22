@@ -2765,10 +2765,10 @@ pub fn search_archive(
 /// tells "nothing recorded yet" from "nothing matches this filter" from the
 /// filter it sent, which is the only place both facts are known.
 ///
-/// The effective recordings destination (Story 41.2) is resolved here and each
-/// row's absolute path composed from it, so no frontend surface ever joins a
-/// root to a subfolder (AD-65) and Reveal cannot open a folder the recorder
-/// would not have written to.
+/// Every recordings root keeper follows is resolved here ([`followed_recordings_roots`])
+/// and each row's absolute path composed from the one it was recorded under, so no
+/// frontend surface ever joins a root to a subfolder (AD-65) and Reveal cannot open
+/// a folder the recorder would not have written to.
 ///
 /// Returns the page AND the archive-wide count (Story 44.11): the page has
 /// always stopped at `recordings_fts::DEFAULT_LIMIT`, and a surface that
@@ -2780,8 +2780,22 @@ pub fn search_recordings(
     filter: RecordingFilterVm,
 ) -> Result<RecordingSearchVm, IpcError> {
     let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
-    let destination_root = effective_destination_dir(&data_dir, &state.platform);
-    search_recordings_in(&data_dir, &destination_root, filter)
+    let roots = followed_recordings_roots(&data_dir, &state.platform);
+    search_recordings_in(&data_dir, &roots, filter)
+}
+
+/// Every recordings root keeper follows right now ([`recordings_roots`]), the effective
+/// destination's first: where a listed recording may be, and what may be opened.
+fn followed_recordings_roots(
+    data_dir: &Path,
+    platform: &Arc<dyn Platform>,
+) -> Vec<keeper_core::archive::KnownRoot> {
+    let table = destination_profile_table(platform);
+    let destination = effective_recording_destination(data_dir, &|| table.clone());
+    recordings_roots(&destination, &table)
+        .iter()
+        .map(RecordingsRootPlan::known)
+        .collect()
 }
 
 /// The whole of [`search_recordings`] except the two answers only the app state
@@ -2790,7 +2804,7 @@ pub fn search_recordings(
 /// exactly the machine that has neither.
 fn search_recordings_in(
     data_dir: &Path,
-    destination_root: &Path,
+    roots: &[keeper_core::archive::KnownRoot],
     filter: RecordingFilterVm,
 ) -> Result<RecordingSearchVm, IpcError> {
     if !keeper_core::archive::db::db_path(data_dir).exists() {
@@ -2804,13 +2818,9 @@ fn search_recordings_in(
         .map_err(CoreError::from)
         .map_err(to_ipc_error)?;
     let domain_filter = keeper_core::archive::RecordingFilter::from(filter);
-    keeper_core::archive::recordings_fts::search_recording_vms(
-        &conn,
-        &domain_filter,
-        destination_root,
-    )
-    .map_err(CoreError::from)
-    .map_err(to_ipc_error)
+    keeper_core::archive::recordings_fts::search_recording_vms(&conn, &domain_filter, roots)
+        .map_err(CoreError::from)
+        .map_err(to_ipc_error)
 }
 
 /// Everything a recording note's reader can act on, for the session the note
@@ -3348,9 +3358,11 @@ pub fn reveal_path(path: String) -> Result<(), IpcError> {
 /// opens whatever path the webview names is a file-disclosure primitive: an
 /// injected string is enough to launch the user's default application on any
 /// file the process can read. `notes_open_file` refuses for exactly that reason
-/// and re-derives its path before `opener` sees it; here the rule is "inside the
-/// recordings destination root, and nowhere else", which is where every path
-/// this surface can legitimately offer comes from.
+/// and re-derives its path before `opener` sees it; here the rule is "inside a
+/// recordings root keeper follows, and nowhere else" ([`followed_recordings_roots`]:
+/// the destination and every held drive that keeps recordings), which is where every
+/// path this surface can legitimately offer comes from. The roots are keeper's own; a
+/// page names a path and never a root.
 ///
 /// Both halves of the codebase's containment idiom (AD-59), because either
 /// alone is defeatable. [`session_relative_key`] is the lexical half — under
@@ -3368,8 +3380,8 @@ pub fn reveal_path(path: String) -> Result<(), IpcError> {
 #[tauri::command]
 pub fn recording_open_path(state: State<'_, AppState>, path: String) -> Result<(), IpcError> {
     let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
-    let root = effective_destination_dir(&data_dir, &state.platform);
-    let target = contained_recording_path(&root, &path)?;
+    let roots = followed_recordings_roots(&data_dir, &state.platform);
+    let target = contained_recording_path(&roots, &path)?;
     tauri_plugin_opener::open_path(&target, None::<&str>).map_err(|error| {
         to_ipc_error(CoreError::Internal(format!(
             "could not open \"{path}\": {error}"
@@ -3378,11 +3390,16 @@ pub fn recording_open_path(state: State<'_, AppState>, path: String) -> Result<(
 }
 
 /// The containment check [`recording_open_path`] refuses on, as a function of
-/// nothing but a root and a string — so the refusal is asserted over a temp
+/// nothing but the followed roots and a string: both halves are asked of the one root
+/// the path is lexically under, so a link may no more lead from one root into another
+/// than out of them all. Taking them as arguments is what makes it testable — so the refusal is asserted over a temp
 /// directory, which is the only way a security rule is ever actually tested.
 /// Returns the resolved path to open.
 #[cfg(desktop)]
-fn contained_recording_path(root: &Path, path: &str) -> Result<PathBuf, IpcError> {
+fn contained_recording_path(
+    roots: &[keeper_core::archive::KnownRoot],
+    path: &str,
+) -> Result<PathBuf, IpcError> {
     let refuse = |reason: &str| {
         Err(IpcError {
             code: IpcErrorCode::Internal,
@@ -3392,15 +3409,21 @@ fn contained_recording_path(root: &Path, path: &str) -> Result<PathBuf, IpcError
         })
     };
     let target = PathBuf::from(path);
-    if session_relative_key(root, &target).is_none() {
-        return refuse("is not inside the recordings destination, so it will not be opened");
-    }
+    let Some(root) = roots
+        .iter()
+        .map(|known| &known.root)
+        .find(|root| session_relative_key(root, &target).is_some())
+    else {
+        return refuse(
+            "is not inside a recordings folder of this device, so it will not be opened",
+        );
+    };
     let (Ok(canonical_root), Ok(canonical_target)) = (root.canonicalize(), target.canonicalize())
     else {
         return refuse("could not be resolved on disk, so there is nothing to open");
     };
     if !canonical_target.starts_with(&canonical_root) {
-        return refuse("resolves outside the recordings destination, so it will not be opened");
+        return refuse("resolves outside its recordings folder, so it will not be opened");
     }
     Ok(canonical_target)
 }
@@ -18994,6 +19017,11 @@ mod tests {
         .expect("index the segment");
     }
 
+    /// A plain folder as the one root keeper follows.
+    fn only_folder(root: &Path) -> [keeper_core::archive::KnownRoot; 1] {
+        [folder_plan(&root.to_string_lossy()).known()]
+    }
+
     /// Story 42.3, matrix row 1: a machine that has never recorded — or never
     /// synced — has no `archive.db` at all, and browsing it is an empty list,
     /// not the `SQLITE_CANTOPEN` a read-only open of a missing file would
@@ -19005,7 +19033,7 @@ mod tests {
 
         let found = search_recordings_in(
             &data_dir,
-            &data_dir.join("Movies"),
+            &only_folder(&data_dir.join("Movies")),
             RecordingFilterVm {
                 query: String::new(),
                 tags: Vec::new(),
@@ -19047,10 +19075,18 @@ mod tests {
             limit: None,
         };
 
-        let rows = search_recordings_in(&data_dir, &destination_root, filter("standup"))
-            .expect("browse the archive");
-        let missing = search_recordings_in(&data_dir, &destination_root, filter("retrospective"))
-            .expect("browse the archive");
+        let rows = search_recordings_in(
+            &data_dir,
+            &only_folder(&destination_root),
+            filter("standup"),
+        )
+        .expect("browse the archive");
+        let missing = search_recordings_in(
+            &data_dir,
+            &only_folder(&destination_root),
+            filter("retrospective"),
+        )
+        .expect("browse the archive");
 
         assert_eq!(rows.rows.len(), 1);
         assert_eq!(
@@ -19162,7 +19198,7 @@ mod tests {
 
         // The honest case still works, and resolves to the file itself.
         assert_eq!(
-            contained_recording_path(&root, &inside.to_string_lossy())
+            contained_recording_path(&only_folder(&root), &inside.to_string_lossy())
                 .expect("a file inside the root is opened"),
             inside.canonicalize().expect("canonical segment")
         );
@@ -19183,7 +19219,7 @@ mod tests {
             "/etc/passwd".to_owned(),
             root.to_string_lossy().into_owned(),
         ] {
-            let refusal = contained_recording_path(&root, &outside)
+            let refusal = contained_recording_path(&only_folder(&root), &outside)
                 .expect_err(&format!("{outside} was opened from outside the root"));
             assert_eq!(refusal.code, IpcErrorCode::Internal);
             assert!(!refusal.retriable);
@@ -19207,11 +19243,53 @@ mod tests {
         let link = root.join("escape.mov");
         std::os::unix::fs::symlink(&secret, &link).expect("the planted symlink");
 
-        let refusal = contained_recording_path(&root, &link.to_string_lossy())
+        let refusal = contained_recording_path(&only_folder(&root), &link.to_string_lossy())
             .expect_err("a symlink out of the root was followed");
 
         assert_eq!(refusal.code, IpcErrorCode::Internal);
         assert!(!refusal.retriable);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Every root keeper follows is opened from, each by the same check: a drive that is
+    /// not the present destination, and neither a folder beside the roots nor a link that
+    /// leads from one root into another.
+    #[cfg(all(desktop, unix))]
+    #[test]
+    fn opening_a_recording_is_contained_in_the_one_root_it_is_under() {
+        let base = scan_temp_dir("rec-followed-roots");
+        let here = base.join("here/recordings");
+        let there = base.join("there/media/recordings");
+        let gone = base.join("gone/recordings");
+        for root in [&here, &there, &gone] {
+            std::fs::create_dir_all(root).expect("a root");
+            std::fs::write(root.join("audio-0000.m4a"), b"bytes").expect("a segment");
+        }
+        let link = here.join("across.m4a");
+        std::os::unix::fs::symlink(there.join("audio-0000.m4a"), &link).expect("a planted link");
+        let roots = [
+            profile_plan("here", &here.to_string_lossy()).known(),
+            profile_plan("there", &there.to_string_lossy()).known(),
+        ];
+
+        for root in [&here, &there] {
+            let file = root.join("audio-0000.m4a");
+            assert_eq!(
+                contained_recording_path(&roots, &file.to_string_lossy()).expect("opened"),
+                file.canonicalize().expect("canonical")
+            );
+        }
+        for refused in [
+            gone.join("audio-0000.m4a"),
+            there.join("../../../gone/recordings/audio-0000.m4a"),
+            link,
+        ] {
+            assert!(
+                contained_recording_path(&roots, &refused.to_string_lossy()).is_err(),
+                "{} was opened",
+                refused.display()
+            );
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -19225,8 +19303,11 @@ mod tests {
         let root = base.join("Movies").join("keeper");
         std::fs::create_dir_all(&root).expect("the root");
 
-        let refusal = contained_recording_path(&root, &root.join("gone.mov").to_string_lossy())
-            .expect_err("a path that does not resolve was opened");
+        let refusal = contained_recording_path(
+            &only_folder(&root),
+            &root.join("gone.mov").to_string_lossy(),
+        )
+        .expect_err("a path that does not resolve was opened");
 
         assert_eq!(refusal.code, IpcErrorCode::Internal);
         assert!(!refusal.retriable);
