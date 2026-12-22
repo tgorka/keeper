@@ -16,7 +16,8 @@ import type { AssetFacts, ChunkFacts, ModuleGraph } from "./lib/vite-chunks";
 
 const NM = "/repo/node_modules";
 const ART = "/repo/src/assets/graph-journey/bend.1672.avif";
-const VIEW = "/repo/src/components/graph-journey/journey-view.tsx";
+const VIEW = "/repo/src/components/graph-journey/river-view.tsx";
+const PANEL = "/repo/src/components/graph-journey/cypher/cypher-panel.tsx";
 
 function chunk(fileName: string, facts: Partial<ChunkFacts> = {}): ChunkFacts {
   return {
@@ -161,6 +162,83 @@ describe("check:journey-chunks' analysis (INV-15, E02-REQ-07)", () => {
     expect(report.lazyGzipBytes).toBeGreaterThan(BUDGETS.lazyJs.passable);
     expect(report.ok).toBe(false);
     expect(report.lazyLine).toMatch(/\(OVER\)$/);
+  });
+
+  /** The river with a panel a press loads, which shares a chunk with it. */
+  const withPanel = (panel: string) => [
+    ...withJourney().map((item) =>
+      item.facadeModuleId === VIEW
+        ? {
+            ...item,
+            imports: [...item.imports, "assets/shared-x.js"],
+            dynamicImports: ["assets/cypher-panel-x.js"],
+          }
+        : item,
+    ),
+    chunk("assets/shared-x.js", { moduleIds: ["/repo/src/components/graph-journey/atlas.ts"] }),
+    chunk("assets/cypher-panel-x.js", {
+      name: "cypher-panel",
+      isDynamicEntry: true,
+      facadeModuleId: PANEL,
+      imports: ["assets/shared-x.js", "assets/vendor-x.js"],
+      moduleIds: [PANEL],
+      code: panel,
+    }),
+  ];
+  const noise = (kib: number) =>
+    `export const blob = "${randomBytes(kib * 1024).toString("base64")}";`;
+
+  it("counts what a press loads apart from the river, without what the river brought", () => {
+    const chunks = withPanel(noise(20));
+    const report = analyseJourneyChunks(chunks, graphOf(chunks), {
+      ...DEFAULT_OPTIONS,
+      journeyFolder: true,
+    });
+    expect(report.ok).toBe(true);
+    expect(report.lazyChunks).toEqual(["assets/journey-view-x.js", "assets/shared-x.js"]);
+    expect(report.pressed.map(({ name }) => name)).toEqual(["cypher-panel"]);
+    expect(report.pressed[0]?.line).toMatch(
+      /^loaded by a press, cypher-panel: 2\d\.\d KB gzip \/ 30\.0 KB \(OK\)$/,
+    );
+  });
+
+  it("names a panel whose chunk lost its facade", () => {
+    const chunks = withPanel(noise(40)).map((item) =>
+      item.name === "cypher-panel" ? { ...item, facadeModuleId: null } : item,
+    );
+    const report = analyseJourneyChunks(chunks, graphOf(chunks), {
+      ...DEFAULT_OPTIONS,
+      journeyFolder: true,
+    });
+    expect(report.pressed.map(({ name }) => name)).toEqual(["cypher-panel"]);
+    expect(report.ok).toBe(false);
+  });
+
+  it("counts a panel with the river when the river imports it, whatever its name", () => {
+    const chunks = withPanel(noise(130)).map((item) =>
+      item.facadeModuleId === VIEW
+        ? { ...item, imports: [...item.imports, "assets/cypher-panel-x.js"], dynamicImports: [] }
+        : item,
+    );
+    const report = analyseJourneyChunks(chunks, graphOf(chunks), {
+      ...DEFAULT_OPTIONS,
+      journeyFolder: true,
+    });
+    expect(report.lazyChunks).toContain("assets/cypher-panel-x.js");
+    expect(report.pressed).toEqual([]);
+    expect(report.lazyLine).toMatch(/\(OVER\)$/);
+    expect(report.ok).toBe(false);
+  });
+
+  it("fails when what one press loads is over 30 KB", () => {
+    const chunks = withPanel(noise(40));
+    const report = analyseJourneyChunks(chunks, graphOf(chunks), {
+      ...DEFAULT_OPTIONS,
+      journeyFolder: true,
+    });
+    expect(report.ok).toBe(false);
+    expect(report.lazyLine).toMatch(/\(Good\)$/);
+    expect(report.pressed[0]?.line).toMatch(/\(OVER\)$/);
   });
 
   it("fails when src/components/graph-journey/ exists but no journey chunk does", () => {
