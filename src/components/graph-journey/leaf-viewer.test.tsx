@@ -41,6 +41,9 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   filesReadonlyText: vi.fn(),
 }));
 
+const { onCloseRequested } = vi.hoisted(() => ({ onCloseRequested: vi.fn() }));
+vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ onCloseRequested }) }));
+
 const views: ViewNode[] = [];
 
 function fakeClient() {
@@ -80,7 +83,10 @@ function rowNode(id: string): GraphRiverNodeVm {
   throw new Error(`no row ${id}`);
 }
 
-function open(id: string, handlers: { onClose?: () => void; onJump?: () => void } = {}) {
+function open(
+  id: string,
+  handlers: { onClose?: () => void; onJump?: () => void; standalone?: boolean } = {},
+) {
   const frame = year();
   return render(
     <LeafViewer
@@ -89,6 +95,7 @@ function open(id: string, handlers: { onClose?: () => void; onJump?: () => void 
       path={frame.path}
       onClose={handlers.onClose ?? (() => {})}
       onJump={handlers.onJump ?? (() => {})}
+      standalone={handlers.standalone}
     />,
   );
 }
@@ -203,6 +210,17 @@ describe("which viewer (E02-REQ-33)", () => {
     fireEvent.click(within(dialog()).getByRole("button", { name: "Close viewer" }));
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(puts).toHaveLength(0);
+  });
+
+  it("leaves the closing of its own window to the system while nothing is unsaved", async () => {
+    // With a close listener Tauri closes nothing itself: a clean window must not register one.
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    onCloseRequested.mockClear();
+    open("f-2026-0", { standalone: true });
+    await screen.findByRole("tab", { name: "Source" });
+    await act(async () => {});
+    expect(onCloseRequested).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
   });
 
   it("renders HTML through the inert allowlist: no script, no iframe, no request", async () => {

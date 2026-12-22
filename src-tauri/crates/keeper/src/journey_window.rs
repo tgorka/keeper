@@ -22,7 +22,8 @@
 //! - **What it may reach.** Exactly what keeper's app window reaches through
 //!   `core_*` (`core_ipc::is_core_window` admits [`is_journey_label`]) and the
 //!   registry read; its capability file (`capabilities/journey.json`) grants
-//!   `core:default` and nothing else. It never listens for opened links
+//!   `core:default`, web links in the system's opener and `destroy`, which
+//!   ends a close the page held back for unsaved changes. It never listens for opened links
 //!   (`link_ipc`, main only) and never follows the registry.
 //! - **Title.** The webview's word for the node (it read the frame), with
 //!   control characters removed and at most [`TITLE_MAX`] characters:

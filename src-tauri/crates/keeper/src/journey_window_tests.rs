@@ -203,8 +203,9 @@ fn a_window_that_cannot_be_built_is_an_error() {
     assert_eq!(error.reason, "window_failed");
 }
 
-/// The capability file scopes `core:default`, and nothing else, to the
-/// labels `journey_label` makes, on the desktop.
+/// The capability file scopes `core:default`, the opener's web links and the
+/// window's own closing, and nothing else, to the labels `journey_label`
+/// makes, on the desktop.
 #[test]
 fn the_capability_glob_matches_journey_labels() {
     let capability: serde_json::Value =
@@ -219,6 +220,7 @@ fn the_capability_glob_matches_journey_labels() {
         capability["permissions"],
         serde_json::json!([
             "core:default",
+            "core:window:allow-destroy",
             {
                 "identifier": "opener:allow-open-url",
                 "allow": [{"url": "http://*"}, {"url": "https://*"}, {"url": "mailto:*"}]
