@@ -807,7 +807,8 @@
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: clamp(5px, 1.3cqw, 10px);
+  --place-gap: clamp(5px, 1.3cqw, 10px);
+  gap: var(--place-gap);
   min-height: 0;
   /* Room for the rings of what has the focus at the edge. */
   margin: -4px;
@@ -915,6 +916,11 @@
   overflow: hidden;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;
+}
+
+/* Without words it takes no room, not even the gap before it. */
+.place-stone-note:empty {
+  margin-top: calc(-1 * var(--place-gap));
 }
 
 .place-stone-note,
@@ -1134,7 +1140,8 @@
   padding-block: 8px 5px;
 }
 
-.place-stone-asks .place-stone-steer::before {
+/* Nothing is behind it, nothing is hidden: a dark band there would be seen on the rock. */
+.place-stone-asks .place-stone-steer[data-covers]::before {
   content: "";
   position: absolute;
   z-index: -1;
@@ -1386,7 +1393,7 @@
 }
 
 /* The row the person left through, until another is chosen. */
-.place-row[data-returned] {
+.place-row[data-returned]:not(.journey-face-row-selected) {
   background: linear-gradient(
     90deg,
     color-mix(in srgb, var(--journey-ink) 11%, transparent),
@@ -1394,13 +1401,22 @@
   );
 }
 
-.place-row[data-returned]::before {
+.place-row[data-returned]:not(.journey-face-row-selected)::before {
   content: "";
   position: absolute;
   inset: 18% auto 18% 0;
   width: 2.5px;
   border-radius: 0 3px 3px 0;
   background: var(--journey-ink);
+}
+
+/* It belongs to the row above it: drawn under that row's words, its rule too. */
+.place-row[data-inset] .place-row-pick {
+  padding-left: calc(var(--face-side) + 1.15em + clamp(5px, 1.45cqw, 10px));
+}
+
+.place-rows .journey-vlist-row .journey-face-row.place-row[data-inset]::after {
+  left: calc(var(--face-side) + 2.4em);
 }
 
 .place-row-end {
@@ -1506,24 +1522,64 @@
   pointer-events: auto;
 }
 
+/* With choices, each part has its lines, and the choices are what gives way. A question may take the
+ * rock down to its foot, about 60 % of the stone: 83 % of its face. */
+.place-strip[data-asks] {
+  flex: 0 1 auto;
+  flex-flow: column nowrap;
+  align-items: stretch;
+  min-height: 0;
+}
+
+.place-strip[data-asks="question"] {
+  max-height: 83%;
+}
+
+.place-strip[data-asks] > * {
+  flex: none;
+}
+
 .place-strip p {
   margin: 0;
 }
 
+.place-strip-line {
+  display: flex;
+  align-items: center;
+  gap: 5px 10px;
+  min-width: 0;
+}
+
+/* Beside what can be done the words have the room; on a line of its own that fills it, and what leads
+ * to the whole stands at its end. */
+.place-strip-head {
+  flex: 999 1 12em;
+}
+
+.place-strip-does {
+  flex: 1 1 auto;
+}
+
 .place-strip-says {
   display: flex;
-  flex: 1 1 12em;
+  flex: 1 1 0%;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 0.8em;
+  gap: 1px 0.8em;
   min-width: 0;
   border-radius: 4px;
 }
 
 .place-strip .place-stone-state {
-  flex: none;
-  align-items: center;
+  flex: 0 1 auto;
   max-width: 100%;
   font-size: clamp(12.5px, 2.6cqw, 15.5px);
+  line-height: 1.35;
+}
+
+/* The state's own line is its words', not its sign's: what stands beside it sits on that. */
+.place-strip :is(.place-stone-state-words, .place-stone-state-clock) {
+  align-self: baseline;
 }
 
 .place-strip .place-stone-state-clock {
@@ -1531,29 +1587,45 @@
 }
 
 .place-strip-lead {
+  display: -webkit-box;
+  flex: 1 1 13em;
   min-width: 0;
   overflow: hidden;
   color: var(--face-mist);
   font-size: var(--place-small);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 
-.place-strip-choices {
+.place-strip > .place-strip-choices {
   display: flex;
-  flex: 1 1 100%;
+  flex: 0 1 auto;
   flex-direction: column;
   gap: 5px;
   min-width: 0;
+  min-height: 44px;
   max-height: 136px;
   overflow-y: auto;
   scroll-padding-bottom: 14px;
-  padding-bottom: 12px;
+  /* Room for the rings, as on the stone. */
+  margin: -4px -4px 0;
+  padding: 4px 4px 12px;
   mask-image: linear-gradient(180deg, black calc(100% - 14px), transparent);
 }
 
-.place-strip .place-stone-acts {
-  flex-wrap: nowrap;
+.place-strip-choices > * {
+  flex: none;
+}
+
+.place-strip[data-asks="question"] > .place-strip-choices {
+  max-height: none;
+}
+
+/* On a narrow stone the way to the whole gives way first: an act is never cut to a letter. */
+.place-strip-does {
+  flex-wrap: wrap;
 }
 
 .place-strip .place-stone-acts-main {
@@ -1561,7 +1633,7 @@
 }
 
 .place-strip .place-stone-acts .place-stone-act {
-  flex: 0 1 auto;
+  flex: none;
   min-height: 29px;
   font-size: var(--place-small);
 }

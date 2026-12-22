@@ -404,6 +404,16 @@ export interface PlaceStoneProps extends FromPlace {
   returnedTo: string | null;
   /** The row chosen on the stone; `null` when it was let go. */
   onRow(id: string | null): void;
+  /** How the person had it when they left: read once, as the stone comes to stand. */
+  kept?: KeptPlace | null;
+  /** How they have it now, as either changes. It is called at every scroll: keep it, draw nothing. */
+  onKept?(kept: KeptPlace): void;
+}
+
+/** What a visit keeps of a feature's stone: the row chosen on it, and how far its list is scrolled. */
+export interface KeptPlace {
+  row: string | null;
+  top: number;
 }
 
 /** Escape, and not the one that ends a composed letter. */
@@ -432,19 +442,36 @@ function Stone({
   onRow,
   onTarget,
   driveOf,
+  kept = null,
+  onKept,
 }: PlaceStoneProps) {
   const { face, title } = place;
   const name = useId();
   const acts = useActs();
-  // `null` until a row was chosen here; then the one chosen, or none after Escape.
-  const [chosen, setChosen] = useState<{ row: string | null } | null>(null);
+  const [chosen, setChosen] = useState(kept?.row ?? null);
+  // Until a row is chosen or let go here, the one the person came back to is marked.
+  const [touched, setTouched] = useState(false);
   const fresh = face.rows.filter((row) => row.fresh);
   // Nothing new is left once it was all seen: the stone shows what it holds.
   const only = onlyFresh && fresh.length > 0;
   const rows = only ? fresh : face.rows;
 
+  // One that left (a notice settled) is no longer there to be let go.
+  const picked = face.rows.some(({ id }) => id === chosen) ? chosen : null;
+
+  // The scroll is one list's: the other of `New` and `All` opens at its own top.
+  const at = useRef({ row: chosen, top: kept?.top ?? 0, onlyFresh });
+  const say = useRef(onKept);
+  say.current = onKept;
+  const keep = (row: string | null, top: number) => {
+    const last = at.current;
+    at.current = { row, top, onlyFresh };
+    if (last.row !== row || last.top !== top) say.current?.({ row, top });
+  };
   const choose = (row: string | null) => {
-    setChosen({ row });
+    setTouched(true);
+    setChosen(row);
+    keep(row, at.current.top);
     onRow(row);
   };
 
@@ -452,7 +479,15 @@ function Stone({
   const takeBack = useQuestion(body, face.cancel, acts);
   const focus = useKeptFocus(body, rows);
   const steers = face.acts.length > 0 || takeBack !== null;
-  const [view, read] = useScrolled(body);
+  const [view, readView] = useScrolled(body);
+  // While it asks, the acts stay in sight: whether something of the question is behind them now.
+  const [covers, setCovers] = useState(false);
+  const read = () => {
+    readView();
+    const steer = body.current?.querySelector(".place-stone-asks > .place-stone-steer");
+    const before = steer?.previousElementSibling?.getBoundingClientRect().bottom ?? 0;
+    setCovers(steer != null && before > steer.getBoundingClientRect().top + 1);
+  };
   // What the column holds changes without its box changing.
   useLayoutEffect(read);
 
@@ -466,13 +501,13 @@ function Stone({
       onKeyDown={(event) => {
         if (!isEscape(event)) return;
         if (takeBack !== null) takeBack();
-        else if (chosen !== null && chosen.row !== null) choose(null);
+        else if (picked !== null) choose(null);
         else return;
         event.preventDefault();
         event.stopPropagation();
       }}
       onClick={(event) => {
-        if (chosen !== null && chosen.row !== null && isBare(event)) choose(null);
+        if (picked !== null && isBare(event)) choose(null);
       }}
     >
       <CutOut name={cutout} className="journey-expanded-boulder" sizes="44vw" />
@@ -483,7 +518,7 @@ function Stone({
           ref={body}
           className={cn(
             "place-stone-body",
-            asksFor(face) && steers && "place-stone-asks",
+            asksFor(face) && takeBack !== null && "place-stone-asks",
             fades(view),
           )}
           onScroll={read}
@@ -514,7 +549,7 @@ function Stone({
           {speaks(place.reading) && <State reading={place.reading} level={face.level} />}
           <Asked face={face} driveOf={driveOf} onOff={acts.refuse} />
           {(fresh.length > 0 || steers) && (
-            <div className="place-stone-steer">
+            <div className="place-stone-steer" data-covers={covers ? "" : undefined}>
               {fresh.length > 0 && (
                 <Radios
                   joined
@@ -543,8 +578,10 @@ function Stone({
               label={`${title} entries`}
               rows={rows}
               width={bounds.width}
-              returnedTo={chosen === null ? returnedTo : null}
-              selected={chosen?.row ?? null}
+              returnedTo={touched ? null : returnedTo}
+              selected={picked}
+              openAt={at.current.onlyFresh === onlyFresh ? at.current.top : 0}
+              onTop={(top) => keep(at.current.row, top)}
               acts={acts}
               driveOf={driveOf}
               onTarget={onTarget}
@@ -557,11 +594,15 @@ function Stone({
               </p>
             )
           )}
-          {face.note && (
-            <p className="place-stone-note" title={face.note}>
-              {face.note}
-            </p>
-          )}
+          {/* Always there: a region is heard only when it stood before its words came. A stone with
+              nothing to press answers nobody: its note is an age that ticks, and is not read out. */}
+          <p
+            className="place-stone-note"
+            role={face.acts.length > 0 ? "status" : undefined}
+            title={face.note || undefined}
+          >
+            {face.note}
+          </p>
         </div>
       </div>
     </li>
@@ -571,9 +612,10 @@ function Stone({
 const NO_ROWS: readonly PlaceRow[] = [];
 
 /**
- * The same feature on its own folder's stone: a strip above the folder's list, never over it. Two
- * lines at most, what is true and what can be done; what an act asks stands between them while it
- * asks. The feature's own rows are not here: `onAll` opens the stone that has them.
+ * The same feature on its own folder's stone: a strip above the folder's list, never over it. What is
+ * true and what can be done, a line each; what an act asks stands between them while it asks, and
+ * takes the room it needs from the list. The feature's own rows are not here: `onAll` opens the stone
+ * that has them.
  */
 export function PlaceStrip({
   place,
@@ -594,6 +636,7 @@ export function PlaceStrip({
       aria-label={place.title}
       className="place-strip"
       data-place-strip={place.id}
+      data-asks={takeBack !== null ? "question" : asksFor(face) ? "" : undefined}
       onKeyDown={(event) => {
         if (takeBack === null || !isEscape(event)) return;
         event.preventDefault();
@@ -602,34 +645,40 @@ export function PlaceStrip({
       }}
       {...focus}
     >
-      <div className="place-strip-says" tabIndex={-1} data-focus-home="">
-        {(speaks(reading) || !face.lead) && <State reading={reading} level={face.level} />}
-        {face.lead && (
-          <p className="place-strip-lead" title={face.lead}>
-            {face.lead}
-          </p>
-        )}
+      <div className="place-strip-line place-strip-head">
+        <div className="place-strip-says" tabIndex={-1} data-focus-home="">
+          {(speaks(reading) || !face.lead) && <State reading={reading} level={face.level} />}
+          {face.lead && (
+            <p className="place-strip-lead" title={face.lead}>
+              {face.lead}
+            </p>
+          )}
+        </div>
+        <div className="place-stone-pin">{pin}</div>
       </div>
-      <div className="place-stone-pin">{pin}</div>
       {asksFor(face) && (
         <div className="place-strip-choices">
           <Asked face={face} driveOf={driveOf} onOff={acts.refuse} />
         </div>
       )}
-      <ActsOf place={place} acts={acts} onCancel={takeBack} />
-      {onAll !== undefined && (
-        <button
-          type="button"
-          className="place-stone-act place-stone-act-quiet place-strip-all"
-          title={`All of ${place.title}`}
-          onClick={(event) => {
-            event.stopPropagation();
-            onAll();
-          }}
-        >
-          <span className="place-stone-act-label">All of {place.title}</span>
-          <PlaceGlyph icon="arrow" className="place-stone-act-icon" />
-        </button>
+      {(face.acts.length > 0 || takeBack !== null || onAll !== undefined) && (
+        <div className="place-strip-line place-strip-does">
+          <ActsOf place={place} acts={acts} onCancel={takeBack} />
+          {onAll !== undefined && (
+            <button
+              type="button"
+              className="place-stone-act place-stone-act-quiet place-strip-all"
+              title={`All of ${place.title}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                onAll();
+              }}
+            >
+              <span className="place-stone-act-label">All of {place.title}</span>
+              <PlaceGlyph icon="arrow" className="place-stone-act-icon" />
+            </button>
+          )}
+        </div>
       )}
       <Refusal acts={acts} />
     </div>

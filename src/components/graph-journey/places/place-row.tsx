@@ -131,6 +131,8 @@ export interface ActButtonProps {
   /** Its own among the acts of the stone: two rows may both offer `see`. */
   id: string;
   acts: Acts;
+  /** The id of what it acts on, when several of its name stand on the stone. */
+  of?: string;
   className?: string;
 }
 
@@ -138,7 +140,7 @@ export interface ActButtonProps {
  * An act that cannot be pressed keeps its place in the tab order (`aria-disabled`), so its reason
  * is heard where it is met; pressing it says the reason on the stone.
  */
-export function ActButton({ act, id, acts, className }: ActButtonProps) {
+export function ActButton({ act, id, acts, of, className }: ActButtonProps) {
   const reason = useId();
   const running = acts.running.has(id);
   const off = act.off || null;
@@ -150,7 +152,7 @@ export function ActButton({ act, id, acts, className }: ActButtonProps) {
         data-act={id}
         aria-busy={running || undefined}
         aria-disabled={running || off !== null || undefined}
-        aria-describedby={off === null ? undefined : reason}
+        aria-describedby={cn(of, off !== null && reason) || undefined}
         title={off ?? act.label}
         onClick={(event) => {
           event.stopPropagation();
@@ -215,6 +217,8 @@ export const fades = ({ top, height, extent }: Scrolled) =>
 
 /** The insets of a list on the rock, above its first row and under its last, together. */
 const INSETS = 20;
+/** How long after it stands a stone may still be finding its size: its fonts, its neighbours. */
+const LAYING_OUT_MS = 500;
 /** Details as short as these stand beside the title, one line a row. */
 const SHORT_DETAIL = 24;
 
@@ -237,6 +241,10 @@ export interface PlaceRowsProps {
   /** The row the person came back to, until something else is chosen. */
   returnedTo: string | null;
   selected: string | null;
+  /** Where the list opens, in pixels: read as it comes to stand. */
+  openAt: number;
+  /** Where it is scrolled to now, each time that changes. */
+  onTop(top: number): void;
   acts: Acts;
   driveOf(at: { domain: string; server?: string | null }): DomainVm | undefined;
   onSelect(id: string): void;
@@ -244,8 +252,18 @@ export interface PlaceRowsProps {
 }
 
 /** A feature's rows: as tall as they need, then whole rows that scroll inside the stone. */
-export function PlaceRows({ label, rows, width, returnedTo, selected, ...row }: PlaceRowsProps) {
+export function PlaceRows({
+  label,
+  rows,
+  width,
+  returnedTo,
+  selected,
+  openAt,
+  onTop,
+  ...row
+}: PlaceRowsProps) {
   const scroller = useRef<HTMLDivElement>(null);
+  const startAt = useRef(openAt);
   const [view, read] = useScrolled(scroller);
   const now = useNow(rows.some((r) => r.atMs != null) ? MINUTE / 2 : null);
   const lines = rowLines(rows);
@@ -259,21 +277,35 @@ export function PlaceRows({ label, rows, width, returnedTo, selected, ...row }: 
       ? ideal
       : Math.max(32, Math.floor((usable - 0.5) / Math.max(1, Math.round(usable / ideal))));
 
-  // The list opens on the row the person came back to, and keeps its first row in place whenever the
-  // rows grow or shrink: their height follows the stone's.
-  const settled = useRef<{ pitch: number; first: number } | null>(null);
+  // The list opens where it was, or else on the row the person came back to when that is not in
+  // sight there; and it keeps its first row in place whenever the rows grow or shrink, as their
+  // height follows the stone's. While the stone is still being laid out the opening is done again:
+  // a place in pixels is right only at the height the rows come to have.
+  const settled = useRef<{ pitch: number; first: number; top: number; opened: number } | null>(
+    null,
+  );
   useLayoutEffect(() => {
     const el = scroller.current;
     if (el === null || view.height === 0) return;
     const last = settled.current;
-    if (last === null) {
-      const above = Math.floor((usable / pitch - 1) / 2);
-      el.scrollTop = (rows.findIndex((r) => r.id === returnedTo) - above) * pitch;
-    } else if (last.pitch !== pitch) {
-      el.scrollTop = last.first * pitch;
+    // Under a row's height it is the list itself, coming to rest on a whole row.
+    const untouched = last === null || Math.abs(el.scrollTop - last.top) < last.pitch;
+    const opened = last?.opened ?? performance.now();
+    if (last?.pitch !== pitch) {
+      if (untouched && performance.now() - opened < LAYING_OUT_MS) {
+        const top = startAt.current;
+        const back = rows.findIndex((r) => r.id === returnedTo) * pitch;
+        const above = Math.floor((usable / pitch - 1) / 2) * pitch;
+        el.scrollTop =
+          back < 0 || (back >= top && back + pitch <= top + usable) ? top : back - above;
+      } else if (last !== null) {
+        el.scrollTop = last.first * pitch;
+      }
     }
-    settled.current = { pitch, first: el.scrollTop / pitch };
-  }, [view, rows, returnedTo, usable, pitch]);
+    const top = el.scrollTop;
+    settled.current = { pitch, first: top / pitch, top, opened };
+    onTop(Math.round(top));
+  }, [view, rows, returnedTo, usable, pitch, onTop]);
 
   const icons = rows.some((r) => r.icon !== undefined);
   return (
@@ -288,7 +320,7 @@ export function PlaceRows({ label, rows, width, returnedTo, selected, ...row }: 
         rowHeight={pitch}
         label={label}
         keyOf={(r) => r.id}
-        face={{ scroller, initialScrollTop: 0, onPosition: read }}
+        face={{ scroller, initialScrollTop: startAt.current, onPosition: read }}
         renderRow={(r) => (
           <Row
             {...row}
@@ -315,6 +347,7 @@ interface RowProps extends Pick<PlaceRowsProps, "acts" | "driveOf" | "onSelect" 
 
 function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onTarget }: RowProps) {
   const end = useId();
+  const name = useId();
   const { target } = row;
   const drive = row.drive == null ? undefined : driveOf(row.drive);
   const age = shortAge(row.atMs, now);
@@ -336,6 +369,7 @@ function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onT
       data-tone={row.tone ?? "quiet"}
       data-fresh={row.fresh ? "" : undefined}
       data-returned={returned ? "" : undefined}
+      data-inset={row.inset ? "" : undefined}
       onClick={select}
       onDoubleClick={open}
     >
@@ -361,7 +395,7 @@ function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onT
         )}
         <span className="place-row-words">
           <span className="journey-face-line">
-            <span className="journey-face-name" title={row.title}>
+            <span id={name} className="journey-face-name" title={row.title}>
               {row.title}
             </span>
             {row.fresh && (
@@ -390,6 +424,7 @@ function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onT
                 act={act}
                 id={`${row.id}/${act.id}`}
                 acts={acts}
+                of={name}
                 className={act.icon && "place-stone-act-iconed"}
               />
             ))}
@@ -420,7 +455,8 @@ function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onT
         <button
           type="button"
           className="journey-face-detach"
-          aria-label={`Open ${row.title}`}
+          // Two conversations can be called the same: what they say tells them apart.
+          aria-label={`Open ${row.title}${row.detail ? `, ${row.detail}` : ""}`}
           title={`Open ${row.title}`}
           onClick={own(open)}
           onDoubleClick={own()}

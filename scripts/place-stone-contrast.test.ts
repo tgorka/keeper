@@ -52,7 +52,11 @@ function share(rule: string, property: string, token: string): number {
   if (at < 0 || found === null) throw new Error(`no --${token} in ${property} under ${rule}`);
   return Number(found[1]) / 100;
 }
-const RETURNED = share(".place-row[data-returned]", "background", "journey-ink");
+const RETURNED = share(
+  ".place-row[data-returned]:not(.journey-face-row-selected)",
+  "background",
+  "journey-ink",
+);
 const HOVERED = share("\n.place-stone-act:hover", "background", "journey-ink");
 const OPTION = share("\n.place-stone-choice-option", "background", "journey-ink");
 const CHOSEN = share(
