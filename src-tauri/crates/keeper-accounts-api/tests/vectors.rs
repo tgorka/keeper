@@ -6,13 +6,14 @@ use keeper_accounts_api::admin::{AdminAnswer, AdminCommand, AdminRequest, Barrie
 use keeper_accounts_api::discovery::Discovery;
 use keeper_accounts_api::grant::{AgentGrantRecord, CapabilityClass, GrantMode};
 use keeper_accounts_api::refusal::Refusal;
-use keeper_accounts_api::{DomainKind, FilesWrites, Role};
+use keeper_accounts_api::{DomainKind, FilesWrites, HomeDocument, Role};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 
 const CORPUS: &str = include_str!("../../../../syncular/accounts.vectors.json");
 const VOCABULARY: &str = include_str!("../../../../syncular/vocabulary.json");
+const SETTINGS: &str = include_str!("../../../../syncular/settings.vectors.json");
 const GRAPH: &str = include_str!("../../../../syncular/knowledge-graph.vectors.json");
 
 fn corpus() -> Value {
@@ -66,6 +67,13 @@ fn closed_sets_agree() {
     );
     assert_eq!(v["capability_classes"], names(&CapabilityClass::ALL));
     assert_eq!(v["grant_modes"], names(&GrantMode::ALL));
+    assert_eq!(v["home_documents"], names(&HomeDocument::ALL));
+    assert_eq!(
+        v["home_documents"],
+        names(&HomeDocument::ALL.map(HomeDocument::as_str))
+    );
+    let settings: Value = serde_json::from_str(SETTINGS).expect("settings vector JSON");
+    assert_eq!(v["home_documents"], settings["homeKeys"]);
     let graph: Value = serde_json::from_str(GRAPH).expect("graph vector JSON");
     assert_eq!(graph["approval_bases"]["modes"], v["grant_modes"]);
 }

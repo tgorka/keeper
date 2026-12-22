@@ -59,6 +59,11 @@ pub struct DomainEntry {
     /// sent it (story 115.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<String>,
+    /// The home documents of this domain the operator delegated to the person
+    /// asking, as `config_values` keys: theirs alone, never another member's.
+    /// Absent for none, and from a server that does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_keys: Option<Vec<String>>,
 }
 
 /// A `databases[]` entry as the server sends it, before an entry with a
@@ -77,6 +82,8 @@ struct WireEntry {
     files_writes: Option<Lenient<FilesWrites>>,
     #[serde(default)]
     store: Option<String>,
+    #[serde(default)]
+    delegated_keys: Option<Vec<String>>,
 }
 
 impl WireEntry {
@@ -98,6 +105,7 @@ impl WireEntry {
             graph_root: self.graph_root,
             files_writes,
             store: self.store,
+            delegated_keys: self.delegated_keys,
         })
     }
 }

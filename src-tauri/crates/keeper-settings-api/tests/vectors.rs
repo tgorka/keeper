@@ -213,6 +213,14 @@ fn parse_config_writer(v: &Value) -> ConfigWriter {
         "admin" => ConfigWriter::Admin,
         "person" => ConfigWriter::Person {
             role: v.get("role").and_then(Value::as_str).map(parse_role),
+            member: v.get("member").and_then(Value::as_bool).unwrap_or(false),
+            delegated: v
+                .get("delegated")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|key| key.as_str().expect("delegated key").to_owned())
+                .collect(),
         },
         "agent" => ConfigWriter::Agent,
         "tool" => ConfigWriter::Tool,
@@ -489,6 +497,11 @@ fn scopes() {
 #[test]
 fn config_writes() {
     let c = corpus();
+    let home_keys: Vec<&str> = entries(&c, "homeKeys")
+        .iter()
+        .map(|key| key.as_str().expect("home key"))
+        .collect();
+    assert_eq!(home_keys, keeper_settings_api::home::KEYS);
     let lim = limits();
     for case in entries(&c, "configWrites") {
         let name = case_name(case);

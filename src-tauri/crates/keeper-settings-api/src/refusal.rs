@@ -54,6 +54,10 @@ pub enum Refusal {
     /// Caller is not permitted to write `config_values` in this domain.
     #[serde(rename = "config.writer_refused")]
     ConfigWriterRefused,
+    /// A member wrote or removed a home document the operator did not
+    /// delegate to them in this domain, the domain's owner included.
+    #[serde(rename = "config.not_delegated")]
+    ConfigNotDelegated,
     /// Configuration key or value names a domain.
     #[serde(rename = "config.names_domain")]
     ConfigNamesDomain,
@@ -76,7 +80,7 @@ pub enum Refusal {
 
 impl Refusal {
     /// Every refusal variant in contract order.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::WriterRefused,
         Self::NotOwner,
         Self::NotThisDevice,
@@ -91,6 +95,7 @@ impl Refusal {
         Self::ScopeRefused,
         Self::AdoptionRefused,
         Self::ConfigWriterRefused,
+        Self::ConfigNotDelegated,
         Self::ConfigNamesDomain,
         Self::ConfigMalformed,
         Self::ModelSealed,
@@ -116,6 +121,7 @@ impl Refusal {
             Self::ScopeRefused => "settings.scope_refused",
             Self::AdoptionRefused => "settings.adoption_refused",
             Self::ConfigWriterRefused => "config.writer_refused",
+            Self::ConfigNotDelegated => "config.not_delegated",
             Self::ConfigNamesDomain => "config.names_domain",
             Self::ConfigMalformed => "config.malformed",
             Self::ModelSealed => "config.model_sealed",

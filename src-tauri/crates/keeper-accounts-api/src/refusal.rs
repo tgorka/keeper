@@ -27,6 +27,8 @@ pub enum Refusal {
     UnknownPerson,
     /// The map already has that person.
     PersonExists,
+    /// A delegation to a person who is not a current member of the domain.
+    NotAMember,
     /// The sign-in subject is bound to another person.
     SubjectTaken,
     /// The general domain cannot be read now; the last applied map keeps
@@ -42,7 +44,7 @@ pub enum Refusal {
 
 impl Refusal {
     /// Every refusal, in the vectors' order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Malformed,
         Self::RequestReused,
         Self::StaleRevision,
@@ -51,6 +53,7 @@ impl Refusal {
         Self::DomainExists,
         Self::UnknownPerson,
         Self::PersonExists,
+        Self::NotAMember,
         Self::SubjectTaken,
         Self::MapUnreadable,
         Self::MapClosed,
@@ -69,6 +72,7 @@ impl Refusal {
             Self::DomainExists => "hq.admin.domain_exists",
             Self::UnknownPerson => "hq.admin.unknown_person",
             Self::PersonExists => "hq.admin.person_exists",
+            Self::NotAMember => "hq.admin.not_a_member",
             Self::SubjectTaken => "hq.admin.subject_taken",
             Self::MapUnreadable => "hq.admin.map_unreadable",
             Self::MapClosed => "hq.map_closed",
@@ -87,6 +91,7 @@ impl Refusal {
             | Self::NotDeployed
             | Self::DomainExists
             | Self::PersonExists
+            | Self::NotAMember
             | Self::SubjectTaken => Some(409),
             Self::MapUnreadable | Self::MapClosed => Some(503),
             Self::ProfileDriveAudience => None,

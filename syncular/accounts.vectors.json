@@ -1,5 +1,5 @@
 {
-  "about": "Keeper's accounts contract vectors (syncular/README.md, Domains and the map; story 114.2). Every implementation reproduces each entry: roles is vocabulary.json's roles; barrier_reads[] is whether each barrier state admits, a state the contract does not have reading as closed; discovery[] bodies of GET /databases parse, and serialise back to want (an entry field a parser does not know is dropped, an absent optional stays absent, an entry whose kind or files_writes the parser does not know is skipped); discovery_refusals[] do not parse; capability_classes and grant_modes are an agent grant's closed word sets (story 114.6); admin_requests[] parse and serialise back to json exactly, an agent grant's capability as given; admin_request_refusals[] do not parse and the server answers them with refusal; command_refusals[] parse and the map's own rules refuse them with refusal, given the map named in map (domains listed, people, and the credential file's agents); command_applications[] parse and the map's own rules apply them, given the map named in map holding the agent grants listed in before, leaving the agent grants listed in after (stories 114.3, 114.6); admin_answers[] and map_views[] parse and serialise back to json exactly, a map view's agent_grants present only when a grant exists; refusals[] is every code the contract adds, with its HTTP status (null: a commit refusal).",
+  "about": "Keeper's accounts contract vectors (syncular/README.md, Domains and the map; story 114.2). Every implementation reproduces each entry: roles is vocabulary.json's roles; barrier_reads[] is whether each barrier state admits, a state the contract does not have reading as closed; discovery[] bodies of GET /databases parse, and serialise back to want (an entry field a parser does not know is dropped, an absent optional stays absent, an entry whose kind or files_writes the parser does not know is skipped); discovery_refusals[] do not parse; capability_classes and grant_modes are an agent grant's closed word sets (story 114.6); home_documents is the config_values keys a delegation may name, settings.vectors.json's homeKeys; admin_requests[] parse and serialise back to json exactly, an agent grant's capability as given; admin_request_refusals[] do not parse and the server answers them with refusal; command_refusals[] parse and the map's own rules refuse them with refusal, given the map named in map (domains listed, people, and the credential file's agents); command_applications[] parse and the map's own rules apply them, given the map named in map holding the agent grants listed in before, leaving the agent grants listed in after (stories 114.3, 114.6); admin_answers[] and map_views[] parse and serialise back to json exactly, a map view's agent_grants present only when a grant exists and its settings_delegations only when a delegation does; refusals[] is every code the contract adds, with its HTTP status (null: a commit refusal).",
   "roles": ["reader", "editor", "reviewer", "owner"],
   "kinds": ["general", "personal", "group"],
   "files_writes": ["shadow", "open"],
@@ -21,6 +21,7 @@
     "reverse_own"
   ],
   "grant_modes": ["ask", "propose", "apply"],
+  "home_documents": ["keeper/channels.toml", "keeper/features.toml", "drive/card.toml"],
   "discovery": [
     {
       "name": "the general domain alone, no optional field",
@@ -203,6 +204,76 @@
             "mount": "/makidrive",
             "kind": "general",
             "display_name": "Makidrive"
+          }
+        ]
+      }
+    },
+    {
+      "name": "the person's own delegation in one of their domains",
+      "json": {
+        "actorId": "marta",
+        "clientId": "marta.01",
+        "databases": [
+          {
+            "name": "makidrive",
+            "mount": "/makidrive",
+            "kind": "general",
+            "display_name": "Makidrive"
+          },
+          {
+            "name": "neuradrive",
+            "mount": "/neuradrive",
+            "kind": "group",
+            "display_name": "Neuradrive",
+            "delegated_keys": ["drive/card.toml"]
+          }
+        ]
+      },
+      "want": {
+        "actorId": "marta",
+        "clientId": "marta.01",
+        "databases": [
+          {
+            "name": "makidrive",
+            "mount": "/makidrive",
+            "kind": "general",
+            "display_name": "Makidrive"
+          },
+          {
+            "name": "neuradrive",
+            "mount": "/neuradrive",
+            "kind": "group",
+            "display_name": "Neuradrive",
+            "delegated_keys": ["drive/card.toml"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "a delegated key this client does not know is read as given, the entry kept",
+      "json": {
+        "actorId": "marta",
+        "clientId": "marta.01",
+        "databases": [
+          {
+            "name": "neuradrive",
+            "mount": "/neuradrive",
+            "kind": "group",
+            "display_name": "Neuradrive",
+            "delegated_keys": ["drive/card.toml", "keeper/later.toml"]
+          }
+        ]
+      },
+      "want": {
+        "actorId": "marta",
+        "clientId": "marta.01",
+        "databases": [
+          {
+            "name": "neuradrive",
+            "mount": "/neuradrive",
+            "kind": "group",
+            "display_name": "Neuradrive",
+            "delegated_keys": ["drive/card.toml", "keeper/later.toml"]
           }
         ]
       }
@@ -932,6 +1003,45 @@
               { "roots": ["01JF00000000000000000DIR01"], "classes": ["read"], "mode": "apply" }
             ]
           }
+        }
+      }
+    },
+    {
+      "name": "delegate a drive's card to a member",
+      "json": {
+        "request_id": "req-sd-01",
+        "expected_revision": 4,
+        "command": {
+          "op": "set_settings_delegation",
+          "domain": "neuradrive",
+          "actor_id": "marta",
+          "key": "drive/card.toml"
+        }
+      }
+    },
+    {
+      "name": "delegate a drive's channels to a member",
+      "json": {
+        "request_id": "req-sd-02",
+        "expected_revision": 5,
+        "command": {
+          "op": "set_settings_delegation",
+          "domain": "neuradrive",
+          "actor_id": "marta",
+          "key": "keeper/channels.toml"
+        }
+      }
+    },
+    {
+      "name": "withdraw a delegation",
+      "json": {
+        "request_id": "req-sd-03",
+        "expected_revision": 6,
+        "command": {
+          "op": "remove_settings_delegation",
+          "domain": "neuradrive",
+          "actor_id": "marta",
+          "key": "keeper/features.toml"
         }
       }
     }
@@ -2370,6 +2480,90 @@
         }
       },
       "refusal": "hq.admin.malformed"
+    },
+    {
+      "name": "a delegation in the general domain",
+      "json": {
+        "request_id": "req-sd-20",
+        "expected_revision": 4,
+        "command": {
+          "op": "set_settings_delegation",
+          "domain": "makidrive",
+          "actor_id": "marta",
+          "key": "drive/card.toml"
+        }
+      },
+      "refusal": "hq.admin.malformed"
+    },
+    {
+      "name": "a delegation withdrawn in the general domain",
+      "json": {
+        "request_id": "req-sd-21",
+        "expected_revision": 4,
+        "command": {
+          "op": "remove_settings_delegation",
+          "domain": "makidrive",
+          "actor_id": "marta",
+          "key": "drive/card.toml"
+        }
+      },
+      "refusal": "hq.admin.malformed"
+    },
+    {
+      "name": "a delegation of a key that is no home document",
+      "json": {
+        "request_id": "req-sd-22",
+        "expected_revision": 4,
+        "command": {
+          "op": "set_settings_delegation",
+          "domain": "neuradrive",
+          "actor_id": "marta",
+          "key": "keeper/other.toml"
+        }
+      },
+      "refusal": "hq.admin.malformed"
+    },
+    {
+      "name": "a delegation of a home document's key in another case",
+      "json": {
+        "request_id": "req-sd-23",
+        "expected_revision": 4,
+        "command": {
+          "op": "set_settings_delegation",
+          "domain": "neuradrive",
+          "actor_id": "marta",
+          "key": "Drive/card.toml"
+        }
+      },
+      "refusal": "hq.admin.malformed"
+    },
+    {
+      "name": "a delegation of a role",
+      "json": {
+        "request_id": "req-sd-24",
+        "expected_revision": 4,
+        "command": {
+          "op": "set_settings_delegation",
+          "domain": "neuradrive",
+          "actor_id": "marta",
+          "key": "drive/card.toml",
+          "role": "owner"
+        }
+      },
+      "refusal": "hq.admin.malformed"
+    },
+    {
+      "name": "a delegation without a key",
+      "json": {
+        "request_id": "req-sd-25",
+        "expected_revision": 4,
+        "command": {
+          "op": "set_settings_delegation",
+          "domain": "neuradrive",
+          "actor_id": "marta"
+        }
+      },
+      "refusal": "hq.admin.malformed"
     }
   ],
   "map": {
@@ -2431,6 +2625,46 @@
     {
       "name": "an agent grant withdrawn in a domain the map does not list",
       "command": { "op": "remove_agent_grant", "domain": "nodrive", "agent_id": "nixi" },
+      "refusal": "hq.admin.unknown_domain"
+    },
+    {
+      "name": "a delegation to a person who is not a member of the domain",
+      "command": {
+        "op": "set_settings_delegation",
+        "domain": "tgdrive",
+        "actor_id": "kuba",
+        "key": "drive/card.toml"
+      },
+      "refusal": "hq.admin.not_a_member"
+    },
+    {
+      "name": "a delegation to an agent",
+      "command": {
+        "op": "set_settings_delegation",
+        "domain": "tgdrive",
+        "actor_id": "nixi",
+        "key": "drive/card.toml"
+      },
+      "refusal": "hq.admin.unknown_person"
+    },
+    {
+      "name": "a delegation in a domain the map does not list",
+      "command": {
+        "op": "set_settings_delegation",
+        "domain": "nodrive",
+        "actor_id": "kuba",
+        "key": "drive/card.toml"
+      },
+      "refusal": "hq.admin.unknown_domain"
+    },
+    {
+      "name": "a delegation withdrawn in a domain the map does not list",
+      "command": {
+        "op": "remove_settings_delegation",
+        "domain": "nodrive",
+        "actor_id": "kuba",
+        "key": "drive/card.toml"
+      },
       "refusal": "hq.admin.unknown_domain"
     }
   ],
@@ -2734,6 +2968,54 @@
           }
         ]
       }
+    },
+    {
+      "name": "a map with a member's delegation of one home document",
+      "json": {
+        "revision": 8,
+        "barrier": "open",
+        "domains": [
+          {
+            "name": "makidrive",
+            "kind": "general",
+            "display_name": "Makidrive",
+            "provisioned": true
+          },
+          {
+            "name": "neuradrive",
+            "kind": "group",
+            "display_name": "Neuradrive",
+            "provisioned": true
+          }
+        ],
+        "people": [
+          {
+            "actor_id": "marta",
+            "display_name": "Marta",
+            "serving_agents": []
+          }
+        ],
+        "memberships": [
+          {
+            "domain": "neuradrive",
+            "actor_id": "marta",
+            "role": "reader",
+            "issuer": "operator",
+            "revision": 7,
+            "granted_at_ms": 1766361600000
+          }
+        ],
+        "settings_delegations": [
+          {
+            "domain": "neuradrive",
+            "actor_id": "marta",
+            "key": "drive/card.toml",
+            "issuer": "operator",
+            "revision": 8,
+            "granted_at_ms": 1766361600000
+          }
+        ]
+      }
     }
   ],
   "refusals": [
@@ -2745,6 +3027,7 @@
     { "code": "hq.admin.domain_exists", "status": 409 },
     { "code": "hq.admin.unknown_person", "status": 404 },
     { "code": "hq.admin.person_exists", "status": 409 },
+    { "code": "hq.admin.not_a_member", "status": 409 },
     { "code": "hq.admin.subject_taken", "status": 409 },
     { "code": "hq.admin.map_unreadable", "status": 503 },
     { "code": "hq.map_closed", "status": 503 },

@@ -319,12 +319,12 @@ fn check(c: &CapabilityFields) -> Result<(), CapabilityError> {
     Ok(())
 }
 
-/// A domain an agent grant names: any but [`GENERAL_DOMAIN`].
-pub(crate) fn agent_domain<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+/// A domain an agent grant or a delegation names: any but [`GENERAL_DOMAIN`].
+pub(crate) fn not_general<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let name = String::deserialize(deserializer)?;
     if name == GENERAL_DOMAIN {
         return Err(serde::de::Error::custom(
-            "no agent grant names the general domain",
+            "no agent grant or delegation names the general domain",
         ));
     }
     Ok(name)
