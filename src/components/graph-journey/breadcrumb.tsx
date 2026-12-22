@@ -39,12 +39,22 @@ export function Breadcrumb({
 }: BreadcrumbProps) {
   const crumbs = row === null ? path : [...path, row];
   const last = crumbs.length - 1;
-  // Longer than its room, the path shows its end: where the map is.
+  // Longer than its room, the path shows its end: where the map is. Its room changes too: an
+  // unfolded search takes some of it.
   const nav = useRef<HTMLElement>(null);
   const end = crumbs[last]?.id;
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new last crumb is what scrolls it.
   useLayoutEffect(() => {
-    if (nav.current !== null) nav.current.scrollLeft = nav.current.scrollWidth;
+    const el = nav.current;
+    if (el === null) return;
+    const toEnd = () => {
+      el.scrollLeft = el.scrollWidth;
+    };
+    toEnd();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(toEnd);
+    observer.observe(el);
+    return () => observer.disconnect();
   }, [end]);
   return (
     <nav ref={nav} aria-label="Breadcrumb" className="journey-breadcrumb min-w-0">

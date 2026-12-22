@@ -20,6 +20,7 @@ import {
   filesRename,
   journeyOpenWindow,
 } from "@/lib/ipc/client";
+import { openKeeperLink } from "@/lib/links/open-link";
 import { platformStore } from "@/lib/stores/platform";
 
 const LeafViewer = lazy(() =>
@@ -79,16 +80,18 @@ export const desktopJourneyShell: JourneyShell = {
     delete: filesDelete,
   },
   pictures: { read: readFile, list: filesOfTopFolder },
+  openLink: openKeeperLink,
   LeafViewer,
 };
 
 /**
  * A node's detached window's: `window_gate.rs` keeps the organise commands and the replica's listing
- * to the app window.
+ * to the app window, which alone has a Files view to show a file in.
  */
 const detachedJourneyShell: JourneyShell = {
   ...desktopJourneyShell,
   files: undefined,
+  openLink: undefined,
   pictures: { read: readFile },
 };
 

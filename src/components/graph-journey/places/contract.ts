@@ -175,6 +175,15 @@ export interface PlaceChoice {
   choose(id: string): void;
 }
 
+/** A short text the person may give (what a recording is called). Never required. */
+export interface PlaceField {
+  id: string;
+  label: string;
+  value: string;
+  placeholder?: string;
+  change(value: string): void;
+}
+
 /** A neighbour: drawn as a stone on the right bank, its edge named by `verb`. */
 export interface PlaceLink {
   id: string;
@@ -192,8 +201,13 @@ export interface PlaceLink {
 export interface PlaceFace {
   /** One sentence under the title, or nothing. */
   lead?: string | null;
+  fields?: PlaceField[];
   choices?: PlaceChoice[];
   acts: PlaceAct[];
+  /** While something is asked in place: Escape takes the question back before it leaves the stone. */
+  cancel?: () => void;
+  /** How loud it is now, 0 to 1, beside the running clock; absent when nobody can say. */
+  level?: number | null;
   rows: PlaceRow[];
   /** What stands where the rows would when there are none. */
   empty: string;
@@ -237,6 +251,11 @@ export interface PlacesPort {
   change(change: PlacesChange): Promise<void>;
   /** Every feature this window can show, in the order the map offers them. */
   feeds: Live<readonly PlaceVm[]>;
+  /**
+   * The places a person can see now, by a flag or by standing there: a feed that measures something
+   * does so only while its own is among them.
+   */
+  showing?(ids: readonly string[]): void;
 }
 
 export const NO_DOC: PlacesDoc = { pins: [null, null, null, null, null], searches: [], seen: {} };

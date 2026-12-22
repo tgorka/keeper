@@ -39,3 +39,12 @@ export const publishedPlaces: Live<readonly PlaceVm[]> = {
   get: () => publishedStore.getState().places,
   subscribe: (changed) => publishedStore.subscribe(changed),
 };
+
+/** The places on screen now, as the map says ({@link PlacesPort.showing}). */
+export const showingStore = createStore<{ ids: readonly string[] }>(() => ({ ids: [] }));
+
+export function showPlaces(ids: readonly string[]): void {
+  showingStore.setState((held) =>
+    held.ids.length === ids.length && held.ids.every((id, at) => id === ids[at]) ? held : { ids },
+  );
+}

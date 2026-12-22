@@ -42,6 +42,12 @@ export interface JourneyShell {
    * (epic-journey-places). Absent on the web: no flag stands there, Back and Forward still do.
    */
   places?: PlacesPort;
+  /**
+   * Show the drive's file a `keeper://` link names where keeper shows files, for one that is no node
+   * of the map (epic-journey-search, E05-REQ-07): a window opens nodes alone. Answers whether it did.
+   * Absent where there is no such place.
+   */
+  openLink?(link: string): Promise<boolean>;
   /** The leaf viewer component (used by standalone file windows, mobile fallback and tests). */
   LeafViewer: ComponentType<LeafViewerProps>;
 }

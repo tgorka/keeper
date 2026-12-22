@@ -2,22 +2,22 @@
  * What the current stone lists (journey E02-REQ-27 … E02-REQ-29; RJ/AD-3, RJ/AD-11): `graph.find`
  * over the map's drives ({@link Atlas.search}), in two modes —
  *
- * - **Search**: the search field's words over the stone, what is under it or every drive, narrowed by
- *   the filter chips, 150 ms after the last keystroke; results wait for the next keystroke when a
- *   watch tick arrives (EXPERIENCE.md › State patterns);
+ * - **Search**: the words of the stone's own filter field over the stone, what is under it or every
+ *   drive, narrowed by the filter chips, 150 ms after the last keystroke; results wait for the next
+ *   keystroke when a watch tick arrives (EXPERIENCE.md › State patterns);
  * - **Entries**: the stone's own members in order, 100 a page, the next page fetched by `after`
  *   as the list nears its end; a watch tick re-reads the first page.
  *
- * Answers land in order: a first page asked later wins over one asked earlier, and a first page
- * (a new question, a tick, Retry) drops any next page still in flight. What `graph.find` would
- * refuse (`find-rules.ts`) is never asked: the stone says why in one sentence.
+ * The search bar at the top is another state (`use-search.ts`): neither changes the other
+ * (epic-journey-search, E05-REQ-03). What `graph.find` would refuse (`find-rules.ts`) is never
+ * asked: the stone says why in one sentence.
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import type { GraphRiverPriority, GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import type { Atlas, AtlasQuestion, FinderHit } from "./atlas";
-import { characters, MAX_FILTERS, MAX_TEXT, normaliseTag, parsePropertyFilter } from "./find-rules";
+import { characters, MAX_TEXT, withProperty, withTag } from "./find-rules";
 import { LINKS_TO } from "./river-edges";
-import { sentenceOf } from "./use-inspector";
+import { type Results, usePages } from "./use-pages";
 import type { RiverTick } from "./use-river";
 
 /** Hits a page holds: `graphFindPage`. */
@@ -57,28 +57,6 @@ export function filtered(filters: Filters): boolean {
 
 export type { FinderHit } from "./atlas";
 
-interface Results {
-  status: "idle" | "loading" | "ready" | "failed";
-  hits: FinderHit[];
-  count: number;
-  next: string | null;
-  error: string | null;
-  /** Which drives could not answer, in one sentence, beside the results of the others. */
-  partial: string | null;
-  /** What these results answer: a later answer for another question is dropped. */
-  key: string;
-}
-
-const EMPTY: Results = {
-  status: "idle",
-  hits: [],
-  count: 0,
-  next: null,
-  error: null,
-  partial: null,
-  key: "",
-};
-
 /**
  * Search / filter scope (0.14.2 E04-REQ-06):
  * - `"collection"`: strict direct children whose parent is the current stone (`parent === focus`);
@@ -97,7 +75,7 @@ export interface Finder {
   sort: string;
   /** Whether a search query or any filter chip is active (shown directly on the map, 0.14.2). */
   searching: boolean;
-  results: Results;
+  results: Results<FinderHit>;
   /** Why the words or a filter were not asked, in one sentence, or `null`. */
   notice: string | null;
   setText(text: string): void;
@@ -118,124 +96,12 @@ export interface Finder {
   refresh(): void;
 }
 
-/**
- * A cursor belongs to a specific first page. Switching questions, clearing a filter, or
- * refreshing the replica retires the entire chain, including an outstanding append.
- */
-function usePages(atlas: Atlas | null, question: AtlasQuestion | null, refresh: number) {
-  const [results, setResults] = useState<Results>(EMPTY);
-  const generation = useRef(0);
-  const pending = useRef(false);
-  const key = question === null ? "" : JSON.stringify(question);
-  const ask = useCallback(
-    async (input: AtlasQuestion, page: number) => {
-      if (atlas === null) return;
-      pending.current = true;
-      try {
-        const output = await atlas.search(input);
-        if (generation.current !== page) return;
-        setResults((previous) => {
-          if (input.after != null && (previous.key !== key || previous.next !== input.after))
-            return previous;
-          const items = input.after == null ? [] : previous.hits;
-          const seen = new Set(items.map((hit) => hit.node.id));
-          const merged = [...items];
-          for (const hit of output.hits) {
-            if (seen.has(hit.node.id)) continue;
-            merged.push(hit);
-            seen.add(hit.node.id);
-          }
-          return {
-            status: "ready",
-            hits: merged,
-            count: output.next === null ? merged.length : output.count,
-            next: output.next,
-            error: null,
-            partial:
-              output.failed.length === 0
-                ? null
-                : `keeper could not read ${output.failed.join(", ")} here.`,
-            key,
-          };
-        });
-      } catch (error) {
-        if (generation.current !== page) return;
-        setResults((previous) => ({
-          ...(input.after == null ? EMPTY : previous),
-          status: "failed",
-          error: sentenceOf(error, "keeper could not search this drive."),
-          key,
-        }));
-      } finally {
-        if (generation.current === page) pending.current = false;
-      }
-    },
-    [atlas, key],
-  );
+const PAGES = {
+  idOf: (hit: FinderHit) => hit.node.id,
+  failure: "keeper could not search this drive.",
+};
 
-  // A page of folders is legitimate. A cursor, including one after an empty page, is
-  // authoritative about whether more results can be read.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: key contains every field of question. An entries refresh invalidates its cursor.
-  useEffect(() => {
-    const page = ++generation.current;
-    pending.current = false;
-    if (question === null) {
-      setResults(EMPTY);
-      return;
-    }
-    setResults((previous) => ({
-      ...(previous.key === key ? previous : EMPTY),
-      key,
-      status: "loading",
-      error: null,
-      next: null,
-    }));
-    const timer =
-      question.text == null ? null : setTimeout(() => void ask(question, page), SEARCH_DEBOUNCE_MS);
-    if (timer === null) void ask(question, page);
-    return () => {
-      if (timer !== null) clearTimeout(timer);
-      generation.current++;
-    };
-  }, [key, refresh, ask]);
-
-  const loadMore = useCallback(() => {
-    if (
-      pending.current ||
-      question === null ||
-      results.key !== key ||
-      results.next === null ||
-      results.status !== "ready"
-    )
-      return;
-    void ask({ ...question, after: results.next }, generation.current);
-  }, [ask, key, question, results.key, results.next, results.status]);
-
-  const retry = () => {
-    if (results.partial !== null && results.status === "ready") {
-      reloadFromStart();
-      return;
-    }
-    if (pending.current || question === null || results.key !== key) return;
-    setResults({ ...results, status: "loading", error: null });
-    void ask(
-      results.next === null ? question : { ...question, after: results.next },
-      generation.current,
-    );
-  };
-  const reloadFromStart = () => {
-    if (question === null) return;
-    generation.current++;
-    pending.current = false;
-    setResults({ ...EMPTY, key, status: "loading" });
-    void ask(question, generation.current);
-  };
-  // Never paint a previous folder or query while waiting for the effect to run.
-  const current: Results = results.key === key ? results : { ...EMPTY, key, status: "loading" };
-  return { results: current, loadMore, retry, refresh: reloadFromStart };
-}
-
-/** The current stone's list: its members, or what the search finds. */
+/** The current stone's list: its members, or what its filter finds. */
 export function useFinder(
   atlas: Atlas | null,
   stone: GraphRiverStoneVm | null,
@@ -278,8 +144,16 @@ export function useFinder(
     if (filters.kind !== null) question.kind = filters.kind;
     if (filters.properties.length > 0) question.properties = filters.properties;
   }
-  const files = usePages(atlas, list, tick.seq);
-  const matches = usePages(atlas, question, 0);
+  const ask = useMemo(
+    () => (atlas === null ? null : (input: AtlasQuestion) => atlas.search(input)),
+    [atlas],
+  );
+  const files = usePages(ask, list, { ...PAGES, refresh: tick.seq, pause: 0 });
+  const matches = usePages(ask, question, {
+    ...PAGES,
+    refresh: 0,
+    pause: trimmed === "" ? 0 : SEARCH_DEBOUNCE_MS,
+  });
   return {
     mode,
     text,
@@ -296,39 +170,14 @@ export function useFinder(
       setFilters(next);
     },
     addTag: (raw) => {
-      const tag = normaliseTag(raw);
-      if (tag === null) {
-        setNotice(`“${raw.trim()}” is not a tag.`);
-        return;
-      }
-      if (filters.tags.includes(tag)) {
-        setNotice(null);
-        return;
-      }
-      if (filters.tags.length >= MAX_FILTERS) {
-        setNotice(`At most ${MAX_FILTERS} tags.`);
-        return;
-      }
-      setNotice(null);
-      setFilters({ ...filters, tags: [...filters.tags, tag] });
+      const { list, notice } = withTag(filters.tags, raw);
+      setNotice(notice);
+      if (list !== filters.tags) setFilters({ ...filters, tags: list });
     },
     addProperty: (raw) => {
-      const parsed = parsePropertyFilter(raw.trim());
-      if (!parsed.ok) {
-        setNotice(parsed.sentence);
-        return;
-      }
-      const pair = `${parsed.key}=${parsed.value}`;
-      if (filters.properties.includes(pair)) {
-        setNotice(null);
-        return;
-      }
-      if (filters.properties.length >= MAX_FILTERS) {
-        setNotice(`At most ${MAX_FILTERS} property filters.`);
-        return;
-      }
-      setNotice(null);
-      setFilters({ ...filters, properties: [...filters.properties, pair] });
+      const { list, notice } = withProperty(filters.properties, raw);
+      setNotice(notice);
+      if (list !== filters.properties) setFilters({ ...filters, properties: list });
     },
     setSort: (sort) =>
       mode === "entries" ? setOrder({ key: orderKey, value: sort }) : setSearchSort(sort),
