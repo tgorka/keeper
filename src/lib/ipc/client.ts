@@ -571,6 +571,7 @@ export type { HeldFileVm } from "./gen/HeldFileVm";
 export type { HeldReplyVm } from "./gen/HeldReplyVm";
 export type { HeldRestoreVm } from "./gen/HeldRestoreVm";
 export type { HeldSendVm } from "./gen/HeldSendVm";
+export type { HomeVm } from "./gen/HomeVm";
 export type { HotkeyVm } from "./gen/HotkeyVm";
 export type { HqDatabaseState } from "./gen/HqDatabaseState";
 export type { HqDatabaseVm } from "./gen/HqDatabaseVm";
@@ -888,6 +889,7 @@ import type { EncryptionStatusBatch } from "./gen/EncryptionStatusBatch";
 import type { ExportProgressVm } from "./gen/ExportProgressVm";
 import type { ExportRequestVm } from "./gen/ExportRequestVm";
 import type { HeldRestoreVm } from "./gen/HeldRestoreVm";
+import type { HomeVm } from "./gen/HomeVm";
 import type { HotkeyVm } from "./gen/HotkeyVm";
 import type { HqEnrolmentVm } from "./gen/HqEnrolmentVm";
 import type { HqPairCodeVm } from "./gen/HqPairCodeVm";
@@ -8234,6 +8236,20 @@ export async function accountSubscribe(onVm: (vm: OrgAccountVm) => void): Promis
 /** Stop following the account. */
 export async function accountUnsubscribe(subscriptionId: string): Promise<void> {
   await invoke<void>("account_unsubscribe", { subscriptionId });
+}
+
+/**
+ * Follow this device's home: a snapshot on subscribe, then every change to the
+ * drives, the channel or the hidden views. Resolves with the subscription id;
+ * {@link homeUnsubscribe} tears it down.
+ */
+export async function homeSubscribe(onVm: (vm: HomeVm) => void): Promise<string> {
+  return await subscribeWithStringId<HomeVm>("home_subscribe", onVm);
+}
+
+/** Stop following this device's home. */
+export async function homeUnsubscribe(subscriptionId: string): Promise<void> {
+  await invoke<void>("home_unsubscribe", { subscriptionId });
 }
 
 /**

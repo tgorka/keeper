@@ -468,7 +468,8 @@ fn without_a_general_domain_keeper_looks_as_it_does_today() {
     assert_eq!(vm.channel_from, bare.channel_from);
     assert_eq!(vm.channel_from.kind, OriginKind::Default);
     assert_eq!(vm.features, bare.features);
-    assert_eq!(vm.hidden_views, Vec::<String>::new());
+    assert_eq!(vm.hidden_views, ["home"]);
+    assert_eq!(bare.hidden_views, ["home"]);
     assert_eq!(drives(&vm), ["anadrive", "teamdrive"]);
     assert_eq!(vm.drives[1].links.len(), 1);
 }

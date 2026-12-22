@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AccountVm } from "@/lib/ipc/client";
 
@@ -28,6 +28,7 @@ import { accountsStore } from "@/lib/stores/accounts";
 import { bridgeHealthStore } from "@/lib/stores/bridge-health";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { draftsStore } from "@/lib/stores/drafts";
+import { homeStore } from "@/lib/stores/home";
 import { networksStore } from "@/lib/stores/networks";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import {
@@ -36,6 +37,7 @@ import {
   sidebarFoldStore,
 } from "@/lib/stores/sidebar-fold";
 import { spacesStore } from "@/lib/stores/spaces";
+import { homeVm } from "@/test/home-vm";
 
 const OFFLINE_TEXT = "Offline — showing your local archive. Messages queue until you're back.";
 
@@ -468,6 +470,29 @@ describe("SidebarPane as the phone drawer (Story 66.1, AD-197, AD-27)", () => {
         .filter((entry) => phoneRoutesView(entry.view, PHONE_WITH_FOLDER))
         .map((entry) => entry.label),
     ).toEqual(labels);
+  });
+
+  it("holds no row for a view this device's home hides, unfolded and folded (E01-REQ-04)", () => {
+    capabilitiesStore.getState().applySnapshot(DESKTOP_CAPABILITIES);
+    homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox", "archive", "bridges"] }));
+    for (const collapsed of [false, true]) {
+      const { unmount } = renderSidebar(collapsed);
+      const list = document.getElementById("sidebar-views") as HTMLElement;
+      const names = within(list)
+        .getAllByRole("button")
+        .map((button) => button.getAttribute("aria-label"));
+      expect(names[0]).toBe("Home");
+      expect(names).toContain("Settings");
+      expect(names.filter((name) => /^(Chats|Archive|Bridges)/.test(name ?? ""))).toEqual([]);
+      // Shown again: the rows return.
+      act(() => homeStore.getState().applyHome(homeVm()));
+      expect(within(list).getByRole("button", { name: "Chats" })).toBeInTheDocument();
+      act(() =>
+        homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox", "archive", "bridges"] })),
+      );
+      unmount();
+    }
+    homeStore.getState().reset();
   });
 
   it("draws the whole registry off the phone, whatever the flags", () => {

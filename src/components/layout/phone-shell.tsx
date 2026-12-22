@@ -62,6 +62,11 @@
  * note at level 2 (`notes-phone-pane.tsx`), the second level pushed through
  * the `pushedSurface` state.
  * Quick capture is a sheet mounted beside the drawer (`CapturePhoneSheet`).
+ *
+ * Home is a whole window like Agents. Where this device's home hides the Inbox,
+ * Home is level 0 of the stack instead, with the Inbox's status band, banner,
+ * focus and gestures: every back lands on it (`home.ts` moves
+ * `setView("inbox")` there) and names it.
  */
 import { RefreshCw, WifiOff } from "lucide-react";
 import {
@@ -86,12 +91,7 @@ import { ChatListPane } from "@/components/layout/chat-list-pane";
 import { ConversationPane } from "@/components/layout/conversation-pane";
 import { DetailPanel } from "@/components/layout/detail-panel";
 import { LeadingDrawer } from "@/components/layout/leading-drawer";
-import {
-  PHONE_BACK_TO_INBOX,
-  PHONE_INBOX_TITLE,
-  PhoneBackBar,
-  PhoneHeader,
-} from "@/components/layout/phone-header";
+import { PhoneBackBar, PhoneHeader, usePhoneRootTitle } from "@/components/layout/phone-header";
 import { PhoneInboxHeader } from "@/components/layout/phone-inbox-header";
 import { PhoneSearchSurface } from "@/components/layout/phone-search-surface";
 import { SETTINGS_PHONE_BACK_TO_LIST, SettingsPane } from "@/components/layout/settings-pane";
@@ -106,6 +106,7 @@ import { useKeyboardInset } from "@/hooks/use-keyboard-inset";
 import { useReducedMotion } from "@/hooks/use-reduced-motion";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { useStaleResumePill } from "@/hooks/use-stale-resume-pill";
+import { VIEWS } from "@/lib/contributions/views";
 import { logFailure } from "@/lib/failure";
 import { syncNow } from "@/lib/ipc/client";
 import { type PhoneSurface, phoneSurfaceFor } from "@/lib/phone-surfaces";
@@ -113,6 +114,7 @@ import type { SettingsCategoryId } from "@/lib/settings-categories";
 import { accountStatusStore, useShellOffline } from "@/lib/stores/account-status";
 import { useCapabilitiesStore, useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { detailStore, useDetailStore } from "@/lib/stores/detail-ui";
+import { useHiddenViews } from "@/lib/stores/home";
 import { leadingDrawerStore, useLeadingDrawerStore } from "@/lib/stores/leading-drawer";
 import { primaryViewStore, usePrimaryView } from "@/lib/stores/primary-view";
 import { roomsStore, useRoomsStore } from "@/lib/stores/rooms";
@@ -293,7 +295,7 @@ export const TABLET_NO_ROOM_SENTENCE = "Choose a conversation from the list.";
 const ROOM_PANE_SPLIT = "absolute inset-y-0 right-0 left-[var(--tablet-list)] z-10";
 
 export function PhoneShell() {
-  const selected = useRoomsStore((s) => s.selected);
+  const selectedRoom = useRoomsStore((s) => s.selected);
   const detailOpen = useDetailStore((s) => s.open);
   const toggleDetail = useDetailStore((s) => s.toggleDetail);
   const reducedMotion = useReducedMotion();
@@ -301,7 +303,7 @@ export function PhoneShell() {
   // Keyboard avoidance (Story 13.5, UX-DR25): only the phone tier drives the
   // `--kb-inset` var — the visualViewport listener never runs on desktop/tablet,
   // so the desktop layout stays byte-for-byte.
-  const { phone, split } = useShellLayout();
+  const { phone, split: splitLayout } = useShellLayout();
   useKeyboardInset({ enabled: phone });
 
   // Story 62.2 / 66.1 / 66.4: the view levels. With no room selected, a view
@@ -313,6 +315,19 @@ export function PhoneShell() {
   const view = usePrimaryView();
   const capabilities = useCapabilitiesStore((s) => s.capabilities);
   const surface = phoneSurfaceFor(view, capabilities);
+  const homeIsRoot = useHiddenViews().includes("inbox");
+  const rootTitle = usePhoneRootTitle();
+  // A room opened "in the Inbox" — a notification, a restored launch — has no
+  // Inbox to open over there, and left selected it would cover the next surface.
+  const strayRoom = homeIsRoot && view === "home" && selectedRoom !== null;
+  const selected = strayRoom ? null : selectedRoom;
+  useEffect(() => {
+    if (strayRoom) {
+      roomsStore.getState().selectRoom(null);
+    }
+  }, [strayRoom]);
+  // Home is a page, not a list to choose a room from: it takes the whole width.
+  const split = splitLayout && !homeIsRoot;
   // Which surface has its second view pushed over its first, or null. Shell
   // state rather than a store field because only this stack has two views to
   // choose from — the desktop panes show both at once — and it resets whenever
@@ -938,7 +953,7 @@ export function PhoneShell() {
   const coveredProgressFor = (l: number): number | null =>
     dragProgress !== null && level === l + 1 ? dragProgress : null;
 
-  if (view === "agents") {
+  if (view === "agents" || (view === "home" && !homeIsRoot)) {
     return (
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <PhoneInboxHeader
@@ -946,7 +961,7 @@ export function PhoneShell() {
           magnifierRef={magnifierRef}
           showCompose={false}
         />
-        <AgentsWindow />
+        {view === "home" ? <VIEWS.home /> : <AgentsWindow />}
         <LeadingDrawer key="navigation-drawer" />
         <CapturePhoneSheet key="capture-sheet" />
         <PhoneSearchSurface key="search-surface" />
@@ -984,12 +999,16 @@ export function PhoneShell() {
         {level === 0 && pullDownZone}
         {level === 0 && pullIndicator}
         {level === 0 && statusBand}
-        <PhoneInboxHeader drawerButtonRef={drawerButtonRef} magnifierRef={magnifierRef} />
+        <PhoneInboxHeader
+          drawerButtonRef={drawerButtonRef}
+          magnifierRef={magnifierRef}
+          showCompose={!homeIsRoot}
+        />
         {/* Under the header, which already clears the status bar; the shell
             above the stack has no safe-area padding of its own. */}
         <VerifyBanner />
         <div className="flex min-h-0 min-w-0 flex-1">
-          <ChatListPane />
+          {homeIsRoot ? <VIEWS.home /> : <ChatListPane />}
         </div>
       </StackLevel>
       {/* The split tablet's right pane before a room is chosen. */}
@@ -1050,7 +1069,7 @@ export function PhoneShell() {
           note (66.4); Sessions is
           the zone's sessions, then one session's board (98.2); Approvals,
           Bridges, Sync, Files and Settings are the same panes the desktop
-          renders, under one "Back to Inbox" bar. A new surface is one more
+          renders, under one bar back to the root. A new surface is one more
           `PhoneSurface` member, one arm in `phoneSurfaceFor`, and one branch
           here — plus a `pushedSurface` case if it pushes a level 2. */}
       <StackLevel
@@ -1072,8 +1091,10 @@ export function PhoneShell() {
         ) : shownSurface !== null ? (
           <>
             <PhoneBackBar
-              backLabel={settingsCategoryOpen ? SETTINGS_PHONE_BACK_TO_LIST : PHONE_BACK_TO_INBOX}
-              backTitle={settingsCategoryOpen ? SETTINGS_BACK_LABEL : PHONE_INBOX_TITLE}
+              backLabel={
+                settingsCategoryOpen ? SETTINGS_PHONE_BACK_TO_LIST : `Back to ${rootTitle}`
+              }
+              backTitle={settingsCategoryOpen ? SETTINGS_BACK_LABEL : rootTitle}
               onBack={onBack}
               backRef={surfaceBack1Ref}
             />

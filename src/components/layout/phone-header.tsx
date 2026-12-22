@@ -2,10 +2,10 @@
  * Phone stack header (Story 13.2, UX-DR21): the single 52px bar the `PhoneShell`
  * renders at the Room (level 1) and Detail (level 2) levels.
  *
- * The back button carries the *previous* level's title (level 1 → "Inbox";
- * level 2 → the selected room's display name) with a ≥44pt hit area and a
- * `Back to {title}` accessible name (a generic "Back" when the room's VM is not
- * in any streamed window). At the Room level the bar also renders the shared
+ * The back button carries the *previous* level's title (level 1 → "Inbox", or
+ * "Home" where the Inbox is hidden; level 2 → the selected room's display name)
+ * with a ≥44pt hit area and a `Back to {title}` accessible name (a generic
+ * "Back" when the room's VM is not in any streamed window). At the Room level the bar also renders the shared
  * `ConversationHeaderIdentity` block wrapped as an "Open details" button — the
  * phone's ⌘I replacement, pushing the Detail level via `detailStore` — the
  * shared `ConversationIncognitoChip`, and a ⋯ overflow menu carrying **Search in
@@ -32,12 +32,17 @@ import { IconHint } from "@/components/ui/tooltip";
 import { useSelectedRoomVm } from "@/hooks/use-selected-room-vm";
 import { detailStore } from "@/lib/stores/detail-ui";
 import { exportStore } from "@/lib/stores/export";
+import { useHiddenViews } from "@/lib/stores/home";
 import { useRoomsStore } from "@/lib/stores/rooms";
 import { searchSurfaceStore } from "@/lib/stores/search-surface";
 
-/** The Inbox as the previous level's title, and the back button's name for it. */
-export const PHONE_INBOX_TITLE = "Inbox";
-export const PHONE_BACK_TO_INBOX = `Back to ${PHONE_INBOX_TITLE}`;
+/**
+ * What the stack's root is called, as the previous level's title: the Inbox, or
+ * Home where this device's home hides the Inbox.
+ */
+export function usePhoneRootTitle(): string {
+  return useHiddenViews().includes("inbox") ? "Home" : "Inbox";
+}
 
 /**
  * The bar itself: the 52px row with the previous level's title on a ≥44pt
@@ -107,7 +112,8 @@ export function PhoneHeader({ level, onBack, backRef, surfaceTitle }: PhoneHeade
   // The back button carries the previous level's title. At the Room level that is
   // the Inbox, or the view surface the room was opened over; at the Detail level
   // it is the Room, and an unknown room VM degrades to a generic "Back".
-  const backTitle = level === 1 ? (surfaceTitle ?? PHONE_INBOX_TITLE) : (room?.displayName ?? null);
+  const rootTitle = usePhoneRootTitle();
+  const backTitle = level === 1 ? (surfaceTitle ?? rootTitle) : (room?.displayName ?? null);
   const backLabel = backTitle === null ? "Back" : `Back to ${backTitle}`;
 
   return (

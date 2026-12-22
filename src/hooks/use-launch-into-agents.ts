@@ -4,6 +4,7 @@ import { agentSessionDefault } from "@/lib/ipc/client";
 import { agentSessionsStore } from "@/lib/stores/agent-sessions";
 import { useCapabilitiesStore, useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { useDefaultAgentStore } from "@/lib/stores/default-agent";
+import { hiddenViews } from "@/lib/stores/home";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { roomsStore } from "@/lib/stores/rooms";
 import { syncErrorMessage } from "@/lib/stores/sync";
@@ -18,7 +19,9 @@ export function useLaunchIntoAgents(): void {
   const applying = useRef(false);
   useEffect(() => {
     const offView = primaryViewStore.subscribe((state, previous) => {
-      if (state.view !== previous.view && !applying.current) moved.current = true;
+      // keeper leaving a view this device's home hides (`home.ts`) is not the person moving.
+      const left = hiddenViews().includes(previous.view);
+      if (state.view !== previous.view && !left && !applying.current) moved.current = true;
     });
     const offRoom = roomsStore.subscribe((state, previous) => {
       if (state.selected !== previous.selected && !applying.current) moved.current = true;

@@ -3,7 +3,9 @@ import { sidebarViews } from "@/components/layout/sidebar-pane";
 import type { CapabilitiesVm } from "@/lib/ipc/client";
 import { type PhoneSurface, phoneRoutesView, phoneSurfaceFor } from "@/lib/phone-surfaces";
 import { DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
+import { homeStore } from "@/lib/stores/home";
 import type { PrimaryView } from "@/lib/stores/primary-view";
+import { homeVm } from "@/test/home-vm";
 
 /** Every capability shape: all off, each flag alone, and all on. */
 function capabilityShapes(): CapabilitiesVm[] {
@@ -20,6 +22,8 @@ describe("phone surfaces (Story 66.1, AD-197, AD-27)", () => {
   it("routes the three chat windows and every surface it names, and nothing else", () => {
     const phone: CapabilitiesVm = { ...DEFAULT_CAPABILITIES };
     const routed: Record<PrimaryView, PhoneSurface | "level-0" | null> = {
+      // Only for a device in an organisation, below.
+      home: null,
       inbox: "level-0",
       archive: "level-0",
       agents: "level-0",
@@ -56,6 +60,21 @@ describe("phone surfaces (Story 66.1, AD-197, AD-27)", () => {
   it("keeps a gated surface absent where its capability is off", () => {
     expect(phoneSurfaceFor("sessions", DEFAULT_CAPABILITIES)).toBeNull();
     expect(phoneSurfaceFor("approval", DEFAULT_CAPABILITIES)).toBe("approval");
+  });
+
+  it("routes nothing this device's home hides, surfaces and windows alike (E01-REQ-04)", () => {
+    const hidden: PrimaryView[] = ["inbox", "archive", "agents", "approval", "bridges", "files"];
+    homeStore.getState().applyHome(homeVm({ hiddenViews: hidden }));
+    for (const view of hidden) {
+      expect(phoneSurfaceFor(view, DEFAULT_CAPABILITIES), view).toBeNull();
+      expect(phoneRoutesView(view, DEFAULT_CAPABILITIES), view).toBe(false);
+    }
+    expect(
+      sidebarViews(DEFAULT_CAPABILITIES)
+        .filter((entry) => phoneRoutesView(entry.view, DEFAULT_CAPABILITIES))
+        .map((entry) => entry.label),
+    ).toEqual(["Home", "Sync", "Settings"]);
+    homeStore.getState().reset();
   });
 
   it("names a surface only for a view the sidebar registry can draw", () => {

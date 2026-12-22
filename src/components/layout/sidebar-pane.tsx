@@ -27,6 +27,7 @@ import {
   useCapabilitiesStore,
 } from "@/lib/stores/capabilities";
 import { usePendingDraftCount } from "@/lib/stores/drafts";
+import { hiddenViews, useHiddenViews } from "@/lib/stores/home";
 import { type PrimaryView, primaryViewStore, usePrimaryView } from "@/lib/stores/primary-view";
 import { presentViews, shellRegistryStore, useShellRegistry } from "@/lib/stores/shell-registry";
 import { cn } from "@/lib/utils";
@@ -143,7 +144,8 @@ const RAIL_INDICATOR = "absolute top-px right-px";
 
 /**
  * The nav registry for one build: the present views of the shell registry, in
- * host order, each only where its condition holds for `capabilities` — never a
+ * host order without those this device's home hides, each only where its
+ * condition holds for `capabilities` — never a
  * dead button on a platform that cannot record (AD-27), a machine with no
  * usable `git` (AD-41), or a build with no folder sync to hold a vault
  * (FR-122). Pure over the registry the shell mounted with, so the phone's
@@ -151,14 +153,19 @@ const RAIL_INDICATOR = "absolute top-px right-px";
  * capability shape.
  */
 export function sidebarViews(capabilities: CapabilitiesVm): SidebarView[] {
-  return viewsOf(shellRegistryStore.getState().registry, {
-    ...capabilitiesStore.getState(),
-    capabilities,
-  });
+  return viewsOf(
+    shellRegistryStore.getState().registry,
+    { ...capabilitiesStore.getState(), capabilities },
+    hiddenViews(),
+  );
 }
 
-function viewsOf(registry: ShellRegistryVm | null, capabilities: CapabilitiesState): SidebarView[] {
-  return presentViews(registry, capabilities).map((view) => ({
+function viewsOf(
+  registry: ShellRegistryVm | null,
+  capabilities: CapabilitiesState,
+  hidden: readonly string[],
+): SidebarView[] {
+  return presentViews(registry, capabilities, hidden).map((view) => ({
     label: view.title,
     icon: iconFor(view.icon),
     // The registry's view ids are mostly the `app` module's `PrimaryView` enum,
@@ -193,7 +200,7 @@ export function SidebarPane({ collapsed, onToggleFold }: SidebarPaneProps) {
   // has not been given yet is absent rather than a tap that does nothing
   // (AD-27). Off the phone the registry is drawn whole.
   const { phone } = useShellLayout();
-  const registry = viewsOf(shellRegistry, capabilityState);
+  const registry = viewsOf(shellRegistry, capabilityState, useHiddenViews());
   const views = phone
     ? registry.filter((entry) => phoneRoutesView(entry.view, capabilities))
     : registry;

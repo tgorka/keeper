@@ -25,6 +25,10 @@ use crate::SettingsError;
 /// The key a fault names when a domain's rows could not be read at all.
 const ROWS: &str = "config_values";
 
+/// The view that draws this: there only for a device in an organisation, so
+/// that keeper without one looks as it did before there was a Home.
+const HOME_VIEW: &str = "home";
+
 /// One domain this device opens, and its replica.
 #[derive(Clone, Copy)]
 pub struct DomainSource<'a> {
@@ -180,15 +184,20 @@ pub fn read(domains: &[DomainSource<'_>], device: &DeviceFacts) -> HomeVm {
     });
 
     let resolved = resolve(&layers, device);
+    let organisation = domains
+        .iter()
+        .find(|source| source.kind == DomainKind::General)
+        .map(|source| source.display_name.to_owned());
+    let mut hidden_views = hidden_views(&resolved.features);
+    if organisation.is_none() {
+        hidden_views.push(HOME_VIEW.to_owned());
+    }
     HomeVm {
-        organisation: domains
-            .iter()
-            .find(|source| source.kind == DomainKind::General)
-            .map(|source| source.display_name.to_owned()),
+        organisation,
         channel: resolved.channel,
         channel_from: resolved.channel_from.into(),
         channels_allowed: resolved.channels_allowed,
-        hidden_views: hidden_views(&resolved.features),
+        hidden_views,
         features: resolved
             .features
             .into_iter()

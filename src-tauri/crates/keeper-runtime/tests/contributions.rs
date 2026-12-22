@@ -427,14 +427,14 @@ fn the_app_module_starts_and_declares_todays_interface() {
         Runtime::build(info(&["open-inbox"]), vec![app_module()]).expect("app module should start");
 
     let registry = runtime.shell_registry();
-    assert_eq!(registry.views.len(), 13);
+    assert_eq!(registry.views.len(), 14);
     let first_three: Vec<&str> = registry
         .views
         .iter()
         .take(3)
         .map(|entry| entry.id.as_str())
         .collect();
-    assert_eq!(first_three, ["inbox", "archive", "agents"]);
+    assert_eq!(first_three, ["home", "inbox", "archive"]);
     assert_eq!(
         registry.views.last().map(|entry| entry.id.as_str()),
         Some("settings")

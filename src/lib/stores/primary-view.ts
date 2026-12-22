@@ -45,6 +45,10 @@ import type { PrimaryView } from "@/lib/ipc/gen/PrimaryView";
  * "agents" is the third chat-list window: the rooms agents speak in, kept out
  * of the Inbox so a running agent's stream never buries a person's chats.
  *
+ * "home" is the first view, always present: the drives this person may open. It
+ * is not where keeper starts, except where this device's home hides the Inbox —
+ * `home.ts` then leaves "inbox", like any hidden view, for the first present one.
+ *
  * The union is generated from the `app` module's `PrimaryView` enum in
  * `keeper-app-api` (story 124.1), the ids its view contributions carry, so the
  * frontend's list and the declared one cannot differ.

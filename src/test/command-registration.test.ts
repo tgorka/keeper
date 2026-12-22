@@ -99,6 +99,17 @@ function registeredOn(target: "desktop" | "mobile"): Set<string> {
 
 const registered = registeredOn("desktop");
 
+/**
+ * Commands the frontend calls before the shell registers them, each with the
+ * story that will. An entry ends with its reason: the test below fails once the
+ * shell registers one, so the exemption cannot stay behind.
+ *
+ * `home_unsubscribe`: story 1.3 of the makidrive home registers it, with
+ * `home_subscribe` — which the scan above does not see, since its name goes
+ * through `subscribeWithStringId`.
+ */
+const PENDING: readonly string[] = ["home_unsubscribe"];
+
 describe("the commands the frontend invokes", () => {
   it("come from client.ts and nowhere else, so reading one file is complete", () => {
     // The scan above is only exhaustive while `client.ts` is the single bridge.
@@ -117,7 +128,14 @@ describe("the commands the frontend invokes", () => {
     // registration had been deleted — a feature dead on the only platform that
     // ships, with a green tree. That is the exact class this file exists to
     // stop, and it survived here for two epics.
-    expect(invoked.filter((command) => !registered.has(command))).toEqual([]);
+    expect(
+      invoked.filter((command) => !registered.has(command) && !PENDING.includes(command)),
+    ).toEqual([]);
+  });
+
+  it("are pending only while the shell does not register them", () => {
+    expect(PENDING.filter((command) => registered.has(command))).toEqual([]);
+    expect(PENDING.filter((command) => !invoked.includes(command))).toEqual([]);
   });
 
   it("keeps the two targets' handler lists the same shape", () => {

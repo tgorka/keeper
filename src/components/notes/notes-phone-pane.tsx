@@ -41,11 +41,7 @@
  */
 import { FilePlus, NotebookPen } from "lucide-react";
 import { type Ref, useCallback, useEffect, useRef, useState } from "react";
-import {
-  PHONE_BACK_TO_INBOX,
-  PHONE_INBOX_TITLE,
-  PhoneBackBar,
-} from "@/components/layout/phone-header";
+import { PhoneBackBar, usePhoneRootTitle } from "@/components/layout/phone-header";
 import { NoteDeleteDialog } from "@/components/notes/note-delete-dialog";
 import { NoteEditor } from "@/components/notes/note-editor";
 import { NoteFilterBar } from "@/components/notes/note-filter-bar";
@@ -133,6 +129,7 @@ export function NotesPhoneList({
   /** Push the note level; the panel store already holds what to show. */
   onOpen: () => void;
 }) {
+  const rootTitle = usePhoneRootTitle();
   const vaults = useNotesVaultsStore((s) => s.vaults);
   const activeVaultId = useNotesVaultsStore((s) => s.activeVaultId);
   const activeVault = useActiveVault();
@@ -327,8 +324,8 @@ export function NotesPhoneList({
       className="flex min-h-0 min-w-0 flex-1 flex-col bg-background"
     >
       <PhoneBackBar
-        backLabel={PHONE_BACK_TO_INBOX}
-        backTitle={PHONE_INBOX_TITLE}
+        backLabel={`Back to ${rootTitle}`}
+        backTitle={rootTitle}
         backRef={backRef}
         onBack={onBack}
       >

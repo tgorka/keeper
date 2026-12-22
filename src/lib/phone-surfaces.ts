@@ -24,6 +24,7 @@
  */
 import type { CapabilitiesVm } from "@/lib/ipc/client";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
+import { hiddenViews } from "@/lib/stores/home";
 import type { PrimaryView } from "@/lib/stores/primary-view";
 import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 
@@ -39,13 +40,13 @@ export type PhoneSurface =
 
 /**
  * The surface a view opens on the phone, or `null` where the phone has none
- * for it. Gated where the desktop is (`sync`, `files`, `notes`, `sessions`),
- * by the same fact: the view is present in the shell registry for these
- * capabilities — absent, never a dead level, where the build cannot do the
- * thing. Sync is the drives' sync with the server and Files their browser
- * (both present on every tier since git folder sync ended, 121.4). Notes
- * rides `notes`. Sessions rides `sessions`, which on a phone is true only
- * while a folder there has a sessions zone (98.2, `sessions_capability_of`).
+ * for it. Gated where the desktop is, by the same fact: the view is present in
+ * the shell registry for these capabilities and not hidden by this device's
+ * home — absent, never a dead level, where the build cannot do the thing. Sync
+ * is the drives' sync with the server and Files their browser (both present on
+ * every tier since git folder sync ended, 121.4). Notes rides `notes`. Sessions
+ * rides `sessions`, which on a phone is true only while a folder there has a
+ * sessions zone (98.2, `sessions_capability_of`).
  */
 export function phoneSurfaceFor(
   view: PrimaryView,
@@ -56,22 +57,22 @@ export function phoneSurfaceFor(
     case "files":
     case "notes":
     case "sessions":
-      return present(view, capabilities) ? view : null;
     case "approval":
     case "bridges":
     case "settings":
-      return view;
+      return present(view, capabilities) ? view : null;
     default:
       return null;
   }
 }
 
-/** Whether `view` is a present view of the shell registry for `capabilities`. */
+/** Whether `view` is a present view of the shell registry for `capabilities`, and not hidden. */
 function present(view: PrimaryView, capabilities: CapabilitiesVm): boolean {
-  return presentViews(shellRegistryStore.getState().registry, {
-    ...capabilitiesStore.getState(),
-    capabilities,
-  }).some((entry) => entry.id === view);
+  return presentViews(
+    shellRegistryStore.getState().registry,
+    { ...capabilitiesStore.getState(), capabilities },
+    hiddenViews(),
+  ).some((entry) => entry.id === view);
 }
 
 /**
@@ -84,10 +85,13 @@ export function isChatWindowView(view: PrimaryView): boolean {
 }
 
 /**
- * Whether a drawer row for `view` lands somewhere on the phone: the chat
- * windows are level 0 (the stack always shows one of them), everything else
- * needs a surface.
+ * Whether a drawer row for `view` lands somewhere on the phone: Home is a
+ * window of its own, the chat windows are level 0 (the stack always shows one
+ * of them), everything else needs a surface. A hidden view lands nowhere.
  */
 export function phoneRoutesView(view: PrimaryView, capabilities: CapabilitiesVm): boolean {
-  return isChatWindowView(view) || phoneSurfaceFor(view, capabilities) !== null;
+  return (
+    present(view, capabilities) &&
+    (view === "home" || isChatWindowView(view) || phoneSurfaceFor(view, capabilities) !== null)
+  );
 }

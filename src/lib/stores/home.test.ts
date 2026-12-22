@@ -1,0 +1,107 @@
+/**
+ * The home mirror (makidrive home, E01-REQ-04, INV-3): the hidden views, and leaving one whoever
+ * set it, in the same step.
+ */
+import { beforeEach, describe, expect, it } from "vitest";
+import type { ShellRegistryVm } from "@/lib/ipc/client";
+import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
+import { hiddenViews, homeStore } from "@/lib/stores/home";
+import { primaryViewStore } from "@/lib/stores/primary-view";
+import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
+import { homeVm, noOrganisation } from "@/test/home-vm";
+
+const view = () => primaryViewStore.getState().view;
+const setView = primaryViewStore.getState().setView;
+const hide = (...ids: string[]) => homeStore.getState().applyHome(homeVm({ hiddenViews: ids }));
+
+beforeEach(() => {
+  homeStore.getState().reset();
+  capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, notes: true });
+  setView("inbox");
+});
+
+describe("before a home, and without an organisation (INV-3)", () => {
+  it("hides Home alone and stays on Chats", () => {
+    expect(hiddenViews()).toEqual(["home"]);
+    expect(view()).toBe("inbox");
+    homeStore.getState().applyHome(noOrganisation());
+    expect(hiddenViews()).toEqual(["home"]);
+    expect(view()).toBe("inbox");
+  });
+
+  it("leaves Home when the device leaves its organisation", () => {
+    hide("inbox", "archive");
+    expect(view()).toBe("home");
+    homeStore.getState().applyHome(noOrganisation());
+    expect(view()).toBe("inbox");
+  });
+
+  it("leaves a view a capability leaves out alone, as today", () => {
+    setView("recording");
+    expect(view()).toBe("recording");
+    hide("graph");
+    expect(view()).toBe("recording");
+  });
+});
+
+describe("a hidden view is left for the first present one (E01-REQ-04)", () => {
+  it("when it is hidden while on screen", () => {
+    setView("notes");
+    hide("notes");
+    expect(view()).toBe("home");
+  });
+
+  it("when Chats, the view keeper starts on, is hidden", () => {
+    hide("inbox", "archive");
+    expect(view()).toBe("home");
+    setView("settings");
+    setView("inbox");
+    expect(view()).toBe("home");
+  });
+
+  it("when anything sets it", () => {
+    hide("graph");
+    setView("graph");
+    expect(view()).toBe("home");
+  });
+
+  it("when a capability leaves the view out and Chats is hidden", () => {
+    hide("inbox", "archive");
+    setView("recording");
+    expect(view()).toBe("home");
+    setView("notes");
+    expect(view()).toBe("notes");
+    capabilitiesStore.getState().applySnapshot(DEFAULT_CAPABILITIES);
+    expect(view()).toBe("home");
+  });
+
+  it("when the registry arrives after the home", () => {
+    const registry = shellRegistryStore.getState().registry as ShellRegistryVm;
+    shellRegistryStore.setState({ registry: null });
+    hide("inbox", "archive");
+    expect(view()).toBe("inbox");
+    shellRegistryStore.getState().applyRegistry(registry);
+    expect(view()).toBe("home");
+  });
+
+  it("and stays on the view on screen when the feature is shown again", () => {
+    hide("inbox", "archive");
+    hide();
+    expect(view()).toBe("home");
+    setView("inbox");
+    expect(view()).toBe("inbox");
+  });
+});
+
+describe("presentViews", () => {
+  it("leaves out the hidden views and keeps the host order, Home first", () => {
+    const { registry } = shellRegistryStore.getState();
+    const all = presentViews(registry, capabilitiesStore.getState(), []).map((entry) => entry.id);
+    expect(all[0]).toBe("home");
+    expect(all).toContain("inbox");
+    const left = presentViews(registry, capabilitiesStore.getState(), ["inbox", "files"]);
+    expect(left.map((entry) => entry.id)).toEqual(
+      all.filter((id) => id !== "inbox" && id !== "files"),
+    );
+  });
+});

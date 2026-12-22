@@ -148,8 +148,10 @@ import {
   SETTINGS_CATEGORIES_LABEL,
 } from "@/components/settings/settings-categories";
 import { isChatWindowView, phoneRoutesView } from "@/lib/phone-surfaces";
+import { homeStore } from "@/lib/stores/home";
 import { resetSessionsListStoreForTest } from "@/lib/stores/sessions-list";
 import { resetSessionsRootsStoreForTest } from "@/lib/stores/sessions-roots";
+import { homeVm } from "@/test/home-vm";
 
 const account: AccountVm = {
   accountId: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
@@ -278,6 +280,7 @@ function mockRectWidth(width: number) {
 
 beforeEach(() => {
   mockViewportWidth(390);
+  homeStore.getState().reset();
   accountsStore.getState().clear();
   accountsStore.setState({ filterAccountId: null });
   roomsStore.getState().clear();
@@ -1675,7 +1678,7 @@ describe("PhoneShell view surfaces (Story 66.1, AD-197)", () => {
       }
       await tapDrawerRow(new RegExp(`^${entry.label}`));
       expect(primaryViewStore.getState().view).toBe(entry.view);
-      if (isChatWindowView(entry.view)) {
+      if (entry.view === "home" || isChatWindowView(entry.view)) {
         expect(document.querySelector('[data-level="1"]'), entry.label).toBeNull();
         continue;
       }
@@ -1687,6 +1690,93 @@ describe("PhoneShell view surfaces (Story 66.1, AD-197)", () => {
       fireEvent.click(within(level).getByRole("button", { name: "Back to Inbox" }));
       await waitFor(() => expect(document.querySelector('[data-level="1"]')).toBeNull());
     }
+  });
+});
+
+describe("PhoneShell Home (makidrive home, E01-REQ-04)", () => {
+  const PHONE = { ...DEFAULT_CAPABILITIES };
+  const hideChats = () =>
+    homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox", "archive"] }));
+
+  it("draws Home as a window with the drawer and the search, over an Inbox that stays the root", () => {
+    capabilitiesStore.getState().applySnapshot(PHONE);
+    homeStore.getState().applyHome(homeVm());
+    render(<PhoneShell />);
+    act(() => primaryViewStore.getState().setView("home"));
+    expect(screen.getByRole("region", { name: "Home" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Open navigation" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Search" })).toBeInTheDocument();
+    act(() => primaryViewStore.getState().setView("settings"));
+    fireEvent.click(screen.getByRole("button", { name: "Back to Inbox" }));
+    expect(primaryViewStore.getState().view).toBe("inbox");
+  });
+
+  it("is the root where Chats is hidden: every surface goes back to Home, and names it", async () => {
+    capabilitiesStore.getState().applySnapshot({ ...PHONE, notes: true, sessions: true });
+    hideChats();
+    render(<PhoneShell />);
+    expect(primaryViewStore.getState().view).toBe("home");
+    expect(screen.queryByLabelText("Loading conversations")).toBeNull();
+    for (const view of [
+      "settings",
+      "approval",
+      "bridges",
+      "sync",
+      "files",
+      "notes",
+      "sessions",
+    ] as const) {
+      act(() => primaryViewStore.getState().setView(view));
+      // Level 0, beneath the surface, is Home too.
+      expect(within(stackLevel(0)).getByLabelText("Home"), view).toBeInTheDocument();
+      expect(screen.queryByLabelText("Loading conversations"), view).toBeNull();
+      expect(screen.queryByRole("button", { name: "Back to Inbox" }), view).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Back to Home" }));
+      expect(primaryViewStore.getState().view, view).toBe("home");
+    }
+  });
+
+  it("as the root keeps the Inbox's offline pill, verify banner and focus on the way back", async () => {
+    capabilitiesStore.getState().applySnapshot(PHONE);
+    accountsStore.getState().hydrateAll([account]);
+    encryptionStatusStore.getState().setStatus(account.accountId, "unverified");
+    accountStatusStore.getState().setStatus(account.accountId, "offline");
+    hideChats();
+    try {
+      render(<PhoneShell />);
+      expect(screen.getByRole("region", { name: "Home" })).toBeInTheDocument();
+      expect(screen.getByTestId("offline-pill")).toBeInTheDocument();
+      expect(screen.getByText(VERIFY_BANNER_TEXT)).toBeInTheDocument();
+
+      const navigation = screen.getByRole("button", { name: "Open navigation" });
+      act(() => navigation.focus());
+      act(() => primaryViewStore.getState().setView("settings"));
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Back to Home" })).toHaveFocus(),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Back to Home" }));
+      await waitFor(() => expect(navigation).toHaveFocus());
+    } finally {
+      act(() => {
+        encryptionStatusStore.getState().reset();
+        accountStatusStore.getState().reset();
+      });
+    }
+  });
+
+  it("opens no room where Chats is hidden, now or over the next surface", async () => {
+    capabilitiesStore.getState().applySnapshot(PHONE);
+    hideChats();
+    render(<PhoneShell />);
+    // As a notification does it.
+    act(() => {
+      primaryViewStore.getState().setView("inbox");
+      roomsStore.getState().selectRoom(selection);
+    });
+    expect(screen.getByRole("region", { name: "Home" })).toBeInTheDocument();
+    await waitFor(() => expect(roomsStore.getState().selected).toBeNull());
+    act(() => primaryViewStore.getState().setView("settings"));
+    expect(screen.queryByRole("main")).toBeNull();
   });
 });
 
@@ -1800,6 +1890,15 @@ describe("PhoneShell on an Android tablet", () => {
 
   afterEach(() => {
     platformStore.getState().applySnapshot({ urlForm: "scheme", tablet: false, disclosure: null });
+  });
+
+  it("on its side, gives Home the whole width where Chats is hidden", () => {
+    mockViewportWidth(1280, { height: 800 });
+    onDevice(true);
+    homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox", "archive"] }));
+    render(<PhoneShell />);
+    expect(screen.getByRole("region", { name: "Home" })).toBeInTheDocument();
+    expect(screen.queryByText(TABLET_NO_ROOM_SENTENCE)).toBeNull();
   });
 
   it("on its side, keeps the rooms list live beside the open room and offers the dock", async () => {
