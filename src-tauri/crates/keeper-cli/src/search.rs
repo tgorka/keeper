@@ -4,7 +4,7 @@
 //! it reads and embeds with is what this device holds, as in keeperd
 //! (`keeper-daemon`'s `search`, which this binary does not link). It goes with
 //! what it was made of: when the domain is left (`files`), and when the server
-//! no longer knows this device ([`Kept::remove`]).
+//! still does not know this device after ten minutes ([`Kept::removed`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -18,7 +18,7 @@ use keeper_graph_api::GraphSearchMode;
 use keeper_graph_api::{SearchIndex, SearchQuestion, SearchRanking};
 use keeper_ports::server::ServerUrl;
 use keeper_ports::Source;
-use keeper_search::{Domain, Embedder, Entry, Indexes, Lease, News, Read, Texts};
+use keeper_search::{Clock, Domain, Embedder, Entry, Indexes, Lease, News, Read, Texts};
 use serde_json::{Map, Value};
 
 use crate::reach::Undiscovered;
@@ -97,11 +97,21 @@ pub(crate) struct Kept {
     server: String,
     sources: Vec<Source>,
     held: Mutex<Held>,
+    /// How long the device has been removed.
+    clock: Clock,
 }
+
+/// How long a removed device keeps its indexes, closed: a sign-in that lapsed is
+/// refused in the same words and is renewed elsewhere, and an index takes
+/// minutes to build, or hours with meanings.
+const REMOVED: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Default)]
 struct Held {
     indexes: Option<Arc<Indexes>>,
+    /// Since when every answer of the server was that it does not know this
+    /// device.
+    removed_since: Option<Instant>,
     /// `serve` ends: none is opened any more.
     stopped: bool,
 }
@@ -114,14 +124,19 @@ impl Kept {
             server: server.to_owned(),
             sources: sources.to_vec(),
             held: Mutex::default(),
+            clock: Clock::default(),
         }
     }
 
     /// The server knows this device: they are opened, built and followed, where
     /// they are not.
     pub(crate) fn open(&self) {
-        if lock(&self.held).indexes.is_some() {
-            return;
+        {
+            let mut held = lock(&self.held);
+            held.removed_since = None;
+            if held.indexes.is_some() {
+                return;
+            }
         }
         let domains = domains(&self.state, &self.server, &self.sources, embedder());
         let indexes = Arc::new(Indexes::open(domains));
@@ -137,7 +152,7 @@ impl Kept {
     pub(crate) fn discovered(&self, answer: &Result<(), Undiscovered>) {
         match answer {
             Ok(()) => self.open(),
-            Err(why) if why.removed => self.remove(),
+            Err(why) if why.removed => self.removed(),
             Err(_) => {}
         }
     }
@@ -155,13 +170,21 @@ impl Kept {
         }
     }
 
-    /// The server no longer knows this device: nothing answers from what its
-    /// files say, and every index of this state is deleted, those of an earlier
-    /// `serve` too (JS/AD-2).
-    pub(crate) fn remove(&self) {
-        let indexes = lock(&self.held).indexes.take();
+    /// The server does not know this device: nothing answers from what its files
+    /// say. Told so for ten minutes, every index of this state is deleted, those
+    /// of an earlier `serve` too (JS/AD-2).
+    pub(crate) fn removed(&self) {
+        let now = self.clock.now();
+        let (indexes, since) = {
+            let mut held = lock(&self.held);
+            let since = *held.removed_since.get_or_insert(now);
+            (held.indexes.take(), since)
+        };
         if let Some(indexes) = indexes {
             indexes.stop();
+        }
+        if now < since + REMOVED {
+            return;
         }
         let Ok(files) = std::fs::read_dir(&self.state) else {
             return;
@@ -439,14 +462,29 @@ mod tests {
         };
         kept.discovered(&failed(false));
         assert!(index.exists() && log.exists(), "it only did not answer");
+        // The sign-in may only have lapsed: closed, and kept for ten minutes.
+        let open = || lock(&kept.held).indexes.is_some();
+        let minutes = |n: u64| kept.clock.skip(Duration::from_secs(n * 60));
+        kept.discovered(&failed(true));
+        assert!(!open());
+        minutes(9);
+        kept.discovered(&failed(true));
+        assert!(index.exists() && log.exists() && !open());
+        kept.discovered(&Ok(()));
+        assert!(open(), "it is known again");
+        minutes(9);
+        kept.discovered(&failed(true));
+        minutes(9);
+        kept.discovered(&failed(true));
+        assert!(index.exists() && log.exists(), "ten minutes in a row");
+        minutes(1);
+        kept.discovered(&failed(false));
+        assert!(index.exists(), "it did not answer");
         kept.discovered(&failed(true));
         assert!(!index.exists() && !log.exists());
         assert!(dir.path().join("mine.sqlite").exists());
-        kept.discovered(&failed(false));
-        assert!(!index.exists());
         kept.discovered(&Ok(()));
-        assert!(index.exists(), "it is known again");
-        kept.remove();
+        assert!(index.exists() && open());
         kept.stop();
         kept.open();
         assert!(lock(&kept.held).indexes.is_none(), "it ended");

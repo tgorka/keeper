@@ -40,9 +40,9 @@ mod write;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use keeper_graph_api::{SearchIndex, SearchQuestion, SearchRanking};
 use keeper_ports::Source;
@@ -111,6 +111,22 @@ pub struct News {
     pub lent: Option<HashMap<String, String>>,
 }
 
+/// The time, for what waits for minutes. A test moves it.
+#[derive(Debug, Default)]
+pub struct Clock(Mutex<Duration>);
+
+impl Clock {
+    pub fn now(&self) -> Instant {
+        Instant::now() + *drive::lock(&self.0)
+    }
+
+    /// For tests: as if so much time had passed.
+    #[doc(hidden)]
+    pub fn skip(&self, time: Duration) {
+        *drive::lock(&self.0) += time;
+    }
+}
+
 /// How a lease stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lease {
@@ -119,7 +135,8 @@ pub enum Lease {
     /// Nothing under it is shown now. In a moment it likely may be again, so
     /// the texts are kept.
     Renewing,
-    /// Nothing under it is shown or kept.
+    /// Nothing under it is shown, nor kept once it has been so for ten minutes:
+    /// a renewal that broke off is made up for soon.
     Over,
 }
 

@@ -24,18 +24,29 @@ use crate::state::StateStore;
 pub struct Paired {
     pub dir: PathBuf,
     pub key: String,
-    pub item: String,
+    pub item: std::sync::Mutex<String>,
+}
+
+impl Paired {
+    fn item(&self) -> std::sync::MutexGuard<'_, String> {
+        self.item
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 impl Platform for Paired {
     fn data_dir(&self) -> Result<PathBuf, CoreError> {
         Ok(self.dir.clone())
     }
-    fn keychain_set(&self, _: &str, _: &str) -> Result<(), CoreError> {
+    fn keychain_set(&self, key: &str, item: &str) -> Result<(), CoreError> {
+        if key == self.key {
+            item.clone_into(&mut self.item());
+        }
         Ok(())
     }
     fn keychain_get(&self, key: &str) -> Result<Option<String>, CoreError> {
-        Ok((key == self.key).then(|| self.item.clone()))
+        Ok((key == self.key).then(|| self.item().clone()))
     }
     fn keychain_delete(&self, _: &str) -> Result<(), CoreError> {
         Ok(())
@@ -75,6 +86,39 @@ pub async fn holding_tgdrive_opened(
     routes: Arc<dyn keeper_core::hq::routes::Routes>,
     opener: Arc<dyn keeper_ports::Opener>,
 ) -> Arc<Hq> {
+    let nobody = Arc::new(keeper_core::hq::signin::NoAccount);
+    holding_tgdrive_signed_in(data_dir, seed, routes, opener, nobody).await
+}
+
+/// Somebody signed in to the organisation's account.
+pub struct SignedIn;
+
+impl keeper_core::hq::signin::SignIn for SignedIn {
+    fn account(&self) -> keeper_core::hq::signin::AccountState {
+        keeper_core::hq::signin::AccountState::SignedIn(keeper_core::hq::signin::AccountSignIn {
+            account: "keeper".to_owned(),
+            issuer: "https://id.example".to_owned(),
+            client_id: "keeper".to_owned(),
+            scopes: Vec::new(),
+            sign_in: Some("1".to_owned()),
+        })
+    }
+    fn fresh_token<'a>(
+        &'a self,
+        _: &'a keeper_core::hq::signin::AccountSignIn,
+    ) -> keeper_core::hq::signin::TokenAnswer<'a> {
+        Box::pin(async { Ok("signed in".to_owned()) })
+    }
+}
+
+/// [`holding_tgdrive_opened`] of the person `sign_in` tells.
+pub async fn holding_tgdrive_signed_in(
+    data_dir: &Path,
+    seed: impl FnOnce(&Path),
+    routes: Arc<dyn keeper_core::hq::routes::Routes>,
+    opener: Arc<dyn keeper_ports::Opener>,
+    sign_in: Arc<dyn keeper_core::hq::signin::SignIn>,
+) -> Arc<Hq> {
     use keeper_ports::Replica as _;
     let server = keeper_ports::server::ServerUrl::parse(TEST_SERVER)
         .expect("url")
@@ -100,13 +144,14 @@ pub async fn holding_tgdrive_opened(
         dir: data_dir.to_path_buf(),
         key: format!("agents-server/{}", server.as_str()),
         item: json!({"token": "keeper-test", "actorId": "ana", "clientId": "dev1", "name": "x"})
-            .to_string(),
+            .to_string()
+            .into(),
     };
     let hq = Hq::new(
         Arc::new(device),
         opener,
         routes,
-        Arc::new(keeper_core::hq::signin::NoAccount),
+        sign_in,
         "keeper on test".to_owned(),
         || keeper_core::hq::DeviceHosts::same("test"),
     );
@@ -233,6 +278,8 @@ pub struct Discovers {
     /// The person's actor, this device's client and the domain it opens.
     opens: [String; 3],
     removed: std::sync::atomic::AtomicBool,
+    /// What a sign-in of [`SignedIn`]'s is answered: whether it is taken.
+    takes: tokio::sync::watch::Sender<Option<bool>>,
 }
 
 impl Discovers {
@@ -249,7 +296,14 @@ impl Discovers {
             writes: std::sync::Mutex::new("open"),
             opens: [actor, client, domain].map(str::to_owned),
             removed: std::sync::atomic::AtomicBool::new(false),
+            takes: tokio::sync::watch::Sender::new(None),
         })
+    }
+
+    /// Answers the sign-in that waits, and every later one: taken, the server
+    /// knows this device again; else it never will.
+    pub fn answer_sign_in(&self, taken: bool) {
+        self.takes.send_replace(Some(taken));
     }
 
     /// From the next discovery on, the server no longer knows this device.
@@ -338,17 +392,39 @@ mod discovers {
             unreachable()
         }
         fn auth_config<'a>(&'a self, _: &'a ServerUrl) -> Answer<'a, AuthConfig> {
-            unreachable()
+            Box::pin(async {
+                Ok(AuthConfig {
+                    issuer: "https://id.example".to_owned(),
+                    client_id: "keeper".to_owned(),
+                    scopes: Vec::new(),
+                })
+            })
         }
         fn enroll<'a>(
             &'a self,
-            _: &'a ServerUrl,
+            server: &'a ServerUrl,
             _: &'a str,
             _: &'a str,
             _: &'a str,
             _: Option<&'a str>,
         ) -> Answer<'a, Enrolled> {
-            unreachable()
+            let mut takes = self.takes.subscribe();
+            Box::pin(async move {
+                let taken = takes.wait_for(Option::is_some).await.map(|taken| *taken);
+                if taken.ok().flatten() != Some(true) {
+                    return Err(RouteError::Refused {
+                        status: 403,
+                        code: "hq.device_unknown".to_owned(),
+                    });
+                }
+                self.removed
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                Ok(Enrolled {
+                    token: "keeper-test".to_owned(),
+                    discovery: self.discover(server, "keeper-test").await?,
+                    adopted: true,
+                })
+            })
         }
         fn attest<'a>(&'a self, _: &'a ServerUrl, _: &'a str, _: &'a str) -> Answer<'a, Attested> {
             unreachable()
