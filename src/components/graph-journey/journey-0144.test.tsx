@@ -102,7 +102,7 @@ describe("0.14.4 main stone header layout & unified item filtering", () => {
 
     // Filter for a folder name ("Journal"): right-bank sub-stones narrow to Journal only.
     fireEvent.click(screen.getByRole("button", { name: "Filter in Notes" }));
-    fireEvent.change(screen.getByRole("searchbox"), {
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter Notes" }), {
       target: { value: "Journal" },
     });
     await waitFor(() => {
@@ -111,7 +111,7 @@ describe("0.14.4 main stone header layout & unified item filtering", () => {
     });
 
     // Filter for a file-only word ("Reading"): right bank reports no matching collections.
-    fireEvent.change(screen.getByRole("searchbox"), {
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter Notes" }), {
       target: { value: "Reading" },
     });
     await waitFor(() => {

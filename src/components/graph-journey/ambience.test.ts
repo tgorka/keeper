@@ -266,11 +266,16 @@ describe("the calico (E02-REQ-40)", () => {
   }
 });
 
-describe("the keyframes river.css adds (E02-REQ-39)", () => {
-  it("animate only transform and opacity", () => {
-    const css = readFileSync(resolve(__dirname, "river.css"), "utf8");
+describe("the keyframes the map's CSS adds (E02-REQ-39)", () => {
+  const river = readFileSync(resolve(__dirname, "river.css"), "utf8");
+  const search = readFileSync(resolve(__dirname, "river-search.css"), "utf8");
+
+  it.each([
+    ["river.css", river, 6],
+    ["river-search.css", search, 1],
+  ])("animate only transform and opacity: %s", (_name, css, least) => {
     const keyframes = [...css.matchAll(/@keyframes\s+([\w-]+)\s*\{/g)];
-    expect(keyframes.length).toBeGreaterThan(6);
+    expect(keyframes.length).toBeGreaterThan(least);
     for (const match of keyframes) {
       // The block: from the opening brace to its matching close.
       let depth = 0;
@@ -289,6 +294,26 @@ describe("the keyframes river.css adds (E02-REQ-39)", () => {
         expect(["transform", "opacity"], `${match[1]} animates ${property}`).toContain(property);
       }
     }
+  });
+
+  it("moves nothing of the search but by transform and opacity, and nothing with Motion off", () => {
+    const lists = [...river.matchAll(/:is\(([^{]*?)\)\s*\{\s*transition: none;/g)].map((m) => m[1]);
+    expect(lists).toHaveLength(2);
+    let moving = 0;
+    const rules = search.replace(/\/\*[\s\S]*?\*\//g, "").split("}");
+    for (const rule of rules) {
+      const [selector, block = ""] = rule.split("{").slice(-2);
+      const moves = /\s(animation|transition):\s*([^;]+);/.exec(block);
+      if (moves === null) continue;
+      moving += 1;
+      if (moves[1] === "transition") expect(moves[2], selector).toMatch(/^(opacity|transform) /);
+      // Each class that moves is in both lists: a view that says "reduce", and one that has not said.
+      for (const part of selector.split(",")) {
+        const name = part.trim().split(" ").pop() ?? "";
+        for (const list of lists) expect(list.split(/[\s,]+/), part.trim()).toContain(name);
+      }
+    }
+    expect(moving).toBeGreaterThan(3);
   });
 
   it("defines the ambience tokens in both theme blocks", () => {
