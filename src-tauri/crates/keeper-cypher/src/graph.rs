@@ -31,6 +31,8 @@ type Props = Box<[(u32, Value)]>;
 #[derive(Debug)]
 pub(crate) struct Index {
     nodes: HashMap<Key, Vec<NodeId>>,
+    /// How many nodes have the property.
+    having: usize,
     /// What all of it takes.
     bytes: usize,
     /// How much text was walked to make it.
@@ -44,15 +46,14 @@ pub(crate) struct Index {
 pub(crate) struct Lookups(HashMap<u32, (Arc<Index>, Weight)>);
 
 impl Lookups {
-    /// The nodes whose property `key` is `value`.
-    pub fn nodes(
+    /// The index of property `key`.
+    fn index(
         &mut self,
         graph: &Graph,
-        (key, value): (u32, &Value),
+        key: u32,
         meter: &mut Meter<'_>,
         span: Span,
-    ) -> Fallible<Having> {
-        meter.walk(value.reading(), span)?;
+    ) -> Fallible<&Arc<Index>> {
         let (index, _) = match self.0.entry(key) {
             Entry::Occupied(before) => before.into_mut(),
             Entry::Vacant(place) => {
@@ -67,7 +68,32 @@ impl Lookups {
                 place.insert((index, weight))
             }
         };
-        let index = Arc::clone(index);
+        Ok(index)
+    }
+
+    /// How many nodes have one and the same value of property `key`, as a
+    /// rule: those that have it, by how many values it has among them.
+    pub fn alike(
+        &mut self,
+        graph: &Graph,
+        key: u32,
+        meter: &mut Meter<'_>,
+        span: Span,
+    ) -> Fallible<usize> {
+        let index = self.index(graph, key, meter, span)?;
+        Ok(index.having.div_ceil(index.nodes.len().max(1)))
+    }
+
+    /// The nodes whose property `key` is `value`.
+    pub fn nodes(
+        &mut self,
+        graph: &Graph,
+        (key, value): (u32, &Value),
+        meter: &mut Meter<'_>,
+        span: Span,
+    ) -> Fallible<Having> {
+        meter.walk(value.reading(), span)?;
+        let index = Arc::clone(self.index(graph, key, meter, span)?);
         // Every kind is a name: what is looked for is read as one.
         let value = match value {
             Value::Text(text) if Some(key) == graph.kind_key => Value::Text(graph.kinds.full(text)),
@@ -370,11 +396,13 @@ impl Graph {
         }
         let mut index = Index {
             nodes: HashMap::new(),
+            having: 0,
             bytes: 0,
             walked: 0,
         };
         for (i, node) in self.nodes.iter().enumerate() {
             if let Some(value) = of(&node.props, key) {
+                index.having += 1;
                 index.walked += value.reading();
                 let nodes = index.nodes.entry(Key(vec![value.clone()])).or_default();
                 nodes.push(NodeId(u32::try_from(i).unwrap_or(u32::MAX)));

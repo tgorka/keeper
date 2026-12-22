@@ -10,6 +10,7 @@ use keeper_accounts::module::{AccountsConfig, AccountsModule};
 use keeper_app_api::DomainVm;
 use keeper_files::module::{FilesBinding, FilesModule};
 use keeper_graph::module::{DomainBinding, GraphConfig, GraphModule};
+use keeper_graph_api::SearchIndex;
 use keeper_jobs::module::{JobsBinding, JobsModule};
 use keeper_ports::Source;
 use keeper_runtime::{AppInfo, HomeProvider, LocalDispatcher, Runtime, StartError, WireDispatcher};
@@ -27,7 +28,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// The modules this binary lists, in order. The accounts module reads the
 /// view kept under the graph's state for `server`; the jobs and files
 /// modules act on the domains `jobs` and `files` opened (story 123.7);
-/// `app.home` answers `home()`.
+/// `app.home` answers `home()`; the graph ranks with `search`.
 fn modules(
     config: GraphConfig,
     server: Option<&str>,
@@ -35,6 +36,7 @@ fn modules(
     domains: Vec<DomainBinding>,
     jobs: Vec<JobsBinding>,
     files: FilesModule,
+    search: Option<Arc<dyn SearchIndex>>,
 ) -> Vec<Arc<dyn Module>> {
     let accounts = AccountsConfig {
         data_dir: config.state.clone(),
@@ -45,7 +47,7 @@ fn modules(
         // `keeper-cli link resolve` (KD/AD-8): over the runtime's bound
         // domains, one per `--database`.
         keeper_runtime::link_module(),
-        Arc::new(GraphModule::new(config, domains)),
+        Arc::new(GraphModule::searching(config, domains, None, search)),
         Arc::new(AccountsModule::new(accounts)),
         Arc::new(JobsModule::new(jobs)),
         Arc::new(files),
@@ -83,10 +85,23 @@ pub fn build(
     jobs: Vec<JobsBinding>,
     files: Vec<FilesBinding>,
 ) -> Result<(Runtime, LocalDispatcher), StartError> {
+    build_searching(config, server, domains, jobs, files, None)
+}
+
+/// [`build`], its graph module ranking with `search`.
+pub fn build_searching(
+    config: GraphConfig,
+    server: Option<&str>,
+    domains: Vec<DomainBinding>,
+    jobs: Vec<JobsBinding>,
+    files: Vec<FilesBinding>,
+    search: Option<Arc<dyn SearchIndex>>,
+) -> Result<(Runtime, LocalDispatcher), StartError> {
     let home = crate::home::provider(&config.state, server, opened(&domains));
+    let files = FilesModule::new(files);
     Runtime::build(
         info(&domains),
-        modules(config, server, home, domains, jobs, FilesModule::new(files)),
+        modules(config, server, home, domains, jobs, files, search),
     )
 }
 
@@ -112,6 +127,7 @@ pub fn serve(
     files: Vec<FilesBinding>,
     host: Arc<dyn WireHost>,
     node_context: bool,
+    search: Option<Arc<dyn SearchIndex>>,
 ) -> Result<WireDispatcher, StartError> {
     let files = FilesModule::new(files);
     let files = if node_context {
@@ -121,7 +137,7 @@ pub fn serve(
     };
     let (runtime, _) = Runtime::build(
         info(&domains),
-        modules(config, Some(server), home, domains, jobs, files),
+        modules(config, Some(server), home, domains, jobs, files, search),
     )?;
     let wire = runtime.wire_dispatcher(host);
     Ok(if node_context {
@@ -155,6 +171,7 @@ pub fn linked() -> Vec<&'static keeper_runtime_api::OperationSpec> {
         Vec::new(),
         Vec::new(),
         FilesModule::new(Vec::new()),
+        None,
     )
     .iter()
     .flat_map(|module| module.manifest().operations.iter())
@@ -656,6 +673,7 @@ mod tests {
             domains,
             Vec::new(),
             FilesModule::new(Vec::new()),
+            None,
         );
         listed.push(Arc::new(keeper_a2ui::A2uiModule::new(Arc::new(store))));
         let runtime = Runtime::build(app, listed)
@@ -749,6 +767,7 @@ mod tests {
             domains,
             Vec::new(),
             FilesModule::new(Vec::new()),
+            None,
         );
         list.push(Arc::new(Misfiller));
         let Err(error) = Runtime::build(info, list) else {

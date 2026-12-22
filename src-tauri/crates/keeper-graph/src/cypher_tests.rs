@@ -1136,6 +1136,22 @@ async fn an_answer_is_drawn_within_the_memory_of_a_query() {
         row[0].text
     );
     assert_eq!(row[63].text, "… (20 files)");
+    let after = w
+        .ask(&format!("MATCH (n:File) WITH collect(n) AS l MATCH (f {{title: 'Root'}})-[r]->(g) RETURN {}, f, r, [r, r] AS rr, {{a: f, b: g}} AS m", (0..10).map(|i| format!("l AS c{i}")).collect::<Vec<_>>().join(", ")))
+        .await;
+    let texts: Vec<&str> = after.rows[0][10..]
+        .iter()
+        .map(|cell| cell.text.as_str())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "… (1 folder)",
+            "… (1 relation)",
+            "… (2 relations)",
+            "a: … (2 folders)"
+        ]
+    );
     assert_eq!(row[63].value.as_array().map(Vec::len), Some(20));
 }
 

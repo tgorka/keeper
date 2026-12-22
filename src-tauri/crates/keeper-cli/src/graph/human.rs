@@ -84,6 +84,7 @@ pub fn sentence(verb: &str, answer: &Value) -> String {
         "proposals" => proposals(answer),
         "proposal" => revisions(answer),
         "outline" | "neighbours" => walk(answer),
+        "search" => found(answer),
         "preview-reversal" => preview(&answer["preview"]),
         "status" => status(answer),
         _ => answer.to_string(),
@@ -249,6 +250,65 @@ fn table(answer: &Value) -> String {
             ""
         }
     ));
+    out.join("\n")
+}
+
+/// `graph.search`'s hits (JS/AD-1), best first: what each is and where, the
+/// passage that matched, then how many there are and how far the index is.
+fn found(answer: &Value) -> String {
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let joined = |parts: Vec<Value>, key: &str, between: &str| {
+        let parts: Vec<String> = parts.iter().map(|part| text(&part[key])).collect();
+        parts.join(between)
+    };
+    let mut out: Vec<String> = Vec::new();
+    for hit in list(&answer["hits"]) {
+        let (placed, file) = (&hit["placed"], &hit["file"]);
+        let (name, place) = match file.is_null() {
+            true => (
+                text(&placed["node"]["title"]),
+                joined(list(&placed["path"]), "title", " › "),
+            ),
+            false => (text(&file["name"]), text(&file["folder"])),
+        };
+        out.push(match place.as_str() {
+            "" => name,
+            place => format!("{name}  ({place})"),
+        });
+        let passage = joined(list(&hit["passage"]), "text", "");
+        if !passage.is_empty() {
+            out.push(format!("    {passage}"));
+        }
+    }
+    let index = &answer["index"];
+    let mut end = format!("{} found.", text(&answer["count"]));
+    if let Some(next) = answer["next"].as_str() {
+        let _ = write!(end, " For more, add --after {}.", shown(next));
+    }
+    match index["words"].as_str() {
+        Some("building") => {
+            let _ = write!(
+                end,
+                " The index is still being built: {} of {} files are read.",
+                text(&index["indexed"]),
+                text(&index["total"])
+            );
+        }
+        Some("absent") => end.push_str(
+            " Names, descriptions and properties alone were searched: there is no index here.",
+        ),
+        // The words are all here; what they mean may not be.
+        _ => match index["meaning"].as_str() {
+            Some("absent") => {
+                end.push_str(" Only the words were looked for: there is no meaning model here.")
+            }
+            Some("building") => {
+                end.push_str(" What the files mean is still being worked out.");
+            }
+            _ => {}
+        },
+    }
+    out.push(end);
     out.join("\n")
 }
 
@@ -1033,6 +1093,38 @@ mod tests {
             "  Moved (Resource) [generated: title; stale]",
         );
         assert_eq!(sentence("outline", &answer), expected);
+    }
+
+    /// A search's hits: what each is, where, and what of it matched, with
+    /// nothing that could drive the terminal; then how far the index is.
+    #[test]
+    fn search_prints_what_was_found_and_where() {
+        let part = |text: &str, hit: bool| json!({"text": text, "hit": hit});
+        let mut answer = json!({
+            "ok": true, "count": 12, "next": "2",
+            "index": {"words": "building", "meaning": "absent", "indexed": 3, "total": 40},
+            "hits": [
+                {"file": null, "placed": {"node": {"title": "Tide\u{1b}[2J table"},
+                    "path": [{"title": "Harbour"}, {"title": "Notes"}]},
+                 "passage": [part("when the ", false), part("water", true), part(" turns", false)]},
+                {"placed": null, "file": {"name": "umowa.txt", "folder": ""}, "passage": []},
+            ],
+        });
+        assert_eq!(
+            sentence("search", &answer),
+            "Tide\\u{1b}[2J table  (Harbour › Notes)\n    when the water turns\numowa.txt\n\
+             12 found. For more, add --after 2. \
+             The index is still being built: 3 of 40 files are read."
+        );
+        answer["hits"] = json!([]);
+        (answer["count"], answer["next"]) = (json!(0), Value::Null);
+        answer["index"]["words"] = json!("ready");
+        assert_eq!(
+            sentence("search", &answer),
+            "0 found. Only the words were looked for: there is no meaning model here."
+        );
+        answer["index"]["meaning"] = json!("ready");
+        assert_eq!(sentence("search", &answer), "0 found.");
     }
 
     /// A query's table: columns side by side, how many rows, and nothing

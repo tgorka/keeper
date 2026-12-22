@@ -47,6 +47,10 @@ impl Shell for DaemonPorts {
         open_files(hq, domain)
     }
 
+    fn open_files_here(&self, hq: &Hq, domain: &str) -> Result<Files, String> {
+        open_files_here(hq, domain)
+    }
+
     fn vaults(&self) -> Arc<dyn NotesVaults> {
         Arc::new(WindowVaults(self.link.clone()))
     }
@@ -85,6 +89,16 @@ pub fn open_files_with(
         .subscribe_drives()
         .map_err(|error| error.to_string())?;
     Ok(files)
+}
+
+/// `domain`'s files as this device holds them: no transfer, no subscription,
+/// and a domain held but not linked (the server not reached yet) opens too.
+pub fn open_files_here(hq: &Hq, domain: &str) -> Result<Files, String> {
+    let held = hq.sources().into_iter().find(|s| s.database == domain);
+    let (Some(source), Some((server, state_dir))) = (held, hq.files_state(domain)) else {
+        return Err(format!("This device holds no copy of {domain}."));
+    };
+    Files::new(&server, source, None, &Layout::under(&state_dir)).map_err(|error| error.to_string())
 }
 
 fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), String> {

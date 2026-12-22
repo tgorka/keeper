@@ -343,7 +343,9 @@ fn a_pattern_s_classes_are_counted_before_they_are_read() {
             .map(|table| table.rows[0][0].to_text(&g))
             .map_err(|p| p.message)
     };
-    let large = Err("This pattern is too large for `=~`.".to_owned());
+    let large = Err(
+        "This pattern is too large: let it repeat less, or find a text with `CONTAINS`.".to_owned(),
+    );
     for piece in [
         r"[\S]",
         r"[\S&&\S]",
@@ -785,6 +787,37 @@ fn a_check_ends_like_a_run() {
         "{:?}",
         begun.elapsed()
     );
+}
+
+/// A node is looked for where the fewest stand: by a value only a row tells
+/// when few share it, and among its own kind when many do or when the index
+/// cannot tell.
+#[test]
+fn a_node_is_looked_for_where_the_fewest_stand() {
+    let mut drawing = Drawing::new();
+    for i in 0..5_000 {
+        let kind = if i < 40 { "Concept" } else { "Resource" };
+        let status = ["draft", "done"][i % 2];
+        drawing.node(
+            &format!("n{i}"),
+            kind,
+            &format!("Thing {i}"),
+            json!({"okf:status": status}),
+        );
+    }
+    let g = drawing.0.build();
+    for (query, steps, says) in [
+        ("MATCH (d) MATCH (k:Concept {title: d.title}) RETURN count(*) AS c", 60_000, "40"),
+        ("MATCH (d) MATCH (k:Concept) WHERE d.name = k.name RETURN count(*) AS c", 60_000, "40"),
+        ("MATCH (d) WITH d LIMIT 1000 MATCH (k:Concept {status: d.status}) RETURN count(*) AS c", 100_000, "20000"),
+        ("MATCH (d) WITH d LIMIT 1000 MATCH (k:Concept) WHERE k.title = d.kind RETURN count(*) AS c", 100_000, "0"),
+    ] {
+        let mut limits = LIMITS;
+        limits.steps = steps;
+        let answer = ask_with(&g, query, &Params::new(), &NoProcedures, &limits);
+        let answer = answer.unwrap_or_else(|p| panic!("{query}: {p:?}"));
+        assert_eq!(answer.rows[0][0].to_text(&g), says, "{query}");
+    }
 }
 
 /// An answer has no more columns than a person can read.

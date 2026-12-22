@@ -454,7 +454,7 @@ fn moments_are_sorted_grouped_and_found_as_they_happen() {
         s.is(&dated, query, "t", first.clone());
     }
     for (moment, times) in [
-        ("2026-01-01 00:00", 4),
+        ("2026-01-01 00:00:00", 4),
         ("2025-12-31T22:30:00Z", 6),
         ("2026-01-01T11:00:00+01:00", 3),
     ] {
@@ -469,10 +469,17 @@ fn moments_are_sorted_grouped_and_found_as_they_happen() {
     }
     s.value(
         &dated,
-        "'2026-01-01 10:00' = '2026-01-01T12:00:00+02:00'",
+        "'2026-01-01 10:00:00' = '2026-01-01T12:00:00+02:00'",
         json!(true),
     );
     s.value(&dated, "date('2026-01-01 10:00:00')", json!("2026-01-01"));
+    // With a blank and without seconds it is a title that begins with a time.
+    s.is(
+        &dated,
+        "UNWIND ['2026-12-22 10:00', '2026-12-22 09:30 Harbor', '2026-12-22T10:00', '2026-12-22 08:15'] AS t RETURN DISTINCT t ORDER BY t",
+        "t",
+        json!([["2026-12-22 08:15"], ["2026-12-22 09:30 Harbor"], ["2026-12-22 10:00"], ["2026-12-22T10:00"]]),
+    );
     // Found by its value and by looking at every node alike.
     let mut d = common::Drawing::new();
     d.node("a", "Resource", "A", json!({"at": "2026-12-22T10:00:00Z"}));
@@ -960,6 +967,48 @@ fn patterns_and_their_conditions() {
         json!([[["okf:about"]]]),
     );
 
+    // A condition on a kind in brackets, with other brackets after it.
+    for (condition, titles) in [
+        ("(n:Folder AND NOT EXISTS { (n)-->() })", json!([["Empty"]])),
+        (
+            "(n:Folder AND NOT EXISTS { MATCH (n)-[:contains]->(m) WHERE m:File OR m:Folder })",
+            json!([["Empty"]]),
+        ),
+        (
+            "(n:Concept OR EXISTS { (n)<-[:about]-() })",
+            json!([["Harbor"]]),
+        ),
+        (
+            "(n:File AND COUNT { (n)-[:links_to]->() } > 1)",
+            json!([["Plan"]]),
+        ),
+        ("(n:File AND n {.title}.title = 'Old')", json!([["Old"]])),
+        (
+            "(n:!(File|Folder|Tag) AND {a: 1}.a = 1)",
+            json!([["Harbor"]]),
+        ),
+        (
+            "(n:(File|Concept)&!File OR [x IN [{a: 1}] | x.a] = [2])",
+            json!([["Harbor"]]),
+        ),
+        (
+            "(n:`Concept` AND size([(n)<--(f) | f {.title}]) = 1)",
+            json!([["Harbor"]]),
+        ),
+        ("(n:File {title: 'Old'})<--(:Folder)", json!([["Old"]])),
+        ("(n:!Folder&File {title: 'Old'})<--()", json!([["Old"]])),
+        (
+            "((n:File) AND EXISTS { (n)-[:about]->() })",
+            json!([["Plan"]]),
+        ),
+    ] {
+        s.has(
+            &g,
+            &format!("MATCH (n) WHERE {condition} RETURN n.title AS t"),
+            "t",
+            titles,
+        );
+    }
     // The shortest way.
     s.is(&g, "MATCH p = shortestPath((a {title: 'Diary'})-[*]-(b {title: 'Harbor'})) RETURN [n IN nodes(p) | n.title] AS t", "t", json!([[["Diary", "Plan", "Harbor"]]]));
     s.is(
