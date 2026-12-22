@@ -343,6 +343,46 @@ describe("BridgeCard", () => {
       expect(screen.queryByRole("dialog")).toBeNull();
     });
 
+    it("asks for the risk before a self-hosted volatile bridge's bot chat", async () => {
+      renderCard(volatile, "configured", "sh-instagrambot");
+      const setUp = () =>
+        fireEvent.click(screen.getByRole("button", { name: "Set up Instagram (self-hosted)" }));
+      setUp();
+      const dialog = await screen.findByRole("alertdialog", {
+        name: "Connect Instagram (self-hosted)?",
+      });
+      expect(within(dialog).getByText(VOLATILE_ACK)).toBeInTheDocument();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      await waitFor(() => {
+        expect(screen.queryByRole("alertdialog")).toBeNull();
+      });
+      expect(bridgeBotRoomMock).not.toHaveBeenCalled();
+
+      setUp();
+      fireEvent.click(
+        within(await screen.findByRole("alertdialog")).getByRole("button", {
+          name: "I understand the risk — connect",
+        }),
+      );
+      await waitFor(() => {
+        expect(bridgeBotRoomMock).toHaveBeenCalledWith(ACCOUNT_ID, "instagram", "sh-instagrambot");
+        expect(primaryViewStore.getState().view).toBe("inbox");
+      });
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      // The hosted bot's login sheet never opens here.
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    it("re-links a self-hosted volatile bridge without asking for the risk again", async () => {
+      seedHealth("instagram", "disconnected", "sh-instagrambot");
+      renderCard(volatile, "loggedIn", "sh-instagrambot");
+      fireEvent.click(screen.getByRole("button", { name: "Re-link Instagram (self-hosted)" }));
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      await waitFor(() => {
+        expect(bridgeBotRoomMock).toHaveBeenCalledWith(ACCOUNT_ID, "instagram", "sh-instagrambot");
+      });
+    });
+
     it("opens the instance's own Bridge Bot chat", async () => {
       renderCard(discord, "loggedIn", "sh-discordbot");
       const trigger = screen.getByRole("button", { name: "Manage Discord (self-hosted)" });
