@@ -15,6 +15,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useEffect } from "react";
 import { logFailure } from "@/lib/failure";
 import { chatListFocusStore } from "@/lib/stores/chat-list-focus";
+import { hiddenViews } from "@/lib/stores/hidden-views";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 
 /** The event the Rust hotkey handler emits when it raises the main window. */
@@ -28,6 +29,11 @@ export function useGlobalHotkey(): void {
       void listen(GLOBAL_HOTKEY_EVENT, () => {
         // Switch to the Unified Inbox, then ask the chat list to move keyboard focus
         // to its first visible row (Story 9.2 roving focus via the nonce store).
+        // Where the Inbox is hidden the press has still done its work, raising keeper,
+        // so it leaves the person where they were.
+        if (hiddenViews().includes("inbox")) {
+          return;
+        }
         primaryViewStore.getState().setView("inbox");
         chatListFocusStore.getState().requestFocus();
       })

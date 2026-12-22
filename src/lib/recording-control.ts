@@ -19,6 +19,7 @@
  */
 import { isLiveRecording } from "@/hooks/use-recording-session";
 import { logFailure } from "@/lib/failure";
+import { viewIsThere } from "@/lib/go-to-view";
 import { recordingStart, recordingStatus, recordingStop } from "@/lib/ipc/client";
 import { captureSourcesForStart } from "@/lib/stores/recording-capture-sources";
 import { micDeviceId } from "@/lib/stores/recording-mic";
@@ -30,9 +31,13 @@ import { cameraDeviceId } from "@/lib/stores/recording-webcam";
  * imperatively from the module-level stores at call time (the exact call shape
  * of the Recording view's Start button). Best-effort: a rejected start (e.g. a
  * permission-blocked pre-flight) is logged and swallowed — the 18.4 pipeline
- * has already surfaced it loudly; this caller never crashes.
+ * has already surfaced it loudly; this caller never crashes. Where Recording is
+ * hidden it says so and starts nothing: nobody could see it run.
  */
 export async function startRecordingWithCurrentSelections(): Promise<void> {
+  if (!viewIsThere("recording")) {
+    return;
+  }
   try {
     // Which sources are on is a persisted answer since 2026-09-13 (spec
     // *Recording remembers which sources are on*). A palette verb or the global

@@ -14,6 +14,7 @@ import { useAppLifecycle } from "@/hooks/use-app-lifecycle";
 import { useAutoUpdate } from "@/hooks/use-auto-update";
 import { useCapabilitiesHydrate } from "@/hooks/use-capabilities-hydrate";
 import { useDefaultAgentFollowsSync } from "@/hooks/use-default-agent-follows-sync";
+import { useHomeSubscription } from "@/hooks/use-home";
 import { useHqPairOffer } from "@/hooks/use-hq-pair-offer";
 import { useKeeperLink } from "@/hooks/use-keeper-link";
 import { useLaunchIntoAgents } from "@/hooks/use-launch-into-agents";
@@ -30,6 +31,7 @@ import { encryptionPosture, firstRunSetupSkippedGet, telemetryStudyStop } from "
 import { useAccountsStore } from "@/lib/stores/accounts";
 import { useAddAccountStore } from "@/lib/stores/add-account";
 import { useFailureNotices } from "@/lib/stores/failure-notices";
+import { useHomeStore } from "@/lib/stores/home";
 import { shellRegistryStore, useShellRegistry } from "@/lib/stores/shell-registry";
 import { followShellRegistry } from "@/lib/stores/shell-registry-follow";
 import { useWizardStore, wizardStore } from "@/lib/stores/wizard";
@@ -84,6 +86,11 @@ function App() {
   }, []);
   const registryAnswered = useShellRegistry((s) => s.registry !== null || s.failed);
   const registryFailed = useShellRegistry((s) => s.registry === null && s.failed);
+  // This device's home, for the Home view and the views every reader of the registry leaves out.
+  // The shell waits for the first one as it does for the registry, so no hidden view is drawn and
+  // then taken away; the wait is bounded (`use-home.ts`).
+  useHomeSubscription();
+  const homeSettled = useHomeStore((s) => s.settled);
   // Subscribe once to the coarse notification-navigate seam (Story 10.4, Option B):
   // a notification click summons the app and lands it on the Inbox (message) or the
   // Bridges view (bridge alert). Coarse only — no exact-message deep landing in MVP.
@@ -196,6 +203,7 @@ function App() {
   useTelemetryReadiness(
     hydrated &&
       registryAnswered &&
+      homeSettled &&
       (hasAccount || (postureChosen !== undefined && setupSkipped !== undefined)),
   );
   useEffect(() => {
@@ -370,9 +378,9 @@ function App() {
       // overlay).
     }
 
-    // The shell is drawn from the registry, so it waits for it behind the same
-    // splash; a registry that could not be read is said, never drawn as an
-    // empty or partial shell (R381).
+    // The shell is drawn from the registry, less what the home hides, so it
+    // waits for both behind the same splash; a registry that could not be read
+    // is said, never drawn as an empty or partial shell (R381).
     if (registryFailed) {
       return (
         <div
@@ -383,7 +391,7 @@ function App() {
         </div>
       );
     }
-    if (!registryAnswered) {
+    if (!registryAnswered || !homeSettled) {
       return splash;
     }
 

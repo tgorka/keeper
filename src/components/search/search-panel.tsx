@@ -28,14 +28,15 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { logFailure } from "@/lib/failure";
+import { goToView } from "@/lib/go-to-view";
 import type { IpcError, SearchHitVm } from "@/lib/ipc/client";
 import { searchArchive } from "@/lib/ipc/client";
 import { buildSearchFilter, type SearchUiFilter } from "@/lib/search-filter";
 import { useAccountsStore } from "@/lib/stores/accounts";
 import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { exportStore } from "@/lib/stores/export";
+import { useHiddenViews } from "@/lib/stores/home";
 import { useNetworksStore } from "@/lib/stores/networks";
-import { primaryViewStore } from "@/lib/stores/primary-view";
 import { roomsStore, useRoomsStore } from "@/lib/stores/rooms";
 import type { SearchScope } from "@/lib/stores/search";
 import { NO_TEXT_SUBSTITUTION } from "@/lib/text-entry";
@@ -283,11 +284,12 @@ export function SearchPanel({
   // Navigate to the Approval Pane from the ⌘K surface (Story 7.3), closing the
   // overlay first (the two surfaces never stack).
   const goToApprovals = useCallback(() => {
-    primaryViewStore.getState().setView("approval");
+    goToView("approval");
     onClose();
   }, [onClose]);
   // DW-112: which device noun the offline line names.
   const reducedCapability = useIsReducedCapabilityPlatform();
+  const approvalHidden = useHiddenViews().includes("approval");
 
   const showNoResults = hasSearched && error === null && hits.length === 0 && query.trim() !== "";
 
@@ -307,14 +309,16 @@ export function SearchPanel({
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          <button
-            type="button"
-            onClick={goToApprovals}
-            aria-label="Go to Approval Pane"
-            className="h-7 shrink-0 rounded-md border border-input px-2 text-xs text-muted-foreground hover:text-foreground"
-          >
-            Go to Approval Pane
-          </button>
+          {!approvalHidden && (
+            <button
+              type="button"
+              onClick={goToApprovals}
+              aria-label="Go to Approval Pane"
+              className="h-7 shrink-0 rounded-md border border-input px-2 text-xs text-muted-foreground hover:text-foreground"
+            >
+              Go to Approval Pane
+            </button>
+          )}
           <button
             type="button"
             onClick={openExport}

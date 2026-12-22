@@ -110,6 +110,7 @@ import {
   tagsVocabulary,
 } from "@/lib/ipc/client";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
+import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { useNotesVaultsStore } from "@/lib/stores/notes-vaults";
 import { REVEAL_LABEL } from "@/lib/stores/platform";
 import { primaryViewStore } from "@/lib/stores/primary-view";
@@ -1888,12 +1889,14 @@ export const RECORD_ANOTHER_FAULT_TESTID = "record-another-fault";
  * The session is located by the folder target Rust resolved — the same list the
  * paths above act on — so this composes no path of its own (AD-65) and follows
  * a Story 40.4 retitle for free. No folder target means the session is not on
- * this machine, and the button is absent rather than present and failing.
+ * this machine, and the button is absent rather than present and failing — as it
+ * is where this device's home hides Recording.
  */
 function RecordAnotherLikeThis({ targets }: { targets: RecordingNoteTargetVm[] | null }) {
   const [fault, setFault] = useState<string | null>(null);
+  const recordingHidden = useHiddenViews().includes("recording");
   const folder = targetFor(targets, "", "folder");
-  if (folder === undefined) {
+  if (folder === undefined || recordingHidden) {
     return null;
   }
   return (

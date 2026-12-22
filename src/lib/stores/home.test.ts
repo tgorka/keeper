@@ -5,7 +5,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { ShellRegistryVm } from "@/lib/ipc/client";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
-import { hiddenViews, homeStore } from "@/lib/stores/home";
+import { hiddenViews, homeSettled, homeStore } from "@/lib/stores/home";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 import { homeVm, noOrganisation } from "@/test/home-vm";
@@ -54,14 +54,17 @@ describe("a hidden view is left for the first present one (E01-REQ-04)", () => {
   it("when Chats, the view keeper starts on, is hidden", () => {
     hide("inbox", "archive");
     expect(view()).toBe("home");
-    setView("settings");
-    setView("inbox");
+    capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, notes: true });
     expect(view()).toBe("home");
   });
 
-  it("when anything sets it", () => {
+  it("but one that is asked for leaves the person where they are", () => {
     hide("graph");
+    setView("settings");
     setView("graph");
+    expect(view()).toBe("settings");
+    // Hidden itself, that view is left for the first present one as ever.
+    hide("graph", "settings");
     expect(view()).toBe("home");
   });
 
@@ -103,5 +106,22 @@ describe("presentViews", () => {
     expect(left.map((entry) => entry.id)).toEqual(
       all.filter((id) => id !== "inbox" && id !== "files"),
     );
+  });
+});
+
+describe("homeSettled", () => {
+  it("resolves with the first home, or when keeper stops waiting for one", async () => {
+    for (const settle of [() => hide(), () => homeStore.getState().settle()]) {
+      homeStore.getState().reset();
+      let settled = false;
+      const waiting = homeSettled().then(() => {
+        settled = true;
+      });
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      settle();
+      await waiting;
+      await homeSettled();
+    }
   });
 });

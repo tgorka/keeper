@@ -29,6 +29,7 @@ import { Button } from "@/components/ui/button";
 import { useRecordingPermission } from "@/hooks/use-recording-permission";
 import { isLiveRecording, useRecordingSession } from "@/hooks/use-recording-session";
 import { logFailure } from "@/lib/failure";
+import { goToView, hiddenViewSentence, viewIsThere } from "@/lib/go-to-view";
 import {
   type MediaBlockRecordingVm,
   mediaBlockRecording,
@@ -37,9 +38,9 @@ import {
   recordingLinkedNote,
 } from "@/lib/ipc/client";
 import { resolveWikilink } from "@/lib/notes/follow-link";
+import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { notesVaultsStore, setActiveVault } from "@/lib/stores/notes-vaults";
 import { panelsStore } from "@/lib/stores/panels";
-import { primaryViewStore } from "@/lib/stores/primary-view";
 import { systemAudioEnabled, useSystemAudioEnabled } from "@/lib/stores/recording-audio";
 import { micDeviceId, micEnabled, useMicEnabled } from "@/lib/stores/recording-mic";
 import {
@@ -118,6 +119,7 @@ export function useBlockRecording(
 
 /** Open the note `link` names, switching vaults when it is in another. */
 async function openLinkedNote(link: RecordingLinkedNoteVm): Promise<void> {
+  if (!viewIsThere("notes")) return;
   const found = await resolveWikilink(link.profileId, link.path.replace(/\.md$/i, ""));
   if (found.note === null) return;
   if (notesVaultsStore.getState().activeVaultId !== link.profileId) {
@@ -127,7 +129,7 @@ async function openLinkedNote(link: RecordingLinkedNoteVm): Promise<void> {
   panelsStore
     .getState()
     .openPanel({ kind: "note", vaultId: link.profileId, noteId: found.note.id });
-  primaryViewStore.getState().setView("notes");
+  goToView("notes");
 }
 
 export interface MediaRecorderPanelProps {
@@ -223,6 +225,7 @@ function RecorderControls({
   // The echo switch below stays off without a read; this says why (R410).
   const settingsUnread = useRecordingSettingsReadError();
   const live = isLiveRecording(status);
+  const recordingHidden = useHiddenViews().includes("recording");
 
   useEffect(() => {
     void ensureRecordingSettingsHydrated();
@@ -341,6 +344,8 @@ function RecorderControls({
           </Button>
         </p>
       );
+  } else if (recordingHidden) {
+    body = <p className="text-muted-foreground text-sm">{hiddenViewSentence("recording")}</p>;
   } else if (!inVault) {
     body = <p className="text-muted-foreground text-sm">{NO_NOTE_SENTENCE}</p>;
   } else {

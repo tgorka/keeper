@@ -26,15 +26,22 @@ import {
   CommandList,
 } from "@/components/ui/command";
 import { Kbd } from "@/components/ui/kbd";
+import { offeredActions } from "@/lib/action-views";
 import { logFailure } from "@/lib/failure";
 import type { MenuSectionVm } from "@/lib/ipc/client";
 import { cheatSheetSections } from "@/lib/ipc/client";
 import { useCheatSheetStore } from "@/lib/stores/cheat-sheet";
+import { useHiddenViews } from "@/lib/stores/home";
 
 export function CheatSheetOverlay() {
   const isOpen = useCheatSheetStore((state) => state.isOpen);
   const close = useCheatSheetStore((state) => state.close);
-  const [sections, setSections] = useState<MenuSectionVm[]>([]);
+  const [reference, setSections] = useState<MenuSectionVm[]>([]);
+  // Without the shortcuts of a view this device's home hides, nor a group left empty.
+  const hidden = useHiddenViews();
+  const sections = reference
+    .map((section) => ({ ...section, items: offeredActions(section.items, hidden) }))
+    .filter((section) => section.items.length > 0);
 
   // Fetch the reference fresh each time the overlay opens — no store mirrors it, so
   // the surface always reflects the current registry (UX-DR15). A fetch failure

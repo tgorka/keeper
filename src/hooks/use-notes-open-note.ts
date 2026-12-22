@@ -39,10 +39,10 @@
  */
 import { useEffect } from "react";
 import { logFailure, sayFailure } from "@/lib/failure";
+import { goToView } from "@/lib/go-to-view";
 import { listenNotesOpenNote } from "@/lib/ipc/client";
 import { notesVaultsStore, setActiveVault } from "@/lib/stores/notes-vaults";
 import { panelsStore } from "@/lib/stores/panels";
-import { primaryViewStore } from "@/lib/stores/primary-view";
 
 export function useNotesOpenNote(): void {
   useEffect(() => {
@@ -50,7 +50,9 @@ export function useNotesOpenNote(): void {
     let cancelled = false;
     try {
       void listenNotesOpenNote((ref) => {
-        primaryViewStore.getState().setView("notes");
+        if (!goToView("notes")) {
+          return;
+        }
         if (notesVaultsStore.getState().activeVaultId !== ref.vaultId) {
           // Tells Rust first and mirrors the answer, so the webview never holds
           // an active vault the shell disagrees with. A rejection leaves the

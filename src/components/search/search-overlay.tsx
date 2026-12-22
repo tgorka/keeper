@@ -30,21 +30,18 @@ import { useCallback, useMemo } from "react";
 import { DocumentSearchPanel } from "@/components/search/document-search-panel";
 import { SearchPanel } from "@/components/search/search-panel";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
+import { useHiddenViews } from "@/lib/stores/home";
 import { useRoomsStore } from "@/lib/stores/rooms";
-import { type SearchSource, searchStore, useSearchStore } from "@/lib/stores/search";
+import { offeredSource, searchSources, searchStore, useSearchStore } from "@/lib/stores/search";
 import { cn } from "@/lib/utils";
-
-/** The three sources, in the order the switcher shows them. */
-const SOURCES: Array<{ source: SearchSource; label: string }> = [
-  { source: "messages", label: "Messages" },
-  { source: "notes", label: "Notes" },
-  { source: "sessions", label: "Sessions" },
-];
 
 export function SearchOverlay() {
   const isOpen = useSearchStore((s) => s.isOpen);
   const scope = useSearchStore((s) => s.scope);
-  const source = useSearchStore((s) => s.source);
+  const asked = useSearchStore((s) => s.source);
+  // Without the sources whose view this device's home hides.
+  const hidden = useHiddenViews();
+  const source = offeredSource(asked, hidden) ?? asked;
   const selected = useRoomsStore((s) => s.selected);
 
   // The in-chat scope lock: forces the room/account scope and shows a locked Chat
@@ -78,7 +75,7 @@ export function SearchOverlay() {
       >
         {showSwitcher && (
           <div role="tablist" aria-label="Search source" className="flex items-center gap-1">
-            {SOURCES.map((entry) => {
+            {searchSources(hidden).map((entry) => {
               const activeTab = source === entry.source;
               return (
                 <button

@@ -149,6 +149,28 @@ export function startGate(
   };
 }
 
+/**
+ * The running recording, for a shell whose home hides the Recording view: the
+ * same banner, with Stop, while the session is live and nothing after it. What
+ * a session ended as is the tray's and the notification's to say (Story 18.4);
+ * Restart would start a recording nobody can see.
+ */
+export function HiddenRecordingBanner() {
+  const { status, elapsed, stop } = useRecordingSession();
+  if (!isLiveRecording(status)) {
+    return null;
+  }
+  return (
+    <ActiveRecordingBanner
+      status={status}
+      elapsed={elapsed}
+      onStop={() => void stop()}
+      onRestart={() => {}}
+      onDismiss={() => {}}
+    />
+  );
+}
+
 /** Placeholder copy for each not-yet-built setup card (recording voice). */
 const PLACEHOLDER_COPY = "Configured in a later update.";
 

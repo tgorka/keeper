@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AccountVm } from "@/lib/ipc/client";
+import type { AccountVm, HomeVm } from "@/lib/ipc/client";
 
 // Mount `App` runs `useSessionRestore`; override just `sessionRestore` with a
 // never-resolving stub so the boot hook never mutates the store (each test drives
@@ -24,6 +24,11 @@ const mockCapabilities = vi.hoisted(() => vi.fn(() => new Promise(() => {})));
 const mockFirstRunSetupSkipped = vi.hoisted(() => vi.fn<() => Promise<boolean>>());
 // Agent surfaces' watch through the Core API (E03.1b, KD/AD-2). Pending: the app mirror starts and
 // nothing arrives.
+// This device's home. Pending: `src/test/setup.ts` settles it with none, and the
+// tests of the wait drive it themselves.
+const mockHomeSubscribe = vi.hoisted(() =>
+  vi.fn<(onVm: (vm: HomeVm) => void) => Promise<string>>(() => new Promise(() => {})),
+);
 const mockCoreWatch = vi.hoisted(() =>
   vi.fn((..._args: unknown[]) => new Promise<number>(() => {})),
 );
@@ -49,6 +54,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     firstRunSetupSkippedGet: mockFirstRunSetupSkipped,
     firstRunSetupSkippedSet: vi.fn(async () => {}),
     coreWatch: mockCoreWatch,
+    homeSubscribe: mockHomeSubscribe,
   };
 });
 
@@ -56,9 +62,11 @@ import { CHOICE_TITLE } from "@/components/settings/at-rest-encryption-choice";
 import { resetA2uiAppForTest } from "@/lib/stores/a2ui-app";
 import { accountsStore } from "@/lib/stores/accounts";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
+import { homeStore } from "@/lib/stores/home";
 import { leadingDrawerStore } from "@/lib/stores/leading-drawer";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { wizardStore } from "@/lib/stores/wizard";
+import { homeVm } from "@/test/home-vm";
 import App from "./App";
 
 const account: AccountVm = {
@@ -136,6 +144,53 @@ describe("App", () => {
     // The room-list subscribe has not delivered a batch yet, so the chat list
     // sits in its loading state.
     expect(screen.getByLabelText("Loading conversations")).toBeInTheDocument();
+  });
+
+  // --- The first home (makidrive home, E01-REQ-04) ------------------------
+
+  describe("before the first home", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+      homeStore.getState().reset();
+      mockHomeSubscribe.mockReset().mockReturnValue(new Promise(() => {}));
+      accountsStore.getState().addAccount(account);
+      accountsStore.getState().markHydrated();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+    const splash = () => screen.queryByRole("status", { name: "Loading keeper" });
+    const nav = () => screen.queryByRole("navigation", { name: "Views" });
+
+    it("holds the splash, so a hidden view is never drawn", async () => {
+      render(<App />);
+      await act(async () => vi.advanceTimersByTime(2_900));
+      expect(splash()).toBeInTheDocument();
+      expect(nav()).toBeNull();
+      const send = mockHomeSubscribe.mock.calls[0]?.[0];
+      act(() => send?.(homeVm({ hiddenViews: ["bridges"] })));
+      expect(splash()).toBeNull();
+      expect(nav()).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Home" })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Bridges" })).toBeNull();
+    });
+
+    it("opens without one that never comes, and applies one that comes late", async () => {
+      render(<App />);
+      await act(async () => vi.advanceTimersByTime(3_000));
+      expect(splash()).toBeNull();
+      expect(screen.getByRole("button", { name: "Bridges" })).toBeInTheDocument();
+      const send = mockHomeSubscribe.mock.calls[0]?.[0];
+      act(() => send?.(homeVm({ hiddenViews: ["bridges"] })));
+      expect(screen.queryByRole("button", { name: "Bridges" })).toBeNull();
+    });
+
+    it("opens at once when the stream is refused", async () => {
+      mockHomeSubscribe.mockRejectedValue(new Error("Command home_subscribe not found"));
+      render(<App />);
+      await act(async () => {});
+      expect(nav()).toBeInTheDocument();
+    });
   });
 
   // --- First-run wizard (Story 6.8) ---------------------------------------

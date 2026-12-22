@@ -38,9 +38,10 @@ import {
 } from "@/components/ui/sheet";
 import { useBridgeLogin } from "@/hooks/use-bridge-login";
 import { BRIDGE_LOGIN_PHASE_LABEL } from "@/lib/bridges";
+import { goToView, viewIsThere } from "@/lib/go-to-view";
 import type { BridgeLoginVm, LoginFieldVm } from "@/lib/ipc/client";
 import { bridgeBotRoom } from "@/lib/ipc/client";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { useHiddenViews } from "@/lib/stores/home";
 import { roomsStore } from "@/lib/stores/rooms";
 
 /** How long "Linked ✓" shows before the Sheet auto-advances (ms). */
@@ -381,13 +382,17 @@ function FailurePanel({
   onRetry: () => void;
   onClose: () => void;
 }) {
+  const chatsHidden = useHiddenViews().includes("inbox");
   // The manual escape hatch (UX-DR19): resolve-or-create the raw Bridge Bot DM room,
   // navigate to it (Inbox + select the room), and close the Sheet. A resolve failure
   // is logged, not thrown — the button is best-effort and must never crash the Sheet.
   const openBotChat = async () => {
+    if (!viewIsThere("inbox")) {
+      return;
+    }
     try {
       const roomId = await bridgeBotRoom(accountId, networkId);
-      primaryViewStore.getState().setView("inbox");
+      goToView("inbox");
       roomsStore.getState().selectRoom({ accountId, roomId });
       onClose();
     } catch (error) {
@@ -406,9 +411,11 @@ function FailurePanel({
         Retry
       </Button>
       {/* The raw Bridge Bot chat stays reachable as the manual escape hatch. */}
-      <Button type="button" variant="ghost" onClick={() => void openBotChat()}>
-        Open Bridge Bot chat
-      </Button>
+      {!chatsHidden && (
+        <Button type="button" variant="ghost" onClick={() => void openBotChat()}>
+          Open Bridge Bot chat
+        </Button>
+      )}
     </div>
   );
 }

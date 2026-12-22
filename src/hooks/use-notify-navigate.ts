@@ -8,11 +8,13 @@
  * recorded at dispatch. This hook subscribes once and routes the target's KIND to a
  * **coarse** view:
  *
- * - `Message` → the Unified Inbox (`primaryViewStore.setView("inbox")`).
- * - `Bridge`  → the Bridges view (`primaryViewStore.setView("bridges")`), and records the
- *   `(accountId, networkId)` in the {@link bridgeRelinkStore} so the Bridges surface can
- *   route the user toward re-link (the persistent Story 6.5 surfaces do the exact routing).
+ * - `Message` → the Unified Inbox.
+ * - `Bridge`  → the Bridges view, and records the `(accountId, networkId)` in the
+ *   {@link bridgeRelinkStore} so the Bridges surface can route the user toward re-link
+ *   (the persistent Story 6.5 surfaces do the exact routing).
  * - `None`    → no view switch (a plain summon+focus).
+ *
+ * A view this device's home hides is said instead, and the person stays where they are.
  *
  * This is deliberately coarse — it NEVER lands on the exact message. Exact Chat/Account/
  * message and exact re-login deep landing are deferred to Epic 11, so this hook must NOT
@@ -24,9 +26,9 @@
  */
 import { useEffect } from "react";
 import { logFailure } from "@/lib/failure";
+import { goToView } from "@/lib/go-to-view";
 import { listenNotifyNavigate } from "@/lib/ipc/client";
 import { bridgeRelinkStore } from "@/lib/stores/bridge-relink";
-import { primaryViewStore } from "@/lib/stores/primary-view";
 
 export function useNotifyNavigate(): void {
   useEffect(() => {
@@ -38,17 +40,18 @@ export function useNotifyNavigate(): void {
           case "message":
             // Coarse landing: switch to the Unified Inbox. Exact Chat/Account/message
             // landing is deferred to Epic 11 — no requestFocus here.
-            primaryViewStore.getState().setView("inbox");
+            goToView("inbox");
             break;
           case "bridge":
             // Coarse landing: switch to the Bridges view and record the target so the
             // Bridges surface can route the user toward re-link (Story 6.5 does the exact
             // routing). Exact re-login deep-landing is deferred to Epic 11.
-            primaryViewStore.getState().setView("bridges");
-            bridgeRelinkStore.getState().requestRelink({
-              accountId: target.accountId,
-              networkId: target.networkId,
-            });
+            if (goToView("bridges")) {
+              bridgeRelinkStore.getState().requestRelink({
+                accountId: target.accountId,
+                networkId: target.networkId,
+              });
+            }
             break;
           case "none":
             // Nothing to land on — the window is already summoned+focused by the shell.

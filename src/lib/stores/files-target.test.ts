@@ -30,7 +30,7 @@ describe("an Open in Files target", () => {
   it("leaves nothing waiting where Files is hidden", () => {
     homeStore.getState().applyHome(homeVm({ hiddenViews: ["files"] }));
     showEntryInFiles(PLACE);
-    expect(primaryViewStore.getState().view).toBe("home");
+    expect(primaryViewStore.getState().view).toBe("graph");
     expect(filesTargetStore.getState().target).toBeNull();
     homeStore.getState().reset();
   });

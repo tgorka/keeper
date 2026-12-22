@@ -2,13 +2,16 @@ import "@testing-library/jest-dom/vitest";
 import { configure } from "@testing-library/react";
 import { beforeEach, vi } from "vitest";
 import type { ShellRegistryVm } from "@/lib/ipc/client";
+import { homeStore } from "@/lib/stores/hidden-views";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import SHELL_REGISTRY_SNAPSHOT from "../../catalogue/shell-registry.json";
 
 // The shell registry, as `App` would have fetched it before mounting the shell
 // (story 124.2): the one committed snapshot `keeper-cli`'s test writes, so a
-// component rendered alone sees the registry the real composition answers.
+// component rendered alone sees the registry the real composition answers. The
+// home is settled with none, as on a device in no organisation.
 beforeEach(() => {
+  homeStore.setState({ home: null, settled: true });
   shellRegistryStore.setState({
     registry: SHELL_REGISTRY_SNAPSHOT as ShellRegistryVm,
     failed: false,

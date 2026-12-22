@@ -15,7 +15,13 @@ vi.mock("@tauri-apps/api/event", () => ({
   listen: (event: string, handler: NavigateHandler) => listenImpl(event, handler),
 }));
 
+vi.mock("sonner", () => ({ toast: Object.assign(vi.fn(), { error: vi.fn() }) }));
+
+import { toast } from "sonner";
 import { useNotifyNavigate } from "@/hooks/use-notify-navigate";
+import { hiddenViewSentence } from "@/lib/go-to-view";
+import { homeStore } from "@/lib/stores/home";
+import { homeVm } from "@/test/home-vm";
 
 function fire(target: NotifyTarget): void {
   registered?.({ payload: target });
@@ -98,5 +104,20 @@ describe("useNotifyNavigate", () => {
       throw new Error("ipc internals absent");
     };
     expect(() => renderHook(() => useNotifyNavigate())).not.toThrow();
+  });
+
+  it.each([
+    ["inbox", { kind: "message", accountId: "a", roomId: "!r", eventId: "$e" }],
+    ["bridges", { kind: "bridge", accountId: "a", networkId: "signal" }],
+  ] as const)("says that %s is hidden and stays where the person is", async (view, target) => {
+    vi.mocked(toast).mockClear();
+    homeStore.getState().applyHome(homeVm({ hiddenViews: [view] }));
+    primaryViewStore.setState({ view: "settings" });
+    renderHook(() => useNotifyNavigate());
+    await waitFor(() => expect(registered).toBeTypeOf("function"));
+    fire(target);
+    expect(vi.mocked(toast).mock.calls.map(([said]) => said)).toEqual([hiddenViewSentence(view)]);
+    expect(primaryViewStore.getState().view).toBe("settings");
+    expect(bridgeRelinkStore.getState().target).toBeNull();
   });
 });

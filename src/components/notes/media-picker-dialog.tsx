@@ -36,6 +36,7 @@ import {
   syncBrowse,
 } from "@/lib/ipc/client";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
+import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { clock } from "./editor/media-playback";
 
@@ -70,8 +71,9 @@ export function MediaPickerDialog({
 }) {
   const [problem, setProblem] = useState<string | null>(null);
   // Recording is a Mac's (desktop macOS ≥ 13): elsewhere there is nothing to
-  // start, so no block that records is offered.
-  const canRecord = useCapabilitiesStore((s) => s.capabilities.recording);
+  // start, so no block that records is offered. Nor is one where it is hidden.
+  const recordingHidden = useHiddenViews().includes("recording");
+  const canRecord = useCapabilitiesStore((s) => s.capabilities.recording) && !recordingHidden;
   const [busy, setBusy] = useState(false);
   async function compose(pick: MediaPickReq) {
     setBusy(true);

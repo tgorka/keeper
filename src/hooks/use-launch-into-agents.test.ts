@@ -27,7 +27,7 @@ beforeEach(() => {
   });
   defaultAgentStore.setState({ navRestore: "nothing" });
   agentSessionsStore.setState({ selected: null, newSession: null });
-  homeStore.getState().reset();
+  homeStore.setState({ home: null, settled: true });
   primaryViewStore.getState().setView("inbox");
   roomsStore.getState().selectRoom(null);
 });
@@ -68,6 +68,18 @@ describe("database default-agent launch", () => {
     expect(primaryViewStore.getState().view).toBe("home");
     await act(async () => resolve(target));
     expect(primaryViewStore.getState().view).toBe("agents");
+  });
+  it("waits for the home, and launches nothing where Agents is hidden", async () => {
+    homeStore.getState().reset();
+    roomsStore.getState().selectRoom({ accountId: "a", roomId: "!r" });
+    renderHook(() => useLaunchIntoAgents());
+    await act(async () => {});
+    expect(launch).toHaveBeenCalledTimes(1);
+    expect(primaryViewStore.getState().view).toBe("inbox");
+    await act(async () => homeStore.getState().applyHome(homeVm({ hiddenViews: ["agents"] })));
+    expect(primaryViewStore.getState().view).toBe("inbox");
+    expect(agentSessionsStore.getState().selected).toBeNull();
+    expect(roomsStore.getState().selected).toEqual({ accountId: "a", roomId: "!r" });
   });
   it("restores a phone's navigation instead of launching over it", async () => {
     capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES });

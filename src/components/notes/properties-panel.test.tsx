@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NoteWriteVm, RecordingNoteTargetVm } from "@/lib/ipc/client";
 
@@ -32,9 +32,11 @@ import {
 } from "@/components/ui/resizable-columns";
 import { COLUMN_WIDTH_COOKIE, MIN_COLUMN_WIDTH, readColumnWidths } from "@/lib/column-widths";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
+import { homeStore } from "@/lib/stores/hidden-views";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { recordingMetaStore } from "@/lib/stores/recording-meta";
 import { ELLIPSIS } from "@/lib/truncate";
+import { homeVm } from "@/test/home-vm";
 import { withRect, withTextLayout } from "@/test/layout";
 import {
   ADD_NOTE_TAG,
@@ -1007,6 +1009,14 @@ describe("PropertiesPanel — record another like this (Story 45.19, FR-197)", (
     // recording is — the predicate is the note's own frontmatter.
     await waitFor(() => expect(screen.getByLabelText("New property name")).toBeInTheDocument());
     expect(recordingNoteTargets).not.toHaveBeenCalled();
+    expect(screen.queryByTestId(RECORD_ANOTHER_TESTID)).toBeNull();
+  });
+
+  it("is absent where this device's home hides Recording", async () => {
+    recordingNoteTargets.mockResolvedValue(TARGETS);
+    renderPanel(RECORDING_BLOCK);
+    expect(await screen.findByTestId(RECORD_ANOTHER_TESTID)).toBeInTheDocument();
+    act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: ["recording"] })));
     expect(screen.queryByTestId(RECORD_ANOTHER_TESTID)).toBeNull();
   });
 

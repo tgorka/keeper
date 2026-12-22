@@ -12,7 +12,7 @@
  */
 import { useEffect } from "react";
 import { readChord } from "@/lib/chord";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { goToView } from "@/lib/go-to-view";
 
 export function useViewShortcuts(): void {
   useEffect(() => {
@@ -41,7 +41,7 @@ export function useViewShortcuts(): void {
         return;
       }
       event.preventDefault();
-      primaryViewStore.getState().setView(event.key === "1" ? "inbox" : "archive");
+      goToView(event.key === "1" ? "inbox" : "archive");
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);

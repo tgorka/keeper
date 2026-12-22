@@ -19,6 +19,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { logFailure, sayFailure } from "@/lib/failure";
+import { viewIsThere } from "@/lib/go-to-view";
 import type {
   RecordingNoteLink,
   RecordingStatusVm,
@@ -120,7 +121,8 @@ export interface UseRecordingSession {
    * and the Webcam card's camera selection (Story 20.1); omit for the
    * camera-off default (`cameraDeviceId` null = system default camera).
    * `note` links the session to the note whose record block started it.
-   * Resolves `true` when Rust started the session, `false` when it refused. */
+   * Resolves `true` when Rust started the session, `false` when it refused, or
+   * when the Recording view is hidden, which is said. */
   start: (
     target?: RecordingTargetVm,
     systemAudio?: boolean,
@@ -242,6 +244,9 @@ export function useRecordingSession(): UseRecordingSession {
       meta?: RecordingMetaWire,
       note?: RecordingNoteLink,
     ) => {
+      if (!viewIsThere("recording")) {
+        return false;
+      }
       // A new session owns its own folder — the previous session's rename is
       // no longer anything a snapshot needs projecting through.
       sessionMove = null;

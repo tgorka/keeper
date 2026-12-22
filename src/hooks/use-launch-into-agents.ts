@@ -4,7 +4,7 @@ import { agentSessionDefault } from "@/lib/ipc/client";
 import { agentSessionsStore } from "@/lib/stores/agent-sessions";
 import { useCapabilitiesStore, useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { useDefaultAgentStore } from "@/lib/stores/default-agent";
-import { hiddenViews } from "@/lib/stores/home";
+import { hiddenViews, homeSettled } from "@/lib/stores/home";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { roomsStore } from "@/lib/stores/rooms";
 import { syncErrorMessage } from "@/lib/stores/sync";
@@ -39,9 +39,10 @@ export function useLaunchIntoAgents(): void {
     if (asked.current || !ready || (phone && navRestore === "pending")) return;
     asked.current = true;
     if (moved.current || (phone && navRestore === "restored")) return;
-    void agentSessionDefault()
-      .then((vm) => {
-        if (moved.current || vm === null) return;
+    // Nobody asked for this, so where Agents is hidden it is simply not done.
+    void Promise.all([agentSessionDefault(), homeSettled()])
+      .then(([vm]) => {
+        if (moved.current || vm === null || hiddenViews().includes("agents")) return;
         applying.current = true;
         roomsStore.getState().selectRoom(null);
         primaryViewStore.getState().setView("agents");

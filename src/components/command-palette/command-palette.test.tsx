@@ -39,8 +39,10 @@ vi.mock("@/lib/ipc/client", () => ({
 
 import { CommandPalette } from "@/components/command-palette/command-palette";
 import { commandPaletteStore } from "@/lib/stores/command-palette";
+import { homeStore } from "@/lib/stores/home";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { roomsStore } from "@/lib/stores/rooms";
+import { homeVm } from "@/test/home-vm";
 
 function chat(p: Partial<PaletteChatVm> & Pick<PaletteChatVm, "roomId">): PaletteChatVm {
   return {
@@ -128,6 +130,24 @@ describe("CommandPalette", () => {
     expect(screen.getByText("Chats")).toBeInTheDocument();
     // Network badge on the bridged chat.
     expect(screen.getByText("Telegram")).toBeInTheDocument();
+  });
+
+  it("leaves out the chats and the actions of what is hidden (E01-REQ-04)", async () => {
+    homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox", "archive", "notes"] }));
+    paletteQuery.mockResolvedValue({
+      contacts: [chat({ roomId: "!alice", displayName: "Alice", isDirect: true })],
+      chats: [chat({ roomId: "!alpha", displayName: "Alpha Team" })],
+      actions: [
+        action({ id: "notes-new", title: "New Note" }),
+        action({ id: "open-bridges", title: "Open Bridges" }),
+      ],
+    });
+    render(<CommandPalette />);
+    open();
+    expect(await screen.findByText("Open Bridges")).toBeInTheDocument();
+    for (const gone of ["Alice", "Alpha Team", "New Note"]) {
+      expect(screen.queryByText(gone)).toBeNull();
+    }
   });
 
   it("switches to action mode when the input starts with >", async () => {

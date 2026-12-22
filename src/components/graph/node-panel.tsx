@@ -36,6 +36,7 @@ import type { GraphNodeVm } from "@/lib/ipc/gen/GraphNodeVm";
 import type { GraphPropertyVm } from "@/lib/ipc/gen/GraphPropertyVm";
 import type { GraphValueInput } from "@/lib/ipc/gen/GraphValueInput";
 import { showEntryInFiles } from "@/lib/stores/files-target";
+import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { cn } from "@/lib/utils";
 import { GraphCombobox } from "./graph-combobox";
@@ -947,6 +948,7 @@ function Files({
   node: GraphNodeVm;
   onLeave?: () => void;
 }) {
+  const filesHidden = useHiddenViews().includes("files");
   if (node.files.length === 0) return null;
   return (
     <section aria-label="Files" className="flex flex-col gap-1">
@@ -957,7 +959,7 @@ function Files({
             <span className="min-w-0 flex-1 truncate font-mono text-meta" title={file.place}>
               {file.place}
             </span>
-            {file.drive !== null && file.folder !== null ? (
+            {file.drive !== null && file.folder !== null && !filesHidden ? (
               <Button
                 type="button"
                 size="xs"

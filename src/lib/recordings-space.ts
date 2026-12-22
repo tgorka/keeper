@@ -7,7 +7,8 @@
  * - **Are they linked?** {@link useRecordingsSpace} answers with the space, or
  *   `null`. A vault the user has not chosen, a vault whose space list will not
  *   read, and a vault whose Recordings space was deleted (Story 45.17 makes that
- *   possible, and 44.3's ledger makes it stick) are all the same answer, because
+ *   possible, and 44.3's ledger makes it stick) are all the same answer — as is
+ *   Notes being hidden on this device — because
  *   the surface's response to all three is the same: no button. An affordance
  *   that navigates to a space that is not there is worse than an absent one.
  * - **Go there.** {@link openRecordingsSpace} switches the primary view and
@@ -24,14 +25,15 @@ import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { openNotesSpace } from "@/hooks/use-notes-actions";
 import { logFailure } from "@/lib/failure";
+import { goToView } from "@/lib/go-to-view";
 import type { NoteSpaceVm } from "@/lib/ipc/client";
 import { notesSpaces } from "@/lib/ipc/client";
+import { useHiddenViews } from "@/lib/stores/hidden-views";
 import {
   ensureNotesVaultsHydrated,
   notesVaultsStore,
   useNotesVaultsStore,
 } from "@/lib/stores/notes-vaults";
-import { primaryViewStore } from "@/lib/stores/primary-view";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 /**
@@ -51,6 +53,7 @@ export const RECORDINGS_SPACE_KEY = "recordings";
 export function useRecordingsSpace(): NoteSpaceVm | null {
   const vaultId = useNotesVaultsStore((state) => state.activeVaultId);
   const [space, setSpace] = useState<NoteSpaceVm | null>(null);
+  const notesHidden = useHiddenViews().includes("notes");
 
   // The Recording surface can be the first thing opened in a session, so the
   // vault list may never have been read. Hydration is idempotent and shared.
@@ -81,12 +84,12 @@ export function useRecordingsSpace(): NoteSpaceVm | null {
     };
   }, [vaultId]);
 
-  return space;
+  return notesHidden ? null : space;
 }
 
 /** Show Notes and enter its saved query through the same touch/park path as the rail. */
 export function openRecordingsSpace(space: NoteSpaceVm): void {
-  primaryViewStore.getState().setView("notes");
+  if (!goToView("notes")) return;
   const vaultId = notesVaultsStore.getState().activeVaultId;
   if (vaultId === null) return;
   void openNotesSpace(vaultId, space).catch((error: unknown) => {

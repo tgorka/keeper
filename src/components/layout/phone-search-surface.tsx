@@ -32,10 +32,12 @@ import { SearchPanel } from "@/components/search/search-panel";
 import { Command, CommandEmpty, CommandGroup, CommandList } from "@/components/ui/command";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { IconHint } from "@/components/ui/tooltip";
+import { offeredResults } from "@/lib/action-views";
 import { logFailure } from "@/lib/failure";
+import { goToView } from "@/lib/go-to-view";
 import type { PaletteChatVm, PaletteMode, PaletteResultsVm } from "@/lib/ipc/client";
 import { paletteQuery } from "@/lib/ipc/client";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { useHiddenViews } from "@/lib/stores/home";
 import { roomsStore, useRoomsStore } from "@/lib/stores/rooms";
 import {
   type SearchSurfaceScope,
@@ -81,7 +83,14 @@ export function PhoneSearchSurface() {
   // The scope the user last switched to via the segmented control; seeded from the
   // store's open scope. A leading `>` overrides it to Actions without mutating it.
   const [scope, setScope] = useState<SearchSurfaceScope>(storeScope);
-  const [results, setResults] = useState<PaletteResultsVm>(EMPTY_RESULTS);
+  const [found, setResults] = useState<PaletteResultsVm>(EMPTY_RESULTS);
+  const hidden = useHiddenViews();
+  const results = useMemo(() => offeredResults(found, hidden), [found, hidden]);
+  // With Chats hidden there are only actions to find, or the messages of the room
+  // this was opened from (a session's board can open one).
+  const scopes = hidden.includes("inbox")
+    ? SCOPES.filter((s) => s.scope === "actions" || (s.scope === "messages" && chatLock !== null))
+    : SCOPES;
   // Whether the first palette response has landed (gate the empty state so an
   // empty query doesn't flash "No results.").
   const [hasResponded, setHasResponded] = useState(false);
@@ -90,8 +99,10 @@ export function PhoneSearchSurface() {
   const requestSeq = useRef(0);
 
   const { forcedActions, needle } = useMemo(() => parseNeedle(value), [value]);
-  // A leading `>` forces Actions regardless of the segmented control.
-  const effectiveScope: SearchSurfaceScope = forcedActions ? "actions" : scope;
+  // A leading `>` forces Actions regardless of the segmented control, and so does a
+  // scope that is not offered.
+  const effectiveScope: SearchSurfaceScope =
+    forcedActions || !scopes.some((s) => s.scope === scope) ? "actions" : scope;
 
   // Reset the surface each time it opens: clear the input/results and seed the
   // scope from the store (Chats by default; Messages when opened chat-locked).
@@ -148,8 +159,9 @@ export function PhoneSearchSurface() {
   // it, and close the surface (the phone stack pushes to the Room level).
   const openChatResult = useCallback(
     (chat: PaletteChatVm) => {
-      primaryViewStore.getState().setView("inbox");
-      roomsStore.getState().selectRoom({ accountId: chat.accountId, roomId: chat.roomId });
+      if (goToView("inbox")) {
+        roomsStore.getState().selectRoom({ accountId: chat.accountId, roomId: chat.roomId });
+      }
       close();
     },
     [close],
@@ -225,7 +237,7 @@ export function PhoneSearchSurface() {
               aria-label="Search scope"
               className="ml-1 flex min-w-0 flex-1 items-center gap-1"
             >
-              {SCOPES.map((s) => {
+              {scopes.map((s) => {
                 const activeTab = effectiveScope === s.scope;
                 return (
                   <button

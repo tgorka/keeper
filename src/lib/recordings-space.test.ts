@@ -14,6 +14,7 @@ vi.mock("@/lib/ipc/client", () => ({
 import type { NoteSpaceVm } from "@/lib/ipc/client";
 import { notesSpacePark, notesSpaceTouch } from "@/lib/ipc/client";
 import { openRecordingsSpace, RECORDINGS_SPACE_KEY } from "@/lib/recordings-space";
+import { homeStore } from "@/lib/stores/hidden-views";
 import {
   noteQueryFor,
   notesFiltersStore,
@@ -21,6 +22,7 @@ import {
 } from "@/lib/stores/notes-filters";
 import { notesVaultsStore } from "@/lib/stores/notes-vaults";
 import { primaryViewStore } from "@/lib/stores/primary-view";
+import { homeVm } from "@/test/home-vm";
 
 const SPACE: NoteSpaceVm = {
   id: "recordings",
@@ -102,6 +104,13 @@ describe("openRecordingsSpace", () => {
       tags: { transcribed: "exclude" },
       sort: "name asc",
     });
+  });
+
+  it("enters nothing where Notes is hidden", () => {
+    homeStore.getState().applyHome(homeVm({ hiddenViews: ["notes"] }));
+    openRecordingsSpace(SPACE);
+    expect(primaryViewStore.getState().view).toBe("inbox");
+    expect(notesSpaceTouch).not.toHaveBeenCalled();
   });
 
   it("does not enter a stale space if the touch was refused", async () => {

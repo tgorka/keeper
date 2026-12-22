@@ -39,7 +39,9 @@
  */
 
 import { logFailure } from "@/lib/failure";
+import { hiddenViewSentence, viewIsThere } from "@/lib/go-to-view";
 import { type NoteFolderVm, notesTree } from "@/lib/ipc/client";
+import { hiddenViews } from "@/lib/stores/hidden-views";
 import { NOTES_UNKNOWN_ERROR, notesVaultsStore, setActiveVault } from "@/lib/stores/notes-vaults";
 import { panelsStore } from "@/lib/stores/panels";
 import { primaryViewStore } from "@/lib/stores/primary-view";
@@ -82,12 +84,15 @@ export const FILE_HAS_NO_NOTE_SENTENCE =
  *
  * Returns whether it acted, so a caller can decide not to offer the control at
  * all — which is what both callers do. `false` means the vault carries no
- * subfolder, or the note's path is not a plain relative descendant; in neither
- * case is there a file to show.
+ * subfolder, or the note's path is not a plain relative descendant, so there is
+ * no file to show; or that Files is hidden, which is said.
  */
 export function showNoteInFiles(vault: VaultLocation, notePath: string): boolean {
   const resolved = filePathForNote(vault, notePath);
   if (resolved === null) {
+    return false;
+  }
+  if (!viewIsThere("files")) {
     return false;
   }
   panelsStore.getState().openPanel({
@@ -146,6 +151,10 @@ export async function openNoteForFile(
   } = {},
 ): Promise<string | null> {
   const { gesture = "beside", stillWanted } = options;
+  // Said where the person pressed, like every other refusal here.
+  if (hiddenViews().includes("notes")) {
+    return hiddenViewSentence("notes");
+  }
   const resolved = notePathForFile(vaults, profileId, relativePath);
   if (resolved === null) {
     return FILE_HAS_NO_NOTE_SENTENCE;

@@ -118,7 +118,11 @@ function HomeBody({ home }: { home: HomeVm }) {
             {home.faults.map((fault) => {
               const name = displayNameOf(home, fault.domain);
               return (
-                <li key={`${fault.domain}/${fault.key}`} className="flex items-start gap-2">
+                <li
+                  // One document can have several faults, told apart by what they say.
+                  key={`${fault.domain}/${fault.key}/${fault.sentence}`}
+                  className="flex items-start gap-2"
+                >
                   <Lamp state="fault" label={null} className="mt-1.5" />
                   <span className="min-w-0">
                     {name !== null && <span className="font-medium">{name}: </span>}

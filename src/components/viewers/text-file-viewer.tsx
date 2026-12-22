@@ -21,6 +21,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { followExternalUrl, resolveWikilink } from "@/lib/notes/follow-link";
+import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { ensureNotesVaultsHydrated, useNotesVaultsStore } from "@/lib/stores/notes-vaults";
 import { panelsStore } from "@/lib/stores/panels";
 import { notePathForFile, OPEN_IN_NOTES_LABEL, openNoteForFile } from "@/lib/vault-link";
@@ -74,6 +75,7 @@ export function TextFileViewer({ file, entry, frame = null }: ViewerProps): Reac
     [vaults, file.profileId, file.relativePath],
   );
 
+  const notesHidden = useHiddenViews().includes("notes");
   const openInNotes = useCallback(() => {
     if (file.profileId === null) {
       return;
@@ -214,7 +216,7 @@ export function TextFileViewer({ file, entry, frame = null }: ViewerProps): Reac
           `entry.format` and never the extension: the registry is the only thing
           that decides what a file is (AD-87), and this surface was handed its
           answer rather than re-deriving one. */}
-      {entry.format === "markdown" && inVault !== null && (
+      {entry.format === "markdown" && inVault !== null && !notesHidden && (
         <div className="flex shrink-0 justify-end border-b px-2 py-1">
           <Button size="xs" variant="ghost" onClick={openInNotes}>
             {OPEN_IN_NOTES_LABEL}

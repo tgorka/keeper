@@ -33,8 +33,10 @@ import { toggleVoiceListening } from "@/components/voice/listening-toggle";
 import { createNote, openJournalToday, showCapture } from "@/hooks/use-notes-actions";
 import { logTodayInCurrentSession } from "@/hooks/use-sessions-shortcut";
 import { isPhoneTier } from "@/hooks/use-shell-layout";
+import { ACTION_VIEW } from "@/lib/action-views";
 import { contributedActionHandlers } from "@/lib/contributions/actions";
 import { logFailure } from "@/lib/failure";
+import { viewIsThere } from "@/lib/go-to-view";
 import {
   archiveRoom,
   chatNotifyModeSet,
@@ -239,6 +241,10 @@ export const paletteActionHandlers: Record<string, PaletteActionHandler> = {
  * keeper's own actions first, then the actions modules contribute (story 124.1).
  * Resolves once the handler settles (so the palette can close after an async
  * `invoke`). An unknown id logs and no-ops — the palette never crashes on a stale id.
+ *
+ * An action of a view this device's home hides says so and does nothing, whoever asked: the
+ * native menu and the tray list it without asking the home. Stopping a recording is the
+ * exception, since one may still be running from before the view was hidden.
  */
 export async function dispatchPaletteAction(
   id: string,
@@ -248,6 +254,10 @@ export async function dispatchPaletteAction(
   if (handler === undefined) {
     // A stale/unknown id (registry drift). Fail soft — never crash the palette.
     console.warn(`command-palette: no handler for action "${id}"`);
+    return;
+  }
+  const view = ACTION_VIEW[id] ?? null;
+  if (view !== null && id !== "recording-stop" && !viewIsThere(view)) {
     return;
   }
   await handler(context);

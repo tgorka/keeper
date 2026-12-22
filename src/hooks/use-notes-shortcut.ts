@@ -18,6 +18,9 @@
  * no-op while the user is typing, because swallowing `⌘⌥J` mid-sentence to open
  * a journal entry is worse than not having the key.
  *
+ * Where this device's home hides Notes every one of them says so and does
+ * nothing: a note created there is a note nobody can see.
+ *
  * The single-key list verbs (`j`, `k`, `e`, `u`, `p`) are NOT here: they are
  * list-scoped and belong to the focused list's own handler, exactly as the chat
  * list's are, so they can never fire while another surface has focus.
@@ -25,9 +28,9 @@
 import { useEffect } from "react";
 import { createNote, openJournalToday, showCapture } from "@/hooks/use-notes-actions";
 import { readChord } from "@/lib/chord";
+import { goToView } from "@/lib/go-to-view";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { notesVaultsStore } from "@/lib/stores/notes-vaults";
-import { primaryViewStore } from "@/lib/stores/primary-view";
 
 /** Whether the event landed in a field, where a chord must not be hijacked. */
 function isTypingTarget(target: EventTarget | null): boolean {
@@ -62,7 +65,7 @@ export function useNotesShortcut(): void {
         // ⌘6 — the view. Ctrl+6 is the non-mac twin, matching ⌘1–⌘5.
         if (event.key === "6") {
           event.preventDefault();
-          primaryViewStore.getState().setView("notes");
+          goToView("notes");
         }
         return;
       }
@@ -74,8 +77,9 @@ export function useNotesShortcut(): void {
           event.preventDefault();
           // New Note lands you in the editor, so the view has to come first —
           // otherwise the note is created behind whatever is on screen.
-          primaryViewStore.getState().setView("notes");
-          void createNote();
+          if (goToView("notes")) {
+            void createNote();
+          }
           break;
         }
         case "KeyK": {
@@ -88,14 +92,16 @@ export function useNotesShortcut(): void {
         }
         case "KeyJ": {
           event.preventDefault();
-          primaryViewStore.getState().setView("notes");
-          void openJournalToday();
+          if (goToView("notes")) {
+            void openJournalToday();
+          }
           break;
         }
         case "KeyV": {
           event.preventDefault();
-          primaryViewStore.getState().setView("notes");
-          notesVaultsStore.getState().requestSwitcherOpen();
+          if (goToView("notes")) {
+            notesVaultsStore.getState().requestSwitcherOpen();
+          }
           break;
         }
         default:

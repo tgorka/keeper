@@ -108,6 +108,7 @@ import { useShellLayout } from "@/hooks/use-shell-layout";
 import { useStaleResumePill } from "@/hooks/use-stale-resume-pill";
 import { VIEWS } from "@/lib/contributions/views";
 import { logFailure } from "@/lib/failure";
+import { goToRootView } from "@/lib/go-to-view";
 import { syncNow } from "@/lib/ipc/client";
 import { type PhoneSurface, phoneSurfaceFor } from "@/lib/phone-surfaces";
 import type { SettingsCategoryId } from "@/lib/settings-categories";
@@ -116,7 +117,7 @@ import { useCapabilitiesStore, useIsReducedCapabilityPlatform } from "@/lib/stor
 import { detailStore, useDetailStore } from "@/lib/stores/detail-ui";
 import { useHiddenViews } from "@/lib/stores/home";
 import { leadingDrawerStore, useLeadingDrawerStore } from "@/lib/stores/leading-drawer";
-import { primaryViewStore, usePrimaryView } from "@/lib/stores/primary-view";
+import { usePrimaryView } from "@/lib/stores/primary-view";
 import { roomsStore, useRoomsStore } from "@/lib/stores/rooms";
 import { searchSurfaceStore, useSearchSurfaceStore } from "@/lib/stores/search-surface";
 import { cn } from "@/lib/utils";
@@ -443,7 +444,7 @@ export function PhoneShell() {
       setSettingsCategory(null);
       return;
     }
-    primaryViewStore.getState().setView("inbox");
+    goToRootView();
   };
 
   // ---- Focus management (UX-DR28 / DW-110) -------------------------------

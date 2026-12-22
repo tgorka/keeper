@@ -19,10 +19,12 @@ vi.mock("@/lib/ipc/client", () => ({
 
 import { PhoneSearchSurface } from "@/components/layout/phone-search-surface";
 import { accountsStore } from "@/lib/stores/accounts";
+import { homeStore } from "@/lib/stores/home";
 import { networksStore } from "@/lib/stores/networks";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { roomsStore } from "@/lib/stores/rooms";
 import { searchSurfaceStore } from "@/lib/stores/search-surface";
+import { homeVm } from "@/test/home-vm";
 
 function chat(p: Partial<PaletteChatVm> & Pick<PaletteChatVm, "roomId">): PaletteChatVm {
   return {
@@ -144,6 +146,26 @@ describe("PhoneSearchSurface", () => {
     fireEvent.click(item);
     await waitFor(() => expect(primaryViewStore.getState().view).toBe("archive"));
     expect(searchSurfaceStore.getState().isOpen).toBe(false);
+  });
+
+  it("finds no chat and no action of a hidden view while Chats is hidden (E01-REQ-04)", async () => {
+    homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox", "archive"] }));
+    paletteQuery.mockResolvedValue({
+      contacts: [chat({ roomId: "!alice", displayName: "Alice", isDirect: true })],
+      chats: [chat({ roomId: "!alpha", displayName: "Alpha Team" })],
+      actions: [
+        action({ id: "new-chat", title: "New Chat" }),
+        action({ id: "open-bridges", title: "Open Bridges" }),
+      ],
+    });
+    render(<PhoneSearchSurface />);
+    open();
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Actions"]);
+    expect(await screen.findByText("Open Bridges")).toBeInTheDocument();
+    expect(paletteQuery).toHaveBeenCalledWith("", "action", false);
+    for (const gone of ["Alice", "Alpha Team", "New Chat"]) {
+      expect(screen.queryByText(gone)).toBeNull();
+    }
   });
 
   it("switches scope via the segmented control", async () => {

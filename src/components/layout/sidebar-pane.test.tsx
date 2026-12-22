@@ -495,6 +495,24 @@ describe("SidebarPane as the phone drawer (Story 66.1, AD-197, AD-27)", () => {
     homeStore.getState().reset();
   });
 
+  it("draws Spaces and Networks only while the Inbox they filter is shown (E01-REQ-04)", () => {
+    capabilitiesStore.getState().applySnapshot(DESKTOP_CAPABILITIES);
+    spacesStore.setState({
+      spaces: [{ accountId: account.accountId, spaceId: "!s", name: "Team", avatarUrl: null }],
+    });
+    networksStore.setState({ networks: [{ name: "Telegram" }] });
+    for (const collapsed of [false, true]) {
+      homeStore.getState().applyHome(homeVm());
+      const { unmount } = renderSidebar(collapsed);
+      expect(screen.getByRole("button", { name: /Team/ })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Telegram/ })).toBeInTheDocument();
+      act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox", "archive"] })));
+      expect(screen.queryByRole("button", { name: /Team/ })).toBeNull();
+      expect(screen.queryByRole("button", { name: /Telegram/ })).toBeNull();
+      unmount();
+    }
+  });
+
   it("draws the whole registry off the phone, whatever the flags", () => {
     capabilitiesStore.getState().applySnapshot({ ...DESKTOP_CAPABILITIES, notes: true });
     renderSidebar();

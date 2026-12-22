@@ -11,8 +11,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { START_RECORDING_LABEL } from "@/components/layout/recording-pane";
 import type * as SessionHook from "@/hooks/use-recording-session";
 import { IDLE_RECORDING_STATUS } from "@/hooks/use-recording-session";
+import { hiddenViewSentence } from "@/lib/go-to-view";
 import type * as IpcClient from "@/lib/ipc/client";
 import type { RecordingStatusVm } from "@/lib/ipc/client";
+import { homeStore } from "@/lib/stores/hidden-views";
+import { homeVm } from "@/test/home-vm";
 import {
   MediaRecorderPanel,
   type MediaRecorderPanelProps,
@@ -116,6 +119,13 @@ describe("MediaRecorderPanel", () => {
     expect(screen.getByText(NOT_RECORDED_SENTENCE)).toBeInTheDocument();
     expect(screen.queryByRole("button")).toBeNull();
     expect(linkedNote).not.toHaveBeenCalled();
+  });
+
+  it("offers no Start, and says why, where Recording is hidden (E01-REQ-04)", () => {
+    homeStore.getState().applyHome(homeVm({ hiddenViews: ["recording", "recordings"] }));
+    render(<MediaRecorderPanel {...props()} />);
+    expect(screen.getByText(hiddenViewSentence("recording"))).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: START_RECORDING_LABEL })).toBeNull();
   });
 
   it("puts Start above the setup, so recording needs no scrolling", async () => {
