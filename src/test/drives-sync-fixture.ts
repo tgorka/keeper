@@ -47,7 +47,10 @@ export function driveFixture(
   };
 }
 
-/** A connected domain named as its one drive, unless `over` says otherwise. */
+/** What a drive is called on a real device, in every domain: its domain is what tells it apart. */
+export const OWN_NAME = "main";
+
+/** A connected domain with one drive, unless `over` says otherwise. */
 export function domainFixture(domain: string, over: Partial<DomainSyncVm> = {}): DomainSyncVm {
   return {
     domain,
@@ -58,7 +61,7 @@ export function domainFixture(domain: string, over: Partial<DomainSyncVm> = {}):
     linkSentence: "Connected.",
     outbox: 0,
     queue: { count: 0, bytes: 0, sentence: null, items: [] },
-    drives: [driveFixture(domain)],
+    drives: [driveFixture(OWN_NAME)],
     noDrive: null,
     error: null,
     ...over,

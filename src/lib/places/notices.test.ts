@@ -69,7 +69,7 @@ const COPY = "10-projects/brief.sync-conflict-20261222-080000-mac2.md";
 const conflicted = (...conflicts: string[]): SyncRead => ({
   ...NOT_READ,
   vm: overviewFixture(
-    domainFixture("neuradrive", { drives: [driveFixture("neuradrive", { conflicts })] }),
+    domainFixture("neuradrive", { drives: [driveFixture("main", { conflicts })] }),
   ),
 });
 
@@ -119,7 +119,7 @@ describe("what each cause says, and where it leads", () => {
   it("a file in two versions leads to it on the map", () => {
     const link = "keeper://d/neuradrive/node/n-brief";
     const originals = {
-      "neuradrive/neuradrive/10-projects/brief.md": {
+      "neuradrive/main/10-projects/brief.md": {
         title: "Harbor project brief",
         link,
         folderLink: null,
@@ -135,7 +135,7 @@ describe("what each cause says, and where it leads", () => {
   });
 
   it("a refused file, a drive offline for long and a failed job lead to where they are settled", () => {
-    const queue = queueFixture(putFixture("neuradrive", "plan.pdf", true));
+    const queue = queueFixture(putFixture("main", "plan.pdf", true));
     const vm = overviewFixture(domainFixture("neuradrive", { queue }));
     const sync = { ...NOT_READ, vm, offline: { neuradrive: NOW - HOUR } };
     const notices = of({ sync, jobs: jobs(failedJob("j1")) });
@@ -145,6 +145,16 @@ describe("what each cause says, and where it leads", () => {
       ["plan.pdf could not be sent", { to: "place", id: "sync" }],
     ]);
     expect(notices[1].detail).toBe("The folder moved.");
+  });
+
+  it("names a drive by its domain, in the row that stands for many of its files too", () => {
+    const conflicts = Array.from({ length: 8 }, (_, at) => {
+      return `n${at}.sync-conflict-20261222-080000-nas.md`;
+    });
+    const drives = [driveFixture("main", { conflicts })];
+    const vm = overviewFixture(domainFixture("neuradrive", { drives }), domainFixture("tgdrive"));
+    const more = of({ sync: { ...NOT_READ, vm } }).find(({ id }) => id.includes("conflicts"));
+    expect(more?.detail).toBe("In neuradrive");
   });
 
   it("a server out of reach is one notice, and names how many drives it took", () => {
@@ -220,7 +230,7 @@ describe("what each cause says, and where it leads", () => {
   });
 
   it("never leads to a place this device hides", () => {
-    const queue = queueFixture(putFixture("neuradrive", "plan.pdf", true));
+    const queue = queueFixture(putFixture("main", "plan.pdf", true));
     const sync = { ...NOT_READ, vm: overviewFixture(domainFixture("neuradrive", { queue })) };
     const approvals = { value: [approval("a1", "s1", "?")], failed: null };
     const notices = of({ sync, approvals, hidden: ["sync", "agents"] });

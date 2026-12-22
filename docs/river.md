@@ -58,4 +58,7 @@ Rules the tests hold: `src/lib/places` imports only types from the map (keeper's
 feed measures only while `showingStore` has its id; nothing polls while the window is hidden; and no approval is given from
 a place, only the way to where its content can be read.
 
+A drive is named by `driveName` (`src/lib/places/drive-name.ts`), never by its own name: a person knows it by its domain, and
+its own name is `main` in every domain of the owner's.
+
 How it is built, and why: `epic-journey-places` in keeper-hq's planning tree (JP/AD-1 … JP/AD-11).

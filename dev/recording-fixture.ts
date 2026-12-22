@@ -21,19 +21,25 @@ import type { RecordingAudioStartVm } from "@/lib/ipc/gen/RecordingAudioStartVm"
 /** AAC as `recorder_linux.rs` asks for it: 128 kbit a second. */
 const BYTES_A_MS = 16;
 
+/**
+ * What a drive is called by itself: the same in every domain, as on the owner's devices. A place
+ * that names a drive by it says `main` twice, and the rig shows it.
+ */
+export const MOCK_OWN_NAME = "main";
+
 const DESTINATIONS: RecordingAudioDestinationVm[] = [
   {
     profileId: "files-7467647269766574676472697665",
     domain: "tgdrive",
-    drive: "tgdrive",
-    name: "tgdrive",
+    drive: MOCK_OWN_NAME,
+    name: MOCK_OWN_NAME,
     folder: "40-media/recordings",
   },
   {
     profileId: "files-6e65757261647269766574676472",
     domain: "neuradrive",
-    drive: "neuradrive",
-    name: "neuradrive",
+    drive: MOCK_OWN_NAME,
+    name: MOCK_OWN_NAME,
     folder: "40-media/recordings",
   },
 ];
@@ -43,10 +49,10 @@ const HOME = "/Users/tgorka";
 
 /** The same drives as the destination picker lists them: Rust reads both from one table. */
 export const RECORDING_MOCK_PROFILES: RecordingProfileVm[] = DESTINATIONS.map(
-  ({ profileId, drive, name, folder }) => ({
+  ({ profileId, domain, name, folder }) => ({
     id: profileId,
     name,
-    recordingsRoot: `${HOME}/${drive}/${folder}`,
+    recordingsRoot: `${HOME}/${domain}/${folder}`,
     subfolder: folder,
   }),
 );
@@ -202,7 +208,7 @@ export function recordingMockHandlers(
       }
       last = profileId;
       const name = ["2026-12-22 1012", title?.trim()].filter(Boolean).join(" ");
-      begin(`${HOME}/${into.drive}/${into.folder}/2026/${name}`);
+      begin(`${HOME}/${into.domain}/${into.folder}/2026/${name}`);
       return status();
     },
     recording_pause: () => {

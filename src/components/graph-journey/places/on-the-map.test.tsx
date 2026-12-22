@@ -107,7 +107,9 @@ describe("a feature on its folder's stone (E06-REQ-10)", () => {
     goTo("Recordings");
     await screen.findByRole("list", { name: "Notes entries" });
     expect(crumbs()).toEqual(["All drives", "Notes"]);
-    expect(within(river()).getByText("Harbor call, into tgdrive")).toBeInTheDocument();
+    expect(
+      within(river()).getByText("Harbor call, into tgdrive › 40-media › recordings"),
+    ).toBeInTheDocument();
     expect(within(river()).getByRole("button", { name: "Finish and save" })).toBeInTheDocument();
     // The whole feature is one press away, and Back returns to the folder.
     fireEvent.click(within(river()).getByRole("button", { name: /All of Recordings/ }));
