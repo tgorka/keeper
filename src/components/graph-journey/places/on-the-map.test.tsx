@@ -268,6 +268,28 @@ describe("pinning (E06-REQ-03, 04)", () => {
     expect(within(flags()).getAllByRole("button", { name: /^Go to/ })).toHaveLength(5);
   });
 
+  it("asks it of a kept search on its own stone, and of no stone they go on to", async () => {
+    rig();
+    await opened({
+      doc: {
+        ...docFixture(0),
+        pins: [...docFixture(0).pins.slice(0, 4), { kind: "place", id: "sync" }],
+      },
+    });
+    goTo("Sync");
+    await screen.findByRole("heading", { name: "Sync" });
+    fireEvent.click(back());
+    await screen.findByRole("list", { name: "All drives entries" });
+    fireEvent.change(document.querySelector(".journey-search-input") as HTMLElement, {
+      target: { value: "harbor" },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: /^Pin harbor/ }));
+    expect(await screen.findByRole("button", { name: "Replace Sync" })).toBeInTheDocument();
+    fireEvent.click(back());
+    await screen.findByRole("list", { name: "All drives entries" });
+    expect(screen.queryByRole("button", { name: /^Replace/ })).toBeNull();
+  });
+
   it("says a pinned folder is not here when it is gone, and keeps its flag", async () => {
     rig({
       answer: (operation, input) => {

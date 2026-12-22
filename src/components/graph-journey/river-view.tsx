@@ -1716,6 +1716,7 @@ export default function RiverView({
   const places = usePlaces({ port, client, atlas, tick: river.tick, here, own, searchReading });
   placesNow.current = places.byId;
   const pinning = usePinning(places, setRefusal);
+  const { cancel: cancelPinning } = pinning;
   // What the other windows show is marked wherever it is on this map.
   const windows = places.byId.get("windows")?.ties;
   const look = useMemo<DriveLook>(
@@ -2049,7 +2050,11 @@ export default function RiverView({
     if (neighbour !== undefined) goTarget(neighbour.target);
   };
   // biome-ignore lint/correctness/useExhaustiveDependencies: another stone in the river has other edges.
-  useEffect(() => setRelated(null), [focusedId, onPlace, standing]);
+  useEffect(() => {
+    setRelated(null);
+    // Which flag gives its place was asked of the stone they were on.
+    cancelPinning();
+  }, [focusedId, onPlace, standing]);
 
   /** A key or a mouse button of the places; whether it was one. */
   const onPlacesKey = (key: PlaceKey) => {
@@ -3363,7 +3368,7 @@ export default function RiverView({
                   }}
                   pin={
                     standing
-                      ? keepControl || null
+                      ? replaceFlag || keepControl || null
                       : placeHere !== null
                         ? replaceFlag || pinControl
                         : pinControl
