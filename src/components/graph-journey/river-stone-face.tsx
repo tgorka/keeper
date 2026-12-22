@@ -207,7 +207,6 @@ export function RiverStoneFace({
         onStoneContextMenu(event, stone);
       }}
     >
-      <Boulder cutout={cutout} />
       <LocationFlag expanded />
 
       {/* Clicking the exposed rock rim inspects the current stone (E04-REQ-04). */}
@@ -219,6 +218,8 @@ export function RiverStoneFace({
         aria-current="location"
         onClick={() => onInspectStone(stone)}
       />
+      {/* After the button, whose state lights it (river.css). */}
+      <Boulder cutout={cutout} />
 
       <div className="journey-face" data-stone-no-activate>
         <div className="journey-face-summary">
