@@ -460,7 +460,7 @@ function Notes({
   order: SearchOrder;
   onRetry(): void;
 }) {
-  const { question, index, problem, partial, error, cut, apart, away, gone } = answer;
+  const { question, index, problem, partial, error, cut, apart, away, gone, notes } = answer;
   const said = [
     ...(gone === null
       ? []
@@ -474,6 +474,7 @@ function Notes({
     ...(index?.meaning === "building" && index.words !== "building" && question.how !== "words"
       ? ["Meanings are still being read, so more may be found soon."]
       : []),
+    ...notes,
     ...(cut === null ? [] : [cutShort(cut, question.under !== null)]),
     ...toldApart(apart),
     ...(order !== "best" && answer.rest && !answer.more

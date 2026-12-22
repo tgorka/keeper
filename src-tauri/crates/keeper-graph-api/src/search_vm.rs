@@ -117,7 +117,8 @@ pub struct GraphSearchVm {
     /// The replica's revision the page was read at (its rows counter).
     pub revision: String,
     pub hits: Vec<GraphSearchHitVm>,
-    /// How many match, on every page.
+    /// How many match, on every page: exact up to 1,000, and 1,001 when more
+    /// do than are counted.
     pub count: u32,
     /// The next page's `after`, `None` on the last page.
     pub next: Option<String>,

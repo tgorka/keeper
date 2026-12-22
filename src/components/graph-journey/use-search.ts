@@ -120,6 +120,8 @@ export interface SearchAnswer {
   /** The drives that could not run a query others ran, and why. */
   apart: readonly CypherApart[];
   problem: CypherMistake | null;
+  /** What a query's drives say of its rows, each once. */
+  notes: readonly string[];
   error: string | null;
   partial: string | null;
   /** The drives asked that are not on this device yet; they are asked when they come. */
@@ -237,6 +239,7 @@ interface AnswerPage extends Page<SearchHit> {
   cut: AnswerCut | null;
   apart: readonly CypherApart[];
   problem: CypherMistake | null;
+  notes?: readonly string[];
 }
 
 /** A tag is a node to a query, and stands nowhere on the map: it is a word there, never a row. */
@@ -263,7 +266,7 @@ export const loadAnswerTable = () => import("./answer-table");
 async function askCypher(atlas: Atlas, { question, hidden }: Asked): Promise<AnswerPage> {
   // Read beside the query, so a table is drawn as soon as there is one.
   void loadAnswerTable().catch(logTable);
-  const { parts, apart, isUnder, problem, failed, away, underGone } = await atlas.cypherAll({
+  const { parts, apart, isUnder, problem, notes, failed, away, underGone } = await atlas.cypherAll({
     query: question.text,
     drives: question.drives,
     hidden,
@@ -321,6 +324,7 @@ async function askCypher(atlas: Atlas, { question, hidden }: Asked): Promise<Ans
           },
     apart,
     problem,
+    notes,
   };
 }
 
@@ -455,6 +459,7 @@ export function useSearch(
       cut: first?.cut ?? null,
       apart: first?.apart ?? NONE,
       problem: first?.problem ?? null,
+      notes: first?.notes ?? NONE,
       error: results.error,
       partial: results.partial,
       away: first?.away ?? [],

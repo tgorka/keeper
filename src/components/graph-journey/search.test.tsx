@@ -2071,6 +2071,7 @@ describe("a query's answer, as it is", () => {
   const rigOf = (
     rowsOf: (domain: string, limit: number) => GraphCypherCellVm[][],
     truncated = false,
+    note: string | null = null,
   ) =>
     rig({
       answer: (operation, input) => {
@@ -2087,6 +2088,7 @@ describe("a query's answer, as it is", () => {
           truncated: truncated && rows.length === limit,
           elapsed_ms: 1,
           problem: null,
+          note,
         } satisfies GraphCypherOutput;
       },
     });
@@ -2116,6 +2118,14 @@ describe("a query's answer, as it is", () => {
     expect(rows()[1]).toHaveAttribute("aria-setsize", "2");
     fireEvent.keyDown(document.activeElement as Element, { key: "ArrowUp" });
     expect(screen.getByRole("button", { name: /^Change the query/ })).toHaveFocus();
+  });
+
+  it("says once what the drives say of its rows", async () => {
+    const note = "The index is still being built, so a search in this query may miss some.";
+    rigOf(() => [[nodeCell("Harbor review")]], false, note);
+    await opened();
+    await ran();
+    expect(within(stone() as HTMLElement).getAllByText(note)).toHaveLength(1);
   });
 
   it("narrows to a collection on the bank by its own rows", async () => {

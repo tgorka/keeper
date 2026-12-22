@@ -276,6 +276,8 @@ export interface CypherAnswer extends AskedOf {
   isUnder(drive: DomainVm, node: GraphPlacedNodeVm): boolean;
   /** What is wrong with the query, when every drive says that something is. */
   problem: CypherMistake | null;
+  /** What the drives say of their rows, each once: that a search in it may have missed some. */
+  notes: readonly string[];
 }
 
 /** What a drive's refusal is: not on this device, the collection is not there, or a failure. */
@@ -1733,6 +1735,7 @@ export class Atlas {
           (one) => one.drive === drive && node.path.some(({ id }) => id === one.collection),
         ),
       problem,
+      notes: [...new Set(ran.flatMap(({ output }) => output.note ?? []))],
       failed: [...failed],
       away: [...away],
       underGone: under === null,

@@ -11,7 +11,8 @@ export type GraphSearchVm = { ok: boolean, domain: string,
  */
 revision: string, hits: Array<GraphSearchHitVm>, 
 /**
- * How many match, on every page.
+ * How many match, on every page: exact up to 1,000, and 1,001 when more
+ * do than are counted.
  */
 count: number, 
 /**
