@@ -2553,7 +2553,7 @@ export default function RiverView({
             if (outcome.kind === "renamed" && !outcome.proposed) {
               setSelection((prev) =>
                 prev !== null && prev.id === outcome.nodeId && prev.node != null
-                  ? { ...prev, node: { ...prev.node, title: outcome.name } }
+                  ? { ...prev, node: { ...prev.node, title: outcome.title } }
                   : prev,
               );
             }
@@ -2594,7 +2594,7 @@ export default function RiverView({
               if (outcome.kind === "renamed" && !outcome.proposed) {
                 setSelection((prev) =>
                   prev !== null && prev.id === outcome.nodeId && prev.node != null
-                    ? { ...prev, node: { ...prev.node, title: outcome.name } }
+                    ? { ...prev, node: { ...prev.node, title: outcome.title } }
                     : prev,
                 );
               }

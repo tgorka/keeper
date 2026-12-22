@@ -19,6 +19,7 @@ import {
   renameJourneyNode,
   saveFileText,
   utf8ToBase64,
+  withKeptExtension,
 } from "./drive-actions";
 import type { JourneyFilesShell } from "./shell-port";
 
@@ -190,6 +191,7 @@ describe("drive-actions operations", () => {
         };
       }
       if (op === "files.put") return { outcome: "accepted", entry_id: "e-new-file" };
+      if (op === "graph.edit") return { ok: true, kept: true, sentence: "Saved." };
       throw new Error(`unexpected ${op}`);
     });
 
@@ -199,7 +201,7 @@ describe("drive-actions operations", () => {
     );
     expect(calls.some((c) => c.op === "files.put")).toBe(false);
 
-    // Succeeds on fresh name and never sends the dead `create_entry_node` edit.
+    // Succeeds on a fresh name.
     const created = await createDriveFile(client, DOMAIN, "col-notes", "Field log");
     expect(created).toEqual({
       kind: "file",
@@ -215,10 +217,16 @@ describe("drive-actions operations", () => {
       path: "Notes/Field log.md",
       content: utf8ToBase64("# Field log\n\n"),
     });
-    expect(calls.some((c) => c.op === "graph.edit")).toBe(false);
+    // The river map draws the graph: the new entry is placed on it, with what its text says.
+    expect(calls.filter((c) => c.op === "graph.edit").map((c) => c.input)).toEqual([
+      {
+        target: { server: DOMAIN.server, domain: DOMAIN.domain },
+        edit: { kind: "add_entry", entry_id: "e-new-file", text: "# Field log\n\n" },
+      },
+    ]);
   });
 
-  it("creates a new folder via desktop shell makeFolder and refuses already_exists on files.mkdir", async () => {
+  it("creates a new folder on the drive and the map, and refuses one that is already there", async () => {
     const client = stubClient((op, input) => {
       if (op === "graph.view_node") {
         return makeView({
@@ -236,20 +244,6 @@ describe("drive-actions operations", () => {
         });
       }
       if (op === "files.ls") {
-        const inp = input as { path?: string };
-        if (inp.path === "Notes/Archive") {
-          return {
-            folder: {
-              id: "e-dir-archive",
-              drive: "main",
-              name: "Archive",
-              path: "Notes/Archive",
-              kind: "dir",
-              parent_id: "e-dir-notes",
-            },
-            entries: [],
-          };
-        }
         return {
           folder: {
             id: "e-dir-notes",
@@ -263,19 +257,19 @@ describe("drive-actions operations", () => {
         };
       }
       if (op === "files.mkdir") {
-        return { outcome: "already_exists", id: "e-dup", path: "Notes/Archive" };
+        const { path } = input as { path: string };
+        return path === "Notes/Archive"
+          ? { outcome: "created", id: "e-dir-archive", path }
+          : { outcome: "already_exists", id: "e-dup", path };
       }
+      if (op === "graph.edit") return { ok: true, kept: true, sentence: "Saved." };
       throw new Error(`unexpected ${op}`);
     });
-    const shell: JourneyFilesShell = {
-      makeFolder: vi.fn(async () => "Notes/Archive"),
-      rename: vi.fn(),
-      deletePlan: vi.fn(),
-      delete: vi.fn(),
-    };
-
-    const created = await createDriveFolder(client, DOMAIN, "col-notes", "Archive", shell);
-    expect(shell.makeFolder).toHaveBeenCalledWith("tgdrive", "main", "Notes", "Archive");
+    const created = await createDriveFolder(client, DOMAIN, "col-notes", "Archive");
+    expect(client.call).toHaveBeenCalledWith("graph.edit", {
+      target: { server: DOMAIN.server, domain: DOMAIN.domain },
+      edit: { kind: "add_entry", entry_id: "e-dir-archive", text: undefined },
+    });
     expect(created).toEqual({
       kind: "folder",
       name: "Archive",
@@ -284,8 +278,7 @@ describe("drive-actions operations", () => {
       path: "Notes/Archive",
     });
 
-    // Without shell, `already_exists` from `files.mkdir` throws instead of silently succeeding.
-    await expect(createDriveFolder(client, DOMAIN, "col-notes", "Archive")).rejects.toThrow(
+    await expect(createDriveFolder(client, DOMAIN, "col-notes", "Taken")).rejects.toThrow(
       /already exists/,
     );
   });
@@ -341,7 +334,6 @@ describe("drive-actions operations", () => {
       throw new Error(`unexpected ${op}`);
     });
     const shell: JourneyFilesShell = {
-      makeFolder: vi.fn(),
       rename: vi.fn(async () => "Notes/Coast walk.md"),
       deletePlan: vi.fn(),
       delete: vi.fn(),
@@ -358,8 +350,43 @@ describe("drive-actions operations", () => {
     );
     expect(calls.find((c) => c.op === "graph.edit")?.input).toEqual({
       target: { server: DOMAIN.server, domain: DOMAIN.domain },
-      edit: { kind: "set_title", node_id: "n-1", title: "Coast walk.md" },
+      edit: { kind: "set_title", node_id: "n-1", title: "Coast walk" },
     });
+
+    // The map's title typed without an extension never turns the document into an unknown file.
+    const typed = await renameJourneyNode(client, DOMAIN, makeNode(), "2026 09 13 test", shell);
+    expect(typed).toMatchObject({ name: "2026 09 13 test.md", title: "2026 09 13 test" });
+    expect(shell.rename).toHaveBeenLastCalledWith(
+      "tgdrive",
+      "main",
+      "Notes/Harbor walk.md",
+      "2026 09 13 test.md",
+    );
+  });
+
+  it("keeps the extension unless a new one is typed", () => {
+    expect(withKeptExtension("plan", "old.md")).toBe("plan.md");
+    expect(withKeptExtension("v1.2 notes", "old.md")).toBe("v1.2 notes.md");
+    expect(withKeptExtension("plan.txt", "old.md")).toBe("plan.txt");
+    expect(withKeptExtension("plan", "Makefile")).toBe("plan");
+  });
+
+  it("writes a saved document's new details onto its node, and says what the map refused", async () => {
+    let answer: unknown = { ok: true, kept: false, sentence: "The map already says this." };
+    const client = stubClient((op) =>
+      op === "files.put" ? { outcome: "accepted", entry_id: "e-1" } : answer,
+    );
+    const document = { nodeId: "n-1", before: "# Old\n" };
+    const same = await saveFileText(client, DOMAIN, "e-1", "# New\n", document);
+    expect(same.notice).toBeUndefined();
+    expect(client.call).toHaveBeenLastCalledWith("graph.edit", {
+      target: { server: DOMAIN.server, domain: DOMAIN.domain },
+      edit: { kind: "sync_document", node_id: "n-1", before: "# Old\n", text: "# New\n" },
+    });
+    answer = { ok: false, kept: false, sentence: "Changed elsewhere." };
+    const refused = await saveFileText(client, DOMAIN, "e-1", "# New\n", document);
+    expect(refused.outcome).toBe("accepted");
+    expect(refused.notice).toContain("Changed elsewhere.");
   });
 
   it("plans and executes folder deletion via desktop shell, and refuses non-empty folders without shell", async () => {
@@ -408,7 +435,6 @@ describe("drive-actions operations", () => {
       throw new Error(`unexpected ${op}`);
     });
     const shell: JourneyFilesShell = {
-      makeFolder: vi.fn(),
       rename: vi.fn(),
       deletePlan: vi.fn(async () => ({
         question: "Delete the folder “Notes” and everything in it?",
@@ -428,7 +454,7 @@ describe("drive-actions operations", () => {
     expect(shell.delete).toHaveBeenCalledWith("tgdrive", "main", "Notes");
     expect(calls.find((c) => c.op === "graph.edit")?.input).toEqual({
       target: { server: DOMAIN.server, domain: DOMAIN.domain },
-      edit: { kind: "archive_node", node_id: "col-notes" },
+      edit: { kind: "archive_tree", node_id: "col-notes" },
     });
 
     // Without desktop shell, non-empty folders return a refusal instead of attempting single-entry delete.

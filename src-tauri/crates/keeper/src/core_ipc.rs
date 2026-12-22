@@ -393,7 +393,8 @@ pub async fn core_call(
     // effect the transport's catalogue lists (keeperd's over the pair in daemon mode); this door
     // decides nothing by an operation's name.
     let effect = listed_effect(&transport, &operation).await?;
-    let admitted = crate::window_gate::admit_effect(webview.label(), &operation, effect);
+    let admitted = crate::window_gate::admit_effect(webview.label(), &operation, effect)
+        .and_then(|()| crate::window_gate::admit_input(webview.label(), &operation, &input));
     if let Err(refused) = admitted {
         log(
             "core.call",

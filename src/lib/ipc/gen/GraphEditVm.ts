@@ -17,4 +17,4 @@ rows?: number,
 /**
  * `order`, `title`, `date` or a property key.
  */
-sort?: string, };
+sort?: string, } | { "kind": "add_entry", entry_id: string, text?: string, } | { "kind": "sync_document", node_id: string, before: string, text: string, } | { "kind": "archive_tree", node_id: string, };

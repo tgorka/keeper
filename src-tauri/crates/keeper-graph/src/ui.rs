@@ -52,6 +52,10 @@ use crate::protocol::walk::GeneratedField;
 use crate::protocol::{is_ulid, Refusal};
 use crate::queue::{Intent, State};
 
+#[path = "entry_edits.rs"]
+mod entry_edits;
+pub use entry_edits::{DocumentFacts, DocumentLink, DocumentReader, UNCHANGED};
+
 /// The most nodes the structure view draws; beyond it the view says so.
 pub const MAX_STRUCTURE_NODES: usize = 300;
 /// The most edges the structure view reads per hop: a hub (a big folder's
@@ -266,6 +270,7 @@ fn quoted(text: &str) -> String {
 pub struct Graph<'a> {
     replica: &'a dyn Replica,
     domain: &'a str,
+    documents: Option<DocumentReader>,
 }
 
 /// Why a read could not be made.
@@ -293,7 +298,19 @@ type Page = (Vec<EdgeRow>, Option<(u32, u32)>);
 impl<'a> Graph<'a> {
     #[must_use]
     pub fn new(replica: &'a dyn Replica, domain: &'a str) -> Self {
-        Self { replica, domain }
+        Self {
+            replica,
+            domain,
+            documents: None,
+        }
+    }
+
+    /// With `documents`, what a Markdown document's text says of itself: the
+    /// composition root's, where the OKF reader is linked.
+    #[must_use]
+    pub fn reading(mut self, documents: Option<DocumentReader>) -> Self {
+        self.documents = documents;
+        self
     }
 
     pub(crate) fn query(&self, sql: &str, params: &[Value]) -> Result<Rows, ReadError> {
@@ -472,6 +489,19 @@ impl<'a> Graph<'a> {
             .iter()
             .filter_map(|row| text(row, "entry_id"))
             .collect())
+    }
+
+    /// Whether the replica's rows hold what `moves` left: every node and edge
+    /// at or past its revision.
+    #[must_use]
+    pub fn holds(&self, moves: &Moves) -> bool {
+        moves.nodes.iter().all(|(id, revision)| {
+            matches!(self.node(id), Ok(Some(n)) if at_least(&n.revision, revision))
+        }) && moves.lifecycles.iter().all(|(id, revision)| {
+            matches!(self.node(id), Ok(Some(n)) if at_least(&n.lifecycle_revision, revision))
+        }) && moves.edges.iter().all(|(id, revision)| {
+            matches!(self.edge(id), Ok(Some(e)) if at_least(&e.revision, revision))
+        })
     }
 
     /// The node standing for entry `entry_id`, if any.
@@ -946,19 +976,10 @@ impl Overlay {
     /// (held by another change kept since).
     #[must_use]
     pub fn settled(&self, graph: &Graph<'_>) -> Vec<String> {
-        let holds = |moves: &Moves| {
-            moves.nodes.iter().all(|(id, revision)| {
-                matches!(graph.node(id), Ok(Some(n)) if at_least(&n.revision, revision))
-            }) && moves.lifecycles.iter().all(|(id, revision)| {
-                matches!(graph.node(id), Ok(Some(n)) if at_least(&n.lifecycle_revision, revision))
-            }) && moves.edges.iter().all(|(id, revision)| {
-                matches!(graph.edge(id), Ok(Some(e)) if at_least(&e.revision, revision))
-            })
-        };
         self.pending
             .iter()
             .filter(|p| match p.intent.state {
-                State::Accepted => holds(&p.moves),
+                State::Accepted => graph.holds(&p.moves),
                 State::Withdrawn => true,
                 _ => false,
             })
@@ -2556,6 +2577,18 @@ pub fn plan(
                 )
             }
         }
+        GraphEditVm::AddEntry { entry_id, text } => {
+            let (made, ops, summary) =
+                entry_edits::add(graph, overlay, entry_id, text.as_deref(), mint)?;
+            created_node = made;
+            (ops, summary)
+        }
+        GraphEditVm::SyncDocument {
+            node_id,
+            before,
+            text,
+        } => entry_edits::sync(graph, overlay, node_id, before, text, mint)?,
+        GraphEditVm::ArchiveTree { node_id } => entry_edits::archive_tree(graph, overlay, node_id)?,
         GraphEditVm::SetPriority { node_id, priority } => {
             let now = current(graph, overlay, node_id)?;
             editable(&now)?;

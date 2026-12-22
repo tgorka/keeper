@@ -17,6 +17,7 @@ import {
   createDriveFolder,
   type DeleteNodePlan,
   deleteJourneyNode,
+  driveNameOf,
   planDeleteJourneyNode,
   renameJourneyNode,
 } from "./drive-actions";
@@ -30,7 +31,7 @@ export type JourneyActionRequest =
 
 export type JourneyActionOutcome =
   | { kind: "created"; item: CreatedItem }
-  | { kind: "renamed"; nodeId: string; name: string; proposed?: boolean }
+  | { kind: "renamed"; nodeId: string; name: string; title: string; proposed?: boolean }
   | { kind: "deleted"; nodeId: string; isCollection: boolean; proposed?: boolean };
 
 export interface JourneyActionDialogProps {
@@ -60,6 +61,8 @@ export function JourneyActionDialog({
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** What the map did not take of an action the drive did: said before the dialog closes. */
+  const [notice, setNotice] = useState<string | null>(null);
   const [deletePlan, setDeletePlan] = useState<DeleteNodePlan | null>(null);
   const [planningDelete, setPlanningDelete] = useState(false);
 
@@ -80,22 +83,33 @@ export function JourneyActionDialog({
     busyRef.current = false;
     setBusy(false);
     setError(null);
+    setNotice(null);
     setDeletePlan(null);
     setPlanningDelete(false);
     if (request.kind === "rename") {
-      setName(request.currentName);
-      requestAnimationFrame(() => {
-        const el = inputRef.current;
-        if (el === null) return;
-        el.focus();
-        const dot = request.currentName.lastIndexOf(".");
-        if (dot > 0 && request.node.kind !== "Collection") {
-          el.setSelectionRange(0, dot);
-        } else {
-          el.select();
-        }
-      });
-      return;
+      const show = (shown: string) => {
+        setName(shown);
+        requestAnimationFrame(() => {
+          const el = inputRef.current;
+          if (el === null) return;
+          el.focus();
+          const dot = shown.lastIndexOf(".");
+          if (dot > 0 && request.node.kind !== "Collection") el.setSelectionRange(0, dot);
+          else el.select();
+        });
+      };
+      show(request.currentName);
+      // The map's title is not the file's name (`plan.md` is `Plan`): the drive's own is edited.
+      let open = true;
+      driveNameOf(client, domain, request.node.id).then(
+        (own) => {
+          if (open && own !== null && inputRef.current?.value === request.currentName) show(own);
+        },
+        () => undefined,
+      );
+      return () => {
+        open = false;
+      };
     }
     if (request.kind === "create-file" || request.kind === "create-folder") {
       setName("");
@@ -151,7 +165,7 @@ export function JourneyActionDialog({
 
   const onSubmit = async (event: FormEvent) => {
     event.preventDefault();
-    if (busyRef.current) return;
+    if (busyRef.current || notice !== null) return;
     if (
       request.kind === "delete" &&
       (planningDelete || deletePlan === null || deletePlan.refusal !== null)
@@ -161,17 +175,23 @@ export function JourneyActionDialog({
     busyRef.current = true;
     setBusy(true);
     setError(null);
-    try {
-      if (request.kind === "create-file") {
-        const item = await createDriveFile(client, domain, request.parentId, name);
-        onComplete({ kind: "created", item });
+    // Done on the drive; a notice stays until it is read.
+    const finish = (said: string | undefined) => {
+      if (said === undefined) {
         restoreFocusAndClose();
         return;
       }
-      if (request.kind === "create-folder") {
-        const item = await createDriveFolder(client, domain, request.parentId, name, filesShell);
+      setNotice(said);
+      busyRef.current = false;
+      setBusy(false);
+      requestAnimationFrame(() => cancelRef.current?.focus());
+    };
+    try {
+      if (request.kind === "create-file" || request.kind === "create-folder") {
+        const create = request.kind === "create-file" ? createDriveFile : createDriveFolder;
+        const item = await create(client, domain, request.parentId, name);
         onComplete({ kind: "created", item });
-        restoreFocusAndClose();
+        finish(item.notice);
         return;
       }
       if (request.kind === "rename") {
@@ -180,9 +200,10 @@ export function JourneyActionDialog({
           kind: "renamed",
           nodeId: request.node.id,
           name: renamed.name,
+          title: renamed.title,
           proposed: renamed.proposed,
         });
-        restoreFocusAndClose();
+        finish(renamed.notice);
         return;
       }
       const deleted = await deleteJourneyNode(
@@ -198,7 +219,7 @@ export function JourneyActionDialog({
         isCollection: request.node.kind === "Collection",
         proposed: deleted.proposed,
       });
-      restoreFocusAndClose();
+      finish(deleted.notice);
     } catch (err: unknown) {
       setError(
         actionErrorSentence(
@@ -250,7 +271,13 @@ export function JourneyActionDialog({
         </header>
 
         <form onSubmit={onSubmit} className="journey-action-form">
-          {request.kind === "delete" ? (
+          {notice !== null ? (
+            <div className="journey-action-body">
+              <p className="journey-action-hint" role="status">
+                {notice}
+              </p>
+            </div>
+          ) : request.kind === "delete" ? (
             <div className="journey-action-body" id={descId}>
               {planningDelete ? (
                 <p className="journey-action-hint">
@@ -314,10 +341,11 @@ export function JourneyActionDialog({
               disabled={busy}
               onClick={restoreFocusAndClose}
             >
-              Cancel
+              {notice === null ? "Cancel" : "Close"}
             </button>
             <button
               type="submit"
+              hidden={notice !== null}
               className={
                 request.kind === "delete"
                   ? "journey-action-btn journey-action-btn-danger"

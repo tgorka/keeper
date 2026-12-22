@@ -638,3 +638,10 @@ change = "added"
 reviewer = "1.3 build, Opus 5.5, keeper daemon/d1-3-keeper-links; independent review Gemini Neon (R-HQ-18), request-changes addressed in the follow-up"
 reason = "read (KD/AD-8): turns a keeper:// link into the target it addresses through the one grammar (keeper-link-api, syncular/link.vectors.json); reads only the runtime's own bound domains, opens no replica and checks no node's existence; scope App, so a wire caller's answer is bound to its visible set after the handler and an unlisted domain answers the bytes of an unknown one; an app link answers its kind only; nothing written, no link ever reaches a write, present, decide or secret (INV-10); proposal \"none\", wire_forbid []"
 sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "graph.edit"
+change = "enum"
+reviewer = "river file actions, Opus 5.6 implementer; independent review by a second lane (R-HQ-18) recorded in the pull request"
+reason = "write: three more kinds of the person's edit, what a drive's file did said to the graph: add_entry (a new entry's node, the collections above it that are missing, and what a document's own text gives), sync_document (a saved document's title, description, tags, properties and links, only where the node still holds what the file said before) and archive_tree (a deleted folder's node with what only it holds). The manifest is read from the replica, never from the caller; an entry in an outside-content zone gives nothing but its place. Only the person asks for them: a wire caller's is refused at graph.edit and at graph.propose alike; proposal and wire_forbid unchanged"
+sha256 = "234a6b35b78d348af081e2a649d8ee0f44064ffb6893404f37ec07d197b13f6d"

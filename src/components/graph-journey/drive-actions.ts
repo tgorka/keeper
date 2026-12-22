@@ -1,17 +1,27 @@
 /**
- * Drive file & folder actions for River Journey and `LeafViewer`:
- * - Save edited text / Markdown files via `files.put` (`CoreClient`);
- * - Create new files (`.md` default, guarded against silent overwrite) and folders (stones);
- * - Rename files and folders (syncing both the drive entry and its graph node title);
- * - Plan and confirm deletion of files and folders (using desktop `keeper_files::organise` when
- *   present so non-empty folders delete cleanly with Rust's confirmation plan, or `files.delete` +
- *   `graph.edit` `archive_node` over `CoreClient`).
+ * Drive file & folder actions for River Journey and `LeafViewer`. Each is two steps, and is done
+ * only when both are: the drive's own (its bytes and manifest, which the search index and the
+ * embeddings follow by themselves), then the graph's, which the river map draws and nothing else
+ * updates at once:
+ * - Save a file: `files.put`, then `sync_document` (title, description, tags, properties, links);
+ * - Create a file (`.md` default, guarded against silent overwrite) or a folder (stone): `files.put`
+ *   / `files.mkdir`, then `add_entry` (its node, its place and what the document says of itself);
+ * - Rename: the drive entry, its extension kept, then the node's title;
+ * - Delete: the entry (desktop `keeper_files::organise` deletes a folder with everything in it),
+ *   then `archive_tree` (the node and what only it holds).
+ * A drive step that landed is never reported as failed: what the map could not take is said as a
+ * `notice` beside it.
  *
  * Pure over `CoreClient` and optional `JourneyFilesShell` — imports no Tauri shell command so the
  * web extension chunk stays clean (`check:web-extension`).
  */
 import { type CoreClient, isCoreError } from "@/lib/core";
-import type { DomainVm, GraphRiverNodeVm, GraphViewNodeOutput } from "@/lib/core/gen/operations";
+import type {
+  DomainVm,
+  GraphEditVm,
+  GraphRiverNodeVm,
+  GraphViewNodeOutput,
+} from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import type { JourneyFilesShell } from "./shell-port";
 import { verdictOf } from "./use-inspector";
@@ -43,6 +53,14 @@ export interface SaveFileResult {
   conflictCopy?: boolean;
   /** `true` when the server recreated a deleted entry under a new `entryId`. */
   recreated?: boolean;
+  /** What the graph did not take of a save the drive did. */
+  notice?: string;
+}
+
+/** The document a save is of: its node, and the text the drive held before it. */
+export interface SavedDocument {
+  nodeId: string;
+  before: string;
 }
 
 export interface CreatedItem {
@@ -52,6 +70,18 @@ export interface CreatedItem {
   nodeId: string | null;
   path: string | null;
   proposed?: boolean;
+  /** Why the map does not show it yet, though the drive has it. */
+  notice?: string;
+}
+
+export interface RenamedItem {
+  /** The name on the drive (`plan.md`), or the node's title where no drive backs it. */
+  name: string;
+  /** The name on the map (`plan`). */
+  title: string;
+  proposed?: boolean;
+  /** What the map did not take of a rename the drive did. */
+  notice?: string;
 }
 
 export interface DeleteNodePlan {
@@ -251,6 +281,63 @@ function assertGraphEditAccepted(
 }
 
 /**
+ * The graph's half of an action whose drive half landed: `null` once the map holds it, else why not.
+ * An edit of something the graph says already is no refusal.
+ */
+async function graphStep(
+  client: CoreClient,
+  target: { server: string; domain: string },
+  edit: GraphEditVm,
+): Promise<string | null> {
+  try {
+    const answer: unknown = await client.call("graph.edit", { target, edit });
+    if (isRecord(answer) && answer.ok === true && answer.kept === false) return null;
+    const verdict = verdictOf(answer);
+    return verdict.kind === "refused" ? verdict.sentence : null;
+  } catch (error: unknown) {
+    logDriveAction(error);
+    return actionErrorSentence(error, "keeper could not update the river map.");
+  }
+}
+
+/** Why an item put on the drive while offline is not on the map: its entry is not made yet. */
+const AFTER_SYNC =
+  "Saved on this device. It goes to the drive when you are back online, and onto the map with the drive's next import.";
+
+/**
+ * The name the map shows for an entry, as the drive's import writes it: a document's without `.md`, a
+ * folder's without its order number (`10-notes` is `notes`), any other file's as it is.
+ */
+function mapTitle(name: string, isDir: boolean): string {
+  if (isDir) return /^\d{1,3}-(.*\S.*)$/.exec(name)?.[1] ?? name;
+  return /^(.*\S.*)\.md$/i.exec(name)?.[1] ?? name;
+}
+
+/** The extension of `name` (`.md`), or `null`: a dot file, a spaced or a long tail has none. */
+function extensionOf(name: string): string | null {
+  return /^.+(\.[A-Za-z0-9]{1,10})$/.exec(name)?.[1] ?? null;
+}
+
+/**
+ * `typed` with the extension `current` has, unless one was typed: renaming a document to `test` never
+ * makes it a file keeper cannot read.
+ */
+export function withKeptExtension(typed: string, current: string): string {
+  const kept = extensionOf(current);
+  return kept === null || extensionOf(typed) !== null ? typed : `${typed}${kept}`;
+}
+
+/** The drive's own name of what `nodeId` stands for (`plan.md`, not its title), or `null`. */
+export async function driveNameOf(
+  client: CoreClient,
+  domain: DomainVm,
+  nodeId: string,
+): Promise<string | null> {
+  const { driveTarget } = await resolveNodeDriveTarget(client, domain, nodeId);
+  return driveTarget?.name ?? null;
+}
+
+/**
  * Resolve a graph node (file or collection/stone) to its backing drive coordinates, or `null` if
  * the node is a pure graph node without a drive entry.
  */
@@ -310,12 +397,13 @@ export async function resolveNodeDriveTarget(
   return { view, driveTarget: null };
 }
 
-/** Save UTF-8 text into an existing drive file entry via `files.put`. */
+/** Save UTF-8 text into an existing drive file entry, then its details onto its node. */
 export async function saveFileText(
   client: CoreClient,
   domain: DomainVm,
   entryId: string,
   text: string,
+  document?: SavedDocument,
 ): Promise<SaveFileResult> {
   const target = { server: domain.server, domain: domain.domain };
   const answer: unknown = await client.call("files.put", {
@@ -367,14 +455,45 @@ export async function saveFileText(
           ? "Sent — waiting for server confirmation."
           : "Saved.";
   const savedEntryId = stringField(answer, "entry_id") ?? entryId;
-  return { outcome, sentence, entryId: savedEntryId };
+  // What the document now says of itself; a proposal says nothing until it is accepted.
+  const refused =
+    document === undefined || outcome === "proposed"
+      ? null
+      : await graphStep(client, target, {
+          kind: "sync_document",
+          node_id: document.nodeId,
+          before: document.before,
+          text,
+        });
+  return refused === null
+    ? { outcome, sentence, entryId: savedEntryId }
+    : {
+        outcome,
+        sentence,
+        entryId: savedEntryId,
+        notice: `The map could not take its new details: ${refused}`,
+      };
+}
+
+/** Place a new drive entry on the map, with what its text says when it is a document. */
+async function placeOnMap(
+  client: CoreClient,
+  target: { server: string; domain: string },
+  entryId: string | null,
+  text?: string,
+): Promise<{ notice?: string }> {
+  if (entryId === null) return { notice: AFTER_SYNC };
+  const refused = await graphStep(client, target, { kind: "add_entry", entry_id: entryId, text });
+  return refused === null
+    ? {}
+    : { notice: `It is on the drive, but the map does not show it yet: ${refused}` };
 }
 
 /**
  * Create a new file (defaulting to `.md` when no extension is typed) inside `parentNodeId`.
  * Checks existing entries first so an existing file is never silently overwritten, writes to the
- * drive via `files.put` (the server indexes the drive entry into the graph automatically), or
- * creates a graph `Resource` node when no drive backs the collection.
+ * drive via `files.put` and places the entry on the map, or creates a graph `Resource` node when no
+ * drive backs the collection.
  */
 export async function createDriveFile(
   client: CoreClient,
@@ -415,7 +534,7 @@ export async function createDriveFile(
       );
     }
     const entryId = stringField(answer, "entry_id");
-    return {
+    const made: CreatedItem = {
       kind: "file",
       name: fileName,
       entryId,
@@ -423,6 +542,8 @@ export async function createDriveFile(
       path: childPath,
       proposed: outcome === "proposed",
     };
+    if (outcome === "proposed") return made;
+    return { ...made, ...(await placeOnMap(client, target, entryId, body)) };
   }
 
   // Pure graph collection fallback (no backing drive directory).
@@ -448,16 +569,14 @@ export async function createDriveFile(
 
 /**
  * Create a new folder (stone / collection) inside `parentNodeId`.
- * Uses `shell.makeFolder` on desktop (or `files.mkdir` over `CoreClient`), letting the server
- * index the new directory into the graph; falls back to a graph `Collection` when no drive backs
- * the parent.
+ * Makes it on the drive (`files.mkdir`) and places it on the map, empty as it is; a graph
+ * `Collection` when no drive backs the parent.
  */
 export async function createDriveFolder(
   client: CoreClient,
   domain: DomainVm,
   parentNodeId: string,
   rawName: string,
-  shell?: JourneyFilesShell,
 ): Promise<CreatedItem> {
   const folderName = normalizeSingleName(rawName);
   const target = { server: domain.server, domain: domain.domain };
@@ -465,42 +584,25 @@ export async function createDriveFolder(
 
   if (driveTarget !== null && driveTarget.kind === "dir" && driveTarget.drive !== "") {
     const childPath = joinDrivePath(driveTarget.path, folderName);
-    let entryId: string | null = null;
-    let finalPath = childPath;
-    if (shell !== undefined) {
-      finalPath = await shell.makeFolder(
-        domain.domain,
-        driveTarget.drive,
-        driveTarget.path,
-        folderName,
-      );
-      try {
-        const listed = await client.call("files.ls", {
-          target,
-          drive: driveTarget.drive,
-          path: finalPath,
-        });
-        entryId = "folder" in listed ? (readListedTarget(listed.folder)?.entryId ?? null) : null;
-      } catch (error: unknown) {
-        logDriveAction(error);
-      }
-    } else {
-      const made = await client.call("files.mkdir", {
-        target,
-        drive: driveTarget.drive,
-        path: childPath,
-      });
-      if (made.outcome === "already_exists") {
-        throw new Error(`A folder named “${folderName}” already exists here.`);
-      }
-      if (made.outcome === "refused" || made.outcome === "dropped") {
-        throw new Error("keeper could not create this folder on the drive.");
-      }
-      entryId = made.id;
-      finalPath = made.path;
+    const made = await client.call("files.mkdir", {
+      target,
+      drive: driveTarget.drive,
+      path: childPath,
+    });
+    if (made.outcome === "already_exists") {
+      throw new Error(`A folder named “${folderName}” already exists here.`);
     }
-
-    return { kind: "folder", name: folderName, entryId, nodeId: null, path: finalPath };
+    if (made.outcome === "refused" || made.outcome === "dropped") {
+      throw new Error("keeper could not create this folder on the drive.");
+    }
+    return {
+      kind: "folder",
+      name: folderName,
+      entryId: made.id,
+      nodeId: null,
+      path: made.path,
+      ...(await placeOnMap(client, target, made.id)),
+    };
   }
 
   // Pure graph collection fallback.
@@ -525,9 +627,9 @@ export async function createDriveFolder(
 }
 
 /**
- * Rename a file or folder (stone): updates the drive entry name when drive-backed (via
- * `shell.rename` or `files.move`) and keeps the graph node title in sync via `graph.edit` when the
- * drive change committed (never mutating the graph when a drive rename was only proposed).
+ * Rename a file or folder (stone): the drive entry when drive-backed (`shell.rename` or
+ * `files.move`), a file keeping its extension unless a new one is typed, then the node's title
+ * (never while the drive rename is only proposed). The node, its tags and its links stay.
  */
 export async function renameJourneyNode(
   client: CoreClient,
@@ -535,14 +637,19 @@ export async function renameJourneyNode(
   node: GraphRiverNodeVm,
   rawName: string,
   shell?: JourneyFilesShell,
-): Promise<{ name: string; proposed?: boolean }> {
-  const newName = normalizeSingleName(rawName);
+): Promise<RenamedItem> {
+  const typed = normalizeSingleName(rawName);
   const target = { server: domain.server, domain: domain.domain };
   const { view, driveTarget } = await resolveNodeDriveTarget(client, domain, node.id, false);
 
   if (isProtectedRootView(view) || driveTarget?.isRoot === true) {
     throw new Error("A drive's top folder cannot be renamed here.");
   }
+  const isDir = driveTarget?.kind === "dir";
+  const newName =
+    driveTarget?.kind === "file"
+      ? normalizeSingleName(withKeptExtension(typed, driveTarget.name))
+      : typed;
 
   let proposed = false;
   if (driveTarget !== null) {
@@ -571,18 +678,22 @@ export async function renameJourneyNode(
     }
   }
 
-  if (!proposed && view.editable && newName !== view.node.title) {
-    const edited = await client.call("graph.edit", {
-      target,
-      edit: { kind: "set_title", node_id: node.id, title: newName },
-    });
-    // If this is a pure graph node, surface any refusal; if drive rename already committed,
-    // allow a graph-only refusal to pass without failing the already-renamed drive entry.
-    if (driveTarget === null) {
-      assertGraphEditAccepted(edited, "keeper could not rename this item.");
-    }
-  }
-  return { name: newName, proposed };
+  const title = driveTarget === null ? newName : mapTitle(newName, isDir);
+  if (proposed || title === view.node.title) return { name: newName, title, proposed };
+  const refused = await graphStep(client, target, {
+    kind: "set_title",
+    node_id: node.id,
+    title,
+  });
+  if (refused === null) return { name: newName, title, proposed };
+  // A pure graph node has no drive half that landed: its refusal is the whole answer.
+  if (driveTarget === null) throw new Error(refused);
+  return {
+    name: newName,
+    title,
+    proposed,
+    notice: `Renamed on the drive, but the map still shows the old name: ${refused}`,
+  };
 }
 
 /** Build a confirmation plan before deleting a file or folder (stone). */
@@ -604,13 +715,19 @@ export async function planDeleteJourneyNode(
     };
   }
 
+  const links = view.incoming_total;
+  const linked =
+    links === 0
+      ? ""
+      : ` ${links === 1 ? "One other item links" : `${links} other items link`} to it: the ${links === 1 ? "link" : "links"} will lead nowhere.`;
+
   if (driveTarget !== null) {
     if (shell !== undefined && driveTarget.drive !== "" && driveTarget.path !== "") {
       try {
         const plan = await shell.deletePlan(domain.domain, driveTarget.drive, driveTarget.path);
         return {
           question: plan.question,
-          detail: plan.detail,
+          detail: `${plan.detail}${linked}`.trim(),
           refusal: plan.refusal ?? null,
           driveTarget,
         };
@@ -644,7 +761,7 @@ export async function planDeleteJourneyNode(
     }
     return {
       question: `Delete “${driveTarget.name}”?`,
-      detail: "It will be removed from the drive on every device that holds it.",
+      detail: `It will be removed from the drive on every device that holds it.${linked}`,
       refusal: null,
       driveTarget,
     };
@@ -653,7 +770,7 @@ export async function planDeleteJourneyNode(
   const isCollection = node.kind === "Collection";
   return {
     question: isCollection ? `Remove the collection “${node.title}”?` : `Remove “${node.title}”?`,
-    detail: "It will be archived from the river map.",
+    detail: `It will be archived from the river map.${linked}`,
     refusal: null,
     driveTarget: null,
   };
@@ -661,8 +778,8 @@ export async function planDeleteJourneyNode(
 
 /**
  * Delete a file or folder (stone) after confirmation: removes the drive entry (using desktop
- * recursive subtree delete when available, else `files.delete`) and archives the graph node so it
- * disappears from the River map immediately (unless the drive delete was only proposed).
+ * recursive subtree delete when available, else `files.delete`) and takes its node, with everything
+ * only a deleted folder held, off the map (unless the drive delete was only proposed).
  */
 export async function deleteJourneyNode(
   client: CoreClient,
@@ -670,7 +787,7 @@ export async function deleteJourneyNode(
   node: GraphRiverNodeVm,
   plan: DeleteNodePlan,
   shell?: JourneyFilesShell,
-): Promise<{ proposed?: boolean }> {
+): Promise<{ proposed?: boolean; notice?: string }> {
   if (plan.refusal !== null) throw new Error(plan.refusal);
   const target = { server: domain.server, domain: domain.domain };
   const { driveTarget } = plan;
@@ -693,15 +810,14 @@ export async function deleteJourneyNode(
       }
       if (outcome === "proposed") proposed = true;
     }
-    if (!proposed) {
-      try {
-        await client.call("graph.edit", {
-          target,
-          edit: { kind: "archive_node", node_id: node.id },
-        });
-      } catch (error: unknown) {
-        logDriveAction(error);
-      }
+    if (proposed) return { proposed };
+    // The node, and for a folder everything only it holds: nothing of it stays on the map.
+    const refused = await graphStep(client, target, { kind: "archive_tree", node_id: node.id });
+    if (refused !== null) {
+      return {
+        proposed,
+        notice: `Deleted from the drive, but the map still shows it: ${refused}`,
+      };
     }
     return { proposed };
   }

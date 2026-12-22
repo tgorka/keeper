@@ -387,6 +387,31 @@ pub enum GraphEditVm {
         #[ts(optional)]
         sort: Option<String>,
     },
+    /// A file or folder put on a drive, placed on the map in one change: its
+    /// node (and one for each folder above it that has none), held by the
+    /// `contains` edge its path gives, in the order its name gives. `text` is
+    /// a document's own words, read for its title, description, tags,
+    /// properties and links. A node archived with the entry is restored.
+    AddEntry {
+        entry_id: String,
+        #[serde(default)]
+        #[ts(optional)]
+        text: Option<String>,
+    },
+    /// A document saved over `before`: what its text says of itself now
+    /// (title, description, tags, properties, links), written where its node
+    /// still holds what the file said before.
+    SyncDocument {
+        node_id: String,
+        before: String,
+        text: String,
+    },
+    /// A node taken off the map with everything only it holds: what a
+    /// deleted folder leaves. A member another collection holds, or whose
+    /// file now lives elsewhere, stays.
+    ArchiveTree {
+        node_id: String,
+    },
 }
 
 impl GraphEditVm {

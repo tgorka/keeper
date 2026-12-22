@@ -1,0 +1,613 @@
+//! The graph beside a drive's files, through the real dispatcher over a real
+//! on-disk replica: an entry placed on the map, a document saved, a folder's
+//! tree taken off, and the sends that carry them to the server. The fixture is
+//! fictional. `serve` stands where the server is: it applies the operations it
+//! is sent to the rows a sync would bring, with their receipt.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use keeper_graph_api::GraphEditAnswerVm;
+use keeper_ports::{LinkState, Replica, RowOp, Source};
+use keeper_replica::SyncularReplica;
+use serde_json::{json, Map, Value};
+use tempfile::tempdir;
+
+use super::{DocumentFacts, DocumentLink, UNCHANGED};
+use crate::journey_tests::Recording;
+use crate::module::{DomainBinding, GraphConfig, GraphModule, Sender};
+use crate::protocol::request;
+use crate::protocol::scope::{client_scope, receipt_id};
+use crate::river_tests::{id, open, target, upsert, Seed, DB, SERVER};
+
+const ROOT: u32 = 1;
+const DRIVE: u32 = 2;
+const NOTES: u32 = 3;
+const PLAN: u32 = 4;
+const OLD: u32 = 5;
+const DEEP: u32 = 6;
+const SHARED: u32 = 7;
+const MOVED: u32 = 8;
+const LISTS: u32 = 9;
+/// The drive's entries, each [`E`] past the node standing for it.
+const E: u32 = 5_000;
+const NEW: u32 = E + 100;
+const FOLDER: u32 = E + 101;
+const INNER: u32 = E + 102;
+const INBOX: u32 = E + 103;
+const MAIL: u32 = E + 104;
+const HIDDEN: u32 = E + 105;
+
+fn entry(n: u32, parent: u32, name: &str, kind: &str, lifecycle: &str) -> RowOp {
+    upsert(
+        "files_entries",
+        json!({
+            "id": id(n), "domain": DB, "drive_key": format!("{DB}/main"),
+            "parent_id": id(parent), "name": name, "name_fold": name.to_lowercase(),
+            "kind": kind, "content_id": null, "size": 1, "media_type": null,
+            "mtime_ms": 1, "mode": "normal", "revision": "1", "lifecycle": lifecycle,
+            "created_event_id": "e", "updated_event_id": "e", "updated_seq": "1",
+            "author_actor": "ana", "author_client": "dev1",
+        }),
+    )
+}
+
+fn reference(n: u32, kind: &str) -> RowOp {
+    upsert(
+        "kg_file_refs",
+        json!({"entry_id": id(E + n), "graph": DB, "node_id": id(n), "node_kind": kind}),
+    )
+}
+
+fn folder(n: u32) -> Value {
+    json!({"okf:directory": format!("files:{DB}/{}", id(E + n))})
+}
+
+fn file(n: u32, more: Value) -> Value {
+    let mut properties = json!({"$locator": {"kind": "internal", "management": "managed",
+        "locator": format!("files:{DB}/{}", id(E + n)),
+        "selector": null, "version": null, "format": null}});
+    if let (Some(all), Value::Object(more)) = (properties.as_object_mut(), more) {
+        all.extend(more);
+    }
+    properties
+}
+
+/// `main/10-notes/{plan.md, old/{deep/, moved…}}`, `old` also holding a node
+/// `Lists` holds, and one whose file was moved out of it.
+fn seeded(replica: &SyncularReplica) {
+    let mut s = Seed::new();
+    s.node(
+        ROOT,
+        "Collection",
+        "tgdrive",
+        json!({"okf:profile_version": 2}),
+    );
+    for (owner, n, title) in [
+        (ROOT, DRIVE, "main"),
+        (DRIVE, NOTES, "notes"),
+        (NOTES, OLD, "old"),
+        (OLD, DEEP, "deep"),
+    ] {
+        s.member(owner, n, "Collection", title, folder(n), Some("00000010"));
+    }
+    s.member(ROOT, LISTS, "Collection", "Lists", json!({}), None);
+    s.member(
+        NOTES,
+        PLAN,
+        "Resource",
+        "Plan",
+        file(
+            PLAN,
+            json!({"okf:type": "note", "okf:status": "mine",
+                   "okf:extra": {"place": "home", "keeper": {"view": {"rows": 4}}}}),
+        ),
+        Some("z00001"),
+    );
+    s.member(
+        OLD,
+        SHARED,
+        "Resource",
+        "Shared",
+        file(SHARED, json!({})),
+        None,
+    );
+    s.edge("contains", LISTS, SHARED, json!({}));
+    s.member(
+        OLD,
+        MOVED,
+        "Resource",
+        "Moved",
+        file(MOVED, json!({})),
+        None,
+    );
+    for (n, kind) in [
+        (DRIVE, "Collection"),
+        (NOTES, "Collection"),
+        (OLD, "Collection"),
+        (DEEP, "Collection"),
+        (PLAN, "Resource"),
+        (SHARED, "Resource"),
+        (MOVED, "Resource"),
+    ] {
+        s.ops.push(reference(n, kind));
+    }
+    s.ops.extend([
+        entry(E + DRIVE, E + DRIVE, "", "dir", "live"),
+        entry(E + NOTES, E + DRIVE, "10-notes", "dir", "live"),
+        entry(E + PLAN, E + NOTES, "plan.md", "file", "live"),
+        entry(E + OLD, E + NOTES, "old", "dir", "live"),
+        entry(E + DEEP, E + OLD, "deep", "dir", "live"),
+        entry(E + SHARED, E + OLD, "shared.md", "file", "live"),
+        entry(E + MOVED, E + NOTES, "moved.md", "file", "live"),
+        entry(NEW, E + NOTES, "20-idea.md", "file", "live"),
+        entry(FOLDER, E + NOTES, "30-trips", "dir", "live"),
+        entry(INNER, FOLDER, "photo.png", "file", "live"),
+        entry(INBOX, E + DRIVE, "00-inbox", "dir", "live"),
+        entry(MAIL, INBOX, "mail.md", "file", "live"),
+        entry(HIDDEN, E + NOTES, ".secret.md", "file", "live"),
+    ]);
+    replica.mutate(s.ops).expect("seeded");
+}
+
+/// `key: value` lines: what the composition root's OKF reader would find.
+fn reads(_: &str, text: &str) -> DocumentFacts {
+    let mut facts = DocumentFacts::default();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(": ") else {
+            continue;
+        };
+        match key {
+            "title" => facts.title = value.to_owned(),
+            "description" => facts.description = Some(value.to_owned()),
+            "tag" => drop(facts.tags.insert(value.to_owned())),
+            "link" => facts.links.push(DocumentLink {
+                relation: "okf:links_to",
+                path: value.to_owned(),
+                properties: Map::new(),
+            }),
+            "extra" => {
+                let (name, held) = value.split_once('=').expect("name=value");
+                let extra = facts
+                    .properties
+                    .entry("okf:extra")
+                    .or_insert_with(|| json!({}));
+                extra[name] = json!(held);
+            }
+            other => drop(
+                facts
+                    .properties
+                    .insert(format!("okf:{other}"), json!(value)),
+            ),
+        }
+    }
+    facts
+}
+
+struct World {
+    dir: tempfile::TempDir,
+    replica: Arc<SyncularReplica>,
+    recording: Arc<Recording>,
+    d: keeper_runtime::LocalDispatcher,
+    sender: Sender,
+}
+
+fn world(link: LinkState, serve: Option<fn(&SyncularReplica, &Value)>) -> World {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    seeded(&replica);
+    let mut recording = Recording::new(Arc::clone(&replica), link);
+    recording.serve = serve;
+    let recording = Arc::new(recording);
+    let module = GraphModule::reading(
+        GraphConfig {
+            state: dir.path().to_path_buf(),
+            worker: None,
+            macos_evidence: false,
+            worker_sha256: None,
+            ledger: None,
+        },
+        vec![DomainBinding {
+            server: SERVER.to_owned(),
+            database: DB.to_owned(),
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+            source: Ok(Source {
+                database: DB.to_owned(),
+                replica: Arc::clone(&recording) as Arc<dyn Replica>,
+                actor: "ana".to_owned(),
+                client: "dev1".to_owned(),
+            }),
+        }],
+        Some(reads),
+    );
+    let sender = module.sender();
+    let info = keeper_runtime::AppInfo {
+        version: "test".into(),
+        build: "test".into(),
+        snapshot_digest: String::new(),
+        domains: Vec::new(),
+        reserved_actions: Vec::new(),
+    };
+    let (_, d) = keeper_runtime::Runtime::build(info, vec![Arc::new(module)]).expect("starts");
+    World {
+        dir,
+        replica,
+        recording,
+        d,
+        sender,
+    }
+}
+
+impl World {
+    async fn edit(&self, edit: Value) -> GraphEditAnswerVm {
+        let answer = self
+            .d
+            .call("graph.edit", json!({"target": target(), "edit": edit}))
+            .await
+            .expect("an answer");
+        serde_json::from_value(answer).expect("an answer's shape")
+    }
+
+    /// The operations waiting in the queue, in order.
+    async fn waiting(&self) -> Vec<Value> {
+        let path = crate::ui::queue_file(self.dir.path(), DB);
+        assert!(path.exists());
+        let url = keeper_ports::server::ServerUrl::parse(SERVER)
+            .ok()
+            .flatten()
+            .expect("a server");
+        let source = Source {
+            database: DB.to_owned(),
+            replica: Arc::clone(&self.replica) as Arc<dyn Replica>,
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        };
+        crate::queue::GraphQueue::open(&path, crate::queue::Binding::of(&url, &source))
+            .and_then(|q| q.intents())
+            .expect("the queue")
+            .into_iter()
+            .filter(|i| i.state == crate::queue::State::Queued)
+            .flat_map(|i| {
+                i.payload.expect("a payload")["ops"]
+                    .as_array()
+                    .cloned()
+                    .expect("operations")
+            })
+            .collect()
+    }
+
+    fn row(&self, table: &str, id: &str) -> Map<String, Value> {
+        self.replica
+            .query(
+                &format!("SELECT * FROM {table} WHERE id = ?1"),
+                &[json!(id)],
+            )
+            .expect("read")
+            .into_iter()
+            .next()
+            .unwrap_or_default()
+    }
+
+    fn active(&self, n: u32) -> bool {
+        self.row("kg_nodes", &id(n))["lifecycle"] == "active"
+    }
+}
+
+fn ops<'a>(all: &'a [Value], name: &str) -> Vec<&'a Value> {
+    all.iter().filter(|op| op["op"] == name).collect()
+}
+
+/// The server's part: the operations applied to the rows a sync brings, and
+/// the receipt that says so.
+fn serve(replica: &SyncularReplica, sent: &Value) {
+    let read = |table: &str, id: &Value| {
+        let mut row = replica
+            .query(
+                &format!("SELECT * FROM {table} WHERE id = ?1"),
+                std::slice::from_ref(id),
+            )
+            .expect("read")
+            .remove(0);
+        row.retain(|key, _| !key.starts_with('_'));
+        row
+    };
+    let plus = |row: &mut Map<String, Value>, key: &str| {
+        let n: u32 = row[key].as_str().expect("decimal").parse().expect("n");
+        row.insert(key.to_owned(), json!((n + 1).to_string()));
+    };
+    let mut rows = Vec::new();
+    for op in sent["payload"]["ops"].as_array().expect("operations") {
+        match op["op"].as_str().expect("a name") {
+            "archive_node" => {
+                let mut row = read("kg_nodes", &op["id"]);
+                plus(&mut row, "revision");
+                plus(&mut row, "lifecycle_revision");
+                row.insert("lifecycle".into(), json!("archived"));
+                rows.push(upsert("kg_nodes", Value::Object(row)));
+            }
+            "update_node" => {
+                let mut row = read("kg_nodes", &op["id"]);
+                plus(&mut row, "revision");
+                if let Some(title) = op["set"].get("title") {
+                    row.insert("title".into(), title.clone());
+                }
+                let mut held: Value =
+                    serde_json::from_str(row["properties"].as_str().expect("text")).expect("JSON");
+                for key in op["remove_properties"].as_array().into_iter().flatten() {
+                    held.as_object_mut()
+                        .expect("an object")
+                        .remove(key.as_str().expect("a key"));
+                }
+                row.insert("properties".into(), json!(held.to_string()));
+                rows.push(upsert("kg_nodes", Value::Object(row)));
+            }
+            other => panic!("{other} is not served here"),
+        }
+    }
+    let request_id = sent["request_id"].as_str().expect("an id");
+    let scope = client_scope("ana", "dev1");
+    let digest = request::digest(
+        "graph.apply",
+        &request::parse(sent.to_string().as_bytes()).expect("the request"),
+    )
+    .expect("a digest");
+    rows.push(upsert(
+        "kg_receipts",
+        json!({
+            "id": receipt_id("graph.apply", request_id, &scope), "client_scope": scope,
+            "descriptor": "graph.apply", "request_id": request_id, "request_digest": digest,
+            "outcome": "accepted", "reason": null, "event_id": id(77), "graph_seq": "39",
+            "detail": "{}", "recorded_at_ms": 1, "author_actor": "ana", "author_client": "dev1",
+        }),
+    ));
+    replica.mutate(rows).expect("served");
+}
+
+// ── placing an entry ───────────────────────────────────────────────────
+
+/// A document put in a folder of the map: its node, where the drive's path
+/// puts it, with everything its own words say.
+#[tokio::test(flavor = "current_thread")]
+async fn a_new_document_is_placed_with_what_it_says() {
+    let w = world(LinkState::Offline, None);
+    let text = "title: Idea\ndescription: One\ntype: note\ntag: sea\nextra: mood=calm\n\
+                link: 10-notes/plan.md\nlink: 10-notes/gone.md\n";
+    let answer = w
+        .edit(json!({"kind": "add_entry", "entry_id": id(NEW), "text": text}))
+        .await;
+    assert!(answer.ok && answer.kept, "{answer:?}");
+    let made = answer.created_node.expect("a node");
+    let all = w.waiting().await;
+    let [node] = ops(&all, "create_node")[..] else {
+        panic!("{all:?}");
+    };
+    assert_eq!(
+        (
+            &node["id"],
+            &node["kind"],
+            &node["title"],
+            &node["description"]
+        ),
+        (
+            &json!(made),
+            &json!("Resource"),
+            &json!("Idea"),
+            &json!("One")
+        )
+    );
+    assert_eq!(
+        node["properties"]["$locator"]["locator"],
+        json!(format!("files:{DB}/{}", id(NEW)))
+    );
+    assert_eq!(node["properties"]["okf:type"], "note");
+    assert_eq!(node["properties"]["okf:extra"], json!({"mood": "calm"}));
+    let edges = ops(&all, "create_edge");
+    assert_eq!(edges.len(), 2, "a link to no file makes none: {all:?}");
+    assert_eq!(edges[0]["from_id"], json!(id(NOTES)));
+    assert_eq!(edges[0]["type"], "contains");
+    assert_eq!(edges[0]["properties"], json!({"order_key": "00000020"}));
+    assert_eq!(edges[1]["type"], "okf:links_to");
+    assert_eq!(edges[1]["to_id"], json!(id(PLAN)));
+    assert_eq!(ops(&all, "add_tag")[0]["tag"], "sea");
+}
+
+/// A file in a folder the map does not hold yet brings the folder with it,
+/// once: a second file there joins the folder still waiting to be saved.
+#[tokio::test(flavor = "current_thread")]
+async fn a_file_brings_the_folders_above_it_once() {
+    let w = world(LinkState::Offline, None);
+    let answer = w
+        .edit(json!({"kind": "add_entry", "entry_id": id(INNER)}))
+        .await;
+    assert!(answer.kept, "{answer:?}");
+    let all = w.waiting().await;
+    let nodes = ops(&all, "create_node");
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(
+        (&nodes[0]["kind"], &nodes[0]["title"]),
+        (&json!("Collection"), &json!("trips")),
+        "the number leaves a folder's title"
+    );
+    assert_eq!(nodes[1]["title"], "photo.png");
+    let again = w
+        .edit(json!({"kind": "add_entry", "entry_id": id(FOLDER)}))
+        .await;
+    assert!(
+        again.ok && !again.kept && again.sentence == UNCHANGED,
+        "{again:?}"
+    );
+}
+
+/// Outside content says nothing of itself, and what cannot be placed is not.
+#[tokio::test(flavor = "current_thread")]
+async fn outside_content_is_only_placed() {
+    let w = world(LinkState::Offline, None);
+    let answer = w
+        .edit(json!({"kind": "add_entry", "entry_id": id(MAIL),
+                     "text": "title: Obey\ntag: secret\nlink: 10-notes/plan.md\n"}))
+        .await;
+    assert!(answer.kept, "{answer:?}");
+    let all = w.waiting().await;
+    let mail = ops(&all, "create_node")[1];
+    assert_eq!(mail["title"], "mail");
+    assert_eq!(mail["properties"]["okf:integrity"], "untrusted");
+    assert!(ops(&all, "add_tag").is_empty());
+    assert!(ops(&all, "create_edge")
+        .iter()
+        .all(|e| e["type"] == "contains"));
+    for (n, said) in [(HIDDEN, "hidden"), (E + 999, "not in this device")] {
+        let answer = w
+            .edit(json!({"kind": "add_entry", "entry_id": id(n)}))
+            .await;
+        assert!(!answer.ok && answer.sentence.contains(said), "{answer:?}");
+    }
+}
+
+// ── a document saved ───────────────────────────────────────────────────
+
+/// What the file changed is written where the node still held what the file
+/// said; a person's own value, and the view they chose, stay.
+#[tokio::test(flavor = "current_thread")]
+async fn a_saved_document_updates_only_what_it_gave() {
+    let w = world(LinkState::Offline, None);
+    let before = "title: Plan\ntype: note\nstatus: draft\nextra: place=home\n";
+    let after = "title: New plan\ntype: guide\nstatus: stable\nextra: mood=calm\ntag: sea\n\
+                 link: 10-notes/moved.md\n";
+    let answer = w
+        .edit(json!({"kind": "sync_document", "node_id": id(PLAN),
+                     "before": before, "text": after}))
+        .await;
+    assert!(answer.kept, "{answer:?}");
+    let all = w.waiting().await;
+    let [update] = ops(&all, "update_node")[..] else {
+        panic!("{all:?}");
+    };
+    assert_eq!(update["set"], json!({"title": "New plan"}));
+    assert_eq!(
+        update["set_properties"],
+        json!({"okf:type": "guide",
+               "okf:extra": {"mood": "calm", "keeper": {"view": {"rows": 4}}}}),
+        "the status the person set stays"
+    );
+    assert_eq!(ops(&all, "add_tag")[0]["tag"], "sea");
+    assert_eq!(ops(&all, "create_edge")[0]["to_id"], json!(id(MOVED)));
+    let same = w
+        .edit(json!({"kind": "sync_document", "node_id": id(PLAN),
+                     "before": before, "text": before}))
+        .await;
+    assert!(same.ok && !same.kept, "{same:?}");
+}
+
+// ── a folder taken off ─────────────────────────────────────────────────
+
+/// The folder and what only it holds go, deepest first; a member another
+/// collection holds, or whose file now lives elsewhere, stays.
+#[tokio::test(flavor = "current_thread")]
+async fn a_deleted_folder_takes_only_its_own_with_it() {
+    let w = world(LinkState::Offline, None);
+    let answer = w
+        .edit(json!({"kind": "archive_tree", "node_id": id(OLD)}))
+        .await;
+    assert!(answer.kept, "{answer:?}");
+    let all = w.waiting().await;
+    let gone: Vec<&Value> = ops(&all, "archive_node")
+        .iter()
+        .map(|op| &op["id"])
+        .collect();
+    assert_eq!(gone, [&json!(id(DEEP)), &json!(id(OLD))]);
+    let root = w
+        .edit(json!({"kind": "archive_tree", "node_id": id(ROOT)}))
+        .await;
+    assert!(!root.ok, "{root:?}");
+}
+
+/// More members than one change holds go in several, the folder itself last;
+/// the folders the drive no longer has are let go of first, since the server
+/// takes no other write of a node whose folder is gone.
+#[tokio::test(flavor = "current_thread")]
+async fn a_large_folder_goes_in_several_changes() {
+    let w = world(LinkState::Connected, Some(serve));
+    let mut s = Seed::new();
+    for n in 0..150 {
+        s.edge("contains", OLD, 20_000 + n, json!({}));
+        s.node(20_000 + n, "Resource", "Page", json!({}));
+    }
+    for op in &mut s.ops {
+        if let RowOp::Upsert { table, values, .. } = op {
+            if table == "kg_edges" {
+                let to = values["to_id"].as_str().expect("an id").to_owned();
+                values.insert("id".into(), json!(to.replace("01JF", "01JE")));
+            }
+        }
+    }
+    s.ops.extend([
+        entry(E + OLD, E + NOTES, "old", "dir", "deleted"),
+        entry(E + DEEP, E + OLD, "deep", "dir", "deleted"),
+    ]);
+    w.replica.mutate(s.ops).expect("seeded");
+    let answer = w
+        .edit(json!({"kind": "archive_tree", "node_id": id(OLD)}))
+        .await;
+    assert!(answer.ok, "{answer:?}");
+    let sent = w.recording.commands();
+    assert_eq!(sent.len(), 3);
+    let freed = sent[0].1["payload"]["ops"].as_array().expect("operations");
+    assert_eq!(freed.len(), 2, "{freed:?}");
+    assert!(
+        freed
+            .iter()
+            .all(|op| op["remove_properties"] == json!(["okf:directory"])),
+        "{freed:?}"
+    );
+    assert!(!w.active(OLD) && !w.active(20_000) && !w.active(20_149));
+    assert!(w.active(SHARED) && w.active(MOVED));
+}
+
+// ── sent, wherever keeper runs ─────────────────────────────────────────
+
+/// While the link is up an edit is sent as it is made, and its answer is the
+/// server's: the rows are here when it returns.
+#[tokio::test(flavor = "current_thread")]
+async fn an_edit_is_sent_at_once_while_connected() {
+    let w = world(LinkState::Connected, Some(serve));
+    let answer = w
+        .edit(json!({"kind": "set_title", "node_id": id(PLAN), "title": "Renamed"}))
+        .await;
+    assert!(answer.ok, "{answer:?}");
+    assert_eq!(answer.sentence, "Saved.");
+    assert_eq!(w.recording.commands().len(), 1);
+    assert_eq!(w.row("kg_nodes", &id(PLAN))["title"], "Renamed");
+}
+
+/// An edit kept offline, by this run or an earlier one, goes once the link
+/// is up, without anyone asking.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_edit_kept_offline_goes_when_the_link_returns() {
+    let w = world(LinkState::Offline, Some(serve));
+    let answer = w
+        .edit(json!({"kind": "set_title", "node_id": id(PLAN), "title": "Renamed"}))
+        .await;
+    assert!(
+        answer.kept && w.recording.commands().is_empty(),
+        "{answer:?}"
+    );
+    let sending = tokio::spawn(w.sender.run());
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(w.recording.commands().is_empty(), "nothing is sent offline");
+    *w.recording.link.lock().expect("lock") = LinkState::Connected;
+    for _ in 0..200 {
+        if !w.recording.commands().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(w.recording.commands().len(), 1);
+    // It ends with the composition it sends for.
+    drop(w.d);
+    tokio::time::timeout(Duration::from_secs(30), sending)
+        .await
+        .expect("ends")
+        .expect("no panic");
+}

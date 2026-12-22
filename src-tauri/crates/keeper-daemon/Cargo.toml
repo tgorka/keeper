@@ -44,6 +44,8 @@ keeper-accounts = { path = "../keeper-accounts", features = ["module"] }
 keeper-graph = { path = "../keeper-graph", features = ["module"] }
 keeper-jobs = { path = "../keeper-jobs", features = ["module"] }
 keeper-ports = { path = "../keeper-ports" }
+# The OKF reader (`document_facts`): what a saved document says of itself.
+keeper-ported = { path = "../keeper-ported" }
 keeper-wire = { path = "../keeper-wire" }
 keeper-wire-api = { path = "../keeper-wire-api" }
 tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "rt", "process"] }
@@ -95,6 +97,7 @@ keyring = { workspace = true, features = ["linux-native"] }
 keyring = { workspace = true }
 
 [dev-dependencies]
+base64 = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }

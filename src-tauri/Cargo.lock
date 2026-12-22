@@ -4423,6 +4423,7 @@ dependencies = [
 name = "keeper-daemon"
 version = "0.14.4"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "command-fds",
  "dbus-secret-service",
@@ -4444,6 +4445,7 @@ dependencies = [
  "keeper-jobs-api",
  "keeper-link-api",
  "keeper-notes-api",
+ "keeper-ported",
  "keeper-ports",
  "keeper-replica",
  "keeper-runtime",
@@ -4548,6 +4550,7 @@ name = "keeper-graph"
 version = "0.14.4"
 dependencies = [
  "futures-core",
+ "keeper-files-api",
  "keeper-graph-api",
  "keeper-graph-protocol",
  "keeper-ports",

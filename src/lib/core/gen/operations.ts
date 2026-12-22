@@ -6,7 +6,7 @@ import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "2bc33ffe92554816d7a00779cfcdc2f9a2a35f701888285cac1577cfd0e3dac5";
+export const CATALOGUE_DIGEST = "556a7ce084507f3aebfb492d054bfd12774fefe02f1a0bf814da8ecaeefeb042";
 
 export type { A2uiBatchVm };
 export type { LinkResolveInput };
@@ -1432,6 +1432,18 @@ export type GraphEditVm = {
   node_id: string;
   rows?: number | null;
   sort?: string | null;
+} | {
+  entry_id: string;
+  kind: "add_entry";
+  text?: string | null;
+} | {
+  before: string;
+  kind: "sync_document";
+  node_id: string;
+  text: string;
+} | {
+  kind: "archive_tree";
+  node_id: string;
 };
 
 export type GraphFindGroupVm = {

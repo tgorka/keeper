@@ -191,6 +191,8 @@ pub struct Composed {
     pub runtime: Runtime,
     pub local: LocalDispatcher,
     pub host: Arc<GraphWireHost>,
+    /// Sends the graph edits kept on this device, once a binding is live.
+    pub(crate) graph_edits: keeper_graph::module::Sender,
 }
 
 /// The modules a switch-on binds to this device's domains, in the list's
@@ -278,7 +280,10 @@ pub fn graph_parts(
         worker_sha256: None,
         ledger: None,
     };
-    (info, GraphModule::new(config, domains))
+    (
+        info,
+        GraphModule::reading(config, domains, Some(crate::document_facts::read)),
+    )
 }
 
 /// The modules bound to `data_dir`'s domains over `shell`'s `Hq`, the
@@ -498,6 +503,7 @@ impl Core {
         let (mut info, domains, host) = bind(data_dir, shell, self.state, &self.ticked_vaults);
         info.build.clone_from(&self.build);
         info.reserved_actions.clone_from(&self.reserved_actions);
+        let graph_edits = domains.graph.sender();
         let (extra, wired) = extra_modules(self.a2ui, self.state);
         let (runtime, local) = Runtime::build(info, modules(Some(domains), extra))
             .map_err(|error| error.to_string())?;
@@ -506,6 +512,7 @@ impl Core {
             runtime,
             local,
             host,
+            graph_edits,
         })
     }
 
@@ -543,6 +550,12 @@ impl Core {
         };
         let host: Arc<dyn WireHost> = composed.host;
         self.replace(composed.runtime, composed.local, host);
+        // The graph edits kept on this device go from the live binding, in
+        // keeper's window and in keeperd alike; the previous binding's sender
+        // ends with it. (A test binds with no async runtime: nothing to send.)
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(composed.graph_edits.run());
+        }
         *self.bound_to.lock().unwrap_or_else(PoisonError::into_inner) = Some(key);
         self.settle_if_ready(shell);
         if switched_on(self.state) {

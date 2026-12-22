@@ -957,7 +957,14 @@ mod daemon_mode {
             ("a2ui.action_emit", false),
             ("a2ui.surface_upsert", false),
             ("graph.annotate", false),
-            ("files.ls", false),
+            // The person's own work on the drive's files there, and where a
+            // file is; none of the files module's other reads or writes.
+            ("files.ls", true),
+            ("files.put", true),
+            ("files.delete", true),
+            ("files.get", false),
+            ("files.history", false),
+            ("files.propose", false),
             ("graph.no_such_operation", false),
         ] {
             let effect = listed_effect(&transport, id)
