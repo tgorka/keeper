@@ -24,18 +24,29 @@ use crate::state::StateStore;
 pub struct Paired {
     pub dir: PathBuf,
     pub key: String,
-    pub item: String,
+    pub item: std::sync::Mutex<String>,
+}
+
+impl Paired {
+    fn item(&self) -> std::sync::MutexGuard<'_, String> {
+        self.item
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 impl Platform for Paired {
     fn data_dir(&self) -> Result<PathBuf, CoreError> {
         Ok(self.dir.clone())
     }
-    fn keychain_set(&self, _: &str, _: &str) -> Result<(), CoreError> {
+    fn keychain_set(&self, key: &str, item: &str) -> Result<(), CoreError> {
+        if key == self.key {
+            item.clone_into(&mut self.item());
+        }
         Ok(())
     }
     fn keychain_get(&self, key: &str) -> Result<Option<String>, CoreError> {
-        Ok((key == self.key).then(|| self.item.clone()))
+        Ok((key == self.key).then(|| self.item().clone()))
     }
     fn keychain_delete(&self, _: &str) -> Result<(), CoreError> {
         Ok(())
@@ -133,7 +144,8 @@ pub async fn holding_tgdrive_signed_in(
         dir: data_dir.to_path_buf(),
         key: format!("agents-server/{}", server.as_str()),
         item: json!({"token": "keeper-test", "actorId": "ana", "clientId": "dev1", "name": "x"})
-            .to_string(),
+            .to_string()
+            .into(),
     };
     let hq = Hq::new(
         Arc::new(device),

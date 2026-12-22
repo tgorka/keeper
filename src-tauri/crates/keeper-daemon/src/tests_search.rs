@@ -642,9 +642,16 @@ async fn a_sign_in_that_lapsed_costs_no_index() {
     assert!(eventually(open).await, "signed in again");
     core.search.clock.skip(TEN_MINUTES);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    // Its replica is opened anew, linked, and the index with it.
+    // The `Hq` starts anew with the new credential, and holds no domain for a
+    // moment; then its replica is there, linked, and the index with it.
+    let mut asked = phrase;
+    asked["target"] = target();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while shown(&search(&keeperd.local(), phrase.clone()).await) != ["The flat"] {
+    loop {
+        let found = keeperd.local().call("graph.search", asked.clone()).await;
+        if found.is_ok_and(|found| shown(&found) == ["The flat"]) {
+            break;
+        }
         assert!(Instant::now() < deadline, "not found any more");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -1147,7 +1154,8 @@ async fn a_real_drive_is_built_and_answers_in_time() {
         dir: dir.clone(),
         key: format!("agents-server/{}", server.as_str()),
         item: json!({"token": "none", "actorId": actor, "clientId": client, "name": "x"})
-            .to_string(),
+            .to_string()
+            .into(),
     };
     let hq = Hq::new(
         Arc::new(device),

@@ -81,7 +81,8 @@ Each drive has an index of its own on this device, one SQLite file beside the dr
 
 The data directory is `~/Library/Application Support/dev.tgorka.keeper` on a Mac and
 `~/.local/share/dev.tgorka.keeper` on Linux. The file holds the words of your files, so only you can
-read it, and it goes when the drive leaves this device or the server removes the device. A text that
+read it, and it goes when the drive leaves this device, or ten minutes after the server removed the
+device; from the first of them it answers nothing. A text that
 is here only in the context engine's copy of the drive is found as long as that copy may be read: at
 most a day without the server. The index of the largest drive we have takes about 185 MB with
 meanings, 84 MB without.
