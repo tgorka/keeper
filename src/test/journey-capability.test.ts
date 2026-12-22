@@ -5,8 +5,9 @@
  * `voice-capability.test.ts`:
  *
  * - the **label prefix**, which `capabilities/journey.json` scopes its plugin grants to (a window
- *   whose label matches no capability renders and can invoke nothing): `core:default` and
- *   `opener:allow-open-url` scoped to http, https and mailto URLs. That file does not scope keeper's own commands (there is no app manifest):
+ *   whose label matches no capability renders and can invoke nothing): `core:default`,
+ *   `opener:allow-open-url` scoped to http, https and mailto URLs, and `core:window:allow-destroy`,
+ *   without which a page that listens for the close request can never be closed. That file does not scope keeper's own commands (there is no app manifest):
  *   `window_gate.rs` does, by label, and its Rust tests enumerate them;
  * - the **document**, which Vite must build as an entry and Rust must load;
  * - the **commands**, registered in `lib.rs` and invoked by `client.ts`.
@@ -49,11 +50,12 @@ const document = /pub\(crate\) const JOURNEY_DOCUMENT: &str = "([^"]+)";/.exec(
 )?.[1];
 
 describe("the detached journey window", () => {
-  it("is scoped by its label prefix to the invoke path and the opener, no other plugin", () => {
+  it("is scoped by its label prefix to the invoke path, the opener and its own closing", () => {
     expect(prefix).toBe("journey-");
     expect(capability.windows).toEqual([`${prefix}*`]);
     expect(capability.permissions).toEqual([
       "core:default",
+      "core:window:allow-destroy",
       {
         identifier: "opener:allow-open-url",
         allow: [{ url: "http://*" }, { url: "https://*" }, { url: "mailto:*" }],

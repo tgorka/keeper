@@ -685,9 +685,11 @@ export function LeafViewer({
   const dirty = savable && draft !== savedText;
   dirtyRef.current = dirty;
 
-  // In standalone OS windows, intercept the window close button / Cmd+W when edits are unsaved.
+  // In standalone OS windows, intercept the window close button / Cmd+W while edits are unsaved, and
+  // only then: with a listener there, Tauri leaves every close to this page, so a window with
+  // nothing to lose is closed by the system alone, whatever state the page is in.
   useEffect(() => {
-    if (!standalone || !("__TAURI_INTERNALS__" in window)) return;
+    if (!standalone || !dirty || !("__TAURI_INTERNALS__" in window)) return;
     let active = true;
     let unlisten: (() => void) | undefined;
     void import("@tauri-apps/api/window")
@@ -708,7 +710,7 @@ export function LeafViewer({
       active = false;
       unlisten?.();
     };
-  }, [standalone]);
+  }, [standalone, dirty]);
 
   useEffect(() => {
     if (pendingNav !== null) {
