@@ -415,8 +415,12 @@ async fn a_removed_device_fetches_nothing_more() {
     w.opener.last().set_link(LinkState::Refused);
     assert!(eventually(|| w.hq.removed()).await, "removed");
     w.server.set_reachable(true);
+    core.search.skip(Duration::from_secs(600));
+    assert!(
+        eventually(|| !core.search.fetches()).await,
+        "it ends by itself"
+    );
     w.bind(&core, &ports);
-    assert!(eventually(|| !core.search.fetches()).await, "it ends");
     core.search.skip(Duration::from_secs(600));
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(w.grants().len(), 1);
