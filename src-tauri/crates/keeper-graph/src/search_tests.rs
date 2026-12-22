@@ -629,8 +629,8 @@ async fn a_text_or_a_page_out_of_bounds_is_refused() {
 
 // ── who searches, and how many at once ─────────────────────────────────
 
-/// An index that works on every question until it is let go of: by the
-/// question itself where it looks (`looks`), else by the test alone.
+/// An index that works on every question until nobody waits for the answer,
+/// where it looks (`looks`), else until the test is done with it.
 struct Busy {
     looks: bool,
     done: AtomicBool,
@@ -663,8 +663,10 @@ impl SearchIndex for Busy {
     fn rank(&self, _: &str, _: &str, question: &SearchQuestion) -> Option<SearchRanking> {
         let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
         self.most.fetch_max(now, Ordering::SeqCst);
-        let over = || self.looks && question.until.as_ref().is_some_and(Until::over);
-        while !self.done.load(Ordering::SeqCst) && !over() {
+        // The time alone would end it too, and hide that it was let go of.
+        let until = question.until.as_ref().expect("a time");
+        let off = || self.looks && until.off.load(Ordering::SeqCst);
+        while !self.done.load(Ordering::SeqCst) && !off() {
             std::thread::sleep(Duration::from_millis(1));
         }
         self.now.fetch_sub(1, Ordering::SeqCst);
