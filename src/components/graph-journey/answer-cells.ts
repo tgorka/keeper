@@ -116,6 +116,8 @@ export interface ColumnShape {
   decimals: number;
   /** How many letters its longest words are, of the {@link LETTERS} that are given room. */
   letters: number;
+  /** Whether a cell of it holds several things, a list or a path: it has two shares of the room. */
+  several: boolean;
 }
 
 /** Room a column of words never has less than, when it has as many. */
@@ -142,6 +144,9 @@ export function columnsOf(parts: readonly AnswerPart[]): ColumnShape[] {
         (most, { text, nodes }) =>
           nodes.length > 0 ? most : Math.max(most, Math.min(LETTERS, text.length)),
         0,
+      ),
+      several: cells.some(
+        ({ kind, nodes }) => (kind === "list" || kind === "path") && nodes.length > 1,
       ),
     };
   });

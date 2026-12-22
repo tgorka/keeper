@@ -57,8 +57,14 @@
 
 .journey-answer-table {
   font-size: clamp(12.5px, 2.35cqw, 14.5px);
-  /* A column of words has its share of the stone, and no less than a name takes. */
-  --cell: max(9.5em, calc((72cqw - 5em) / var(--wide)));
+  /* A column of words has its share of the stone, and no less than a name takes; one of lists or
+     paths has two. */
+  --share: calc((72cqw - 5em) / var(--wide));
+  --cell: max(9.5em, var(--share));
+}
+
+.journey-answer-table [data-several] {
+  --cell: max(9.5em, 2 * var(--share));
 }
 
 .journey-answer-drive > th {

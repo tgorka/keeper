@@ -1803,8 +1803,9 @@ describe("Cypher in the same bar", () => {
     run(query);
     await waitFor(() => expect(stone()).not.toBeNull());
     expect(queries(t).map((one) => one.target.domain)).toEqual(RIVER_DRIVES.map((d) => d.domain));
+    // The bar folds once the stone stands.
+    await waitFor(() => expect(row("f-harbor-review")).toHaveFocus());
     expect(search()).toHaveAttribute("data-state", "answer");
-    expect(row("f-harbor-review")).toHaveFocus();
     const found = within(stone() as HTMLElement);
     expect(found.getByText("Answer")).toBeInTheDocument();
     expect(found.getByText("2 rows")).toBeInTheDocument();

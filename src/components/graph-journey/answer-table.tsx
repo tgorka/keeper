@@ -617,7 +617,10 @@ export default function AnswerTable(props: AnswerTableProps) {
     event.stopPropagation();
     onMenu(event, first);
   };
-  const wide = columns.filter(({ numbers }) => !numbers).length;
+  const wide = columns.reduce(
+    (sum, { numbers, several }) => sum + (numbers ? 0 : several ? 2 : 1),
+    0,
+  );
   const elapsed = Math.max(0, ...parts.map(({ elapsedMs }) => elapsedMs));
   const where = parts.length === 1 ? parts[0].drive.domain : `${parts.length} drives`;
   const fits = seen.from === 1 && seen.to >= lines.length;
@@ -671,11 +674,12 @@ export default function AnswerTable(props: AnswerTableProps) {
             >
               <thead>
                 <tr>
-                  {columns.map(({ name, numbers, letters }) => (
+                  {columns.map(({ name, numbers, letters, several }) => (
                     <th
                       key={name}
                       scope="col"
                       data-numbers={numbers ? "" : undefined}
+                      data-several={several ? "" : undefined}
                       style={{ minWidth: numbers ? undefined : `${letters}ch` }}
                       title={name}
                     >
@@ -714,6 +718,7 @@ export default function AnswerTable(props: AnswerTableProps) {
                             key={column.name}
                             data-kind={cells[n]?.kind}
                             data-numbers={column.numbers ? "" : undefined}
+                            data-several={column.several ? "" : undefined}
                           >
                             {cells[n] !== undefined && (
                               <CellIn shown={cells[n].shown} column={column} at={`${index}.${n}`} />
