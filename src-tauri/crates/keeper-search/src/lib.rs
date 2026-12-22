@@ -39,6 +39,8 @@ mod write;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use keeper_graph_api::{SearchIndex, SearchQuestion, SearchRanking};
 use keeper_ports::Source;
@@ -80,6 +82,33 @@ pub struct Entry {
 /// never downloads.
 pub trait Texts: Send + Sync {
     fn read(&self, entry: &Entry) -> Read;
+
+    /// How the lease stands under which [`Read::Lent`] texts are here. Asked at
+    /// every question once there are any, so it is quick.
+    fn lease(&self) -> Lease {
+        Lease::Over
+    }
+
+    /// The files, by their `files_entries` ids, whose bytes came to this device
+    /// since the last call: those that were [`Read::NotHere`] are asked for
+    /// again. Also ready, with none, when the lease changed. A future's poll:
+    /// `cx` is woken when there are more.
+    fn poll_arrived(&self, cx: &mut Context<'_>) -> Poll<Vec<String>> {
+        let _ = cx;
+        Poll::Pending
+    }
+}
+
+/// How a lease stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lease {
+    /// For so much longer, unless it ends before.
+    Runs(Duration),
+    /// Nothing under it is shown now. In a moment it likely may be again, so
+    /// the texts are kept.
+    Renewing,
+    /// Nothing under it is shown or kept.
+    Over,
 }
 
 /// What a file's text is.
@@ -92,9 +121,16 @@ pub enum Read {
         /// cuts its own and has them embedded.
         passages: Vec<Passage>,
     },
-    /// Its bytes are not on this device. It is asked for again two seconds
-    /// later, then less and less often, at last every five minutes; and soon
-    /// again when its own row changes.
+    /// A text whose bytes are on this device only as long as somebody lends
+    /// them ([`Texts::lease`]). It answers, and stays in the index, no longer
+    /// than that; the file's name does.
+    Lent {
+        text: String,
+        passages: Vec<Passage>,
+    },
+    /// Its bytes are not on this device. It is asked for again when they came
+    /// ([`Texts::poll_arrived`]) or its own row changes, a few times in the
+    /// minute after either; else once an hour.
     NotHere,
     /// Its bytes are no text: asked for again when they change.
     NotText,

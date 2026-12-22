@@ -4,8 +4,13 @@
 //! when none is, it gives passages to the encoder. That one works on a thread
 //! of its own and may take as long as it likes: each step here is short, so a
 //! stop, or a change more urgent than what is done, is never far.
+//!
+//! Once all is read it sleeps until something changes: the replica, the files
+//! on this device ([`crate::Texts::poll_arrived`]) or the lease of the texts
+//! that are lent. What nobody tells it of is looked at once an hour.
 
 use std::collections::{HashSet, VecDeque};
+use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -19,6 +24,7 @@ use crate::encoder::{Embedded, Passage};
 use crate::later::{Later, Waiting};
 use crate::store::{self, Trouble};
 use crate::write::{self, Due, Halves, Looked};
+use crate::Lease;
 
 /// The least time between two passes. A pass that took long is followed by
 /// a longer rest: four times what it took.
@@ -28,10 +34,18 @@ const PASS_REST: Duration = Duration::from_secs(1);
 /// what a look may miss is missed no longer.
 const WHOLE: Duration = Duration::from_secs(60 * 60);
 
-/// When a text that was not here is asked for again: its bytes come some time
-/// after its row. Then twice as late every time, until its row changes.
+/// When a text that was not here is asked for again once its row changed, whose
+/// bytes come some time later, or once it was told to have come; twice as late
+/// every time, for a minute. Else once an hour: most files of a large drive are
+/// not here, and asking for them all takes the processor for seconds.
 const MISSING_FIRST: Duration = Duration::from_secs(2);
-const MISSING_LAST: Duration = Duration::from_secs(5 * 60);
+const MISSING_FEW: Duration = Duration::from_secs(32);
+const MISSING_LAST: Duration = Duration::from_secs(60 * 60);
+
+/// How often the lease of the texts that are lent is looked at, at least; and
+/// while it is being renewed.
+const LEASE: Duration = Duration::from_secs(60 * 60);
+const RENEWING: Duration = Duration::from_secs(5);
 
 /// When an encoder that refused is asked again; then twice as late. Another
 /// may only have it for a moment.
@@ -172,6 +186,11 @@ struct Writer<'a> {
     /// When the next pass may begin.
     pass_at: Instant,
     missing: Waiting,
+    /// All that was due since the index was made or opened was read: what is
+    /// due from now on has just changed.
+    caught_up: bool,
+    /// When the lease of the texts that are lent is looked at.
+    lease_at: Instant,
     /// The passages to give the encoder next, and the digests of those it has
     /// or that were made and not written yet.
     line: VecDeque<Due>,
@@ -215,7 +234,9 @@ impl<'a> Writer<'a> {
             looked: None,
             whole_at: Instant::now(),
             pass_at: Instant::now(),
-            missing: Waiting::new(MISSING_FIRST, MISSING_LAST),
+            missing: Waiting::new(MISSING_FIRST, MISSING_FEW, MISSING_LAST),
+            caught_up: false,
+            lease_at: Instant::now(),
             line: VecDeque::new(),
             given: HashSet::new(),
             made: Vec::new(),
@@ -264,6 +285,7 @@ impl<'a> Writer<'a> {
                 Err(trouble) => self.after(trouble),
             };
             let states = &mut self.states;
+            let mut arrived = None;
             let woken = runtime.block_on(async {
                 let rest = async {
                     match rest {
@@ -274,9 +296,16 @@ impl<'a> Writer<'a> {
                 tokio::select! {
                     changed = states.changed() => changed.is_ok(),
                     () = self.drive.mail.wake.notified() => true,
+                    entries = poll_fn(|cx| self.drive.texts.poll_arrived(cx)) => {
+                        arrived = Some(entries);
+                        true
+                    }
                     () = rest => true,
                 }
             });
+            if let Some(entries) = arrived {
+                self.arrived(&entries);
+            }
             // The replica's owner is gone: nothing changes any more.
             if !woken {
                 break;
@@ -291,8 +320,27 @@ impl<'a> Writer<'a> {
         self.hold(None);
     }
 
+    /// The bytes of `entries` came to this device, or the lease changed.
+    fn arrived(&mut self, entries: &[String]) {
+        self.lease_at = Instant::now();
+        let Some(db) = self.db.as_ref().filter(|_| !entries.is_empty()) else {
+            return;
+        };
+        match write::missing_of(db, entries) {
+            Ok(things) => things
+                .into_iter()
+                .for_each(|thing| self.missing.soon(thing)),
+            // They are asked for all the same, only later.
+            Err(error) => tracing::debug!(%error, "search: what came is not looked at"),
+        }
+    }
+
     /// What follows a failure: the time of the next try.
     fn after(&mut self, trouble: Trouble) -> Option<Instant> {
+        // Another may have the file by now, or it was deleted on purpose.
+        if self.work.stopping().is_err() {
+            return None;
+        }
         self.failures += 1;
         let domain = &self.drive.source.database;
         // A file cut short or taken away reads as a failing disk.
@@ -335,6 +383,15 @@ impl<'a> Writer<'a> {
 
     fn turn(&mut self) -> Result<Turn, Trouble> {
         self.work.stopping()?;
+        let state = *self.states.borrow_and_update();
+        // Before the file is looked at: that of a domain that is let go, or of
+        // a device that was refused, may be gone on purpose.
+        match state.link {
+            LinkState::Closed => return Err(Trouble::Stopped),
+            // Nothing is answered from it, so nothing is made of it.
+            _ if self.drive.refused() => return Ok(Turn::Rest(None)),
+            _ => {}
+        }
         if self.drive.damaged.swap(false, Ordering::AcqRel) {
             return Err(Trouble::Damaged(rusqlite::Error::InvalidQuery));
         }
@@ -358,9 +415,11 @@ impl<'a> Writer<'a> {
         if !self.settled {
             write::profile(drive, db)?;
             self.missing.clear();
+            // They may have come while nobody looked.
             for thing in write::all_missing(db)? {
-                self.missing.soon(thing);
+                self.missing.once(thing);
             }
+            self.caught_up = false;
             // What failed before the last stop, and what was not swept yet.
             if drive.encoder.is_some() {
                 self.failed_passages.again();
@@ -371,13 +430,18 @@ impl<'a> Writer<'a> {
             }
             self.settled = true;
         }
-        let state = *self.states.borrow_and_update();
-        let refused = drive.refused();
-        match state.link {
-            LinkState::Closed => return Err(Trouble::Stopped),
-            // Nothing is answered from it, so nothing is made of it.
-            _ if refused => return Ok(Turn::Rest(None)),
-            _ => {}
+        let lent = drive.progress().lent > 0;
+        if lent && self.lease_at <= Instant::now() {
+            let next = match drive.texts.lease() {
+                Lease::Runs(left) => left.min(LEASE),
+                Lease::Renewing => RENEWING,
+                Lease::Over => {
+                    write::unlend(drive, db)?;
+                    self.caught_up = false;
+                    LEASE
+                }
+            };
+            self.lease_at = Instant::now() + next;
         }
         let changed = self.seen != Some(state.rows);
         let began = Instant::now();
@@ -401,12 +465,7 @@ impl<'a> Writer<'a> {
                     self.forget_at.get_or_insert(began + FORGET);
                 }
                 if moved.gone {
-                    self.log.never();
-                    self.log.at = Some(began);
-                    self.sweep_again = self.sweeping;
-                    let soonest = self.swept_at.map_or(began, |at| at + SWEEP_REST);
-                    self.sweep_at
-                        .get_or_insert(soonest.max(Instant::now() + SWEEP));
+                    self.gone();
                 }
             }
             self.looked = Some(looked);
@@ -440,10 +499,17 @@ impl<'a> Writer<'a> {
         if took.asked > 0 {
             self.line.clear();
             for thing in took.missing {
-                self.missing.soon(thing);
+                match self.caught_up {
+                    true => self.missing.soon(thing),
+                    false => self.missing.late(thing),
+                }
+            }
+            if took.gone {
+                self.gone();
             }
             return Ok(Turn::Again);
         }
+        self.caught_up = true;
         let come = self.missing.come(write::BATCH);
         if !come.is_empty() {
             let things: Vec<i64> = come.iter().map(|(thing, _)| *thing).collect();
@@ -490,8 +556,20 @@ impl<'a> Writer<'a> {
             self.forget_at,
             self.log.at,
             self.sweep_at,
+            lent.then_some(self.lease_at),
         ];
         Ok(Turn::Rest(next.into_iter().flatten().min()))
+    }
+
+    /// Words went that may be left on the disk: in the log, which is emptied
+    /// now, and in the word index, which is swept later.
+    fn gone(&mut self) {
+        let now = Instant::now();
+        self.log.never();
+        self.log.at = Some(now);
+        self.sweep_again = self.sweeping;
+        let soonest = self.swept_at.map_or(now, |at| at + SWEEP_REST);
+        self.sweep_at.get_or_insert(soonest.max(now + SWEEP));
     }
 
     /// Takes in what the encoder made.

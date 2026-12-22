@@ -21,13 +21,15 @@
 //!   its own search index;
 //! - [`Files::vault_reason`]: why a vault shows no notes;
 //! - [`subscribe_tap`]: the paths keeper-files itself changed in a folder
-//!   (a fetch, a move or a delete that followed another device).
+//!   (a fetch, a move or a delete that followed another device);
+//! - [`Files::subscribe_arrivals`]: the files whose bytes came to this device.
 
 use std::collections::HashSet;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
 
 use keeper_files_api::history::{HistoryFilter, HistoryParams, LIMIT_MAX};
 use keeper_files_api::local::{FileState, PinSource};
@@ -38,9 +40,10 @@ use keeper_files_api::roles::{
 use keeper_files_api::rows::{Kind, Lifecycle, Operation, OriginClass};
 use keeper_ports::transfer::DownloadReference;
 use sha2::{Digest as _, Sha256};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::queue::PendingOp;
-use crate::{Files, FilesError, Target};
+use crate::{DomainRef, Files, FilesError, Target};
 
 /// A path keeper-files changed in a drive's folder on this device.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,7 +69,56 @@ pub fn subscribe_tap() -> Receiver<Tapped> {
     rx
 }
 
+/// The files of one domain whose bytes come to this device, by their entries:
+/// one whose bytes are now in a drive's folder as this device's ledger has it,
+/// or in the cache. For what keeps something of every file of a drive, most of
+/// which are not here, and cannot ask again and again of each.
+///
+/// It tells what this process brings, whichever [`Files`] did, and may tell of
+/// a file more than once.
+#[derive(Debug)]
+pub struct Arrivals(UnboundedReceiver<String>);
+
+/// Who is told, by server and domain.
+type Told = (String, String, UnboundedSender<String>);
+static ARRIVALS: Mutex<Vec<Told>> = Mutex::new(Vec::new());
+
+fn arrivals() -> MutexGuard<'static, Vec<Told>> {
+    ARRIVALS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Arrivals {
+    /// Those that came since the last call; pending when none did.
+    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Vec<String>> {
+        let mut entries = Vec::new();
+        while let Poll::Ready(Some(entry)) = self.0.poll_recv(cx) {
+            entries.push(entry);
+        }
+        match entries.is_empty() {
+            true => Poll::Pending,
+            false => Poll::Ready(entries),
+        }
+    }
+}
+
+/// The bytes of `entry` are on this device now.
+pub(crate) fn arrived(server: &str, domain: &str, entry: &str) {
+    arrivals().retain(|(at, of, told)| {
+        let theirs = at == server && of == domain;
+        !told.is_closed() && (!theirs || told.send(entry.to_owned()).is_ok())
+    });
+}
+
 impl Files {
+    /// What comes to this device of this domain from now on.
+    #[must_use]
+    pub fn subscribe_arrivals(&self) -> Arrivals {
+        let (told, comes) = unbounded_channel();
+        let DomainRef { server, domain } = self.at().clone();
+        arrivals().push((server, domain, told));
+        Arrivals(comes)
+    }
+
     /// Publish `path` of `drive` to the tap's readers.
     pub(crate) fn tap(&self, drive: &str, path: &str) {
         let tapped = Tapped {

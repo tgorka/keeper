@@ -35,7 +35,7 @@ use keeper_graph_api::{
 };
 use rusqlite::{params, CachedStatement, Connection, OptionalExtension, Row};
 
-use crate::drive::{Drive, Known};
+use crate::drive::{Drive, Known, Memory};
 use crate::excerpt;
 use crate::lists::{listed, Lists};
 use crate::question::{nearness, Has, How, Mark, Question, Unit, Words};
@@ -87,7 +87,8 @@ fn band(profile: &str) -> (f32, f32) {
 }
 
 pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, Trouble> {
-    let mut index = drive.index();
+    let silent = drive.silent();
+    let mut index = drive.index(silent);
     let mut asked = Question::of(&question.text);
     if question.mode == GraphSearchMode::Best {
         asked = asked.with_forms();
@@ -116,6 +117,7 @@ pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, T
         let wanted = Wanted {
             shut: &shut,
             nodes: question.nodes,
+            silent,
         };
         // The words are looked for while the encoder works.
         let mut worded = match question.mode {
@@ -159,11 +161,18 @@ pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, T
 struct Wanted<'a> {
     shut: &'a HashSet<i64>,
     nodes: bool,
+    /// What the texts that are lent say is not told.
+    silent: bool,
 }
 
 impl Wanted<'_> {
     fn has(&self, home: i64, known: Known) -> bool {
         (known.node || !self.nodes) && !self.shut.contains(&home)
+    }
+
+    /// Whether `row` is of a text that is not told. A name always is.
+    fn hides(&self, memory: &Memory, row: i64) -> bool {
+        self.silent && !names_row(row) && memory.known(thing_of(row)).lent
     }
 }
 
@@ -313,6 +322,9 @@ impl Worded {
                 }
             }
             let thing = thing_of(row);
+            if wanted.hides(&memory, row) {
+                continue;
+            }
             let home = memory.home(thing);
             // Written since the memory was: not counted yet.
             let Some(at) = usize::try_from(home).ok().and_then(|home| at.get_mut(home)) else {
@@ -378,7 +390,7 @@ fn near(drive: &Drive, (nothing, all): (f32, f32), question: &[i8], wanted: &Wan
     let memory = drive.memory();
     if let Some(vectors) = &memory.vectors {
         vectors.compare(question, |row, cosine| {
-            if cosine > nothing {
+            if cosine > nothing && !wanted.hides(&memory, row) {
                 let nearness = ((cosine - nothing) / (all - nothing)).min(1.0);
                 let nearest = near.entry(memory.home(thing_of(row))).or_insert((0.0, row));
                 // The first of equals, whatever order they are held in.

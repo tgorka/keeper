@@ -899,6 +899,8 @@ struct Wanted {
     entry: Entry,
     held: Option<String>,
     state: State,
+    /// The text here is lent.
+    lent: bool,
 }
 
 /// What one batch of texts came to.
@@ -910,6 +912,8 @@ pub struct Took {
     pub missing: Vec<i64>,
     /// Those there was no time for.
     pub left: Vec<i64>,
+    /// A text that was lent went.
+    pub gone: bool,
 }
 
 /// Reads one batch of the texts that are due, the most recently changed
@@ -939,6 +943,30 @@ pub fn missing(
     take(drive, db, wanted, stopping)
 }
 
+/// Those things of the files `entries` whose text is missing.
+pub fn missing_of(db: &Connection, entries: &[String]) -> Result<Vec<i64>, Trouble> {
+    let mut things = db.prepare_cached(
+        "SELECT x.thing FROM json_each(?1) e JOIN things t ON t.entry = e.value \
+         JOIN texts x ON x.thing = t.id WHERE x.state = ?2",
+    )?;
+    let of = params![json!(entries).to_string(), State::Missing as i64];
+    let rows = things.query_map(of, |row| row.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The lease of the texts that are lent is over: each is asked for again, as
+/// one that is here by now without it, and goes if it is not.
+pub fn unlend(drive: &Drive, db: &mut Connection) -> Result<(), Trouble> {
+    batch(drive, db, |tx, _| {
+        store::set(tx, SWEEP, "1")?;
+        tx.execute(
+            "UPDATE texts SET state = ?1, held = NULL WHERE lent <> 0",
+            [State::Due as i64],
+        )?;
+        Ok(())
+    })
+}
+
 /// Every thing whose text is missing.
 pub fn all_missing(db: &Connection) -> Result<Vec<i64>, Trouble> {
     let mut things = db.prepare_cached("SELECT thing FROM texts WHERE state = ?1")?;
@@ -952,7 +980,7 @@ fn wanted(
     params: impl rusqlite::Params,
 ) -> Result<Vec<Wanted>, Trouble> {
     let mut statement = db.prepare_cached(&format!(
-        "SELECT x.thing, t.entry, x.content, x.size, x.media, t.title, x.held, x.state \
+        "SELECT x.thing, t.entry, x.content, x.size, x.media, t.title, x.held, x.state, x.lent \
          FROM texts x JOIN things t ON t.id = x.thing WHERE {which}"
     ))?;
     let rows = statement.query_map(params, |row| {
@@ -967,6 +995,7 @@ fn wanted(
             },
             held: row.get(6)?,
             state: State::of(row.get(7)?),
+            lent: row.get(8)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -1001,7 +1030,7 @@ fn take(
         });
         took.asked += 1;
         match &answer {
-            Read::Text { text, .. } => bytes += text.len(),
+            Read::Text { text, .. } | Read::Lent { text, .. } => bytes += text.len(),
             Read::NotHere if wanted.held.as_ref() != Some(&wanted.entry.content_id) => {
                 took.missing.push(wanted.thing);
             }
@@ -1015,48 +1044,57 @@ fn take(
     if read.is_empty() {
         return Ok(took);
     }
-    batch(drive, db, |tx, changes| {
+    took.gone = batch(drive, db, |tx, changes| {
+        let mut gone = false;
         for (wanted, answer) in read {
             stopping()?;
-            take_text(drive, tx, &wanted, answer, changes)?;
+            gone |= take_text(drive, tx, &wanted, answer, changes)?;
         }
-        Ok(())
+        Ok(gone)
     })?;
     Ok(took)
 }
 
+/// Writes what came of one text. Whether one that was lent went.
 fn take_text(
     drive: &Drive,
     tx: &Transaction<'_>,
     wanted: &Wanted,
     answer: Read,
     changes: &mut Vec<Change>,
-) -> Result<(), Trouble> {
+) -> Result<bool, Trouble> {
     let entry = &wanted.entry;
     let kind = Kind::of(&entry.name, entry.media_type.as_deref(), entry.size);
-    let set = |state: State, held: Option<&str>| -> Result<(), Trouble> {
-        tx.prepare_cached("UPDATE texts SET state = ?2, held = ?3 WHERE thing = ?1")?
-            .execute(params![wanted.thing, state as i64, held])?;
+    let set = |state: State, held: Option<&str>, lent: bool| -> Result<(), Trouble> {
+        tx.prepare_cached("UPDATE texts SET state = ?2, held = ?3, lent = ?4 WHERE thing = ?1")?
+            .execute(params![wanted.thing, state as i64, held, lent])?;
         Ok(())
     };
+    let lent = matches!(answer, Read::Lent { .. });
     let (text, passages) = match (kind, answer) {
-        (Some(_), Read::Text { text, passages }) if !nul(text.as_bytes()) => (text, passages),
+        (Some(_), Read::Text { text, passages } | Read::Lent { text, passages })
+            if !nul(text.as_bytes()) =>
+        {
+            (text, passages)
+        }
         // Asked for its vectors alone, and the text here is of these bytes.
         (_, Read::NotHere) if wanted.held.as_ref() == Some(&entry.content_id) => {
-            return set(State::Held, Some(&entry.content_id));
+            set(State::Held, Some(&entry.content_id), wanted.lent)?;
+            return Ok(false);
         }
-        (_, Read::NotHere) => {
+        (_, answer) => {
             // What it said before it no longer says.
             drop_text(tx, wanted.thing, changes)?;
-            return set(State::Missing, None);
-        }
-        _ => {
-            drop_text(tx, wanted.thing, changes)?;
-            return set(State::NotText, None);
+            let state = match answer {
+                Read::NotHere => State::Missing,
+                _ => State::NotText,
+            };
+            set(state, None, false)?;
+            return Ok(wanted.lent);
         }
     };
     let Some(kind) = kind else {
-        return Ok(());
+        return Ok(false);
     };
     // A page's markup is not its text, so ranges over it are none of ours.
     let (text, passages) = match kind {
@@ -1112,7 +1150,12 @@ fn take_text(
             say(drive, tx, said, changes)?;
         }
     }
-    set(State::Held, Some(&entry.content_id))
+    changes.push(Change::Lent {
+        thing: wanted.thing,
+        lent,
+    });
+    set(State::Held, Some(&entry.content_id), lent)?;
+    Ok(false)
 }
 
 fn heading_at(pieces: &[Piece], at: usize) -> &str {

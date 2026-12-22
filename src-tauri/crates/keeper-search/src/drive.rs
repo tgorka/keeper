@@ -14,7 +14,7 @@ use crate::fold::each_word_of;
 use crate::store::{self, Readers, Trouble};
 use crate::vectors::Vectors;
 use crate::write::State;
-use crate::{rank, Domain, Texts};
+use crate::{rank, Domain, Lease, Texts};
 
 pub struct Drive {
     pub server: String,
@@ -60,6 +60,8 @@ pub struct Known {
     /// Its row's `changed`.
     pub changed: i64,
     pub node: bool,
+    /// Its text is lent.
+    pub lent: bool,
     pub name: Name,
 }
 
@@ -71,6 +73,7 @@ impl Known {
             home: u32::try_from(home).unwrap_or_default(),
             changed,
             node,
+            lent: false,
             name: Name::of(title),
         }
     }
@@ -137,6 +140,11 @@ pub enum Change {
     Home {
         thing: i64,
         home: i64,
+    },
+    /// Whether the text the thing has now is lent.
+    Lent {
+        thing: i64,
+        lent: bool,
     },
     /// The thing's vectors go: of its description, or of its text.
     Unsaid {
@@ -209,7 +217,15 @@ impl Memory {
         }
         for change in changes {
             match change {
-                Change::Thing { thing, known } => self.place(thing, known),
+                // Its row is told anew, not its text.
+                Change::Thing { thing, known } => {
+                    let lent = self.known(thing).lent;
+                    self.place(thing, Known { lent, ..known });
+                }
+                Change::Lent { thing, lent } => {
+                    let known = self.known(thing);
+                    self.place(thing, Known { lent, ..known });
+                }
                 Change::Home { thing, home } => {
                     let home = u32::try_from(home).unwrap_or_default();
                     let known = self.known(thing);
@@ -235,6 +251,8 @@ pub struct Progress {
     pub due: u32,
     pub held: u32,
     pub missing: u32,
+    /// Those of `held` and `due` whose text here is lent.
+    pub lent: u32,
     /// Passages not embedded yet.
     pub unsaid: u32,
 }
@@ -262,6 +280,9 @@ impl Progress {
             .query_row([State::Due as i64], |row| row.get(0))?;
         progress.due -= again.min(progress.due);
         progress.held += again;
+        progress.lent = db
+            .prepare_cached("SELECT count(*) FROM texts WHERE lent <> 0")?
+            .query_row([], |row| row.get(0))?;
         progress.unsaid = db
             .prepare_cached("SELECT count(*) FROM meanings WHERE due > 0")?
             .query_row([], |row| row.get(0))?;
@@ -337,6 +358,19 @@ impl Drive {
             let known = Known::new(row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, title);
             memory.place(row.get(0)?, known);
         }
+        let mut lent = db.prepare("SELECT thing FROM texts WHERE lent <> 0")?;
+        let mut rows = lent.query([])?;
+        while let Some(row) = rows.next()? {
+            let thing = row.get(0)?;
+            let known = memory.known(thing);
+            memory.place(
+                thing,
+                Known {
+                    lent: true,
+                    ..known
+                },
+            );
+        }
         // Another profile's vectors, until the writer replaces them, are of no
         // use to anyone.
         let profile = self.encoder.as_ref().map(|encoder| encoder.profile());
@@ -401,9 +435,20 @@ impl Drive {
         *lock(&self.progress) = progress;
     }
 
-    /// How far the index is, for the person who asks.
-    pub fn index(&self) -> GraphSearchIndexVm {
-        let progress = self.progress();
+    /// Whether the texts that are lent keep silent now.
+    pub fn silent(&self) -> bool {
+        self.progress().lent > 0 && !matches!(self.texts.lease(), Lease::Runs(_))
+    }
+
+    /// How far the index is, for the person who asks. `silent` texts count as
+    /// those not read yet.
+    pub fn index(&self, silent: bool) -> GraphSearchIndexVm {
+        let mut progress = self.progress();
+        if silent {
+            let lent = progress.lent.min(progress.held);
+            progress.held -= lent;
+            progress.due += lent;
+        }
         let state = |built: bool| match built {
             true => GraphSearchState::Ready,
             false => GraphSearchState::Building,
@@ -433,7 +478,9 @@ impl Drive {
         if self.refused() {
             return Some(SearchRanking::default());
         }
-        if !self.ready.load(Ordering::Acquire) {
+        // Let go by its owner: whose it is now, its own index says.
+        let closed = self.source.replica.state().link == LinkState::Closed;
+        if closed || !self.ready.load(Ordering::Acquire) {
             return None;
         }
         match rank::rank(self, question) {

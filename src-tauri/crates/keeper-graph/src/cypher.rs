@@ -276,6 +276,7 @@ fn by_meaning(ranking: &SearchRanking) -> Result<(), Refusal> {
     let means = |thing: &SearchRanked| thing.reasons.contains(&GraphSearchReason::Meaning);
     let says = match ranking.index.meaning {
         GraphSearchState::Absent => "This device has no meaning model.",
+        _ if ranking.late => "The meaning model did not answer in time: try again in a moment.",
         GraphSearchState::Building if !ranking.ranked.iter().any(means) => {
             "The search by meaning is not ready yet: try again in a moment."
         }

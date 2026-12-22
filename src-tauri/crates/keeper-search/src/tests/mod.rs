@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use keeper_graph_api::{
@@ -24,7 +25,7 @@ use keeper_testkit::blob_id;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-use crate::{Domain, Embedder, Entry, Indexes, Read, Texts};
+use crate::{Domain, Embedder, Entry, Indexes, Lease, Read, Texts};
 
 pub const DB: &str = "tgdrive";
 pub const SERVER: &str = "https://hq.example";
@@ -38,6 +39,10 @@ pub struct Bytes {
     asked: Mutex<Vec<String>>,
     /// How long a read takes, in milliseconds.
     slow: AtomicU64,
+    /// What came and was not told yet, and who is to be woken.
+    came: Mutex<(Option<Vec<String>>, Option<Waker>)>,
+    /// The lease of what is lent.
+    lease: Mutex<Option<Lease>>,
 }
 
 impl Bytes {
@@ -48,6 +53,19 @@ impl Bytes {
     pub fn answer(&self, entry: &str, read: Read) {
         let mut answers = self.answers.lock().expect("answers");
         answers.insert(entry.to_owned(), read);
+    }
+
+    /// Tells that the bytes of `entries` came, or that the lease is `lease` now.
+    pub fn tell(&self, entries: &[u32], lease: Option<Lease>) {
+        if lease.is_some() {
+            *self.lease.lock().expect("lease") = lease;
+        }
+        let mut came = self.came.lock().expect("came");
+        let told = came.0.get_or_insert_default();
+        told.extend(entries.iter().map(|n| id(*n)));
+        if let Some(waker) = came.1.take() {
+            waker.wake();
+        }
     }
 
     pub fn slow(&self, time: Duration) {
@@ -66,6 +84,21 @@ impl Texts for Bytes {
         match self.held.lock().expect("held").get(&entry.content_id) {
             Some(bytes) => Read::of(bytes.clone()),
             None => Read::NotHere,
+        }
+    }
+
+    fn lease(&self) -> Lease {
+        self.lease.lock().expect("lease").unwrap_or(Lease::Over)
+    }
+
+    fn poll_arrived(&self, cx: &mut Context<'_>) -> Poll<Vec<String>> {
+        let mut came = self.came.lock().expect("came");
+        match came.0.take() {
+            Some(entries) => Poll::Ready(entries),
+            None => {
+                came.1 = Some(cx.waker().clone());
+                Poll::Pending
+            }
         }
     }
 }

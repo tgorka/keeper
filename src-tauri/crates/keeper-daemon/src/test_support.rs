@@ -232,6 +232,7 @@ pub struct Discovers {
     writes: std::sync::Mutex<&'static str>,
     /// The person's actor, this device's client and the domain it opens.
     opens: [String; 3],
+    removed: std::sync::atomic::AtomicBool,
 }
 
 impl Discovers {
@@ -247,7 +248,14 @@ impl Discovers {
         Arc::new(Self {
             writes: std::sync::Mutex::new("open"),
             opens: [actor, client, domain].map(str::to_owned),
+            removed: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// From the next discovery on, the server no longer knows this device.
+    pub fn remove(&self) {
+        self.removed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// From the next discovery on, `files_writes` is `writes`.
@@ -285,7 +293,11 @@ mod discovers {
                 "delegated_keys": ["drive/card.toml"]
             }))
             .expect("an entry");
+            let removed = self.removed.load(std::sync::atomic::Ordering::SeqCst);
             Box::pin(async move {
+                if removed {
+                    return Err(RouteError::Unauthorized);
+                }
                 Ok(Discovery {
                     actor_id,
                     client_id,

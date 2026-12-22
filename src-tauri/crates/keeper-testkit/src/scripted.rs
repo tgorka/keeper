@@ -13,6 +13,7 @@ use serde_json::{Map, Value};
 
 /// Rows a query answers.
 type Rows = Vec<Map<String, Value>>;
+type Remote = Box<dyn Fn(&str, &Value) -> Option<Result<Rows, ReplicaError>> + Send + Sync>;
 
 /// Wraps `inner`: every call goes to it except `granted("actors", "dir")`,
 /// which answers [`Scripted::set_granted`], a local query a
@@ -24,6 +25,7 @@ pub struct Scripted {
     remote: Mutex<Vec<(String, Value)>>,
     answers: Mutex<HashMap<String, Vec<Map<String, Value>>>>,
     rows: Mutex<Vec<(String, Rows)>>,
+    server: Mutex<Option<Remote>>,
 }
 
 impl Scripted {
@@ -35,7 +37,17 @@ impl Scripted {
             remote: Mutex::new(Vec::new()),
             answers: Mutex::new(HashMap::new()),
             rows: Mutex::new(Vec::new()),
+            server: Mutex::new(None),
         }
+    }
+
+    /// Whatever `answer` answers is the server's answer to a remote query,
+    /// before those of [`Scripted::set_answer`].
+    pub fn set_server(
+        &self,
+        answer: impl Fn(&str, &Value) -> Option<Result<Rows, ReplicaError>> + Send + Sync + 'static,
+    ) {
+        *self.server.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(answer));
     }
 
     /// What a local query whose SQL begins with `prefix` answers, in place
@@ -195,10 +207,16 @@ impl Replica for Scripted {
             .or_else(|| params["id"].as_str())
             .unwrap_or("");
         let key = format!("{name}:{id}");
+        let server = self.server.lock().unwrap_or_else(PoisonError::into_inner);
+        let answer = server.as_ref().and_then(|answer| answer(name, &params));
+        drop(server);
         self.remote
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((name.to_string(), params));
+        if let Some(answer) = answer {
+            return answer;
+        }
         Ok(self
             .answers
             .lock()

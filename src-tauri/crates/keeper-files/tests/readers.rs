@@ -974,3 +974,39 @@ fn a_labelled_entry_has_no_held_bytes() {
         "as get does"
     );
 }
+
+/// What comes to this device is told by its entry, once its bytes can be read:
+/// to a folder, and to the cache. What another domain's reader asks is not.
+#[test]
+fn what_comes_to_this_device_is_told() {
+    let world = World::new();
+    let a = member(&world, "ana.1", DeviceUse::default());
+    let mut arrivals = a.files.subscribe_arrivals();
+    let mut nobody = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut came = |files: &Files| -> Vec<String> {
+        let std::task::Poll::Ready(entries) = arrivals.poll(&mut nobody) else {
+            return Vec::new();
+        };
+        for entry in &entries {
+            let row = files.entry(entry).expect("reads").expect("a row");
+            let (content, size) = (row.content_id.expect("content"), row.size.expect("size"));
+            let held = files.held_bytes(entry, &content, size).expect("reads");
+            assert!(held.is_some(), "told of what is not here yet");
+        }
+        entries
+    };
+    assert!(came(&a.files).is_empty());
+
+    // A note is pinned: it comes to the folder by itself.
+    let note = world.file("10-notes/idea.md", b"# idea\n");
+    let big = world.file("20-other/big.txt", &[b'a'; 4096]);
+    a.follow();
+    assert!(came(&a.files).contains(&note), "to the folder");
+
+    let got = a.files.get(&Target::Entry(big.clone()), &mut |_| {});
+    assert!(got.expect("fetched").fetched);
+    assert_eq!(came(&a.files), [big.clone()], "to the cache");
+    let again = a.files.get(&Target::Entry(big), &mut |_| {});
+    assert!(!again.expect("cached").fetched);
+    assert!(came(&a.files).is_empty(), "it was here");
+}

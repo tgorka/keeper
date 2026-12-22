@@ -2316,6 +2316,44 @@ mod fresh_state_standin {
             .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)))
     }
 
+    /// JS/AD-2: once the server no longer knows this device, `serve` answers
+    /// from no index and leaves none: the text of the files is in it.
+    #[tokio::test]
+    async fn a_device_the_server_removed_keeps_no_index() {
+        let text = "The pilot boards the ship two miles off the harbour.";
+        let dir = state_with_a_file("pilot #1.md", text);
+        let standin = StandInServer::start(&[("mine", "personal", &["a1"])]);
+        let url = standin.url();
+        let files = ["mine.search", "mine.search-wal", "mine.search-shm"];
+        let left = || {
+            let there = files.iter().filter(|file| dir.path().join(file).exists());
+            there.count()
+        };
+        let mut server = spawn_serve_against(dir.path(), &url, &["mine"], &["mine"]);
+        wait_serving(&mut server);
+        assert!(left() > 0);
+        assert_eq!(stop(&mut server).code(), Some(0));
+
+        let mut removed = serve_against(dir.path(), &url, &["mine"], &["mine"]);
+        removed.env("KEEPER_GRAPH_TOKEN", "of-a-removed-device");
+        let removed = removed.stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut server = Reaped(removed.spawn().expect("spawns"));
+        wait_serving(&mut server);
+        assert_eq!(left(), 0);
+        let client = Client::connect(dir.path(), "test").await.expect("connects");
+        let phrase = "\"boards the ship\"";
+        let input = json!({"target": {"server": &url, "domain": "mine"}, "text": phrase});
+        let answer = client
+            .call("graph.search", input, Default::default())
+            .await
+            .expect("graph.search");
+        assert_eq!(answer["count"], 0, "{answer}");
+        assert_eq!(answer["index"]["words"], "absent", "{answer}");
+        drop(client);
+        assert_eq!(stop(&mut server).code(), Some(0));
+        assert_eq!(left(), 0);
+    }
+
     /// Story 5.6 (E05-REQ-04, E05-REQ-18): `serve` keeps the search index of
     /// the domain its socket reaches, and of no other it opened, and
     /// `graph.search` finds what stands inside a file. A verb run in-process

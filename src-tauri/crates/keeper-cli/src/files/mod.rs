@@ -452,9 +452,10 @@ fn left_answer() -> Value {
     failure("left", keeper_files_api::local::LEFT_SENTENCE)
 }
 
-/// Delete the SQLite database at `path` of a left domain: its log first, which
-/// left alone would be played back into the next one.
-fn remove_database(path: &Path) {
+/// Delete the SQLite database at `path`, of a domain that was left or a device
+/// that was removed: its log first, which left alone would be played back into
+/// the next one.
+pub(crate) fn remove_database(path: &Path) {
     for suffix in ["-wal", "-shm", ""] {
         let mut file = path.as_os_str().to_os_string();
         file.push(suffix);
@@ -463,7 +464,7 @@ fn remove_database(path: &Path) {
                 tracing::warn!(
                     path = %Path::new(&file).display(),
                     %error,
-                    "failed to remove a file of a left domain"
+                    "a file that may not stay could not be deleted"
                 );
             }
         }

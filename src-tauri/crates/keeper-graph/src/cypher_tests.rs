@@ -1660,7 +1660,7 @@ async fn a_call_in_many_rows_asks_once_for_the_same() {
 /// that fell back on the words, or has nothing yet, did not do what was asked.
 #[test]
 fn what_is_found_by_meaning_is_told_from_what_is_not() {
-    let found = |meaning, reasons: &[GraphSearchReason]| {
+    let found = |meaning, late, reasons: &[GraphSearchReason]| {
         let thing = |reason: &GraphSearchReason| SearchRanked {
             node: None,
             entry: None,
@@ -1675,16 +1675,20 @@ fn what_is_found_by_meaning_is_told_from_what_is_not() {
                 meaning,
                 ..GraphSearchIndexVm::default()
             },
-            late: false,
+            late,
         })
-        .is_ok()
+        .map_err(|refusal| refusal.message)
     };
+    let says = |answer: Result<(), String>, what: &str| answer.is_err_and(|s| s.contains(what));
     use GraphSearchReason::{Meaning, Name, Words};
     use GraphSearchState::{Absent, Building, Ready};
-    assert!(found(Ready, &[Meaning]) && found(Ready, &[]));
-    assert!(found(Building, &[Name, Meaning]));
-    assert!(!found(Building, &[Name, Words]) && !found(Building, &[]));
-    assert!(!found(Absent, &[]));
+    assert!(found(Ready, false, &[Meaning]).is_ok() && found(Ready, false, &[]).is_ok());
+    assert!(found(Building, false, &[Name, Meaning]).is_ok());
+    assert!(says(found(Building, false, &[Name, Words]), "not ready"));
+    assert!(says(found(Building, false, &[]), "not ready"));
+    // The words alone, though every meaning is known.
+    assert!(says(found(Building, true, &[Name, Words]), "in time"));
+    assert!(says(found(Absent, false, &[]), "no meaning model"));
 }
 
 /// The answers a query keeps are let go of before they are many.

@@ -18,7 +18,9 @@ use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::task::Poll;
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 const UNAVAILABLE: &str = "Context unavailable";
 type Bind = dyn Fn() -> Option<(String, Source)> + Send + Sync;
@@ -273,7 +275,37 @@ pub struct Snapshot {
     asked: OnceLock<Instant>,
     /// The files it has and of which bytes, as last listed: it is asked of
     /// every file of a drive, and has a few of them.
-    listed: Mutex<Option<(sync::Stamp, HashMap<String, String>)>>,
+    listed: Mutex<Option<Listed>>,
+    /// Told that it changed or went, from the first read on.
+    moved: OnceLock<Mutex<UnboundedReceiver<()>>>,
+    /// The files it said [`Held::Soon`] of since.
+    awaited: Mutex<Vec<String>>,
+}
+
+type Listed = (sync::Stamp, HashMap<String, String>);
+
+/// How the lease stands under which the texts of a [`Snapshot`] are on this
+/// device, and may be shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lease {
+    /// For so much longer, unless it ends before.
+    Runs(Duration),
+    /// They may not be shown now, and in a moment most of them may again: the
+    /// next generation is being written.
+    Renewing,
+    Over,
+}
+
+/// Who is told that the snapshot kept at a place changed or went, by the
+/// process that keeps it.
+static TOLD: Mutex<Vec<(PathBuf, UnboundedSender<()>)>> = Mutex::new(Vec::new());
+
+fn told() -> MutexGuard<'static, Vec<(PathBuf, UnboundedSender<()>)>> {
+    TOLD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn tell(root: &Path) {
+    told().retain(|(of, told)| !told.is_closed() && (of != root || told.send(()).is_ok()));
 }
 
 /// What a [`Snapshot`] has of a file.
@@ -301,19 +333,73 @@ impl Snapshot {
             source: source.clone(),
             asked: OnceLock::new(),
             listed: Mutex::default(),
+            moved: OnceLock::new(),
+            awaited: Mutex::default(),
+        })
+    }
+
+    /// Whether what was read of it may still be shown. That the replica is not
+    /// linked says nothing here: a device that starts offline is not either,
+    /// and offline is what a lease is for.
+    #[must_use]
+    pub fn lease(&self) -> Lease {
+        if self.source.replica.state().link == LinkState::Refused {
+            return Lease::Over;
+        }
+        let runs = || sync::leased(&self.root, &self.source.client).map(Lease::Runs);
+        let renewing = || sync::renewing(&self.root).then_some(Lease::Renewing);
+        // A renewal may end between the first two.
+        runs()
+            .or_else(renewing)
+            .or_else(runs)
+            .unwrap_or(Lease::Over)
+    }
+
+    /// The files to ask it for again, once it changed or went: all it has now,
+    /// and those that were told to wait for it.
+    pub fn poll_moved(&self, cx: &mut std::task::Context<'_>) -> Poll<Vec<String>> {
+        let mut moved = false;
+        {
+            let mut told = self.moved().lock().unwrap_or_else(PoisonError::into_inner);
+            while let Poll::Ready(Some(())) = told.poll_recv(cx) {
+                moved = true;
+            }
+        }
+        if !moved {
+            return Poll::Pending;
+        }
+        let mut awaited = self.awaited.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut files = std::mem::take(&mut *awaited);
+        drop(awaited);
+        if let Ok(listed) = self.listing() {
+            files.extend(listed.iter().flat_map(|(_, files)| files.keys().cloned()));
+        }
+        Poll::Ready(files)
+    }
+
+    fn moved(&self) -> &Mutex<UnboundedReceiver<()>> {
+        self.moved.get_or_init(|| {
+            let (tell, moved) = unbounded_channel();
+            told().push((self.root.clone(), tell));
+            Mutex::new(moved)
         })
     }
 
     /// What it has of the file `entry`, of the bytes `content` names.
     #[must_use]
     pub fn read(&self, entry: &str, content: &str) -> Held {
+        self.moved();
         let read = self.lists(entry, content).and_then(|listed| match listed {
             true => self.leased(|db| sync::document(db, entry, content)),
             false => Ok(None),
         });
         match read {
             Ok(Some(document)) => Held::Here(document),
-            Err(_) if self.expects(entry, content) && sync::renewing(&self.root) => Held::Soon,
+            Err(_) if self.expects(entry, content) && sync::renewing(&self.root) => {
+                let mut awaited = self.awaited.lock().unwrap_or_else(PoisonError::into_inner);
+                awaited.push(entry.to_owned());
+                Held::Soon
+            }
             _ => Held::No,
         }
     }
@@ -330,13 +416,19 @@ impl Snapshot {
     }
 
     fn lists(&self, entry: &str, content: &str) -> Result<bool> {
+        let listed = self.listing()?;
+        let files = listed.as_ref().map(|(_, files)| files);
+        Ok(files.and_then(|files| files.get(entry)).map(String::as_str) == Some(content))
+    }
+
+    /// What it has, listed anew once it changed.
+    fn listing(&self) -> Result<MutexGuard<'_, Option<Listed>>> {
         let stamp = sync::stamp(&self.root).context(UNAVAILABLE)?;
         let mut listed = self.listed.lock().unwrap_or_else(PoisonError::into_inner);
         if listed.as_ref().is_none_or(|(of, _)| *of != stamp) {
             *listed = Some((stamp, self.leased(sync::listing)?));
         }
-        let files = listed.as_ref().map(|(_, files)| files);
-        Ok(files.and_then(|files| files.get(entry)).map(String::as_str) == Some(content))
+        Ok(listed)
     }
 
     /// The lease and the domain are checked as [`Session::execute`] checks
@@ -471,7 +563,12 @@ impl Context {
             self.check(binding)?;
             Ok(Value::Object(row))
         };
-        sync::refresh(&binding.root, &source.client, &mut query)?;
+        let before = sync::stamp(&binding.root);
+        let refreshed = sync::refresh(&binding.root, &source.client, &mut query);
+        if sync::stamp(&binding.root) != before {
+            tell(&binding.root);
+        }
+        refreshed?;
         if batches > 0 {
             tracing::info!(batches, "context projection ready");
         }
@@ -782,6 +879,7 @@ mod tests {
         for closed in [LinkState::Local, LinkState::Closed] {
             link.set(closed);
             assert_eq!(text(ask("two")), None, "{closed:?}");
+            assert!(matches!(snapshot.lease(), Lease::Runs(_)), "{closed:?}");
         }
         link.set(LinkState::Offline);
         assert_eq!(text(ask("two")).as_deref(), Some("two"), "the lease stands");
@@ -794,22 +892,58 @@ mod tests {
             .open(at.join("sync.lock"))
             .expect("the lock");
         writer.try_lock().expect("nobody writes");
-        fs::write(at.join("staging.sqlite"), "").expect("staged");
         fs::write(at.join("denied"), "").expect("denied");
         assert!(matches!(ask("two"), Held::Soon));
         assert!(matches!(ask("three"), Held::No));
+        assert_eq!(snapshot.lease(), Lease::Renewing);
         let new = Snapshot::of(SERVER, &source).expect("installed");
         assert!(matches!(new.read("other", "sha256:x"), Held::Soon));
         drop(writer);
         assert!(matches!(ask("two"), Held::No), "nobody writes it any more");
-        for left in ["staging.sqlite", "denied"] {
-            fs::remove_file(at.join(left)).expect("removed");
-        }
+        assert_eq!(snapshot.lease(), Lease::Over);
+        fs::remove_file(at.join("denied")).expect("removed");
 
         link.set(LinkState::Refused);
+        assert_eq!(snapshot.lease(), Lease::Over);
         assert_eq!(text(ask("two")), None);
         link.set(LinkState::Connected);
         assert_eq!(text(ask("two")), None, "a refusal ends the lease");
+        assert_eq!(snapshot.lease(), Lease::Over);
+    }
+
+    /// What was read of a snapshot is asked for again when that one changed or
+    /// went, and nobody else's change is told.
+    #[test]
+    fn a_snapshot_that_changed_or_went_is_told() {
+        let (dir, source, _link) = installed();
+        let snapshot = Snapshot::of(SERVER, &source).expect("installed");
+        let mut nobody = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut moved = || match snapshot.poll_moved(&mut nobody) {
+            Poll::Ready(files) => Some(files),
+            Poll::Pending => None,
+        };
+        let at = root(dir.path(), SERVER, &source).expect("a place");
+        assert_eq!(moved(), None);
+        bring(&at, 'a', "one");
+        tell(&at.join("another"));
+        assert_eq!(moved(), None);
+        tell(&at);
+        assert_eq!(moved().as_deref(), Some(&["note".to_owned()][..]));
+        assert_eq!(moved(), None, "once");
+
+        // One that was to wait for the next is asked for too, though the next
+        // never came.
+        let writer = fs::File::options()
+            .append(true)
+            .open(at.join("sync.lock"))
+            .expect("the lock");
+        writer.try_lock().expect("nobody writes");
+        fs::write(at.join("denied"), "").expect("denied");
+        let one = blob_id(b"one");
+        assert!(matches!(snapshot.read("note", &one), Held::Soon));
+        drop(writer);
+        tell(&at);
+        assert_eq!(moved().as_deref(), Some(&["note".to_owned()][..]));
     }
 
     /// What waits for the first transfer is counted from when it is first
@@ -826,7 +960,7 @@ mod tests {
             .expect("private");
         let lock = fs::File::open(at.join("sync.lock")).expect("the lock");
         lock.try_lock().expect("nobody writes");
-        fs::write(at.join("staging.sqlite"), "").expect("staged");
+        fs::write(at.join("denied"), "").expect("denied");
 
         std::thread::sleep(RENEWAL * 2);
         assert!(matches!(snapshot.read("note", "sha256:x"), Held::Soon));
