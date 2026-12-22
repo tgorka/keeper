@@ -953,7 +953,7 @@ impl KnownRoot {
     }
 
     /// Whether this is the root a row's `(root_kind, profile_id)` names.
-    fn is(&self, root_kind: &str, profile_id: Option<&str>) -> bool {
+    pub(super) fn is(&self, root_kind: &str, profile_id: Option<&str>) -> bool {
         self.root_kind == root_kind && self.profile_id.as_deref() == profile_id
     }
 }

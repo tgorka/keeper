@@ -74,8 +74,11 @@ same numbering, so a recording made here opens there.
   it (`docs/linux.md`). What is missing is said in one sentence where *New
   recording* would be. Nothing asks for permission: whoever runs keeper may use the
   microphone.
-- Some laptop codecs give half a second of full-scale offset when they wake up;
-  keeper records what the device gives and removes nothing.
+- **How loud it is** comes with the clock (`level`, 0 to 1): even steps of loudness from
+  the room at its quietest to full scale, so silence is near 0 and speech around the
+  middle, also with a microphone turned up until it hisses.
+- Some laptop microphones (asteria's Realtek codec) give about 0.7 seconds of saturated
+  signal when they wake up; keeper records what the device gives and removes nothing.
 
 ## What is on when you open it
 

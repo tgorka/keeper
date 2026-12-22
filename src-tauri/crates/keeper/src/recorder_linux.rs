@@ -39,7 +39,7 @@ use keeper_core::vm::{
 };
 use tokio::sync::mpsc;
 
-use crate::recording_audio::{PauseCommand, PauseRequests};
+use crate::recording_audio::{Loudness, PauseCommand, PauseRequests};
 
 /// How long a run may take to hear its first sound before it counts as deaf, and how
 /// long a closing run may take to finish its file. One after the other they stay inside
@@ -58,6 +58,9 @@ const SILENT_FOR: Duration = Duration::from_secs(3);
 /// opened a third time: the session waits, paused, for the person. Longer than a silence
 /// takes to be noticed, or a machine whose every microphone hangs would never settle.
 const HOLDS_AFTER: Duration = Duration::from_secs(10);
+
+/// How often a run says how loud it is, in nanoseconds.
+const LEVEL_NANOS: u64 = 100_000_000;
 
 /// How often a fragment is flushed, in milliseconds: what a crash can cost.
 const FRAGMENT_MS: u32 = 2_000;
@@ -305,7 +308,7 @@ impl Drop for Run {
 
 impl Run {
     /// Build a run and start it. Blocks while the sound server opens the devices.
-    fn open(server: &dyn SoundServer, plan: &Plan) -> Result<Self, String> {
+    fn open(server: &dyn SoundServer, plan: &Plan, loudness: Loudness) -> Result<Self, String> {
         let pipeline = gst::Pipeline::new();
         let (tx, signals) = mpsc::unbounded_channel();
         let epoch = Instant::now();
@@ -373,7 +376,9 @@ impl Run {
             .bus()
             .ok_or("the pipeline has no bus")?
             .set_sync_handler(move |_, message| {
-                if let Some(signal) = read_message(message) {
+                if let Some(decibels) = loudness_of(message) {
+                    loudness.hear(decibels);
+                } else if let Some(signal) = read_message(message) {
                     let _ = tx.send(signal);
                 }
                 gst::BusSyncReply::Drop
@@ -483,7 +488,8 @@ fn add_input(
     bin.link(into).map_err(readable)
 }
 
-/// The encoder and what stands before and after it.
+/// The encoder and what stands before and after it. The meter hears what is written:
+/// both inputs, mixed. A machine without one records all the same, with no level.
 fn encoder_of(format: Format) -> Result<Vec<gst::Element>, String> {
     let (encoder, bits, parser) = match format {
         Format::Aac(encoder) => (encoder, AAC_BITS, "aacparse"),
@@ -494,7 +500,12 @@ fn encoder_of(format: Format) -> Result<Vec<gst::Element>, String> {
         .property_from_str("bitrate", bits)
         .build()
         .map_err(readable)?;
-    Ok(vec![make("audioconvert")?, encoder, make(parser)?])
+    let meter = gst::ElementFactory::make("level")
+        .property("interval", LEVEL_NANOS)
+        .build()
+        .ok();
+    let rest = [make("audioconvert")?, encoder, make(parser)?];
+    Ok(meter.into_iter().chain(rest).collect())
 }
 
 /// The writer of the segments: each under its `.partial` name, each written through to
@@ -529,6 +540,19 @@ fn sink_of(plan: &Plan) -> Result<gst::Element, String> {
         Some(folder.join(name).to_string_lossy().into_owned().to_value())
     });
     Ok(sink)
+}
+
+/// How loud the meter says it is, in decibels below full scale: the louder channel's.
+fn loudness_of(message: &gst::Message) -> Option<f64> {
+    let said = message.structure()?;
+    if said.name() != "level" {
+        return None;
+    }
+    let channels = said.get::<gst::glib::ValueArray>("rms").ok()?;
+    channels
+        .iter()
+        .filter_map(|channel| channel.get::<f64>().ok())
+        .reduce(f64::max)
 }
 
 /// The few messages a session is told by.
@@ -588,6 +612,7 @@ pub(crate) struct LinuxAudioRecorder {
     server: Arc<dyn SoundServer>,
     format: Format,
     requests: Mutex<Option<PauseRequests>>,
+    loudness: Loudness,
 }
 
 impl LinuxAudioRecorder {
@@ -595,11 +620,13 @@ impl LinuxAudioRecorder {
         server: Arc<dyn SoundServer>,
         format: Format,
         requests: PauseRequests,
+        loudness: Loudness,
     ) -> Self {
         Self {
             server,
             format,
             requests: Mutex::new(Some(requests)),
+            loudness,
         }
     }
 
@@ -638,6 +665,7 @@ impl Recorder for LinuxAudioRecorder {
             segment_nanos: u64::from(params.max_segment_seconds) * 1_000_000_000,
             picked: params.microphone.and_then(|one| one.device_id),
             computer: params.system_audio,
+            loudness: self.loudness.clone(),
             tell: on_event,
             began: Instant::now(),
             run_zero: 0.0,
@@ -721,6 +749,7 @@ struct Session {
     /// The microphone the person picked; `None`, or a lost one, is the default.
     picked: Option<String>,
     computer: bool,
+    loudness: Loudness,
     tell: Box<dyn FnMut(RecordingEvent) + Send>,
     /// The session's own timeline: every segment's bounds are seconds after this.
     began: Instant,
@@ -878,7 +907,8 @@ impl Session {
             microphone,
             computer,
         };
-        let mut run = off_the_runtime(move || Run::open(server.as_ref(), &plan)).await?;
+        let loudness = self.loudness.clone();
+        let mut run = off_the_runtime(move || Run::open(server.as_ref(), &plan, loudness)).await?;
         let deadline = tokio::time::Instant::now() + START_WAIT;
         loop {
             let signal = tokio::time::timeout_at(deadline, run.signals.recv()).await;
@@ -1065,6 +1095,7 @@ impl Session {
             }
         }
         discard(run).await;
+        self.loudness.hush();
         if let Some((partial, began, at)) = last {
             self.keep(partial, began, at).await;
         }
