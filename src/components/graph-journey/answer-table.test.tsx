@@ -783,6 +783,55 @@ const hit = (title: string): SearchHit => ({
   passage: [],
 });
 
+describe("the inspector over a table", () => {
+  const twice = () => ({
+    [TG]: {
+      columns: ["folder", "file"],
+      rows: ["Winter costs", "Insurance", "Crane booking"].map((file) => [
+        node("Boat"),
+        node(file),
+      ]),
+    },
+  });
+  const at = () => (document.activeElement as HTMLElement).dataset.at;
+  const closed = async () => {
+    const panel = await screen.findByRole("complementary", { name: "Inspector" });
+    const close = within(panel).getByRole("button", { name: "Close inspector" });
+    close.focus();
+    fireEvent.keyDown(close, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("complementary")).toBeNull());
+  };
+
+  it("gives the cursor back to the cell it came from, where one thing stands in many", async () => {
+    await opened(twice);
+    await asked();
+    await table();
+    key("ArrowDown");
+    key("ArrowDown");
+    expect(at()).toBe("2.0.0");
+    key("i");
+    await closed();
+    await waitFor(() => expect(at()).toBe("2.0.0"));
+  });
+
+  it("gives it to a cell that was only pressed, which a Mac's webview gives no focus", async () => {
+    await opened(() => ({
+      [TG]: {
+        columns: ["folder", "file"],
+        rows: ["Boat", "Session records"].map((folder) => [node(folder), node("Winter costs")]),
+      },
+    }));
+    await asked();
+    await table();
+    const [, second] = within(stone()).getAllByRole("link", { name: "Winter costs" });
+    fireEvent.pointerDown(second);
+    fireEvent.contextMenu(second, { clientX: 9, clientY: 9 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^Inspect/ }));
+    await closed();
+    await waitFor(() => expect(at()).toBe("1.1.0"));
+  });
+});
+
 describe("a table read again while somebody reads it", () => {
   it("does not take the reader back to the cursor they scrolled away from", () => {
     // As a browser's: it says the size once as it begins, and jsdom's never does.
