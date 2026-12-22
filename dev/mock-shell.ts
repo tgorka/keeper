@@ -52,7 +52,6 @@ import {
   TRIAGE_SURFACE_ID,
   TRIAGE_TITLE,
 } from "@/components/a2ui/fixtures";
-import { IDLE_RECORDING_STATUS } from "@/hooks/use-recording-session";
 import { CATALOGUE_DIGEST, type CoreFrame } from "@/lib/core";
 import type {
   AccountDeviceVm,
@@ -205,6 +204,7 @@ import {
   MOCK_NIX,
 } from "./mock-desktop";
 import { graphMockHandlers } from "./mock-graph";
+import { recordingMockHandlers } from "./recording-fixture";
 import { RIVER_DOMAIN, RIVER_DRIVES, riverLeafText } from "./river-fixture";
 import { riverTransport } from "./river-transport";
 import { transcriptionMockHandlers } from "./transcription-fixture";
@@ -10743,10 +10743,10 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     active: false,
     conflict: null,
   }),
-  // Nothing records in the browser. Without an answer the session hook adopted
-  // `null` and every surface that reads the snapshot — a note's New recording
-  // widget among them — threw on `status.outputPath`.
-  recording_status: () => IDLE_RECORDING_STATUS,
+  // No microphone is opened in the browser: an audio recording is played, with its pause
+  // (`?audio=`). Without an answer to `recording_status` the session hook adopted `null` and
+  // every surface that reads the snapshot threw on `status.outputPath`.
+  ...recordingMockHandlers(),
   // Granted, so the browser shows the setup a person with permissions sees.
   recording_permission: () => ({
     screenRecording: "granted",
