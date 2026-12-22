@@ -862,9 +862,20 @@
     background: var(--veil);
   }
 
-  /* Over an answer it is written on what is written on too: laid twice. */
+  /* A query's panel stands over its answer, and is written on what is written on too: laid twice. */
   .journey-search[data-over] .journey-search-veil {
     background: var(--veil), var(--veil);
+  }
+
+  /* As words are typed what they find stands over the bar (`aboveBar`): the veil is the bar's own
+   * ground and ends 32px above it, where the results do. */
+  .journey-search[data-over]:not([data-how="cypher"]) .journey-search-veil {
+    height: calc(var(--bar-h, 0px) + 46px);
+    --veil: linear-gradient(
+      0deg,
+      color-mix(in srgb, var(--river-pill) 96%, transparent) 0 calc(100% - 32px),
+      transparent 100%
+    );
   }
 
   .journey-search-how {

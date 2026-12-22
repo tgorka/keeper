@@ -6,7 +6,15 @@
  * React text (INV-12).
  */
 import { ArrowUpRight, ChevronDown, File as FileIcon, Info, X } from "lucide-react";
-import { type ComponentType, lazy, type MouseEvent, Suspense, useId } from "react";
+import {
+  type ComponentType,
+  lazy,
+  type MouseEvent,
+  Suspense,
+  useEffect,
+  useId,
+  useState,
+} from "react";
 import type {
   DomainVm,
   GraphRiverNodeVm,
@@ -17,7 +25,7 @@ import { cn } from "@/lib/utils";
 import type { AnswerCopyProps, AnswerTools } from "./answer-table";
 import { type CypherApart, domainOf, type SearchHit } from "./atlas";
 import type { RiverMenuEntry } from "./context-menu";
-import { DriveMark, NodeDrives } from "./drive-marks";
+import { DriveMark, NodeDrives, useNodeDrives } from "./drive-marks";
 import { Chip } from "./finder";
 import type { Rect } from "./layout";
 import { awaited, namedFilters, nothingFound, quoted, whereFound } from "./search-bar";
@@ -140,6 +148,16 @@ export function hitPlace(hit: SearchHit): string {
   // The root is every place's: only what is at the top is said to be in it.
   const below = path.slice(1).map((node) => node.title);
   return below.length === 0 ? hit.drive.domain : below.join(" › ");
+}
+
+/**
+ * The drives of `domains` a hit is in, for whoever does not see their marks; nothing of the one that
+ * {@link hitPlace} has said already, where that is all there is to say of the place.
+ */
+function hitDrives(hit: SearchHit, domains: readonly string[]): string | null {
+  const said = hit.file !== null ? hit.file.folder === "" : (hit.placed?.path.length ?? 0) < 2;
+  const rest = [...new Set(domains)].filter((domain) => !said || domain !== hit.drive.domain);
+  return rest.length === 0 ? null : `, ${said ? "and " : ""}in ${rest.join(" and ")}`;
 }
 
 export interface SearchStoneProps {
@@ -266,6 +284,7 @@ export function SearchStone(props: SearchStoneProps) {
           )}
         </div>
         <Notes answer={answer} order={props.order} onRetry={props.onRetry} />
+        <Reading words={answer.index?.words ?? null} />
         {none && (
           <div className="journey-face-empty">
             {!answer.nowhere && <p>{nothingFound(answer)}</p>}
@@ -447,11 +466,6 @@ function Notes({
       : [`The folder “${gone.title}” is gone, so ${wholeOf(question)} was searched instead.`]),
     ...(problem === null ? [] : [quoted(problem.message)]),
     ...(away.length === 0 ? [] : [awaited(away)]),
-    ...(index?.words === "building"
-      ? [
-          `Reading the files: ${count(index.indexed)} of ${count(index.total)}. Results grow as it goes.`,
-        ]
-      : []),
     ...(index?.meaning === "absent" && question.how !== "words"
       ? ["Searching by words only: this device has no meaning model."]
       : []),
@@ -477,12 +491,42 @@ function Notes({
           </button>
         </div>
       )}
+      {/* It counts on every few seconds: for the eye alone, `Reading` says it once. */}
+      {index?.words === "building" && (
+        <p className="journey-found-note">
+          Reading the files: {count(index.indexed)} of {count(index.total)}. Results grow as it
+          goes.
+        </p>
+      )}
       {said.map((sentence) => (
         <p key={sentence} className="journey-found-note" role="status">
           {sentence}
         </p>
       ))}
     </>
+  );
+}
+
+const STILL_READING = "keeper is still reading the files. Results grow as it goes.";
+
+/**
+ * Says aloud that the files are still being read, once, and once that they all were. What a reading
+ * that failed knows of it is nothing: it stays as it was.
+ */
+function Reading({ words }: { words: string | null }) {
+  const [said, setSaid] = useState("");
+  useEffect(() => {
+    if (words === null) return;
+    // Said after it is drawn: what a live region holds as it comes is not heard everywhere.
+    setSaid((held) => {
+      if (words === "building") return STILL_READING;
+      return held !== "" && words === "ready" ? "All files are read." : "";
+    });
+  }, [words]);
+  return (
+    <p className="sr-only" role="status">
+      {said}
+    </p>
   );
 }
 
@@ -510,6 +554,8 @@ function Found({
   const title = hitTitle(hit);
   const collection = placed?.node.kind === "Collection";
   const { Icon, tone } = fileType({ title, collection, extension: placed?.fileExtension });
+  const held = useNodeDrives(placed?.node.id ?? null);
+  const drives = placed === null ? [hit.drive] : held;
   return (
     <FaceRow
       id={hit.id}
@@ -564,9 +610,16 @@ function Found({
             <Marked parts={hit.passage} />
           </span>
         )}
+        {reasons.length > 0 && <span className="sr-only">Matched by {reasons.join(", ")}.</span>}
         <span className="journey-found-path">{hitPlace(hit)}</span>
-        {reasons.length > 0 && <span className="sr-only">, matched by {reasons.join(", ")}</span>}
-        {several && placed === null && <span className="sr-only">, in {hit.drive.domain}</span>}
+        {several && (
+          <span className="sr-only">
+            {hitDrives(
+              hit,
+              drives.map(({ domain }) => domain),
+            )}
+          </span>
+        )}
       </span>
     </FaceRow>
   );

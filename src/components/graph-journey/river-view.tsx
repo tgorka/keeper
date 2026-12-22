@@ -104,6 +104,7 @@ import {
   type JourneyActionRequest,
 } from "./journey-action-dialog";
 import {
+  aboveBar,
   bankOf,
   isSearchChord,
   isTyping,
@@ -128,6 +129,7 @@ import { drawnEdges, FOUND_IN, RiverEdges, type StoneBox, useRowBoxes } from "./
 import { type KeptTops, NO_TOPS, RiverStoneFace } from "./river-stone-face";
 import { SearchBar, type SearchBarHandle } from "./search-bar";
 import type { SearchQuestion } from "./search-question";
+import { useBarRoom } from "./search-room";
 import {
   FileInspector,
   foundIn,
@@ -636,10 +638,17 @@ function JourneyMap(
         ? Math.min(310, Math.round(size.height * 0.42))
         : Math.min(168, Math.round(size.height * 0.24));
 
-  const bounds = useMemo(
-    () => journeyBounds(placed, size.width, size.height, expanded, bottomReserve),
-    [placed, size, expanded, bottomReserve],
+  // A phone's bar unfolds over the map's foot: what the words typed there find stands over it.
+  const barRoom = useBarRoom(
+    stage,
+    size.width <= 630 && found !== null && search.unfolded && search.question.how !== "cypher",
   );
+  const bounds = useMemo(() => {
+    const all = journeyBounds(placed, size.width, size.height, expanded, bottomReserve);
+    const answer = barRoom === 0 ? undefined : all.get(SEARCH_STONE);
+    if (answer !== undefined) all.set(SEARCH_STONE, aboveBar(answer, size.height, barRoom));
+    return all;
+  }, [placed, size, expanded, bottomReserve, barRoom]);
   const riverBounds = bounds.get(riverId);
   const leftId = found === null ? frame.parent : frame.focus;
   const parentBox = leftId == null ? undefined : bounds.get(leftId);

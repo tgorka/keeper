@@ -228,6 +228,34 @@ describe("a query's answer as a table (E05-REQ-16)", () => {
     expect(await axeSerious(stone())).toEqual([]);
   });
 
+  it("says the drive of a thing with it where several drives answer, and only there", async () => {
+    const team = nodeOf(placedIn(TEAM_DOMAIN, "Company wiki"));
+    let several = true;
+    await opened(() => ({
+      [TG]: {
+        columns: ["file", "n"],
+        rows: [
+          [node("Boat"), number(1)],
+          [node("Winter costs"), number(2)],
+        ],
+      },
+      ...(several && { [NEURA]: { columns: ["file", "n"], rows: [[team, number(3)]] } }),
+    }));
+    await asked();
+    await table();
+    // No browser gives a cell the heading of its rows' group, so what has the cursor says it.
+    expect(link("Boat")).toHaveAccessibleDescription(TG);
+    expect(link("Winter costs")).toHaveAccessibleDescription(TG);
+    expect(link("Company wiki")).toHaveAccessibleDescription(NEURA);
+    expect(link("Boat")).toHaveAccessibleName("Boat");
+    several = false;
+    fireEvent.click(screen.getByRole("button", { name: /^Change the query/ }));
+    const { el } = await editor();
+    run(el);
+    await waitFor(() => expect(within(stone()).queryByText("Company wiki")).toBeNull());
+    expect(link("Boat")).not.toHaveAttribute("aria-describedby");
+  });
+
   it("shows three things of a list and how many more, counted from its value", async () => {
     const seven = [
       "Harbor review",

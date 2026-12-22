@@ -57,16 +57,21 @@ export function DriveMark({ drive }: { drive: DomainVm }) {
 }
 
 /**
- * The marks of the drives node `id` is in, those on the map when any is; nothing on a map of one
- * drive, or on the root.
+ * The drives node `id` is in, those on the map when any is; none on a map of one drive, or of the
+ * root.
  */
-export function NodeDrives({ id }: { id: string }) {
+export function useNodeDrives(id: string | null): readonly DomainVm[] {
   const { atlas, hidden } = useContext(DriveLookContext);
-  if (atlas === null || !atlas.several || atlas.isRoot(id)) return null;
+  if (id === null || atlas === null || !atlas.several || atlas.isRoot(id)) return [];
   const all = atlas.drivesOf(id);
   const on = all.filter((drive) => !hidden.includes(driveKey(drive)));
   // The search finds things in a drive that is off the map, when it is asked of that drive.
-  const drives = on.length === 0 ? all : on;
+  return on.length === 0 ? all : on;
+}
+
+/** The marks of the drives node `id` is in ({@link useNodeDrives}). */
+export function NodeDrives({ id }: { id: string }) {
+  const drives = useNodeDrives(id);
   if (drives.length === 0) return null;
   return (
     <span className="journey-drive-marks">
