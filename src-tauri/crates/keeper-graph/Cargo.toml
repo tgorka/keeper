@@ -59,6 +59,8 @@ module = ["dep:keeper-graph-api", "dep:keeper-cypher", "dep:keeper-files-api", "
 keeper-app-api = { path = "../keeper-app-api" }
 keeper-runtime = { path = "../keeper-runtime" }
 keeper-replica = { path = "../keeper-replica" }
+# `CALL search.*` over the index a composition hands in.
+keeper-search = { path = "../keeper-search" }
 keeper-testkit = { path = "../keeper-testkit" }
 # The tests open real replicas and read the adapter's schema.
 syncular-client = { workspace = true }

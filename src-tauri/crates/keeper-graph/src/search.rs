@@ -87,6 +87,7 @@ pub fn search(
         most: MOST,
         // A filter only a node can pass: the files off the map take no place.
         nodes: filters.of_nodes(),
+        until: None,
     };
     let ranking =
         index.and_then(|index| index.rank(&input.target.server, &source.database, &question));
