@@ -7,7 +7,9 @@ import type { BridgeStatus } from "./BridgeStatus";
  * Carries only the stable `network_id` (joined to the 6.1 [`BridgeNetworkVm`]
  * catalog on the frontend for glyph/name/tier badge/ack copy) and the derived
  * [`BridgeStatus`]. Only catalog-gated Networks appear here — a discovered
- * protocol with no catalog entry is logged and dropped, never surfaced.
+ * protocol with no catalog entry is logged and dropped, never surfaced. One entry
+ * per bridge instance: a hosted and a self-hosted bridge of one network are two
+ * entries told apart by `bot` (E01-REQ-22).
  * Serializes camelCase — the frontend wire contract.
  */
 export type DiscoveredBridgeVm = { 
@@ -16,6 +18,12 @@ export type DiscoveredBridgeVm = {
  * catalog by the frontend for presentation.
  */
 networkId: string, 
+/**
+ * The instance's bridge bot localpart (e.g. `"discordbot"`, or `"sh-discordbot"`
+ * for a self-hosted bridge) — a bridge bot, not a person, and no full MXID. Empty
+ * when the network has no known bot.
+ */
+bot: string, 
 /**
  * The Network's derived setup/login status.
  */

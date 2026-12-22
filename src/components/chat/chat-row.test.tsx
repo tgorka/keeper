@@ -81,7 +81,15 @@ afterEach(() => {
 function seedHealth(accountId: string, networkId: string, health: BridgeHealth) {
   bridgeHealthStore.getState().applySnapshot({
     sessions: [
-      { accountId, networkId, networkName: networkId, health, lastCheckedMs: 1, detail: null },
+      {
+        accountId,
+        networkId,
+        bot: `${networkId}bot`,
+        networkName: networkId,
+        health,
+        lastCheckedMs: 1,
+        detail: null,
+      },
     ],
   });
 }

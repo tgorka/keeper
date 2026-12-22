@@ -21,6 +21,7 @@ import { useCouplingCaveats } from "@/hooks/use-coupling-caveats";
 import { useSelectedRoomVm } from "@/hooks/use-selected-room-vm";
 import { accountHueVar } from "@/lib/account-hue";
 import { initials } from "@/lib/account-initials";
+import { isSelfHostedBot } from "@/lib/bridges";
 import { sayFailure } from "@/lib/failure";
 import type { IncognitoVm } from "@/lib/ipc/client";
 import { incognitoSetChat, releaseReceipt } from "@/lib/ipc/client";
@@ -297,6 +298,9 @@ export function ConversationHealthBanner({
   if (health.health === "healthy") {
     return null;
   }
+  // Login drives the network's hosted bot, so a self-hosted bridge is never re-linked
+  // from here — the banner only says it dropped.
+  const relinkable = !isSelfHostedBot(health.bot);
 
   return (
     <div className="shrink-0 px-3 pt-2">
@@ -306,19 +310,23 @@ export function ConversationHealthBanner({
         <AlertDescription>
           {health.networkName} disconnected — messages may not arrive.
         </AlertDescription>
-        <AlertAction>
-          <Button type="button" variant="outline" size="xs" onClick={() => setRelinkOpen(true)}>
-            Re-link
-          </Button>
-        </AlertAction>
+        {relinkable && (
+          <AlertAction>
+            <Button type="button" variant="outline" size="xs" onClick={() => setRelinkOpen(true)}>
+              Re-link
+            </Button>
+          </AlertAction>
+        )}
       </Alert>
-      <BridgeLoginSheet
-        accountId={accountId}
-        networkId={networkId}
-        networkName={health.networkName}
-        open={relinkOpen}
-        onOpenChange={setRelinkOpen}
-      />
+      {relinkable && (
+        <BridgeLoginSheet
+          accountId={accountId}
+          networkId={networkId}
+          networkName={health.networkName}
+          open={relinkOpen}
+          onOpenChange={setRelinkOpen}
+        />
+      )}
     </div>
   );
 }

@@ -24,40 +24,61 @@ use matrix_sdk::{Client, Room};
 use crate::error::BridgeError;
 use crate::vm::{BridgeNetworkVm, CouplingCaveatVm};
 
+/// The bot localpart to address for `network_id` (pure): `bot` when given, which must
+/// be a bot [`data::bot_network`] recognises for that network (its hosted or `sh-`
+/// self-hosted bot); with `None`, the network's default — its first `known-bots.json`
+/// localpart. Anything else is [`BridgeError::Bot`], never a fallback to another bot.
+pub fn bot_localpart_for<'a>(
+    network_id: &str,
+    bot: Option<&'a str>,
+) -> Result<&'a str, BridgeError> {
+    match bot {
+        Some(bot) => match data::bot_network(bot) {
+            Some((network, _self_hosted)) if network == network_id => Ok(bot),
+            _ => Err(BridgeError::Bot(format!(
+                "{bot:?} is not a known Bridge Bot for {network_id}"
+            ))),
+        },
+        None => {
+            // Surface a registry that failed to load as itself, not as a missing bot.
+            data::known_bots()?;
+            data::default_bot(network_id).ok_or_else(|| {
+                BridgeError::Bot(format!(
+                    "no known Bridge Bot for {network_id} to fall back to"
+                ))
+            })
+        }
+    }
+}
+
 /// Resolve the Bridge Bot MXID for `network_id` on the account's own server (Story
-/// 6.4, FR-27). Builds `@{localpart}:{server_name}` from the first `known-bots.json`
-/// localpart for the network, using the account's Matrix `server_name` (a Matrix
-/// user id — `server_name` is correct here, unlike 6.3's resolved HTTP host).
+/// 6.4, FR-27). Builds `@{localpart}:{server_name}` from [`bot_localpart_for`] — the
+/// given instance's `bot`, or the network's default bot for `None` — using the
+/// account's Matrix `server_name` (a Matrix user id — `server_name` is correct here,
+/// unlike 6.3's resolved HTTP host).
 ///
-/// Returns [`BridgeError::Bot`] when the account has no user id, the network has no
-/// known-bot entry, or the composed MXID is malformed — the caller surfaces it
-/// (no silent bot fallback to an unknown bot).
-pub fn resolve_bot_mxid(client: &Client, network_id: &str) -> Result<OwnedUserId, BridgeError> {
+/// Returns [`BridgeError::Bot`] when the account has no user id, the bot is not
+/// recognised for the network (or the network has no known-bot entry), or the
+/// composed MXID is malformed — the caller surfaces it (no silent bot fallback to an
+/// unknown bot).
+pub fn resolve_bot_mxid(
+    client: &Client,
+    network_id: &str,
+    bot: Option<&str>,
+) -> Result<OwnedUserId, BridgeError> {
     let own_user = client.user_id().ok_or_else(|| {
         BridgeError::Bot("account has no resolved user id (not logged in?)".to_owned())
     })?;
     let server_name = own_user.server_name();
-    let known = data::known_bots()?;
-    let entry = known
-        .bots
-        .iter()
-        .find(|b| b.network_id == network_id)
-        .ok_or_else(|| {
-            BridgeError::Bot(format!(
-                "no known Bridge Bot for {network_id} to fall back to"
-            ))
-        })?;
-    // The registry guarantees ≥1 non-empty localpart (validated on load).
-    let localpart = entry.localparts.first().ok_or_else(|| {
-        BridgeError::Bot(format!("no known Bridge Bot localpart for {network_id}"))
-    })?;
+    let localpart = bot_localpart_for(network_id, bot)?;
     let mxid = format!("@{localpart}:{server_name}");
     OwnedUserId::try_from(mxid.as_str())
         .map_err(|e| BridgeError::Bot(format!("could not build the Bridge Bot MXID: {e}")))
 }
 
-/// Resolve-or-create the Bridge Bot DM `Room` for `network_id` on the account's
-/// `client` (Story 6.4, FR-27, UX-DR19), returning the room and the bot's MXID.
+/// Resolve-or-create the Bridge Bot DM `Room` for `network_id` (and the instance's
+/// `bot`, or the default bot for `None`) on the account's `client` (Story 6.4, FR-27,
+/// UX-DR19), returning the room and the bot's MXID.
 ///
 /// Reuses the discovery DM-scan pattern: find an existing direct room among
 /// `client.joined_rooms()` whose target is the bot MXID; otherwise create one via
@@ -67,8 +88,9 @@ pub fn resolve_bot_mxid(client: &Client, network_id: &str) -> Result<OwnedUserId
 pub async fn resolve_bot_room(
     client: &Client,
     network_id: &str,
+    bot: Option<&str>,
 ) -> Result<(Room, OwnedUserId), BridgeError> {
-    let bot_mxid = resolve_bot_mxid(client, network_id)?;
+    let bot_mxid = resolve_bot_mxid(client, network_id, bot)?;
     if let Some(room) = find_bot_dm(client, &bot_mxid).await {
         return Ok((room, bot_mxid));
     }
@@ -79,13 +101,18 @@ pub async fn resolve_bot_room(
     Ok((room, bot_mxid))
 }
 
-/// Resolve the bot management DM for `network_id` **only if it already exists** — never
-/// creating one. This is the passive counterpart of [`resolve_bot_room`], used by the
-/// health monitor, which must observe existing conversations without provoking any
-/// server-side room creation on a background/launch code path. Returns `None` when the
-/// bot MXID can't be resolved or the account has no existing DM with it.
-pub async fn find_bot_room(client: &Client, network_id: &str) -> Option<(Room, OwnedUserId)> {
-    let bot_mxid = resolve_bot_mxid(client, network_id).ok()?;
+/// Resolve the bot management DM for `network_id` (and `bot`, as in
+/// [`resolve_bot_room`]) **only if it already exists** — never creating one. This is
+/// the passive counterpart of [`resolve_bot_room`], used by the health monitor, which
+/// must observe existing conversations without provoking any server-side room
+/// creation on a background/launch code path. Returns `None` when the bot MXID can't
+/// be resolved or the account has no existing DM with it.
+pub async fn find_bot_room(
+    client: &Client,
+    network_id: &str,
+    bot: Option<&str>,
+) -> Option<(Room, OwnedUserId)> {
+    let bot_mxid = resolve_bot_mxid(client, network_id, bot).ok()?;
     let room = find_bot_dm(client, &bot_mxid).await?;
     Some((room, bot_mxid))
 }
@@ -268,6 +295,45 @@ mod tests {
         assert_eq!(ids_for(RiskTier::Conditional), set(&["imessage"]));
         // Exactly those networks are surfaced — nothing else leaked in.
         assert_eq!(catalog.len(), 3 + 4 + 4 + 1);
+    }
+
+    #[test]
+    fn bot_localpart_defaults_to_the_hosted_bot() {
+        assert_eq!(bot_localpart_for("discord", None).ok(), Some("discordbot"));
+        assert!(matches!(
+            bot_localpart_for("matrix", None),
+            Err(BridgeError::Bot(_))
+        ));
+    }
+
+    #[test]
+    fn bot_localpart_takes_a_recognised_instance_bot() {
+        assert_eq!(
+            bot_localpart_for("discord", Some("sh-discordbot")).ok(),
+            Some("sh-discordbot")
+        );
+        assert_eq!(
+            bot_localpart_for("slack", Some("slackbot")).ok(),
+            Some("slackbot")
+        );
+    }
+
+    #[test]
+    fn bot_localpart_refuses_a_bot_of_another_network_or_an_unknown_one() {
+        for (network, bot) in [
+            ("discord", "sh-slackbot"),
+            ("discord", "sh-mydiscordbot"),
+            ("discord", "@sh-discordbot:example.org"),
+            ("discord", ""),
+        ] {
+            assert!(
+                matches!(
+                    bot_localpart_for(network, Some(bot)),
+                    Err(BridgeError::Bot(_))
+                ),
+                "{bot:?} must not address {network}"
+            );
+        }
     }
 
     #[test]

@@ -496,9 +496,10 @@ function DiscoveryList({ accountId }: { accountId: string }) {
         }
         return (
           <BridgeCard
-            key={`${accountId}:${discovered.networkId}`}
+            key={`${accountId}:${discovered.networkId}:${discovered.bot}`}
             network={network}
             accountId={accountId}
+            bot={discovered.bot}
             status={discovered.status}
           />
         );

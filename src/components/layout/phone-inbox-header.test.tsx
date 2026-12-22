@@ -29,6 +29,7 @@ function healthSnapshot(health: "healthy" | "degraded" | "disconnected"): Bridge
       {
         accountId: account.accountId,
         networkId: "whatsapp",
+        bot: "whatsappbot",
         networkName: "WhatsApp",
         health,
         lastCheckedMs: 0,
