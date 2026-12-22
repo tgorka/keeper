@@ -1229,6 +1229,7 @@ struct Held {
 /// where it has no model, or where the model does not answer in time.
 struct Index {
     held: Vec<Held>,
+    words: GraphSearchState,
     model: GraphSearchState,
     late: bool,
     /// How many of what it ranked it leaves out.
@@ -1264,6 +1265,7 @@ impl Index {
     fn of(held: Vec<Held>) -> Self {
         Self {
             held,
+            words: GraphSearchState::Ready,
             model: GraphSearchState::Ready,
             late: false,
             lost: 0,
@@ -1330,6 +1332,7 @@ impl SearchIndex for Index {
                     }
                     _ => Vec::new(),
                 },
+                near: None,
             })
             .collect();
         ranked.sort_by_key(|thing| std::cmp::Reverse(thing.score));
@@ -1340,7 +1343,7 @@ impl SearchIndex for Index {
         Some(SearchRanking {
             ranked,
             index: GraphSearchIndexVm {
-                words: GraphSearchState::Ready,
+                words: self.words,
                 meaning: self.model,
                 ..GraphSearchIndexVm::default()
             },
@@ -1827,10 +1830,87 @@ async fn a_search_is_part_of_the_query_s_time() {
     // The index is told until when anybody waits for its answer.
     let (of_many, of_one) = (of_many.asked(), of_one.asked());
     assert_eq!((of_many.len(), of_one.len()), (5, 1));
-    let until = of_many[0].until.expect("a time");
-    assert!(of_many.iter().all(|asked| asked.until == Some(until)));
-    let given = until.duration_since(begun);
+    let until = of_many[0].until.clone();
+    assert!(of_many.iter().all(|asked| asked.until == until));
+    let given = until.expect("a time").at.duration_since(begun);
     assert!(given >= Duration::from_secs(5) && given < Duration::from_secs(6));
+
+    // And when nobody waits for the query any more, nor does its search.
+    let index = Index::of(of_harbour());
+    let call = Call {
+        begun: Instant::now(),
+        off: Arc::default(),
+    };
+    let input =
+        json!({"target": target(), "query": "CALL search.words('fee') YIELD node RETURN node"});
+    let input = serde_json::from_value(input).expect("an input");
+    cypher(&one.source(), &call, &input, Some(&index)).expect("an answer");
+    let until = index.asked()[0].until.clone().expect("a time");
+    assert!(Arc::ptr_eq(&until.off, &call.off));
+}
+
+/// While the index is being built a table may miss some, which none of its
+/// rows can say.
+#[tokio::test(flavor = "current_thread")]
+async fn a_table_from_half_an_index_says_so() {
+    let (ready, building, none) = (
+        GraphSearchState::Ready,
+        GraphSearchState::Building,
+        GraphSearchState::Absent,
+    );
+    let note = "The index is still being built, so a search in this query may miss some.";
+    // What is read so far, and which searches miss some for it.
+    for (words, meaning, said_by) in [
+        (ready, ready, [false; 3]),
+        (ready, none, [false; 3]),
+        (ready, building, [false, true, true]),
+        (building, building, [true; 3]),
+        (building, none, [true, false, true]),
+    ] {
+        let mut index = Index::of(of_harbour());
+        (index.words, index.model) = (words, meaning);
+        let w = World::searching(harbour(), &Arc::new(index));
+        for (way, said) in ["words", "meaning", "best"].into_iter().zip(said_by) {
+            for looked in ["quay", "nothing here"] {
+                let query = format!("CALL search.{way}('{looked}') YIELD node RETURN node");
+                let answer = w.ask(&query).await;
+                let expected = said.then_some(note);
+                assert_eq!(
+                    answer.note.as_deref(),
+                    expected,
+                    "{words:?} {meaning:?} {query}"
+                );
+            }
+        }
+    }
+
+    let mut index = Index::of(of_harbour());
+    index.words = building;
+    let w = World::searching(harbour(), &Arc::new(index));
+    // One search among others is enough, and none is none.
+    let one = "MATCH (n:Folder) RETURN n AS x \
+               UNION CALL search.words('quay') YIELD node RETURN node AS x";
+    assert_eq!(w.ask(one).await.note.as_deref(), Some(note));
+    assert_eq!(w.ask("MATCH (n) RETURN n").await.note, None);
+    // A query that failed has no table, and a check asks nothing.
+    let failed = w
+        .ask("CALL search.words('quay') YIELD node RETURN 1 / 0")
+        .await;
+    assert!(failed.problem.is_some() && failed.note.is_none());
+    let checked = w
+        .call(json!({"query": one, "check": true}))
+        .await
+        .expect("an answer");
+    assert_eq!((checked.problem, checked.note), (None, None));
+    // Nothing is said where there is nothing to say.
+    let answer =
+        w.d.call(
+            "graph.cypher",
+            json!({"target": target(), "query": "RETURN 1"}),
+        )
+        .await
+        .expect("an answer");
+    assert!(answer.get("note").is_none(), "{answer}");
 }
 
 /// An index that gave up at that time is no index that is not there.
@@ -2033,6 +2113,7 @@ async fn a_query_starts_from_what_the_real_index_finds() {
             text: "quay".to_owned(),
             mode: GraphSearchMode::Words,
             nodes: false,
+            nearest: None,
             most: 1,
             until: None,
         };

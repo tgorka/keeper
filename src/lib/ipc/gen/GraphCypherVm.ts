@@ -18,4 +18,9 @@ rows: Array<Array<GraphCypherCellVm>>,
  * There are more rows than `limit`, or than the 3 MB an answer comes to
  * at most as it is sent and the 64 MB it takes meanwhile.
  */
-truncated: boolean, elapsed_ms: number, problem: GraphCypherProblemVm | null, };
+truncated: boolean, elapsed_ms: number, problem: GraphCypherProblemVm | null, 
+/**
+ * What to know of a table that is right as far as it goes: one sentence,
+ * when a search in the query asked an index that is still being built.
+ */
+note?: string, };

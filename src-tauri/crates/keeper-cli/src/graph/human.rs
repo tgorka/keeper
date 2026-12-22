@@ -5,6 +5,7 @@
 use std::fmt::Write as _;
 
 use keeper_graph::protocol::generated;
+use keeper_graph::search::MOST;
 use serde_json::{Map, Value};
 
 /// A scalar as a person reads it: strings bare, `null` as `none`, and
@@ -250,38 +251,65 @@ fn table(answer: &Value) -> String {
             ""
         }
     ));
+    if !answer["note"].is_null() {
+        out.push(text(&answer["note"]));
+    }
     out.join("\n")
 }
 
-/// `graph.search`'s hits (JS/AD-1), best first: what each is and where, the
-/// passage that matched, then how many there are and how far the index is.
+/// A run of a hit's title or passage in one line, what matched in it as
+/// `«water»`: a terminal's own marks would not outlive a pipe.
+fn marked(parts: &Value) -> String {
+    let parts = parts.as_array().map_or(&[][..], Vec::as_slice);
+    let part = |part: &Value| match (text(&part["text"]), part["hit"] == true) {
+        (words, true) => format!("«{words}»"),
+        (words, false) => words,
+    };
+    parts.iter().map(part).collect()
+}
+
+/// Why a hit was found, strongest first, as the person says it.
+fn why(hit: &Value) -> String {
+    let reasons = hit["reasons"].as_array().map_or(&[][..], Vec::as_slice);
+    let reasons: Vec<String> = reasons.iter().map(text).collect();
+    match reasons.is_empty() {
+        true => String::new(),
+        false => format!("  by {}", reasons.join(", ")),
+    }
+}
+
+/// `graph.search`'s hits (JS/AD-1), best first: what each is, where and why
+/// it was found, the passage that matched with its words marked (E05-REQ-06),
+/// then how many there are and how far the index is.
 fn found(answer: &Value) -> String {
     let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
-    let joined = |parts: Vec<Value>, key: &str, between: &str| {
-        let parts: Vec<String> = parts.iter().map(|part| text(&part[key])).collect();
-        parts.join(between)
-    };
     let mut out: Vec<String> = Vec::new();
     for hit in list(&answer["hits"]) {
-        let (placed, file) = (&hit["placed"], &hit["file"]);
-        let (name, place) = match file.is_null() {
-            true => (
-                text(&placed["node"]["title"]),
-                joined(list(&placed["path"]), "title", " › "),
-            ),
-            false => (text(&file["name"]), text(&file["folder"])),
+        let file = &hit["file"];
+        let place = match file.is_null() {
+            true => {
+                let above = list(&hit["placed"]["path"]);
+                let above: Vec<String> = above.iter().map(|node| text(&node["title"])).collect();
+                above.join(" › ")
+            }
+            false => text(&file["folder"]),
         };
-        out.push(match place.as_str() {
-            "" => name,
-            place => format!("{name}  ({place})"),
-        });
-        let passage = joined(list(&hit["passage"]), "text", "");
+        let place = match place.as_str() {
+            "" => String::new(),
+            place => format!("  ({place})"),
+        };
+        out.push(format!("{}{place}{}", marked(&hit["title"]), why(&hit)));
+        let passage = marked(&hit["passage"]);
         if !passage.is_empty() {
             out.push(format!("    {passage}"));
         }
     }
     let index = &answer["index"];
-    let mut end = format!("{} found.", text(&answer["count"]));
+    // One more than are ever shown says that there are more, not how many.
+    let mut end = match answer["count"].as_u64() {
+        Some(count) if count > MOST as u64 => format!("More than {MOST} found."),
+        _ => format!("{} found.", text(&answer["count"])),
+    };
     if let Some(next) = answer["next"].as_str() {
         let _ = write!(end, " For more, add --after {}.", shown(next));
     }
@@ -302,9 +330,10 @@ fn found(answer: &Value) -> String {
             Some("absent") => {
                 end.push_str(" Only the words were looked for: there is no meaning model here.")
             }
-            Some("building") => {
-                end.push_str(" What the files mean is still being worked out.");
-            }
+            // Of some files, or for this question: the model may be busy.
+            Some("building") => end.push_str(
+                " What they mean was not looked for everywhere: the index or its model is not ready.",
+            ),
             _ => {}
         },
     }
@@ -1106,13 +1135,18 @@ mod tests {
             "hits": [
                 {"file": null, "placed": {"node": {"title": "Tide\u{1b}[2J table"},
                     "path": [{"title": "Harbour"}, {"title": "Notes"}]},
-                 "passage": [part("when the ", false), part("water", true), part(" turns", false)]},
-                {"placed": null, "file": {"name": "umowa.txt", "folder": ""}, "passage": []},
+                 "title": [part("Tide", true), part("\u{1b}[2J table", false)],
+                 "reasons": ["words", "name", "meaning"],
+                 "passage": [part("when the ", false), part("wa\u{1b}ter", true), part(" turns", false)]},
+                {"placed": null, "file": {"name": "umowa.txt", "folder": ""},
+                 "title": [part("umowa.txt", false)],
+                 "reasons": ["meaning"], "passage": []},
             ],
         });
         assert_eq!(
             sentence("search", &answer),
-            "Tide\\u{1b}[2J table  (Harbour › Notes)\n    when the water turns\numowa.txt\n\
+            "«Tide»\\u{1b}[2J table  (Harbour › Notes)  by words, name, meaning\n    \
+             when the «wa\\u{1b}ter» turns\numowa.txt  by meaning\n\
              12 found. For more, add --after 2. \
              The index is still being built: 3 of 40 files are read."
         );
@@ -1125,6 +1159,16 @@ mod tests {
         );
         answer["index"]["meaning"] = json!("ready");
         assert_eq!(sentence("search", &answer), "0 found.");
+        answer["count"] = json!(1_000);
+        assert_eq!(sentence("search", &answer), "1000 found.");
+        answer["count"] = json!(1_001);
+        assert_eq!(sentence("search", &answer), "More than 1000 found.");
+        answer["index"]["meaning"] = json!("building");
+        assert_eq!(
+            sentence("search", &answer),
+            "More than 1000 found. What they mean was not looked for everywhere: \
+             the index or its model is not ready."
+        );
     }
 
     /// A query's table: columns side by side, how many rows, and nothing
@@ -1139,6 +1183,15 @@ mod tests {
             sentence("cypher", &answer),
             "folder      files\n----------  -----\nZażółć      3\na\\u{1b}[2J\n2 rows, and there are more."
         );
+        // What the table cannot say stands under it.
+        let mut answer = json!({"ok": true, "columns": ["n"], "truncated": false, "problem": null,
+            "rows": [[cell("1")]], "note": "Still being built."});
+        assert_eq!(
+            sentence("cypher", &answer),
+            "n\n-\n1\n1 row.\nStill being built."
+        );
+        answer["note"] = Value::Null;
+        assert_eq!(sentence("cypher", &answer), "n\n-\n1\n1 row.");
         // A cell of any length: a list of a whole drive is one.
         let long = "x".repeat(70_000);
         let answer = json!({"ok": true, "columns": ["all", "n"], "truncated": false, "problem": null,

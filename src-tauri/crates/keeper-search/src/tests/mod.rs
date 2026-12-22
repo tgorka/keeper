@@ -9,17 +9,20 @@ mod changes;
 mod meanings;
 mod nearest;
 mod order;
+mod sizes;
+mod slow;
 mod timed;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use keeper_graph_api::{
     GraphSearchIndexVm, GraphSearchMode, GraphSearchPartVm, GraphSearchState, SearchIndex,
-    SearchQuestion, SearchRanked, SearchRanking,
+    SearchQuestion, SearchRanked, SearchRanking, NEAREST,
 };
 use keeper_ports::{Replica, ReplicaSpec, RowOp, Source};
 use keeper_replica::SyncularReplica;
@@ -27,7 +30,7 @@ use keeper_testkit::blob_id;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-use crate::{Domain, Embedder, Entry, Indexes, Read, Texts};
+use crate::{Domain, Embedder, Entry, Indexes, Lease, News, Read, Texts};
 
 pub const DB: &str = "tgdrive";
 pub const SERVER: &str = "https://hq.example";
@@ -41,6 +44,10 @@ pub struct Bytes {
     asked: Mutex<Vec<String>>,
     /// How long a read takes, in milliseconds.
     slow: AtomicU64,
+    /// What was not told yet, and who is to be woken.
+    news: Mutex<(Option<News>, Option<Waker>)>,
+    /// The lease of what is lent.
+    lease: Mutex<Option<Lease>>,
 }
 
 impl Bytes {
@@ -51,6 +58,36 @@ impl Bytes {
     pub fn answer(&self, entry: &str, read: Read) {
         let mut answers = self.answers.lock().expect("answers");
         answers.insert(entry.to_owned(), read);
+    }
+
+    /// Tells that the bytes of `entries` came, or that the lease is `lease` now.
+    pub fn tell(&self, entries: &[u32], lease: Option<Lease>) {
+        if lease.is_some() {
+            *self.lease.lock().expect("lease") = lease;
+        }
+        let came = entries.iter().map(|n| id(*n)).collect();
+        self.news(News { came, lent: None });
+    }
+
+    /// Tells that these are all that is lent now, each of the text given.
+    pub fn lend(&self, lent: &[(u32, &str)]) {
+        let lent = lent
+            .iter()
+            .map(|(n, text)| (id(*n), blob_id(text.as_bytes())));
+        self.news(News {
+            came: Vec::new(),
+            lent: Some(lent.collect()),
+        });
+    }
+
+    fn news(&self, more: News) {
+        let mut news = self.news.lock().expect("news");
+        let told = news.0.get_or_insert_default();
+        told.came.extend(more.came);
+        told.lent = more.lent.or(told.lent.take());
+        if let Some(waker) = news.1.take() {
+            waker.wake();
+        }
     }
 
     pub fn slow(&self, time: Duration) {
@@ -69,6 +106,21 @@ impl Texts for Bytes {
         match self.held.lock().expect("held").get(&entry.content_id) {
             Some(bytes) => Read::of(bytes.clone()),
             None => Read::NotHere,
+        }
+    }
+
+    fn lease(&self) -> Lease {
+        self.lease.lock().expect("lease").unwrap_or(Lease::Over)
+    }
+
+    fn poll_news(&self, cx: &mut Context<'_>) -> Poll<News> {
+        let mut news = self.news.lock().expect("news");
+        match news.0.take() {
+            Some(told) => Poll::Ready(told),
+            None => {
+                news.1 = Some(cx.waker().clone());
+                Poll::Pending
+            }
         }
     }
 }
@@ -281,6 +333,7 @@ impl Asked {
             text: text.to_owned(),
             mode,
             nodes: false,
+            nearest: Some(NEAREST),
             most: 2_000,
             until: None,
         };

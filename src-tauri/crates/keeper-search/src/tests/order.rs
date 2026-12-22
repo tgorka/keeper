@@ -58,6 +58,7 @@ fn rank(
         text: text.to_owned(),
         mode,
         nodes,
+        nearest: Some(NEAREST),
         most,
         until: None,
     };

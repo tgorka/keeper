@@ -1,8 +1,11 @@
 //! What the river's search answers (epic-journey-search, JS/AD-1 to
 //! JS/AD-6): `graph.search`'s ranked hits, `graph.cypher`'s table or the
 //! mistake in a query, `graph.vocabulary`'s names, and the port an index is
-//! handed to the graph module through. Data only.
+//! handed to the graph module through. Data only, and what the two sides of
+//! that port count alike ([`near_enough`]).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use schemars::JsonSchema;
@@ -114,7 +117,8 @@ pub struct GraphSearchVm {
     /// The replica's revision the page was read at (its rows counter).
     pub revision: String,
     pub hits: Vec<GraphSearchHitVm>,
-    /// How many match, on every page.
+    /// How many match, on every page: exact up to 1,000, and 1,001 when more
+    /// do than are counted.
     pub count: u32,
     /// The next page's `after`, `None` on the last page.
     pub next: Option<String>,
@@ -198,6 +202,11 @@ pub struct GraphCypherVm {
     pub truncated: bool,
     pub elapsed_ms: u32,
     pub problem: Option<GraphCypherProblemVm>,
+    /// What to know of a table that is right as far as it goes: one sentence,
+    /// when a search in the query asked an index that is still being built.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub note: Option<String>,
 }
 
 /// A kind or a relation the graph uses.
@@ -277,6 +286,39 @@ pub struct GraphVocabularyVm {
 
 // ── The port ──────────────────────────────────────────────────────────────
 
+/// Until when an answer is wanted: a moment, or sooner when whoever asked
+/// lets go of the call.
+#[derive(Clone, Debug)]
+pub struct Until {
+    pub at: Instant,
+    /// Set when nobody waits for the answer any more.
+    pub off: Arc<AtomicBool>,
+}
+
+impl Until {
+    #[must_use]
+    pub fn over(&self) -> bool {
+        self.off.load(Ordering::Relaxed) || Instant::now() >= self.at
+    }
+}
+
+impl From<Instant> for Until {
+    fn from(at: Instant) -> Self {
+        Self {
+            at,
+            off: Arc::default(),
+        }
+    }
+}
+
+impl PartialEq for Until {
+    fn eq(&self, other: &Self) -> bool {
+        self.at == other.at && Arc::ptr_eq(&self.off, &other.off)
+    }
+}
+
+impl Eq for Until {}
+
 /// What the graph module asks an index.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchQuestion {
@@ -289,9 +331,14 @@ pub struct SearchQuestion {
     /// The most things ranked: the best of all there are, in the order they
     /// have among as many as there are.
     pub most: usize,
+    /// How many different things may be ranked for what they mean alone
+    /// ([`NEAREST`]). `None` ranks every one that is near at all: for who
+    /// leaves some of the ranked out and then takes the nearest of the rest
+    /// ([`near_enough`]).
+    pub nearest: Option<usize>,
     /// When an answer is of no more use to who asks. The index then stops
     /// looking, and waits for no model, and answers `None`.
-    pub until: Option<Instant>,
+    pub until: Option<Until>,
 }
 
 /// One thing an index ranked: a node, a file, or a file's node (both).
@@ -304,6 +351,43 @@ pub struct SearchRanked {
     pub reasons: Vec<GraphSearchReason>,
     pub title: Vec<GraphSearchPartVm>,
     pub passage: Vec<GraphSearchPartVm>,
+    /// `None` where what it means is not near the question, or was not asked.
+    pub near: Option<SearchNear>,
+}
+
+/// How near the question a ranked thing is by what it means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchNear {
+    /// Two copies of one text are as near as one another.
+    pub millionths: u32,
+    /// It is ranked for this alone: it has none of the words, or lacks one
+    /// that others have.
+    pub alone: bool,
+}
+
+/// How many different things are found by what they mean alone. Something is
+/// always a little like the question, so without a bound everything would be.
+pub const NEAREST: usize = 30;
+
+/// How near each of them is in [`GraphSearchMode::Best`] at least, as a part
+/// of the nearest: where one thing answers the question, thirty more are only
+/// noise.
+const PART: u32 = 4;
+
+/// How near one of the things that are as near as `near` says has to be, to be
+/// found by that alone: as near as the last of the `most` nearest. Copies of
+/// one text take one place together. Nothing that a thing scores hangs on it,
+/// only whether it is listed.
+#[must_use]
+pub fn near_enough(mut near: Vec<u32>, most: usize, mode: GraphSearchMode) -> u32 {
+    near.sort_unstable_by(|a, b| b.cmp(a));
+    near.dedup();
+    let last = most.checked_sub(1).and_then(|last| near.get(last));
+    let part = match mode {
+        GraphSearchMode::Best => near.first().map_or(0, |first| first / PART),
+        GraphSearchMode::Words | GraphSearchMode::Meaning => 0,
+    };
+    last.map_or(part, |last| part.max(*last))
 }
 
 /// An index's answer, best first.

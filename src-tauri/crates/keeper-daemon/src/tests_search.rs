@@ -163,23 +163,7 @@ impl World {
         std::fs::create_dir_all(folder.join("notes")).expect("notes");
         let write = |id: &str, path: &str, text: &str| {
             std::fs::write(folder.join(path), text).expect(path);
-            // As keeper-files notes a file it brought into the folder.
-            let row = keeper_files::local::store::Row {
-                entry_id: id.to_owned(),
-                drive: "tg".to_owned(),
-                content_id: blob_id(text.as_bytes()),
-                revision: "1".to_owned(),
-                at_ms: 1,
-                last_used_ms: None,
-                synced_at_ms: Some(1),
-                local_origin: false,
-                pinned: true,
-                release_at_ms: None,
-                size_bytes: Some(text.len() as u64),
-                fetch_tmp: None,
-                fetch_done: None,
-            };
-            files.local_store().upsert(&row).expect("noted");
+            note(&files, id, text);
         };
         write(LEASE.0, "notes/lease.md", LEASE.3);
         write(LOOSE.0, LOOSE.2, LOOSE.3);
@@ -198,6 +182,26 @@ impl World {
     async fn until_built(&self) {
         until_built(&self.keeperd.local()).await;
     }
+}
+
+/// As keeper-files notes a file it brought into the folder.
+fn note(files: &Files, entry: &str, text: &str) {
+    let row = keeper_files::local::store::Row {
+        entry_id: entry.to_owned(),
+        drive: "tg".to_owned(),
+        content_id: blob_id(text.as_bytes()),
+        revision: "1".to_owned(),
+        at_ms: 1,
+        last_used_ms: None,
+        synced_at_ms: Some(1),
+        local_origin: false,
+        pinned: true,
+        release_at_ms: None,
+        size_bytes: Some(text.len() as u64),
+        fetch_tmp: None,
+        fetch_done: None,
+    };
+    files.local_store().upsert(&row).expect("noted");
 }
 
 async fn holding(dir: &Path, seed: impl FnOnce(&Path)) -> Arc<Hq> {
@@ -515,6 +519,133 @@ async fn only_the_live_binding_opens_an_index() {
     assert!(!core.search.is_open(), "stopped is stopped");
 }
 
+/// JS/AD-2: once the server no longer knows this device, nothing answers from
+/// what its files say, whoever asks, and the index with their text is deleted;
+/// and it stays so at the next start, although no link is refused any more. The
+/// titles go on answering, as they do in the graph.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_the_server_removed_keeps_no_index() {
+    let World { dir, hq, keeperd } = {
+        let w = World::new().await;
+        w.until_built().await;
+        w
+    };
+    drop(keeperd.stop().await);
+    drop(hq);
+    let index = index_of(dir.path());
+    assert!(index.exists());
+    let phrase = json!({"text": "\"two months of rent\""});
+    for start in ["it is told so", "it knows"] {
+        let discovers = Discovers::open();
+        discovers.remove();
+        let hq = holding_tgdrive_routed(dir.path(), |_| {}, discovers).await;
+        let keeperd = keeperd_over(dir.path(), Arc::clone(&hq), &[]).await;
+        let gone = || {
+            hq.removed()
+                && ["search", "search-wal", "search-shm"]
+                    .iter()
+                    .all(|file| !index.with_extension(file).exists())
+        };
+        assert!(eventually(gone).await, "{start}");
+        let link = hq.sources()[0].replica.state().link;
+        assert_eq!(link, keeper_ports::LinkState::Local, "{start}");
+        let local = keeperd.local();
+        let get = json!({"target": target(), "drive": "tg", "path": "notes/lease.md"});
+        local
+            .call("files.get", get)
+            .await
+            .expect_err("nor by itself");
+        let found = search(&local, phrase.clone()).await;
+        assert_eq!(shown(&found), Vec::<&str>::new(), "{found}");
+        assert_eq!(found["index"]["words"], "absent");
+        let found = search(&local, json!({"text": "flat"})).await;
+        assert_eq!(shown(&found), ["The flat"], "{found}");
+
+        let wire = Client::connect(dir.path(), "search-test")
+            .await
+            .expect("connects");
+        let mut asked = phrase.clone();
+        asked["target"] = target();
+        let options = CallOptions {
+            door: Some(Door::Mcp),
+            ..CallOptions::default()
+        };
+        // An agent is refused, or finds as little.
+        if let Ok(found) = wire.call("graph.search", asked, options).await {
+            assert_eq!(shown(&found), Vec::<&str>::new(), "{found}");
+        }
+        drop(keeperd.stop().await);
+        assert!(!index.exists(), "{start}");
+    }
+}
+
+/// E05-REQ-08: a file whose bytes were not here is found by its words soon
+/// after they came, though its row says nothing new.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_that_comes_to_this_device_is_found_by_its_words() {
+    let dir = private_dir();
+    let text = "Latarnia morska gaśnie o świcie.";
+    let far = entry("far1", "root1", "daleki.txt", Some(text));
+    let hq = holding(dir.path(), |replica| a_drive(replica, &[far])).await;
+    let core = core();
+    let shell: Arc<dyn Shell> = Ports::over(Some(Arc::clone(&hq)));
+    core.bind_if_changed(dir.path(), &shell).expect("binds");
+    until_built(&core.local()).await;
+    let found = search(&core.local(), json!({"text": "daleki"})).await;
+    assert_eq!(shown(&found), ["daleki.txt"], "its name is known");
+    assert_eq!(found["index"]["indexed"], 0);
+
+    // Another part of keeper brings it into the drive's folder.
+    let files = crate::ports::open_files_here(&hq, DB).expect("opens");
+    let folder = dir.path().join("tg");
+    std::fs::create_dir_all(&folder).expect("the folder");
+    files.set_folder("tg", &folder).expect("the folder");
+    std::fs::write(folder.join("daleki.txt"), text).expect("written");
+    note(&files, "far1", text);
+    let began = Instant::now();
+    while shown(&search(&core.local(), json!({"text": "gaśnie"})).await) != ["daleki.txt"] {
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "not found in time"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    core.stop_search();
+}
+
+/// The files off the map never take the place of a node a filter asks for
+/// (JS/AD-3), and more hits than are shown are not counted as if they were all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_filter_finds_a_node_behind_thousands_of_files() {
+    let dir = private_dir();
+    let rows: Vec<Value> = (0..2_300)
+        .map(|n| {
+            let (id, name) = (format!("far{n:06}"), format!("invoice {n}.pdf"));
+            entry(&id, "dir1", &name, Some(&format!("text {n}")))
+        })
+        .collect();
+    let hq = holding(dir.path(), |replica| {
+        a_drive(replica, &rows);
+        let db = rusqlite::Connection::open(replica).expect("the replica");
+        let said = "UPDATE kg_nodes SET description = 'The invoice of the flat' WHERE id = 'n3'";
+        db.execute(said, []).expect("a description");
+    })
+    .await;
+    let core = core();
+    let shell: Arc<dyn Shell> = Ports::over(Some(Arc::clone(&hq)));
+    core.bind_if_changed(dir.path(), &shell).expect("binds");
+    until_built(&core.local()).await;
+    let asked = json!({"text": "invoice", "kind": "Resource"});
+    let found = search(&core.local(), asked).await;
+    assert_eq!(
+        (shown(&found), &found["count"]),
+        (vec!["The flat"], &json!(1))
+    );
+    let found = search(&core.local(), json!({"text": "invoice"})).await;
+    assert_eq!(found["count"], keeper_graph::search::MOST + 1);
+    core.stop_search();
+}
+
 /// A domain whose one drive is keeper's own logs is not indexed, until a drive
 /// is made in it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -587,6 +718,192 @@ fn an_overtaken_opening_leaves_nothing_open() {
     search.bind(|| panic!("nothing opens after a stop"));
     std::thread::sleep(Duration::from_millis(50));
     assert!(!search.is_open());
+}
+
+/// The server's side of the context engine: the texts it lends, by their
+/// entries, under a lease that ends at `until`, in Unix milliseconds; nothing
+/// once that is past.
+#[cfg(feature = "native-kce")]
+#[derive(Default)]
+struct Lender {
+    texts: Mutex<Vec<(&'static str, &'static str)>>,
+    until: std::sync::atomic::AtomicI64,
+}
+
+#[cfg(feature = "native-kce")]
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+#[cfg(feature = "native-kce")]
+impl Lender {
+    fn lend(&self, secs: i64, texts: &[(&'static str, &'static str)]) -> i64 {
+        *self.texts.lock().unwrap() = texts.to_vec();
+        let until = now_ms() + secs * 1_000;
+        self.until.store(until, std::sync::atomic::Ordering::SeqCst);
+        until
+    }
+
+    fn answer(&self, params: &Value) -> Option<Value> {
+        use base64::Engine as _;
+        use keeper_core::hq::kce::{DIM, PROFILE};
+        let expires = self.until.load(std::sync::atomic::Ordering::SeqCst);
+        if expires <= now_ms() {
+            return None;
+        }
+        let texts = self.texts.lock().unwrap();
+        let hex = |id: String| id.trim_start_matches("sha256:").to_owned();
+        let mut vector = vec![0_u8; DIM * 4];
+        vector[..4].copy_from_slice(&1_f32.to_le_bytes());
+        let pin = |entry: &str, text: &str| {
+            json!({"entry_id": entry, "revision": "1", "content_id": blob_id(text.as_bytes()),
+                   "node_id": null})
+        };
+        let mut answer = json!({"version": 2, "profile": PROFILE, "epoch": "1"});
+        if params["kind"] == "manifest" {
+            let generation = hex(blob_id(format!("{texts:?}").as_bytes()));
+            let known = params["known"] == json!(generation);
+            answer["generation"] = json!(generation);
+            answer["unchanged"] = json!(known);
+            answer["expires_ms"] = json!(expires);
+            answer["nodes"] = json!([]);
+            answer["edges"] = json!([]);
+            let files = texts.iter().filter(|_| !known).map(|(entry, text)| {
+                let mut file = pin(entry, text);
+                file["size"] = json!(text.len());
+                file
+            });
+            answer["files"] = files.collect();
+        } else {
+            let wanted = params["ids"].to_string();
+            let files = texts
+                .iter()
+                .filter(|(entry, _)| wanted.contains(entry))
+                .map(|(entry, text)| {
+                    let mut file = pin(entry, text);
+                    file["title"] = json!(entry);
+                    file["text"] = json!(text);
+                    file["bindings"] = json!([{
+                        "ordinal": 1, "byte_start": 0, "byte_end": text.len(), "heading": "",
+                        "input_digest": hex(blob_id(format!("{entry}\n\n{text}").as_bytes())),
+                        "vector_digest": hex(blob_id(&vector)),
+                        "vector": base64::engine::general_purpose::STANDARD.encode(&vector),
+                    }]);
+                    file
+                });
+            answer["files"] = files.collect();
+        }
+        Some(answer)
+    }
+}
+
+/// JS/AD-2: a text that is on this device only through the context engine's
+/// snapshot is found while the lease of that runs, and no longer, nor once the
+/// server left it out of the next one; its name goes on answering, and a file
+/// that is in the drive's folder too is not bound to it. A new lease brings the
+/// text back.
+#[cfg(feature = "native-kce")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_from_the_context_snapshot_is_found_as_long_as_its_lease_runs() {
+    // Each test is a process of its own under nextest.
+    let context = private_dir();
+    std::env::set_var("KEEPER_CONTEXT_DIR", context.path());
+    const FAR: (&str, &str) = ("far1", "Latarnia morska gaśnie o świcie.");
+    const NEAR: (&str, &str) = (LEASE.0, LEASE.3);
+    // Without keeperd, which would follow the snapshot as well.
+    let dir = private_dir();
+    let hq = holding(dir.path(), |replica| a_drive(replica, &[])).await;
+    let files = crate::ports::open_files_here(&hq, DB).expect("opens");
+    let folder = dir.path().join("tg");
+    std::fs::create_dir_all(folder.join("notes")).expect("the folder");
+    files.set_folder("tg", &folder).expect("the folder");
+    std::fs::write(folder.join("notes/lease.md"), LEASE.3).expect("written");
+    note(&files, LEASE.0, LEASE.3);
+    let source = hq.sources()[0].clone();
+    let far = |revision: &str| {
+        let mut row = entry(FAR.0, "root1", "daleki.txt", Some(FAR.1));
+        row["revision"] = json!(revision);
+        let Value::Object(values) = row else {
+            unreachable!()
+        };
+        let op = RowOp::Upsert {
+            table: "files_entries".to_owned(),
+            values,
+            base_version: None,
+        };
+        source.replica.mutate(vec![op]).expect("a row");
+    };
+    far("1");
+    let lender = Arc::new(Lender::default());
+    let ends = lender.lend(12, &[FAR, NEAR]);
+    let scripted = Arc::new(keeper_testkit::scripted::Scripted::new(Arc::clone(
+        &source.replica,
+    )));
+    scripted.set_server({
+        let lender = Arc::clone(&lender);
+        move |name, params| {
+            assert_eq!(name, "context.replica");
+            let Some(Value::Object(row)) = lender.answer(params) else {
+                return Some(Err(keeper_ports::ReplicaError::NotSyncing));
+            };
+            Some(Ok(vec![row]))
+        }
+    });
+    let lent = keeper_ports::Source {
+        replica: scripted,
+        ..source.clone()
+    };
+    let server = target()["server"].as_str().expect("an address").to_owned();
+    let engine =
+        keeper_core::hq::kce::Context::configured(move || Some((server.clone(), lent.clone())))
+            .expect("installed");
+
+    let core = core();
+    let shell: Arc<dyn Shell> = Ports::over(Some(Arc::clone(&hq)));
+    core.bind_if_changed(dir.path(), &shell).expect("binds");
+    let local = core.local();
+    let found = |text: &'static str| {
+        let local = &local;
+        async move { shown(&search(local, json!({"text": text})).await).join(", ") }
+    };
+    let until = |text: &'static str, name: &'static str, what: &'static str| async move {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while found(text).await != name {
+            assert!(Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    until("gaśnie", "daleki.txt", "never read from the snapshot").await;
+    assert!(now_ms() < ends);
+    while now_ms() < ends {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(found("gaśnie").await, "", "the lease is over");
+    assert_eq!(found("daleki").await, "daleki.txt", "its name");
+    until("\"two months of rent\"", "The flat", "it is in the folder").await;
+    let kept = || {
+        ["search", "search-wal"].iter().any(|file| {
+            let file = index_of(dir.path()).with_extension(file);
+            let bytes = std::fs::read(file).unwrap_or_default();
+            bytes.windows(7).any(|part| part == "gaśnie".as_bytes())
+        })
+    };
+    assert!(
+        eventually(|| !kept()).await,
+        "its text is still on the disk"
+    );
+
+    // The server is back, and the drive moves on.
+    lender.lend(600, &[FAR, NEAR]);
+    far("2");
+    until("gaśnie", "daleki.txt", "never read again").await;
+    // The next snapshot is without it, though the lease runs.
+    lender.lend(600, &[NEAR]);
+    far("3");
+    until("gaśnie", "", "what is lent no more still answers").await;
+    until("\"two months of rent\"", "The flat", "it is in the folder").await;
+    drop(engine);
+    core.stop_search();
 }
 
 /// E05-REQ-05 with the installed model: a question in Polish finds the passage
@@ -668,6 +985,44 @@ async fn a_polish_question_finds_an_english_passage() {
     println!("{loads:?}");
     assert_eq!(loads.len(), 1);
     drop(w.keeperd.stop().await);
+}
+
+/// The processor's time of this process, in milliseconds.
+#[cfg(target_os = "linux")]
+fn processor() -> u64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").expect("the process");
+    let (_, fields) = stat.rsplit_once(") ").expect("a name");
+    let ticks = fields.split(' ').skip(11).take(2);
+    ticks.map(|n| n.parse::<u64>().expect("ticks") * 10).sum()
+}
+
+/// A drive most of whose files are not on this device, as the largest one's
+/// 44 000 are not, costs an idle keeperd nothing once it has asked for each.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "takes minutes"]
+async fn what_is_not_here_costs_an_idle_keeperd_nothing() {
+    let dir = private_dir();
+    let rows: Vec<Value> = (0..44_000)
+        .map(|n| {
+            let (id, name) = (format!("far{n:06}"), format!("far-{n:06}.md"));
+            entry(&id, "dir1", &name, Some(&format!("text {n}")))
+        })
+        .collect();
+    let hq = holding(dir.path(), |replica| a_drive(replica, &rows)).await;
+    let core = core();
+    let shell: Arc<dyn Shell> = Ports::over(Some(Arc::clone(&hq)));
+    core.bind_if_changed(dir.path(), &shell).expect("binds");
+    until_built(&core.local()).await;
+    println!("built with {} ms of the processor", processor());
+    // The first sweep of the log, and what else follows a build.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let before = processor();
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    let took = processor() - before;
+    println!("two minutes of rest: {took} ms");
+    assert!(took < 500, "{took} ms");
+    core.stop_search();
 }
 
 /// What an ignored test reads from its environment.

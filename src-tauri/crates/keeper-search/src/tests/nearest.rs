@@ -37,6 +37,11 @@ fn at(cosines: impl Iterator<Item = f32>) -> World {
     world
 }
 
+/// Thirty-five that are all nearer than 0.6, no two alike.
+fn nearer() -> impl Iterator<Item = f32> {
+    (0..35_u8).map(|n| 0.95 - 0.01 * f32::from(n))
+}
+
 fn said(cosine: f32) -> String {
     format!("To jest tekst, a jego kąt {cosine} mówi wszystko.")
 }
@@ -69,17 +74,43 @@ fn the_nearest_are_there_even_when_none_is_near() {
     // quarter of what 0.69 is.
     let hits = asked.hits(GraphSearchMode::Best, "coś całkiem innego");
     assert_eq!(titles(&hits), names(0, 20));
-    // Copies of one text are as near as one another, so all are there or none.
-    for n in 0..5 {
-        world.file(200 + n, ROOT, &format!("k{n}.md"), said(0.4));
+    // Copies of one text are as near as one another. They take one place, so
+    // only the last of the thirty gives way to them.
+    for n in 0..40 {
+        world.file(200 + n, ROOT, &format!("k{n}.md"), said(0.6995));
     }
-    asked.until_built();
     until("the copies are there", || {
-        asked
-            .hits(GraphSearchMode::Meaning, "coś całkiem innego")
-            .len()
-            == 35
+        let hits = asked.hits(GraphSearchMode::Meaning, "coś całkiem innego");
+        let titles = titles(&hits);
+        let copies = titles.iter().filter(|title| title.starts_with('k')).count();
+        let others = titles.iter().filter(|title| title.starts_with('n')).count();
+        (copies, others) == (40, 29)
     });
+    // Who leaves some out afterwards is given all that are near at all.
+    let mut question = SearchQuestion {
+        text: "coś całkiem innego".to_owned(),
+        mode: GraphSearchMode::Best,
+        nodes: false,
+        nearest: None,
+        most: 100,
+        until: None,
+    };
+    let all = asked
+        .0
+        .rank(SERVER, DB, &question)
+        .expect("an index")
+        .ranked;
+    assert_eq!(all.len(), 40 + 38);
+    let near = |hit: &SearchRanked| hit.near.expect("near");
+    assert!(all.iter().all(|hit| near(hit).alone));
+    assert!(all.is_sorted_by_key(|hit| std::cmp::Reverse(near(hit).millionths)));
+    question.nearest = Some(1);
+    let one = asked
+        .0
+        .rank(SERVER, DB, &question)
+        .expect("an index")
+        .ranked;
+    assert_eq!(one.len(), 40, "one place, and all that have it");
 }
 
 #[test]
@@ -101,6 +132,28 @@ fn one_that_answers_leaves_the_rest_out_of_best() {
         let hits = asked.hits(GraphSearchMode::Meaning, text);
         assert_eq!(hits.len(), 12, "{text:?}");
     }
+    // Who leaves some out afterwards is told which are here for that alone.
+    let question = SearchQuestion {
+        text: "zwrot kaucji".to_owned(),
+        mode: GraphSearchMode::Best,
+        nodes: false,
+        nearest: None,
+        most: 100,
+        until: None,
+    };
+    let all = asked
+        .0
+        .rank(SERVER, DB, &question)
+        .expect("an index")
+        .ranked;
+    let alone = |title: &str| {
+        let hit = all.iter().find(|hit| plain(&hit.title) == title);
+        hit.and_then(|hit| hit.near).map(|near| near.alone)
+    };
+    assert_eq!(all.len(), 12);
+    assert_eq!(alone("umowa.md"), Some(false));
+    assert_eq!(alone("list.md"), Some(true), "it lacks a word");
+    assert_eq!(alone("n0.md"), Some(true), "it has none");
 }
 
 /// Two that both say all they can are still told apart, and so are two
@@ -153,7 +206,7 @@ fn a_score_is_the_same_among_few_and_among_many() {
         world.file(51, ROOT, "b.md", format!("Zwrot. {}", said(0.6)));
         world.file(52, ROOT, "c.md", format!("Zwrot. {}", said(0.35)));
     };
-    let (few, many) = (at([].into_iter()), at([0.62; 40].into_iter()));
+    let (few, many) = (at([].into_iter()), at(nearer()));
     mine(&few);
     mine(&many);
     let (few, many) = (asked_of(&few), asked_of(&many));
@@ -161,9 +214,9 @@ fn a_score_is_the_same_among_few_and_among_many() {
         few.hits(GraphSearchMode::Best, "zwrot"),
         many.hits(GraphSearchMode::Best, "zwrot"),
     );
-    assert_eq!((alone.len(), among.len()), (3, 42));
+    assert_eq!((alone.len(), among.len()), (3, 32));
     assert!(score_of(&alone, 50) > 0);
-    assert_eq!(score_of(&among, 50), 0, "forty are nearer");
+    assert_eq!(score_of(&among, 50), 0, "thirty are nearer");
     for entry in [51, 52] {
         assert_eq!(score_of(&alone, entry), score_of(&among, entry));
     }
@@ -183,7 +236,7 @@ fn a_score_is_the_same_among_few_and_among_many() {
 /// What is not asked for takes no place among the nearest.
 #[test]
 fn the_nearest_are_counted_among_what_is_asked_for() {
-    let world = at([0.8; 40].into_iter());
+    let world = at(nearer());
     for n in 0..3 {
         world.node(50 + n, &format!("Węzeł {n}"), &said(0.6), json!({}));
     }
@@ -192,6 +245,7 @@ fn the_nearest_are_counted_among_what_is_asked_for() {
         text: "zwrot".to_owned(),
         mode: GraphSearchMode::Meaning,
         nodes: false,
+        nearest: Some(NEAREST),
         most: 100,
         until: None,
     };
@@ -199,7 +253,12 @@ fn the_nearest_are_counted_among_what_is_asked_for() {
         let ranking = asked.0.rank(SERVER, DB, question).expect("an index");
         titles(&ranking.ranked)
     };
-    assert_eq!(rank(&question).len(), 40, "the files alone");
+    let files = rank(&question);
+    assert_eq!(files.len(), 30);
+    assert!(
+        files.iter().all(|title| title.ends_with(".md")),
+        "{files:?}"
+    );
     question.nodes = true;
     let mut found = rank(&question);
     found.sort();

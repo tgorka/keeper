@@ -3,9 +3,11 @@
 //! that answers what it is told to, so that what is shown is this module's
 //! doing. The fixture is fictional.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use keeper_graph_api::{GraphSearchMode, GraphSearchState, SearchRanking};
+use keeper_graph_api::{GraphSearchState, SearchNear, SearchRanking};
 use keeper_ports::{Replica, RowOp};
 use keeper_replica::SyncularReplica;
 use keeper_runtime::LocalDispatcher;
@@ -13,7 +15,9 @@ use keeper_runtime_api::{ErrorCode, OpError};
 use serde_json::{json, Value};
 use tempfile::{tempdir, TempDir};
 
+use super::asked::PLACES;
 use super::*;
+use crate::cypher::asked::TURN;
 use crate::journey_tests::Recording;
 use crate::module::{DomainBinding, GraphConfig, GraphModule};
 use crate::river_tests::{edge, id, node, open, target, unknown, upsert, DB, SERVER};
@@ -170,6 +174,7 @@ fn hit(node: Option<u32>, entry: Option<u32>, score: u32, title: &str) -> Search
             .map(|(text, hit)| part(text, hit))
             .collect(),
         passage: vec![part("when the ", false), part("water", true)],
+        near: None,
     }
 }
 
@@ -527,7 +532,6 @@ async fn pages_are_cut_from_what_is_there() {
     }
     let expected: Vec<String> = (0..700).map(|n| format!("Buoy {n}")).collect();
     assert_eq!(seen, expected);
-    assert!(w.told.asked().iter().all(|(.., asked)| asked.most <= MOST));
 }
 
 /// With no index, or one that cannot answer now, the names do, and their
@@ -564,6 +568,225 @@ async fn a_filter_of_nodes_asks_the_index_for_nodes_alone() {
     w.search(json!({"text": "water", "tags": ["boat"]})).await;
     let nodes: Vec<bool> = w.told.asked().iter().map(|(.., q)| q.nodes).collect();
     assert_eq!(nodes, [false, true, true]);
+}
+
+/// What a filter leaves out, or is gone, never hides what would come after it:
+/// an index is asked further. And more than are shown are told as that.
+#[tokio::test]
+async fn a_full_ranking_with_too_few_left_is_asked_further() {
+    let w = World::new();
+    // Nodes of another kind, or that are no more, before the one asked for.
+    let others = |many: u32| (0..many).map(|n| hit(Some(5_000 + n), None, 900, "Nobody"));
+    let told = |many: u32| {
+        let mut ranked: Vec<SearchRanked> = others(many).collect();
+        ranked.push(hit(Some(TIDES), None, 800, "Tide tables"));
+        w.rank(ranked);
+    };
+    told(3_000);
+    for input in [
+        json!({"text": "water"}),
+        json!({"text": "water", "tags": ["sea"]}),
+    ] {
+        let found = w.search(input).await;
+        assert_eq!((found.count, found.hits.len(), found.next), (1, 1, None));
+    }
+    let most: Vec<usize> = w.told.asked().iter().map(|(.., q)| q.most).collect();
+    assert_eq!(most, [1_001, 10_010, 1_001, 10_010]);
+    // One that is not full is all there is.
+    told(999);
+    assert_eq!(w.search(json!({"text": "water"})).await.count, 1);
+    assert_eq!(w.told.asked().len(), 5);
+}
+
+/// A question more than a thousand hits answer: a count that says so on every
+/// page, the pages of the first thousand, and no more of them.
+#[tokio::test]
+async fn a_count_past_the_most_shown_says_that_there_are_more() {
+    let w = World::new();
+    let files = |many: u32| {
+        let rows =
+            (0..many).map(|n| entry(6_000 + n, DRIVE, &format!("water {n}.md"), "file", "live"));
+        w.replica.mutate(rows.collect()).expect("seeded");
+        let ranked = (0..many).map(|n| hit(None, Some(6_000 + n), 900, "water"));
+        w.rank(ranked.collect());
+    };
+    files(1_000);
+    let last = json!({"text": "water", "limit": 100, "after": "900"});
+    let found = w.search(last.clone()).await;
+    assert_eq!(
+        (found.count, found.hits.len(), found.next),
+        (1_000, 100, None)
+    );
+    files(1_300);
+    let first = w.search(json!({"text": "water", "limit": 100})).await;
+    assert_eq!((first.count, first.next.as_deref()), (1_001, Some("100")));
+    let found = w.search(last).await;
+    assert_eq!(
+        (found.count, found.hits.len(), found.next),
+        (1_001, 100, None)
+    );
+    let past = json!({"text": "water", "after": "1000"});
+    let found = w.search(past).await;
+    assert_eq!(
+        (found.count, found.hits.len(), found.next),
+        (1_001, 0, None)
+    );
+}
+
+/// `thing` ranked for how near its meaning is, and nothing else if `alone`.
+fn near(mut thing: SearchRanked, millionths: u32, alone: bool) -> SearchRanked {
+    thing.score = millionths / 1_000;
+    thing.near = Some(SearchNear { millionths, alone });
+    thing
+}
+
+/// The nearest are the nearest of what may be shown: what is gone or outside
+/// the filters takes none of their places, and copies take one together.
+#[tokio::test]
+async fn the_nearest_are_counted_after_the_filters() {
+    let w = World::new();
+    let ops = (0..70).flat_map(|n| {
+        let holder = if n < 45 { WORK } else { NOTES };
+        [
+            node(300 + n, "Resource", &format!("Note {n}"), json!({})),
+            edge(400 + n, "contains", holder, 300 + n, json!({})),
+        ]
+    });
+    w.replica.mutate(ops.collect()).expect("notes");
+    // Two are gone, 45 outside the collection, and the farthest five say one
+    // thing, which is the thirtieth of them.
+    let note = |n: u32, near_by: u32| {
+        near(
+            hit(Some(300 + n), None, 0, &format!("Note {n}")),
+            near_by,
+            true,
+        )
+    };
+    let mut ranked = vec![
+        near(hit(Some(OLD), None, 0, "Old chart"), 990_000, true),
+        near(hit(None, Some(GONE), 0, "gone.md"), 980_000, true),
+    ];
+    ranked.extend((0..65).map(|n| note(n, 900_000 - n * 10_000)));
+    ranked.extend((65..70).map(|n| note(n, 200_000)));
+    w.rank(ranked);
+    let titles =
+        |from: u32, to: u32| -> Vec<String> { (from..to).map(|n| format!("Note {n}")).collect() };
+    let ask = json!({"text": "water", "mode": "meaning", "limit": 100});
+    let all = w.search(ask.clone()).await;
+    assert_eq!((shown(&all), all.count), (titles(0, 30), 30));
+    let mut within = ask;
+    within["collection"] = json!(id(NOTES));
+    let some = w.search(within.clone()).await;
+    assert_eq!((shown(&some), some.count), (titles(45, 70), 25));
+    // In `best` the nearest of them says how near is near.
+    within["mode"] = json!("best");
+    let best = w.search(within.clone()).await;
+    assert_eq!(shown(&best), titles(45, 70), "450 and a quarter of it");
+    let asked = w.told.asked();
+    let nearest: Vec<Option<usize>> = asked.iter().map(|(.., q)| q.nearest).collect();
+    assert_eq!(nearest, [Some(60), None, None]);
+
+    // What has the words is there however far its meaning is, and takes its
+    // place among the nearest too.
+    let mut ranked: Vec<SearchRanked> = (45..70).map(|n| note(n, 900_000 - n * 1_000)).collect();
+    ranked.push(near(hit(Some(TIDES), None, 0, "Tide table"), 1, false));
+    ranked.push(hit(Some(NOTES), None, 5, "Notes"));
+    ranked.push(note(0, 950_000));
+    w.rank(ranked);
+    within["mode"] = json!("best");
+    let best = w.search(within).await;
+    let mut expected = titles(45, 70);
+    expected.push("Tide table".to_owned());
+    assert_eq!(shown(&best), expected);
+}
+
+/// The same with a real index: five notes of one collection, forty nearer
+/// ones in another, and before none of the five was a hit.
+#[tokio::test]
+async fn a_collection_s_notes_are_found_by_meaning_whatever_is_nearer_elsewhere() {
+    struct NoTexts;
+    impl keeper_search::Texts for NoTexts {
+        fn read(&self, _: &keeper_search::Entry) -> keeper_search::Read {
+            keeper_search::Read::NotHere
+        }
+    }
+    /// A text is as near every question as it says in its last word.
+    struct Told;
+    impl keeper_search::Embedder for Told {
+        fn profile(&self) -> &str {
+            "told"
+        }
+        fn dimensions(&self) -> usize {
+            2
+        }
+        fn query(&self, _: &str) -> Option<Vec<f32>> {
+            Some(vec![1.0, 0.0])
+        }
+        fn passage(&self, text: &str) -> Option<Vec<f32>> {
+            let last = text.split_whitespace().last();
+            let near: f32 = last.and_then(|last| last.parse().ok()).unwrap_or(0.0);
+            Some(vec![near, (1.0 - near * near).sqrt()])
+        }
+    }
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    replica.mutate(harbour()).expect("seeded");
+    let ops = (0..45_u32).flat_map(|n| {
+        let (holder, near) = match n {
+            0..40 => (WORK, 0.8 - f64::from(n) * 0.004),
+            _ => (NOTES, 0.55),
+        };
+        let mut note = node(300 + n, "Resource", &format!("Note {n}"), json!({}));
+        if let RowOp::Upsert { values, .. } = &mut note {
+            values.insert("description".to_owned(), json!(format!("It is {near:.3}")));
+        }
+        [note, edge(400 + n, "contains", holder, 300 + n, json!({}))]
+    });
+    replica.mutate(ops.collect()).expect("notes");
+    let index = Arc::new(keeper_search::Indexes::open(vec![keeper_search::Domain {
+        server: SERVER.to_owned(),
+        source: Source {
+            database: DB.to_owned(),
+            replica: Arc::clone(&replica) as Arc<dyn Replica>,
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        },
+        file: dir.path().join("graph.search"),
+        texts: Arc::new(NoTexts),
+        embedder: Some(Arc::new(Told)),
+    }]));
+    Arc::clone(&index).follow();
+    let d = dispatcher(
+        Arc::clone(&replica) as Arc<dyn Replica>,
+        Some(Arc::clone(&index) as Arc<dyn SearchIndex>),
+    );
+    let ask_in = |mode: &str| json!({"text": "water", "mode": mode, "collection": id(NOTES)});
+    let began = std::time::Instant::now();
+    loop {
+        let answer = ask(&d, ask_in("meaning")).await.expect("an answer");
+        let state = (answer.index.words, answer.index.meaning);
+        if state == (GraphSearchState::Ready, GraphSearchState::Ready) {
+            break;
+        }
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(60),
+            "{answer:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    for mode in ["meaning", "best"] {
+        let mut found = shown(&ask(&d, ask_in(mode)).await.expect("an answer"));
+        found.sort();
+        let five: Vec<String> = (40..45).map(|n| format!("Note {n}")).collect();
+        assert_eq!(found, five, "{mode}");
+        let everywhere = json!({"text": "water", "mode": mode, "limit": 100});
+        let all = shown(&ask(&d, everywhere).await.expect("an answer"));
+        assert!(
+            all.len() <= 31 && all.iter().all(|t| !five.contains(t)),
+            "{all:?}"
+        );
+    }
+    index.stop();
 }
 
 #[test]
@@ -621,4 +844,207 @@ async fn a_text_or_a_page_out_of_bounds_is_refused() {
     // Longer than a name is looked for, and still a question.
     let long = json!({"text": "x".repeat(MAX_TEXT)});
     assert_eq!(w.search(long).await.count, 0);
+}
+
+// ── who searches, and how many at once ─────────────────────────────────
+
+/// An index that works on every question until nobody waits for the answer,
+/// where it looks (`looks`), else until the test is done with it.
+struct Busy {
+    looks: bool,
+    done: AtomicBool,
+    now: AtomicUsize,
+    most: AtomicUsize,
+}
+
+impl Busy {
+    fn new(looks: bool) -> Arc<Self> {
+        Arc::new(Self {
+            looks,
+            done: AtomicBool::new(false),
+            now: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
+        })
+    }
+
+    /// Wait until `n` questions are worked on.
+    async fn until(&self, n: usize) {
+        let begun = Instant::now();
+        while self.now.load(Ordering::SeqCst) != n {
+            let now = self.now.load(Ordering::SeqCst);
+            assert!(begun.elapsed() < Duration::from_secs(20), "{now}, not {n}");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+}
+
+impl SearchIndex for Busy {
+    fn rank(&self, _: &str, _: &str, question: &SearchQuestion) -> Option<SearchRanking> {
+        let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(now, Ordering::SeqCst);
+        // The time alone would end it too, and hide that it was let go of.
+        let until = question.until.as_ref().expect("a time");
+        let off = || self.looks && until.off.load(Ordering::SeqCst);
+        // A test that failed is not kept for ever by what still runs.
+        let begun = Instant::now();
+        let kept = || begun.elapsed() < Duration::from_secs(25);
+        while !self.done.load(Ordering::SeqCst) && !off() && kept() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.now.fetch_sub(1, Ordering::SeqCst);
+        None
+    }
+}
+
+impl World {
+    fn source(&self) -> Source {
+        Source {
+            database: DB.to_owned(),
+            replica: Arc::clone(&self.replica) as Arc<dyn Replica>,
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        }
+    }
+
+    /// A search for a caller at this device (`local`) or on the socket.
+    fn asked(
+        &self,
+        index: &Arc<impl SearchIndex + 'static>,
+        local: bool,
+    ) -> tokio::task::JoinHandle<Result<Value, OpError>> {
+        let input = json!({"target": target(), "text": "tide"});
+        let input = serde_json::from_value(input).expect("an input");
+        let index = Arc::clone(index) as Arc<dyn SearchIndex>;
+        tokio::spawn(super::asked(self.source(), input, Some(index), local))
+    }
+}
+
+/// Agents fill every place there is for them: they are told so in good time,
+/// wait without a thread, and never keep the person out.
+#[tokio::test(start_paused = true)]
+async fn agents_never_take_the_person_s_search() {
+    let w = World::new();
+    let mut agents = Vec::new();
+    while let Some(place) = PLACES.enter(false, Duration::ZERO).await {
+        agents.push(place);
+    }
+    assert_eq!(agents.len(), 3);
+
+    let begun = tokio::time::Instant::now();
+    let refused = w.asked(&w.told, false).await.expect("no panic");
+    let refused = refused.expect_err("no place");
+    assert!(begun.elapsed() >= TURN && begun.elapsed() < 2 * TURN);
+    assert_eq!(refused.code, ErrorCode::ResourceExhausted);
+    assert_eq!(refused.reason, "searches_running");
+    assert!(refused.retryable);
+    assert_eq!(
+        refused.detail,
+        "Other searches are still running. Try again in a moment."
+    );
+    assert!(w.told.asked().is_empty());
+
+    // Many more wait in line, and the person passes them every time.
+    let waiting: Vec<_> = (0..100).map(|_| w.asked(&w.told, false)).collect();
+    tokio::task::yield_now().await;
+    let begun = tokio::time::Instant::now();
+    for asked in 1..=20 {
+        w.search(json!({"text": "tide"})).await;
+        assert_eq!(w.told.asked().len(), asked, "nobody else's");
+    }
+    assert!(begun.elapsed() < TURN, "{:?}", begun.elapsed());
+    waiting.iter().for_each(tokio::task::JoinHandle::abort);
+
+    // One that ends lets the next in.
+    let next = w.asked(&w.told, false);
+    tokio::task::yield_now().await;
+    agents.pop();
+    assert!(next.await.expect("no panic").is_ok());
+}
+
+/// Who types asks with every letter, and the window waits for each answer,
+/// also one it no longer needs. The newest is searched at once, even where
+/// all those before it are still at work and agents have every place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_person_s_newest_question_waits_for_none_before_it() {
+    let w = World::new();
+    let mut agents = Vec::new();
+    while let Some(place) = PLACES.enter(false, Duration::ZERO).await {
+        agents.push(place);
+    }
+    let busy = Busy::new(false);
+    let mut typed = Vec::new();
+    for letters in 1..=12 {
+        typed.push(w.asked(&busy, true));
+        busy.until(letters).await;
+    }
+    let answer = tokio::time::timeout(TURN / 2, w.asked(&w.told, true)).await;
+    let answer = answer.expect("it waited for those before it");
+    assert!(answer.expect("no panic").is_ok(), "none is refused");
+    busy.done.store(true, Ordering::SeqCst);
+    for one in typed {
+        assert!(one.await.expect("no panic").is_ok());
+    }
+}
+
+/// A search nobody waits for ends, and the places of those on the socket are
+/// free only then: however many they let go of, no more run than there are
+/// places for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_search_let_go_of_ends_and_then_frees_its_place() {
+    let w = World::new();
+    let looks = Busy::new(true);
+    for _ in 0..12 {
+        let one = w.asked(&looks, false);
+        looks.until(1).await;
+        one.abort();
+        looks.until(0).await;
+    }
+    // Before it begins, too.
+    let one = w.asked(&looks, true);
+    looks.until(1).await;
+    one.abort();
+    looks.until(0).await;
+
+    let busy = Busy::new(false);
+    let mut calls = Vec::new();
+    for _ in 0..3 {
+        calls.push(w.asked(&busy, false));
+    }
+    busy.until(3).await;
+    calls.iter().for_each(tokio::task::JoinHandle::abort);
+    let more: Vec<_> = (0..20).map(|_| w.asked(&busy, false)).collect();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(busy.most.load(Ordering::SeqCst), 3);
+    busy.done.store(true, Ordering::SeqCst);
+    for one in more {
+        assert!(one.await.expect("no panic").is_ok());
+    }
+    assert!(busy.most.load(Ordering::SeqCst) <= 3);
+}
+
+/// The index is told until when its answer is wanted, and one that gave up
+/// then is no index that is not there: half an answer is no answer.
+#[tokio::test]
+async fn a_search_has_so_long_and_no_longer() {
+    let w = World::new();
+    let begun = Instant::now();
+    w.search(json!({"text": "tide"})).await;
+    let after = begun.elapsed();
+    let (_, _, question) = w.told.asked().remove(0);
+    let until = question.until.expect("a time");
+    let given = until.at.duration_since(begun);
+    assert!(given >= Duration::from_secs(5) && given <= Duration::from_secs(5) + after);
+
+    let input = json!({"target": target(), "text": "tide"});
+    let input = serde_json::from_value(input).expect("an input");
+    let search = |until: &Until| search(&w.source(), &input, Some(&*w.told), Some(until));
+    let past = search(&Instant::now().into()).expect_err("no time");
+    assert_eq!(past.code, ErrorCode::DeadlineExceeded);
+    assert_eq!(past.reason, "search_too_long");
+    assert_eq!(
+        past.detail,
+        "This search takes too long: it was stopped after 5 seconds. Say more of what you look for."
+    );
+    let hour = Until::from(Instant::now() + Duration::from_secs(3_600));
+    assert!(search(&hour).is_ok());
 }

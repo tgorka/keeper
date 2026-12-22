@@ -42,33 +42,51 @@ impl Later {
     }
 }
 
-/// Such a time for each of many things.
+/// Such a time for each of many things: a few soon after something said that it
+/// may come, and then once in a long while.
 pub struct Waiting {
     /// When each is asked for next, and how long it waits after that.
     each: HashMap<i64, (Instant, Duration)>,
     line: BTreeSet<(Instant, i64)>,
     first: Duration,
+    /// The longest wait between two of those few.
+    few: Duration,
     last: Duration,
 }
 
 impl Waiting {
-    pub fn new(first: Duration, last: Duration) -> Self {
+    pub fn new(first: Duration, few: Duration, last: Duration) -> Self {
         Self {
             each: HashMap::new(),
             line: BTreeSet::new(),
             first,
+            few,
             last,
         }
     }
 
-    /// `thing` is new here, whatever was known of it.
+    /// Something says that `thing` is to come, whatever was known of it.
     pub fn soon(&mut self, thing: i64) {
         self.set(thing, Instant::now() + self.first, self.first * 2);
     }
 
+    /// Nothing says so, and nobody asked for a while.
+    pub fn once(&mut self, thing: i64) {
+        self.set(thing, Instant::now() + self.first, self.last);
+    }
+
+    /// Nothing says so, and it was asked for just now.
+    pub fn late(&mut self, thing: i64) {
+        self.set(thing, Instant::now() + self.last, self.last);
+    }
+
     /// `thing` was asked for in vain.
     pub fn again(&mut self, thing: i64, wait: Duration) {
-        let next = (wait * 2).min(self.last);
+        let next = if wait * 2 > self.few {
+            self.last
+        } else {
+            wait * 2
+        };
         self.set(thing, Instant::now() + wait, next);
     }
 
@@ -114,7 +132,7 @@ mod tests {
     #[test]
     fn each_thing_waits_by_itself() {
         let unit = Duration::from_millis(20);
-        let mut waiting = Waiting::new(unit, unit * 4);
+        let mut waiting = Waiting::new(unit, unit * 2, unit * 4);
         waiting.soon(1);
         waiting.soon(2);
         assert!(waiting.come(9).is_empty(), "not yet");
@@ -135,5 +153,12 @@ mod tests {
         // Put back, its turn is at once and its wait what it was.
         waiting.still(1, unit * 2);
         assert_eq!(waiting.come(9), [(1, unit * 2)]);
+        // Not expected, it is asked for once and then rarely, or rarely.
+        waiting.once(1);
+        waiting.late(2);
+        std::thread::sleep(unit * 2);
+        assert_eq!(waiting.come(9), [(1, unit * 4)]);
+        std::thread::sleep(unit * 3);
+        assert_eq!(waiting.come(9), [(2, unit * 4)]);
     }
 }

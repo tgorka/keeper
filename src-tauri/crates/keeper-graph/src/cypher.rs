@@ -29,7 +29,7 @@
 //! `graph.search` asks. The index ranks, the graph decides: what it no longer
 //! shows, and a file with no node, is passed over ([`Searches`]).
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -41,7 +41,7 @@ use keeper_cypher::{
 use keeper_graph_api::{
     Cypher, GraphCypherCellKind, GraphCypherCellVm, GraphCypherProblemVm, GraphCypherRelationVm,
     GraphCypherVm, GraphPlacedNodeVm, GraphRiverNodeVm, GraphRiverPriority, GraphSearchMode,
-    GraphSearchState, SearchIndex, SearchQuestion, SearchRanked, SearchRanking,
+    GraphSearchState, SearchIndex, SearchQuestion, SearchRanked, SearchRanking, Until, NEAREST,
 };
 use keeper_ports::{LinkState, Replica, Source};
 use keeper_runtime_api::OpError;
@@ -130,7 +130,11 @@ pub fn cypher(
         server: &input.target.server,
         source,
         drawn: &drawn,
-        begun,
+        until: Until {
+            at: begun + budget.deadline,
+            off: Arc::clone(&call.off),
+        },
+        building: Cell::new(false),
         at: OnceCell::new(),
         answered: RefCell::default(),
     };
@@ -145,6 +149,9 @@ pub fn cypher(
         Ok(None) => {}
         Ok(Some(table)) => drawn.print(table, &input.query, &mut vm),
         Err(problem) => vm.problem = Some(mistake(&problem, &input.query)),
+    }
+    if vm.problem.is_none() && procedures.building.get() {
+        vm.note = Some(STILL_BUILT.to_owned());
     }
     vm.elapsed_ms = elapsed(begun);
     Ok(vm)
@@ -231,6 +238,9 @@ const MOST_YIELDED: usize = 500;
 /// of a passage, each a part of its own where every other one matches, a title
 /// cut the same way, and what was read to rank it.
 const RANKED: usize = 40 << 10;
+/// Said beside a table whose rows cannot say it.
+const STILL_BUILT: &str =
+    "The index is still being built, so a search in this query may miss some.";
 /// What the answers kept for one query come to at most.
 const ANSWERS: usize = 16 << 20;
 
@@ -241,8 +251,10 @@ struct Searches<'a> {
     source: &'a Source,
     /// The graph the query reads.
     drawn: &'a Drawn,
-    /// When the query began: a search is part of its time.
-    begun: Instant,
+    /// A search is part of the query's time, and ends with it.
+    until: Until,
+    /// An index that is still being built was asked.
+    building: Cell<bool>,
     /// Where each node is, by its id, once a search was made.
     at: OnceCell<HashMap<&'a str, usize>>,
     answered: RefCell<Answered>,
@@ -302,7 +314,6 @@ impl Searches<'_> {
         room: &Room<'_>,
     ) -> Result<Vec<Vec<Value>>, Unanswered> {
         let (mode, text, wanted) = asked;
-        let until = self.begun + Duration::from_secs(SECONDS);
         let mut most = *wanted;
         loop {
             let _ranking = room.take(most.saturating_mul(RANKED))?;
@@ -310,14 +321,20 @@ impl Searches<'_> {
                 text: text.clone(),
                 mode: *mode,
                 nodes: true,
+                nearest: Some(NEAREST),
                 most,
-                until: Some(until),
+                until: Some(self.until.clone()),
             };
             // None too when the time is up; the query then says that instead.
             let ranking = index
                 .rank(self.server, &self.source.database, &question)
                 .ok_or_else(|| self.no_index())?;
             by_meaning(*mode, &ranking)?;
+            let of_meaning = *mode != GraphSearchMode::Words
+                && ranking.index.meaning == GraphSearchState::Building;
+            if of_meaning || ranking.index.words == GraphSearchState::Building {
+                self.building.set(true);
+            }
             // A few that are missing are not the end: an index leaves out what
             // went while it looked.
             let all = ranking.ranked.len() < most - most / 10;

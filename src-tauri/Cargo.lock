@@ -4466,6 +4466,7 @@ dependencies = [
 name = "keeper-cypher"
 version = "0.14.4"
 dependencies = [
+ "cap",
  "regex-automata",
  "regex-syntax",
  "serde_json",

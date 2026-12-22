@@ -32,15 +32,15 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::time::Instant;
 
 use keeper_graph_api::{
-    GraphSearchMode, GraphSearchPartVm, GraphSearchReason, GraphSearchState, SearchQuestion,
-    SearchRanked, SearchRanking,
+    GraphSearchMode, GraphSearchPartVm, GraphSearchReason, GraphSearchState, SearchNear,
+    SearchQuestion, SearchRanked, SearchRanking, Until,
 };
 use rusqlite::{params, CachedStatement, Connection, OptionalExtension, Row};
 
-use crate::drive::{Drive, Known};
+use crate::drive::{Drive, Known, Memory};
 use crate::excerpt;
 use crate::lists::{listed, Lists};
-use crate::meaning::Near;
+use crate::meaning::{millionths, Near};
 use crate::question::{nearness, Has, How, Mark, Question, Unit, Words};
 use crate::store::{names_row, rows_of, thing_of, Trouble};
 
@@ -76,7 +76,8 @@ const BY_MEANING: f32 = 0.8;
 const SAYS: f32 = 0.05;
 
 pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, Trouble> {
-    let mut index = drive.index();
+    let silent = drive.silent();
+    let mut index = drive.index(silent);
     let mut asked = Question::of(&question.text);
     if question.mode == GraphSearchMode::Best {
         asked = asked.with_forms();
@@ -90,9 +91,10 @@ pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, T
     }
     let mut late = false;
     let since = Instant::now();
-    let in_time = || match question.until {
-        Some(until) if Instant::now() >= until => Err(Trouble::TimeUp),
-        _ => Ok(()),
+    let until = question.until.as_ref();
+    let in_time = || match until.is_some_and(Until::over) {
+        true => Err(Trouble::TimeUp),
+        false => Ok(()),
     };
     in_time()?;
     let encoder = drive
@@ -106,12 +108,13 @@ pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, T
         // One look at the file, whatever is written meanwhile.
         let snapshot = db.unchecked_transaction()?;
         lists.renew(&snapshot)?;
-        let shut = shut_out(drive, db, &asked)?;
-        let wanted = Wanted {
-            shut: &shut,
+        let mut wanted = Wanted {
+            shut: HashSet::new(),
             nodes: question.nodes,
+            silent,
             in_time: &in_time,
         };
+        wanted.shut = shut_out(drive, db, &asked, &wanted)?;
         // The words are looked for while the encoder works.
         let mut worded = match question.mode {
             GraphSearchMode::Meaning if encoder.is_some() => None,
@@ -119,8 +122,8 @@ pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, T
         };
         let near = match encoder {
             None => Near::default(),
-            Some(encoder) => match encoder.answer(&asked.meant, since, question.until) {
-                Some(vector) => near(drive, question.mode, &vector, &wanted),
+            Some(encoder) => match encoder.answer(&asked.meant, since, until) {
+                Some(vector) => near(drive, question, &vector, &wanted),
                 None => {
                     // The vector is kept when it comes, so asking again finds
                     // more.
@@ -157,28 +160,42 @@ type InTime<'a> = &'a dyn Fn() -> Result<(), Trouble>;
 const WALKED: usize = 8_192;
 
 /// Which things are ranked at all, and until when they are looked for.
-struct Wanted<'a> {
-    shut: &'a HashSet<i64>,
-    nodes: bool,
-    in_time: InTime<'a>,
+pub(crate) struct Wanted<'a> {
+    pub shut: HashSet<i64>,
+    pub nodes: bool,
+    /// What the texts that are lent say is not told.
+    pub silent: bool,
+    pub in_time: InTime<'a>,
 }
 
 impl Wanted<'_> {
     fn has(&self, home: i64, known: Known) -> bool {
         (known.node || !self.nodes) && !self.shut.contains(&home)
     }
+
+    /// Whether `row` is of a text that is not told. A name always is.
+    fn hides(&self, memory: &Memory, row: i64) -> bool {
+        self.silent && !names_row(row) && memory.known(thing_of(row)).lent
+    }
 }
 
 /// The things that have what the question shuts out, in a folder's path too.
-fn shut_out(drive: &Drive, db: &Connection, asked: &Question) -> Result<HashSet<i64>, Trouble> {
+pub(crate) fn shut_out(
+    drive: &Drive,
+    db: &Connection,
+    asked: &Question,
+    wanted: &Wanted<'_>,
+) -> Result<HashSet<i64>, Trouble> {
     let mut rows = Vec::new();
     for unit in &asked.without {
+        (wanted.in_time)()?;
         listed(db, "words", &unit.expression(), |row| rows.push(row))?;
     }
     let folders: HashSet<i64> = folders(db, &asked.without)?.into_keys().collect();
     let memory = drive.memory();
     let mut shut: HashSet<i64> = rows
         .into_iter()
+        .filter(|row| !wanted.hides(&memory, *row))
         .map(|row| memory.home(thing_of(row)))
         .collect();
     if !folders.is_empty() {
@@ -321,6 +338,9 @@ impl Worded {
                 }
             }
             let thing = thing_of(row);
+            if wanted.hides(&memory, row) {
+                continue;
+            }
             let home = memory.home(thing);
             // Written since the memory was: not counted yet.
             let Some(at) = usize::try_from(home).ok().and_then(|home| at.get_mut(home)) else {
@@ -380,7 +400,7 @@ fn folders(db: &Connection, units: &[Unit]) -> Result<HashMap<i64, u32>, Trouble
 
 /// How near the question each thing's nearest passage is. Only what is
 /// wanted is counted among the nearest.
-fn near(drive: &Drive, mode: GraphSearchMode, question: &[i8], wanted: &Wanted<'_>) -> Near {
+fn near(drive: &Drive, asked: &SearchQuestion, question: &[i8], wanted: &Wanted<'_>) -> Near {
     let memory = drive.memory();
     let Some(vectors) = &memory.vectors else {
         return Near::default();
@@ -388,7 +408,7 @@ fn near(drive: &Drive, mode: GraphSearchMode, question: &[i8], wanted: &Wanted<'
     let mut near: HashMap<i64, (f32, i64)> = HashMap::new();
     vectors.compare(question, |row, cosine| {
         let nearness = vectors.meaning.nearness(cosine);
-        if nearness > 0.0 {
+        if nearness > 0.0 && !wanted.hides(&memory, row) {
             let nearest = near.entry(memory.home(thing_of(row))).or_insert((0.0, row));
             // The first of equals, whatever order they are held in.
             if nearness > nearest.0 || nearness == nearest.0 && row < nearest.1 {
@@ -397,7 +417,7 @@ fn near(drive: &Drive, mode: GraphSearchMode, question: &[i8], wanted: &Wanted<'
         }
     });
     near.retain(|home, _| wanted.has(*home, memory.known(*home)));
-    Near::new(near, mode)
+    Near::new(near, asked.nearest, asked.mode)
 }
 
 /// Where a thing stands among the others: by its score, then by what
@@ -440,6 +460,8 @@ struct Candidate<'a> {
     known: Known,
     side: Option<&'a Side>,
     near: Option<(f32, i64)>,
+    /// Its words are not enough: it is here because it is among the nearest.
+    alone: bool,
     /// What reading it came to.
     read: Option<Box<Read<'a>>>,
 }
@@ -577,6 +599,7 @@ fn candidates<'a>(
             known,
             side,
             near,
+            alone: side.is_none(),
             read: None,
         }
     };
@@ -593,9 +616,12 @@ fn candidates<'a>(
     for side in &worded.sides {
         let (near, found) = (near.get(side.home), near.finds(side.home));
         // Even without every word, a thing that means the question is one.
-        let enough = !worded.whole || side.all() == asked.all() || found;
-        if enough && side.all() & quoted == quoted {
-            candidates.push(candidate(side.home, Some(side), near));
+        let enough = !worded.whole || side.all() == asked.all();
+        if (enough || found) && side.all() & quoted == quoted {
+            candidates.push(Candidate {
+                alone: !enough,
+                ..candidate(side.home, Some(side), near)
+            });
         }
         if found {
             known.insert(side.home);
@@ -787,13 +813,9 @@ impl<'a> Judge<'a> {
             let mut next: Vec<Candidate<'a>> = next.collect();
             next.sort_unstable_by_key(|candidate| candidate.place.home);
             for mut candidate in next {
-                let most = candidate.place;
+                // No better than it was held to be, unless it was written at this
+                // very moment: then it stands where it is now.
                 if self.read(&mut candidate)? {
-                    debug_assert!(
-                        candidate.place <= most,
-                        "{:?}, not {most:?}",
-                        candidate.place
-                    );
                     best.push(candidate);
                 }
             }
@@ -983,6 +1005,10 @@ impl<'a> Judge<'a> {
                 }]
             }),
             passage,
+            near: candidate.near.map(|(nearness, _)| SearchNear {
+                millionths: millionths(nearness),
+                alone: candidate.alone,
+            }),
         }))
     }
 

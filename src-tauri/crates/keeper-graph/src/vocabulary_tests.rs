@@ -1289,6 +1289,7 @@ impl SearchIndex for Everything {
             reasons: vec![GraphSearchReason::Meaning],
             title: Vec::new(),
             passage: Vec::new(),
+            near: None,
         };
         Some(SearchRanking {
             ranked: [HARBOUR, NOTES, TIDES, PILOT, JETTY].map(thing).into(),

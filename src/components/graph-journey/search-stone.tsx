@@ -30,7 +30,7 @@ import type { RiverMenuEntry } from "./context-menu";
 import { DriveMark, NodeDrives, useNodeDrives } from "./drive-marks";
 import { Chip } from "./finder";
 import type { Rect } from "./layout";
-import { awaited, namedFilters, nothingFound, quoted, whereFound } from "./search-bar";
+import { awaited, counted, namedFilters, nothingFound, quoted, whereFound } from "./search-bar";
 import type { SearchQuestion } from "./search-question";
 import { Lantern } from "./stone";
 import { Boulder, FaceList, FaceRow, fileType } from "./stone-face";
@@ -429,11 +429,12 @@ function foundLabel({ question, index }: SearchAnswer): string {
   return index?.words === "building" ? "Found so far" : "Found";
 }
 
-function foundTotal({ question, index, count: total, drives, nowhere }: SearchAnswer): string {
+function foundTotal(answer: SearchAnswer): string {
+  const { question, index, count: total, drives, nowhere } = answer;
   if (nowhere) return "nothing yet";
   if (question.how === "cypher") return `${count(total)} ${total === 1 ? "row" : "rows"}`;
-  if (index?.words === "building") return count(total);
-  return total === 0 ? "nothing" : `${count(total)} ${whereFound(drives)}`;
+  if (index?.words === "building") return counted(answer);
+  return total === 0 ? "nothing" : `${counted(answer)} ${whereFound(drives)}`;
 }
 
 const both = (all: readonly string[]) => all.join(" and ");
@@ -487,7 +488,7 @@ function Notes({
   order: SearchOrder;
   onRetry(): void;
 }) {
-  const { question, index, problem, partial, error, cut, apart, away, gone } = answer;
+  const { question, index, problem, partial, error, cut, apart, away, gone, notes } = answer;
   const said = [
     ...(gone === null
       ? []
@@ -497,6 +498,11 @@ function Notes({
     ...(index?.meaning === "absent" && question.how !== "words"
       ? ["Searching by words only: this device has no meaning model."]
       : []),
+    // Until then a question may find by its words alone what it also means.
+    ...(index?.meaning === "building" && index.words !== "building" && question.how !== "words"
+      ? ["Meanings are still being read, so more may be found soon."]
+      : []),
+    ...notes,
     ...(cut === null ? [] : [cutShort(cut, question.under !== null)]),
     ...toldApart(apart),
     ...(order !== "best" && answer.rest && !answer.more

@@ -27,6 +27,7 @@ import type {
   GraphCypherOutput,
   GraphPlacedNodeVm,
   GraphSearchInput,
+  GraphSearchOutput,
   Vocabulary,
 } from "@/lib/core/gen/operations";
 import { readVocabulary } from "../../../dev/river-cypher-fixture";
@@ -891,6 +892,47 @@ describe("the search stone (E05-REQ-16)", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Exact words" }));
     await waitFor(() => expect(screen.queryByText(sentence)).toBeNull());
   });
+
+  /** As the fixture answers, with `change` made to each drive's answer. */
+  const answering = (change: (output: GraphSearchOutput, domain: string) => GraphSearchOutput) =>
+    rig({
+      answer: (operation, input) => {
+        if (operation !== "graph.search") return undefined;
+        const asked = input as GraphSearchInput;
+        return change(searchNodes(asked), asked.target.domain);
+      },
+    });
+
+  it("says there are more where a drive stopped counting", async () => {
+    // `graph.search` counts to 1,000, and says 1,001 when there are more.
+    answering((output, domain) =>
+      domain === RIVER_DOMAIN.domain ? { ...output, count: 1_001, next: "30" } : output,
+    );
+    await opened();
+    await ask();
+    const total = (stone() as HTMLElement).querySelector(".journey-face-total")?.textContent;
+    expect(total).toMatch(/^more than 1,0\d\d in \d drives$/);
+    expect(total).not.toContain("1,001");
+  });
+
+  it("says that meanings are still being read, and asks again soon, once", async () => {
+    const transport = answering((output) => ({
+      ...output,
+      index: { ...output.index, words: "ready", meaning: "building" },
+    }));
+    await opened();
+    await ask();
+    const sentence = "Meanings are still being read, so more may be found soon.";
+    expect(within(stone() as HTMLElement).getByText(sentence)).toBeInTheDocument();
+    const asked = () => transport.calls.filter((call) => call.operation === "graph.search").length;
+    const before = asked();
+    await waitFor(() => expect(asked()).toBeGreaterThan(before), { timeout: 6_000 });
+    const again = asked();
+    await new Promise((wait) => setTimeout(wait, 4_000));
+    expect(asked()).toBe(again);
+    fireEvent.click(screen.getByRole("tab", { name: "Exact words" }));
+    await waitFor(() => expect(screen.queryByText(sentence)).toBeNull());
+  }, 20_000);
 
   it("orders by date and by name what was found", async () => {
     rig();
@@ -2030,6 +2072,7 @@ describe("a query's answer, as it is", () => {
   const rigOf = (
     rowsOf: (domain: string, limit: number) => GraphCypherCellVm[][],
     truncated = false,
+    note: string | null = null,
   ) =>
     rig({
       answer: (operation, input) => {
@@ -2046,6 +2089,7 @@ describe("a query's answer, as it is", () => {
           truncated: truncated && rows.length === limit,
           elapsed_ms: 1,
           problem: null,
+          note,
         } satisfies GraphCypherOutput;
       },
     });
@@ -2075,6 +2119,14 @@ describe("a query's answer, as it is", () => {
     expect(rows()[1]).toHaveAttribute("aria-setsize", "2");
     fireEvent.keyDown(document.activeElement as Element, { key: "ArrowUp" });
     expect(screen.getByRole("button", { name: /^Change the query/ })).toHaveFocus();
+  });
+
+  it("says once what the drives say of its rows", async () => {
+    const note = "The index is still being built, so a search in this query may miss some.";
+    rigOf(() => [[nodeCell("Harbor review")]], false, note);
+    await opened();
+    await ran();
+    expect(within(stone() as HTMLElement).getAllByText(note)).toHaveLength(1);
   });
 
   it("narrows to a collection on the bank by its own rows", async () => {

@@ -147,6 +147,7 @@ impl Files {
             transfer.download_file(content_id, reference, size, &file, progress)
         }
         .map_err(|error| labelled_or(error, &listed.path))?;
+        crate::readers::arrived(&self.at.server, &self.at.domain, &entry.id);
         self.local.note_use(&entry.id, self.now())?;
         Ok(Fetched {
             entry: listed,

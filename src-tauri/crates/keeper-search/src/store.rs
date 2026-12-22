@@ -17,7 +17,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
 use crate::lists::Lists;
 
 /// Raised with every change to what the file holds or how it was read.
-const VERSION: &str = "2";
+const VERSION: &str = "3";
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -57,9 +57,12 @@ CREATE TABLE texts (
   size INTEGER NOT NULL,
   media TEXT,
   content TEXT NOT NULL,           -- the bytes its text is wanted of
-  held TEXT                        -- the bytes the text here is of
+  held TEXT,                       -- the bytes the text here is of
+  lent INTEGER NOT NULL DEFAULT 0, -- 1: the text here is under a lease
+  slow INTEGER NOT NULL DEFAULT 0  -- how often it took too long
 );
 CREATE INDEX texts_state ON texts (state, changed);
+CREATE INDEX texts_lent ON texts (thing) WHERE lent <> 0;
 
 CREATE TABLE passages (
   id INTEGER PRIMARY KEY,
@@ -149,6 +152,9 @@ pub enum Trouble {
     /// Nobody waits for the answer any more.
     #[error("the question's time is up")]
     TimeUp,
+    /// One text takes so long that the others would wait for it.
+    #[error("one text takes too long")]
+    TooLong,
 }
 
 impl From<rusqlite::Error> for Trouble {
