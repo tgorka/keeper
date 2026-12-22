@@ -70,6 +70,11 @@ const write = (el: HTMLElement, text: string) =>
   });
 const run = (el: HTMLElement) =>
   fireEvent.keyDown(el, { key: "Enter", ctrlKey: true, keyCode: 13 });
+/** A query's answer stands, and the bar is folded for it: that is a moment later. */
+const stands = async () => {
+  await waitFor(() => expect(stone()).not.toBeNull());
+  await waitFor(() => expect(search()).toHaveAttribute("data-state", "answer"));
+};
 const leave = () =>
   fireEvent.keyDown(document.activeElement as Element, { key: "Escape", keyCode: 27 });
 /** Open the bar on its Cypher tab. */
@@ -120,7 +125,7 @@ describe("a query somebody wrote is not lost", () => {
     const query = await cypher();
     write(query, QUERY);
     run(query);
-    await waitFor(() => expect(stone()).not.toBeNull());
+    await stands();
     leave();
     await waitFor(() => expect(stone()).toBeNull());
     fireEvent.click(document.querySelector(".journey-search-field") as HTMLElement);
@@ -198,7 +203,7 @@ describe("a query somebody wrote is not lost", () => {
     const asked = await editor();
     expect(said(asked)).toMatch(/count\(file\)/);
     run(asked);
-    await waitFor(() => expect(search()).toHaveAttribute("data-state", "answer"));
+    await stands();
     fireEvent.click(screen.getByRole("button", { name: /^Change the query/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Put back what you wrote" }));
     expect(said(await editor())).toBe(QUERY);
@@ -266,7 +271,7 @@ describe("where a query is asked", () => {
     ]);
     write(query, "MATCH (f:File) RETURN f.pages");
     run(query);
-    await waitFor(() => expect(stone()).not.toBeNull());
+    await stands();
     expect(new Set(runs(t).map(({ target }) => target.domain))).toEqual(new Set([TG, NEURA]));
     const checks = t.calls.filter(({ operation }) => operation === "graph.vocabulary").slice(-2);
     expect(
@@ -312,7 +317,7 @@ describe("where a query is asked", () => {
     write(query, sprints);
     expect(await screen.findByText(`Not in ${TG} and ${HOME}.`)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Search everywhere" }));
-    await waitFor(() => expect(stone()).not.toBeNull());
+    await stands();
     expect(runs(t).map(({ target }) => target.domain)).toEqual(RIVER_DRIVES.map((d) => d.domain));
     // Nowhere on the map, it is a mistake wherever it is asked.
     fireEvent.click(screen.getByRole("button", { name: /^Change the query/ }));
@@ -365,7 +370,7 @@ describe("a query while another runs", () => {
       free();
       await slow;
     });
-    await waitFor(() => expect(stone()).not.toBeNull());
+    await stands();
     expect(new Set(runs(t).map(({ query }) => query))).toEqual(
       new Set(["MATCH (f:Folder) RETURN f", "MATCH (f:Folder) RETURN f LIMIT 5"]),
     );
