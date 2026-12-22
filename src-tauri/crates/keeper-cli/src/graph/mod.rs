@@ -387,19 +387,38 @@ async fn run(
         worker_sha256: option_env!("KEEPER_GRAPH_WORKER_SHA256"),
         ledger: embedded::LEDGER,
     };
-    let dispatcher = match crate::compose::build(
+    // Reading the index, and the model of one who asks once, is a part of the
+    // time the caller gives.
+    let began = std::time::Instant::now();
+    let deadline = deadline_ms.map(Duration::from_millis);
+    let search = match bindings.first().and_then(|b| b.source.as_ref().ok()) {
+        Some(source) => {
+            let (id, asked, source) = (verb.id.clone(), input.clone(), source.clone());
+            let (state, url) = (local.state.clone(), url.clone());
+            tokio::task::spawn_blocking(move || {
+                crate::search::existing(&id, &asked, &state, &url, &source, deadline)
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+        None => None,
+    };
+    let dispatcher = match crate::compose::build_searching(
         config,
         local.url.as_deref(),
         bindings,
         Vec::new(),
         Vec::new(),
+        search,
     ) {
         Ok((_, dispatcher)) => dispatcher,
         Err(error) => return (fail("start_refused", &error.to_string()), false, 0),
     };
     let call = dispatcher.call(&verb.id, Value::Object(input));
-    let reply = match deadline_ms {
-        Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), call).await {
+    let left = deadline.map(|deadline| deadline.saturating_sub(began.elapsed()));
+    let reply = match left {
+        Some(left) => match tokio::time::timeout(left, call).await {
             Ok(reply) => reply,
             Err(_) => Err(OpError::new(
                 ErrorCode::DeadlineExceeded,

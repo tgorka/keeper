@@ -184,6 +184,70 @@ fn incremental_pins_graph_tombstones_epochs_and_read_only_open() -> Result<()> {
     Ok(())
 }
 
+/// The search index's read of a file: the text of the very bytes it asks for,
+/// the ranges and their vectors; and a word for "not now" while the snapshot
+/// may not be read because its next generation is on its way.
+#[test]
+fn a_document_is_read_by_its_bytes_and_a_renewal_is_told() -> Result<()> {
+    let dir = root()?;
+    let path = dir.path();
+    let mut text = document("note", "é# Title\n🌱 other");
+    text["bindings"] = json!([
+        binding(1, 0, "é# Title\n🌱", "Title"),
+        binding(2, 10, "🌱 other", "")
+    ]);
+    let content = text["content_id"].as_str().expect("content").to_owned();
+    install(path, "first", EPOCH, vec![text, document("empty", "")])?;
+    let stamp = super::stamp(path);
+    assert!(stamp.is_some());
+    let db = open(path, CLIENT)?;
+    let listed = listing(&db)?;
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed["note"], content);
+    let read = super::document(&db, "note", &content)?.expect("held");
+    assert_eq!(read.text, "é# Title\n🌱 other");
+    let ranges: Vec<_> = read.passages.iter().map(|p| (p.start, p.end)).collect();
+    assert_eq!(ranges, [(0, 14), (10, 20)]);
+    for passage in &read.passages {
+        assert_eq!(passage.vector.len(), crate::e5::DIM);
+        assert_eq!((passage.vector[0], passage.vector[1]), (0.0, 1.0));
+    }
+    let other = format!("sha256:{}", hash("other bytes"));
+    assert_eq!(super::document(&db, "note", &other)?, None);
+    assert_eq!(super::document(&db, "nobody", &content)?, None);
+    let empty = super::document(&db, "empty", &format!("sha256:{}", hash("")))?;
+    assert_eq!(empty.expect("held").passages, []);
+    drop(db);
+
+    assert!(!renewing(path));
+    let mut told = Vec::new();
+    let mut next = Some(manifest("second", false));
+    let refused = refresh(path, CLIENT, &mut |_| {
+        told.push((renewing(path), open(path, CLIENT).is_ok()));
+        next.take().ok_or_else(|| anyhow::anyhow!("offline"))
+    });
+    assert!(refused.is_err());
+    // Asked what is new, it still stands; asked again after the change, it
+    // does not, and the next is being written.
+    assert_eq!(told, [(false, true), (true, false)]);
+    assert!(!renewing(path), "nobody writes any more");
+    assert_eq!(super::stamp(path), None);
+    install(path, "third", EPOCH, vec![])?;
+    assert_ne!(super::stamp(path), stamp);
+    // Killed at it: what it left is no renewal.
+    fs::write(path.join("staging.sqlite"), "")?;
+    assert!(!renewing(path));
+    // One who only looks holds the lock for an instant, and costs no refresh.
+    let looks = state::lock(path)?;
+    let looked = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(8));
+        drop(looks);
+    });
+    install(path, "fourth", EPOCH, vec![])?;
+    looked.join().expect("looked");
+    Ok(())
+}
+
 #[test]
 fn unchanged_and_offline_preserve_only_a_valid_lease() -> Result<()> {
     let dir = root()?;

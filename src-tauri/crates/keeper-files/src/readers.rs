@@ -17,11 +17,14 @@
 //!   no fetch and no disk walk;
 //! - [`Files::revisions`], [`Files::revision_bytes`]: a note's history from
 //!   116.3's manifest history, its bytes by content id;
+//! - [`Files::held_bytes`]: a file's bytes as they lie on this device, for
+//!   its own search index;
 //! - [`Files::vault_reason`]: why a vault shows no notes;
 //! - [`subscribe_tap`]: the paths keeper-files itself changed in a folder
 //!   (a fetch, a move or a delete that followed another device).
 
 use std::collections::HashSet;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -34,6 +37,7 @@ use keeper_files_api::roles::{
 };
 use keeper_files_api::rows::{Kind, Lifecycle, Operation, OriginClass};
 use keeper_ports::transfer::DownloadReference;
+use sha2::{Digest as _, Sha256};
 
 use crate::queue::PendingOp;
 use crate::{Files, FilesError, Target};
@@ -241,6 +245,42 @@ impl Files {
             });
         }
         Ok(out)
+    }
+
+    /// The `size` bytes of the live file `entry` whose digest is
+    /// `content_id`, as they lie on this device: in its drive's folder, else
+    /// in the cache; `None` when neither has them. A file edited in the folder
+    /// and not sent yet has others.
+    ///
+    /// It is asked of every file of a drive, and most of a large one are not
+    /// here: this device's ledger and a look for the cached body say so
+    /// before a row or a file is read.
+    ///
+    /// Nothing is fetched and no grant is asked, with a transfer or without:
+    /// this is for what the device keeps for itself about files its replica
+    /// shows (its search index), never for handing a body to a caller.
+    pub fn held_bytes(
+        &self,
+        entry: &str,
+        content_id: &str,
+        size: u64,
+    ) -> Result<Option<Vec<u8>>, FilesError> {
+        let ledger = self.local.row(entry)?;
+        let in_folder = ledger.is_some_and(|row| row.fetch_tmp.is_none());
+        let cached = self.cache.path(content_id)?;
+        if !in_folder && !cached.is_file() {
+            return Ok(None);
+        }
+        let entry = self.resolve(&Target::Entry(entry.to_owned()))?;
+        if in_folder {
+            let (drive, path) = self.path_of(&entry)?;
+            // A drive may have lost its folder since.
+            let file = self.local_path(&drive, &path).ok();
+            if let Some(bytes) = file.and_then(|file| bytes_of(&file, content_id, size)) {
+                return Ok(Some(bytes));
+            }
+        }
+        Ok(bytes_of(&cached, content_id, size))
     }
 
     /// The mark of `subpath` of `drive` ([`EntryStatus`]), asked of the
@@ -545,6 +585,23 @@ impl Files {
         }
         Ok((files > 0).then_some(VAULT_NOT_PINNED_SENTENCE))
     }
+}
+
+/// The bytes of the file at `path` when they are the `size` ones of
+/// `content_id`: read once and then judged, so what is answered is what was
+/// judged.
+fn bytes_of(path: &Path, content_id: &str, size: u64) -> Option<Vec<u8>> {
+    let there = std::fs::metadata(path).ok()?;
+    if !there.is_file() || there.len() != size {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(size).ok()?);
+    let file = std::fs::File::open(path).ok()?;
+    file.take(size.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let digest = hex::encode(Sha256::digest(&bytes));
+    (content_id.strip_prefix("sha256:") == Some(digest.as_str())).then_some(bytes)
 }
 
 /// What [`Files::restore_device_drive`] did with one device-file drive.
