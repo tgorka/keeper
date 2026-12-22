@@ -12,7 +12,8 @@ import { logFailure } from "@/lib/failure";
 import { NO_TEXT_SUBSTITUTION_ATTRIBUTES } from "@/lib/text-entry";
 import { completeAt, type Offer } from "./complete";
 import type { CypherTitle, CypherVocabulary } from "./contract";
-import { capitals, inks, quote } from "./language";
+import { type Edit, inks, quote } from "./language";
+import { capitalAt } from "./place";
 import { roomOf } from "./room";
 import { type Blank, insideBlank } from "./templates";
 
@@ -40,12 +41,12 @@ export interface CypherEditorOptions {
 export interface CypherEditor {
   /** Take `text` from outside; the person can undo it when `theirs`. */
   set(text: string, theirs?: boolean): void;
-  /** Write over `from` to `to` as the person would, the cursor `cursor` after. */
-  write(edit: { from: number; to: number; insert: string; cursor?: number }): void;
+  /** Write as the person would, and select `from` to `to` of what is there then. */
+  write(edits: readonly Edit[], from: number, to?: number): void;
   /** Select the first blank not filled, or none; its completion opens. */
   fill(): boolean;
-  /** The text as it stands, its last words of the language in capitals too. */
-  tidy(): string;
+  /** The text as it stands. */
+  text(): string;
   /** Look for blanks again: the names a question is read by have changed. */
   redraw(): void;
   /** Underline these words, or none. */
@@ -89,9 +90,9 @@ const titleOffer = ({ title, where, collection }: CypherTitle): Offer => ({
 
 export async function mountCypherEditor(options: CypherEditorOptions): Promise<CypherEditor> {
   const [
-    { EditorState, StateEffect, StateField, Prec },
+    { EditorState, Prec, StateEffect, StateField, Transaction },
     { Decoration, EditorView, keymap, tooltips },
-    { defaultKeymap, history, historyKeymap, isolateHistory },
+    { defaultKeymap, history, historyKeymap, insertNewlineAndIndent, isolateHistory },
     auto,
   ] = await Promise.all([
     import("@codemirror/state"),
@@ -209,7 +210,9 @@ export async function mountCypherEditor(options: CypherEditorOptions): Promise<C
 
   const completion = auto.autocompletion({
     icons: false,
-    activateOnTypingDelay: 40,
+    activateOnTypingDelay: 20,
+    // What is on the screen is what a key takes, at once.
+    interactionDelay: 0,
     maxRenderedOptions: 60,
     activateOnCompletion: (option) => offerOf(option).more === true,
     addToOptions: [
@@ -239,10 +242,12 @@ export async function mountCypherEditor(options: CypherEditorOptions): Promise<C
     override: [
       async (context) => {
         const query = context.state.doc.toString();
+        // A blank is selected from its end: its head is where the name is asked for.
         const { from, to, offers, titles, opens } = completeAt(
           query,
           context.pos,
           options.vocabulary(),
+          context.state.selection.main.to,
         );
         if (!context.explicit && !opens) return null;
         const named =
@@ -255,14 +260,7 @@ export async function mountCypherEditor(options: CypherEditorOptions): Promise<C
         const all = [...(named ?? []).map(titleOffer), ...offers];
         if (query.trim() === "") all.push(...options.templates());
         if (all.length === 0) return null;
-        // A blank is replaced whole, whatever of it is before the cursor.
-        const selected = context.state.selection.main;
-        return {
-          from: Math.min(from, selected.from),
-          to: Math.max(to, selected.to),
-          options: all.map(optionOf),
-          filter: false,
-        };
+        return { from, to, options: all.map(optionOf), filter: false };
       },
     ],
   });
@@ -281,6 +279,42 @@ export async function mountCypherEditor(options: CypherEditorOptions): Promise<C
     options.onLeave(to);
     return true;
   };
+  /**
+   * A key for a list that is on the screen and being read again, after the last letter: it waits
+   * for what is marked then. One pressed meanwhile takes its place, and a letter calls it off.
+   */
+  let waiting: (() => void) | null = null;
+  const waits = (key: () => void): boolean => {
+    const shown = options.floats.querySelector(".cm-tooltip-autocomplete") !== null;
+    if (!shown || auto.completionStatus(view.state) !== "pending") return false;
+    waiting = key;
+    return true;
+  };
+  const down = (): boolean =>
+    waits(down) ||
+    (open() ? auto.moveCompletionSelection(true)(view) : onLastRow() && leave("answer"));
+  const up = (): boolean => waits(up) || (open() && auto.moveCompletionSelection(false)(view));
+  // What is marked in the list is what Tab takes; then on to the next blank.
+  const tab = (): boolean => waits(tab) || (open() && auto.acceptCompletion(view)) || step(1);
+  const enter = (): boolean => {
+    if (waits(enter)) return true;
+    const option = open() ? auto.selectedCompletion(view.state) : null;
+    if (option !== null) {
+      // Written already, letter for letter: Enter is a new line then.
+      const word = offerOf(option).insert.trimEnd();
+      const { head } = view.state.selection.main;
+      const written = view.state.sliceDoc(head - word.length, head);
+      if (written.toLowerCase() !== word.toLowerCase()) return auto.acceptCompletion(view);
+      auto.closeCompletion(view);
+    }
+    // In a blank a new line would only break the question: Enter runs it, or goes to the blank
+    // that is still to be filled.
+    if (blankAt(options.blanks(text())) >= 0) {
+      options.onRun();
+      return true;
+    }
+    return insertNewlineAndIndent(view);
+  };
   const keys = Prec.highest(
     keymap.of([
       {
@@ -296,41 +330,29 @@ export async function mountCypherEditor(options: CypherEditorOptions): Promise<C
         stopPropagation: true,
         run: () => auto.closeCompletion(view) || leave("bar"),
       },
-      { key: "ArrowDown", run: () => !open() && onLastRow() && leave("answer") },
-      {
-        key: "Tab",
-        // What is marked in the list is what Tab takes; then on to the next blank.
-        run: () => (open() && auto.acceptCompletion(view)) || step(1),
-      },
+      { key: "ArrowDown", run: down },
+      { key: "ArrowUp", run: up },
+      { key: "Tab", run: tab },
       { key: "Shift-Tab", run: () => step(-1) },
-      {
-        key: "Enter",
-        run: () => {
-          const option = auto.selectedCompletion(view.state);
-          const head = view.state.selection.main.head;
-          if (option !== null && open()) {
-            // Written already, letter for letter: Enter is a new line then.
-            const { insert } = offerOf(option);
-            if (view.state.sliceDoc(head - insert.length, head) !== insert) return false;
-            auto.closeCompletion(view);
-          }
-          // In a blank a new line would only break the question: Enter runs it, or goes to the
-          // blank that is still to be filled.
-          if (blankAt(options.blanks(text())) < 0) return false;
-          options.onRun();
-          return true;
-        },
-      },
+      { key: "Enter", run: enter },
     ]),
   );
 
-  /** Words of the language in capitals once they are whole, in the same step as the typing. */
+  /**
+   * The word just finished in capitals, in the same step as the letter that finished it. Only what
+   * is typed: a query that is pasted, run or opened again stays as somebody wrote it.
+   */
   const inCapitals = EditorState.transactionFilter.of((tr) => {
-    if (!tr.docChanged || !tr.isUserEvent("input") || tr.isUserEvent("input.type.compose")) {
-      return tr;
-    }
-    const changes = capitals(tr.newDoc.toString(), tr.newSelection.main.head);
-    return changes.length === 0 ? tr : [tr, { changes, sequential: true }];
+    const typed = /^input(\.type)?$/.test(tr.annotation(Transaction.userEvent) ?? "");
+    if (!tr.docChanged || !typed) return tr;
+    let at = -1;
+    tr.changes.iterChanges((from, to, _, __, inserted) => {
+      // One letter that is not of a word, right after one.
+      const finishes = from === to && /^[^\p{L}\p{N}_`]/u.test(inserted.toString() || "x");
+      at = at === -1 && finishes ? from : -2;
+    });
+    const word = at > 0 ? capitalAt(tr.newDoc.toString(), at) : null;
+    return word === null ? tr : [tr, { changes: word, sequential: true }];
   });
 
   let theirs = true;
@@ -369,6 +391,11 @@ export async function mountCypherEditor(options: CypherEditorOptions): Promise<C
         })),
         EditorView.updateListener.of((update) => {
           if (update.docChanged && theirs) options.onChange(update.state.doc.toString());
+          if (update.docChanged) waiting = null;
+          else if (waiting && auto.completionStatus(update.state) !== "pending") {
+            queueMicrotask(waiting);
+            waiting = null;
+          }
           if (update.selectionSet || update.docChanged || update.focusChanged) {
             options.onCursor(update.view.hasFocus ? update.state.selection.main.head : null);
           }
@@ -394,21 +421,18 @@ export async function mountCypherEditor(options: CypherEditorOptions): Promise<C
         theirs = true;
       }
     },
-    write({ from, to, insert, cursor }) {
+    write(edits, from, to = from) {
       view.dispatch({
-        changes: { from, to, insert },
-        selection: { anchor: cursor ?? from + insert.length },
-        userEvent: "input",
+        changes: [...edits],
+        // The head at the start, as in a blank: nothing is typed there yet.
+        selection: { anchor: to, head: from },
+        userEvent: "input.complete",
         scrollIntoView: true,
       });
       view.focus();
     },
     fill,
-    tidy: () => {
-      const changes = capitals(text());
-      if (changes.length > 0) view.dispatch({ changes, userEvent: "input" });
-      return text();
-    },
+    text,
     redraw: () => view.dispatch({ effects: redraw.of(null) }),
     mark: (range) => view.dispatch({ effects: markEffect.of(range) }),
     complete: () => auto.startCompletion(view),

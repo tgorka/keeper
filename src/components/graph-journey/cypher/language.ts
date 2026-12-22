@@ -22,7 +22,7 @@ export interface Token {
 }
 
 const LEXEMES =
-  /(\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$))|('(?:[^'\\\n]|\\[\s\S])*'?|"(?:[^"\\\n]|\\[\s\S])*"?)|(`(?:[^`\n]|``)*`?)|(\$[\p{L}\p{N}_]*)|(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|([\p{L}_][\p{L}\p{N}_]*)|(<>|<=|>=|=~|\.\.|\S)/gu;
+  /(\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$))|('(?:[^'\\]|\\[\s\S])*'?|"(?:[^"\\]|\\[\s\S])*"?)|(`(?:[^`\n]|``)*`?)|(\$[\p{L}\p{N}_]*)|(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|([\p{L}_][\p{L}\p{N}_]*)|(<>|<=|>=|=~|\.\.|\S)/gu;
 
 const TYPES: TokenType[] = ["comment", "string", "name", "param", "number", "word", "symbol"];
 
@@ -57,7 +57,7 @@ export const CLAUSE_WORDS = new Set(
   "MATCH OPTIONAL WHERE RETURN WITH UNWIND CALL YIELD ORDER SKIP LIMIT UNION".split(" "),
 );
 
-/** Names a query gives, `(end:Resource)`, `AS end`: read once a lexing, letter for letter. */
+/** Names a query gives, `(end:Resource)`, `[end IN …`, `AS end`: read once, letter for letter. */
 const names = new WeakMap<readonly Token[], Set<string>>();
 function ownNames(all: readonly Token[]): Set<string> {
   let own = names.get(all);
@@ -66,7 +66,7 @@ function ownNames(all: readonly Token[]): Set<string> {
     for (const [at, { type, text }] of all.entries()) {
       const before = all[at - 1]?.text.toUpperCase() ?? "";
       const after = all[at + 1]?.text ?? "";
-      const bound = /^[([]$/.test(before) && /^[:)\]{*]$/.test(after);
+      const bound = /^[([]$/.test(before) && /^([:)\]{*]|in)$/i.test(after);
       if (type === "word" && (bound || before === "AS")) own.add(text);
     }
     names.set(all, own);
@@ -100,17 +100,6 @@ export interface Edit {
   from: number;
   to: number;
   insert: string;
-}
-
-/** The words of the language in `query` that are not in capitals, the one still typed left out. */
-export function capitals(query: string, typing = -1): Edit[] {
-  const all = tokens(query);
-  return all.flatMap((token, at) => {
-    const upper = token.text.toUpperCase();
-    return token.text !== upper && token.to !== typing && isKeyword(all, at)
-      ? [{ from: token.from, to: token.to, insert: upper }]
-      : [];
-  });
 }
 
 export function edited(query: string, edits: readonly Edit[]): string {

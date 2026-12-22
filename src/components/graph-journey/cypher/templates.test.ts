@@ -8,6 +8,7 @@ import { edited, quote, tokens } from "./language";
 import { fromQuery } from "./sentence";
 import {
   findTemplate,
+  insideBlank,
   offeredTemplates,
   plainValues,
   readTemplate,
@@ -119,9 +120,10 @@ describe.each(TEMPLATES)("$sentence", (template) => {
 
   it("has something to offer in every blank, but for a person's own words", () => {
     const query = writeTemplate(template, NAMES) ?? "";
-    for (const { from, takes } of readTemplate(template, tokens(query), NAMES)?.blanks ?? []) {
-      const quoted = query[from] === "'" ? 1 : 0;
-      const { offers, titles } = completeAt(query, from + quoted, NAMES);
+    for (const blank of readTemplate(template, tokens(query), NAMES)?.blanks ?? []) {
+      const { takes } = blank;
+      const { from, to } = insideBlank(query, blank);
+      const { offers, titles } = completeAt(query, from, NAMES, to);
       const fits = {
         "a file": titles?.collection === false,
         "a folder": titles?.collection === true,

@@ -7,6 +7,7 @@
  * The query's text is all there is to remember: {@link readTemplate} finds the blanks again by the
  * question's shape, so they survive undo, a hand's correction and coming back to the tab.
  */
+import { propertiesNamed } from "./complete";
 import type { CypherVocabulary } from "./contract";
 import { type Edit, sameName, type Token, tokens, unquote } from "./language";
 import { sameKind } from "./place";
@@ -264,7 +265,7 @@ export function insideBlank(query: string, { from, to }: Blank): { from: number;
 export function plainValues({ blanks }: ReadTemplate, vocabulary: CypherVocabulary): Edit[] {
   return blanks.flatMap(({ from, to, takes, value }, at) => {
     const key = blanks[at - 1]?.value ?? "";
-    const property = vocabulary.properties.find((one) => sameName(key, one.key));
+    const [property] = propertiesNamed(vocabulary.properties, key);
     const plain =
       (property?.value === "number" && /^-?\d+(\.\d+)?$/.test(value)) ||
       (property?.value === "boolean" && /^(true|false)$/i.test(value));

@@ -80,6 +80,7 @@ const SAYS: Record<string, string> = {
   OR: "or else",
   NOT: "is not so",
   "EXISTS {": "there is such a pattern",
+  "{": "a pattern, as after MATCH",
   CASE: "one thing or another",
   WHEN: "if this is so",
   THEN: "then this",
@@ -111,6 +112,7 @@ const FITS: Record<string, string[]> = {
   date: [">", "<", ">=", "<=", "=", "IS NOT NULL", "IS NULL", "STARTS WITH", "<>"],
   boolean: ["=", "<>", "IS NOT NULL", "IS NULL"],
   list: ["IS NOT NULL", "IS NULL"],
+  map: ["IS NOT NULL", "IS NULL"],
   any: ["=", "<>", "IN", "IS NOT NULL", "IS NULL"],
 };
 
@@ -166,6 +168,12 @@ export function propertiesOf(
 
 type Property = CypherVocabulary["properties"][number];
 
+/** The properties `key` means: the one of that very name, or else every one whose name ends so. */
+export function propertiesNamed(properties: readonly Property[], key: string): Property[] {
+  const whole = properties.filter((property) => property.key === key);
+  return whole.length > 0 ? whole : properties.filter((property) => sameName(key, property.key));
+}
+
 function propertyWords(
   vocabulary: CypherVocabulary,
   { value, kinds, relations, samples }: Property,
@@ -208,7 +216,7 @@ const CLAUSES = /^(MATCH|OPTIONAL|WHERE|RETURN|WITH|UNWIND|CALL|YIELD|ORDER|SKIP
 function ofWord(word: string): Offer {
   const close = word.endsWith("(") ? ")" : word.endsWith("{") ? " }" : "";
   const insert = word + (close === ")" ? "" : " ");
-  const name = word.replace(/ ?[({]$/, "");
+  const name = word === "{" ? "{ … }" : word.replace(/ ?[({]$/, "");
   return {
     ...offer(CLAUSES.test(word) ? "clause" : "operator", name, SAYS[word] ?? "", insert + close),
     cursor: insert.length,
@@ -231,6 +239,14 @@ export function offersAt(
 
   /** `folder:Collection`, with a name nothing has yet. */
   const named = (kind: string) => `${variableFor(word(kind), taken)}:${kind}`;
+  const fresh = (name: string) => variableFor(name, taken);
+  /** Two of them, `file:Resource` and `other:Resource` where they are the same. */
+  const pair = (from: string, to: string): [string, string] => {
+    const one = named(from);
+    const [name] = one.split(":");
+    const second = word(from) === word(to) ? "other" : word(to);
+    return [one, `${variableFor(second, new Set([...taken, name]))}:${to}`];
+  };
 
   /** The kinds that can stand there: the ones `reach` leads to, or all. */
   const kinds = (reach: readonly string[]) =>
@@ -299,7 +315,7 @@ export function offersAt(
         offer("tag", text, "tag", quote(text), count),
       );
     }
-    const known = propertiesOf(vocabulary, of).filter((property) => sameName(key, property.key));
+    const known = propertiesNamed(propertiesOf(vocabulary, of), key);
     const samples = new Map(known.flatMap(({ samples, label }) => samples.map((s) => [s, label])));
     if (known.some(({ value }) => value === "boolean"))
       samples.set("true", "yes").set("false", "no");
@@ -355,7 +371,7 @@ export function offersAt(
       });
 
   const operators = ({ key, of }: Kinded<"operator">): Offer[] => {
-    const known = propertiesOf(vocabulary, of).find((one) => sameName(key ?? "", one.key));
+    const [known] = propertiesNamed(propertiesOf(vocabulary, of), key ?? "");
     const fits = key === null ? (of?.of === "node" ? "list" : "any") : (known?.value ?? "text");
     return (FITS[fits] ?? FITS.text).map(ofWord);
   };
@@ -410,7 +426,7 @@ export function offersAt(
     }
   };
 
-  return { of, named, kinds, steps };
+  return { of, named, fresh, pair, steps };
 }
 
 /** Whether the list opens by itself here: after what the contract names, and in a word begun. */
@@ -429,10 +445,76 @@ function opensAt(query: string, place: Place): boolean {
 export const namesAfter = (query: string, at: number): string[] =>
   [...query.slice(at).matchAll(/\(([\p{L}_][\p{L}\p{N}_]*)/gu)].map((match) => match[1]);
 
+/** The offers as what already stands after the cursor leaves them: none twice, and none over it. */
+function beside(offers: Offer[], want: Want, rest: string): Offer[] {
+  const [next, second] = tokens(rest.slice(0, 200));
+  if (next === undefined) return offers;
+  const text = next.text;
+  // What stands there is what goes here, unless it is a word that begins the next part.
+  const apart = next.from > 0 && isKeyword([next], 0);
+  const value = next.type !== "symbol" && next.type !== "comment" && !apart;
+  // It is compared already.
+  const compared = /^([=<>]|<>|<=|>=|=~|IN|IS|CONTAINS|STARTS|ENDS)$/i.test(text);
+  switch (want.want) {
+    case "operator":
+      return compared ? [] : offers;
+    case "inside":
+      // `(fi|:Resource)`: the kind is there, and only its name is not.
+      if (text !== ":") return value ? [] : offers;
+      return offers.flatMap((one) => {
+        const [name, kind] = one.insert.split(/:(.*)/s);
+        const own = kind === undefined || (second !== undefined && sameKind(second.text, kind));
+        return own ? [{ ...one, name, insert: name }] : [];
+      });
+    case "kind":
+    case "relation":
+      return value || (want.colon && text === ":") ? [] : offers;
+    case "node":
+      return /^[(>]$/.test(text) ? [] : offers;
+    case "step":
+    case "tail":
+      return /^[-<>[(]$/.test(text) ? [] : offers;
+    case "key":
+      if (value) return [];
+      return want.map && text === ":"
+        ? offers.map((one) => ({ ...one, insert: one.insert.slice(0, -2), more: false }))
+        : offers;
+    case "procedure":
+      return offers.flatMap((one) =>
+        value ? [] : text === "(" ? [{ ...one, insert: one.name, cursor: undefined }] : [one],
+      );
+    case "words":
+      return (compared ? [] : offers).flatMap((one) => {
+        // `ORD| BY`, `EXIS| {`, `shortestP|((a)…`: the rest of it is written.
+        const [first, last] = one.name.split(" ");
+        const bracket = /[{(]/.exec(one.insert)?.[0] === text;
+        if ((bracket && one.name.startsWith("{")) || text.toUpperCase() === one.name) return [];
+        const there = bracket || (last !== undefined && text.toUpperCase() === last);
+        return [there ? { ...one, insert: first, cursor: undefined, more: false } : one];
+      });
+    case "operand":
+    case "value":
+    case "most":
+    case "yield":
+      if (value || (want.want !== "operand" && /^[([{]$/.test(text))) return [];
+      return text === "("
+        ? offers.flatMap((one) =>
+            one.is === "function"
+              ? [{ ...one, insert: one.insert.replace("()", ""), cursor: undefined }]
+              : [],
+          )
+        : offers;
+    default:
+      return offers;
+  }
+}
+
+/** What fits at `cursor`, in place of the word it is in and of what is selected up to `selected`. */
 export function completeAt(
   query: string,
   cursor: number,
   vocabulary: CypherVocabulary | null,
+  selected = cursor,
 ): Completion {
   const names = vocabulary ?? EMPTY_VOCABULARY;
   const place = placeAt(query, cursor, names.joins);
@@ -446,13 +528,20 @@ export function completeAt(
   const only = place.quote !== "" || typed === "";
   const values = only ? place.wants.filter((want) => want.want === "value") : [];
   const wants = place.quote !== "" || values.length > 0 ? values : place.wants;
-  // What is compared as it is cannot be a list.
+  // What is compared as it is cannot be a list, nor a map.
   const single = /^[\p{L}\p{N}_`:]*\s*[=<>]/u.test(query.slice(cursor));
-  const all = offersAt(names, { ...place, typed }, namesAfter(query, place.to));
+  const to = Math.max(place.to, selected);
+  const rest = query.slice(to);
+  // A name the cursor is in is not one a new name must keep clear of.
+  const own = query.slice(place.from, place.to);
+  const others = namesAfter(query, place.to).filter((name) => name !== own);
+  const all = offersAt(names, { ...place, typed }, others);
+  // Right before a word there is no room: what is written would run into it.
+  const room = typed !== "" || place.quote !== "" || !/^[\p{L}\p{N}_`'"$]/u.test(rest);
   const seen = new Set<string>();
-  const offers = wants
+  const offers = (room ? wants : [])
     .flatMap((want, at) =>
-      all.of(want).map((offer) => {
+      beside(all.of(want), want, rest).map((offer) => {
         // What a list calls by the words around it is still found by what it writes.
         const name = offer.is === "kind" ? offer.insert.replace(/^.*:/, "") : offer.name;
         // A letter or two of what a word of the language means says nothing yet.
@@ -464,19 +553,19 @@ export function completeAt(
     )
     .filter(({ offer, fits }) => {
       if (fits === 0 || seen.has(offer.insert)) return false;
-      if (single && offer.is === "property" && offer.words.startsWith("list")) return false;
+      if (single && offer.is === "property" && /^(list|map) /.test(offer.words)) return false;
       seen.add(offer.insert);
       return true;
     })
     // Best first: how well it says what is typed, then the grammar's own order.
     .sort((a, b) => (typed === "" ? 0 : b.fits - a.fits) || a.at - b.at)
     .map(({ offer }) => offer);
-  const value = wants[0]?.want === "value" ? wants[0] : null;
+  const value = room && wants[0]?.want === "value" ? wants[0] : null;
   const titled =
     value !== null && TITLES.has(value.key.toLowerCase()) && !(value.of && isTag(value.of));
   return {
     from,
-    to: place.to,
+    to,
     // A thing's name comes from the drives, not from the few names most used.
     offers: titled ? offers.filter(({ is }) => is !== "value") : offers,
     titles: titled

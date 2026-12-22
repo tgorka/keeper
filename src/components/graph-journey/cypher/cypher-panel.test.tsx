@@ -1,5 +1,5 @@
 /** The panel as a person uses it, over the real editor (E05-REQ-11, E05-REQ-13, E05-REQ-14, OKR-7). */
-import { completionStatus, currentCompletions } from "@codemirror/autocomplete";
+import { completionStatus, currentCompletions, selectedCompletion } from "@codemirror/autocomplete";
 import { EditorView } from "@codemirror/view";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
@@ -103,8 +103,6 @@ async function type(words: string) {
 /** The list once it is open and takes keys. */
 async function offers() {
   await waitFor(() => expect(completionStatus(editor().state)).toBe("active"));
-  // The editor takes no key for a moment, so that one meant for the text does not pick.
-  await act(() => new Promise((done) => setTimeout(done, 90)));
   return currentCompletions(editor().state).map(({ label }) => label);
 }
 
@@ -293,6 +291,28 @@ LIMIT 25`;
     expect(text()).toBe(`${query}0 // enough`);
   });
 
+  it("keeps the focus on the first choice, made by key", async () => {
+    await opened();
+    const list = screen.getByRole("combobox", { name: "What to find" });
+    list.focus();
+    choose("What to find", "folders");
+    expect(document.activeElement).toBe(screen.getByRole("combobox", { name: "What to find" }));
+    expect(document.activeElement).toHaveValue("Collection");
+  });
+
+  it("keeps the focus in the sentence when a choice takes away what had it", async () => {
+    await opened({
+      start:
+        "MATCH (file:Resource)\nWHERE toLower(file.name) CONTAINS toLower('a')\nRETURN file\nORDER BY file.name",
+    });
+    const value = screen.getByRole("combobox", { name: "Value of name" });
+    value.focus();
+    // What it is now needs no value: the field is drawn no more.
+    choose("How it compares", "is set");
+    expect(value.isConnected).toBe(false);
+    expect(document.activeElement).toBe(screen.getByRole("combobox", { name: "What to find" }));
+  });
+
   it("never lets the focus fall when what had it goes", async () => {
     await opened({ start: "MATCH (folder:Collection)\nRETURN folder\nORDER BY folder.name" });
     fireEvent.click(screen.getByRole("button", { name: "+ that" }));
@@ -341,6 +361,66 @@ it("puts the name that says what was typed first, whatever the search ranked", a
   await opened({ titles });
   await type("MATCH (f:Resource) WHERE f.name = 'harbor w");
   expect(await offers()).toEqual(["Harbor walk", "Harbor log", "Winter costs"]);
+});
+
+describe("a list that is read again after the last letter", () => {
+  const slow = (wait = 60) => {
+    const { titles } = spies();
+    return vi.fn(async (...asked: Parameters<typeof titles>) => {
+      await new Promise((done) => setTimeout(done, wait));
+      return titles(...asked);
+    });
+  };
+  /** A question's blank with its list on the screen, and `har` typed so that it is asked again. */
+  const asked = async () => {
+    const made = await opened({ titles: slow() });
+    fireEvent.click(screen.getByRole("button", { name: "Files linked from a note" }));
+    expect(await offers()).toEqual(["O'Brien", "Harbor walk"]);
+    await type("har");
+    expect(completionStatus(editor().state)).toBe("pending");
+    expect(document.querySelector(".cm-tooltip-autocomplete")).not.toBeNull();
+    return made;
+  };
+  const settled = () => waitFor(() => expect(completionStatus(editor().state)).toBeNull());
+
+  it("gives Enter what is marked in it, and runs nothing half-typed", async () => {
+    const { onRun } = await asked();
+    press("Enter", { keyCode: 13 });
+    await settled();
+    expect(text()).toContain("other.name = 'Harbor walk'");
+    expect(onRun).not.toHaveBeenCalled();
+  });
+
+  it("gives Tab the same", async () => {
+    await asked();
+    expect(press("Tab", { keyCode: 9 })).toBe(false);
+    await settled();
+    expect(text()).toContain("other.name = 'Harbor walk'");
+  });
+
+  it("moves in it with Down and Up, and stays in the field", async () => {
+    const { onLeave } = await opened({ start: "MATCH (n:Resource) WHERE n.", titles: slow() });
+    editor().focus();
+    press(" ", { ctrlKey: true, keyCode: 32 });
+    await offers();
+    await type("s");
+    expect(completionStatus(editor().state)).toBe("pending");
+    press("ArrowDown", { keyCode: 40 });
+    await offers();
+    await waitFor(() => expect(selectedCompletion(editor().state)?.label).toBe("started"));
+    await type("t");
+    press("ArrowUp", { keyCode: 38 });
+    expect(await offers()).toEqual(["status", "started"]);
+    expect(onLeave).not.toHaveBeenCalled();
+  });
+
+  it("is let go by the next letter", async () => {
+    await asked();
+    press("Enter", { keyCode: 13 });
+    await type("b");
+    expect(await offers()).toEqual(["Harbor walk"]);
+    expect(text()).toContain("other.name = 'harb'");
+  });
 });
 
 describe("while typing", () => {
@@ -405,13 +485,40 @@ describe("while typing", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("Stopped.");
   });
 
-  it("writes the language's words in capitals, whatever was typed, and all of them when it runs", async () => {
+  it("writes the word just finished in capitals, and runs the rest as it was written", async () => {
     const { onRun } = await opened();
     await type("match (n) return n order by n.name desc");
     expect(text()).toBe("MATCH (n) RETURN n ORDER BY n.name desc");
-    press("Escape");
     press("Enter", { ctrlKey: true, keyCode: 13 });
-    expect(onRun).toHaveBeenCalledExactlyOnceWith("MATCH (n) RETURN n ORDER BY n.name DESC", null);
+    expect(onRun).toHaveBeenCalledExactlyOnceWith("MATCH (n) RETURN n ORDER BY n.name desc", null);
+  });
+
+  it.each([
+    ["text over lines", "MATCH (n) WHERE n.name = 'two\nmatch and where\nlines' RETURN n"],
+    ["a name spelled like a word", "MATCH (n) RETURN [end IN n.tags | end] AS all"],
+    ["another's hand", "match (n) where n.a = 1 return n"],
+  ])("changes nothing of %s that it did not see typed", async (_, start) => {
+    const { onRun } = await opened({ start });
+    press("Enter", { ctrlKey: true, keyCode: 13 });
+    expect(onRun).toHaveBeenCalledExactlyOnceWith(start, null);
+    // Nor when one goes on writing behind it.
+    act(() => editor().dispatch({ selection: { anchor: start.length } }));
+    await type(" limit 5");
+    expect(text()).toBe(`${start} LIMIT 5`);
+  });
+
+  it("starts a new line with Enter after a whole word, though the list still names it", async () => {
+    await opened();
+    await type("MATCH (n) return");
+    expect((await offers())[0]).toBe("RETURN");
+    // Once the list has stood there a while, too.
+    await act(() => new Promise((done) => setTimeout(done, 120)));
+    press("Enter", { keyCode: 13 });
+    expect(text()).toBe("MATCH (n) RETURN\n");
+    await type("n");
+    expect((await offers())[0]).toBe("n");
+    press("Enter", { keyCode: 13 });
+    expect(text()).toBe("MATCH (n) RETURN\nn\n");
   });
 
   it("completes a value whole, and what follows it goes on", async () => {
@@ -503,8 +610,11 @@ describe("leaving, and nothing to help with", () => {
     await waitFor(() => expect(line()).toContain("There is no kind “Folders”."));
     fireEvent.click(screen.getByRole("button", { name: "Use Collection" }));
     expect(field).toHaveValue("match (n:Collection) return n");
+    // The button is gone, and the cursor is after what it wrote.
+    expect(document.activeElement).toBe(field);
+    expect((field as HTMLTextAreaElement).selectionStart).toBe("match (n:Collection".length);
     fireEvent.keyDown(field, { key: "Enter", ctrlKey: true });
-    expect(onRun).toHaveBeenCalledExactlyOnceWith("MATCH (n:Collection) RETURN n", null);
+    expect(onRun).toHaveBeenCalledExactlyOnceWith("match (n:Collection) return n", null);
     fireEvent.click(screen.getByRole("button", { name: "Folders holding the most files" }));
     expect(field).toHaveValue(
       "MATCH (folder:Collection)-[:contains]->(file:Resource)\nRETURN folder, count(file) AS files\nORDER BY files DESC\nLIMIT 25",

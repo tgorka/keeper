@@ -17,7 +17,7 @@ import { Builder } from "./builder";
 import { says } from "./complete";
 import type { CypherPanelProps } from "./contract";
 import { type CypherEditor, mountCypherEditor } from "./editor";
-import { capitals, edited } from "./language";
+import { type Edit, edited } from "./language";
 import { DriveNames, Questions } from "./names";
 import { fromQuery, inWords } from "./sentence";
 import {
@@ -78,6 +78,17 @@ export default function CypherPanel(props: CypherPanelProps) {
     else if (text !== query) flushSync(() => onChange(text));
   };
 
+  /** Edits the person asked for by a press, and the cursor in what they wrote. */
+  const put = (edits: readonly Edit[], from: number, to = from) => {
+    if (editor.current !== null) {
+      editor.current.write(edits, from, to);
+      return;
+    }
+    flushSync(() => onChange(edited(query, edits)));
+    plain.current?.focus();
+    plain.current?.setSelectionRange(from, to);
+  };
+
   /** To the first blank of `text` that is empty. */
   const fill = (text: string) => {
     if (editor.current !== null) {
@@ -93,7 +104,7 @@ export default function CypherPanel(props: CypherPanelProps) {
   /** Run what is written, or go to what is still missing in it. */
   const run = () => {
     // As the field has it: the last letter may not have come back from the bar yet.
-    let text = editor.current?.tidy() ?? edited(query, capitals(query));
+    let text = editor.current?.text() ?? query;
     if (running || text.trim() === "") return;
     let asked = findTemplate(text, vocabulary);
     if (asked?.blanks.some(({ filled }) => !filled)) {
@@ -222,8 +233,7 @@ export default function CypherPanel(props: CypherPanelProps) {
   const correct = () => {
     if (wrong?.replacement == null) return;
     const { start: from, end: to, replacement: insert } = wrong;
-    if (editor.current) editor.current.write({ from, to, insert });
-    else onChange(query.slice(0, from) + insert + query.slice(to));
+    put([{ from, to, insert }], from + insert.length);
   };
 
   const at =
@@ -342,16 +352,11 @@ export default function CypherPanel(props: CypherPanelProps) {
               <DriveNames
                 vocabulary={vocabulary}
                 onPick={(named) => {
-                  const from =
+                  const at =
                     editor.current?.cursor() ?? plain.current?.selectionEnd ?? query.length;
-                  const edit = writeName(query, from, named, vocabulary);
-                  if (editor.current === null) {
-                    onChange(edited(query, [edit]));
-                    plain.current?.focus();
-                    return;
-                  }
-                  editor.current.write(edit);
-                  if (named.is === "property") editor.current.complete();
+                  const { edits, from, to } = writeName(query, at, named, vocabulary);
+                  put(edits, from, to);
+                  if (named.is === "property") editor.current?.complete();
                 }}
               />
             </div>

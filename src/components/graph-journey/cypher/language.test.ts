@@ -1,17 +1,6 @@
 import { describe, expect, it } from "vitest";
-import {
-  capitals,
-  edited,
-  inks,
-  plainName,
-  quote,
-  sameName,
-  tokens,
-  unquote,
-  variableFor,
-} from "./language";
-
-const tidy = (query: string, typing?: number) => edited(query, capitals(query, typing));
+import { edited, inks, plainName, quote, sameName, tokens, unquote, variableFor } from "./language";
+import { capitalAt } from "./place";
 
 describe("the lexer", () => {
   it("keeps every character's place, whatever is unfinished", () => {
@@ -25,8 +14,12 @@ describe("the lexer", () => {
     expect(all.find(({ type }) => type === "string")?.text).toBe("'Ż\\'b'");
   });
 
-  it("ends an open string with its line, so the next clause is still read", () => {
-    expect(tokens("WHERE n.a = 'x\nRETURN n").map(({ text }) => text)).toContain("RETURN");
+  it("reads a text over several lines as one, as the engine does", () => {
+    const all = tokens("WHERE n.a = 'x\nRETURN n' RETURN n");
+    expect(all.filter(({ type }) => type === "string").map(({ text }) => text)).toEqual([
+      "'x\nRETURN n'",
+    ]);
+    expect(all.filter(({ text }) => text === "RETURN")).toHaveLength(1);
   });
 
   it("reads a range apart from a decimal", () => {
@@ -34,28 +27,48 @@ describe("the lexer", () => {
   });
 });
 
-describe("words of the language become capitals", () => {
-  it.each([
-    ["match (n) return n order by n.name desc", "MATCH (n) RETURN n ORDER BY n.name DESC"],
-    ["match (n)-[:contains|contains]->(in:order)", "MATCH (n)-[:contains|contains]->(in:order)"],
-    [
-      "match (n {contains: 1}) where n.limit = 'where'",
-      "MATCH (n {contains: 1}) WHERE n.limit = 'where'",
-    ],
-    ["return all(x in n.tags where x = 'a')", "RETURN all(x IN n.tags WHERE x = 'a')"],
-    ["// match\nreturn 1", "// match\nRETURN 1"],
-  ])("%s", (typed, written) => expect(tidy(typed)).toBe(written));
+/** `words` typed letter by letter, each word put in capitals as the letter after it is. */
+function typed(words: string): string {
+  let query = "";
+  for (const letter of words) {
+    query += letter;
+    const edit = /[\p{L}\p{N}_`]/u.test(letter) ? null : capitalAt(query, query.length - 1);
+    if (edit) query = edited(query, [edit]);
+  }
+  return query;
+}
 
-  it("leaves a word the query uses as a name, wherever it is used", () => {
-    const query = "MATCH (start:Resource)-[:links_to]->(end:Resource) RETURN start, end, end.name";
-    expect(tidy(query)).toBe(query);
-    expect(tidy("match (n) return count(n) as all order by all desc")).toBe(
-      "MATCH (n) RETURN count(n) AS all ORDER BY all DESC",
-    );
-  });
+describe("words of the language become capitals as they are finished", () => {
+  it.each([
+    [
+      "match (n) where n.x is not null and n.y starts with 'a' return n order by n.name desc ",
+      "MATCH (n) WHERE n.x IS NOT NULL AND n.y STARTS WITH 'a' RETURN n ORDER BY n.name DESC ",
+    ],
+    [
+      "optional match (n) with distinct n skip 1 limit 2 ",
+      "OPTIONAL MATCH (n) WITH DISTINCT n SKIP 1 LIMIT 2 ",
+    ],
+    [
+      "match (n) return case when n.a then 1 else 2 end as x ",
+      "MATCH (n) RETURN CASE WHEN n.a THEN 1 ELSE 2 END AS x ",
+    ],
+    ["match (n)-[:contains|contains]->(in:order) ", "MATCH (n)-[:contains|contains]->(in:order) "],
+    ["return all(x in n.tags where x = 'a') ", "RETURN all(x IN n.tags WHERE x = 'a') "],
+    ["return exists(n.a) ", "RETURN exists(n.a) "],
+    ["// match\nreturn 1", "// match\nRETURN 1"],
+  ])("%s", (words, written) => expect(typed(words)).toBe(written));
+
+  it.each([
+    ["a name the query gives", "MATCH (start)-->(end) RETURN start, end, end.name "],
+    ["a variable of a list's own", "MATCH (n) RETURN [end IN n.tags | end] "],
+    ["a key", "MATCH (n {limit: 1}) RETURN n.where "],
+    ["a person's text", "MATCH (n) WHERE n.name = 'one\nand where return\nor' RETURN n "],
+    ["text with a quote too many", "MATCH (n) WHERE n.name = 'O'Brien and sons in a match' "],
+    ["what follows a mistake", "MATCH (n)) and where or "],
+  ])("but not %s", (_, query) => expect(typed(query)).toBe(query));
 
   it("leaves the word still being typed, which may be the start of a name", () => {
-    expect(tidy("match (n) where in", 18)).toBe("MATCH (n) WHERE in");
+    expect(typed("match (n) where in")).toBe("MATCH (n) WHERE in");
   });
 });
 

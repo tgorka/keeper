@@ -9,7 +9,7 @@ import { logFailure } from "@/lib/failure";
 import { NO_TEXT_SUBSTITUTION } from "@/lib/text-entry";
 import { says } from "./complete";
 import type { CypherTitle, CypherVocabulary } from "./contract";
-import { sameName, unquote } from "./language";
+import { unquote } from "./language";
 import { sameKind } from "./place";
 import { roomOf } from "./room";
 import {
@@ -259,12 +259,25 @@ export function Builder({
   const now = draft !== null && isQueryOf(draft, query, vocabulary) ? draft : sentence;
   const empty = query.trim() === "";
 
+  /** The builder had the focus: what had it may be drawn no more. */
+  const held = useRef(false);
   useLayoutEffect(() => {
-    if (next.current === null) return;
-    const all = root.current?.querySelectorAll<HTMLElement>(next.current);
+    const all = next.current && root.current?.querySelectorAll<HTMLElement>(next.current);
     next.current = null;
-    all?.[all.length - 1]?.focus();
+    if (all && all.length > 0) all[all.length - 1].focus();
+    else if (held.current && document.activeElement === document.body) {
+      root.current?.querySelector("select")?.focus();
+    }
   });
+  const holds = {
+    onFocus: () => {
+      held.current = true;
+    },
+    // Not when it goes with what had it: that leaves no trace here.
+    onBlur: () => {
+      held.current = false;
+    },
+  };
 
   const change = (chosen: Sentence, focus?: string) => {
     next.current = focus ?? null;
@@ -275,7 +288,7 @@ export function Builder({
 
   if (now === null && !empty) {
     return (
-      <fieldset ref={root} className="cypher-build" aria-label="Builder">
+      <fieldset ref={root} className="cypher-build" aria-label="Builder" {...holds}>
         <span className="cypher-by">{fromTemplate ? "From a template" : "Written by hand"}</span>
         <button
           type="button"
@@ -296,14 +309,12 @@ export function Builder({
     ...names.map((name): [string, string] => [name, kindsInWords(vocabulary, name)]),
     [ANYTHING, anything],
   ];
-  const known = (names: readonly string[], kind: string | null) =>
-    names.find((name) => kind !== null && sameKind(kind, name)) ?? kind ?? ANYTHING;
   const all = vocabulary.kinds.map(({ name }) => name);
   const asKind = (value: string) => (value === ANYTHING ? null : value);
 
   if (now === null || empty) {
     return (
-      <fieldset ref={root} className="cypher-build" aria-label="Builder">
+      <fieldset ref={root} className="cypher-build" aria-label="Builder" {...holds}>
         <span>Find</span>
         <Choice
           label="What to find"
@@ -334,7 +345,7 @@ export function Builder({
         words: where,
       }));
     }
-    const property = vocabulary.properties.find(({ key }) => sameName(field.key, key));
+    const property = vocabulary.properties.find(({ key }) => key === field.key);
     const values =
       field.key === "tags" || field.key === "text"
         ? vocabulary.tags.map((tag) => ({ text: tag.text, words: tag.count.toLocaleString("en") }))
@@ -353,7 +364,7 @@ export function Builder({
   );
   const condition = (one: Condition, at: number): ReactNode => {
     const chosen =
-      fields.find(({ of, field }) => of === one.of && sameName(one.key, field.key)) ?? fields[0];
+      fields.find(({ of, field }) => of === one.of && one.key === field.key) ?? fields[0];
     const comparisons = comparisonsFor(chosen.field.value);
     return (
       <span key={at} className="cypher-phrase">
@@ -408,12 +419,12 @@ export function Builder({
   };
 
   return (
-    <fieldset ref={root} className="cypher-build" aria-label="Builder">
+    <fieldset ref={root} className="cypher-build" aria-label="Builder" {...holds}>
       <span className="cypher-phrase">
         <span>Find</span>
         <Choice
           label="What to find"
-          value={known(all, now.find)}
+          value={now.find ?? ANYTHING}
           options={kindOptions(all, "anything")}
           words={kindsInWords(vocabulary, now.find)}
           onChange={(value) => set({ find: asKind(value) })}
@@ -422,9 +433,7 @@ export function Builder({
       {now.steps.map((step, at) => {
         const can = stepsFrom(vocabulary, kinds[at]);
         const reach = leadsTo(vocabulary, kinds[at], step);
-        const same = can.findIndex(
-          (one) => sameName(step.relation, one.relation) && one.way === step.way,
-        );
+        const same = can.findIndex((one) => step.relation === one.relation && one.way === step.way);
         return (
           // biome-ignore lint/suspicious/noArrayIndexKey: a step is its place in the sentence
           <span key={at} className="cypher-phrase" data-step={at}>
@@ -441,7 +450,7 @@ export function Builder({
             />
             <Choice
               label="To what"
-              value={known(reach, step.kind)}
+              value={step.kind ?? ANYTHING}
               options={kindOptions(reach)}
               onChange={(value) => setStep(at, { kind: asKind(value) })}
             />

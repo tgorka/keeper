@@ -208,6 +208,24 @@ describe("choices", () => {
     expect(keys("Tag")).toEqual(["text"]);
   });
 
+  it("asks the field that was picked, and says which of two alike it is", () => {
+    const own = { ...NAMES.properties[0], key: "description", label: "description", samples: [] };
+    const theirs = { ...own, key: "`okf:description`" };
+    const names = { ...NAMES, properties: [theirs, own] };
+    const fields = fieldsOf(names, "Resource");
+    expect(fields.map(({ label }) => label)).toEqual(["name", "okf:description", "description"]);
+    for (const { key } of fields.slice(1)) {
+      const where = [{ of: 0, key, is: "is" as const, value: "x" }];
+      const query = toQuery({ ...find("Resource"), where }, names);
+      expect(query).toContain(`WHERE file.${key} = 'x'`);
+      expect(fromQuery(query, names)?.where).toEqual(where);
+    }
+  });
+
+  it("asks a map only whether it is there", () => {
+    expect(comparisonsFor("map").map(([is]) => is)).toEqual(["set", "unset"]);
+  });
+
   it("puts right what a new choice leaves without sense", () => {
     // Tags contain nothing: the step becomes one they have, and what hung on folders goes.
     const tags = fitted({ ...HARBOR, find: "Tag" }, NAMES);

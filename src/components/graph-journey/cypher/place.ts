@@ -6,7 +6,7 @@
  * It is not a check: a mistake before the cursor loses only the rest of its own clause.
  */
 import type { CypherVocabulary } from "./contract";
-import { CLAUSE_WORDS, sameName, type Token, tokens } from "./language";
+import { CLAUSE_WORDS, type Edit, sameName, type Token, tokens } from "./language";
 
 /** A name the query has bound before the cursor. */
 export interface Variable {
@@ -56,6 +56,55 @@ export interface Place {
   variables: Variable[];
 }
 
+/** A node of a pattern, whole: from its `(` to after its `)`. */
+export interface NodeShape {
+  from: number;
+  to: number;
+  variable: Variable;
+  /** Where a kind goes, when it has none: after its name, or after the `(`. */
+  bare: number | null;
+  /** A step can follow it: it ends its path, and the path may have more steps. */
+  open: boolean;
+}
+
+/** A relation in brackets, from its `[` to after its `]`. */
+export interface RelationShape {
+  from: number;
+  to: number;
+  types: string[];
+  /** Where a type goes, when it has none. */
+  bare: number | null;
+  /** It takes a `{map}`: it has none, and is one step long. */
+  plain: boolean;
+}
+
+/** One part of a query as it is written, from its first word to its last. */
+export interface Part {
+  is: string;
+  from: number;
+  to: number;
+  /** Which of the queries that `UNION` joins it is in. */
+  branch: number;
+  /** Of a `MATCH`: where its patterns end, and what they hold. */
+  patterns: number | null;
+  nodes: NodeShape[];
+  relations: RelationShape[];
+  /** Its condition, `either` when an `OR` parts it; or where one can be written. */
+  where: { from: number; to: number; either: boolean } | null;
+  room: number | null;
+  /** What a `RETURN` shows, one by one, and whether it counts or collects. */
+  items: { from: number; to: number }[];
+  counts: boolean;
+  /** The names a condition there can use. */
+  variables: Variable[];
+}
+
+/** A whole query, part by part; what cannot be read is left out, and `whole` is then false. */
+export interface Shape {
+  parts: Part[];
+  whole: boolean;
+}
+
 const START = ["MATCH", "OPTIONAL MATCH", "CALL", "UNWIND", "WITH", "RETURN"];
 const NEXT = ["RETURN", "WITH", "MATCH", "OPTIONAL MATCH", "UNWIND", "CALL"];
 const END = ["UNION", "UNION ALL"];
@@ -64,6 +113,9 @@ const END = ["UNION", "UNION ALL"];
 const STOP = new Error("the cursor");
 /** What is written cannot be read. */
 const LOST = new Error("not Cypher");
+/** Brackets in brackets past what anybody writes: no answer is better than no stack. */
+const DEEP = new Error("too deep");
+const DEEPEST = 200;
 
 /** `Folder` and `File` are other names of two kinds (JS/AD-4). */
 const ALIASES: Record<string, string> = { folder: "Collection", file: "Resource" };
@@ -84,8 +136,12 @@ export function joined(
   const add = (near: string, far: string) => {
     if (kinds.length === 0 || kinds.some((kind) => sameKind(kind, near))) found.add(far);
   };
+  // A type of that very name is meant before one whose name only ends so.
+  const exact = joins.some(({ relation }) => types.includes(relation));
+  const fits = (relation: string) =>
+    types.some((type) => (exact ? type === relation : sameName(type, relation)));
   for (const join of joins) {
-    if (types.length > 0 && !types.some((type) => sameName(type, join.relation))) continue;
+    if (types.length > 0 && !fits(join.relation)) continue;
     if (way !== "in") add(join.from, join.to);
     if (way !== "out") add(join.to, join.from);
   }
@@ -105,6 +161,10 @@ const COMPARISONS = ["=", "<>", "<=", ">=", "<", ">", "=~"];
 const LETTERS = new Set(["tolower", "toupper", "trim", "ltrim", "rtrim"]);
 /** Functions that walk a list with a variable of their own. */
 const WALKS = new Set(["all", "any", "none", "single"]);
+/** Functions that make one value of many rows: beside one, only what is shown can be ordered by. */
+const COUNTS = new Set(
+  "count collect sum avg min max stdev stdevp percentilecont percentiledisc".split(" "),
+);
 
 /**
  * Read `list`, what is before the cursor without the word being written, and say what comes next.
@@ -115,8 +175,15 @@ function read(
   list: readonly Token[],
   rest: string,
   joins: CypherVocabulary["joins"],
-): { wants: Want[]; variables: Variable[] } {
+): { wants: Want[]; variables: Variable[]; shape: Shape } {
   let pos = 0;
+  let depth = 0;
+  let whole = true;
+  let branch = 0;
+  /** Whether the expression last read has an `OR` at its top, and whether it counts. */
+  let either = false;
+  let counts = false;
+  const parts: Part[] = [];
   const wants: Want[] = [];
   const later: Want[] = [];
   let scope = new Map<string, Variable>();
@@ -175,6 +242,10 @@ function read(
     return token.text;
   }
 
+  /** Where what is read so far ends, and where what comes next begins. */
+  const end = () => list[pos - 1]?.to ?? 0;
+  const next = () => list[pos]?.from ?? end();
+
   function bind(name: string, of: Variable["of"], kinds: string[] = []): Variable {
     const known = scope.get(name);
     if (known !== undefined && known.of === of) return known;
@@ -186,30 +257,68 @@ function read(
   // ── Clauses ─────────────────────────────────────────────────────────────
 
   function clauses(): void {
-    let next: readonly string[] = START;
+    let follow: readonly string[] = START;
     while (true) {
       const start = pos;
+      depth = 0;
       try {
-        askWords(next);
+        askWords(follow);
         if (ended()) break;
-        next = clause();
+        follow = clause();
       } catch (error) {
+        whole = false;
         if (error === STOP) break;
         if (error !== LOST) throw error;
         // The next part starts after what could not be read, were it only one word of it.
         if (pos === start) pos += 1;
         while (!ended() && !CLAUSE_WORDS.has(peek()?.toUpperCase() ?? "")) pos += 1;
         if (ended()) break;
-        next = [];
+        follow = [];
       }
     }
   }
 
+  /** Note a part from its first word, `at`, once it is read; `more` is what else it has. */
+  function part(is: string, at: number, more: Partial<Part>): Part {
+    const made: Part = {
+      is,
+      from: list[at].from,
+      to: end(),
+      branch,
+      patterns: null,
+      nodes: [],
+      relations: [],
+      where: null,
+      room: null,
+      items: [],
+      counts: false,
+      variables: [...scope.values()],
+      ...more,
+    };
+    parts.push(made);
+    return made;
+  }
+
+  /** The `WHERE` of `of` and its condition, where there is one or could be. */
+  function condition(of: Part): void {
+    askWords(["WHERE"]);
+    if (keyword("WHERE")) {
+      const from = next();
+      expression("where");
+      of.where = { from, to: end(), either };
+    } else of.room = end();
+    of.to = end();
+  }
+
   function clause(): readonly string[] {
+    const at = pos;
     if (keyword("OPTIONAL MATCH", "MATCH")) {
-      patterns();
-      askWords(["WHERE"]);
-      if (keyword("WHERE")) expression("where");
+      // Noted first: what can be read of it holds the nodes a name can go to.
+      const made = part("MATCH", at, {});
+      patterns(made.nodes, made.relations);
+      made.patterns = end();
+      made.variables = [...scope.values()];
+      condition(made);
       return NEXT;
     }
     if (keyword("UNWIND")) {
@@ -217,30 +326,37 @@ function read(
       askWords(["AS"]);
       if (!keyword("AS")) need();
       bind(takeName() ?? need(), "value");
+      part("UNWIND", at, {});
       return NEXT;
     }
-    if (keyword("CALL")) return call();
+    if (keyword("CALL")) return call(at);
     if (keyword("RETURN")) {
-      for (const shown of items()) scope.set(shown.name, shown);
+      const { shown, items, only } = projection();
+      part("RETURN", at, { items, counts });
+      // The names it gives come first, for they are why it is ordered.
+      const fresh = shown.filter((one) => !scope.has(one.name));
+      const known = only ? shown : [...scope.values()];
+      scope = new Map([...fresh, ...known].map((one) => [one.name, one]));
       order();
       return END;
     }
     if (keyword("WITH")) {
-      const before = scope;
-      const taken = new Map(items().map((item) => [item.name, item]));
-      scope = new Map([...before, ...taken]);
+      const { shown, only } = projection();
+      const taken = new Map(shown.map((one) => [one.name, one]));
+      scope = only ? taken : new Map([...taken, ...scope]);
       order();
       scope = taken;
-      askWords(["WHERE"]);
-      if (keyword("WHERE")) expression("where");
+      condition(part("WITH", at, {}));
       return NEXT;
     }
     if (keyword("UNION ALL", "UNION")) {
       scope = new Map();
+      branch += 1;
       askWords(["ALL"], true);
       return START;
     }
     if (take(";")) return [];
+    whole = false;
     // A part out of its place: what it wants is still known.
     if (keyword("WHERE")) {
       expression("where");
@@ -252,27 +368,31 @@ function read(
     return END;
   }
 
-  /** What `RETURN` and `WITH` show, and the names it has from there on. */
-  function items(): Variable[] {
-    const found: Variable[] = [];
+  /** What `RETURN` and `WITH` show; `only` that is left when rows are counted or each shown once. */
+  function projection(): { shown: Variable[]; items: Part["items"]; only: boolean } {
+    const shown: Variable[] = [];
+    const items: Part["items"] = [];
     askWords(["DISTINCT"], true);
-    keyword("DISTINCT");
+    const once = keyword("DISTINCT") !== null;
+    counts = false;
     do {
+      const from = next();
       if (take("*")) {
-        found.push(...scope.values());
-        continue;
+        shown.push(...scope.values());
+      } else {
+        const one = expression("show");
+        askWords(["AS"]);
+        if (keyword("AS")) {
+          const name = takeName() ?? need();
+          const of = one.bare && one.of ? one.of : null;
+          shown.push({ name, of: of?.of ?? "value", kinds: of?.kinds ?? [] });
+        } else if (one.bare && one.of) {
+          shown.push(one.of);
+        }
       }
-      const shown = expression("show");
-      askWords(["AS"]);
-      if (keyword("AS")) {
-        const name = takeName() ?? need();
-        const of = shown.bare && shown.of ? shown.of : null;
-        found.push({ name, of: of?.of ?? "value", kinds: of?.kinds ?? [] });
-      } else if (shown.bare && shown.of) {
-        found.push(shown.of);
-      }
+      items.push({ from, to: end() });
     } while (take(","));
-    return found;
+    return { shown, items, only: once || counts };
   }
 
   function order(): void {
@@ -295,7 +415,7 @@ function read(
     }
   }
 
-  function call(): readonly string[] {
+  function call(at: number): readonly string[] {
     const from = list[pos]?.from;
     let name = "";
     while (true) {
@@ -309,7 +429,10 @@ function read(
     }
     if (take("(")) args(")", "value", null);
     askWords(["YIELD"]);
-    if (!keyword("YIELD")) return NEXT;
+    if (!keyword("YIELD")) {
+      part("CALL", at, {});
+      return NEXT;
+    }
     do {
       ask({ want: "yield", procedure: name });
       const field = takeName() ?? need();
@@ -317,14 +440,13 @@ function read(
       const as = keyword("AS") ? (takeName() ?? need()) : field;
       bind(as, field.toLowerCase() === "node" ? "node" : "value");
     } while (take(","));
-    askWords(["WHERE"]);
-    if (keyword("WHERE")) expression("where");
+    condition(part("CALL", at, {}));
     return NEXT;
   }
 
   // ── Patterns ────────────────────────────────────────────────────────────
 
-  function patterns(): void {
+  function patterns(nodes: NodeShape[], relations: RelationShape[]): void {
     do {
       if (peek(1) === "=") {
         bind(takeName() ?? need(), "path");
@@ -332,26 +454,30 @@ function read(
       }
       if (/^(all)?shortestpaths?$/i.test(peek() ?? "") && peek(1) === "(") {
         pos += 2;
-        chain();
+        // It is one step between two nodes, and takes no more.
+        const inside: NodeShape[] = [];
+        chain(inside, relations);
+        nodes.push(...inside.map((one) => ({ ...one, open: false })));
         if (!take(")")) need();
       } else {
         askWords(["shortestPath("], true);
-        chain();
+        chain(nodes, relations);
       }
     } while (take(","));
   }
 
-  function chain(): void {
-    let left = node([]);
+  function chain(nodes: NodeShape[] = [], relations: RelationShape[] = []): void {
+    let left = node([], nodes);
     while (true) {
       ask({ want: "step", from: left.kinds, given: "" });
       if (peek() !== "-" && peek() !== "<") return;
-      const { types, way, far } = relation(left);
+      nodes[nodes.length - 1].open = false;
+      const { types, way, far } = relation(left, relations);
       const reach = new Set(joined(joins, left.kinds, types, way));
       // Over several steps, what those lead to as well (a set goes on over what is added to it).
       if (far)
         for (const kind of reach) for (const k of joined(joins, [kind], types, way)) reach.add(k);
-      const right = node([...reach]);
+      const right = node([...reach], nodes);
       if (left.kinds.length === 0) {
         const back = way === "both" ? way : way === "in" ? "out" : "in";
         left.kinds = joined(joins, right.kinds, types, back);
@@ -360,13 +486,15 @@ function read(
     }
   }
 
-  function node(reach: string[]): Variable {
+  function node(reach: string[], nodes: NodeShape[]): Variable {
     ask({ want: "node", reach });
+    const from = next();
     if (!take("(")) need();
     ask({ want: "inside", reach });
     const name = takeName();
     const node: Variable = name === null ? { name: "", of: "node", kinds: [] } : bind(name, "node");
     if (name !== null) ask({ want: "kind", reach, colon: true });
+    const bare = peek() === ":" ? null : end();
     const kinds: string[] = [];
     while (take(":") || (kinds.length > 0 && (take("|") || take("&")))) {
       ask({ want: "kind", reach, colon: false });
@@ -374,23 +502,29 @@ function read(
       // `(n:)`: the cursor was put back, or a kind is still to come.
       if (kind !== null) kinds.push(kind);
       else if (peek() !== ")") need();
+      else whole = false;
     }
     if (kinds.length > 0) node.kinds = kinds;
     else if (node.kinds.length === 0) node.kinds = reach;
     if (take("{")) map(node);
     if (keyword("WHERE")) expression("where");
     if (!take(")")) need();
+    nodes.push({ from, to: end(), variable: node, bare, open: true });
     return node;
   }
 
   /** From the first `-` or `<` to what is before the next node. */
-  function relation(left: Variable): { types: string[]; way: Way; far: boolean } {
+  function relation(
+    left: Variable,
+    relations: RelationShape[],
+  ): { types: string[]; way: Way; far: boolean } {
     let far = false;
     const back = take("<");
     ask({ want: "step", from: left.kinds, given: back ? "<" : "-" });
     if (!take("-")) need();
     ask({ want: "step", from: left.kinds, given: back ? "<-" : "-" });
     const types: string[] = [];
+    const from = next();
     if (take("[")) {
       const right =
         /^\s*\]\s*-\s*(>?)\s*\(\s*[\p{L}\p{N}_]*\s*(?::\s*([\p{L}\p{N}_]+|`[^`]+`))?/u.exec(rest);
@@ -403,6 +537,7 @@ function read(
       ask({ ...asked, colon: true });
       const name = takeName();
       const relation = name === null ? null : bind(name, "relation");
+      const bare = peek() === ":" ? null : end();
       while (take(":") || (types.length > 0 && take("|"))) {
         ask({ ...asked, colon: false });
         types.push(takeName() ?? need());
@@ -410,10 +545,10 @@ function read(
       if (relation && types.length > 0) relation.kinds = types;
       far = take("*");
       while (far && (peek() === ".." || list[pos]?.type === "number")) pos += 1;
-      if (take("{")) {
-        map(relation ?? { name: "", of: "relation", kinds: types });
-      }
+      const mapped = take("{");
+      if (mapped) map(relation ?? { name: "", of: "relation", kinds: types });
       if (!take("]")) need();
+      relations.push({ from, to: end(), types, bare, plain: !far && !mapped });
       const reach = {
         in: joined(joins, left.kinds, types, "in"),
         out: joined(joins, left.kinds, types, "out"),
@@ -444,6 +579,9 @@ function read(
 
   /** `against` is what this is compared with: its values are what fits first. */
   function expression(use: Use, against: Operand | null = null): Operand {
+    depth += 1;
+    if (depth > DEEPEST) throw DEEP;
+    let or = false;
     let compared = against;
     let result: Operand | null = null;
     while (true) {
@@ -463,11 +601,15 @@ function read(
         }
       }
       askWords(["AND", "OR"], use !== "where" || compared === null);
-      if (keyword("AND", "OR", "XOR")) {
+      const and = keyword("AND", "OR", "XOR");
+      if (and !== null) {
+        or ||= and !== "AND";
         compared = against;
         continue;
       }
       if (["+", "-", "*", "/", "%", "^"].some((sign) => take(sign))) continue;
+      either = or;
+      depth -= 1;
       return result;
     }
   }
@@ -501,7 +643,15 @@ function read(
     }
     if (take("[")) {
       if (peek(1)?.toUpperCase() === "IN") walk("]");
-      else args("]", use, against);
+      else if (isPattern()) {
+        const outer = scope;
+        scope = new Map(outer);
+        chain();
+        if (keyword("WHERE")) expression("where");
+        if (take("|")) expression("value");
+        if (!take("]")) need();
+        scope = outer;
+      } else args("]", use, against);
       return { ...after(NOTHING), bare: false };
     }
     if (take("{")) {
@@ -509,23 +659,43 @@ function read(
       return NOTHING;
     }
     if (keyword("CASE")) return choice();
+    if (token.text.toUpperCase() === "EXISTS" && peek(1) !== "(") {
+      pos += 1;
+      askWords(["{"]);
+      if (peek() !== "{") need();
+      pos -= 1;
+    }
     if (/^(exists|count|collect)$/i.test(token.text) && peek(1) === "{") {
       pos += 2;
       const outer = scope;
       scope = new Map(outer);
       askWords(["MATCH"], true);
       keyword("MATCH");
-      patterns();
+      patterns([], []);
       askWords(["WHERE"]);
       if (keyword("WHERE")) expression("where");
       if (!take("}")) need();
       scope = outer;
       return NOTHING;
     }
+    // The next part has begun, and what was to come here has not.
+    if (CLAUSE_WORDS.has(token.text.toUpperCase()) && !scope.has(token.text)) throw LOST;
     const name = takeName();
     if (name === null) throw LOST;
     if (take("(")) {
       const called = name.toLowerCase();
+      if (called === "reduce") {
+        const outer = scope;
+        scope = new Map(outer);
+        bind(takeName() ?? need(), "value");
+        if (!take("=")) need();
+        expression("value");
+        if (!take(",")) need();
+        walk(")");
+        scope = outer;
+        return NOTHING;
+      }
+      if (COUNTS.has(called)) counts = true;
       if (WALKS.has(called)) {
         walk(")");
         return NOTHING;
@@ -535,6 +705,7 @@ function read(
       const first = args(")", use, LETTERS.has(called) ? against : null);
       return LETTERS.has(called) ? { ...first, bare: false } : after(NOTHING);
     }
+    if (!scope.has(name) && !/^(true|false|null)$/i.test(name)) whole = false;
     return after({ of: scope.get(name) ?? null, key: null, bare: true });
   }
 
@@ -554,6 +725,19 @@ function read(
       } else if (result.bare && take(":")) {
         ask({ want: "kind", reach: [], colon: false });
         if (takeName() === null) need();
+        result = NOTHING;
+      } else if (result.bare && take("{")) {
+        // `file {.name, .*, pages: 1}`: some of what it has.
+        do {
+          if (take(".")) {
+            if (result.of) ask({ want: "key", of: result.of, map: false, used: [] });
+            if (!take("*") && takeName() === null) need();
+          } else {
+            if (takeName() === null) need();
+            if (take(":")) expression("value");
+          }
+        } while (take(","));
+        if (!take("}")) need();
         result = NOTHING;
       } else if (take("[")) {
         expression("value");
@@ -621,8 +805,25 @@ function read(
     return peek(named) === ")" && ["-", "<"].includes(peek(named + 1) ?? "");
   }
 
-  clauses();
-  return { wants: [...wants, ...later], variables: [...scope.values()] };
+  try {
+    clauses();
+  } catch (error) {
+    if (error !== DEEP) throw error;
+    return { wants: [], variables: [], shape: { parts: [], whole: false } };
+  }
+  return {
+    wants: [...wants, ...later],
+    variables: [...scope.values()],
+    shape: { parts, whole },
+  };
+}
+
+/** `query` part by part, read to its end. */
+export function shapeOf(query: string, joins: CypherVocabulary["joins"]): Shape {
+  const all = tokens(query).filter(({ type }) => type !== "comment");
+  const { shape } = read(all, "", joins);
+  const answers = /^(RETURN|CALL)$/.test(shape.parts[shape.parts.length - 1]?.is ?? "");
+  return { ...shape, whole: shape.whole && answers && all.every(({ closed }) => closed) };
 }
 
 export function placeAt(query: string, cursor: number, joins: CypherVocabulary["joins"]): Place {
@@ -639,7 +840,9 @@ export function placeAt(query: string, cursor: number, joins: CypherVocabulary["
   );
   const inside = writing?.type === "symbol" ? undefined : writing;
   const from = inside?.from ?? cursor;
-  const to = inside === undefined || !inside.closed ? cursor : inside.to;
+  // A string that goes on over a line may have found its end in the next one's: that is not its.
+  const past = inside?.closed && !query.slice(cursor, inside.to).includes("\n");
+  const to = inside && past ? inside.to : cursor;
   const text = query.slice(from, cursor);
   const string = inside?.type === "string";
   const place: Place = {
@@ -652,5 +855,25 @@ export function placeAt(query: string, cursor: number, joins: CypherVocabulary["
   };
   if (inside?.type === "comment" || inside?.type === "param") return place;
   const before = all.filter((token) => token.to <= from && token.type !== "comment");
-  return { ...place, ...read(before, query.slice(to), joins) };
+  const { wants, variables } = read(before, query.slice(to), joins);
+  return { ...place, wants, variables };
+}
+
+/**
+ * The word of the language that ends at `at`, to be written in capitals: only where such a word can
+ * stand, so a name that is spelled like one, and any word in a person's own text, stays theirs.
+ */
+export function capitalAt(query: string, at: number): Edit | null {
+  const { from, to, typed, wants } = placeAt(query, at, []);
+  const insert = typed.toUpperCase();
+  if (typed === insert || to !== at || query.slice(from, at) !== typed) return null;
+  // `exists(…)` and `all(…)` are functions.
+  if (query[at] === "(" && /^(EXISTS|ALL)$/.test(insert)) return null;
+  const same = { XOR: "OR", ASCENDING: "ASC", DESCENDING: "DESC" }[insert] ?? insert;
+  const stands = wants.some((want) =>
+    want.want === "operator"
+      ? /^(IN|IS|CONTAINS|STARTS|ENDS)$/.test(same)
+      : want.want === "words" && want.words.some((words) => words.split(" ")[0] === same),
+  );
+  return stands ? { from, to, insert } : null;
 }

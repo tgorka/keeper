@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import { completeAt } from "./complete";
 import type { CypherVocabulary } from "./contract";
+import { shapeOf } from "./place";
 
 const name = (name: string, label: string, count: number) => ({ name, label, count });
 const property = (
@@ -232,7 +233,7 @@ const PLACES: [string, Place][] = [
   ],
   [
     "MATCH (n:Resource) RETURN n.status AS s, count(n) AS many ORDER BY |",
-    { first: ["n"], never: ["search.words"], opens: true },
+    { first: ["s", "many"], never: ["n", "search.words"], opens: true },
   ],
   [
     "MATCH (n:Resource) RETURN n.status AS state ORDER BY sta|",
@@ -252,6 +253,23 @@ const PLACES: [string, Place][] = [
     { first: ["ORDER BY", "LIMIT", "SKIP", "WHERE"], opens: false },
   ],
   ["MATCH (n) RETURN n UNION |", { first: ["MATCH"], never: ["WHERE"], opens: true }],
+  // Beside a count, only what is shown is left to order by: its new names first.
+  [
+    "MATCH (d:Collection)-[:contains]->(f:Resource) RETURN d, count(f) AS files ORDER BY |",
+    { first: ["files", "d", "d.name", "d.color"], never: ["f", "f.name", "f.status"], opens: true },
+  ],
+  [
+    "MATCH (d:Collection)-[:contains]->(f:Resource) RETURN DISTINCT d ORDER BY |",
+    { first: ["d"], never: ["f"], opens: true },
+  ],
+  [
+    "MATCH (d:Collection)-[:contains]->(f:Resource) WITH d, count(f) AS files ORDER BY |",
+    { first: ["d", "files"], never: ["f"], opens: true },
+  ],
+  // After EXISTS only its bracket.
+  ["MATCH (n) WHERE EXISTS |", { first: ["{ … }"], only: true, opens: true }],
+  ["MATCH (n) WHERE NOT EXISTS |", { first: ["{ … }"], only: true, opens: true }],
+  ["MATCH (n:Resource) RETURN n {.|", { first: ["name", "status"], opens: true }],
   // CALL.
   ["CALL |", { first: ["search.words", "search.meaning", "db.labels"], only: true, opens: true }],
   ["CALL search.m|", { first: ["search.meaning"], only: true, opens: true }],
@@ -324,6 +342,70 @@ describe("completeAt", () => {
     const [status] = at("MATCH (n:Resource) WHERE n.st|").offers;
     expect(status).toMatchObject({ words: "text on files · draft, final, sent", count: 153 });
   });
+});
+
+describe("beside what is written already", () => {
+  const NONE: string[] = [];
+  it.each<[string, string[]]>([
+    // The second word, the colon, the kind, the brackets: none is written twice.
+    ["MATCH (n:Resource {sta|: 'draft'})", ["status", "started"]],
+    ["MATCH (fi|:Resource) RETURN 1", ["file"]],
+    ["MATCH (|:Resource) RETURN 1", ["file"]],
+    ["CALL search.w|('x', 5) YIELD node RETURN node", ["search.words"]],
+    ["MATCH (n) RETURN toLo|(n.name)", ["toLower"]],
+    ["MATCH (n) WHERE EXIS| { (n)-->() } RETURN n", ["EXISTS"]],
+    // Nothing goes where something stands.
+    ["MATCH (d:Collection)-[:|contains]->(f) RETURN d", NONE],
+    ["MATCH (d:Collection)-[|:contains]->(f) RETURN d", NONE],
+    ["MATCH (n:|Resource) RETURN n", NONE],
+    ["MATCH (d)-| [:contains]->(f) RETURN d", NONE],
+    ["MATCH (n) WHERE n.status | = 'draft' RETURN n", NONE],
+    ["MATCH (n) WHERE n.status = | 'draft' RETURN n", NONE],
+    ["MATCH (n) RETURN |n", NONE],
+  ])("%s", (marked, written) => {
+    const { offers } = at(marked);
+    const what = offers.filter(({ is }) => is !== "clause").map(({ insert }) => insert.trim());
+    expect(what).toEqual(written);
+  });
+
+  it("writes the first word where the second is written", () => {
+    expect(at("MATCH (n:Resource) RETURN n ORD| BY n.name").offers[0].insert).toBe("ORDER");
+    expect(at("OPT| MATCH (n)").offers[0].insert).toBe("OPTIONAL");
+  });
+
+  it("leaves the lines after a text that has no end where they are", () => {
+    const { query, from, to } = at("MATCH (n:Resource) WHERE n.status = 'fi|\nRETURN n.name = 'x'");
+    expect(query.slice(from, to)).toBe("'fi");
+  });
+});
+
+it("tells two properties whose names end the same apart", () => {
+  const two = [
+    property("description", "text", ["Resource"], 5, ["'own'"]),
+    property("`okf:description`", "text", ["Resource"], 9, ["'theirs'"]),
+  ];
+  const names = { ...VOCABULARY, properties: two };
+  const [own, theirs] = ["description", "`okf:description`"].map(
+    (key) => at(`MATCH (n:Resource) WHERE n.${key} = |`, names).names,
+  );
+  expect([own, theirs]).toEqual([["own"], ["theirs"]]);
+});
+
+it("asks a map only whether it is there", () => {
+  const extra = property("extra", "map", ["Resource"], 9);
+  const names = { ...VOCABULARY, properties: [...VOCABULARY.properties, extra] };
+  const { names: words } = at("MATCH (n:Resource) WHERE n.extra |", names);
+  expect(words.slice(0, 2)).toEqual(["IS NOT NULL", "IS NULL"]);
+  for (const word of ["=", "CONTAINS", "STARTS WITH"]) expect(words).not.toContain(word);
+});
+
+it("answers nothing, and at once, however deep the brackets go", () => {
+  for (const [open, close] of ["()", "[]"]) {
+    const deep = `MATCH (n) RETURN ${open.repeat(3000)}n`;
+    expect(at(`${deep}|${close.repeat(3000)}`).offers).toEqual([]);
+    expect(shapeOf(deep, VOCABULARY.joins).whole).toBe(false);
+  }
+  expect(at("MATCH (n) RETURN ((((((((((|").names).toContain("n");
 });
 
 describe("what is written", () => {

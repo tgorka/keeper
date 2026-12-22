@@ -114,18 +114,20 @@ export function fieldsOf(vocabulary: CypherVocabulary, kind: string | null): Fie
   const having = propertiesOf(vocabulary, { of: "node", kinds: kind === null ? [] : [kind] });
   return [
     { ...NAME, key: nameKey(kind) },
-    ...having.filter(({ key }) => !LEFT_OUT.has(key.toLowerCase())),
+    ...having
+      .filter(({ key }) => !LEFT_OUT.has(key.toLowerCase()))
+      .map(({ key }) => fieldOf(vocabulary, key)),
   ];
 }
 
-const fieldOf = (vocabulary: CypherVocabulary, key: string): Field =>
-  sameName("name", key) || sameName("text", key)
-    ? { ...NAME, key }
-    : (vocabulary.properties.find((property) => sameName(key, property.key)) ?? {
-        key,
-        label: plainName(key),
-        value: "text",
-      });
+/** The field of that very key: `description` is not `okf:description`, and is not called so. */
+function fieldOf({ properties }: CypherVocabulary, key: string): Field {
+  if (key === "name" || key === "text") return { ...NAME, key };
+  const found = properties.find((property) => property.key === key);
+  const alike = properties.filter(({ label }) => label === found?.label).length > 1;
+  const label = found === undefined || alike ? plainName(key) : found.label;
+  return { key, label, value: found?.value ?? "text" };
+}
 
 /** The comparisons that fit a field, each in words. */
 export function comparisonsFor(value: string): [Comparison, string][] {
@@ -146,6 +148,8 @@ export function comparisonsFor(value: string): [Comparison, string][] {
       return [["more", "is after"], ["less", "is before"], ["starts", "starts with"], ...set];
     case "boolean":
       return [["is", "is"], ...set];
+    case "map":
+      return set;
     case "list":
       return [["holds", "include"], ["lacks", "do not include"], ...set];
     default:
@@ -198,7 +202,7 @@ export function ordersFor(
   vocabulary: CypherVocabulary,
 ): Order[] {
   if (show === "each") return ["most", "fewest", "name"];
-  const dated = fieldsOf(vocabulary, find).some(({ key }) => sameName(key, "date"));
+  const dated = fieldsOf(vocabulary, find).some(({ key }) => key === "date");
   return dated ? ["name", "newest", "oldest"] : ["name"];
 }
 
@@ -272,7 +276,7 @@ function writeCondition(variable: string, condition: Condition, field: Field): s
 const DATED: Condition = { of: 0, key: "date", is: "set", value: "" };
 const byDate = (order: Order) => order === "newest" || order === "oldest";
 const isDated = (condition: Condition) =>
-  condition.of === 0 && condition.is === "set" && sameName(condition.key, "date");
+  condition.of === 0 && condition.is === "set" && condition.key === "date";
 
 export function toQuery(sentence: Sentence, vocabulary: CypherVocabulary): string {
   const { steps, show, order, most } = sentence;
@@ -494,8 +498,7 @@ export function fitted(sentence: Sentence, vocabulary: CypherVocabulary): Senten
   const kinds = [sentence.find, ...steps.map(({ kind }) => kind)];
   const where = sentence.where.filter(
     ({ of, key }) =>
-      of < kinds.length &&
-      fieldsOf(vocabulary, kinds[of]).some((field) => sameName(key, field.key)),
+      of < kinds.length && fieldsOf(vocabulary, kinds[of]).some((field) => key === field.key),
   );
   const show = sentence.show === "each" && steps.length === 0 ? "them" : sentence.show;
   const fits =
