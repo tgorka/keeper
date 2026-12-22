@@ -64,6 +64,13 @@ export interface Walk {
   returnedTo: string | null;
   /** The person goes on from here, through a row or a stone when they left by one. */
   leave(through?: string | null): void;
+  /**
+   * An answer came to stand where they were, asked in the bar: what stood under it is what Back
+   * returns to.
+   */
+  leaveUnder(): void;
+  /** Off a place's stone, to the map it stands over: a step back when they came from there. */
+  toUnder(): void;
   /** They went to the map: a place's stone goes when the map has come, or now when it is there. */
   toMap(focus: string | null): void;
   /** Stand on a feature's own stone. */
@@ -96,9 +103,10 @@ export function useWalk(view: WalkView, kept: RefObject<KeptWalk | null> | null)
   const leavingPlace = useRef(false);
   const turn = useRef(0);
 
-  const capture = useCallback((through: string | null = null): Visit | null => {
+  const capture = useCallback((through: string | null = null, under = false): Visit | null => {
     const { view, standing } = now.current;
-    const { frame, river, finder, answer } = view;
+    const { frame, river, finder } = view;
+    const answer = under ? null : view.answer;
     if (frame === null) return null;
     const stand: Stand =
       answer !== null
@@ -236,8 +244,26 @@ export function useWalk(view: WalkView, kept: RefObject<KeptWalk | null> | null)
       const to = now.current.visits[way](from);
       if (to !== null) void go(to);
     };
+    const back = step("goBack");
     return {
       leave,
+      leaveUnder: () => {
+        const from = capture(null, true);
+        setReturnedTo(null);
+        if (from !== null) now.current.visits.leave(from);
+      },
+      toUnder: () => {
+        const { view, standing, visits } = now.current;
+        if (standing === null) return;
+        const { back: last } = visits;
+        if (last?.stand.at === "map" && sameFocus(last.request.focus, view.frame?.focus ?? null)) {
+          back();
+          return;
+        }
+        leave();
+        setStanding(null);
+        view.focusRiver("map");
+      },
       toMap: (focus: string | null) => {
         if (now.current.standing === null) return;
         if (sameFocus(focus, now.current.view.frame?.focus ?? null)) setStanding(null);
@@ -258,7 +284,7 @@ export function useWalk(view: WalkView, kept: RefObject<KeptWalk | null> | null)
       },
       setOnlyFresh: (onlyFresh: boolean) =>
         setStanding((held) => (held === null ? held : { ...held, onlyFresh })),
-      goBack: step("goBack"),
+      goBack: back,
       goForward: step("goForward"),
       forget: (gone: (visit: Visit) => boolean) => {
         const here = capture();
