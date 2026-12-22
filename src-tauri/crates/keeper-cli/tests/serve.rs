@@ -1948,16 +1948,21 @@ mod fresh_state_standin {
         assert_eq!(status.code(), Some(0), "SIGTERM status: {status}");
     }
 
-    /// `app.home` as `door` answers it now.
-    async fn home_through(client: &Client, door: keeper_wire_api::Door) -> Value {
+    /// `app.home` as `door` answers it now, or its refusal's code.
+    async fn ask_home(client: &Client, door: keeper_wire_api::Door) -> Result<Value, String> {
         let options = keeper_wire_api::client::CallOptions {
             door: Some(door),
             ..Default::default()
         };
-        client
-            .call("app.home", json!({}), options)
-            .await
-            .expect("app.home")
+        let answer = client.call("app.home", json!({}), options).await;
+        answer.map_err(|refused| {
+            let refused = serde_json::to_value(&refused).expect("an error is JSON");
+            refused["code"].as_str().expect("a code").to_owned()
+        })
+    }
+
+    async fn home_through(client: &Client, door: keeper_wire_api::Door) -> Value {
+        ask_home(client, door).await.expect("app.home")
     }
 
     /// [`home_through`] the command line's door, once `ready` accepts it: a
@@ -1965,11 +1970,16 @@ mod fresh_state_standin {
     async fn home_once(client: &Client, ready: impl Fn(&Value) -> bool) -> Value {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            let home = home_through(client, keeper_wire_api::Door::Cli).await;
-            if ready(&home) {
-                return home;
+            let home = ask_home(client, keeper_wire_api::Door::Cli).await;
+            match &home {
+                Ok(home) if ready(home) => return home.clone(),
+                Ok(_) => {}
+                Err(code) => assert_eq!(code, "UNAVAILABLE"),
             }
-            assert!(Instant::now() < deadline, "app.home did not follow: {home}");
+            assert!(
+                Instant::now() < deadline,
+                "app.home did not follow: {home:?}"
+            );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
@@ -2046,6 +2056,16 @@ mod fresh_state_standin {
     /// directory is followed.
     #[tokio::test]
     async fn the_home_domain_changes_app_home_and_nothing_else_reaches_it() {
+        the_home_of_a_node(&[]).await;
+    }
+
+    /// The same on a node that hosts the context engine.
+    #[tokio::test]
+    async fn the_home_of_a_context_node_is_as_private() {
+        the_home_of_a_node(&["--node-context"]).await;
+    }
+
+    async fn the_home_of_a_node(flags: &[&str]) {
         const ORG: &str = "zorgdrive";
         let standin = StandInServer::start(&[
             ("mine", "personal", &["a1"]),
@@ -2056,11 +2076,13 @@ mod fresh_state_standin {
             "keeper/features.toml",
             "version = 1\nlocked = [\"notes\"]\n[features]\nnotes = \"off\"\n",
         );
-        let url = standin.url();
+        // The form --node-context keeps, and so the one a caller must name.
+        let url = standin.url().trim_end_matches('/').to_owned();
         let dir = fresh_state_dir();
         let mut server = Reaped(
             serve_against(dir.path(), &url, &["mine", ORG], &["mine"])
                 .args(["--home", ORG])
+                .args(flags)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()
@@ -2069,8 +2091,8 @@ mod fresh_state_standin {
         wait_serving(&mut server);
         let client = Client::connect(dir.path(), "test").await.unwrap();
 
-        // Served only once the directory is here: the first answer has it.
-        let first = home_through(&client, keeper_wire_api::Door::Cli).await;
+        // No answer until the directory is here; the first one has it.
+        let first = home_once(&client, |_| true).await;
         assert_eq!(first["organisation"], true, "{first}");
         assert_eq!(first["channel"], "latest", "{first}");
         assert_eq!(first["unused_documents"], 0, "{first}");
@@ -2120,6 +2142,50 @@ mod fresh_state_standin {
         );
         drop(client);
         assert_eq!(stop(&mut server).code(), Some(0));
+    }
+
+    /// A home whose file does not open, and one whose rows never came because
+    /// its server never answered, have no answer; the node's own domain is
+    /// served all the same, and at once.
+    #[tokio::test]
+    async fn a_home_that_cannot_be_read_keeps_nothing_else_from_being_served() {
+        const ORG: &str = "zorgdrive";
+        let domains: [(&str, &str, &[&str]); 2] = [
+            ("mine", "personal", &["a1"]),
+            (ORG, "general", &["a1", "a2"]),
+        ];
+        let dir = fresh_state_dir();
+        let start = |url: &str| {
+            let started = Instant::now();
+            let mut server = Reaped(
+                serve_against(dir.path(), url, &["mine", ORG], &["mine"])
+                    .args(["--home", ORG])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn keeper-cli serve"),
+            );
+            wait_serving(&mut server);
+            assert!(started.elapsed() < Duration::from_secs(15), "at once");
+            server
+        };
+        let own = |url: &str| json!({"domains": [{"server": url, "domain": "mine"}]});
+
+        let standin = StandInServer::start(&domains);
+        let url = standin.url();
+        let file = dir.path().join(format!("{ORG}.sqlite"));
+        std::fs::create_dir_all(dir.path()).unwrap();
+        std::fs::write(&file, b"this is no database, whatever its name says").unwrap();
+        let mut server = start(&url);
+        let client = Client::connect(dir.path(), "test").await.unwrap();
+        for door in [keeper_wire_api::Door::Cli, keeper_wire_api::Door::Mcp] {
+            assert_eq!(ask_home(&client, door).await.unwrap_err(), "UNAVAILABLE");
+        }
+        let listed = client.call("app.domains", json!({}), Default::default());
+        assert_eq!(listed.await.unwrap(), own(&url));
+        drop(client);
+        assert_eq!(stop(&mut server).code(), Some(0));
+        assert!(standin.seen_units(ORG).is_empty(), "it never opened");
     }
 
     /// An opened organisation's domain that is not the `--home` is not read:

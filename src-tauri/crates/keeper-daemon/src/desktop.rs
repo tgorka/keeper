@@ -216,6 +216,7 @@ pub(crate) fn home(hq: Option<Arc<Hq>>) -> keeper_runtime::HomeProvider {
     Arc::new(move || {
         hq.as_ref()
             .map_or_else(|| Some(built_in()), |hq| hq.home(DeviceClass::Desktop))
+            .filter(|home| !home.organisation_unread())
             .map(|home| home.answer())
     })
 }

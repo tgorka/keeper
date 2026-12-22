@@ -12,7 +12,7 @@ use keeper_files::module::{FilesBinding, FilesModule};
 use keeper_graph::module::{DomainBinding, GraphConfig, GraphModule};
 use keeper_jobs::module::{JobsBinding, JobsModule};
 use keeper_ports::Source;
-use keeper_runtime::{AppInfo, LocalDispatcher, Runtime, StartError, WireDispatcher};
+use keeper_runtime::{AppInfo, HomeProvider, LocalDispatcher, Runtime, StartError, WireDispatcher};
 use keeper_runtime_api::{Module, WireHost};
 use sha2::{Digest as _, Sha256};
 
@@ -27,11 +27,11 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// The modules this binary lists, in order. The accounts module reads the
 /// view kept under the graph's state for `server`; the jobs and files
 /// modules act on the domains `jobs` and `files` opened (story 123.7);
-/// `app.home` is resolved from `home`'s.
+/// `app.home` answers `home()`.
 fn modules(
     config: GraphConfig,
     server: Option<&str>,
-    home: Vec<Source>,
+    home: HomeProvider,
     domains: Vec<DomainBinding>,
     jobs: Vec<JobsBinding>,
     files: FilesModule,
@@ -41,7 +41,7 @@ fn modules(
         server: server.map(str::to_owned),
     };
     vec![
-        keeper_runtime::app_module_with_home(crate::home::provider(&config.state, server, home)),
+        keeper_runtime::app_module_with_home(home),
         // `keeper-cli link resolve` (KD/AD-8): over the runtime's bound
         // domains, one per `--database`.
         keeper_runtime::link_module(),
@@ -83,16 +83,10 @@ pub fn build(
     jobs: Vec<JobsBinding>,
     files: Vec<FilesBinding>,
 ) -> Result<(Runtime, LocalDispatcher), StartError> {
+    let home = crate::home::provider(&config.state, server, opened(&domains));
     Runtime::build(
         info(&domains),
-        modules(
-            config,
-            server,
-            opened(&domains),
-            domains,
-            jobs,
-            FilesModule::new(files),
-        ),
+        modules(config, server, home, domains, jobs, FilesModule::new(files)),
     )
 }
 
@@ -104,15 +98,15 @@ fn opened(domains: &[DomainBinding]) -> Vec<Source> {
         .collect()
 }
 
-/// [`build`], for the listener: `home` are the domains `app.home` is resolved
-/// from, one of which may be in no other list (`serve --home`).
+/// [`build`], for the listener, whose `home` may read a domain that is in no
+/// other list (`serve --home`).
 /// Only the standalone listener can opt in. Keep its local dispatcher private
 /// and the ordinary CLI grammar unchanged.
 #[allow(clippy::too_many_arguments)]
 pub fn serve(
     config: GraphConfig,
     server: &str,
-    home: Vec<Source>,
+    home: HomeProvider,
     domains: Vec<DomainBinding>,
     jobs: Vec<JobsBinding>,
     files: Vec<FilesBinding>,
@@ -157,7 +151,7 @@ pub fn linked() -> Vec<&'static keeper_runtime_api::OperationSpec> {
     modules(
         config,
         None,
-        Vec::new(),
+        Arc::new(|| None),
         Vec::new(),
         Vec::new(),
         FilesModule::new(Vec::new()),
@@ -658,7 +652,7 @@ mod tests {
         let mut listed = modules(
             config,
             Some("https://hq.example"),
-            Vec::new(),
+            Arc::new(|| None),
             domains,
             Vec::new(),
             FilesModule::new(Vec::new()),
@@ -751,7 +745,7 @@ mod tests {
         let mut list = modules(
             config,
             None,
-            Vec::new(),
+            Arc::new(|| None),
             domains,
             Vec::new(),
             FilesModule::new(Vec::new()),

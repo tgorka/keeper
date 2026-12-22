@@ -174,7 +174,12 @@ impl HomeVm {
                     from: layer(&feature.from),
                 })
                 .collect(),
-            unused_documents: u32::try_from(self.faults.len()).unwrap_or(u32::MAX),
+            // Without an organisation no document is used, broken or not.
+            unused_documents: if self.organisation.is_some() {
+                u32::try_from(self.faults.len()).unwrap_or(u32::MAX)
+            } else {
+                0
+            },
         }
     }
 }

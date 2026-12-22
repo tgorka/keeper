@@ -27,26 +27,47 @@ pub(crate) fn kind_of(state: &Path, server: &str, database: &str) -> Option<Doma
 /// answer is keeper's built-in defaults.
 pub(crate) fn provider(state: &Path, server: Option<&str>, sources: Vec<Source>) -> HomeProvider {
     let (state, server) = (state.to_path_buf(), server.map(str::to_owned));
-    Arc::new(move || Some(answer(&state, server.as_deref(), &sources)))
+    Arc::new(move || answer(&state, server.as_deref(), &sources, documents_here))
 }
 
-fn answer(state: &Path, server: Option<&str>, sources: &[Source]) -> AppHomeVm {
-    let domains: Vec<DomainSource<'_>> = sources
-        .iter()
-        .filter_map(|source| {
-            Some(DomainSource {
-                domain: &source.database,
-                // Never answered: `app.home` names no domain.
-                display_name: &source.database,
-                kind: kind(kind_of(state, server?, &source.database)?),
-                replica: source.replica.as_ref(),
-            })
-        })
-        .collect();
-    if domains.is_empty() {
-        return built_in().answer();
+/// Whether the server granted `source`'s directory unit, which holds its
+/// documents, and it was pulled: with no row before that, nothing says what
+/// the documents set.
+fn documents_here(source: &Source) -> bool {
+    source
+        .replica
+        .granted("config_values", "dir")
+        .is_ok_and(|dirs| dirs.contains(&source.database))
+}
+
+/// `None` while the organisation's documents are not `here` or do not read:
+/// the defaults would show what it hides.
+fn answer(
+    state: &Path,
+    server: Option<&str>,
+    sources: &[Source],
+    here: impl Fn(&Source) -> bool,
+) -> Option<AppHomeVm> {
+    let mut domains = Vec::with_capacity(sources.len());
+    for source in sources {
+        let known = server.and_then(|server| kind_of(state, server, &source.database));
+        let Some(known) = known else { continue };
+        if known == DomainKind::General && !here(source) {
+            return None;
+        }
+        domains.push(DomainSource {
+            domain: &source.database,
+            // Never answered: `app.home` names no domain.
+            display_name: &source.database,
+            kind: kind(known),
+            replica: source.replica.as_ref(),
+        });
     }
-    read(&domains, &device_facts(state)).answer()
+    if domains.is_empty() {
+        return Some(built_in().answer());
+    }
+    let home = read(&domains, &device_facts(state));
+    (!home.organisation_unread()).then(|| home.answer())
 }
 
 /// This device as the documents may name it, by the app's rules: the id its
@@ -141,8 +162,9 @@ mod tests {
         }
     }
 
-    fn ask(state: &Path, sources: Vec<Source>) -> Value {
-        json!(provider(state, Some(URL), sources)().expect("a home"))
+    /// The answer over `sources` whose documents are all here.
+    fn ask(state: &Path, sources: &[Source]) -> Value {
+        json!(answer(state, Some(URL), sources, |_| true).expect("a home"))
     }
 
     fn feature(id: &str, stage: &str, shown: bool, locked: bool, from: &str) -> Value {
@@ -187,7 +209,7 @@ mod tests {
             ),
             holding(state, "mine", &[("keeper/features.toml", &own)]),
         ];
-        let answer = ask(state, sources);
+        let answer = ask(state, &sources);
         assert_eq!(
             answer,
             json!({
@@ -236,14 +258,39 @@ mod tests {
 
         let own = ("mine", "mine", DomainKind::Personal);
         keep(state, &[own]);
-        assert_eq!(ask(state, vec![mine.clone()]), defaults);
-        assert_eq!(ask(state, Vec::new()), defaults);
+        assert_eq!(ask(state, std::slice::from_ref(&mine)), defaults);
+        assert_eq!(ask(state, &[]), defaults);
+        let broken = holding(state, "broken", &[("keeper/features.toml", "not TOML")]);
+        keep(state, &[own, ("broken", "broken", DomainKind::Group)]);
+        assert_eq!(ask(state, &[broken]), defaults, "nor is a fault counted");
 
-        let home = provider(state, Some(URL), vec![org, mine]);
-        assert_eq!(json!(home()), defaults, "its kind is not known here");
-        keep(state, &[own, (ORG, ORG_NAME, DomainKind::General)]);
-        assert_eq!(json!(home())["organisation"], true);
+        let home = [org, mine];
         keep(state, &[own]);
-        assert_eq!(json!(home()), defaults, "the person left it");
+        assert_eq!(ask(state, &home), defaults, "its kind is not known here");
+        keep(state, &[own, (ORG, ORG_NAME, DomainKind::General)]);
+        assert_eq!(ask(state, &home)["organisation"], true);
+        keep(state, &[own]);
+        assert_eq!(ask(state, &home), defaults, "the person left it");
+    }
+
+    /// Until the server granted the organisation's directory and it was
+    /// pulled there is no answer; that of any other domain is not waited for.
+    #[test]
+    fn an_organisation_whose_documents_never_came_is_no_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let (org, mine) = (holding(state, ORG, &[]), holding(state, "mine", &[]));
+        assert!(!documents_here(&org), "nothing was ever pulled");
+        keep(
+            state,
+            &[
+                (ORG, ORG_NAME, DomainKind::General),
+                ("mine", "mine", DomainKind::Personal),
+            ],
+        );
+        assert!(provider(state, Some(URL), vec![mine.clone(), org.clone()])().is_none());
+        assert!(provider(state, Some(URL), vec![mine.clone()])().is_some());
+        let only_org = |source: &Source| source.database == ORG;
+        assert!(answer(state, Some(URL), &[org, mine], only_org).is_some());
     }
 }

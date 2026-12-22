@@ -26,6 +26,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use keeper_accounts_api::DomainKind;
 use keeper_graph::module::DomainBinding;
@@ -244,18 +245,16 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         .iter()
         .map(|n| DomainRef::new(&args.url, n))
         .collect();
-    // The home's documents are rows of its directory unit, its one unit.
-    let followed = [held.clone(), home_held.clone()].concat();
-    let follow: Vec<DomainRef> = listed_refs
-        .iter()
-        .cloned()
-        .chain(home_held.iter().map(|h| h.domain.clone()))
-        .collect();
-    crate::reach::follow_directory(&followed, &follow, crate::reach::DIRECTORY_WAIT).await;
+    // The home's documents are rows of its directory unit, its one unit. It
+    // is not waited for: `app.home` answers once they are here.
+    let home_refs: Vec<DomainRef> = home_held.iter().map(|h| h.domain.clone()).collect();
+    crate::reach::follow_directory(&home_held, &home_refs, Duration::ZERO).await;
+    crate::reach::follow_directory(&held, &listed_refs, crate::reach::DIRECTORY_WAIT).await;
     if let Some(name) = &args.home {
-        if home_held.is_empty() {
-            let detail = format!("{name} cannot be the home: it is not opened here");
-            return refuse(printer, "home_refused", &detail);
+        // Neither a file that does not open nor a server that does not answer
+        // keeps the node's own domains from being served.
+        if let Some(Err(error)) = home.first().map(|b| b.source.as_ref()) {
+            eprintln!("warning: {name} did not open, so app.home has no answer: {error}");
         }
         match crate::home::kind_of(&args.state, &args.url, name) {
             Some(DomainKind::General) => {}
@@ -265,9 +264,8 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
                 return refuse(printer, "home_refused", &detail);
             }
             // Asked again at every call: the node serves without it.
-            None => tracing::warn!(
-                domain = %name,
-                "what kind of domain the home is is not known here yet; app.home answers without it"
+            None => eprintln!(
+                "warning: what kind of domain {name} is is not known here yet, so app.home answers keeper's defaults"
             ),
         }
     }
@@ -307,11 +305,13 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
             tracing::info!(%domain, %error, "graph: a domain's graph is not subscribed");
         }
     }
-    let home: Vec<Source> = home_held
-        .into_iter()
-        .map(|h| h.source)
-        .chain(listed_sources.iter().cloned())
-        .collect();
+    let home: keeper_runtime::HomeProvider = if args.home.is_some() && home_held.is_empty() {
+        Arc::new(|| None)
+    } else {
+        let sources = home_held.into_iter().map(|h| h.source);
+        let sources = sources.chain(listed_sources.iter().cloned()).collect();
+        crate::home::provider(&args.state, Some(&args.url), sources)
+    };
     let jobs = crate::jobs::bindings_over(&args.state, &args.url, &listed_sources);
     let files =
         crate::files::bindings_over(&args.state, &args.url, &listed_sources, token.as_deref());

@@ -325,7 +325,8 @@ documents of the domains it holds, by the rules keeper's window follows. It take
 
 It is resolved from every domain the device holds, listed or not, so its answer has no place for a domain: no name, no
 drive, no card and no sentence about a fault, only flags, a number and words of keeper's own closed lists. It decides
-what keeper shows and permits nothing. While the domains are being opened it answers `UNAVAILABLE`, retryable.
+what keeper shows and permits nothing. While the domains are being opened, and while the organisation's documents are
+not here or do not read, it answers `UNAVAILABLE`, retryable: the defaults would show what they hide.
 
 `keeper-cli serve` reads the organisation's domain only when told to, with `--home`:
 
@@ -334,13 +335,15 @@ keeper-cli serve --state <dir> --url <url> --actor <actor> --client <client> \
   --database <own> --database <organisation> --domain <own> --home <organisation>
 ```
 
-- `--home` names one of the `--database`s, and never a `--domain` (else exit `2`). A person's or a group's domain, or
-  one that did not open, exits `3`.
+- `--home` names one of the `--database`s, and never a `--domain` (else exit `2`). A person's or a group's domain
+  exits `3`. One that does not open, or whose server does not answer, is said on stderr and `app.home` answers
+  `UNAVAILABLE`; the listed domains are served without waiting for it.
 - That domain is opened and its directory unit followed, no other unit. It is handed to nothing but `app.home`:
   `app.domains` does not list it, and every other operation answers it as a domain nobody holds.
 - Its kind is read again at each call from the person's list of domains. Once that list no longer has it, or before it
   is known, `app.home` answers the built-in defaults.
-- Without `--home` the answer is the built-in defaults.
+- Without `--home` the answer is the built-in defaults. A state that had one keeps following that domain while it is a
+  `--database`: to be rid of it drop both, then delete `<dir>/<organisation>.*`.
 
 A document names a device by its id, its name or its class. For a `keeper-cli` state the id is the one kept in
 `<dir>/settings-device-id`, made at the first question; the name is the host name (in a container, the container's);
