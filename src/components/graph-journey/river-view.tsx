@@ -352,6 +352,8 @@ interface PlacesProps {
   onPlaceRow(id: string | null): void;
   /** The pin control of what stands in the river, or the question which flag gives its place. */
   pin: ReactNode;
+  /** `New` and `All` of the kept search that stands. */
+  news: ReactNode;
   /** The feature that lives in the current stone's folder, above its list. */
   strip: ReactNode;
   /** There is something in the strip. */
@@ -1001,6 +1003,7 @@ function JourneyMap(
                 onRevealed={props.onRevealedFound}
                 onAsk={props.onAsk}
                 keep={props.pin}
+                news={props.news}
                 fresh={props.freshLinks}
               />
             ) : at === "river" && place !== null ? (
@@ -2174,26 +2177,23 @@ export default function RiverView({
     />
   );
   const keepControl = found !== null && port !== undefined && places.doc !== null && (
-    <>
-      {fresh.count > 0 && answered !== null && <FreshSwitch fresh={fresh} all={answered.count} />}
-      <KeepSearch
-        question={found.question}
-        kept={keptHere}
-        pinned={keptHere !== null && places.slotOf({ kind: "search", id: keptHere.id }) >= 0}
-        onKeep={(name) =>
-          places.change({ kind: "keepSearch", search: newSearch(found.question, name) })
+    <KeepSearch
+      question={found.question}
+      kept={keptHere}
+      pinned={keptHere !== null && places.slotOf({ kind: "search", id: keptHere.id }) >= 0}
+      onKeep={(name) =>
+        places.change({ kind: "keepSearch", search: newSearch(found.question, name) })
+      }
+      onForget={() =>
+        keptHere === null ? null : places.change({ kind: "forgetSearch", id: keptHere.id })
+      }
+      onPin={() => {
+        if (keptHere !== null) {
+          pinning.toggle({ pin: { kind: "search", id: keptHere.id }, title: keptHere.name });
         }
-        onForget={() =>
-          keptHere === null ? null : places.change({ kind: "forgetSearch", id: keptHere.id })
-        }
-        onPin={() => {
-          if (keptHere !== null) {
-            pinning.toggle({ pin: { kind: "search", id: keptHere.id }, title: keptHere.name });
-          }
-          return null;
-        }}
-      />
-    </>
+        return null;
+      }}
+    />
   );
 
   /** What the flags are really about, of what stands in the river (E06-REQ-13). */
@@ -3682,6 +3682,10 @@ export default function RiverView({
                       : placeHere !== null
                         ? replaceFlag || pinControl
                         : pinControl
+                  }
+                  news={
+                    fresh.count > 0 &&
+                    answered !== null && <FreshSwitch fresh={fresh} all={answered.count} />
                   }
                   strip={
                     <>

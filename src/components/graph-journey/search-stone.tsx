@@ -167,6 +167,8 @@ export interface SearchStoneProps {
   onAsk(question: SearchQuestion): void;
   /** What keeps this answer under a name (epic-journey-places). */
   keep?: ReactNode;
+  /** What shows its new results alone, or all of them. */
+  news?: ReactNode;
   /** The results that are new in a kept search since it was last looked at, by link. */
   fresh?: ReadonlySet<string>;
 }
@@ -211,6 +213,29 @@ export function SearchStone(props: SearchStoneProps) {
                 </>
               )}
             </p>
+            {props.keep}
+          </div>
+          <div className="journey-found-head">
+            <h3 id={heading} className="journey-found-title" title={answerTitle(answer)}>
+              {answerTitle(answer)}
+            </h3>
+            {filters.length > 0 && (
+              // biome-ignore lint/a11y/useSemanticElements: a group of filter toggles, not a form's fieldset.
+              <div role="group" aria-label="Narrowed to" className="journey-found-filters">
+                {filters.map(({ key, label, without }) => (
+                  <Chip
+                    key={key}
+                    pressed
+                    title={`Search without “${label}”`}
+                    onClick={() => props.onAsk(without)}
+                  >
+                    {label}
+                    <X className="size-3" aria-hidden />
+                  </Chip>
+                ))}
+              </div>
+            )}
+            {props.news}
             {!cypher && answer.count > 0 && (
               <label className="journey-face-sort">
                 <span className="sr-only">Order</span>
@@ -229,27 +254,7 @@ export function SearchStone(props: SearchStoneProps) {
                 </select>
               </label>
             )}
-            {props.keep}
           </div>
-          <h3 id={heading} className="journey-found-title" title={answerTitle(answer)}>
-            {answerTitle(answer)}
-          </h3>
-          {filters.length > 0 && (
-            // biome-ignore lint/a11y/useSemanticElements: a group of filter toggles, not a form's fieldset.
-            <div role="group" aria-label="Narrowed to" className="journey-found-filters">
-              {filters.map(({ key, label, without }) => (
-                <Chip
-                  key={key}
-                  pressed
-                  title={`Search without “${label}”`}
-                  onClick={() => props.onAsk(without)}
-                >
-                  {label}
-                  <X className="size-3" aria-hidden />
-                </Chip>
-              ))}
-            </div>
-          )}
         </div>
         <Notes answer={answer} order={props.order} onRetry={props.onRetry} />
         {none && (

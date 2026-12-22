@@ -23,7 +23,7 @@ import type { DomainVm } from "@/lib/core/gen/operations";
 import { cn } from "@/lib/utils";
 import { artSources } from "../art";
 import { DriveMark } from "../drive-marks";
-import { edgeMiddle, edgePath, type Point, type Rect } from "../layout";
+import { edgeMiddle, edgePath, type Point, type Rect, uprightPath } from "../layout";
 import type { DrawnEdge } from "../river-edges";
 import { PlaceClothArt } from "./cloth";
 import type {
@@ -826,7 +826,7 @@ export function bankEdges(
       id: `place:${link.id}`,
       links: true,
       name: link.verb,
-      path: edgePath(start, end),
+      path: (beside ? edgePath : uprightPath)(start, end),
       middle: edgeMiddle(start, end),
     };
   });
