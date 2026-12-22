@@ -1595,6 +1595,20 @@ export default function RiverView({
   /** The focus goes to what stands in the river: the map's own stone, or a feature's. */
   const focusHome = () =>
     mapRef.current?.querySelector<HTMLElement>(RIVER_HOME)?.focus({ preventScroll: true });
+  /**
+   * The cell each thing in a table was last gone to in, by its id: one can stand in many rows, and
+   * the person comes back to the one they left. A new question has other cells.
+   */
+  const cells = useRef<{ of: SearchQuestion | null; at: Map<string, string> }>({
+    of: null,
+    at: new Map(),
+  });
+  const goneTo = (target: EventTarget) => {
+    const of = found?.question ?? null;
+    if (cells.current.of !== of) cells.current = { of, at: new Map() };
+    const { row, at } = (target instanceof Element ? rowAt(target) : null)?.dataset ?? {};
+    if (row !== undefined && at !== undefined) cells.current.at.set(row, at);
+  };
 
   // Closing the inspector or the filter unmounts the control pressed: focus moves to what takes its
   // place, once that is mounted.
@@ -1621,7 +1635,13 @@ export default function RiverView({
         if (picked !== null && row !== null && mapRef.current?.querySelector(row) === null) {
           // Scrolled away since: what was inspected comes back into view with the cursor on it.
           setRevealFound(picked.id);
-        } else focusAfter.current = row ?? stoneButton(frame.focus);
+        } else {
+          const at = picked === null ? undefined : cells.current.at.get(picked.id);
+          const cell = at === undefined ? null : `${row}[data-at="${at}"]`;
+          // Read again since, it may stand in another cell: then the first that has it.
+          const there = cell !== null && mapRef.current?.querySelector(cell) != null;
+          focusAfter.current = (there ? cell : row) ?? stoneButton(frame.focus);
+        }
       }
     } else if (!inspectorOpen && !mapRef.current?.contains(document.activeElement)) {
       // Asked for from a menu that is gone now.
@@ -3581,11 +3601,14 @@ export default function RiverView({
           event.stopPropagation();
           onPlacesKey(step);
         }}
+        // A press gives a button no focus in a Mac's webview.
+        onPointerDown={(event) => goneTo(event.target)}
         onFocus={(event) => {
           if (event.target.closest(MENU) !== null && held.current?.closest(MENU) == null) {
             beforeMenu.current = held.current;
           }
           held.current = event.target;
+          goneTo(event.target);
           const wanted = focusAfter.current;
           if (wanted !== null && !event.target.matches(wanted)) focusAfter.current = null;
           // Nor is a row still being looked for brought to a person who is typing.

@@ -450,7 +450,7 @@
   padding: 4px 14px;
   border-radius: 999px;
   background: var(--river-lantern);
-  color: #14211c;
+  color: var(--river-on-lantern);
   font-size: 13px;
   font-weight: 650;
   line-height: 18px;
@@ -545,7 +545,7 @@
 }
 
 .journey-lamp-pane {
-  fill: color-mix(in srgb, var(--river-lantern) 40%, #ffe9b0);
+  fill: color-mix(in srgb, var(--river-lantern) 40%, var(--river-lantern-pane));
 }
 
 .journey-search-stone .journey-face {

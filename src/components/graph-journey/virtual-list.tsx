@@ -5,6 +5,10 @@
  * of what is loaded asks for the next page (`onNearEnd`). Rows are all of one height, or each of
  * its own (a search result shows a passage of none, one or two lines). `↑`/`↓`, Home, End and the
  * page keys move between rows, scrolling the next one into view first.
+ *
+ * A list that is read again while somebody reads it does not move under them: what is laid above
+ * the first row they see whole, or taken away there, leaves that row where it is ({@link heldTop}).
+ * The browser's own scroll anchoring cannot do it: the rows are placed, not laid out.
  */
 import {
   type KeyboardEvent,
@@ -21,6 +25,8 @@ import {
 export const MAX_MOUNTED = 30;
 /** Rows mounted above and below the ones in view. */
 const OVERSCAN = 4;
+/** How long after a person's last bit of scroll they are taken to be scrolling still. */
+const IN_FLIGHT_MS = 120;
 /** The viewport assumed before (or without) a layout: jsdom measures nothing. */
 const FALLBACK_HEIGHT = 480;
 
@@ -53,6 +59,59 @@ export function rowsOf(height: number | readonly number[], count: number): Rows 
       return low;
     },
   };
+}
+
+/** Whether any of row `index` is seen in a `view` high list scrolled by `top`. */
+const inSight = (rows: Rows, index: number, top: number, view: number) =>
+  rows.top(index) < top + view && rows.top(index + 1) > top;
+
+/** The scroll nearest to `top` that has row `index` in view whole. */
+const nearest = (rows: Rows, index: number, top: number, view: number) =>
+  Math.min(rows.top(index), Math.max(top, rows.top(index + 1) - view));
+
+/** The index of the row of `list` that has focus, in itself or in a control of it. */
+function rowWithFocus(list: HTMLElement | null): number | null {
+  const { activeElement } = document;
+  if (list === null || activeElement === null || !list.contains(activeElement)) return null;
+  const row = activeElement.closest<HTMLElement>("[data-index]");
+  return row === null ? null : Number(row.dataset.index);
+}
+
+/** What stood where: the rows of a list, and where each begins. */
+interface Laid<T> {
+  items: readonly T[];
+  rows: Rows;
+}
+
+/**
+ * How far a list scrolled by `from` is scrolled once it is `now`, for the first row that was seen
+ * whole, or the next one that is still there, to stay where it is. At its very top it stays there:
+ * what is better comes into sight. With none of its rows left it is another list, and `from` stands.
+ */
+export function heldTop<T>(
+  was: Laid<T>,
+  now: Laid<T>,
+  from: number,
+  keyOf: (item: T) => string,
+): number {
+  if (from < 1 || was.items.length === 0) return from;
+  const cut = was.rows.at(from);
+  // One row can be taller than the view: then it is the one that is read.
+  const first = was.rows.top(cut) < from - 1 && cut + 1 < was.items.length ? cut + 1 : cut;
+  let places: Map<string, number> | null = null;
+  for (let index = first; index < was.items.length; index += 1) {
+    const key = keyOf(was.items[index]);
+    const same = now.items[index];
+    places ??=
+      same !== undefined && keyOf(same) === key
+        ? null
+        : new Map(now.items.map((item, at) => [keyOf(item), at]));
+    const there = places === null ? index : places.get(key);
+    if (there !== undefined) {
+      return Math.max(0, from + now.rows.top(there) - was.rows.top(index));
+    }
+  }
+  return from;
 }
 
 export interface VirtualListProps<T> {
@@ -106,14 +165,64 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
 
   const viewport = height > 0 ? height - (props.face ? 20 : 0) : FALLBACK_HEIGHT;
   const rows = useMemo(() => rowsOf(rowHeight, items.length), [rowHeight, items.length]);
-  const inView = rows.at(scrollTop + viewport) - rows.at(scrollTop) + 1;
+
+  // What the person saw last.
+  const laid = useRef<Laid<T> & { top: number }>({ items, rows, top: initial.current });
+  const scrolledAt = useRef(Number.NEGATIVE_INFINITY);
+  // Rows of one height are as high as the stone makes them: another height is its owner's to answer.
+  // Rows of their own turn out taller or lower than guessed as they are drawn; to a person on their
+  // way through them that is lost in the motion, and a correction would stop the wheel (WebKit).
+  const moved =
+    laid.current.items !== items ||
+    (typeof rowHeight !== "number" &&
+      laid.current.rows !== rows &&
+      performance.now() - scrolledAt.current > IN_FLIGHT_MS);
+  // A reading takes no focus away: the row that has it is drawn on, however far what came has put
+  // it. The person's own scroll lets it go.
+  const held = useRef<string | null>(null);
+  const before = laid.current.items === items ? null : rowWithFocus(scroller.current);
+  const focused =
+    laid.current.items === items
+      ? held.current
+      : before === null || laid.current.items[before] === undefined
+        ? null
+        : keyOf(laid.current.items[before]);
+  const kept = focused === null ? -1 : items.findIndex((item) => keyOf(item) === focused);
+
+  // Asked while this is drawn too: a row in view stays the very element it was, under a press.
+  const shown = moved ? heldTop(laid.current, { items, rows }, scrollTop, keyOf) : scrollTop;
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (el === null) return;
+    const was = laid.current;
+    let top = el.scrollTop;
+    if (moved) {
+      // A list that grew shorter was cut to its new end before this: then it was where it was last.
+      const end = top >= el.scrollHeight - el.clientHeight - 1;
+      const from = end ? Math.max(top, was.top) : top;
+      let to = heldTop(was, { items, rows }, from, keyOf);
+      // What came may have gone between it and the row with focus: that one is not lost sight of.
+      if (kept >= 0 && before !== null && nearest(was.rows, before, from, viewport) === from) {
+        to = nearest(rows, kept, to, viewport);
+      }
+      if (Math.abs(to - top) > 0.5) {
+        el.scrollTop = to;
+        top = el.scrollTop;
+      }
+      setScrollTop(top);
+    }
+    laid.current = { items, rows, top };
+    held.current = focused;
+  });
+
+  const inView = rows.at(shown + viewport) - rows.at(shown) + 1;
   const span = Math.min(inView + OVERSCAN * 2, MAX_MOUNTED);
   // A scroll left over from a longer list never leaves a shorter one blank.
-  const first = Math.min(
-    Math.max(0, rows.at(scrollTop) - OVERSCAN),
-    Math.max(0, items.length - span),
-  );
+  const first = Math.min(Math.max(0, rows.at(shown) - OVERSCAN), Math.max(0, items.length - span));
   const last = Math.min(items.length, first + span);
+  const drawn = Array.from({ length: last - first }, (_, offset) => first + offset);
+  if (kept >= 0 && kept < first) drawn.unshift(kept);
+  else if (kept >= last) drawn.push(kept);
 
   // Measure only after the rows at the new offset have mounted.
   // biome-ignore lint/correctness/useExhaustiveDependencies: position and contents both change the visible anchors.
@@ -134,18 +243,21 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
   const bring = (index: number) => {
     const el = scroller.current;
     if (el === null) return;
-    const [top, bottom] = [rows.top(index), rows.top(index + 1)];
-    if (top < el.scrollTop) el.scrollTop = top;
-    else if (bottom > el.scrollTop + viewport) el.scrollTop = bottom - viewport;
+    const top = nearest(rows, index, el.scrollTop, viewport);
+    if (top !== el.scrollTop) el.scrollTop = top;
     setScrollTop(el.scrollTop);
   };
-  // The list grew or shrank (the inspector rose under it): the row under the cursor stays in view.
+  // The list grew or shrank (the inspector rose under it): the row under the cursor stays in view,
+  // unless the person had scrolled away from it.
+  const seen = useRef(viewport);
   // biome-ignore lint/correctness/useExhaustiveDependencies: only another height can have hidden it.
   useEffect(() => {
-    const active = document.activeElement;
-    if (height === 0 || active === null || scroller.current?.contains(active) !== true) return;
-    const at = active.closest<HTMLElement>("[data-index]");
-    if (at !== null) bring(Number(at.dataset.index));
+    const before = seen.current;
+    seen.current = viewport;
+    const el = scroller.current;
+    const index = rowWithFocus(el);
+    if (height === 0 || el === null || index === null) return;
+    if (inSight(rows, index, el.scrollTop, before)) bring(index);
   }, [height]);
 
   const reveal = props.reveal ?? -1;
@@ -219,7 +331,15 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
       ref={scroller}
       className={props.face ? "journey-vlist journey-face-scroller" : "journey-vlist"}
       data-testid={props.face ? "journey-map-leaf-list" : undefined}
-      onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
+      onScroll={(event) => {
+        const top = event.currentTarget.scrollTop;
+        // Not one of the list's own.
+        if (Math.abs(top - laid.current.top) > 1) {
+          scrolledAt.current = performance.now();
+          held.current = null;
+        }
+        setScrollTop(top);
+      }}
       onScrollEnd={(event) => {
         if (!props.face || typeof rowHeight !== "number") return;
         // Native mandatory snapping re-snaps as virtual rows are recycled in WebKit.
@@ -235,8 +355,8 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
         className="journey-vlist-body"
         style={{ height: rows.top(items.length) }}
       >
-        {items.slice(first, last).map((item, offset) => {
-          const index = first + offset;
+        {drawn.map((index) => {
+          const item = items[index];
           return (
             <li
               key={keyOf(item)}

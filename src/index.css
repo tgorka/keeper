@@ -276,6 +276,11 @@
   --river-code-relation: #f0a58d;
   --river-code-string: #c9dd9a;
   --river-code-function: #a9c7ee;
+  /* What is written on the lantern's colour, the light behind its panes, and the shadow under what
+   * floats over the map. */
+  --river-on-lantern: #14211c;
+  --river-lantern-pane: #ffe9b0;
+  --river-shadow: rgba(0, 0, 0, 0.5);
   /* The places on the river (epic-journey-places): the dyes of the banners, the staff's cedar and
      brass by day and at dusk, and what a reading says in beyond the map's own ink. */
   --place-red: #a44634;
@@ -404,6 +409,11 @@
   --river-code-relation: #f0a58d;
   --river-code-string: #c9dd9a;
   --river-code-function: #a9c7ee;
+  /* What is written on the lantern's colour, the light behind its panes, and the shadow under what
+   * floats over the map. */
+  --river-on-lantern: #14211c;
+  --river-lantern-pane: #ffe9b0;
+  --river-shadow: rgba(0, 0, 0, 0.5);
   /* The places on the river (epic-journey-places): the dyes of the banners, the staff's cedar and
      brass by day and at dusk, and what a reading says in beyond the map's own ink. */
   --place-red: #a44634;

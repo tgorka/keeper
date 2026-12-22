@@ -754,18 +754,118 @@ describe("acting on a node in a cell (E05-REQ-17)", () => {
   });
 });
 
+/** What a table is given beside its answer, with no map around it. */
+const ALONE = {
+  tools: {
+    of: "journey-search",
+    fileType: () => ({ Icon: Anchor, tone: "unknown", badge: null }),
+    DriveMark: () => <i />,
+    Arrow: Anchor,
+    placeOf: () => "",
+  },
+  picked: null,
+  canOpen: () => true,
+  onPick: () => {},
+  onOpen: () => {},
+  onMenu: () => {},
+  onLeaveTop: () => {},
+  reveal: null,
+  onRevealed: () => {},
+};
+const hit = (title: string): SearchHit => ({
+  id: placed(title).node.id,
+  drive: RIVER_DOMAIN,
+  placed: null,
+  file: null,
+  score: 0,
+  reasons: [],
+  title: [{ text: title, hit: false }],
+  passage: [],
+});
+
+describe("the inspector over a table", () => {
+  const twice = () => ({
+    [TG]: {
+      columns: ["folder", "file"],
+      rows: ["Winter costs", "Insurance", "Crane booking"].map((file) => [
+        node("Boat"),
+        node(file),
+      ]),
+    },
+  });
+  const at = () => (document.activeElement as HTMLElement).dataset.at;
+  const closed = async () => {
+    const panel = await screen.findByRole("complementary", { name: "Inspector" });
+    const close = within(panel).getByRole("button", { name: "Close inspector" });
+    close.focus();
+    fireEvent.keyDown(close, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("complementary")).toBeNull());
+  };
+
+  it("gives the cursor back to the cell it came from, where one thing stands in many", async () => {
+    await opened(twice);
+    await asked();
+    await table();
+    key("ArrowDown");
+    key("ArrowDown");
+    expect(at()).toBe("2.0.0");
+    key("i");
+    await closed();
+    await waitFor(() => expect(at()).toBe("2.0.0"));
+  });
+
+  it("gives it to a cell that was only pressed, which a Mac's webview gives no focus", async () => {
+    await opened(() => ({
+      [TG]: {
+        columns: ["folder", "file"],
+        rows: ["Boat", "Session records"].map((folder) => [node(folder), node("Winter costs")]),
+      },
+    }));
+    await asked();
+    await table();
+    const [, second] = within(stone()).getAllByRole("link", { name: "Winter costs" });
+    fireEvent.pointerDown(second);
+    fireEvent.contextMenu(second, { clientX: 9, clientY: 9 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^Inspect/ }));
+    await closed();
+    await waitFor(() => expect(at()).toBe("1.1.0"));
+  });
+});
+
+describe("a table read again while somebody reads it", () => {
+  it("does not take the reader back to the cursor they scrolled away from", () => {
+    // As a browser's: it says the size once as it begins, and jsdom's never does.
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private readonly tell: () => void) {}
+        observe() {
+          this.tell();
+        }
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const into = vi.spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(() => {});
+    growSearch();
+    const read = () => [
+      {
+        drive: RIVER_DOMAIN,
+        columns: ["file", "folder"],
+        rows: [["Winter costs", "Boat"].map((title) => ({ ...node(title), hits: [hit(title)] }))],
+        elapsedMs: 1,
+      },
+    ];
+    const { rerender } = render(<AnswerTable parts={read()} {...ALONE} />);
+    screen.getByRole("link", { name: "Boat" }).focus();
+    into.mockClear();
+    rerender(<AnswerTable parts={read()} {...ALONE} />);
+    expect(into).not.toHaveBeenCalled();
+  });
+});
+
 describe("what is new in a kept search", () => {
   it("is marked in the cell that holds it, and said", async () => {
-    const hit = (title: string): SearchHit => ({
-      id: placed(title).node.id,
-      drive: RIVER_DOMAIN,
-      placed: null,
-      file: null,
-      score: 0,
-      reasons: [],
-      title: [{ text: title, hit: false }],
-      passage: [],
-    });
     growSearch();
     const row = (...titles: string[]) =>
       titles.map((title) => ({ ...node(title), hits: [hit(title)] }));
@@ -779,21 +879,7 @@ describe("what is new in a kept search", () => {
             elapsedMs: 1,
           },
         ]}
-        tools={{
-          of: "journey-search",
-          fileType: () => ({ Icon: Anchor, tone: "unknown", badge: null }),
-          DriveMark: () => <i />,
-          Arrow: Anchor,
-          placeOf: () => "",
-        }}
-        picked={null}
-        canOpen={() => true}
-        onPick={() => {}}
-        onOpen={() => {}}
-        onMenu={() => {}}
-        onLeaveTop={() => {}}
-        reveal={null}
-        onRevealed={() => {}}
+        {...ALONE}
         fresh={new Set([placed("Insurance").node.id])}
       />,
     );
