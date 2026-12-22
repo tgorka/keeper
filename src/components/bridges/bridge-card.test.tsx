@@ -10,8 +10,10 @@ import type {
   RiskTier,
 } from "@/lib/ipc/client";
 import { bridgeHealthStore } from "@/lib/stores/bridge-health";
+import { homeStore } from "@/lib/stores/home";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { roomsStore } from "@/lib/stores/rooms";
+import { homeVm } from "@/test/home-vm";
 
 // The login Sheet opened on proceed calls the streaming IPC client on mount; stub
 // it so the card tests never touch a real Tauri channel. A never-resolving start
@@ -103,6 +105,12 @@ describe("BridgeCard", () => {
     renderCard(network(), "loggedIn");
     expect(screen.queryByRole("button", { name: /Connect|Set up|Re-link/ })).toBeNull();
     expect(screen.getByRole("button", { name: "Manage Matrix" })).toBeInTheDocument();
+  });
+
+  it("offers no Manage menu, whose one item opens a chat, while Chats is hidden", () => {
+    homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox", "archive"] }));
+    renderCard(network(), "loggedIn");
+    expect(screen.queryByRole("button", { name: "Manage Matrix" })).toBeNull();
   });
 
   it("renders the discovery status word for each status", () => {

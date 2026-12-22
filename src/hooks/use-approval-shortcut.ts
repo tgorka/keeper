@@ -8,7 +8,7 @@
  */
 import { useEffect } from "react";
 import { readChord } from "@/lib/chord";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { goToView } from "@/lib/go-to-view";
 
 export function useApprovalShortcut(): void {
   useEffect(() => {
@@ -30,7 +30,7 @@ export function useApprovalShortcut(): void {
         return;
       }
       event.preventDefault();
-      primaryViewStore.getState().setView("approval");
+      goToView("approval");
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);

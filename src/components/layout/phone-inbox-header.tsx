@@ -37,6 +37,7 @@ import { useAccountsStore } from "@/lib/stores/accounts";
 import { useWorstBridgeHealth } from "@/lib/stores/bridge-health";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { usePendingDraftCount } from "@/lib/stores/drafts";
+import { useHiddenViews } from "@/lib/stores/home";
 import { leadingDrawerStore } from "@/lib/stores/leading-drawer";
 import { newChatStore } from "@/lib/stores/new-chat";
 import { primaryViewStore } from "@/lib/stores/primary-view";
@@ -68,8 +69,9 @@ export function PhoneInboxHeader({
   const showHealthDot = bridgeHealth === "degraded" || bridgeHealth === "disconnected";
   // The pending-draft count (Story 7.3): the amber Approval chip shows only > 0.
   const pendingDraftCount = usePendingDraftCount();
-  // Quick capture (Story 66.4): present only where a vault can exist.
-  const notes = useCapabilitiesStore((s) => s.capabilities.notes);
+  // Quick capture (Story 66.4): present only where a vault can exist and Notes is shown.
+  const hidden = useHiddenViews();
+  const notes = useCapabilitiesStore((s) => s.capabilities.notes) && !hidden.includes("notes");
   // A tablet's shell (story 98.3, UX-DR146) adds the proxy dock as a sheet.
   const { tablet } = useShellLayout();
   // A lamp inside a button with an explicit `aria-label` is mute: the label
@@ -125,7 +127,7 @@ export function PhoneInboxHeader({
       </button>
 
       <div className="ml-auto flex shrink-0 items-center gap-1">
-        {pendingDraftCount > 0 && (
+        {pendingDraftCount > 0 && !hidden.includes("approval") && (
           <button
             type="button"
             aria-label={`Approvals, ${pendingDraftCount} pending`}

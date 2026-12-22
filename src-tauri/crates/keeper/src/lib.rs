@@ -1258,6 +1258,8 @@ pub fn run_with(mode: Mode) {
                 hq_ipc::hq_status_unsubscribe,
                 hq_ipc::hq_domains_subscribe,
                 hq_ipc::hq_domains_unsubscribe,
+                hq_ipc::home_subscribe,
+                hq_ipc::home_unsubscribe,
                 // A fenced drive's read-only root (118.4).
                 files_readonly_ipc::files_readonly_roots,
                 files_readonly_ipc::files_readonly_list,

@@ -15,11 +15,13 @@ vi.mock("@/lib/ipc/client", () => ({
 
 import { SearchOverlay } from "@/components/search/search-overlay";
 import { accountsStore } from "@/lib/stores/accounts";
+import { homeStore } from "@/lib/stores/home";
 import { networksStore } from "@/lib/stores/networks";
 import { notesVaultsStore } from "@/lib/stores/notes-vaults";
 import { roomsStore } from "@/lib/stores/rooms";
 import { searchStore } from "@/lib/stores/search";
 import { sessionsRootsStore } from "@/lib/stores/sessions-roots";
+import { homeVm } from "@/test/home-vm";
 
 function room(p: Pick<InboxRoomVm, "accountId" | "roomId"> & Partial<InboxRoomVm>): InboxRoomVm {
   return {
@@ -282,4 +284,13 @@ describe("SearchOverlay", () => {
       expect(screen.getByText("Searching your local archive")).toBeInTheDocument();
     });
   });
+});
+
+it("offers no source of a hidden view, and opens on one that is shown (E01-REQ-04)", () => {
+  homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox", "archive", "sessions"] }));
+  searchStore.setState({ isOpen: true, scope: "global", source: "messages" });
+  render(<SearchOverlay />);
+  expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Notes"]);
+  expect(screen.getByRole("tab", { name: "Notes" })).toHaveAttribute("aria-selected", "true");
+  expect(screen.getByPlaceholderText("Search notes")).toBeInTheDocument();
 });

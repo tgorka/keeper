@@ -30,6 +30,7 @@
 import { useCallback } from "react";
 import { isPhoneTier } from "@/hooks/use-shell-layout";
 import { logFailure } from "@/lib/failure";
+import { viewIsThere } from "@/lib/go-to-view";
 import type {
   NoteCreateVm,
   NoteRefVm,
@@ -137,9 +138,13 @@ export async function openJournalToday(): Promise<NoteRefVm | null> {
  * 66, Story 66.4, AD-200). Decided here, at dispatch, so the palette's
  * `notes-capture`, the ⌘⌥K chord and every header button land on one surface
  * per tier — the DW-111 shape `open-search` took. The tier is read the way
- * `isPhoneTier` reads it, never the user agent.
+ * `isPhoneTier` reads it, never the user agent. Where Notes is hidden it says so
+ * instead: the captured note would go where nobody can see it.
  */
 export async function showCapture(): Promise<void> {
+  if (!viewIsThere("notes")) {
+    return;
+  }
   if (isPhoneTier()) {
     captureSheetStore.getState().open();
     return;

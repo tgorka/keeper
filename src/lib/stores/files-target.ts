@@ -11,6 +11,7 @@
  */
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
+import { goToView } from "@/lib/go-to-view";
 import { primaryViewStore } from "./primary-view";
 
 /** A place in a drive the Files view is asked to show. */
@@ -55,11 +56,10 @@ primaryViewStore.subscribe((state) => {
 
 /**
  * Show `target` in the Files view: switch to it and ask the drive's browser to go there. Where
- * Files is hidden the switch lands elsewhere (`home.ts`), and no target is left waiting.
+ * Files is hidden that is said, and no target is left waiting.
  */
 export function showEntryInFiles(target: Omit<FilesTarget, "seq">): void {
-  primaryViewStore.getState().setView("files");
-  if (primaryViewStore.getState().view !== "files") return;
+  if (!goToView("files")) return;
   filesTargetStore.getState().show(target);
 }
 

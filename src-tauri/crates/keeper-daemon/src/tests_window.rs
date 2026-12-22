@@ -1057,3 +1057,118 @@ async fn a_domain_not_held_keeps_its_kind_over_the_pair() {
     drop(channel);
     drop(headless.stop().await);
 }
+
+// ── epic makidrive-home, story 1.3: keeper's home over the pair ─────────
+
+/// The `home` a poll answers after `after`, with its sequence number.
+async fn next_home(channel: &ShellChannel, subscription: &str, after: u64) -> (u64, Value) {
+    let answer = next(channel, subscription, after).await.expect("a poll");
+    let item = answer["items"]
+        .as_array()
+        .and_then(|items| items.last())
+        .unwrap_or_else(|| panic!("a home: {answer}"));
+    (item["seq"].as_u64().expect("seq"), item["output"].clone())
+}
+
+/// E01-REQ-05, E01-REQ-06: `home` answers from keeperd's replicas at once; a
+/// written `drive/card.toml` row reaches the subscriber with no restart, and
+/// a change of another row sends nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_home_stream_follows_a_card_and_nothing_else() {
+    let (_dir, headless, _server) = crate::tests_replicas::keeperd_holding_routed(
+        with_an_agent,
+        crate::test_support::Discovers::open(),
+    )
+    .await;
+    let channel = attach(&headless, report()).await;
+    let hq = keeperds_hq(&headless);
+    assert!(
+        eventually(Duration::from_secs(10), || hq
+            .domain_link("tgdrive")
+            .is_some())
+        .await,
+        "keeperd links tgdrive"
+    );
+    let subscription = subscribe(&channel, "home", json!({})).await;
+    let (seq, first) = next_home(&channel, &subscription, 0).await;
+    assert_eq!(first["drives"][0]["domain"], "tgdrive", "{first}");
+    assert_eq!(first["drives"][0]["kind"], "personal", "{first}");
+    assert_eq!(first["drives"][0]["purpose"], Value::Null, "{first}");
+
+    let write = |key: &str, text: &str| {
+        let Value::Object(values) = json!({
+            "key": key, "dir": "", "value": json!(text).to_string(), "value_blob": null,
+            "revision": 1, "issuer": "admin", "updated_at_ms": 1,
+            "author_actor": "admin", "author_client": "admin",
+        }) else {
+            unreachable!("an object literal")
+        };
+        hq.replica("tgdrive")
+            .expect("held")
+            .mutate(vec![keeper_ports::RowOp::Upsert {
+                table: "config_values".to_owned(),
+                values,
+                base_version: None,
+            }])
+            .expect("written");
+    };
+    write(
+        "drive/card.toml",
+        "version = 1\npurpose = \"Where it starts.\"\n",
+    );
+    let (seq, changed) = next_home(&channel, &subscription, seq).await;
+    assert_eq!(
+        changed["drives"][0]["purpose"], "Where it starts.",
+        "{changed}"
+    );
+
+    headless.subscriptions().set_bounds(Bounds {
+        wait: Duration::from_secs(1),
+        ..Bounds::default()
+    });
+    let mut changes = hq.changes();
+    changes.borrow_and_update();
+    write("template/keeper.toml", "version = 1\n");
+    tokio::time::timeout(Duration::from_secs(5), changes.changed())
+        .await
+        .expect("the change ticks")
+        .expect("open");
+    let quiet = next(&channel, &subscription, seq)
+        .await
+        .expect("a quiet poll");
+    assert_eq!(quiet["items"], json!([]), "{quiet}");
+    assert!(quiet["end"].is_null(), "still open: {quiet}");
+    drop(channel);
+    drop(headless.stop().await);
+}
+
+/// INV-3: with no agents server in keeperd, `home` answers the built-in
+/// default and stays open, where every other stream is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_no_agents_server_the_home_is_the_default() {
+    let dir = crate::tests_replicas::private_dir();
+    let lock =
+        Arc::new(keeper_wire_api::DataLock::acquire(dir.path(), "keeperd test").expect("the lock"));
+    crate::state::StateStore::open(&lock)
+        .expect("the store")
+        .set("daemon.mode", "daemon")
+        .expect("seeded");
+    let headless = Headless::start_with(lock, "test".into(), keeper_wire::Limits::default(), None)
+        .expect("keeperd starts");
+    let channel = attach(&headless, report()).await;
+    headless.subscriptions().set_bounds(Bounds {
+        wait: Duration::from_millis(300),
+        ..Bounds::default()
+    });
+    let subscription = subscribe(&channel, "home", json!({})).await;
+    let (seq, home) = next_home(&channel, &subscription, 0).await;
+    assert_eq!(home, json!(keeper_core::hq::home::built_in()));
+    assert_eq!(home["drives"], json!([]));
+    let quiet = next(&channel, &subscription, seq)
+        .await
+        .expect("a quiet poll");
+    assert_eq!(quiet["items"], json!([]), "{quiet}");
+    assert!(quiet["end"].is_null(), "still open: {quiet}");
+    drop(channel);
+    drop(headless.stop().await);
+}

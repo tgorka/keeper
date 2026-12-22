@@ -89,6 +89,7 @@ import {
 } from "@/lib/notes/follow-link";
 import { GALLERY_HEAD, type NoteWidgetChoice } from "@/lib/notes/widgets";
 import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
+import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { noteCaretStore } from "@/lib/stores/note-caret";
 import {
   consumeCaretHint,
@@ -505,6 +506,7 @@ export function NoteEditor({
   // sync profile. Hydrated here rather than assumed, because this editor is
   // also mounted by `PanelStrip`, and a session that never opened the Notes tab
   // has never read the vault list.
+  const filesHidden = useHiddenViews().includes("files");
   const vault = useNotesVaultsStore(
     (state) => state.vaults?.find((each) => each.id === vaultId) ?? null,
   );
@@ -1336,7 +1338,7 @@ export function NoteEditor({
    *
    * `Show in Files` is absent rather than disabled when there is nothing to
    * show, exactly as 45.18 left it — the vault list has not arrived, the note
-   * has no path yet, or the profile carries no vault subfolder.
+   * has no path yet, the profile carries no vault subfolder, or Files is hidden.
    * `filePathForNote` answers "may this be offered" and `showNoteInFiles`
    * answers "do it": the same pure rule twice, because a control whose presence
    * and whose effect came from different rules is one that can be present and
@@ -1375,7 +1377,7 @@ export function NoteEditor({
       },
       { id: "history", label: NOTE_HISTORY_LABEL, icon: History, onSelect: openHistory },
     ];
-    if (vault !== null && path !== null && filePathForNote(vault, path) !== null) {
+    if (!filesHidden && vault !== null && path !== null && filePathForNote(vault, path) !== null) {
       acts.push({
         id: "show-in-files",
         label: SHOW_IN_FILES_LABEL,
@@ -1384,7 +1386,15 @@ export function NoteEditor({
       });
     }
     return acts;
-  }, [vault, path, toggleAttachments, openHistory, showAttachments, attachmentsRegionId]);
+  }, [
+    vault,
+    path,
+    toggleAttachments,
+    openHistory,
+    showAttachments,
+    attachmentsRegionId,
+    filesHidden,
+  ]);
 
   // Story 46.4: read once, because the header both shows this word and hangs it
   // on a `title` — an error is the one caption that can outgrow its slot.

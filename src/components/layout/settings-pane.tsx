@@ -21,7 +21,7 @@ import {
 import { SettingsBody } from "@/components/settings/settings-dialog";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { useShellLayout } from "@/hooks/use-shell-layout";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { goToRootView } from "@/lib/go-to-view";
 
 /** The pane heading. */
 export const SETTINGS_PANE_TITLE = "Settings";
@@ -37,9 +37,9 @@ export function SettingsPane({ owner }: { owner?: SettingsDrillOwner }) {
   //
   // `onOpenChange` is only reached by the setup action that replaces this
   // surface entirely; in a pane there is nothing to close, so it returns to the
-  // inbox, which is where that flow used to leave the user once the dialog
-  // dismissed itself.
-  const leave = () => primaryViewStore.getState().setView("inbox");
+  // root (the inbox, unless it is hidden), which is where that flow used to
+  // leave the user once the dialog dismissed itself.
+  const leave = goToRootView;
   return (
     <section
       aria-label={SETTINGS_PANE_TITLE}

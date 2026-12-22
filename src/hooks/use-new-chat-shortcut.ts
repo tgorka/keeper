@@ -9,6 +9,7 @@
  */
 import { useEffect } from "react";
 import { readChord } from "@/lib/chord";
+import { viewIsThere } from "@/lib/go-to-view";
 import { newChatStore } from "@/lib/stores/new-chat";
 
 export function useNewChatShortcut(): void {
@@ -34,7 +35,9 @@ export function useNewChatShortcut(): void {
         return;
       }
       event.preventDefault();
-      newChatStore.getState().open();
+      if (viewIsThere("inbox")) {
+        newChatStore.getState().open();
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);

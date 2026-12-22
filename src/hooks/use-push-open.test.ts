@@ -31,7 +31,13 @@ vi.mock("@tauri-apps/api/event", () => ({
   },
 }));
 
+vi.mock("sonner", () => ({ toast: Object.assign(vi.fn(), { error: vi.fn() }) }));
+
+import { toast } from "sonner";
 import { usePushOpen } from "@/hooks/use-push-open";
+import { hiddenViewSentence } from "@/lib/go-to-view";
+import { homeStore } from "@/lib/stores/home";
+import { homeVm } from "@/test/home-vm";
 
 const SESSION = { database: "tgdrive", sessionId: "ana.1.3" };
 
@@ -73,6 +79,21 @@ describe("usePushOpen", () => {
     const before = takes;
     fireTapped?.();
     await waitFor(() => expect(takes).toBe(before + 1));
+    expect(agentSessionsStore.getState().selected).toBeNull();
+  });
+
+  it("says so and leaves the person where they are when Agents is hidden, once that is known", async () => {
+    homeStore.getState().reset();
+    primaryViewStore.setState({ view: "notes" });
+    waiting = { kind: "session", ...SESSION };
+    renderHook(() => usePushOpen());
+    await waitFor(() => expect(waiting).toBeNull());
+    expect(primaryViewStore.getState().view).toBe("notes");
+
+    homeStore.getState().applyHome(homeVm({ hiddenViews: ["agents"] }));
+    await waitFor(() => expect(toast).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(toast).mock.calls[0]?.[0]).toBe(hiddenViewSentence("agents"));
+    expect(primaryViewStore.getState().view).toBe("notes");
     expect(agentSessionsStore.getState().selected).toBeNull();
   });
 });

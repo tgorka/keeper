@@ -10,11 +10,12 @@
 import { useEffect } from "react";
 import { SESSION_RECORD_NAME } from "@/components/sessions/session-detail";
 import { readChord } from "@/lib/chord";
+import { goToView } from "@/lib/go-to-view";
 import { sessionsLogToday } from "@/lib/ipc/client";
 import { phoneSurfaceFor } from "@/lib/phone-surfaces";
 import { capabilitiesStore, isReducedCapabilityPlatform } from "@/lib/stores/capabilities";
+import { hiddenViews } from "@/lib/stores/hidden-views";
 import { panelsStore } from "@/lib/stores/panels";
-import { primaryViewStore } from "@/lib/stores/primary-view";
 import { sessionsListStore } from "@/lib/stores/sessions-list";
 import { sessionsRootsStore } from "@/lib/stores/sessions-roots";
 
@@ -79,11 +80,16 @@ export function useSessionsShortcut(): void {
       if (!option) {
         // ⌘7 — the board. Ctrl+7 is the non-mac twin, matching ⌘1–⌘6.
         if (event.key === "7") {
-          if (phone && phoneSurfaceFor("sessions", state.capabilities) === null) {
+          // A hidden view has no surface either, and that one is said.
+          if (
+            phone &&
+            !hiddenViews().includes("sessions") &&
+            phoneSurfaceFor("sessions", state.capabilities) === null
+          ) {
             return;
           }
           event.preventDefault();
-          primaryViewStore.getState().setView("sessions");
+          goToView("sessions");
         }
         return;
       }
@@ -92,8 +98,9 @@ export function useSessionsShortcut(): void {
           return;
         }
         event.preventDefault();
-        primaryViewStore.getState().setView("sessions");
-        void logTodayInCurrentSession();
+        if (goToView("sessions")) {
+          void logTodayInCurrentSession();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);

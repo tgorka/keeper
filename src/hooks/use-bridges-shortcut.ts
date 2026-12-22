@@ -8,7 +8,7 @@
  */
 import { useEffect } from "react";
 import { readChord } from "@/lib/chord";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { goToView } from "@/lib/go-to-view";
 
 export function useBridgesShortcut(): void {
   useEffect(() => {
@@ -30,7 +30,7 @@ export function useBridgesShortcut(): void {
         return;
       }
       event.preventDefault();
-      primaryViewStore.getState().setView("bridges");
+      goToView("bridges");
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);

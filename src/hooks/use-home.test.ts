@@ -56,7 +56,7 @@ describe("useHomeSubscription", () => {
     subscribe.mockRejectedValue(new Error("Command home_subscribe not found"));
     renderHook(() => useHomeSubscription());
     await waitFor(() => expect(report).toHaveBeenCalledTimes(1));
-    expect(homeStore.getState().home).toBeNull();
+    expect(homeStore.getState()).toMatchObject({ home: null, settled: true });
     expect(report.mock.calls[0]?.[0]).toBe("home.subscribe");
   });
 });

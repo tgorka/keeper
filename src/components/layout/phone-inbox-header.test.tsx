@@ -1,15 +1,18 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { PhoneInboxHeader } from "@/components/layout/phone-inbox-header";
+import { NOTES_PHONE_CAPTURE_LABEL } from "@/components/notes/notes-phone-pane";
 import type { AccountVm, BridgeHealthSnapshot } from "@/lib/ipc/client";
 import { accountsStore } from "@/lib/stores/accounts";
 import { bridgeHealthStore } from "@/lib/stores/bridge-health";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { draftsStore } from "@/lib/stores/drafts";
+import { homeStore } from "@/lib/stores/home";
 import { leadingDrawerStore } from "@/lib/stores/leading-drawer";
 import { newChatStore } from "@/lib/stores/new-chat";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { searchSurfaceStore } from "@/lib/stores/search-surface";
+import { homeVm } from "@/test/home-vm";
 
 const account: AccountVm = {
   accountId: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
@@ -131,6 +134,19 @@ describe("PhoneInboxHeader", () => {
 
     fireEvent.click(chip);
     expect(primaryViewStore.getState().view).toBe("approval");
+  });
+
+  it("draws no Approvals and no Quick Capture where their views are hidden (E01-REQ-04)", () => {
+    draftsStore.getState().mark(account.accountId, "!r1", true);
+    capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, notes: true });
+    render(<PhoneInboxHeader />);
+    expect(screen.getByRole("button", { name: /Approvals/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: NOTES_PHONE_CAPTURE_LABEL })).toBeInTheDocument();
+    act(() =>
+      homeStore.getState().applyHome(homeVm({ hiddenViews: ["approval", "notes", "agents"] })),
+    );
+    expect(screen.queryByRole("button", { name: /Approvals/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: NOTES_PHONE_CAPTURE_LABEL })).toBeNull();
   });
 
   it("renders the filtered account's avatar cue when a filter is active, else a neutral avatar", () => {

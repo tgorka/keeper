@@ -4355,6 +4355,7 @@ dependencies = [
  "keeper-ported",
  "keeper-ports",
  "keeper-replica",
+ "keeper-settings",
  "keeper-settings-api",
  "keeper-testkit",
  "matrix-sdk",

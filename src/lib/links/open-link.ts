@@ -3,10 +3,10 @@
  *
  * The shell resolved the link through `link.resolve` as the person and handed the webview its
  * target; this only navigates. A `view` target the shell registry presents switches the primary
- * view; any other view does nothing but log. A view that arrives before the registry and the
- * capabilities are hydrated (a link that launched keeper) is held and applied once they are, so a
- * cold launch does not drop it. Every target is kept in {@link openedLinkStore}, so the view that
- * reads a focus (the journey, J2.4) finds the one opened last. Nothing here writes, presents or
+ * view; any other view does nothing but log. A view that arrives before the registry, the
+ * capabilities and this device's home are in (a link that launched keeper) is held and applied once
+ * they are, so a cold launch does not drop it. Every target is kept in {@link openedLinkStore}, so
+ * the view that reads a focus (the journey, J2.4) finds the one opened last. Nothing here writes, presents or
  * decides (INV-10).
  *
  * {@link openKeeperLink} is the way in for a link a person presses inside keeper: it resolves the
@@ -19,7 +19,7 @@ import { filesReadonlyList, filesReadonlyRoots } from "@/lib/ipc/client";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { type FilesTarget, showEntryInFiles } from "@/lib/stores/files-target";
-import { hiddenViews } from "@/lib/stores/home";
+import { hiddenViews, homeStore } from "@/lib/stores/home";
 import { type PrimaryView, primaryViewStore } from "@/lib/stores/primary-view";
 import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 
@@ -28,7 +28,7 @@ export interface OpenedLinkState {
   latest: LinkTargetVm | null;
   /** How many targets were opened, so a reader can tell a repeat of the same link. */
   count: number;
-  /** A view target waiting for the registry and the capabilities to hydrate. */
+  /** A view target waiting for the registry, the capabilities and the home. */
   held: LinkTargetVm | null;
   /** Keep `target` as the latest; a newer target replaces any held view. */
   keep: (target: LinkTargetVm) => void;
@@ -42,9 +42,13 @@ export const openedLinkStore = createStore<OpenedLinkState>()((set) => ({
   keep: (target) => set((state) => ({ latest: target, count: state.count + 1, held: null })),
 }));
 
-/** Whether the shell can say which views it presents: the registry and the capabilities are in. */
+/** Whether the shell can say which views it presents: the registry, the capabilities, the home. */
 function hydrated(): boolean {
-  return shellRegistryStore.getState().registry !== null && capabilitiesStore.getState().hydrated;
+  return (
+    shellRegistryStore.getState().registry !== null &&
+    capabilitiesStore.getState().hydrated &&
+    homeStore.getState().settled
+  );
 }
 
 /** The present, not hidden view with this id. */
@@ -78,7 +82,7 @@ function applyHeld(): void {
 
 let watching = false;
 
-/** Follow the registry and the capabilities until a held view can be applied (once per module). */
+/** Follow the three until a held view can be applied (once per module). */
 function watchHydration(): void {
   if (watching) {
     return;
@@ -86,11 +90,12 @@ function watchHydration(): void {
   watching = true;
   shellRegistryStore.subscribe(applyHeld);
   capabilitiesStore.subscribe(applyHeld);
+  homeStore.subscribe(applyHeld);
 }
 
 /**
  * Keep `target`, and for a view the registry presents now, show it; a view that arrives before the
- * registry and the capabilities are hydrated is held until they are. Answers whether the primary
+ * registry, the capabilities and the home are in is held until they are. Answers whether the primary
  * view changed now.
  */
 export function openLinkTarget(target: LinkTargetVm): boolean {

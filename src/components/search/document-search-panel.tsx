@@ -23,9 +23,9 @@ import { HighlightedBody } from "@/components/search/search-result-list";
 import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { useNotesSearch } from "@/hooks/use-notes-search";
 import { useSessionsSearch } from "@/hooks/use-sessions-search";
+import { goToView } from "@/lib/go-to-view";
 import { useNotesVaultsStore } from "@/lib/stores/notes-vaults";
 import { panelsStore } from "@/lib/stores/panels";
-import { primaryViewStore } from "@/lib/stores/primary-view";
 import type { SearchSource } from "@/lib/stores/search";
 import { useSessionsRootsStore } from "@/lib/stores/sessions-roots";
 import { cn } from "@/lib/utils";
@@ -92,10 +92,9 @@ export function DocumentSearchPanel({
 
   const activateNote = useCallback(
     (noteId: string) => {
-      if (vaultId === null) {
+      if (vaultId === null || !goToView("notes")) {
         return;
       }
-      primaryViewStore.getState().setView("notes");
       panelsStore.getState().setActiveTarget({ kind: "note", vaultId, noteId });
       onClose();
     },
@@ -104,10 +103,9 @@ export function DocumentSearchPanel({
 
   const activateFile = useCallback(
     (subpath: string) => {
-      if (rootId === null) {
+      if (rootId === null || !goToView("sessions")) {
         return;
       }
-      primaryViewStore.getState().setView("sessions");
       // `subpath` is profile-relative and composed in Rust (AD-65) — the same
       // string every session file row opens with, so a hit and a row reach the
       // one editor by the one path.

@@ -200,7 +200,10 @@ export function SidebarPane({ collapsed, onToggleFold }: SidebarPaneProps) {
   // has not been given yet is absent rather than a tap that does nothing
   // (AD-27). Off the phone the registry is drawn whole.
   const { phone } = useShellLayout();
-  const registry = viewsOf(shellRegistry, capabilityState, useHiddenViews());
+  const hidden = useHiddenViews();
+  const registry = viewsOf(shellRegistry, capabilityState, hidden);
+  // Spaces and Networks only filter the Inbox, so they go with it.
+  const inboxShown = !hidden.includes("inbox");
   const views = phone
     ? registry.filter((entry) => phoneRoutesView(entry.view, capabilities))
     : registry;
@@ -423,13 +426,13 @@ export function SidebarPane({ collapsed, onToggleFold }: SidebarPaneProps) {
               whole navigation surface rather than shrinking it, so a person who
               folded the drawer lost their Spaces until they unfolded it again.
               An avatar with an accessible name is a name; a missing row is not. */}
-          <SpacesGroup collapsed={collapsed} />
+          {inboxShown && <SpacesGroup collapsed={collapsed} />}
           {/* NETWORKS group (Story 4.6): a single-select list of the distinct
               bridged Networks connected across all accounts, filtering the
               Unified Inbox. Rendered immediately after SPACES. Hidden entirely
               when there are no bridged rooms, and folded rather than dropped on
               the rail, for the reason above. */}
-          <NetworksGroup collapsed={collapsed} />
+          {inboxShown && <NetworksGroup collapsed={collapsed} />}
         </div>
       </ScrollArea>
       {/* The drawer's name, down the spine, in the space between the last view

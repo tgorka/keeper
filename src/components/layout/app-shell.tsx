@@ -8,6 +8,7 @@ import { ConversationPane } from "@/components/layout/conversation-pane";
 import { DetailPanel } from "@/components/layout/detail-panel";
 import { PanelStrip } from "@/components/layout/panel-strip";
 import { PhoneShell } from "@/components/layout/phone-shell";
+import { HiddenRecordingBanner } from "@/components/layout/recording-pane";
 import { SIDEBAR_WIDTH_CLASS, SidebarPane } from "@/components/layout/sidebar-pane";
 import { VerifyBanner } from "@/components/layout/verify-banner";
 import { SearchOverlay } from "@/components/search/search-overlay";
@@ -24,7 +25,6 @@ import { useCheatSheetShortcut } from "@/hooks/use-cheat-sheet-shortcut";
 import { useCommandPaletteShortcut } from "@/hooks/use-command-palette-shortcut";
 import { useEncryptionStatuses } from "@/hooks/use-encryption-statuses";
 import { useGlobalHotkey } from "@/hooks/use-global-hotkey";
-import { useHomeSubscription } from "@/hooks/use-home";
 import { useKeyBackupStatuses } from "@/hooks/use-key-backup-statuses";
 import { useMenuActions } from "@/hooks/use-menu-actions";
 import { useNewChatShortcut } from "@/hooks/use-new-chat-shortcut";
@@ -73,9 +73,6 @@ export function AppShell() {
   // store: the card dot + state word, the sidebar roll-up, the affected chat-row dot,
   // and the in-conversation re-link banner are pure projections of that map (Story 6.5).
   useBridgeHealthSubscription();
-  // Stream this device's home into the home store: the Home view, and the views every
-  // reader of the registry leaves out, are pure projections of it.
-  useHomeSubscription();
   // Wire the search entry points (⌘⇧F global, ⌘F in-chat) to the search surface.
   useSearchShortcuts();
   // Wire ⌘N to the new-chat dialog (Story 6.6).
@@ -344,6 +341,11 @@ export function AppShell() {
             its Verify could not be tapped (kalypso, 2026-10-18). The phone
             renders it inside the Inbox level, under its header. */}
         {!phone && <VerifyBanner />}
+        {/* A recording still running when Recording was hidden: its pane is
+            gone, so its banner, with Stop, is here until it ends. */}
+        {capabilityState.capabilities.recording && hidden.includes("recording") && (
+          <HiddenRecordingBanner />
+        )}
         <div className="flex min-h-0 min-w-0 flex-1">
           {phone ? (
             // The single-pane stack replaces the sidebar + panes row (Story

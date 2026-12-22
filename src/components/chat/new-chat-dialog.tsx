@@ -35,12 +35,12 @@ import {
 } from "@/components/ui/select";
 import { useBridgeCatalog } from "@/hooks/use-bridge-catalog";
 import { logFailure } from "@/lib/failure";
+import { goToView } from "@/lib/go-to-view";
 import type { BridgeNetworkVm, IpcError, ResolveSupportVm } from "@/lib/ipc/client";
 import { bridgeResolveSupport, resolveBridgeIdentifier } from "@/lib/ipc/client";
 import { useAccountsStore } from "@/lib/stores/accounts";
 import { composerStore } from "@/lib/stores/composer";
 import { newChatStore, useNewChatStore } from "@/lib/stores/new-chat";
-import { primaryViewStore } from "@/lib/stores/primary-view";
 import { roomsStore } from "@/lib/stores/rooms";
 
 export function NewChatDialog() {
@@ -157,9 +157,10 @@ function NewChatBody() {
       // Success: remember the selection, open the resolved chat, focus the composer,
       // and close the dialog.
       newChatStore.getState().rememberSelection(accountId, networkId);
-      primaryViewStore.getState().setView("inbox");
-      roomsStore.getState().selectRoom({ accountId, roomId });
-      composerStore.getState().requestFocus();
+      if (goToView("inbox")) {
+        roomsStore.getState().selectRoom({ accountId, roomId });
+        composerStore.getState().requestFocus();
+      }
       newChatStore.getState().close();
     } catch (raw) {
       logFailure("newChat.resolve")(raw);

@@ -18,6 +18,8 @@ import { CheatSheetOverlay } from "@/components/cheat-sheet/cheat-sheet-overlay"
 import { AppShell } from "@/components/layout/app-shell";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { cheatSheetStore } from "@/lib/stores/cheat-sheet";
+import { homeStore } from "@/lib/stores/home";
+import { homeVm } from "@/test/home-vm";
 
 /** All seven capabilities present = the desktop tier (cheat sheet mounts). */
 const DESKTOP_CAPABILITIES = {
@@ -112,6 +114,14 @@ describe("CheatSheetOverlay", () => {
     expect(screen.getByText("Chat")).toBeInTheDocument();
     expect(screen.getByText("Open Inbox")).toBeInTheDocument();
     expect(screen.getByText("⌘1")).toBeInTheDocument();
+  });
+
+  it("leaves out the shortcuts of a hidden view, and a group left empty (E01-REQ-04)", async () => {
+    homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox"] }));
+    await openOverlay();
+    expect(await screen.findByText("Open Archive")).toBeInTheDocument();
+    expect(screen.queryByText("Open Inbox")).toBeNull();
+    expect(screen.queryByText("Chat")).toBeNull();
   });
 
   it("shows each toggle pair as ONE collapsed row", async () => {

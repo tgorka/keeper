@@ -43,10 +43,11 @@ import {
 import { Lamp, type LampState } from "@/components/ui/lamp";
 import { BRIDGE_HEALTH_LABEL, BRIDGE_HEALTH_LAMP, BRIDGE_STATUS_LABEL } from "@/lib/bridges";
 import { formatRoomTimestamp } from "@/lib/format-time";
+import { goToView, viewIsThere } from "@/lib/go-to-view";
 import type { BadgeStyle, BridgeHealth, BridgeNetworkVm, BridgeStatus } from "@/lib/ipc/client";
 import { bridgeBotRoom } from "@/lib/ipc/client";
 import { useBridgeHealth } from "@/lib/stores/bridge-health";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { useHiddenViews } from "@/lib/stores/home";
 import { roomsStore } from "@/lib/stores/rooms";
 import { cn } from "@/lib/utils";
 
@@ -162,15 +163,20 @@ export function BridgeCard({ network, accountId, status }: BridgeCardProps) {
   // even when native login isn't possible. A resolve failure is logged, not thrown —
   // the menu action is best-effort and must never crash the card.
   const openBotChat = async () => {
+    if (!viewIsThere("inbox")) {
+      return;
+    }
     try {
       const roomId = await bridgeBotRoom(accountId, network.networkId);
-      primaryViewStore.getState().setView("inbox");
+      goToView("inbox");
       roomsStore.getState().selectRoom({ accountId, roomId });
     } catch (error) {
       console.error("could not open the Bridge Bot chat", error);
       toast.error("Couldn't open the Bridge Bot chat. Try again.");
     }
   };
+
+  const chatsHidden = useHiddenViews().includes("inbox");
 
   const tierBadge = (
     <Badge variant={badge.variant} className={badge.className}>
@@ -266,19 +272,21 @@ export function BridgeCard({ network, accountId, status }: BridgeCardProps) {
 
       {/* Manage menu (UX-DR19): for now its only item is the manual escape hatch to
           the raw Bridge Bot chat; Re-link / Log out / View sessions arrive with
-          Stories 6.5/6.6. */}
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button type="button" size="sm" variant="ghost" aria-label={`Manage ${network.name}`}>
-            Manage
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end">
-          <DropdownMenuItem onSelect={() => void openBotChat()}>
-            Open Bridge Bot chat
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
+          Stories 6.5/6.6. Absent with Chats hidden, which leaves it nothing to open. */}
+      {!chatsHidden && (
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button type="button" size="sm" variant="ghost" aria-label={`Manage ${network.name}`}>
+              Manage
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem onSelect={() => void openBotChat()}>
+              Open Bridge Bot chat
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
 
       {network.requiresAck && (
         <AlertDialog open={ackOpen} onOpenChange={setAckOpen}>

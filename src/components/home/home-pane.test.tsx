@@ -170,4 +170,20 @@ describe("the faults", () => {
         .map((li) => li.textContent),
     ).toEqual(["Zebra: The card is too long.", "The card is not readable."]);
   });
+
+  it("keeps two faults of one document apart", () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const fault = { domain: "zebradrive", key: "keeper/features.toml" };
+    show({
+      ...FULL,
+      faults: [
+        { ...fault, sentence: "“chat” is not a feature." },
+        { ...fault, sentence: "“beta” is not a stage." },
+      ],
+    });
+    const faults = screen.getByRole("region", { name: HOME_FAULTS_HEADING });
+    expect(within(faults).getAllByRole("listitem")).toHaveLength(2);
+    expect(error).not.toHaveBeenCalled();
+    error.mockRestore();
+  });
 });

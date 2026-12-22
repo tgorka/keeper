@@ -5,7 +5,7 @@
 //! A subscription has a random id (128 bits, hex), a task that feeds its
 //! buffer, and the window's last poll:
 //!
-//! - a *latest* stream (whole state: `hq_status`, `hq_domains`,
+//! - a *latest* stream (whole state: `hq_status`, `hq_domains`, `home`,
 //!   `agent_session`, `agent_approvals`, `agent_grants`,
 //!   `agent_session_members`, `agent_instances`, `jobs`) keeps only its
 //!   newest unread item;
@@ -24,9 +24,11 @@ use std::io::Read as _;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use keeper_core::hq::home;
 use keeper_core::hq::sessions::{diff, AgentSessionRef, AgentSessionsBatch, AgentSessionsOp};
 use keeper_core::hq::spoken::SpokenStep;
 use keeper_core::hq::Hq;
+use keeper_core::org_account::layout::DeviceClass;
 use keeper_daemon_api::window::{
     WindowEnd, WindowError, WindowItem, WindowItems, WindowSubscribe, WindowSubscribed,
 };
@@ -46,6 +48,7 @@ use super::{hq_refusal, refusal, SpokenItem, SpokenSentence, UploadItem, WindowH
 pub const STREAMS: &[&str] = &[
     "hq_status",
     "hq_domains",
+    "home",
     "agents_sessions",
     "agent_session",
     "agent_approvals",
@@ -478,6 +481,23 @@ pub fn subscribe(
                             }
                         }
                     })
+                })
+            })
+        }
+        "home" => {
+            read_args::<NoArgs>(args)?;
+            subscriptions.start(Mode::Latest, None, move |sink| {
+                tokio::spawn(async move {
+                    match hq {
+                        Ok(hq) => {
+                            home::follow(hq, DeviceClass::Desktop, |home| sink.send(home)).await;
+                        }
+                        // No agents server is no refusal here: the built-in
+                        // default, the subscription left open.
+                        Err(_) => {
+                            sink.send(&home::built_in());
+                        }
+                    }
                 })
             })
         }

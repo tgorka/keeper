@@ -13,6 +13,7 @@ use keeper_accounts::DomainsVm;
 use keeper_core::hq::approvals::{AgentApprovalVm, AgentDecisionOutcomeVm, ShownApprovalVm};
 use keeper_core::hq::default_agent::DefaultAgentVm;
 use keeper_core::hq::grants::{AgentGrantsVm, AlwaysAllow};
+use keeper_core::hq::home;
 use keeper_core::hq::instances::AgentInstancesVm;
 use keeper_core::hq::live::{AgentViewPrefsPatch, AgentViewPrefsVm};
 use keeper_core::hq::members::AgentSessionMembersVm;
@@ -30,15 +31,28 @@ use keeper_core::hq::vm::{HqEnrolmentVm, HqPairCodeVm, HqStatusVm};
 use keeper_core::hq::{Hq, HqError};
 use keeper_core::vm::{IpcError, IpcErrorCode, VoiceAgentTargetVm};
 use keeper_replica::SyncularOpener;
+use keeper_settings::home::HomeVm;
 use tauri::async_runtime::JoinHandle;
 use tauri::ipc::Channel;
 use tauri::{Emitter, Manager};
+use tokio::sync::watch;
 
 /// The event a pairing link raises, so the window opens Settings on it.
 pub const PAIR_OFFER_EVENT: &str = "hq-pair-offer";
 
 /// The process's agents server service, set once by [`init`].
 static HQ: OnceLock<Arc<Hq>> = OnceLock::new();
+
+/// Raised once [`HQ`] is set: what a stream that outlives its absence
+/// ([`home_subscribe`]) waits for.
+static HQ_SET: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
+
+/// Make `built` the process's service, once; `false` when there was one.
+fn set(built: &Arc<Hq>) -> bool {
+    let set = HQ.set(Arc::clone(built)).is_ok();
+    HQ_SET.send_replace(true);
+    set
+}
 
 /// A command's answer, byte-for-byte as the webview reads it: what this
 /// process's own `Hq` answered (embedded), or what keeperd's answered over
@@ -270,7 +284,7 @@ pub fn ensure(app: &tauri::AppHandle) -> Arc<Hq> {
         "keeper".to_owned(),
         move || crate::account_ipc::device_hosts(host_platform.as_ref()),
     );
-    if HQ.set(Arc::clone(&hq)).is_err() {
+    if !set(&hq) {
         return HQ.get().map_or(hq, Arc::clone);
     }
     // A drive-write approval's card reads the file from the drive's domain
@@ -475,6 +489,42 @@ pub async fn hq_domains_subscribe(
 /// End an [`hq_domains_subscribe`] stream. An unknown id is a no-op.
 #[tauri::command]
 pub fn hq_domains_unsubscribe(subscription_id: String) {
+    end(&subscription_id);
+}
+
+/// Stream keeper's home — the channel, the features and the drives this
+/// device resolves from the domains it holds — as soon as it is known, then
+/// every change. Rust decides all of it; this is a call site.
+#[tauri::command]
+pub async fn home_subscribe(channel: Channel<Relayed<HomeVm>>) -> Result<String, IpcError> {
+    relayed_stream!("home", serde_json::json!({}), channel);
+    let start = move |id: String| {
+        tauri::async_runtime::spawn(async move {
+            follow_home(|home| channel.send(Relayed::Here(home.clone())).is_ok()).await;
+            end(&id);
+        })
+    };
+    Ok(keep(None, start))
+}
+
+/// [`home_subscribe`]'s stream, until `send` answers `false`: from the moment
+/// the service is there, for before it nothing is known.
+async fn follow_home(send: impl FnMut(&HomeVm) -> bool) {
+    let mut set = HQ_SET.subscribe();
+    let hq = loop {
+        if let Some(hq) = service() {
+            break hq;
+        }
+        if set.changed().await.is_err() {
+            return;
+        }
+    };
+    home::follow(hq, crate::account_ipc::device_class(), send).await;
+}
+
+/// End a [`home_subscribe`] stream. An unknown id is a no-op.
+#[tauri::command]
+pub fn home_unsubscribe(subscription_id: String) {
     end(&subscription_id);
 }
 
@@ -2011,6 +2061,45 @@ mod tests {
             unit,
             serde_json::to_string(&Relayed::<()>::Pair(serde_json::Value::Null)).expect("json")
         );
+    }
+
+    /// E01-REQ-05: before the service is there nothing is sent, since what the
+    /// organisation hides is not known; the same subscription follows the
+    /// service once it is; ended, it sends nothing more.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_home_waits_for_the_service() {
+        use keeper_daemon::test_support::{holding_tgdrive_routed, Discovers};
+        use std::time::Duration;
+
+        let (tx, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let id = home_subscribe(Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(json) = body else {
+                panic!("a home is JSON");
+            };
+            let home: serde_json::Value = serde_json::from_str(&json)?;
+            tx.send(home).expect("the test listens");
+            Ok(())
+        }))
+        .await
+        .expect("subscribed with no service");
+        let within = Duration::from_secs(10);
+        let dir = tempfile::tempdir().expect("dir");
+        let hq = holding_tgdrive_routed(dir.path(), |_| {}, Discovers::open()).await;
+        assert!(sent.try_recv().is_err(), "nothing is known yet");
+        assert!(set(&hq));
+        let next = tokio::time::timeout(within, sent.recv())
+            .await
+            .expect("follows the service")
+            .expect("open");
+        assert_eq!(next["drives"][0]["domain"], "tgdrive", "{next}");
+
+        home_unsubscribe(id);
+        let ended = tokio::time::timeout(within, sent.recv())
+            .await
+            .expect("the stream lets go of its channel");
+        assert_eq!(ended, None);
+        hq.shutdown().await;
     }
 
     fn headers(pairs: &[(&'static str, &str)]) -> tauri::http::HeaderMap {

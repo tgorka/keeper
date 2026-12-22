@@ -59,6 +59,21 @@ pub struct HomeVm {
     pub faults: Vec<HomeFaultVm>,
 }
 
+impl HomeVm {
+    /// Whether the organisation's rows did not read: what it hides is then
+    /// unknown, and the rest here is only the built-in default.
+    #[must_use]
+    pub fn organisation_unread(&self) -> bool {
+        self.faults.iter().any(|fault| {
+            fault.key == ROWS
+                && self
+                    .drives
+                    .iter()
+                    .any(|drive| drive.kind == DomainKind::General && drive.domain == fault.domain)
+        })
+    }
+}
+
 /// The layer a value comes from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

@@ -19,9 +19,11 @@
  */
 import { useEffect } from "react";
 import { readChord } from "@/lib/chord";
+import { viewIsThere } from "@/lib/go-to-view";
+import { hiddenViews } from "@/lib/stores/hidden-views";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { roomsStore } from "@/lib/stores/rooms";
-import { type SearchSource, searchStore } from "@/lib/stores/search";
+import { offeredSource, type SearchSource, searchStore } from "@/lib/stores/search";
 
 /**
  * Which content the global surface opens on, from where you pressed the chord.
@@ -56,13 +58,20 @@ export function useSearchShortcuts(): void {
       if (event.shiftKey) {
         // ⌘⇧F — global search, opened on the source you were already in.
         event.preventDefault();
-        searchStore.getState().open("global", sourceForView());
+        // …or, where that one is hidden, on the first source that is not.
+        const source = offeredSource(sourceForView(), hiddenViews());
+        if (source !== undefined) {
+          searchStore.getState().open("global", source);
+        } else {
+          viewIsThere("inbox");
+        }
         return;
       }
       // ⌘F — in-chat search, only when a Chat is open. Always preventDefault so the
       // webview's native find never triggers, even in the no-op case.
       event.preventDefault();
-      if (roomsStore.getState().selected !== null) {
+      // A chat left selected when Chats was hidden is not open.
+      if (roomsStore.getState().selected !== null && !hiddenViews().includes("inbox")) {
         searchStore.getState().open("chat", "messages");
       }
     };

@@ -13,8 +13,8 @@
  */
 import { useEffect } from "react";
 import { readChord } from "@/lib/chord";
+import { goToView } from "@/lib/go-to-view";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
-import { primaryViewStore } from "@/lib/stores/primary-view";
 
 export function useRecordingShortcut(): void {
   useEffect(() => {
@@ -40,7 +40,7 @@ export function useRecordingShortcut(): void {
         return;
       }
       event.preventDefault();
-      primaryViewStore.getState().setView("recording");
+      goToView("recording");
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);

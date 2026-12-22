@@ -19,6 +19,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { logFailure, sayFailure } from "@/lib/failure";
+import { viewIsThere } from "@/lib/go-to-view";
 import type {
   RecordingNoteLink,
   RecordingStatusVm,
@@ -120,7 +121,8 @@ export interface UseRecordingSession {
    * and the Webcam card's camera selection (Story 20.1); omit for the
    * camera-off default (`cameraDeviceId` null = system default camera).
    * `note` links the session to the note whose record block started it.
-   * Resolves `true` when Rust started the session, `false` when it refused. */
+   * Resolves `true` when Rust started the session, `false` when it refused, or
+   * when the Recording view is hidden, which is said. */
   start: (
     target?: RecordingTargetVm,
     systemAudio?: boolean,
@@ -146,7 +148,8 @@ export interface UseRecordingSession {
   adoptRetitled: (summary: RecordingSummaryVm) => void;
 }
 
-export function useRecordingSession(): UseRecordingSession {
+/** The recording session. `idlePollMs`: ask this often while none runs, too. */
+export function useRecordingSession(idlePollMs?: number): UseRecordingSession {
   const [status, setStatus] = useState<RecordingStatusVm>(IDLE_RECORDING_STATUS);
   const [elapsed, setElapsed] = useState<string | null>(null);
   const mounted = useRef(true);
@@ -193,8 +196,9 @@ export function useRecordingSession(): UseRecordingSession {
   // one pending simply skips; the next one after the answer asks again.
   const live = isLiveRecording(status);
   const pollInFlight = useRef(false);
+  const pollMs = live ? 1000 : idlePollMs;
   useEffect(() => {
-    if (!live) {
+    if (pollMs === undefined) {
       return;
     }
     const interval = setInterval(() => {
@@ -208,11 +212,11 @@ export function useRecordingSession(): UseRecordingSession {
         .finally(() => {
           pollInFlight.current = false;
         });
-    }, 1000);
+    }, pollMs);
     return () => {
       clearInterval(interval);
     };
-  }, [live, adopt]);
+  }, [pollMs, adopt]);
 
   // The ticking elapsed line, client-computed from the host start instant.
   const startedAt = status.startedAtEpochMs;
@@ -242,6 +246,9 @@ export function useRecordingSession(): UseRecordingSession {
       meta?: RecordingMetaWire,
       note?: RecordingNoteLink,
     ) => {
+      if (!viewIsThere("recording")) {
+        return false;
+      }
       // A new session owns its own folder — the previous session's rename is
       // no longer anything a snapshot needs projecting through.
       sessionMove = null;

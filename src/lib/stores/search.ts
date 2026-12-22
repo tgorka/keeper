@@ -10,6 +10,7 @@
  */
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
+import type { PrimaryView } from "@/lib/stores/primary-view";
 
 /**
  * How the search surface was opened: `"global"` searches every account/room;
@@ -32,6 +33,27 @@ export type SearchScope = "global" | "chat";
  * that chat.
  */
 export type SearchSource = "messages" | "notes" | "sessions";
+
+/** The three sources, in the order the switcher shows them, each with the view it searches. */
+const SEARCH_SOURCES: readonly { source: SearchSource; label: string; view: PrimaryView }[] = [
+  { source: "messages", label: "Messages", view: "inbox" },
+  { source: "notes", label: "Notes", view: "notes" },
+  { source: "sessions", label: "Sessions", view: "sessions" },
+];
+
+/** The sources whose view this device's home does not hide. */
+export function searchSources(hidden: readonly string[]) {
+  return SEARCH_SOURCES.filter((entry) => !hidden.includes(entry.view));
+}
+
+/** `source` where it is offered, else the first that is; `undefined` where none is. */
+export function offeredSource(
+  source: SearchSource,
+  hidden: readonly string[],
+): SearchSource | undefined {
+  const offered = searchSources(hidden).map((entry) => entry.source);
+  return offered.includes(source) ? source : offered[0];
+}
 
 export interface SearchState {
   /** Whether the search overlay is open. */

@@ -95,6 +95,15 @@ describe("openLinkTarget", () => {
     expect(primaryViewStore.getState().view).toBe("settings");
   });
 
+  it("holds a view until the first home, which says whether Home is there", () => {
+    homeStore.getState().reset();
+    expect(openLinkTarget({ kind: "view", view: "home" })).toBe(false);
+    expect(openedLinkStore.getState().held).toEqual({ kind: "view", view: "home" });
+    homeStore.getState().applyHome(homeVm());
+    expect(primaryViewStore.getState().view).toBe("home");
+    expect(openedLinkStore.getState().held).toBeNull();
+  });
+
   it("drops a held view when a newer target arrives", () => {
     const registry = shellRegistryStore.getState().registry;
     shellRegistryStore.setState({ registry: null });

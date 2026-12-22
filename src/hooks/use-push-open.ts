@@ -13,17 +13,23 @@
  */
 import { useEffect } from "react";
 import { logFailure, sayFailure } from "@/lib/failure";
+import { goToView } from "@/lib/go-to-view";
 import { listenPushOpen, pushOpenTake } from "@/lib/ipc/client";
 import { agentSessionsStore } from "@/lib/stores/agent-sessions";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { homeSettled } from "@/lib/stores/home";
 
 async function openWaiting(): Promise<void> {
   const target = await pushOpenTake();
   if (target === null) {
     return;
   }
-  primaryViewStore.getState().setView("agents");
-  agentSessionsStore.getState().select({ database: target.database, sessionId: target.sessionId });
+  // A tap that launched keeper comes before the home that says whether Agents is hidden.
+  await homeSettled();
+  if (goToView("agents")) {
+    agentSessionsStore
+      .getState()
+      .select({ database: target.database, sessionId: target.sessionId });
+  }
 }
 
 export function usePushOpen(): void {

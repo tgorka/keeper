@@ -27,12 +27,14 @@ import {
   CommandList,
 } from "@/components/ui/command";
 import { useTelemetryOpening } from "@/hooks/use-telemetry";
+import { offeredResults } from "@/lib/action-views";
 import { readChord } from "@/lib/chord";
 import { logFailure } from "@/lib/failure";
+import { goToView } from "@/lib/go-to-view";
 import type { PaletteChatVm, PaletteMode, PaletteResultsVm } from "@/lib/ipc/client";
 import { paletteQuery } from "@/lib/ipc/client";
 import { commandPaletteStore, useCommandPaletteStore } from "@/lib/stores/command-palette";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { useHiddenViews } from "@/lib/stores/home";
 import { roomsStore, useRoomsStore } from "@/lib/stores/rooms";
 import { dispatchPaletteAction } from "./actions";
 import { PaletteActionRow, PaletteChatRow } from "./palette-rows";
@@ -57,7 +59,10 @@ export function CommandPalette() {
   const selected = useRoomsStore((s) => s.selected);
 
   const [value, setValue] = useState("");
-  const [results, setResults] = useState<PaletteResultsVm>(EMPTY_RESULTS);
+  const [found, setResults] = useState<PaletteResultsVm>(EMPTY_RESULTS);
+  // Without what this device's home hides: a hidden Chats' rooms, a hidden view's actions.
+  const hidden = useHiddenViews();
+  const results = useMemo(() => offeredResults(found, hidden), [found, hidden]);
   // Whether the first `palette_query` response has landed since open. Until then the
   // results are the reset-empty sentinel, and showing "No results." would flash even
   // though an empty query is meant to show top actions + a `>` hint — so gate the
@@ -121,7 +126,9 @@ export function CommandPalette() {
   // global, so `primaryView` may be bridges/approval/archive where the pane is
   // replaced and `selectRoom` alone would leave the picked chat invisible.
   const peekChat = useCallback((chat: PaletteChatVm) => {
-    primaryViewStore.getState().setView("inbox");
+    if (!goToView("inbox")) {
+      return;
+    }
     roomsStore.getState().selectRoom({ accountId: chat.accountId, roomId: chat.roomId });
   }, []);
 
@@ -129,11 +136,10 @@ export function CommandPalette() {
   // inbox first (same reason as peek) so the conversation is visible from any view.
   const openChat = useCallback(
     (chat: PaletteChatVm) => {
-      primaryViewStore.getState().setView("inbox");
-      roomsStore.getState().selectRoom({ accountId: chat.accountId, roomId: chat.roomId });
+      peekChat(chat);
       close();
     },
-    [close],
+    [close, peekChat],
   );
 
   // Dispatch an action by id with the open-chat context, then close.
@@ -181,7 +187,11 @@ export function CommandPalette() {
         <CommandInput
           value={value}
           onValueChange={setValue}
-          placeholder="Search chats, contacts, and actions… (type > for actions)"
+          placeholder={
+            hidden.includes("inbox")
+              ? "Search actions…"
+              : "Search chats, contacts, and actions… (type > for actions)"
+          }
         />
         <CommandList>
           {hasResponded && !hasAnyResult && <CommandEmpty>No results.</CommandEmpty>}
