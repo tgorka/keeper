@@ -810,8 +810,16 @@ async fn a_text_from_the_context_snapshot_is_found_as_long_as_its_lease_runs() {
     std::env::set_var("KEEPER_CONTEXT_DIR", context.path());
     const FAR: (&str, &str) = ("far1", "Latarnia morska gaśnie o świcie.");
     const NEAR: (&str, &str) = (LEASE.0, LEASE.3);
-    let w = World::new().await;
-    let source = w.hq.sources()[0].clone();
+    // Without keeperd, which would follow the snapshot as well.
+    let dir = private_dir();
+    let hq = holding(dir.path(), |replica| a_drive(replica, &[])).await;
+    let files = crate::ports::open_files_here(&hq, DB).expect("opens");
+    let folder = dir.path().join("tg");
+    std::fs::create_dir_all(folder.join("notes")).expect("the folder");
+    files.set_folder("tg", &folder).expect("the folder");
+    std::fs::write(folder.join("notes/lease.md"), LEASE.3).expect("written");
+    note(&files, LEASE.0, LEASE.3);
+    let source = hq.sources()[0].clone();
     let far = |revision: &str| {
         let mut row = entry(FAR.0, "root1", "daleki.txt", Some(FAR.1));
         row["revision"] = json!(revision);
@@ -850,7 +858,10 @@ async fn a_text_from_the_context_snapshot_is_found_as_long_as_its_lease_runs() {
         keeper_core::hq::kce::Context::configured(move || Some((server.clone(), lent.clone())))
             .expect("installed");
 
-    let local = w.keeperd.local();
+    let core = core();
+    let shell: Arc<dyn Shell> = Ports::over(Some(Arc::clone(&hq)));
+    core.bind_if_changed(dir.path(), &shell).expect("binds");
+    let local = core.local();
     let found = |text: &'static str| {
         let local = &local;
         async move { shown(&search(local, json!({"text": text})).await).join(", ") }
@@ -872,7 +883,7 @@ async fn a_text_from_the_context_snapshot_is_found_as_long_as_its_lease_runs() {
     until("\"two months of rent\"", "The flat", "it is in the folder").await;
     let kept = || {
         ["search", "search-wal"].iter().any(|file| {
-            let file = index_of(w.dir.path()).with_extension(file);
+            let file = index_of(dir.path()).with_extension(file);
             let bytes = std::fs::read(file).unwrap_or_default();
             bytes.windows(7).any(|part| part == "gaśnie".as_bytes())
         })
@@ -892,7 +903,7 @@ async fn a_text_from_the_context_snapshot_is_found_as_long_as_its_lease_runs() {
     until("gaśnie", "", "what is lent no more still answers").await;
     until("\"two months of rent\"", "The flat", "it is in the folder").await;
     drop(engine);
-    drop(w.keeperd.stop().await);
+    core.stop_search();
 }
 
 /// E05-REQ-05 with the installed model: a question in Polish finds the passage
