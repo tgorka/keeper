@@ -416,11 +416,16 @@ impl<'a> Writer<'a> {
             self.settled = true;
         }
         if let Some(news) = &self.news {
-            for thing in write::news(drive, db, news)? {
+            let (missing, gone) = write::news(drive, db, news, &stopping)?;
+            for thing in missing {
                 self.missing.soon(thing);
             }
             self.news = None;
             self.lease_at = Instant::now();
+            if gone {
+                self.gone();
+            }
+            return Ok(Turn::Again);
         }
         let lent = drive.progress().lent > 0;
         if lent && self.lease_at <= Instant::now() {
@@ -429,9 +434,10 @@ impl<'a> Writer<'a> {
                 Lease::Renewing => RENEWING,
                 Lease::Over => {
                     let things = write::lent(db)?;
-                    write::unlend(drive, db, &things)?;
+                    write::unlend(drive, db, &things, &stopping)?;
                     self.caught_up = false;
-                    LEASE
+                    self.gone();
+                    return Ok(Turn::Again);
                 }
             };
             self.lease_at = Instant::now() + next;

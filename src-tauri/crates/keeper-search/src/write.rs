@@ -951,9 +951,14 @@ pub const MISSING_OF: &str = "SELECT x.thing FROM json_each(?1) e \
     CROSS JOIN things t ON t.entry = e.key CROSS JOIN texts x ON x.thing = t.id \
     WHERE x.state = ?2 AND x.content = coalesce(e.value, x.content)";
 
-/// Takes in what `news` tells. The things to ask for again soon; a text that
-/// was lent and is no more is due, and so is one whose bytes came.
-pub fn news(drive: &Drive, db: &mut Connection, news: &News) -> Result<Vec<i64>, Trouble> {
+/// Takes in what `news` tells. The things to ask for again soon, and whether a
+/// text went that was lent and is no more. One whose bytes came is due.
+pub fn news(
+    drive: &Drive,
+    db: &mut Connection,
+    news: &News,
+    stopping: Stopping<'_>,
+) -> Result<(Vec<i64>, bool), Trouble> {
     let came: HashSet<&String> = news.came.iter().collect();
     let lent = news.lent.iter().flatten();
     let mut named: HashMap<&String, Option<&String>> = lent
@@ -986,9 +991,7 @@ pub fn news(drive: &Drive, db: &mut Connection, news: &News) -> Result<Vec<i64>,
     }
     drop(rows);
     drop(held);
-    if !over.is_empty() {
-        unlend(drive, db, &over)?;
-    }
+    unlend(drive, db, &over, stopping)?;
     if !here.is_empty() {
         batch(drive, db, |tx, _| {
             tx.execute(
@@ -998,7 +1001,7 @@ pub fn news(drive: &Drive, db: &mut Connection, news: &News) -> Result<Vec<i64>,
             Ok(())
         })?;
     }
-    Ok(missing)
+    Ok((missing, !over.is_empty()))
 }
 
 /// The things whose text is lent.
@@ -1008,18 +1011,29 @@ pub fn lent(db: &Connection) -> Result<Vec<i64>, Trouble> {
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// The texts of `things` are lent no more: each is asked for again, as one that
-/// is here by now without it, and goes if it is not.
-pub fn unlend(drive: &Drive, db: &mut Connection, things: &[i64]) -> Result<(), Trouble> {
-    batch(drive, db, |tx, _| {
-        store::set(tx, SWEEP, "1")?;
-        tx.execute(
-            "UPDATE texts SET state = ?1, held = NULL \
-             WHERE thing IN (SELECT value FROM json_each(?2))",
-            params![State::Due as i64, json!(things).to_string()],
-        )?;
-        Ok(())
-    })
+/// The texts of `things` are lent no more: they go, and each is asked for again,
+/// as it may be here by now without that.
+pub fn unlend(
+    drive: &Drive,
+    db: &mut Connection,
+    things: &[i64],
+    stopping: Stopping<'_>,
+) -> Result<(), Trouble> {
+    for part in things.chunks(ROWS) {
+        stopping()?;
+        batch(drive, db, |tx, changes| {
+            store::set(tx, SWEEP, "1")?;
+            for thing in part {
+                drop_text(tx, *thing, changes)?;
+                tx.prepare_cached(
+                    "UPDATE texts SET state = ?2, held = NULL, lent = 0 WHERE thing = ?1",
+                )?
+                .execute(params![thing, State::Due as i64])?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 /// Every thing whose text is missing.

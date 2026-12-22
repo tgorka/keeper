@@ -368,7 +368,7 @@ impl Snapshot {
             .unwrap_or(Lease::Over)
     }
 
-    /// What it has, once it changed or went.
+    /// What it has, at first and then once it changed or went.
     pub fn poll_moved(&self, cx: &mut std::task::Context<'_>) -> Poll<Moved> {
         let mut moved = false;
         {
@@ -396,6 +396,8 @@ impl Snapshot {
     fn moved(&self) -> &Mutex<UnboundedReceiver<()>> {
         self.moved.get_or_init(|| {
             let (tell, moved) = unbounded_channel();
+            // What it has now is news to one who read it in another process.
+            let _ = tell.send(());
             told().push((self.root.clone(), tell));
             Mutex::new(moved)
         })
@@ -942,6 +944,11 @@ mod tests {
         };
         let one = blob_id(b"one");
         let at = root(dir.path(), SERVER, &source).expect("a place");
+        let none = Moved {
+            awaited: Vec::new(),
+            files: None,
+        };
+        assert_eq!(moved(), Some(none), "at first");
         assert_eq!(moved(), None);
         bring(&at, 'a', "one");
         tell(&at.join("another"));
