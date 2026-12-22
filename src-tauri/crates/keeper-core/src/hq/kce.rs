@@ -268,7 +268,9 @@ impl Model {
 pub struct Snapshot {
     root: PathBuf,
     source: Source,
-    since: Instant,
+    /// When it was first read. A binding may be long before that: the index
+    /// reads names and notes first.
+    asked: OnceLock<Instant>,
     /// The files it has and of which bytes, as last listed: it is asked of
     /// every file of a drive, and has a few of them.
     listed: Mutex<Option<(sync::Stamp, HashMap<String, String>)>>,
@@ -284,11 +286,11 @@ pub enum Held {
     No,
 }
 
-/// How long after it was opened a [`Snapshot`] says [`Held::Soon`] of a file
+/// How long after it was first read a [`Snapshot`] says [`Held::Soon`] of a file
 /// it cannot tell that it has: vectors come with it, where a text taken from
 /// elsewhere is embedded here, a passage at a time. No longer, as a first
 /// transfer takes longer than anyone waits for words.
-const RENEWAL: Duration = Duration::from_secs(30);
+const RENEWAL: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 30_000 });
 
 impl Snapshot {
     /// `None` where no context engine is installed.
@@ -297,7 +299,7 @@ impl Snapshot {
         Some(Self {
             root: root(&home()?, server, source).ok()?,
             source: source.clone(),
-            since: Instant::now(),
+            asked: OnceLock::new(),
             listed: Mutex::default(),
         })
     }
@@ -323,7 +325,7 @@ impl Snapshot {
         let listed = self.listed.lock().unwrap_or_else(PoisonError::into_inner);
         match &*listed {
             Some((_, files)) => files.get(entry).is_some_and(|held| held == content),
-            None => self.since.elapsed() < RENEWAL,
+            None => self.asked.get_or_init(Instant::now).elapsed() < RENEWAL,
         }
     }
 
@@ -808,6 +810,28 @@ mod tests {
         assert_eq!(text(ask("two")), None);
         link.set(LinkState::Connected);
         assert_eq!(text(ask("two")), None, "a refusal ends the lease");
+    }
+
+    /// What waits for the first transfer is counted from when it is first
+    /// asked for: an index may read names and notes for minutes before.
+    #[test]
+    fn the_first_transfer_is_waited_for_from_the_first_read() {
+        let (dir, source, _link) = installed();
+        let snapshot = Snapshot::of(SERVER, &source).expect("installed");
+        let at = root(dir.path(), SERVER, &source).expect("a place");
+        let mut private = fs::DirBuilder::new();
+        private.mode(0o700).create(&at).expect("made");
+        fs::write(at.join("sync.lock"), "").expect("a lock");
+        fs::set_permissions(at.join("sync.lock"), fs::Permissions::from_mode(0o600))
+            .expect("private");
+        let lock = fs::File::open(at.join("sync.lock")).expect("the lock");
+        lock.try_lock().expect("nobody writes");
+        fs::write(at.join("staging.sqlite"), "").expect("staged");
+
+        std::thread::sleep(RENEWAL * 2);
+        assert!(matches!(snapshot.read("note", "sha256:x"), Held::Soon));
+        std::thread::sleep(RENEWAL * 2);
+        assert!(matches!(snapshot.read("note", "sha256:x"), Held::No));
     }
 
     /// A model that is not read yet, or cannot be, keeps nobody: a passage is

@@ -945,3 +945,32 @@ fn a_files_held_bytes_are_its_rows_and_never_fetched() {
     );
     assert_eq!(world.store.store_gets(), gets, "nothing is downloaded");
 }
+
+/// A labelled entry's body is not held for this device, in the cache or in
+/// the folder, as `get` refuses it.
+#[test]
+fn a_labelled_entry_has_no_held_bytes() {
+    let world = World::new();
+    let text = "what may not leave\n".as_bytes();
+    let note = world.file("10-notes/secret.md", text);
+    let a = member(&world, "ana.1", DeviceUse::default());
+    let entry = a.files.entry(&note).expect("reads").expect("a row");
+    let (content, size) = (
+        entry.content_id.expect("content"),
+        entry.size.expect("size"),
+    );
+    let cached = a.files.cache().path(&content).expect("a key");
+    fs::create_dir_all(cached.parent().expect("a directory")).expect("the cache");
+    fs::write(&cached, text).expect("cached");
+    let held = || a.files.held_bytes(&note, &content, size).expect("reads");
+    assert_eq!(held().as_deref(), Some(text));
+
+    a.replica
+        .hold_sources(&a.files.at().domain.clone(), &note, &["other"]);
+    assert_eq!(held(), None);
+    let got = a.files.get(&Target::Entry(note.clone()), &mut |_| {});
+    assert!(
+        matches!(got, Err(keeper_files::FilesError::Labelled(_))),
+        "as get does"
+    );
+}

@@ -258,7 +258,8 @@ impl Files {
     ///
     /// Nothing is fetched and no grant is asked, with a transfer or without:
     /// this is for what the device keeps for itself about files its replica
-    /// shows (its search index), never for handing a body to a caller.
+    /// shows (its search index), never for handing a body to a caller. A
+    /// labelled entry has none, as [`Files::get`] refuses it.
     pub fn held_bytes(
         &self,
         entry: &str,
@@ -272,6 +273,9 @@ impl Files {
             return Ok(None);
         }
         let entry = self.resolve(&Target::Entry(entry.to_owned()))?;
+        if self.labelled_entries()?.contains(&entry.id) {
+            return Ok(None);
+        }
         if in_folder {
             let (drive, path) = self.path_of(&entry)?;
             // A drive may have lost its folder since.

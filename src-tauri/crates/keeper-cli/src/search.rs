@@ -44,10 +44,10 @@ fn means(input: &Map<String, Value>) -> bool {
 #[cfg(feature = "native-kce")]
 const MODEL: Duration = Duration::from_secs(30);
 
-/// The index of `source`'s domain, beside its replica
+/// The index of the domain `database`, beside its replica
 /// (`<state>/<database>.sqlite`).
-fn file(state: &Path, source: &Source) -> PathBuf {
-    state.join(format!("{}.search", source.database))
+pub(crate) fn file(state: &Path, database: &str) -> PathBuf {
+    state.join(format!("{database}.search"))
 }
 
 fn domains(state: &Path, server: &str, sources: &[Source]) -> Vec<Domain> {
@@ -57,7 +57,7 @@ fn domains(state: &Path, server: &str, sources: &[Source]) -> Vec<Domain> {
         .map(|source| Domain {
             server: server.to_owned(),
             source: source.clone(),
-            file: file(state, source),
+            file: file(state, &source.database),
             texts: Arc::new(HeldTexts::new(state, server, source)),
             embedder: embedder.clone(),
         })
@@ -85,7 +85,7 @@ pub(crate) fn existing(
     source: &Source,
     deadline: Option<Duration>,
 ) -> Option<Arc<dyn SearchIndex>> {
-    if !asks(id, input) || !file(state, source).is_file() {
+    if !asks(id, input) || !file(state, &source.database).is_file() {
         return None;
     }
     // A question waits some tenths of a second for the model, and a process

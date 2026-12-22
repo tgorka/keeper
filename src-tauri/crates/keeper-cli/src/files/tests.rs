@@ -3099,6 +3099,11 @@ fn a_domain_the_person_left_is_refused_locally_and_its_cache_goes() {
     seed_replica(state.path(), DOMAIN, "a.c");
     fs::create_dir_all(&layout.cache_dir).expect("create cache dir");
     fs::write(layout.cache_dir.join("x"), b"cached body").expect("write cached body");
+    let index = ["search", "search-wal", "search-shm"]
+        .map(|file| state.path().join(format!("{DOMAIN}.{file}")));
+    for file in &index {
+        fs::write(file, b"the text of every file").expect("write an index");
+    }
 
     let token_dir = TempDir::new().expect("token dir");
     let token_path = write_token_file(token_dir.path(), store.token());
@@ -3135,6 +3140,9 @@ fn a_domain_the_person_left_is_refused_locally_and_its_cache_goes() {
         json!(keeper_files_api::local::LEFT_SENTENCE)
     );
     assert!(!layout.cache_dir.exists());
+    for file in &index {
+        assert!(!file.exists(), "{}", file.display());
+    }
     assert!(keeper_files::local::has_left(&layout, trimmed_url, DOMAIN));
     assert_eq!(store.grant_requests().len(), before);
 
@@ -3451,6 +3459,8 @@ fn leaving_with_pending_outbox_keeps_replica_copy() {
     seed_replica_with_outbox(state.path(), DOMAIN, "a.c");
     let replica_file = state.path().join(format!("{DOMAIN}.sqlite"));
     assert!(replica_file.is_file());
+    let index = state.path().join(format!("{DOMAIN}.search"));
+    fs::write(&index, b"the text of every file").expect("write an index");
 
     let token_dir = TempDir::new().expect("token dir");
     let token_path = write_token_file(token_dir.path(), store.token());
@@ -3470,6 +3480,7 @@ fn leaving_with_pending_outbox_keeps_replica_copy() {
         replica_file.is_file(),
         "replica with pending outbox commits must be kept"
     );
+    assert!(!index.exists(), "the texts go all the same");
 }
 
 #[test]
