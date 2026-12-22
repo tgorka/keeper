@@ -568,9 +568,10 @@ function JourneyMap(
   const { placed, effectiveBank, effectiveEdges, maxScrollOffset, currentScrollOffset } =
     useMemo(() => {
       const under = frame.stones.find((stone) => stone.node.id === frame.focus);
-      // Off a feature the left bank is Back itself: the stone they came from, or the feature.
+      // Off a feature or an answer the left bank is Back itself: the stone, the feature or the
+      // answer they came from.
       const here =
-        riverId === PLACE_STONE && cameFrom !== null
+        riverId !== frame.focus && cameFrom !== null
           ? {
               ...PLACE_STONE_VM,
               node: { ...PLACE_STONE_VM.node, id: CAME_FROM, title: cameFrom },
@@ -794,7 +795,8 @@ function JourneyMap(
     [placed, size, expanded, bottomReserve, room],
   );
   const riverBounds = bounds.get(riverId);
-  const leftId = riverId === frame.focus ? frame.parent : frame.focus;
+  const leftId =
+    riverId === frame.focus ? frame.parent : cameFrom !== null ? CAME_FROM : frame.focus;
   const parentBox = leftId == null ? undefined : bounds.get(leftId);
 
   /** A feature's neighbours' boxes, in the order of its links. */
@@ -1547,6 +1549,10 @@ export default function RiverView({
     mapRef.current?.querySelector<HTMLElement>(`[data-stone-button="${CSS.escape(id)}"]`)?.focus();
   }, []);
 
+  /** The focus goes to what stands in the river: the map's own stone, or a feature's. */
+  const focusHome = () =>
+    mapRef.current?.querySelector<HTMLElement>(RIVER_HOME)?.focus({ preventScroll: true });
+
   // Closing the inspector or the filter unmounts the control pressed: focus moves to what takes its
   // place, once that is mounted.
   useEffect(() => {
@@ -1605,11 +1611,11 @@ export default function RiverView({
       focusFound();
     } else if (search.unfolded) {
       search.fold();
-      if (!focusFound()) focusStone(frame?.focus);
+      if (!focusFound()) focusHome();
     } else if (search.answer !== null || search.waiting) {
       search.end();
-      if (frame !== null) focusAfter.current = stoneButton(frame.focus);
-    } else focusStone(frame?.focus);
+      focusAfter.current = RIVER_HOME;
+    } else focusHome();
   };
 
   // What had focus went when a stone took another's place, or another answer its list: what stands in
@@ -1621,7 +1627,7 @@ export default function RiverView({
     held.current = null;
     const active = document.activeElement;
     if (active !== null && active !== document.body) return;
-    if (!focusFound()) focusStone(frame?.focus);
+    if (!focusFound()) focusHome();
   };
   // biome-ignore lint/correctness/useExhaustiveDependencies: each of them may have unmounted what had focus.
   useEffect(lost, [found?.question, search.unfolded]);
@@ -1813,13 +1819,29 @@ export default function RiverView({
       doc: { pins: readonly (Pin | null)[]; searches: readonly SavedSearch[] },
       flags: readonly (Flag | null)[],
     ): readonly PlaceVm[] => {
+      const searches =
+        port === undefined
+          ? []
+          : [
+              searchesPlace({
+                searches: doc.searches,
+                answers,
+                recent,
+                keep: async (question) => {
+                  await port.change({ kind: "keepSearch", search: newSearch(question) });
+                  return null;
+                },
+                forget: forgetSearch,
+                open: (question) => askNow.current(question),
+              }),
+            ];
       const pins =
         port === undefined
           ? null
           : pinsPlace({
               flags,
               pins: [...doc.pins],
-              places: feeds,
+              places: [...feeds, ...searches],
               pin: ({ id, title }) =>
                 pinningNow.current?.put({ pin: { kind: "place", id }, title }),
               takeDown: (slot) => {
@@ -1844,21 +1866,7 @@ export default function RiverView({
         ...feeds.filter(({ id }) => id !== "settings"),
         ...(settings === undefined ? [] : [settings]),
         ...(pins === null ? [] : [pins]),
-        ...(port === undefined
-          ? []
-          : [
-              searchesPlace({
-                searches: doc.searches,
-                answers,
-                recent,
-                keep: async (question) => {
-                  await port.change({ kind: "keepSearch", search: newSearch(question) });
-                  return null;
-                },
-                forget: forgetSearch,
-                open: (question) => askNow.current(question),
-              }),
-            ]),
+        ...searches,
       ];
     },
     [port, light, setLight, motion, toggleMotion, answers, recent, forgetSearch],
@@ -1897,7 +1905,11 @@ export default function RiverView({
   const flagIds = places.flags
     .map((_, slot) => places.doc?.pins[slot] ?? null)
     .flatMap((pin) => (pin?.kind === "place" ? [pin.id] : []));
-  const showing = [...new Set([...flagIds, onPlace, places.inFolder?.id])]
+  // A stone also says how the features it lists or is joined to are: Pinned places lists them all.
+  const saidThere = [...(placeHere?.face.rows ?? []), ...(placeHere?.face.links ?? [])].flatMap(
+    ({ target }) => (target?.to === "place" ? [target.id] : []),
+  );
+  const showing = [...new Set([...flagIds, onPlace, places.inFolder?.id, ...saidThere])]
     .filter((id) => id != null)
     .join();
   const { showing: sayShowing } = port ?? {};
@@ -1977,6 +1989,8 @@ export default function RiverView({
     walk.leave(through);
     askedHere.current = !standing;
     walk.toMap(null);
+    // A travel still on its way would end the search as it lands.
+    river.stay();
     search.ask(question);
   };
   askNow.current = askFrom;
@@ -1986,13 +2000,15 @@ export default function RiverView({
     if (frame === null) return;
     const folder = hit.node.kind === "Collection";
     const to = folder ? hit.node.id : (hit.collection?.id ?? frame.focus);
-    walk.leave(through);
+    const there = frame.focus.split("+").includes(to) || to === frame.focus;
+    // To what one stands on already is no going: nothing is behind it, and what is ahead stays.
+    const onIt = there && onPlace === null && !standing && (folder || selectedRow === hit.node.id);
+    if (!onIt) walk.leave(through);
     leaveFilter();
     keepIncomingOf(null);
     setSelection(folder ? null : { id: hit.node.id, holder: to, node: hit.node, path: hit.path });
     if (!folder) setReveal(hit.node.id);
     walk.toMap(to);
-    const there = frame.focus.split("+").includes(to) || to === frame.focus;
     if (there) {
       if (searching) search.end();
       if (folder) focusAfter.current = stoneButton(frame.focus);
@@ -2002,7 +2018,7 @@ export default function RiverView({
     river.travel(to, folder ? hit.path.length + 1 : Math.max(hit.path.length, 1));
   };
   const goLink = async (link: string, through: string | null = null) => {
-    const asked = walk.ticket();
+    const asked = walk.press();
     const state = await places.links.read(link);
     // They have gone on meanwhile: nobody is moved from where they are now.
     if (asked !== walk.ticket()) return;
@@ -2024,7 +2040,7 @@ export default function RiverView({
   ) => {
     const place = places.byId.get(id);
     if (place === undefined) return;
-    const asked = walk.ticket();
+    const asked = walk.press();
     const folder = own || onlyFresh ? null : await places.folderOf(place);
     if (asked !== walk.ticket()) return;
     if (folder !== null) goNode(folder.hit, through);
@@ -3668,7 +3684,7 @@ export default function RiverView({
                   place={placeHere}
                   onlyFresh={walk.standing?.onlyFresh ?? false}
                   onOnlyFresh={walk.setOnlyFresh}
-                  placeKept={walk.standing?.kept ?? null}
+                  placeKept={placeKept.current}
                   onPlaceKept={keepPlace}
                   onTarget={(target) => goTarget(target, placeRow.current)}
                   onNeighbour={(target) => goTarget(target)}
@@ -3700,7 +3716,9 @@ export default function RiverView({
                   stripped={
                     placeHere === null && (places.inFolder !== null || replaceFlag !== false)
                   }
-                  cameFrom={placeHere === null || walk.backTo === "map" ? null : walk.back}
+                  cameFrom={
+                    (placeHere === null && !standing) || walk.backTo === "map" ? null : walk.back
+                  }
                   onCameFrom={walk.goBack}
                   returnedTo={walk.returnedTo}
                   tops={tops}

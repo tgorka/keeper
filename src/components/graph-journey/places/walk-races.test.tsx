@@ -234,7 +234,7 @@ describe("an answer on its way, and one that went", () => {
     expect(answer()).toBeNull();
   });
 
-  it("leads to the folder under a feature, by its row and by the left stone", async () => {
+  it("leads to the folder under a feature by its row, and by Back through the feature", async () => {
     rig();
     await opened();
     await enter("Notes");
@@ -248,9 +248,11 @@ describe("an answer on its way, and one that went", () => {
     fireEvent.click(back());
     await heading("Messages");
     await type("harbor");
-    fireEvent.click(
-      document.querySelector('[data-place="parent"] [data-stone-button]') as HTMLElement,
-    );
+    const left = () =>
+      document.querySelector('[data-place="parent"] [data-stone-button]') as HTMLElement;
+    fireEvent.click(left());
+    await heading("Messages");
+    fireEvent.click(left());
     await screen.findByRole("list", { name: "Notes entries" });
   });
 

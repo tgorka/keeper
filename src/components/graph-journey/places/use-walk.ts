@@ -25,7 +25,10 @@ export interface WalkView {
   filterOpen: boolean;
   setFilterOpen(open: boolean): void;
   tops: RefObject<KeptTops>;
-  /** How the person has the feature's stone that stands: its row and its scroll. */
+  /**
+   * How the person has the feature's stone, its row and its scroll: said by the stone as it changes,
+   * and read by it as it comes to stand, after a step back as after an answer that stood over it.
+   */
   placeKept: RefObject<KeptPlace | null>;
   row: KeptRow | null;
   setRow(row: KeptRow | null): void;
@@ -64,8 +67,6 @@ const sameFocus = (a: string | null, b: string | null): boolean =>
 export interface Standing {
   id: string;
   onlyFresh: boolean;
-  /** How the person had it, when a step brought them back to it. */
-  kept?: KeptPlace | null;
 }
 
 export interface Walk {
@@ -100,6 +101,8 @@ export interface Walk {
   capture(through?: string | null): Visit | null;
   /** Moves on whenever the person does: an answer that comes under an old one is not acted on. */
   ticket(): number;
+  /** A ticket of its own for a going that must be looked up first: the last one pressed is gone. */
+  press(): number;
   /** An answer went: a step that would lead to where they stand is none. */
   settleUnder(): void;
   /** The feature an answer stands over, if one does. */
@@ -201,7 +204,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
     if (stand.at === "place") {
       const { id, onlyFresh, kept = null } = stand;
       view.placeKept.current = kept;
-      setStanding({ id, onlyFresh, kept });
+      setStanding({ id, onlyFresh });
     } else setStanding(null);
     if (stand.at === "answer") view.ask(stand.question);
     else if (view.searching) view.endSearch();
@@ -342,6 +345,8 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
         view.setRow(null);
         if (view.searching) view.endSearch();
         view.placeKept.current = null;
+        // A travel still on its way would change the map under the feature, and what is behind it.
+        view.river.stay();
         setStanding({ id, onlyFresh });
         view.focusRiver("place");
       },
@@ -355,6 +360,10 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
       },
       settle: () => setReturnedTo(null),
       ticket: () => turn.current,
+      press: () => {
+        turn.current += 1;
+        return turn.current;
+      },
       settleUnder: () => {
         const here = capture();
         if (here !== null) now.current.visits.drop(() => false, here);

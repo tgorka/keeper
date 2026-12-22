@@ -179,6 +179,8 @@ export interface River extends RiverState {
   revisit(request: RiverRequest, bankOffset: number): Promise<Revisited>;
   /** Nothing is being read for the person: the frame on screen is where they asked to be. */
   settled(): boolean;
+  /** Give up what is on its way: the person went to something that is no stone of the map. */
+  stay(): void;
   /** How many stones the right bank draws: flags beside it may leave room for fewer than a page. */
   setBankShown(count: number): void;
   retry(): void;
@@ -728,6 +730,13 @@ export function useRiver(start?: RiverFocus): River {
       [load],
     ),
     settled: useCallback(() => pending.current === null && recalling.current === 0, []),
+    stay: useCallback(() => {
+      if (pending.current === null && recalling.current === 0) return;
+      seq.current += 1;
+      pending.current = null;
+      recalling.current = 0;
+      setState((s) => (s.asked === s.shown ? s : { ...s, asked: s.shown }));
+    }, []),
     setBankShown: useCallback((count) => {
       bankShown.current = count;
     }, []),
