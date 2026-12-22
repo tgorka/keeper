@@ -12,6 +12,8 @@ use keeper_runtime::LocalDispatcher;
 use keeper_runtime_api::{ErrorCode, OpError};
 use tempfile::{tempdir, TempDir};
 
+use super::answer::{DRAWN, IN_A_ROW};
+use super::asked::{CHECKS, RUNS, TURN};
 use super::*;
 use crate::river_tests::{dispatcher, edge, id, node, open, target, upsert, Seed, DB};
 
@@ -731,43 +733,116 @@ async fn a_closed_drive_s_graph_is_let_go_of() {
     assert!(of_one.upgrade().is_none(), "its drive is closed");
 }
 
-/// So many queries run at once and no more; one that waits is told so in
-/// good time, and a check waits for none of them.
-#[tokio::test(flavor = "current_thread")]
-async fn no_more_queries_run_at_once_than_there_is_memory_for() {
+/// `input` asked by a caller on the socket.
+async fn by_an_agent(source: Source, input: Json) -> GraphCypherVm {
+    let mut all = json!({"target": target()});
+    for (key, value) in input.as_object().expect("an object") {
+        all[key] = value.clone();
+    }
+    let input = serde_json::from_value(all).expect("an input");
+    let answer = asked(source, input, None, false).await.expect("an answer");
+    serde_json::from_value(answer).expect("the answer's shape")
+}
+
+/// So many queries run at once and no more, one of them the person's: agents
+/// that fill the others are told so in good time, wait without a thread, and
+/// never keep the person out. A check waits for none of them.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn agents_never_take_the_person_s_place() {
     let w = World::of(harbour());
     w.rows("RETURN 1 AS x").await;
-    let mut running: Vec<_> = std::iter::from_fn(|| RUNS.enter(Duration::ZERO)).collect();
-    assert_eq!(running.len(), 3);
+    let mut agents = Vec::new();
+    while let Some(place) = RUNS.enter(false, Duration::ZERO).await {
+        agents.push(place);
+    }
+    assert_eq!(agents.len(), 2);
 
-    let begun = Instant::now();
     let query = "MATCH (n {title: 'Żółć'}) RETURN n";
-    let answer = w.ask(query).await;
-    let took = begun.elapsed();
-    assert!(took >= TURN && took < Duration::from_secs(4), "{took:?}");
-    let problem = answer.problem.expect("no turn");
+    let begun = tokio::time::Instant::now();
+    let refused = by_an_agent(w.source(), json!({"query": query})).await;
+    assert!(begun.elapsed() >= TURN && begun.elapsed() < 2 * TURN);
+    let problem = refused.problem.expect("no turn");
     assert_eq!(
         problem.message,
         "Other queries are still running. Try again in a moment."
     );
     assert_eq!((problem.start, problem.end), (34, 34));
-    assert!(!problem.unfinished && answer.rows.is_empty());
+    assert!(!problem.unfinished && refused.rows.is_empty());
+    assert_eq!(refused.revision, w.replica.state().rows.to_string());
 
-    let begun = Instant::now();
-    let check = json!({"query": query, "check": true});
-    assert_eq!(w.call(check).await.expect("an answer").problem, None);
-    assert!(begun.elapsed() < TURN / 2, "a check waits for no query");
+    // A hundred more wait in line, and the person passes them every time.
+    let waiting: Vec<_> = (0..100)
+        .map(|_| tokio::spawn(by_an_agent(w.source(), json!({"query": query}))))
+        .collect();
+    tokio::task::yield_now().await;
+    let begun = tokio::time::Instant::now();
+    for _ in 0..20 {
+        assert_eq!(w.rows("RETURN 1 AS x").await, json!([[1]]));
+    }
+    assert!(begun.elapsed() < TURN, "{:?}", begun.elapsed());
+    waiting.iter().for_each(tokio::task::JoinHandle::abort);
+    let checked = by_an_agent(w.source(), json!({"query": query, "check": true})).await;
+    assert_eq!(checked.problem, None);
 
     // One that ends lets the next in.
-    let leaves = std::thread::spawn({
-        let one = running.pop();
-        move || {
-            std::thread::sleep(Duration::from_millis(200));
-            drop(one);
+    let next = tokio::spawn(by_an_agent(w.source(), json!({"query": "RETURN 1 AS x"})));
+    tokio::task::yield_now().await;
+    agents.pop();
+    assert_eq!(next.await.expect("answered").problem, None);
+
+    // Where nobody else is, the person has every place; and of those for
+    // checks one is the person's too.
+    drop(agents);
+    for (places, most) in [(&RUNS, 3), (&CHECKS, 8)] {
+        let mut persons = Vec::new();
+        while let Some(place) = places.enter(true, Duration::ZERO).await {
+            persons.push(place);
         }
-    });
-    assert_eq!(w.rows("RETURN 1 AS x").await, json!([[1]]));
-    leaves.join().expect("left");
+        assert_eq!(persons.len(), most);
+        persons.clear();
+        while let Some(place) = places.enter(false, Duration::ZERO).await {
+            persons.push(place);
+        }
+        assert_eq!(persons.len(), most - 1);
+        assert!(places.enter(true, Duration::ZERO).await.is_some());
+    }
+}
+
+/// A call nobody waits for ends its query, so its place is free again: a
+/// person who types and types is never kept out by the queries before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_let_go_of_ends_its_query() {
+    let w = World::of(nested(1_100));
+    w.rows("RETURN 1 AS x").await;
+    // Seconds of work that no other limit stops: it holds one text.
+    let long = "WITH reduce(s = '0', i IN range(1, 24) | s + s) AS s UNWIND range(1, 10000) AS i RETURN sum(toInteger(s)) AS n";
+    let begun = Instant::now();
+    for _ in 0..12 {
+        let one = tokio::spawn(by_an_agent(w.source(), json!({"query": long})));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        one.abort();
+    }
+    let answer = by_an_agent(w.source(), json!({"query": "RETURN 1 AS x"})).await;
+    assert_eq!(answer.problem, None);
+    // Two at a time, each to its end, they would take half a minute.
+    assert!(
+        begun.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        begun.elapsed()
+    );
+
+    // One that is called off before it has begun does nothing.
+    let off = Asked {
+        begun: Instant::now(),
+        off: Arc::new(true.into()),
+    };
+    let input = json!({"target": target(), "query": "MATCH (n) RETURN n"});
+    let input = serde_json::from_value(input).expect("an input");
+    let answer = cypher(&w.source(), &off, &input, None).expect("an answer");
+    assert_eq!(
+        answer.problem.expect("off").message,
+        "The query was called off."
+    );
 }
 
 /// A drive of folders in folders, as large as the largest there is.
@@ -924,10 +999,146 @@ async fn an_answer_fits_a_line_of_the_wire() {
     assert!(one.rows.is_empty() && one.columns.is_empty() && !one.truncated);
 }
 
-/// JS/AD-4 and OKR-5 at the size of the largest drive and beyond: how long
-/// the graph takes to draw, and a question of one relation then. The limit
-/// is a release build's; a debug build only prints.
+/// The most memory this process has had since the last call, in MiB (Linux;
+/// `proc(5)`, `clear_refs`).
+fn peak() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|line| line.starts_with("VmHWM:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    std::fs::write("/proc/self/clear_refs", "5").ok()?;
+    Some(kib / 1024)
+}
+
+/// Drawing an answer takes no more than a query may: its cells are measured
+/// one by one, as they are sent and as they stand in memory, where JSON is a
+/// hundred times what it is written out.
 #[tokio::test(flavor = "current_thread")]
+async fn an_answer_is_drawn_within_the_memory_of_a_query() {
+    // Sixty folders in each other, and twenty files in the last.
+    let mut s = Seed::new();
+    s.node(1, "Collection", "Root", json!({"okf:profile_version": 2}));
+    for i in 2..=60 {
+        let title = format!("Folder number {i} of the drive");
+        s.member(i - 1, i, "Collection", &title, json!({}), None);
+    }
+    for i in 0..20 {
+        let title = format!("Document number {i} in it");
+        s.member(60, 1000 + i, "Resource", &title, json!({}), None);
+    }
+    let w = World::of(s.ops);
+    w.rows("RETURN 1 AS x").await;
+    let columns = |value: &str| {
+        let all: Vec<String> = (0..64).map(|i| format!("{value} AS c{i}")).collect();
+        all.join(", ")
+    };
+    let too_many = "One row of the answer holds too many values: return less in it, or count them.";
+    let too_large = "One row of the answer is larger than 3 MB: return less in it, or count it.";
+    for (query, says, rows) in [
+        (
+            "RETURN [x IN range(1, 200000) | {a: {b: x}}] AS l".to_owned(),
+            Some(too_many),
+            0,
+        ),
+        (
+            "RETURN [x IN range(1, 200000) | {a: 1}] AS l, 1 AS x".to_owned(),
+            Some(too_many),
+            0,
+        ),
+        (
+            "UNWIND range(1, 1000) AS i RETURN i, [x IN range(1, 500) | {a: x}] AS l".to_owned(),
+            None,
+            1,
+        ),
+        (
+            "UNWIND range(1, 1000) AS i RETURN i, [x IN range(1, 500) | []] AS l".to_owned(),
+            None,
+            1,
+        ),
+        (
+            format!("UNWIND range(1, 1000) AS i RETURN {}", columns("i")),
+            None,
+            1,
+        ),
+        (
+            format!(
+                "WITH reduce(s = 'x', i IN range(1, 17) | s + s) AS s RETURN {}",
+                columns("s")
+            ),
+            Some(too_large),
+            0,
+        ),
+        (
+            format!(
+                "MATCH (n:File) WITH collect(n) AS l RETURN {}",
+                columns("l")
+            ),
+            None,
+            1,
+        ),
+        (
+            format!(
+                "MATCH (n:File), (m:File) WITH n, collect(m) AS l RETURN {}",
+                columns("l")
+            ),
+            None,
+            1,
+        ),
+        (
+            "MATCH (n:File), (m:File) RETURN n, m, collect(n) AS l, [n, m] AS b".to_owned(),
+            None,
+            1,
+        ),
+    ] {
+        peak();
+        let answer = w
+            .call(json!({"query": query, "limit": 1000}))
+            .await
+            .expect("an answer");
+        let peak = peak();
+        let size = sent(&answer);
+        println!(
+            "{peak:?} MB, {} rows, {size} bytes, {:?} {query:.90}",
+            answer.rows.len(),
+            answer.problem
+        );
+        assert_eq!(
+            answer.problem.map(|p| p.message).as_deref(),
+            says,
+            "{query:.90}"
+        );
+        assert!(answer.rows.len() >= rows, "{query:.90}");
+        assert!(size <= DRAWN + (64 << 10), "{query:.90}: {size} bytes");
+        assert!(
+            peak.is_none_or(|peak| peak < 256),
+            "{query:.90}: {peak:?} MB"
+        );
+    }
+    // The cells of a row share the nodes it draws, and each says how many it
+    // has.
+    let wide = w
+        .ask(&format!(
+            "MATCH (n:File) WITH collect(n) AS l RETURN {}",
+            columns("l")
+        ))
+        .await;
+    let row = &wide.rows[0];
+    let drawn: Vec<usize> = row.iter().map(|cell| cell.nodes.len()).collect();
+    assert_eq!(drawn.iter().sum::<usize>(), IN_A_ROW);
+    assert_eq!((drawn[0], drawn[63]), (20, 0));
+    assert!(
+        row[0].text.ends_with("Document number 19 in it"),
+        "{}",
+        row[0].text
+    );
+    assert_eq!(row[63].text, "… (20 files)");
+    assert_eq!(row[63].value.as_array().map(Vec::len), Some(20));
+}
+
+/// JS/AD-4 and OKR-5 at the size of the largest drive and beyond: how long
+/// the graph takes to draw, and a question of one relation then. Run by hand:
+/// `cargo nextest run --release -p keeper-graph --features module --run-ignored only a_large_drive`.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "seconds of a release build"]
 async fn a_large_drive_answers_in_time() {
     for (nodes, links) in [(1_100u32, 150u32), (5_000, 15_000)] {
         let folders = nodes / 10;
@@ -974,8 +1185,6 @@ async fn a_large_drive_answers_in_time() {
             times[20],
             times[38]
         );
-        if !cfg!(debug_assertions) {
-            assert!(times[38] <= Duration::from_millis(50), "{:?}", times[38]);
-        }
+        assert!(times[38] <= Duration::from_millis(50), "{:?}", times[38]);
     }
 }

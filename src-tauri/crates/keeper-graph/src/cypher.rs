@@ -25,8 +25,7 @@
 //! [`Reader`]'s rules, so a table of nodes asks the replica nothing.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io;
-use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use keeper_cypher::{Budget, Cause, Graph, NoProcedures, NodeId, Params, Problem, Table, Value};
@@ -47,6 +46,13 @@ use crate::protocol::vocabulary::{
 use crate::river::{self, text, Item, Reader, RiverError, ACTIVE, LINKS_TO, NODE};
 use crate::ui::{Graph as Rows, ReadError};
 
+mod answer;
+pub(crate) mod asked;
+
+pub(crate) use asked::asked;
+use asked::nothing;
+pub use asked::Asked;
+
 /// The most rows one query answers.
 const MAX_ROWS: u32 = 1000;
 /// JS/AD-4's bounds.
@@ -58,21 +64,8 @@ const HOPS: u32 = 15;
 /// drawn. With the graph itself a query stays under E05-REQ-10's 256 MB.
 const BYTES: usize = 160 << 20;
 const PRINTED: usize = 16 << 20;
-/// What an answer comes to at most as it is sent: a line of the wire is 4 MiB.
-const DRAWN: usize = 3 << 20;
-/// The most nodes, and the most relations, drawn in one cell: each node
-/// carries its path from the root.
-const IN_A_CELL: usize = 20;
 /// The longest text of parameters.
 const PARAMS: usize = 256 << 10;
-
-/// How many queries run at once in this process, each with its own
-/// [`BYTES`], and how many are only checked: a check holds little and takes
-/// milliseconds, so it never waits for a query.
-static RUNS: Gate = Gate::of(3);
-static CHECKS: Gate = Gate::of(8);
-/// How long a query waits for its turn, of the seconds it has in all.
-const TURN: Duration = Duration::from_secs(2);
 
 /// The kind a tag is read as, and the relation that joins a node to it.
 const TAG: &str = "Tag";
@@ -88,47 +81,6 @@ const BOOKKEEPING: [&str; 5] = [
     "merged_into_id",
 ];
 
-/// So many at once, and the others wait.
-struct Gate {
-    most: usize,
-    inside: Mutex<usize>,
-    left: Condvar,
-}
-
-/// One that is inside, until it is dropped.
-struct Inside<'g>(&'g Gate);
-
-impl Gate {
-    const fn of(most: usize) -> Self {
-        Self {
-            most,
-            inside: Mutex::new(0),
-            left: Condvar::new(),
-        }
-    }
-
-    /// Go in, or `None` when there is no room `within` that time.
-    fn enter(&self, within: Duration) -> Option<Inside<'_>> {
-        let inside = self.inside.lock().unwrap_or_else(PoisonError::into_inner);
-        let (mut inside, _) = self
-            .left
-            .wait_timeout_while(inside, within, |inside| *inside >= self.most)
-            .unwrap_or_else(PoisonError::into_inner);
-        if *inside >= self.most {
-            return None;
-        }
-        *inside += 1;
-        Some(Inside(self))
-    }
-}
-
-impl Drop for Inside<'_> {
-    fn drop(&mut self) {
-        *self.0.inside.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
-        self.0.left.notify_one();
-    }
-}
-
 /// The answer to `input` over `source`.
 ///
 /// # Errors
@@ -137,65 +89,39 @@ impl Drop for Inside<'_> {
 /// query is an answer (`problem`), not an error.
 pub fn cypher(
     source: &Source,
+    asked: &Asked,
     input: &Cypher,
     _index: Option<&dyn SearchIndex>,
 ) -> Result<GraphCypherVm, OpError> {
-    let begun = Instant::now();
-    if !(1..=MAX_ROWS).contains(&input.limit) {
-        return Err(OpError::invalid_argument(
-            "/limit",
-            format!("1 to {MAX_ROWS}"),
-        ));
-    }
-    if input.params.len() > PARAMS {
-        return Err(OpError::invalid_argument(
-            "/params",
-            format!("at most {} KiB", PARAMS >> 10),
-        ));
-    }
-    let mut vm = GraphCypherVm {
-        ok: true,
-        domain: source.database.clone(),
-        revision: String::new(),
-        columns: Vec::new(),
-        rows: Vec::new(),
-        truncated: false,
-        elapsed_ms: 0,
-        problem: None,
-    };
-    let gate = if input.check { &CHECKS } else { &RUNS };
-    let inside = gate.enter(TURN);
+    let begun = asked.begun;
     let params = params(&input.params)?;
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let now = now.unwrap_or_default();
+    let clock = || begun.elapsed();
+    let budget = Budget {
+        steps: STEPS,
+        rows: KEPT_ROWS,
+        bytes: BYTES,
+        answers: usize::try_from(input.limit).unwrap_or(usize::MAX),
+        printed: PRINTED,
+        hops: HOPS,
+        deadline: Duration::from_secs(SECONDS),
+        clock: &clock,
+        cancelled: Some(&asked.off),
+        now_ms: i64::try_from(now.as_millis()).unwrap_or(i64::MAX),
+        seed: now.as_secs() ^ u64::from(now.subsec_nanos()),
+    };
     // Read before the rows: rows that change meanwhile are read again.
     let revision = source.replica.state().rows;
-    vm.revision = revision.to_string();
-    if inside.is_none() {
-        vm.problem = Some(busy(&input.query));
-        vm.elapsed_ms = elapsed(begun);
-        return Ok(vm);
-    }
+    let mut vm = nothing(source, revision);
     let drawn = drawn(source, revision).map_err(river_error)?;
     // Story 5.7 adds `search.*` here, over the index.
     let procedures = NoProcedures;
     let answer = if input.check {
-        keeper_cypher::check(&input.query, &drawn.graph, &params, &procedures).map(|()| None)
+        let checked =
+            keeper_cypher::check_within(&input.query, &drawn.graph, &params, &procedures, &budget);
+        checked.map(|()| None)
     } else {
-        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-        let now = now.unwrap_or_default();
-        let clock = || begun.elapsed();
-        let budget = Budget {
-            steps: STEPS,
-            rows: KEPT_ROWS,
-            bytes: BYTES,
-            answers: usize::try_from(input.limit).unwrap_or(usize::MAX),
-            printed: PRINTED,
-            hops: HOPS,
-            deadline: Duration::from_secs(SECONDS),
-            clock: &clock,
-            cancelled: None,
-            now_ms: i64::try_from(now.as_millis()).unwrap_or(i64::MAX),
-            seed: now.as_secs() ^ u64::from(now.subsec_nanos()),
-        };
         keeper_cypher::run(&input.query, &drawn.graph, &params, &procedures, &budget).map(Some)
     };
     match answer {
@@ -209,18 +135,6 @@ pub fn cypher(
 
 fn elapsed(begun: Instant) -> u32 {
     u32::try_from(begun.elapsed().as_millis()).unwrap_or(u32::MAX)
-}
-
-/// Too many queries run already. No words of this one are at fault.
-fn busy(query: &str) -> GraphCypherProblemVm {
-    let end = keeper_cypher::utf16(query, query.len());
-    GraphCypherProblemVm {
-        message: "Other queries are still running. Try again in a moment.".to_owned(),
-        start: end,
-        end,
-        unfinished: false,
-        replacement: None,
-    }
 }
 
 /// The query's `$parameters`: one JSON object in text.
@@ -748,183 +662,6 @@ fn path(parents: &[Vec<usize>], root: Option<usize>, focus: usize, nodes: &[Row]
     }
     chain.reverse();
     chain
-}
-
-// ── the answer ─────────────────────────────────────────────────────────
-
-impl Drawn {
-    /// `table` as the answer gives it. The rows past [`DRAWN`] bytes are cut
-    /// off, as those past `limit` are; one row alone past them is a problem.
-    fn print(&self, table: Table, query: &str, vm: &mut GraphCypherVm) {
-        vm.truncated = table.truncated;
-        let mut sent = 0;
-        for row in table.rows {
-            let cells: Vec<_> = row.iter().map(|value| self.cell(value)).collect();
-            sent += length(&cells);
-            if sent <= DRAWN {
-                vm.rows.push(cells);
-                continue;
-            }
-            vm.truncated = !vm.rows.is_empty();
-            if vm.rows.is_empty() {
-                vm.problem = Some(GraphCypherProblemVm {
-                    message: format!(
-                        "One row of the answer is larger than {} MB: return less in it, or count it.",
-                        DRAWN >> 20
-                    ),
-                    start: 0,
-                    end: keeper_cypher::utf16(query, query.len()),
-                    unfinished: false,
-                    replacement: None,
-                });
-                return;
-            }
-            break;
-        }
-        vm.columns = table.columns;
-    }
-
-    /// A cell draws the first [`IN_A_CELL`] nodes and relations of its value,
-    /// and where there are more its text ends with how many.
-    fn cell(&self, value: &Value) -> GraphCypherCellVm {
-        let mut things = Things::default();
-        things.collect(value, &self.graph);
-        let mut text = value.to_text_until(&self.graph, IN_A_CELL);
-        if let Some(all) = things.all() {
-            text.push_str(&format!("… ({all})"));
-        }
-        GraphCypherCellVm {
-            kind: match value {
-                Value::Null => GraphCypherCellKind::Null,
-                Value::Bool(_) => GraphCypherCellKind::Boolean,
-                Value::Int(_) | Value::Float(_) => GraphCypherCellKind::Number,
-                Value::Text(_) | Value::Duration(_) => GraphCypherCellKind::Text,
-                Value::List(_) => GraphCypherCellKind::List,
-                Value::Map(_) => GraphCypherCellKind::Map,
-                Value::Node(_) => GraphCypherCellKind::Node,
-                Value::Relation(_) => GraphCypherCellKind::Relation,
-                Value::Path(_) => GraphCypherCellKind::Path,
-            },
-            text,
-            value: value.to_json(&self.graph),
-            nodes: things
-                .nodes
-                .into_iter()
-                .filter_map(|id| self.placed(id))
-                .collect(),
-            relations: things
-                .relations
-                .into_iter()
-                .map(|id| {
-                    let (from, to) = self.graph.ends(id);
-                    GraphCypherRelationVm {
-                        id: self.graph.relation_key(id).to_string(),
-                        relation: self.graph.relation_name(id).to_string(),
-                        from: self.graph.node_key(from).to_string(),
-                        to: self.graph.node_key(to).to_string(),
-                    }
-                })
-                .collect(),
-        }
-    }
-
-    fn placed(&self, id: NodeId) -> Option<GraphPlacedNodeVm> {
-        let place = self.places.get(usize::try_from(id.0).ok()?)?;
-        let node = |i: &usize| self.places[*i].node.clone();
-        Some(GraphPlacedNodeVm {
-            node: place.node.clone(),
-            incoming: place.incoming,
-            file_extension: place.extension.clone(),
-            collection: place.holder.as_ref().map(node),
-            path: place
-                .holder
-                .and_then(|holder| self.paths.get(&holder))
-                .map(|path| path.iter().map(node).collect())
-                .unwrap_or_default(),
-        })
-    }
-}
-
-/// How many bytes `cells` are when they are sent.
-fn length(cells: &[GraphCypherCellVm]) -> usize {
-    struct Length(usize);
-    impl io::Write for Length {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut length = Length(0);
-    match serde_json::to_writer(&mut length, cells) {
-        Ok(()) => length.0,
-        // Never of these cells; one that could not be sent is too large.
-        Err(_) => usize::MAX,
-    }
-}
-
-/// The first nodes and relations in a value, in order, and how many there
-/// are in all.
-#[derive(Default)]
-struct Things {
-    nodes: Vec<NodeId>,
-    relations: Vec<keeper_cypher::RelId>,
-    all_nodes: usize,
-    all_relations: usize,
-    /// The one kind all nodes are of; none when there are several.
-    kind: Option<Option<String>>,
-}
-
-impl Things {
-    fn collect(&mut self, value: &Value, graph: &Graph) {
-        match value {
-            Value::Node(id) => self.node(*id, graph),
-            Value::Relation(id) => self.relation(*id),
-            Value::Path(path) => {
-                path.nodes.iter().for_each(|id| self.node(*id, graph));
-                path.relations.iter().for_each(|id| self.relation(*id));
-            }
-            Value::List(list) => list.items().iter().for_each(|v| self.collect(v, graph)),
-            Value::Map(map) => map.iter().for_each(|(_, v)| self.collect(v, graph)),
-            _ => {}
-        }
-    }
-
-    fn node(&mut self, id: NodeId, graph: &Graph) {
-        self.all_nodes += 1;
-        if self.nodes.len() < IN_A_CELL {
-            self.nodes.push(id);
-        }
-        match &self.kind {
-            None => self.kind = Some(Some(graph.kind_name(id).to_string())),
-            Some(Some(kind)) if **kind != *graph.kind_name(id) => self.kind = Some(None),
-            Some(_) => {}
-        }
-    }
-
-    fn relation(&mut self, id: keeper_cypher::RelId) {
-        self.all_relations += 1;
-        if self.relations.len() < IN_A_CELL {
-            self.relations.push(id);
-        }
-    }
-
-    /// `212 files`, when there are more than are drawn.
-    fn all(&self) -> Option<String> {
-        if self.all_nodes > IN_A_CELL {
-            let things = match self.kind.as_ref().and_then(Option::as_deref) {
-                Some("Collection") => "folders",
-                Some("Resource") => "files",
-                Some(TAG) => "tags",
-                _ => "nodes",
-            };
-            return Some(format!("{} {things}", self.all_nodes));
-        }
-        (self.all_relations > IN_A_CELL).then(|| format!("{} relations", self.all_relations))
-    }
 }
 
 #[cfg(test)]
