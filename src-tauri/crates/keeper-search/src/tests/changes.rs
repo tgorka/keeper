@@ -673,14 +673,18 @@ fn a_text_that_is_lent_answers_no_longer_than_its_lease() {
     assert_eq!(meant(&asked), [""; 0]);
     assert_eq!(asked.words("latarni"), ["latarnia.md"]);
     assert_eq!(asked.words("umowa"), ["Budowla"], "its name");
+    assert_eq!(asked.words("umowa -tajemnica"), ["Budowla"], "not a word");
     let index = asked.index();
     assert_eq!((index.indexed, index.total), (1, 2));
     assert_eq!(index.words, GraphSearchState::Building);
     let read = world.bytes.asked().len();
-    world.bytes.tell(&[10, 11], Some(Lease::Renewing));
+    world.bytes.tell(&[11], Some(Lease::Renewing));
     std::thread::sleep(Duration::from_millis(300));
-    world.bytes.tell(&[10, 11], Some(Lease::Runs(day)));
+    world.bytes.tell(&[], Some(Lease::Runs(day)));
+    world.bytes.lend(&[(10, text)]);
+    std::thread::sleep(Duration::from_millis(300));
     assert_eq!(asked.words("tajemnica"), ["Budowla"]);
+    assert_eq!(asked.words("umowa -tajemnica"), [""; 0]);
     assert_eq!(world.bytes.asked().len(), read, "nothing was read again");
 
     // The same of an index that is opened, not kept.
@@ -754,6 +758,74 @@ fn what_is_lent_goes_when_its_time_is_over() {
     until("it goes", || missed(&asked));
 }
 
+/// What is lent may be taken back while the lease runs: the text goes then. And
+/// a text whose bytes came to this device is bound to no lease from then on.
+#[test]
+fn a_text_that_is_lent_no_more_goes_and_one_that_came_stays() {
+    let world = World::new();
+    let lent = |n: u32, text: &str| {
+        world.file(n, ROOT, &format!("plik {n}.md"), text);
+        let (text, passages) = (text.to_owned(), Vec::new());
+        world.bytes.answer(&id(n), Read::Lent { text, passages });
+    };
+    for (n, text) in [(10, "Pierwsza tajemnica."), (11, "Druga tajemnica.")] {
+        lent(n, text);
+    }
+    lent(12, "Trzecia tajemnica.");
+    let day = Lease::Runs(Duration::from_secs(24 * 60 * 60));
+    world.bytes.tell(&[], Some(day));
+    let asked = world.built(None);
+    assert_eq!(asked.words("tajemnica").len(), 3);
+    // The first is lent no more, the second of other bytes alone.
+    world.bytes.answer(&id(10), Read::NotHere);
+    world.bytes.answer(&id(11), Read::NotHere);
+    world
+        .bytes
+        .lend(&[(11, "Druga."), (12, "Trzecia tajemnica.")]);
+    asked.until_words("tajemnica", &["plik 12.md"]);
+    assert_eq!(asked.0.drives[0].progress().missing, 2);
+
+    let text = "Trzecia tajemnica.".to_owned();
+    let passages = Vec::new();
+    world.bytes.answer(&id(12), Read::Text { text, passages });
+    world.bytes.tell(&[12], None);
+    until("it is here", || asked.0.drives[0].progress().lent == 0);
+    *world.bytes.lease.lock().expect("lease") = Some(Lease::Over);
+    assert_eq!(asked.words("tajemnica"), ["plik 12.md"]);
+}
+
+/// What may be here in a moment is asked for again in a moment, in the middle
+/// of a build too, though nobody tells that it came.
+#[test]
+fn what_is_not_here_yet_is_asked_for_again_soon() {
+    let world = World::new();
+    world.file(10, ROOT, "zaraz.md", "Tekst o latarni.");
+    world.bytes.answer(&id(10), Read::NotYet);
+    let asked = world.built(None);
+    let (text, passages) = ("Tekst o latarni.".to_owned(), Vec::new());
+    world.bytes.answer(&id(10), Read::Text { text, passages });
+    asked.until_words("latarni", &["zaraz.md"]);
+}
+
+/// The files that are told of are looked up one by one, not all the missing for
+/// each of them: a drive has tens of thousands that are missing.
+#[test]
+fn what_came_is_found_by_itself() {
+    let world = World::new();
+    drop(world.built(None));
+    let db = rusqlite::Connection::open(world.index_file()).expect("the index");
+    let plan = format!("EXPLAIN QUERY PLAN {}", crate::write::MISSING_OF);
+    let mut plan = db.prepare(&plan).expect("a plan");
+    let steps = plan.query_map(["{}", "3"], |row| row.get::<_, String>(3));
+    let steps: Vec<String> = steps
+        .expect("steps")
+        .map(|step| step.expect("text"))
+        .collect();
+    assert!(steps[0].starts_with("SCAN e "), "{steps:?}");
+    assert!(steps[1].starts_with("SEARCH t "), "{steps:?}");
+    assert!(steps[2].starts_with("SEARCH x "), "{steps:?}");
+}
+
 /// The owner of a replica that is let go may delete the index with it: its
 /// writer ends and makes no other.
 #[test]
@@ -761,12 +833,16 @@ fn an_index_deleted_with_its_domain_is_not_made_anew() {
     let world = World::new();
     world.file(10, ROOT, "umowa.md", "Tekst o latarni.");
     let asked = world.built(None);
-    world.replica.close();
     for suffix in ["", "-wal", "-shm"] {
         let mut file = world.index_file().into_os_string();
         file.push(suffix);
         drop(std::fs::remove_file(file));
     }
+    // A question found it damaged, and then the replica is let go: the writer
+    // wakes to both.
+    asked.0.drives[0].damaged.store(true, Ordering::Release);
+    world.replica.close();
+    world.replica.join();
     let question = SearchQuestion {
         text: "latarni".to_owned(),
         mode: GraphSearchMode::Words,
@@ -775,10 +851,11 @@ fn an_index_deleted_with_its_domain_is_not_made_anew() {
         until: None,
     };
     assert!(asked.0.rank(SERVER, DB, &question).is_none());
-    let drive = &asked.0.drives[0];
-    drive.damaged.store(true, Ordering::Release);
-    drive.mail.wake.notify_one();
     std::thread::sleep(Duration::from_millis(500));
+    assert!(!world.index_file().exists());
+    // Nor by one who opens it late.
+    drop(asked);
+    drop(world.follow(None));
     assert!(!world.index_file().exists());
 }
 

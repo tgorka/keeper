@@ -330,10 +330,10 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         let (state, url) = (args.state.clone(), args.url.clone());
         let sources = listed_sources.clone();
         let opened = tokio::task::spawn_blocking(move || {
-            let kept = Kept::of(&state, &sources);
+            let kept = Kept::of(&state, &url, &sources);
             match removed {
                 true => kept.remove(),
-                false => kept.open(&state, &url, &sources),
+                false => kept.open(),
             }
             Arc::new(kept)
         });
@@ -404,10 +404,10 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
                 let indexes = indexes.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     let kept = crate::reach::keep_discovered(&state, &url, &tok);
-                    if let (Err(why), Some(indexes)) = (kept, indexes) {
-                        if why.removed {
-                            indexes.remove();
-                        }
+                    match (kept, indexes) {
+                        (Ok(()), Some(indexes)) => indexes.open(),
+                        (Err(why), Some(indexes)) if why.removed => indexes.remove(),
+                        _ => {}
                     }
                 })
                 .await;

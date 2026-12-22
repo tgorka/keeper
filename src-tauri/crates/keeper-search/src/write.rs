@@ -19,7 +19,7 @@ use crate::drive::{signed, unsigned, Change, Drive, Known, Progress};
 use crate::fold::{each_word, folded};
 use crate::kind::{junk, Kind};
 use crate::store::{self, row_of, rows_of, thing_of, Trouble, MOST_PLACES};
-use crate::{html, Entry, Read};
+use crate::{html, Entry, News, Read};
 
 /// The rows of one page of a listing. The replica has one reader for
 /// everyone, so none holds it for long.
@@ -908,8 +908,10 @@ struct Wanted {
 pub struct Took {
     /// The things whose text was asked for.
     pub asked: usize,
-    /// Those of them whose bytes are not on this device.
+    /// Those of them whose bytes are not on this device, and those of these that
+    /// may be in a moment.
     pub missing: Vec<i64>,
+    pub soon: HashSet<i64>,
     /// Those there was no time for.
     pub left: Vec<i64>,
     /// A text that was lent went.
@@ -943,25 +945,78 @@ pub fn missing(
     take(drive, db, wanted, stopping)
 }
 
-/// Those things of the files `entries` whose text is missing.
-pub fn missing_of(db: &Connection, entries: &[String]) -> Result<Vec<i64>, Trouble> {
-    let mut things = db.prepare_cached(
-        "SELECT x.thing FROM json_each(?1) e JOIN things t ON t.entry = e.value \
-         JOIN texts x ON x.thing = t.id WHERE x.state = ?2",
+/// Those of the files in a JSON object, `files_entries` id to `content_id`,
+/// whose text is missing. The files first: they are few, the missing many.
+pub const MISSING_OF: &str = "SELECT x.thing FROM json_each(?1) e \
+    CROSS JOIN things t ON t.entry = e.key CROSS JOIN texts x ON x.thing = t.id \
+    WHERE x.state = ?2 AND x.content = coalesce(e.value, x.content)";
+
+/// Takes in what `news` tells. The things to ask for again soon; a text that
+/// was lent and is no more is due, and so is one whose bytes came.
+pub fn news(drive: &Drive, db: &mut Connection, news: &News) -> Result<Vec<i64>, Trouble> {
+    let came: HashSet<&String> = news.came.iter().collect();
+    let lent = news.lent.iter().flatten();
+    let mut named: HashMap<&String, Option<&String>> = lent
+        .map(|(entry, content)| (entry, Some(content)))
+        .collect();
+    named.extend(came.iter().map(|entry| (*entry, None)));
+    let missing = db
+        .prepare_cached(MISSING_OF)?
+        .query_map(
+            params![json!(named).to_string(), State::Missing as i64],
+            |row| row.get(0),
+        )?
+        .collect::<Result<Vec<i64>, _>>()?;
+
+    // Whether each of those lent still is, and still has to be.
+    let (mut over, mut here) = (Vec::new(), Vec::new());
+    let mut held = db.prepare_cached(
+        "SELECT x.thing, t.entry, x.held FROM texts x JOIN things t ON t.id = x.thing \
+         WHERE x.lent <> 0 AND x.held IS NOT NULL",
     )?;
-    let of = params![json!(entries).to_string(), State::Missing as i64];
-    let rows = things.query_map(of, |row| row.get(0))?;
+    let mut rows = held.query([])?;
+    while let Some(row) = rows.next()? {
+        let (thing, entry, of): (i64, String, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
+        let still = |lent: &HashMap<String, String>| lent.get(&entry) == Some(&of);
+        if news.lent.as_ref().is_some_and(|lent| !still(lent)) {
+            over.push(thing);
+        } else if came.contains(&entry) {
+            here.push(thing);
+        }
+    }
+    drop(rows);
+    drop(held);
+    if !over.is_empty() {
+        unlend(drive, db, &over)?;
+    }
+    if !here.is_empty() {
+        batch(drive, db, |tx, _| {
+            tx.execute(
+                "UPDATE texts SET state = ?1 WHERE thing IN (SELECT value FROM json_each(?2))",
+                params![State::Due as i64, json!(here).to_string()],
+            )?;
+            Ok(())
+        })?;
+    }
+    Ok(missing)
+}
+
+/// The things whose text is lent.
+pub fn lent(db: &Connection) -> Result<Vec<i64>, Trouble> {
+    let mut things = db.prepare_cached("SELECT thing FROM texts WHERE lent <> 0")?;
+    let rows = things.query_map([], |row| row.get(0))?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// The lease of the texts that are lent is over: each is asked for again, as
-/// one that is here by now without it, and goes if it is not.
-pub fn unlend(drive: &Drive, db: &mut Connection) -> Result<(), Trouble> {
+/// The texts of `things` are lent no more: each is asked for again, as one that
+/// is here by now without it, and goes if it is not.
+pub fn unlend(drive: &Drive, db: &mut Connection, things: &[i64]) -> Result<(), Trouble> {
     batch(drive, db, |tx, _| {
         store::set(tx, SWEEP, "1")?;
         tx.execute(
-            "UPDATE texts SET state = ?1, held = NULL WHERE lent <> 0",
-            [State::Due as i64],
+            "UPDATE texts SET state = ?1, held = NULL \
+             WHERE thing IN (SELECT value FROM json_each(?2))",
+            params![State::Due as i64, json!(things).to_string()],
         )?;
         Ok(())
     })
@@ -1031,13 +1086,19 @@ fn take(
         took.asked += 1;
         match &answer {
             Read::Text { text, .. } | Read::Lent { text, .. } => bytes += text.len(),
-            Read::NotHere if wanted.held.as_ref() != Some(&wanted.entry.content_id) => {
+            Read::NotHere | Read::NotYet
+                if wanted.held.as_ref() != Some(&wanted.entry.content_id) =>
+            {
                 took.missing.push(wanted.thing);
+                if answer == Read::NotYet {
+                    took.soon.insert(wanted.thing);
+                }
             }
             _ => {}
         }
         // Still not here: nothing to write, however many they are.
-        if answer != Read::NotHere || wanted.state != State::Missing {
+        let not_here = matches!(answer, Read::NotHere | Read::NotYet);
+        if !not_here || wanted.state != State::Missing {
             read.push((wanted, answer));
         }
     }
@@ -1078,7 +1139,7 @@ fn take_text(
             (text, passages)
         }
         // Asked for its vectors alone, and the text here is of these bytes.
-        (_, Read::NotHere) if wanted.held.as_ref() == Some(&entry.content_id) => {
+        (_, Read::NotHere | Read::NotYet) if wanted.held.as_ref() == Some(&entry.content_id) => {
             set(State::Held, Some(&entry.content_id), wanted.lent)?;
             return Ok(false);
         }
@@ -1086,7 +1147,7 @@ fn take_text(
             // What it said before it no longer says.
             drop_text(tx, wanted.thing, changes)?;
             let state = match answer {
-                Read::NotHere => State::Missing,
+                Read::NotHere | Read::NotYet => State::Missing,
                 _ => State::NotText,
             };
             set(state, None, false)?;

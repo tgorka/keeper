@@ -2333,13 +2333,16 @@ mod fresh_state_standin {
         wait_serving(&mut server);
         assert!(left() > 0);
         assert_eq!(stop(&mut server).code(), Some(0));
+        // Of a domain that is not served now, by an earlier one.
+        let old = dir.path().join("old.search");
+        std::fs::write(&old, text).expect("written");
 
         let mut removed = serve_against(dir.path(), &url, &["mine"], &["mine"]);
         removed.env("KEEPER_GRAPH_TOKEN", "of-a-removed-device");
         let removed = removed.stdout(Stdio::piped()).stderr(Stdio::null());
         let mut server = Reaped(removed.spawn().expect("spawns"));
         wait_serving(&mut server);
-        assert_eq!(left(), 0);
+        assert_eq!((left(), old.exists()), (0, false));
         let client = Client::connect(dir.path(), "test").await.expect("connects");
         let phrase = "\"boards the ship\"";
         let input = json!({"target": {"server": &url, "domain": "mine"}, "text": phrase});

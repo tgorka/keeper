@@ -287,6 +287,15 @@ pub struct Snapshot {
 
 type Listed = (sync::Stamp, HashMap<String, String>);
 
+/// What a [`Snapshot`] tells once it changed or went.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Moved {
+    /// The files that were to wait for it: [`Held::Soon`].
+    pub awaited: Vec<String>,
+    /// All it has, of which bytes; `None` where it cannot be read.
+    pub files: Option<HashMap<String, String>>,
+}
+
 /// How the lease stands under which the texts of a [`Snapshot`] are on this
 /// device, and may be shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -359,9 +368,8 @@ impl Snapshot {
             .unwrap_or(Lease::Over)
     }
 
-    /// The files to ask it for again, once it changed or went: all it has now,
-    /// and those that were told to wait for it.
-    pub fn poll_moved(&self, cx: &mut std::task::Context<'_>) -> Poll<Vec<String>> {
+    /// What it has, once it changed or went.
+    pub fn poll_moved(&self, cx: &mut std::task::Context<'_>) -> Poll<Moved> {
         let mut moved = false;
         {
             let mut told = self.moved().lock().unwrap_or_else(PoisonError::into_inner);
@@ -373,18 +381,16 @@ impl Snapshot {
             return Poll::Pending;
         }
         let mut awaited = self.awaited.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut files = std::mem::take(&mut *awaited);
-        drop(awaited);
+        let awaited = std::mem::take(&mut *awaited);
         let listed = self.listing();
         // A server that does not answer is asked again and again.
-        if self.gone.swap(listed.is_err(), Ordering::Relaxed) && listed.is_err() && files.is_empty()
-        {
+        let was_gone = self.gone.swap(listed.is_err(), Ordering::Relaxed);
+        if was_gone && listed.is_err() && awaited.is_empty() {
             return Poll::Pending;
         }
-        if let Ok(listed) = listed {
-            files.extend(listed.iter().flat_map(|(_, files)| files.keys().cloned()));
-        }
-        Poll::Ready(files)
+        let files = listed.ok();
+        let files = files.and_then(|listed| listed.as_ref().map(|(_, files)| files.clone()));
+        Poll::Ready(Moved { awaited, files })
     }
 
     fn moved(&self) -> &Mutex<UnboundedReceiver<()>> {
@@ -931,16 +937,21 @@ mod tests {
         let snapshot = Snapshot::of(SERVER, &source).expect("installed");
         let mut nobody = std::task::Context::from_waker(std::task::Waker::noop());
         let mut moved = || match snapshot.poll_moved(&mut nobody) {
-            Poll::Ready(files) => Some(files),
+            Poll::Ready(moved) => Some(moved),
             Poll::Pending => None,
         };
+        let one = blob_id(b"one");
         let at = root(dir.path(), SERVER, &source).expect("a place");
         assert_eq!(moved(), None);
         bring(&at, 'a', "one");
         tell(&at.join("another"));
         assert_eq!(moved(), None);
         tell(&at);
-        assert_eq!(moved().as_deref(), Some(&["note".to_owned()][..]));
+        let has = Moved {
+            awaited: Vec::new(),
+            files: Some(HashMap::from([("note".to_owned(), one.clone())])),
+        };
+        assert_eq!(moved(), Some(has));
         assert_eq!(moved(), None, "once");
 
         // One that was to wait for the next is asked for too, though the next
@@ -951,11 +962,14 @@ mod tests {
             .expect("the lock");
         writer.try_lock().expect("nobody writes");
         fs::write(at.join("denied"), "").expect("denied");
-        let one = blob_id(b"one");
         assert!(matches!(snapshot.read("note", &one), Held::Soon));
         drop(writer);
         tell(&at);
-        assert_eq!(moved().as_deref(), Some(&["note".to_owned()][..]));
+        let waited = Moved {
+            awaited: vec!["note".to_owned()],
+            files: None,
+        };
+        assert_eq!(moved(), Some(waited));
         tell(&at);
         assert_eq!(moved(), None, "still none, and nobody waits");
     }

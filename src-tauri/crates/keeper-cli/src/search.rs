@@ -18,7 +18,7 @@ use keeper_graph_api::GraphSearchMode;
 use keeper_graph_api::{SearchIndex, SearchQuestion, SearchRanking};
 use keeper_ports::server::ServerUrl;
 use keeper_ports::Source;
-use keeper_search::{Domain, Embedder, Entry, Indexes, Lease, Read, Texts};
+use keeper_search::{Domain, Embedder, Entry, Indexes, Lease, News, Read, Texts};
 use serde_json::{Map, Value};
 
 /// Whether the operation `id` with `input` asks an index: `graph.search`
@@ -91,50 +91,87 @@ fn domains(
 /// The indexes `serve` keeps, until it ends or the server no longer knows this
 /// device. Every call may wait for a disk: not for an async thread.
 pub(crate) struct Kept {
-    files: Vec<PathBuf>,
-    indexes: Mutex<Option<Arc<Indexes>>>,
+    state: PathBuf,
+    server: String,
+    sources: Vec<Source>,
+    held: Mutex<Held>,
+}
+
+#[derive(Default)]
+struct Held {
+    indexes: Option<Arc<Indexes>>,
+    /// `serve` ends: none is opened any more.
+    stopped: bool,
 }
 
 impl Kept {
     /// None yet, of `sources`.
-    pub(crate) fn of(state: &Path, sources: &[Source]) -> Self {
-        let files = sources.iter().map(|source| file(state, &source.database));
+    pub(crate) fn of(state: &Path, server: &str, sources: &[Source]) -> Self {
         Self {
-            files: files.collect(),
-            indexes: Mutex::default(),
+            state: state.to_owned(),
+            server: server.to_owned(),
+            sources: sources.to_vec(),
+            held: Mutex::default(),
         }
     }
 
-    /// Opens, builds and follows those of `sources`.
-    pub(crate) fn open(&self, state: &Path, server: &str, sources: &[Source]) {
-        let indexes = Arc::new(Indexes::open(domains(state, server, sources, embedder())));
-        Arc::clone(&indexes).follow();
-        *lock(&self.indexes) = Some(indexes);
+    /// The server knows this device: they are opened, built and followed, where
+    /// they are not.
+    pub(crate) fn open(&self) {
+        if lock(&self.held).indexes.is_some() {
+            return;
+        }
+        let domains = domains(&self.state, &self.server, &self.sources, embedder());
+        let indexes = Arc::new(Indexes::open(domains));
+        let mut held = lock(&self.held);
+        if !held.stopped && held.indexes.is_none() {
+            Arc::clone(&indexes).follow();
+            held.indexes = Some(indexes);
+        }
     }
 
-    /// Ends the work on them, before the replicas close. The names answer from
-    /// then on.
+    /// Ends the work on them for good, before the replicas close. The names
+    /// answer from then on.
     pub(crate) fn stop(&self) {
-        // Not in the condition: a question would wait for the end.
-        let indexes = lock(&self.indexes).take();
+        let indexes = {
+            let mut held = lock(&self.held);
+            held.stopped = true;
+            held.indexes.take()
+        };
         if let Some(indexes) = indexes {
             indexes.stop();
         }
     }
 
     /// The server no longer knows this device: nothing answers from what its
-    /// files say, and it is deleted (JS/AD-2).
+    /// files say, and every index of this state is deleted, those of an earlier
+    /// `serve` too (JS/AD-2).
     pub(crate) fn remove(&self) {
-        self.stop();
-        for file in &self.files {
-            crate::files::remove_database(file);
+        let indexes = lock(&self.held).indexes.take();
+        if let Some(indexes) = indexes {
+            indexes.stop();
+        }
+        let Ok(files) = std::fs::read_dir(&self.state) else {
+            return;
+        };
+        for file in files.flatten().map(|file| file.path()) {
+            let name = file.file_name().and_then(|name| name.to_str());
+            let of = name.and_then(|name| {
+                let base = ["-wal", "-shm"]
+                    .iter()
+                    .find_map(|log| name.strip_suffix(log));
+                base.unwrap_or(name).strip_suffix(".search")
+            });
+            if let Some(database) = of {
+                crate::files::remove_database(&self::file(&self.state, database));
+            }
         }
     }
 }
 
 impl SearchIndex for Kept {
     fn rank(&self, server: &str, domain: &str, question: &SearchQuestion) -> Option<SearchRanking> {
-        let indexes = lock(&self.indexes).clone()?;
+        let indexes = lock(&self.held).indexes.clone()?;
         indexes.rank(server, domain, question)
     }
 }
@@ -216,6 +253,24 @@ impl HeldTexts {
 
     /// The bytes of `entry` in its drive's folder or in the cache.
     fn bytes(&self, entry: &Entry) -> Option<Vec<u8>> {
+        let held =
+            self.with_files(|files| files.held_bytes(&entry.id, &entry.content_id, entry.size))?;
+        held.unwrap_or_else(|error| {
+            tracing::debug!(entry = %entry.id, %error, "search: a file could not be read");
+            None
+        })
+    }
+
+    /// From now on it is told what comes ([`Texts::poll_news`]).
+    fn listen(&self) {
+        if self.arrivals.get().is_none() {
+            if let Some(arrivals) = self.with_files(Files::subscribe_arrivals) {
+                self.arrivals.get_or_init(|| Mutex::new(arrivals));
+            }
+        }
+    }
+
+    fn with_files<T>(&self, read: impl FnOnce(&Files) -> T) -> Option<T> {
         let mut files = lock(&self.files);
         if files.is_none() {
             // No transfer: nothing is downloaded for the index.
@@ -226,25 +281,20 @@ impl HeldTexts {
                 }
             }
         }
-        let files = files.as_ref()?;
-        self.arrivals
-            .get_or_init(|| Mutex::new(files.subscribe_arrivals()));
-        let held = files.held_bytes(&entry.id, &entry.content_id, entry.size);
-        held.unwrap_or_else(|error| {
-            tracing::debug!(entry = %entry.id, %error, "search: a file could not be read");
-            None
-        })
+        files.as_ref().map(read)
     }
 }
 
 impl Texts for HeldTexts {
     fn read(&self, entry: &Entry) -> Read {
+        // Heard of from before it is looked for: it may come right after.
+        self.listen();
         #[cfg(feature = "native-kce")]
         if let Some(snapshot) = &self.snapshot {
             use keeper_core::hq::kce::Held;
             match snapshot.read(&entry.id, &entry.content_id) {
                 Held::Here(document) => return embedded(document, self.bytes(entry).is_some()),
-                Held::Soon => return Read::NotHere,
+                Held::Soon => return Read::NotYet,
                 Held::No => {}
             }
         }
@@ -264,21 +314,19 @@ impl Texts for HeldTexts {
         Lease::Over
     }
 
-    fn poll_arrived(&self, cx: &mut Context<'_>) -> Poll<Vec<String>> {
-        let polled = [
-            self.arrivals.get().map(|arrivals| lock(arrivals).poll(cx)),
-            #[cfg(feature = "native-kce")]
-            self.snapshot
-                .as_ref()
-                .map(|snapshot| snapshot.poll_moved(cx)),
-        ];
-        let mut arrived: Option<Vec<String>> = None;
-        for polled in polled.into_iter().flatten() {
-            if let Poll::Ready(entries) = polled {
-                arrived.get_or_insert_default().extend(entries);
-            }
+    fn poll_news(&self, cx: &mut Context<'_>) -> Poll<News> {
+        let mut news: Option<News> = None;
+        let arrivals = self.arrivals.get();
+        if let Some(Poll::Ready(came)) = arrivals.map(|arrivals| lock(arrivals).poll(cx)) {
+            news.get_or_insert_default().came = came;
         }
-        arrived.map_or(Poll::Pending, Poll::Ready)
+        #[cfg(feature = "native-kce")]
+        if let Some(Poll::Ready(moved)) = self.snapshot.as_ref().map(|s| s.poll_moved(cx)) {
+            let news = news.get_or_insert_default();
+            news.came.extend(moved.awaited);
+            news.lent = moved.files;
+        }
+        news.map_or(Poll::Pending, Poll::Ready)
     }
 }
 
@@ -337,11 +385,53 @@ impl Embedder for OnThisDevice {
     }
 }
 
-#[cfg(all(test, feature = "native-kce"))]
+#[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use keeper_ports::ReplicaSpec;
+    use keeper_replica::SyncularReplica;
+
     use super::*;
 
+    /// A device that was removed and is known again gets its indexes back, and
+    /// one that ends opens none.
+    #[test]
+    fn the_indexes_kept_go_and_come_with_the_device() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let spec = ReplicaSpec {
+            database: "mine".to_owned(),
+            path: dir.path().join("mine.sqlite"),
+            client_id: Some("c1".to_owned()),
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        };
+        let source = Source {
+            database: "mine".to_owned(),
+            replica: Arc::new(SyncularReplica::open(spec).expect("a replica")),
+            actor: "a1".to_owned(),
+            client: "c1".to_owned(),
+        };
+        let kept = Kept::of(dir.path(), "http://127.0.0.1:9/", &[source]);
+        let index = file(dir.path(), "mine");
+        kept.open();
+        assert!(index.exists());
+        let log = dir.path().join("another.search-wal");
+        std::fs::write(&log, "words").expect("written");
+        kept.remove();
+        assert!(!index.exists() && !log.exists());
+        assert!(dir.path().join("mine.sqlite").exists());
+        kept.open();
+        assert!(index.exists(), "it is known again");
+        kept.remove();
+        kept.stop();
+        kept.open();
+        assert!(lock(&kept.held).indexes.is_none(), "it ended");
+    }
+
     /// The words answer within the deadline, however long the model takes.
+    #[cfg(feature = "native-kce")]
     #[test]
     fn a_deadline_leaves_time_for_the_search() {
         let secs = Duration::from_secs_f64;

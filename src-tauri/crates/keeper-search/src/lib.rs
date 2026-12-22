@@ -37,6 +37,7 @@ mod tests;
 mod vectors;
 mod write;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -89,14 +90,23 @@ pub trait Texts: Send + Sync {
         Lease::Over
     }
 
-    /// The files, by their `files_entries` ids, whose bytes came to this device
-    /// since the last call: those that were [`Read::NotHere`] are asked for
-    /// again. Also ready, with none, when the lease changed. A future's poll:
-    /// `cx` is woken when there are more.
-    fn poll_arrived(&self, cx: &mut Context<'_>) -> Poll<Vec<String>> {
+    /// What became of the texts since the last call: those it names are asked
+    /// for again. A future's poll: `cx` is woken when there is more.
+    fn poll_news(&self, cx: &mut Context<'_>) -> Poll<News> {
         let _ = cx;
         Poll::Pending
     }
+}
+
+/// What a [`Texts`] tells of by itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct News {
+    /// The files whose bytes came to this device, by their `files_entries` ids.
+    pub came: Vec<String>,
+    /// All that is lent now, once that changed: each file with the `content_id`
+    /// it is lent of. Whatever else was lent is no more. `None` when it did not
+    /// change, or only [`Texts::lease`] can tell.
+    pub lent: Option<HashMap<String, String>>,
 }
 
 /// How a lease stands.
@@ -129,9 +139,12 @@ pub enum Read {
         passages: Vec<Passage>,
     },
     /// Its bytes are not on this device. It is asked for again when they came
-    /// ([`Texts::poll_arrived`]) or its own row changes, a few times in the
-    /// minute after either; else once an hour.
+    /// ([`Texts::poll_news`]) or its own row changes, a few times in the minute
+    /// after either; else once an hour.
     NotHere,
+    /// As [`Read::NotHere`], but it may well be in a moment, so it is asked for
+    /// a few times in the next minute.
+    NotYet,
     /// Its bytes are no text: asked for again when they change.
     NotText,
 }

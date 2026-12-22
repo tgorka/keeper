@@ -251,8 +251,9 @@ pub struct Progress {
     pub due: u32,
     pub held: u32,
     pub missing: u32,
-    /// Those of `held` and `due` whose text here is lent.
+    /// The texts here that are lent, and those of them that count as held.
     pub lent: u32,
+    lent_held: u32,
     /// Passages not embedded yet.
     pub unsaid: u32,
 }
@@ -280,9 +281,11 @@ impl Progress {
             .query_row([State::Due as i64], |row| row.get(0))?;
         progress.due -= again.min(progress.due);
         progress.held += again;
-        progress.lent = db
-            .prepare_cached("SELECT count(*) FROM texts WHERE lent <> 0")?
-            .query_row([], |row| row.get(0))?;
+        (progress.lent, progress.lent_held) = db
+            .prepare_cached(
+                "SELECT count(*), coalesce(sum(held = content), 0) FROM texts WHERE lent <> 0",
+            )?
+            .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         progress.unsaid = db
             .prepare_cached("SELECT count(*) FROM meanings WHERE due > 0")?
             .query_row([], |row| row.get(0))?;
@@ -310,7 +313,11 @@ impl Drive {
             memory: RwLock::default(),
             progress: Mutex::default(),
         };
-        let opened = if keep {
+        let opened = if keep && drive.closed() {
+            // Its domain is let go, and its file may be gone with it: none is
+            // made anew.
+            Ok(())
+        } else if keep {
             store::open(&drive.file).and_then(|db| {
                 let db = match drive.load(&db) {
                     // Damaged past its first pages.
@@ -445,9 +452,8 @@ impl Drive {
     pub fn index(&self, silent: bool) -> GraphSearchIndexVm {
         let mut progress = self.progress();
         if silent {
-            let lent = progress.lent.min(progress.held);
-            progress.held -= lent;
-            progress.due += lent;
+            progress.held -= progress.lent_held.min(progress.held);
+            progress.due += progress.lent_held;
         }
         let state = |built: bool| match built {
             true => GraphSearchState::Ready,
@@ -474,13 +480,16 @@ impl Drive {
         self.refused.load(Ordering::Acquire)
     }
 
+    fn closed(&self) -> bool {
+        self.source.replica.state().link == LinkState::Closed
+    }
+
     pub fn rank(&self, question: &SearchQuestion) -> Option<SearchRanking> {
         if self.refused() {
             return Some(SearchRanking::default());
         }
         // Let go by its owner: whose it is now, its own index says.
-        let closed = self.source.replica.state().link == LinkState::Closed;
-        if closed || !self.ready.load(Ordering::Acquire) {
+        if self.closed() || !self.ready.load(Ordering::Acquire) {
             return None;
         }
         match rank::rank(self, question) {

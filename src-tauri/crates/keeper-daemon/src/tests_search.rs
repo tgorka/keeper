@@ -720,85 +720,100 @@ fn an_overtaken_opening_leaves_nothing_open() {
     assert!(!search.is_open());
 }
 
-/// The server's side of the context engine: the texts of `lent`, by their
+/// The server's side of the context engine: the texts it lends, by their
 /// entries, under a lease that ends at `until`, in Unix milliseconds; nothing
 /// once that is past.
 #[cfg(feature = "native-kce")]
-fn lender(
-    lent: Vec<(&'static str, &'static str)>,
-    until: Arc<std::sync::atomic::AtomicI64>,
-) -> impl Fn(
-    &str,
-    &Value,
-) -> Option<Result<Vec<serde_json::Map<String, Value>>, keeper_ports::ReplicaError>> {
-    use base64::Engine as _;
-    use keeper_core::hq::kce::{DIM, PROFILE};
-    let hex = |id: String| id.trim_start_matches("sha256:").to_owned();
-    let mut vector = vec![0_u8; DIM * 4];
-    vector[..4].copy_from_slice(&1_f32.to_le_bytes());
-    let pin = |entry: &str, text: &str| {
-        json!({"entry_id": entry, "revision": "1", "content_id": blob_id(text.as_bytes()),
-               "node_id": null})
-    };
-    move |name, params| {
-        assert_eq!(name, "context.replica");
-        let expires = until.load(std::sync::atomic::Ordering::SeqCst);
-        if expires <= chrono::Utc::now().timestamp_millis() {
-            return Some(Err(keeper_ports::ReplicaError::NotSyncing));
+#[derive(Default)]
+struct Lender {
+    texts: Mutex<Vec<(&'static str, &'static str)>>,
+    until: std::sync::atomic::AtomicI64,
+}
+
+#[cfg(feature = "native-kce")]
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+#[cfg(feature = "native-kce")]
+impl Lender {
+    fn lend(&self, secs: i64, texts: &[(&'static str, &'static str)]) -> i64 {
+        *self.texts.lock().unwrap() = texts.to_vec();
+        let until = now_ms() + secs * 1_000;
+        self.until.store(until, std::sync::atomic::Ordering::SeqCst);
+        until
+    }
+
+    fn answer(&self, params: &Value) -> Option<Value> {
+        use base64::Engine as _;
+        use keeper_core::hq::kce::{DIM, PROFILE};
+        let expires = self.until.load(std::sync::atomic::Ordering::SeqCst);
+        if expires <= now_ms() {
+            return None;
         }
+        let texts = self.texts.lock().unwrap();
+        let hex = |id: String| id.trim_start_matches("sha256:").to_owned();
+        let mut vector = vec![0_u8; DIM * 4];
+        vector[..4].copy_from_slice(&1_f32.to_le_bytes());
+        let pin = |entry: &str, text: &str| {
+            json!({"entry_id": entry, "revision": "1", "content_id": blob_id(text.as_bytes()),
+                   "node_id": null})
+        };
         let mut answer = json!({"version": 2, "profile": PROFILE, "epoch": "1"});
-        let generation = "a".repeat(64);
-        answer["files"] = if params["kind"] == "manifest" {
+        if params["kind"] == "manifest" {
+            let generation = hex(blob_id(format!("{texts:?}").as_bytes()));
             let known = params["known"] == json!(generation);
             answer["generation"] = json!(generation);
             answer["unchanged"] = json!(known);
             answer["expires_ms"] = json!(expires);
             answer["nodes"] = json!([]);
             answer["edges"] = json!([]);
-            let files = lent.iter().filter(|_| !known).map(|(entry, text)| {
+            let files = texts.iter().filter(|_| !known).map(|(entry, text)| {
                 let mut file = pin(entry, text);
                 file["size"] = json!(text.len());
                 file
             });
-            files.collect()
+            answer["files"] = files.collect();
         } else {
-            let files = lent.iter().map(|(entry, text)| {
-                let mut file = pin(entry, text);
-                file["title"] = json!(entry);
-                file["text"] = json!(text);
-                file["bindings"] = json!([{
-                    "ordinal": 1, "byte_start": 0, "byte_end": text.len(), "heading": "",
-                    "input_digest": hex(blob_id(format!("{entry}\n\n{text}").as_bytes())),
-                    "vector_digest": hex(blob_id(&vector)),
-                    "vector": base64::engine::general_purpose::STANDARD.encode(&vector),
-                }]);
-                file
-            });
-            files.collect()
-        };
-        let Value::Object(row) = answer else {
-            unreachable!()
-        };
-        Some(Ok(vec![row]))
+            let wanted = params["ids"].to_string();
+            let files = texts
+                .iter()
+                .filter(|(entry, _)| wanted.contains(entry))
+                .map(|(entry, text)| {
+                    let mut file = pin(entry, text);
+                    file["title"] = json!(entry);
+                    file["text"] = json!(text);
+                    file["bindings"] = json!([{
+                        "ordinal": 1, "byte_start": 0, "byte_end": text.len(), "heading": "",
+                        "input_digest": hex(blob_id(format!("{entry}\n\n{text}").as_bytes())),
+                        "vector_digest": hex(blob_id(&vector)),
+                        "vector": base64::engine::general_purpose::STANDARD.encode(&vector),
+                    }]);
+                    file
+                });
+            answer["files"] = files.collect();
+        }
+        Some(answer)
     }
 }
 
 /// JS/AD-2: a text that is on this device only through the context engine's
-/// snapshot is found while the lease of that runs, and no longer; its name goes
-/// on answering, and a file that is in the drive's folder too is not bound to
-/// it. A new lease brings the text back.
+/// snapshot is found while the lease of that runs, and no longer, nor once the
+/// server left it out of the next one; its name goes on answering, and a file
+/// that is in the drive's folder too is not bound to it. A new lease brings the
+/// text back.
 #[cfg(feature = "native-kce")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_text_from_the_context_snapshot_is_found_as_long_as_its_lease_runs() {
-    use std::sync::atomic::{AtomicI64, Ordering};
     // Each test is a process of its own under nextest.
     let context = private_dir();
     std::env::set_var("KEEPER_CONTEXT_DIR", context.path());
-    const FAR: &str = "Latarnia morska gaśnie o świcie.";
+    const FAR: (&str, &str) = ("far1", "Latarnia morska gaśnie o świcie.");
+    const NEAR: (&str, &str) = (LEASE.0, LEASE.3);
     let w = World::new().await;
     let source = w.hq.sources()[0].clone();
     let far = |revision: &str| {
-        let mut row = entry("far1", "root1", "daleki.txt", Some(FAR));
+        let mut row = entry(FAR.0, "root1", "daleki.txt", Some(FAR.1));
         row["revision"] = json!(revision);
         let Value::Object(values) = row else {
             unreachable!()
@@ -811,20 +826,21 @@ async fn a_text_from_the_context_snapshot_is_found_as_long_as_its_lease_runs() {
         source.replica.mutate(vec![op]).expect("a row");
     };
     far("1");
-    let until = Arc::new(AtomicI64::new(0));
-    let lend = |secs: i64| {
-        let at = chrono::Utc::now().timestamp_millis() + secs * 1_000;
-        until.store(at, Ordering::SeqCst);
-        at
-    };
-    let ends = lend(12);
+    let lender = Arc::new(Lender::default());
+    let ends = lender.lend(12, &[FAR, NEAR]);
     let scripted = Arc::new(keeper_testkit::scripted::Scripted::new(Arc::clone(
         &source.replica,
     )));
-    scripted.set_server(lender(
-        vec![("far1", FAR), (LEASE.0, LEASE.3)],
-        Arc::clone(&until),
-    ));
+    scripted.set_server({
+        let lender = Arc::clone(&lender);
+        move |name, params| {
+            assert_eq!(name, "context.replica");
+            let Some(Value::Object(row)) = lender.answer(params) else {
+                return Some(Err(keeper_ports::ReplicaError::NotSyncing));
+            };
+            Some(Ok(vec![row]))
+        }
+    });
     let lent = keeper_ports::Source {
         replica: scripted,
         ..source.clone()
@@ -839,24 +855,21 @@ async fn a_text_from_the_context_snapshot_is_found_as_long_as_its_lease_runs() {
         let local = &local;
         async move { shown(&search(local, json!({"text": text})).await).join(", ") }
     };
-    let within = |secs: u64| Instant::now() + Duration::from_secs(secs);
-    let now = || chrono::Utc::now().timestamp_millis();
-    let deadline = within(10);
-    while found("gaśnie").await != "daleki.txt" {
-        assert!(Instant::now() < deadline, "never read from the snapshot");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(now() < ends);
-    while now() < ends {
+    let until = |text: &'static str, name: &'static str, what: &'static str| async move {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while found(text).await != name {
+            assert!(Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    until("gaśnie", "daleki.txt", "never read from the snapshot").await;
+    assert!(now_ms() < ends);
+    while now_ms() < ends {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(found("gaśnie").await, "", "the lease is over");
     assert_eq!(found("daleki").await, "daleki.txt", "its name");
-    let deadline = within(10);
-    while found("\"two months of rent\"").await != "The flat" {
-        assert!(Instant::now() < deadline, "it is in the folder");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    until("\"two months of rent\"", "The flat", "it is in the folder").await;
     let kept = || {
         ["search", "search-wal"].iter().any(|file| {
             let file = index_of(w.dir.path()).with_extension(file);
@@ -864,20 +877,20 @@ async fn a_text_from_the_context_snapshot_is_found_as_long_as_its_lease_runs() {
             bytes.windows(7).any(|part| part == "gaśnie".as_bytes())
         })
     };
-    let deadline = within(20);
-    while kept() {
-        assert!(Instant::now() < deadline, "its text is still on the disk");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    assert!(
+        eventually(|| !kept()).await,
+        "its text is still on the disk"
+    );
 
     // The server is back, and the drive moves on.
-    lend(600);
+    lender.lend(600, &[FAR, NEAR]);
     far("2");
-    let deadline = within(20);
-    while found("gaśnie").await != "daleki.txt" {
-        assert!(Instant::now() < deadline, "never read again");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    until("gaśnie", "daleki.txt", "never read again").await;
+    // The next snapshot is without it, though the lease runs.
+    lender.lend(600, &[NEAR]);
+    far("3");
+    until("gaśnie", "", "what is lent no more still answers").await;
+    until("\"two months of rent\"", "The flat", "it is in the folder").await;
     drop(engine);
     drop(w.keeperd.stop().await);
 }

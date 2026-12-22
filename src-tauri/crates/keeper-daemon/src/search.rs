@@ -25,7 +25,7 @@ use keeper_files::Files;
 use keeper_graph_api::{SearchIndex, SearchQuestion, SearchRanking};
 use keeper_ports::server::ServerUrl;
 use keeper_ports::{LinkState, Source};
-use keeper_search::{Domain, Embedder, Entry, Indexes, Lease, Read, Texts};
+use keeper_search::{Domain, Embedder, Entry, Indexes, Lease, News, Read, Texts};
 
 use crate::desktop::Shell;
 
@@ -291,11 +291,19 @@ impl HeldTexts {
         .unwrap_or(false)
     }
 
+    /// From now on it is told what comes ([`Texts::poll_news`]).
+    fn listen(&self) {
+        if self.arrivals.get().is_none() {
+            let arrivals = self.with_files(|files| Some(files.subscribe_arrivals()));
+            if let Some(arrivals) = arrivals {
+                self.arrivals.get_or_init(|| Mutex::new(arrivals));
+            }
+        }
+    }
+
     /// The bytes of `entry` in its drive's folder or in the cache.
     fn bytes(&self, entry: &Entry) -> Option<Vec<u8>> {
         self.with_files(|files| {
-            self.arrivals
-                .get_or_init(|| Mutex::new(files.subscribe_arrivals()));
             files
                 .held_bytes(&entry.id, &entry.content_id, entry.size)
                 .unwrap_or_else(|error| {
@@ -308,12 +316,14 @@ impl HeldTexts {
 
 impl Texts for HeldTexts {
     fn read(&self, entry: &Entry) -> Read {
+        // Heard of from before it is looked for: it may come right after.
+        self.listen();
         #[cfg(feature = "native-kce")]
         if let Some(snapshot) = &self.snapshot {
             use keeper_core::hq::kce::Held;
             match snapshot.read(&entry.id, &entry.content_id) {
                 Held::Here(document) => return embedded(document, self.bytes(entry).is_some()),
-                Held::Soon => return Read::NotHere,
+                Held::Soon => return Read::NotYet,
                 Held::No => {}
             }
         }
@@ -333,21 +343,19 @@ impl Texts for HeldTexts {
         Lease::Over
     }
 
-    fn poll_arrived(&self, cx: &mut Context<'_>) -> Poll<Vec<String>> {
-        let polled = [
-            self.arrivals.get().map(|arrivals| lock(arrivals).poll(cx)),
-            #[cfg(feature = "native-kce")]
-            self.snapshot
-                .as_ref()
-                .map(|snapshot| snapshot.poll_moved(cx)),
-        ];
-        let mut arrived: Option<Vec<String>> = None;
-        for polled in polled.into_iter().flatten() {
-            if let Poll::Ready(entries) = polled {
-                arrived.get_or_insert_default().extend(entries);
-            }
+    fn poll_news(&self, cx: &mut Context<'_>) -> Poll<News> {
+        let mut news: Option<News> = None;
+        let arrivals = self.arrivals.get();
+        if let Some(Poll::Ready(came)) = arrivals.map(|arrivals| lock(arrivals).poll(cx)) {
+            news.get_or_insert_default().came = came;
         }
-        arrived.map_or(Poll::Pending, Poll::Ready)
+        #[cfg(feature = "native-kce")]
+        if let Some(Poll::Ready(moved)) = self.snapshot.as_ref().map(|s| s.poll_moved(cx)) {
+            let news = news.get_or_insert_default();
+            news.came.extend(moved.awaited);
+            news.lent = moved.files;
+        }
+        news.map_or(Poll::Pending, Poll::Ready)
     }
 }
 

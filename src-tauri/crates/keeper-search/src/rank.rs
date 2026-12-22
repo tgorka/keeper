@@ -118,13 +118,13 @@ pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, T
         // One look at the file, whatever is written meanwhile.
         let snapshot = db.unchecked_transaction()?;
         lists.renew(&snapshot)?;
-        let shut = shut_out(drive, db, &asked)?;
-        let wanted = Wanted {
-            shut: &shut,
+        let mut wanted = Wanted {
+            shut: HashSet::new(),
             nodes: question.nodes,
             silent,
             in_time: &in_time,
         };
+        wanted.shut = shut_out(drive, db, &asked, &wanted)?;
         // The words are looked for while the encoder works.
         let mut worded = match question.mode {
             GraphSearchMode::Meaning if encoder.is_some() => None,
@@ -171,7 +171,7 @@ const WALKED: usize = 8_192;
 
 /// Which things are ranked at all, and until when they are looked for.
 struct Wanted<'a> {
-    shut: &'a HashSet<i64>,
+    shut: HashSet<i64>,
     nodes: bool,
     /// What the texts that are lent say is not told.
     silent: bool,
@@ -190,7 +190,12 @@ impl Wanted<'_> {
 }
 
 /// The things that have what the question shuts out, in a folder's path too.
-fn shut_out(drive: &Drive, db: &Connection, asked: &Question) -> Result<HashSet<i64>, Trouble> {
+fn shut_out(
+    drive: &Drive,
+    db: &Connection,
+    asked: &Question,
+    wanted: &Wanted<'_>,
+) -> Result<HashSet<i64>, Trouble> {
     let mut rows = Vec::new();
     for unit in &asked.without {
         listed(db, "words", &unit.expression(), |row| rows.push(row))?;
@@ -199,6 +204,7 @@ fn shut_out(drive: &Drive, db: &Connection, asked: &Question) -> Result<HashSet<
     let memory = drive.memory();
     let mut shut: HashSet<i64> = rows
         .into_iter()
+        .filter(|row| !wanted.hides(&memory, *row))
         .map(|row| memory.home(thing_of(row)))
         .collect();
     if !folders.is_empty() {
@@ -810,13 +816,9 @@ impl<'a> Judge<'a> {
             let mut next: Vec<Candidate<'a>> = next.collect();
             next.sort_unstable_by_key(|candidate| candidate.place.home);
             for mut candidate in next {
-                let most = candidate.place;
+                // No better than it was held to be, unless it was written at this
+                // very moment: then it stands where it is now.
                 if self.read(&mut candidate)? {
-                    debug_assert!(
-                        candidate.place <= most,
-                        "{:?}, not {most:?}",
-                        candidate.place
-                    );
                     best.push(candidate);
                 }
             }

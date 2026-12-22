@@ -25,7 +25,7 @@ use keeper_testkit::blob_id;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-use crate::{Domain, Embedder, Entry, Indexes, Lease, Read, Texts};
+use crate::{Domain, Embedder, Entry, Indexes, Lease, News, Read, Texts};
 
 pub const DB: &str = "tgdrive";
 pub const SERVER: &str = "https://hq.example";
@@ -39,8 +39,8 @@ pub struct Bytes {
     asked: Mutex<Vec<String>>,
     /// How long a read takes, in milliseconds.
     slow: AtomicU64,
-    /// What came and was not told yet, and who is to be woken.
-    came: Mutex<(Option<Vec<String>>, Option<Waker>)>,
+    /// What was not told yet, and who is to be woken.
+    news: Mutex<(Option<News>, Option<Waker>)>,
     /// The lease of what is lent.
     lease: Mutex<Option<Lease>>,
 }
@@ -60,10 +60,27 @@ impl Bytes {
         if lease.is_some() {
             *self.lease.lock().expect("lease") = lease;
         }
-        let mut came = self.came.lock().expect("came");
-        let told = came.0.get_or_insert_default();
-        told.extend(entries.iter().map(|n| id(*n)));
-        if let Some(waker) = came.1.take() {
+        let came = entries.iter().map(|n| id(*n)).collect();
+        self.news(News { came, lent: None });
+    }
+
+    /// Tells that these are all that is lent now, each of the text given.
+    pub fn lend(&self, lent: &[(u32, &str)]) {
+        let lent = lent
+            .iter()
+            .map(|(n, text)| (id(*n), blob_id(text.as_bytes())));
+        self.news(News {
+            came: Vec::new(),
+            lent: Some(lent.collect()),
+        });
+    }
+
+    fn news(&self, more: News) {
+        let mut news = self.news.lock().expect("news");
+        let told = news.0.get_or_insert_default();
+        told.came.extend(more.came);
+        told.lent = more.lent.or(told.lent.take());
+        if let Some(waker) = news.1.take() {
             waker.wake();
         }
     }
@@ -91,12 +108,12 @@ impl Texts for Bytes {
         self.lease.lock().expect("lease").unwrap_or(Lease::Over)
     }
 
-    fn poll_arrived(&self, cx: &mut Context<'_>) -> Poll<Vec<String>> {
-        let mut came = self.came.lock().expect("came");
-        match came.0.take() {
-            Some(entries) => Poll::Ready(entries),
+    fn poll_news(&self, cx: &mut Context<'_>) -> Poll<News> {
+        let mut news = self.news.lock().expect("news");
+        match news.0.take() {
+            Some(told) => Poll::Ready(told),
             None => {
-                came.1 = Some(cx.waker().clone());
+                news.1 = Some(cx.waker().clone());
                 Poll::Pending
             }
         }

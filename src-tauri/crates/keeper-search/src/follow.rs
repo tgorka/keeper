@@ -6,8 +6,8 @@
 //! stop, or a change more urgent than what is done, is never far.
 //!
 //! Once all is read it sleeps until something changes: the replica, the files
-//! on this device ([`crate::Texts::poll_arrived`]) or the lease of the texts
-//! that are lent. What nobody tells it of is looked at once an hour.
+//! on this device ([`crate::Texts::poll_news`]) or the lease of the texts that
+//! are lent. What nobody tells it of is looked at once an hour.
 
 use std::collections::{HashSet, VecDeque};
 use std::future::poll_fn;
@@ -24,7 +24,7 @@ use crate::encoder::{Embedded, Passage};
 use crate::later::{Later, Waiting};
 use crate::store::{self, Trouble};
 use crate::write::{self, Due, Halves, Looked};
-use crate::Lease;
+use crate::{Lease, News};
 
 /// The least time between two passes. A pass that took long is followed by
 /// a longer rest: four times what it took.
@@ -191,6 +191,8 @@ struct Writer<'a> {
     caught_up: bool,
     /// When the lease of the texts that are lent is looked at.
     lease_at: Instant,
+    /// Told while it slept.
+    news: Option<News>,
     /// The passages to give the encoder next, and the digests of those it has
     /// or that were made and not written yet.
     line: VecDeque<Due>,
@@ -237,6 +239,7 @@ impl<'a> Writer<'a> {
             missing: Waiting::new(MISSING_FIRST, MISSING_FEW, MISSING_LAST),
             caught_up: false,
             lease_at: Instant::now(),
+            news: None,
             line: VecDeque::new(),
             given: HashSet::new(),
             made: Vec::new(),
@@ -285,7 +288,7 @@ impl<'a> Writer<'a> {
                 Err(trouble) => self.after(trouble),
             };
             let states = &mut self.states;
-            let mut arrived = None;
+            let news = &mut self.news;
             let woken = runtime.block_on(async {
                 let rest = async {
                     match rest {
@@ -296,16 +299,13 @@ impl<'a> Writer<'a> {
                 tokio::select! {
                     changed = states.changed() => changed.is_ok(),
                     () = self.drive.mail.wake.notified() => true,
-                    entries = poll_fn(|cx| self.drive.texts.poll_arrived(cx)) => {
-                        arrived = Some(entries);
+                    told = poll_fn(|cx| self.drive.texts.poll_news(cx)), if news.is_none() => {
+                        *news = Some(told);
                         true
                     }
                     () = rest => true,
                 }
             });
-            if let Some(entries) = arrived {
-                self.arrived(&entries);
-            }
             // The replica's owner is gone: nothing changes any more.
             if !woken {
                 break;
@@ -318,21 +318,6 @@ impl<'a> Writer<'a> {
             }
         }
         self.hold(None);
-    }
-
-    /// The bytes of `entries` came to this device, or the lease changed.
-    fn arrived(&mut self, entries: &[String]) {
-        self.lease_at = Instant::now();
-        let Some(db) = self.db.as_ref().filter(|_| !entries.is_empty()) else {
-            return;
-        };
-        match write::missing_of(db, entries) {
-            Ok(things) => things
-                .into_iter()
-                .for_each(|thing| self.missing.soon(thing)),
-            // They are asked for all the same, only later.
-            Err(error) => tracing::debug!(%error, "search: what came is not looked at"),
-        }
     }
 
     /// What follows a failure: the time of the next try.
@@ -430,13 +415,21 @@ impl<'a> Writer<'a> {
             }
             self.settled = true;
         }
+        if let Some(news) = &self.news {
+            for thing in write::news(drive, db, news)? {
+                self.missing.soon(thing);
+            }
+            self.news = None;
+            self.lease_at = Instant::now();
+        }
         let lent = drive.progress().lent > 0;
         if lent && self.lease_at <= Instant::now() {
             let next = match drive.texts.lease() {
                 Lease::Runs(left) => left.min(LEASE),
                 Lease::Renewing => RENEWING,
                 Lease::Over => {
-                    write::unlend(drive, db)?;
+                    let things = write::lent(db)?;
+                    write::unlend(drive, db, &things)?;
                     self.caught_up = false;
                     LEASE
                 }
@@ -499,7 +492,7 @@ impl<'a> Writer<'a> {
         if took.asked > 0 {
             self.line.clear();
             for thing in took.missing {
-                match self.caught_up {
+                match self.caught_up || took.soon.contains(&thing) {
                     true => self.missing.soon(thing),
                     false => self.missing.late(thing),
                 }
@@ -562,9 +555,10 @@ impl<'a> Writer<'a> {
     }
 
     /// Words went that may be left on the disk: in the log, which is emptied
-    /// now, and in the word index, which is swept later.
+    /// now, and in the word index, which is swept later. Their vectors too.
     fn gone(&mut self) {
         let now = Instant::now();
+        self.forget_at.get_or_insert(now + FORGET);
         self.log.never();
         self.log.at = Some(now);
         self.sweep_again = self.sweeping;
