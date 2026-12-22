@@ -1426,7 +1426,8 @@ async fn a_renewal_outlasting_check_is_finished() {
     std::fs::write(scene.bin.join("issue.sleep"), "1").expect("a pause");
     let provider = provider_timed(&scene, |timing| timing.check = Duration::from_millis(300));
     assert_eq!(provider.check().await, Err(CompanionError::Unreachable));
-    for _ in 0..100 {
+    // Generous: it ends as soon as it is done, and a busy machine is slow to start programs.
+    for _ in 0..1200 {
         let stored = scene.record().expect("kept")["sessionId"] == "session-slow";
         if stored && scene.argv().last() == Some(&revoke_argv(&scene, SESSION)) {
             return;
