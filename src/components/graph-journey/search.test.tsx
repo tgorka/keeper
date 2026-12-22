@@ -1671,7 +1671,7 @@ describe("Cypher in the same bar", () => {
     );
     fireEvent.change(bar(), { target: { value: "with love" } });
     const query = await editor();
-    expect(said(query)).toBe("with love");
+    expect(said(query)).toBe("WITH love");
     expect(query).toHaveFocus();
     expect(screen.getByRole("tab", { name: "Cypher" })).toHaveAttribute("aria-selected", "true");
     fireEvent.click(screen.getByRole("button", { name: "Search for these words instead" }));
@@ -2574,7 +2574,7 @@ describe("what others call (JS/AD-7)", () => {
     act(() => hook.result.current.change({ text: "MATCH (a) RETURN a" }));
     act(() => hook.result.current.setHow("best"));
     act(() => hook.result.current.change({ text: "with love" }));
-    expect(hook.result.current.question).toMatchObject({ how: "cypher", text: "with love" });
+    expect(hook.result.current.question).toMatchObject({ how: "cypher", text: "WITH love" });
     act(() => hook.result.current.asWords());
     expect(hook.result.current.question).toMatchObject({ how: "best", text: "with love" });
     act(() => hook.result.current.change({ text: "with love, again" }));

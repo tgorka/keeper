@@ -124,6 +124,28 @@ export function withTag(tags: string[], raw: string): Added {
   return added(tags, tag, "tags");
 }
 
+/**
+ * What {@link withProperty} is with `raw`'s key whole: `status` is `okf:status` where the drives
+ * have that, as a query reads it. `called` asks them; what is no pair, or is whole, asks nothing.
+ */
+export function withNamedProperty(
+  properties: () => string[],
+  raw: string,
+  called: (written: string) => Promise<readonly string[]>,
+): Added | Promise<Added> {
+  const pair = raw.trim();
+  const [key] = pair.split("=", 1);
+  if (key === pair || key.trim() === "" || key.includes(":"))
+    return withProperty(properties(), pair);
+  return called(key).then((names) => {
+    if (names.length < 2) {
+      return withProperty(properties(), (names[0] ?? key) + pair.slice(key.length));
+    }
+    const all = names.map((name) => `“${name}”`).join(" or ");
+    return { list: properties(), notice: `“${key}” could be ${all}: write the one you mean.` };
+  });
+}
+
 /** `properties` with `raw`, a `key=value` pair. */
 export function withProperty(properties: string[], raw: string): Added {
   const parsed = parsePropertyFilter(raw.trim());

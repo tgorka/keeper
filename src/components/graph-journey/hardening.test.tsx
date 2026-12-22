@@ -600,15 +600,23 @@ describe("graph.find's limits (finding 5)", () => {
       within(filterBar()).getByText("A property filter needs a key before “=”."),
     ).toBeInTheDocument();
     add("Filter by property", 'a"b=1');
-    expect(within(filterBar()).getByText('“a"b” is not a property key.')).toBeInTheDocument();
-    add("Filter by property", "status=draft");
-    expect(within(filterBar()).getByText("“status” is not a property key.")).toBeInTheDocument();
+    expect(await within(filterBar()).findByText('“a"b” is not a property key.')).toBeVisible();
+    // What keeper holds of every node is no property of its own, where nothing of a drive ends so.
+    add("Filter by property", "lifecycle=active");
+    expect(
+      await within(filterBar()).findByText("“lifecycle” is not a property key."),
+    ).toBeVisible();
     add("Filter by property", "weather");
     expect(
       within(filterBar()).getByText("Write a property filter as key=value."),
     ).toBeInTheDocument();
     add("Filter by property", "okf:weather=Fog");
     await waitFor(() => expect(last(finds(t))?.properties).toEqual(["okf:weather=Fog"]));
+    // As a query writes it: the whole name is the drive's to say.
+    add("Filter by property", "status=Draft");
+    await waitFor(() =>
+      expect(last(finds(t))?.properties).toEqual(["okf:weather=Fog", "okf:status=Draft"]),
+    );
     expect(within(filterBar()).queryByText(/property key|key=value|needs a key/)).toBeNull();
     expect(finds(t).some((f) => f.properties?.some((p) => !p.startsWith("okf:")))).toBe(false);
   });

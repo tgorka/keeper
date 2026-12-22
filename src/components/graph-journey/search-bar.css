@@ -1,0 +1,34 @@
+/*
+ * The search bar's chips over a query, and what Recent says an entry was narrowed to. The bar itself
+ * is in river-search.css.
+ */
+
+/* A query has the row of chips and the panel's help in one sheet, under the tabs. */
+.journey-search[data-how="cypher"][data-state="open"] > .journey-search-sheet {
+  order: 1;
+  max-height: calc(100cqh - 250px);
+}
+
+/* A drive is asked unless it is taken out: that is no filter to tell in the search's colour. */
+.journey-search .journey-search-where[data-drives] .journey-chip-on {
+  background: color-mix(in srgb, var(--journey-ink) 13%, transparent);
+  box-shadow: none;
+}
+
+.journey-search-limits {
+  flex: 0 1 auto;
+  overflow: hidden;
+  min-width: 0;
+  max-width: 55%;
+  color: var(--search-soft);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A phone's words are over their field, and a query's help is under its own. */
+@container (max-width: 630px) {
+  .journey-search[data-how="cypher"][data-state="open"] > .journey-search-sheet {
+    flex-direction: column;
+  }
+}

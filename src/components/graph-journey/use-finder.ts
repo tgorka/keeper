@@ -12,13 +12,16 @@
  * (epic-journey-search, E05-REQ-03). What `graph.find` would refuse (`find-rules.ts`) is never
  * asked: the stone says why in one sentence.
  */
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import type { GraphRiverPriority, GraphRiverStoneVm } from "@/lib/core/gen/operations";
+import { logFailure } from "@/lib/failure";
 import type { Atlas, AtlasQuestion, FinderHit } from "./atlas";
-import { characters, MAX_TEXT, withProperty, withTag } from "./find-rules";
+import { type Added, characters, MAX_TEXT, withNamedProperty, withTag } from "./find-rules";
 import { LINKS_TO } from "./river-edges";
 import { type Results, usePages } from "./use-pages";
 import type { RiverTick } from "./use-river";
+
+const logNames = logFailure("journey.propertyNames");
 
 /** Hits a page holds: `graphFindPage`. */
 export const FIND_PAGE = 100;
@@ -82,9 +85,9 @@ export interface Finder {
   setScope(scope: SearchScope): void;
   setFilters(filters: Filters): void;
   /** Add a `#tag` filter, in its canonical form; say why when it is not one. */
-  addTag(raw: string): void;
+  addTag(raw: string): boolean;
   /** Add a `key=value` filter; say why when it is not one. */
-  addProperty(raw: string): void;
+  addProperty(raw: string): boolean | Promise<boolean>;
   setSort(sort: string): void;
   /** Reset the filters (the words stay). */
   reset(): void;
@@ -114,6 +117,8 @@ export function useFinder(
   const [searchSort, setSearchSort] = useState("title");
   const [order, setOrder] = useState({ key: "", value: "order" });
   const [notice, setNotice] = useState<string | null>(null);
+  const latest = useRef(filters.properties);
+  latest.current = filters.properties;
   const orderKey = JSON.stringify([stone?.node.id, stone?.view.sort]);
   const entriesSort = order.key === orderKey ? order.value : (stone?.view.sort ?? "order");
   const root = stone === null || atlas === null || atlas.isRoot(stone.node.id);
@@ -173,11 +178,18 @@ export function useFinder(
       const { list, notice } = withTag(filters.tags, raw);
       setNotice(notice);
       if (list !== filters.tags) setFilters({ ...filters, tags: list });
+      return notice === null;
     },
     addProperty: (raw) => {
-      const { list, notice } = withProperty(filters.properties, raw);
-      setNotice(notice);
-      if (list !== filters.properties) setFilters({ ...filters, properties: list });
+      const take = ({ list, notice }: Added) => {
+        setNotice(notice);
+        setFilters((now) => (now.properties === list ? now : { ...now, properties: list }));
+        return notice === null;
+      };
+      const called = async (key: string) =>
+        (await atlas?.propertiesCalled(key, hidden).catch(logNames)) ?? [];
+      const added = withNamedProperty(() => latest.current, raw, called);
+      return added instanceof Promise ? added.then(take) : take(added);
     },
     setSort: (sort) =>
       mode === "entries" ? setOrder({ key: orderKey, value: sort }) : setSearchSort(sort),
