@@ -1494,11 +1494,6 @@ export default function RiverView({
 
   const path = frame?.path ?? [];
   const depth = Math.max(path.length, 1);
-  // Light, water, lanterns and the calico (journey E02 S5). Motion off — reduced motion at start,
-  // or the person's toggle — is K0 → K2 at once too (EXPERIENCE.md › Keyframes): the CSS reads
-  // `data-motion`.
-  const ambience = useAmbience(frame === null ? null : landscapeFor(depth), frame?.focus ?? null);
-
   const current =
     frame === null ? null : (frame.stones.find((stone) => stone.node.id === frame.focus) ?? null);
   const finder = useFinder(atlas, current, shown.hidden, river.tick);
@@ -1507,6 +1502,14 @@ export default function RiverView({
     .sort()
     .join("\n");
   const search = useSearch(atlas, shown.hidden, river.tick, readFrom);
+  // Light, water, lanterns and the calico (journey E02 S5). Motion off — reduced motion at start,
+  // or the person's toggle — is K0 → K2 at once too (EXPERIENCE.md › Keyframes): the CSS reads
+  // `data-motion`.
+  const ambience = useAmbience(
+    frame === null ? null : landscapeFor(depth),
+    frame?.focus ?? null,
+    search.unfolded || contextMenu !== null || modalOpen,
+  );
   // A mistake in a query is said in the panel while that is open, and stands on no stone.
   const answered =
     search.answer === null || (search.answer.problem !== null && search.unfolded)
