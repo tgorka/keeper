@@ -2,7 +2,8 @@
  * The edge layer (E02-REQ-15; layer 6 of EXPERIENCE.md › Art and layering): each `contains` and
  * `okf:links_to` edge of the frame between two drawn stones, as a smooth cubic in an SVG over the
  * stage, with its name on a pill at the middle — solid cream "Contains", dashed amber "Links to" —
- * and an arrowhead at the target only. An edge to a node with no drawn stone is skipped. The layer
+ * and an arrowhead at the target only. A search's answer is joined to where it was found by "Found
+ * in", drawn as "Contains" is. An edge to a node with no drawn stone is skipped. The layer
  * is decorative for assistive technology: the stones and rows carry the structure.
  *
  * A "Links to" edge ends on its target row's near edge (E02-REQ-26, riverlight 05): the left edge
@@ -15,6 +16,14 @@ import type { GraphRiverEdgeVm } from "@/lib/core/gen/operations";
 import { edgeAnchors, edgeMiddle, edgePath, type Point, STAGE } from "./layout";
 
 export const LINKS_TO = "okf:links_to";
+/** From the search stone to a collection that holds hits: drawn on the map, in no drive. */
+export const FOUND_IN = "found-in";
+
+const NAMES: Readonly<Record<string, string>> = {
+  contains: "Contains",
+  [LINKS_TO]: "Links to",
+  [FOUND_IN]: "Found in",
+};
 
 /** Where a drawn stone is, in percent of the stage, and how wide its label is. */
 export interface StoneBox {
@@ -35,6 +44,7 @@ export interface RowBox {
 
 export interface DrawnEdge {
   id: string;
+  name: string;
   links: boolean;
   path: string;
   middle: Point;
@@ -54,7 +64,8 @@ export function drawnEdges(
   });
   const out: DrawnEdge[] = [];
   for (const edge of edges) {
-    if (edge.relation !== "contains" && edge.relation !== LINKS_TO) continue;
+    const name = NAMES[edge.relation];
+    if (name === undefined) continue;
     const from = boxes.get(edge.from_stone);
     const to = boxes.get(edge.to_stone);
     if (from === undefined || to === undefined || edge.from_stone === edge.to_stone) continue;
@@ -82,6 +93,7 @@ export function drawnEdges(
     }
     out.push({
       id: edge.id,
+      name,
       links,
       path: edgePath(start, end),
       middle: edgeMiddle(start, end),
@@ -208,7 +220,7 @@ export function RiverEdges({ edges }: { edges: readonly DrawnEdge[] }) {
             top: `${(edge.middle.y / STAGE.height) * 100}%`,
           }}
         >
-          {edge.links ? "Links to" : "Contains"}
+          {edge.name}
         </span>
       ))}
     </div>

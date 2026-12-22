@@ -258,6 +258,13 @@ describe("0.14.2 right-click context menus everywhere (E04-REQ-08)", () => {
   });
 });
 
+/** The current stone's own filter field, its filter opened first when it is closed. */
+const filterField = () => {
+  const toggle = document.querySelector<HTMLElement>('[data-filter-toggle][aria-expanded="false"]');
+  if (toggle !== null) fireEvent.click(toggle);
+  return screen.getByRole("textbox", { name: /^Filter (?!by )/ });
+};
+
 const notesFocus = { ...RIVER_DOMAIN, node: RIVER_IDS.notes };
 const findCalls = (transport: RiverTransport) =>
   transport.calls
@@ -282,7 +289,7 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
     expect(options).toHaveFocus();
     fireEvent.click(options);
     fireEvent.click(screen.getByRole("menuitem", { name: /Filter in Notes/ }));
-    expect(screen.getByRole("searchbox", { name: "Search Notes" })).toHaveFocus();
+    expect(screen.getByRole("textbox", { name: "Filter Notes" })).toHaveFocus();
     expect(screen.getByTestId("journey-map-filter")).toBeInTheDocument();
     expect(screen.queryByRole("complementary", { name: "Search & filters" })).toBeNull();
   });
@@ -427,13 +434,12 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
     expect(screen.getByText("23 items")).toBeInTheDocument();
   });
 
-  it("exposes validated tag and property filters from the shortcut and restores all items on Clear", async () => {
+  it("exposes validated tag and property filters and restores all items on Clear", async () => {
     const transport = rig();
     render(<RiverView focus={notesFocus} />);
     const list = await screen.findByRole("list", { name: "Notes entries" });
-    fireEvent.keyDown(within(list).getAllByRole("link")[0], { key: "k", ctrlKey: true });
-    const search = screen.getByRole("searchbox");
-    expect(search).toHaveFocus();
+    expect(within(list).getAllByRole("link")).toHaveLength(23);
+    expect(filterField()).toHaveFocus();
     const add = (name: string, value: string) => {
       const input = screen.getByRole("textbox", { name });
       fireEvent.change(input, { target: { value } });
@@ -485,9 +491,7 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
     });
     render(<RiverView focus={notesFocus} />);
     await screen.findByRole("list", { name: "Notes entries" });
-    fireEvent.change(screen.getByRole("searchbox"), {
-      target: { value: "reading" },
-    });
+    fireEvent.change(filterField(), { target: { value: "reading" } });
     await waitFor(() => expect(findCalls(transport).pop()?.text).toBe("reading"));
     const stale = findCalls(transport).pop() as GraphFindInput;
     // Parent stone (tgdrive) remains navigable while right-bank sub-stones filter.
@@ -497,33 +501,32 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
     // The root is searched whole, whatever the folder left was asked.
     await waitFor(() => expect(findCalls(transport).pop()).not.toHaveProperty("collection"));
     expect(document.activeElement).toHaveAttribute("data-stone-button", RIVER_IDS.root);
-    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "reading nothing" } });
+    fireEvent.change(filterField(), { target: { value: "reading nothing" } });
     await screen.findByText("Nothing matches this filter.");
     await act(async () => release(findNodes(stale)));
     expect(screen.queryByText("Reading list")).toBeNull();
     expect(screen.getByText("Nothing matches this filter.")).toBeInTheDocument();
-    fireEvent.keyDown(screen.getByRole("searchbox"), { key: "Escape" });
+    fireEvent.keyDown(filterField(), { key: "Escape" });
     expect(screen.getByRole("list", { name: "tgdrive entries" })).toBeInTheDocument();
   });
 
   it.each([
     "Clear filter",
     "Close filters",
-    "Clear search",
     "Escape",
   ])("closes the filter bar after %s in a folder with sub-collections", async (action) => {
     rig();
     render(<RiverView focus={{ ...RIVER_DOMAIN, node: RIVER_IDS.journal }} />);
     await screen.findByRole("list", { name: "Journal entries" });
-    const header = screen.getByRole("searchbox");
-    fireEvent.change(header, { target: { value: "harbor" } });
+    const field = filterField();
+    fireEvent.change(field, { target: { value: "harbor" } });
     fireEvent.click(screen.getByRole("button", { name: "In Journal" }));
     fireEvent.click(screen.getByRole("button", { name: "High" }));
-    if (action === "Escape") fireEvent.keyDown(header, { key: "Escape" });
+    if (action === "Escape") fireEvent.keyDown(field, { key: "Escape" });
     else fireEvent.click(screen.getByRole("button", { name: action }));
-    expect(header).toHaveValue("");
     expect(screen.queryByTestId("journey-map-filter")).toBeNull();
     expect(screen.getByRole("list", { name: "Journal entries" })).toBeInTheDocument();
+    expect(filterField()).toHaveValue("");
   });
 
   it("reaches a nested search result from the current stone and opens its own collection on web", async () => {
@@ -536,9 +539,7 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
       rig();
       render(<RiverView focus={notesFocus} />);
       await screen.findByRole("list", { name: "Notes entries" });
-      fireEvent.change(screen.getByRole("searchbox"), {
-        target: { value: "Harbor walk" },
-      });
+      fireEvent.change(filterField(), { target: { value: "Harbor walk" } });
       fireEvent.click(screen.getByRole("button", { name: "In Notes" }));
       const matches = await screen.findByRole("list", { name: "Notes filter results" });
       const [match] = within(matches).getAllByRole("link");
@@ -561,9 +562,7 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
     before.scrollTop = 1700;
     fireEvent.scroll(before);
     const first = within(before).getAllByRole("link")[0].dataset.row;
-    fireEvent.change(screen.getByRole("searchbox"), {
-      target: { value: "absent" },
-    });
+    fireEvent.change(filterField(), { target: { value: "absent" } });
     await screen.findByText("Nothing matches this filter.");
     fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
     const after = screen.getByTestId("journey-map-leaf-list");

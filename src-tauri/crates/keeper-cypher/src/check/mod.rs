@@ -776,6 +776,20 @@ impl Checker<'_> {
         for value in given {
             values.push(self.expr(value)?.0);
         }
+        // What is written out is judged now: a row's own value may be wrong,
+        // but this one was meant to be right.
+        let known: Vec<Option<&Value>> = (given.iter().zip(&values))
+            .map(|(written, value)| match &value.op {
+                E::Const(value) if !matches!(written.kind, Kind::Missing) => Some(value),
+                _ => None,
+            })
+            .collect();
+        if !DATABASE.contains(procedure) {
+            if let Err(refusal) = self.procedures.check(procedure.name, &known) {
+                let problem = refusal.placed(call.name.span, &values);
+                return Err(self.open(problem.span, problem));
+            }
+        }
         let column = |name: &str| {
             procedure
                 .yields
@@ -840,6 +854,7 @@ impl Checker<'_> {
             name: Arc::from(procedure.name),
             values,
             yields,
+            named: call.name.span,
             span: call.span,
         });
         if let Some(filter) = &call.filter {

@@ -203,7 +203,10 @@ describe("one map of every drive", () => {
     });
     await opened();
     broken = true;
-    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "card" } });
+    fireEvent.click(screen.getByRole("button", { name: "Filter in All drives" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter All drives" }), {
+      target: { value: "card" },
+    });
     const notice = await screen.findByText("keeper could not read neuradrive here.");
     expect(screen.getAllByRole("link", { name: /card/ })).toHaveLength(1);
     broken = false;
@@ -330,10 +333,11 @@ describe("a drive taken off the map", () => {
     await waitFor(() => expect(title()).toBe("All drives"));
   });
 
-  it("is left out of a search too", async () => {
+  it("is left out of the stone's filter too", async () => {
     rig();
     await opened();
-    fireEvent.change(screen.getByRole("searchbox", { name: "Search All drives" }), {
+    fireEvent.click(screen.getByRole("button", { name: "Filter in All drives" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter All drives" }), {
       target: { value: "card" },
     });
     const found = await screen.findByRole("list", { name: "All drives filter results" });

@@ -25,6 +25,7 @@ use keeper_ports::{Replica, Source};
 use keeper_runtime_api::OpError;
 use serde_json::{json, Map, Value};
 
+use crate::cypher::SEARCHES;
 use crate::module::river_error;
 use crate::protocol::okf::{Of, Profile};
 use crate::protocol::vocabulary::{
@@ -811,7 +812,7 @@ fn iso_time(text: &str) -> bool {
 type Function = (&'static str, &'static str, &'static str, &'static str);
 
 #[rustfmt::skip]
-const FUNCTIONS: [Function; 58] = [
+const FUNCTIONS: [Function; 61] = [
     ("id", "id(thing)", "The id of a node or a relation.", "scalar"),
     ("labels", "labels(node)", "A node's kind, in a list.", "list"),
     ("type", "type(relation)", "A relation's type.", "scalar"),
@@ -870,6 +871,9 @@ const FUNCTIONS: [Function; 58] = [
     ("db.labels", "db.labels() YIELD label", "Every kind the graph uses.", "procedure"),
     ("db.relationshipTypes", "db.relationshipTypes() YIELD relationshipType", "Every relation type the graph uses.", "procedure"),
     ("db.propertyKeys", "db.propertyKeys() YIELD propertyKey", "Every property key the graph uses.", "procedure"),
+    (SEARCHES[0].name, SEARCHES[0].signature, SEARCHES[0].summary, "procedure"),
+    (SEARCHES[1].name, SEARCHES[1].signature, SEARCHES[1].summary, "procedure"),
+    (SEARCHES[2].name, SEARCHES[2].signature, SEARCHES[2].summary, "procedure"),
 ];
 
 /// The language's functions and procedures. The list is story 5.1's; story

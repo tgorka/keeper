@@ -642,8 +642,10 @@ describe("axe (E02-REQ-44)", () => {
     rig();
     await inspectHarborWalk();
 
-    const search = screen.getByRole("searchbox");
-    fireEvent.change(search, { target: { value: "harbor" } });
+    fireEvent.click(screen.getByRole("button", { name: "Filter in 2026" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter 2026" }), {
+      target: { value: "harbor" },
+    });
     await waitFor(() =>
       expect(
         within(screen.getByRole("list", { name: "2026 filter results" })).getAllByRole("listitem")
