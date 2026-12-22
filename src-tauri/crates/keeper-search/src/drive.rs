@@ -10,6 +10,7 @@ use keeper_ports::{LinkState, Source};
 use rusqlite::{Connection, InterruptHandle};
 
 use crate::encoder::{Encoder, Mail};
+use crate::fold::each_word_of;
 use crate::store::{self, Readers, Trouble};
 use crate::vectors::Vectors;
 use crate::write::State;
@@ -44,20 +45,94 @@ pub struct Drive {
 /// again, so what does not match is only missing.
 #[derive(Default)]
 pub struct Memory {
-    /// Each thing's folder, by its number; 0 for none.
-    folders: Vec<u32>,
-    /// The node each file is of, by the file's number; 0 for none.
-    homes: Vec<u32>,
+    /// By their numbers.
+    things: Vec<Known>,
     /// There with an encoder alone.
     pub vectors: Option<Vectors>,
+}
+
+/// What is known of a thing without reading its row.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Known {
+    /// Its folder, and the node it is a file of; 0 for none.
+    folder: u32,
+    home: u32,
+    /// Its row's `changed`.
+    pub changed: i64,
+    pub node: bool,
+    pub name: Name,
+}
+
+impl Known {
+    pub fn new(folder: i64, home: i64, changed: i64, node: bool, title: &str) -> Self {
+        Self {
+            // Folders and nodes are counted in the thousands.
+            folder: u32::try_from(folder).unwrap_or_default(),
+            home: u32::try_from(home).unwrap_or_default(),
+            changed,
+            node,
+            name: Name::of(title),
+        }
+    }
+}
+
+/// How many words a title has, and what each begins with: enough to say how
+/// much of it a question can be, and most often exactly how much.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Name {
+    words: u8,
+    /// The first two bytes of each word as it is folded, of the first ones.
+    begins: [[u8; 2]; 8],
+}
+
+impl Name {
+    pub fn of(title: &str) -> Self {
+        let mut name = Self::default();
+        let words = each_word_of(title, &[true; 256], |at, _, word| {
+            if let Some(begins) = name.begins.get_mut(at) {
+                *begins = beginning(word);
+            }
+        });
+        name.words = u8::try_from(words).unwrap_or(u8::MAX);
+        name
+    }
+
+    pub fn words(self) -> usize {
+        self.words.into()
+    }
+
+    /// The words told that begin as `word` does, by their places.
+    fn like(&self, word: &str) -> impl Iterator<Item = usize> + '_ {
+        let ([first, second], long) = (beginning(word), word.len() > 1);
+        let told = self.begins.iter().take(self.words()).enumerate();
+        told.filter(move |(_, held)| held[0] == first && (!long || held[1] == second))
+            .map(|(at, _)| at)
+    }
+
+    /// How many of its words may be `word`, or begin with it.
+    pub fn most_of(&self, word: &str) -> usize {
+        self.like(word).count() + self.words().saturating_sub(self.begins.len())
+    }
+
+    /// The place of `word`, which is one of them, when no other could be it.
+    pub fn place_of(&self, word: &str) -> Option<usize> {
+        let mut like = self.like(word);
+        let at = like.next()?;
+        (like.next().is_none() && self.words() <= self.begins.len()).then_some(at)
+    }
+}
+
+/// The first two bytes of a folded word, 0 for none.
+fn beginning(word: &str) -> [u8; 2] {
+    let mut bytes = word.bytes();
+    [(); 2].map(|()| bytes.next().unwrap_or_default())
 }
 
 /// A change to [`Memory`], made once the commit it is of is.
 pub enum Change {
     Thing {
         thing: i64,
-        folder: i64,
-        home: i64,
+        known: Known,
     },
     Home {
         thing: i64,
@@ -77,40 +152,46 @@ pub enum Change {
 impl Memory {
     /// The things counted, numbers given up included.
     pub fn things(&self) -> usize {
-        self.folders.len()
+        self.things.len()
     }
 
     /// The homes of the things in `folders`.
     pub fn homes_in<'a>(&'a self, folders: &'a HashSet<i64>) -> impl Iterator<Item = i64> + 'a {
-        let things = (0_i64..).zip(&self.folders);
+        let things = (0_i64..).zip(&self.things);
         things
-            .filter(|(_, folder)| folders.contains(&i64::from(**folder)))
+            .filter(|(_, known)| folders.contains(&i64::from(known.folder)))
             .map(|(thing, _)| self.home(thing))
     }
 
+    /// Nothing of a number given up.
+    pub fn known(&self, thing: i64) -> Known {
+        let index = usize::try_from(thing).ok();
+        index
+            .and_then(|index| self.things.get(index))
+            .copied()
+            .unwrap_or_default()
+    }
+
     pub fn folder(&self, thing: i64) -> i64 {
-        at(&self.folders, thing)
+        self.known(thing).folder.into()
     }
 
     /// The thing a hit on `thing` is a hit of: a file's node, or itself.
     pub fn home(&self, thing: i64) -> i64 {
-        match at(&self.homes, thing) {
+        match self.known(thing).home {
             0 => thing,
-            home => home,
+            home => home.into(),
         }
     }
 
-    fn place(&mut self, thing: i64, folder: i64, home: i64) {
+    fn place(&mut self, thing: i64, known: Known) {
         let Ok(index) = usize::try_from(thing) else {
             return;
         };
-        if self.folders.len() <= index {
-            self.folders.resize(index + 1, 0);
-            self.homes.resize(index + 1, 0);
+        if self.things.len() <= index {
+            self.things.resize(index + 1, Known::default());
         }
-        // Folders and nodes are counted in the thousands.
-        self.folders[index] = u32::try_from(folder).unwrap_or_default();
-        self.homes[index] = u32::try_from(home).unwrap_or_default();
+        self.things[index] = known;
     }
 
     fn apply(&mut self, changes: Vec<Change>) {
@@ -128,14 +209,11 @@ impl Memory {
         }
         for change in changes {
             match change {
-                Change::Thing {
-                    thing,
-                    folder,
-                    home,
-                } => self.place(thing, folder, home),
+                Change::Thing { thing, known } => self.place(thing, known),
                 Change::Home { thing, home } => {
-                    let folder = self.folder(thing);
-                    self.place(thing, folder, home);
+                    let home = u32::try_from(home).unwrap_or_default();
+                    let known = self.known(thing);
+                    self.place(thing, Known { home, ..known });
                 }
                 Change::Unsaid { .. } => {}
                 Change::Said { row, vector } => {
@@ -146,13 +224,6 @@ impl Memory {
             }
         }
     }
-}
-
-fn at(held: &[u32], thing: i64) -> i64 {
-    usize::try_from(thing)
-        .ok()
-        .and_then(|index| held.get(index))
-        .map_or(0, |held| i64::from(*held))
 }
 
 /// How far the index is.
@@ -257,10 +328,14 @@ impl Drive {
     /// Reads what questions need beside the file, and says they may be asked.
     pub fn load(&self, db: &Connection) -> Result<(), Trouble> {
         let mut memory = Memory::default();
-        let mut things = db.prepare("SELECT id, folder, home FROM things ORDER BY id")?;
+        let mut things = db.prepare(
+            "SELECT id, folder, home, changed, node IS NOT NULL, title FROM things ORDER BY id",
+        )?;
         let mut rows = things.query([])?;
         while let Some(row) = rows.next()? {
-            memory.place(row.get(0)?, row.get(1)?, row.get(2)?);
+            let title = row.get_ref(5)?.as_str().unwrap_or_default();
+            let known = Known::new(row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, title);
+            memory.place(row.get(0)?, known);
         }
         // Another profile's vectors, until the writer replaces them, are of no
         // use to anyone.

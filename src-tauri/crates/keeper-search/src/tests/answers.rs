@@ -409,6 +409,7 @@ fn only_so_many_are_ranked_and_they_are_the_best() {
     let question = |most| SearchQuestion {
         text: "latarnia".to_owned(),
         mode: GraphSearchMode::Words,
+        nodes: false,
         most,
     };
     let rank = |most| asked.0.rank(SERVER, DB, &question(most)).expect("an index");
@@ -432,6 +433,7 @@ fn only_so_many_are_ranked_and_they_are_the_best() {
         let question = SearchQuestion {
             text: "latarnia morska".to_owned(),
             mode: GraphSearchMode::Words,
+            nodes: false,
             most: 1,
         };
         titles(
@@ -487,6 +489,7 @@ fn a_process_beside_only_asks() {
     let question = SearchQuestion {
         text: "kaucja".to_owned(),
         mode: GraphSearchMode::Words,
+        nodes: false,
         most: 10,
     };
     assert!(beside().0.rank(SERVER, DB, &question).is_none());

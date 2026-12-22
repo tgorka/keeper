@@ -5,6 +5,7 @@
 mod answers;
 mod changes;
 mod meanings;
+mod order;
 mod timed;
 
 use std::collections::HashMap;
@@ -276,6 +277,7 @@ impl Asked {
         let question = SearchQuestion {
             text: text.to_owned(),
             mode,
+            nodes: false,
             most: 2_000,
         };
         self.0.rank(SERVER, DB, &question).expect("an index")

@@ -22,6 +22,8 @@ pub struct Found {
     pub row: i64,
     /// It has the word itself, not only another form of it.
     pub sure: bool,
+    /// It has it whole, not only a word it is the beginning of.
+    pub whole: bool,
     /// The word is in the headings over the passage.
     pub heading: bool,
     /// `bm25()` of the two, the greater the better; 0 for a word in too many.
@@ -84,6 +86,7 @@ fn found(db: &Connection, unit: &Unit) -> Result<Vec<Found>, Trouble> {
         found.push(Found {
             row,
             sure: forms.is_none(),
+            whole: false,
             heading: false,
             order: 0.0,
         });
@@ -99,6 +102,16 @@ fn found(db: &Connection, unit: &Unit) -> Result<Vec<Found>, Trouble> {
                 sure += 1;
             }
         })?;
+    }
+    if unit.open {
+        let mut all = found.iter_mut();
+        listed(db, "words", &unit.whole_expression(), |row| {
+            if let Some(found) = all.find(|found| found.row == row) {
+                found.whole = true;
+            }
+        })?;
+    } else {
+        found.iter_mut().for_each(|found| found.whole = found.sure);
     }
     if let Some(expression) = forms.or(unit.path_expression()) {
         let mut all = found.iter_mut();
